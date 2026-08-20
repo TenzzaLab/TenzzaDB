@@ -11,7 +11,8 @@ src/
 ├── Query_Context/             # 查询上下文管理
 ├── Metadata_Controller/        # 元数据控制器
 ├── Reader/                    # 数据读取器
-└── parser/                    # SQL解析器
+├── parser/                    # SQL解析器（旧实现）
+└── planner/                   # DuckDB 计划桥接（新 SQL 前端）
 ```
 
 ## 核心模块介绍
@@ -95,7 +96,7 @@ src/
 
 ### 6. Parser 模块 (`parser/`)
 
-SQL解析器，将SQL查询转换为执行计划。
+SQL解析器（旧实现，新流程中已由 `planner/` 的 DuckDB 前端取代）。
 
 **主要组件：**
 - **Expression_Parser/**: 表达式解析
@@ -108,6 +109,14 @@ SQL解析器，将SQL查询转换为执行计划。
 - 查询计划生成
 - 表达式求值
 - 优化建议
+
+### 7. Planner 模块 (`planner/`)
+
+新的 SQL 前端：通过 DuckDB 扩展（`duckdb_extension/`）完成解析、绑定与优化，将逻辑计划导出为 JSON，再由执行器翻译为 TQEx 算子执行。
+
+**主要组件：**
+- **duckdb_tqex_bridge.py**: `TqexPlannerSession`，加载扩展、注册 TQEx schema、获取计划及分段计时
+- **tqex_node_factory.py**: `execute_tqex_plan`，将计划 JSON 分发到 TABLE_SCAN / FILTER / PROJECTION / HASH_GROUP_BY / JOIN / ORDER_BY / TOP_N / LIMIT 等算子
 
 ## 技术特点
 
@@ -186,6 +195,7 @@ result = context.get_dataframe_by_name('result')
 - **PyTorch**: 核心张量计算框架
 - **Pandas**: 数据分析和处理
 - **NumPy**: 数值计算支持
+- **DuckDB**: 新的 SQL 前端（parser/optimizer），经 `duckdb_extension` 导出计划 JSON
 - **CUDA**: GPU加速计算（可选）
 
 ## 贡献指南
@@ -198,4 +208,3 @@ result = context.get_dataframe_by_name('result')
 ---
 
 *本文档持续更新中，如有问题或建议，请提交Issue或Pull Request。*
-
