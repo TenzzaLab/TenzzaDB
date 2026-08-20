@@ -9,7 +9,8 @@ using PyTorch's scatter operations.
 import torch
 import config
 from src.storage import CharColumn, Column, DataType, get_datatype_from_tensor
-from src.storage.tensor_string import VarChar_String
+from src.storage.tensor_string import VarChar_String, _phase_time
+import time
 
 
 def __apply_scatter_aggregate(data: torch.Tensor, group_num: int, group_id: torch.Tensor, agg_mode: str):
@@ -123,11 +124,13 @@ def __string_min_max(column: CharColumn, group_num: int, group_id: torch.Tensor,
     original buffer, so no per-group CPU round-trip is needed.
     """
     device = column.device
+    phase = time.perf_counter()
     encode = column.encode
     encode = encode.to(torch.int64)
     # Compact the codes to 0..n-1: category codes are dense, but dynamically
     # generated string columns (e.g. REGEXP_REPLACE) may use arbitrary hashes.
     uniq_codes, compact = torch.unique(encode, return_inverse=True)
+    phase = _phase_time("minmax.unique", phase)
     n_codes = uniq_codes.numel()
     tcr = column.data
 
@@ -147,6 +150,7 @@ def __string_min_max(column: CharColumn, group_num: int, group_id: torch.Tensor,
     else:
         res = torch.full((group_num,), -1, dtype=torch.int64, device=device)
         res.scatter_reduce_(0, group_id, compact, reduce='amax', include_self=False)
+    _phase_time("minmax.scatter", phase)
 
     # Map each group's min/max code back to a string via the representative TCR row.
     rep = first[res]

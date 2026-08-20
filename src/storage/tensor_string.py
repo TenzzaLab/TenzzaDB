@@ -13,6 +13,7 @@ import pickle
 
 import pandas as pd
 import abc
+import os
 import time
 import config
 import numpy as np
@@ -36,6 +37,18 @@ def get_tensor_occupation(tensor):
         return tensor.element_size() * tensor.numel()
     else:
         return 0
+
+
+_PROFILE_STRINGS = os.environ.get("TQEX_PROFILE_STRINGS") == "1"
+
+
+def _phase_time(name: str, t0: float) -> float:
+    """Print a phase duration when TQEX_PROFILE_STRINGS=1; always returns now."""
+    if _PROFILE_STRINGS:
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        print(f"[TQEX-STR] {name}: {(time.perf_counter() - t0) * 1000:.1f} ms", flush=True)
+    return time.perf_counter()
 
 
 # os.environ['CUDA_LAUNCH_BLOCKING'] = '1'
@@ -547,13 +560,13 @@ class VarChar_String(TensorString):
     def apply_index(self, index: torch.Tensor) -> 'VarChar_String':
         str_length = self.str_length[index]
         str_start = self.str_start[index]
-        next_str_start, next_char_arr = self.__extract_substrings(str_length, str_start)
+        next_str_start, next_char_arr = self.__extract_substrings(str_start, str_length)
         return VarChar_String(str_length, next_str_start, next_char_arr, self.device, index.numel())
 
     def apply_mask(self, mask) -> 'VarChar_String':
         str_length = self.str_length[mask]
         str_start = self.str_start[mask]
-        next_str_start, next_char_arr = self.__extract_substrings(str_length, str_start)
+        next_str_start, next_char_arr = self.__extract_substrings(str_start, str_length)
         return VarChar_String(str_length, next_str_start, next_char_arr, self.device, str_start.numel())
 
     def clone(self) -> 'VarChar_String':
@@ -629,6 +642,7 @@ class VarChar_String(TensorString):
         return encode
 
     def extract_clickbench_referer_domain(self, index: torch.Tensor = None) -> 'VarChar_String':
+        phase = time.perf_counter()
         base_start = self.str_start if index is None else self.str_start[index]
         length = self.str_length if index is None else self.str_length[index]
         base_start = base_start.to(torch.int64)
@@ -639,35 +653,42 @@ class VarChar_String(TensorString):
             return VarChar_String(empty, empty, torch.empty(0, dtype=self.dtype, device=self.device),
                                   self.device, 0)
 
-        def byte_at(rel):
-            rel_tensor = torch.full_like(length, rel)
-            safe_rel = torch.minimum(rel_tensor, torch.clamp(length - 1, min=0))
-            return self.char_arr[base_start + safe_rel]
+        # Grab the first 8 bytes of every row in a single gather (positions past
+        # the string end are clamped; the length guards below make the values
+        # irrelevant). This replaces eight separate byte_at() gathers, which
+        # dominated the extraction cost on 5M-row inputs.
+        rel8 = torch.arange(8, dtype=torch.int64, device=self.device).view(1, -1)
+        safe_len = torch.clamp(length - 1, min=0).view(-1, 1)
+        idx8 = (base_start.view(-1, 1) + torch.minimum(rel8, safe_len)).clamp(max=self.char_arr.numel() - 1)
+        if self.char_arr.numel() < 2 ** 31:
+            idx8 = idx8.to(torch.int32)
+        chars8 = self.char_arr[idx8]
 
         is_http = (
             (length >= 7)
-            & (byte_at(0) == ord("h"))
-            & (byte_at(1) == ord("t"))
-            & (byte_at(2) == ord("t"))
-            & (byte_at(3) == ord("p"))
-            & (byte_at(4) == ord(":"))
-            & (byte_at(5) == ord("/"))
-            & (byte_at(6) == ord("/"))
+            & (chars8[:, 0] == ord("h"))
+            & (chars8[:, 1] == ord("t"))
+            & (chars8[:, 2] == ord("t"))
+            & (chars8[:, 3] == ord("p"))
+            & (chars8[:, 4] == ord(":"))
+            & (chars8[:, 5] == ord("/"))
+            & (chars8[:, 6] == ord("/"))
         )
         is_https = (
             (length >= 8)
-            & (byte_at(0) == ord("h"))
-            & (byte_at(1) == ord("t"))
-            & (byte_at(2) == ord("t"))
-            & (byte_at(3) == ord("p"))
-            & (byte_at(4) == ord("s"))
-            & (byte_at(5) == ord(":"))
-            & (byte_at(6) == ord("/"))
-            & (byte_at(7) == ord("/"))
+            & (chars8[:, 0] == ord("h"))
+            & (chars8[:, 1] == ord("t"))
+            & (chars8[:, 2] == ord("t"))
+            & (chars8[:, 3] == ord("p"))
+            & (chars8[:, 4] == ord("s"))
+            & (chars8[:, 5] == ord(":"))
+            & (chars8[:, 6] == ord("/"))
+            & (chars8[:, 7] == ord("/"))
         )
         has_scheme = torch.logical_or(is_http, is_https)
         scheme_len = torch.where(is_https, torch.full_like(length, 8), torch.full_like(length, 7))
         domain_start = torch.where(has_scheme, scheme_len, torch.zeros_like(length))
+        phase = _phase_time("extract.scheme", phase)
 
         www_pos = domain_start
         enough_www = length >= (www_pos + 4)
@@ -696,6 +717,7 @@ class VarChar_String(TensorString):
             )
         else:
             slash_pos = length.clone()
+        phase = _phase_time("extract.slash", phase)
 
         # RE2 (DuckDB) default: '.' does not match '\n' and '$' anchors only at
         # the very end, so any string containing a newline fails `.*$` and the
@@ -705,6 +727,7 @@ class VarChar_String(TensorString):
         if nl_abs.numel() > 0:
             row_of_nl = torch.searchsorted(base_start.to(torch.int32), nl_abs, right=True) - 1
             has_newline[row_of_nl.clamp(min=0)] = True
+        phase = _phase_time("extract.newline", phase)
 
         # Consume 'www.' only when a non-empty host follows it; otherwise the
         # regex captures 'www.' itself as the host.
@@ -714,10 +737,12 @@ class VarChar_String(TensorString):
         matched = has_scheme & (slash_pos < length) & (slash_pos > host_start) & torch.logical_not(has_newline)
         result_rel_start = torch.where(matched, host_start, torch.zeros_like(length))
         result_length = torch.where(matched, slash_pos - host_start, length)
-        result_abs_start = base_start + result_rel_start
-        result_start, result_chars = self.__extract_substrings(result_abs_start, result_length)
-        result_length = result_length.to(torch.int32)
-        return VarChar_String(result_length, result_start, result_chars, self.device, str_num)
+        # Keep absolute positions into the original buffer instead of compacting
+        # 5M substrings into a fresh buffer here; the dictionary encoder compacts
+        # only the final category rows, which is orders of magnitude cheaper.
+        _phase_time("extract.compact", phase)
+        return VarChar_String(result_length.to(torch.int32), base_start + result_rel_start, self.char_arr,
+                              self.device, str_num)
 
     def __get_fixed_length_substring(self, starts: torch.Tensor, str_len: int, char_arr=None):
         valid_candidate_num = starts.shape[0]
@@ -841,9 +866,15 @@ class VarChar_String(TensorString):
         else:
             raise Exception('un-implemented for long substrings with length exceeding 8')
 
-    def get_pd_string(self)-> pd.Series:
-        length = self.str_length.cpu().numpy().astype(np.int64)
-        str_start = self.str_start.cpu().numpy().astype(np.int64)
+    def get_pd_string(self, index: torch.Tensor = None)-> pd.Series:
+        if index is not None:
+            length = self.str_length[index]
+            str_start = self.str_start[index]
+        else:
+            length = self.str_length
+            str_start = self.str_start
+        length = length.cpu().numpy().astype(np.int64)
+        str_start = str_start.cpu().numpy().astype(np.int64)
         char_arr = self.char_arr.cpu().numpy()
         res = []
         for start, size in zip(str_start, length):
@@ -882,12 +913,20 @@ class VarChar_String(TensorString):
     def __extract_substrings(self, start: torch.Tensor, length, char_arr=None):
         if isinstance(length, int):
             return self.__get_fixed_length_substring(start, length, char_arr)
+        # Lengths may be stored as uint8/int16 (compact short strings); promote
+        # to int64 so cumsum cannot wrap and repeat_interleave accepts the reps.
+        length = length.to(torch.int64)
         cum_length = torch.cumsum(length, dim=0)
         next_str_start = cum_length - length
-        offset = torch.arange(cum_length[-1], device=self.device)
+        total = int(cum_length[-1]) if length.numel() else 0
+        # Keep the offset tensor 32-bit whenever the concatenated buffer fits,
+        # which halves the index traffic of the compaction gather.
+        source_len = (char_arr if char_arr is not None else self.char_arr).numel()
+        index_dtype = torch.int32 if total < 2 ** 31 and source_len < 2 ** 31 else torch.int64
+        offset = torch.arange(total, dtype=index_dtype, device=self.device)
         bucket_id = torch.repeat_interleave(torch.arange(length.numel(), dtype=torch.int32, device=self.device),
                                             length)
-        offset = offset - next_str_start[bucket_id] + start[bucket_id]
+        offset = offset - next_str_start[bucket_id].to(index_dtype) + start[bucket_id].to(index_dtype)
         next_char_arr = char_arr[offset] if char_arr is not None else self.char_arr[offset]
         return next_str_start, next_char_arr
 
@@ -1003,6 +1042,211 @@ class VarChar_String(TensorString):
         found = torch.zeros(self.str_num, dtype=torch.int64, device=self.device)
         found.scatter_add_(0, row_ids, matched.to(torch.int64))
         return found > 0
+
+
+def tcr_string_encode(tcr: 'VarChar_String') -> ('VarChar_String', torch.Tensor):
+    """
+    [GPU] Exact dictionary encoding of a compact TCR string column, entirely on device.
+
+    Returns a (categories, encode) pair:
+      - categories is a VarChar_String holding the unique strings in byte-wise
+        lexicographic order (which equals codepoint order for UTF-8);
+      - encode[i] (int32) is the category index of row i.
+
+    This replaces the old CPU path (get_pd_string + pandas/cudf/numpy) used by
+    REGEXP_REPLACE domain extraction. It is exact: rows are ordered by their
+    bytes through stable radix passes over 7-byte chunks (no hashing), so
+    distinct strings never collide, and the category order is truly
+    lexicographic (required by encode-based sort / topk / string MIN-MAX).
+    """
+    device = tcr.device
+    phase = time.perf_counter()
+    str_num = tcr.str_num
+    if str_num == 0:
+        empty = torch.empty(0, dtype=torch.int32, device=device)
+        return VarChar_String(empty, empty, tcr.char_arr, device, 0), empty
+    if str_num == 1:
+        ones = torch.zeros(1, dtype=torch.int32, device=device)
+        return tcr.clone(), ones
+
+    str_start = tcr.str_start.to(torch.int64)
+    str_length = tcr.str_length.to(torch.int64)
+    max_len = int(str_length.max())
+    buffer_len = tcr.char_arr.numel()
+    index_dtype = torch.int32 if buffer_len < 2 ** 31 else torch.int64
+
+    # order: current lexicographic permutation of row ids (original row space).
+    order = torch.arange(str_num, dtype=torch.int64, device=device)
+    # group: id of the content prefix processed so far (original row space).
+    # Ids are not kept dense during the rounds (fresh ids are minted as classes
+    # split); a single densification pass at the end restores 0..g-1 in sorted
+    # order. Keeping this O(subset) per round is what makes hundreds of rounds
+    # cheap when a few very long duplicate strings stay ambiguous.
+    group = torch.zeros(str_num, dtype=torch.int64, device=device)
+
+    # 7 bytes per chunk: the byte value is shifted by +1 (sentinel 0 sorts
+    # before any byte), and 256 << 48 is still within int64, so byte-wise
+    # lexicographic order maps to plain ascending int64 comparison.
+    offsets = torch.arange(7, dtype=torch.int64, device=device)
+    shifts = torch.tensor([48, 40, 32, 24, 16, 8, 0], dtype=torch.int64, device=device)
+    num_chunks = (max_len + 6) // 7
+
+    # Round state: the sub set of rows that are still ambiguous (same content
+    # prefix so far). Initially all rows form one block; afterwards only rows
+    # inside classes of size > 1 with content extending past the processed
+    # prefix are kept, so later rounds sort a rapidly shrinking subset.
+    sub_order = order
+    block_start = torch.zeros(1, dtype=torch.int64, device=device)  # positions in `order`
+    block_len = torch.tensor([str_num], dtype=torch.int64, device=device)
+    next_free_id = torch.zeros((), dtype=torch.int64, device=device)
+    # Rows whose class has already been checked for exact duplicates (checked
+    # classes that were not dropped are mixed and must be resolved by rounds).
+    checked = torch.zeros(str_num, dtype=torch.bool, device=device)
+
+    for c in range(num_chunks):
+        base = c * 7
+        # (m, 7) byte positions of chunk c for the sub rows; positions past the
+        # string end use a sentinel (0) that sorts before any real byte.
+        sub_len = str_length[sub_order]
+        pos = str_start[sub_order].view(-1, 1) + (offsets + base).view(1, -1)
+        valid = offsets.view(1, -1) < (sub_len - base).clamp(min=0).view(-1, 1)
+        chars = tcr.char_arr[pos.to(index_dtype).clamp(max=buffer_len - 1)]
+        word = torch.zeros(sub_order.numel(), dtype=torch.int64, device=device)
+        for j in range(7):
+            col = chars[:, j].to(torch.int64) + 1
+            col = col * valid[:, j].to(torch.int64)
+            word |= col << shifts[j]
+
+        # Dense remap of the sub rows' current ids (non-decreasing along order).
+        g = group[sub_order]
+        dense_g = torch.zeros_like(g)
+        if g.numel() > 1:
+            dense_g[1:] = torch.cumsum(g[1:] != g[:-1], dim=0)
+
+        # Lexicographic (dense_g, word) order via two stable sorts: least
+        # significant key first (chunk word), then the class id.
+        k = word
+        _, p = torch.sort(k, stable=True)
+        sub_order = sub_order[p]
+        sub_len = sub_len[p]
+        k = k[p]
+        dense_g = dense_g[p]
+        _, p = torch.sort(dense_g, stable=True)
+        sub_order = sub_order[p]
+        sub_len = sub_len[p]
+        k = k[p]
+        dense_g = dense_g[p]
+
+        # Write the sorted sub rows back into their old block ranges (in place;
+        # the write positions are disjoint block ranges and the source values
+        # were already materialized into sub_order).
+        first = torch.cumsum(block_len, dim=0) - block_len
+        within = torch.arange(sub_order.numel(), dtype=torch.int64, device=device)
+        within = within - torch.repeat_interleave(first, block_len)
+        dest = block_start[dense_g] + within
+        order[dest] = sub_order
+
+        # Classes are (dense_g, word) runs along the sorted sub arrangement.
+        class_boundary = torch.ones(1, dtype=torch.bool, device=device)
+        if sub_order.numel() > 1:
+            class_boundary = torch.cat(
+                [class_boundary, (dense_g[1:] != dense_g[:-1]) | (k[1:] != k[:-1])]
+            )
+        class_id = torch.cumsum(class_boundary.to(torch.int64), dim=0) - 1
+
+        # Fresh globally-unique ids for every class; densification happens once
+        # at the end, so this round stays O(subset).
+        group.scatter_(0, sub_order, class_id + next_free_id)
+        next_free_id.add_(class_id[-1] + 1)
+
+        # Class sizes and max lengths -> next round's active subset.
+        counts = torch.bincount(class_id)
+        max_len_per_class = torch.zeros(counts.shape[0], dtype=torch.int64, device=device)
+        max_len_per_class.scatter_reduce_(
+            0, class_id, sub_len, reduce="amax", include_self=False
+        )
+        active = (counts > 1) & (max_len_per_class > base + 7)
+        # Exact-duplicate classes are present from the very first rounds, so the
+        # full-length check only needs to run early and once per class. Only
+        # long classes (> 56 bytes) are worth checking; short duplicates are
+        # resolved by the rounds within a few chunks anyway. Mixed classes
+        # (near duplicates) must still be resolved by the rounds themselves.
+        if c < 8 and bool(active.any()):
+            first_of_class = torch.cat(
+                [torch.zeros(1, dtype=torch.int64, device=device), torch.cumsum(counts, dim=0)]
+            )[:-1]
+            long_class = max_len_per_class > 56
+            sub_mask = active[class_id] & long_class[class_id] & ~checked[sub_order]
+            max_active_len = int(max_len_per_class[active & long_class].max()) if bool((active & long_class).any()) else 0
+            if max_active_len and int(sub_mask.sum()) * max_active_len <= 300_000_000:
+                act_class = class_id[sub_mask]
+                act_sub = sub_order[sub_mask]
+                act_len = sub_len[sub_mask]
+                rep_full = sub_order[first_of_class].repeat_interleave(counts)
+                rep_rows = rep_full[sub_mask]
+                rep_len = str_length[rep_rows]
+                # Chunked full-length comparison against the class
+                # representative: a class whose rows are all identical can
+                # never split, so finalize it and skip the remaining rounds.
+                row_ok = torch.ones(act_sub.numel(), dtype=torch.bool, device=device)
+                CHUNK = 64
+                for start in range(0, max_active_len, CHUNK):
+                    end = min(start + CHUNK, max_active_len)
+                    cols = torch.arange(start, end, dtype=torch.int64, device=device).view(1, -1)
+                    row_idx = (str_start[act_sub].view(-1, 1) + cols).clamp(max=buffer_len - 1)
+                    rep_idx = (str_start[rep_rows].view(-1, 1) + cols).clamp(max=buffer_len - 1)
+                    valid_row = cols < act_len.view(-1, 1)
+                    valid_rep = cols < rep_len.view(-1, 1)
+                    equal = (valid_row == valid_rep) & (tcr.char_arr[row_idx] == tcr.char_arr[rep_idx])
+                    row_ok = row_ok & torch.all(equal, dim=1)
+                    if not bool(row_ok.any()):
+                        break
+                checked[act_sub] = True
+                nondup = (~row_ok).to(torch.int64)
+                class_nondup = torch.zeros(counts.shape[0], dtype=torch.int64, device=device)
+                class_nondup.scatter_add_(0, act_class, nondup)
+                checked_here = torch.zeros(counts.shape[0], dtype=torch.bool, device=device)
+                checked_here[act_class] = True
+                # Drop classes where every row matches the representative.
+                active = active & ((~checked_here) | (class_nondup > 0))
+        if not bool(active.any()):
+            break
+        sub_mask = active[class_id]
+        sub_order = sub_order[sub_mask]
+        first_of_class = torch.cat(
+            [torch.zeros(1, dtype=torch.int64, device=device), torch.cumsum(counts, dim=0)]
+        )[:-1]
+        block_start = dest[first_of_class][active]
+        block_len = counts[active]
+        phase = _phase_time(f"encode.round{c}", phase)
+
+    # Densify the (possibly sparse) ids along the final sorted order.
+    g_ord = group[order]
+    boundary = torch.ones(1, dtype=torch.bool, device=device)
+    if str_num > 1:
+        boundary = torch.cat([boundary, g_ord[1:] != g_ord[:-1]])
+    dense_seq = torch.cumsum(boundary.to(torch.int64), dim=0) - 1
+    group.scatter_(0, order, dense_seq)
+    encode = group.to(torch.int32)
+
+    # Representative row of each category = first occurrence in sorted order.
+    rep = order[boundary.nonzero().view(-1)]
+
+    # Compact only the category rows into a fresh buffer (the extracted column
+    # keeps absolute positions into the source buffer, so materializing a full
+    # 5M-row copy is avoided; the category buffer is orders of magnitude smaller).
+    rep_len = tcr.str_length[rep].to(tcr.str_length.dtype)
+    rep_start = tcr.str_start[rep].to(tcr.str_start.dtype)
+    if rep_len.numel():
+        cat_start, cat_chars = tcr._VarChar_String__extract_substrings(
+            rep_start.to(torch.int64), rep_len.to(torch.int64)
+        )
+    else:
+        cat_start = rep_start
+        cat_chars = tcr.char_arr[:0]
+    categories = VarChar_String(rep_len, cat_start, cat_chars, device, rep.numel())
+    _phase_time("encode.total", phase)
+    return categories, encode
 
 
 def compute_str_encode(column: pd.Series, device='cpu'):

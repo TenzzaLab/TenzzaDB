@@ -8,7 +8,9 @@ custom sorting orders, and optimized encoding strategies.
 
 from src.storage import Table, Column
 import config
+import time
 import torch
+from src.storage.tensor_string import _phase_time
 
 
 def group_by(table: Table, group_by: [Column], descend_flags: [bool] = None,
@@ -43,6 +45,7 @@ def group_by(table: Table, group_by: [Column], descend_flags: [bool] = None,
     if not enable_encode or config.disable_agg_opt or config.mode == 'TQP':
         # Use radix sort-based grouping algorithm
         # TODO: Fix potential bugs in this implementation
+        phase = time.perf_counter()
         
         # Convert column names to Column objects if needed
         if isinstance(group_by[0], str):
@@ -50,14 +53,16 @@ def group_by(table: Table, group_by: [Column], descend_flags: [bool] = None,
             
         # Sort table rows based on group key columns
         sorted_index = table.radix_sort(group_by, descend_flags)
+        phase = _phase_time("groupby.radix_sort", phase)
         
         # Concatenate group key values and apply sorting
         val = torch.cat([column.get_data().view(1, -1) for column in group_by], dim=0)
         sorted_val = torch.index_select(val, dim=1, index=sorted_index)
         
         # Find unique groups and their properties
-        unique_val, inverse, counts = torch.unique_consecutive(sorted_val, return_inverse=True, 
+        unique_val, inverse, counts = torch.unique_consecutive(sorted_val, return_inverse=True,
                                                                return_counts=True, dim=1)
+        _phase_time("groupby.unique", phase)
         group_num = unique_val.shape[1].item()
         
         # Select representative row for each group to extract original group keys

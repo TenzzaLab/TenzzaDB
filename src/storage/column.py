@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 import torch
 from src.storage.datatype import DataType
-from src.storage.tensor_string import TensorString, VarChar_String, init_TCR_String, compute_str_encode
+from src.storage.tensor_string import TensorString, VarChar_String, tcr_string_encode
 from src.storage.util import mask2index, merge_buffer, append_ones_to_the_tail, append_zeros_to_the_tail
 
 
@@ -790,41 +790,55 @@ class CharColumn(AbstractColumn):
 
     def get_result_cpu_strings(self) -> np.ndarray:
         pd_series = self.pd_series
-        if self.pd_series is None:
-            pd_series = self.data.get_pd_string()
         if isinstance(pd_series, pd.Index):
             pd_series = pd.Series(pd_series)
-        values = pd_series.values
+        values = None if pd_series is None else pd_series.values
         if self.enum:
             encode = self.__safe_encode_for_tcr_lookup()
             if encode.numel() == 0:
                 result = np.array([], dtype=object)
-            elif int(encode.max()) < values.shape[0]:
+            elif values is not None and int(encode.max()) < values.shape[0]:
                 result = values[encode.cpu().numpy()]
             else:
-                # Derived columns (e.g. REGEXP_REPLACE domain extraction) may carry
-                # a hash encode whose values are not valid category-code indices;
-                # materialize the per-row strings directly from the TCR buffer.
-                result = self.data.get_pd_string().values
+                # Derived/aggregated string columns (e.g. string MIN/MAX,
+                # REGEXP_REPLACE domain extraction) have no category series.
+                # Compact the referenced rows on the device, then decode only
+                # those rows instead of the whole TCR buffer.
+                result = self.__materialize_from_tcr(encode)
         else:
-            if self.raw_index is not None :
-                raw_index = self.raw_index.cpu().numpy()
-                if self.buffer is not None :
-                    buffer = self.buffer.cpu().numpy()
-                    result = values[raw_index[buffer]]
+            if values is not None:
+                if self.raw_index is not None :
+                    raw_index = self.raw_index.cpu().numpy()
+                    if self.buffer is not None :
+                        buffer = self.buffer.cpu().numpy()
+                        result = values[raw_index[buffer]]
+                    else:
+                        result = values[raw_index]
                 else:
-                    result = values[raw_index]
+                    if self.buffer is not None :
+                        buffer = self.buffer.cpu().numpy()
+                        result = values[buffer]
+                    else:
+                        result = values
             else:
-                if self.buffer is not None :
-                    buffer = self.buffer.cpu().numpy()
-                    result = values[buffer]
-                else:
-                    result = values
+                # No category series: decode only the buffered rows on the
+                # device and translate just those rows to host strings.
+                result = self.__materialize_from_tcr(self.buffer)
         case_mask = self.__case_mask()
         if case_mask is not None:
             result = result.copy()
             result[case_mask.cpu().numpy()] = self.__case_value()
         return result
+
+    def __materialize_from_tcr(self, index: torch.Tensor) -> np.ndarray:
+        if self.data is None or index is None or index.numel() == 0:
+            return np.array([], dtype=object)
+        # Guard: only compact when the index really addresses TCR rows; legacy
+        # hash-encoded derived columns fall back to full-buffer decoding.
+        if int(index.max()) < self.data.str_num:
+            compact = self.data.apply_index(index)
+            return compact.get_pd_string().values
+        return self.data.get_pd_string().values
 
     def get_length(self):
         if self.enum and self.encode is not None:
@@ -956,24 +970,20 @@ class CharColumn(AbstractColumn):
         if self.data is None:
             raise NotImplementedError("REGEXP_REPLACE domain extraction requires the TCR string buffer")
         tcr_string = self.data.extract_clickbench_referer_domain(index=self.__current_string_index())
-        # The extracted TCR holds one string per input row. Re-encode it with the
-        # exact dictionary encoder (no collisions; lexicographic category order).
-        # The previous hash-based encoding merged distinct domains whose 64-bit
-        # hashes collided (e.g. 'transk.irr.ru' vs 'tambov.irr.ru').
-        strings = pd.Series(tcr_string.get_pd_string())
-        codes, categories = compute_str_encode(strings, device=self.device)
-        encode = torch.tensor(codes, dtype=torch.int32, device=self.device)
-        cat_series = pd.Series(categories)
-        cat_tcr = init_TCR_String(cat_series, device=self.device)
+        # Re-encode the extracted domains entirely on device: exact dictionary
+        # encoding with lexicographic category order (no hashing, no CPU
+        # round-trip). The old path decoded every extracted string on the CPU
+        # (get_pd_string + pandas/cudf/numpy), which dominated Q29's runtime.
+        categories, encode = tcr_string_encode(tcr_string)
         return CharColumn(
             dtype=self.dtype,
             enum=True,
-            data=cat_tcr,
-            pd_series=cat_series,
+            data=categories,
+            pd_series=None,
             device=self.device,
             isnull=self.isnull,
             encode=encode,
-            raw_min_max=[0, len(categories) - 1],
+            raw_min_max=[0, max(categories.str_num - 1, 0)],
         )
 
     def case_when_string_constant(self, mask: torch.Tensor, constant: str, use_column_when_mask: bool):

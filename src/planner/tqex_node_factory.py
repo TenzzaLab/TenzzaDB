@@ -1,5 +1,7 @@
 import ast
+import os
 import re
+import time
 
 import pandas as pd
 import torch
@@ -39,6 +41,8 @@ _AGGREGATE_ALIASES = {
     "max": "MAX",
 }
 
+_PROFILE_NODES = os.environ.get("TQEX_PROFILE_NODES") == "1"
+
 
 class TqexPlanExecutor:
     def __init__(self, context: DB_Context):
@@ -48,23 +52,30 @@ class TqexPlanExecutor:
 
     def execute(self, node: dict) -> str:
         op = node.get("op") or node.get("tqex_op")
+        t0 = time.perf_counter()
         if op == "TABLE_SCAN":
-            return self._table_scan(node)
-        if op == "FILTER":
-            return self._filter(node)
-        if op == "PROJECTION":
-            return self._projection(node)
-        if op == "HASH_GROUP_BY":
-            return self._aggregate(node)
-        if op == "JOIN":
-            return self._join(node)
-        if op == "ORDER_BY":
-            return self._order_by(node)
-        if op == "TOP_N":
-            return self._top_n(node)
-        if op == "LIMIT":
-            return self._limit(node)
-        raise NotImplementedError(f"Unsupported TQEx operator: {op} ({node.get('type')})")
+            res = self._table_scan(node)
+        elif op == "FILTER":
+            res = self._filter(node)
+        elif op == "PROJECTION":
+            res = self._projection(node)
+        elif op == "HASH_GROUP_BY":
+            res = self._aggregate(node)
+        elif op == "JOIN":
+            res = self._join(node)
+        elif op == "ORDER_BY":
+            res = self._order_by(node)
+        elif op == "TOP_N":
+            res = self._top_n(node)
+        elif op == "LIMIT":
+            res = self._limit(node)
+        else:
+            raise NotImplementedError(f"Unsupported TQEx operator: {op} ({node.get('type')})")
+        if _PROFILE_NODES:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            print(f"[TQEX-NODE] {op}: {(time.perf_counter() - t0) * 1000:.1f} ms", flush=True)
+        return res
 
     def _tmp_name(self, prefix: str) -> str:
         self.next_id += 1
