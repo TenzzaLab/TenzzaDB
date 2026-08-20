@@ -1,0 +1,498 @@
+#include "tqex_plan_generator.hpp"
+
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/enums/logical_operator_type.hpp"
+#include "duckdb/common/enums/expression_type.hpp"
+#include "duckdb/common/enums/join_type.hpp"
+#include "duckdb/common/enums/order_type.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_order.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_top_n.hpp"
+
+#include <sstream>
+
+namespace duckdb {
+namespace tqex {
+
+string TqexPlanGenerator::JsonEscape(const string &value) {
+	std::ostringstream out;
+	for (auto ch : value) {
+		switch (ch) {
+		case '"':
+			out << "\\\"";
+			break;
+		case '\\':
+			out << "\\\\";
+			break;
+		case '\b':
+			out << "\\b";
+			break;
+		case '\f':
+			out << "\\f";
+			break;
+		case '\n':
+			out << "\\n";
+			break;
+		case '\r':
+			out << "\\r";
+			break;
+		case '\t':
+			out << "\\t";
+			break;
+		default:
+			if (static_cast<unsigned char>(ch) < 0x20) {
+				constexpr char hex[] = "0123456789abcdef";
+				out << "\\u00" << hex[(ch >> 4) & 0x0f] << hex[ch & 0x0f];
+			} else {
+				out << ch;
+			}
+		}
+	}
+	return out.str();
+}
+
+string TqexPlanGenerator::JsonString(const string &value) {
+	return "\"" + JsonEscape(value) + "\"";
+}
+
+static string TqexOperatorName(LogicalOperatorType type) {
+	switch (type) {
+	case LogicalOperatorType::LOGICAL_GET:
+		return "TABLE_SCAN";
+	case LogicalOperatorType::LOGICAL_FILTER:
+		return "FILTER";
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+		return "PROJECTION";
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+		return "HASH_GROUP_BY";
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+		return "ORDER_BY";
+	case LogicalOperatorType::LOGICAL_TOP_N:
+		return "TOP_N";
+	case LogicalOperatorType::LOGICAL_LIMIT:
+		return "LIMIT";
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+		return "JOIN";
+	case LogicalOperatorType::LOGICAL_DELIM_GET:
+		return "COLUMN_DATA_SCAN";
+	default:
+		return LogicalOperatorToString(type);
+	}
+}
+
+static void ExportExpressionList(std::ostringstream &out, const vector<unique_ptr<Expression>> &expressions) {
+	out << "[";
+	for (idx_t i = 0; i < expressions.size(); i++) {
+		if (i > 0) {
+			out << ",";
+		}
+		out << TqexPlanGenerator::ExportExpression(*expressions[i]);
+	}
+	out << "]";
+}
+
+static string OrderTypeName(OrderType type) {
+	switch (type) {
+	case OrderType::ASCENDING:
+		return "ASCENDING";
+	case OrderType::DESCENDING:
+		return "DESCENDING";
+	case OrderType::ORDER_DEFAULT:
+		return "ORDER_DEFAULT";
+	default:
+		return "INVALID";
+	}
+}
+
+static string LimitNodeTypeName(LimitNodeType type) {
+	switch (type) {
+	case LimitNodeType::UNSET:
+		return "UNSET";
+	case LimitNodeType::CONSTANT_VALUE:
+		return "CONSTANT_VALUE";
+	case LimitNodeType::CONSTANT_PERCENTAGE:
+		return "CONSTANT_PERCENTAGE";
+	case LimitNodeType::EXPRESSION_VALUE:
+		return "EXPRESSION_VALUE";
+	case LimitNodeType::EXPRESSION_PERCENTAGE:
+		return "EXPRESSION_PERCENTAGE";
+	default:
+		return "INVALID";
+	}
+}
+
+static string TqexAggregateName(const string &name, bool has_children) {
+	auto lower_name = StringUtil::Lower(name);
+	if (lower_name == "count_star") {
+		return "COUNT_STAR";
+	}
+	if (lower_name == "count" && !has_children) {
+		return "COUNT_STAR";
+	}
+	if (lower_name == "count") {
+		return "COUNT_COL";
+	}
+	if (lower_name == "sum") {
+		return "SUM";
+	}
+	if (lower_name == "avg") {
+		return "AVG";
+	}
+	if (lower_name == "min") {
+		return "MIN";
+	}
+	if (lower_name == "max") {
+		return "MAX";
+	}
+	return name;
+}
+
+static string TqexFunctionName(const string &name) {
+	if (name == "+") {
+		return "add";
+	}
+	if (name == "-") {
+		return "subtract";
+	}
+	if (name == "*") {
+		return "multiply";
+	}
+	if (name == "/") {
+		return "divide";
+	}
+	if (name == "%") {
+		return "modulo";
+	}
+	return name;
+}
+
+static string TqexComparisonName(ExpressionType type) {
+	switch (type) {
+	case ExpressionType::COMPARE_EQUAL:
+		return "eq";
+	case ExpressionType::COMPARE_NOTEQUAL:
+		return "ne";
+	case ExpressionType::COMPARE_LESSTHAN:
+		return "lt";
+	case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+		return "le";
+	case ExpressionType::COMPARE_GREATERTHAN:
+		return "gt";
+	case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+		return "ge";
+	default:
+		return ExpressionTypeToString(type);
+	}
+}
+
+static string TqexLogicName(ExpressionType type) {
+	switch (type) {
+	case ExpressionType::CONJUNCTION_AND:
+		return "and";
+	case ExpressionType::CONJUNCTION_OR:
+		return "or";
+	default:
+		return ExpressionTypeToString(type);
+	}
+}
+
+static string TqexOperatorFunctionName(ExpressionType type) {
+	auto type_name = ExpressionTypeToString(type);
+	if (type_name == "IN" || type_name == "COMPARE_IN") {
+		return "in";
+	}
+	return type_name;
+}
+
+static void ExportOrders(std::ostringstream &out, const vector<BoundOrderByNode> &orders) {
+	out << "[";
+	for (idx_t i = 0; i < orders.size(); i++) {
+		if (i > 0) {
+			out << ",";
+		}
+		out << "{";
+		out << "\"expr\":" << TqexPlanGenerator::ExportExpression(*orders[i].expression);
+		out << ",\"desc\":" << (orders[i].type == OrderType::DESCENDING ? "true" : "false");
+		out << "}";
+	}
+	out << "]";
+}
+
+static void ExportLimitValue(std::ostringstream &out, const BoundLimitNode &node, const char *default_value) {
+	if (node.Type() == LimitNodeType::CONSTANT_VALUE) {
+		out << node.GetConstantValue();
+	} else {
+		out << default_value;
+	}
+}
+
+string TqexPlanGenerator::ExportExpression(const Expression &expr) {
+	std::ostringstream out;
+	out << "{";
+
+	switch (expr.expression_class) {
+	case ExpressionClass::BOUND_REF: {
+		auto &bound = expr.Cast<BoundReferenceExpression>();
+		out << "\"col\":" << bound.index;
+		break;
+	}
+	case ExpressionClass::BOUND_CONSTANT: {
+		auto &constant = expr.Cast<BoundConstantExpression>();
+		out << "\"const\":" << JsonString(constant.value.ToSQLString());
+		break;
+	}
+	case ExpressionClass::BOUND_COMPARISON: {
+		auto &comparison = expr.Cast<BoundComparisonExpression>();
+		out << "\"fn\":" << JsonString(TqexComparisonName(comparison.GetExpressionType()));
+		out << ",\"args\":[" << ExportExpression(*comparison.left) << "," << ExportExpression(*comparison.right) << "]";
+		break;
+	}
+	case ExpressionClass::BOUND_CONJUNCTION: {
+		auto &conjunction = expr.Cast<BoundConjunctionExpression>();
+		out << "\"fn\":" << JsonString(TqexLogicName(conjunction.GetExpressionType()));
+		out << ",\"args\":";
+		ExportExpressionList(out, conjunction.children);
+		break;
+	}
+	case ExpressionClass::BOUND_FUNCTION: {
+		auto &function = expr.Cast<BoundFunctionExpression>();
+		out << "\"fn\":" << JsonString(TqexFunctionName(function.function.name));
+		out << ",\"args\":";
+		ExportExpressionList(out, function.children);
+		break;
+	}
+	case ExpressionClass::BOUND_CAST: {
+		auto &cast = expr.Cast<BoundCastExpression>();
+		out << "\"cast\":" << ExportExpression(*cast.child);
+		break;
+	}
+	case ExpressionClass::BOUND_AGGREGATE: {
+		auto &aggregate = expr.Cast<BoundAggregateExpression>();
+		out << "\"agg\":" << JsonString(TqexAggregateName(aggregate.function.name, !aggregate.children.empty()));
+		out << ",\"distinct\":" << (aggregate.IsDistinct() ? "true" : "false");
+		out << ",\"args\":";
+		ExportExpressionList(out, aggregate.children);
+		if (aggregate.filter) {
+			out << ",\"filter\":" << ExportExpression(*aggregate.filter);
+		}
+		break;
+	}
+	case ExpressionClass::BOUND_CASE: {
+		auto &case_expr = expr.Cast<BoundCaseExpression>();
+		out << "\"case\":[";
+		for (idx_t i = 0; i < case_expr.case_checks.size(); i++) {
+			if (i > 0) {
+				out << ",";
+			}
+			auto &check = case_expr.case_checks[i];
+			out << "{";
+			out << "\"when\":" << ExportExpression(*check.when_expr);
+			out << ",\"then\":" << ExportExpression(*check.then_expr);
+			out << "}";
+		}
+		out << "]";
+		if (case_expr.else_expr) {
+			out << ",\"else\":" << ExportExpression(*case_expr.else_expr);
+		}
+		break;
+	}
+	case ExpressionClass::BOUND_OPERATOR: {
+		auto &op_expr = expr.Cast<BoundOperatorExpression>();
+		out << "\"fn\":" << JsonString(TqexOperatorFunctionName(op_expr.GetExpressionType()));
+		out << ",\"args\":";
+		ExportExpressionList(out, op_expr.children);
+		break;
+	}
+	default:
+		out << "\"unsupported\":" << JsonString(ExpressionClassToString(expr.expression_class));
+		break;
+	}
+
+	if (!expr.alias.empty()) {
+		out << ",\"alias\":" << JsonString(expr.alias);
+	} else {
+		out << ",\"alias\":" << JsonString(expr.ToString());
+	}
+	out << "}";
+	return out.str();
+}
+
+string TqexPlanGenerator::ExportOperator(const LogicalOperator &op) {
+	std::ostringstream out;
+	out << "{";
+	out << "\"op\":" << JsonString(TqexOperatorName(op.type));
+
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_GET: {
+		auto &get = op.Cast<LogicalGet>();
+		out << ",\"params\":{";
+		auto table = get.GetTable();
+		if (table) {
+			out << "\"table\":" << JsonString(table->name);
+		} else {
+			out << "\"table\":null";
+		}
+		out << ",\"columns\":[";
+		for (idx_t i = 0; i < get.projection_ids.size(); i++) {
+			if (i > 0) {
+				out << ",";
+			}
+			out << get.projection_ids[i];
+		}
+		out << "]";
+		out << ",\"column_ids\":[";
+		auto &column_ids = get.GetColumnIds();
+		for (idx_t i = 0; i < column_ids.size(); i++) {
+			if (i > 0) {
+				out << ",";
+			}
+			out << column_ids[i].GetPrimaryIndex();
+		}
+		out << "]";
+		out << "}";
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_FILTER: {
+		auto &filter = op.Cast<LogicalFilter>();
+		out << ",\"params\":{\"predicates\":";
+		ExportExpressionList(out, filter.expressions);
+		if (!filter.projection_map.empty()) {
+			out << ",\"projection_map\":[";
+			for (idx_t i = 0; i < filter.projection_map.size(); i++) {
+				if (i > 0) {
+					out << ",";
+				}
+				out << filter.projection_map[i];
+			}
+			out << "]";
+		}
+		out << "}";
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_PROJECTION: {
+		out << ",\"params\":{\"exprs\":[";
+		for (idx_t i = 0; i < op.expressions.size(); i++) {
+			if (i > 0) {
+				out << ",";
+			}
+			out << "{";
+			out << "\"expr\":" << ExportExpression(*op.expressions[i]);
+			out << ",\"alias\":" << JsonString(op.expressions[i]->alias.empty() ? op.expressions[i]->ToString() : op.expressions[i]->alias);
+			out << "}";
+		}
+		out << "]}";
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+		auto &aggregate = op.Cast<LogicalAggregate>();
+		out << ",\"params\":{\"groups\":";
+		ExportExpressionList(out, aggregate.groups);
+		out << ",\"aggregates\":[";
+		for (idx_t i = 0; i < aggregate.expressions.size(); i++) {
+			if (i > 0) {
+				out << ",";
+			}
+			auto &expr = aggregate.expressions[i]->Cast<BoundAggregateExpression>();
+			out << "{";
+			out << "\"func\":" << JsonString(TqexAggregateName(expr.function.name, !expr.children.empty()));
+			out << ",\"alias\":" << JsonString(aggregate.expressions[i]->alias.empty() ? aggregate.expressions[i]->ToString() : aggregate.expressions[i]->alias);
+			out << ",\"distinct\":" << (expr.IsDistinct() ? "true" : "false");
+			out << ",\"input\":";
+			if (expr.children.empty()) {
+				out << "null";
+			} else {
+				out << ExportExpression(*expr.children[0]);
+			}
+			if (expr.filter) {
+				out << ",\"filter\":" << ExportExpression(*expr.filter);
+			}
+			out << "}";
+		}
+		out << "]}";
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_ORDER_BY: {
+		auto &order = op.Cast<LogicalOrder>();
+		out << ",\"params\":{\"orders\":";
+		ExportOrders(out, order.orders);
+		out << "}";
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_TOP_N: {
+		auto &top_n = op.Cast<LogicalTopN>();
+		out << ",\"params\":{\"orders\":";
+		ExportOrders(out, top_n.orders);
+		out << ",\"limit\":" << top_n.limit;
+		out << ",\"offset\":" << top_n.offset;
+		out << "}";
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_LIMIT: {
+		auto &limit = op.Cast<LogicalLimit>();
+		out << ",\"params\":{\"limit\":";
+		ExportLimitValue(out, limit.limit_val, "null");
+		out << ",\"offset\":";
+		ExportLimitValue(out, limit.offset_val, "0");
+		out << "}";
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+		auto &join = op.Cast<LogicalComparisonJoin>();
+		out << ",\"params\":{";
+		out << "\"join_type\":" << JsonString(JoinTypeToString(join.join_type));
+		out << ",\"conditions\":[";
+		for (idx_t i = 0; i < join.conditions.size(); i++) {
+			if (i > 0) {
+				out << ",";
+			}
+			auto &condition = join.conditions[i];
+			out << "{";
+			out << "\"op\":" << JsonString(ExpressionTypeToString(condition.comparison));
+			out << ",\"left\":" << ExportExpression(*condition.left);
+			out << ",\"right\":" << ExportExpression(*condition.right);
+			out << "}";
+		}
+		out << "]";
+		out << "}";
+		break;
+	}
+	default:
+		break;
+	}
+
+	out << ",\"children\":[";
+	for (idx_t i = 0; i < op.children.size(); i++) {
+		if (i > 0) {
+			out << ",";
+		}
+		out << ExportOperator(*op.children[i]);
+	}
+	out << "]}";
+	return out.str();
+}
+
+string TqexPlanGenerator::CreatePlanJson(const LogicalOperator &root) {
+	return ExportOperator(root);
+}
+
+} // namespace tqex
+} // namespace duckdb

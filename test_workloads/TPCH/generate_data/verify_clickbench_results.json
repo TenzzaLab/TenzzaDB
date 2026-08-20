@@ -1,0 +1,260 @@
+[
+ {
+  "qid": 1,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 2,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 3,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 4,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 5,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 6,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 7,
+  "status": "MISMATCH",
+  "detail": "tqex=1 oracle=1 matched=0",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 8,
+  "status": "PASS",
+  "detail": "exact, 7 rows",
+  "root": "ORDER_BY"
+ },
+ {
+  "qid": 9,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 10,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 11,
+  "status": "PASS",
+  "detail": "tqex=10 oracle=10 matched=10",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 12,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 13,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 14,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 15,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 16,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 17,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 18,
+  "status": "MISMATCH",
+  "detail": "tqex=10 oracle=10 matched=0",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 19,
+  "status": "PASS",
+  "detail": "tqex=10 oracle=10 matched=10",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 20,
+  "status": "PASS",
+  "detail": "exact, 0 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 21,
+  "status": "FAIL",
+  "detail": "OutOfMemoryError: CUDA out of memory. Tried to allocate 18.36 GiB. GPU 0 has a total capacity of 31.73 GiB of which 18.18 GiB is free. Including non-PyTorch memory, this process has 13.55 GiB memory in use. Of the allocated memory 13.15 GiB is allocated by PyTorch, and 35.63 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 22,
+  "status": "FAIL",
+  "detail": "OutOfMemoryError: CUDA out of memory. Tried to allocate 18.36 GiB. GPU 0 has a total capacity of 31.73 GiB of which 15.16 GiB is free. Including non-PyTorch memory, this process has 16.57 GiB memory in use. Of the allocated memory 13.16 GiB is allocated by PyTorch, and 3.05 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 23,
+  "status": "FAIL",
+  "detail": "OutOfMemoryError: CUDA out of memory. Tried to allocate 24.72 GiB. GPU 0 has a total capacity of 31.73 GiB of which 11.98 GiB is free. Including non-PyTorch memory, this process has 19.75 GiB memory in use. Of the allocated memory 16.33 GiB is allocated by PyTorch, and 3.07 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 24,
+  "status": "FAIL",
+  "detail": "OutOfMemoryError: CUDA out of memory. Tried to allocate 18.36 GiB. GPU 0 has a total capacity of 31.73 GiB of which 11.98 GiB is free. Including non-PyTorch memory, this process has 19.75 GiB memory in use. Of the allocated memory 13.15 GiB is allocated by PyTorch, and 6.24 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 25,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 26,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 27,
+  "status": "MISMATCH",
+  "detail": "tqex=10 oracle=10 matched=0",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 28,
+  "status": "PASS",
+  "detail": "exact, 11 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 29,
+  "status": "PASS",
+  "detail": "exact, 6 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 30,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 31,
+  "status": "PASS",
+  "detail": "tqex=10 oracle=10 matched=10",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 32,
+  "status": "MISMATCH",
+  "detail": "tqex=10 oracle=10 matched=0",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 33,
+  "status": "MISMATCH",
+  "detail": "tqex=10 oracle=10 matched=0",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 34,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 35,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 36,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 37,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 38,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 39,
+  "status": "MISMATCH",
+  "detail": "tqex=10 oracle=10 matched=0",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 40,
+  "status": "MISMATCH",
+  "detail": "tqex=10 oracle=10 matched=1",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 41,
+  "status": "MISMATCH",
+  "detail": "tqex=10 oracle=10 matched=0",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 42,
+  "status": "PASS",
+  "detail": "exact, 0 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 43,
+  "status": "MISMATCH",
+  "detail": "tqex=10 oracle=10 matched=0",
+  "root": "TOP_N"
+ }
+]
