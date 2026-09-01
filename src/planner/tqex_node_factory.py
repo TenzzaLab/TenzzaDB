@@ -11,6 +11,7 @@ from src.execution.operator.SQL_Projection import Projection_Condition
 from src.execution.operator.aggregate import Aggregate_Condition
 from src.execution.operator.filter import Filter_Condition
 from src.execution.operator.join import Join_Condition
+from src.planner.scan_requirements import DUCKDB_ROWID_SENTINEL
 from src.storage import CharColumn, Column, DataType, Table, compute_str_encode, init_TCR_String
 
 
@@ -49,6 +50,7 @@ class TqexPlanExecutor:
         self.context = context
         self.context.dict = {name.upper(): table for name, table in self.context.dict.items()}
         self.next_id = 0
+        self.scan_occurrences = {}
 
     def execute(self, node: dict) -> str:
         op = node.get("op") or node.get("tqex_op")
@@ -89,16 +91,47 @@ class TqexPlanExecutor:
         table_name = params.get("table") or params.get("table_name")
         if table_name is None:
             raise NotImplementedError(f"Scan function {params.get('function')} is not backed by a DuckDB table")
-        input_name = table_name.upper()
-        column_ids = params.get("column_ids", [])
-        projection_ids = params.get("columns", params.get("projection_ids", []))
+        base_table_name = table_name.upper()
+        input_name = base_table_name
+        scan_table_bindings = getattr(self.context, "scan_table_bindings", None) or {}
+        resident_names = scan_table_bindings.get(base_table_name)
+        if resident_names is not None:
+            occurrence = self.scan_occurrences.get(base_table_name, 0)
+            if occurrence >= len(resident_names):
+                raise ValueError(
+                    f"plan executed more scans of {base_table_name} than the resident context provides"
+                )
+            input_name = resident_names[occurrence]
+            self.scan_occurrences[base_table_name] = occurrence + 1
         table = self.context.get_table_by_name(input_name)
-        if column_ids:
-            selected_indices = [int(idx) for idx in column_ids if 0 <= int(idx) < len(table.column_names)]
-        elif projection_ids:
-            selected_indices = [int(idx) for idx in projection_ids if 0 <= int(idx) < len(table.column_names)]
+        raw_requested_ids = params.get("column_ids")
+        if raw_requested_ids is None:
+            raw_requested_ids = params.get("columns", params.get("projection_ids", []))
+        requested_ids = []
+        for idx in raw_requested_ids:
+            value = int(idx)
+            if value == DUCKDB_ROWID_SENTINEL:
+                continue
+            requested_ids.append(value)
+
+        scan_column_ids = getattr(self.context, "scan_column_ids", None) or {}
+        resident_column_ids = scan_column_ids.get(input_name)
+        if resident_column_ids is not None:
+            if not requested_ids:
+                return input_name
+            resident_index_by_source_id = {source_id: idx for idx, source_id in enumerate(resident_column_ids)}
+            try:
+                selected_indices = [resident_index_by_source_id[column_id] for column_id in requested_ids]
+            except KeyError as exc:
+                raise ValueError(
+                    f"scan column id {exc.args[0]} is not available in resident columns for table {input_name}"
+                ) from exc
+            if selected_indices == list(range(len(table.column_names))):
+                return input_name
         else:
-            return input_name
+            if not requested_ids:
+                return input_name
+            selected_indices = [idx for idx in requested_ids if 0 <= idx < len(table.column_names)]
         if not selected_indices:
             return input_name
 
@@ -408,7 +441,10 @@ class TqexPlanExecutor:
 
     def _order_by(self, node: dict) -> str:
         input_name = self._child(node)
-        order_by = self._order_items(node, input_name)
+        return self._sort_existing_table(input_name, node)
+
+    def _sort_existing_table(self, input_name: str, order_node: dict) -> str:
+        order_by = self._order_items(order_node, input_name)
         if not order_by:
             return input_name
         if self.context.get_table_by_name(input_name).length == 0:
@@ -422,7 +458,7 @@ class TqexPlanExecutor:
         fast_name = self._try_ordered_limit(input_name, node, params)
         if fast_name is not None:
             return fast_name
-        input_name = self._order_by(node)
+        input_name = self._sort_existing_table(input_name, node)
         return self._slice_table(input_name, params)
 
     def _limit(self, node: dict) -> str:
@@ -433,6 +469,8 @@ class TqexPlanExecutor:
             fast_name = self._try_ordered_limit(input_name, child, params)
             if fast_name is not None:
                 return fast_name
+            input_name = self._sort_existing_table(input_name, child)
+            return self._slice_table(input_name, params)
         input_name = self._child(node)
         return self._slice_table(input_name, params)
 
@@ -585,7 +623,7 @@ class TqexPlanExecutor:
             raise NotImplementedError(f"Unsupported date_trunc: {part}")
         if isinstance(value, CharColumn):
             data = value.fixed_timestamp_minute_bucket()
-            return Column(data, dtype=DataType.int, device=value.device)
+            return Column(data, dtype=DataType.timestamp, device=value.device)
         if isinstance(value, Column):
             data = torch.div(value.data, 60, rounding_mode="floor").to(torch.int64)
             return Column(data, dtype=DataType.int, device=value.device)
@@ -654,6 +692,10 @@ class TqexPlanExecutor:
             if typ in ("DOUBLE", "FLOAT", "REAL", "DECIMAL"):
                 return float(inner)
             return inner
+        if len(text) >= 2 and text[0] == text[-1] == "'":
+            # DuckDB emits SQL string literals, not Python literals. Preserve
+            # regex backslashes and only unescape SQL's doubled quote syntax.
+            return text[1:-1].replace("''", "'")
         if text.upper().startswith("DATE "):
             text = text[5:].strip()
         try:

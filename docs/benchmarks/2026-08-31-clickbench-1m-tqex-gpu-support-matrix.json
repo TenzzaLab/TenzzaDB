@@ -1,0 +1,511 @@
+{
+  "schema_version": 1,
+  "date": "2026-08-31",
+  "requested_device": "cuda:0",
+  "per_query_timeout_sec": 120,
+  "max_cpu_cores": 8,
+  "duckdb_memory_limit": "6GB",
+  "workloads": [
+    {
+      "workload": "clickbench",
+      "database": "/home/hzhang/code/TQEX/test_workloads/TPCH/generate_data/clickbench-small-1000000.duckdb",
+      "query_count": 43,
+      "max_cpu_cores": 8,
+      "duckdb_memory_limit": "6GB",
+      "modes": {
+        "tqex-gpu": {
+          "mode": "tqex-gpu",
+          "requested_device": "cuda:0",
+          "requested_device_status": "OK",
+          "requested_device_detail": "OK",
+          "classification_only": false,
+          "classification_device": "cuda:0",
+          "classification_mode": "tqex-gpu",
+          "pass": 37,
+          "mismatch": 0,
+          "fail": 6,
+          "duckdb_fallbacks": 0,
+          "passing_query_ids": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            30,
+            31,
+            32,
+            33,
+            34,
+            36,
+            37,
+            38,
+            39,
+            41,
+            42,
+            43
+          ],
+          "blocked_query_ids": [
+            18,
+            19,
+            28,
+            29,
+            35,
+            40
+          ],
+          "query_results": [
+            {
+              "qid": 1,
+              "status": "PASS",
+              "detail": "exact, 1 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 2,
+              "status": "PASS",
+              "detail": "exact, 1 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 3,
+              "status": "PASS",
+              "detail": "exact, 1 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 4,
+              "status": "PASS",
+              "detail": "exact, 1 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 5,
+              "status": "PASS",
+              "detail": "exact, 1 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 6,
+              "status": "PASS",
+              "detail": "exact, 1 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 7,
+              "status": "PASS",
+              "detail": "exact, 1 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 8,
+              "status": "PASS",
+              "detail": "exact, 5 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 9,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 10,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 11,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 12,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 13,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 14,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 15,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 16,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 17,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 18,
+              "status": "FAIL",
+              "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+              "mode": "tqex-gpu",
+              "selected_engine": "none",
+              "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 19,
+              "status": "FAIL",
+              "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_EXPRESSION: native grouped expression keys support only INTEGER subtraction and TIMESTAMP minute truncation",
+              "mode": "tqex-gpu",
+              "selected_engine": "none",
+              "support_code": "UNSUPPORTED_EXPRESSION",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 20,
+              "status": "PASS",
+              "detail": "exact, 0 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 21,
+              "status": "PASS",
+              "detail": "exact, 1 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 22,
+              "status": "PASS",
+              "detail": "exact, 1 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 23,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 24,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 25,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 26,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 27,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 28,
+              "status": "FAIL",
+              "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+              "mode": "tqex-gpu",
+              "selected_engine": "none",
+              "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 29,
+              "status": "FAIL",
+              "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+              "mode": "tqex-gpu",
+              "selected_engine": "none",
+              "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 30,
+              "status": "PASS",
+              "detail": "exact, 1 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 31,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 32,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 33,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 34,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 35,
+              "status": "FAIL",
+              "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_EXPRESSION: native grouped expression key is not an approved scalar function",
+              "mode": "tqex-gpu",
+              "selected_engine": "none",
+              "support_code": "UNSUPPORTED_EXPRESSION",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 36,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 37,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 38,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 39,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 40,
+              "status": "FAIL",
+              "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_EXPRESSION: native grouped top-n derived VARCHAR group keys are not implemented",
+              "mode": "tqex-gpu",
+              "selected_engine": "none",
+              "support_code": "UNSUPPORTED_EXPRESSION",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 41,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 42,
+              "status": "PASS",
+              "detail": "exact, 0 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            },
+            {
+              "qid": 43,
+              "status": "PASS",
+              "detail": "exact, 10 rows",
+              "mode": "tqex-gpu",
+              "selected_engine": "tqex",
+              "support_code": "SUPPORTED",
+              "native_physical_children": 0,
+              "fallback_delta": 0
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

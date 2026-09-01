@@ -16,6 +16,7 @@ from abc import ABC, abstractmethod
 import numpy as np
 import pandas as pd
 import torch
+from src.native import libtorch_backend
 from src.storage.datatype import DataType
 from src.storage.tensor_string import TensorString, VarChar_String, tcr_string_encode
 from src.storage.util import mask2index, merge_buffer, append_ones_to_the_tail, append_zeros_to_the_tail
@@ -410,10 +411,10 @@ class Column(AbstractColumn):
         Returns:
             Column: New column with reordered data
         """
-        data = self.data[order]
+        data = libtorch_backend.gather_rows(self.data, order)
         isnull = None
         if self.contains_null():
-            isnull = self.isnull[order]
+            isnull = libtorch_backend.gather_rows(self.isnull, order)
         return new_column_like(self, data=data, isnull=isnull)
 
 
@@ -535,9 +536,9 @@ class Column(AbstractColumn):
 
     def apply_index(self, index):
         # print(self.data.shape,index.shape)
-        new_data = self.data[index]
+        new_data = libtorch_backend.gather_rows(self.data, index)
         if self.contains_null():
-            isnull = self.isnull[index]
+            isnull = libtorch_backend.gather_rows(self.isnull, index)
         else:
             isnull = None
         return new_column_like(self, new_data, dtype=self.dtype, isnull=isnull)
@@ -545,9 +546,9 @@ class Column(AbstractColumn):
 
     def apply_mask(self, mask):
         # print(self.data.shape,mask_or_idx.shape)
-        new_data = torch.masked_select(self.data, mask)
+        new_data = libtorch_backend.filter_values(self.data, mask)
         if self.contains_null():
-            isnull = self.isnull[mask]
+            isnull = libtorch_backend.filter_values(self.isnull, mask)
         else:
             isnull = None
         return new_column_like(self, new_data, dtype=self.dtype, isnull=isnull)
@@ -610,8 +611,10 @@ class Column(AbstractColumn):
 
     def top_n(self, n, order=None):
         if order is None:
-            return self.data[order[:n]]
-        return self.data[:n]
+            index = torch.arange(min(int(n), self.get_length()), dtype=torch.long, device=self.device)
+        else:
+            index = order[:n]
+        return self.apply_index(index)
 
     def split(self, split: list):
         # print(split)
@@ -950,6 +953,32 @@ class CharColumn(AbstractColumn):
             return self.buffer
         return None
 
+    def __compact_distinct_values(self):
+        if self.encode is None:
+            return None, None, None
+        if self.encode.numel() and int(self.encode.min()) < 0:
+            return None, None, None
+        source_codes, compact = torch.unique(
+            self.encode.to(torch.int64), return_inverse=True
+        )
+        if self.enum:
+            representative = source_codes
+        else:
+            first = torch.full(
+                (source_codes.numel(),),
+                self.encode.numel(),
+                dtype=torch.int64,
+                device=self.device,
+            )
+            current_rows = torch.arange(
+                self.encode.numel(), dtype=torch.int64, device=self.device
+            )
+            first.scatter_reduce_(
+                0, compact, current_rows, reduce="amin", include_self=False
+            )
+            representative = first if self.buffer is None else self.buffer[first]
+        return self.data.apply_index(representative.to(torch.int64)), compact, source_codes
+
     def fixed_timestamp_part(self, part: str) -> torch.Tensor:
         if self.data is None:
             raise NotImplementedError("Timestamp extraction requires the TCR string buffer")
@@ -969,12 +998,55 @@ class CharColumn(AbstractColumn):
     def extract_clickbench_referer_domain(self):
         if self.data is None:
             raise NotImplementedError("REGEXP_REPLACE domain extraction requires the TCR string buffer")
-        tcr_string = self.data.extract_clickbench_referer_domain(index=self.__current_string_index())
+        cache = getattr(self.data, "_clickbench_domain_cache", None)
+        if cache is not None and self.encode is not None:
+            source_to_domain, cached_categories = cache
+            source_encode = self.encode.to(torch.int64)
+            cache_covers_codes = (
+                source_encode.numel() == 0
+                or (
+                    int(source_encode.min()) >= 0
+                    and int(source_encode.max()) < source_to_domain.numel()
+                )
+            )
+            cached_encode = source_to_domain[source_encode] if cache_covers_codes else None
+            if cached_encode is not None and not bool((cached_encode < 0).any()):
+                return CharColumn(
+                    dtype=self.dtype,
+                    enum=True,
+                    data=cached_categories,
+                    pd_series=None,
+                    device=self.device,
+                    isnull=self.isnull,
+                    encode=cached_encode,
+                    raw_min_max=[0, max(cached_categories.str_num - 1, 0)],
+                )
+
+        compact_source, compact, source_codes = self.__compact_distinct_values()
+        if compact_source is not None:
+            # Extract once per distinct source string, then map the resulting
+            # domain code back to rows. Referer is high-cardinality but still
+            # has far fewer distinct values than rows, so this avoids repeating
+            # the expensive exact domain dictionary encoding for duplicates.
+            tcr_string = compact_source.extract_clickbench_referer_domain()
+        else:
+            compact = None
+            tcr_string = self.data.extract_clickbench_referer_domain(
+                index=self.__current_string_index()
+            )
         # Re-encode the extracted domains entirely on device: exact dictionary
         # encoding with lexicographic category order (no hashing, no CPU
         # round-trip). The old path decoded every extracted string on the CPU
         # (get_pd_string + pandas/cudf/numpy), which dominated Q29's runtime.
         categories, encode = tcr_string_encode(tcr_string)
+        if compact is not None:
+            mapping_size = int(source_codes.max()) + 1 if source_codes.numel() else 0
+            source_to_domain = torch.full(
+                (mapping_size,), -1, dtype=torch.int32, device=self.device
+            )
+            source_to_domain[source_codes] = encode
+            self.data._clickbench_domain_cache = (source_to_domain, categories)
+            encode = source_to_domain[self.encode.to(torch.int64)]
         return CharColumn(
             dtype=self.dtype,
             enum=True,
@@ -1127,7 +1199,11 @@ class CharColumn(AbstractColumn):
         raise Exception('unimplemented Method')
 
     def top_n(self, n, order=None):
-        pass
+        if order is None:
+            index = torch.arange(min(int(n), self.get_length()), dtype=torch.long, device=self.device)
+        else:
+            index = order[:n]
+        return self.apply_index(index)
 
     def split(self, split: list, drop_buffer_and_tcr_string = False):
         if self.buffer is not None and not drop_buffer_and_tcr_string:

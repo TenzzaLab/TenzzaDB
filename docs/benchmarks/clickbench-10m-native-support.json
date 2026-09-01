@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "date": "2026-08-30",
+  "workload": "ClickBench",
+  "dataset": {
+    "rows": 10000000,
+    "source": "leading 10,000,000 records from the official hits_compatible/hits.csv.gz archive",
+    "oracle": "DuckDB 1.3.0"
+  },
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "vram_mib": 24564,
+    "driver": "610.47"
+  },
+  "required_native": true,
+  "max_cpu_cores": 8,
+  "tested_query_ids": [1, 2, 3, 4, 5, 6, 7, 8, 20, 21, 30],
+  "tqex_gpu": {
+    "pass": 11,
+    "fail": 0,
+    "native_physical_children": 0,
+    "duckdb_fallbacks": 0
+  },
+  "tqex_hybrid": {
+    "pass": 11,
+    "fail": 0,
+    "native_physical_children": 0,
+    "duckdb_fallbacks": 0
+  },
+  "commands": [
+    ".venv/bin/python test_workloads/TPCH/verify_clickbench.py --device cuda:0 --queries 1,2,3,4,5,7,8,21,30 --mode tqex-gpu --require-native --database test_workloads/TPCH/generate_data/clickbench-official-10000000.duckdb --oracle-db test_workloads/TPCH/generate_data/clickbench-official-10000000-oracle.duckdb",
+    ".venv/bin/python test_workloads/TPCH/verify_clickbench.py --device cuda:0 --queries 6 --mode tqex-gpu --require-native --database test_workloads/TPCH/generate_data/clickbench-official-10000000.duckdb --oracle-db test_workloads/TPCH/generate_data/clickbench-official-10000000-oracle.duckdb",
+    ".venv/bin/python test_workloads/TPCH/verify_clickbench.py --device cuda:0 --queries 20 --mode tqex-gpu --require-native --database test_workloads/TPCH/generate_data/clickbench-official-10000000.duckdb --oracle-db test_workloads/TPCH/generate_data/clickbench-official-10000000-oracle.duckdb",
+    ".venv/bin/python test_workloads/TPCH/verify_clickbench.py --device cuda:0 --queries 1,2,3,4,5,7,8,21,30 --mode tqex-hybrid --require-native --database test_workloads/TPCH/generate_data/clickbench-official-10000000.duckdb --oracle-db test_workloads/TPCH/generate_data/clickbench-official-10000000-oracle.duckdb",
+    ".venv/bin/python test_workloads/TPCH/verify_clickbench.py --device cuda:0 --queries 6 --mode tqex-hybrid --require-native --database test_workloads/TPCH/generate_data/clickbench-official-10000000.duckdb --oracle-db test_workloads/TPCH/generate_data/clickbench-official-10000000-oracle.duckdb",
+    ".venv/bin/python test_workloads/TPCH/verify_clickbench.py --device cuda:0 --queries 20 --mode tqex-hybrid --require-native --database test_workloads/TPCH/generate_data/clickbench-official-10000000.duckdb --oracle-db test_workloads/TPCH/generate_data/clickbench-official-10000000-oracle.duckdb"
+  ],
+  "scope_note": "This is a correctness/support checkpoint for the eleven currently migrated queries, not a ClickBench 43/43 result and not a >=2x performance acceptance artifact."
+}

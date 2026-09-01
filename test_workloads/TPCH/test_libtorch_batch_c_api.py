@@ -1,0 +1,402 @@
+import ctypes
+import os
+import unittest
+from pathlib import Path
+
+import torch
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_LIBRARY = PROJECT_ROOT / "native" / "build" / "libtqex_libtorch.so"
+ERROR_CAPACITY = 256
+
+
+class AggregateSpec(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_int32),
+        ("scalar_type", ctypes.c_int32),
+        ("input_index", ctypes.c_int32),
+    ]
+
+
+class AggregateResult(ctypes.Structure):
+    _fields_ = [
+        ("status", ctypes.c_int32),
+        ("is_null", ctypes.c_int32),
+        ("value_kind", ctypes.c_int32),
+        ("int64_value", ctypes.c_int64),
+        ("double_value", ctypes.c_double),
+        ("int128_lower", ctypes.c_uint64),
+        ("int128_upper", ctypes.c_int64),
+        ("error", ctypes.c_char * ERROR_CAPACITY),
+    ]
+
+
+class FilterClause(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_int32),
+        ("column_index", ctypes.c_int32),
+        ("compare_kind", ctypes.c_int32),
+        ("scalar_type", ctypes.c_int32),
+        ("scalar_value", ctypes.c_void_p),
+        ("in_values", ctypes.c_void_p),
+        ("in_value_count", ctypes.c_int64),
+        ("left_index", ctypes.c_int32),
+        ("right_index", ctypes.c_int32),
+    ]
+
+
+class ResidentBatchCApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = Path(os.environ.get("TQEX_LIBTORCH_LIBRARY", DEFAULT_LIBRARY)).resolve()
+        if not path.is_file():
+            if os.environ.get("TQEX_TEST_LIBTORCH_REQUIRED") == "1":
+                raise AssertionError(f"LibTorch shared library is missing: {path}")
+            raise unittest.SkipTest("LibTorch shared library has not been built")
+        cls.library = ctypes.CDLL(str(path))
+        cls.library.tqex_batch_c_api_version.restype = ctypes.c_uint32
+        cls.library.tqex_batch_create.argtypes = [
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_create.restype = ctypes.c_int32
+        cls.library.tqex_batch_add_column.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_add_column.restype = ctypes.c_int32
+        cls.library.tqex_batch_row_count.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_batch_row_count.restype = ctypes.c_int64
+        cls.library.tqex_batch_column_count.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_batch_column_count.restype = ctypes.c_int32
+        cls.library.tqex_batch_device_index.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_batch_device_index.restype = ctypes.c_int32
+        cls.library.tqex_batch_export_selection.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_export_selection.restype = ctypes.c_int32
+        cls.library.tqex_batch_reset_selection.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_reset_selection.restype = ctypes.c_int32
+        cls.library.tqex_batch_destroy.argtypes = [ctypes.c_void_p]
+
+        cls.library.tqex_filter_state_create.argtypes = [
+            ctypes.POINTER(FilterClause),
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_filter_state_create.restype = ctypes.c_int32
+        cls.library.tqex_filter_state_evaluate_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_filter_state_evaluate_batch.restype = ctypes.c_int32
+        cls.library.tqex_filter_state_destroy.argtypes = [ctypes.c_void_p]
+
+        cls.library.tqex_aggregate_state_create.argtypes = [
+            ctypes.POINTER(AggregateSpec),
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_aggregate_state_create.restype = ctypes.c_int32
+        cls.library.tqex_aggregate_state_update_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_aggregate_state_update_batch.restype = ctypes.c_int32
+        cls.library.tqex_aggregate_state_finalize.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(AggregateResult),
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_aggregate_state_finalize.restype = ctypes.c_int32
+        cls.library.tqex_aggregate_state_destroy.argtypes = [ctypes.c_void_p]
+
+    def create_batch(self, row_count, device_index=-1):
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_create(
+            row_count, device_index, ctypes.byref(state), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        return state
+
+    def export_selection(self, batch):
+        row_count = self.library.tqex_batch_row_count(batch)
+        row_indices = (ctypes.c_int64 * row_count)()
+        row_indices_count = ctypes.c_int64(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_export_selection(
+            batch, row_indices, row_count, ctypes.byref(row_indices_count), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        return [row_indices[index] for index in range(row_indices_count.value)]
+
+    def test_native_batch_caps_libtorch_cpu_threads_at_eight(self):
+        previous = os.environ.get("TQEX_MAX_CPU_THREADS")
+        try:
+            for configured in (4, 8):
+                os.environ["TQEX_MAX_CPU_THREADS"] = str(configured)
+                batch = ctypes.c_void_p()
+                error = ctypes.create_string_buffer(ERROR_CAPACITY)
+                status = self.library.tqex_batch_create(
+                    0, -1, ctypes.byref(batch), error, len(error)
+                )
+                self.assertEqual(status, 0, error.value.decode())
+                try:
+                    self.assertEqual(torch.get_num_threads(), configured)
+                finally:
+                    self.library.tqex_batch_destroy(batch)
+        finally:
+            if previous is None:
+                os.environ.pop("TQEX_MAX_CPU_THREADS", None)
+            else:
+                os.environ["TQEX_MAX_CPU_THREADS"] = previous
+
+    def test_cpu_batch_metadata_and_resident_aggregate(self):
+        self.assertEqual(self.library.tqex_batch_c_api_version(), 3)
+        batch = self.create_batch(4)
+        aggregate = ctypes.c_void_p()
+        filter_state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        try:
+            values = (ctypes.c_int64 * 4)(2**63 - 1, 1, -5, 9)
+            validity = (ctypes.c_uint8 * 4)(1, 1, 0, 1)
+            slot = ctypes.c_int32(-1)
+            self.assertEqual(
+                self.library.tqex_batch_add_column(
+                    batch,
+                    ctypes.cast(values, ctypes.c_void_p),
+                    2,
+                    validity,
+                    ctypes.byref(slot),
+                    error,
+                    len(error),
+                ),
+                0,
+                error.value.decode(),
+            )
+            self.assertEqual(slot.value, 0)
+            self.assertEqual(self.library.tqex_batch_row_count(batch), 4)
+            self.assertEqual(self.library.tqex_batch_column_count(batch), 1)
+            self.assertEqual(self.library.tqex_batch_device_index(batch), -1)
+
+            threshold = ctypes.c_int64(1)
+            clauses = (FilterClause * 1)(
+                FilterClause(
+                    1,
+                    0,
+                    5,
+                    2,
+                    ctypes.cast(ctypes.pointer(threshold), ctypes.c_void_p),
+                    None,
+                    0,
+                    -1,
+                    -1,
+                )
+            )
+            self.assertEqual(
+                self.library.tqex_filter_state_create(
+                    clauses, 1, 0, -1, ctypes.byref(filter_state), error, len(error)
+                ),
+                0,
+                error.value.decode(),
+            )
+            column_slots = (ctypes.c_int32 * 1)(slot.value)
+            self.assertEqual(
+                self.library.tqex_filter_state_evaluate_batch(
+                    filter_state, batch, column_slots, 1, error, len(error)
+                ),
+                0,
+                error.value.decode(),
+            )
+
+            specs = (AggregateSpec * 4)(
+                AggregateSpec(1, 1, -1),
+                AggregateSpec(2, 2, 0),
+                AggregateSpec(3, 2, 0),
+                AggregateSpec(5, 2, 0),
+            )
+            self.assertEqual(
+                self.library.tqex_aggregate_state_create(
+                    specs, 4, -1, ctypes.byref(aggregate), error, len(error)
+                ),
+                0,
+                error.value.decode(),
+            )
+            self.assertEqual(
+                self.library.tqex_aggregate_state_update_batch(
+                    aggregate, -1, batch, -1, error, len(error)
+                ),
+                0,
+                error.value.decode(),
+            )
+            self.assertEqual(
+                self.library.tqex_aggregate_state_update_batch(
+                    aggregate, 0, batch, slot.value, error, len(error)
+                ),
+                0,
+                error.value.decode(),
+            )
+            results = (AggregateResult * 4)()
+            self.assertEqual(
+                self.library.tqex_aggregate_state_finalize(
+                    aggregate, results, 4, error, len(error)
+                ),
+                0,
+                error.value.decode(),
+            )
+            self.assertEqual(results[0].int64_value, 2)
+            self.assertEqual(results[1].int64_value, 2)
+            self.assertEqual(results[2].value_kind, 3)
+            self.assertEqual(results[2].int128_upper, 0)
+            self.assertEqual(results[2].int128_lower, 2**63 + 8)
+            self.assertEqual(results[3].int64_value, 2**63 - 1)
+        finally:
+            if filter_state:
+                self.library.tqex_filter_state_destroy(filter_state)
+            if aggregate:
+                self.library.tqex_aggregate_state_destroy(aggregate)
+            self.library.tqex_batch_destroy(batch)
+
+    def test_selection_reset_restores_all_rows_after_filtering(self):
+        batch = self.create_batch(4)
+        filter_state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        try:
+            values = (ctypes.c_int64 * 4)(1, 2, 3, 4)
+            slot = ctypes.c_int32(-1)
+            self.assertEqual(
+                self.library.tqex_batch_add_column(
+                    batch,
+                    ctypes.cast(values, ctypes.c_void_p),
+                    2,
+                    None,
+                    ctypes.byref(slot),
+                    error,
+                    len(error),
+                ),
+                0,
+                error.value.decode(),
+            )
+            self.assertEqual(self.export_selection(batch), [0, 1, 2, 3])
+
+            threshold = ctypes.c_int64(2)
+            clauses = (FilterClause * 1)(
+                FilterClause(
+                    1,
+                    0,
+                    5,
+                    2,
+                    ctypes.cast(ctypes.pointer(threshold), ctypes.c_void_p),
+                    None,
+                    0,
+                    -1,
+                    -1,
+                )
+            )
+            self.assertEqual(
+                self.library.tqex_filter_state_create(
+                    clauses, 1, 0, -1, ctypes.byref(filter_state), error, len(error)
+                ),
+                0,
+                error.value.decode(),
+            )
+            column_slots = (ctypes.c_int32 * 1)(slot.value)
+            self.assertEqual(
+                self.library.tqex_filter_state_evaluate_batch(
+                    filter_state, batch, column_slots, 1, error, len(error)
+                ),
+                0,
+                error.value.decode(),
+            )
+            self.assertEqual(self.export_selection(batch), [2, 3])
+
+            self.assertEqual(
+                self.library.tqex_batch_reset_selection(batch, error, len(error)),
+                0,
+                error.value.decode(),
+            )
+            self.assertEqual(self.export_selection(batch), [0, 1, 2, 3])
+        finally:
+            if filter_state:
+                self.library.tqex_filter_state_destroy(filter_state)
+            self.library.tqex_batch_destroy(batch)
+
+    def test_empty_batch_accepts_null_column_pointer(self):
+        batch = self.create_batch(0)
+        try:
+            slot = ctypes.c_int32(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            self.assertEqual(
+                self.library.tqex_batch_add_column(
+                    batch, None, 1, None, ctypes.byref(slot), error, len(error)
+                ),
+                0,
+                error.value.decode(),
+            )
+            self.assertEqual(slot.value, 0)
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_resident_batch_smoke(self):
+        batch = self.create_batch(3, device_index=0)
+        try:
+            values = (ctypes.c_float * 3)(1.5, 2.5, 3.5)
+            slot = ctypes.c_int32(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            self.assertEqual(
+                self.library.tqex_batch_add_column(
+                    batch,
+                    ctypes.cast(values, ctypes.c_void_p),
+                    3,
+                    None,
+                    ctypes.byref(slot),
+                    error,
+                    len(error),
+                ),
+                0,
+                error.value.decode(),
+            )
+            self.assertEqual(self.library.tqex_batch_device_index(batch), 0)
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+
+if __name__ == "__main__":
+    unittest.main()

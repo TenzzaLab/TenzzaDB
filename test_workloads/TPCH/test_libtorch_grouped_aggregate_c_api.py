@@ -1,0 +1,2007 @@
+import ctypes
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from array import array
+from pathlib import Path
+
+import torch
+from torch.utils.cpp_extension import include_paths, library_paths
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+SOURCE_FILE = PROJECT_ROOT / "native" / "src" / "tqex_grouped_aggregate_c_api.cpp"
+DEFAULT_LIBRARY = PROJECT_ROOT / "native" / "build" / "libtqex_libtorch.so"
+DEFAULT_BATCH_LIBRARY = PROJECT_ROOT / "native" / "build" / "libtqex_libtorch.so"
+ERROR_CAPACITY = 256
+
+FILTER_COMPARE_EQ = 1
+
+
+
+class GroupedAggregateSpec(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_int32),
+        ("scalar_type", ctypes.c_int32),
+        ("input_index", ctypes.c_int32),
+    ]
+
+
+class GroupedTopNSpec(ctypes.Structure):
+    _fields_ = [
+        ("aggregate_index", ctypes.c_int32),
+        ("descending", ctypes.c_int32),
+        ("nulls_first", ctypes.c_int32),
+        ("active_group_count", ctypes.c_int64),
+        ("limit", ctypes.c_int64),
+        ("offset", ctypes.c_int64),
+    ]
+
+
+class GroupedFilteredTopNSpec(ctypes.Structure):
+    _fields_ = [
+        ("having_count_aggregate_index", ctypes.c_int32),
+        ("order_avg_aggregate_index", ctypes.c_int32),
+        ("descending", ctypes.c_int32),
+        ("nulls_first", ctypes.c_int32),
+        ("having_count_greater_than", ctypes.c_int64),
+        ("active_group_count", ctypes.c_int64),
+        ("limit", ctypes.c_int64),
+        ("offset", ctypes.c_int64),
+    ]
+
+
+class GroupedAggregateResult(ctypes.Structure):
+    _fields_ = [
+        ("status", ctypes.c_int32),
+        ("is_null", ctypes.c_int32),
+        ("value_kind", ctypes.c_int32),
+        ("spec_index", ctypes.c_int32),
+        ("group_index", ctypes.c_int64),
+        ("int64_value", ctypes.c_int64),
+        ("double_value", ctypes.c_double),
+        ("int128_lower", ctypes.c_uint64),
+        ("int128_upper", ctypes.c_int64),
+        ("error", ctypes.c_char * ERROR_CAPACITY),
+    ]
+
+
+class FilterClause(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_int32),
+        ("column_index", ctypes.c_int32),
+        ("compare_kind", ctypes.c_int32),
+        ("scalar_type", ctypes.c_int32),
+        ("scalar_value", ctypes.c_void_p),
+        ("in_values", ctypes.c_void_p),
+        ("in_value_count", ctypes.c_int64),
+        ("left_index", ctypes.c_int32),
+        ("right_index", ctypes.c_int32),
+    ]
+
+
+def decode_int128(result: GroupedAggregateResult) -> int:
+    raw = (int(result.int128_upper) & ((1 << 64) - 1)) << 64
+    raw |= int(result.int128_lower) & ((1 << 64) - 1)
+    if result.int128_upper < 0:
+        raw -= 1 << 128
+    return raw
+
+
+class GroupedAggregateCApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.library_path = cls._resolve_library()
+        cls.library = ctypes.CDLL(str(cls.library_path))
+        cls.batch_library_path = cls._resolve_batch_library()
+        cls.batch_library = ctypes.CDLL(str(cls.batch_library_path))
+        cls.library.tqex_grouped_aggregate_c_api_version.restype = ctypes.c_uint32
+        cls.library.tqex_grouped_aggregate_backend_available.argtypes = [
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_backend_available.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_create.argtypes = [
+            ctypes.POINTER(GroupedAggregateSpec),
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_create.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_create_bounded.argtypes = [
+            ctypes.POINTER(GroupedAggregateSpec),
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_create_bounded.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_reserve.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_reserve.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_active_group_count.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_grouped_aggregate_state_active_group_count.restype = ctypes.c_int64
+        cls.library.tqex_grouped_aggregate_state_allocated_group_capacity.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_grouped_aggregate_state_allocated_group_capacity.restype = ctypes.c_int64
+        cls.library.tqex_grouped_aggregate_state_max_group_count.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_grouped_aggregate_state_max_group_count.restype = ctypes.c_int64
+        cls.library.tqex_grouped_aggregate_state_update.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_update.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_update_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_update_batch.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_finalize.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(GroupedAggregateResult),
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_finalize.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_select_topn_group_ids.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(GroupedTopNSpec),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_select_topn_group_ids.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_select_filtered_topn_group_ids.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(GroupedFilteredTopNSpec),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_select_filtered_topn_group_ids.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_finalize_selected.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(GroupedAggregateResult),
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_finalize_selected.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_destroy.argtypes = [ctypes.c_void_p]
+        cls.batch_library.tqex_batch_c_api_version.restype = ctypes.c_uint32
+        cls.batch_library.tqex_batch_create.argtypes = [
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.batch_library.tqex_batch_create.restype = ctypes.c_int32
+        cls.batch_library.tqex_batch_add_column.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.batch_library.tqex_batch_add_column.restype = ctypes.c_int32
+        cls.batch_library.tqex_batch_row_count.argtypes = [ctypes.c_void_p]
+        cls.batch_library.tqex_batch_row_count.restype = ctypes.c_int64
+        cls.batch_library.tqex_batch_column_count.argtypes = [ctypes.c_void_p]
+        cls.batch_library.tqex_batch_column_count.restype = ctypes.c_int32
+        cls.batch_library.tqex_batch_device_index.argtypes = [ctypes.c_void_p]
+        cls.batch_library.tqex_batch_device_index.restype = ctypes.c_int32
+        cls.batch_library.tqex_batch_destroy.argtypes = [ctypes.c_void_p]
+        cls.batch_library.tqex_filter_state_create.argtypes = [
+            ctypes.POINTER(FilterClause),
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.batch_library.tqex_filter_state_create.restype = ctypes.c_int32
+        cls.batch_library.tqex_filter_state_evaluate_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.batch_library.tqex_filter_state_evaluate_batch.restype = ctypes.c_int32
+        cls.batch_library.tqex_filter_state_destroy.argtypes = [ctypes.c_void_p]
+        cls.batch_library.tqex_filter_state_destroy.restype = None
+
+    @staticmethod
+    def _resolve_library() -> Path:
+        env_library = os.environ.get("TQEX_GROUPED_AGGREGATE_LIBRARY")
+        if env_library:
+            path = Path(env_library).expanduser().resolve()
+            if not path.is_file():
+                raise AssertionError(f"grouped aggregate library not found: {path}")
+            return path
+
+        build_dir = Path(tempfile.gettempdir()) / "tqex-grouped-aggregate-build"
+        build_dir.mkdir(parents=True, exist_ok=True)
+        library_path = build_dir / "libtqex_grouped_aggregate.so"
+        if library_path.is_file() and library_path.stat().st_mtime >= SOURCE_FILE.stat().st_mtime:
+            return library_path
+
+        abi = int(torch._C._GLIBCXX_USE_CXX11_ABI)
+        extra_include = [str(PROJECT_ROOT / "native" / "include"), *include_paths()]
+        extra_library = library_paths()
+        include_args = [f"-I{path}" for path in extra_include]
+        library_args = [f"-L{path}" for path in extra_library]
+        rpath_args = [f"-Wl,-rpath,{path}" for path in extra_library]
+
+        torch_lib_dir = extra_library[0] if extra_library else None
+        if torch_lib_dir is None:
+            raise AssertionError("torch library path could not be resolved")
+
+        libs = ["-ltorch", "-ltorch_cpu", "-lc10"]
+        for optional_lib in ("torch_cuda", "c10_cuda"):
+            if (Path(torch_lib_dir) / f"lib{optional_lib}.so").is_file():
+                libs.append(f"-l{optional_lib}")
+
+        command = [
+            "g++",
+            "-std=c++17",
+            "-O2",
+            "-fPIC",
+            "-shared",
+            f"-D_GLIBCXX_USE_CXX11_ABI={abi}",
+            *include_args,
+            str(SOURCE_FILE),
+            "-o",
+            str(library_path),
+            *library_args,
+            *rpath_args,
+            *libs,
+        ]
+        subprocess.run(command, check=True, cwd=PROJECT_ROOT)
+        return library_path
+
+    @staticmethod
+    def _resolve_batch_library() -> Path:
+        env_library = os.environ.get("TQEX_BATCH_LIBRARY")
+        if env_library:
+            path = Path(env_library).expanduser().resolve()
+            if not path.is_file():
+                raise AssertionError(f"batch library not found: {path}")
+            return path
+        if DEFAULT_BATCH_LIBRARY.is_file():
+            return DEFAULT_BATCH_LIBRARY.resolve()
+        raise unittest.SkipTest("LibTorch batch library has not been built")
+
+    def backend_available(self, device_index):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        available = self.library.tqex_grouped_aggregate_backend_available(device_index, error, len(error))
+        return available == 1, error.value.decode("utf-8", errors="replace")
+
+    def create_state(self, specs, group_count, device_index=-1, group_id_scalar_type=2):
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        spec_array = (GroupedAggregateSpec * len(specs))(*specs)
+        status = self.library.tqex_grouped_aggregate_state_create(
+            spec_array,
+            len(specs),
+            group_count,
+            group_id_scalar_type,
+            device_index,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        return status, state, error.value.decode("utf-8", errors="replace")
+
+    def create_bounded_state(
+        self,
+        specs,
+        initial_capacity,
+        max_groups,
+        device_index=-1,
+        group_id_scalar_type=2,
+    ):
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        spec_array = (GroupedAggregateSpec * len(specs))(*specs)
+        status = self.library.tqex_grouped_aggregate_state_create_bounded(
+            spec_array,
+            len(specs),
+            initial_capacity,
+            max_groups,
+            group_id_scalar_type,
+            device_index,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        return status, state, error.value.decode("utf-8", errors="replace")
+
+    def reserve_state(self, state, active_groups):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_grouped_aggregate_state_reserve(
+            state, active_groups, error, len(error)
+        )
+        return status, error.value.decode("utf-8", errors="replace")
+
+    def create_batch(self, row_count, device_index=-1):
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.batch_library.tqex_batch_create(
+            row_count, device_index, ctypes.byref(state), error, len(error)
+        )
+        return status, state, error.value.decode("utf-8", errors="replace")
+
+    def add_batch_column(self, batch, values, scalar_type, validity=None):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        slot = ctypes.c_int32(-1)
+        validity_ptr = ctypes.cast(validity, ctypes.POINTER(ctypes.c_uint8)) if validity is not None else None
+        status = self.batch_library.tqex_batch_add_column(
+            batch,
+            ctypes.cast(values, ctypes.c_void_p),
+            scalar_type,
+            validity_ptr,
+            ctypes.byref(slot),
+            error,
+            len(error),
+        )
+        return status, slot.value, error.value.decode("utf-8", errors="replace")
+
+    def create_filter_state(self, clauses, root_index=0, device_index=-1):
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        clause_array = (FilterClause * len(clauses))(*clauses)
+        status = self.batch_library.tqex_filter_state_create(
+            clause_array, len(clauses), root_index, device_index, ctypes.byref(state), error, len(error)
+        )
+        return status, state, error.value.decode("utf-8", errors="replace")
+
+    def evaluate_batch_selection(self, filter_state, batch, column_slots):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        slots = (ctypes.c_int32 * len(column_slots))(*column_slots)
+        status = self.batch_library.tqex_filter_state_evaluate_batch(
+            filter_state, batch, slots, len(column_slots), error, len(error)
+        )
+        return status, error.value.decode("utf-8", errors="replace")
+
+    def update_state(self, state, input_index, group_ids, data, count, validity=None):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        validity_ptr = ctypes.cast(validity, ctypes.POINTER(ctypes.c_uint8)) if validity is not None else None
+        group_ids_ptr = ctypes.cast(group_ids, ctypes.c_void_p) if group_ids is not None else None
+        data_ptr = ctypes.cast(data, ctypes.c_void_p) if data is not None else None
+        status = self.library.tqex_grouped_aggregate_state_update(
+            state,
+            input_index,
+            group_ids_ptr,
+            data_ptr,
+            count,
+            validity_ptr,
+            error,
+            len(error),
+        )
+        return status, error.value.decode("utf-8", errors="replace")
+
+    def finalize_state(self, state, result_count):
+        results = (GroupedAggregateResult * result_count)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_grouped_aggregate_state_finalize(
+            state, results, result_count, error, len(error)
+        )
+        return status, list(results), error.value.decode("utf-8", errors="replace")
+
+    def select_topn(self, state, spec, capacity=None):
+        if capacity is None:
+            capacity = spec.limit
+        output = (ctypes.c_int64 * capacity)() if capacity > 0 else None
+        written = ctypes.c_int64(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_grouped_aggregate_state_select_topn_group_ids(
+            state,
+            ctypes.byref(spec),
+            output,
+            capacity,
+            ctypes.byref(written),
+            error,
+            len(error),
+        )
+        values = [] if output is None else [output[index] for index in range(max(written.value, 0))]
+        return status, values, error.value.decode("utf-8", errors="replace")
+
+    def select_filtered_topn(self, state, spec, capacity=None):
+        if capacity is None:
+            capacity = spec.limit
+        output = (ctypes.c_int64 * capacity)() if capacity > 0 else None
+        written = ctypes.c_int64(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_grouped_aggregate_state_select_filtered_topn_group_ids(
+            state,
+            ctypes.byref(spec),
+            output,
+            capacity,
+            ctypes.byref(written),
+            error,
+            len(error),
+        )
+        values = [] if output is None else [output[index] for index in range(max(written.value, 0))]
+        return status, values, error.value.decode("utf-8", errors="replace")
+
+    def finalize_selected(self, state, group_ids, spec_count):
+        group_array = (
+            (ctypes.c_int64 * len(group_ids))(*group_ids) if group_ids else None
+        )
+        result_count = spec_count * len(group_ids)
+        results = (
+            (GroupedAggregateResult * result_count)() if result_count > 0 else None
+        )
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_grouped_aggregate_state_finalize_selected(
+            state,
+            group_array,
+            len(group_ids),
+            results,
+            result_count,
+            error,
+            len(error),
+        )
+        return (
+            status,
+            [] if results is None else list(results),
+            error.value.decode("utf-8", errors="replace"),
+        )
+
+    def test_version_and_cpu_backend(self):
+        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 5)
+        available, error = self.backend_available(-1)
+        self.assertTrue(available, error)
+
+    def test_legacy_create_remains_fully_allocated_and_active(self):
+        specs = [GroupedAggregateSpec(1, 2, -1)]
+        status, state, error = self.create_state(specs, group_count=17)
+        self.assertEqual(status, 0, error)
+        try:
+            self.assertEqual(
+                self.library.tqex_grouped_aggregate_state_active_group_count(state),
+                17,
+            )
+            self.assertEqual(
+                self.library.tqex_grouped_aggregate_state_allocated_group_capacity(state),
+                17,
+            )
+            self.assertEqual(
+                self.library.tqex_grouped_aggregate_state_max_group_count(state),
+                17,
+            )
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_bounded_state_reserve_and_updates_grow_geometrically_within_max(self):
+        specs = [GroupedAggregateSpec(1, 2, -1)]
+        status, state, error = self.create_bounded_state(
+            specs, initial_capacity=0, max_groups=32
+        )
+        self.assertEqual(status, 0, error)
+        try:
+            self.assertEqual(
+                self.library.tqex_grouped_aggregate_state_active_group_count(state), 0
+            )
+            self.assertEqual(
+                self.library.tqex_grouped_aggregate_state_allocated_group_capacity(state), 0
+            )
+            status, error = self.reserve_state(state, 3)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(
+                self.library.tqex_grouped_aggregate_state_active_group_count(state), 3
+            )
+            self.assertEqual(
+                self.library.tqex_grouped_aggregate_state_allocated_group_capacity(state), 4
+            )
+
+            groups = (ctypes.c_int64 * 2)(3, 15)
+            status, error = self.update_state(state, -1, groups, None, 2)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(
+                self.library.tqex_grouped_aggregate_state_active_group_count(state), 16
+            )
+            self.assertEqual(
+                self.library.tqex_grouped_aggregate_state_allocated_group_capacity(state), 16
+            )
+            group31 = (ctypes.c_int64 * 1)(31)
+            status, error = self.update_state(state, -1, group31, None, 1)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(
+                self.library.tqex_grouped_aggregate_state_active_group_count(state), 32
+            )
+            self.assertEqual(
+                self.library.tqex_grouped_aggregate_state_allocated_group_capacity(state), 32
+            )
+
+            group32 = (ctypes.c_int64 * 1)(32)
+            status, error = self.update_state(state, -1, group32, None, 1)
+            self.assertNotEqual(status, 0)
+            self.assertIn("maximum", error)
+            status, error = self.reserve_state(state, 33)
+            self.assertNotEqual(status, 0)
+            self.assertIn("maximum", error)
+            status, error = self.reserve_state(state, 31)
+            self.assertNotEqual(status, 0)
+            self.assertIn("cannot shrink", error)
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+        status, invalid_state, error = self.create_bounded_state(
+            specs, initial_capacity=33, max_groups=32
+        )
+        self.assertNotEqual(status, 0)
+        self.assertFalse(invalid_state.value)
+        self.assertIn("maximum", error)
+
+    def test_bounded_state_max_one_million_allocates_only_active_geometric_prefix(self):
+        specs = [
+            GroupedAggregateSpec(1, 2, -1),
+            GroupedAggregateSpec(6, 2, 0),
+        ]
+        status, state, error = self.create_bounded_state(
+            specs, initial_capacity=0, max_groups=1_000_000
+        )
+        self.assertEqual(status, 0, error)
+        try:
+            status, error = self.reserve_state(state, 10_000)
+            self.assertEqual(status, 0, error)
+            capacity = self.library.tqex_grouped_aggregate_state_allocated_group_capacity(
+                state
+            )
+            self.assertGreaterEqual(capacity, 10_000)
+            self.assertLessEqual(capacity, 16_384)
+            self.assertLess(capacity, 1_000_000)
+            self.assertEqual(
+                self.library.tqex_grouped_aggregate_state_active_group_count(state),
+                10_000,
+            )
+            group = (ctypes.c_int64 * 1)(9_999)
+            value = (ctypes.c_int64 * 1)(17)
+            status, error = self.update_state(state, -1, group, None, 1)
+            self.assertEqual(status, 0, error)
+            status, error = self.update_state(state, 0, group, value, 1)
+            self.assertEqual(status, 0, error)
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+        source = SOURCE_FILE.read_text(encoding="utf-8")
+        bounded_create = source[
+            source.index("tqex_grouped_aggregate_state_create_bounded") :
+            source.index("tqex_grouped_aggregate_state_reserve")
+        ]
+        self.assertIn("initial_group_capacity", bounded_create)
+        self.assertNotIn("MakeSpecState(specs[index], max_group_count", source)
+        self.assertIn("GrowSpecState", source)
+        filtered_export = source[
+            source.index(
+                "tqex_grouped_aggregate_state_select_filtered_topn_group_ids"
+            ) :
+            source.index("tqex_grouped_aggregate_state_finalize_selected")
+        ]
+        self.assertEqual(filtered_export.count(".to(at::kCPU)"), 1)
+        self.assertIn("selected.to(at::kCPU)", filtered_export)
+
+    def test_bounded_growth_preserves_all_aggregate_state_kinds(self):
+        specs = [
+            GroupedAggregateSpec(1, 2, -1),
+            GroupedAggregateSpec(2, 2, 0),
+            GroupedAggregateSpec(3, 2, 0),
+            GroupedAggregateSpec(4, 2, 0),
+            GroupedAggregateSpec(5, 2, 0),
+            GroupedAggregateSpec(6, 2, 0),
+            GroupedAggregateSpec(7, 2, 0),
+        ]
+        status, state, error = self.create_bounded_state(
+            specs, initial_capacity=1, max_groups=16
+        )
+        self.assertEqual(status, 0, error)
+        try:
+            first_groups = (ctypes.c_int64 * 2)(0, 0)
+            first_values = (ctypes.c_int64 * 2)(10, 10)
+            self.assertEqual(
+                self.update_state(state, -1, first_groups, None, 2)[0], 0
+            )
+            self.assertEqual(
+                self.update_state(state, 0, first_groups, first_values, 2)[0], 0
+            )
+            status, error = self.reserve_state(state, 8)
+            self.assertEqual(status, 0, error)
+            second_groups = (ctypes.c_int64 * 2)(7, 7)
+            second_values = (ctypes.c_int64 * 2)(20, 21)
+            self.assertEqual(
+                self.update_state(state, -1, second_groups, None, 2)[0], 0
+            )
+            self.assertEqual(
+                self.update_state(state, 0, second_groups, second_values, 2)[0], 0
+            )
+            status, results, error = self.finalize_selected(
+                state, [0, 7], len(specs)
+            )
+            self.assertEqual(status, 0, error)
+            by_key = {
+                (item.spec_index, item.group_index): item for item in results
+            }
+            self.assertEqual(by_key[(0, 0)].int64_value, 2)
+            self.assertEqual(by_key[(0, 7)].int64_value, 2)
+            self.assertEqual(by_key[(1, 0)].int64_value, 2)
+            self.assertEqual(decode_int128(by_key[(2, 0)]), 20)
+            self.assertEqual(decode_int128(by_key[(2, 7)]), 41)
+            self.assertEqual(by_key[(3, 0)].int64_value, 10)
+            self.assertEqual(by_key[(3, 7)].int64_value, 20)
+            self.assertEqual(by_key[(4, 7)].int64_value, 21)
+            self.assertAlmostEqual(by_key[(5, 0)].double_value, 10.0)
+            self.assertAlmostEqual(by_key[(5, 7)].double_value, 20.5)
+            self.assertEqual(by_key[(6, 0)].int64_value, 1)
+            self.assertEqual(by_key[(6, 7)].int64_value, 2)
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_distinct_count_cache_is_invalidated_after_reserve_growth(self):
+        specs = [GroupedAggregateSpec(7, 2, 0)]
+        status, state, error = self.create_bounded_state(
+            specs, initial_capacity=2, max_groups=16
+        )
+        self.assertEqual(status, 0, error)
+        try:
+            first_groups = (ctypes.c_int64 * 2)(0, 0)
+            first_values = (ctypes.c_int64 * 2)(1, 2)
+            self.assertEqual(
+                self.update_state(state, 0, first_groups, first_values, 2)[0], 0
+            )
+            status, selected, error = self.select_topn(
+                state, GroupedTopNSpec(0, 1, 0, 1, 1, 0)
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [0])
+
+            status, error = self.reserve_state(state, 8)
+            self.assertEqual(status, 0, error)
+            second_groups = (ctypes.c_int64 * 3)(7, 7, 7)
+            second_values = (ctypes.c_int64 * 3)(3, 4, 4)
+            self.assertEqual(
+                self.update_state(state, 0, second_groups, second_values, 3)[0], 0
+            )
+            status, selected, error = self.select_topn(
+                state, GroupedTopNSpec(0, 1, 0, 8, 2, 0)
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [0, 7])
+            status, finalized, error = self.finalize_selected(state, selected, 1)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(
+                [item.int64_value for item in finalized], [2, 2]
+            )
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_filtered_topn_having_count_boundary_100000_100001(self):
+        specs = [
+            GroupedAggregateSpec(1, 2, -1),
+            GroupedAggregateSpec(6, 2, 0),
+        ]
+        status, state, error = self.create_bounded_state(
+            specs, initial_capacity=0, max_groups=4
+        )
+        self.assertEqual(status, 0, error)
+        try:
+            counts = (100_000, 100_001)
+            groups_list = [0] * counts[0] + [1] * counts[1]
+            values_list = [10] * counts[0] + [20] * counts[1]
+            groups = (ctypes.c_int64 * len(groups_list))(*groups_list)
+            values = (ctypes.c_int64 * len(values_list))(*values_list)
+            status, error = self.update_state(
+                state, -1, groups, None, len(groups_list)
+            )
+            self.assertEqual(status, 0, error)
+            status, error = self.update_state(
+                state, 0, groups, values, len(groups_list)
+            )
+            self.assertEqual(status, 0, error)
+
+            spec = GroupedFilteredTopNSpec(0, 1, 1, 0, 100_000, 2, 10, 0)
+            status, selected, error = self.select_filtered_topn(state, spec)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [1])
+            status, finalized, error = self.finalize_selected(
+                state, selected, len(specs)
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(
+                [item.group_index for item in finalized], [1, 1]
+            )
+
+            spec.having_count_greater_than = 99_999
+            spec.descending = 0
+            status, selected, error = self.select_filtered_topn(state, spec)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [0, 1])
+            spec.having_count_greater_than = 100_001
+            status, selected, error = self.select_filtered_topn(state, spec)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [])
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_filtered_topn_avg_order_ties_nulls_offset_and_capacity(self):
+        specs = [
+            GroupedAggregateSpec(1, 2, -1),
+            GroupedAggregateSpec(6, 2, 0),
+        ]
+        status, state, error = self.create_bounded_state(
+            specs, initial_capacity=1, max_groups=8
+        )
+        self.assertEqual(status, 0, error)
+        try:
+            groups_list = [0, 0, 0, 1, 1, 2, 2, 3, 4, 5]
+            values_list = [10, 20, 30, 15, 15, 10, 20, 999, 5, 20]
+            validity_list = [1, 1, 1, 1, 1, 1, 1, 0, 1, 1]
+            groups = (ctypes.c_int64 * len(groups_list))(*groups_list)
+            values = (ctypes.c_int64 * len(values_list))(*values_list)
+            validity = (ctypes.c_uint8 * len(validity_list))(*validity_list)
+            status, error = self.update_state(
+                state, -1, groups, None, len(groups_list)
+            )
+            self.assertEqual(status, 0, error)
+            status, error = self.update_state(
+                state, 0, groups, values, len(groups_list), validity
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(
+                self.library.tqex_grouped_aggregate_state_active_group_count(state), 6
+            )
+
+            ascending = GroupedFilteredTopNSpec(0, 1, 0, 0, 0, 6, 6, 0)
+            status, selected, error = self.select_filtered_topn(state, ascending)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [4, 1, 2, 0, 5, 3])
+            descending_null_first = GroupedFilteredTopNSpec(
+                0, 1, 1, 1, 0, 6, 6, 0
+            )
+            status, selected, error = self.select_filtered_topn(
+                state, descending_null_first
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [3, 0, 5, 1, 2, 4])
+            ascending.limit = 3
+            ascending.offset = 2
+            status, selected, error = self.select_filtered_topn(state, ascending)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [2, 0, 5])
+            status, _, error = self.select_filtered_topn(
+                state, ascending, capacity=2
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("capacity", error)
+
+            ascending.having_count_greater_than = 3
+            ascending.limit = 10
+            ascending.offset = 0
+            status, selected, error = self.select_filtered_topn(state, ascending)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [])
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_filtered_topn_avg_order_guards_negative_and_inexact_sums(self):
+        specs = [
+            GroupedAggregateSpec(1, 2, -1),
+            GroupedAggregateSpec(6, 2, 0),
+        ]
+
+        status, negative_state, error = self.create_bounded_state(
+            specs, initial_capacity=0, max_groups=2
+        )
+        self.assertEqual(status, 0, error)
+        try:
+            groups = (ctypes.c_int64 * 1)(0)
+            values = (ctypes.c_int64 * 1)(-1)
+            self.assertEqual(
+                self.update_state(negative_state, -1, groups, None, 1)[0], 0
+            )
+            self.assertEqual(
+                self.update_state(negative_state, 0, groups, values, 1)[0], 0
+            )
+            spec = GroupedFilteredTopNSpec(0, 1, 0, 0, 0, 1, 1, 0)
+            status, _, error = self.select_filtered_topn(negative_state, spec)
+            self.assertNotEqual(status, 0)
+            self.assertIn("nonnegative", error)
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(negative_state)
+
+        status, exact_state, error = self.create_bounded_state(
+            specs, initial_capacity=0, max_groups=2
+        )
+        self.assertEqual(status, 0, error)
+        try:
+            groups = (ctypes.c_int64 * 1)(0)
+            exact_value = (ctypes.c_int64 * 1)(1 << 53)
+            self.assertEqual(
+                self.update_state(exact_state, -1, groups, None, 1)[0], 0
+            )
+            self.assertEqual(
+                self.update_state(exact_state, 0, groups, exact_value, 1)[0], 0
+            )
+            spec = GroupedFilteredTopNSpec(0, 1, 0, 0, 0, 1, 1, 0)
+            status, selected, error = self.select_filtered_topn(exact_state, spec)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [0])
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(exact_state)
+
+        status, overflow_state, error = self.create_bounded_state(
+            specs, initial_capacity=0, max_groups=2
+        )
+        self.assertEqual(status, 0, error)
+        try:
+            groups = (ctypes.c_int64 * 1)(0)
+            inexact_value = (ctypes.c_int64 * 1)((1 << 53) + 1)
+            self.assertEqual(
+                self.update_state(overflow_state, -1, groups, None, 1)[0], 0
+            )
+            self.assertEqual(
+                self.update_state(overflow_state, 0, groups, inexact_value, 1)[0], 0
+            )
+            spec = GroupedFilteredTopNSpec(0, 1, 0, 0, 0, 1, 1, 0)
+            status, _, error = self.select_filtered_topn(overflow_state, spec)
+            self.assertNotEqual(status, 0)
+            self.assertIn("2^53", error)
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(overflow_state)
+
+    def test_filtered_topn_validates_shape_active_range_and_window(self):
+        specs = [
+            GroupedAggregateSpec(1, 2, -1),
+            GroupedAggregateSpec(6, 2, 0),
+        ]
+        status, state, error = self.create_bounded_state(
+            specs, initial_capacity=0, max_groups=4
+        )
+        self.assertEqual(status, 0, error)
+        try:
+            group = (ctypes.c_int64 * 1)(0)
+            value = (ctypes.c_int64 * 1)(1)
+            self.assertEqual(self.update_state(state, -1, group, None, 1)[0], 0)
+            self.assertEqual(self.update_state(state, 0, group, value, 1)[0], 0)
+            valid = GroupedFilteredTopNSpec(0, 1, 0, 0, 0, 1, 1, 0)
+            malformed = (
+                (GroupedFilteredTopNSpec(9, 1, 0, 0, 0, 1, 1, 0), "index"),
+                (GroupedFilteredTopNSpec(1, 1, 0, 0, 0, 1, 1, 0), "COUNT_STAR"),
+                (GroupedFilteredTopNSpec(0, 0, 0, 0, 0, 1, 1, 0), "AVG"),
+                (GroupedFilteredTopNSpec(0, 1, 2, 0, 0, 1, 1, 0), "boolean"),
+                (GroupedFilteredTopNSpec(0, 1, 0, 0, 0, 2, 1, 0), "active_group_count"),
+                (GroupedFilteredTopNSpec(0, 1, 0, 0, 0, 1, -1, 0), "non-negative"),
+                (
+                    GroupedFilteredTopNSpec(
+                        0, 1, 0, 0, 0, 1, (1 << 63) - 1, 1
+                    ),
+                    "limit plus offset",
+                ),
+            )
+            for spec, fragment in malformed:
+                with self.subTest(fragment=fragment):
+                    status, _, error = self.select_filtered_topn(
+                        state,
+                        spec,
+                        capacity=1 if fragment == "limit plus offset" else None,
+                    )
+                    self.assertNotEqual(status, 0)
+                    self.assertIn(fragment, error)
+            valid.offset = 100
+            status, selected, error = self.select_filtered_topn(state, valid)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [])
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_resident_batch_selection_and_validity(self):
+        specs = [
+            GroupedAggregateSpec(1, 2, -1),
+            GroupedAggregateSpec(2, 2, 0),
+            GroupedAggregateSpec(3, 2, 0),
+            GroupedAggregateSpec(6, 2, 0),
+        ]
+        status, state, error = self.create_state(specs, group_count=2)
+        self.assertEqual(status, 0, error)
+        batch = ctypes.c_void_p()
+        filter_state = ctypes.c_void_p()
+        try:
+            status, batch, error = self.create_batch(5)
+            self.assertEqual(status, 0, error)
+            group_values = (ctypes.c_int64 * 5)(0, 0, 1, 1, 1)
+            data_values = (ctypes.c_int64 * 5)(10, 20, 30, 40, 50)
+            data_validity = (ctypes.c_uint8 * 5)(1, 1, 1, 1, 0)
+            status, group_slot, error = self.add_batch_column(batch, group_values, 2)
+            self.assertEqual(status, 0, error)
+            status, data_slot, error = self.add_batch_column(batch, data_values, 2, validity=data_validity)
+            self.assertEqual(status, 0, error)
+
+            group_filter = ctypes.c_int64(1)
+            clauses = [
+                FilterClause(
+                    1,
+                    0,
+                    FILTER_COMPARE_EQ,
+                    2,
+                    ctypes.cast(ctypes.pointer(group_filter), ctypes.c_void_p),
+                    None,
+                    0,
+                    -1,
+                    -1,
+                )
+            ]
+            status, filter_state, error = self.create_filter_state(clauses)
+            self.assertEqual(status, 0, error)
+            status, error = self.evaluate_batch_selection(filter_state, batch, [group_slot])
+            self.assertEqual(status, 0, error)
+
+            err = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_grouped_aggregate_state_update_batch(
+                state, -1, batch, group_slot, -1, err, len(err)
+            )
+            self.assertEqual(status, 0)
+            err = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_grouped_aggregate_state_update_batch(
+                state, 0, batch, group_slot, data_slot, err, len(err)
+            )
+            self.assertEqual(status, 0)
+
+            status, results, error = self.finalize_state(state, len(specs) * 2)
+            self.assertEqual(status, 0, error)
+            by_key = {(result.spec_index, result.group_index): result for result in results}
+            self.assertEqual(by_key[(0, 0)].int64_value, 0)
+            self.assertEqual(by_key[(0, 1)].int64_value, 3)
+            self.assertEqual(by_key[(1, 0)].int64_value, 0)
+            self.assertEqual(by_key[(1, 1)].int64_value, 2)
+            self.assertEqual(decode_int128(by_key[(2, 1)]), 70)
+            self.assertAlmostEqual(by_key[(3, 1)].double_value, 35.0)
+        finally:
+            if filter_state:
+                self.batch_library.tqex_filter_state_destroy(filter_state)
+            if batch:
+                self.batch_library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_streaming_multiple_specs_and_empty_groups(self):
+        specs = [
+            GroupedAggregateSpec(1, 1, -1),  # COUNT_STAR
+            GroupedAggregateSpec(2, 1, 0),   # COUNT_VALUE int32
+            GroupedAggregateSpec(3, 1, 0),   # SUM int32 -> int128
+            GroupedAggregateSpec(4, 1, 0),   # MIN int32
+            GroupedAggregateSpec(5, 1, 0),   # MAX int32
+            GroupedAggregateSpec(6, 1, 0),   # AVG int32
+            GroupedAggregateSpec(3, 2, 1),   # SUM int64 -> int128
+            GroupedAggregateSpec(6, 4, 2),   # AVG float64
+        ]
+        status, state, error = self.create_state(specs, group_count=4)
+        self.assertEqual(status, 0, error)
+        try:
+            group_ids = (ctypes.c_int64 * 6)(0, 2, 0, 2, 0, 2)
+            status, error = self.update_state(state, -1, group_ids, None, 6)
+            self.assertEqual(status, 0, error)
+            int_values = (ctypes.c_int32 * 6)(1, 2, 3, 4, -5, 6)
+            int_validity = (ctypes.c_uint8 * 6)(1, 0, 1, 1, 1, 1)
+            status, error = self.update_state(state, 0, group_ids, int_values, 6, int_validity)
+            self.assertEqual(status, 0, error)
+
+            int64_values = (ctypes.c_int64 * 4)(2**40, -(2**39), 7, 13)
+            int64_validity = (ctypes.c_uint8 * 4)(1, 0, 1, 1)
+            status, error = self.update_state(state, 1, group_ids, int64_values, 4, int64_validity)
+            self.assertEqual(status, 0, error)
+
+            float_values = (ctypes.c_double * 3)(1.5, 2.5, 4.5)
+            float_groups = (ctypes.c_int64 * 3)(0, 2, 2)
+            status, error = self.update_state(state, 2, float_groups, float_values, 3)
+            self.assertEqual(status, 0, error)
+
+            status, results, error = self.finalize_state(state, len(specs) * 4)
+            self.assertEqual(status, 0, error)
+
+            by_key = {(result.spec_index, result.group_index): result for result in results}
+            self.assertEqual(by_key[(0, 0)].int64_value, 3)
+            self.assertEqual(by_key[(0, 1)].int64_value, 0)
+            self.assertEqual(by_key[(0, 2)].int64_value, 3)
+            self.assertEqual(by_key[(0, 3)].int64_value, 0)
+
+            self.assertEqual(by_key[(1, 0)].int64_value, 3)
+            self.assertEqual(by_key[(1, 2)].int64_value, 2)
+
+            self.assertEqual(by_key[(2, 0)].value_kind, 3)
+            self.assertEqual(decode_int128(by_key[(2, 0)]), -1)
+            self.assertEqual(by_key[(2, 2)].value_kind, 3)
+            self.assertEqual(decode_int128(by_key[(2, 2)]), 10)
+            self.assertEqual(by_key[(2, 1)].is_null, 1)
+            self.assertEqual(by_key[(2, 3)].is_null, 1)
+
+            self.assertEqual(by_key[(3, 0)].int64_value, -5)
+            self.assertEqual(by_key[(3, 2)].int64_value, 4)
+            self.assertEqual(by_key[(4, 0)].int64_value, 3)
+            self.assertEqual(by_key[(4, 2)].int64_value, 6)
+            self.assertAlmostEqual(by_key[(5, 0)].double_value, -1.0 / 3.0)
+            self.assertAlmostEqual(by_key[(5, 2)].double_value, 5.0)
+
+            self.assertEqual(by_key[(6, 0)].value_kind, 3)
+            self.assertEqual(decode_int128(by_key[(6, 0)]), 2**40 + 7)
+            self.assertEqual(decode_int128(by_key[(6, 2)]), 13)
+            self.assertTrue(by_key[(6, 1)].is_null)
+            self.assertTrue(by_key[(6, 3)].is_null)
+
+            self.assertAlmostEqual(by_key[(7, 0)].double_value, 1.5)
+            self.assertAlmostEqual(by_key[(7, 2)].double_value, 3.5)
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_finalize_accepts_a_dense_active_group_prefix(self):
+        specs = [
+            GroupedAggregateSpec(1, 2, -1),  # COUNT_STAR
+            GroupedAggregateSpec(3, 1, 0),   # SUM int32
+        ]
+        status, state, error = self.create_state(specs, group_count=4)
+        self.assertEqual(status, 0, error)
+        try:
+            groups = (ctypes.c_int64 * 3)(0, 1, 1)
+            status, error = self.update_state(state, -1, groups, None, 3)
+            self.assertEqual(status, 0, error)
+            values = (ctypes.c_int32 * 3)(5, 7, 11)
+            status, error = self.update_state(state, 0, groups, values, 3)
+            self.assertEqual(status, 0, error)
+
+            status, results, error = self.finalize_state(state, len(specs) * 2)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(len(results), 4)
+            by_key = {(result.spec_index, result.group_index): result for result in results}
+            self.assertEqual(by_key[(0, 0)].int64_value, 1)
+            self.assertEqual(by_key[(0, 1)].int64_value, 2)
+            self.assertEqual(decode_int128(by_key[(1, 0)]), 5)
+            self.assertEqual(decode_int128(by_key[(1, 1)]), 18)
+            self.assertNotIn((0, 2), by_key)
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_count_distinct_exact_across_morsels_and_empty_groups(self):
+        specs = [
+            GroupedAggregateSpec(7, 2, 0),  # COUNT_DISTINCT int64
+            GroupedAggregateSpec(7, 1, 1),  # COUNT_DISTINCT int32
+        ]
+        status, state, error = self.create_state(specs, group_count=4)
+        self.assertEqual(status, 0, error)
+        batch = ctypes.c_void_p()
+        try:
+            status, batch, error = self.create_batch(6)
+            self.assertEqual(status, 0, error)
+            group_values = (ctypes.c_int64 * 6)(0, 0, 1, 1, 2, 2)
+            int64_values = (ctypes.c_int64 * 6)(10, 10, 20, 21, 30, 30)
+            int32_values = (ctypes.c_int32 * 6)(5, 5, 6, 7, 8, 9)
+            status, group_slot, error = self.add_batch_column(batch, group_values, 2)
+            self.assertEqual(status, 0, error)
+            status, int64_slot, error = self.add_batch_column(batch, int64_values, 2)
+            self.assertEqual(status, 0, error)
+            status, int32_slot, error = self.add_batch_column(batch, int32_values, 1)
+            self.assertEqual(status, 0, error)
+
+            err = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_grouped_aggregate_state_update_batch(
+                state, 0, batch, group_slot, int64_slot, err, len(err)
+            )
+            self.assertEqual(status, 0, err.value.decode("utf-8", errors="replace"))
+            err = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_grouped_aggregate_state_update_batch(
+                state, 1, batch, group_slot, int32_slot, err, len(err)
+            )
+            self.assertEqual(status, 0, err.value.decode("utf-8", errors="replace"))
+
+            status, second_batch, error = self.create_batch(5)
+            self.assertEqual(status, 0, error)
+            try:
+                second_groups = (ctypes.c_int64 * 5)(0, 1, 1, 2, 2)
+                second_int64 = (ctypes.c_int64 * 5)(10, 22, 20, 30, 31)
+                second_int32 = (ctypes.c_int32 * 5)(5, 6, 6, 8, 10)
+                status, second_group_slot, error = self.add_batch_column(second_batch, second_groups, 2)
+                self.assertEqual(status, 0, error)
+                status, second_int64_slot, error = self.add_batch_column(second_batch, second_int64, 2)
+                self.assertEqual(status, 0, error)
+                status, second_int32_slot, error = self.add_batch_column(second_batch, second_int32, 1)
+                self.assertEqual(status, 0, error)
+
+                err = ctypes.create_string_buffer(ERROR_CAPACITY)
+                status = self.library.tqex_grouped_aggregate_state_update_batch(
+                    state, 0, second_batch, second_group_slot, second_int64_slot, err, len(err)
+                )
+                self.assertEqual(status, 0, err.value.decode("utf-8", errors="replace"))
+                err = ctypes.create_string_buffer(ERROR_CAPACITY)
+                status = self.library.tqex_grouped_aggregate_state_update_batch(
+                    state, 1, second_batch, second_group_slot, second_int32_slot, err, len(err)
+                )
+                self.assertEqual(status, 0, err.value.decode("utf-8", errors="replace"))
+
+                status, results, error = self.finalize_state(state, len(specs) * 4)
+                self.assertEqual(status, 0, error)
+                by_key = {(result.spec_index, result.group_index): result for result in results}
+                self.assertEqual(by_key[(0, 0)].int64_value, 1)
+                self.assertEqual(by_key[(0, 1)].int64_value, 3)
+                self.assertEqual(by_key[(0, 2)].int64_value, 2)
+                self.assertEqual(by_key[(0, 3)].int64_value, 0)
+                self.assertEqual(by_key[(1, 0)].int64_value, 1)
+                self.assertEqual(by_key[(1, 1)].int64_value, 2)
+                self.assertEqual(by_key[(1, 2)].int64_value, 3)
+                self.assertEqual(by_key[(1, 3)].int64_value, 0)
+            finally:
+                self.batch_library.tqex_batch_destroy(second_batch)
+        finally:
+            if batch:
+                self.batch_library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_count_distinct_lsm_many_morsels_extremes_and_repeated_pairs(self):
+        specs = [
+            GroupedAggregateSpec(7, 2, 0),
+            GroupedAggregateSpec(7, 1, 1),
+        ]
+        status, state, error = self.create_state(specs, group_count=5)
+        self.assertEqual(status, 0, error)
+        expected_int64 = [set() for _ in range(5)]
+        expected_int32 = [set() for _ in range(5)]
+        try:
+            for morsel in range(31):
+                group_values = [0, 0, 0, 1, 1, 2, 2, 3]
+                int64_values = [
+                    -(1 << 63),
+                    (1 << 63) - 1,
+                    -(1 << 63),
+                    morsel % 5,
+                    -morsel,
+                    42,
+                    42,
+                    (1 << 63) - 1 - morsel,
+                ]
+                int32_values = [
+                    -(1 << 31),
+                    (1 << 31) - 1,
+                    -(1 << 31),
+                    morsel % 3,
+                    -morsel,
+                    17,
+                    17,
+                    (1 << 31) - 1 - morsel,
+                ]
+                for group_id, value in zip(group_values, int64_values):
+                    expected_int64[group_id].add(value)
+                for group_id, value in zip(group_values, int32_values):
+                    expected_int32[group_id].add(value)
+
+                groups = (ctypes.c_int64 * len(group_values))(*group_values)
+                values64 = (ctypes.c_int64 * len(int64_values))(*int64_values)
+                values32 = (ctypes.c_int32 * len(int32_values))(*int32_values)
+                self.assertEqual(
+                    self.update_state(
+                        state, 0, groups, values64, len(group_values)
+                    )[0],
+                    0,
+                )
+                self.assertEqual(
+                    self.update_state(
+                        state, 1, groups, values32, len(group_values)
+                    )[0],
+                    0,
+                )
+
+            status, results, error = self.finalize_state(state, len(specs) * 5)
+            self.assertEqual(status, 0, error)
+            by_key = {
+                (item.spec_index, item.group_index): item.int64_value
+                for item in results
+            }
+            for group_id in range(5):
+                self.assertEqual(
+                    by_key[(0, group_id)], len(expected_int64[group_id])
+                )
+                self.assertEqual(
+                    by_key[(1, group_id)], len(expected_int32[group_id])
+                )
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_count_distinct_lsm_cache_update_then_growth_is_exact(self):
+        specs = [GroupedAggregateSpec(7, 2, 0)]
+        status, state, error = self.create_bounded_state(
+            specs, initial_capacity=2, max_groups=32
+        )
+        self.assertEqual(status, 0, error)
+        try:
+            first_groups = (ctypes.c_int64 * 3)(0, 0, 0)
+            first_values = (ctypes.c_int64 * 3)(-(1 << 63), 7, 7)
+            self.assertEqual(
+                self.update_state(state, 0, first_groups, first_values, 3)[0], 0
+            )
+
+            # Build the lazy resident count cache before another update.
+            status, selected, error = self.select_topn(
+                state, GroupedTopNSpec(0, 1, 0, 1, 1, 0)
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [0])
+
+            second_groups = (ctypes.c_int64 * 4)(0, 0, 1, 1)
+            second_values = (ctypes.c_int64 * 4)(7, 8, 11, 11)
+            self.assertEqual(
+                self.update_state(state, 0, second_groups, second_values, 4)[0],
+                0,
+            )
+            status, error = self.reserve_state(state, 16)
+            self.assertEqual(status, 0, error)
+            grown_groups = (ctypes.c_int64 * 3)(15, 15, 15)
+            grown_values = (ctypes.c_int64 * 3)(
+                (1 << 63) - 1,
+                (1 << 63) - 1,
+                -1,
+            )
+            self.assertEqual(
+                self.update_state(state, 0, grown_groups, grown_values, 3)[0],
+                0,
+            )
+
+            status, results, error = self.finalize_selected(
+                state, [0, 1, 15], len(specs)
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(
+                [item.int64_value for item in results], [3, 1, 2]
+            )
+            # A second materialization must reuse the exact resident cache.
+            status, repeated, error = self.finalize_selected(
+                state, [0, 1, 15], len(specs)
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(
+                [item.int64_value for item in repeated], [3, 1, 2]
+            )
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_count_distinct_lsm_one_million_rows_100k_distinct(self):
+        specs = [GroupedAggregateSpec(7, 2, 0)]
+        status, state, error = self.create_state(specs, group_count=1)
+        self.assertEqual(status, 0, error)
+        distinct_count = 100_000
+        morsel_count = 10
+        groups = (ctypes.c_int64 * distinct_count)()
+        value_storage = array("q", range(distinct_count))
+        self.assertEqual(value_storage.itemsize, ctypes.sizeof(ctypes.c_int64))
+        values = (ctypes.c_int64 * distinct_count).from_buffer(value_storage)
+        old_thread_count = torch.get_num_threads()
+        torch.set_num_threads(min(old_thread_count, 8))
+        try:
+            for _ in range(morsel_count):
+                status, error = self.update_state(
+                    state, 0, groups, values, distinct_count
+                )
+                self.assertEqual(status, 0, error)
+            status, results, error = self.finalize_state(state, 1)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(results[0].int64_value, distinct_count)
+        finally:
+            torch.set_num_threads(old_thread_count)
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_count_distinct_update_path_uses_binary_carry_lsm(self):
+        source = SOURCE_FILE.read_text(encoding="utf-8")
+        self.assertNotIn("MergeDistinctPairs(", source)
+        self.assertNotIn("distinct_groups", source)
+        self.assertNotIn("distinct_values", source)
+        self.assertIn("std::vector<DistinctPairRun> distinct_levels", source)
+
+        update_lsm = source[
+            source.index("void AddDistinctPairRun") :
+            source.index("at::Tensor CountDistinctByGroup")
+        ]
+        self.assertIn("auto next_levels = spec_state.distinct_levels", update_lsm)
+        self.assertIn(
+            "MergeDistinctPairRuns(next_levels[level], carry)", update_lsm
+        )
+        self.assertNotIn("at::cat(spec_state.distinct_levels", update_lsm)
+        self.assertNotIn(".to(at::kCPU)", update_lsm)
+        self.assertNotIn(".item<", update_lsm)
+
+        materialize = source[
+            source.index("at::Tensor CountDistinctByGroup") :
+            source.index("void ValidateSpec")
+        ]
+        self.assertIn("at::cat(groups_by_level, 0)", materialize)
+        self.assertIn("spec_state.distinct_counts =", materialize)
+        self.assertNotIn(".to(at::kCPU)", materialize)
+        self.assertNotIn(".item<", materialize)
+
+    def test_count_distinct_respects_selection_and_nulls(self):
+        specs = [
+            GroupedAggregateSpec(7, 2, 0),
+            GroupedAggregateSpec(7, 1, 1),
+        ]
+        status, state, error = self.create_state(specs, group_count=3)
+        self.assertEqual(status, 0, error)
+        batch = ctypes.c_void_p()
+        filter_state = ctypes.c_void_p()
+        try:
+            status, batch, error = self.create_batch(4)
+            self.assertEqual(status, 0, error)
+            groups = (ctypes.c_int64 * 4)(0, 0, 1, 1)
+            int64_values = (ctypes.c_int64 * 4)(10, 11, 12, 13)
+            int64_validity = (ctypes.c_uint8 * 4)(1, 0, 1, 1)
+            int32_values = (ctypes.c_int32 * 4)(5, 6, 7, 8)
+            int32_validity = (ctypes.c_uint8 * 4)(1, 1, 1, 0)
+            status, group_slot, error = self.add_batch_column(batch, groups, 2)
+            self.assertEqual(status, 0, error)
+            status, int64_slot, error = self.add_batch_column(batch, int64_values, 2, validity=int64_validity)
+            self.assertEqual(status, 0, error)
+            status, int32_slot, error = self.add_batch_column(batch, int32_values, 1, validity=int32_validity)
+            self.assertEqual(status, 0, error)
+
+            group_filter = ctypes.c_int64(0)
+            clauses = [
+                FilterClause(
+                    1,
+                    0,
+                    FILTER_COMPARE_EQ,
+                    2,
+                    ctypes.cast(ctypes.pointer(group_filter), ctypes.c_void_p),
+                    None,
+                    0,
+                    -1,
+                    -1,
+                )
+            ]
+            status, filter_state, error = self.create_filter_state(clauses)
+            self.assertEqual(status, 0, error)
+            status, error = self.evaluate_batch_selection(filter_state, batch, [group_slot])
+            self.assertEqual(status, 0, error)
+
+            err = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_grouped_aggregate_state_update_batch(
+                state, 0, batch, group_slot, int64_slot, err, len(err)
+            )
+            self.assertEqual(status, 0, err.value.decode("utf-8", errors="replace"))
+            err = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_grouped_aggregate_state_update_batch(
+                state, 1, batch, group_slot, int32_slot, err, len(err)
+            )
+            self.assertEqual(status, 0, err.value.decode("utf-8", errors="replace"))
+
+            status, results, error = self.finalize_state(state, len(specs) * 3)
+            self.assertEqual(status, 0, error)
+            by_key = {(result.spec_index, result.group_index): result for result in results}
+            self.assertEqual(by_key[(0, 0)].int64_value, 1)
+            self.assertEqual(by_key[(0, 1)].int64_value, 0)
+            self.assertEqual(by_key[(0, 2)].int64_value, 0)
+            self.assertEqual(by_key[(1, 0)].int64_value, 2)
+            self.assertEqual(by_key[(1, 1)].int64_value, 0)
+            self.assertEqual(by_key[(1, 2)].int64_value, 0)
+        finally:
+            if filter_state:
+                self.batch_library.tqex_filter_state_destroy(filter_state)
+            if batch:
+                self.batch_library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_resident_topn_and_selected_finalize_match_full_finalize_for_all_kinds(self):
+        specs = [
+            GroupedAggregateSpec(1, 2, -1),
+            GroupedAggregateSpec(2, 2, 0),
+            GroupedAggregateSpec(3, 2, 0),
+            GroupedAggregateSpec(4, 2, 0),
+            GroupedAggregateSpec(5, 2, 0),
+            GroupedAggregateSpec(6, 2, 0),
+            GroupedAggregateSpec(7, 2, 0),
+        ]
+        status, state, error = self.create_state(specs, group_count=6)
+        self.assertEqual(status, 0, error)
+        try:
+            groups = (ctypes.c_int64 * 14)(0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 3, 4)
+            values = (ctypes.c_int64 * 14)(10, 10, 11, 12, 13, 20, 20, 21, 22, 30, 31, 31, 40, 50)
+            validity = (ctypes.c_uint8 * 14)(1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0)
+            status, error = self.update_state(state, -1, groups, None, 14)
+            self.assertEqual(status, 0, error)
+            status, error = self.update_state(state, 0, groups, values, 14, validity)
+            self.assertEqual(status, 0, error)
+
+            status, full, error = self.finalize_state(state, len(specs) * 6)
+            self.assertEqual(status, 0, error)
+            topn = GroupedTopNSpec(0, 1, 0, 6, 3, 1)
+            status, selected_ids, error = self.select_topn(state, topn)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected_ids, [1, 2, 3])
+            status, selected, error = self.finalize_selected(
+                state, selected_ids, len(specs)
+            )
+            self.assertEqual(status, 0, error)
+
+            full_by_key = {(item.spec_index, item.group_index): item for item in full}
+            self.assertEqual(len(selected), len(specs) * len(selected_ids))
+            for spec_index in range(len(specs)):
+                for output_index, group_id in enumerate(selected_ids):
+                    actual = selected[spec_index * len(selected_ids) + output_index]
+                    expected = full_by_key[(spec_index, group_id)]
+                    self.assertEqual(actual.spec_index, spec_index)
+                    self.assertEqual(actual.group_index, group_id)
+                    self.assertEqual(actual.is_null, expected.is_null)
+                    self.assertEqual(actual.value_kind, expected.value_kind)
+                    self.assertEqual(actual.int64_value, expected.int64_value)
+                    self.assertEqual(actual.int128_lower, expected.int128_lower)
+                    self.assertEqual(actual.int128_upper, expected.int128_upper)
+                    self.assertAlmostEqual(actual.double_value, expected.double_value)
+
+            distinct_topn = GroupedTopNSpec(6, 1, 1, 6, 4, 0)
+            status, distinct_ids, error = self.select_topn(state, distinct_topn)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(distinct_ids, [0, 1, 2, 3])
+            status, _, error = self.select_topn(
+                state, GroupedTopNSpec(2, 1, 0, 6, 2, 0)
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("currently supports", error)
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_resident_topn_offset_ties_validation_and_duplicate_rejection(self):
+        specs = [GroupedAggregateSpec(1, 2, -1)]
+        status, state, error = self.create_state(specs, group_count=6)
+        self.assertEqual(status, 0, error)
+        try:
+            groups = (ctypes.c_int64 * 7)(0, 0, 1, 1, 2, 3, 4)
+            status, error = self.update_state(state, -1, groups, None, 7)
+            self.assertEqual(status, 0, error)
+            for nulls_first in (0, 1):
+                topn = GroupedTopNSpec(0, 0, nulls_first, 6, 3, 2)
+                status, selected_ids, error = self.select_topn(state, topn)
+                self.assertEqual(status, 0, error)
+                self.assertEqual(selected_ids, [3, 4, 0])
+            status, _, error = self.select_topn(
+                state, GroupedTopNSpec(0, 1, 0, 6, 3, 0), capacity=2
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("capacity", error)
+
+            status, _, error = self.select_topn(
+                state, GroupedTopNSpec(0, 1, 0, 7, 1, 0)
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("active_group_count", error)
+            status, _, error = self.select_topn(
+                state, GroupedTopNSpec(0, 1, 0, 6, 1, 7)
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("offset", error)
+            status, _, error = self.select_topn(
+                state, GroupedTopNSpec(0, 2, 0, 6, 1, 0)
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("boolean", error)
+            status, _, error = self.select_topn(
+                state,
+                GroupedTopNSpec(0, 1, 0, 6, (1 << 63) - 1, 1),
+                capacity=1,
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("limit plus offset", error)
+
+            status, _, error = self.finalize_selected(state, [1, 1], len(specs))
+            self.assertNotEqual(status, 0)
+            self.assertIn("duplicates", error)
+            status, _, error = self.finalize_selected(state, [6], len(specs))
+            self.assertNotEqual(status, 0)
+            self.assertIn("outside", error)
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_resident_topn_high_active_prefix_returns_only_bounded_window(self):
+        specs = [GroupedAggregateSpec(1, 2, -1)]
+        active_groups = 1_000_000
+        status, state, error = self.create_state(specs, group_count=active_groups)
+        self.assertEqual(status, 0, error)
+        try:
+            groups = (ctypes.c_int64 * 20)(
+                17, 17, 17, 17, 17, 23, 23, 23, 23, 99,
+                99, 99, 500, 500, 700, 701, 702, 703, 704, 705,
+            )
+            status, error = self.update_state(state, -1, groups, None, 20)
+            self.assertEqual(status, 0, error)
+            status, selected_ids, error = self.select_topn(
+                state, GroupedTopNSpec(0, 1, 0, active_groups, 10, 0)
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(len(selected_ids), 10)
+            self.assertEqual(selected_ids[:4], [17, 23, 99, 500])
+            status, selected, error = self.finalize_selected(
+                state, selected_ids, len(specs)
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(len(selected), 10)
+            self.assertEqual([item.group_index for item in selected], selected_ids)
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+        source = SOURCE_FILE.read_text(encoding="utf-8")
+        selected_finalize = source[
+            source.index("tqex_grouped_aggregate_state_finalize_selected") :
+            source.index("tqex_grouped_aggregate_state_destroy")
+        ]
+        self.assertIn("index_select(0, group_ids)", source)
+        self.assertIn("selected.to(at::kCPU)", source)
+        self.assertNotIn("state->group_count *", selected_finalize)
+
+    def test_resident_batch_big_int64_sum_exact_128(self):
+        specs = [GroupedAggregateSpec(3, 2, 0)]
+        status, state, error = self.create_state(specs, group_count=1)
+        self.assertEqual(status, 0, error)
+        batch = ctypes.c_void_p()
+        try:
+            status, batch, error = self.create_batch(2)
+            self.assertEqual(status, 0, error)
+            group_values = (ctypes.c_int64 * 2)(0, 0)
+            data_values = (ctypes.c_int64 * 2)(2**63 - 1, 1)
+            status, group_slot, error = self.add_batch_column(batch, group_values, 2)
+            self.assertEqual(status, 0, error)
+            status, data_slot, error = self.add_batch_column(batch, data_values, 2)
+            self.assertEqual(status, 0, error)
+            err = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_grouped_aggregate_state_update_batch(
+                state, 0, batch, group_slot, data_slot, err, len(err)
+            )
+            self.assertEqual(status, 0, err.value.decode("utf-8", errors="replace"))
+            status, results, error = self.finalize_state(state, 1)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(decode_int128(results[0]), 2**63)
+        finally:
+            if batch:
+                self.batch_library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_malformed_resident_slots_and_device_mismatch(self):
+        specs = [GroupedAggregateSpec(3, 2, 0)]
+        status, state, error = self.create_state(specs, group_count=1)
+        self.assertEqual(status, 0, error)
+        batch = ctypes.c_void_p()
+        try:
+            status, batch, error = self.create_batch(1)
+            self.assertEqual(status, 0, error)
+            group_values = (ctypes.c_int64 * 1)(0)
+            data_values = (ctypes.c_int64 * 1)(1)
+            status, group_slot, error = self.add_batch_column(batch, group_values, 2)
+            self.assertEqual(status, 0, error)
+            status, data_slot, error = self.add_batch_column(batch, data_values, 2)
+            self.assertEqual(status, 0, error)
+
+            err = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_grouped_aggregate_state_update_batch(
+                state, 0, batch, 99, data_slot, err, len(err)
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("out of range", err.value.decode("utf-8", errors="replace"))
+
+            if torch.cuda.is_available():
+                cuda_status, cuda_state, cuda_error = self.create_state(specs, group_count=1, device_index=0)
+                self.assertEqual(cuda_status, 0, cuda_error)
+                try:
+                    err2 = ctypes.create_string_buffer(ERROR_CAPACITY)
+                    status = self.library.tqex_grouped_aggregate_state_update_batch(
+                        cuda_state, 0, batch, group_slot, data_slot, err2, len(err2)
+                    )
+                    self.assertNotEqual(status, 0)
+                    self.assertIn("device differs", err2.value.decode("utf-8", errors="replace"))
+                finally:
+                    self.library.tqex_grouped_aggregate_state_destroy(cuda_state)
+        finally:
+            if batch:
+                self.batch_library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_bounded_growth_and_filtered_topn_match_cpu(self):
+        specs = [
+            GroupedAggregateSpec(1, 2, -1),
+            GroupedAggregateSpec(6, 2, 0),
+        ]
+
+        def run(device_index):
+            status, state, error = self.create_bounded_state(
+                specs, initial_capacity=0, max_groups=8, device_index=device_index
+            )
+            self.assertEqual(status, 0, error)
+            try:
+                groups_list = [0, 0, 1, 1, 2, 3]
+                values_list = [10, 20, 5, 5, 99, 30]
+                validity_list = [1, 1, 1, 1, 0, 1]
+                groups = (ctypes.c_int64 * len(groups_list))(*groups_list)
+                values = (ctypes.c_int64 * len(values_list))(*values_list)
+                validity = (ctypes.c_uint8 * len(validity_list))(*validity_list)
+                status, error = self.update_state(
+                    state, -1, groups, None, len(groups_list)
+                )
+                self.assertEqual(status, 0, error)
+                status, error = self.update_state(
+                    state, 0, groups, values, len(groups_list), validity
+                )
+                self.assertEqual(status, 0, error)
+                spec = GroupedFilteredTopNSpec(0, 1, 0, 1, 0, 4, 4, 0)
+                status, selected, error = self.select_filtered_topn(state, spec)
+                self.assertEqual(status, 0, error)
+                status, finalized, error = self.finalize_selected(
+                    state, selected, len(specs)
+                )
+                self.assertEqual(status, 0, error)
+                return (
+                    selected,
+                    [
+                        (
+                            item.spec_index,
+                            item.group_index,
+                            item.is_null,
+                            item.int64_value,
+                            item.double_value,
+                        )
+                        for item in finalized
+                    ],
+                    self.library.tqex_grouped_aggregate_state_active_group_count(
+                        state
+                    ),
+                    self.library.tqex_grouped_aggregate_state_allocated_group_capacity(
+                        state
+                    ),
+                )
+            finally:
+                self.library.tqex_grouped_aggregate_state_destroy(state)
+
+        self.assertEqual(run(0), run(-1))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_max_one_million_active_ten_thousand_stays_compact(self):
+        specs = [
+            GroupedAggregateSpec(1, 2, -1),
+            GroupedAggregateSpec(6, 2, 0),
+        ]
+
+        def run(device_index):
+            if device_index == 0:
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats(0)
+            status, state, error = self.create_bounded_state(
+                specs,
+                initial_capacity=0,
+                max_groups=1_000_000,
+                device_index=device_index,
+            )
+            self.assertEqual(status, 0, error)
+            try:
+                status, error = self.reserve_state(state, 10_000)
+                self.assertEqual(status, 0, error)
+                group = (ctypes.c_int64 * 1)(9_999)
+                value = (ctypes.c_int64 * 1)(17)
+                self.assertEqual(
+                    self.update_state(state, -1, group, None, 1)[0], 0
+                )
+                self.assertEqual(
+                    self.update_state(state, 0, group, value, 1)[0], 0
+                )
+                spec = GroupedFilteredTopNSpec(
+                    0, 1, 1, 0, 0, 10_000, 10, 0
+                )
+                status, selected, error = self.select_filtered_topn(state, spec)
+                self.assertEqual(status, 0, error)
+                result = (
+                    selected,
+                    self.library.tqex_grouped_aggregate_state_active_group_count(
+                        state
+                    ),
+                    self.library.tqex_grouped_aggregate_state_allocated_group_capacity(
+                        state
+                    ),
+                )
+                if device_index == 0:
+                    peak = torch.cuda.max_memory_allocated(0)
+                    if peak > 0:
+                        self.assertLess(peak, 64 * 1024 * 1024)
+                        print(f"grouped_v5_cuda_peak_allocated_bytes={peak}")
+                    else:
+                        # The isolated ctypes library can use a separately linked
+                        # LibTorch allocator whose counters are not visible to
+                        # Python's torch.cuda memory_stats API.
+                        print("grouped_v5_cuda_peak_allocated_bytes=unavailable")
+                return result
+            finally:
+                self.library.tqex_grouped_aggregate_state_destroy(state)
+
+        self.assertEqual(run(0), run(-1))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_resident_topn_and_selected_finalize_match_cpu(self):
+        specs = [
+            GroupedAggregateSpec(1, 2, -1),
+            GroupedAggregateSpec(7, 2, 0),
+            GroupedAggregateSpec(3, 2, 0),
+        ]
+
+        def run(device_index):
+            status, state, error = self.create_state(
+                specs, group_count=6, device_index=device_index
+            )
+            self.assertEqual(status, 0, error)
+            try:
+                groups = (ctypes.c_int64 * 12)(0, 0, 0, 0, 1, 1, 1, 2, 2, 3, 4, 4)
+                values = (ctypes.c_int64 * 12)(10, 10, 11, 12, 20, 20, 21, 30, 31, 40, 50, 50)
+                status, error = self.update_state(state, -1, groups, None, 12)
+                self.assertEqual(status, 0, error)
+                status, error = self.update_state(state, 0, groups, values, 12)
+                self.assertEqual(status, 0, error)
+                status, selected_ids, error = self.select_topn(
+                    state, GroupedTopNSpec(0, 1, 0, 6, 4, 1)
+                )
+                self.assertEqual(status, 0, error)
+                status, selected, error = self.finalize_selected(
+                    state, selected_ids, len(specs)
+                )
+                self.assertEqual(status, 0, error)
+                packed = [
+                    (
+                        item.spec_index,
+                        item.group_index,
+                        item.is_null,
+                        item.value_kind,
+                        item.int64_value,
+                        item.int128_lower,
+                        item.int128_upper,
+                    )
+                    for item in selected
+                ]
+                return selected_ids, packed
+            finally:
+                self.library.tqex_grouped_aggregate_state_destroy(state)
+
+        self.assertEqual(run(0), run(-1))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_backend_round_trip(self):
+        available, error = self.backend_available(0)
+        self.assertTrue(available, error)
+        specs = [
+            GroupedAggregateSpec(1, 1, -1),
+            GroupedAggregateSpec(3, 2, 0),
+            GroupedAggregateSpec(4, 2, 0),
+        ]
+        status, state, error = self.create_state(specs, group_count=3, device_index=0)
+        self.assertEqual(status, 0, error)
+        try:
+            group_ids = (ctypes.c_int64 * 4)(0, 1, 0, 2)
+            values = (ctypes.c_int64 * 4)(1, 2, 3, 4)
+            status, error = self.update_state(state, -1, group_ids, None, 4)
+            self.assertEqual(status, 0, error)
+            status, error = self.update_state(state, 0, group_ids, values, 4)
+            self.assertEqual(status, 0, error)
+            status, results, error = self.finalize_state(state, len(specs) * 3)
+            self.assertEqual(status, 0, error)
+            by_key = {(result.spec_index, result.group_index): result for result in results}
+            self.assertEqual(by_key[(0, 0)].int64_value, 2)
+            self.assertEqual(by_key[(0, 1)].int64_value, 1)
+            self.assertEqual(by_key[(0, 2)].int64_value, 1)
+            self.assertEqual(decode_int128(by_key[(1, 0)]), 4)
+            self.assertEqual(decode_int128(by_key[(1, 1)]), 2)
+            self.assertEqual(decode_int128(by_key[(1, 2)]), 4)
+            self.assertEqual(by_key[(2, 0)].int64_value, 1)
+            self.assertEqual(by_key[(2, 1)].is_null, 0)
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_count_distinct_round_trip(self):
+        available, error = self.backend_available(0)
+        self.assertTrue(available, error)
+        specs = [
+            GroupedAggregateSpec(7, 2, 0),
+            GroupedAggregateSpec(7, 1, 1),
+        ]
+        status, state, error = self.create_state(specs, group_count=3, device_index=0)
+        self.assertEqual(status, 0, error)
+        batch = ctypes.c_void_p()
+        filter_state = ctypes.c_void_p()
+        try:
+            status, batch, error = self.create_batch(4, device_index=0)
+            self.assertEqual(status, 0, error)
+            groups = (ctypes.c_int64 * 4)(0, 0, 1, 1)
+            int64_values = (ctypes.c_int64 * 4)(10, 11, 12, 13)
+            int64_validity = (ctypes.c_uint8 * 4)(1, 0, 1, 1)
+            int32_values = (ctypes.c_int32 * 4)(5, 6, 7, 8)
+            int32_validity = (ctypes.c_uint8 * 4)(1, 1, 1, 0)
+            status, group_slot, error = self.add_batch_column(batch, groups, 2)
+            self.assertEqual(status, 0, error)
+            status, int64_slot, error = self.add_batch_column(batch, int64_values, 2, validity=int64_validity)
+            self.assertEqual(status, 0, error)
+            status, int32_slot, error = self.add_batch_column(batch, int32_values, 1, validity=int32_validity)
+            self.assertEqual(status, 0, error)
+
+            group_filter = ctypes.c_int64(0)
+            clauses = [
+                FilterClause(
+                    1,
+                    0,
+                    FILTER_COMPARE_EQ,
+                    2,
+                    ctypes.cast(ctypes.pointer(group_filter), ctypes.c_void_p),
+                    None,
+                    0,
+                    -1,
+                    -1,
+                )
+            ]
+            status, filter_state, error = self.create_filter_state(clauses, device_index=0)
+            self.assertEqual(status, 0, error)
+            status, error = self.evaluate_batch_selection(filter_state, batch, [group_slot])
+            self.assertEqual(status, 0, error)
+
+            err = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_grouped_aggregate_state_update_batch(
+                state, 0, batch, group_slot, int64_slot, err, len(err)
+            )
+            self.assertEqual(status, 0, err.value.decode("utf-8", errors="replace"))
+            err = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_grouped_aggregate_state_update_batch(
+                state, 1, batch, group_slot, int32_slot, err, len(err)
+            )
+            self.assertEqual(status, 0, err.value.decode("utf-8", errors="replace"))
+
+            status, results, error = self.finalize_state(state, len(specs) * 3)
+            self.assertEqual(status, 0, error)
+            by_key = {(result.spec_index, result.group_index): result for result in results}
+            self.assertEqual(by_key[(0, 0)].int64_value, 1)
+            self.assertEqual(by_key[(0, 1)].int64_value, 0)
+            self.assertEqual(by_key[(0, 2)].int64_value, 0)
+            self.assertEqual(by_key[(1, 0)].int64_value, 2)
+            self.assertEqual(by_key[(1, 1)].int64_value, 0)
+            self.assertEqual(by_key[(1, 2)].int64_value, 0)
+        finally:
+            if filter_state:
+                self.batch_library.tqex_filter_state_destroy(filter_state)
+            if batch:
+                self.batch_library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_count_distinct_lsm_many_morsels_matches_cpu(self):
+        def run(device_index):
+            specs = [
+                GroupedAggregateSpec(7, 2, 0),
+                GroupedAggregateSpec(7, 1, 1),
+            ]
+            status, state, error = self.create_bounded_state(
+                specs,
+                initial_capacity=2,
+                max_groups=16,
+                device_index=device_index,
+            )
+            self.assertEqual(status, 0, error)
+            try:
+                for morsel in range(19):
+                    groups = (ctypes.c_int64 * 8)(0, 0, 1, 1, 2, 2, 2, 0)
+                    values64 = (ctypes.c_int64 * 8)(
+                        -(1 << 63),
+                        morsel,
+                        (1 << 63) - 1,
+                        morsel % 4,
+                        -morsel,
+                        -morsel,
+                        99,
+                        morsel,
+                    )
+                    values32 = (ctypes.c_int32 * 8)(
+                        -(1 << 31),
+                        morsel,
+                        (1 << 31) - 1,
+                        morsel % 3,
+                        -morsel,
+                        -morsel,
+                        17,
+                        morsel,
+                    )
+                    validity64 = (ctypes.c_uint8 * 8)(1, 1, 1, 1, 1, 0, 1, 1)
+                    validity32 = (ctypes.c_uint8 * 8)(1, 1, 1, 0, 1, 1, 1, 1)
+                    self.assertEqual(
+                        self.update_state(
+                            state,
+                            0,
+                            groups,
+                            values64,
+                            8,
+                            validity=validity64,
+                        )[0],
+                        0,
+                    )
+                    self.assertEqual(
+                        self.update_state(
+                            state,
+                            1,
+                            groups,
+                            values32,
+                            8,
+                            validity=validity32,
+                        )[0],
+                        0,
+                    )
+                    if morsel == 8:
+                        status, cached, error = self.finalize_selected(
+                            state, [0, 1, 2], len(specs)
+                        )
+                        self.assertEqual(status, 0, error)
+                        self.assertTrue(cached)
+
+                status, error = self.reserve_state(state, 8)
+                self.assertEqual(status, 0, error)
+                group7 = (ctypes.c_int64 * 3)(7, 7, 7)
+                values64 = (ctypes.c_int64 * 3)(-7, -7, 7)
+                values32 = (ctypes.c_int32 * 3)(-7, 7, 7)
+                self.assertEqual(
+                    self.update_state(state, 0, group7, values64, 3)[0], 0
+                )
+                self.assertEqual(
+                    self.update_state(state, 1, group7, values32, 3)[0], 0
+                )
+                status, results, error = self.finalize_selected(
+                    state, [0, 1, 2, 7], len(specs)
+                )
+                self.assertEqual(status, 0, error)
+                return [
+                    (item.spec_index, item.group_index, item.int64_value)
+                    for item in results
+                ]
+            finally:
+                self.library.tqex_grouped_aggregate_state_destroy(state)
+
+        cpu_results = run(-1)
+        cuda_results = run(0)
+        self.assertEqual(cuda_results, cpu_results)
+        self.assertEqual(
+            cpu_results,
+            [
+                (0, 0, 20),
+                (0, 1, 5),
+                (0, 2, 20),
+                (0, 7, 2),
+                (1, 0, 20),
+                (1, 1, 1),
+                (1, 2, 20),
+                (1, 7, 2),
+            ],
+        )

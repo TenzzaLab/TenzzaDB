@@ -1,0 +1,260 @@
+[
+ {
+  "qid": 1,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 2,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 3,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 4,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 5,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 6,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 7,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 8,
+  "status": "PASS",
+  "detail": "exact, 5 rows",
+  "root": "ORDER_BY"
+ },
+ {
+  "qid": 9,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 10,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 11,
+  "status": "PASS",
+  "detail": "tqex=10 oracle=10 matched=10",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 12,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 13,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 14,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 15,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 16,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 17,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 18,
+  "status": "PASS",
+  "detail": "tqex=10 oracle=10 matched=0; valid nondeterministic window, 10 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 19,
+  "status": "PASS",
+  "detail": "tqex=10 oracle=10 matched=9; valid nondeterministic window, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 20,
+  "status": "PASS",
+  "detail": "exact, 0 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 21,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 22,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 23,
+  "status": "PASS",
+  "detail": "tqex=10 oracle=10 matched=9; valid nondeterministic window, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 24,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 25,
+  "status": "PASS",
+  "detail": "tqex=10 oracle=10 matched=8; valid nondeterministic EventTime boundary, 10 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 26,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 27,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 28,
+  "status": "PASS",
+  "detail": "exact, 2 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 29,
+  "status": "PASS",
+  "detail": "exact, 2 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 30,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "root": "PROJECTION"
+ },
+ {
+  "qid": 31,
+  "status": "PASS",
+  "detail": "tqex=10 oracle=10 matched=9; valid nondeterministic window, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 32,
+  "status": "PASS",
+  "detail": "tqex=10 oracle=10 matched=0; valid nondeterministic window, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 33,
+  "status": "PASS",
+  "detail": "tqex=10 oracle=10 matched=0; valid nondeterministic window, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 34,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 35,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 36,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 37,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 38,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 39,
+  "status": "PASS",
+  "detail": "tqex=10 oracle=10 matched=0; valid nondeterministic window, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 40,
+  "status": "PASS",
+  "detail": "tqex=10 oracle=10 matched=0; valid nondeterministic window, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 41,
+  "status": "PASS",
+  "detail": "tqex=10 oracle=10 matched=6; valid nondeterministic window, 10 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 42,
+  "status": "PASS",
+  "detail": "exact, 0 rows",
+  "root": "TOP_N"
+ },
+ {
+  "qid": 43,
+  "status": "PASS",
+  "detail": "exact, 10 rows",
+  "root": "TOP_N"
+ }
+]

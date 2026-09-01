@@ -12,10 +12,12 @@ with support for both single-device and parallel execution modes.
 
 import os
 import pickle
+from collections import Counter, defaultdict
 
 from src.Metadata_Controller import MetadataManager
 from src.Query_Context import DB_Context
 from src.storage import Table
+from src.planner.scan_requirements import collect_scan_requirements
 from .Parallel_Query_Context import Parallel_Query_Context, to_parallel_context
 import config
 
@@ -105,6 +107,60 @@ class Table_Manager:
             new_context = to_parallel_context(new_context, config.device_list, master_device=device)
         return new_context
 
+    def create_new_context_from_plan(self, plan: dict, device):
+        """
+        Create a query context from an exported logical plan.
+
+        The plan-aware path keeps only the source columns required by DuckDB's
+        scan nodes and records the original source-column ids so later executor
+        stages can map them back to the resident column order.
+        """
+        requirements = collect_scan_requirements(plan)
+        selected_tables = []
+        selected_table_names = []
+        scan_column_ids = {}
+        scan_table_bindings = defaultdict(list)
+        scan_counts = Counter(requirement.table_name.upper() for requirement in requirements)
+        scan_occurrences = defaultdict(int)
+
+        for requirement in requirements:
+            table_name = requirement.table_name.upper()
+            occurrence = scan_occurrences[table_name]
+            scan_occurrences[table_name] += 1
+            resident_name = (
+                table_name
+                if scan_counts[table_name] == 1
+                else f"{table_name}__TQEX_SCAN_{occurrence}"
+            )
+            table = self.get_table(table_name)
+            source_column_ids = tuple(requirement.source_column_ids)
+            selected_indices = self.__resolve_scan_indices(table_name, table, source_column_ids)
+            selected_column_names = [table.column_names[idx] for idx in selected_indices]
+            selected_columns = [table.columns[idx] for idx in selected_indices]
+            loaded_table = Table(column_names=selected_column_names, columns=selected_columns, device=table.device)
+            if loaded_table.device != device:
+                loaded_table = loaded_table.to_device(device)
+            selected_tables.append(loaded_table)
+            selected_table_names.append(resident_name)
+            scan_column_ids[resident_name] = source_column_ids
+            scan_table_bindings[table_name].append(resident_name)
+
+        new_context = DB_Context(
+            device=device,
+            table_list=selected_tables,
+            table_names=selected_table_names,
+            scan_column_ids=scan_column_ids,
+            scan_table_bindings=scan_table_bindings,
+        )
+        if config.parallel:
+            new_context = to_parallel_context(new_context, config.device_list, master_device=device)
+            new_context.scan_column_ids = scan_column_ids
+            new_context.scan_table_bindings = {
+                name: tuple(resident_names)
+                for name, resident_names in scan_table_bindings.items()
+            }
+        return new_context
+
     def __read_table(self, table_name: str):
         """
         Read a table from storage and cache it.
@@ -143,3 +199,25 @@ class Table_Manager:
             return self.dict[table_name]
         else:
             return self.__read_table(table_name)
+
+    @staticmethod
+    def __resolve_scan_indices(table_name: str, table: Table, source_column_ids: tuple[int, ...]) -> tuple[int, ...]:
+        if not source_column_ids:
+            if not table.columns:
+                raise ValueError(f"table {table_name} has no columns to use as a scan sentinel")
+            sentinel_index = min(
+                range(len(table.columns)),
+                key=lambda idx: table.columns[idx].get_memory_occupation(),
+            )
+            return (sentinel_index,)
+
+        selected_indices = []
+        max_index = len(table.columns) - 1
+        for column_id in source_column_ids:
+            if column_id < 0 or column_id > max_index:
+                raise ValueError(
+                    f"scan column id {column_id} is out of range for table {table_name} "
+                    f"with {len(table.columns)} columns"
+                )
+            selected_indices.append(column_id)
+        return tuple(selected_indices)

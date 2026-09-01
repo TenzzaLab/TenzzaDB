@@ -1,0 +1,549 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from test_workloads.TPCH import benchmark_native_vs_python as benchmark
+
+
+class _FakeOracleCursor:
+    def __init__(self, description, rows):
+        self.description = description
+        self._rows = rows
+
+    def fetchall(self):
+        return self._rows
+
+    def fetchone(self):
+        return self._rows[0]
+
+
+class _FakeOracleConnection:
+    def __init__(self, mapping):
+        self.mapping = mapping
+        self.executed_sql: list[str] = []
+        self.closed = False
+
+    def execute(self, sql: str):
+        self.executed_sql.append(sql)
+        if sql == "SELECT current_setting('threads')":
+            return _FakeOracleCursor([("threads", None)], [(8,)])
+        if sql == "SELECT current_setting('memory_limit')":
+            return _FakeOracleCursor([("memory_limit", None)], [("5.5 GiB",)])
+        description, rows = self.mapping[sql]
+        return _FakeOracleCursor(description, rows)
+
+    def close(self):
+        self.closed = True
+
+    def duckdb_threads(self):
+        return 8
+
+    def duckdb_memory_limit(self):
+        return "5.5 GiB"
+
+
+class _FakeExecutor:
+    def __init__(self, responses_by_qid: dict[int, list[dict[str, object] | Exception]]):
+        self.responses_by_qid = {qid: list(responses) for qid, responses in responses_by_qid.items()}
+        self.calls: list[tuple[int, str]] = []
+        self.closed = False
+
+    def measure(self, qid: int, sql: str):
+        self.calls.append((qid, sql))
+        response = self.responses_by_qid[qid].pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return (
+            response["elapsed"],
+            response["columns"],
+            tuple(response["rows"]),
+            response["status"],
+        )
+
+    def close(self):
+        self.closed = True
+
+    def duckdb_threads(self):
+        return 8
+
+    def duckdb_memory_limit(self):
+        return "5.5 GiB"
+
+
+class BenchmarkNativeVsPythonTests(unittest.TestCase):
+    def test_cuda_preflight_fails_clearly_when_wsl_gpu_is_unavailable(self):
+        probe = type("Probe", (), {"returncode": 0, "stdout": "RTX 4090", "stderr": ""})()
+        with (
+            patch.object(benchmark.subprocess, "run", return_value=probe),
+            patch.object(benchmark.torch.cuda, "is_available", return_value=False),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "CUDA preflight failed.*wsl --shutdown"):
+                benchmark._validate_cuda_health("cuda:0")
+
+    def test_acceptance_requires_all_queries_and_canonical_coverage(self):
+        benchmark._validate_acceptance_query_coverage(
+            workload="clickbench",
+            selector="all",
+            total_query_count=43,
+            selected_query_count=43,
+        )
+        benchmark._validate_acceptance_query_coverage(
+            workload="tpch",
+            selector="all",
+            total_query_count=22,
+            selected_query_count=22,
+        )
+
+        with self.assertRaises(ValueError):
+            benchmark._validate_acceptance_query_coverage(
+                workload="clickbench",
+                selector="1",
+                total_query_count=43,
+                selected_query_count=1,
+            )
+        with self.assertRaises(ValueError):
+            benchmark._validate_acceptance_query_coverage(
+                workload="tpch",
+                selector="all",
+                total_query_count=22,
+                selected_query_count=21,
+            )
+        with self.assertRaises(ValueError):
+            benchmark._validate_acceptance_query_coverage(
+                workload="clickbench",
+                selector="all",
+                total_query_count=42,
+                selected_query_count=42,
+            )
+        with self.assertRaises(ValueError):
+            benchmark._validate_acceptance_query_coverage(
+                workload="tpch",
+                selector="all",
+                total_query_count=23,
+                selected_query_count=23,
+            )
+
+    def test_acceptance_gate_allows_only_expected_scales(self):
+        benchmark._validate_acceptance_target(
+            workload="clickbench",
+            rows=10_000_000,
+            scale_factor=None,
+            acceptance=True,
+        )
+        benchmark._validate_acceptance_target(
+            workload="tpch",
+            rows=None,
+            scale_factor=10.0,
+            acceptance=True,
+        )
+        with self.assertRaises(ValueError):
+            benchmark._validate_acceptance_target(
+                workload="clickbench",
+                rows=100_000_000,
+                scale_factor=None,
+                acceptance=True,
+            )
+        with self.assertRaises(ValueError):
+            benchmark._validate_acceptance_target(
+                workload="tpch",
+                rows=None,
+                scale_factor=30.0,
+                acceptance=True,
+            )
+
+        with self.assertRaises(ValueError):
+            benchmark._validate_acceptance_target(
+                workload="clickbench",
+                rows=1_000_000,
+                scale_factor=None,
+                acceptance=True,
+            )
+        with self.assertRaises(ValueError):
+            benchmark._validate_acceptance_target(
+                workload="tpch",
+                rows=None,
+                scale_factor=0.01,
+                acceptance=True,
+            )
+
+    def test_prepare_tpch_database_reuses_existing_file_when_not_rebuilding(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database_path = Path(temporary_directory) / "tpch-sf10.duckdb"
+            database_path.touch()
+            with patch.object(benchmark, "prepare_tpch") as prepare:
+                result = benchmark._prepare_tpch_database(database_path, scale_factor=10.0, rebuild=False)
+
+        self.assertEqual(result, database_path.resolve())
+        prepare.assert_not_called()
+
+    def test_native_executor_builder_passes_eight_cpu_threads_to_public_connect(self):
+        fake_connection = object()
+
+        with patch.object(benchmark.tqex, "connect", return_value=fake_connection) as connect:
+            executor = benchmark._build_executor(
+                workload="clickbench",
+                role="native",
+                database_path="/tmp/clickbench.duckdb",
+                device="cpu",
+                native_mode="tqex-gpu",
+                baseline_mode="python",
+                hits_csv_path="/tmp/hits.csv",
+                rebuild=False,
+                require_native=True,
+                rows=10_000_000,
+                legacy_database_name="CLICKBENCH_10000000",
+            )
+
+        self.assertIs(executor.connection, fake_connection)
+        self.assertEqual(connect.call_args.kwargs["cpu_threads"], benchmark.MAX_CPU_CORES)
+
+    def test_schema_equal_ignores_identifier_case(self):
+        self.assertTrue(benchmark._schema_equal(["REVENUE"], [("revenue", None)]))
+        self.assertFalse(benchmark._schema_equal(["revenue"], [("profit", None)]))
+
+    def test_clickbench_legacy_executor_prepares_and_releases_each_call(self):
+        class _FakeContext:
+            def __init__(self, name: str):
+                self.name = name
+
+            def clone(self):
+                return _FakeContext(self.name + ".clone")
+
+        class _FakeFrame:
+            columns = ["answer"]
+
+            def __init__(self, rows):
+                self._rows = rows
+
+            def itertuples(self, index=False, name=None):
+                yield from self._rows
+
+        class _FakeResultTable:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def get_Dataframe(self):
+                return _FakeFrame(self._rows)
+
+        class _FakeResidency:
+            def __init__(self, qid: int):
+                self.plan = {"qid": qid}
+                self.context = _FakeContext(f"base-{qid}")
+
+        residency_calls: list[tuple[int, str]] = []
+        plan_exec_calls: list[tuple[str, dict[str, object]]] = []
+        released_contexts: list[str] = []
+        manager = object()
+
+        class _FakePlannerSession:
+            def __init__(self):
+                self.closed = False
+                self.thread_settings = []
+                self.con = self
+
+            def execute(self, sql):
+                self.thread_settings.append(sql)
+                return self
+
+            def close(self):
+                self.closed = True
+
+        planner_session = _FakePlannerSession()
+
+        with (
+            patch.object(benchmark.tpch_main, "_load_tqex_database") as load_db,
+            patch.object(benchmark.tpch_main, "Table_Manager", return_value=manager) as table_manager,
+            patch.object(benchmark.tpch_main, "_build_cpu_schema_context", return_value="schema"),
+            patch.object(benchmark.tpch_main, "_new_planner_session", return_value=planner_session),
+            patch.object(
+                benchmark.tpch_main,
+                "_prepare_query_residency",
+                side_effect=lambda qid, table_buffer, session, device, sql, verbose=False: residency_calls.append(
+                    (qid, sql)
+                )
+                or _FakeResidency(qid),
+            ),
+            patch.object(
+                benchmark.tpch_main,
+                "execute_tqex_plan",
+                side_effect=lambda context, plan: plan_exec_calls.append((context.name, plan))
+                or _FakeResultTable([(plan["qid"],)]),
+            ),
+            patch.object(
+                benchmark.tpch_main,
+                "_release_query_context",
+                side_effect=lambda context: released_contexts.append(context.name),
+            ),
+        ):
+            executor = benchmark.ClickbenchLegacyPythonExecutor(
+                hits_csv_path="/tmp/hits.csv",
+                device="cpu",
+                rows=10_000_000,
+                rebuild=False,
+            )
+            columns1, rows1, status1 = executor.execute(1, "SELECT 1")
+            columns2, rows2, status2 = executor.execute(1, "SELECT 1")
+            executor.close()
+
+        load_db.assert_called_once_with("CLICKBENCH_10000000", "/tmp/hits.csv", rebuild=False)
+        table_manager.assert_called_once_with("CLICKBENCH_10000000")
+        self.assertEqual(residency_calls, [(1, "SELECT 1"), (1, "SELECT 1")])
+        self.assertEqual(columns1, ["answer"])
+        self.assertEqual(columns2, ["answer"])
+        self.assertEqual(rows1, ((1,),))
+        self.assertEqual(rows2, ((1,),))
+        self.assertEqual(status1["selected_engine"], "tqex")
+        self.assertEqual(status2["support_code"], "SUPPORTED")
+        self.assertEqual(len(plan_exec_calls), 2)
+        self.assertEqual(plan_exec_calls[0][0], "base-1.clone")
+        self.assertEqual(plan_exec_calls[0][1], {"qid": 1})
+        self.assertEqual(plan_exec_calls[1][0], "base-1.clone")
+        self.assertEqual(residency_calls, [(1, "SELECT 1"), (1, "SELECT 1")])
+        self.assertEqual(released_contexts.count("base-1.clone"), 2)
+        self.assertEqual(released_contexts.count("base-1"), 2)
+        self.assertTrue(planner_session.closed)
+        self.assertEqual(planner_session.thread_settings, ["SET threads=8"])
+
+    def test_run_benchmark_records_samples_and_speedup_with_fake_runners(self):
+        query = benchmark.QuerySpec(1, "SELECT 1")
+        baseline = _FakeExecutor(
+            {
+                1: [
+                    {"elapsed": 0.8, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
+                    {"elapsed": 0.6, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
+                    {"elapsed": 0.6, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
+                ]
+            }
+        )
+        native = _FakeExecutor(
+            {
+                1: [
+                    {"elapsed": 0.3, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
+                    {"elapsed": 0.2, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
+                    {"elapsed": 0.2, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
+                ]
+            }
+        )
+        oracle = _FakeOracleConnection(
+            {
+                "SELECT 1": ([("answer", None)], [(1,)]),
+            }
+        )
+
+        with (
+            patch.object(benchmark, "_load_queries", return_value=[query]),
+            patch.object(benchmark, "_prepare_clickbench_database", return_value=Path("/tmp/clickbench.duckdb")),
+            patch.object(benchmark, "_clickbench_row_count", return_value=10_000_000),
+            patch.object(
+                benchmark,
+                "_build_executor",
+                side_effect=lambda **kwargs: baseline if kwargs["role"] == "baseline" else native,
+            ),
+            patch.object(benchmark, "_measure_executor", side_effect=lambda executor, *, qid, sql: executor.measure(qid, sql)),
+            patch.object(benchmark.duckdb, "connect", return_value=oracle),
+        ):
+            report = benchmark.run_benchmark(
+                workload="clickbench",
+                database="/tmp/clickbench.duckdb",
+                device="cpu",
+                native_mode="tqex-gpu",
+                baseline_mode="auto",
+                hits_csv="/tmp/hits.csv",
+                legacy_database_name="CLICKBENCH_10000000",
+                rows=10_000_000,
+                scale_factor=None,
+                queries="1",
+                warmups=1,
+                runs=2,
+                threshold=2.0,
+                acceptance=False,
+                rebuild=False,
+                require_native=True,
+            )
+
+        self.assertTrue(report.passed)
+        result = report.results[0]
+        self.assertEqual(result.baseline.samples, [0.6, 0.6])
+        self.assertEqual(result.native.samples, [0.2, 0.2])
+        self.assertAlmostEqual(result.speedup, 3.0)
+        self.assertEqual(result.native.selected_engine, "tqex")
+        self.assertEqual(result.native.support_code, "SUPPORTED")
+        self.assertEqual(result.native.native_physical_children, 0)
+        self.assertEqual(result.native.cpu_fallback_executions, 0)
+        self.assertEqual(report.observed_native_duckdb_threads, 8)
+        self.assertEqual(report.observed_oracle_duckdb_threads, 8)
+        self.assertEqual(report.duckdb_memory_limit, "6GB")
+        self.assertEqual(report.observed_native_duckdb_memory_limit, "5.5 GiB")
+        self.assertEqual(report.observed_oracle_duckdb_memory_limit, "5.5 GiB")
+        self.assertLessEqual(report.observed_torch_intraop_threads, 8)
+        self.assertLessEqual(report.observed_torch_interop_threads, 8)
+        self.assertEqual(report.database_access, "read_only")
+        self.assertEqual(report.residency_policy, "warm_read_only_query_residency")
+        self.assertEqual(report.timing_scope, benchmark.TIMING_SCOPE)
+        self.assertEqual(result.baseline.timing_scope, benchmark.TIMING_SCOPE)
+        self.assertEqual(result.native.timing_scope, benchmark.TIMING_SCOPE)
+        self.assertTrue(oracle.closed)
+        self.assertTrue(baseline.closed)
+        self.assertTrue(native.closed)
+
+    def test_run_benchmark_closes_partial_startup_resources_on_native_failure(self):
+        query = benchmark.QuerySpec(1, "SELECT 1")
+        baseline = _FakeExecutor({1: []})
+        oracle = _FakeOracleConnection({"SELECT 1": ([("answer", None)], [(1,)])})
+
+        def build_executor(**kwargs):
+            if kwargs["role"] == "baseline":
+                return baseline
+            raise RuntimeError("native startup failed")
+
+        with (
+            patch.object(benchmark, "_load_queries", return_value=[query]),
+            patch.object(benchmark, "_prepare_clickbench_database"),
+            patch.object(benchmark, "_clickbench_row_count", return_value=10_000_000),
+            patch.object(benchmark, "_build_executor", side_effect=build_executor),
+            patch.object(benchmark.duckdb, "connect", return_value=oracle),
+            self.assertRaisesRegex(RuntimeError, "native startup failed"),
+        ):
+            benchmark.run_benchmark(
+                workload="clickbench",
+                database="/tmp/clickbench.duckdb",
+                device="cpu",
+                native_mode="tqex-hybrid",
+                baseline_mode="python",
+                hits_csv="/tmp/hits.csv",
+                legacy_database_name="CLICKBENCH_10000000",
+                rows=10_000_000,
+                scale_factor=None,
+                queries="1",
+                warmups=0,
+                runs=1,
+                threshold=2.0,
+                acceptance=False,
+                rebuild=False,
+                require_native=True,
+            )
+
+        self.assertTrue(baseline.closed)
+        self.assertTrue(oracle.closed)
+
+    def test_run_benchmark_rejects_acceptance_subset_queries(self):
+        query = benchmark.QuerySpec(1, "SELECT 1")
+        with (
+            patch.object(benchmark, "_load_queries", return_value=[query]),
+        ):
+            with self.assertRaisesRegex(ValueError, "acceptance mode requires queries=all"):
+                benchmark.run_benchmark(
+                    workload="clickbench",
+                    database="/tmp/clickbench.duckdb",
+                    device="cpu",
+                    native_mode="tqex-gpu",
+                    baseline_mode="auto",
+                    hits_csv="/tmp/hits.csv",
+                    legacy_database_name="CLICKBENCH_10000000",
+                    rows=10_000_000,
+                    scale_factor=None,
+                    queries="1",
+                    warmups=0,
+                    runs=1,
+                    threshold=2.0,
+                    acceptance=True,
+                    rebuild=False,
+                    require_native=True,
+                )
+
+    def test_tpch_legacy_executor_runs_through_the_symmetric_gate(self):
+        query = benchmark.QuerySpec(1, "SELECT 1")
+        baseline = _FakeExecutor(
+            {
+                1: [
+                    {"elapsed": 0.5, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
+                    {"elapsed": 0.4, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
+                ]
+            }
+        )
+        native = _FakeExecutor(
+            {
+                1: [
+                    {"elapsed": 0.2, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
+                    {"elapsed": 0.1, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
+                ]
+            }
+        )
+        oracle = _FakeOracleConnection(
+            {
+                "SELECT 1": ([("answer", None)], [(1,)]),
+            }
+        )
+
+        with (
+            patch.object(benchmark, "_load_queries", return_value=[query]),
+            patch.object(benchmark, "_prepare_tpch_database", return_value=Path("/tmp/tpch-sf10.duckdb")),
+            patch.object(
+                benchmark,
+                "_build_executor",
+                side_effect=lambda **kwargs: baseline if kwargs["role"] == "baseline" else native,
+            ),
+            patch.object(benchmark, "_measure_executor", side_effect=lambda executor, *, qid, sql: executor.measure(qid, sql)),
+            patch.object(benchmark.duckdb, "connect", return_value=oracle),
+        ):
+            report = benchmark.run_benchmark(
+                workload="tpch",
+                database="/tmp/tpch-sf10.duckdb",
+                device="cpu",
+                native_mode="tqex-gpu",
+                baseline_mode="auto",
+                hits_csv=None,
+                legacy_database_name="TPCH",
+                rows=None,
+                scale_factor=10.0,
+                queries="1",
+                warmups=0,
+                runs=1,
+                threshold=2.0,
+                acceptance=False,
+                rebuild=False,
+                require_native=True,
+            )
+
+        self.assertTrue(report.passed)
+        self.assertEqual(report.workload, "tpch")
+        self.assertEqual(report.results[0].status, "PASS")
+        self.assertAlmostEqual(report.results[0].speedup, 2.5)
+
+    def test_atomic_json_writer_uses_tempfile_fsync_and_replace(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            destination = Path(tempdir) / "report.json"
+            payload = {"status": "PASS", "values": [1, 2, 3]}
+            replace_calls: list[tuple[str, str]] = []
+            fsync_calls = 0
+            real_replace = benchmark.os.replace
+            real_fsync = benchmark.os.fsync
+
+            def _replace(src, dst):
+                replace_calls.append((src, str(dst)))
+                return real_replace(src, dst)
+
+            def _fsync(fd):
+                nonlocal fsync_calls
+                fsync_calls += 1
+                return real_fsync(fd)
+
+            with (
+                patch.object(benchmark.os, "replace", side_effect=_replace),
+                patch.object(benchmark.os, "fsync", side_effect=_fsync),
+            ):
+                benchmark._write_json_atomic(destination, payload)
+
+            self.assertTrue(destination.is_file())
+            self.assertGreaterEqual(fsync_calls, 1)
+            self.assertEqual(len(replace_calls), 1)
+            self.assertEqual(Path(replace_calls[0][1]), destination)
+            self.assertEqual(json.loads(destination.read_text(encoding="utf-8")), payload)
+
+
+if __name__ == "__main__":
+    unittest.main()

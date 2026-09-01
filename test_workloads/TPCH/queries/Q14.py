@@ -13,8 +13,8 @@ from src.storage.Table import Table
 
 def filter1(table: Table, args = None):
     mask = torch.logical_and(
-        table.get_column_by_id('l_shipdate') >= 19950101,
-        table.get_column_by_id('l_shipdate') < 19950201
+        table.get_column_by_id('l_shipdate') >= 19950901,
+        table.get_column_by_id('l_shipdate') < 19951001
     )
     return mask
 

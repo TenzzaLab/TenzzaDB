@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "tqex_string_transform_c_api.h"
+#include "tqex_batch_internal.hpp"
+
+#include <ATen/ATen.h>
+
+#include <algorithm>
+#include <cstring>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+struct tqex_string_transform_state {
+    tqex_string_transform_state(int32_t kind_p, at::Device device_p)
+        : kind(kind_p), device(std::move(device_p)) {
+    }
+
+    int32_t kind;
+    at::Device device;
+};
+
+namespace {
+
+// All byte-to-row maps are bounded by this chunk. In particular, neither
+// transform creates the old global INT64 row-id tensor for the whole payload.
+constexpr int64_t kByteChunk = 1LL << 20;
+constexpr int64_t kRowChunk = 1LL << 18;
+
+void CopyError(char *destination, size_t capacity, const std::string &message) {
+    if (!destination || capacity == 0) {
+        return;
+    }
+    const auto copy_size = std::min(capacity - 1, message.size());
+    std::memcpy(destination, message.data(), copy_size);
+    destination[copy_size] = '\0';
+}
+
+std::string ExceptionMessage(const std::exception &exception) {
+    return exception.what() ? std::string(exception.what())
+                            : std::string("unknown native exception");
+}
+
+at::Device ResolveDevice(int32_t device_index) {
+    if (device_index == -1) {
+        return at::Device(at::kCPU);
+    }
+    if (device_index < -1) {
+        throw std::invalid_argument(
+            "device index must be -1 for CPU or non-negative for CUDA");
+    }
+    return at::Device(at::kCUDA, device_index);
+}
+
+bool IsSupportedKind(int32_t kind) {
+    return kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH ||
+           kind == TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN;
+}
+
+const TqexBatchColumn &ValidateInput(
+    const tqex_string_transform_state *state, const tqex_batch_state *batch,
+    int32_t input_slot) {
+    if (!state || !batch) {
+        throw std::invalid_argument(
+            "string transform state and resident batch must not be null");
+    }
+    if (batch->device != state->device) {
+        throw std::invalid_argument(
+            "resident string batch and transform devices differ");
+    }
+    if (input_slot < 0 ||
+        static_cast<size_t>(input_slot) >= batch->columns.size()) {
+        throw std::out_of_range(
+            "resident string transform input slot is out of range");
+    }
+    const auto &column = batch->columns[static_cast<size_t>(input_slot)];
+    if (column.scalar_type != TQEX_BATCH_SCALAR_STRING ||
+        !column.offsets.defined() || !column.bytes.defined()) {
+        throw std::invalid_argument(
+            "resident string transform input is not a complete VARCHAR column");
+    }
+    if (column.offsets.device() != state->device ||
+        column.bytes.device() != state->device ||
+        column.offsets.scalar_type() != at::kLong ||
+        column.bytes.scalar_type() != at::kByte ||
+        column.offsets.numel() != batch->row_count + 1 ||
+        column.offsets.dim() != 1 || column.bytes.dim() != 1) {
+        throw std::invalid_argument(
+            "resident VARCHAR offsets or bytes have an invalid layout");
+    }
+    if (!column.validity.defined() ||
+        column.validity.device() != state->device ||
+        column.validity.scalar_type() != at::kBool ||
+        column.validity.numel() != batch->row_count) {
+        throw std::invalid_argument(
+            "resident VARCHAR validity must be a row-aligned BOOL tensor");
+    }
+    if (!batch->selection.defined() ||
+        batch->selection.device() != state->device ||
+        batch->selection.scalar_type() != at::kBool ||
+        batch->selection.numel() != batch->row_count) {
+        throw std::invalid_argument(
+            "resident batch selection must be a row-aligned BOOL tensor");
+    }
+    return column;
+}
+
+void ReserveOutputSlot(const tqex_batch_state *batch, int32_t *output_slot) {
+    if (!output_slot) {
+        throw std::invalid_argument(
+            "resident string transform output slot must not be null");
+    }
+    if (batch->columns.size() >=
+        static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        throw std::overflow_error(
+            "resident batch column count exceeds int32 range");
+    }
+}
+
+// Exact old-TQEX length semantics: one character for every byte that is not a
+// UTF-8 continuation byte. This deliberately does not validate lead bytes.
+at::Tensor Utf8CodepointLength(const TqexBatchColumn &column) {
+    const auto row_count = column.offsets.numel() - 1;
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(column.offsets.device());
+    auto starts = column.offsets.narrow(0, 0, row_count);
+    auto row_ends = column.offsets.narrow(0, 1, row_count);
+    auto byte_lengths = row_ends - starts;
+    auto continuation_counts = at::zeros({row_count}, long_options);
+
+    for (int64_t byte_begin = 0; byte_begin < column.bytes.numel();
+         byte_begin += kByteChunk) {
+        const auto byte_count =
+            std::min(kByteChunk, column.bytes.numel() - byte_begin);
+        auto chunk = column.bytes.narrow(0, byte_begin, byte_count);
+        auto continuation_positions =
+            at::bitwise_and(chunk, at::Scalar(int64_t(0xC0)))
+                .eq(0x80)
+                .nonzero()
+                .reshape({-1})
+                .to(at::kLong);
+        if (continuation_positions.numel() == 0) {
+            continue;
+        }
+        auto absolute_positions = continuation_positions + byte_begin;
+        auto row_ids =
+            at::searchsorted(row_ends, absolute_positions, false, true);
+        continuation_counts.index_add_(0, row_ids, at::ones_like(row_ids));
+    }
+    return byte_lengths - continuation_counts;
+}
+
+struct DomainSlices {
+    at::Tensor starts;
+    at::Tensor lengths;
+};
+
+at::Tensor GatherFixedWidth(const at::Tensor &bytes, const at::Tensor &starts,
+                            const at::Tensor &lengths, int64_t width) {
+    const auto row_count = starts.numel();
+    if (row_count == 0) {
+        return at::empty(
+            {0, width},
+            at::TensorOptions().dtype(at::kByte).device(bytes.device()));
+    }
+    if (bytes.numel() == 0) {
+        return at::zeros(
+            {row_count, width},
+            at::TensorOptions().dtype(at::kByte).device(bytes.device()));
+    }
+    auto relative = at::arange(
+        width, at::TensorOptions().dtype(at::kLong).device(bytes.device()));
+    auto safe_last = (lengths - 1).clamp_min(0).unsqueeze(1);
+    auto safe_relative = at::minimum(relative.unsqueeze(0), safe_last);
+    auto indices = (starts.unsqueeze(1) + safe_relative)
+                       .clamp_max(bytes.numel() - 1)
+                       .reshape({-1});
+    return bytes.index_select(0, indices).reshape({row_count, width});
+}
+
+void DetectSchemes(const at::Tensor &starts, const at::Tensor &lengths,
+                   const at::Tensor &bytes, at::Tensor *is_http,
+                   at::Tensor *is_https) {
+    const auto row_count = starts.numel();
+    const auto bool_options =
+        at::TensorOptions().dtype(at::kBool).device(bytes.device());
+    *is_http = at::zeros({row_count}, bool_options);
+    *is_https = at::zeros({row_count}, bool_options);
+    for (int64_t row_begin = 0; row_begin < row_count;
+         row_begin += kRowChunk) {
+        const auto count = std::min(kRowChunk, row_count - row_begin);
+        auto chunk_lengths = lengths.narrow(0, row_begin, count);
+        auto chars = GatherFixedWidth(
+            bytes, starts.narrow(0, row_begin, count), chunk_lengths, 8);
+        auto http = chunk_lengths.ge(7)
+                        .logical_and(chars.select(1, 0).eq('h'))
+                        .logical_and(chars.select(1, 1).eq('t'))
+                        .logical_and(chars.select(1, 2).eq('t'))
+                        .logical_and(chars.select(1, 3).eq('p'))
+                        .logical_and(chars.select(1, 4).eq(':'))
+                        .logical_and(chars.select(1, 5).eq('/'))
+                        .logical_and(chars.select(1, 6).eq('/'));
+        auto https = chunk_lengths.ge(8)
+                         .logical_and(chars.select(1, 0).eq('h'))
+                         .logical_and(chars.select(1, 1).eq('t'))
+                         .logical_and(chars.select(1, 2).eq('t'))
+                         .logical_and(chars.select(1, 3).eq('p'))
+                         .logical_and(chars.select(1, 4).eq('s'))
+                         .logical_and(chars.select(1, 5).eq(':'))
+                         .logical_and(chars.select(1, 6).eq('/'))
+                         .logical_and(chars.select(1, 7).eq('/'));
+        is_http->narrow(0, row_begin, count).copy_(http);
+        is_https->narrow(0, row_begin, count).copy_(https);
+    }
+}
+
+at::Tensor DetectWww(const at::Tensor &starts, const at::Tensor &lengths,
+                     const at::Tensor &bytes, const at::Tensor &domain_start) {
+    const auto row_count = starts.numel();
+    auto has_www = at::zeros(
+        {row_count},
+        at::TensorOptions().dtype(at::kBool).device(bytes.device()));
+    for (int64_t row_begin = 0; row_begin < row_count;
+         row_begin += kRowChunk) {
+        const auto count = std::min(kRowChunk, row_count - row_begin);
+        auto chunk_domain = domain_start.narrow(0, row_begin, count);
+        auto chunk_lengths = lengths.narrow(0, row_begin, count);
+        auto chars = GatherFixedWidth(
+            bytes,
+            starts.narrow(0, row_begin, count) + chunk_domain,
+            (chunk_lengths - chunk_domain).clamp_min(0), 4);
+        auto matched = chunk_lengths.ge(chunk_domain + 4)
+                           .logical_and(chars.select(1, 0).eq('w'))
+                           .logical_and(chars.select(1, 1).eq('w'))
+                           .logical_and(chars.select(1, 2).eq('w'))
+                           .logical_and(chars.select(1, 3).eq('.'));
+        has_www.narrow(0, row_begin, count).copy_(matched);
+    }
+    return has_www;
+}
+
+DomainSlices ClickBenchRefererDomain(const TqexBatchColumn &column) {
+    const auto row_count = column.offsets.numel() - 1;
+    auto starts = column.offsets.narrow(0, 0, row_count);
+    auto row_ends = column.offsets.narrow(0, 1, row_count);
+    auto lengths = row_ends - starts;
+    if (row_count == 0) {
+        return {starts, lengths};
+    }
+
+    at::Tensor is_http;
+    at::Tensor is_https;
+    DetectSchemes(starts, lengths, column.bytes, &is_http, &is_https);
+    auto has_scheme = is_http.logical_or(is_https);
+    auto domain_start = at::where(
+        is_https, at::full_like(lengths, 8), at::full_like(lengths, 7));
+
+    // Keep master's tensorized first-slash strategy. DuckDB/RE2 permits LF in
+    // the [^/]+ host capture, but '.' does not consume LF in the path, so only
+    // an LF after the first slash makes the anchored full match fail.
+    auto first_slash = lengths.clone();
+    auto last_newline = at::full(
+        {row_count}, -1,
+        at::TensorOptions().dtype(at::kLong).device(column.bytes.device()));
+    for (int64_t byte_begin = 0; byte_begin < column.bytes.numel();
+         byte_begin += kByteChunk) {
+        const auto byte_count =
+            std::min(kByteChunk, column.bytes.numel() - byte_begin);
+        auto chunk = column.bytes.narrow(0, byte_begin, byte_count);
+
+        auto newline_positions =
+            chunk.eq('\n').nonzero().reshape({-1}).to(at::kLong);
+        if (newline_positions.numel() > 0) {
+            auto absolute = newline_positions + byte_begin;
+            auto rows = at::searchsorted(row_ends, absolute, false, true);
+            auto relative = absolute - starts.index_select(0, rows);
+            last_newline.scatter_reduce_(0, rows, relative, "amax", true);
+        }
+
+        auto slash_positions =
+            chunk.eq('/').nonzero().reshape({-1}).to(at::kLong);
+        if (slash_positions.numel() == 0) {
+            continue;
+        }
+        auto absolute = slash_positions + byte_begin;
+        auto rows = at::searchsorted(row_ends, absolute, false, true);
+        auto relative = absolute - starts.index_select(0, rows);
+        auto candidates = has_scheme.index_select(0, rows).logical_and(
+            relative.ge(domain_start.index_select(0, rows)));
+        auto candidate_indices = candidates.nonzero().reshape({-1});
+        if (candidate_indices.numel() > 0) {
+            auto candidate_rows = rows.index_select(0, candidate_indices);
+            auto candidate_relative =
+                relative.index_select(0, candidate_indices);
+            first_slash.scatter_reduce_(0, candidate_rows,
+                                        candidate_relative, "amin", true);
+        }
+    }
+
+    auto has_www =
+        DetectWww(starts, lengths, column.bytes, domain_start);
+    // RE2 may backtrack out of (?:www\.)? when no non-empty capture follows;
+    // preserve the old TQEX result `www.` for http://www./x.
+    auto skip_www =
+        has_www.logical_and(first_slash.gt(domain_start + 4));
+    auto host_start =
+        at::where(skip_www, domain_start + 4, domain_start);
+    auto matched = has_scheme.logical_and(first_slash.lt(lengths))
+                       .logical_and(first_slash.gt(host_start))
+                       .logical_and(last_newline.le(first_slash));
+
+    return {
+        starts + at::where(matched, host_start, at::zeros_like(lengths)),
+        at::where(matched, first_slash - host_start, lengths),
+    };
+}
+
+std::pair<at::Tensor, at::Tensor> CompactSlices(
+    const at::Tensor &source_bytes, const DomainSlices &slices) {
+    const auto row_count = slices.starts.numel();
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(source_bytes.device());
+    auto cumulative = at::cumsum(slices.lengths, 0);
+    auto output_offsets = at::cat({at::zeros({1}, long_options), cumulative}, 0);
+    if (row_count == 0) {
+        return {output_offsets,
+                at::empty({0}, at::TensorOptions()
+                                   .dtype(at::kByte)
+                                   .device(source_bytes.device()))};
+    }
+
+    // One scalar synchronizes allocation size; no string payload leaves the
+    // device. Destination-to-source row maps stay byte-chunk bounded.
+    const auto output_byte_count =
+        cumulative.narrow(0, row_count - 1, 1).item<int64_t>();
+    auto output_bytes = at::empty(
+        {output_byte_count},
+        at::TensorOptions().dtype(at::kByte).device(source_bytes.device()));
+    if (output_byte_count == 0) {
+        return {output_offsets, output_bytes};
+    }
+    auto output_ends = output_offsets.narrow(0, 1, row_count);
+    for (int64_t byte_begin = 0; byte_begin < output_byte_count;
+         byte_begin += kByteChunk) {
+        const auto byte_count =
+            std::min(kByteChunk, output_byte_count - byte_begin);
+        auto destination = at::arange(byte_begin, byte_begin + byte_count,
+                                      long_options);
+        auto rows =
+            at::searchsorted(output_ends, destination, false, true);
+        auto within_row =
+            destination - output_offsets.index_select(0, rows);
+        auto source_positions =
+            slices.starts.index_select(0, rows) + within_row;
+        output_bytes.narrow(0, byte_begin, byte_count)
+            .copy_(source_bytes.index_select(0, source_positions));
+    }
+    return {output_offsets, output_bytes};
+}
+
+void AppendLengthColumn(tqex_batch_state *batch,
+                        const TqexBatchColumn &input, int32_t *output_slot) {
+    TqexBatchColumn output;
+    output.scalar_type = TQEX_BATCH_SCALAR_INT64;
+    output.values = Utf8CodepointLength(input);
+    output.validity = input.validity.clone();
+    *output_slot = static_cast<int32_t>(batch->columns.size());
+    batch->columns.push_back(std::move(output));
+}
+
+void AppendDomainColumn(tqex_batch_state *batch,
+                        const TqexBatchColumn &input, int32_t *output_slot) {
+    auto slices = ClickBenchRefererDomain(input);
+    auto compact = CompactSlices(input.bytes, slices);
+    TqexBatchColumn output;
+    output.scalar_type = TQEX_BATCH_SCALAR_STRING;
+    output.offsets = std::move(compact.first);
+    output.bytes = std::move(compact.second);
+    output.validity = input.validity.clone();
+    *output_slot = static_cast<int32_t>(batch->columns.size());
+    batch->columns.push_back(std::move(output));
+}
+
+} // namespace
+
+extern "C" uint32_t tqex_string_transform_c_api_version(void) {
+    return TQEX_STRING_TRANSFORM_C_API_VERSION;
+}
+
+extern "C" int32_t tqex_string_transform_backend_available(
+    int32_t device_index, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    try {
+        const auto device = ResolveDevice(device_index);
+        auto probe =
+            at::ones({1}, at::TensorOptions().dtype(at::kLong).device(device));
+        (void)probe.sum().item<int64_t>();
+        return 1;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 0;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native string transform backend error");
+        return 0;
+    }
+}
+
+extern "C" int32_t tqex_string_transform_state_create(
+    const tqex_string_transform_spec *spec, int32_t device_index,
+    tqex_string_transform_state **state, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (state) {
+        *state = nullptr;
+    }
+    try {
+        if (!spec || !state) {
+            throw std::invalid_argument(
+                "string transform spec and state output must not be null");
+        }
+        if (!IsSupportedKind(spec->kind)) {
+            throw std::invalid_argument("unsupported string transform kind");
+        }
+        if (spec->reserved0 != 0 || spec->reserved1 != 0) {
+            throw std::invalid_argument(
+                "string transform reserved fields must be zero");
+        }
+        auto created = std::make_unique<tqex_string_transform_state>(
+            spec->kind, ResolveDevice(device_index));
+        *state = created.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native string transform creation error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_string_transform_state_evaluate_batch(
+    const tqex_string_transform_state *state, tqex_batch_state *batch,
+    int32_t input_slot, int32_t *output_slot, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (output_slot) {
+        *output_slot = -1;
+    }
+    try {
+        const auto &input = ValidateInput(state, batch, input_slot);
+        ReserveOutputSlot(batch, output_slot);
+        if (state->kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH) {
+            AppendLengthColumn(batch, input, output_slot);
+        } else if (state->kind ==
+                   TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN) {
+            AppendDomainColumn(batch, input, output_slot);
+        } else {
+            throw std::invalid_argument("unsupported string transform kind");
+        }
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown resident string transform error");
+        return 1;
+    }
+}
+
+extern "C" void tqex_string_transform_state_destroy(
+    tqex_string_transform_state *state) {
+    delete state;
+}

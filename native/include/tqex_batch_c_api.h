@@ -1,0 +1,65 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(_WIN32)
+#define TQEX_BATCH_C_API __declspec(dllexport)
+#else
+#define TQEX_BATCH_C_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TQEX_BATCH_C_API_VERSION 3u
+#define TQEX_BATCH_C_API_ERROR_CAPACITY 256u
+
+typedef enum tqex_batch_scalar_type {
+    TQEX_BATCH_SCALAR_INT32 = 1,
+    TQEX_BATCH_SCALAR_INT64 = 2,
+    TQEX_BATCH_SCALAR_FLOAT32 = 3,
+    TQEX_BATCH_SCALAR_FLOAT64 = 4,
+    TQEX_BATCH_SCALAR_BOOL = 5,
+    TQEX_BATCH_SCALAR_STRING = 6,
+} tqex_batch_scalar_type;
+
+typedef struct tqex_batch_state tqex_batch_state;
+
+TQEX_BATCH_C_API uint32_t tqex_batch_c_api_version(void);
+
+// Creates one query-owned resident morsel. device_index=-1 selects LibTorch
+// CPU and non-negative values select CUDA. row_count may be zero.
+TQEX_BATCH_C_API int32_t tqex_batch_create(int64_t row_count, int32_t device_index,
+                                           tqex_batch_state **state, char *error,
+                                           size_t error_capacity);
+
+// Copies one dense host column into the batch exactly once. validity is an
+// optional byte-per-row mask where non-zero means valid. The returned slot is
+// stable for the lifetime of the batch.
+TQEX_BATCH_C_API int32_t tqex_batch_add_column(tqex_batch_state *state, const void *data,
+                                               int32_t scalar_type, const uint8_t *validity,
+                                               int32_t *slot, char *error,
+                                               size_t error_capacity);
+
+// Adds one offsets+bytes string column. offsets contains row_count+1 entries,
+// offsets[0]=0, and offsets[row_count]=byte_length. dictionary_codes is optional.
+TQEX_BATCH_C_API int32_t tqex_batch_add_string_column(
+    tqex_batch_state *state, const int64_t *offsets, const uint8_t *bytes,
+    int64_t byte_length, const uint8_t *validity, const int32_t *dictionary_codes,
+    int32_t *slot, char *error, size_t error_capacity);
+
+TQEX_BATCH_C_API int64_t tqex_batch_row_count(const tqex_batch_state *state);
+TQEX_BATCH_C_API int32_t tqex_batch_column_count(const tqex_batch_state *state);
+TQEX_BATCH_C_API int32_t tqex_batch_device_index(const tqex_batch_state *state);
+TQEX_BATCH_C_API int32_t tqex_batch_export_selection(
+    const tqex_batch_state *state, int64_t *row_indices, int64_t row_indices_capacity,
+    int64_t *row_indices_count, char *error, size_t error_capacity);
+TQEX_BATCH_C_API int32_t tqex_batch_reset_selection(tqex_batch_state *state, char *error,
+                                                    size_t error_capacity);
+TQEX_BATCH_C_API void tqex_batch_destroy(tqex_batch_state *state);
+
+#ifdef __cplusplus
+}
+#endif

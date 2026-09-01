@@ -1,0 +1,29 @@
+name: Feature request
+description: Propose a SQL feature, native operator, runtime, or tooling improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: Which user or workload problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: sql
+    attributes:
+      label: Representative SQL
+      description: Include SQL or plan shapes that define the required behavior.
+      render: sql
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Describe correctness, supported modes, scale, and performance expectations.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered

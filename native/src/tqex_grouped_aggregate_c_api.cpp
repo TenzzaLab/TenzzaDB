@@ -1,0 +1,1615 @@
+#include "tqex_grouped_aggregate_c_api.h"
+#include "tqex_batch_internal.hpp"
+
+#include <ATen/ATen.h>
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+struct DistinctPairRun {
+    at::Tensor groups;
+    at::Tensor values;
+};
+
+struct GroupedAggregateSpecState {
+    tqex_grouped_aggregate_spec spec {};
+    at::Tensor count;
+    at::Tensor has_value;
+    at::Tensor int64_value;
+    at::Tensor double_value;
+    // Binary-carry LSM levels.  Each occupied level owns one device-resident,
+    // lexicographically sorted, duplicate-free (group, value) run.  A pair may
+    // occur in different levels until the lazy exact-count cache is rebuilt,
+    // but never more than once per level.
+    std::vector<DistinctPairRun> distinct_levels;
+    at::Tensor distinct_counts;
+    std::array<at::Tensor, 4> int128_limbs {};
+    bool saw_negative_value = false;
+};
+
+struct tqex_grouped_aggregate_state {
+    tqex_grouped_aggregate_state(at::Device device_p, int64_t group_count_p,
+                                 int64_t active_group_count_p,
+                                 int64_t max_group_count_p,
+                                 int32_t group_id_scalar_type_p,
+                                 std::vector<GroupedAggregateSpecState> specs_p,
+                                 std::unordered_map<int32_t, std::vector<size_t>> specs_by_input_index_p)
+        : device(std::move(device_p)),
+          group_count(group_count_p),
+          active_group_count(active_group_count_p),
+          max_group_count(max_group_count_p),
+          group_id_scalar_type(group_id_scalar_type_p),
+          specs(std::move(specs_p)),
+          specs_by_input_index(std::move(specs_by_input_index_p)) {
+    }
+
+    at::Device device;
+    // group_count is physical allocated capacity. Logical active ids occupy the
+    // prefix [0, active_group_count), bounded by max_group_count.
+    int64_t group_count;
+    int64_t active_group_count;
+    int64_t max_group_count;
+    int32_t group_id_scalar_type;
+    std::vector<GroupedAggregateSpecState> specs;
+    std::unordered_map<int32_t, std::vector<size_t>> specs_by_input_index;
+};
+
+namespace {
+
+constexpr int64_t kChunkRows = 1LL << 20;
+constexpr int64_t kInt128Base = 1LL << 32;
+constexpr uint64_t kInt128Mask32 = 0xFFFFFFFFULL;
+constexpr long double kInt128BaseAsLongDouble = 18446744073709551616.0L;
+
+void CopyError(char *destination, size_t capacity, const std::string &message) {
+    if (!destination || capacity == 0) {
+        return;
+    }
+    const auto copy_size = std::min(capacity - 1, message.size());
+    std::memcpy(destination, message.data(), copy_size);
+    destination[copy_size] = '\0';
+}
+
+void ResetResult(tqex_grouped_aggregate_result *result) {
+    result->status = 0;
+    result->is_null = 0;
+    result->value_kind = 0;
+    result->spec_index = 0;
+    result->group_index = 0;
+    result->int64_value = 0;
+    result->double_value = 0.0;
+    result->int128_lower = 0;
+    result->int128_upper = 0;
+    result->error[0] = '\0';
+}
+
+std::string ExceptionMessage(const std::exception &exception) {
+    return exception.what() ? std::string(exception.what()) : std::string("unknown native exception");
+}
+
+bool IsSupportedScalarType(int32_t scalar_type) {
+    return scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_INT32 ||
+           scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_INT64 ||
+           scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_FLOAT32 ||
+           scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_FLOAT64;
+}
+
+bool IsIntegerScalarType(int32_t scalar_type) {
+    return scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_INT32 ||
+           scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_INT64;
+}
+
+bool IsFloatingScalarType(int32_t scalar_type) {
+    return scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_FLOAT32 ||
+           scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_FLOAT64;
+}
+
+bool SpecUsesData(int32_t kind) {
+    return kind != TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR;
+}
+
+bool IsDistinctScalarType(int32_t scalar_type) {
+    return scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_INT32 ||
+           scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_INT64;
+}
+
+at::ScalarType ToAtenScalarType(int32_t scalar_type) {
+    switch (scalar_type) {
+    case TQEX_GROUPED_AGGREGATE_SCALAR_INT32:
+        return at::kInt;
+    case TQEX_GROUPED_AGGREGATE_SCALAR_INT64:
+        return at::kLong;
+    case TQEX_GROUPED_AGGREGATE_SCALAR_FLOAT32:
+        return at::kFloat;
+    case TQEX_GROUPED_AGGREGATE_SCALAR_FLOAT64:
+        return at::kDouble;
+    default:
+        throw std::invalid_argument("unsupported grouped aggregate scalar type");
+    }
+}
+
+at::ScalarType ToGroupIdScalarType(int32_t scalar_type) {
+    if (scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_INT32) {
+        return at::kInt;
+    }
+    if (scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_INT64) {
+        return at::kLong;
+    }
+    throw std::invalid_argument("group ids must be int32 or int64");
+}
+
+at::Device ResolveDevice(int32_t device_index) {
+    if (device_index == -1) {
+        return at::Device(at::kCPU);
+    }
+    if (device_index < -1) {
+        throw std::invalid_argument("device index must be -1 for CPU or non-negative for CUDA");
+    }
+    return at::Device(at::kCUDA, device_index);
+}
+
+at::Tensor LoadTensorFromBlob(const void *data, int64_t count, at::ScalarType scalar_type,
+                              const at::Device &device) {
+    if (count == 0) {
+        return at::empty({0}, at::TensorOptions().dtype(scalar_type).device(device));
+    }
+    TORCH_CHECK(data != nullptr, "input buffer must not be null when count is positive");
+    auto cpu_tensor = at::from_blob(const_cast<void *>(data), {count},
+                                    at::TensorOptions().dtype(scalar_type).device(at::kCPU));
+    return cpu_tensor.device() == device ? cpu_tensor : cpu_tensor.to(device);
+}
+
+at::Tensor LoadBooleanMask(const uint8_t *validity, int64_t count, const at::Device &device) {
+    if (!validity) {
+        return at::Tensor();
+    }
+    auto byte_tensor = LoadTensorFromBlob(validity, count, at::kByte, device);
+    return byte_tensor.to(at::kBool);
+}
+
+at::Tensor ScatterCount(const at::Tensor &groups, int64_t group_count) {
+    auto result = at::zeros({group_count}, groups.options().dtype(at::kLong));
+    if (groups.numel() == 0) {
+        return result;
+    }
+    result.scatter_add_(0, groups, at::ones_like(groups, groups.options().dtype(at::kLong)));
+    return result;
+}
+
+std::array<at::Tensor, 4> ScatterInt128Batch(const at::Tensor &values, int32_t scalar_type,
+                                             const at::Tensor &groups, int64_t group_count) {
+    std::array<at::Tensor, 4> batch {
+        at::zeros({group_count}, values.options().dtype(at::kLong)),
+        at::zeros({group_count}, values.options().dtype(at::kLong)),
+        at::zeros({group_count}, values.options().dtype(at::kLong)),
+        at::zeros({group_count}, values.options().dtype(at::kLong)),
+    };
+
+    if (values.numel() == 0) {
+        return batch;
+    }
+
+    auto int64_values = values.to(at::kLong);
+    auto low = at::bitwise_and(int64_values, at::Scalar(static_cast<int64_t>(kInt128Mask32)));
+    batch[0].scatter_add_(0, groups, low);
+
+    auto negative_fill = at::full(int64_values.sizes(), static_cast<int64_t>(kInt128Mask32),
+                                   int64_values.options());
+    auto zero_fill = at::zeros_like(int64_values, int64_values.options());
+    if (scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_INT32) {
+        auto sign_fill = at::where(int64_values.lt(0), negative_fill, zero_fill);
+        batch[1].scatter_add_(0, groups, sign_fill);
+        batch[2].scatter_add_(0, groups, sign_fill);
+        batch[3].scatter_add_(0, groups, sign_fill);
+        return batch;
+    }
+
+    auto high = at::bitwise_and(at::bitwise_right_shift(int64_values, at::Scalar(32)),
+                                at::Scalar(static_cast<int64_t>(kInt128Mask32)));
+    batch[1].scatter_add_(0, groups, high);
+    auto sign_fill = at::where(int64_values.lt(0), negative_fill, zero_fill);
+    batch[2].scatter_add_(0, groups, sign_fill);
+    batch[3].scatter_add_(0, groups, sign_fill);
+    return batch;
+}
+
+void NormalizeInt128Limbs(std::array<at::Tensor, 4> &limbs) {
+    auto carry = at::floor_divide(limbs[0], at::Scalar(kInt128Base));
+    limbs[0] = at::remainder(limbs[0], at::Scalar(kInt128Base));
+    limbs[1] = limbs[1] + carry;
+
+    carry = at::floor_divide(limbs[1], at::Scalar(kInt128Base));
+    limbs[1] = at::remainder(limbs[1], at::Scalar(kInt128Base));
+    limbs[2] = limbs[2] + carry;
+
+    carry = at::floor_divide(limbs[2], at::Scalar(kInt128Base));
+    limbs[2] = at::remainder(limbs[2], at::Scalar(kInt128Base));
+    limbs[3] = limbs[3] + carry;
+
+    carry = at::floor_divide(limbs[3], at::Scalar(kInt128Base));
+    limbs[3] = at::remainder(limbs[3], at::Scalar(kInt128Base));
+    if (carry.ne(0).any().item<bool>()) {
+        throw std::overflow_error("grouped integer SUM overflowed signed 128-bit range");
+    }
+}
+
+void AddInt128Batch(std::array<at::Tensor, 4> &state_limbs, const std::array<at::Tensor, 4> &batch_limbs) {
+    auto candidate = state_limbs;
+    for (size_t i = 0; i < state_limbs.size(); ++i) {
+        candidate[i] = candidate[i] + batch_limbs[i];
+    }
+    NormalizeInt128Limbs(candidate);
+    state_limbs = std::move(candidate);
+}
+
+void MergeNullableInt64(at::Tensor &state_value, at::Tensor &state_has_value, const at::Tensor &batch_value,
+                        const at::Tensor &batch_has_value, bool is_min) {
+    const auto both = state_has_value.logical_and(batch_has_value);
+    const auto only_batch = batch_has_value.logical_and(state_has_value.logical_not());
+    const auto merged = is_min ? at::minimum(state_value, batch_value) : at::maximum(state_value, batch_value);
+    state_value = at::where(both, merged, state_value);
+    state_value = at::where(only_batch, batch_value, state_value);
+    state_has_value = state_has_value.logical_or(batch_has_value);
+}
+
+void MergeNullableDouble(at::Tensor &state_value, at::Tensor &state_has_value, const at::Tensor &batch_value,
+                         const at::Tensor &batch_has_value, bool is_min) {
+    const auto both = state_has_value.logical_and(batch_has_value);
+    const auto only_batch = batch_has_value.logical_and(state_has_value.logical_not());
+    const auto merged = is_min ? at::minimum(state_value, batch_value) : at::maximum(state_value, batch_value);
+    state_value = at::where(both, merged, state_value);
+    state_value = at::where(only_batch, batch_value, state_value);
+    state_has_value = state_has_value.logical_or(batch_has_value);
+}
+
+DistinctPairRun SortUniqueDistinctPairs(const at::Tensor &groups,
+                                        const at::Tensor &values) {
+    if (groups.numel() == 0) {
+        return {groups.contiguous(), values.contiguous()};
+    }
+
+    // Stable secondary-key sort followed by a stable primary-key sort gives a
+    // true lexicographic (group, value) ordering without packing signed INT64
+    // values into an overflow-prone scalar key.
+    auto value_order = at::argsort(values, true, -1, false);
+    auto value_sorted_groups = at::index_select(groups, 0, value_order);
+    auto value_sorted_values = at::index_select(values, 0, value_order);
+    auto group_order = at::argsort(value_sorted_groups, true, -1, false);
+    auto sorted_groups = at::index_select(value_sorted_groups, 0, group_order);
+    auto sorted_values = at::index_select(value_sorted_values, 0, group_order);
+
+    auto keep = at::ones({sorted_groups.numel()}, sorted_groups.options().dtype(at::kBool));
+    if (sorted_groups.numel() > 1) {
+        const auto previous = sorted_groups.numel() - 1;
+        auto same_group = sorted_groups.slice(0, 1).eq(sorted_groups.slice(0, 0, previous));
+        auto same_value = sorted_values.slice(0, 1).eq(sorted_values.slice(0, 0, previous));
+        keep.slice(0, 1).copy_(same_group.logical_and(same_value).logical_not());
+    }
+
+    return {sorted_groups.masked_select(keep).contiguous(),
+            sorted_values.masked_select(keep).contiguous()};
+}
+
+bool HasDistinctRun(const DistinctPairRun &run) {
+    return run.groups.defined() && run.groups.numel() > 0;
+}
+
+DistinctPairRun MergeDistinctPairRuns(const DistinctPairRun &left,
+                                      const DistinctPairRun &right) {
+    auto combined_groups = at::cat({left.groups, right.groups}, 0);
+    auto combined_values = at::cat({left.values, right.values}, 0);
+    return SortUniqueDistinctPairs(combined_groups, combined_values);
+}
+
+void AddDistinctPairRun(GroupedAggregateSpecState &spec_state,
+                        const at::Tensor &groups, const at::Tensor &values) {
+    if (groups.numel() == 0) {
+        return;
+    }
+
+    auto carry = SortUniqueDistinctPairs(groups, values);
+    auto next_levels = spec_state.distinct_levels;
+    size_t level = 0;
+    while (level < next_levels.size() && HasDistinctRun(next_levels[level])) {
+        carry = MergeDistinctPairRuns(next_levels[level], carry);
+        next_levels[level] = {};
+        ++level;
+    }
+    if (level == next_levels.size()) {
+        next_levels.emplace_back();
+    }
+    next_levels[level] = std::move(carry);
+    spec_state.distinct_levels = std::move(next_levels);
+    spec_state.distinct_counts = at::Tensor();
+}
+
+at::Tensor CountDistinctByGroup(const GroupedAggregateSpecState &spec_state,
+                                int64_t group_count,
+                                const at::Device &device) {
+    auto counts = at::zeros(
+        {group_count}, at::TensorOptions().dtype(at::kLong).device(device));
+    std::vector<at::Tensor> groups_by_level;
+    std::vector<at::Tensor> values_by_level;
+    groups_by_level.reserve(spec_state.distinct_levels.size());
+    values_by_level.reserve(spec_state.distinct_levels.size());
+    for (const auto &run : spec_state.distinct_levels) {
+        if (!HasDistinctRun(run)) {
+            continue;
+        }
+        groups_by_level.push_back(run.groups);
+        values_by_level.push_back(run.values);
+    }
+    if (groups_by_level.empty()) {
+        return counts;
+    }
+
+    DistinctPairRun exact_pairs;
+    if (groups_by_level.size() == 1) {
+        exact_pairs = {groups_by_level.front(), values_by_level.front()};
+    } else {
+        // Updates intentionally leave duplicates in different LSM levels.
+        // Materialization pays for one all-level exact merge, then caches only
+        // the compact per-group counts for subsequent Top-N/finalize calls.
+        exact_pairs = SortUniqueDistinctPairs(at::cat(groups_by_level, 0),
+                                              at::cat(values_by_level, 0));
+    }
+    counts.scatter_add_(
+        0, exact_pairs.groups,
+        at::ones_like(exact_pairs.groups, counts.options().dtype(at::kLong)));
+    return counts;
+}
+
+const at::Tensor &ResidentDistinctCounts(GroupedAggregateSpecState &spec_state,
+                                         int64_t group_count,
+                                         const at::Device &device) {
+    if (!spec_state.distinct_counts.defined() ||
+        spec_state.distinct_counts.numel() != group_count) {
+        spec_state.distinct_counts =
+            CountDistinctByGroup(spec_state, group_count, device);
+    }
+    return spec_state.distinct_counts;
+}
+
+void ValidateSpec(const tqex_grouped_aggregate_spec &spec) {
+    if (spec.kind < TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
+        spec.kind > TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT) {
+        throw std::invalid_argument("unsupported grouped aggregate kind");
+    }
+    if (!IsSupportedScalarType(spec.scalar_type)) {
+        throw std::invalid_argument("unsupported grouped aggregate scalar type");
+    }
+    if (spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR) {
+        if (spec.input_index != -1) {
+            throw std::invalid_argument("COUNT_STAR specs must use input_index=-1");
+        }
+        return;
+    }
+    if (spec.input_index < 0) {
+        throw std::invalid_argument("non-COUNT_STAR specs must use a non-negative input_index");
+    }
+    if (spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT &&
+        !IsDistinctScalarType(spec.scalar_type)) {
+        throw std::invalid_argument("COUNT_DISTINCT requires an int32 or int64 scalar type");
+    }
+    if (spec.kind == TQEX_GROUPED_AGGREGATE_KIND_SUM || spec.kind == TQEX_GROUPED_AGGREGATE_KIND_AVG) {
+        if (!IsIntegerScalarType(spec.scalar_type) && !IsFloatingScalarType(spec.scalar_type)) {
+            throw std::invalid_argument("SUM/AVG require a numeric scalar type");
+        }
+    }
+}
+
+GroupedAggregateSpecState MakeSpecState(const tqex_grouped_aggregate_spec &spec, int64_t group_count,
+                                        const at::Device &device) {
+    GroupedAggregateSpecState state;
+    state.spec = spec;
+
+    const auto long_options = at::TensorOptions().dtype(at::kLong).device(device);
+    const auto bool_options = at::TensorOptions().dtype(at::kBool).device(device);
+
+    switch (spec.kind) {
+    case TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR:
+    case TQEX_GROUPED_AGGREGATE_KIND_COUNT_VALUE:
+        state.count = at::zeros({group_count}, long_options);
+        break;
+    case TQEX_GROUPED_AGGREGATE_KIND_SUM:
+        state.count = at::zeros({group_count}, long_options);
+        if (IsIntegerScalarType(spec.scalar_type)) {
+            for (auto &limb : state.int128_limbs) {
+                limb = at::zeros({group_count}, long_options);
+            }
+        } else {
+            state.double_value = at::zeros({group_count},
+                                           at::TensorOptions().dtype(at::kDouble).device(device));
+        }
+        break;
+    case TQEX_GROUPED_AGGREGATE_KIND_MIN:
+    case TQEX_GROUPED_AGGREGATE_KIND_MAX:
+        state.has_value = at::zeros({group_count}, bool_options);
+        if (IsIntegerScalarType(spec.scalar_type)) {
+            state.int64_value = at::zeros({group_count}, long_options);
+        } else {
+            state.double_value = at::zeros({group_count},
+                                           at::TensorOptions().dtype(at::kDouble).device(device));
+        }
+        break;
+    case TQEX_GROUPED_AGGREGATE_KIND_AVG:
+        state.count = at::zeros({group_count}, long_options);
+        if (IsIntegerScalarType(spec.scalar_type)) {
+            for (auto &limb : state.int128_limbs) {
+                limb = at::zeros({group_count}, long_options);
+            }
+        } else {
+            state.double_value = at::zeros({group_count},
+                                           at::TensorOptions().dtype(at::kDouble).device(device));
+        }
+        break;
+    case TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT:
+        state.distinct_levels.clear();
+        break;
+    default:
+        throw std::invalid_argument("unsupported grouped aggregate kind");
+    }
+    return state;
+}
+
+void GrowZeroPaddedTensor(at::Tensor &tensor, int64_t old_capacity,
+                          int64_t new_capacity) {
+    if (!tensor.defined()) {
+        return;
+    }
+    if (tensor.dim() != 1 || tensor.numel() != old_capacity) {
+        throw std::runtime_error(
+            "grouped aggregate state tensor has inconsistent capacity");
+    }
+    auto grown = at::zeros({new_capacity}, tensor.options());
+    if (old_capacity > 0) {
+        grown.narrow(0, 0, old_capacity).copy_(tensor);
+    }
+    tensor = std::move(grown);
+}
+
+void GrowSpecState(GroupedAggregateSpecState &state, int64_t old_capacity,
+                   int64_t new_capacity) {
+    GrowZeroPaddedTensor(state.count, old_capacity, new_capacity);
+    GrowZeroPaddedTensor(state.has_value, old_capacity, new_capacity);
+    GrowZeroPaddedTensor(state.int64_value, old_capacity, new_capacity);
+    GrowZeroPaddedTensor(state.double_value, old_capacity, new_capacity);
+    for (auto &limb : state.int128_limbs) {
+        GrowZeroPaddedTensor(limb, old_capacity, new_capacity);
+    }
+    // This is a derived cache and must be rebuilt against the new capacity.
+    state.distinct_counts = at::Tensor();
+}
+
+void EnsureGroupCapacity(tqex_grouped_aggregate_state *state,
+                         int64_t required_group_count) {
+    if (required_group_count < 0 ||
+        required_group_count > state->max_group_count) {
+        throw std::out_of_range(
+            "required active groups exceed the configured maximum");
+    }
+    if (required_group_count <= state->group_count) {
+        return;
+    }
+    int64_t new_capacity = std::max<int64_t>(state->group_count, 1);
+    while (new_capacity < required_group_count) {
+        if (new_capacity > state->max_group_count / 2) {
+            new_capacity = state->max_group_count;
+            break;
+        }
+        new_capacity *= 2;
+    }
+    if (new_capacity < required_group_count ||
+        new_capacity > state->max_group_count) {
+        throw std::out_of_range(
+            "required active groups exceed the configured maximum");
+    }
+    const auto old_capacity = state->group_count;
+    for (auto &spec_state : state->specs) {
+        GrowSpecState(spec_state, old_capacity, new_capacity);
+    }
+    state->group_count = new_capacity;
+}
+
+void ReserveActiveGroups(tqex_grouped_aggregate_state *state,
+                         int64_t active_group_count) {
+    if (active_group_count < state->active_group_count) {
+        throw std::invalid_argument(
+            "active group reserve cannot shrink the logical prefix");
+    }
+    EnsureGroupCapacity(state, active_group_count);
+    state->active_group_count = active_group_count;
+}
+
+std::vector<size_t> MatchSpecs(const tqex_grouped_aggregate_state &state, int32_t input_index) {
+    const auto it = state.specs_by_input_index.find(input_index);
+    if (it == state.specs_by_input_index.end()) {
+        return {};
+    }
+    return it->second;
+}
+
+void ApplyResidentUpdate(tqex_grouped_aggregate_state *state, const std::vector<size_t> &matching_specs,
+                         const at::Tensor &groups, const at::Tensor *data, const at::Tensor *count_mask,
+                         const at::Tensor *value_mask) {
+    const auto row_count = groups.numel();
+    for (int64_t offset = 0; offset < row_count; offset += kChunkRows) {
+        const auto end = std::min(offset + kChunkRows, row_count);
+        auto chunk_groups = groups.slice(0, offset, end);
+        auto chunk_count_mask = count_mask && count_mask->defined() ? count_mask->slice(0, offset, end) : at::Tensor();
+        auto chunk_value_mask = value_mask && value_mask->defined() ? value_mask->slice(0, offset, end) : at::Tensor();
+        auto chunk_data = data && data->defined() ? data->slice(0, offset, end) : at::Tensor();
+
+        const bool has_count_mask = chunk_count_mask.defined();
+        const bool has_value_mask = chunk_value_mask.defined();
+        const auto count_groups = has_count_mask ? chunk_groups.masked_select(chunk_count_mask) : chunk_groups;
+        const auto valid_groups = has_value_mask ? chunk_groups.masked_select(chunk_value_mask) : chunk_groups;
+        const auto valid_counts = ScatterCount(valid_groups, state->group_count);
+        const auto has_valid = valid_counts.gt(0);
+        const auto valid_data = data && data->defined()
+                                    ? (has_value_mask ? chunk_data.masked_select(chunk_value_mask) : chunk_data)
+                                    : at::Tensor();
+
+        for (auto spec_index : matching_specs) {
+            auto &spec_state = state->specs[spec_index];
+            const auto &spec = spec_state.spec;
+
+            switch (spec.kind) {
+            case TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR:
+                spec_state.count = spec_state.count + ScatterCount(count_groups, state->group_count);
+                break;
+            case TQEX_GROUPED_AGGREGATE_KIND_COUNT_VALUE:
+                spec_state.count = spec_state.count + valid_counts;
+                break;
+            case TQEX_GROUPED_AGGREGATE_KIND_SUM:
+                if (IsIntegerScalarType(spec.scalar_type)) {
+                    AddInt128Batch(spec_state.int128_limbs,
+                                   ScatterInt128Batch(valid_data, spec.scalar_type, valid_groups,
+                                                      state->group_count));
+                    spec_state.count = spec_state.count + valid_counts;
+                } else {
+                    auto values = valid_data.to(at::kDouble);
+                    auto batch = at::zeros({state->group_count},
+                                           at::TensorOptions().dtype(at::kDouble).device(state->device));
+                    if (values.numel() > 0) {
+                        batch.scatter_add_(0, valid_groups, values);
+                    }
+                    spec_state.double_value = spec_state.double_value + batch;
+                    spec_state.count = spec_state.count + valid_counts;
+                }
+                break;
+            case TQEX_GROUPED_AGGREGATE_KIND_MIN:
+            case TQEX_GROUPED_AGGREGATE_KIND_MAX: {
+                const bool is_min = spec.kind == TQEX_GROUPED_AGGREGATE_KIND_MIN;
+                if (!has_valid.any().item<bool>()) {
+                    break;
+                }
+                if (IsIntegerScalarType(spec.scalar_type)) {
+                    auto values = valid_data.to(at::kLong);
+                    auto batch_value = at::full({state->group_count},
+                                                is_min ? std::numeric_limits<int64_t>::max()
+                                                       : std::numeric_limits<int64_t>::min(),
+                                                at::TensorOptions().dtype(at::kLong).device(state->device));
+                    batch_value.scatter_reduce_(0, valid_groups, values, is_min ? "amin" : "amax", false);
+                    MergeNullableInt64(spec_state.int64_value, spec_state.has_value, batch_value, has_valid, is_min);
+                } else {
+                    auto values = valid_data.to(at::kDouble);
+                    auto batch_value = at::full({state->group_count},
+                                                is_min ? std::numeric_limits<double>::infinity()
+                                                       : -std::numeric_limits<double>::infinity(),
+                                                at::TensorOptions().dtype(at::kDouble).device(state->device));
+                    batch_value.scatter_reduce_(0, valid_groups, values, is_min ? "amin" : "amax", false);
+                    MergeNullableDouble(spec_state.double_value, spec_state.has_value, batch_value, has_valid,
+                                        is_min);
+                }
+                break;
+            }
+            case TQEX_GROUPED_AGGREGATE_KIND_AVG:
+                if (IsIntegerScalarType(spec.scalar_type)) {
+                    if (spec.scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_INT64 &&
+                        valid_data.numel() > 0 &&
+                        valid_data.lt(0).any().item<bool>()) {
+                        spec_state.saw_negative_value = true;
+                    }
+                    AddInt128Batch(spec_state.int128_limbs,
+                                   ScatterInt128Batch(valid_data, spec.scalar_type, valid_groups,
+                                                      state->group_count));
+                    spec_state.count = spec_state.count + valid_counts;
+                } else {
+                    auto values = valid_data.to(at::kDouble);
+                    auto batch = at::zeros({state->group_count},
+                                           at::TensorOptions().dtype(at::kDouble).device(state->device));
+                    if (values.numel() > 0) {
+                        batch.scatter_add_(0, valid_groups, values);
+                    }
+                    spec_state.double_value = spec_state.double_value + batch;
+                    spec_state.count = spec_state.count + valid_counts;
+                }
+                break;
+            case TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT:
+                if (valid_groups.numel() == 0) {
+                    break;
+                }
+                AddDistinctPairRun(spec_state, valid_groups,
+                                   valid_data.to(at::kLong));
+                break;
+            default:
+                throw std::invalid_argument("unsupported grouped aggregate kind");
+            }
+        }
+    }
+}
+
+struct Int128PackedValue {
+    uint64_t lower = 0;
+    int64_t upper = 0;
+};
+
+Int128PackedValue PackInt128Result(const std::array<at::Tensor, 4> &limbs, int64_t group_index) {
+    const auto limb0 = limbs[0].to(at::kCPU).index({group_index}).item<int64_t>();
+    const auto limb1 = limbs[1].to(at::kCPU).index({group_index}).item<int64_t>();
+    const auto limb2 = limbs[2].to(at::kCPU).index({group_index}).item<int64_t>();
+    const auto limb3 = limbs[3].to(at::kCPU).index({group_index}).item<int64_t>();
+
+    for (const auto limb : {limb0, limb1, limb2, limb3}) {
+        if (limb < 0 || limb > static_cast<int64_t>(kInt128Mask32)) {
+            throw std::overflow_error("grouped integer SUM produced a non-canonical limb");
+        }
+    }
+
+    const auto part0 = static_cast<uint64_t>(limb0);
+    const auto part1 = static_cast<uint64_t>(limb1);
+    const auto part2 = static_cast<uint64_t>(limb2);
+    const auto part3 = static_cast<uint64_t>(limb3);
+    return {part0 | (part1 << 32U), static_cast<int64_t>(part2 | (part3 << 32U))};
+}
+
+Int128PackedValue PackInt128Values(int64_t limb0, int64_t limb1, int64_t limb2,
+                                   int64_t limb3) {
+    for (const auto limb : {limb0, limb1, limb2, limb3}) {
+        if (limb < 0 || limb > static_cast<int64_t>(kInt128Mask32)) {
+            throw std::overflow_error("grouped integer SUM produced a non-canonical limb");
+        }
+    }
+    const auto part0 = static_cast<uint64_t>(limb0);
+    const auto part1 = static_cast<uint64_t>(limb1);
+    const auto part2 = static_cast<uint64_t>(limb2);
+    const auto part3 = static_cast<uint64_t>(limb3);
+    return {part0 | (part1 << 32U), static_cast<int64_t>(part2 | (part3 << 32U))};
+}
+
+long double Int128ToLongDouble(const Int128PackedValue &value) {
+    return static_cast<long double>(value.upper) * kInt128BaseAsLongDouble +
+           static_cast<long double>(value.lower);
+}
+
+void FillResultFromSpec(const GroupedAggregateSpecState &spec_state, int64_t spec_index, int64_t group_index,
+                        const at::Tensor *distinct_counts, tqex_grouped_aggregate_result *result) {
+    ResetResult(result);
+    result->spec_index = static_cast<int32_t>(spec_index);
+    result->group_index = group_index;
+
+    const auto &spec = spec_state.spec;
+    switch (spec.kind) {
+    case TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR:
+    case TQEX_GROUPED_AGGREGATE_KIND_COUNT_VALUE: {
+        auto count = spec_state.count.to(at::kCPU).index({group_index}).item<int64_t>();
+        result->value_kind = TQEX_GROUPED_AGGREGATE_VALUE_KIND_INT64;
+        result->int64_value = count;
+        break;
+    }
+    case TQEX_GROUPED_AGGREGATE_KIND_SUM: {
+        if (IsIntegerScalarType(spec.scalar_type)) {
+            const auto count = spec_state.count.to(at::kCPU).index({group_index}).item<int64_t>();
+            if (count == 0) {
+                result->is_null = 1;
+                result->value_kind = TQEX_GROUPED_AGGREGATE_VALUE_KIND_INT128;
+                break;
+            }
+            const auto packed = PackInt128Result(spec_state.int128_limbs, group_index);
+            result->value_kind = TQEX_GROUPED_AGGREGATE_VALUE_KIND_INT128;
+            result->int128_lower = packed.lower;
+            result->int128_upper = packed.upper;
+        } else {
+            auto count = spec_state.count.to(at::kCPU).index({group_index}).item<int64_t>();
+            result->value_kind = TQEX_GROUPED_AGGREGATE_VALUE_KIND_FLOAT64;
+            if (count == 0) {
+                result->is_null = 1;
+                break;
+            }
+            result->double_value = spec_state.double_value.to(at::kCPU).index({group_index}).item<double>();
+        }
+        break;
+    }
+    case TQEX_GROUPED_AGGREGATE_KIND_MIN:
+    case TQEX_GROUPED_AGGREGATE_KIND_MAX: {
+        const auto has_value = spec_state.has_value.to(at::kCPU).index({group_index}).item<bool>();
+        result->is_null = has_value ? 0 : 1;
+        if (IsIntegerScalarType(spec.scalar_type)) {
+            result->value_kind = TQEX_GROUPED_AGGREGATE_VALUE_KIND_INT64;
+            if (has_value) {
+                result->int64_value = spec_state.int64_value.to(at::kCPU).index({group_index}).item<int64_t>();
+            }
+        } else {
+            result->value_kind = TQEX_GROUPED_AGGREGATE_VALUE_KIND_FLOAT64;
+            if (has_value) {
+                result->double_value = spec_state.double_value.to(at::kCPU).index({group_index}).item<double>();
+            }
+        }
+        break;
+    }
+    case TQEX_GROUPED_AGGREGATE_KIND_AVG: {
+        auto count = spec_state.count.to(at::kCPU).index({group_index}).item<int64_t>();
+        result->value_kind = TQEX_GROUPED_AGGREGATE_VALUE_KIND_FLOAT64;
+        if (count == 0) {
+            result->is_null = 1;
+            break;
+        }
+        if (IsIntegerScalarType(spec.scalar_type)) {
+            const auto packed = PackInt128Result(spec_state.int128_limbs, group_index);
+            result->double_value = static_cast<double>(Int128ToLongDouble(packed) /
+                                                      static_cast<long double>(count));
+        } else {
+            result->double_value = spec_state.double_value.to(at::kCPU).index({group_index}).item<double>() /
+                                   static_cast<double>(count);
+        }
+        break;
+    }
+    case TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT: {
+        result->value_kind = TQEX_GROUPED_AGGREGATE_VALUE_KIND_INT64;
+        if (!distinct_counts) {
+            throw std::invalid_argument("distinct counts must be precomputed for COUNT_DISTINCT");
+        }
+        result->int64_value = distinct_counts->to(at::kCPU).index({group_index}).item<int64_t>();
+        break;
+    }
+    default:
+        throw std::invalid_argument("unsupported grouped aggregate kind");
+    }
+}
+
+void FillResultsFromSpecSelection(
+    const GroupedAggregateSpecState &spec_state, int64_t spec_index,
+    const at::Tensor &group_ids, const int64_t *host_group_ids,
+    const at::Tensor *distinct_counts,
+    tqex_grouped_aggregate_result *results) {
+    const auto group_count = group_ids.numel();
+    if (group_count == 0) {
+        return;
+    }
+    auto result_at = [&](int64_t output_index) -> tqex_grouped_aggregate_result & {
+        auto &result = results[static_cast<size_t>(spec_index * group_count + output_index)];
+        ResetResult(&result);
+        result.spec_index = static_cast<int32_t>(spec_index);
+        result.group_index = host_group_ids ? host_group_ids[output_index] : output_index;
+        return result;
+    };
+    auto cpu_selected = [&](const at::Tensor &tensor) {
+        return tensor.index_select(0, group_ids).to(at::kCPU).contiguous();
+    };
+
+    const auto &spec = spec_state.spec;
+    switch (spec.kind) {
+    case TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR:
+    case TQEX_GROUPED_AGGREGATE_KIND_COUNT_VALUE: {
+        auto counts = cpu_selected(spec_state.count);
+        const auto *count_ptr = counts.data_ptr<int64_t>();
+        for (int64_t group_index = 0; group_index < group_count; ++group_index) {
+            auto &result = result_at(group_index);
+            result.value_kind = TQEX_GROUPED_AGGREGATE_VALUE_KIND_INT64;
+            result.int64_value = count_ptr[group_index];
+        }
+        break;
+    }
+    case TQEX_GROUPED_AGGREGATE_KIND_SUM:
+    case TQEX_GROUPED_AGGREGATE_KIND_AVG: {
+        auto counts = cpu_selected(spec_state.count);
+        const auto *count_ptr = counts.data_ptr<int64_t>();
+        if (IsIntegerScalarType(spec.scalar_type)) {
+            std::array<at::Tensor, 4> limbs;
+            std::array<const int64_t *, 4> limb_ptrs;
+            for (size_t limb = 0; limb < limbs.size(); ++limb) {
+                limbs[limb] = cpu_selected(spec_state.int128_limbs[limb]);
+                limb_ptrs[limb] = limbs[limb].data_ptr<int64_t>();
+            }
+            for (int64_t group_index = 0; group_index < group_count; ++group_index) {
+                auto &result = result_at(group_index);
+                const auto count = count_ptr[group_index];
+                result.value_kind = spec.kind == TQEX_GROUPED_AGGREGATE_KIND_SUM
+                                        ? TQEX_GROUPED_AGGREGATE_VALUE_KIND_INT128
+                                        : TQEX_GROUPED_AGGREGATE_VALUE_KIND_FLOAT64;
+                if (count == 0) {
+                    result.is_null = 1;
+                    continue;
+                }
+                const auto packed = PackInt128Values(
+                    limb_ptrs[0][group_index], limb_ptrs[1][group_index],
+                    limb_ptrs[2][group_index], limb_ptrs[3][group_index]);
+                if (spec.kind == TQEX_GROUPED_AGGREGATE_KIND_SUM) {
+                    result.int128_lower = packed.lower;
+                    result.int128_upper = packed.upper;
+                } else {
+                    result.double_value = static_cast<double>(
+                        Int128ToLongDouble(packed) / static_cast<long double>(count));
+                }
+            }
+        } else {
+            auto values = cpu_selected(spec_state.double_value);
+            const auto *value_ptr = values.data_ptr<double>();
+            for (int64_t group_index = 0; group_index < group_count; ++group_index) {
+                auto &result = result_at(group_index);
+                const auto count = count_ptr[group_index];
+                result.value_kind = TQEX_GROUPED_AGGREGATE_VALUE_KIND_FLOAT64;
+                if (count == 0) {
+                    result.is_null = 1;
+                    continue;
+                }
+                result.double_value = spec.kind == TQEX_GROUPED_AGGREGATE_KIND_AVG
+                                          ? value_ptr[group_index] / static_cast<double>(count)
+                                          : value_ptr[group_index];
+            }
+        }
+        break;
+    }
+    case TQEX_GROUPED_AGGREGATE_KIND_MIN:
+    case TQEX_GROUPED_AGGREGATE_KIND_MAX: {
+        auto has_values = cpu_selected(spec_state.has_value).to(at::kByte).contiguous();
+        const auto *has_value_ptr = has_values.data_ptr<uint8_t>();
+        if (IsIntegerScalarType(spec.scalar_type)) {
+            auto values = cpu_selected(spec_state.int64_value);
+            const auto *value_ptr = values.data_ptr<int64_t>();
+            for (int64_t group_index = 0; group_index < group_count; ++group_index) {
+                auto &result = result_at(group_index);
+                result.value_kind = TQEX_GROUPED_AGGREGATE_VALUE_KIND_INT64;
+                result.is_null = has_value_ptr[group_index] ? 0 : 1;
+                if (!result.is_null) {
+                    result.int64_value = value_ptr[group_index];
+                }
+            }
+        } else {
+            auto values = cpu_selected(spec_state.double_value);
+            const auto *value_ptr = values.data_ptr<double>();
+            for (int64_t group_index = 0; group_index < group_count; ++group_index) {
+                auto &result = result_at(group_index);
+                result.value_kind = TQEX_GROUPED_AGGREGATE_VALUE_KIND_FLOAT64;
+                result.is_null = has_value_ptr[group_index] ? 0 : 1;
+                if (!result.is_null) {
+                    result.double_value = value_ptr[group_index];
+                }
+            }
+        }
+        break;
+    }
+    case TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT: {
+        if (!distinct_counts) {
+            throw std::invalid_argument(
+                "distinct counts must be precomputed for COUNT_DISTINCT");
+        }
+        auto counts = cpu_selected(*distinct_counts);
+        const auto *count_ptr = counts.data_ptr<int64_t>();
+        for (int64_t group_index = 0; group_index < group_count; ++group_index) {
+            auto &result = result_at(group_index);
+            result.value_kind = TQEX_GROUPED_AGGREGATE_VALUE_KIND_INT64;
+            result.int64_value = count_ptr[group_index];
+        }
+        break;
+    }
+    default:
+        throw std::invalid_argument("unsupported grouped aggregate kind");
+    }
+}
+
+bool IsTopNCountKind(int32_t kind) {
+    return kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
+           kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_VALUE ||
+           kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT;
+}
+
+at::Tensor SelectResidentTopNGroupIds(tqex_grouped_aggregate_state *state,
+                                      const tqex_grouped_topn_spec &topn) {
+    if (topn.aggregate_index < 0 ||
+        static_cast<size_t>(topn.aggregate_index) >= state->specs.size()) {
+        throw std::out_of_range("Top-N aggregate_index is out of range");
+    }
+    if ((topn.descending != 0 && topn.descending != 1) ||
+        (topn.nulls_first != 0 && topn.nulls_first != 1)) {
+        throw std::invalid_argument("Top-N direction and null ordering must be boolean flags");
+    }
+    if (topn.active_group_count < 0 ||
+        topn.active_group_count > state->active_group_count) {
+        throw std::out_of_range("Top-N active_group_count is outside the logical active group range");
+    }
+    if (topn.limit < 0 || topn.offset < 0) {
+        throw std::invalid_argument("Top-N limit and offset must be non-negative");
+    }
+    if (topn.offset > topn.active_group_count) {
+        throw std::out_of_range("Top-N offset is past the active group prefix");
+    }
+    if (topn.limit > std::numeric_limits<int64_t>::max() - topn.offset) {
+        throw std::overflow_error("Top-N limit plus offset exceeds signed 64-bit range");
+    }
+
+    auto &spec_state = state->specs[static_cast<size_t>(topn.aggregate_index)];
+    if (!IsTopNCountKind(spec_state.spec.kind)) {
+        throw std::invalid_argument(
+            "resident Top-N currently supports COUNT_STAR, COUNT_VALUE, and COUNT_DISTINCT");
+    }
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(state->device);
+    if (topn.active_group_count == 0 || topn.limit == 0) {
+        return at::empty({0}, long_options);
+    }
+    at::Tensor values;
+    if (spec_state.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT) {
+        values = ResidentDistinctCounts(spec_state, state->group_count,
+                                        state->device)
+                     .narrow(0, 0, topn.active_group_count);
+    } else {
+        values = spec_state.count.narrow(0, 0, topn.active_group_count);
+    }
+    // argsort already returns the original dense group ids.  Keeping a second
+    // arange(G) plus index_select(G) needlessly triples the resident INT64
+    // index footprint for high-cardinality groupings.
+    auto ordered_group_ids =
+        at::argsort(values, true, -1, topn.descending != 0);
+    const auto selected_count = std::min(
+        topn.limit, topn.active_group_count - topn.offset);
+    return ordered_group_ids.narrow(0, topn.offset, selected_count).contiguous();
+}
+
+at::Tensor SelectResidentFilteredTopNGroupIds(
+    tqex_grouped_aggregate_state *state,
+    const tqex_grouped_filtered_topn_spec &topn) {
+    if (topn.having_count_aggregate_index < 0 ||
+        static_cast<size_t>(topn.having_count_aggregate_index) >=
+            state->specs.size() ||
+        topn.order_avg_aggregate_index < 0 ||
+        static_cast<size_t>(topn.order_avg_aggregate_index) >=
+            state->specs.size()) {
+        throw std::out_of_range(
+            "filtered Top-N aggregate index is out of range");
+    }
+    if ((topn.descending != 0 && topn.descending != 1) ||
+        (topn.nulls_first != 0 && topn.nulls_first != 1)) {
+        throw std::invalid_argument(
+            "filtered Top-N direction and null ordering must be boolean flags");
+    }
+    if (topn.active_group_count < 0 ||
+        topn.active_group_count > state->active_group_count) {
+        throw std::out_of_range(
+            "filtered Top-N active_group_count is outside the logical active group range");
+    }
+    if (topn.limit < 0 || topn.offset < 0) {
+        throw std::invalid_argument(
+            "filtered Top-N limit and offset must be non-negative");
+    }
+    if (topn.limit > std::numeric_limits<int64_t>::max() - topn.offset) {
+        throw std::overflow_error(
+            "filtered Top-N limit plus offset exceeds signed 64-bit range");
+    }
+
+    auto &having_state =
+        state->specs[static_cast<size_t>(topn.having_count_aggregate_index)];
+    auto &order_state =
+        state->specs[static_cast<size_t>(topn.order_avg_aggregate_index)];
+    if (having_state.spec.kind != TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR) {
+        throw std::invalid_argument(
+            "filtered Top-N HAVING aggregate must be COUNT_STAR");
+    }
+    if (order_state.spec.kind != TQEX_GROUPED_AGGREGATE_KIND_AVG ||
+        order_state.spec.scalar_type != TQEX_GROUPED_AGGREGATE_SCALAR_INT64) {
+        throw std::invalid_argument(
+            "filtered Top-N ORDER BY aggregate must be AVG(INT64)");
+    }
+    if (order_state.saw_negative_value) {
+        throw std::invalid_argument(
+            "filtered Top-N AVG ordering requires nonnegative INT64 inputs");
+    }
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(state->device);
+    if (topn.active_group_count == 0 || topn.limit == 0) {
+        return at::empty({0}, long_options);
+    }
+
+    auto having_counts = having_state.count.narrow(
+        0, 0, topn.active_group_count);
+    auto qualifying_ids = having_counts
+                              .gt(topn.having_count_greater_than)
+                              .nonzero()
+                              .reshape({-1})
+                              .to(at::kLong);
+    if (qualifying_ids.numel() == 0 || topn.offset >= qualifying_ids.numel()) {
+        return at::empty({0}, long_options);
+    }
+
+    auto avg_counts = order_state.count.index_select(0, qualifying_ids);
+    auto avg_valid = avg_counts.gt(0);
+    auto limb0 = order_state.int128_limbs[0].index_select(0, qualifying_ids);
+    auto limb1 = order_state.int128_limbs[1].index_select(0, qualifying_ids);
+    auto limb2 = order_state.int128_limbs[2].index_select(0, qualifying_ids);
+    auto limb3 = order_state.int128_limbs[3].index_select(0, qualifying_ids);
+    constexpr int64_t kMaxExactDoubleHighLimb = 1LL << 21;
+    auto exceeds_exact_double = limb2.ne(0).logical_or(limb3.ne(0))
+                                    .logical_or(limb1.gt(kMaxExactDoubleHighLimb))
+                                    .logical_or(
+                                        limb1.eq(kMaxExactDoubleHighLimb)
+                                            .logical_and(limb0.ne(0)));
+    if (exceeds_exact_double.logical_and(avg_valid).any().item<bool>()) {
+        throw std::overflow_error(
+            "filtered Top-N AVG sum exceeds the exact 2^53 ordering guard");
+    }
+
+    auto valid_positions = avg_valid.nonzero().reshape({-1}).to(at::kLong);
+    auto null_positions = avg_valid.logical_not().nonzero().reshape({-1}).to(at::kLong);
+    at::Tensor ordered_valid_ids;
+    if (valid_positions.numel() > 0) {
+        auto valid_ids = qualifying_ids.index_select(0, valid_positions);
+        auto valid_limb0 = limb0.index_select(0, valid_positions).to(at::kDouble);
+        auto valid_limb1 = limb1.index_select(0, valid_positions).to(at::kDouble);
+        auto valid_counts = avg_counts.index_select(0, valid_positions).to(at::kDouble);
+        auto averages =
+            (valid_limb0 + valid_limb1 * static_cast<double>(kInt128Base)) /
+            valid_counts;
+        auto order = at::argsort(averages, true, -1, topn.descending != 0);
+        ordered_valid_ids = valid_ids.index_select(0, order);
+    } else {
+        ordered_valid_ids = at::empty({0}, long_options);
+    }
+    auto null_ids = null_positions.numel() == 0
+                        ? at::empty({0}, long_options)
+                        : qualifying_ids.index_select(0, null_positions);
+    auto ordered = topn.nulls_first != 0
+                       ? at::cat({null_ids, ordered_valid_ids}, 0)
+                       : at::cat({ordered_valid_ids, null_ids}, 0);
+    if (topn.offset >= ordered.numel()) {
+        return at::empty({0}, long_options);
+    }
+    const auto selected_count =
+        std::min(topn.limit, ordered.numel() - topn.offset);
+    return ordered.narrow(0, topn.offset, selected_count).contiguous();
+}
+
+at::Tensor ValidateSelectedGroupIds(tqex_grouped_aggregate_state *state,
+                                    const int64_t *group_ids,
+                                    int64_t group_id_count) {
+    if (group_id_count < 0) {
+        throw std::invalid_argument("selected group_id_count must be non-negative");
+    }
+    if (group_id_count > 0 && !group_ids) {
+        throw std::invalid_argument(
+            "selected group_ids must not be null when group_id_count is positive");
+    }
+    auto selected = LoadTensorFromBlob(
+        group_ids, group_id_count, at::kLong, state->device).to(at::kLong);
+    if (group_id_count == 0) {
+        return selected;
+    }
+    const auto min_group = selected.min().item<int64_t>();
+    const auto max_group = selected.max().item<int64_t>();
+    if (min_group < 0 || max_group >= state->active_group_count) {
+        throw std::out_of_range("selected group id is outside the logical active group range");
+    }
+    if (std::get<0>(at::_unique2(selected, true, false, false)).numel() !=
+        group_id_count) {
+        throw std::invalid_argument("selected group ids must not contain duplicates");
+    }
+    return selected;
+}
+
+std::unique_ptr<tqex_grouped_aggregate_state> MakeGroupedAggregateState(
+    const tqex_grouped_aggregate_spec *specs, int64_t spec_count,
+    int64_t initial_group_capacity, int64_t active_group_count,
+    int64_t max_group_count, int32_t group_id_scalar_type,
+    int32_t device_index) {
+    if (spec_count < 0) {
+        throw std::invalid_argument("spec_count must be non-negative");
+    }
+    if (initial_group_capacity < 0 || active_group_count < 0 ||
+        max_group_count < 0) {
+        throw std::invalid_argument(
+            "group capacities and active count must be non-negative");
+    }
+    if (initial_group_capacity > max_group_count ||
+        active_group_count > initial_group_capacity) {
+        throw std::invalid_argument(
+            "initial/active group counts must not exceed the configured maximum");
+    }
+    if (spec_count > 0 && !specs) {
+        throw std::invalid_argument(
+            "specs must not be null when spec_count is positive");
+    }
+
+    auto device = ResolveDevice(device_index);
+    if (!device.is_cpu()) {
+        auto probe = at::empty(
+            {0}, at::TensorOptions().dtype(at::kByte).device(device));
+        (void)probe;
+    }
+    (void)ToGroupIdScalarType(group_id_scalar_type);
+
+    std::vector<GroupedAggregateSpecState> spec_states;
+    spec_states.reserve(static_cast<size_t>(spec_count));
+    std::unordered_map<int32_t, std::vector<size_t>> specs_by_input_index;
+    std::unordered_map<int32_t, int32_t> input_scalar_types;
+    for (int64_t index = 0; index < spec_count; ++index) {
+        ValidateSpec(specs[index]);
+        spec_states.push_back(
+            MakeSpecState(specs[index], initial_group_capacity, device));
+        specs_by_input_index[specs[index].input_index].push_back(
+            static_cast<size_t>(index));
+        if (SpecUsesData(specs[index].kind)) {
+            const auto it = input_scalar_types.find(specs[index].input_index);
+            if (it == input_scalar_types.end()) {
+                input_scalar_types.emplace(specs[index].input_index,
+                                           specs[index].scalar_type);
+            } else if (it->second != specs[index].scalar_type) {
+                throw std::invalid_argument(
+                    "all specs sharing an input_index must agree on scalar_type");
+            }
+        }
+    }
+    return std::make_unique<tqex_grouped_aggregate_state>(
+        device, initial_group_capacity, active_group_count, max_group_count,
+        group_id_scalar_type, std::move(spec_states),
+        std::move(specs_by_input_index));
+}
+
+} // namespace
+
+extern "C" uint32_t tqex_grouped_aggregate_c_api_version(void) {
+    return TQEX_GROUPED_AGGREGATE_C_API_VERSION;
+}
+
+extern "C" int32_t tqex_grouped_aggregate_backend_available(int32_t device_index, char *error,
+                                                            size_t error_capacity) {
+    try {
+        auto device = ResolveDevice(device_index);
+        if (device.is_cpu()) {
+            return 1;
+        }
+        auto probe = at::empty({0}, at::TensorOptions().dtype(at::kByte).device(device));
+        (void)probe;
+        return 1;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 0;
+    }
+}
+
+extern "C" int32_t tqex_grouped_aggregate_state_create(
+    const tqex_grouped_aggregate_spec *specs, int64_t spec_count, int64_t group_count,
+    int32_t group_id_scalar_type, int32_t device_index, tqex_grouped_aggregate_state **state,
+    char *error, size_t error_capacity) {
+    try {
+        if (!state) {
+            throw std::invalid_argument("state output pointer must not be null");
+        }
+        *state = nullptr;
+        if (group_count < 0) {
+            throw std::invalid_argument("group_count must be non-negative");
+        }
+        *state = MakeGroupedAggregateState(
+                     specs, spec_count, group_count, group_count, group_count,
+                     group_id_scalar_type, device_index)
+                     .release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_grouped_aggregate_state_create_bounded(
+    const tqex_grouped_aggregate_spec *specs, int64_t spec_count,
+    int64_t initial_group_capacity, int64_t max_group_count,
+    int32_t group_id_scalar_type, int32_t device_index,
+    tqex_grouped_aggregate_state **state, char *error, size_t error_capacity) {
+    try {
+        if (!state) {
+            throw std::invalid_argument("state output pointer must not be null");
+        }
+        *state = nullptr;
+        *state = MakeGroupedAggregateState(
+                     specs, spec_count, initial_group_capacity, 0,
+                     max_group_count, group_id_scalar_type, device_index)
+                     .release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_grouped_aggregate_state_reserve(
+    tqex_grouped_aggregate_state *state, int64_t active_group_count,
+    char *error, size_t error_capacity) {
+    try {
+        if (!state) {
+            throw std::invalid_argument("state must not be null");
+        }
+        ReserveActiveGroups(state, active_group_count);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    }
+}
+
+extern "C" int64_t tqex_grouped_aggregate_state_active_group_count(
+    const tqex_grouped_aggregate_state *state) {
+    return state ? state->active_group_count : -1;
+}
+
+extern "C" int64_t tqex_grouped_aggregate_state_allocated_group_capacity(
+    const tqex_grouped_aggregate_state *state) {
+    return state ? state->group_count : -1;
+}
+
+extern "C" int64_t tqex_grouped_aggregate_state_max_group_count(
+    const tqex_grouped_aggregate_state *state) {
+    return state ? state->max_group_count : -1;
+}
+
+extern "C" int32_t tqex_grouped_aggregate_state_update(tqex_grouped_aggregate_state *state, int32_t input_index,
+                                                       const void *group_ids, const void *data, int64_t count,
+                                                       const uint8_t *validity, char *error,
+                                                       size_t error_capacity) {
+    try {
+        if (!state) {
+            throw std::invalid_argument("state must not be null");
+        }
+        if (count < 0) {
+            throw std::invalid_argument("count must be non-negative");
+        }
+
+        auto matching_specs = MatchSpecs(*state, input_index);
+        if (matching_specs.empty()) {
+            throw std::invalid_argument("no aggregate spec is bound to the requested input_index");
+        }
+        if (count == 0) {
+            return 0;
+        }
+        if (!group_ids) {
+            throw std::invalid_argument("group_ids must not be null when count is positive");
+        }
+
+        bool requires_data = false;
+        int32_t input_scalar_type = TQEX_GROUPED_AGGREGATE_SCALAR_INT64;
+        for (auto spec_index : matching_specs) {
+            const auto &spec = state->specs[spec_index].spec;
+            if (SpecUsesData(spec.kind)) {
+                requires_data = true;
+                input_scalar_type = spec.scalar_type;
+                break;
+            }
+        }
+        if (requires_data && !data) {
+            throw std::invalid_argument("data must not be null for non-COUNT_STAR aggregates");
+        }
+
+        auto groups = LoadTensorFromBlob(group_ids, count, ToGroupIdScalarType(state->group_id_scalar_type),
+                                         state->device)
+                          .to(at::kLong);
+        if (groups.numel() > 0) {
+            auto min_group = groups.min().item<int64_t>();
+            auto max_group = groups.max().item<int64_t>();
+            if (min_group < 0 || max_group >= state->max_group_count ||
+                max_group == std::numeric_limits<int64_t>::max()) {
+                throw std::out_of_range(
+                    "group id is outside the configured maximum group count");
+            }
+            ReserveActiveGroups(
+                state, std::max(state->active_group_count, max_group + 1));
+        }
+
+        at::Tensor data_tensor;
+        if (requires_data) {
+            data_tensor = LoadTensorFromBlob(data, count, ToAtenScalarType(input_scalar_type), state->device);
+        }
+        auto valid_mask = LoadBooleanMask(validity, count, state->device);
+        ApplyResidentUpdate(state, matching_specs, groups, requires_data ? &data_tensor : nullptr, nullptr,
+                            valid_mask.defined() ? &valid_mask : nullptr);
+
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_grouped_aggregate_state_update_batch(
+    tqex_grouped_aggregate_state *state, int32_t input_index, const tqex_batch_state *batch,
+    int32_t group_id_slot, int32_t data_slot, char *error, size_t error_capacity) {
+    try {
+        if (!state || !batch) {
+            throw std::invalid_argument("state and resident batch must not be null");
+        }
+        if (batch->device != state->device) {
+            throw std::invalid_argument("resident batch device differs from aggregate state device");
+        }
+        if (batch->row_count < 0) {
+            throw std::invalid_argument("resident batch row count must be non-negative");
+        }
+
+        auto matching_specs = MatchSpecs(*state, input_index);
+        if (matching_specs.empty()) {
+            throw std::invalid_argument("no aggregate spec is bound to the requested input_index");
+        }
+
+        if (group_id_slot < 0 || static_cast<size_t>(group_id_slot) >= batch->columns.size()) {
+            throw std::out_of_range("resident batch group-id slot is out of range");
+        }
+        const auto &group_column = batch->columns[static_cast<size_t>(group_id_slot)];
+        if (group_column.scalar_type != TQEX_GROUPED_AGGREGATE_SCALAR_INT32 &&
+            group_column.scalar_type != TQEX_GROUPED_AGGREGATE_SCALAR_INT64) {
+            throw std::invalid_argument("resident batch group-id slot must be int32 or int64");
+        }
+        if (!group_column.values.defined() ||
+            group_column.values.scalar_type() !=
+                ToAtenScalarType(group_column.scalar_type)) {
+            throw std::invalid_argument(
+                "resident batch group-id physical carrier is invalid");
+        }
+        if (group_column.values.device() != state->device ||
+            (group_column.validity.defined() && group_column.validity.device() != state->device)) {
+            throw std::invalid_argument("resident batch group-id slot device differs from aggregate state device");
+        }
+
+        bool requires_data = false;
+        int32_t input_scalar_type = TQEX_GROUPED_AGGREGATE_SCALAR_INT64;
+        for (auto spec_index : matching_specs) {
+            const auto &spec = state->specs[spec_index].spec;
+            if (SpecUsesData(spec.kind)) {
+                requires_data = true;
+                input_scalar_type = spec.scalar_type;
+                break;
+            }
+        }
+
+        const TqexBatchColumn *data_column = nullptr;
+        if (requires_data) {
+            if (data_slot < 0 || static_cast<size_t>(data_slot) >= batch->columns.size()) {
+                throw std::out_of_range("resident batch data slot is out of range");
+            }
+            data_column = &batch->columns[static_cast<size_t>(data_slot)];
+            if (data_column->scalar_type != input_scalar_type ||
+                !data_column->values.defined() ||
+                data_column->values.scalar_type() !=
+                    ToAtenScalarType(input_scalar_type)) {
+                throw std::invalid_argument("resident batch data slot scalar type differs from aggregate spec");
+            }
+            if (data_column->values.device() != state->device ||
+                (data_column->validity.defined() && data_column->validity.device() != state->device)) {
+                throw std::invalid_argument("resident batch data slot device differs from aggregate state device");
+            }
+        } else if (data_slot != -1) {
+            throw std::invalid_argument("COUNT_STAR resident update expects data_slot=-1");
+        }
+
+        auto group_mask = batch->selection.logical_and(group_column.validity);
+        auto value_mask = group_mask;
+        if (data_column) {
+            value_mask = value_mask.logical_and(data_column->validity);
+        }
+
+        auto groups = group_column.values.to(at::kLong);
+        auto checked_groups = group_mask.defined() ? groups.masked_select(group_mask) : groups;
+        if (checked_groups.numel() > 0) {
+            auto min_group = checked_groups.min().item<int64_t>();
+            auto max_group = checked_groups.max().item<int64_t>();
+            if (min_group < 0 || max_group >= state->max_group_count ||
+                max_group == std::numeric_limits<int64_t>::max()) {
+                throw std::out_of_range(
+                    "resident batch group id is outside the configured maximum group count");
+            }
+            ReserveActiveGroups(
+                state, std::max(state->active_group_count, max_group + 1));
+        }
+
+        ApplyResidentUpdate(state, matching_specs, groups, data_column ? &data_column->values : nullptr,
+                            group_mask.defined() ? &group_mask : nullptr,
+                            value_mask.defined() ? &value_mask : nullptr);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_grouped_aggregate_state_finalize(tqex_grouped_aggregate_state *state,
+                                                         tqex_grouped_aggregate_result *results,
+                                                         int64_t result_count, char *error,
+                                                         size_t error_capacity) {
+    try {
+        if (!state) {
+            throw std::invalid_argument("state must not be null");
+        }
+        if (!results && result_count > 0) {
+            throw std::invalid_argument("results must not be null when result_count is positive");
+        }
+        if (result_count < 0) {
+            throw std::invalid_argument("result_count must be non-negative");
+        }
+
+        const auto spec_count = static_cast<int64_t>(state->specs.size());
+        if (spec_count <= 0 || result_count % spec_count != 0) {
+            throw std::invalid_argument("result_count must be divisible by spec_count");
+        }
+        const auto output_group_count = result_count / spec_count;
+        if (output_group_count < 0 ||
+            output_group_count > state->active_group_count) {
+            throw std::invalid_argument(
+                "result_count requests more groups than the logical active group count");
+        }
+        auto output_group_ids = at::arange(
+            output_group_count,
+            at::TensorOptions().dtype(at::kLong).device(state->device));
+
+        for (int64_t spec_index = 0; spec_index < spec_count; ++spec_index) {
+            auto &spec_state = state->specs[static_cast<size_t>(spec_index)];
+            const at::Tensor *distinct_counts_ptr = nullptr;
+            if (spec_state.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT) {
+                distinct_counts_ptr =
+                    &ResidentDistinctCounts(spec_state, state->group_count,
+                                            state->device);
+            }
+            FillResultsFromSpecSelection(
+                spec_state, spec_index, output_group_ids, nullptr,
+                distinct_counts_ptr, results);
+        }
+
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_grouped_aggregate_state_select_topn_group_ids(
+    tqex_grouped_aggregate_state *state, const tqex_grouped_topn_spec *spec,
+    int64_t *group_ids_out, int64_t capacity, int64_t *written,
+    char *error, size_t error_capacity) {
+    if (written) {
+        *written = 0;
+    }
+    try {
+        if (!state || !spec || !written) {
+            throw std::invalid_argument(
+                "Top-N state, spec, and written output must not be null");
+        }
+        if (capacity < 0) {
+            throw std::invalid_argument("Top-N output capacity must be non-negative");
+        }
+        auto selected = SelectResidentTopNGroupIds(state, *spec);
+        const auto selected_count = selected.numel();
+        if (selected_count > capacity) {
+            throw std::invalid_argument("Top-N output capacity is too small");
+        }
+        if (selected_count > 0 && !group_ids_out) {
+            throw std::invalid_argument(
+                "Top-N group_ids_out must not be null when rows are selected");
+        }
+        if (selected_count > 0) {
+            auto host_selected = selected.to(at::kCPU).contiguous();
+            std::memcpy(group_ids_out, host_selected.data_ptr<int64_t>(),
+                        static_cast<size_t>(selected_count) * sizeof(int64_t));
+        }
+        *written = selected_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_grouped_aggregate_state_select_filtered_topn_group_ids(
+    tqex_grouped_aggregate_state *state,
+    const tqex_grouped_filtered_topn_spec *spec,
+    int64_t *group_ids_out, int64_t capacity, int64_t *written,
+    char *error, size_t error_capacity) {
+    if (written) {
+        *written = 0;
+    }
+    try {
+        if (!state || !spec || !written) {
+            throw std::invalid_argument(
+                "filtered Top-N state, spec, and written output must not be null");
+        }
+        if (capacity < 0) {
+            throw std::invalid_argument(
+                "filtered Top-N output capacity must be non-negative");
+        }
+        auto selected = SelectResidentFilteredTopNGroupIds(state, *spec);
+        const auto selected_count = selected.numel();
+        if (selected_count > capacity) {
+            throw std::invalid_argument(
+                "filtered Top-N output capacity is too small");
+        }
+        if (selected_count > 0 && !group_ids_out) {
+            throw std::invalid_argument(
+                "filtered Top-N group_ids_out must not be null when rows are selected");
+        }
+        if (selected_count > 0) {
+            // HAVING and AVG ordering remain resident. Only the bounded final
+            // dense-id window crosses to the caller for selected finalization.
+            auto host_selected = selected.to(at::kCPU).contiguous();
+            std::memcpy(group_ids_out, host_selected.data_ptr<int64_t>(),
+                        static_cast<size_t>(selected_count) * sizeof(int64_t));
+        }
+        *written = selected_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_grouped_aggregate_state_finalize_selected(
+    tqex_grouped_aggregate_state *state, const int64_t *group_ids,
+    int64_t group_id_count, tqex_grouped_aggregate_result *results,
+    int64_t result_count, char *error, size_t error_capacity) {
+    try {
+        if (!state) {
+            throw std::invalid_argument("selected finalize state must not be null");
+        }
+        if (result_count < 0) {
+            throw std::invalid_argument(
+                "selected finalize result_count must be non-negative");
+        }
+        if (group_id_count < 0) {
+            throw std::invalid_argument(
+                "selected finalize group_id_count must be non-negative");
+        }
+        const auto spec_count = static_cast<int64_t>(state->specs.size());
+        if (spec_count <= 0) {
+            throw std::invalid_argument(
+                "selected finalize requires at least one aggregate spec");
+        }
+        if (group_id_count > 0 &&
+            spec_count > std::numeric_limits<int64_t>::max() / group_id_count) {
+            throw std::overflow_error(
+                "selected finalize result shape exceeds signed 64-bit range");
+        }
+        const auto expected_results = spec_count * group_id_count;
+        if (result_count != expected_results) {
+            throw std::invalid_argument(
+                "selected finalize result_count must equal spec_count times group_id_count");
+        }
+        if (result_count > 0 && !results) {
+            throw std::invalid_argument(
+                "selected finalize results must not be null when result_count is positive");
+        }
+        auto selected =
+            ValidateSelectedGroupIds(state, group_ids, group_id_count);
+        for (int64_t spec_index = 0; spec_index < spec_count; ++spec_index) {
+            auto &spec_state = state->specs[static_cast<size_t>(spec_index)];
+            const at::Tensor *distinct_counts_ptr = nullptr;
+            if (spec_state.spec.kind ==
+                TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT) {
+                distinct_counts_ptr =
+                    &ResidentDistinctCounts(spec_state, state->group_count,
+                                            state->device);
+            }
+            FillResultsFromSpecSelection(
+                spec_state, spec_index, selected, group_ids,
+                distinct_counts_ptr, results);
+        }
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    }
+}
+
+extern "C" void tqex_grouped_aggregate_state_destroy(tqex_grouped_aggregate_state *state) {
+    delete state;
+}

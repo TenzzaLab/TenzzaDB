@@ -1,0 +1,97 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(_WIN32)
+#define TQEX_GROUP_KEY_C_API __declspec(dllexport)
+#else
+#define TQEX_GROUP_KEY_C_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TQEX_GROUP_KEY_C_API_VERSION 4u
+#define TQEX_GROUP_KEY_C_API_ERROR_CAPACITY 256u
+
+typedef enum tqex_group_key_scalar_type {
+    TQEX_GROUP_KEY_SCALAR_INT32 = 1,
+    TQEX_GROUP_KEY_SCALAR_INT64 = 2,
+    TQEX_GROUP_KEY_SCALAR_STRING = 6,
+} tqex_group_key_scalar_type;
+
+typedef struct tqex_group_key_topn_spec {
+    int32_t descending;
+    int32_t nulls_first;
+    int64_t limit;
+    int64_t offset;
+} tqex_group_key_topn_spec;
+
+typedef struct tqex_group_key_state tqex_group_key_state;
+typedef struct tqex_batch_state tqex_batch_state;
+
+TQEX_GROUP_KEY_C_API uint32_t tqex_group_key_c_api_version(void);
+
+// Returns 1 when the requested backend can allocate and execute, otherwise 0.
+// device_index=-1 selects CPU; non-negative values select CUDA.
+TQEX_GROUP_KEY_C_API int32_t tqex_group_key_backend_available(int32_t device_index,
+                                                              char *error,
+                                                              size_t error_capacity);
+
+// Creates one persistent dense-key encoder for a single INT32, INT64, or
+// resident VARCHAR key slot. Encoded ids are append-only in selected-row
+// discovery order and remain stable for the lifetime of the state. VARCHAR
+// equality is exact over the raw bytes; SQL NULL is distinct from empty.
+TQEX_GROUP_KEY_C_API int32_t tqex_group_key_state_create(int32_t scalar_type,
+                                                         int32_t device_index,
+                                                         tqex_group_key_state **state,
+                                                         char *error,
+                                                         size_t error_capacity);
+
+// Encodes a selected resident batch key slot into dense INT64 ids, appends the
+// encoded column to the batch, and returns its slot through output_slot.
+TQEX_GROUP_KEY_C_API int32_t tqex_group_key_state_encode_batch(
+    tqex_group_key_state *state, tqex_batch_state *batch, int32_t key_slot,
+    int32_t *output_slot, char *error, size_t error_capacity);
+
+// Returns the number of active dense keys currently owned by the state.
+TQEX_GROUP_KEY_C_API int64_t tqex_group_key_active_group_count(const tqex_group_key_state *state);
+
+// Returns the dense group id reserved for NULL, or -1 if no NULL group has been observed.
+TQEX_GROUP_KEY_C_API int64_t tqex_group_key_null_group_id(const tqex_group_key_state *state);
+
+// Exports a bounded slice of numeric dense keys in dense-id order. Keys are
+// widened to INT64 for output and can be exported in chunks by varying
+// start_index.
+TQEX_GROUP_KEY_C_API int32_t tqex_group_key_state_export_dense_keys(
+    const tqex_group_key_state *state, int64_t start_index, int64_t *keys_out,
+    int64_t keys_out_capacity, int64_t *keys_written, char *error, size_t error_capacity);
+
+// Selects a bounded window of numeric dense ids in SQL value order. The
+// persistent sorted lookup tensors remain resident; only the final selected
+// dense-id window is copied to group_ids_out. VARCHAR states are rejected.
+TQEX_GROUP_KEY_C_API int32_t tqex_group_key_state_select_topn_dense_ids(
+    const tqex_group_key_state *state, const tqex_group_key_topn_spec *spec,
+    int64_t *group_ids_out, int64_t group_ids_out_capacity, int64_t *group_ids_written,
+    char *error, size_t error_capacity);
+
+// Exports a bounded slice of resident VARCHAR dense keys in dense-id order.
+// offsets_out must have room for at least one offset. When strings are written,
+// the function emits N+1 offsets for N strings, with offsets_out[0] == 0 and
+// offsets_out[N] == bytes_written. bytes_out is the raw byte buffer and the
+// function stops before the first string that would exceed bytes_out_capacity;
+// strings are never split across calls. null_group_id receives the reserved
+// dense id for SQL NULL or -1 when no NULL group has been observed.
+TQEX_GROUP_KEY_C_API int32_t tqex_group_key_state_export_dense_strings(
+    const tqex_group_key_state *state, int64_t start_index, int64_t *offsets_out,
+    int64_t offsets_out_capacity, uint8_t *bytes_out, int64_t bytes_out_capacity,
+    int64_t *offsets_written, int64_t *bytes_written, int64_t *null_group_id,
+    char *error, size_t error_capacity);
+
+TQEX_GROUP_KEY_C_API void tqex_group_key_state_destroy(tqex_group_key_state *state);
+
+#ifdef __cplusplus
+}
+#endif

@@ -8,6 +8,7 @@ using PyTorch's scatter operations.
 
 import torch
 import config
+from src.native import libtorch_backend
 from src.storage import CharColumn, Column, DataType, get_datatype_from_tensor
 from src.storage.tensor_string import VarChar_String, _phase_time
 import time
@@ -31,20 +32,12 @@ def __apply_scatter_aggregate(data: torch.Tensor, group_num: int, group_id: torc
     """
     # Convert AVG to SUM (division by count handled separately later). AVG must
     # accumulate in float64: int64 sums overflow for wide columns (e.g. AVG(UserID)).
+    reduce_mode = agg_mode
     if agg_mode == "AVG":
-        agg_mode = 'SUM'
+        reduce_mode = "SUM"
         data = data.to(torch.float64)
-        res_dtype = torch.float64
-    else:
-        res_dtype = data.dtype
 
-    # Initialize result tensor
-    res = torch.zeros(group_num, dtype=res_dtype, device=data.device)
-    
-    # Perform scatter-based aggregation
-    res.scatter_reduce_(dim=0, index=group_id, src=data, reduce=agg_mode.lower(), include_self=False)
-    
-    # Determine appropriate data type for result
+    res = libtorch_backend.grouped_numeric_reduce(data, group_id, group_num, reduce_mode)
     data_type = get_datatype_from_tensor(res)
     return Column(res, dtype=data_type, device=data.device)
 
@@ -86,31 +79,10 @@ def count_distinct(column: Column, group_id: torch.Tensor, group_count: torch.Te
     Returns:
         Column: Count of distinct values for each group
     """
-    device = column.device
-    data = column.get_data()
-
-    # Sort values so duplicates are adjacent, then keep the first row of every
-    # (group_id, value) pair and count one per group. This is overflow-safe for
-    # large keys (the previous group_id * upper_bound encoding wrapped int64).
-    order = torch.argsort(data, stable=True)
-    sorted_data = data[order]
-    sorted_group = group_id[order]
-
-    keep = torch.ones(sorted_data.shape[0], dtype=torch.bool, device=device)
-    if sorted_data.shape[0] > 1:
-        same_value = sorted_data[1:] == sorted_data[:-1]
-        same_group = sorted_group[1:] == sorted_group[:-1]
-        keep[1:] = torch.logical_not(torch.logical_and(same_value, same_group))
-
-    group_num = group_count.shape[0]
-    count_unique = torch.zeros(group_num, dtype=torch.int64, device=device)
-    keep_idx = sorted_group[keep]
-    count_unique.scatter_add_(
-        0,
-        keep_idx,
-        torch.ones(keep_idx.shape[0], dtype=torch.int64, device=device),
+    count_unique = libtorch_backend.count_distinct(
+        column.get_data(), group_id, group_count.shape[0]
     )
-    return Column(count_unique, dtype=DataType.int, device=device)
+    return Column(count_unique, dtype=DataType.int, device=column.device)
 
 
 def __string_min_max(column: CharColumn, group_num: int, group_id: torch.Tensor, agg_mode: str) -> CharColumn:
@@ -126,34 +98,15 @@ def __string_min_max(column: CharColumn, group_num: int, group_id: torch.Tensor,
     device = column.device
     phase = time.perf_counter()
     encode = column.encode
-    encode = encode.to(torch.int64)
-    # Compact the codes to 0..n-1: category codes are dense, but dynamically
-    # generated string columns (e.g. REGEXP_REPLACE) may use arbitrary hashes.
-    uniq_codes, compact = torch.unique(encode, return_inverse=True)
-    phase = _phase_time("minmax.unique", phase)
-    n_codes = uniq_codes.numel()
     tcr = column.data
-
-    if column.enum:
-        # Enum TCR row ids equal the original (sorted) category codes, which are
-        # NOT contiguous after filtering. uniq_codes maps the compact code back
-        # to the original code (= TCR row).
-        first = uniq_codes.to(torch.int64)
-    else:
-        first = torch.full((n_codes,), encode.numel(), dtype=torch.int64, device=device)
-        rows = torch.arange(encode.numel(), dtype=torch.int64, device=device)
-        first.scatter_reduce_(0, compact, rows, reduce='amin', include_self=False)
-
-    if agg_mode == 'MIN':
-        res = torch.full((group_num,), n_codes, dtype=torch.int64, device=device)
-        res.scatter_reduce_(0, group_id, compact, reduce='amin', include_self=False)
-    else:
-        res = torch.full((group_num,), -1, dtype=torch.int64, device=device)
-        res.scatter_reduce_(0, group_id, compact, reduce='amax', include_self=False)
-    _phase_time("minmax.scatter", phase)
-
-    # Map each group's min/max code back to a string via the representative TCR row.
-    rep = first[res]
+    rep = libtorch_backend.string_minmax_representatives(
+        encode,
+        group_id,
+        group_num,
+        is_enum=column.enum,
+        is_min=agg_mode == 'MIN',
+    )
+    _phase_time("minmax.native", phase)
     if column.buffer is not None:
         # Current-table row ids must be mapped back to original TCR row ids.
         rep = column.buffer[rep]

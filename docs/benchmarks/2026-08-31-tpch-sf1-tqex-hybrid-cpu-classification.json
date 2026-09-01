@@ -1,0 +1,178 @@
+[
+  {
+    "qid": 1,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_EXPRESSION: native ordered filtered scan requires an explicit LIMIT",
+    "elapsed": 0.02732019900031446,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 2,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.016899244999876828,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 3,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.024161794000974623,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 4,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_EXPRESSION: native ordered filtered scan requires an explicit LIMIT",
+    "elapsed": 0.01742341099998157,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 5,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_EXPRESSION: native ordered filtered scan requires an explicit LIMIT",
+    "elapsed": 0.019034502000067732,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 6,
+    "status": "PASS",
+    "detail": "exact schema and 1 rows",
+    "elapsed": 0.40332047100127966,
+    "selected_engine": "tqex",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 7,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_EXPRESSION: native ordered filtered scan requires an explicit LIMIT",
+    "elapsed": 0.017730122999637388,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 8,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_EXPRESSION: native ordered filtered scan requires an explicit LIMIT",
+    "elapsed": 0.016205866000746028,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 9,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_EXPRESSION: native ordered filtered scan requires an explicit LIMIT",
+    "elapsed": 0.048043550001239055,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 10,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.04555781400085834,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 11,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_EXPRESSION: native ordered filtered scan requires an explicit LIMIT",
+    "elapsed": 0.00768425699970976,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 12,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_EXPRESSION: native ordered filtered scan requires an explicit LIMIT",
+    "elapsed": 0.010596283000268159,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 13,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: EXECUTION_NOT_WIRED: native grouped aggregate scan currently supports one ORDER BY key",
+    "elapsed": 0.042308357000365504,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 14,
+    "status": "PASS",
+    "detail": "exact schema and 1 rows",
+    "elapsed": 3.2655018440000276,
+    "selected_engine": "tqex",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 15,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_EXPRESSION: native ordered filtered scan requires an explicit LIMIT",
+    "elapsed": 0.010542328000155976,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 16,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_EXPRESSION: native ordered filtered scan requires an explicit LIMIT",
+    "elapsed": 0.022418889000618947,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 17,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native aggregate input must be a scan or numeric projection over a scan",
+    "elapsed": 0.020126617999267182,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 18,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.03665906599962909,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 19,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native aggregate input must be a scan or numeric projection over a scan",
+    "elapsed": 0.022629540999332676,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 20,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_EXPRESSION: native ordered filtered scan requires an explicit LIMIT",
+    "elapsed": 0.012864738000644138,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 21,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.042728469999929075,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 22,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: EXECUTION_NOT_WIRED: native grouped aggregate scan currently supports one group key and one aggregate",
+    "elapsed": 0.014677377001135028,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  }
+]

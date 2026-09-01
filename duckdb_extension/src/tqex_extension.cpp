@@ -1,7 +1,9 @@
 #define DUCKDB_EXTENSION_MAIN
 
 #include "tqex_planner_extension.hpp"
+#include "tqex_execution_mode.hpp"
 #include "tqex_plan_generator.hpp"
+#include "tqex_optimizer_hook.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/execution/column_binding_resolver.hpp"
@@ -51,6 +53,7 @@ struct TqexPlanFunctionData : public TableFunctionData {
 	}
 
 	unique_ptr<LogicalOperator> ExtractPlan(ClientContext &context) {
+		tqex::TqexInternalPlanningGuard internal_planning(tqex::GetOrCreateTqexState(context));
 		PrepareConnection(context);
 		unique_ptr<LogicalOperator> plan;
 		try {
@@ -142,10 +145,13 @@ static void RegisterTqexPlanFunctions(const Connection &con) {
 } // namespace
 
 void TqexPlannerExtension::Load(DuckDB &db) {
-	Connection con(db);
-	con.BeginTransaction();
-	RegisterTqexPlanFunctions(con);
-	con.Commit();
+    tqex::RegisterTqexExecutionOptions(*db.instance);
+    Connection con(db);
+    tqex::RegisterTqexOptimizerHook(con);
+    con.BeginTransaction();
+    RegisterTqexPlanFunctions(con);
+    tqex::RegisterTqexHookStatusFunction(con);
+    con.Commit();
 }
 
 std::string TqexPlannerExtension::Name() {

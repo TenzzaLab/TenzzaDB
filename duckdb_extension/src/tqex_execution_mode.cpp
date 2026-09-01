@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "tqex_execution_mode.hpp"
+
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/database.hpp"
+
+namespace duckdb {
+namespace tqex {
+
+namespace {
+
+void ValidateExecutionMode(ClientContext &context, SetScope scope, Value &parameter) {
+    ParseTqexExecutionMode(parameter.ToString());
+}
+
+void ValidateDevice(ClientContext &context, SetScope scope, Value &parameter) {
+    NormalizeTqexDevice(parameter.ToString());
+}
+
+void ValidateFusionPolicy(ClientContext &context, SetScope scope, Value &parameter) {
+    ParseTqexFusionPolicy(parameter.ToString());
+}
+
+} // namespace
+
+TqexExecutionMode ParseTqexExecutionMode(const string &value) {
+    const auto normalized = StringUtil::Lower(value);
+    if (normalized == "duckdb") {
+        return TqexExecutionMode::DUCKDB;
+    }
+    if (normalized == "tqex-gpu") {
+        return TqexExecutionMode::TQEX_GPU;
+    }
+    if (normalized == "tqex-hybrid") {
+        return TqexExecutionMode::TQEX_HYBRID;
+    }
+    if (normalized == "auto") {
+        return TqexExecutionMode::AUTO;
+    }
+    throw InvalidInputException(
+        "invalid tqex_execution_mode '%s'; expected duckdb, tqex-gpu, tqex-hybrid, or auto",
+        value);
+}
+
+const char *TqexExecutionModeName(TqexExecutionMode mode) {
+    switch (mode) {
+    case TqexExecutionMode::DUCKDB:
+        return "duckdb";
+    case TqexExecutionMode::TQEX_GPU:
+        return "tqex-gpu";
+    case TqexExecutionMode::TQEX_HYBRID:
+        return "tqex-hybrid";
+    case TqexExecutionMode::AUTO:
+        return "auto";
+    }
+    throw InternalException("unknown TQEX execution mode");
+}
+
+TqexExecutionMode GetTqexExecutionMode(ClientContext &context) {
+    Value value;
+    if (!context.TryGetCurrentSetting("tqex_execution_mode", value) || value.IsNull()) {
+        return TqexExecutionMode::AUTO;
+    }
+    return ParseTqexExecutionMode(value.ToString());
+}
+
+string NormalizeTqexDevice(const string &value) {
+    const auto normalized = StringUtil::Lower(value);
+    if (normalized == "auto" || normalized == "cpu") {
+        return normalized;
+    }
+    if (!StringUtil::StartsWith(normalized, "cuda:")) {
+        throw InvalidInputException("invalid tqex_device '%s'; expected auto, cpu, or cuda:N", value);
+    }
+    try {
+        const auto parsed = std::stoll(normalized.substr(5));
+        if (parsed < 0 || parsed > NumericLimits<int32_t>::Maximum()) {
+            throw std::out_of_range("CUDA device index out of range");
+        }
+        return "cuda:" + std::to_string(parsed);
+    } catch (const std::exception &exception) {
+        throw InvalidInputException("invalid tqex_device '%s': %s", value, exception.what());
+    }
+}
+
+string GetTqexDevice(ClientContext &context) {
+    Value value;
+    if (!context.TryGetCurrentSetting("tqex_device", value) || value.IsNull()) {
+        return "auto";
+    }
+    return NormalizeTqexDevice(value.ToString());
+}
+
+bool IsTqexRequired(ClientContext &context) {
+    Value value;
+    return context.TryGetCurrentSetting("tqex_required", value) && !value.IsNull() &&
+           BooleanValue::Get(value);
+}
+
+TqexFusionPolicy ParseTqexFusionPolicy(const string &value) {
+    const auto normalized = StringUtil::Lower(value);
+    if (normalized == "off") {
+        return TqexFusionPolicy::OFF;
+    }
+    if (normalized == "auto") {
+        return TqexFusionPolicy::AUTO;
+    }
+    if (normalized == "required") {
+        return TqexFusionPolicy::REQUIRED;
+    }
+    throw InvalidInputException(
+        "invalid tqex_expression_fusion '%s'; expected off, auto, or required", value);
+}
+
+const char *TqexFusionPolicyName(TqexFusionPolicy policy) {
+    switch (policy) {
+    case TqexFusionPolicy::OFF:
+        return "off";
+    case TqexFusionPolicy::AUTO:
+        return "auto";
+    case TqexFusionPolicy::REQUIRED:
+        return "required";
+    }
+    throw InternalException("unknown TQEX expression fusion policy");
+}
+
+TqexFusionPolicy GetTqexFusionPolicy(ClientContext &context) {
+    Value value;
+    if (!context.TryGetCurrentSetting("tqex_expression_fusion", value) || value.IsNull()) {
+        return TqexFusionPolicy::AUTO;
+    }
+    return ParseTqexFusionPolicy(value.ToString());
+}
+
+void RegisterTqexExecutionOptions(DatabaseInstance &database) {
+    auto &config = DBConfig::GetConfig(database);
+    config.AddExtensionOption("tqex_execution_mode",
+                              "Whole-query engine: duckdb, tqex-gpu, tqex-hybrid, or auto",
+                              LogicalType::VARCHAR, Value("auto"), ValidateExecutionMode);
+    config.AddExtensionOption("tqex_required",
+                              "Fail at prepare time when the complete query cannot run in TQEX",
+                              LogicalType::BOOLEAN, Value::BOOLEAN(false));
+    config.AddExtensionOption("tqex_device",
+                              "Native device: auto, cpu, or cuda:N",
+                              LogicalType::VARCHAR, Value("auto"), ValidateDevice);
+    config.AddExtensionOption(
+        "tqex_expression_fusion",
+        "Fixed-width WHERE/SELECT fusion policy: off, auto, or required",
+        LogicalType::VARCHAR, Value("auto"), ValidateFusionPolicy);
+}
+
+} // namespace tqex
+} // namespace duckdb

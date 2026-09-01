@@ -1,0 +1,45 @@
+name: Benchmark result or regression
+description: Report a reproducible performance result
+title: "[Benchmark]: "
+labels: ["performance"]
+body:
+  - type: input
+    id: commit
+    attributes:
+      label: TQEX commit
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and software
+      description: CPU, RAM, GPU, driver, CUDA, OS, DuckDB, PyTorch, compiler.
+    validations:
+      required: true
+  - type: textarea
+    id: workload
+    attributes:
+      label: Workload and data
+      description: ClickBench row count or TPC-H SF, data source, format, load/pinning/residency rules.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact command
+      render: shell
+    validations:
+      required: true
+  - type: dropdown
+    id: state
+    attributes:
+      label: Run state
+      options: [cold, warm, pinned, mixed, other]
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Machine-readable results and fallback counters
+    validations:
+      required: true

@@ -1,0 +1,1333 @@
+"""Benchmark core for comparing a baseline runner against native public SQL.
+
+The harness stays backend-agnostic so a later streaming Python adapter can plug
+into the same runner interface without rewriting the reporting path. This slice
+only ships the orchestration, validation, comparison, and native/oracle sides;
+baseline runners are injected by tests or future adapters.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import math
+import os
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from dataclasses import asdict, dataclass
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+MAX_CPU_CORES = 8
+DUCKDB_MEMORY_LIMIT = "6GB"
+os.environ["OMP_NUM_THREADS"] = str(MAX_CPU_CORES)
+os.environ["MKL_NUM_THREADS"] = str(MAX_CPU_CORES)
+os.environ["TQEX_MAX_CPU_THREADS"] = str(MAX_CPU_CORES)
+
+import duckdb
+import tqex
+import torch
+
+torch.set_num_threads(MAX_CPU_CORES)
+if torch.get_num_interop_threads() > MAX_CPU_CORES:
+    torch.set_num_interop_threads(MAX_CPU_CORES)
+
+from test_workloads.TPCH import main as tpch_main
+from test_workloads.TPCH import tpch_config
+from test_workloads.TPCH import verify_clickbench as clickbench_verifier
+from test_workloads.TPCH.info.ddl import table_info
+from test_workloads.TPCH.info.sqls import sqls as clickbench_sqls
+from test_workloads.tpch.prepare_legacy_tpch import TpchLegacyPythonExecutor
+from test_workloads.tpch.prepare_tpch import prepare_tpch
+
+
+CLICKBENCH_ACCEPTANCE_ROWS = {10_000_000}
+CLICKBENCH_CANONICAL_QUERY_COUNT = 43
+TPCH_ACCEPTANCE_SCALE_FACTORS = {10.0}
+TPCH_CANONICAL_QUERY_COUNT = 22
+DEFAULT_THRESHOLD = 2.0
+DEFAULT_WARMUPS = 2
+DEFAULT_RUNS = 3
+DEFAULT_NATIVE_MODE = "tqex-gpu"
+DEFAULT_BASELINE_MODE = "auto"
+TIMING_SCOPE = (
+    "sql_to_python_tuple_rows_with_query_prepare_warm_residency_reuse_execute_and_"
+    "materialization_excluding_storage_connection_and_warmup"
+)
+DUCKDB_TEMP_ROOT = _REPO_ROOT / ".duckdb-tmp" / "benchmark"
+
+
+def _duckdb_temp_directory(role: str) -> str:
+    path = (DUCKDB_TEMP_ROOT / role).resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    return str(path)
+
+TIE_POLICIES: dict[int, tuple[int | None, int, int]] = {
+    9: (1, 10, 0),
+    10: (2, 10, 0),
+    11: (1, 10, 0),
+    12: (2, 10, 0),
+    13: (1, 10, 0),
+    14: (1, 10, 0),
+    15: (2, 10, 0),
+    16: (1, 10, 0),
+    17: (2, 10, 0),
+    18: (None, 10, 0),
+    19: (3, 10, 0),
+    22: (2, 10, 0),
+    23: (3, 10, 0),
+    24: (4, 10, 0),
+    25: (None, 10, 0),
+    28: (1, 25, 0),
+    29: (1, 25, 0),
+    31: (2, 10, 0),
+    32: (2, 10, 0),
+    33: (2, 10, 0),
+    34: (1, 10, 0),
+    35: (2, 10, 0),
+    36: (4, 10, 0),
+    37: (1, 10, 0),
+    38: (1, 10, 0),
+    39: (1, 10, 1000),
+    40: (5, 10, 1000),
+    41: (2, 10, 100),
+    42: (2, 10, 10000),
+}
+
+_Q25_ORDERED_CANDIDATES_SQL = (
+    "SELECT SearchPhrase, EventTime FROM hits WHERE SearchPhrase <> '' ORDER BY EventTime;"
+)
+
+
+@dataclass(frozen=True)
+class QuerySpec:
+    qid: int
+    sql: str
+
+
+@dataclass
+class RunnerOutcome:
+    samples: list[float]
+    median: float | None
+    row_count: int
+    timing_scope: str
+    selected_engine: str
+    support_code: str
+    native_physical_children: int
+    cpu_fallback_executions: int
+    native_scan_time_ns: int
+    native_append_time_ns: int
+    native_compute_time_ns: int
+
+
+@dataclass
+class QueryOutcome:
+    qid: int
+    sql: str
+    oracle_row_count: int
+    oracle_schema: list[str]
+    oracle_status: str
+    oracle_detail: str
+    baseline: RunnerOutcome
+    native: RunnerOutcome
+    speedup: float | None
+    status: str
+    detail: str
+
+
+@dataclass
+class BenchmarkReport:
+    schema_version: int
+    workload: str
+    database: str
+    device: str
+    timing_scope: str
+    native_mode: str
+    baseline_mode: str
+    warmups: int
+    runs: int
+    threshold: float
+    acceptance: bool
+    rows: int | None
+    scale_factor: float | None
+    query_count: int
+    max_cpu_cores: int
+    duckdb_memory_limit: str
+    observed_native_duckdb_threads: int
+    observed_oracle_duckdb_threads: int
+    observed_native_duckdb_memory_limit: str
+    observed_oracle_duckdb_memory_limit: str
+    observed_torch_intraop_threads: int
+    observed_torch_interop_threads: int
+    database_access: str
+    residency_policy: str
+    results: list[QueryOutcome]
+
+    @property
+    def passed(self) -> bool:
+        return all(result.status == "PASS" for result in self.results)
+
+
+def _quote_sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _resolve_device(preferred: str) -> str:
+    preferred = preferred.lower()
+    if preferred in ("gpu", "cuda"):
+        preferred = "cuda:0"
+    if preferred not in ("auto", "cpu") and not re.fullmatch(r"cuda:\d+", preferred):
+        raise ValueError("device must be auto, cpu, or cuda:N")
+    return preferred
+
+
+def _synchronize_device(device: str) -> None:
+    if isinstance(device, str) and device.startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.synchronize(device)
+
+
+def _normalize_query_selector(raw: str, available_qids: Iterable[int]) -> list[int]:
+    available = list(available_qids)
+    if raw is None:
+        return available
+    txt = raw.strip().lower()
+    if txt in ("", "all", "*"):
+        return available
+    requested = [int(token.strip()) for token in raw.split(",") if token.strip()]
+    missing = sorted(set(requested) - set(available))
+    if missing:
+        raise ValueError(f"unknown query ids: {missing}")
+    wanted = set(requested)
+    return [qid for qid in available if qid in wanted]
+
+
+def _load_clickbench_queries() -> list[QuerySpec]:
+    return [QuerySpec(qid=index + 1, sql=sql) for index, sql in enumerate(clickbench_sqls)]
+
+
+def _load_tpch_queries() -> list[QuerySpec]:
+    from test_workloads.tpch.queries import load_tpch_queries
+
+    return [QuerySpec(qid=query.qid, sql=query.sql) for query in load_tpch_queries()]
+
+
+def _load_queries(workload: str) -> list[QuerySpec]:
+    if workload == "clickbench":
+        return _load_clickbench_queries()
+    if workload == "tpch":
+        return _load_tpch_queries()
+    raise ValueError(f"unsupported workload: {workload}")
+
+
+def _default_database_path(workload: str) -> Path:
+    root = Path(__file__).resolve().parent / "generate_data"
+    if workload == "clickbench":
+        return root / "clickbench_target.duckdb"
+    if workload == "tpch":
+        return Path(__file__).resolve().parents[1] / "tpch" / "tpch-sf10.duckdb"
+    raise ValueError(f"unsupported workload: {workload}")
+
+
+def _legacy_database_name(workload: str, rows: int | None, explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    if workload == "clickbench":
+        if rows is None:
+            raise ValueError("clickbench legacy database name requires --rows or --legacy-database-name")
+        return f"CLICKBENCH_{rows}"
+    if workload == "tpch":
+        return tpch_config.database_name
+    raise ValueError(f"unsupported workload: {workload}")
+
+
+def _normalize_result_value(value: Any) -> Any:
+    if value is None:
+        return None
+    if hasattr(value, "to_pydatetime"):
+        try:
+            value = value.to_pydatetime()
+        except Exception:  # noqa: BLE001
+            pass
+    if hasattr(value, "item") and type(value).__module__.startswith("numpy"):
+        try:
+            return value.item()
+        except Exception:  # noqa: BLE001
+            pass
+    if getattr(value.__class__, "__name__", "") == "NaTType":
+        return None
+    return value
+
+
+def _materialize_result_rows(result_table) -> tuple[list[str], tuple[tuple[Any, ...], ...]]:
+    frame = result_table.get_Dataframe()
+    column_names = [str(name) for name in frame.columns]
+    rows = tuple(
+        tuple(_normalize_result_value(value) for value in row)
+        for row in frame.itertuples(index=False, name=None)
+    )
+    return column_names, rows
+
+
+def _write_json_atomic(path: str | os.PathLike[str], payload: Any) -> None:
+    destination = Path(path).expanduser().resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_name, destination)
+    finally:
+        if os.path.exists(temporary_name):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary_name)
+
+
+def _validate_acceptance_query_coverage(
+    *,
+    workload: str,
+    selector: str,
+    total_query_count: int,
+    selected_query_count: int,
+) -> None:
+    expected_query_count = {
+        "clickbench": CLICKBENCH_CANONICAL_QUERY_COUNT,
+        "tpch": TPCH_CANONICAL_QUERY_COUNT,
+    }.get(workload)
+    if expected_query_count is None:
+        raise ValueError(f"unsupported workload: {workload}")
+    if selector.strip().lower() not in ("", "all", "*"):
+        raise ValueError("acceptance mode requires queries=all")
+    if total_query_count != expected_query_count:
+        raise ValueError(
+            f"acceptance mode requires canonical query coverage for {workload}: "
+            f"loaded={total_query_count}, expected={expected_query_count}"
+        )
+    if selected_query_count != total_query_count:
+        raise ValueError(
+            f"acceptance mode requires full canonical coverage for {workload}: "
+            f"selected={selected_query_count}, canonical={total_query_count}"
+        )
+
+
+def _scale_factor_sql(scale_factor: float) -> str:
+    value = float(scale_factor)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError("scale_factor must be a finite value greater than zero")
+    return format(value, ".15g")
+
+
+def _prepare_clickbench_database(
+    database_path: str | os.PathLike[str],
+    hits_csv_path: str | os.PathLike[str],
+    rebuild: bool,
+) -> Path:
+    destination = Path(database_path).expanduser().resolve()
+    hits_csv_path = os.fspath(hits_csv_path)
+    if destination.exists() and not rebuild:
+        return destination
+    if destination.exists():
+        destination.unlink()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    connection = duckdb.connect(
+        str(destination),
+        config={
+            "allow_unsigned_extensions": "true",
+            "threads": str(MAX_CPU_CORES),
+            "memory_limit": DUCKDB_MEMORY_LIMIT,
+            "temp_directory": _duckdb_temp_directory("prepare"),
+        },
+    )
+    try:
+        import_clickbench_hits_csv(connection, hits_csv_path)
+        connection.execute("CHECKPOINT")
+    finally:
+        connection.close()
+    return destination
+
+
+def _clickbench_row_count(database_path: Path) -> int:
+    connection = duckdb.connect(
+        str(database_path),
+        read_only=True,
+        config={
+            "allow_unsigned_extensions": "true",
+            "threads": "1",
+            "memory_limit": "1GB",
+            "temp_directory": _duckdb_temp_directory("scale-preflight"),
+        },
+    )
+    try:
+        row = connection.execute(
+            "SELECT estimated_size FROM duckdb_tables() "
+            "WHERE lower(table_name) = 'hits' LIMIT 1"
+        ).fetchone()
+    finally:
+        connection.close()
+    if row is None:
+        raise ValueError("ClickBench database does not contain a hits table")
+    return int(row[0])
+
+
+def import_clickbench_hits_csv(con, hits_csv_path: str | os.PathLike[str]) -> None:
+    hits_csv_path = os.fspath(hits_csv_path)
+    con.execute("DROP TABLE IF EXISTS hits_raw;")
+    con.execute("DROP TABLE IF EXISTS hits;")
+    con.execute(
+        f"""
+           CREATE TABLE hits_raw AS
+           SELECT *
+           FROM read_csv(
+               {_quote_sql_literal(hits_csv_path)},
+               header=false,
+               delim=',',
+               quote='\"'
+           );
+       """
+    )
+
+    raw_cols = [
+        row[0]
+        for row in con.execute(
+            """
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_name = 'hits_raw'
+        ORDER BY ordinal_position
+    """
+        ).fetchall()
+    ]
+
+    ddl = table_info["hits"]
+    inside = ddl.split("(", 1)[1].rsplit(")", 1)[0]
+    target_cols = []
+    for line in inside.splitlines():
+        line = line.strip().rstrip(",")
+        if not line or line.upper().startswith("CREATE") or line.startswith(")"):
+            continue
+        target_cols.append(line.split()[0])
+
+    for raw_name, target_name in zip(raw_cols[: len(target_cols)], target_cols):
+        con.execute(f'ALTER TABLE hits_raw RENAME COLUMN "{raw_name}" TO "{target_name}";')
+    con.execute("ALTER TABLE hits_raw RENAME TO hits;")
+
+
+def _prepare_tpch_database(
+    database_path: str | os.PathLike[str],
+    scale_factor: float,
+    rebuild: bool,
+) -> Path:
+    destination = Path(database_path).expanduser().resolve()
+    if destination.exists() and not rebuild:
+        return destination
+    return prepare_tpch(destination, scale_factor=scale_factor, force=rebuild)
+
+
+class ClickbenchLegacyPythonExecutor:
+    def __init__(
+        self,
+        *,
+        hits_csv_path: str | os.PathLike[str],
+        device: str,
+        rows: int | None,
+        rebuild: bool,
+        legacy_database_name: str | None = None,
+    ):
+        self.device = device
+        self.rows = rows
+        self.legacy_database_name = _legacy_database_name("clickbench", rows, legacy_database_name)
+        self.hits_csv_path = os.fspath(hits_csv_path)
+        self.rebuild = rebuild
+        self._closed = False
+
+        tpch_main._load_tqex_database(self.legacy_database_name, self.hits_csv_path, rebuild=rebuild)
+        self.table_buffer = tpch_main.Table_Manager(self.legacy_database_name)
+        self.schema_context = tpch_main._build_cpu_schema_context(self.table_buffer)
+        self.planner_session = tpch_main._new_planner_session(self.schema_context)
+        self.planner_session.con.execute(f"SET threads={MAX_CPU_CORES}")
+
+    def execute(self, qid: int, sql: str) -> tuple[list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
+        if self._closed:
+            raise RuntimeError("legacy clickbench executor is already closed")
+        with contextlib.redirect_stdout(sys.stderr):
+            residency = tpch_main._prepare_query_residency(
+                qid,
+                self.table_buffer,
+                self.planner_session,
+                self.device,
+                sql=sql,
+                verbose=False,
+            )
+            cloned_context = residency.context.clone()
+            try:
+                result_table = tpch_main.execute_tqex_plan(cloned_context, residency.plan)
+                column_names, rows = _materialize_result_rows(result_table)
+                return column_names, rows, {
+                    "timing_scope": TIMING_SCOPE,
+                    "selected_engine": "tqex",
+                    "support_code": "SUPPORTED",
+                    "native_physical_children": 0,
+                    "cpu_fallback_executions": 0,
+                }
+            finally:
+                tpch_main._release_query_context(cloned_context)
+                with contextlib.suppress(Exception):
+                    tpch_main._release_query_context(residency.context)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        with contextlib.suppress(Exception):
+            self.planner_session.close()
+        self._closed = True
+
+
+def _value_equal(left: Any, right: Any) -> bool:
+    left = _normalize_result_value(left)
+    right = _normalize_result_value(right)
+    if left is None or right is None:
+        return left is right
+    if isinstance(left, datetime) and isinstance(right, date) and not isinstance(right, datetime):
+        return left.date() == right
+    if isinstance(right, datetime) and isinstance(left, date) and not isinstance(left, datetime):
+        return right.date() == left
+    if isinstance(left, float) or isinstance(right, float):
+        left_value = float(left)
+        right_value = float(right)
+        if math.isnan(left_value) or math.isnan(right_value):
+            return math.isnan(left_value) and math.isnan(right_value)
+        return math.isclose(left_value, right_value, rel_tol=1e-9, abs_tol=1e-9)
+    if isinstance(left, Decimal) or isinstance(right, Decimal):
+        return Decimal(left) == Decimal(right)
+    return left == right
+
+
+def _row_equal(left_row: Sequence[Any], right_row: Sequence[Any]) -> bool:
+    if len(left_row) != len(right_row):
+        return False
+    return all(_value_equal(left, right) for left, right in zip(left_row, right_row))
+
+
+def _schema_equal(candidate_names: Sequence[str], oracle_description: Sequence[tuple[Any, ...]]) -> bool:
+    oracle_names = [str(column[0]).casefold() for column in oracle_description]
+    return [str(name).casefold() for name in candidate_names] == oracle_names
+
+
+def _compare_exact(candidate_rows: Sequence[Sequence[Any]], oracle_rows: Sequence[Sequence[Any]]) -> bool:
+    if len(candidate_rows) != len(oracle_rows):
+        return False
+    return all(_row_equal(candidate, oracle) for candidate, oracle in zip(candidate_rows, oracle_rows))
+
+
+def _rows_subset(candidate_rows: Sequence[Sequence[Any]], universe_rows: Sequence[Sequence[Any]]) -> bool:
+    used = [False] * len(universe_rows)
+    for candidate_row in candidate_rows:
+        for index, universe_row in enumerate(universe_rows):
+            if not used[index] and _row_equal(candidate_row, universe_row):
+                used[index] = True
+                break
+        else:
+            return False
+    return True
+
+
+def _validate_tie_window(
+    candidate_rows: Sequence[Sequence[Any]],
+    full_oracle_rows: Sequence[Sequence[Any]],
+    order_column: int | None,
+    limit: int,
+    offset: int,
+) -> tuple[bool, str]:
+    expected_window = list(full_oracle_rows[offset : offset + limit])
+    if len(candidate_rows) != len(expected_window):
+        return False, f"tie window rows: tqex={len(candidate_rows)} expected={len(expected_window)}"
+    if not _rows_subset(candidate_rows, full_oracle_rows):
+        return False, "tie window contains a row outside the complete oracle result"
+    if order_column is not None:
+        candidate_keys = [row[order_column] for row in candidate_rows]
+        expected_keys = [row[order_column] for row in expected_window]
+        if not all(_value_equal(left, right) for left, right in zip(candidate_keys, expected_keys)):
+            return False, "tie window ORDER BY key sequence differs from oracle"
+    return True, f"valid nondeterministic window, {len(candidate_rows)} rows"
+
+
+def _validate_q25_window(
+    candidate_rows: Sequence[Sequence[Any]],
+    ordered_candidates: Sequence[Sequence[Any]],
+    limit: int = 10,
+) -> tuple[bool, str]:
+    expected_window = list(ordered_candidates[:limit])
+    if len(candidate_rows) != len(expected_window):
+        return False, f"Q25 window rows: tqex={len(candidate_rows)} expected={len(expected_window)}"
+    if not expected_window:
+        return True, "valid Q25 empty window"
+
+    boundary_time = expected_window[-1][1]
+    required = [row[0] for row in ordered_candidates if row[1] < boundary_time]
+    boundary = [row[0] for row in ordered_candidates if row[1] == boundary_time]
+    remaining = Counter(str(value) for value in [row[0] for row in candidate_rows])
+    required_counts = Counter(str(value) for value in required)
+    boundary_counts = Counter(str(value) for value in boundary)
+    if any(remaining[value] < count for value, count in required_counts.items()):
+        return False, "Q25 result omits a row strictly before the boundary timestamp"
+    remaining.subtract(required_counts)
+    remaining += Counter()
+    if any(remaining[value] > boundary_counts[value] for value in remaining):
+        return False, "Q25 result contains a row outside the boundary timestamp candidates"
+    return True, f"valid nondeterministic EventTime boundary, {len(candidate_rows)} rows"
+
+
+def _without_limit_offset(sql: str) -> str:
+    return re.sub(
+        r"\s+LIMIT\s+\d+(?:\s+OFFSET\s+\d+)?\s*;?\s*$",
+        ";",
+        sql,
+        flags=re.IGNORECASE,
+    )
+
+
+def _compare_with_oracle(
+    workload: str,
+    qid: int,
+    candidate_names: Sequence[str],
+    candidate_rows: Sequence[Sequence[Any]],
+    oracle_description: Sequence[tuple[Any, ...]],
+    oracle_rows: Sequence[Sequence[Any]],
+    *,
+    oracle_connection: duckdb.DuckDBPyConnection,
+) -> tuple[bool, str]:
+    if not _schema_equal(candidate_names, oracle_description):
+        oracle_names = [str(column[0]) for column in oracle_description]
+        return False, f"schema differs: target={list(candidate_names)}, oracle={oracle_names}"
+    if _compare_exact(candidate_rows, oracle_rows):
+        return True, f"exact schema and {len(candidate_rows)} rows"
+
+    if workload != "clickbench" or qid not in TIE_POLICIES:
+        return False, f"rows differ: tqex={len(candidate_rows)} oracle={len(oracle_rows)}"
+
+    return clickbench_verifier.validate_nondeterministic_result(
+        qid,
+        [tuple(row) for row in candidate_rows],
+        oracle_connection,
+    )
+
+
+def _runner_requirement_error(
+    *,
+    selected_engine: str,
+    support_code: str,
+    native_physical_children: int,
+    fallback_delta: int,
+    require_native: bool,
+) -> str | None:
+    if not require_native:
+        return None
+    if selected_engine != "tqex":
+        return f"required native execution but selected_engine={selected_engine}"
+    if support_code != "SUPPORTED":
+        return f"required native execution but support_code={support_code}"
+    if native_physical_children != 0:
+        return f"required native execution but native_physical_children={native_physical_children}"
+    if fallback_delta != 0:
+        return f"required native execution but cpu_fallback_executions increased by {fallback_delta}"
+    return None
+
+
+class _BaseExecutor:
+    def execute(self, qid: int, sql: str) -> tuple[list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        return None
+
+    def duckdb_threads(self) -> int | None:
+        return None
+
+    def duckdb_memory_limit(self) -> str | None:
+        return None
+
+
+class _DuckDBExecutor(_BaseExecutor):
+    def __init__(self, database_path: str | os.PathLike[str]):
+        self.connection = duckdb.connect(
+            str(Path(database_path).expanduser().resolve()),
+            read_only=True,
+            config={
+                "allow_unsigned_extensions": "true",
+                "threads": str(MAX_CPU_CORES),
+                "memory_limit": DUCKDB_MEMORY_LIMIT,
+                "temp_directory": _duckdb_temp_directory("shared"),
+            },
+        )
+
+    def execute(self, qid: int, sql: str) -> tuple[list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
+        cursor = self.connection.execute(sql)
+        description = [str(item[0]) for item in cursor.description]
+        rows = tuple(cursor.fetchall())
+        return description, rows, {
+            "selected_engine": "duckdb",
+            "support_code": "MODE_DUCKDB",
+            "native_physical_children": 0,
+            "cpu_fallback_executions": 0,
+        }
+
+    def close(self) -> None:
+        self.connection.close()
+
+    def duckdb_threads(self) -> int:
+        return int(self.connection.execute("SELECT current_setting('threads')").fetchone()[0])
+
+    def duckdb_memory_limit(self) -> str:
+        return str(
+            self.connection.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+        )
+
+
+class _TqexSqlExecutor(_BaseExecutor):
+    def __init__(
+        self,
+        *,
+        database_path: str | os.PathLike[str],
+        mode: str,
+        device: str,
+        require_native: bool,
+    ):
+        self.mode = mode
+        self.device = device
+        self.require_native = require_native
+        self.connection = tqex.connect(
+            str(Path(database_path).expanduser().resolve()),
+            mode=mode,
+            device=device,
+            require_native=require_native,
+            cpu_threads=MAX_CPU_CORES,
+            read_only=True,
+            memory_limit=DUCKDB_MEMORY_LIMIT,
+            temp_directory=_duckdb_temp_directory("shared"),
+        )
+
+    def execute(self, qid: int, sql: str) -> tuple[list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
+        before_fallbacks = (
+            int(self.connection.status()["cpu_fallback_executions"])
+            if self.mode != "duckdb"
+            else 0
+        )
+        cursor = self.connection.execute(sql)
+        rows = tuple(cursor.fetchall())
+        description = [str(item[0]) for item in cursor.description]
+        if self.mode == "duckdb":
+            snapshot = {
+                "selected_engine": "duckdb",
+                "support_code": "MODE_DUCKDB",
+                "native_physical_children": 0,
+                "cpu_fallback_executions": 0,
+            }
+        else:
+            status = self.connection.status()
+            snapshot = {
+                "selected_engine": str(status.get("selected_engine", "none")),
+                "support_code": str(status.get("support_code", "UNKNOWN")),
+                "native_physical_children": int(status.get("native_physical_children", 0)),
+                "cpu_fallback_executions": int(status.get("cpu_fallback_executions", 0)) - before_fallbacks,
+                "native_scan_time_ns": int(status.get("native_scan_time_ns", 0)),
+                "native_append_time_ns": int(status.get("native_append_time_ns", 0)),
+                "native_compute_time_ns": int(status.get("native_compute_time_ns", 0)),
+            }
+        return description, rows, snapshot
+
+    def close(self) -> None:
+        self.connection.close()
+
+    def duckdb_threads(self) -> int:
+        return int(self.connection.execute("SELECT current_setting('threads')").fetchone()[0])
+
+    def duckdb_memory_limit(self) -> str:
+        return str(
+            self.connection.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+        )
+
+
+def _build_executor(
+    *,
+    workload: str,
+    role: str,
+    database_path: str | os.PathLike[str],
+    device: str,
+    native_mode: str,
+    baseline_mode: str,
+    hits_csv_path: str | os.PathLike[str] | None,
+    rebuild: bool,
+    require_native: bool,
+    rows: int | None = None,
+    legacy_database_name: str | None = None,
+) -> _BaseExecutor:
+    if role == "native":
+        return _TqexSqlExecutor(
+            database_path=database_path,
+            mode=native_mode,
+            device=device,
+            require_native=require_native,
+        )
+    if baseline_mode == "python":
+        if workload == "clickbench":
+            if hits_csv_path is None:
+                raise ValueError("clickbench legacy python baseline requires --hits-csv")
+            return ClickbenchLegacyPythonExecutor(
+                hits_csv_path=hits_csv_path,
+                device=device,
+                rows=rows,
+                rebuild=rebuild,
+                legacy_database_name=legacy_database_name,
+            )
+        if workload == "tpch":
+            return TpchLegacyPythonExecutor(
+                canonical_database_path=database_path,
+                device=device,
+                rebuild=rebuild,
+                legacy_database_name=legacy_database_name or tpch_config.database_name,
+                max_cpu_cores=MAX_CPU_CORES,
+            )
+        raise ValueError(
+            f"unsupported workload: {workload}"
+        )
+    raise ValueError(f"unsupported baseline mode: {baseline_mode}")
+
+
+def _measure_executor(
+    executor: _BaseExecutor,
+    *,
+    qid: int,
+    sql: str,
+) -> tuple[float, list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
+    started = time.perf_counter()
+    column_names, rows, status = executor.execute(qid, sql)
+    elapsed = time.perf_counter() - started
+    return elapsed, column_names, rows, status
+
+
+def _run_samples(
+    executor: _BaseExecutor,
+    *,
+    qid: int,
+    sql: str,
+    warmups: int,
+    runs: int,
+) -> tuple[list[float], list[str], tuple[tuple[Any, ...], ...], dict[str, Any], str]:
+    if warmups < 0:
+        raise ValueError("warmups must be >= 0")
+    if runs < 1:
+        raise ValueError("runs must be >= 1")
+    sampled: list[float] = []
+    last_columns: list[str] = []
+    last_rows: tuple[tuple[Any, ...], ...] = tuple()
+    last_status: dict[str, Any] = {}
+    error = ""
+
+    try:
+        for _ in range(warmups):
+            _measure_executor(executor, qid=qid, sql=sql)
+        for _ in range(runs):
+            elapsed, last_columns, last_rows, last_status = _measure_executor(executor, qid=qid, sql=sql)
+            sampled.append(elapsed)
+    except Exception as exception:  # noqa: BLE001 - benchmark records executor-level failures
+        error = f"{type(exception).__name__}: {exception}"
+    return sampled, last_columns, last_rows, last_status, error
+
+
+def _summarize_samples(
+    samples: list[float],
+    row_count: int,
+    status: dict[str, Any],
+) -> RunnerOutcome:
+    median = statistics.median(samples) if samples else None
+    return RunnerOutcome(
+        samples=samples,
+        median=median,
+        row_count=row_count,
+        timing_scope=str(status.get("timing_scope", TIMING_SCOPE)),
+        selected_engine=str(status.get("selected_engine", "")),
+        support_code=str(status.get("support_code", "")),
+        native_physical_children=int(status.get("native_physical_children", 0)),
+        cpu_fallback_executions=int(status.get("cpu_fallback_executions", 0)),
+        native_scan_time_ns=int(status.get("native_scan_time_ns", 0)),
+        native_append_time_ns=int(status.get("native_append_time_ns", 0)),
+        native_compute_time_ns=int(status.get("native_compute_time_ns", 0)),
+    )
+
+
+def _acceptance_label(workload: str, rows: int | None, scale_factor: float | None) -> str:
+    if workload == "clickbench":
+        if rows is None:
+            return "clickbench"
+        return f"clickbench-{rows // 1_000_000}M"
+    if workload == "tpch":
+        if scale_factor is None:
+            return "tpch"
+        return f"tpch-SF{scale_factor:g}"
+    return workload
+
+
+def _validate_acceptance_target(
+    *,
+    workload: str,
+    rows: int | None,
+    scale_factor: float | None,
+    acceptance: bool,
+) -> None:
+    if not acceptance:
+        return
+    if workload == "clickbench":
+        if rows not in CLICKBENCH_ACCEPTANCE_ROWS:
+            raise ValueError(
+                "acceptance mode only allows ClickBench 10M"
+            )
+    elif workload == "tpch":
+        if scale_factor is None or float(scale_factor) not in TPCH_ACCEPTANCE_SCALE_FACTORS:
+            raise ValueError("acceptance mode only allows TPC-H SF10")
+    else:
+        raise ValueError(f"unsupported workload: {workload}")
+
+
+def _validate_cuda_health(device: str) -> None:
+    if not device.startswith("cuda:"):
+        return
+    try:
+        nvml = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total,memory.used", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if nvml.returncode != 0:
+            detail = (nvml.stderr or nvml.stdout).strip() or f"exit={nvml.returncode}"
+            raise RuntimeError(f"nvidia-smi failed: {detail}")
+        if not torch.cuda.is_available():
+            raise RuntimeError("torch.cuda.is_available() is false")
+        probe = torch.arange(1024, dtype=torch.float32, device=device)
+        probe.square().sum().item()
+        torch.cuda.synchronize(device)
+        del probe
+    except Exception as exception:
+        raise RuntimeError(
+            "CUDA preflight failed. Check `nvidia-smi`; if WSL dxg/vsock is unhealthy, "
+            "run `wsl --shutdown`, update WSL/Windows NVIDIA drivers, and retry only "
+            f"after a small CUDA smoke test. Cause: {exception}"
+        ) from exception
+
+
+def _select_queries(queries: list[QuerySpec], selector: str) -> list[QuerySpec]:
+    wanted = set(_normalize_query_selector(selector, [query.qid for query in queries]))
+    return [query for query in queries if query.qid in wanted]
+
+
+def run_benchmark(
+    *,
+    workload: str,
+    database: str | os.PathLike[str] | None,
+    device: str,
+    native_mode: str,
+    baseline_mode: str,
+    hits_csv: str | os.PathLike[str] | None,
+    legacy_database_name: str | None,
+    rows: int | None,
+    scale_factor: float | None,
+    queries: str,
+    warmups: int,
+    runs: int,
+    threshold: float,
+    acceptance: bool,
+    rebuild: bool,
+    require_native: bool,
+) -> BenchmarkReport:
+    if warmups < 0:
+        raise ValueError("warmups must be >= 0")
+    if runs < 1:
+        raise ValueError("runs must be >= 1")
+    _validate_cuda_health(device)
+    baseline_mode = _resolve_baseline_mode(workload, baseline_mode)
+    if workload == "tpch" and scale_factor is None:
+        scale_factor = 10.0
+    _validate_acceptance_target(workload=workload, rows=rows, scale_factor=scale_factor, acceptance=acceptance)
+
+    queries_all = _load_queries(workload)
+    selected_queries = _select_queries(queries_all, queries)
+    if acceptance:
+        _validate_acceptance_query_coverage(
+            workload=workload,
+            selector=queries,
+            total_query_count=len(queries_all),
+            selected_query_count=len(selected_queries),
+        )
+    database_path = Path(database).expanduser().resolve() if database is not None else _default_database_path(workload)
+
+    if workload == "clickbench":
+        if rows is not None and rows > max(CLICKBENCH_ACCEPTANCE_ROWS):
+            raise ValueError("ClickBench runs are capped at 10,000,000 rows")
+        if hits_csv is None:
+            hits_csv = Path(tpch_config.original_path) / "hits.csv"
+        _prepare_clickbench_database(database_path, hits_csv, rebuild=rebuild)
+        actual_rows = _clickbench_row_count(database_path)
+        if actual_rows > max(CLICKBENCH_ACCEPTANCE_ROWS):
+            raise ValueError(
+                f"ClickBench database contains {actual_rows:,} rows; maximum is 10,000,000"
+            )
+        if rows is not None and rows != actual_rows:
+            raise ValueError(
+                f"--rows={rows:,} does not match the database row count {actual_rows:,}"
+            )
+        rows = actual_rows
+    elif workload == "tpch":
+        if scale_factor is not None and scale_factor > max(TPCH_ACCEPTANCE_SCALE_FACTORS):
+            raise ValueError("TPC-H runs are capped at SF10")
+        _prepare_tpch_database(database_path, scale_factor=scale_factor, rebuild=rebuild)
+    else:
+        raise ValueError(f"unsupported workload: {workload}")
+
+    startup_cleanup = contextlib.ExitStack()
+    try:
+        baseline_executor = _build_executor(
+            workload=workload,
+            role="baseline",
+            database_path=database_path,
+            device=device,
+            native_mode=native_mode,
+            baseline_mode=baseline_mode,
+            hits_csv_path=hits_csv,
+            rebuild=rebuild,
+            require_native=require_native,
+            rows=rows,
+            legacy_database_name=legacy_database_name,
+        )
+        startup_cleanup.callback(baseline_executor.close)
+        oracle = duckdb.connect(
+            str(database_path),
+            read_only=True,
+            config={
+                "allow_unsigned_extensions": "true",
+                "threads": str(MAX_CPU_CORES),
+                "memory_limit": DUCKDB_MEMORY_LIMIT,
+                "temp_directory": _duckdb_temp_directory("shared"),
+            },
+        )
+        startup_cleanup.callback(oracle.close)
+        native_executor = _build_executor(
+            workload=workload,
+            role="native",
+            database_path=database_path,
+            device=device,
+            native_mode=native_mode,
+            baseline_mode=baseline_mode,
+            hits_csv_path=hits_csv,
+            rebuild=rebuild,
+            require_native=require_native,
+            rows=rows,
+            legacy_database_name=legacy_database_name,
+        )
+        startup_cleanup.callback(native_executor.close)
+        observed_native_duckdb_threads = native_executor.duckdb_threads()
+        observed_native_duckdb_memory_limit = native_executor.duckdb_memory_limit()
+        observed_oracle_duckdb_threads = int(
+            oracle.execute("SELECT current_setting('threads')").fetchone()[0]
+        )
+        observed_oracle_duckdb_memory_limit = str(
+            oracle.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+        )
+        observed_torch_intraop_threads = int(torch.get_num_threads())
+        observed_torch_interop_threads = int(torch.get_num_interop_threads())
+        observed_thread_counts = {
+            "native DuckDB": observed_native_duckdb_threads,
+            "oracle DuckDB": observed_oracle_duckdb_threads,
+            "PyTorch intra-op": observed_torch_intraop_threads,
+            "PyTorch inter-op": observed_torch_interop_threads,
+        }
+        for owner, observed in observed_thread_counts.items():
+            if observed is None or not 1 <= observed <= MAX_CPU_CORES:
+                raise RuntimeError(
+                    f"{owner} reports {observed!r} CPU threads; expected 1..{MAX_CPU_CORES}"
+                )
+        if not observed_native_duckdb_memory_limit or not observed_oracle_duckdb_memory_limit:
+            raise RuntimeError("DuckDB memory-limit observation is missing")
+        startup_cleanup.pop_all()
+    except Exception:
+        startup_cleanup.close()
+        raise
+
+    results: list[QueryOutcome] = []
+    try:
+        for query in selected_queries:
+            oracle_cursor = oracle.execute(query.sql)
+            oracle_description = oracle_cursor.description
+            oracle_rows = tuple(oracle_cursor.fetchall())
+
+            runner_order = ("baseline", "native") if query.qid % 2 else ("native", "baseline")
+            runner_outputs: dict[str, tuple[list[float], list[str], tuple[tuple[Any, ...], ...], dict[str, Any], str]] = {}
+            for runner_name in runner_order:
+                executor = baseline_executor if runner_name == "baseline" else native_executor
+                runner_outputs[runner_name] = _run_samples(
+                    executor,
+                    qid=query.qid,
+                    sql=query.sql,
+                    warmups=warmups,
+                    runs=runs,
+                )
+
+            baseline_samples, baseline_columns, baseline_rows, baseline_status, baseline_error = runner_outputs["baseline"]
+            native_samples, native_columns, native_rows, native_status, native_error = runner_outputs["native"]
+
+            baseline_summary = _summarize_samples(
+                baseline_samples,
+                len(baseline_rows),
+                baseline_status,
+            )
+            native_summary = _summarize_samples(
+                native_samples,
+                len(native_rows),
+                native_status,
+            )
+
+            if baseline_error:
+                result = QueryOutcome(
+                    qid=query.qid,
+                    sql=query.sql,
+                    oracle_row_count=len(oracle_rows),
+                    oracle_schema=[str(item[0]) for item in oracle_description],
+                    oracle_status="FAIL",
+                    oracle_detail=baseline_error,
+                    baseline=baseline_summary,
+                    native=native_summary,
+                    speedup=None,
+                    status="FAIL",
+                    detail=f"baseline failed: {baseline_error}",
+                )
+                results.append(result)
+                continue
+
+            if native_error:
+                result = QueryOutcome(
+                    qid=query.qid,
+                    sql=query.sql,
+                    oracle_row_count=len(oracle_rows),
+                    oracle_schema=[str(item[0]) for item in oracle_description],
+                    oracle_status="FAIL",
+                    oracle_detail=native_error,
+                    baseline=baseline_summary,
+                    native=native_summary,
+                    speedup=None,
+                    status="FAIL",
+                    detail=f"native failed: {native_error}",
+                )
+                results.append(result)
+                continue
+
+            baseline_ok, baseline_detail = _compare_with_oracle(
+                workload,
+                query.qid,
+                baseline_columns,
+                baseline_rows,
+                oracle_description,
+                oracle_rows,
+                oracle_connection=oracle,
+            )
+            native_ok, native_detail = _compare_with_oracle(
+                workload,
+                query.qid,
+                native_columns,
+                native_rows,
+                oracle_description,
+                oracle_rows,
+                oracle_connection=oracle,
+            )
+
+            selected_engine = native_summary.selected_engine
+            support_code = native_summary.support_code
+            fallback_delta = native_summary.cpu_fallback_executions
+            native_requirement_error = _runner_requirement_error(
+                selected_engine=selected_engine,
+                support_code=support_code,
+                native_physical_children=native_summary.native_physical_children,
+                fallback_delta=fallback_delta,
+                require_native=require_native,
+            )
+
+            speedup = None
+            status = "FAIL"
+            detail_parts = []
+            if not baseline_ok:
+                detail_parts.append(f"baseline oracle mismatch: {baseline_detail}")
+            if not native_ok:
+                detail_parts.append(f"native oracle mismatch: {native_detail}")
+            if native_requirement_error is not None:
+                detail_parts.append(native_requirement_error)
+            if baseline_ok and native_ok and native_requirement_error is None:
+                if native_summary.median <= 0 or not math.isfinite(native_summary.median):
+                    detail_parts.append("native median is not positive")
+                else:
+                    speedup = baseline_summary.median / native_summary.median
+                    if speedup >= threshold:
+                        status = "PASS"
+                        detail_parts.append(
+                            f"speedup={speedup:.3f} >= threshold={threshold:.3f}"
+                        )
+                    else:
+                        detail_parts.append(
+                            f"speedup={speedup:.3f} below threshold={threshold:.3f}"
+                        )
+
+            results.append(
+                QueryOutcome(
+                    qid=query.qid,
+                    sql=query.sql,
+                    oracle_row_count=len(oracle_rows),
+                    oracle_schema=[str(item[0]) for item in oracle_description],
+                    oracle_status="PASS" if baseline_ok and native_ok else "FAIL",
+                    oracle_detail="; ".join([baseline_detail, native_detail]).strip("; "),
+                    baseline=baseline_summary,
+                    native=native_summary,
+                    speedup=speedup,
+                    status=status,
+                    detail="; ".join(part for part in detail_parts if part),
+                )
+            )
+    finally:
+        baseline_executor.close()
+        native_executor.close()
+        oracle.close()
+
+    return BenchmarkReport(
+        schema_version=1,
+        workload=workload,
+        database=str(database_path),
+        device=device,
+        timing_scope=TIMING_SCOPE,
+        native_mode=native_mode,
+        baseline_mode=baseline_mode,
+        warmups=warmups,
+        runs=runs,
+        threshold=threshold,
+        acceptance=acceptance,
+        rows=rows,
+        scale_factor=scale_factor,
+        query_count=len(results),
+        max_cpu_cores=MAX_CPU_CORES,
+        duckdb_memory_limit=DUCKDB_MEMORY_LIMIT,
+        observed_native_duckdb_threads=observed_native_duckdb_threads,
+        observed_oracle_duckdb_threads=observed_oracle_duckdb_threads,
+        observed_native_duckdb_memory_limit=observed_native_duckdb_memory_limit,
+        observed_oracle_duckdb_memory_limit=observed_oracle_duckdb_memory_limit,
+        observed_torch_intraop_threads=observed_torch_intraop_threads,
+        observed_torch_interop_threads=observed_torch_interop_threads,
+        database_access="read_only",
+        residency_policy="warm_read_only_query_residency",
+        results=results,
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Benchmark legacy Python TQEX versus native public SQL")
+    parser.add_argument("--workload", choices=("clickbench", "tpch"), required=True)
+    parser.add_argument("--database")
+    parser.add_argument("--hits-csv", help="ClickBench hits.csv source for the Python and target database paths")
+    parser.add_argument(
+        "--legacy-database-name",
+        help="Explicit TQEX metadata database name for the legacy Python ClickBench baseline",
+    )
+    parser.add_argument("--rows", type=int, help="ClickBench row-count metadata")
+    parser.add_argument("--scale-factor", type=float, help="TPC-H scale factor metadata")
+    parser.add_argument(
+        "--queries",
+        default="all",
+        help="Comma-separated 1-based query ids (or 'all')",
+    )
+    parser.add_argument("--device", default="auto", help="Execution device for the native backend")
+    parser.add_argument("--native-mode", default=DEFAULT_NATIVE_MODE, choices=("auto", "tqex-gpu", "tqex-hybrid"))
+    parser.add_argument("--baseline-mode", default=DEFAULT_BASELINE_MODE, choices=("auto", "python"))
+    parser.add_argument("--warmups", type=int, default=DEFAULT_WARMUPS)
+    parser.add_argument("--runs", type=int, default=DEFAULT_RUNS)
+    parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
+    parser.add_argument("--acceptance", action="store_true")
+    parser.add_argument("--rebuild", action="store_true")
+    parser.add_argument("--require-native", action="store_true", default=True)
+    parser.add_argument("--results-json")
+    return parser
+
+
+def _resolve_baseline_mode(workload: str, requested: str) -> str:
+    if requested != "auto":
+        return requested
+    return "python"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    arguments = build_parser().parse_args(argv)
+    device = _resolve_device(arguments.device)
+    baseline_mode = _resolve_baseline_mode(arguments.workload, arguments.baseline_mode)
+    if arguments.workload == "clickbench" and arguments.hits_csv is None:
+        arguments.hits_csv = os.path.join(tpch_config.original_path, "hits.csv")
+    if arguments.database is None:
+        arguments.database = str(_default_database_path(arguments.workload))
+
+    report = run_benchmark(
+        workload=arguments.workload,
+        database=arguments.database,
+        device=device,
+        native_mode=arguments.native_mode,
+        baseline_mode=baseline_mode,
+        hits_csv=arguments.hits_csv,
+        legacy_database_name=arguments.legacy_database_name,
+        rows=arguments.rows,
+        scale_factor=arguments.scale_factor,
+        queries=arguments.queries,
+        warmups=arguments.warmups,
+        runs=arguments.runs,
+        threshold=arguments.threshold,
+        acceptance=arguments.acceptance,
+        rebuild=arguments.rebuild,
+        require_native=arguments.require_native,
+    )
+
+    print(
+        f"workload={report.workload} database={report.database} device={report.device} "
+        f"baseline={report.baseline_mode} native={report.native_mode} "
+        f"warmups={report.warmups} runs={report.runs} threshold={report.threshold:.3f} "
+        f"cpu_cores<={report.max_cpu_cores} "
+        f"observed_threads=native:{report.observed_native_duckdb_threads},"
+        f"oracle:{report.observed_oracle_duckdb_threads},"
+        f"torch:{report.observed_torch_intraop_threads}/"
+        f"{report.observed_torch_interop_threads} memory_limit={report.duckdb_memory_limit} "
+        f"acceptance={report.acceptance} "
+        f"label={_acceptance_label(report.workload, report.rows, report.scale_factor)}"
+    )
+    for result in report.results:
+        baseline_times = ", ".join(f"{sample:.6f}" for sample in result.baseline.samples) or "-"
+        native_times = ", ".join(f"{sample:.6f}" for sample in result.native.samples) or "-"
+        speedup = "-" if result.speedup is None else f"{result.speedup:.3f}"
+        print(
+            f"Q{result.qid:02} {result.status:<4} speedup={speedup} "
+            f"baseline=[{baseline_times}] native=[{native_times}] "
+            f"engine={result.native.selected_engine} support={result.native.support_code} "
+            f"children={result.native.native_physical_children} fallbacks={result.native.cpu_fallback_executions} "
+            f"detail={result.detail}"
+        )
+
+    if arguments.results_json:
+        _write_json_atomic(arguments.results_json, asdict(report))
+
+    return 0 if report.passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,29 +1,34 @@
-"""Compare TQEx execution results against a DuckDB oracle for the ClickBench queries.
+"""Compare public-SQL TQEX execution against a DuckDB oracle for ClickBench.
 
-Usage (on the GPU machine, from the repo root):
+Usage (from the repo root):
     python test_workloads/TPCH/verify_clickbench.py --device cuda:0 \
-        --hits-csv test_workloads/TPCH/generate_data/hits.csv --database TPCH
+        --hits-csv test_workloads/TPCH/generate_data/hits.csv \
+        --database test_workloads/TPCH/generate_data/clickbench_target.duckdb
 
-The DuckDB oracle is persisted in a local .duckdb file (created once with
---rebuild-oracle, reused afterwards). The TQEx database is reused as-is; rebuild
-it with init_db.py first if it predates the char_length precompute.
+Both the target database and the oracle are regular DuckDB files populated from
+the same hits.csv input. Rebuild them with --rebuild-oracle when the CSV
+changes or when you need a clean benchmark database file.
 """
 
 import argparse
+from collections import Counter
+from contextlib import contextmanager
 import json
 import os
 import re
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import duckdb
 import pandas as pd
+import tqex
+import torch
 
 import test_workloads.TPCH.tpch_config as tpch_config
-from src.Query_Context import Table_Manager
-from src.planner import TqexPlannerSession, execute_tqex_plan
+from test_workloads.TPCH import main as tpch_main
 from test_workloads.TPCH.info.sqls import sqls
 from test_workloads.TPCH.info.ddl import table_info
 
@@ -32,7 +37,312 @@ EXT = os.path.join(
     PROJECT_ROOT,
     "duckdb_extension/build/release/extension/tqex_planner/tqex_planner.duckdb_extension",
 )
-PRAGMA = "PRAGMA disabled_optimizers='statistics_propagation,filter_pushdown,late_materialization';"
+CLICKBENCH_ROW_CAP = 10_000_000
+CLICKBENCH_SPILL_ROOT = os.path.join(PROJECT_ROOT, ".duckdb-tmp", "verify_clickbench")
+CLICKBENCH_MEMORY_LIMIT = tqex.DEFAULT_MEMORY_LIMIT
+CLICKBENCH_THREADS = 4
+MAX_RESULT_ROWS = 1_000_000
+MAX_FUZZY_COMPARE_ROWS = 10_000
+
+# Queries whose ORDER BY does not form a total order at the LIMIT/OFFSET
+# boundary. Values are (output sort-key column, limit, offset); None denotes an
+# unordered LIMIT. The benchmark SQL is never rewritten. These policies are
+# consulted only after direct comparison fails.
+TIE_POLICIES = {
+    9: (1, 10, 0),
+    10: (2, 10, 0),
+    11: (1, 10, 0),
+    12: (2, 10, 0),
+    13: (1, 10, 0),
+    14: (1, 10, 0),
+    15: (2, 10, 0),
+    16: (1, 10, 0),
+    17: (2, 10, 0),
+    18: (None, 10, 0),
+    19: (3, 10, 0),
+    22: (2, 10, 0),
+    23: (3, 10, 0),
+    24: (4, 10, 0),
+    25: (None, 10, 0),  # EventTime is not projected; validated separately.
+    28: (1, 25, 0),
+    29: (1, 25, 0),
+    31: (2, 10, 0),
+    32: (2, 10, 0),
+    33: (2, 10, 0),
+    34: (1, 10, 0),
+    35: (2, 10, 0),
+    36: (4, 10, 0),
+    37: (1, 10, 0),
+    38: (1, 10, 0),
+    39: (1, 10, 1000),
+    40: (5, 10, 1000),
+    41: (2, 10, 100),
+    42: (2, 10, 10000),
+}
+
+_Q25_ORDERED_CANDIDATES_SQL = (
+    "SELECT SearchPhrase, EventTime FROM hits WHERE SearchPhrase <> '' "
+    "ORDER BY EventTime;"
+)
+
+
+def _duckdb_config(
+    temp_directory: str | None = None,
+    *,
+    cpu_threads: int = CLICKBENCH_THREADS,
+    memory_limit: str = CLICKBENCH_MEMORY_LIMIT,
+) -> dict[str, str]:
+    thread_text = _validated_cpu_threads(cpu_threads)
+    config = {
+        "allow_unsigned_extensions": "true",
+        "threads": thread_text,
+        "memory_limit": _validated_memory_limit(memory_limit),
+    }
+    if temp_directory is not None:
+        config["temp_directory"] = os.fspath(temp_directory)
+    return config
+
+
+def _validated_cpu_threads(cpu_threads: int) -> str:
+    if isinstance(cpu_threads, bool) or not isinstance(cpu_threads, int) or not 1 <= cpu_threads <= tqex.MAX_CPU_THREADS:
+        raise ValueError(f"cpu_threads must be between 1 and {tqex.MAX_CPU_THREADS}; got {cpu_threads!r}")
+    return str(cpu_threads)
+
+
+def _validated_memory_limit(memory_limit: str) -> str:
+    if not isinstance(memory_limit, str) or not re.fullmatch(r"[1-9]\d*(?:KB|MB|GB|TB)", memory_limit.upper()):
+        raise ValueError(
+            "memory_limit must be a positive DuckDB size such as '6GB'; "
+            f"got {memory_limit!r}"
+        )
+    return memory_limit.upper()
+
+
+@contextmanager
+def _clickbench_spill_directory(prefix: str):
+    os.makedirs(CLICKBENCH_SPILL_ROOT, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f"{prefix}-", dir=CLICKBENCH_SPILL_ROOT) as temp_dir:
+        yield temp_dir
+
+
+def _fetch_rows(connection, sql: str, max_rows: int = MAX_RESULT_ROWS) -> list[tuple]:
+    cursor = connection.execute(sql)
+    rows: list[tuple] = []
+    while True:
+        chunk = cursor.fetchmany(4096)
+        if not chunk:
+            break
+        rows.extend(tuple(row) for row in chunk)
+        if len(rows) > max_rows:
+            raise RuntimeError(
+                f"query produced more than {max_rows:,} rows; refusing unsafe verifier materialization"
+            )
+    return rows
+
+
+def _fetch_counts(connection, sql: str, params: list[object] | tuple[object, ...] | None = None) -> Counter[str]:
+    cursor = connection.execute(sql, params) if params is not None else connection.execute(sql)
+    counts: Counter[str] = Counter()
+    while True:
+        chunk = cursor.fetchmany(4096)
+        if not chunk:
+            break
+        for key, value in chunk:
+            counts[str(key)] += int(value)
+    return counts
+
+
+def _normalize_row(row: tuple) -> str:
+    return "\x1f".join("<NULL>" if pd.isna(value) else str(value) for value in row)
+
+
+def _bounded_prefix_sql(sql: str, prefix_limit: int) -> str:
+    base_sql = re.sub(
+        r"\s+LIMIT\s+\d+(?:\s+OFFSET\s+\d+)?\s*;?\s*$",
+        "",
+        sql,
+        flags=re.IGNORECASE,
+    ).rstrip().rstrip(";").rstrip()
+    return f"{base_sql} LIMIT {prefix_limit}"
+
+
+def _query_order_direction(sql: str) -> str:
+    match = re.search(r"ORDER\s+BY\b.*\b(ASC|DESC)\b", sql, flags=re.IGNORECASE | re.DOTALL)
+    return match.group(1).upper() if match else "ASC"
+
+
+def _order_key_is_strictly_better(left: object, right: object, direction: str) -> bool:
+    if left == right:
+        return False
+    try:
+        if direction == "DESC":
+            return left > right
+        return left < right
+    except TypeError:
+        if direction == "DESC":
+            return str(left) > str(right)
+        return str(left) < str(right)
+
+
+def _rows_match_unordered(left_rows: list[tuple], right_rows: list[tuple]) -> bool:
+    if len(left_rows) != len(right_rows):
+        return False
+    used = [False] * len(right_rows)
+    for left_row in left_rows:
+        left_norm = _normalize_row(left_row)
+        for index, right_row in enumerate(right_rows):
+            if not used[index] and rows_eq(left_norm, _normalize_row(right_row)):
+                used[index] = True
+                break
+        else:
+            return False
+    return True
+
+
+def compare_rows(left_rows: list[tuple], right_rows: list[tuple]) -> tuple[bool, str]:
+    left = [_normalize_row(row) for row in left_rows]
+    right = [_normalize_row(row) for row in right_rows]
+    if len(left) == len(right) and all(rows_eq(a, b) for a, b in zip(left, right)):
+        return True, f"exact, {len(left)} rows"
+    if len(left) != len(right):
+        return False, f"tqex={len(left)} oracle={len(right)}"
+    if Counter(left) == Counter(right):
+        return True, f"exact unordered multiset, {len(left)} rows"
+    if len(left) > MAX_FUZZY_COMPARE_ROWS:
+        return False, (
+            f"ordered/multiset comparison differs across {len(left)} rows; "
+            "refusing memory-unsafe fuzzy matching"
+        )
+    used = [False] * len(right)
+    matched = 0
+    for left_row in left:
+        for index, right_row in enumerate(right):
+            if not used[index] and rows_eq(left_row, right_row):
+                used[index] = True
+                matched += 1
+                break
+    return matched == len(left), f"tqex={len(left)} oracle={len(right)} matched={matched}"
+
+
+def _validate_ordered_prefix_window(
+    tqex_rows: list[tuple],
+    oracle_prefix_rows: list[tuple],
+    order_column: int,
+    limit: int,
+    offset: int,
+    sql: str,
+) -> tuple[bool, str]:
+    if len(tqex_rows) != limit:
+        return False, f"tie window rows: tqex={len(tqex_rows)} expected={limit}"
+    if len(oracle_prefix_rows) < limit + offset:
+        return False, f"oracle prefix rows: got={len(oracle_prefix_rows)} expected_at_least={limit + offset}"
+    boundary_row = oracle_prefix_rows[-1]
+    boundary_key = boundary_row[order_column]
+    direction = _query_order_direction(sql)
+    prefix_required = [
+        row
+        for row in oracle_prefix_rows
+        if _order_key_is_strictly_better(row[order_column], boundary_key, direction)
+    ]
+    target_required = [
+        row
+        for row in tqex_rows
+        if _order_key_is_strictly_better(row[order_column], boundary_key, direction)
+    ]
+    target_boundary = [
+        row for row in tqex_rows if cell_eq(str(row[order_column]), str(boundary_key))
+    ]
+    if any(
+        _order_key_is_strictly_better(boundary_key, row[order_column], direction)
+        for row in tqex_rows
+    ):
+        return False, "tie window contains a row outside the oracle boundary key"
+    if not _rows_match_unordered(target_required, prefix_required):
+        return False, "rows before the boundary differ from the bounded oracle prefix"
+    if len(target_boundary) != limit - len(prefix_required):
+        return False, "tie window boundary row count differs from the bounded oracle prefix"
+    return True, f"valid bounded nondeterministic window, {len(tqex_rows)} rows"
+
+
+def _validate_q18_unordered_groups_bounded(
+    tqex_rows: list[tuple],
+    oracle: duckdb.DuckDBPyConnection,
+    oracle_rows: list[tuple],
+) -> tuple[bool, str]:
+    if len(tqex_rows) != len(oracle_rows):
+        return False, f"Q18 rows: tqex={len(tqex_rows)} expected={len(oracle_rows)}"
+    if len(tqex_rows) > TIE_POLICIES[18][1]:
+        return False, f"Q18 returned more than {TIE_POLICIES[18][1]} bounded rows"
+    if not tqex_rows:
+        return True, "valid empty Q18 unordered window"
+
+    candidate_keys: set[tuple[object, object]] = set()
+    parameters: list[object] = []
+    value_rows: list[str] = []
+    reported_counts: list[int] = []
+    for candidate_index, row in enumerate(tqex_rows):
+        if len(row) != 3:
+            return False, f"Q18 candidate {candidate_index} does not have three columns"
+        user_id, search_phrase, reported_count = row
+        key = (user_id, search_phrase)
+        if key in candidate_keys:
+            return False, "Q18 unordered window contains a duplicate group key"
+        candidate_keys.add(key)
+        if (
+            isinstance(reported_count, bool)
+            or not isinstance(reported_count, int)
+            or reported_count <= 0
+        ):
+            return False, f"Q18 candidate {candidate_index} has an invalid COUNT(*)"
+        reported_counts.append(reported_count)
+        value_rows.append(
+            "(CAST(? AS INTEGER), CAST(? AS BIGINT), CAST(? AS VARCHAR))"
+        )
+        parameters.extend((candidate_index, user_id, search_phrase))
+
+    validation_sql = (
+        "WITH candidates(candidate_id, user_id, search_phrase) AS (VALUES "
+        + ", ".join(value_rows)
+        + ") "
+        "SELECT candidates.candidate_id, COUNT(hits.rowid) AS actual_count "
+        "FROM candidates LEFT JOIN hits ON "
+        "hits.UserID IS NOT DISTINCT FROM candidates.user_id AND "
+        "hits.SearchPhrase IS NOT DISTINCT FROM candidates.search_phrase "
+        "GROUP BY candidates.candidate_id"
+    )
+    actual_counts = dict(oracle.execute(validation_sql, parameters).fetchall())
+    for candidate_index, reported_count in enumerate(reported_counts):
+        if int(actual_counts.get(candidate_index, 0)) != reported_count:
+            return False, f"Q18 candidate {candidate_index} COUNT(*) differs from oracle"
+    return True, f"valid bounded Q18 unordered groups, {len(tqex_rows)} rows"
+
+
+def _validate_q25_window_bounded(
+    tqex_rows: list[tuple],
+    oracle,
+    limit: int = 10,
+) -> tuple[bool, str]:
+    prefix_rows = _fetch_rows(oracle, _bounded_prefix_sql(_Q25_ORDERED_CANDIDATES_SQL, limit))
+    if len(prefix_rows) < limit:
+        return False, f"Q25 prefix rows: got={len(prefix_rows)} expected_at_least={limit}"
+    boundary_time = prefix_rows[-1][1]
+    required_counts = Counter(str(row[0]) for row in prefix_rows if row[1] < boundary_time)
+    boundary_counts = _fetch_counts(
+        oracle,
+        "SELECT SearchPhrase, COUNT(*) AS c FROM hits "
+        "WHERE SearchPhrase <> '' AND EventTime = ? "
+        "GROUP BY SearchPhrase",
+        [boundary_time],
+    )
+    tqex_counts = Counter(str(row[0]) for row in tqex_rows)
+    if len(tqex_rows) != limit:
+        return False, f"Q25 window rows: tqex={len(tqex_rows)} expected={limit}"
+    if any(tqex_counts[value] < count for value, count in required_counts.items()):
+        return False, "Q25 result omits a row strictly before the boundary timestamp"
+    remaining = tqex_counts - required_counts
+    if any(remaining[value] > boundary_counts[value] for value in remaining):
+        return False, "Q25 result contains a row outside the boundary timestamp candidates"
+    return True, f"valid bounded nondeterministic EventTime boundary, {len(tqex_rows)} rows"
 
 
 def bridge_ddl() -> str:
@@ -59,6 +369,8 @@ def cell_eq(a: str, b: str) -> bool:
     na, nb = _norm_cell(a), _norm_cell(b)
     if na == nb:
         return True
+    if re.fullmatch(r"[+-]?\d+", na) and re.fullmatch(r"[+-]?\d+", nb):
+        return False
     try:
         fa, fb = float(a), float(b)
         if abs(fa - fb) <= 1e-6 * max(1.0, abs(fa), abs(fb)):
@@ -76,7 +388,7 @@ def rows_eq(ra: str, rb: str) -> bool:
 def normalize(df: pd.DataFrame) -> list[str]:
     return [
         "\x1f".join("<NULL>" if pd.isna(v) else str(v) for v in r)
-        for _, r in df.iterrows()
+        for r in df.itertuples(index=False, name=None)
     ]
 
 
@@ -95,58 +407,319 @@ def compare(a_df: pd.DataFrame, b_df: pd.DataFrame) -> tuple[bool, str]:
     return matched == len(a) == len(b), f"tqex={len(a)} oracle={len(b)} matched={matched}"
 
 
-def build_oracle(db_path: str, hits_csv: str, rebuild: bool) -> duckdb.DuckDBPyConnection:
+def execution_sql(qid: int) -> str:
+    return sqls[qid - 1]
+
+
+def _rows_subset(candidate_df: pd.DataFrame, universe_df: pd.DataFrame) -> bool:
+    candidate = normalize(candidate_df)
+    universe = normalize(universe_df)
+    used = [False] * len(universe)
+    for candidate_row in candidate:
+        for index, universe_row in enumerate(universe):
+            if not used[index] and rows_eq(candidate_row, universe_row):
+                used[index] = True
+                break
+        else:
+            return False
+    return True
+
+
+def _validate_tie_window(
+    tqex_df: pd.DataFrame,
+    full_oracle_df: pd.DataFrame,
+    order_column: int | None,
+    limit: int,
+    offset: int,
+) -> tuple[bool, str]:
+    expected_window = full_oracle_df.iloc[offset : offset + limit]
+    if len(tqex_df) != len(expected_window):
+        return False, f"tie window rows: tqex={len(tqex_df)} expected={len(expected_window)}"
+    if not _rows_subset(tqex_df, full_oracle_df):
+        return False, "tie window contains a row outside the complete oracle result"
+    if order_column is not None:
+        tqex_keys = [row[order_column] for row in tqex_df.itertuples(index=False, name=None)]
+        oracle_keys = [row[order_column] for row in expected_window.itertuples(index=False, name=None)]
+        if not all(cell_eq(str(left), str(right)) for left, right in zip(tqex_keys, oracle_keys)):
+            return False, "tie window ORDER BY key sequence differs from oracle"
+    return True, f"valid nondeterministic window, {len(tqex_df)} rows"
+
+
+def _validate_q25_window(
+    tqex_df: pd.DataFrame,
+    ordered_candidates: pd.DataFrame,
+    limit: int = 10,
+) -> tuple[bool, str]:
+    expected_window = ordered_candidates.iloc[:limit]
+    if len(tqex_df) != len(expected_window):
+        return False, f"Q25 window rows: tqex={len(tqex_df)} expected={len(expected_window)}"
+    if expected_window.empty:
+        return True, "valid Q25 empty window"
+
+    boundary_time = expected_window.iloc[-1, 1]
+    required = ordered_candidates[ordered_candidates.iloc[:, 1] < boundary_time].iloc[:, 0]
+    boundary = ordered_candidates[ordered_candidates.iloc[:, 1] == boundary_time].iloc[:, 0]
+    remaining = Counter(str(value) for value in tqex_df.iloc[:, 0])
+    required_counts = Counter(str(value) for value in required)
+    boundary_counts = Counter(str(value) for value in boundary)
+    if any(remaining[value] < count for value, count in required_counts.items()):
+        return False, "Q25 result omits a row strictly before the boundary timestamp"
+    remaining.subtract(required_counts)
+    remaining += Counter()  # Drop zero and negative entries.
+    if any(remaining[value] > boundary_counts[value] for value in remaining):
+        return False, "Q25 result contains a row outside the boundary timestamp candidates"
+    return True, f"valid nondeterministic EventTime boundary, {len(tqex_df)} rows"
+
+
+def _without_limit_offset(sql: str) -> str:
+    return re.sub(
+        r"\s+LIMIT\s+\d+(?:\s+OFFSET\s+\d+)?\s*;?\s*$",
+        ";",
+        sql,
+        flags=re.IGNORECASE,
+    )
+
+
+def validate_nondeterministic_result(
+    qid: int,
+    tqex_rows: list[tuple],
+    oracle: duckdb.DuckDBPyConnection,
+    *,
+    oracle_rows: list[tuple] | None = None,
+) -> tuple[bool, str]:
+    if qid not in TIE_POLICIES:
+        return False, "query has no nondeterministic LIMIT policy"
+    _, limit, offset = TIE_POLICIES[qid]
+    if qid == 18:
+        if oracle_rows is None:
+            oracle_rows = _fetch_rows(oracle, execution_sql(qid), max_rows=limit)
+        return _validate_q18_unordered_groups_bounded(tqex_rows, oracle, oracle_rows)
+    if qid == 25:
+        return _validate_q25_window_bounded(tqex_rows, oracle, limit=limit)
+    order_column, _, _ = TIE_POLICIES[qid]
+    if order_column is None:
+        return False, "unordered LIMIT requires full-oracle materialization; refusing unsafe tie validation"
+    oracle_prefix_rows = _fetch_rows(oracle, _bounded_prefix_sql(execution_sql(qid), limit + offset))
+    return _validate_ordered_prefix_window(
+        tqex_rows,
+        oracle_prefix_rows,
+        order_column,
+        limit,
+        offset,
+        execution_sql(qid),
+    )
+
+
+def build_oracle(
+    db_path: str,
+    hits_csv: str,
+    rebuild: bool,
+    temp_directory: str | None = None,
+    cpu_threads: int = CLICKBENCH_THREADS,
+    memory_limit: str = CLICKBENCH_MEMORY_LIMIT,
+) -> duckdb.DuckDBPyConnection:
     if os.path.exists(db_path) and not rebuild:
-        return duckdb.connect(db_path)
+        return duckdb.connect(
+            db_path,
+            config=_duckdb_config(temp_directory, cpu_threads=cpu_threads, memory_limit=memory_limit),
+        )
     if os.path.exists(db_path):
         os.remove(db_path)
-    con = duckdb.connect(db_path)
-    con.execute("SET temp_directory='/tmp'")
-    con.execute(bridge_ddl())
-    con.execute(f"COPY hits FROM '{hits_csv}' (HEADER false, DELIMITER ',', QUOTE '\"')")
-    for col in re.findall(r"^\s*(\w+)\s+(?:VARCHAR|CHAR)\(?\d*\)?", bridge_ddl().split("(", 1)[1], re.M):
-        con.execute(f'UPDATE hits SET "{col}" = \'\' WHERE "{col}" IS NULL')
-    con.close()
-    return duckdb.connect(db_path)
+    tpch_main._prepare_clickbench_database(db_path, hits_csv, rebuild=True)
+    return duckdb.connect(
+        db_path,
+        config=_duckdb_config(temp_directory, cpu_threads=cpu_threads, memory_limit=memory_limit),
+    )
+
+
+def _ensure_clickbench_row_cap(connection, label: str) -> None:
+    row_count = int(connection.execute("SELECT COUNT(*) FROM hits").fetchone()[0])
+    if row_count > CLICKBENCH_ROW_CAP:
+        raise ValueError(
+            f"{label} has {row_count} rows; ClickBench verifier is capped at {CLICKBENCH_ROW_CAP}"
+        )
+
+
+def _ensure_cuda_ready(device: str) -> None:
+    if not device.startswith("cuda"):
+        return
+    try:
+        if not torch.cuda.is_available():
+            raise RuntimeError("torch.cuda.is_available() is false")
+        probe = torch.arange(1024, dtype=torch.float32, device=device)
+        probe.square().sum().item()
+        torch.cuda.synchronize(device)
+        del probe
+    except Exception as exception:
+        raise RuntimeError(
+            "CUDA/WSL GPU preflight failed; verify `nvidia-smi` and a small PyTorch CUDA "
+            f"kernel before running ClickBench. Cause: {exception}"
+        ) from exception
+
+
+def _status_snapshot(connection) -> dict[str, object]:
+    try:
+        return connection.status()
+    except Exception:  # noqa: BLE001
+        return {
+            "selected_engine": "none",
+            "support_code": "UNKNOWN",
+            "native_physical_children": 0,
+            "cpu_fallback_executions": 0,
+        }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default=config_master_device(), help="Execution device, e.g. cuda:0")
     parser.add_argument("--hits-csv", default=os.path.join(tpch_config.original_path, "hits.csv"))
-    parser.add_argument("--database", default=tpch_config.database_name)
+    parser.add_argument(
+        "--database",
+        default=os.path.join(tpch_config.original_path, "clickbench_target.duckdb"),
+        help="DuckDB database file used for the public-SQL ClickBench target.",
+    )
     parser.add_argument("--queries", default="all", help="Comma-separated ids or 'all'")
-    parser.add_argument("--rebuild-oracle", action="store_true", help="Rebuild the DuckDB oracle file")
-    parser.add_argument("--oracle-db", default=os.path.join(tpch_config.original_path, "clickbench_oracle.duckdb"))
+    parser.add_argument(
+        "--mode",
+        choices=tqex.MODE_VALUES,
+        default="tqex-gpu",
+        help="Whole-query execution mode for the public ClickBench SQL path.",
+    )
+    parser.add_argument(
+        "--require-native",
+        action="store_true",
+        help="Fail when ClickBench execution falls back to DuckDB or mixes engines.",
+    )
+    parser.add_argument(
+        "--cpu-threads",
+        type=int,
+        default=CLICKBENCH_THREADS,
+        help="DuckDB CPU thread cap for both target and oracle (1-8; default 4).",
+    )
+    parser.add_argument(
+        "--memory-limit",
+        default=CLICKBENCH_MEMORY_LIMIT,
+        help="DuckDB memory limit for both target and oracle. Defaults to 6GB.",
+    )
+    parser.add_argument("--rebuild-oracle", action="store_true", help="Rebuild the DuckDB target and oracle files")
+    parser.add_argument(
+        "--oracle-db",
+        default=os.path.join(tpch_config.original_path, "clickbench_oracle.duckdb"),
+        help="DuckDB database file used for the comparison oracle.",
+    )
+    parser.add_argument(
+        "--results-json",
+        default=None,
+        help="Optional path for the results JSON output. Omit to avoid writing a file.",
+    )
     args = parser.parse_args()
 
-    tpch_config.database_name = args.database
     qids = list(range(1, len(sqls) + 1)) if args.queries == "all" else [int(x) for x in args.queries.split(",")]
 
-    oracle = build_oracle(args.oracle_db, args.hits_csv, args.rebuild_oracle)
-    tb = Table_Manager(args.database)
-    ctx = tb.create_new_context_from_sql("SELECT * FROM hits", device=args.device)
-    session = TqexPlannerSession(context=ctx, enable_optimizer=True)
-    session.con.execute(PRAGMA)
-
+    native_device = tpch_main._resolve_device(args.device)
+    _ensure_cuda_ready(native_device)
+    cpu_threads = _validated_cpu_threads(args.cpu_threads)
+    memory_limit = _validated_memory_limit(args.memory_limit)
     results = []
     t0 = time.perf_counter()
-    for qid in qids:
-        rec = {"qid": qid, "status": "?", "detail": ""}
+    with _clickbench_spill_directory("shared") as shared_spill:
+        tpch_main._prepare_clickbench_database(args.database, args.hits_csv, rebuild=args.rebuild_oracle)
+        oracle = build_oracle(
+            args.oracle_db,
+            args.hits_csv,
+            args.rebuild_oracle,
+            temp_directory=shared_spill,
+            cpu_threads=int(cpu_threads),
+            memory_limit=memory_limit,
+        )
         try:
-            plan, _ = session.get_tqex_plan_with_profile(sqls[qid - 1])
-            rec["root"] = plan.get("op") or plan.get("tqex_op")
-            df_t = execute_tqex_plan(ctx.clone(), plan).get_Dataframe()
-            df_o = oracle.execute(sqls[qid - 1]).df()
-            ok, detail = compare(df_t, df_o)
-            rec["status"] = "PASS" if ok else "MISMATCH"
-            rec["detail"] = detail
-        except Exception as e:  # noqa: BLE001
-            rec["status"] = "FAIL"
-            rec["detail"] = f"{type(e).__name__}: {e}"
-        results.append(rec)
-        flag = {"PASS": "ok", "MISMATCH": "!!", "FAIL": "XX"}[rec["status"]]
-        print(f"[{flag}] Q{qid:<3} {rec['status']:<9} {rec['detail']}", flush=True)
+            target = tqex.connect(
+                args.database,
+                mode=args.mode,
+                device=native_device,
+                require_native=args.require_native,
+                cpu_threads=int(cpu_threads),
+                memory_limit=memory_limit,
+                temp_directory=shared_spill,
+            )
+            try:
+                _ensure_clickbench_row_cap(target, "target")
+                _ensure_clickbench_row_cap(oracle, "oracle")
+                for qid in qids:
+                    rec = {
+                        "qid": qid,
+                        "status": "?",
+                        "detail": "",
+                        "mode": args.mode,
+                        "selected_engine": "none",
+                        "support_code": "UNKNOWN",
+                        "native_physical_children": 0,
+                        "fallback_delta": 0,
+                    }
+                    before_snapshot = _status_snapshot(target)
+                    before_fallbacks = int(before_snapshot.get("cpu_fallback_executions", 0))
+                    try:
+                        sql = execution_sql(qid)
+                        tqex_rows = _fetch_rows(target, sql)
+                        oracle_rows = _fetch_rows(oracle, sql)
+                        ok, detail = compare_rows(tqex_rows, oracle_rows)
+                        if not ok and qid in TIE_POLICIES:
+                            tie_ok, tie_detail = validate_nondeterministic_result(
+                                qid, tqex_rows, oracle, oracle_rows=oracle_rows
+                            )
+                            detail = f"{detail}; {tie_detail}"
+                            ok = tie_ok
+                        snapshot = _status_snapshot(target)
+                        selected_engine = str(snapshot.get("selected_engine", "none"))
+                        support_code = str(snapshot.get("support_code", "UNKNOWN"))
+                        native_physical_children = int(snapshot.get("native_physical_children", 0))
+                        fallback_delta = int(snapshot.get("cpu_fallback_executions", 0)) - before_fallbacks
+                        native_error = tpch_main._clickbench_native_requirement_error(
+                            selected_engine,
+                            support_code,
+                            native_physical_children,
+                            fallback_delta,
+                            args.require_native,
+                        )
+                        if native_error:
+                            ok = False
+                            detail = f"{detail}; {native_error}"
+                        rec.update(
+                            {
+                                "status": "PASS" if ok else ("FAIL" if native_error else "MISMATCH"),
+                                "detail": detail,
+                                "selected_engine": selected_engine,
+                                "support_code": support_code,
+                                "native_physical_children": native_physical_children,
+                                "fallback_delta": fallback_delta,
+                            }
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        snapshot = _status_snapshot(target)
+                        rec.update(
+                            {
+                                "status": "FAIL",
+                                "detail": f"{type(e).__name__}: {e}",
+                                "selected_engine": str(snapshot.get("selected_engine", "none")),
+                                "support_code": str(snapshot.get("support_code", "UNKNOWN")),
+                                "native_physical_children": int(snapshot.get("native_physical_children", 0)),
+                                "fallback_delta": int(snapshot.get("cpu_fallback_executions", 0)) - before_fallbacks,
+                            }
+                        )
+                    results.append(rec)
+                    flag = {"PASS": "ok", "MISMATCH": "!!", "FAIL": "XX"}[rec["status"]]
+                    print(
+                        f"[{flag}] Q{qid:<3} {rec['status']:<9} {rec['detail']} "
+                        f"(mode={rec['mode']}, selected_engine={rec['selected_engine']}, "
+                        f"support_code={rec['support_code']}, "
+                        f"native_physical_children={rec['native_physical_children']}, "
+                        f"fallback_delta={rec['fallback_delta']})",
+                        flush=True,
+                    )
+            finally:
+                target.close()
+        finally:
+            oracle.close()
 
     from collections import Counter
 
@@ -155,10 +728,10 @@ def main() -> None:
         if r["status"] != "PASS":
             print(f"  Q{r['qid']}: {r['status']} root={r.get('root')} {r['detail']}")
     print(f"elapsed: {time.perf_counter() - t0:.1f}s")
-    out = os.path.join(tpch_config.original_path, "verify_clickbench_results.json")
-    with open(out, "w") as f:
-        json.dump(results, f, indent=1, default=str)
-    print("results written to", out)
+    if args.results_json:
+        with open(args.results_json, "w") as f:
+            json.dump(results, f, indent=1, default=str)
+        print("results written to", args.results_json)
 
 
 def config_master_device() -> str:

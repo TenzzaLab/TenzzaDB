@@ -1,0 +1,1636 @@
+#include "tqex_group_key_c_api.h"
+
+#include "tqex_batch_internal.hpp"
+
+#include <ATen/ATen.h>
+#include <ATen/Parallel.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <cstdlib>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <iostream>
+#include <utility>
+#include <vector>
+
+struct StringLookupRun {
+    at::Tensor primary;
+    at::Tensor secondary;
+    at::Tensor lengths;
+    at::Tensor dense_ids;
+    int64_t row_count = 0;
+};
+
+struct tqex_group_key_state {
+    tqex_group_key_state(at::Device device_p, int32_t scalar_type_p)
+        : device(std::move(device_p)), scalar_type(scalar_type_p) {
+        const auto options = at::TensorOptions().dtype(at::kLong).device(device);
+        numeric_dense_keys = at::empty({0}, options);
+        numeric_sorted_values = at::empty({0}, options);
+        numeric_sorted_dense_ids = at::empty({0}, options);
+        if (scalar_type == TQEX_GROUP_KEY_SCALAR_STRING) {
+            string_dense_offsets = at::empty({16}, options);
+            string_dense_offsets.narrow(0, 0, 1).zero_();
+            string_dense_bytes = at::empty(
+                {64}, at::TensorOptions().dtype(at::kByte).device(device));
+        }
+    }
+
+    at::Device device;
+    int32_t scalar_type;
+    int64_t null_group_id = -1;
+
+    // Dense ids preserve selected-row discovery order. Lookup rank is kept in
+    // separate sorted resident tensors and is never exposed as a group id.
+    at::Tensor numeric_dense_keys;
+    at::Tensor numeric_sorted_values;
+    at::Tensor numeric_sorted_dense_ids;
+
+    // Geometrically grown compact TCR arena in append-only dense-id order.
+    // Fingerprint LSM runs only narrow candidates; bytes remain authoritative.
+    at::Tensor string_dense_offsets;
+    at::Tensor string_dense_bytes;
+    int64_t string_dense_count = 0;
+    int64_t string_dense_byte_size = 0;
+    int32_t string_fingerprint_bits = 64;
+    std::vector<StringLookupRun> string_lookup_levels;
+};
+
+namespace {
+
+constexpr int32_t kMaxCpuThreads = 8;
+constexpr int64_t kStringRadix = 257;
+constexpr int64_t kStringRadixBytes = 7;
+constexpr int64_t kFingerprintBase1 = 1315423911LL;
+constexpr int64_t kFingerprintBase2 = 2654435761LL;
+
+struct StringPhaseProfile {
+    bool enabled = false;
+    int64_t input_rows = 0;
+    int64_t radix_rounds = 0;
+    int64_t radix_rows = 0;
+    int64_t local_fingerprint_groups = 0;
+    int64_t local_collision_rows = 0;
+    int64_t lookup_candidates = 0;
+    int64_t exact_candidates = 0;
+    double local_encode_ms = 0.0;
+    double fingerprint_ms = 0.0;
+    double lookup_ms = 0.0;
+    double append_ms = 0.0;
+};
+
+using ProfileClock = std::chrono::steady_clock;
+
+double ElapsedMilliseconds(ProfileClock::time_point started) {
+    return std::chrono::duration<double, std::milli>(ProfileClock::now() - started)
+        .count();
+}
+
+bool StringProfilingEnabled() {
+    const auto configured = std::getenv("TQEX_PROFILE_STRINGS");
+    return configured && configured[0] == '1' && configured[1] == '\0';
+}
+
+void EmitStringProfile(const StringPhaseProfile &profile) {
+    if (!profile.enabled) {
+        return;
+    }
+    std::cerr << "[TQEX-STR] rows=" << profile.input_rows
+              << " radix_rounds=" << profile.radix_rounds
+              << " radix_rows=" << profile.radix_rows
+              << " local_fingerprint_groups=" << profile.local_fingerprint_groups
+              << " local_collision_rows=" << profile.local_collision_rows
+              << " lookup_candidates=" << profile.lookup_candidates
+              << " exact_candidates=" << profile.exact_candidates
+              << " local_encode_ms=" << profile.local_encode_ms
+              << " fingerprint_ms=" << profile.fingerprint_ms
+              << " lookup_ms=" << profile.lookup_ms
+              << " append_ms=" << profile.append_ms << std::endl;
+}
+
+int32_t ConfiguredCpuThreadCap() {
+    const auto configured = std::getenv("TQEX_MAX_CPU_THREADS");
+    if (!configured || !configured[0]) {
+        return kMaxCpuThreads;
+    }
+    char *end = nullptr;
+    const auto parsed = std::strtol(configured, &end, 10);
+    if (!end || *end != '\0' || parsed < 1) {
+        return kMaxCpuThreads;
+    }
+    return static_cast<int32_t>(std::min<long>(parsed, kMaxCpuThreads));
+}
+
+int32_t ConfiguredFingerprintBits() {
+    const auto configured = std::getenv("TQEX_TEST_STRING_FINGERPRINT_BITS");
+    if (!configured || !configured[0]) {
+        return 64;
+    }
+    char *end = nullptr;
+    const auto parsed = std::strtol(configured, &end, 10);
+    if (!end || *end != '\0' || parsed < 0 || parsed > 64) {
+        throw std::invalid_argument(
+            "TQEX_TEST_STRING_FINGERPRINT_BITS must be between 0 and 64");
+    }
+    return static_cast<int32_t>(parsed);
+}
+
+void EnsureCpuThreadCap() {
+    const auto configured = ConfiguredCpuThreadCap();
+    if (at::get_num_threads() != configured) {
+        at::set_num_threads(configured);
+    }
+    static std::once_flag interop_cap_once;
+    std::call_once(interop_cap_once, []() {
+        if (at::get_num_interop_threads() > kMaxCpuThreads) {
+            at::set_num_interop_threads(kMaxCpuThreads);
+        }
+    });
+    if (at::get_num_interop_threads() > kMaxCpuThreads) {
+        throw std::runtime_error("ATen inter-op thread pool exceeds the 8-thread TQEX cap");
+    }
+}
+
+void CopyError(char *destination, size_t capacity, const std::string &message) {
+    if (!destination || capacity == 0) {
+        return;
+    }
+    const auto copy_size = std::min(capacity - 1, message.size());
+    std::memcpy(destination, message.data(), copy_size);
+    destination[copy_size] = '\0';
+}
+
+std::string ExceptionMessage(const std::exception &exception) {
+    return exception.what() ? std::string(exception.what()) : std::string("unknown native exception");
+}
+
+at::Device ResolveDevice(int32_t device_index) {
+    if (device_index == -1) {
+        return at::Device(at::kCPU);
+    }
+    if (device_index < -1) {
+        throw std::invalid_argument("device index must be -1 for CPU or non-negative for CUDA");
+    }
+    return at::Device(at::kCUDA, device_index);
+}
+
+bool IsSupportedScalarType(int32_t scalar_type) {
+    return scalar_type == TQEX_GROUP_KEY_SCALAR_INT32 || scalar_type == TQEX_GROUP_KEY_SCALAR_INT64 ||
+           scalar_type == TQEX_GROUP_KEY_SCALAR_STRING;
+}
+
+bool IsStringScalarType(int32_t scalar_type) {
+    return scalar_type == TQEX_GROUP_KEY_SCALAR_STRING;
+}
+
+at::Tensor LoadResidentValues(const TqexBatchColumn &column, int32_t scalar_type, const at::Device &device,
+                              int64_t row_count) {
+    if (column.scalar_type != scalar_type) {
+        throw std::invalid_argument(
+            "resident batch column scalar type differs from group key state");
+    }
+    if (!column.values.defined()) {
+        throw std::invalid_argument("resident batch column is missing values");
+    }
+    const auto expected_type = scalar_type == TQEX_GROUP_KEY_SCALAR_INT32 ? at::kInt : at::kLong;
+    if (column.values.scalar_type() != expected_type) {
+        throw std::invalid_argument(
+            "resident batch column physical carrier differs from group key state");
+    }
+    if (column.values.device() != device) {
+        throw std::invalid_argument("resident batch column device differs from group key state device");
+    }
+    if (column.values.numel() != row_count) {
+        throw std::invalid_argument("resident batch column length differs from batch row count");
+    }
+    return column.values;
+}
+
+at::Tensor LoadResidentValidity(const TqexBatchColumn &column, const at::Device &device, int64_t row_count) {
+    if (row_count == 0) {
+        return at::empty({0}, at::TensorOptions().dtype(at::kBool).device(device));
+    }
+    if (!column.validity.defined()) {
+        return at::ones({row_count}, at::TensorOptions().dtype(at::kBool).device(device));
+    }
+    if (column.validity.device() != device) {
+        throw std::invalid_argument("resident batch column validity device differs from batch device");
+    }
+    if (column.validity.numel() != row_count) {
+        throw std::invalid_argument("resident batch column validity length differs from batch row count");
+    }
+    return column.validity;
+}
+
+at::Tensor SelectRows(const at::Tensor &mask) {
+    if (mask.numel() == 0) {
+        return at::empty({0}, at::TensorOptions().dtype(at::kLong).device(mask.device()));
+    }
+    return mask.nonzero().reshape({-1}).to(at::kLong);
+}
+
+void AppendResidentInt64Column(tqex_batch_state *batch, at::Tensor values, at::Tensor validity,
+                               int32_t *output_slot, const at::Device &device) {
+    if (batch->columns.size() >= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        throw std::overflow_error("batch column count exceeds int32 range");
+    }
+    if (!values.defined() || values.device() != device || values.scalar_type() != at::kLong ||
+        values.numel() != batch->row_count) {
+        throw std::invalid_argument("encoded resident values must be a row-aligned INT64 tensor");
+    }
+    if (!validity.defined() || validity.device() != device || validity.scalar_type() != at::kBool ||
+        validity.numel() != batch->row_count) {
+        throw std::invalid_argument("encoded resident validity must be a row-aligned BOOL tensor");
+    }
+    TqexBatchColumn column;
+    column.scalar_type = TQEX_BATCH_SCALAR_INT64;
+    column.values = std::move(values);
+    column.validity = std::move(validity);
+    *output_slot = static_cast<int32_t>(batch->columns.size());
+    batch->columns.push_back(std::move(column));
+}
+
+int64_t NumericGroupCount(const tqex_group_key_state *state) {
+    return state->numeric_dense_keys.numel();
+}
+
+int64_t StringGroupCount(const tqex_group_key_state *state) {
+    return state->string_dense_count;
+}
+
+at::Tensor SelectNumericDenseIdWindow(const tqex_group_key_state *state,
+                                      const tqex_group_key_topn_spec &spec) {
+    if (IsStringScalarType(state->scalar_type)) {
+        throw std::invalid_argument(
+            "numeric dense-id ordering is not available for string group keys");
+    }
+    if ((spec.descending != 0 && spec.descending != 1) ||
+        (spec.nulls_first != 0 && spec.nulls_first != 1)) {
+        throw std::invalid_argument(
+            "group key Top-N direction and null ordering must be boolean flags");
+    }
+    if (spec.limit < 0 || spec.offset < 0) {
+        throw std::invalid_argument(
+            "group key Top-N limit and offset must be non-negative");
+    }
+    if (spec.limit > std::numeric_limits<int64_t>::max() - spec.offset) {
+        throw std::overflow_error(
+            "group key Top-N limit plus offset exceeds signed 64-bit range");
+    }
+
+    const auto group_count = NumericGroupCount(state);
+    const auto valid_count = state->numeric_sorted_dense_ids.numel();
+    const bool has_null = state->null_group_id >= 0;
+    if (valid_count + (has_null ? 1 : 0) != group_count) {
+        throw std::runtime_error(
+            "numeric group key sorted lookup and dense arenas are inconsistent");
+    }
+    if (spec.offset > group_count) {
+        throw std::out_of_range(
+            "group key Top-N offset is past the active dense-id range");
+    }
+    const auto selected_count =
+        std::min(spec.limit, group_count - spec.offset);
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(state->device);
+    if (selected_count == 0) {
+        return at::empty({0}, long_options);
+    }
+
+    const auto window_start = spec.offset;
+    const auto window_end = window_start + selected_count;
+    const int64_t valid_logical_start = has_null && spec.nulls_first != 0 ? 1 : 0;
+    const auto valid_logical_end = valid_logical_start + valid_count;
+    const auto valid_window_start =
+        std::max<int64_t>(window_start, valid_logical_start);
+    const auto valid_window_end =
+        std::min<int64_t>(window_end, valid_logical_end);
+    const int64_t null_position =
+        !has_null ? -1 : (spec.nulls_first != 0 ? 0 : valid_count);
+
+    std::vector<at::Tensor> pieces;
+    pieces.reserve(2);
+    const auto append_null_if_selected = [&]() {
+        if (has_null && window_start <= null_position && null_position < window_end) {
+            pieces.push_back(at::full({1}, state->null_group_id, long_options));
+        }
+    };
+    const auto append_valid_window = [&]() {
+        if (valid_window_start >= valid_window_end) {
+            return;
+        }
+        const auto local_start = valid_window_start - valid_logical_start;
+        const auto local_count = valid_window_end - valid_window_start;
+        if (spec.descending == 0) {
+            pieces.push_back(
+                state->numeric_sorted_dense_ids.narrow(0, local_start, local_count));
+        } else {
+            const auto source_start = valid_count - local_start - local_count;
+            pieces.push_back(state->numeric_sorted_dense_ids
+                                 .narrow(0, source_start, local_count)
+                                 .flip({0}));
+        }
+    };
+
+    if (has_null && spec.nulls_first != 0) {
+        append_null_if_selected();
+        append_valid_window();
+    } else {
+        append_valid_window();
+        append_null_if_selected();
+    }
+    if (pieces.empty()) {
+        throw std::runtime_error("group key Top-N selected window is unexpectedly empty");
+    }
+    auto selected = pieces.size() == 1 ? pieces.front().contiguous()
+                                       : at::cat(pieces, 0).contiguous();
+    if (selected.numel() != selected_count) {
+        throw std::runtime_error("group key Top-N selected window has inconsistent length");
+    }
+    return selected;
+}
+
+at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchColumn &column,
+                                 const at::Tensor &selection, int64_t row_count) {
+    const auto long_options = at::TensorOptions().dtype(at::kLong).device(state->device);
+    auto output = at::zeros({row_count}, long_options);
+    auto selected_rows = SelectRows(selection);
+    if (selected_rows.numel() == 0) {
+        return output;
+    }
+
+    auto values = LoadResidentValues(column, state->scalar_type, state->device, row_count).to(at::kLong);
+    auto validity = LoadResidentValidity(column, state->device, row_count).to(at::kBool);
+    auto selected_values = values.index_select(0, selected_rows);
+    auto selected_validity = validity.index_select(0, selected_rows);
+    auto valid_positions = SelectRows(selected_validity);
+    auto null_positions = SelectRows(~selected_validity);
+    auto selected_dense_ids = at::zeros({selected_rows.numel()}, long_options);
+
+    auto unique_values = at::empty({0}, long_options);
+    auto inverse = at::empty({0}, long_options);
+    auto dense_ids_by_unique = at::empty({0}, long_options);
+    auto first_positions = at::empty({0}, long_options);
+    auto new_unique_indices = at::empty({0}, long_options);
+    if (valid_positions.numel() > 0) {
+        auto valid_values = selected_values.index_select(0, valid_positions);
+        auto unique_result = at::_unique2(valid_values, true, true, false);
+        unique_values = std::get<0>(unique_result);
+        inverse = std::get<1>(unique_result).to(at::kLong);
+        first_positions = at::full({unique_values.numel()}, std::numeric_limits<int64_t>::max(),
+                                   long_options);
+        first_positions.scatter_reduce_(0, inverse, valid_positions, "amin", false);
+
+        dense_ids_by_unique = at::full({unique_values.numel()}, -1, long_options);
+        if (state->numeric_sorted_values.numel() > 0) {
+            auto positions = at::searchsorted(state->numeric_sorted_values, unique_values);
+            auto bounded = positions.clamp_max(state->numeric_sorted_values.numel() - 1);
+            auto found = positions.lt(state->numeric_sorted_values.numel()) &
+                         state->numeric_sorted_values.index_select(0, bounded).eq(unique_values);
+            auto found_indices = SelectRows(found);
+            if (found_indices.numel() > 0) {
+                dense_ids_by_unique.index_copy_(
+                    0, found_indices,
+                    state->numeric_sorted_dense_ids.index_select(
+                        0, bounded.index_select(0, found_indices)));
+            }
+        }
+        new_unique_indices = SelectRows(dense_ids_by_unique.lt(0));
+    }
+
+    const bool create_null = state->null_group_id < 0 && null_positions.numel() > 0;
+    auto candidate_tokens = new_unique_indices;
+    auto candidate_positions = new_unique_indices.numel() == 0
+                                   ? at::empty({0}, long_options)
+                                   : first_positions.index_select(0, new_unique_indices);
+    if (create_null) {
+        candidate_tokens = at::cat({candidate_tokens, at::full({1}, -1, long_options)}, 0);
+        candidate_positions = at::cat({candidate_positions, null_positions.narrow(0, 0, 1)}, 0);
+    }
+
+    if (candidate_tokens.numel() > 0) {
+        auto discovery_order = at::argsort(candidate_positions, true, -1, false);
+        auto ordered_tokens = candidate_tokens.index_select(0, discovery_order);
+        auto ordered_dense_ids = at::arange(candidate_tokens.numel(), long_options) + NumericGroupCount(state);
+        auto dense_ids_by_candidate = at::empty_like(ordered_dense_ids);
+        dense_ids_by_candidate.index_copy_(0, discovery_order, ordered_dense_ids);
+
+        auto valid_candidate_indices = SelectRows(candidate_tokens.ge(0));
+        if (valid_candidate_indices.numel() > 0) {
+            dense_ids_by_unique.index_copy_(
+                0, candidate_tokens.index_select(0, valid_candidate_indices),
+                dense_ids_by_candidate.index_select(0, valid_candidate_indices));
+        }
+        if (create_null) {
+            auto null_candidate_index = SelectRows(candidate_tokens.lt(0));
+            state->null_group_id = dense_ids_by_candidate.index_select(0, null_candidate_index).item<int64_t>();
+        }
+
+        auto ordered_valid = ordered_tokens.ge(0);
+        auto safe_tokens = ordered_tokens.clamp_min(0);
+        auto appended_values = at::where(
+            ordered_valid,
+            unique_values.numel() == 0 ? at::zeros_like(ordered_tokens)
+                                       : unique_values.index_select(0, safe_tokens),
+            at::zeros_like(ordered_tokens));
+        state->numeric_dense_keys = at::cat({state->numeric_dense_keys, appended_values}, 0);
+
+        auto new_valid_positions = SelectRows(ordered_valid);
+        if (new_valid_positions.numel() > 0) {
+            auto new_values = appended_values.index_select(0, new_valid_positions);
+            auto new_dense_ids = ordered_dense_ids.index_select(0, new_valid_positions);
+            auto merged_values = at::cat({state->numeric_sorted_values, new_values}, 0);
+            auto merged_dense_ids = at::cat({state->numeric_sorted_dense_ids, new_dense_ids}, 0);
+            auto sorted_order = at::argsort(merged_values, true, -1, false);
+            state->numeric_sorted_values = merged_values.index_select(0, sorted_order);
+            state->numeric_sorted_dense_ids = merged_dense_ids.index_select(0, sorted_order);
+        }
+    }
+
+    if (valid_positions.numel() > 0) {
+        selected_dense_ids.index_copy_(0, valid_positions, dense_ids_by_unique.index_select(0, inverse));
+    }
+    if (null_positions.numel() > 0) {
+        if (state->null_group_id < 0) {
+            throw std::runtime_error("numeric NULL group was not assigned");
+        }
+        selected_dense_ids.index_fill_(0, null_positions, state->null_group_id);
+    }
+    output.index_copy_(0, selected_rows, selected_dense_ids);
+    return output;
+}
+
+struct ResidentStringBuffer {
+    at::Tensor offsets;
+    at::Tensor bytes;
+};
+
+ResidentStringBuffer EmptyStringBuffer(const at::Device &device) {
+    return {
+        at::zeros({1}, at::TensorOptions().dtype(at::kLong).device(device)),
+        at::empty({0}, at::TensorOptions().dtype(at::kByte).device(device)),
+    };
+}
+
+void ValidateResidentStringColumn(const TqexBatchColumn &column, const at::Device &device,
+                                  int64_t row_count) {
+    if (column.scalar_type != TQEX_BATCH_SCALAR_STRING || !column.offsets.defined() ||
+        !column.bytes.defined()) {
+        throw std::invalid_argument("resident batch column is not a complete string column");
+    }
+    if (column.offsets.device() != device || column.bytes.device() != device ||
+        column.offsets.scalar_type() != at::kLong || column.bytes.scalar_type() != at::kByte ||
+        column.offsets.numel() != row_count + 1) {
+        throw std::invalid_argument("resident batch string offsets or bytes are invalid");
+    }
+}
+
+// Device-resident compact TCR gather, matching master VarChar_String.apply_index.
+ResidentStringBuffer GatherStrings(const at::Tensor &source_offsets, const at::Tensor &source_bytes,
+                                   const at::Tensor &rows, const at::Tensor &include) {
+    const auto device = source_offsets.device();
+    if (rows.numel() == 0) {
+        return EmptyStringBuffer(device);
+    }
+    if (rows.device() != device || rows.scalar_type() != at::kLong || include.device() != device ||
+        include.scalar_type() != at::kBool || include.numel() != rows.numel()) {
+        throw std::invalid_argument("resident string gather arguments are invalid");
+    }
+    auto safe_rows = rows.clamp_min(0);
+    auto starts = source_offsets.index_select(0, safe_rows);
+    auto ends = source_offsets.index_select(0, safe_rows + 1);
+    auto lengths = at::where(include, ends - starts, at::zeros_like(starts));
+    auto cumulative = at::cumsum(lengths, 0);
+    ResidentStringBuffer result;
+    result.offsets = at::cat(
+        {at::zeros({1}, at::TensorOptions().dtype(at::kLong).device(device)), cumulative}, 0);
+    const auto byte_count = cumulative.narrow(0, cumulative.numel() - 1, 1).item<int64_t>();
+    if (byte_count == 0) {
+        result.bytes = source_bytes.narrow(0, 0, 0);
+        return result;
+    }
+    auto destination = at::arange(byte_count, at::TensorOptions().dtype(at::kLong).device(device));
+    auto owner = at::bucketize(destination, cumulative, false, true);
+    auto destination_starts = cumulative - lengths;
+    auto source_positions = starts.index_select(0, owner) + destination -
+                            destination_starts.index_select(0, owner);
+    result.bytes = source_bytes.index_select(0, source_positions);
+    return result;
+}
+
+ResidentStringBuffer GatherStrings(const at::Tensor &source_offsets, const at::Tensor &source_bytes,
+                                   const at::Tensor &rows) {
+    return GatherStrings(source_offsets, source_bytes, rows,
+                         at::ones({rows.numel()},
+                                  at::TensorOptions().dtype(at::kBool).device(rows.device())));
+}
+
+struct LexEncodeResult {
+    at::Tensor codes;
+    at::Tensor representatives;
+};
+
+at::Tensor BuildRadixWords(const at::Tensor &starts, const at::Tensor &lengths,
+                           const at::Tensor &bytes, int64_t base);
+at::Tensor BuildRadixWordsAtOffsets(const at::Tensor &starts,
+                                    const at::Tensor &lengths,
+                                    const at::Tensor &bytes,
+                                    const at::Tensor &bases);
+
+// Exact LibTorch port of main:tcr_string_encode. Each stable refinement sorts
+// (old-prefix-class, next-seven-byte-word). A true base-257 Horner word uses
+// sentinel 0 and byte+1, so all uint8 values (including NUL and 0xff) are exact.
+LexEncodeResult ExactLexEncode(const ResidentStringBuffer &strings,
+                               StringPhaseProfile *profile = nullptr) {
+    const auto device = strings.offsets.device();
+    const auto row_count = strings.offsets.numel() - 1;
+    const auto long_options = at::TensorOptions().dtype(at::kLong).device(device);
+    if (row_count == 0) {
+        return {at::empty({0}, long_options), at::empty({0}, long_options)};
+    }
+    auto starts = strings.offsets.narrow(0, 0, row_count);
+    auto lengths = strings.offsets.narrow(0, 1, row_count) - starts;
+    const auto max_length = lengths.max().item<int64_t>();
+    auto order = at::arange(row_count, long_options);
+    auto groups = at::zeros({row_count}, long_options);
+    auto sub_order = order;
+    auto block_starts = at::zeros({1}, long_options);
+    auto block_lengths = at::full({1}, row_count, long_options);
+    auto next_free_id = at::zeros({}, long_options);
+    auto duplicate_checked = at::zeros(
+        {row_count}, at::TensorOptions().dtype(at::kBool).device(device));
+
+    int64_t round = 0;
+    for (int64_t base = 0; base < max_length;
+         base += kStringRadixBytes, ++round) {
+        const auto active_rows = sub_order.numel();
+        if (profile) {
+            profile->radix_rounds += 1;
+            profile->radix_rows += active_rows;
+        }
+        auto sub_lengths = lengths.index_select(0, sub_order);
+        auto words = BuildRadixWords(
+            starts.index_select(0, sub_order), sub_lengths, strings.bytes, base);
+        auto old_groups = groups.index_select(0, sub_order);
+        auto dense_old_groups = at::zeros_like(old_groups);
+        if (active_rows > 1) {
+            dense_old_groups.narrow(0, 1, active_rows - 1)
+                .copy_(at::cumsum(
+                    old_groups.narrow(0, 1, active_rows - 1)
+                        .ne(old_groups.narrow(0, 0, active_rows - 1))
+                        .to(at::kLong),
+                    0));
+        }
+
+        auto permutation = at::argsort(words, true, -1, false);
+        sub_order = sub_order.index_select(0, permutation);
+        sub_lengths = sub_lengths.index_select(0, permutation);
+        words = words.index_select(0, permutation);
+        dense_old_groups = dense_old_groups.index_select(0, permutation);
+        permutation = at::argsort(dense_old_groups, true, -1, false);
+        sub_order = sub_order.index_select(0, permutation);
+        sub_lengths = sub_lengths.index_select(0, permutation);
+        words = words.index_select(0, permutation);
+        dense_old_groups = dense_old_groups.index_select(0, permutation);
+
+        auto block_first = at::cumsum(block_lengths, 0) - block_lengths;
+        auto within_block = at::arange(active_rows, long_options) -
+                            at::repeat_interleave(block_first, block_lengths);
+        auto destinations =
+            block_starts.index_select(0, dense_old_groups) + within_block;
+        order.index_copy_(0, destinations, sub_order);
+
+        auto class_boundary = at::ones(
+            {active_rows},
+            at::TensorOptions().dtype(at::kBool).device(device));
+        if (active_rows > 1) {
+            class_boundary.narrow(0, 1, active_rows - 1)
+                .copy_(dense_old_groups.narrow(0, 1, active_rows - 1)
+                           .ne(dense_old_groups.narrow(0, 0, active_rows - 1)) |
+                       words.narrow(0, 1, active_rows - 1)
+                           .ne(words.narrow(0, 0, active_rows - 1)));
+        }
+        auto class_ids = at::cumsum(class_boundary.to(at::kLong), 0) - 1;
+        groups.index_copy_(0, sub_order, class_ids + next_free_id);
+        next_free_id += class_ids.select(0, active_rows - 1) + 1;
+
+        auto counts = at::bincount(class_ids);
+        auto max_lengths = at::zeros({counts.numel()}, long_options);
+        max_lengths.scatter_reduce_(0, class_ids, sub_lengths, "amax", false);
+        auto unresolved = counts.gt(1) & max_lengths.gt(base + kStringRadixBytes);
+
+        // Match the master long-duplicate shortcut: a class proven identical
+        // byte-for-byte can never split, so remove it from subsequent rounds.
+        if (round < 8 && unresolved.any().item<bool>()) {
+            auto class_first = at::cumsum(counts, 0) - counts;
+            auto long_unresolved = unresolved & max_lengths.gt(56);
+            if (long_unresolved.any().item<bool>()) {
+                auto representative_rows = at::repeat_interleave(
+                    sub_order.index_select(0, class_first), counts);
+                auto check_mask = long_unresolved.index_select(0, class_ids) &
+                                  ~duplicate_checked.index_select(0, sub_order);
+                const auto check_count = check_mask.sum().item<int64_t>();
+                const auto max_check_length =
+                    max_lengths.index_select(0, SelectRows(long_unresolved))
+                        .max()
+                        .item<int64_t>();
+                if (check_count > 0 &&
+                    check_count <= 300000000LL / std::max<int64_t>(max_check_length, 1)) {
+                    auto check_positions = SelectRows(check_mask);
+                    auto check_rows = sub_order.index_select(0, check_positions);
+                    auto check_classes = class_ids.index_select(0, check_positions);
+                    auto representatives =
+                        representative_rows.index_select(0, check_positions);
+                    auto check_lengths = lengths.index_select(0, check_rows);
+                    auto representative_lengths =
+                        lengths.index_select(0, representatives);
+                    auto row_equal = check_lengths.eq(representative_lengths);
+                    for (int64_t compare_base = 0;
+                         compare_base < max_check_length;
+                         compare_base += kStringRadixBytes) {
+                        row_equal &=
+                            BuildRadixWords(starts.index_select(0, check_rows),
+                                            check_lengths, strings.bytes,
+                                            compare_base)
+                                .eq(BuildRadixWords(
+                                    starts.index_select(0, representatives),
+                                    representative_lengths, strings.bytes,
+                                    compare_base));
+                    }
+                    duplicate_checked.index_fill_(0, check_rows, true);
+                    auto class_non_duplicates =
+                        at::zeros({counts.numel()}, long_options);
+                    class_non_duplicates.scatter_add_(
+                        0, check_classes, (~row_equal).to(at::kLong));
+                    auto checked_classes = at::zeros(
+                        {counts.numel()},
+                        at::TensorOptions().dtype(at::kBool).device(device));
+                    checked_classes.index_fill_(0, check_classes, true);
+                    unresolved &= (~checked_classes | class_non_duplicates.gt(0));
+                }
+            }
+        }
+
+        if (!unresolved.any().item<bool>()) {
+            break;
+        }
+        auto keep_rows = unresolved.index_select(0, class_ids);
+        sub_order = sub_order.index_select(0, SelectRows(keep_rows));
+        auto active_classes = SelectRows(unresolved);
+        auto class_first = at::cumsum(counts, 0) - counts;
+        block_starts = destinations.index_select(
+            0, class_first.index_select(0, active_classes));
+        block_lengths = counts.index_select(0, active_classes);
+    }
+
+    auto ordered_groups = groups.index_select(0, order);
+    auto boundary = at::ones({row_count}, at::TensorOptions().dtype(at::kBool).device(device));
+    if (row_count > 1) {
+        boundary.narrow(0, 1, row_count - 1)
+            .copy_(ordered_groups.narrow(0, 1, row_count - 1)
+                       .ne(ordered_groups.narrow(0, 0, row_count - 1)));
+    }
+    auto dense_sequence = at::cumsum(boundary.to(at::kLong), 0) - 1;
+    groups.index_copy_(0, order, dense_sequence);
+    return {groups, order.index_select(0, SelectRows(boundary))};
+}
+
+at::Tensor ApplyFingerprintMask(const at::Tensor &fingerprint, int32_t bits) {
+    if (bits == 64) {
+        return fingerprint;
+    }
+    if (bits == 0) {
+        return at::zeros_like(fingerprint);
+    }
+    const auto mask = static_cast<int64_t>((uint64_t {1} << bits) - 1);
+    return fingerprint.bitwise_and(mask);
+}
+
+struct StringFingerprints {
+    at::Tensor primary;
+    at::Tensor secondary;
+    at::Tensor lengths;
+};
+
+StringFingerprints BuildStringFingerprints(tqex_group_key_state *state,
+                                           const ResidentStringBuffer &strings) {
+    const auto device = strings.offsets.device();
+    const auto row_count = strings.offsets.numel() - 1;
+    const auto long_options = at::TensorOptions().dtype(at::kLong).device(device);
+    auto starts = strings.offsets.narrow(0, 0, row_count);
+    auto lengths = strings.offsets.narrow(0, 1, row_count) - starts;
+    if (row_count == 0) {
+        return {at::empty({0}, long_options), at::empty({0}, long_options), lengths};
+    }
+    auto primary = lengths * kFingerprintBase1;
+    auto secondary = lengths * kFingerprintBase2;
+    auto last_bases = (lengths - kStringRadixBytes).clamp_min(0);
+    constexpr int64_t kFingerprintSamples = 9;
+    for (int64_t sample = 0; sample < kFingerprintSamples; ++sample) {
+        auto bases = at::floor_divide(
+            last_bases * sample, kFingerprintSamples - 1);
+        auto word = BuildRadixWordsAtOffsets(
+            starts, lengths, strings.bytes, bases);
+        primary = primary * kFingerprintBase1 + word;
+        secondary = secondary * kFingerprintBase2 + word * (sample + 1);
+    }
+    return {ApplyFingerprintMask(primary, state->string_fingerprint_bits).contiguous(),
+            ApplyFingerprintMask(secondary, state->string_fingerprint_bits).contiguous(),
+            lengths.contiguous()};
+}
+
+at::Tensor StableArgsort(const at::Tensor &values, const at::Tensor &order) {
+    if (order.numel() <= 1) {
+        return order;
+    }
+    return order.index_select(
+        0, at::argsort(values.index_select(0, order), true, -1, false));
+}
+
+at::Tensor RowsEqualRepresentatives(const ResidentStringBuffer &strings,
+                                    const at::Tensor &rows,
+                                    const at::Tensor &representatives) {
+    const auto pair_count = rows.numel();
+    const auto device = strings.offsets.device();
+    if (pair_count == 0) {
+        return at::empty(
+            {0}, at::TensorOptions().dtype(at::kBool).device(device));
+    }
+    auto starts = strings.offsets.index_select(0, rows);
+    auto lengths = strings.offsets.index_select(0, rows + 1) - starts;
+    auto representative_starts = strings.offsets.index_select(0, representatives);
+    auto representative_lengths =
+        strings.offsets.index_select(0, representatives + 1) - representative_starts;
+    auto equal = lengths.eq(representative_lengths);
+    auto compare_lengths = at::minimum(lengths, representative_lengths);
+    const auto total_bytes = compare_lengths.sum().item<int64_t>();
+    if (total_bytes > 0) {
+        const auto long_options =
+            at::TensorOptions().dtype(at::kLong).device(device);
+        auto pair_ids = at::repeat_interleave(
+            at::arange(pair_count, long_options), compare_lengths);
+        auto prefix = at::cumsum(compare_lengths, 0) - compare_lengths;
+        auto within = at::arange(total_bytes, long_options) -
+                      at::repeat_interleave(prefix, compare_lengths);
+        auto source_positions = starts.index_select(0, pair_ids) + within;
+        auto representative_positions =
+            representative_starts.index_select(0, pair_ids) + within;
+        auto mismatches = strings.bytes.index_select(0, source_positions)
+                              .ne(strings.bytes.index_select(
+                                  0, representative_positions));
+        auto mismatch_counts = at::zeros({pair_count}, long_options);
+        mismatch_counts.scatter_add_(
+            0, pair_ids, mismatches.to(at::kLong));
+        equal &= mismatch_counts.eq(0);
+    }
+    return equal;
+}
+
+ResidentStringBuffer ConcatenateLocalStrings(const ResidentStringBuffer &left,
+                                             const ResidentStringBuffer &right) {
+    if (left.offsets.numel() == 1) {
+        return right;
+    }
+    if (right.offsets.numel() == 1) {
+        return left;
+    }
+    return {
+        at::cat({left.offsets,
+                 right.offsets.narrow(0, 1, right.offsets.numel() - 1) +
+                     left.bytes.numel()},
+                0),
+        at::cat({left.bytes, right.bytes}, 0),
+    };
+}
+
+struct LocalStringEncodeResult {
+    at::Tensor codes;
+    ResidentStringBuffer categories;
+    StringFingerprints fingerprints;
+};
+
+LocalStringEncodeResult EncodeLocalStrings(tqex_group_key_state *state,
+                                           const ResidentStringBuffer &strings,
+                                           StringPhaseProfile *profile) {
+    const auto started = ProfileClock::now();
+    const auto device = strings.offsets.device();
+    const auto row_count = strings.offsets.numel() - 1;
+    const auto long_options = at::TensorOptions().dtype(at::kLong).device(device);
+    auto fingerprint_started = ProfileClock::now();
+    auto row_fingerprints = BuildStringFingerprints(state, strings);
+    if (profile) {
+        profile->fingerprint_ms += ElapsedMilliseconds(fingerprint_started);
+    }
+    auto unique_result = at::_unique2(
+        row_fingerprints.primary, true, true, true);
+    auto group_by_row = std::get<1>(unique_result).to(at::kLong);
+    auto counts = std::get<2>(unique_result).to(at::kLong);
+    const auto group_count = std::get<0>(unique_result).numel();
+    auto row_indices = at::arange(row_count, long_options);
+    auto group_first = at::full({group_count}, row_count, long_options);
+    group_first.scatter_reduce_(0, group_by_row, row_indices, "amin", false);
+    auto representative_rows = group_first.index_select(0, group_by_row);
+    auto row_exact = at::ones(
+        {row_count}, at::TensorOptions().dtype(at::kBool).device(device));
+    auto duplicate_rows = SelectRows(counts.gt(1).index_select(0, group_by_row));
+    if (duplicate_rows.numel() > 0) {
+        row_exact.index_copy_(
+            0, duplicate_rows,
+            RowsEqualRepresentatives(
+                strings, duplicate_rows,
+                representative_rows.index_select(0, duplicate_rows)));
+    }
+    auto collision_counts = at::zeros({group_count}, long_options);
+    collision_counts.scatter_add_(0, group_by_row, (~row_exact).to(at::kLong));
+    auto collision_groups = collision_counts.gt(0);
+    auto clean_groups = ~collision_groups;
+
+    auto clean_group_ids = SelectRows(clean_groups);
+    auto clean_count = clean_group_ids.numel();
+    auto clean_code_by_group = at::full({group_count}, -1, long_options);
+    clean_code_by_group.index_copy_(
+        0, clean_group_ids, at::arange(clean_count, long_options));
+    auto clean_row_mask = clean_groups.index_select(0, group_by_row);
+    auto clean_rows = SelectRows(clean_row_mask);
+    auto codes = at::empty({row_count}, long_options);
+    if (clean_rows.numel() > 0) {
+        codes.index_copy_(
+            0, clean_rows,
+            clean_code_by_group.index_select(
+                0, group_by_row.index_select(0, clean_rows)));
+    }
+    auto clean_representatives = group_first.index_select(0, clean_group_ids);
+    auto clean_categories =
+        GatherStrings(strings.offsets, strings.bytes, clean_representatives);
+
+    auto collision_rows = SelectRows(~clean_row_mask);
+    auto collision_categories = EmptyStringBuffer(device);
+    auto collision_codes = at::empty({0}, long_options);
+    auto collision_representatives = at::empty({0}, long_options);
+    if (collision_rows.numel() > 0) {
+        auto collision_strings =
+            GatherStrings(strings.offsets, strings.bytes, collision_rows);
+        auto collision_encoded = ExactLexEncode(collision_strings, profile);
+        collision_codes = collision_encoded.codes;
+        collision_representatives =
+            collision_rows.index_select(0, collision_encoded.representatives);
+        collision_categories = GatherStrings(
+            collision_strings.offsets, collision_strings.bytes,
+            collision_encoded.representatives);
+        codes.index_copy_(0, collision_rows, collision_codes + clean_count);
+    }
+
+    auto category_representatives = at::cat(
+        {clean_representatives, collision_representatives}, 0);
+    StringFingerprints category_fingerprints {
+        row_fingerprints.primary.index_select(0, category_representatives),
+        row_fingerprints.secondary.index_select(0, category_representatives),
+        row_fingerprints.lengths.index_select(0, category_representatives),
+    };
+    if (profile) {
+        profile->local_fingerprint_groups += group_count;
+        profile->local_collision_rows += collision_rows.numel();
+        profile->local_encode_ms += ElapsedMilliseconds(started);
+    }
+    return {codes,
+            ConcatenateLocalStrings(clean_categories, collision_categories),
+            std::move(category_fingerprints)};
+}
+
+StringLookupRun MakeLookupRun(at::Tensor primary, at::Tensor secondary,
+                              at::Tensor lengths, at::Tensor dense_ids) {
+    const auto row_count = dense_ids.numel();
+    if (primary.numel() != row_count || secondary.numel() != row_count ||
+        lengths.numel() != row_count) {
+        throw std::invalid_argument("string lookup run columns have different lengths");
+    }
+    auto order = at::arange(
+        row_count, at::TensorOptions().dtype(at::kLong).device(dense_ids.device()));
+    order = StableArgsort(lengths, order);
+    order = StableArgsort(secondary, order);
+    order = StableArgsort(primary, order);
+    return {primary.index_select(0, order), secondary.index_select(0, order),
+            lengths.index_select(0, order), dense_ids.index_select(0, order),
+            row_count};
+}
+
+StringLookupRun MergeLookupRuns(const StringLookupRun &left,
+                                const StringLookupRun &right) {
+    if (left.row_count == 0) {
+        return right;
+    }
+    if (right.row_count == 0) {
+        return left;
+    }
+    return MakeLookupRun(at::cat({left.primary, right.primary}, 0),
+                         at::cat({left.secondary, right.secondary}, 0),
+                         at::cat({left.lengths, right.lengths}, 0),
+                         at::cat({left.dense_ids, right.dense_ids}, 0));
+}
+
+void InsertLookupRun(tqex_group_key_state *state, StringLookupRun run) {
+    if (run.row_count == 0) {
+        return;
+    }
+    auto carry = std::move(run);
+    for (size_t level = 0;; ++level) {
+        if (level >= state->string_lookup_levels.size()) {
+            state->string_lookup_levels.push_back(std::move(carry));
+            return;
+        }
+        auto &slot = state->string_lookup_levels[level];
+        if (slot.row_count == 0) {
+            slot = std::move(carry);
+            return;
+        }
+        carry = MergeLookupRuns(slot, carry);
+        slot = StringLookupRun {};
+    }
+}
+
+at::Tensor BuildRadixWords(const at::Tensor &starts, const at::Tensor &lengths,
+                           const at::Tensor &bytes, int64_t base) {
+    const auto row_count = starts.numel();
+    const auto device = starts.device();
+    const auto long_options = at::TensorOptions().dtype(at::kLong).device(device);
+    if (row_count == 0) {
+        return at::empty({0}, long_options);
+    }
+    auto offsets = at::arange(kStringRadixBytes, long_options);
+    auto positions = starts.reshape({-1, 1}) + offsets.reshape({1, -1}) + base;
+    auto valid = offsets.reshape({1, -1}) <
+                 (lengths - base).clamp_min(0).reshape({-1, 1});
+    auto safe_bytes = bytes.numel() == 0
+                          ? at::zeros({1},
+                                      at::TensorOptions().dtype(at::kByte).device(device))
+                          : bytes;
+    auto characters = safe_bytes
+                          .index_select(
+                              0, positions.clamp(0, safe_bytes.numel() - 1).reshape({-1}))
+                          .reshape({row_count, kStringRadixBytes})
+                          .to(at::kLong);
+    auto words = at::zeros({row_count}, long_options);
+    for (int64_t index = 0; index < kStringRadixBytes; ++index) {
+        auto digit = (characters.select(1, index) + 1) *
+                     valid.select(1, index).to(at::kLong);
+        words = words * kStringRadix + digit;
+    }
+    return words;
+}
+
+at::Tensor BuildRadixWordsAtOffsets(const at::Tensor &starts,
+                                    const at::Tensor &lengths,
+                                    const at::Tensor &bytes,
+                                    const at::Tensor &bases) {
+    const auto row_count = starts.numel();
+    const auto device = starts.device();
+    const auto long_options = at::TensorOptions().dtype(at::kLong).device(device);
+    if (row_count == 0) {
+        return at::empty({0}, long_options);
+    }
+    auto offsets = at::arange(kStringRadixBytes, long_options);
+    auto positions = starts.reshape({-1, 1}) + bases.reshape({-1, 1}) +
+                     offsets.reshape({1, -1});
+    auto valid = offsets.reshape({1, -1}) <
+                 (lengths - bases).clamp_min(0).reshape({-1, 1});
+    auto safe_bytes = bytes.numel() == 0
+                          ? at::zeros(
+                                {1},
+                                at::TensorOptions().dtype(at::kByte).device(device))
+                          : bytes;
+    auto characters = safe_bytes
+                          .index_select(
+                              0, positions.clamp(0, safe_bytes.numel() - 1)
+                                     .reshape({-1}))
+                          .reshape({row_count, kStringRadixBytes})
+                          .to(at::kLong);
+    auto words = at::zeros({row_count}, long_options);
+    for (int64_t index = 0; index < kStringRadixBytes; ++index) {
+        auto digit = (characters.select(1, index) + 1) *
+                     valid.select(1, index).to(at::kLong);
+        words = words * kStringRadix + digit;
+    }
+    return words;
+}
+
+at::Tensor ExactCandidateMatches(const tqex_group_key_state *state,
+                                 const ResidentStringBuffer &queries,
+                                 const at::Tensor &query_ids,
+                                 const at::Tensor &dense_ids) {
+    const auto pair_count = query_ids.numel();
+    auto matches = at::ones(
+        {pair_count},
+        at::TensorOptions().dtype(at::kBool).device(state->device));
+    if (pair_count == 0) {
+        return matches;
+    }
+    auto query_starts = queries.offsets.index_select(0, query_ids);
+    auto query_lengths = queries.offsets.index_select(0, query_ids + 1) - query_starts;
+    auto dense_starts = state->string_dense_offsets.index_select(0, dense_ids);
+    auto dense_lengths =
+        state->string_dense_offsets.index_select(0, dense_ids + 1) - dense_starts;
+    matches &= query_lengths.eq(dense_lengths);
+    auto compare_lengths = at::minimum(query_lengths, dense_lengths);
+    const auto total_bytes = compare_lengths.sum().item<int64_t>();
+    if (total_bytes > 0) {
+        const auto long_options =
+            at::TensorOptions().dtype(at::kLong).device(state->device);
+        auto pair_ids = at::repeat_interleave(
+            at::arange(pair_count, long_options), compare_lengths);
+        auto prefix = at::cumsum(compare_lengths, 0) - compare_lengths;
+        auto within = at::arange(total_bytes, long_options) -
+                      at::repeat_interleave(prefix, compare_lengths);
+        auto query_positions = query_starts.index_select(0, pair_ids) + within;
+        auto dense_positions = dense_starts.index_select(0, pair_ids) + within;
+        auto mismatches = queries.bytes.index_select(0, query_positions)
+                              .ne(state->string_dense_bytes.index_select(
+                                  0, dense_positions));
+        auto mismatch_counts = at::zeros({pair_count}, long_options);
+        mismatch_counts.scatter_add_(
+            0, pair_ids, mismatches.to(at::kLong));
+        matches &= mismatch_counts.eq(0);
+    }
+    return matches;
+}
+
+at::Tensor LookupExistingDenseIds(const tqex_group_key_state *state,
+                                  const ResidentStringBuffer &queries,
+                                  const StringFingerprints &fingerprints,
+                                  StringPhaseProfile *profile = nullptr) {
+    const auto query_count = queries.offsets.numel() - 1;
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(state->device);
+    auto matched_dense_ids = at::full({query_count}, -1, long_options);
+    for (const auto &run : state->string_lookup_levels) {
+        if (run.row_count == 0) {
+            continue;
+        }
+        auto unresolved = SelectRows(matched_dense_ids.lt(0));
+        if (unresolved.numel() == 0) {
+            break;
+        }
+        auto query_primary = fingerprints.primary.index_select(0, unresolved);
+        auto lower = at::searchsorted(run.primary, query_primary);
+        auto upper = at::searchsorted(run.primary, query_primary, false, true);
+        auto counts = upper - lower;
+        const auto candidate_count = counts.sum().item<int64_t>();
+        if (profile) {
+            profile->lookup_candidates += candidate_count;
+        }
+        if (candidate_count == 0) {
+            continue;
+        }
+        auto unresolved_positions = at::arange(unresolved.numel(), long_options);
+        auto repeated_positions = at::repeat_interleave(unresolved_positions, counts);
+        auto repeated_prefix = at::repeat_interleave(at::cumsum(counts, 0) - counts,
+                                                     counts);
+        auto within_range = at::arange(candidate_count, long_options) - repeated_prefix;
+        auto run_positions = lower.index_select(0, repeated_positions) + within_range;
+        auto query_ids = unresolved.index_select(0, repeated_positions);
+
+        auto fingerprint_match =
+            run.secondary.index_select(0, run_positions)
+                    .eq(fingerprints.secondary.index_select(0, query_ids)) &
+            run.lengths.index_select(0, run_positions)
+                    .eq(fingerprints.lengths.index_select(0, query_ids));
+        auto fingerprint_pairs = SelectRows(fingerprint_match);
+        if (profile) {
+            profile->exact_candidates += fingerprint_pairs.numel();
+        }
+        if (fingerprint_pairs.numel() == 0) {
+            continue;
+        }
+        query_ids = query_ids.index_select(0, fingerprint_pairs);
+        auto candidate_dense_ids =
+            run.dense_ids.index_select(
+                0, run_positions.index_select(0, fingerprint_pairs));
+        auto exact_pairs = SelectRows(
+            ExactCandidateMatches(state, queries, query_ids, candidate_dense_ids));
+        if (exact_pairs.numel() > 0) {
+            auto exact_query_ids = query_ids.index_select(0, exact_pairs);
+            auto exact_match_counts = at::zeros({query_count}, long_options);
+            exact_match_counts.scatter_add_(
+                0, exact_query_ids,
+                at::ones({exact_query_ids.numel()}, long_options));
+            if (exact_match_counts.gt(1).any().item<bool>()) {
+                throw std::runtime_error(
+                    "string fingerprint run contains duplicate exact keys");
+            }
+            matched_dense_ids.index_copy_(
+                0, exact_query_ids,
+                candidate_dense_ids.index_select(0, exact_pairs));
+        }
+    }
+    return matched_dense_ids;
+}
+
+int64_t GeometricCapacity(int64_t current, int64_t required, int64_t minimum) {
+    auto capacity = std::max(current, minimum);
+    while (capacity < required) {
+        if (capacity > std::numeric_limits<int64_t>::max() / 2) {
+            throw std::overflow_error("string arena capacity exceeds signed 64-bit range");
+        }
+        capacity *= 2;
+    }
+    return capacity;
+}
+
+void EnsureStringArenaCapacity(tqex_group_key_state *state,
+                               int64_t required_groups,
+                               int64_t required_bytes) {
+    const auto required_offsets = required_groups + 1;
+    if (state->string_dense_offsets.numel() < required_offsets) {
+        const auto capacity = GeometricCapacity(
+            state->string_dense_offsets.numel(), required_offsets, 16);
+        auto grown = at::empty(
+            {capacity},
+            at::TensorOptions().dtype(at::kLong).device(state->device));
+        grown.narrow(0, 0, state->string_dense_count + 1)
+            .copy_(state->string_dense_offsets.narrow(
+                0, 0, state->string_dense_count + 1));
+        state->string_dense_offsets = std::move(grown);
+    }
+    if (state->string_dense_bytes.numel() < required_bytes) {
+        const auto capacity = GeometricCapacity(
+            state->string_dense_bytes.numel(), required_bytes, 64);
+        auto grown = at::empty(
+            {capacity},
+            at::TensorOptions().dtype(at::kByte).device(state->device));
+        if (state->string_dense_byte_size > 0) {
+            grown.narrow(0, 0, state->string_dense_byte_size)
+                .copy_(state->string_dense_bytes.narrow(
+                    0, 0, state->string_dense_byte_size));
+        }
+        state->string_dense_bytes = std::move(grown);
+    }
+}
+
+void AppendDenseStrings(tqex_group_key_state *state,
+                        const ResidentStringBuffer &strings) {
+    const auto appended_groups = strings.offsets.numel() - 1;
+    const auto appended_bytes = strings.bytes.numel();
+    if (appended_groups == 0) {
+        return;
+    }
+    const auto new_group_count = state->string_dense_count + appended_groups;
+    const auto new_byte_size = state->string_dense_byte_size + appended_bytes;
+    EnsureStringArenaCapacity(state, new_group_count, new_byte_size);
+    state->string_dense_offsets
+        .narrow(0, state->string_dense_count + 1, appended_groups)
+        .copy_(strings.offsets.narrow(0, 1, appended_groups) +
+               state->string_dense_byte_size);
+    if (appended_bytes > 0) {
+        state->string_dense_bytes
+            .narrow(0, state->string_dense_byte_size, appended_bytes)
+            .copy_(strings.bytes);
+    }
+    state->string_dense_count = new_group_count;
+    state->string_dense_byte_size = new_byte_size;
+}
+
+at::Tensor EncodeStringsResident(tqex_group_key_state *state, const TqexBatchColumn &column,
+                                 const at::Tensor &selection, int64_t row_count) {
+    ValidateResidentStringColumn(column, state->device, row_count);
+    StringPhaseProfile profile;
+    profile.enabled = StringProfilingEnabled();
+    const auto long_options = at::TensorOptions().dtype(at::kLong).device(state->device);
+    auto output = at::zeros({row_count}, long_options);
+    auto selected_rows = SelectRows(selection);
+    profile.input_rows = selected_rows.numel();
+    if (selected_rows.numel() == 0) {
+        EmitStringProfile(profile);
+        return output;
+    }
+
+    auto validity = LoadResidentValidity(column, state->device, row_count).to(at::kBool);
+    auto selected_validity = validity.index_select(0, selected_rows);
+    auto valid_positions = SelectRows(selected_validity);
+    auto null_positions = SelectRows(~selected_validity);
+    auto valid_rows = selected_rows.index_select(0, valid_positions);
+    auto selected_dense_ids = at::zeros({selected_rows.numel()}, long_options);
+
+    auto local_codes = at::empty({0}, long_options);
+    auto local_categories = EmptyStringBuffer(state->device);
+    StringFingerprints fingerprints {
+        at::empty({0}, long_options),
+        at::empty({0}, long_options),
+        at::empty({0}, long_options),
+    };
+    auto dense_ids_by_local_category = at::empty({0}, long_options);
+    auto first_positions_by_local_category = at::empty({0}, long_options);
+    auto new_local_categories = at::empty({0}, long_options);
+    if (valid_rows.numel() > 0) {
+        auto local = GatherStrings(column.offsets, column.bytes, valid_rows);
+        auto local_encoded = EncodeLocalStrings(state, local, &profile);
+        local_codes = std::move(local_encoded.codes);
+        local_categories = std::move(local_encoded.categories);
+        fingerprints = std::move(local_encoded.fingerprints);
+        auto lookup_started = ProfileClock::now();
+        dense_ids_by_local_category =
+            LookupExistingDenseIds(state, local_categories, fingerprints, &profile);
+        profile.lookup_ms += ElapsedMilliseconds(lookup_started);
+        new_local_categories = SelectRows(dense_ids_by_local_category.lt(0));
+        first_positions_by_local_category = at::full(
+            {local_categories.offsets.numel() - 1},
+            std::numeric_limits<int64_t>::max(), long_options);
+        first_positions_by_local_category.scatter_reduce_(
+            0, local_codes, valid_positions, "amin", false);
+    }
+
+    const bool create_null = state->null_group_id < 0 && null_positions.numel() > 0;
+    auto candidate_tokens = new_local_categories;
+    auto candidate_positions = new_local_categories.numel() == 0
+                                   ? at::empty({0}, long_options)
+                                   : first_positions_by_local_category.index_select(
+                                         0, new_local_categories);
+    if (create_null) {
+        candidate_tokens = at::cat({candidate_tokens, at::full({1}, -1, long_options)}, 0);
+        candidate_positions = at::cat({candidate_positions, null_positions.narrow(0, 0, 1)}, 0);
+    }
+
+    if (candidate_tokens.numel() > 0) {
+        auto discovery_order = at::argsort(candidate_positions, true, -1, false);
+        auto ordered_tokens = candidate_tokens.index_select(0, discovery_order);
+        const auto dense_id_base = state->string_dense_count;
+        auto ordered_dense_ids = at::arange(candidate_tokens.numel(), long_options) + dense_id_base;
+        auto dense_ids_by_candidate = at::empty_like(ordered_dense_ids);
+        dense_ids_by_candidate.index_copy_(0, discovery_order, ordered_dense_ids);
+
+        auto valid_candidate_indices = SelectRows(candidate_tokens.ge(0));
+        if (valid_candidate_indices.numel() > 0) {
+            dense_ids_by_local_category.index_copy_(
+                0, candidate_tokens.index_select(0, valid_candidate_indices),
+                dense_ids_by_candidate.index_select(0, valid_candidate_indices));
+        }
+        if (create_null) {
+            state->null_group_id = dense_ids_by_candidate
+                                       .index_select(0, SelectRows(candidate_tokens.lt(0)))
+                                       .item<int64_t>();
+        }
+
+        auto ordered_valid = ordered_tokens.ge(0);
+        auto candidate_selected_positions = at::zeros({ordered_tokens.numel()}, long_options);
+        if (first_positions_by_local_category.numel() > 0) {
+            auto valid_ordered_indices = SelectRows(ordered_valid);
+            if (valid_ordered_indices.numel() > 0) {
+                candidate_selected_positions.index_copy_(
+                    0, valid_ordered_indices,
+                    first_positions_by_local_category.index_select(
+                        0, ordered_tokens.index_select(0, valid_ordered_indices)));
+            }
+        }
+        auto candidate_rows = selected_rows.index_select(0, candidate_selected_positions);
+        auto append_started = ProfileClock::now();
+        AppendDenseStrings(
+            state, GatherStrings(column.offsets, column.bytes, candidate_rows, ordered_valid));
+
+        if (new_local_categories.numel() > 0) {
+            InsertLookupRun(
+                state,
+                MakeLookupRun(
+                    fingerprints.primary.index_select(0, new_local_categories),
+                    fingerprints.secondary.index_select(0, new_local_categories),
+                    fingerprints.lengths.index_select(0, new_local_categories),
+                    dense_ids_by_local_category.index_select(
+                        0, new_local_categories)));
+        }
+        profile.append_ms += ElapsedMilliseconds(append_started);
+    }
+
+    if (valid_rows.numel() > 0) {
+        selected_dense_ids.index_copy_(
+            0, valid_positions,
+            dense_ids_by_local_category.index_select(0, local_codes));
+    }
+    if (null_positions.numel() > 0) {
+        if (state->null_group_id < 0) {
+            throw std::runtime_error("string NULL group was not assigned");
+        }
+        selected_dense_ids.index_fill_(0, null_positions, state->null_group_id);
+    }
+    output.index_copy_(0, selected_rows, selected_dense_ids);
+    EmitStringProfile(profile);
+    return output;
+}
+
+} // namespace
+
+extern "C" uint32_t tqex_group_key_c_api_version(void) {
+    return TQEX_GROUP_KEY_C_API_VERSION;
+}
+
+extern "C" int32_t tqex_group_key_backend_available(int32_t device_index, char *error,
+                                                    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    try {
+        auto device = ResolveDevice(device_index);
+        if (device.is_cpu()) {
+            return 1;
+        }
+        auto probe = at::empty({0}, at::TensorOptions().dtype(at::kByte).device(device));
+        (void)probe;
+        return 1;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 0;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown native group key backend error");
+        return 0;
+    }
+}
+
+extern "C" int32_t tqex_group_key_state_create(int32_t scalar_type, int32_t device_index,
+                                                tqex_group_key_state **state, char *error,
+                                                size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (state) {
+        *state = nullptr;
+    }
+    try {
+        if (!state) {
+            throw std::invalid_argument("group key state output pointer must not be null");
+        }
+        if (!IsSupportedScalarType(scalar_type)) {
+            throw std::invalid_argument("unsupported group key scalar type");
+        }
+        EnsureCpuThreadCap();
+        auto device = ResolveDevice(device_index);
+        if (!device.is_cpu()) {
+            auto probe = at::empty({0}, at::TensorOptions().dtype(at::kByte).device(device));
+            (void)probe;
+        }
+        auto created = std::make_unique<tqex_group_key_state>(device, scalar_type);
+        if (IsStringScalarType(scalar_type)) {
+            created->string_fingerprint_bits = ConfiguredFingerprintBits();
+        }
+        *state = created.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown native group key creation error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_group_key_state_encode_batch(tqex_group_key_state *state,
+                                                      tqex_batch_state *batch, int32_t key_slot,
+                                                      int32_t *output_slot, char *error,
+                                                      size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (output_slot) {
+        *output_slot = -1;
+    }
+    try {
+        if (!state) {
+            throw std::invalid_argument("group key state must not be null");
+        }
+        if (!batch) {
+            throw std::invalid_argument("resident batch must not be null");
+        }
+        if (!output_slot) {
+            throw std::invalid_argument("output slot must not be null");
+        }
+        EnsureCpuThreadCap();
+        if (batch->device != state->device) {
+            throw std::invalid_argument("resident batch device differs from group key state device");
+        }
+        if (batch->row_count < 0) {
+            throw std::invalid_argument("resident batch row count must be non-negative");
+        }
+        if (batch->selection.device() != state->device) {
+            throw std::invalid_argument("resident batch selection device differs from group key state device");
+        }
+        if (key_slot < 0 || static_cast<size_t>(key_slot) >= batch->columns.size()) {
+            throw std::out_of_range("resident batch key slot is out of range");
+        }
+
+        const auto &column = batch->columns[static_cast<size_t>(key_slot)];
+        auto selected_mask = batch->selection;
+        auto resident_encoded = IsStringScalarType(state->scalar_type)
+                                    ? EncodeStringsResident(state, column, selected_mask, batch->row_count)
+                                    : EncodeNumericResident(state, column, selected_mask, batch->row_count);
+        // The encoded column outlives the current selection state. Keep an
+        // independent validity mask so a later reset cannot expose filtered rows.
+        AppendResidentInt64Column(batch, std::move(resident_encoded), selected_mask.clone(), output_slot,
+                                  state->device);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown native group key encoding error");
+        return 1;
+    }
+}
+
+extern "C" int64_t tqex_group_key_active_group_count(const tqex_group_key_state *state) {
+    if (!state) {
+        return 0;
+    }
+    if (IsStringScalarType(state->scalar_type)) {
+        return StringGroupCount(state);
+    }
+    return NumericGroupCount(state);
+}
+
+extern "C" int64_t tqex_group_key_null_group_id(const tqex_group_key_state *state) {
+    if (!state) {
+        return -1;
+    }
+    return state->null_group_id;
+}
+
+extern "C" int32_t tqex_group_key_state_export_dense_keys(const tqex_group_key_state *state,
+                                                           int64_t start_index, int64_t *keys_out,
+                                                           int64_t keys_out_capacity,
+                                                           int64_t *keys_written, char *error,
+                                                           size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (keys_written) {
+        *keys_written = 0;
+    }
+    try {
+        if (!state) {
+            throw std::invalid_argument("group key state must not be null");
+        }
+        if (IsStringScalarType(state->scalar_type)) {
+            throw std::invalid_argument("numeric dense key export is not available for string group keys");
+        }
+        if (!keys_written) {
+            throw std::invalid_argument("keys_written output must not be null");
+        }
+        if (start_index < 0) {
+            throw std::invalid_argument("start_index must be non-negative");
+        }
+        if (keys_out_capacity < 0) {
+            throw std::invalid_argument("keys_out_capacity must be non-negative");
+        }
+        const auto group_count = NumericGroupCount(state);
+        if (start_index > group_count) {
+            throw std::out_of_range("start_index is past the exported dense key range");
+        }
+        const auto remaining = group_count - start_index;
+        const auto write_count = std::min<int64_t>(remaining, keys_out_capacity);
+        if (write_count == 0) {
+            *keys_written = 0;
+            return 0;
+        }
+        if (!keys_out) {
+            throw std::invalid_argument("keys_out must not be null when write_count is positive");
+        }
+        // The only numeric key transfer is the explicit final-export boundary.
+        auto exported = state->numeric_dense_keys.narrow(0, start_index, write_count).to(at::kCPU).contiguous();
+        std::memcpy(keys_out, exported.data_ptr<int64_t>(),
+                    static_cast<size_t>(write_count) * sizeof(int64_t));
+        *keys_written = write_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown native group key export error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_group_key_state_select_topn_dense_ids(
+    const tqex_group_key_state *state, const tqex_group_key_topn_spec *spec,
+    int64_t *group_ids_out, int64_t group_ids_out_capacity,
+    int64_t *group_ids_written, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (group_ids_written) {
+        *group_ids_written = 0;
+    }
+    try {
+        if (!state || !spec || !group_ids_written) {
+            throw std::invalid_argument(
+                "group key Top-N state, spec, and written output must not be null");
+        }
+        if (group_ids_out_capacity < 0) {
+            throw std::invalid_argument(
+                "group key Top-N output capacity must be non-negative");
+        }
+        auto selected = SelectNumericDenseIdWindow(state, *spec);
+        const auto selected_count = selected.numel();
+        if (selected_count > group_ids_out_capacity) {
+            throw std::invalid_argument(
+                "group key Top-N output capacity is too small");
+        }
+        if (selected_count > 0 && !group_ids_out) {
+            throw std::invalid_argument(
+                "group key Top-N output must not be null when rows are selected");
+        }
+        if (selected_count > 0) {
+            // Ordering and windowing stay resident; this is the bounded final
+            // selection boundary consumed by selected aggregate finalization.
+            auto host_selected = selected.to(at::kCPU).contiguous();
+            std::memcpy(group_ids_out, host_selected.data_ptr<int64_t>(),
+                        static_cast<size_t>(selected_count) * sizeof(int64_t));
+        }
+        *group_ids_written = selected_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native group key Top-N selection error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_group_key_state_export_dense_strings(
+    const tqex_group_key_state *state, int64_t start_index, int64_t *offsets_out,
+    int64_t offsets_out_capacity, uint8_t *bytes_out, int64_t bytes_out_capacity,
+    int64_t *offsets_written, int64_t *bytes_written, int64_t *null_group_id, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (offsets_written) {
+        *offsets_written = 0;
+    }
+    if (bytes_written) {
+        *bytes_written = 0;
+    }
+    if (null_group_id) {
+        *null_group_id = -1;
+    }
+    try {
+        if (!state) {
+            throw std::invalid_argument("group key state must not be null");
+        }
+        if (!IsStringScalarType(state->scalar_type)) {
+            throw std::invalid_argument("string dense key export is only available for string group keys");
+        }
+        if (!offsets_written || !bytes_written || !null_group_id) {
+            throw std::invalid_argument("output pointers must not be null");
+        }
+        if (start_index < 0) {
+            throw std::invalid_argument("start_index must be non-negative");
+        }
+        if (offsets_out_capacity < 0 || bytes_out_capacity < 0) {
+            throw std::invalid_argument("capacities must be non-negative");
+        }
+        *null_group_id = state->null_group_id;
+
+        const auto group_count = StringGroupCount(state);
+        if (start_index > group_count) {
+            throw std::out_of_range("start_index is past the exported dense key range");
+        }
+        if (start_index == group_count) {
+            return 0;
+        }
+        if (offsets_out_capacity < 2) {
+            throw std::invalid_argument("offsets_out_capacity must be at least 2 when exporting strings");
+        }
+        if (!offsets_out || (bytes_out_capacity > 0 && !bytes_out)) {
+            throw std::invalid_argument("output buffers must not be null when exporting strings");
+        }
+
+        // Host transfer is confined to this explicit final-export boundary.
+        const auto candidate_count =
+            std::min<int64_t>(group_count - start_index, offsets_out_capacity - 1);
+        auto host_offsets = state->string_dense_offsets
+                                .narrow(0, start_index, candidate_count + 1)
+                                .to(at::kCPU)
+                                .contiguous();
+        const auto *offset_data = host_offsets.data_ptr<int64_t>();
+        const auto byte_start = offset_data[0];
+        int64_t write_count = 0;
+        while (write_count < candidate_count &&
+               offset_data[write_count + 1] - byte_start <= bytes_out_capacity) {
+            ++write_count;
+        }
+        offsets_out[0] = 0;
+        for (int64_t index = 0; index < write_count; ++index) {
+            offsets_out[index + 1] = offset_data[index + 1] - byte_start;
+        }
+        const auto write_bytes = offsets_out[write_count];
+        if (write_bytes > 0) {
+            auto host_bytes = state->string_dense_bytes.narrow(0, byte_start, write_bytes)
+                                  .to(at::kCPU)
+                                  .contiguous();
+            std::memcpy(bytes_out, host_bytes.data_ptr<uint8_t>(), static_cast<size_t>(write_bytes));
+        }
+        *offsets_written = write_count + 1;
+        *bytes_written = write_bytes;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown native group key export error");
+        return 1;
+    }
+}
+
+extern "C" void tqex_group_key_state_destroy(tqex_group_key_state *state) {
+    delete state;
+}

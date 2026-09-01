@@ -39,7 +39,8 @@ class DB_Context(Context_Template):
         parallel (bool): Whether the context is used in parallel mode
     """
 
-    def __init__(self, device, table_names, table_list, parallel=False):
+    def __init__(self, device, table_names, table_list, parallel=False, scan_column_ids=None,
+                 scan_table_bindings=None):
         """
         Initialize the database context.
         
@@ -48,12 +49,24 @@ class DB_Context(Context_Template):
             table_names (list): List of table names
             table_list (list): List of Table objects corresponding to the names
             parallel (bool): Whether the context is used in parallel mode
+            scan_column_ids (dict): Optional mapping from table name to original
+                DuckDB source-column ids for plan-aware resident tables.
+            scan_table_bindings (dict): Optional mapping from a base table name
+                to resident table names in scan occurrence order.
         """
         self.dict = {}
         for table_name, table in zip(table_names, table_list):
             self.dict[table_name] = table
         self.device = device
         self.parallel = parallel
+        self.scan_column_ids = {
+            name.upper(): tuple(column_ids)
+            for name, column_ids in (scan_column_ids or {}).items()
+        }
+        self.scan_table_bindings = {
+            name.upper(): tuple(resident_names)
+            for name, resident_names in (scan_table_bindings or {}).items()
+        }
 
     def get_table_by_name(self, name):
         """
@@ -170,7 +183,14 @@ class DB_Context(Context_Template):
         """
         new_table_list = [table.clone() for table in list(self.dict.values())]
 
-        new_context = DB_Context(self.device,  self.dict.keys(), new_table_list, self.parallel)
+        new_context = DB_Context(
+            self.device,
+            self.dict.keys(),
+            new_table_list,
+            self.parallel,
+            scan_column_ids=self.scan_column_ids,
+            scan_table_bindings=self.scan_table_bindings,
+        )
         return new_context
 
     def Join(self, join_condition: Join_Condition):
@@ -239,9 +259,5 @@ class DB_Context(Context_Template):
         result = table.order_by(order_by=order_by)
         self.dict[table_name] = result
         return self
-
-
-
-
 
 

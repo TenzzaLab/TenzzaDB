@@ -1,0 +1,122 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_required_community_files_exist():
+    required = [
+        "README.md",
+        "README.zh-CN.md",
+        "LICENSE",
+        "CONTRIBUTING.md",
+        "CODE_OF_CONDUCT.md",
+        "SECURITY.md",
+        "SUPPORT.md",
+        "CITATION.cff",
+        "CHANGELOG.md",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        ".github/ISSUE_TEMPLATE/bug_report.yml",
+        ".github/ISSUE_TEMPLATE/feature_request.yml",
+        ".github/ISSUE_TEMPLATE/benchmark.yml",
+    ]
+    assert all((PROJECT_ROOT / path).is_file() for path in required)
+
+
+def test_english_readme_is_source_of_truth_and_links_chinese_option():
+    pyproject = (PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    citation = (PROJECT_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
+    chinese = (PROJECT_ROOT / "README.zh-CN.md").read_text(encoding="utf-8")
+    sql_interface = (PROJECT_ROOT / "docs/sql-interface.md").read_text(encoding="utf-8")
+    troubleshooting = (PROJECT_ROOT / "docs/troubleshooting.md").read_text(encoding="utf-8")
+    architecture = (PROJECT_ROOT / "docs/architecture.md").read_text(encoding="utf-8")
+    roadmap = (PROJECT_ROOT / "docs/roadmap.md").read_text(encoding="utf-8")
+    spec = (PROJECT_ROOT / "docs/superpowers/specs/2026-08-30-sql-native-dual-workload-engine-design.md").read_text(encoding="utf-8")
+    assert "README.zh-CN.md" in readme
+    assert "authoritative source of truth" in readme
+    assert "source-only Python package" in readme
+    assert "legacy Python migration path" in readme
+    assert "TQEX_DUCKDB_EXTENSION" in readme
+    assert "[English source / authoritative README](README.md)" in chinese
+    assert "中文译文" in chinese
+    assert "旧的 Python 迁移路径证据" in chinese
+    assert "TQEX_DUCKDB_EXTENSION" in sql_interface
+    assert "python -m tqex sql" in sql_interface
+    assert "TQEX DuckDB extension is missing" in troubleshooting
+    assert "loaded through the source-built Python driver" in architecture
+    assert "legacy Python migration path" in roadmap
+    assert "python -m tqex sql" in spec
+    assert "at most 8 CPU cores" in spec
+    assert "8-core CPU cap" in (PROJECT_ROOT / "docs/benchmarks.md").read_text(
+        encoding="utf-8"
+    )
+    assert "[project.scripts]" not in pyproject
+    assert 'authors = [{name = "TenzzaLab"}]' in pyproject
+    assert "  - name: TenzzaLab" in citation
+
+
+def test_apache_license_is_canonical_system_copy():
+    project_license = (PROJECT_ROOT / "LICENSE").read_bytes()
+    system_license = Path("/usr/share/common-licenses/Apache-2.0")
+    if system_license.is_file():
+        assert project_license == system_license.read_bytes()
+    else:
+        assert b"Apache License" in project_license
+        assert b"Version 2.0, January 2004" in project_license
+
+
+def test_documented_local_cli_entrypoints_have_working_help():
+    commands = [
+        [sys.executable, "-m", "tqex", "--help"],
+        [sys.executable, "-m", "tqex", "sql", "--help"],
+        [sys.executable, "-m", "test_workloads.tpch.prepare_tpch", "--help"],
+        [sys.executable, "-m", "test_workloads.tpch.verify_tpch", "--help"],
+        [sys.executable, "-m", "test_workloads.tpch.run_tpch", "--help"],
+        [sys.executable, "-m", "test_workloads.tpch.prepare_legacy_tpch", "--help"],
+        [sys.executable, "test_workloads/TPCH/main.py", "--help"],
+        [sys.executable, "test_workloads/TPCH/verify_clickbench.py", "--help"],
+        [sys.executable, "test_workloads/TPCH/benchmark_native_vs_python.py", "--help"],
+        [sys.executable, "test_workloads/TPCH/benchmark_fused_where_select.py", "--help"],
+    ]
+    for command in commands:
+        result = subprocess.run(command, cwd=PROJECT_ROOT, capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        assert "usage:" in result.stdout.lower()
+
+
+def test_recorded_small_scale_speedups_are_labeled_development_only():
+    artifact = json.loads(
+        (PROJECT_ROOT / "docs/benchmarks/clickbench-1m-native-vs-python.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert artifact["benchmark_role"] == "development_regression_only"
+    assert artifact["final_acceptance"] is False
+    assert artifact["final_acceptance_scales"] == {
+        "clickbench_rows": [10_000_000],
+        "tpch_scale_factors": [10],
+        "max_cpu_cores": 8,
+    }
+    assert artifact["development_target_met"] is True
+    assert artifact["development_target"] == 2.0
+    assert artifact["speedup_vs_legacy_python"] >= artifact["development_target"]
+    assert all(
+        comparison["development_target_met"]
+        and comparison["speedup_vs_legacy_python"] >= artifact["development_target"]
+        for comparison in artifact["additional_comparisons"]
+    )
+
+
+def test_all_machine_readable_benchmark_artifacts_are_valid_json():
+    artifacts = sorted((PROJECT_ROOT / "docs" / "benchmarks").glob("*.json"))
+    assert artifacts
+    for artifact in artifacts:
+        payload = json.loads(artifact.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            assert payload["schema_version"] >= 1, artifact
+        else:
+            assert isinstance(payload, list), artifact

@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "date": "2026-08-30",
+  "workload": "TPC-H",
+  "query_ids": [6],
+  "scale_factors": [10],
+  "max_cpu_cores": 8,
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "vram_mib": 24564,
+    "driver": "610.47"
+  },
+  "required_native": true,
+  "semantics": {
+    "product": "exact DECIMAL(18,4) carrier with overflow checks",
+    "aggregate": "exact DECIMAL(38,4) signed INT128 two-limb SUM",
+    "float_fallback": false
+  },
+  "tqex_gpu": {
+    "sf10": "PASS",
+    "native_physical_children": 0,
+    "duckdb_fallbacks": 0
+  },
+  "tqex_hybrid": {
+    "sf10": "PASS",
+    "native_physical_children": 0,
+    "duckdb_fallbacks": 0
+  },
+  "command_template": ".venv/bin/python -m test_workloads.tpch.verify_tpch --database test_workloads/tpch/tpch-sf10.duckdb --mode {tqex-gpu|tqex-hybrid} --device cuda:0 --require-native --queries 6",
+  "scope_note": "This proves the canonical Q6 vertical slice at the maximum SF10 scale. It is not a TPC-H 22/22 result and not a >=2x full-workload performance result."
+}

@@ -1,0 +1,1445 @@
+import ctypes
+import os
+import random
+import sys
+import time
+import unittest
+from unittest import mock
+from pathlib import Path
+
+import torch
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+LIBTORCH_LIBRARY_NAME = (
+    "tqex_libtorch.dll"
+    if sys.platform == "win32"
+    else "libtqex_libtorch.dylib"
+    if sys.platform == "darwin"
+    else "libtqex_libtorch.so"
+)
+DEFAULT_LIBRARY = PROJECT_ROOT / "native" / "build" / LIBTORCH_LIBRARY_NAME
+ERROR_CAPACITY = 256
+
+
+class BatchScalarType:
+    INT32 = 1
+    INT64 = 2
+    STRING = 6
+
+
+class FilterCompareKind:
+    EQ = 1
+
+
+class FilterClauseKind:
+    COMPARE = 1
+
+
+class GroupedAggregateKind:
+    COUNT_STAR = 1
+
+
+class ExpressionScalarType:
+    TIMESTAMP = 7
+
+
+class ExpressionOpcode:
+    COLUMN = 1
+    DATE_TRUNC_MINUTE = 19
+
+
+class GroupKeyTopNSpec(ctypes.Structure):
+    _fields_ = [
+        ("descending", ctypes.c_int32),
+        ("nulls_first", ctypes.c_int32),
+        ("limit", ctypes.c_int64),
+        ("offset", ctypes.c_int64),
+    ]
+
+
+class ExpressionInstruction(ctypes.Structure):
+    _fields_ = [
+        ("opcode", ctypes.c_int32),
+        ("result_type", ctypes.c_int32),
+        ("input_index", ctypes.c_int32),
+        ("is_null", ctypes.c_int32),
+        ("int64_value", ctypes.c_int64),
+        ("double_value", ctypes.c_double),
+    ]
+
+
+class ExpressionOutputSpec(ctypes.Structure):
+    _fields_ = [
+        ("instruction_offset", ctypes.c_int64),
+        ("instruction_count", ctypes.c_int64),
+        ("result_type", ctypes.c_int32),
+        ("reserved", ctypes.c_int32),
+    ]
+
+
+class GroupedAggregateSpec(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_int32),
+        ("scalar_type", ctypes.c_int32),
+        ("input_index", ctypes.c_int32),
+    ]
+
+
+class GroupedAggregateResult(ctypes.Structure):
+    _fields_ = [
+        ("status", ctypes.c_int32),
+        ("is_null", ctypes.c_int32),
+        ("value_kind", ctypes.c_int32),
+        ("spec_index", ctypes.c_int32),
+        ("group_index", ctypes.c_int64),
+        ("int64_value", ctypes.c_int64),
+        ("double_value", ctypes.c_double),
+        ("int128_lower", ctypes.c_uint64),
+        ("int128_upper", ctypes.c_int64),
+        ("error", ctypes.c_char * ERROR_CAPACITY),
+    ]
+
+
+class FilterClause(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_int32),
+        ("column_index", ctypes.c_int32),
+        ("compare_kind", ctypes.c_int32),
+        ("scalar_type", ctypes.c_int32),
+        ("scalar_value", ctypes.c_void_p),
+        ("in_values", ctypes.c_void_p),
+        ("in_value_count", ctypes.c_int64),
+        ("left_index", ctypes.c_int32),
+        ("right_index", ctypes.c_int32),
+    ]
+
+
+class GroupKeyState(ctypes.Structure):
+    pass
+
+
+class FilterState(ctypes.Structure):
+    pass
+
+
+class _GroupKeyTestCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.library_path = cls._resolve_library()
+        cls.library = ctypes.CDLL(str(cls.library_path))
+
+        cls.library.tqex_group_key_c_api_version.restype = ctypes.c_uint32
+        cls.library.tqex_group_key_backend_available.argtypes = [
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_group_key_backend_available.restype = ctypes.c_int32
+        cls.library.tqex_group_key_state_create.argtypes = [
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.POINTER(GroupKeyState)),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_group_key_state_create.restype = ctypes.c_int32
+        cls.library.tqex_group_key_state_encode_batch.argtypes = [
+            ctypes.POINTER(GroupKeyState),
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_group_key_state_encode_batch.restype = ctypes.c_int32
+        cls.library.tqex_group_key_active_group_count.argtypes = [ctypes.POINTER(GroupKeyState)]
+        cls.library.tqex_group_key_active_group_count.restype = ctypes.c_int64
+        cls.library.tqex_group_key_null_group_id.argtypes = [ctypes.POINTER(GroupKeyState)]
+        cls.library.tqex_group_key_null_group_id.restype = ctypes.c_int64
+        cls.library.tqex_group_key_state_select_topn_dense_ids.argtypes = [
+            ctypes.POINTER(GroupKeyState),
+            ctypes.POINTER(GroupKeyTopNSpec),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_group_key_state_select_topn_dense_ids.restype = ctypes.c_int32
+        cls.library.tqex_group_key_state_export_dense_keys.argtypes = [
+            ctypes.POINTER(GroupKeyState),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_group_key_state_export_dense_keys.restype = ctypes.c_int32
+        cls.library.tqex_group_key_state_export_dense_strings.argtypes = [
+            ctypes.POINTER(GroupKeyState),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_group_key_state_export_dense_strings.restype = ctypes.c_int32
+        cls.library.tqex_group_key_state_destroy.argtypes = [ctypes.POINTER(GroupKeyState)]
+
+        cls.library.tqex_filter_c_api_version.restype = ctypes.c_uint32
+        cls.library.tqex_filter_state_create.argtypes = [
+            ctypes.POINTER(FilterClause),
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.POINTER(FilterState)),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_filter_state_create.restype = ctypes.c_int32
+        cls.library.tqex_filter_state_evaluate_batch.argtypes = [
+            ctypes.POINTER(FilterState),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_filter_state_evaluate_batch.restype = ctypes.c_int32
+        cls.library.tqex_filter_state_destroy.argtypes = [ctypes.POINTER(FilterState)]
+
+        cls.library.tqex_grouped_aggregate_c_api_version.restype = ctypes.c_uint32
+        cls.library.tqex_grouped_aggregate_backend_available.argtypes = [
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_backend_available.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_create.argtypes = [
+            ctypes.POINTER(GroupedAggregateSpec),
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_create.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_update_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_update_batch.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_finalize.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(GroupedAggregateResult),
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_finalize.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_destroy.argtypes = [ctypes.c_void_p]
+
+        cls.library.tqex_batch_create.argtypes = [
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_create.restype = ctypes.c_int32
+        cls.library.tqex_batch_add_column.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_add_column.restype = ctypes.c_int32
+        cls.library.tqex_batch_add_string_column.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_add_string_column.restype = ctypes.c_int32
+        cls.library.tqex_batch_row_count.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_batch_row_count.restype = ctypes.c_int64
+        cls.library.tqex_batch_column_count.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_batch_column_count.restype = ctypes.c_int32
+        cls.library.tqex_batch_device_index.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_batch_device_index.restype = ctypes.c_int32
+        cls.library.tqex_batch_export_selection.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_export_selection.restype = ctypes.c_int32
+        cls.library.tqex_batch_reset_selection.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_reset_selection.restype = ctypes.c_int32
+        cls.library.tqex_batch_destroy.argtypes = [ctypes.c_void_p]
+
+        cls.library.tqex_expression_program_create.argtypes = [
+            ctypes.POINTER(ExpressionInstruction),
+            ctypes.c_int64,
+            ctypes.POINTER(ExpressionOutputSpec),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_expression_program_create.restype = ctypes.c_int32
+        cls.library.tqex_expression_program_evaluate_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_expression_program_evaluate_batch.restype = ctypes.c_int32
+        cls.library.tqex_expression_program_destroy.argtypes = [ctypes.c_void_p]
+
+    @staticmethod
+    def _resolve_library() -> Path:
+        env_library = os.environ.get("TQEX_LIBTORCH_LIBRARY")
+        if env_library:
+            path = Path(env_library).expanduser().resolve()
+            if not path.is_file():
+                raise AssertionError(f"LibTorch shared library not found: {path}")
+            return path
+        if DEFAULT_LIBRARY.is_file():
+            return DEFAULT_LIBRARY.resolve()
+        raise unittest.SkipTest("LibTorch shared library has not been built")
+
+    def _error_text(self, error_buffer):
+        return error_buffer.value.decode("utf-8", errors="replace")
+
+    def _backend_available(self, function, device_index):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        available = function(device_index, error, len(error))
+        return available == 1, self._error_text(error)
+
+    def _batch_device_index(self, batch):
+        return self.library.tqex_batch_device_index(batch)
+
+    def create_batch(self, row_count, device_index=-1):
+        batch = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_create(
+            row_count, device_index, ctypes.byref(batch), error, len(error)
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        return batch
+
+    def create_state(self, scalar_type, device_index=-1):
+        state = ctypes.POINTER(GroupKeyState)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_group_key_state_create(
+            scalar_type, device_index, ctypes.byref(state), error, len(error)
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        return state
+
+    def add_int64_column(self, batch, values, validity=None):
+        slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        value_array = (ctypes.c_int64 * len(values))(*values)
+        validity_array = None
+        if validity is not None:
+            validity_array = (ctypes.c_uint8 * len(validity))(*validity)
+        status = self.library.tqex_batch_add_column(
+            batch,
+            ctypes.cast(value_array, ctypes.c_void_p),
+            BatchScalarType.INT64,
+            validity_array,
+            ctypes.byref(slot),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        return slot.value
+
+    def add_int32_column(self, batch, values, validity=None):
+        slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        value_array = (ctypes.c_int32 * len(values))(*values)
+        validity_array = None
+        if validity is not None:
+            validity_array = (ctypes.c_uint8 * len(validity))(*validity)
+        status = self.library.tqex_batch_add_column(
+            batch,
+            ctypes.cast(value_array, ctypes.c_void_p),
+            BatchScalarType.INT32,
+            validity_array,
+            ctypes.byref(slot),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        return slot.value
+
+    def add_string_column(self, batch, values, validity=None):
+        slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        offset_buffer = [0]
+        byte_buffer = bytearray()
+        for value in values:
+            encoded = value if isinstance(value, bytes) else value.encode("utf-8")
+            byte_buffer.extend(encoded)
+            offset_buffer.append(len(byte_buffer))
+        offsets_array = (ctypes.c_int64 * len(offset_buffer))(*offset_buffer)
+        bytes_array = (ctypes.c_uint8 * len(byte_buffer))(*byte_buffer) if byte_buffer else None
+        validity_array = None
+        if validity is not None:
+            validity_array = (ctypes.c_uint8 * len(validity))(*validity)
+        status = self.library.tqex_batch_add_string_column(
+            batch,
+            offsets_array,
+            bytes_array,
+            len(byte_buffer),
+            validity_array,
+            None,
+            ctypes.byref(slot),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        return slot.value
+
+    def apply_selection_from_helper_column(self, batch, selector_slot):
+        selector_value = ctypes.c_int32(1)
+        clause = FilterClause(
+            kind=FilterClauseKind.COMPARE,
+            column_index=0,
+            compare_kind=FilterCompareKind.EQ,
+            scalar_type=BatchScalarType.INT32,
+            scalar_value=ctypes.cast(ctypes.pointer(selector_value), ctypes.c_void_p),
+            in_values=None,
+            in_value_count=0,
+            left_index=-1,
+            right_index=-1,
+        )
+        state = ctypes.POINTER(FilterState)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_filter_state_create(
+            ctypes.byref(clause),
+            1,
+            0,
+            self._batch_device_index(batch),
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        try:
+            column_slots = (ctypes.c_int32 * 1)(selector_slot)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_filter_state_evaluate_batch(
+                state, batch, column_slots, 1, error, len(error)
+            )
+            self.assertEqual(status, 0, self._error_text(error))
+        finally:
+            self.library.tqex_filter_state_destroy(state)
+
+    def export_selection(self, batch):
+        row_count = self.library.tqex_batch_row_count(batch)
+        row_indices = (ctypes.c_int64 * row_count)()
+        row_count_out = ctypes.c_int64(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_export_selection(
+            batch, row_indices, row_count, ctypes.byref(row_count_out), error, len(error)
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        return [row_indices[index] for index in range(row_count_out.value)]
+
+    def reset_selection(self, batch):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_reset_selection(batch, error, len(error))
+        self.assertEqual(status, 0, self._error_text(error))
+
+    def encode(self, state, batch, key_slot):
+        output_slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_group_key_state_encode_batch(
+            state, batch, key_slot, ctypes.byref(output_slot), error, len(error)
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        return output_slot.value
+
+    def append_date_trunc_minute(self, batch, input_slot):
+        instructions = (ExpressionInstruction * 2)(
+            ExpressionInstruction(
+                ExpressionOpcode.COLUMN,
+                ExpressionScalarType.TIMESTAMP,
+                0,
+                0,
+                0,
+                0.0,
+            ),
+            ExpressionInstruction(
+                ExpressionOpcode.DATE_TRUNC_MINUTE,
+                ExpressionScalarType.TIMESTAMP,
+                0,
+                0,
+                0,
+                0.0,
+            ),
+        )
+        outputs = (ExpressionOutputSpec * 1)(
+            ExpressionOutputSpec(0, 2, ExpressionScalarType.TIMESTAMP, 0)
+        )
+        program = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_expression_program_create(
+            instructions,
+            len(instructions),
+            outputs,
+            len(outputs),
+            ctypes.byref(program),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        try:
+            input_slots = (ctypes.c_int32 * 1)(input_slot)
+            output_slots = (ctypes.c_int32 * 1)(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_expression_program_evaluate_batch(
+                program,
+                batch,
+                input_slots,
+                len(input_slots),
+                output_slots,
+                len(output_slots),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 0, self._error_text(error))
+            return int(output_slots[0])
+        finally:
+            self.library.tqex_expression_program_destroy(program)
+
+    def select_topn_dense_ids(
+        self,
+        state,
+        *,
+        descending=False,
+        nulls_first=False,
+        limit=10,
+        offset=0,
+        capacity=None,
+    ):
+        group_count = self.library.tqex_group_key_active_group_count(state)
+        expected_count = min(limit, max(group_count - offset, 0)) if limit >= 0 else 0
+        if capacity is None:
+            capacity = expected_count
+        group_ids = (ctypes.c_int64 * max(capacity, 0))()
+        written = ctypes.c_int64(-1)
+        spec = GroupKeyTopNSpec(
+            int(bool(descending)), int(bool(nulls_first)), limit, offset
+        )
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_group_key_state_select_topn_dense_ids(
+            state,
+            ctypes.byref(spec),
+            group_ids if capacity > 0 else None,
+            capacity,
+            ctypes.byref(written),
+            error,
+            len(error),
+        )
+        selected = [group_ids[index] for index in range(max(written.value, 0))]
+        return status, selected, written.value, self._error_text(error)
+
+    def export_dense_keys(self, state, start_index=0, capacity=None):
+        count = self.library.tqex_group_key_active_group_count(state)
+        if capacity is None:
+            capacity = count
+        if capacity == 0:
+            return []
+        keys = (ctypes.c_int64 * capacity)()
+        keys_written = ctypes.c_int64(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_group_key_state_export_dense_keys(
+            state, start_index, keys, capacity, ctypes.byref(keys_written), error, len(error)
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        return [keys[index] for index in range(keys_written.value)]
+
+    def export_dense_strings_chunk(self, state, start_index=0, offsets_capacity=8, bytes_capacity=32):
+        offsets = (ctypes.c_int64 * offsets_capacity)()
+        bytes_buf = (ctypes.c_uint8 * bytes_capacity)()
+        offsets_written = ctypes.c_int64(-1)
+        bytes_written = ctypes.c_int64(-1)
+        null_group_id = ctypes.c_int64(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_group_key_state_export_dense_strings(
+            state,
+            start_index,
+            offsets,
+            offsets_capacity,
+            bytes_buf,
+            bytes_capacity,
+            ctypes.byref(offsets_written),
+            ctypes.byref(bytes_written),
+            ctypes.byref(null_group_id),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        payload = bytes(bytes_buf[: bytes_written.value])
+        chunk_strings = []
+        for index in range(max(offsets_written.value - 1, 0)):
+            start = offsets[index]
+            end = offsets[index + 1]
+            chunk_strings.append(payload[start:end])
+        return chunk_strings, null_group_id.value, offsets_written.value, bytes_written.value
+
+    def export_dense_strings(self, state, offsets_capacity=8, bytes_capacity=32):
+        count = self.library.tqex_group_key_active_group_count(state)
+        start_index = 0
+        strings = []
+        null_group_id = self.library.tqex_group_key_null_group_id(state)
+        current_bytes_capacity = bytes_capacity
+        while start_index < count:
+            chunk_strings, chunk_null_group_id, offsets_written, bytes_written = self.export_dense_strings_chunk(
+                state,
+                start_index=start_index,
+                offsets_capacity=offsets_capacity,
+                bytes_capacity=current_bytes_capacity,
+            )
+            self.assertEqual(chunk_null_group_id, null_group_id)
+            self.assertGreater(offsets_written, 0)
+            self.assertGreaterEqual(bytes_written, 0)
+            if offsets_written <= 1:
+                # The C ABI intentionally never splits a string. Grow the test
+                # buffer and retry the same dense id when a long key does not fit.
+                current_bytes_capacity = max(current_bytes_capacity * 2, 1)
+                self.assertLessEqual(current_bytes_capacity, 1 << 30)
+                continue
+            strings.extend(chunk_strings)
+            start_index += max(offsets_written - 1, 0)
+            current_bytes_capacity = bytes_capacity
+        return strings, null_group_id
+
+    def create_count_state(self, group_count, device_index=-1):
+        specs = (GroupedAggregateSpec * 1)(
+            GroupedAggregateSpec(GroupedAggregateKind.COUNT_STAR, BatchScalarType.INT32, -1)
+        )
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_grouped_aggregate_state_create(
+            specs,
+            1,
+            group_count,
+            BatchScalarType.INT64,
+            device_index,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        return state
+
+    def update_count_state(self, state, batch, group_id_slot):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_grouped_aggregate_state_update_batch(
+            state, -1, batch, group_id_slot, -1, error, len(error)
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+
+    def finalize_count_state(self, state, group_count):
+        results = (GroupedAggregateResult * group_count)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_grouped_aggregate_state_finalize(
+            state, results, group_count, error, len(error)
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        counts = []
+        for index in range(group_count):
+            result = results[index]
+            self.assertEqual(result.status, 0, result.error.decode("utf-8", errors="replace"))
+            self.assertEqual(result.spec_index, 0)
+            self.assertEqual(result.group_index, index)
+            counts.append(result.int64_value)
+        return counts
+
+    def run_case(self, device_index, scalar_type, morsels):
+        batch_records = []
+        state = None
+        try:
+            state = self.create_state(scalar_type, device_index=device_index)
+            dense_key_history = []
+            selection_history = []
+
+            for values, validity, selector_values in morsels:
+                batch = self.create_batch(len(values), device_index=device_index)
+                key_slot = (
+                    self.add_int32_column(batch, values, validity)
+                    if scalar_type == BatchScalarType.INT32
+                    else self.add_int64_column(batch, values, validity)
+                )
+                selector_slot = self.add_int32_column(batch, selector_values)
+                self.apply_selection_from_helper_column(batch, selector_slot)
+                selection_history.append(self.export_selection(batch))
+                encoded_slot = self.encode(state, batch, key_slot)
+                self.assertEqual(encoded_slot, 2)
+                dense_key_history.append(self.export_dense_keys(state))
+                batch_records.append((batch, encoded_slot))
+
+            group_count = self.library.tqex_group_key_active_group_count(state)
+            count_state = self.create_count_state(group_count, device_index=device_index)
+            try:
+                for batch, encoded_slot in batch_records:
+                    self.update_count_state(count_state, batch, encoded_slot)
+                counts = self.finalize_count_state(count_state, group_count)
+            finally:
+                self.library.tqex_grouped_aggregate_state_destroy(count_state)
+
+            return {
+                "dense_key_history": dense_key_history,
+                "selection_history": selection_history,
+                "counts": counts,
+                "group_count": group_count,
+                "null_group_id": self.library.tqex_group_key_null_group_id(state),
+            }
+        finally:
+            for batch, _ in batch_records:
+                self.library.tqex_batch_destroy(batch)
+            if state:
+                self.library.tqex_group_key_state_destroy(state)
+
+    def run_string_case(self, device_index, morsels):
+        batch_records = []
+        state = None
+        try:
+            state = self.create_state(BatchScalarType.STRING, device_index=device_index)
+            dense_string_history = []
+            selection_history = []
+
+            for values, validity, selector_values in morsels:
+                batch = self.create_batch(len(values), device_index=device_index)
+                key_slot = self.add_string_column(batch, values, validity)
+                selector_slot = self.add_int32_column(batch, selector_values)
+                self.apply_selection_from_helper_column(batch, selector_slot)
+                selection_history.append(self.export_selection(batch))
+                encoded_slot = self.encode(state, batch, key_slot)
+                self.assertEqual(encoded_slot, 2)
+                dense_string_history.append(self.export_dense_strings(state, offsets_capacity=6, bytes_capacity=64)[0])
+                batch_records.append((batch, encoded_slot))
+
+            group_count = self.library.tqex_group_key_active_group_count(state)
+            count_state = self.create_count_state(group_count, device_index=device_index)
+            try:
+                for batch, encoded_slot in batch_records:
+                    self.update_count_state(count_state, batch, encoded_slot)
+                counts = self.finalize_count_state(count_state, group_count)
+            finally:
+                self.library.tqex_grouped_aggregate_state_destroy(count_state)
+
+            return {
+                "dense_string_history": dense_string_history,
+                "selection_history": selection_history,
+                "counts": counts,
+                "group_count": group_count,
+                "null_group_id": self.library.tqex_group_key_null_group_id(state),
+                "exported_strings": self.export_dense_strings(state, offsets_capacity=6, bytes_capacity=64)[0],
+            }
+        finally:
+            for batch, _ in batch_records:
+                self.library.tqex_batch_destroy(batch)
+            if state:
+                self.library.tqex_group_key_state_destroy(state)
+
+    @staticmethod
+    def expected_from_morsels(morsels):
+        dense_keys = []
+        dense_counts = []
+        null_group_id = None
+        value_to_group = {}
+        selection_history = []
+
+        for values, validity, selector_values in morsels:
+            selected_rows = [index for index, selected in enumerate(selector_values) if selected]
+            selection_history.append(selected_rows)
+            for value, valid, selected in zip(values, validity, selector_values):
+                if not selected:
+                    continue
+                if not valid:
+                    if null_group_id is None:
+                        null_group_id = len(dense_keys)
+                        dense_keys.append(0)
+                        dense_counts.append(0)
+                    dense_counts[null_group_id] += 1
+                    continue
+                if value not in value_to_group:
+                    value_to_group[value] = len(dense_keys)
+                    dense_keys.append(value)
+                    dense_counts.append(0)
+                dense_counts[value_to_group[value]] += 1
+
+        return dense_keys, dense_counts, selection_history, -1 if null_group_id is None else null_group_id
+
+    @staticmethod
+    def expected_string_from_morsels(morsels):
+        dense_strings = []
+        dense_counts = []
+        null_group_id = None
+        value_to_group = {}
+        selection_history = []
+
+        for values, validity, selector_values in morsels:
+            selected_rows = [index for index, selected in enumerate(selector_values) if selected]
+            selection_history.append(selected_rows)
+            for value, valid, selected in zip(values, validity, selector_values):
+                if not selected:
+                    continue
+                if not valid:
+                    if null_group_id is None:
+                        null_group_id = len(dense_strings)
+                        dense_strings.append(b"")
+                        dense_counts.append(0)
+                    dense_counts[null_group_id] += 1
+                    continue
+                key = value.encode("utf-8") if isinstance(value, str) else value
+                if key not in value_to_group:
+                    value_to_group[key] = len(dense_strings)
+                    dense_strings.append(key)
+                    dense_counts.append(0)
+                dense_counts[value_to_group[key]] += 1
+
+        return dense_strings, dense_counts, selection_history, -1 if null_group_id is None else null_group_id
+
+    def test_backend_version_and_cpu_probe(self):
+        self.assertEqual(self.library.tqex_group_key_c_api_version(), 4)
+        self.assertEqual(self.library.tqex_filter_c_api_version(), 2)
+        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 5)
+        self.assertEqual(self.library.tqex_group_key_null_group_id(None), -1)
+
+        available, error = self._backend_available(self.library.tqex_group_key_backend_available, -1)
+        self.assertTrue(available, error)
+        available, error = self._backend_available(self.library.tqex_grouped_aggregate_backend_available, -1)
+        self.assertTrue(available, error)
+
+    def test_int64_null_encode_tracks_selection_validity_dense_ids_and_null_group_id(self):
+        morsels = [
+            (
+                [-(2**63), 11, 7, -(2**63), 7, 13],
+                [1, 1, 1, 0, 1, 1],
+                [1, 1, 1, 1, 1, 0],
+            ),
+            (
+                [-(2**63), 99, 7, -(2**63), 11, 7],
+                [1, 1, 1, 0, 1, 1],
+                [1, 1, 0, 1, 1, 1],
+            ),
+        ]
+        result = self.run_case(-1, BatchScalarType.INT64, morsels)
+        expected_dense_keys, expected_counts, expected_selection, expected_null_id = self.expected_from_morsels(morsels)
+        self.assertEqual(result["dense_key_history"], [expected_dense_keys[:4], expected_dense_keys])
+        self.assertEqual(result["selection_history"], expected_selection)
+        self.assertEqual(result["group_count"], len(expected_dense_keys))
+        self.assertEqual(result["counts"], expected_counts)
+        self.assertEqual(result["null_group_id"], expected_null_id)
+
+    def test_int32_encode_is_supported_and_export_is_chunkable(self):
+        morsels = [
+            (
+                [5, 2, 5, 8],
+                [1, 1, 1, 1],
+                [1, 1, 0, 1],
+            ),
+        ]
+        result = self.run_case(-1, BatchScalarType.INT32, morsels)
+        expected_dense_keys, expected_counts, expected_selection, expected_null_id = self.expected_from_morsels(morsels)
+        self.assertEqual(result["dense_key_history"][0], expected_dense_keys)
+        self.assertEqual(result["selection_history"], expected_selection)
+        self.assertEqual(result["counts"], expected_counts)
+        self.assertEqual(result["group_count"], len(expected_dense_keys))
+        self.assertEqual(result["null_group_id"], expected_null_id)
+        self.assertEqual(result["dense_key_history"][0][:2], [5, 2])
+
+    def test_numeric_topn_dense_ids_preserve_value_and_null_ordering(self):
+        state = self.create_state(BatchScalarType.INT64, device_index=-1)
+        batches = []
+        try:
+            morsels = (
+                ([30, 10, 999, 20], [1, 1, 0, 1]),
+                ([40, 0, 10], [1, 1, 1]),
+            )
+            for values, validity in morsels:
+                batch = self.create_batch(len(values), device_index=-1)
+                key_slot = self.add_int64_column(batch, values, validity)
+                self.encode(state, batch, key_slot)
+                batches.append(batch)
+
+            self.assertEqual(self.export_dense_keys(state), [30, 10, 0, 20, 40, 0])
+            self.assertEqual(self.library.tqex_group_key_null_group_id(state), 2)
+            cases = (
+                (False, False, [5, 1, 3, 0, 4, 2]),
+                (True, False, [4, 0, 3, 1, 5, 2]),
+                (False, True, [2, 5, 1, 3, 0, 4]),
+                (True, True, [2, 4, 0, 3, 1, 5]),
+            )
+            for descending, nulls_first, expected in cases:
+                with self.subTest(
+                    descending=descending, nulls_first=nulls_first
+                ):
+                    status, selected, written, error = self.select_topn_dense_ids(
+                        state,
+                        descending=descending,
+                        nulls_first=nulls_first,
+                        limit=6,
+                        offset=0,
+                    )
+                    self.assertEqual(status, 0, error)
+                    self.assertEqual(written, len(expected))
+                    self.assertEqual(selected, expected)
+
+            status, selected, written, error = self.select_topn_dense_ids(
+                state, descending=True, nulls_first=False, limit=2, offset=2
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(written, 2)
+            self.assertEqual(selected, [3, 1])
+
+            status, selected, written, error = self.select_topn_dense_ids(
+                state, limit=0, offset=6
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual((selected, written), ([], 0))
+        finally:
+            for batch in batches:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+    def test_numeric_topn_dense_ids_validate_bounds_capacity_and_key_kind(self):
+        state = self.create_state(BatchScalarType.INT32, device_index=-1)
+        batch = self.create_batch(3, device_index=-1)
+        try:
+            key_slot = self.add_int32_column(batch, [3, 1, 2], [1, 1, 1])
+            self.encode(state, batch, key_slot)
+
+            status, _, written, error = self.select_topn_dense_ids(
+                state, limit=2, offset=0, capacity=1
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(written, 0)
+            self.assertIn("capacity", error)
+
+            status, _, written, error = self.select_topn_dense_ids(
+                state, limit=1, offset=4
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(written, 0)
+            self.assertIn("past", error)
+
+            spec = GroupKeyTopNSpec(2, 0, 1, 0)
+            output = (ctypes.c_int64 * 1)()
+            written_out = ctypes.c_int64(-1)
+            error_buffer = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_group_key_state_select_topn_dense_ids(
+                state,
+                ctypes.byref(spec),
+                output,
+                1,
+                ctypes.byref(written_out),
+                error_buffer,
+                len(error_buffer),
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(written_out.value, 0)
+            self.assertIn("boolean", self._error_text(error_buffer))
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+        string_state = self.create_state(BatchScalarType.STRING, device_index=-1)
+        try:
+            status, _, written, error = self.select_topn_dense_ids(
+                string_state, limit=1, offset=0, capacity=1
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(written, 0)
+            self.assertIn("string", error)
+        finally:
+            self.library.tqex_group_key_state_destroy(string_state)
+
+    def test_timestamp_expression_carrier_can_feed_numeric_group_key(self):
+        batch = self.create_batch(4, device_index=-1)
+        state = self.create_state(BatchScalarType.INT64, device_index=-1)
+        try:
+            timestamp_slot = self.add_int64_column(
+                batch,
+                [61_234_567, -1, 61_999_999, 123_456_789],
+                [1, 1, 1, 0],
+            )
+            truncated_slot = self.append_date_trunc_minute(batch, timestamp_slot)
+            self.encode(state, batch, truncated_slot)
+
+            self.assertEqual(self.export_dense_keys(state), [60_000_000, -60_000_000, 0])
+            self.assertEqual(self.library.tqex_group_key_null_group_id(state), 2)
+            status, selected, written, error = self.select_topn_dense_ids(
+                state, limit=3, offset=0
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(written, 3)
+            self.assertEqual(selected, [1, 0, 2])
+        finally:
+            self.library.tqex_group_key_state_destroy(state)
+            self.library.tqex_batch_destroy(batch)
+
+    def test_string_encode_tracks_selection_validity_and_chunked_export(self):
+        morsels = [
+            (
+                ["", "alpha", "éclair", "prefix-one", "keep"],
+                [1, 1, 1, 1, 1],
+                [1, 0, 1, 1, 1],
+            ),
+            (
+                ["keep", "beta", "", "prefix-one", "长字符串-" + "x" * 12],
+                [1, 1, 0, 1, 1],
+                [1, 1, 1, 0, 1],
+            ),
+            (
+                ["prefix-one", "gamma", "éclair", "tail", "长字符串-" + "x" * 12],
+                [1, 1, 1, 1, 1],
+                [0, 1, 1, 1, 1],
+            ),
+            (
+                ["delta", "", "keep", "zeta", "prefix-one"],
+                [1, 1, 1, 1, 1],
+                [1, 1, 1, 0, 1],
+            ),
+        ]
+        result = self.run_string_case(-1, morsels)
+        expected_strings, expected_counts, expected_selection, expected_null_id = self.expected_string_from_morsels(
+            morsels
+        )
+        exported_strings = result["exported_strings"]
+        self.assertEqual(result["selection_history"], expected_selection)
+        self.assertEqual(result["group_count"], len(expected_strings))
+        self.assertEqual(result["null_group_id"], expected_null_id)
+        self.assertEqual(result["dense_string_history"][-1], expected_strings)
+        self.assertEqual(exported_strings, expected_strings)
+        self.assertEqual(result["counts"], expected_counts)
+        self.assertEqual(expected_counts[expected_null_id], 1)
+        self.assertEqual(exported_strings[expected_null_id], b"")
+
+    def test_string_encode_handles_embedded_nul_and_boundary_lengths(self):
+        morsels = [
+            (
+                ["a\x00bcd", "1234567", "12345678", "12345678901234", "123456789012345"],
+                [1, 1, 1, 1, 1],
+                [1, 1, 1, 1, 1],
+            ),
+            (
+                ["a\x00bcd", "1234567", "x", "12345678901234", "123456789012345"],
+                [1, 0, 1, 1, 1],
+                [1, 1, 1, 1, 1],
+            ),
+        ]
+        result = self.run_string_case(-1, morsels)
+        expected_strings, expected_counts, expected_selection, expected_null_id = self.expected_string_from_morsels(
+            morsels
+        )
+        self.assertEqual(result["selection_history"], expected_selection)
+        self.assertEqual(result["group_count"], len(expected_strings))
+        self.assertEqual(result["null_group_id"], expected_null_id)
+        self.assertEqual(result["dense_string_history"][-1], expected_strings)
+        self.assertEqual(result["exported_strings"], expected_strings)
+        self.assertEqual(result["counts"], expected_counts)
+        self.assertEqual(expected_counts[expected_null_id], 1)
+
+    def test_string_encode_keeps_null_empty_utf8_and_raw_bytes_distinct_in_discovery_order(self):
+        morsels = [
+            (
+                [b"ignored-null-payload", b"", "🙂", b"\x00", b"\xff", "éclair"],
+                [0, 1, 1, 1, 1, 1],
+                [1, 1, 1, 1, 1, 1],
+            ),
+            (
+                [b"", b"\xff", "🙂", b"ignored", b"\x00", "长字符串"],
+                [1, 1, 1, 0, 1, 1],
+                [1, 1, 1, 1, 1, 1],
+            ),
+        ]
+        result = self.run_string_case(-1, morsels)
+        expected_strings, expected_counts, expected_selection, expected_null_id = self.expected_string_from_morsels(morsels)
+        self.assertEqual(result["selection_history"], expected_selection)
+        self.assertEqual(result["exported_strings"], expected_strings)
+        self.assertEqual(result["group_count"], len(expected_strings))
+        self.assertEqual(result["null_group_id"], expected_null_id)
+        self.assertEqual(result["counts"], expected_counts)
+        # NULL owns id 0 and an empty placeholder; the valid empty string owns
+        # the next independently addressable id.
+        self.assertEqual(expected_null_id, 0)
+        self.assertEqual(result["exported_strings"][:2], [b"", b""])
+
+    def test_string_radix_exactness_survives_random_morsel_splits_and_boundary_lengths(self):
+        boundary_values = [b"x" * length for length in (0, 1, 6, 7, 8, 13, 14, 15)]
+        values = boundary_values + [
+            b"\x00" * 7,
+            b"\xff" * 7,
+            b"\xff" * 6 + b"\x00",
+            "🙂emoji".encode("utf-8"),
+            "数据库".encode("utf-8"),
+        ]
+        values += [values[2], values[7], values[9], values[0], values[12]]
+        payload_rng = random.Random(257)
+        random_payloads = [
+            bytes(payload_rng.randrange(256) for _ in range(payload_rng.randrange(0, 41)))
+            for _ in range(48)
+        ]
+        values += random_payloads + random_payloads[::7]
+        validity = [1] * len(values)
+        selector = [1 if index % 5 != 3 else 0 for index in range(len(values))]
+
+        rng = random.Random(20260831)
+        morsels = []
+        start = 0
+        while start < len(values):
+            width = min(rng.randint(1, 4), len(values) - start)
+            morsels.append(
+                (
+                    values[start : start + width],
+                    validity[start : start + width],
+                    selector[start : start + width],
+                )
+            )
+            start += width
+
+        result = self.run_string_case(-1, morsels)
+        single_morsel_result = self.run_string_case(-1, [(values, validity, selector)])
+        expected_strings, _, expected_selection, expected_null_id = self.expected_string_from_morsels(morsels)
+        self.assertEqual(result["selection_history"], expected_selection)
+        self.assertEqual(result["exported_strings"], expected_strings)
+        self.assertEqual(result["group_count"], len(expected_strings))
+        self.assertEqual(result["null_group_id"], expected_null_id)
+        self.assertEqual(single_morsel_result["exported_strings"], result["exported_strings"])
+        self.assertEqual(single_morsel_result["group_count"], result["group_count"])
+        self.assertEqual(single_morsel_result["null_group_id"], result["null_group_id"])
+
+    def test_string_radix_handles_long_shared_prefixes_and_repeated_categories(self):
+        prefix = b"shared-prefix-" + b"q" * 192
+        morsels = [
+            (
+                [prefix + b"A", prefix + b"B", prefix + b"A", prefix, prefix + b"\xff"],
+                [1, 1, 1, 1, 1],
+                [1, 1, 1, 1, 1],
+            ),
+            (
+                [prefix + b"B", prefix + b"\x00", prefix, prefix + b"C", prefix + b"A"],
+                [1, 1, 1, 1, 1],
+                [1, 1, 1, 1, 1],
+            ),
+            (
+                [prefix + b"A"] * 8 + [prefix + b"C"] * 8,
+                [1] * 16,
+                [1] * 16,
+            ),
+        ]
+        result = self.run_string_case(-1, morsels)
+        expected_strings, _, _, expected_null_id = self.expected_string_from_morsels(morsels)
+        self.assertEqual(result["exported_strings"], expected_strings)
+        self.assertEqual(result["group_count"], len(expected_strings))
+        self.assertEqual(result["null_group_id"], expected_null_id)
+
+    def test_string_lsm_exactly_resolves_forced_fingerprint_collisions(self):
+        morsels = [
+            (
+                [b"aaaa", b"bbbb", b"cccc", b"aaaa", b"\x00\x00\x00\x00"],
+                [1, 1, 1, 1, 1],
+                [1, 1, 1, 1, 1],
+            ),
+            (
+                [b"dddd", b"bbbb", b"\xff\xff\xff\xff", b"eeee", b"cccc"],
+                [1, 1, 1, 1, 1],
+                [1, 1, 1, 1, 1],
+            ),
+            (
+                [b"eeee", b"ffff", b"aaaa", b"dddd", b"gggg"],
+                [1, 1, 1, 1, 1],
+                [1, 1, 1, 1, 1],
+            ),
+        ]
+        with mock.patch.dict(os.environ, {"TQEX_TEST_STRING_FINGERPRINT_BITS": "0"}):
+            result = self.run_string_case(-1, morsels)
+        expected_strings, expected_counts, _, expected_null_id = self.expected_string_from_morsels(morsels)
+        self.assertEqual(result["exported_strings"], expected_strings)
+        self.assertEqual(result["counts"], expected_counts)
+        self.assertEqual(result["group_count"], len(expected_strings))
+        self.assertEqual(result["null_group_id"], expected_null_id)
+
+    def test_string_geometric_arena_survives_multiple_offset_and_byte_expansions(self):
+        values = [
+            (f"arena-{index:04d}-" + "x" * (index % 97)).encode("utf-8")
+            for index in range(640)
+        ]
+        morsels = [
+            (values[start : start + 53], [1] * min(53, len(values) - start),
+             [1] * min(53, len(values) - start))
+            for start in range(0, len(values), 53)
+        ]
+        result = self.run_string_case(-1, morsels)
+        expected_strings, expected_counts, _, _ = self.expected_string_from_morsels(morsels)
+        self.assertEqual(result["exported_strings"], expected_strings)
+        self.assertEqual(result["counts"], expected_counts)
+        self.assertEqual(result["group_count"], len(values))
+
+    def test_string_lsm_scales_to_200k_unique_keys_without_historical_resort(self):
+        values = [f"k{index:09d}".encode("ascii") for index in range(200_000)]
+        state = self.create_state(BatchScalarType.STRING, device_index=-1)
+        batches = []
+        started = time.perf_counter()
+        try:
+            for start in range(0, len(values), 50_000):
+                morsel = values[start : start + 50_000]
+                batch = self.create_batch(len(morsel), device_index=-1)
+                key_slot = self.add_string_column(batch, morsel, [1] * len(morsel))
+                self.assertEqual(self.encode(state, batch, key_slot), 1)
+                batches.append(batch)
+            self.assertEqual(
+                self.library.tqex_group_key_active_group_count(state), len(values)
+            )
+            exported, null_group_id = self.export_dense_strings(
+                state,
+                offsets_capacity=len(values) + 1,
+                bytes_capacity=len(values) * 10,
+            )
+            self.assertEqual(null_group_id, -1)
+            self.assertEqual(exported, values)
+            self.assertLess(time.perf_counter() - started, 120.0)
+        finally:
+            for batch in batches:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+    def test_group_key_encode_source_has_no_host_key_fallback(self):
+        source = (PROJECT_ROOT / "native" / "src" / "tqex_group_key_c_api.cpp").read_text(
+            encoding="utf-8"
+        )
+        export_boundary = source.index(
+            'extern "C" int32_t tqex_group_key_state_export_dense_keys'
+        )
+        resident_encode_source = source[:export_boundary]
+        for forbidden in (
+            "std::unordered_map",
+            "TensorToVector1D",
+            "TensorToBytes1D",
+            "LookupOrInsert",
+            ".to(at::kCPU)",
+            "existing_categories",
+            "string_lex_dense_ids",
+        ):
+            self.assertNotIn(forbidden, resident_encode_source)
+        self.assertIn("constexpr int64_t kStringRadix = 257", resident_encode_source)
+        self.assertIn("constexpr int64_t kStringRadixBytes = 7", resident_encode_source)
+        self.assertIn("words = words * kStringRadix + digit", resident_encode_source)
+        self.assertIn("BuildStringFingerprints", resident_encode_source)
+        self.assertIn("ExactCandidateMatches", resident_encode_source)
+        self.assertIn("InsertLookupRun", resident_encode_source)
+        self.assertIn("TQEX_TEST_STRING_FINGERPRINT_BITS", resident_encode_source)
+        arena_source = resident_encode_source[
+            resident_encode_source.index("void AppendDenseStrings") :
+            resident_encode_source.index("at::Tensor EncodeStringsResident")
+        ]
+        self.assertNotIn("at::cat", arena_source)
+        self.assertIn("EnsureStringArenaCapacity", arena_source)
+        selector_start = source.index(
+            'extern "C" int32_t tqex_group_key_state_select_topn_dense_ids'
+        )
+        selector_end = source.index(
+            'extern "C" int32_t tqex_group_key_state_export_dense_strings',
+            selector_start,
+        )
+        selector_source = source[selector_start:selector_end]
+        self.assertEqual(selector_source.count(".to(at::kCPU)"), 1)
+        self.assertIn("selected.to(at::kCPU)", selector_source)
+        self.assertNotIn("numeric_dense_keys.to(at::kCPU)", selector_source)
+
+    def test_encoded_column_survives_selection_reset(self):
+        batch = self.create_batch(4, device_index=-1)
+        try:
+            key_slot = self.add_int64_column(batch, [10, 11, 10, 12], [1, 1, 1, 1])
+            selector_slot = self.add_int32_column(batch, [1, 1, 0, 1])
+            self.apply_selection_from_helper_column(batch, selector_slot)
+            state = self.create_state(BatchScalarType.INT64, device_index=-1)
+            try:
+                encoded_slot = self.encode(state, batch, key_slot)
+                self.reset_selection(batch)
+                count_state = self.create_count_state(3, device_index=-1)
+                try:
+                    self.update_count_state(count_state, batch, encoded_slot)
+                    counts = self.finalize_count_state(count_state, 3)
+                finally:
+                    self.library.tqex_grouped_aggregate_state_destroy(count_state)
+                self.assertEqual(counts, [1, 1, 1])
+            finally:
+                self.library.tqex_group_key_state_destroy(state)
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    def test_null_group_is_stable_across_multiple_batches(self):
+        morsels = [
+            (
+                [-(2**63), 11, 7, -(2**63), 7, 13],
+                [1, 1, 1, 0, 1, 1],
+                [1, 1, 1, 1, 1, 0],
+            ),
+            (
+                [-(2**63), 99, 7, -(2**63), 11, 7],
+                [1, 1, 1, 0, 1, 1],
+                [1, 1, 0, 1, 1, 1],
+            ),
+        ]
+        result = self.run_case(-1, BatchScalarType.INT64, morsels)
+        expected_dense_keys, expected_counts, expected_selection, expected_null_id = self.expected_from_morsels(
+            morsels
+        )
+        self.assertEqual(result["null_group_id"], expected_null_id)
+        self.assertEqual(result["dense_key_history"][-1], expected_dense_keys)
+        self.assertEqual(self.library.tqex_group_key_null_group_id(None), -1)
+
+    def test_cuda_probe_is_reported_when_device_zero_is_available(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA is not available in this environment")
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        self.assertEqual(self.library.tqex_group_key_backend_available(0, error, len(error)), 1)
+        self.assertEqual(self._error_text(error), "")
+        available, error_text = self._backend_available(
+            self.library.tqex_grouped_aggregate_backend_available, 0
+        )
+        self.assertTrue(available, error_text)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_null_two_morsel_encode_export_parity_matches_cpu_expectation(self):
+        morsels = [
+            (
+                [-(2**63), 11, 7, -(2**63), 7, 13],
+                [1, 1, 1, 0, 1, 1],
+                [1, 1, 1, 1, 1, 0],
+            ),
+            (
+                [-(2**63), 99, 7, -(2**63), 11, 7],
+                [1, 1, 1, 0, 1, 1],
+                [1, 1, 0, 1, 1, 1],
+            ),
+        ]
+        cpu_result = self.run_case(-1, BatchScalarType.INT64, morsels)
+        cuda_result = self.run_case(0, BatchScalarType.INT64, morsels)
+        self.assertEqual(cuda_result["dense_key_history"], cpu_result["dense_key_history"])
+        self.assertEqual(cuda_result["selection_history"], cpu_result["selection_history"])
+        self.assertEqual(cuda_result["counts"], cpu_result["counts"])
+        self.assertEqual(cuda_result["group_count"], cpu_result["group_count"])
+        self.assertEqual(cuda_result["null_group_id"], cpu_result["null_group_id"])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_numeric_topn_and_timestamp_carrier_match_cpu(self):
+        def run(device_index):
+            state = self.create_state(BatchScalarType.INT64, device_index=device_index)
+            batch = self.create_batch(6, device_index=device_index)
+            try:
+                timestamp_slot = self.add_int64_column(
+                    batch,
+                    [61_234_567, -1, 180_000_001, 0, 300_000_000, 99],
+                    [1, 1, 1, 0, 1, 0],
+                )
+                truncated_slot = self.append_date_trunc_minute(batch, timestamp_slot)
+                self.encode(state, batch, truncated_slot)
+                selections = []
+                for descending, nulls_first, limit, offset in (
+                    (False, False, 5, 0),
+                    (True, False, 2, 1),
+                    (False, True, 3, 1),
+                ):
+                    status, selected, _, error = self.select_topn_dense_ids(
+                        state,
+                        descending=descending,
+                        nulls_first=nulls_first,
+                        limit=limit,
+                        offset=offset,
+                    )
+                    self.assertEqual(status, 0, error)
+                    selections.append(selected)
+                return self.export_dense_keys(state), selections
+            finally:
+                self.library.tqex_group_key_state_destroy(state)
+                self.library.tqex_batch_destroy(batch)
+
+        self.assertEqual(run(0), run(-1))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_string_parity_matches_cpu_expectation(self):
+        morsels = [
+            (
+                ["", "alpha", "éclair", "prefix-one", "keep"],
+                [1, 1, 1, 1, 1],
+                [1, 0, 1, 1, 1],
+            ),
+            (
+                ["keep", "beta", "", "prefix-one", "长字符串-" + "x" * 12],
+                [1, 1, 0, 1, 1],
+                [1, 1, 1, 0, 1],
+            ),
+            (
+                [b"\xff" * 7, b"\xff" * 6 + b"\x00", b"\x00", b"x" * 6,
+                 b"x" * 7, b"x" * 8, b"x" * 13, b"x" * 14, b"x" * 15],
+                [1] * 9,
+                [1] * 9,
+            ),
+        ]
+        cpu_result = self.run_string_case(-1, morsels)
+        cuda_result = self.run_string_case(0, morsels)
+        self.assertEqual(cuda_result["dense_string_history"], cpu_result["dense_string_history"])
+        self.assertEqual(cuda_result["selection_history"], cpu_result["selection_history"])
+        self.assertEqual(cuda_result["counts"], cpu_result["counts"])
+        self.assertEqual(cuda_result["group_count"], cpu_result["group_count"])
+        self.assertEqual(cuda_result["null_group_id"], cpu_result["null_group_id"])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_forced_fingerprint_collision_matches_cpu_exactly(self):
+        morsels = [
+            ([b"aaaa", b"bbbb", b"aaaa", b"cccc"], [1] * 4, [1] * 4),
+            ([b"dddd", b"bbbb", b"\xff\xff\xff\xff", b"cccc"], [1] * 4, [1] * 4),
+        ]
+        with mock.patch.dict(os.environ, {"TQEX_TEST_STRING_FINGERPRINT_BITS": "0"}):
+            cpu_result = self.run_string_case(-1, morsels)
+            cuda_result = self.run_string_case(0, morsels)
+        self.assertEqual(cuda_result["exported_strings"], cpu_result["exported_strings"])
+        self.assertEqual(cuda_result["counts"], cpu_result["counts"])
+        self.assertEqual(cuda_result["group_count"], cpu_result["group_count"])
+
+
+if __name__ == "__main__":
+    unittest.main()

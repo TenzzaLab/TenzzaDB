@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(_WIN32)
+#define TQEX_STRING_TRANSFORM_C_API __declspec(dllexport)
+#else
+#define TQEX_STRING_TRANSFORM_C_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TQEX_STRING_TRANSFORM_C_API_VERSION 1u
+#define TQEX_STRING_TRANSFORM_C_API_ERROR_CAPACITY 256u
+
+typedef enum tqex_string_transform_kind {
+    // SQL length(VARCHAR): raw UTF-8 byte length minus bytes matching
+    // 0b10xxxxxx. This intentionally preserves the original TQEX semantics
+    // for malformed byte sequences instead of adding Unicode validation.
+    TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH = 1,
+
+    // The single exact ClickBench specialization
+    //   regexp_replace(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1')
+    // No other regular expression or replacement is represented by this ABI.
+    TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN = 2,
+} tqex_string_transform_kind;
+
+typedef struct tqex_string_transform_spec {
+    int32_t kind;
+    int32_t reserved0;
+    int64_t reserved1;
+} tqex_string_transform_spec;
+
+typedef struct tqex_string_transform_state tqex_string_transform_state;
+typedef struct tqex_batch_state tqex_batch_state;
+
+TQEX_STRING_TRANSFORM_C_API uint32_t
+tqex_string_transform_c_api_version(void);
+
+// Returns 1 when the requested LibTorch backend can allocate and execute.
+// device_index=-1 selects CPU; non-negative values select CUDA.
+TQEX_STRING_TRANSFORM_C_API int32_t
+tqex_string_transform_backend_available(int32_t device_index, char *error,
+                                        size_t error_capacity);
+
+// Creates one strictly validated transform. Both reserved fields must be zero.
+TQEX_STRING_TRANSFORM_C_API int32_t
+tqex_string_transform_state_create(
+    const tqex_string_transform_spec *spec, int32_t device_index,
+    tqex_string_transform_state **state, char *error, size_t error_capacity);
+
+// Evaluates a resident VARCHAR slot and appends one resident result slot:
+// INT64 for UTF8_CODEPOINT_LENGTH, VARCHAR for CLICKBENCH_REFERER_DOMAIN.
+// SQL validity is cloned from the input and batch selection is left unchanged.
+// String payloads never cross to the host in this call.
+TQEX_STRING_TRANSFORM_C_API int32_t
+tqex_string_transform_state_evaluate_batch(
+    const tqex_string_transform_state *state, tqex_batch_state *batch,
+    int32_t input_slot, int32_t *output_slot, char *error,
+    size_t error_capacity);
+
+TQEX_STRING_TRANSFORM_C_API void
+tqex_string_transform_state_destroy(tqex_string_transform_state *state);
+
+#ifdef __cplusplus
+}
+#endif

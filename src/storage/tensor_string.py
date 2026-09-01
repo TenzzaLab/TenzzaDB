@@ -19,8 +19,10 @@ import config
 import numpy as np
 import torch
 from src.storage.util import mask2index, index2mask
-import cudf
-import config
+try:
+    import cudf
+except ImportError:
+    cudf = None
 
 
 def get_tensor_occupation(tensor):
@@ -1265,7 +1267,7 @@ def compute_str_encode(column: pd.Series, device='cpu'):
         tuple: Encoded codes and categories
     """
     start = time.time()
-    if torch.cuda.is_available():
+    if torch.cuda.is_available() and cudf is not None:
         print('cudf accelerated:')
         # cuDF implementation
         column_cudf = cudf.from_pandas(column)

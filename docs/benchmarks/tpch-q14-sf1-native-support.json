@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "date": "2026-08-31",
+  "workload": "TPC-H",
+  "query_ids": [14],
+  "scale_factors": [1],
+  "max_cpu_cores": 8,
+  "duckdb_memory_limit": "6GB",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "vram_mib": 24564,
+    "driver": "610.47"
+  },
+  "required_native": true,
+  "semantics": {
+    "join": "resident inner hash join on partkey",
+    "predicate": "PROMO% byte-oriented prefix predicate appended as a resident boolean column",
+    "aggregates": "two exact affine DECIMAL product sums with signed INT128 two-limb results",
+    "post_aggregate": "100 * promo_revenue / total_revenue as DOUBLE",
+    "float_aggregate_fallback": false
+  },
+  "tqex_gpu": {
+    "sf1": "PASS",
+    "rows": 1,
+    "schema": "exact",
+    "native_physical_children": 0,
+    "duckdb_fallbacks": 0
+  },
+  "tqex_hybrid": {
+    "sf1": "PASS",
+    "rows": 1,
+    "schema": "exact",
+    "native_physical_children": 0,
+    "duckdb_fallbacks": 0
+  },
+  "focused_test": {
+    "command": ".venv/bin/python -m pytest -q test_workloads/tpch/test_q14_native_execution.py",
+    "result": "3 passed"
+  },
+  "command_template": ".venv/bin/python -m test_workloads.tpch.verify_tpch --database test_workloads/tpch/tpch-sf1.duckdb --mode {tqex-gpu|tqex-hybrid} --device cuda:0 --require-native --queries 14",
+  "scope_note": "This proves the canonical Q14 vertical slice at the SF1 development gate. Q14 must remain green in the complete 22-query SF1 matrix before promotion to SF10, and this artifact is not a full-workload or >=2x performance result."
+}

@@ -17,6 +17,19 @@ DEFAULT_EXTENSION_PATH = (
     / "tqex_planner"
     / "tqex_planner.duckdb_extension"
 )
+MAX_CPU_THREADS = 8
+
+
+def _validated_cpu_threads(cpu_threads: int) -> str:
+    if (
+        isinstance(cpu_threads, bool)
+        or not isinstance(cpu_threads, int)
+        or not 1 <= cpu_threads <= MAX_CPU_THREADS
+    ):
+        raise ValueError(
+            f"cpu_threads must be between 1 and {MAX_CPU_THREADS}; got {cpu_threads!r}"
+        )
+    return str(cpu_threads)
 
 
 def _quote_ident(name: str) -> str:
@@ -35,6 +48,8 @@ def _duckdb_type(dtype, column_name: str | None = None) -> str:
         return "DOUBLE"
     if dtype == DataType.date:
         return "DATE"
+    if dtype == DataType.timestamp:
+        return "TIMESTAMP"
     return "VARCHAR"
 
 
@@ -50,12 +65,19 @@ def _register_context_schema(con, context) -> None:
 
 class TqexPlannerSession:
     def __init__(self, extension_path: str | Path = DEFAULT_EXTENSION_PATH,
-                 enable_optimizer: bool = False, context=None):
+                 enable_optimizer: bool = False, context=None,
+                 cpu_threads: int = MAX_CPU_THREADS):
         self.extension_path = Path(extension_path)
         self.enable_optimizer = enable_optimizer
 
         connect_load_start = time.perf_counter()
-        self.con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+        self.con = duckdb.connect(
+            config={
+                "allow_unsigned_extensions": "true",
+                "threads": _validated_cpu_threads(cpu_threads),
+                "memory_limit": "6GB",
+            }
+        )
         self.con.execute(f"LOAD '{self.extension_path}'")
         self.connect_load_time = time.perf_counter() - connect_load_start
 
@@ -101,15 +123,25 @@ class TqexPlannerSession:
 
 
 def get_tqex_plan_json(sql: str, extension_path: str | Path = DEFAULT_EXTENSION_PATH,
-                       enable_optimizer: bool = False, context=None) -> str:
-    plan_json, _ = get_tqex_plan_json_with_profile(sql, extension_path, enable_optimizer, context)
+                       enable_optimizer: bool = False, context=None,
+                       cpu_threads: int = MAX_CPU_THREADS) -> str:
+    plan_json, _ = get_tqex_plan_json_with_profile(
+        sql, extension_path, enable_optimizer, context, cpu_threads
+    )
     return plan_json
 
 
 def get_tqex_plan_json_with_profile(sql: str, extension_path: str | Path = DEFAULT_EXTENSION_PATH,
-                                    enable_optimizer: bool = False, context=None) -> tuple[str, dict]:
+                                    enable_optimizer: bool = False, context=None,
+                                    cpu_threads: int = MAX_CPU_THREADS) -> tuple[str, dict]:
     connect_load_start = time.perf_counter()
-    con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
+    con = duckdb.connect(
+        config={
+            "allow_unsigned_extensions": "true",
+            "threads": _validated_cpu_threads(cpu_threads),
+            "memory_limit": "6GB",
+        }
+    )
     con.execute(f"LOAD '{Path(extension_path)}'")
     connect_load_time = time.perf_counter() - connect_load_start
 
@@ -141,13 +173,19 @@ def get_tqex_plan_json_with_profile(sql: str, extension_path: str | Path = DEFAU
 
 
 def get_tqex_plan(sql: str, extension_path: str | Path = DEFAULT_EXTENSION_PATH,
-                  enable_optimizer: bool = False, context=None) -> dict:
-    return json.loads(get_tqex_plan_json(sql, extension_path, enable_optimizer, context))
+                  enable_optimizer: bool = False, context=None,
+                  cpu_threads: int = MAX_CPU_THREADS) -> dict:
+    return json.loads(
+        get_tqex_plan_json(sql, extension_path, enable_optimizer, context, cpu_threads)
+    )
 
 
 def get_tqex_plan_with_profile(sql: str, extension_path: str | Path = DEFAULT_EXTENSION_PATH,
-                               enable_optimizer: bool = False, context=None) -> tuple[dict, dict]:
-    plan_json, profile = get_tqex_plan_json_with_profile(sql, extension_path, enable_optimizer, context)
+                               enable_optimizer: bool = False, context=None,
+                               cpu_threads: int = MAX_CPU_THREADS) -> tuple[dict, dict]:
+    plan_json, profile = get_tqex_plan_json_with_profile(
+        sql, extension_path, enable_optimizer, context, cpu_threads
+    )
     json_start = time.perf_counter()
     plan = json.loads(plan_json)
     json_time = time.perf_counter() - json_start

@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "date": "2026-08-30",
+  "workload": "TPC-H",
+  "scale_factor": 0.01,
+  "query_ids": [6],
+  "benchmark_role": "development_adapter_smoke_only",
+  "final_acceptance": false,
+  "max_cpu_cores": 8,
+  "timing_scope": "sql_to_python_tuple_rows_with_prepare_residency_execute_and_materialization_excluding_storage_and_connection_construction",
+  "baseline": {
+    "engine": "legacy Python TQEX",
+    "device": "cpu",
+    "seconds": 0.152231
+  },
+  "native": {
+    "engine": "C++ LibTorch/ATen",
+    "mode": "tqex-hybrid",
+    "device": "cpu",
+    "seconds": 0.005725,
+    "selected_engine": "tqex",
+    "native_physical_children": 0,
+    "duckdb_fallbacks": 0
+  },
+  "speedup_vs_legacy_python": 26.591,
+  "oracle_status": "PASS",
+  "scope_note": "This proves the canonical TPC-H legacy adapter and symmetric timing path on SF0.01. Final >=2x acceptance is only at SF10 in both TQEX modes."
+}

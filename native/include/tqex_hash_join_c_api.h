@@ -1,0 +1,168 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(_WIN32)
+#define TQEX_HASH_JOIN_C_API __declspec(dllexport)
+#else
+#define TQEX_HASH_JOIN_C_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TQEX_HASH_JOIN_C_API_VERSION 5u
+#define TQEX_HASH_JOIN_C_API_ERROR_CAPACITY 256u
+
+typedef struct tqex_batch_state tqex_batch_state;
+typedef struct tqex_hash_join_state tqex_hash_join_state;
+
+typedef enum tqex_hash_join_scalar_type {
+    TQEX_HASH_JOIN_SCALAR_INT32 = 1,
+    TQEX_HASH_JOIN_SCALAR_INT64 = 2,
+    TQEX_HASH_JOIN_SCALAR_FLOAT32 = 3,
+    TQEX_HASH_JOIN_SCALAR_FLOAT64 = 4,
+} tqex_hash_join_scalar_type;
+
+typedef enum tqex_hash_join_kind {
+    TQEX_HASH_JOIN_KIND_INNER = 1,
+    TQEX_HASH_JOIN_KIND_LEFT = 2,
+    TQEX_HASH_JOIN_KIND_SEMI = 3,
+    TQEX_HASH_JOIN_KIND_ANTI = 4,
+} tqex_hash_join_kind;
+
+typedef struct tqex_hash_join_key_spec {
+    int32_t scalar_type;
+    const void *values;
+    const uint8_t *validity;
+} tqex_hash_join_key_spec;
+
+typedef struct tqex_hash_join_result {
+    int32_t status;
+    int32_t join_kind;
+    int64_t output_count;
+    int64_t matched_build_count;
+    int64_t unmatched_build_count;
+    int64_t marker_count;
+    char error[TQEX_HASH_JOIN_C_API_ERROR_CAPACITY];
+} tqex_hash_join_result;
+
+TQEX_HASH_JOIN_C_API uint32_t tqex_hash_join_c_api_version(void);
+
+// Returns 1 when the requested backend can allocate and execute, otherwise 0.
+// device_index=-1 selects CPU; non-negative values select a CUDA device.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_backend_available(int32_t device_index, char *error,
+                                                              size_t error_capacity);
+
+// Computes a stable hash join over fixed-width numeric keys.
+// The implementation partitions by the combined row hash and only compares
+// rows that fall into the same hash bucket, with exact key comparison guarding
+// against hash collisions.
+//
+// INNER and LEFT write row-index pairs into build_row_indices/probe_row_indices.
+// LEFT emits probe_row_indices=-1 for build rows with no match.
+// SEMI and ANTI write the selected build row indices into build_row_indices and optionally
+// write build-side match markers when match_markers is supplied.
+//
+// Keys are compared in the order provided. Build and probe key counts must match and be > 0.
+// Validity masks use non-zero for valid; null rows never match.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_execute(
+    const tqex_hash_join_key_spec *build_keys, int64_t build_key_count, int64_t build_row_count,
+    const tqex_hash_join_key_spec *probe_keys, int64_t probe_key_count, int64_t probe_row_count,
+    int32_t join_kind, int32_t device_index, int64_t *build_row_indices,
+    int64_t build_row_indices_capacity, int64_t *probe_row_indices, int64_t probe_row_indices_capacity,
+    uint8_t *match_markers, int64_t match_markers_capacity, tqex_hash_join_result *result,
+    char *error, size_t error_capacity);
+
+// Resident variant that reads key columns from build/probe NativeBatch objects.
+// key_slots map join keys to resident batch column slots. Only rows selected by
+// each batch's ATen selection participate in matching. Host row-index outputs
+// are still copied at the boundary.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_execute_batch(
+    const tqex_batch_state *build_batch, const int32_t *build_key_slots, int64_t build_key_count,
+    const tqex_batch_state *probe_batch, const int32_t *probe_key_slots, int64_t probe_key_count,
+    int32_t join_kind, int64_t *build_row_indices, int64_t build_row_indices_capacity,
+    int64_t *probe_row_indices, int64_t probe_row_indices_capacity, uint8_t *match_markers,
+    int64_t match_markers_capacity, tqex_hash_join_result *result, char *error,
+    size_t error_capacity);
+
+// Resident inner-join projection over build/probe NativeBatch objects. The
+// output batch contains the requested build payload columns followed by the
+// requested probe payload columns, with one row per exact match.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_execute_batch_project(
+    const tqex_batch_state *build_batch, const int32_t *build_key_slots, int64_t build_key_count,
+    const int32_t *build_payload_slots, int64_t build_payload_count,
+    const tqex_batch_state *probe_batch, const int32_t *probe_key_slots, int64_t probe_key_count,
+    const int32_t *probe_payload_slots, int64_t probe_payload_count,
+    tqex_batch_state **result_batch, tqex_hash_join_result *result, char *error,
+    size_t error_capacity);
+
+// Creates a bounded persistent build-side hash index for streaming joins.
+// The build side is the logical right input when probe_is_left=1, which is
+// required by LEFT, SEMI, and ANTI so that large logical-left/fact morsels can
+// be probed and consumed independently. INNER currently accepts either
+// orientation, while every result remains deterministic and probe-major.
+// Stateful keys are deliberately restricted to 1..8 INT32/INT64 components.
+// Creation and execution may lower the process-global ATen thread pools to the
+// configured TQEX_MAX_CPU_THREADS cap (never above 8) but never raise a lower
+// caller setting.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_create(
+    const int32_t *key_scalar_types, int64_t key_count, int32_t join_kind,
+    int32_t probe_is_left, int64_t initial_build_capacity,
+    int64_t max_build_rows, int32_t device_index,
+    tqex_hash_join_state **state, char *error, size_t error_capacity);
+
+// Appends the selected build rows to geometrically grown resident arenas and
+// inserts one exact-key hash run into a binary-carry index. Payload slots are
+// fixed by the first update and must have the same schema on later morsels.
+// The call copies no key or run metadata back to the host.
+// A failure after resident mutation permanently poisons the state so a partial
+// index can never be finalized or probed.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_build_update_batch(
+    tqex_hash_join_state *state, const tqex_batch_state *build_batch,
+    const int32_t *build_key_slots, int64_t build_key_count,
+    const int32_t *build_payload_slots, int64_t build_payload_count,
+    char *error, size_t error_capacity);
+
+// Freezes the build-side arenas and lookup runs. At least one update is
+// required to establish the payload schema; a zero-row update is sufficient
+// for an empty build. Calling this function more than once is idempotent;
+// build updates are rejected after the first call.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_finalize_build(
+    tqex_hash_join_state *state, char *error, size_t error_capacity);
+
+// Probes one selected resident morsel and immediately returns a resident
+// result batch; the state never retains probe keys or payloads. Output order is
+// probe row order, then append-order build row id for duplicates. With
+// include_row_ids=0 (the normal SQL path), columns are requested probe payloads
+// followed by persisted build payloads; SEMI/ANTI omit build payloads. With
+// include_row_ids=1, two INT64 carriers are prepended: probe row id then build
+// append-order row id. probe_row_id_slot=-1 means batch-local probe position;
+// otherwise the slot must be INT32/INT64 and is widened exactly. LEFT-unmatched
+// and every SEMI/ANTI build row-id carrier are invalid, as are build payloads
+// for LEFT-unmatched rows.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_probe_batch_project(
+    const tqex_hash_join_state *state, const tqex_batch_state *probe_batch,
+    const int32_t *probe_key_slots, int64_t probe_key_count,
+    const int32_t *probe_payload_slots, int64_t probe_payload_count,
+    int32_t include_row_ids, int32_t probe_row_id_slot,
+    tqex_batch_state **result_batch, tqex_hash_join_result *result,
+    char *error, size_t error_capacity);
+
+// Read-only host metadata. These functions never inspect resident key data and
+// return -1 for a null state.
+TQEX_HASH_JOIN_C_API int64_t tqex_hash_join_state_build_row_count(
+    const tqex_hash_join_state *state);
+TQEX_HASH_JOIN_C_API int64_t tqex_hash_join_state_allocated_build_capacity(
+    const tqex_hash_join_state *state);
+TQEX_HASH_JOIN_C_API int64_t tqex_hash_join_state_index_run_count(
+    const tqex_hash_join_state *state);
+
+TQEX_HASH_JOIN_C_API void tqex_hash_join_state_destroy(
+    tqex_hash_join_state *state);
+
+#ifdef __cplusplus
+}
+#endif

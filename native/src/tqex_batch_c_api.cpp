@@ -1,0 +1,350 @@
+#include "tqex_batch_c_api.h"
+#include "tqex_batch_internal.hpp"
+
+#include <ATen/ATen.h>
+#include <ATen/Parallel.h>
+
+#include <algorithm>
+#include <cstring>
+#include <cstdlib>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+constexpr int32_t kMaxCpuThreads = 8;
+
+int32_t ConfiguredCpuThreadCap() {
+    const auto configured = std::getenv("TQEX_MAX_CPU_THREADS");
+    if (!configured || !configured[0]) {
+        return kMaxCpuThreads;
+    }
+    char *end = nullptr;
+    const auto parsed = std::strtol(configured, &end, 10);
+    if (!end || *end != '\0' || parsed < 1) {
+        return kMaxCpuThreads;
+    }
+    return static_cast<int32_t>(std::min<long>(parsed, kMaxCpuThreads));
+}
+
+void EnsureCpuThreadCap() {
+    const auto configured = ConfiguredCpuThreadCap();
+    if (at::get_num_threads() != configured) {
+        at::set_num_threads(configured);
+    }
+    static std::once_flag interop_cap_once;
+    std::call_once(interop_cap_once, []() {
+        if (at::get_num_interop_threads() > kMaxCpuThreads) {
+            at::set_num_interop_threads(kMaxCpuThreads);
+        }
+    });
+    if (at::get_num_interop_threads() > kMaxCpuThreads) {
+        throw std::runtime_error("ATen inter-op thread pool exceeds the 8-thread TQEX cap");
+    }
+}
+
+void CopyError(char *destination, size_t capacity, const std::string &message) {
+    if (!destination || capacity == 0) {
+        return;
+    }
+    const auto copy_size = std::min(capacity - 1, message.size());
+    std::memcpy(destination, message.data(), copy_size);
+    destination[copy_size] = '\0';
+}
+
+at::Device ResolveDevice(int32_t device_index) {
+    if (device_index == -1) {
+        return at::Device(at::kCPU);
+    }
+    if (device_index < -1) {
+        throw std::invalid_argument("device index must be -1 for CPU or non-negative for CUDA");
+    }
+    return at::Device(at::kCUDA, device_index);
+}
+
+at::ScalarType ResolveScalarType(int32_t scalar_type) {
+    switch (scalar_type) {
+    case TQEX_BATCH_SCALAR_INT32:
+        return at::kInt;
+    case TQEX_BATCH_SCALAR_INT64:
+        return at::kLong;
+    case TQEX_BATCH_SCALAR_FLOAT32:
+        return at::kFloat;
+    case TQEX_BATCH_SCALAR_FLOAT64:
+        return at::kDouble;
+    case TQEX_BATCH_SCALAR_BOOL:
+        return at::kBool;
+    default:
+        throw std::invalid_argument("unsupported batch scalar type");
+    }
+}
+
+std::string ExceptionMessage(const std::exception &exception) {
+    return exception.what() ? std::string(exception.what()) : std::string("unknown native exception");
+}
+
+} // namespace
+
+extern "C" uint32_t tqex_batch_c_api_version(void) {
+    return TQEX_BATCH_C_API_VERSION;
+}
+
+extern "C" int32_t tqex_batch_create(int64_t row_count, int32_t device_index,
+                                      tqex_batch_state **state, char *error,
+                                      size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (!state) {
+        CopyError(error, error_capacity, "batch state output must not be null");
+        return 1;
+    }
+    *state = nullptr;
+    try {
+        EnsureCpuThreadCap();
+        if (row_count < 0) {
+            throw std::invalid_argument("batch row count must be non-negative");
+        }
+        auto created = std::unique_ptr<tqex_batch_state>(
+            new tqex_batch_state(row_count, device_index, ResolveDevice(device_index)));
+        created->selection = at::ones(
+            {row_count}, at::TensorOptions().dtype(at::kBool).device(created->device));
+        *state = created.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown native batch creation error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_batch_add_column(tqex_batch_state *state, const void *data,
+                                          int32_t scalar_type, const uint8_t *validity,
+                                          int32_t *slot, char *error,
+                                          size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (slot) {
+        *slot = -1;
+    }
+    try {
+        if (!state) {
+            throw std::invalid_argument("batch state must not be null");
+        }
+        if (!slot) {
+            throw std::invalid_argument("batch slot output must not be null");
+        }
+        if (state->row_count > 0 && !data) {
+            throw std::invalid_argument("batch column data must not be null for a non-empty batch");
+        }
+        const auto aten_type = ResolveScalarType(scalar_type);
+        at::Tensor resident_values;
+        if (state->row_count == 0) {
+            resident_values = at::empty(
+                {0}, at::TensorOptions().dtype(aten_type).device(state->device));
+        } else {
+            auto cpu_values = at::from_blob(const_cast<void *>(data), {state->row_count},
+                                            at::TensorOptions().dtype(aten_type).device(at::kCPU));
+            resident_values = state->device.is_cpu() ? cpu_values.clone() : cpu_values.to(state->device);
+        }
+
+        at::Tensor resident_validity;
+        if (state->row_count == 0) {
+            resident_validity = at::empty(
+                {0}, at::TensorOptions().dtype(at::kBool).device(state->device));
+        } else if (validity) {
+            auto cpu_validity = at::from_blob(
+                const_cast<uint8_t *>(validity), {state->row_count},
+                at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+            resident_validity = state->device.is_cpu()
+                                    ? cpu_validity.to(at::kBool).clone()
+                                    : cpu_validity.to(state->device).to(at::kBool);
+        } else {
+            resident_validity = at::ones(
+                {state->row_count}, at::TensorOptions().dtype(at::kBool).device(state->device));
+        }
+
+        TqexBatchColumn column;
+        column.scalar_type = scalar_type;
+        column.values = std::move(resident_values);
+        column.validity = std::move(resident_validity);
+        if (state->columns.size() >= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            throw std::overflow_error("batch column count exceeds int32 range");
+        }
+        *slot = static_cast<int32_t>(state->columns.size());
+        state->columns.push_back(std::move(column));
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown native batch column error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_batch_add_string_column(
+    tqex_batch_state *state, const int64_t *offsets, const uint8_t *bytes,
+    int64_t byte_length, const uint8_t *validity, const int32_t *dictionary_codes,
+    int32_t *slot, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (slot) {
+        *slot = -1;
+    }
+    try {
+        if (!state || !slot) {
+            throw std::invalid_argument("batch state and string slot output must not be null");
+        }
+        if (!offsets) {
+            throw std::invalid_argument("string offsets must not be null");
+        }
+        if (byte_length < 0 || (byte_length > 0 && !bytes)) {
+            throw std::invalid_argument("string byte buffer is invalid");
+        }
+        auto cpu_offsets = at::from_blob(
+            const_cast<int64_t *>(offsets), {state->row_count + 1},
+            at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+        if (cpu_offsets[0].item<int64_t>() != 0 ||
+            cpu_offsets[state->row_count].item<int64_t>() != byte_length) {
+            throw std::invalid_argument("string offsets do not span the byte buffer");
+        }
+        if (state->row_count > 0 &&
+            !cpu_offsets.narrow(0, 0, state->row_count)
+                 .le(cpu_offsets.narrow(0, 1, state->row_count))
+                 .all()
+                 .item<bool>()) {
+            throw std::invalid_argument("string offsets must be nondecreasing");
+        }
+        at::Tensor resident_bytes;
+        if (byte_length == 0) {
+            resident_bytes = at::empty(
+                {0}, at::TensorOptions().dtype(at::kByte).device(state->device));
+        } else {
+            auto cpu_bytes = at::from_blob(
+                const_cast<uint8_t *>(bytes), {byte_length},
+                at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+            resident_bytes = state->device.is_cpu() ? cpu_bytes.clone() : cpu_bytes.to(state->device);
+        }
+        auto resident_offsets = state->device.is_cpu() ? cpu_offsets.clone()
+                                                       : cpu_offsets.to(state->device);
+        at::Tensor resident_validity;
+        if (state->row_count == 0) {
+            resident_validity = at::empty(
+                {0}, at::TensorOptions().dtype(at::kBool).device(state->device));
+        } else if (validity) {
+            auto cpu_validity = at::from_blob(
+                const_cast<uint8_t *>(validity), {state->row_count},
+                at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+            resident_validity = state->device.is_cpu()
+                                    ? cpu_validity.to(at::kBool).clone()
+                                    : cpu_validity.to(state->device).to(at::kBool);
+        } else {
+            resident_validity = at::ones(
+                {state->row_count}, at::TensorOptions().dtype(at::kBool).device(state->device));
+        }
+        at::Tensor resident_codes;
+        if (dictionary_codes) {
+            auto cpu_codes = at::from_blob(
+                const_cast<int32_t *>(dictionary_codes), {state->row_count},
+                at::TensorOptions().dtype(at::kInt).device(at::kCPU));
+            resident_codes = state->device.is_cpu() ? cpu_codes.clone() : cpu_codes.to(state->device);
+        }
+        TqexBatchColumn column;
+        column.scalar_type = TQEX_BATCH_SCALAR_STRING;
+        column.validity = std::move(resident_validity);
+        column.offsets = std::move(resident_offsets);
+        column.bytes = std::move(resident_bytes);
+        column.dictionary_codes = std::move(resident_codes);
+        if (state->columns.size() >= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            throw std::overflow_error("batch column count exceeds int32 range");
+        }
+        *slot = static_cast<int32_t>(state->columns.size());
+        state->columns.push_back(std::move(column));
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown native string batch error");
+        return 1;
+    }
+}
+
+extern "C" int64_t tqex_batch_row_count(const tqex_batch_state *state) {
+    return state ? state->row_count : -1;
+}
+
+extern "C" int32_t tqex_batch_column_count(const tqex_batch_state *state) {
+    if (!state || state->columns.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        return -1;
+    }
+    return static_cast<int32_t>(state->columns.size());
+}
+
+extern "C" int32_t tqex_batch_device_index(const tqex_batch_state *state) {
+    return state ? state->device_index : -2;
+}
+
+extern "C" int32_t tqex_batch_export_selection(
+    const tqex_batch_state *state, int64_t *row_indices, int64_t row_indices_capacity,
+    int64_t *row_indices_count, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (row_indices_count) {
+        *row_indices_count = 0;
+    }
+    try {
+        if (!state || !row_indices_count || row_indices_capacity < 0) {
+            throw std::invalid_argument("selection export arguments are invalid");
+        }
+        auto selected = state->selection.nonzero().reshape({-1});
+        const auto count = selected.numel();
+        if (count > row_indices_capacity || (count > 0 && !row_indices)) {
+            throw std::invalid_argument("selection output buffer is too small");
+        }
+        if (count > 0) {
+            auto cpu_selected = selected.to(at::kCPU).contiguous();
+            std::memcpy(row_indices, cpu_selected.data_ptr<int64_t>(),
+                        static_cast<size_t>(count) * sizeof(int64_t));
+        }
+        *row_indices_count = count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown selection export error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_batch_reset_selection(tqex_batch_state *state, char *error,
+                                              size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    try {
+        if (!state) {
+            throw std::invalid_argument("batch state must not be null");
+        }
+        if (!state->selection.defined() || state->selection.scalar_type() != at::kBool ||
+            state->selection.device() != state->device ||
+            state->selection.numel() != state->row_count) {
+            state->selection = at::ones(
+                {state->row_count}, at::TensorOptions().dtype(at::kBool).device(state->device));
+        } else {
+            state->selection.fill_(true);
+        }
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown selection reset error");
+        return 1;
+    }
+}
+
+extern "C" void tqex_batch_destroy(tqex_batch_state *state) {
+    delete state;
+}

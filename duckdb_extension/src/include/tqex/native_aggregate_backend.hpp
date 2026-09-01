@@ -1,0 +1,909 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "duckdb/common/common.hpp"
+#include "tqex_aggregate_c_api.h"
+#include "tqex_batch_c_api.h"
+#include "tqex_grouped_aggregate_c_api.h"
+#include "tqex_grouped_string_min_c_api.h"
+#include "tqex_group_key_c_api.h"
+#include "tqex_composite_group_key_c_api.h"
+#include "tqex_filter_c_api.h"
+#include "tqex_fused_expression_c_api.h"
+#include "tqex_expression_c_api.h"
+#include "tqex_decimal_c_api.h"
+#include "tqex_linear_aggregate_c_api.h"
+#include "tqex_hash_join_c_api.h"
+#include "tqex_sort_c_api.h"
+#include "tqex_string_c_api.h"
+#include "tqex_string_distinct_c_api.h"
+#include "tqex_string_case_c_api.h"
+#include "tqex_string_transform_c_api.h"
+
+namespace duckdb {
+namespace tqex {
+
+class NativeAggregateBackend;
+class NativeExpressionProgram;
+class NativeFusedExpressionProgram;
+class NativeGroupedAggregateProgram;
+class NativeGroupedStringMinProgram;
+class NativeGroupKeyProgram;
+class NativeCompositeGroupKeyProgram;
+class NativeDecimalAffineProductSumProgram;
+class NativeDecimalProductSumProgram;
+class NativeLinearAggregateProgram;
+class NativeStringProgram;
+class NativeStringDistinctProgram;
+class NativeStringCaseProgram;
+class NativeStringTransformProgram;
+
+struct NativeAggregateBackendRequirements {
+    bool standard_aggregate = false;
+    bool grouped_aggregate = false;
+    bool grouped_string_min = false;
+    bool group_key = false;
+    bool string_group_key = false;
+    bool composite_group_key = false;
+    bool linear_aggregate = false;
+    bool decimal_product_sum = false;
+    bool decimal_affine_product_sum = false;
+    bool filter = false;
+    bool expression = false;
+    bool string_filter = false;
+    bool string_append_bool = false;
+    bool string_distinct = false;
+    bool string_case = false;
+    bool string_transform = false;
+    bool hash_join_batch_project = false;
+    bool sort = false;
+    bool batch_selection_export = false;
+};
+
+struct NativeDenseStringKeys {
+    // Packed strings in dense-id order. SQL NULL occupies an empty byte range and is
+    // distinguished from an empty VARCHAR by null_group_id.
+    vector<int64_t> offsets {0};
+    vector<uint8_t> bytes;
+    int64_t null_group_id = -1;
+};
+
+struct NativeDenseCompositeComponent {
+    int32_t scalar_type = 0;
+    // Selected exports preserve the caller's dense-id order here.
+    vector<int64_t> dense_ids;
+    // Numeric components populate values + validity. VARCHAR components
+    // populate offsets + bytes + validity, with offsets starting at zero.
+    vector<int64_t> values;
+    vector<int64_t> offsets {0};
+    vector<uint8_t> bytes;
+    vector<uint8_t> validity;
+};
+
+struct NativeSelectedGroupedStrings {
+    // Preserves the caller's selected dense group-id order exactly.
+    vector<int64_t> group_ids;
+    vector<int64_t> offsets {0};
+    vector<uint8_t> bytes;
+    vector<uint8_t> validity;
+};
+
+class NativeFilterProgram {
+public:
+    ~NativeFilterProgram();
+    NativeFilterProgram(const NativeFilterProgram &) = delete;
+    NativeFilterProgram &operator=(const NativeFilterProgram &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeFilterProgram(void (*destroy_p)(tqex_filter_state *),
+                        tqex_filter_state *state_p);
+
+    void (*destroy)(tqex_filter_state *);
+    tqex_filter_state *state;
+};
+
+class NativeExpressionProgram {
+public:
+    ~NativeExpressionProgram();
+    NativeExpressionProgram(const NativeExpressionProgram &) = delete;
+    NativeExpressionProgram &operator=(const NativeExpressionProgram &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeExpressionProgram(void (*destroy_p)(tqex_expression_program *),
+                            tqex_expression_program *program_p);
+
+    void (*destroy)(tqex_expression_program *);
+    tqex_expression_program *program;
+};
+
+class NativeFusedExpressionProgram {
+public:
+    ~NativeFusedExpressionProgram();
+    NativeFusedExpressionProgram(const NativeFusedExpressionProgram &) = delete;
+    NativeFusedExpressionProgram &operator=(const NativeFusedExpressionProgram &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeFusedExpressionProgram(void (*destroy_p)(tqex_fused_expression_program *),
+                                 tqex_fused_expression_program *program_p);
+
+    void (*destroy)(tqex_fused_expression_program *);
+    tqex_fused_expression_program *program;
+};
+
+class NativeGroupedAggregateProgram {
+public:
+    ~NativeGroupedAggregateProgram();
+    NativeGroupedAggregateProgram(const NativeGroupedAggregateProgram &) = delete;
+    NativeGroupedAggregateProgram &operator=(const NativeGroupedAggregateProgram &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeGroupedAggregateProgram(void (*destroy_p)(tqex_grouped_aggregate_state *),
+                                  tqex_grouped_aggregate_state *state_p,
+                                  int64_t spec_count_p,
+                                  vector<tqex_grouped_aggregate_spec> specs_p,
+                                  int64_t max_group_count_p,
+                                  int64_t active_group_count_p,
+                                  int64_t allocated_group_capacity_p);
+
+    void (*destroy)(tqex_grouped_aggregate_state *);
+    tqex_grouped_aggregate_state *state;
+    int64_t spec_count;
+    vector<tqex_grouped_aggregate_spec> specs;
+    int64_t max_group_count;
+    int64_t active_group_count;
+    int64_t allocated_group_capacity;
+};
+
+class NativeGroupedStringMinProgram {
+public:
+    ~NativeGroupedStringMinProgram();
+    NativeGroupedStringMinProgram(const NativeGroupedStringMinProgram &) = delete;
+    NativeGroupedStringMinProgram &operator=(const NativeGroupedStringMinProgram &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeGroupedStringMinProgram(
+        void (*destroy_p)(tqex_grouped_string_min_state *),
+        tqex_grouped_string_min_state *state_p, int64_t max_group_count_p);
+
+    void (*destroy)(tqex_grouped_string_min_state *);
+    tqex_grouped_string_min_state *state;
+    int64_t max_group_count;
+    int64_t active_group_count = 0;
+};
+
+class NativeGroupKeyProgram {
+public:
+    ~NativeGroupKeyProgram();
+    NativeGroupKeyProgram(const NativeGroupKeyProgram &) = delete;
+    NativeGroupKeyProgram &operator=(const NativeGroupKeyProgram &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeGroupKeyProgram(void (*destroy_p)(tqex_group_key_state *),
+                          tqex_group_key_state *state_p);
+
+    void (*destroy)(tqex_group_key_state *);
+    tqex_group_key_state *state;
+};
+
+class NativeCompositeGroupKeyProgram {
+public:
+    ~NativeCompositeGroupKeyProgram();
+    NativeCompositeGroupKeyProgram(const NativeCompositeGroupKeyProgram &) = delete;
+    NativeCompositeGroupKeyProgram &operator=(const NativeCompositeGroupKeyProgram &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeCompositeGroupKeyProgram(void (*destroy_p)(tqex_composite_group_key_state *),
+                                   tqex_composite_group_key_state *state_p,
+                                   vector<int32_t> scalar_types_p);
+
+    void (*destroy)(tqex_composite_group_key_state *);
+    tqex_composite_group_key_state *state;
+    vector<int32_t> scalar_types;
+};
+
+class NativeDecimalProductSumProgram {
+public:
+    ~NativeDecimalProductSumProgram();
+    NativeDecimalProductSumProgram(const NativeDecimalProductSumProgram &) = delete;
+    NativeDecimalProductSumProgram &operator=(const NativeDecimalProductSumProgram &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeDecimalProductSumProgram(void (*destroy_p)(tqex_decimal_product_sum_state *),
+                                   tqex_decimal_product_sum_state *state_p);
+
+    void (*destroy)(tqex_decimal_product_sum_state *);
+    tqex_decimal_product_sum_state *state;
+};
+
+class NativeDecimalAffineProductSumProgram {
+public:
+    ~NativeDecimalAffineProductSumProgram();
+    NativeDecimalAffineProductSumProgram(const NativeDecimalAffineProductSumProgram &) = delete;
+    NativeDecimalAffineProductSumProgram &operator=(const NativeDecimalAffineProductSumProgram &) =
+        delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeDecimalAffineProductSumProgram(
+        void (*destroy_p)(tqex_decimal_affine_product_sum_state *),
+        tqex_decimal_affine_product_sum_state *state_p);
+
+    void (*destroy)(tqex_decimal_affine_product_sum_state *);
+    tqex_decimal_affine_product_sum_state *state;
+};
+
+class NativeLinearAggregateProgram {
+public:
+    ~NativeLinearAggregateProgram();
+    NativeLinearAggregateProgram(const NativeLinearAggregateProgram &) = delete;
+    NativeLinearAggregateProgram &operator=(const NativeLinearAggregateProgram &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeLinearAggregateProgram(void (*destroy_p)(tqex_linear_aggregate_state *),
+                                 tqex_linear_aggregate_state *state_p);
+
+    void (*destroy)(tqex_linear_aggregate_state *);
+    tqex_linear_aggregate_state *state;
+};
+
+class NativeStringProgram {
+public:
+    ~NativeStringProgram();
+    NativeStringProgram(const NativeStringProgram &) = delete;
+    NativeStringProgram &operator=(const NativeStringProgram &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeStringProgram(void (*destroy_p)(tqex_string_state *), tqex_string_state *state_p);
+    void (*destroy)(tqex_string_state *);
+    tqex_string_state *state;
+};
+
+class NativeStringTransformProgram {
+public:
+    ~NativeStringTransformProgram();
+    NativeStringTransformProgram(const NativeStringTransformProgram &) = delete;
+    NativeStringTransformProgram &operator=(const NativeStringTransformProgram &) = delete;
+
+    int32_t Kind() const;
+    int32_t OutputScalarType() const;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeStringTransformProgram(
+        void (*destroy_p)(tqex_string_transform_state *),
+        tqex_string_transform_state *state_p, int32_t kind_p,
+        int32_t output_scalar_type_p, int32_t device_index_p);
+
+    void (*destroy)(tqex_string_transform_state *);
+    tqex_string_transform_state *state;
+    int32_t kind;
+    int32_t output_scalar_type;
+    int32_t device_index;
+};
+
+class NativeStringCaseProgram {
+public:
+    ~NativeStringCaseProgram();
+    NativeStringCaseProgram(const NativeStringCaseProgram &) = delete;
+    NativeStringCaseProgram &operator=(const NativeStringCaseProgram &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeStringCaseProgram(void (*destroy_p)(tqex_string_case_state *),
+                            tqex_string_case_state *state_p,
+                            int32_t device_index_p);
+
+    void (*destroy)(tqex_string_case_state *);
+    tqex_string_case_state *state;
+    int32_t device_index;
+};
+
+class NativeStringDistinctProgram {
+public:
+    ~NativeStringDistinctProgram();
+    NativeStringDistinctProgram(const NativeStringDistinctProgram &) = delete;
+    NativeStringDistinctProgram &operator=(const NativeStringDistinctProgram &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeStringDistinctProgram(void (*destroy_p)(tqex_string_distinct_state *),
+                                tqex_string_distinct_state *state_p);
+
+    void (*destroy)(tqex_string_distinct_state *);
+    tqex_string_distinct_state *state;
+};
+
+class NativeAggregateBackend {
+public:
+    ~NativeAggregateBackend();
+
+    NativeAggregateBackend(const NativeAggregateBackend &) = delete;
+    NativeAggregateBackend &operator=(const NativeAggregateBackend &) = delete;
+
+    static shared_ptr<NativeAggregateBackend> Open(int32_t device_index, string &error);
+    static shared_ptr<NativeAggregateBackend> Open(
+        int32_t device_index, const NativeAggregateBackendRequirements &requirements,
+        string &error);
+
+    tqex_aggregate_state *Create(const vector<tqex_aggregate_spec> &specs) const;
+    void Update(tqex_aggregate_state *state, int32_t input_index, const void *data,
+                idx_t count, const uint8_t *validity) const;
+    tqex_batch_state *CreateBatch(idx_t row_count) const;
+    int32_t AddBatchColumn(tqex_batch_state *batch, const void *data, int32_t scalar_type,
+                           const uint8_t *validity) const;
+    shared_ptr<NativeGroupKeyProgram> CreateGroupKey(int32_t scalar_type) const;
+    int32_t EncodeGroupKeyBatch(const NativeGroupKeyProgram &program, tqex_batch_state *batch,
+                                int32_t key_slot) const;
+    int64_t ActiveGroupCount(const NativeGroupKeyProgram &program) const;
+    int64_t NullGroupId(const NativeGroupKeyProgram &program) const;
+    vector<int64_t> SelectGroupKeyTopN(const NativeGroupKeyProgram &program,
+                                       bool descending, bool nulls_first,
+                                       int64_t limit, int64_t offset) const;
+    vector<int64_t> ExportDenseKeys(const NativeGroupKeyProgram &program, int64_t start_index,
+                                    int64_t keys_out_capacity) const;
+    NativeDenseStringKeys ExportDenseStringKeys(const NativeGroupKeyProgram &program,
+                                                 int64_t start_index,
+                                                 int64_t key_count) const;
+    shared_ptr<NativeCompositeGroupKeyProgram> CreateCompositeGroupKey(
+        const vector<int32_t> &scalar_types) const;
+    int32_t EncodeCompositeGroupKeyBatch(const NativeCompositeGroupKeyProgram &program,
+                                         tqex_batch_state *batch,
+                                         const vector<int32_t> &key_slots) const;
+    int64_t ActiveGroupCount(const NativeCompositeGroupKeyProgram &program) const;
+    NativeDenseCompositeComponent ExportDenseCompositeComponent(
+        const NativeCompositeGroupKeyProgram &program, int32_t component_index,
+        int64_t start_index, int64_t key_count) const;
+    NativeDenseCompositeComponent ExportDenseCompositeStringComponent(
+        const NativeCompositeGroupKeyProgram &program, int32_t component_index,
+        int64_t start_index, int64_t key_count) const;
+    NativeDenseCompositeComponent ExportSelectedDenseCompositeComponent(
+        const NativeCompositeGroupKeyProgram &program, int32_t component_index,
+        const vector<int64_t> &selected_dense_ids) const;
+    shared_ptr<NativeGroupedAggregateProgram> CreateGroupedAggregate(
+        const vector<tqex_grouped_aggregate_spec> &specs, int64_t group_count,
+        int32_t group_id_scalar_type) const;
+    shared_ptr<NativeGroupedAggregateProgram> CreateGroupedBounded(
+        const vector<tqex_grouped_aggregate_spec> &specs,
+        int64_t initial_group_capacity, int64_t max_group_count,
+        int32_t group_id_scalar_type) const;
+    void ReserveGroupedAggregate(NativeGroupedAggregateProgram &program,
+                                 int64_t active_group_count) const;
+    void UpdateGroupedFromBatch(NativeGroupedAggregateProgram &program,
+                                int32_t input_index, const tqex_batch_state *batch,
+                                int32_t group_id_slot, int32_t data_slot) const;
+    vector<tqex_grouped_aggregate_result> FinalizeGrouped(
+        const NativeGroupedAggregateProgram &program, idx_t result_count) const;
+    vector<int64_t> SelectGroupedTopN(const NativeGroupedAggregateProgram &program,
+                                      int32_t aggregate_index, bool descending,
+                                      bool nulls_first, int64_t active_group_count,
+                                      int64_t limit, int64_t offset) const;
+    vector<int64_t> SelectGroupedFilteredTopN(
+        const NativeGroupedAggregateProgram &program,
+        int32_t having_count_aggregate_index,
+        int32_t order_avg_aggregate_index, bool descending, bool nulls_first,
+        int64_t having_count_greater_than, int64_t active_group_count,
+        int64_t limit, int64_t offset) const;
+    vector<tqex_grouped_aggregate_result> FinalizeGroupedSelected(
+        const NativeGroupedAggregateProgram &program,
+        const vector<int64_t> &group_ids) const;
+    shared_ptr<NativeGroupedStringMinProgram> CreateGroupedStringMin(
+        int64_t max_group_count, int64_t initial_active_group_count = 0) const;
+    void ReserveGroupedStringMin(NativeGroupedStringMinProgram &program,
+                                 int64_t active_group_count) const;
+    void UpdateGroupedStringMinFromBatch(
+        const NativeGroupedStringMinProgram &program,
+        const tqex_batch_state *batch, int32_t group_id_slot,
+        int32_t string_slot) const;
+    NativeSelectedGroupedStrings FinalizeGroupedStringMinSelected(
+        const NativeGroupedStringMinProgram &program,
+        const vector<int64_t> &group_ids) const;
+    shared_ptr<NativeLinearAggregateProgram> CreateLinearAggregate(
+        const vector<tqex_linear_aggregate_spec> &specs, int32_t scalar_type) const;
+    shared_ptr<NativeLinearAggregateProgram> CreateFilteredLinearAggregate(
+        const vector<tqex_linear_aggregate_spec> &specs, int32_t scalar_type,
+        int32_t compare_kind, int64_t filter_int64_value,
+        double filter_double_value) const;
+    void UpdateLinearFromBatch(const NativeLinearAggregateProgram &program,
+                               const tqex_batch_state *batch, int32_t column_slot) const;
+    void UpdateFilteredLinearFromBatch(const NativeLinearAggregateProgram &program,
+                                       const tqex_batch_state *batch,
+                                       int32_t column_slot) const;
+    vector<tqex_linear_aggregate_result> FinalizeLinear(
+        const NativeLinearAggregateProgram &program, idx_t result_count) const;
+    shared_ptr<NativeDecimalAffineProductSumProgram> CreateDecimalAffineProductSum(
+        const tqex_decimal_affine_product_sum_spec &spec) const;
+    void UpdateDecimalAffineProductSumFromBatch(const NativeDecimalAffineProductSumProgram &program,
+                                                const tqex_batch_state *batch, int32_t lhs_slot,
+                                                int32_t rhs_slot,
+                                                int32_t predicate_bool_slot) const;
+    tqex_decimal_affine_product_sum_result FinalizeDecimalAffineProductSum(
+        const NativeDecimalAffineProductSumProgram &program) const;
+    shared_ptr<NativeDecimalProductSumProgram> CreateDecimalProductSum(
+        const tqex_decimal_product_sum_spec &spec) const;
+    void UpdateDecimalProductSumFromBatch(const NativeDecimalProductSumProgram &program,
+                                          const tqex_batch_state *batch, int32_t lhs_slot,
+                                          int32_t rhs_slot) const;
+    void UpdateDecimalProductSumFromBatch(const NativeDecimalProductSumProgram &program,
+                                          const tqex_batch_state *batch, int32_t lhs_slot,
+                                          int32_t rhs_slot,
+                                          int32_t predicate_bool_slot) const;
+    tqex_decimal_product_sum_result FinalizeDecimalProductSum(
+        const NativeDecimalProductSumProgram &program) const;
+    vector<int64_t> SortRowIndices(const vector<tqex_sort_key_spec> &keys, int64_t row_count,
+                                   int64_t limit, int64_t offset) const;
+    vector<int64_t> SortRowIndicesBatch(const tqex_batch_state *batch,
+                                       const vector<tqex_sort_batch_key_spec> &keys,
+                                       int64_t limit, int64_t offset) const;
+    vector<int64_t> ExportBatchSelection(const tqex_batch_state *batch) const;
+    void ResetBatchSelection(tqex_batch_state *batch) const;
+    void UpdateFromBatch(tqex_aggregate_state *state, int32_t input_index,
+                         const tqex_batch_state *batch, int32_t column_slot) const;
+    void DestroyBatch(tqex_batch_state *batch) const;
+    shared_ptr<NativeFilterProgram> CreateFilter(
+        const vector<tqex_filter_clause> &clauses, int32_t root_index);
+    void ApplyFilter(const NativeFilterProgram &filter, tqex_batch_state *batch,
+                     const vector<int32_t> &column_slots) const;
+    void DestroyFilter(tqex_filter_state *filter) const;
+    shared_ptr<NativeExpressionProgram> CreateExpression(
+        const vector<tqex_expression_instruction> &instructions,
+        const vector<tqex_expression_output_spec> &outputs);
+    vector<int32_t> ApplyExpression(const NativeExpressionProgram &program,
+                                    tqex_batch_state *batch,
+                                    const vector<int32_t> &input_slots,
+                                    idx_t output_count) const;
+    shared_ptr<NativeFusedExpressionProgram> TryCreateFusedExpression(
+        const vector<tqex_filter_clause> &filter_clauses, int32_t filter_root_index,
+        const vector<tqex_expression_instruction> &expression_instructions,
+        const vector<tqex_expression_output_spec> &expression_outputs,
+        string &error) const;
+    vector<int32_t> ApplyFusedExpression(
+        const NativeFusedExpressionProgram &program, tqex_batch_state *batch,
+        const vector<int32_t> &filter_input_slots,
+        const vector<int32_t> &expression_input_slots, idx_t output_count) const;
+    shared_ptr<NativeStringProgram> CreateStringFilter(const tqex_string_predicate &predicate);
+    void ApplyStringFilter(const NativeStringProgram &program, tqex_batch_state *batch,
+                           int32_t column_slot) const;
+    int32_t ApplyStringFilterAppendBool(const NativeStringProgram &program,
+                                        tqex_batch_state *batch, int32_t column_slot) const;
+    shared_ptr<NativeStringTransformProgram> CreateStringTransform(int32_t kind) const;
+    int32_t EvaluateStringTransformBatch(
+        const NativeStringTransformProgram &program, tqex_batch_state *batch,
+        int32_t input_slot) const;
+    shared_ptr<NativeStringCaseProgram> CreateStringCase() const;
+    int32_t EvaluateStringCaseBatch(
+        const NativeStringCaseProgram &program, tqex_batch_state *batch,
+        int32_t search_engine_slot, int32_t adv_engine_slot,
+        int32_t referer_slot) const;
+    shared_ptr<NativeStringDistinctProgram> CreateStringDistinct() const;
+    void UpdateStringDistinct(const NativeStringDistinctProgram &program,
+                              const tqex_batch_state *batch, int32_t column_slot) const;
+    int64_t FinalizeStringDistinct(const NativeStringDistinctProgram &program) const;
+    // Caller owns the returned batch and must destroy it with DestroyBatch(...).
+    tqex_batch_state *ExecuteHashJoinBatchProject(
+        const tqex_batch_state *build_batch, const vector<int32_t> &build_key_slots,
+        const vector<int32_t> &build_payload_slots, const tqex_batch_state *probe_batch,
+        const vector<int32_t> &probe_key_slots,
+        const vector<int32_t> &probe_payload_slots) const;
+    int32_t AddBatchStringColumn(tqex_batch_state *batch, const int64_t *offsets,
+                                 const uint8_t *bytes, int64_t byte_length,
+                                 const uint8_t *validity, const int32_t *dictionary_codes) const;
+    vector<tqex_aggregate_result> Finalize(tqex_aggregate_state *state,
+                                           idx_t result_count) const;
+    void Destroy(tqex_aggregate_state *state) const;
+
+    int32_t DeviceIndex() const;
+    const string &Path() const;
+
+private:
+    using VersionFunction = uint32_t (*)(void);
+    using AvailableFunction = int32_t (*)(int32_t, char *, size_t);
+    using CreateFunction = int32_t (*)(const tqex_aggregate_spec *, int64_t, int32_t,
+                                       tqex_aggregate_state **, char *, size_t);
+    using UpdateFunction = int32_t (*)(tqex_aggregate_state *, int32_t, const void *, int64_t,
+                                       const uint8_t *, char *, size_t);
+    using UpdateBatchFunction = int32_t (*)(tqex_aggregate_state *, int32_t,
+                                            const tqex_batch_state *, int32_t, char *, size_t);
+    using FinalizeFunction = int32_t (*)(tqex_aggregate_state *, tqex_aggregate_result *, int64_t,
+                                         char *, size_t);
+    using DestroyFunction = void (*)(tqex_aggregate_state *);
+    using GroupedVersionFunction = uint32_t (*)(void);
+    using GroupedAvailableFunction = int32_t (*)(int32_t, char *, size_t);
+    using GroupedCreateFunction = int32_t (*)(const tqex_grouped_aggregate_spec *, int64_t,
+                                              int64_t, int32_t, int32_t, tqex_grouped_aggregate_state **,
+                                              char *, size_t);
+    using GroupedCreateBoundedFunction = int32_t (*)(
+        const tqex_grouped_aggregate_spec *, int64_t, int64_t, int64_t,
+        int32_t, int32_t, tqex_grouped_aggregate_state **, char *, size_t);
+    using GroupedReserveFunction = int32_t (*)(
+        tqex_grouped_aggregate_state *, int64_t, char *, size_t);
+    using GroupedCountFunction = int64_t (*)(const tqex_grouped_aggregate_state *);
+    using GroupedUpdateFunction = int32_t (*)(tqex_grouped_aggregate_state *, int32_t, const void *,
+                                              const void *, int64_t, const uint8_t *, char *, size_t);
+    using GroupedUpdateBatchFunction = int32_t (*)(tqex_grouped_aggregate_state *, int32_t,
+                                                  const tqex_batch_state *, int32_t, int32_t,
+                                                  char *, size_t);
+    using GroupedFinalizeFunction = int32_t (*)(tqex_grouped_aggregate_state *, tqex_grouped_aggregate_result *,
+                                                int64_t, char *, size_t);
+    using GroupedSelectTopNFunction = int32_t (*)(
+        tqex_grouped_aggregate_state *, const tqex_grouped_topn_spec *, int64_t *, int64_t,
+        int64_t *, char *, size_t);
+    using GroupedSelectFilteredTopNFunction = int32_t (*)(
+        tqex_grouped_aggregate_state *, const tqex_grouped_filtered_topn_spec *,
+        int64_t *, int64_t, int64_t *, char *, size_t);
+    using GroupedFinalizeSelectedFunction = int32_t (*)(
+        tqex_grouped_aggregate_state *, const int64_t *, int64_t,
+        tqex_grouped_aggregate_result *, int64_t, char *, size_t);
+    using GroupedDestroyFunction = void (*)(tqex_grouped_aggregate_state *);
+    using GroupedStringMinVersionFunction = uint32_t (*)(void);
+    using GroupedStringMinAvailableFunction = int32_t (*)(int32_t, char *, size_t);
+    using GroupedStringMinCreateFunction = int32_t (*)(
+        int64_t, int32_t, tqex_grouped_string_min_state **, char *, size_t);
+    using GroupedStringMinReserveFunction = int32_t (*)(
+        tqex_grouped_string_min_state *, int64_t, char *, size_t);
+    using GroupedStringMinUpdateBatchFunction = int32_t (*)(
+        tqex_grouped_string_min_state *, const tqex_batch_state *, int32_t,
+        int32_t, char *, size_t);
+    using GroupedStringMinFinalizeSelectedFunction = int32_t (*)(
+        const tqex_grouped_string_min_state *, const int64_t *, int64_t,
+        int64_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t,
+        int64_t *, char *, size_t);
+    using GroupedStringMinDestroyFunction = void (*)(tqex_grouped_string_min_state *);
+    using GroupKeyVersionFunction = uint32_t (*)(void);
+    using GroupKeyAvailableFunction = int32_t (*)(int32_t, char *, size_t);
+    using GroupKeyCreateFunction = int32_t (*)(int32_t, int32_t, tqex_group_key_state **,
+                                                char *, size_t);
+    using GroupKeyEncodeBatchFunction = int32_t (*)(tqex_group_key_state *, tqex_batch_state *,
+                                                    int32_t, int32_t *, char *, size_t);
+    using GroupKeyActiveGroupCountFunction = int64_t (*)(const tqex_group_key_state *);
+    using GroupKeyNullGroupIdFunction = int64_t (*)(const tqex_group_key_state *);
+    using GroupKeySelectTopNFunction = int32_t (*)(
+        const tqex_group_key_state *, const tqex_group_key_topn_spec *, int64_t *, int64_t,
+        int64_t *, char *, size_t);
+    using GroupKeyExportDenseKeysFunction = int32_t (*)(const tqex_group_key_state *, int64_t,
+                                                        int64_t *, int64_t, int64_t *, char *,
+                                                        size_t);
+    using GroupKeyExportDenseStringsFunction = int32_t (*)(
+        const tqex_group_key_state *, int64_t, int64_t *, int64_t, uint8_t *, int64_t,
+        int64_t *, int64_t *, int64_t *, char *, size_t);
+    using GroupKeyDestroyFunction = void (*)(tqex_group_key_state *);
+    using CompositeGroupKeyVersionFunction = uint32_t (*)(void);
+    using CompositeGroupKeyAvailableFunction = int32_t (*)(int32_t, char *, size_t);
+    using CompositeGroupKeyCreateFunction = int32_t (*)(
+        const int32_t *, int32_t, int32_t, tqex_composite_group_key_state **, char *, size_t);
+    using CompositeGroupKeyEncodeBatchFunction = int32_t (*)(
+        tqex_composite_group_key_state *, tqex_batch_state *, const int32_t *, int32_t,
+        int32_t *, char *, size_t);
+    using CompositeGroupKeyActiveGroupCountFunction =
+        int64_t (*)(const tqex_composite_group_key_state *);
+    using CompositeGroupKeyExportDenseComponentFunction = int32_t (*)(
+        const tqex_composite_group_key_state *, int32_t, int64_t, int64_t *, uint8_t *,
+        int64_t, int64_t *, char *, size_t);
+    using CompositeGroupKeyExportDenseStringComponentFunction = int32_t (*)(
+        const tqex_composite_group_key_state *, int32_t, int64_t, int64_t *, int64_t,
+        uint8_t *, int64_t, uint8_t *, int64_t, int64_t *, int64_t *, char *, size_t);
+    using CompositeGroupKeyDestroyFunction = void (*)(tqex_composite_group_key_state *);
+    using LinearVersionFunction = uint32_t (*)(void);
+    using LinearAvailableFunction = int32_t (*)(int32_t, char *, size_t);
+    using LinearCreateFunction = int32_t (*)(const tqex_linear_aggregate_spec *, int64_t, int32_t,
+                                             int32_t, tqex_linear_aggregate_state **, char *,
+                                             size_t);
+    using LinearCreateFilteredFunction = int32_t (*)(
+        const tqex_linear_aggregate_spec *, int64_t, int32_t, int32_t, int32_t,
+        int64_t, double, tqex_linear_aggregate_state **, char *, size_t);
+    using LinearUpdateFunction = int32_t (*)(tqex_linear_aggregate_state *, const void *, int64_t,
+                                             const uint8_t *, char *, size_t);
+    using LinearUpdateBatchFunction = int32_t (*)(tqex_linear_aggregate_state *,
+                                                  const tqex_batch_state *, int32_t, char *,
+                                                  size_t);
+    using LinearUpdateBatchFilteredFunction = int32_t (*)(
+        tqex_linear_aggregate_state *, const tqex_batch_state *, int32_t, char *, size_t);
+    using LinearFinalizeFunction = int32_t (*)(tqex_linear_aggregate_state *,
+                                               tqex_linear_aggregate_result *, int64_t, char *,
+                                               size_t);
+    using LinearDestroyFunction = void (*)(tqex_linear_aggregate_state *);
+    using DecimalAffineVersionFunction = uint32_t (*)(void);
+    using DecimalAffineAvailableFunction = int32_t (*)(int32_t, char *, size_t);
+    using DecimalAffineCreateFunction = int32_t (*)(const tqex_decimal_affine_product_sum_spec *,
+                                                    int32_t,
+                                                    tqex_decimal_affine_product_sum_state **,
+                                                    char *, size_t);
+    using DecimalAffineUpdateBatchFunction = int32_t (*)(tqex_decimal_affine_product_sum_state *,
+                                                         const tqex_batch_state *, int32_t,
+                                                         int32_t, int32_t, char *, size_t);
+    using DecimalAffineFinalizeFunction = int32_t (*)(tqex_decimal_affine_product_sum_state *,
+                                                      tqex_decimal_affine_product_sum_result *,
+                                                      char *, size_t);
+    using DecimalAffineDestroyFunction = void (*)(tqex_decimal_affine_product_sum_state *);
+    using BatchVersionFunction = uint32_t (*)(void);
+    using BatchCreateFunction = int32_t (*)(int64_t, int32_t, tqex_batch_state **, char *, size_t);
+    using BatchAddColumnFunction = int32_t (*)(tqex_batch_state *, const void *, int32_t,
+                                               const uint8_t *, int32_t *, char *, size_t);
+    using BatchDestroyFunction = void (*)(tqex_batch_state *);
+    using BatchRowCountFunction = int64_t (*)(const tqex_batch_state *);
+    using BatchColumnCountFunction = int32_t (*)(const tqex_batch_state *);
+    using BatchDeviceIndexFunction = int32_t (*)(const tqex_batch_state *);
+    using BatchExportSelectionFunction = int32_t (*)(const tqex_batch_state *, int64_t *,
+                                                     int64_t, int64_t *, char *, size_t);
+    using BatchResetSelectionFunction = int32_t (*)(tqex_batch_state *, char *, size_t);
+    using BatchAddStringColumnFunction = int32_t (*)(tqex_batch_state *, const int64_t *,
+                                                      const uint8_t *, int64_t, const uint8_t *,
+                                                      const int32_t *, int32_t *, char *, size_t);
+    using FilterVersionFunction = uint32_t (*)(void);
+    using FilterCreateFunction = int32_t (*)(const tqex_filter_clause *, int64_t, int32_t,
+                                             int32_t, tqex_filter_state **, char *, size_t);
+    using FilterEvaluateBatchFunction = int32_t (*)(const tqex_filter_state *, tqex_batch_state *,
+                                                     const int32_t *, int64_t, char *, size_t);
+    using FilterDestroyFunction = void (*)(tqex_filter_state *);
+    using ExpressionVersionFunction = uint32_t (*)(void);
+    using ExpressionCreateFunction = int32_t (*)(const tqex_expression_instruction *, int64_t,
+                                                  const tqex_expression_output_spec *, int64_t,
+                                                  tqex_expression_program **, char *, size_t);
+    using ExpressionEvaluateBatchFunction = int32_t (*)(const tqex_expression_program *,
+                                                         tqex_batch_state *, const int32_t *, int64_t,
+                                                         int32_t *, int64_t, char *, size_t);
+    using ExpressionDestroyFunction = void (*)(tqex_expression_program *);
+    using FusedExpressionVersionFunction = uint32_t (*)(void);
+    using FusedExpressionCreateFunction = int32_t (*)(
+        const tqex_filter_clause *, int64_t, int32_t,
+        const tqex_expression_instruction *, int64_t,
+        const tqex_expression_output_spec *, int64_t,
+        tqex_fused_expression_program **, char *, size_t);
+    using FusedExpressionEvaluateBatchFunction = int32_t (*)(
+        tqex_fused_expression_program *, tqex_batch_state *, const int32_t *, int64_t,
+        const int32_t *, int64_t, int32_t *, int64_t, char *, size_t);
+    using FusedExpressionDestroyFunction = void (*)(tqex_fused_expression_program *);
+    using StringDistinctVersionFunction = uint32_t (*)(void);
+    using StringDistinctAvailableFunction = int32_t (*)(int32_t, char *, size_t);
+    using StringDistinctCreateFunction = int32_t (*)(int32_t, tqex_string_distinct_state **,
+                                                     char *, size_t);
+    using StringDistinctUpdateBatchFunction = int32_t (*)(tqex_string_distinct_state *,
+                                                          const tqex_batch_state *, int32_t,
+                                                          char *, size_t);
+    using StringDistinctFinalizeFunction = int32_t (*)(const tqex_string_distinct_state *,
+                                                       int64_t *, char *, size_t);
+    using StringDistinctDestroyFunction = void (*)(tqex_string_distinct_state *);
+    using StringVersionFunction = uint32_t (*)(void);
+    using StringCreateFunction = int32_t (*)(const tqex_string_predicate *, int32_t,
+                                             tqex_string_state **, char *, size_t);
+    using StringEvaluateBatchFunction = int32_t (*)(const tqex_string_state *, tqex_batch_state *,
+                                                     int32_t, char *, size_t);
+    using StringAppendBoolFunction = int32_t (*)(const tqex_string_state *, tqex_batch_state *,
+                                                 int32_t, int32_t *, char *, size_t);
+    using StringDestroyFunction = void (*)(tqex_string_state *);
+    using StringTransformVersionFunction = uint32_t (*)(void);
+    using StringTransformAvailableFunction = int32_t (*)(int32_t, char *, size_t);
+    using StringTransformCreateFunction = int32_t (*)(
+        const tqex_string_transform_spec *, int32_t,
+        tqex_string_transform_state **, char *, size_t);
+    using StringTransformEvaluateBatchFunction = int32_t (*)(
+        const tqex_string_transform_state *, tqex_batch_state *, int32_t,
+        int32_t *, char *, size_t);
+    using StringTransformDestroyFunction = void (*)(tqex_string_transform_state *);
+    using StringCaseVersionFunction = uint32_t (*)(void);
+    using StringCaseAvailableFunction = int32_t (*)(int32_t, char *, size_t);
+    using StringCaseCreateFunction = int32_t (*)(
+        int32_t, tqex_string_case_state **, char *, size_t);
+    using StringCaseEvaluateBatchFunction = int32_t (*)(
+        const tqex_string_case_state *, tqex_batch_state *, int32_t, int32_t,
+        int32_t, int32_t *, char *, size_t);
+    using StringCaseDestroyFunction = void (*)(tqex_string_case_state *);
+    using HashJoinVersionFunction = uint32_t (*)(void);
+    using HashJoinAvailableFunction = int32_t (*)(int32_t, char *, size_t);
+    using HashJoinExecuteBatchProjectFunction = int32_t (*)(
+        const tqex_batch_state *, const int32_t *, int64_t, const int32_t *, int64_t,
+        const tqex_batch_state *, const int32_t *, int64_t, const int32_t *, int64_t,
+        tqex_batch_state **, tqex_hash_join_result *, char *, size_t);
+    using SortVersionFunction = uint32_t (*)(void);
+    using SortAvailableFunction = int32_t (*)(int32_t, char *, size_t);
+    using SortRowIndicesFunction = int32_t (*)(const tqex_sort_key_spec *, int64_t, int64_t, int64_t,
+                                               int64_t, int32_t, int64_t *, int64_t, int64_t *,
+                                               char *, size_t);
+    using SortRowIndicesBatchFunction = int32_t (*)(const tqex_batch_state *,
+                                                    const tqex_sort_batch_key_spec *, int64_t,
+                                                    int64_t, int64_t, int64_t *, int64_t, int64_t *,
+                                                    char *, size_t);
+
+    NativeAggregateBackend(void *handle_p, CreateFunction create_p, UpdateFunction update_p,
+                           UpdateBatchFunction update_batch_p, FinalizeFunction finalize_p,
+                           DestroyFunction destroy_p, BatchCreateFunction batch_create_p,
+                           BatchAddColumnFunction batch_add_column_p,
+                           BatchAddStringColumnFunction batch_add_string_column_p,
+                           BatchDestroyFunction batch_destroy_p, BatchRowCountFunction batch_row_count_p,
+                           BatchColumnCountFunction batch_column_count_p,
+                           BatchDeviceIndexFunction batch_device_index_p,
+                           BatchExportSelectionFunction batch_export_selection_p,
+                           BatchResetSelectionFunction batch_reset_selection_p,
+                           GroupedCreateFunction grouped_create_p,
+                           GroupedCreateBoundedFunction grouped_create_bounded_p,
+                           GroupedReserveFunction grouped_reserve_p,
+                           GroupedCountFunction grouped_active_group_count_p,
+                           GroupedCountFunction grouped_allocated_group_capacity_p,
+                           GroupedCountFunction grouped_max_group_count_p,
+                           GroupedUpdateFunction grouped_update_p,
+                           GroupedUpdateBatchFunction grouped_update_batch_p,
+                           GroupedFinalizeFunction grouped_finalize_p,
+                           GroupedSelectTopNFunction grouped_select_topn_p,
+                           GroupedSelectFilteredTopNFunction grouped_select_filtered_topn_p,
+                           GroupedFinalizeSelectedFunction grouped_finalize_selected_p,
+                           GroupedDestroyFunction grouped_destroy_p,
+                           GroupedStringMinCreateFunction grouped_string_min_create_p,
+                           GroupedStringMinReserveFunction grouped_string_min_reserve_p,
+                           GroupedStringMinUpdateBatchFunction grouped_string_min_update_batch_p,
+                           GroupedStringMinFinalizeSelectedFunction
+                               grouped_string_min_finalize_selected_p,
+                           GroupedStringMinDestroyFunction grouped_string_min_destroy_p,
+                           GroupKeyVersionFunction group_key_version_p,
+                           GroupKeyAvailableFunction group_key_available_p,
+                           GroupKeyCreateFunction group_key_create_p,
+                           GroupKeyEncodeBatchFunction group_key_encode_batch_p,
+                           GroupKeyActiveGroupCountFunction group_key_active_group_count_p,
+                           GroupKeyNullGroupIdFunction group_key_null_group_id_p,
+                           GroupKeySelectTopNFunction group_key_select_topn_p,
+                           GroupKeyExportDenseKeysFunction group_key_export_dense_keys_p,
+                           GroupKeyExportDenseStringsFunction group_key_export_dense_strings_p,
+                           GroupKeyDestroyFunction group_key_destroy_p,
+                           CompositeGroupKeyVersionFunction composite_group_key_version_p,
+                           CompositeGroupKeyAvailableFunction composite_group_key_available_p,
+                           CompositeGroupKeyCreateFunction composite_group_key_create_p,
+                           CompositeGroupKeyEncodeBatchFunction composite_group_key_encode_batch_p,
+                           CompositeGroupKeyActiveGroupCountFunction
+                               composite_group_key_active_group_count_p,
+                           CompositeGroupKeyExportDenseComponentFunction
+                               composite_group_key_export_dense_component_p,
+                           CompositeGroupKeyExportDenseStringComponentFunction
+                               composite_group_key_export_dense_string_component_p,
+                           CompositeGroupKeyDestroyFunction composite_group_key_destroy_p,
+                           LinearCreateFunction linear_create_p,
+                           LinearCreateFilteredFunction linear_create_filtered_p,
+                           LinearUpdateFunction linear_update_p,
+                           LinearUpdateBatchFunction linear_update_batch_p,
+                           LinearUpdateBatchFilteredFunction linear_update_batch_filtered_p,
+                           LinearFinalizeFunction linear_finalize_p,
+                           LinearDestroyFunction linear_destroy_p,
+                           DecimalAffineCreateFunction decimal_affine_create_p,
+                           DecimalAffineUpdateBatchFunction decimal_affine_update_batch_p,
+                           DecimalAffineFinalizeFunction decimal_affine_finalize_p,
+                           DecimalAffineDestroyFunction decimal_affine_destroy_p,
+                           FilterCreateFunction filter_create_p,
+                           FilterEvaluateBatchFunction filter_evaluate_batch_p,
+                           FilterDestroyFunction filter_destroy_p,
+                           ExpressionCreateFunction expression_create_p,
+                           ExpressionEvaluateBatchFunction expression_evaluate_batch_p,
+                           ExpressionDestroyFunction expression_destroy_p,
+                           FusedExpressionVersionFunction fused_expression_version_p,
+                           FusedExpressionCreateFunction fused_expression_create_p,
+                           FusedExpressionEvaluateBatchFunction fused_expression_evaluate_batch_p,
+                           FusedExpressionDestroyFunction fused_expression_destroy_p,
+                           StringDistinctCreateFunction string_distinct_create_p,
+                           StringDistinctUpdateBatchFunction string_distinct_update_batch_p,
+                           StringDistinctFinalizeFunction string_distinct_finalize_p,
+                           StringDistinctDestroyFunction string_distinct_destroy_p,
+                           StringCreateFunction string_create_p,
+                           StringEvaluateBatchFunction string_evaluate_batch_p,
+                           StringAppendBoolFunction string_append_bool_p,
+                           StringDestroyFunction string_destroy_p,
+                           StringTransformCreateFunction string_transform_create_p,
+                           StringTransformEvaluateBatchFunction
+                               string_transform_evaluate_batch_p,
+                           StringTransformDestroyFunction string_transform_destroy_p,
+                           StringCaseCreateFunction string_case_create_p,
+                           StringCaseEvaluateBatchFunction
+                               string_case_evaluate_batch_p,
+                           StringCaseDestroyFunction string_case_destroy_p,
+                           HashJoinVersionFunction hash_join_version_p,
+                           HashJoinAvailableFunction hash_join_available_p,
+                           HashJoinExecuteBatchProjectFunction hash_join_execute_batch_project_p,
+                           SortRowIndicesFunction sort_row_indices_p,
+                           SortRowIndicesBatchFunction sort_row_indices_batch_p,
+                           int32_t device_index_p, string path_p);
+
+    void *handle;
+    CreateFunction create;
+    UpdateFunction update;
+    UpdateBatchFunction update_batch;
+    FinalizeFunction finalize;
+    DestroyFunction destroy;
+    BatchCreateFunction batch_create;
+    BatchAddColumnFunction batch_add_column;
+    BatchAddStringColumnFunction batch_add_string_column;
+    BatchDestroyFunction batch_destroy;
+    BatchRowCountFunction batch_row_count;
+    BatchColumnCountFunction batch_column_count;
+    BatchDeviceIndexFunction batch_device_index;
+    BatchExportSelectionFunction batch_export_selection;
+    BatchResetSelectionFunction batch_reset_selection;
+    GroupedCreateFunction grouped_create;
+    GroupedCreateBoundedFunction grouped_create_bounded;
+    GroupedReserveFunction grouped_reserve;
+    GroupedCountFunction grouped_active_group_count;
+    GroupedCountFunction grouped_allocated_group_capacity;
+    GroupedCountFunction grouped_max_group_count;
+    GroupedUpdateFunction grouped_update;
+    GroupedUpdateBatchFunction grouped_update_batch;
+    GroupedFinalizeFunction grouped_finalize;
+    GroupedSelectTopNFunction grouped_select_topn;
+    GroupedSelectFilteredTopNFunction grouped_select_filtered_topn;
+    GroupedFinalizeSelectedFunction grouped_finalize_selected;
+    GroupedDestroyFunction grouped_destroy;
+    GroupedStringMinCreateFunction grouped_string_min_create;
+    GroupedStringMinReserveFunction grouped_string_min_reserve;
+    GroupedStringMinUpdateBatchFunction grouped_string_min_update_batch;
+    GroupedStringMinFinalizeSelectedFunction grouped_string_min_finalize_selected;
+    GroupedStringMinDestroyFunction grouped_string_min_destroy;
+    GroupKeyVersionFunction group_key_version;
+    GroupKeyAvailableFunction group_key_available;
+    GroupKeyCreateFunction group_key_create;
+    GroupKeyEncodeBatchFunction group_key_encode_batch;
+    GroupKeyActiveGroupCountFunction group_key_active_group_count;
+    GroupKeyNullGroupIdFunction group_key_null_group_id;
+    GroupKeySelectTopNFunction group_key_select_topn;
+    GroupKeyExportDenseKeysFunction group_key_export_dense_keys;
+    GroupKeyExportDenseStringsFunction group_key_export_dense_strings;
+    GroupKeyDestroyFunction group_key_destroy;
+    CompositeGroupKeyVersionFunction composite_group_key_version;
+    CompositeGroupKeyAvailableFunction composite_group_key_available;
+    CompositeGroupKeyCreateFunction composite_group_key_create;
+    CompositeGroupKeyEncodeBatchFunction composite_group_key_encode_batch;
+    CompositeGroupKeyActiveGroupCountFunction composite_group_key_active_group_count;
+    CompositeGroupKeyExportDenseComponentFunction composite_group_key_export_dense_component;
+    CompositeGroupKeyExportDenseStringComponentFunction
+        composite_group_key_export_dense_string_component;
+    CompositeGroupKeyDestroyFunction composite_group_key_destroy;
+    LinearCreateFunction linear_create;
+    LinearCreateFilteredFunction linear_create_filtered;
+    LinearUpdateFunction linear_update;
+    LinearUpdateBatchFunction linear_update_batch;
+    LinearUpdateBatchFilteredFunction linear_update_batch_filtered;
+    LinearFinalizeFunction linear_finalize;
+    LinearDestroyFunction linear_destroy;
+    DecimalAffineCreateFunction decimal_affine_create;
+    DecimalAffineUpdateBatchFunction decimal_affine_update_batch;
+    DecimalAffineFinalizeFunction decimal_affine_finalize;
+    DecimalAffineDestroyFunction decimal_affine_destroy;
+    FilterCreateFunction filter_create;
+    FilterEvaluateBatchFunction filter_evaluate_batch;
+    FilterDestroyFunction filter_destroy;
+    ExpressionCreateFunction expression_create;
+    ExpressionEvaluateBatchFunction expression_evaluate_batch;
+    ExpressionDestroyFunction expression_destroy;
+    FusedExpressionVersionFunction fused_expression_version;
+    FusedExpressionCreateFunction fused_expression_create;
+    FusedExpressionEvaluateBatchFunction fused_expression_evaluate_batch;
+    FusedExpressionDestroyFunction fused_expression_destroy;
+    StringDistinctCreateFunction string_distinct_create;
+    StringDistinctUpdateBatchFunction string_distinct_update_batch;
+    StringDistinctFinalizeFunction string_distinct_finalize;
+    StringDistinctDestroyFunction string_distinct_destroy;
+    StringCreateFunction string_create;
+    StringEvaluateBatchFunction string_evaluate_batch;
+    StringAppendBoolFunction string_append_bool;
+    StringDestroyFunction string_destroy;
+    StringTransformCreateFunction string_transform_create;
+    StringTransformEvaluateBatchFunction string_transform_evaluate_batch;
+    StringTransformDestroyFunction string_transform_destroy;
+    StringCaseCreateFunction string_case_create;
+    StringCaseEvaluateBatchFunction string_case_evaluate_batch;
+    StringCaseDestroyFunction string_case_destroy;
+    HashJoinVersionFunction hash_join_version;
+    HashJoinAvailableFunction hash_join_available;
+    HashJoinExecuteBatchProjectFunction hash_join_execute_batch_project;
+    SortRowIndicesFunction sort_row_indices;
+    SortRowIndicesBatchFunction sort_row_indices_batch;
+    int32_t device_index;
+    string path;
+};
+
+int32_t ResolveNativeAggregateDevice(const string &device, string &error);
+
+} // namespace tqex
+} // namespace duckdb

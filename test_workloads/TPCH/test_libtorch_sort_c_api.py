@@ -1,0 +1,721 @@
+import ctypes
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+from torch.utils.cpp_extension import include_paths, library_paths
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+SORT_SOURCE = PROJECT_ROOT / "native" / "src" / "tqex_sort_c_api.cpp"
+FILTER_SOURCE = PROJECT_ROOT / "native" / "src" / "tqex_filter_c_api.cpp"
+BATCH_SOURCE = PROJECT_ROOT / "native" / "src" / "tqex_batch_c_api.cpp"
+DEFAULT_LIBRARY = PROJECT_ROOT / "native" / "build" / "libtqex_libtorch.so"
+ERROR_CAPACITY = 256
+
+
+class SortKeySpec(ctypes.Structure):
+    _fields_ = [
+        ("scalar_type", ctypes.c_int32),
+        ("descending", ctypes.c_int32),
+        ("nulls_first", ctypes.c_int32),
+        ("values", ctypes.c_void_p),
+        ("validity", ctypes.POINTER(ctypes.c_uint8)),
+    ]
+
+
+class ResidentSortKeySpec(ctypes.Structure):
+    _fields_ = [
+        ("slot", ctypes.c_int32),
+        ("scalar_type", ctypes.c_int32),
+        ("descending", ctypes.c_int32),
+        ("nulls_first", ctypes.c_int32),
+    ]
+
+
+class FilterClause(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_int32),
+        ("column_index", ctypes.c_int32),
+        ("compare_kind", ctypes.c_int32),
+        ("scalar_type", ctypes.c_int32),
+        ("scalar_value", ctypes.c_void_p),
+        ("in_values", ctypes.c_void_p),
+        ("in_value_count", ctypes.c_int64),
+        ("left_index", ctypes.c_int32),
+        ("right_index", ctypes.c_int32),
+    ]
+
+
+def _build_temp_library() -> Path:
+    output = Path(tempfile.gettempdir()) / "libtqex_sort_c_api.so"
+    if output.is_file() and output.stat().st_mtime >= max(
+        SORT_SOURCE.stat().st_mtime, FILTER_SOURCE.stat().st_mtime, BATCH_SOURCE.stat().st_mtime
+    ):
+        return output
+
+    torch_lib = Path(torch.__file__).resolve().parent / "lib"
+    include_dirs = [PROJECT_ROOT / "native" / "include"] + [Path(path) for path in include_paths()]
+    library_dirs = [Path(path) for path in library_paths()]
+    if torch_lib not in library_dirs:
+        library_dirs.append(torch_lib)
+
+    cmd = [
+        "c++",
+        "-shared",
+        "-fPIC",
+        "-std=c++17",
+        f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}",
+        "-o",
+        str(output),
+        str(BATCH_SOURCE),
+        str(FILTER_SOURCE),
+        str(SORT_SOURCE),
+    ]
+    for include_dir in include_dirs:
+        cmd.extend(["-I", str(include_dir)])
+    for library_dir in library_dirs:
+        cmd.extend(["-L", str(library_dir)])
+    cmd.extend(
+        [
+            "-Wl,-rpath," + str(torch_lib),
+            "-ltorch",
+            "-ltorch_cpu",
+            "-ltorch_cuda",
+            "-lc10",
+            "-lc10_cuda",
+            "-ltorch_nvshmem",
+        ]
+    )
+    result = subprocess.run(cmd, cwd=PROJECT_ROOT, text=True, capture_output=True)
+    if result.returncode != 0:
+        raise RuntimeError(
+            "failed to build temp sort library\n"
+            f"cmd: {' '.join(cmd)}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+    return output
+
+
+class SortCApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = Path(os.environ.get("TQEX_LIBTORCH_LIBRARY", DEFAULT_LIBRARY)).resolve()
+        try:
+            library = ctypes.CDLL(str(path))
+            library.tqex_sort_c_api_version.restype = ctypes.c_uint32
+            if library.tqex_sort_c_api_version() != 3:
+                raise AttributeError("sort ABI version mismatch")
+            getattr(library, "tqex_sort_row_indices_batch")
+        except (OSError, AttributeError):
+            if os.environ.get("TQEX_TEST_LIBTORCH_REQUIRED") == "1" and not SORT_SOURCE.is_file():
+                raise AssertionError(f"Sort source is missing: {SORT_SOURCE}")
+            path = _build_temp_library()
+            library = ctypes.CDLL(str(path))
+        cls.library = library
+        cls.library.tqex_sort_c_api_version.restype = ctypes.c_uint32
+        cls.library.tqex_sort_backend_available.argtypes = [
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_sort_backend_available.restype = ctypes.c_int32
+        cls.library.tqex_sort_row_indices.argtypes = [
+            ctypes.POINTER(SortKeySpec),
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_sort_row_indices.restype = ctypes.c_int32
+        cls.library.tqex_batch_create.argtypes = [
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_create.restype = ctypes.c_int32
+        cls.library.tqex_batch_add_column.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_add_column.restype = ctypes.c_int32
+        cls.library.tqex_batch_add_string_column.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_add_string_column.restype = ctypes.c_int32
+        cls.library.tqex_batch_destroy.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_filter_state_create.argtypes = [
+            ctypes.POINTER(FilterClause),
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_filter_state_create.restype = ctypes.c_int32
+        cls.library.tqex_filter_state_evaluate_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_filter_state_evaluate_batch.restype = ctypes.c_int32
+        cls.library.tqex_filter_state_destroy.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_sort_row_indices_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ResidentSortKeySpec),
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_sort_row_indices_batch.restype = ctypes.c_int32
+
+    def backend_available(self, device_index):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        available = self.library.tqex_sort_backend_available(device_index, error, len(error))
+        return available == 1, error.value.decode("utf-8", errors="replace")
+
+    def sort_rows(
+        self,
+        specs,
+        row_count,
+        limit=-1,
+        offset=0,
+        device_index=-1,
+        capacity=None,
+    ):
+        if capacity is None:
+            capacity = row_count if limit < 0 else min(row_count, limit)
+        key_array = (SortKeySpec * len(specs))(*specs) if specs else None
+        row_indices = (ctypes.c_int64 * max(0, capacity))()
+        row_indices_count = ctypes.c_int64()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_sort_row_indices(
+            key_array,
+            len(specs),
+            row_count,
+            limit,
+            offset,
+            device_index,
+            row_indices,
+            max(0, capacity),
+            ctypes.byref(row_indices_count),
+            error,
+            len(error),
+        )
+        return status, list(row_indices)[: row_indices_count.value], row_indices_count.value, error.value.decode(
+            "utf-8", errors="replace"
+        )
+
+    def make_key(self, scalar_type, values, descending=False, nulls_first=False, validity=None):
+        value_ptr = ctypes.cast(values, ctypes.c_void_p) if values is not None else None
+        validity_ptr = (
+            ctypes.cast(validity, ctypes.POINTER(ctypes.c_uint8)) if validity is not None else None
+        )
+        return SortKeySpec(
+            scalar_type,
+            int(descending),
+            int(nulls_first),
+            value_ptr,
+            validity_ptr,
+        )
+
+    def make_resident_key(self, slot, scalar_type, descending=False, nulls_first=False):
+        return ResidentSortKeySpec(slot, scalar_type, int(descending), int(nulls_first))
+
+    def create_batch(self, row_count, device_index=-1):
+        batch = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_create(row_count, device_index, ctypes.byref(batch), error, len(error))
+        self.assertEqual(status, 0, error.value.decode())
+        return batch
+
+    def add_column(self, batch, values, scalar_type, validity=None):
+        slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        validity_ptr = (
+            ctypes.cast(validity, ctypes.POINTER(ctypes.c_uint8)) if validity is not None else None
+        )
+        status = self.library.tqex_batch_add_column(
+            batch,
+            ctypes.cast(values, ctypes.c_void_p) if values is not None else None,
+            scalar_type,
+            validity_ptr,
+            ctypes.byref(slot),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        return slot.value
+
+    def add_string_column(self, batch, values):
+        offsets = [0]
+        byte_values = []
+        validity_values = []
+        for value in values:
+            if value is None:
+                validity_values.append(0)
+                offsets.append(offsets[-1])
+                continue
+            validity_values.append(1)
+            encoded = value.encode("utf-8") if isinstance(value, str) else bytes(value)
+            byte_values.extend(encoded)
+            offsets.append(offsets[-1] + len(encoded))
+
+        offsets_array = (ctypes.c_int64 * len(offsets))(*offsets)
+        bytes_array = (
+            (ctypes.c_uint8 * len(byte_values))(*byte_values) if byte_values else None
+        )
+        validity_array = (
+            (ctypes.c_uint8 * len(validity_values))(*validity_values)
+            if any(v == 0 for v in validity_values)
+            else None
+        )
+
+        slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_add_string_column(
+            batch,
+            offsets_array,
+            bytes_array,
+            len(byte_values),
+            validity_array,
+            None,
+            ctypes.byref(slot),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        return slot.value
+
+    def create_filter_state(self, clauses, root_index=0, device_index=-1):
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        array = (FilterClause * len(clauses))(*clauses) if clauses else None
+        status = self.library.tqex_filter_state_create(
+            array,
+            len(clauses),
+            root_index,
+            device_index,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        return state
+
+    def apply_filter(self, state, batch, column_slots):
+        slot_array = (ctypes.c_int32 * len(column_slots))(*column_slots)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_filter_state_evaluate_batch(
+            state, batch, slot_array, len(column_slots), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+
+    def sort_batch_rows(
+        self,
+        batch,
+        resident_specs,
+        limit=-1,
+        offset=0,
+        capacity=None,
+    ):
+        if capacity is None:
+            capacity = 32
+        key_array = (
+            (ResidentSortKeySpec * len(resident_specs))(*resident_specs) if resident_specs else None
+        )
+        row_indices = (ctypes.c_int64 * max(0, capacity))()
+        row_indices_count = ctypes.c_int64()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_sort_row_indices_batch(
+            batch,
+            key_array,
+            len(resident_specs),
+            limit,
+            offset,
+            row_indices,
+            max(0, capacity),
+            ctypes.byref(row_indices_count),
+            error,
+            len(error),
+        )
+        return status, list(row_indices)[: row_indices_count.value], row_indices_count.value, error.value.decode(
+            "utf-8", errors="replace"
+        )
+
+    def test_version_and_cpu_backend(self):
+        self.assertEqual(self.library.tqex_sort_c_api_version(), 3)
+        available, error = self.backend_available(-1)
+        self.assertTrue(available, error)
+
+    def test_stable_multi_key_sort_with_null_order_and_window(self):
+        key_a_values = (ctypes.c_int64 * 6)(2, 0, 1, 2, 1, 0)
+        key_a_validity = (ctypes.c_uint8 * 6)(1, 0, 1, 1, 1, 0)
+        key_b_values = (ctypes.c_double * 6)(10.0, 9.0, 0.0, 8.0, 7.0, 0.0)
+        key_b_validity = (ctypes.c_uint8 * 6)(1, 1, 0, 1, 1, 0)
+        specs = [
+            self.make_key(2, key_a_values, descending=False, nulls_first=False, validity=key_a_validity),
+            self.make_key(4, key_b_values, descending=True, nulls_first=True, validity=key_b_validity),
+        ]
+
+        status, rows, count, error = self.sort_rows(specs, 6, limit=-1, offset=0)
+        self.assertEqual(status, 0, error)
+        self.assertEqual(count, 6)
+        self.assertEqual(rows, [2, 4, 0, 3, 5, 1])
+
+        status, rows, count, error = self.sort_rows(specs, 6, limit=3, offset=1)
+        self.assertEqual(status, 0, error)
+        self.assertEqual(count, 3)
+        self.assertEqual(rows, [4, 0, 3])
+
+    def test_ties_remain_in_input_order(self):
+        values = (ctypes.c_int32 * 5)(7, 7, 7, 7, 7)
+        validity = (ctypes.c_uint8 * 5)(1, 1, 1, 1, 1)
+        specs = [self.make_key(1, values, descending=True, nulls_first=False, validity=validity)]
+        status, rows, count, error = self.sort_rows(specs, 5)
+        self.assertEqual(status, 0, error)
+        self.assertEqual(count, 5)
+        self.assertEqual(rows, [0, 1, 2, 3, 4])
+
+    def test_invalid_arguments_are_rejected(self):
+        values = (ctypes.c_int32 * 2)(1, 2)
+        validity = (ctypes.c_uint8 * 2)(1, 1)
+
+        bad_type = self.make_key(99, values, validity=validity)
+        status, _, _, error = self.sort_rows([bad_type], 2)
+        self.assertNotEqual(status, 0)
+        self.assertIn("unsupported sort scalar type", error)
+
+        bad_desc = self.make_key(1, values, descending=2, validity=validity)
+        status, _, _, error = self.sort_rows([bad_desc], 2)
+        self.assertNotEqual(status, 0)
+        self.assertIn("descending", error)
+
+        bad_nulls = self.make_key(1, values, nulls_first=2, validity=validity)
+        status, _, _, error = self.sort_rows([bad_nulls], 2)
+        self.assertNotEqual(status, 0)
+        self.assertIn("nulls_first", error)
+
+        key = self.make_key(1, values, validity=validity)
+        status, _, _, error = self.sort_rows([key], 2, capacity=1)
+        self.assertNotEqual(status, 0)
+        self.assertIn("capacity", error)
+
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        row_indices = (ctypes.c_int64 * 1)()
+        row_indices_count = ctypes.c_int64()
+        status = self.library.tqex_sort_row_indices(
+            None,
+            1,
+            2,
+            -1,
+            0,
+            -1,
+            row_indices,
+            1,
+            ctypes.byref(row_indices_count),
+            error,
+            len(error),
+        )
+        self.assertNotEqual(status, 0)
+        self.assertIn("must not be null", error.value.decode("utf-8", errors="replace"))
+
+        key_array = (SortKeySpec * 1)(key)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_sort_row_indices(
+            key_array,
+            1,
+            2,
+            -2,
+            0,
+            -1,
+            row_indices,
+            1,
+            ctypes.byref(row_indices_count),
+            error,
+            len(error),
+        )
+        self.assertNotEqual(status, 0)
+        self.assertIn("limit", error.value.decode("utf-8", errors="replace"))
+
+        batch = self.create_batch(2)
+        try:
+            slot = self.add_column(batch, values, 1, validity)
+            row_indices = (ctypes.c_int64 * 2)()
+            row_indices_count = ctypes.c_int64()
+
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_sort_row_indices_batch(
+                batch,
+                (ResidentSortKeySpec * 1)(self.make_resident_key(slot + 1, 1, False, False)),
+                1,
+                -1,
+                0,
+                row_indices,
+                2,
+                ctypes.byref(row_indices_count),
+                error,
+                len(error),
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("out of range", error.value.decode("utf-8", errors="replace"))
+
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_sort_row_indices_batch(
+                batch,
+                (ResidentSortKeySpec * 1)(self.make_resident_key(slot, 1, descending=2, nulls_first=False)),
+                1,
+                -1,
+                0,
+                row_indices,
+                2,
+                ctypes.byref(row_indices_count),
+                error,
+                len(error),
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("descending", error.value.decode("utf-8", errors="replace"))
+
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_sort_row_indices_batch(
+                batch,
+                (ResidentSortKeySpec * 1)(self.make_resident_key(slot, 3, False, False)),
+                1,
+                -1,
+                0,
+                row_indices,
+                2,
+                ctypes.byref(row_indices_count),
+                error,
+                len(error),
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("scalar type", error.value.decode("utf-8", errors="replace"))
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    def test_resident_batch_sort_matches_host_semantics_with_selection(self):
+        batch = self.create_batch(6)
+        filter_state = None
+        try:
+            key0_values = (ctypes.c_int64 * 6)(7, 3, 7, 1, 2, 7)
+            key0_validity = (ctypes.c_uint8 * 6)(1, 1, 1, 1, 1, 0)
+            key1_values = (ctypes.c_double * 6)(2.0, 9.0, 0.0, 1.0, 4.0, 5.0)
+            key1_validity = (ctypes.c_uint8 * 6)(1, 1, 0, 1, 1, 1)
+            flag_values = (ctypes.c_int64 * 6)(1, 0, 1, 1, 0, 1)
+            flag_validity = (ctypes.c_uint8 * 6)(1, 1, 1, 1, 1, 1)
+            key0_slot = self.add_column(batch, key0_values, 2, key0_validity)
+            key1_slot = self.add_column(batch, key1_values, 4, key1_validity)
+            flag_slot = self.add_column(batch, flag_values, 2, flag_validity)
+            threshold = ctypes.c_int64(0)
+            filter_state = self.create_filter_state(
+                [
+                    FilterClause(
+                        1,
+                        0,
+                        5,
+                        2,
+                        ctypes.cast(ctypes.pointer(threshold), ctypes.c_void_p),
+                        None,
+                        0,
+                        -1,
+                        -1,
+                    )
+                ]
+            )
+            self.apply_filter(filter_state, batch, [flag_slot])
+
+            resident_status, resident_rows, resident_count, error = self.sort_batch_rows(
+                batch,
+                [
+                    self.make_resident_key(key0_slot, 2, descending=True, nulls_first=True),
+                    self.make_resident_key(key1_slot, 4, descending=False, nulls_first=False),
+                ],
+                capacity=6,
+            )
+            self.assertEqual(resident_status, 0, error)
+            self.assertEqual(resident_count, 4)
+            self.assertEqual(resident_rows, [5, 0, 2, 3])
+
+            selected_rows = [0, 2, 3, 5]
+            subset_key0_values = (ctypes.c_int64 * len(selected_rows))(
+                *[key0_values[index] for index in selected_rows]
+            )
+            subset_key0_validity = (ctypes.c_uint8 * len(selected_rows))(
+                *[key0_validity[index] for index in selected_rows]
+            )
+            subset_key1_values = (ctypes.c_double * len(selected_rows))(
+                *[key1_values[index] for index in selected_rows]
+            )
+            subset_key1_validity = (ctypes.c_uint8 * len(selected_rows))(
+                *[key1_validity[index] for index in selected_rows]
+            )
+            host_status, host_rows, host_count, error = self.sort_rows(
+                [
+                    self.make_key(2, subset_key0_values, descending=True, nulls_first=True, validity=subset_key0_validity),
+                    self.make_key(4, subset_key1_values, descending=False, nulls_first=False, validity=subset_key1_validity),
+                ],
+                len(selected_rows),
+            )
+            self.assertEqual(host_status, 0, error)
+            self.assertEqual(host_count, len(selected_rows))
+            self.assertEqual([selected_rows[index] for index in host_rows], resident_rows)
+        finally:
+            if filter_state:
+                self.library.tqex_filter_state_destroy(filter_state)
+            self.library.tqex_batch_destroy(batch)
+
+    def test_resident_string_sort_uses_utf8_byte_order_and_null_policy(self):
+        batch = self.create_batch(8)
+        try:
+            string_slot = self.add_string_column(
+                batch,
+                [None, "", "a", "é", "aa", "中", "a", None],
+            )
+            score_values = (ctypes.c_int64 * 8)(4, 0, 2, 9, 8, 1, 3, 7)
+            score_slot = self.add_column(batch, score_values, 2)
+
+            status, rows, count, error = self.sort_batch_rows(
+                batch,
+                [
+                    self.make_resident_key(string_slot, 5, descending=False, nulls_first=False),
+                    self.make_resident_key(score_slot, 2, descending=True, nulls_first=False),
+                ],
+                capacity=8,
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(count, 8)
+            self.assertEqual(rows, [1, 6, 2, 4, 3, 5, 7, 0])
+
+            status, rows, count, error = self.sort_batch_rows(
+                batch,
+                [self.make_resident_key(string_slot, 5, descending=True, nulls_first=True)],
+                capacity=8,
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(count, 8)
+            self.assertEqual(rows, [0, 7, 5, 3, 4, 2, 6, 1])
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_resident_sort_matches_cpu_parity(self):
+        batch = self.create_batch(6, device_index=0)
+        filter_state = None
+        try:
+            key0_values = (ctypes.c_int64 * 6)(7, 3, 7, 1, 2, 7)
+            key0_validity = (ctypes.c_uint8 * 6)(1, 1, 1, 1, 1, 0)
+            key1_values = (ctypes.c_double * 6)(2.0, 9.0, 0.0, 1.0, 4.0, 5.0)
+            key1_validity = (ctypes.c_uint8 * 6)(1, 1, 0, 1, 1, 1)
+            flag_values = (ctypes.c_int64 * 6)(1, 0, 1, 1, 0, 1)
+            flag_validity = (ctypes.c_uint8 * 6)(1, 1, 1, 1, 1, 1)
+            key0_slot = self.add_column(batch, key0_values, 2, key0_validity)
+            key1_slot = self.add_column(batch, key1_values, 4, key1_validity)
+            flag_slot = self.add_column(batch, flag_values, 2, flag_validity)
+            threshold = ctypes.c_int64(0)
+            filter_state = self.create_filter_state(
+                [
+                    FilterClause(
+                        1,
+                        0,
+                        5,
+                        2,
+                        ctypes.cast(ctypes.pointer(threshold), ctypes.c_void_p),
+                        None,
+                        0,
+                        -1,
+                        -1,
+                    )
+                ],
+                device_index=0,
+            )
+            self.apply_filter(filter_state, batch, [flag_slot])
+
+            resident_status, resident_rows, resident_count, error = self.sort_batch_rows(
+                batch,
+                [
+                    self.make_resident_key(key0_slot, 2, descending=True, nulls_first=True),
+                    self.make_resident_key(key1_slot, 4, descending=False, nulls_first=False),
+                ],
+                capacity=6,
+            )
+            self.assertEqual(resident_status, 0, error)
+            self.assertEqual(resident_count, 4)
+            self.assertEqual(resident_rows, [5, 0, 2, 3])
+        finally:
+            if filter_state:
+                self.library.tqex_filter_state_destroy(filter_state)
+            self.library.tqex_batch_destroy(batch)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_resident_string_sort_matches_cpu_parity(self):
+        batch = self.create_batch(8, device_index=0)
+        try:
+            string_slot = self.add_string_column(
+                batch,
+                [None, "", "a", "é", "aa", "中", "a", None],
+            )
+            score_values = (ctypes.c_int64 * 8)(4, 0, 2, 9, 8, 1, 3, 7)
+            score_slot = self.add_column(batch, score_values, 2)
+
+            status, rows, count, error = self.sort_batch_rows(
+                batch,
+                [
+                    self.make_resident_key(string_slot, 5, descending=False, nulls_first=False),
+                    self.make_resident_key(score_slot, 2, descending=True, nulls_first=False),
+                ],
+                capacity=8,
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(count, 8)
+            self.assertEqual(rows, [1, 6, 2, 4, 3, 5, 7, 0])
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_smoke(self):
+        available, error = self.backend_available(0)
+        self.assertTrue(available, error)
+        values = (ctypes.c_float * 4)(3.0, 1.0, 2.0, 1.0)
+        validity = (ctypes.c_uint8 * 4)(1, 1, 0, 1)
+        specs = [self.make_key(3, values, descending=False, nulls_first=True, validity=validity)]
+        status, rows, count, error = self.sort_rows(specs, 4, device_index=0)
+        self.assertEqual(status, 0, error)
+        self.assertEqual(count, 4)
+        self.assertEqual(rows, [2, 1, 3, 0])
+
+
+if __name__ == "__main__":
+    unittest.main()

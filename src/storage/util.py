@@ -10,6 +10,7 @@ import torch
 import pandas as pd
 import numpy as np
 
+from src.native import libtorch_backend
 from src.storage.datatype import DataType
 
 # Maximum value for int32 to determine appropriate data types
@@ -32,7 +33,7 @@ def mask2index(mask: torch.Tensor, dtype=None) -> torch.Tensor:
     #     dtype = torch.int32 if mask.numel() < INT32_LIMIT else torch.int64
     # tmp = torch.arange(mask.numel(), device=mask.device, dtype=dtype)
     # return tmp[mask]
-    return torch.nonzero(mask, as_tuple=True)[0]
+    return libtorch_backend.filter_indices(mask)
 
 
 def index2mask(index: torch.Tensor, mask_length: int) -> torch.Tensor:

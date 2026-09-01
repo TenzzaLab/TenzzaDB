@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "duckdb/common/types/value.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/planner/table_filter.hpp"
+#include "tqex_aggregate_c_api.h"
+#include "tqex_decimal_c_api.h"
+#include "tqex_execution_mode.hpp"
+#include "tqex_expression_c_api.h"
+#include "tqex_grouped_aggregate_c_api.h"
+#include "tqex_linear_aggregate_c_api.h"
+#include "tqex_sort_c_api.h"
+#include "tqex_support.hpp"
+
+namespace duckdb {
+namespace tqex {
+
+enum class NativePlanKind : uint8_t {
+    CONSTANT_ROW,
+    EMPTY_RESULT,
+    FILTERED_SCAN,
+    ORDERED_FILTERED_SCAN,
+    UNGROUPED_AGGREGATE_SCAN,
+    GROUPED_AGGREGATE_SCAN,
+    LINEAR_AGGREGATE_SCAN,
+    JOIN_UNGROUPED_AGGREGATE,
+};
+
+class NativeAggregateBackend;
+class NativeFilterProgram;
+class NativeExpressionProgram;
+class NativeFusedExpressionProgram;
+class NativeStringProgram;
+class NativeStringCaseProgram;
+class NativeStringTransformProgram;
+
+struct NativeAggregateSpec {
+    tqex_aggregate_spec backend_spec;
+    LogicalType input_type;
+    LogicalType result_type;
+    bool string_distinct = false;
+    bool decimal_product_sum = false;
+    int32_t decimal_rhs_input_index = -1;
+    tqex_decimal_product_sum_spec decimal_spec {};
+};
+
+struct NativeGroupedAggregateSpec {
+    tqex_grouped_aggregate_spec backend_spec;
+    LogicalType input_type;
+    LogicalType result_type;
+    idx_t runtime_input_index = 0;
+    bool string_min = false;
+};
+
+struct NativeGroupedKeySpec {
+    idx_t runtime_source_index = 0;
+    LogicalType logical_type;
+    int32_t encoder_scalar_type = 0;
+};
+
+struct NativeFilterClauseSpec {
+    int32_t kind = 0;
+    int32_t column_index = -1;
+    int32_t compare_kind = 0;
+    int32_t scalar_type = 0;
+    Value scalar_value;
+    vector<Value> in_values;
+    int32_t left_index = -1;
+    int32_t right_index = -1;
+};
+
+struct NativeStringFilterSpec {
+    idx_t input_index = 0;
+    int32_t kind = 0;
+    int32_t like_kind = 0;
+    int32_t negate = 0;
+    vector<uint8_t> literal;
+};
+
+struct NativeStringTransformSpec {
+    idx_t input_index = 0;
+    idx_t output_index = 0;
+    int32_t kind = 0;
+    int32_t output_scalar_type = 0;
+    LogicalType output_type;
+};
+
+struct NativeStringCaseSpec {
+    idx_t search_engine_input_index = 0;
+    idx_t adv_engine_input_index = 0;
+    idx_t referer_input_index = 0;
+    idx_t output_index = 0;
+};
+
+struct NativeOrderedSortKeySpec {
+    idx_t source_index = 0;
+    LogicalType type;
+    int32_t order_type = 0;
+    int32_t null_order = 0;
+};
+
+struct NativeScanSpec {
+    TableFunction function;
+    unique_ptr<FunctionData> bind_data;
+    vector<LogicalType> output_types;
+    vector<ColumnIndex> column_ids;
+    vector<idx_t> projection_ids;
+    unique_ptr<TableFilterSet> table_filters;
+};
+
+enum class NativeJoinKind : uint8_t {
+    INNER,
+};
+
+struct NativeJoinSpec {
+    NativeJoinKind kind = NativeJoinKind::INNER;
+    unique_ptr<NativeScanSpec> build_scan;
+    unique_ptr<NativeScanSpec> probe_scan;
+    vector<idx_t> build_key_sources;
+    vector<idx_t> probe_key_sources;
+    vector<idx_t> build_payload_sources;
+    vector<idx_t> probe_payload_sources;
+};
+
+struct NativeStringBoolSpec {
+    idx_t joined_input_index = 0;
+    NativeStringFilterSpec predicate;
+};
+
+struct NativeDecimalAffineProductSumSpec {
+    idx_t lhs_input_index = 0;
+    idx_t rhs_input_index = 0;
+    int64_t lhs_multiplier = 1;
+    int64_t lhs_offset = 0;
+    int64_t rhs_multiplier = 1;
+    int64_t rhs_offset = 0;
+    int32_t predicate_bool_index = -1;
+    tqex_decimal_product_sum_spec decimal_spec {};
+    LogicalType result_type;
+};
+
+struct NativePostAggregateRatioSpec {
+    idx_t numerator_index = 0;
+    idx_t denominator_index = 0;
+    double multiplier = 1.0;
+    LogicalType result_type;
+};
+
+struct NativePlan {
+    NativePlanKind kind;
+    TqexFusionPolicy fusion_policy = TqexFusionPolicy::AUTO;
+    vector<LogicalType> types;
+    vector<Value> values;
+    unique_ptr<NativeScanSpec> scan;
+    vector<NativeAggregateSpec> aggregates;
+    vector<idx_t> aggregate_output_indices;
+    vector<idx_t> filtered_output_sources;
+    idx_t grouped_group_key_input_index = 0;
+    LogicalType grouped_group_key_type;
+    int32_t grouped_group_key_scalar_type = 0;
+    int32_t grouped_group_key_encoder_scalar_type = 0;
+    vector<NativeGroupedKeySpec> grouped_keys;
+    int64_t grouped_group_count = 0;
+    vector<NativeGroupedAggregateSpec> grouped_aggregates;
+    // Maps numeric grouped backend spec index -> SQL aggregate index.
+    vector<idx_t> grouped_numeric_aggregate_output_indices;
+    vector<idx_t> grouped_output_sources;
+    vector<idx_t> grouped_order_sources;
+    vector<int32_t> grouped_order_descending;
+    vector<int32_t> grouped_order_nulls_first;
+    bool grouped_unordered_limit = false;
+    bool grouped_filtered_topn = false;
+    idx_t grouped_having_count_aggregate_index = 0;
+    idx_t grouped_order_avg_aggregate_index = 0;
+    int64_t grouped_having_count_greater_than = -1;
+    int64_t grouped_limit = -1;
+    int64_t grouped_offset = 0;
+    vector<idx_t> ordered_output_sources;
+    vector<NativeOrderedSortKeySpec> ordered_sort_keys;
+    unique_ptr<NativeScanSpec> ordered_fetch_scan;
+    vector<idx_t> ordered_fetch_output_sources;
+    int64_t ordered_limit = -1;
+    int64_t ordered_offset = 0;
+    bool ordered_limit_from_wrapper = false;
+    bool ordered_late_materialized = false;
+    idx_t linear_input_index = 0;
+    int32_t linear_input_scalar_type = 0;
+    vector<tqex_linear_aggregate_spec> linear_aggregate_specs;
+    bool linear_filter_fusion_available = false;
+    bool linear_filter_fusion_auto_eligible = false;
+    bool linear_filter_fusion_selected = false;
+    int32_t linear_filter_compare_kind = 0;
+    int64_t linear_filter_int64_value = 0;
+    double linear_filter_double_value = 0.0;
+    unique_ptr<NativeJoinSpec> join;
+    vector<NativeStringBoolSpec> joined_string_bools;
+    vector<NativeDecimalAffineProductSumSpec> joined_decimal_aggregates;
+    vector<NativePostAggregateRatioSpec> post_aggregate_ratios;
+    vector<NativeFilterClauseSpec> filter_clauses;
+    vector<idx_t> filter_input_indices;
+    vector<int32_t> filter_input_scalar_types;
+    int32_t filter_root_index = -1;
+    vector<NativeStringFilterSpec> string_filters;
+    unique_ptr<NativeStringCaseSpec> string_case;
+    vector<NativeStringTransformSpec> string_transforms;
+    vector<tqex_expression_instruction> expression_instructions;
+    vector<tqex_expression_output_spec> expression_outputs;
+    vector<idx_t> expression_input_indices;
+    vector<int32_t> expression_input_scalar_types;
+    vector<idx_t> expression_output_indices;
+    idx_t runtime_input_count = 0;
+    shared_ptr<NativeAggregateBackend> aggregate_backend;
+    shared_ptr<NativeFilterProgram> filter_program;
+    shared_ptr<NativeExpressionProgram> expression_program;
+    shared_ptr<NativeFusedExpressionProgram> fused_expression_program;
+    vector<shared_ptr<NativeStringProgram>> string_filter_programs;
+    shared_ptr<NativeStringCaseProgram> string_case_program;
+    vector<shared_ptr<NativeStringTransformProgram>> string_transform_programs;
+    bool requires_group_key_encoding = false;
+    bool supports_gpu = true;
+    bool supports_hybrid = true;
+};
+
+struct NativePlanCandidate {
+    unique_ptr<NativePlan> plan;
+    TqexSupportDecision decision;
+};
+
+NativePlanCandidate LowerTqexPlan(const LogicalOperator &plan);
+TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
+                                    const string &device,
+                                    TqexFusionPolicy fusion_policy);
+
+} // namespace tqex
+} // namespace duckdb

@@ -21,6 +21,7 @@ class DataType:
         string (int): String data type (3)
         date (int): Date data type (4)
         enum (int): Enumeration data type (5)
+        timestamp (int): Timestamp/minute-bucket data type (6)
     """
     int = 0
     float = 1
@@ -28,3 +29,4 @@ class DataType:
     string = 3
     date = 4
     enum = 5
+    timestamp = 6

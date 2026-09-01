@@ -1,0 +1,143 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(_WIN32)
+#define TQEX_GROUPED_AGGREGATE_C_API __declspec(dllexport)
+#else
+#define TQEX_GROUPED_AGGREGATE_C_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TQEX_GROUPED_AGGREGATE_C_API_VERSION 5u
+#define TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY 256u
+
+typedef enum tqex_grouped_aggregate_scalar_type {
+    TQEX_GROUPED_AGGREGATE_SCALAR_INT32 = 1,
+    TQEX_GROUPED_AGGREGATE_SCALAR_INT64 = 2,
+    TQEX_GROUPED_AGGREGATE_SCALAR_FLOAT32 = 3,
+    TQEX_GROUPED_AGGREGATE_SCALAR_FLOAT64 = 4,
+} tqex_grouped_aggregate_scalar_type;
+
+typedef enum tqex_grouped_aggregate_kind {
+    TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR = 1,
+    TQEX_GROUPED_AGGREGATE_KIND_COUNT_VALUE = 2,
+    TQEX_GROUPED_AGGREGATE_KIND_SUM = 3,
+    TQEX_GROUPED_AGGREGATE_KIND_MIN = 4,
+    TQEX_GROUPED_AGGREGATE_KIND_MAX = 5,
+    TQEX_GROUPED_AGGREGATE_KIND_AVG = 6,
+    TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT = 7,
+} tqex_grouped_aggregate_kind;
+
+typedef enum tqex_grouped_aggregate_value_kind {
+    TQEX_GROUPED_AGGREGATE_VALUE_KIND_INT64 = 1,
+    TQEX_GROUPED_AGGREGATE_VALUE_KIND_FLOAT64 = 2,
+    TQEX_GROUPED_AGGREGATE_VALUE_KIND_INT128 = 3,
+} tqex_grouped_aggregate_value_kind;
+
+typedef struct tqex_grouped_aggregate_spec {
+    int32_t kind;
+    int32_t scalar_type;
+    int32_t input_index;
+} tqex_grouped_aggregate_spec;
+
+typedef struct tqex_grouped_topn_spec {
+    int32_t aggregate_index;
+    int32_t descending;
+    int32_t nulls_first;
+    int64_t active_group_count;
+    int64_t limit;
+    int64_t offset;
+} tqex_grouped_topn_spec;
+
+typedef struct tqex_grouped_filtered_topn_spec {
+    int32_t having_count_aggregate_index;
+    int32_t order_avg_aggregate_index;
+    int32_t descending;
+    int32_t nulls_first;
+    int64_t having_count_greater_than;
+    int64_t active_group_count;
+    int64_t limit;
+    int64_t offset;
+} tqex_grouped_filtered_topn_spec;
+
+typedef struct tqex_grouped_aggregate_result {
+    int32_t status;
+    int32_t is_null;
+    int32_t value_kind;
+    int32_t spec_index;
+    int64_t group_index;
+    int64_t int64_value;
+    double double_value;
+    uint64_t int128_lower;
+    int64_t int128_upper;
+    char error[TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY];
+} tqex_grouped_aggregate_result;
+
+typedef struct tqex_grouped_aggregate_state tqex_grouped_aggregate_state;
+typedef struct tqex_batch_state tqex_batch_state;
+
+TQEX_GROUPED_AGGREGATE_C_API uint32_t tqex_grouped_aggregate_c_api_version(void);
+TQEX_GROUPED_AGGREGATE_C_API int32_t tqex_grouped_aggregate_backend_available(int32_t device_index,
+                                                                              char *error,
+                                                                              size_t error_capacity);
+TQEX_GROUPED_AGGREGATE_C_API int32_t tqex_grouped_aggregate_state_create(
+    const tqex_grouped_aggregate_spec *specs, int64_t spec_count, int64_t group_count,
+    int32_t group_id_scalar_type, int32_t device_index, tqex_grouped_aggregate_state **state,
+    char *error, size_t error_capacity);
+// Creates a geometrically growing state for encoded group ids. Only
+// initial_group_capacity is allocated up front; observed/reserved active groups
+// may grow up to max_group_count. The legacy create entry point remains fixed
+// capacity and fully active for ABI-compatible callers.
+TQEX_GROUPED_AGGREGATE_C_API int32_t tqex_grouped_aggregate_state_create_bounded(
+    const tqex_grouped_aggregate_spec *specs, int64_t spec_count,
+    int64_t initial_group_capacity, int64_t max_group_count,
+    int32_t group_id_scalar_type, int32_t device_index,
+    tqex_grouped_aggregate_state **state, char *error, size_t error_capacity);
+TQEX_GROUPED_AGGREGATE_C_API int32_t tqex_grouped_aggregate_state_reserve(
+    tqex_grouped_aggregate_state *state, int64_t active_group_count,
+    char *error, size_t error_capacity);
+TQEX_GROUPED_AGGREGATE_C_API int64_t
+tqex_grouped_aggregate_state_active_group_count(
+    const tqex_grouped_aggregate_state *state);
+TQEX_GROUPED_AGGREGATE_C_API int64_t
+tqex_grouped_aggregate_state_allocated_group_capacity(
+    const tqex_grouped_aggregate_state *state);
+TQEX_GROUPED_AGGREGATE_C_API int64_t
+tqex_grouped_aggregate_state_max_group_count(
+    const tqex_grouped_aggregate_state *state);
+TQEX_GROUPED_AGGREGATE_C_API int32_t tqex_grouped_aggregate_state_update(
+    tqex_grouped_aggregate_state *state, int32_t input_index, const void *group_ids,
+    const void *data, int64_t count, const uint8_t *validity, char *error, size_t error_capacity);
+TQEX_GROUPED_AGGREGATE_C_API int32_t tqex_grouped_aggregate_state_update_batch(
+    tqex_grouped_aggregate_state *state, int32_t input_index, const tqex_batch_state *batch,
+    int32_t group_id_slot, int32_t data_slot, char *error, size_t error_capacity);
+TQEX_GROUPED_AGGREGATE_C_API int32_t tqex_grouped_aggregate_state_finalize(
+    tqex_grouped_aggregate_state *state, tqex_grouped_aggregate_result *results,
+    int64_t result_count, char *error, size_t error_capacity);
+TQEX_GROUPED_AGGREGATE_C_API int32_t
+tqex_grouped_aggregate_state_select_topn_group_ids(
+    tqex_grouped_aggregate_state *state, const tqex_grouped_topn_spec *spec,
+    int64_t *group_ids_out, int64_t capacity, int64_t *written,
+    char *error, size_t error_capacity);
+TQEX_GROUPED_AGGREGATE_C_API int32_t
+tqex_grouped_aggregate_state_select_filtered_topn_group_ids(
+    tqex_grouped_aggregate_state *state,
+    const tqex_grouped_filtered_topn_spec *spec,
+    int64_t *group_ids_out, int64_t capacity, int64_t *written,
+    char *error, size_t error_capacity);
+TQEX_GROUPED_AGGREGATE_C_API int32_t
+tqex_grouped_aggregate_state_finalize_selected(
+    tqex_grouped_aggregate_state *state, const int64_t *group_ids,
+    int64_t group_id_count, tqex_grouped_aggregate_result *results,
+    int64_t result_count, char *error, size_t error_capacity);
+TQEX_GROUPED_AGGREGATE_C_API void tqex_grouped_aggregate_state_destroy(
+    tqex_grouped_aggregate_state *state);
+
+#ifdef __cplusplus
+}
+#endif

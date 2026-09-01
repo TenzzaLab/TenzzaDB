@@ -73,7 +73,7 @@ class Table:
         Returns:
             int: Total memory occupation in bytes
         """
-        return sum(column.memory_occupation() for column in self.columns)
+        return sum(column.get_memory_occupation() for column in self.columns)
 
     def get_Dataframe(self):
         """
@@ -102,6 +102,20 @@ class Table:
                     # CHAR(1) columns are stored as ASCII codes; materialize them
                     # back to characters (e.g. HitColor '5' instead of 53).
                     data = [chr(int(v)) for v in data]
+                elif column.dtype == DataType.date:
+                    # DATE columns use a compact YYYYMMDD integer internally.
+                    # Restore SQL date semantics at the materialization boundary.
+                    data = pd.to_datetime(
+                        pd.Series(data, dtype="string"),
+                        format="%Y%m%d",
+                    )
+                elif column.dtype == DataType.timestamp:
+                    # DATE_TRUNC('minute', ...) uses YYYYMMDDHHMM integer
+                    # buckets internally and restores timestamp semantics here.
+                    data = pd.to_datetime(
+                        pd.Series(data, dtype="string"),
+                        format="%Y%m%d%H%M",
+                    )
                 # print(data)
             res_data_table[column_name] = data
 
@@ -222,11 +236,20 @@ class Table:
         for col, descend_flag in zip(cols, descend_flags):
             min_max = col.raw_min_max
             tensor = col.get_data()
+            if not tensor.is_floating_point() and tensor.dtype != torch.int64:
+                # Offset and mixed-radix arithmetic must not wrap in the
+                # source column's narrow integer dtype (notably signed int32).
+                tensor = tensor.to(torch.int64)
             # start = time.time()
             if min_max is None:
-                min_val, max_val = torch.aminmax(tensor)
+                tensor_min, tensor_max = torch.aminmax(tensor)
+                min_val, max_val = tensor_min.item(), tensor_max.item()
             else:
                 min_val, max_val = min_max
+                if isinstance(min_val, torch.Tensor):
+                    min_val = min_val.item()
+                if isinstance(max_val, torch.Tensor):
+                    max_val = max_val.item()
             if min_val < 0:
                 tensor = tensor - min_val
                 current_lower_bound = 0
@@ -242,9 +265,9 @@ class Table:
                 codes = tensor
                 upper_bound = current_upper_bound
             else:
-                upper_bound = upper_bound * (current_upper_bound + 1) + upper_bound
+                upper_bound = upper_bound * (current_upper_bound + 1) + current_upper_bound
                 if upper_bound > overflow_bound:
-                    raise Exception('overflow in multicolumn encode')
+                    raise OverflowError('overflow in multicolumn encode')
                 codes = codes * (current_upper_bound + 1) + tensor
         # end = time.time()
         # print("multi column encoding:", end - start)
@@ -256,8 +279,11 @@ class Table:
         if mode == 'radix':
             sorted_idx = self.radix_sort(columns,descend_flags)
         else:
-            codes, max_code = self.multi_column_encoding(columns, descend_flags=descend_flags)
-            sorted_idx = torch.argsort(codes)
+            try:
+                codes, max_code = self.multi_column_encoding(columns, descend_flags=descend_flags)
+                sorted_idx = torch.argsort(codes)
+            except OverflowError:
+                sorted_idx = self.radix_sort(columns, descend_flags)
         return sorted_idx
 
     def apply_index(self, index, proj:list = None):
@@ -328,8 +354,9 @@ class Table:
             self.name_dict[column_name] = column
 
     def top_n(self, top):
-        res_columns = [ column.top_n(top) for column in self.columns ]
-        return Table(self.column_names, res_columns,length=top,device=self.device)
+        top = max(0, min(int(top), self.length))
+        index = torch.arange(top, dtype=torch.long, device=self.device)
+        return self.apply_index(index)
 
     def clone(self):
         columns = [column.clone() for column in self.columns]
