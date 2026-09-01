@@ -97,8 +97,7 @@ constexpr int64_t kCandidateQueryChunk = kMaxCandidatePairs;
 constexpr int64_t kMaxAverageCandidatePairs = 8;
 constexpr int64_t kStringRadix = 257;
 constexpr int64_t kStringRadixBytes = 7;
-constexpr int64_t kBoundedEncodeChunkRows = 4096;
-constexpr int64_t kMinimumBudgetProbeRows = 256;
+constexpr int64_t kBoundedEncodeChunkRows = 64LL * 1024LL;
 constexpr int64_t kBoundedChunkStringBytes = 8LL << 20;
 
 class CompositeBudgetExceeded : public std::runtime_error {
@@ -1720,16 +1719,12 @@ CompositeEncodeChunkPlan PlanEncodeChunk(
     const auto rows_remaining = all_selected_rows.numel() - start;
     auto candidate_count = rows_remaining;
     if (state->bounded) {
-        const auto remaining_groups =
-            std::max<int64_t>(0, state->max_groups - state->dense_count);
-        const auto budget_probe_rows =
-            remaining_groups >= kBoundedEncodeChunkRows
-                ? kBoundedEncodeChunkRows
-                : remaining_groups + 1;
-        const auto logical_probe_rows = std::max<int64_t>(
-            kMinimumBudgetProbeRows,
-            budget_probe_rows);
-        candidate_count = std::min(candidate_count, logical_probe_rows);
+        // Chunk width is a physical launch/workspace choice, not a logical
+        // group-cap probe. EnforceLogicalBudgetsBeforeMutation validates the
+        // exact number of new categories before publication, while the loop
+        // below halves this candidate for live/string budgets.
+        candidate_count = std::min(candidate_count,
+                                   kBoundedEncodeChunkRows);
     }
 
     for (;;) {

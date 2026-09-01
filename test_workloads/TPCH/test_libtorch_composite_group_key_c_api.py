@@ -2270,6 +2270,16 @@ class CompositeGroupKeyTest(unittest.TestCase):
         self.assertIn("GatherStrings", encode_source)
         self.assertIn("TQEX_TEST_COMPOSITE_FINGERPRINT_BITS", encode_source)
         self.assertIn("batch->selection.clone()", encode_source)
+        self.assertIn(
+            "kBoundedEncodeChunkRows = 64LL * 1024LL", encode_source
+        )
+        self.assertIn("kBoundedChunkStringBytes = 8LL << 20", encode_source)
+        plan_chunk = encode_source[
+            encode_source.index("CompositeEncodeChunkPlan PlanEncodeChunk") :
+            encode_source.index("void EncodeResidentTupleChunk")
+        ]
+        self.assertNotIn("remaining_groups", plan_chunk)
+        self.assertIn("EnforceLogicalBudgetsBeforeMutation", encode_source)
         header = (
             PROJECT_ROOT
             / "native"
