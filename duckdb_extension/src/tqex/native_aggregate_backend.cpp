@@ -106,6 +106,7 @@ int32_t StringTransformOutputScalarType(int32_t kind) {
     case TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH:
         return TQEX_BATCH_SCALAR_INT64;
     case TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN:
+    case TQEX_STRING_TRANSFORM_UTF8_SUBSTRING:
         return TQEX_BATCH_SCALAR_STRING;
     default:
         throw InvalidInputException("unsupported TQEX string transform kind " +
@@ -344,6 +345,18 @@ NativePersistentHashJoinProgram::~NativePersistentHashJoinProgram() {
     }
 }
 
+NativeRowTopNProgram::NativeRowTopNProgram(
+    void (*destroy_p)(tqex_row_topn_state *), tqex_row_topn_state *state_p,
+    vector<tqex_row_topn_column_spec> payloads_p)
+    : destroy(destroy_p), state(state_p), payloads(std::move(payloads_p)) {
+}
+
+NativeRowTopNProgram::~NativeRowTopNProgram() {
+    if (destroy && state) {
+        destroy(state);
+    }
+}
+
 int32_t NativePersistentHashJoinProgram::JoinKind() const {
     return join_kind;
 }
@@ -363,6 +376,7 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                DestroyFunction destroy_p,
                                                BatchCreateFunction batch_create_p,
                                                BatchAddColumnFunction batch_add_column_p,
+                                               BatchAppendScalarFunction batch_append_scalar_p,
                                                BatchAddStringColumnFunction batch_add_string_column_p,
                                                BatchDestroyFunction batch_destroy_p,
                                                BatchRowCountFunction batch_row_count_p,
@@ -380,6 +394,9 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                GroupedCountFunction grouped_max_group_count_p,
                                                GroupedUpdateFunction grouped_update_p,
                                                GroupedUpdateBatchFunction grouped_update_batch_p,
+                                               GroupedGatherBatchFunction grouped_gather_batch_p,
+                                               GroupedGatherSumGreaterThanBatchFunction
+                                                   grouped_gather_sum_greater_than_batch_p,
                                                GroupedFinalizeFunction grouped_finalize_p,
                                                GroupedSelectTopNFunction grouped_select_topn_p,
                                                GroupedSelectFilteredTopNFunction
@@ -407,6 +424,7 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                GroupKeyCreateBoundedFunction
                                                    group_key_create_bounded_p,
                                                GroupKeyEncodeBatchFunction group_key_encode_batch_p,
+                                               GroupKeyLookupBatchFunction group_key_lookup_batch_p,
                                                GroupKeyActiveGroupCountFunction
                                                    group_key_active_group_count_p,
                                                GroupKeyNullGroupIdFunction
@@ -529,7 +547,8 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                int32_t device_index_p, string path_p)
     : handle(handle_p), create(create_p), update(update_p), update_batch(update_batch_p),
       finalize(finalize_p), destroy(destroy_p), batch_create(batch_create_p),
-      batch_add_column(batch_add_column_p), batch_add_string_column(batch_add_string_column_p),
+      batch_add_column(batch_add_column_p), batch_append_scalar(batch_append_scalar_p),
+      batch_add_string_column(batch_add_string_column_p),
       batch_destroy(batch_destroy_p), batch_row_count(batch_row_count_p),
       batch_column_count(batch_column_count_p), batch_device_index(batch_device_index_p),
       batch_export_selection(batch_export_selection_p),
@@ -542,7 +561,11 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       grouped_allocated_group_capacity(grouped_allocated_group_capacity_p),
       grouped_max_group_count(grouped_max_group_count_p),
       grouped_update(grouped_update_p),
-      grouped_update_batch(grouped_update_batch_p), grouped_finalize(grouped_finalize_p),
+      grouped_update_batch(grouped_update_batch_p),
+      grouped_gather_batch(grouped_gather_batch_p),
+      grouped_gather_sum_greater_than_batch(
+          grouped_gather_sum_greater_than_batch_p),
+      grouped_finalize(grouped_finalize_p),
       grouped_select_topn(grouped_select_topn_p),
       grouped_select_filtered_topn(grouped_select_filtered_topn_p),
       grouped_estimate_ordered_topn_workspace(
@@ -559,6 +582,7 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       group_key_create(group_key_create_p),
       group_key_create_bounded(group_key_create_bounded_p),
       group_key_encode_batch(group_key_encode_batch_p),
+      group_key_lookup_batch(group_key_lookup_batch_p),
       group_key_active_group_count(group_key_active_group_count_p),
       group_key_null_group_id(group_key_null_group_id_p),
       group_key_current_payload_bytes(group_key_current_payload_bytes_p),
@@ -709,6 +733,8 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
         auto batch_create = LoadSymbol<BatchCreateFunction>(handle, "tqex_batch_create");
         auto batch_add_column =
             LoadSymbol<BatchAddColumnFunction>(handle, "tqex_batch_add_column");
+        auto batch_append_scalar =
+            LoadSymbol<BatchAppendScalarFunction>(handle, "tqex_batch_append_scalar");
         auto batch_destroy = LoadSymbol<BatchDestroyFunction>(handle, "tqex_batch_destroy");
         const bool string_features = requirements.string_filter || requirements.string_distinct ||
                                      requirements.string_append_bool ||
@@ -841,6 +867,13 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             handle, requirements.grouped_aggregate, "tqex_grouped_aggregate_state_update");
         auto grouped_update_batch = LoadOptionalSymbol<GroupedUpdateBatchFunction>(
             handle, requirements.grouped_aggregate, "tqex_grouped_aggregate_state_update_batch");
+        auto grouped_gather_batch = LoadOptionalSymbol<GroupedGatherBatchFunction>(
+            handle, requirements.grouped_aggregate,
+            "tqex_grouped_aggregate_state_gather_batch");
+        auto grouped_gather_sum_greater_than_batch =
+            LoadOptionalSymbol<GroupedGatherSumGreaterThanBatchFunction>(
+                handle, requirements.grouped_aggregate,
+                "tqex_grouped_aggregate_state_gather_sum_greater_than_batch");
         auto grouped_finalize = LoadOptionalSymbol<GroupedFinalizeFunction>(
             handle, requirements.grouped_aggregate, "tqex_grouped_aggregate_state_finalize");
         auto grouped_select_topn = LoadOptionalSymbol<GroupedSelectTopNFunction>(
@@ -904,6 +937,9 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
                 "tqex_group_key_state_create_bounded");
         auto group_key_encode_batch = LoadOptionalSymbol<GroupKeyEncodeBatchFunction>(
             handle, requirements.group_key, "tqex_group_key_state_encode_batch");
+        auto group_key_lookup_batch = LoadOptionalSymbol<GroupKeyLookupBatchFunction>(
+            handle, requirements.group_key,
+            "tqex_group_key_state_lookup_batch");
         auto group_key_active_group_count =
             LoadOptionalSymbol<GroupKeyActiveGroupCountFunction>(
                 handle, requirements.group_key, "tqex_group_key_active_group_count");
@@ -1123,7 +1159,8 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
                    " TQEX C API symbols");
         };
 
-        if (!batch_version || !batch_create || !batch_add_column || !batch_destroy ||
+        if (!batch_version || !batch_create || !batch_add_column || !batch_append_scalar ||
+            !batch_destroy ||
             !batch_device_index || !batch_reset_selection ||
             !batch_intersect_selection_bool_slot) {
             missing_required("aggregate/batch");
@@ -1162,7 +1199,9 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
              !grouped_create_bounded || !grouped_reserve ||
              !grouped_active_group_count || !grouped_allocated_group_capacity ||
              !grouped_max_group_count || !grouped_update ||
-             !grouped_update_batch || !grouped_finalize || !grouped_select_topn ||
+             !grouped_update_batch || !grouped_gather_batch ||
+             !grouped_gather_sum_greater_than_batch ||
+             !grouped_finalize || !grouped_select_topn ||
              !grouped_select_filtered_topn ||
              !grouped_finalize_selected || !grouped_destroy)) {
             missing_required("grouped aggregate");
@@ -1211,6 +1250,7 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
         if (candidate_ok && requirements.group_key &&
             (!group_key_version || !group_key_available || !group_key_create ||
              !group_key_encode_batch || !group_key_active_group_count ||
+             !group_key_lookup_batch ||
              !group_key_null_group_id || !group_key_select_topn ||
              !group_key_export_dense_keys ||
              !group_key_export_dense_strings ||
@@ -1482,13 +1522,16 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
         }
         return shared_ptr<NativeAggregateBackend>(new NativeAggregateBackend(
             handle, create, update, update_batch, finalize, destroy, batch_create,
-            batch_add_column, batch_add_string_column, batch_destroy, batch_row_count,
+            batch_add_column, batch_append_scalar, batch_add_string_column,
+            batch_destroy, batch_row_count,
             batch_column_count, batch_device_index,
             batch_export_selection, batch_reset_selection,
             batch_intersect_selection_bool_slot, grouped_create,
             grouped_create_bounded, grouped_reserve, grouped_active_group_count,
             grouped_allocated_group_capacity, grouped_max_group_count, grouped_update,
-            grouped_update_batch, grouped_finalize, grouped_select_topn,
+            grouped_update_batch, grouped_gather_batch,
+            grouped_gather_sum_greater_than_batch, grouped_finalize,
+            grouped_select_topn,
             grouped_select_filtered_topn,
             grouped_estimate_ordered_topn_workspace,
             grouped_select_ordered_topn,
@@ -1499,6 +1542,7 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             grouped_string_min_destroy, group_key_version,
             group_key_available, group_key_create,
             group_key_create_bounded, group_key_encode_batch,
+            group_key_lookup_batch,
             group_key_active_group_count, group_key_null_group_id,
             group_key_current_payload_bytes,
             group_key_peak_payload_bytes, group_key_select_topn,
@@ -1597,6 +1641,19 @@ int32_t NativeAggregateBackend::AddBatchColumn(tqex_batch_state *batch, const vo
     return slot;
 }
 
+int32_t NativeAggregateBackend::AppendBatchScalar(
+    tqex_batch_state *batch, const tqex_batch_scalar_value &value) const {
+    int32_t slot = -1;
+    std::array<char, TQEX_BATCH_C_API_ERROR_CAPACITY> error {};
+    if (batch_append_scalar(batch, &value, &slot, error.data(), error.size()) != 0 ||
+        slot < 0) {
+        const string detail =
+            error[0] ? string(error.data()) : "unknown batch scalar append failure";
+        throw ExecutorException("TQEX resident batch scalar append failed: " + detail);
+    }
+    return slot;
+}
+
 shared_ptr<NativeGroupKeyProgram> NativeAggregateBackend::CreateGroupKey(int32_t scalar_type) const {
     auto group_key_create_fn = RequireFeature(group_key_create, "group key", "creation");
     auto group_key_destroy_fn = RequireFeature(group_key_destroy, "group key", "destruction");
@@ -1648,6 +1705,24 @@ int32_t NativeAggregateBackend::EncodeGroupKeyBatch(const NativeGroupKeyProgram 
                                   error.size()) != 0 || output_slot < 0) {
         const string detail = error[0] ? string(error.data()) : "unknown group key encoding failure";
         throw ExecutorException("TQEX native group key encoding failed: " + detail);
+    }
+    return output_slot;
+}
+
+int32_t NativeAggregateBackend::LookupGroupKeyBatch(
+    const NativeGroupKeyProgram &program, tqex_batch_state *batch,
+    int32_t key_slot) const {
+    auto lookup_fn = RequireFeature(group_key_lookup_batch, "group key",
+                                    "resident lookup");
+    int32_t output_slot = -1;
+    std::array<char, TQEX_GROUP_KEY_C_API_ERROR_CAPACITY> error {};
+    if (lookup_fn(program.state, batch, key_slot, &output_slot, error.data(),
+                  error.size()) != 0 || output_slot < 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown group key lookup failure";
+        throw ExecutorException(
+            "TQEX native group key lookup failed: " + detail);
     }
     return output_slot;
 }
@@ -2671,6 +2746,48 @@ void NativeAggregateBackend::UpdateGroupedFromBatch(NativeGroupedAggregateProgra
     program.allocated_group_capacity = actual_allocated;
 }
 
+int32_t NativeAggregateBackend::GatherGroupedFromBatch(
+    const NativeGroupedAggregateProgram &program, int32_t aggregate_index,
+    tqex_batch_state *batch, int32_t group_id_slot) const {
+    auto gather_fn = RequireFeature(grouped_gather_batch,
+                                    "grouped aggregate", "resident gather");
+    int32_t output_slot = -1;
+    std::array<char, TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY> error {};
+    if (gather_fn(program.state, aggregate_index, batch, group_id_slot,
+                  &output_slot, error.data(), error.size()) != 0 ||
+        output_slot < 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown grouped resident gather failure";
+        throw ExecutorException(
+            "TQEX native grouped aggregate gather failed: " + detail);
+    }
+    return output_slot;
+}
+
+int32_t NativeAggregateBackend::GatherGroupedSumGreaterThanFromBatch(
+    const NativeGroupedAggregateProgram &program, int32_t aggregate_index,
+    uint64_t constant_lower, int64_t constant_upper, tqex_batch_state *batch,
+    int32_t group_id_slot) const {
+    auto gather_fn = RequireFeature(grouped_gather_sum_greater_than_batch,
+                                    "grouped aggregate",
+                                    "resident SUM predicate gather");
+    int32_t output_slot = -1;
+    std::array<char, TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY> error {};
+    if (gather_fn(program.state, aggregate_index, constant_lower,
+                  constant_upper, batch, group_id_slot, &output_slot,
+                  error.data(), error.size()) != 0 ||
+        output_slot < 0) {
+        const string detail =
+            error[0] ? string(error.data())
+                     : "unknown grouped SUM predicate gather failure";
+        throw ExecutorException(
+            "TQEX native grouped aggregate SUM predicate gather failed: " +
+            detail);
+    }
+    return output_slot;
+}
+
 vector<tqex_grouped_aggregate_result> NativeAggregateBackend::FinalizeGrouped(
     const NativeGroupedAggregateProgram &program, idx_t result_count) const {
     auto grouped_finalize_fn = RequireFeature(grouped_finalize, "grouped aggregate", "finalize");
@@ -3441,6 +3558,95 @@ vector<int64_t> NativeAggregateBackend::SortRowIndicesBatch(
     return row_indices;
 }
 
+shared_ptr<NativeRowTopNProgram> NativeAggregateBackend::CreateRowTopN(
+    const vector<tqex_sort_batch_key_spec> &keys,
+    const vector<tqex_row_topn_column_spec> &payloads, int64_t limit,
+    int64_t offset, int64_t max_input_rows,
+    int64_t max_live_payload_bytes) const {
+    using CreateFn = int32_t (*)(
+        const tqex_sort_batch_key_spec *, int64_t,
+        const tqex_row_topn_column_spec *, int64_t, int64_t, int64_t,
+        int64_t, int64_t, int32_t, tqex_row_topn_state **, char *, size_t);
+    using DestroyFn = void (*)(tqex_row_topn_state *);
+    auto create = LoadSymbol<CreateFn>(handle, "tqex_row_topn_state_create");
+    auto destroy = LoadSymbol<DestroyFn>(handle, "tqex_row_topn_state_destroy");
+    tqex_row_topn_state *state = nullptr;
+    std::array<char, TQEX_SORT_C_API_ERROR_CAPACITY> error {};
+    if (create(keys.data(), NumericCast<int64_t>(keys.size()), payloads.data(),
+               NumericCast<int64_t>(payloads.size()), limit, offset,
+               max_input_rows, max_live_payload_bytes, device_index, &state,
+               error.data(), error.size()) != 0 || !state) {
+        const string detail = error[0] ? string(error.data())
+                                       : "unknown persistent row Top-N creation failure";
+        throw ExecutorException("TQEX persistent row Top-N creation failed: " + detail);
+    }
+    return shared_ptr<NativeRowTopNProgram>(
+        new NativeRowTopNProgram(destroy, state, payloads));
+}
+
+void NativeAggregateBackend::UpdateRowTopN(
+    const NativeRowTopNProgram &program, const tqex_batch_state *batch) const {
+    using UpdateFn = int32_t (*)(tqex_row_topn_state *, const tqex_batch_state *,
+                                 char *, size_t);
+    auto update = LoadSymbol<UpdateFn>(handle, "tqex_row_topn_state_update");
+    std::array<char, TQEX_SORT_C_API_ERROR_CAPACITY> error {};
+    if (update(program.state, batch, error.data(), error.size()) != 0) {
+        const string detail = error[0] ? string(error.data())
+                                       : "unknown persistent row Top-N update failure";
+        throw ExecutorException("TQEX persistent row Top-N update failed: " + detail);
+    }
+}
+
+vector<NativeRowTopNOutputColumn> NativeAggregateBackend::FinalizeRowTopN(
+    const NativeRowTopNProgram &program, int64_t &row_count) const {
+    using FinalizeFn = int32_t (*)(const tqex_row_topn_state *,
+                                   tqex_row_topn_output_column *, int64_t,
+                                   int64_t *, char *, size_t);
+    auto finalize = LoadSymbol<FinalizeFn>(handle, "tqex_row_topn_state_finalize");
+    vector<tqex_row_topn_output_column> outputs(program.payloads.size());
+    for (idx_t index = 0; index < outputs.size(); ++index) {
+        outputs[index].scalar_type = program.payloads[index].scalar_type;
+    }
+    std::array<char, TQEX_SORT_C_API_ERROR_CAPACITY> error {};
+    row_count = 0;
+    if (finalize(program.state, outputs.data(), NumericCast<int64_t>(outputs.size()),
+                 &row_count, error.data(), error.size()) != 0) {
+        throw ExecutorException("TQEX persistent row Top-N sizing failed: " +
+                                string(error.data()));
+    }
+    vector<NativeRowTopNOutputColumn> result(outputs.size());
+    for (idx_t index = 0; index < outputs.size(); ++index) {
+        result[index].scalar_type = outputs[index].scalar_type;
+        result[index].validity.resize(NumericCast<idx_t>(row_count));
+        outputs[index].validity = result[index].validity.data();
+        outputs[index].validity_capacity = row_count;
+        if (outputs[index].scalar_type == TQEX_SORT_SCALAR_STRING) {
+            result[index].offsets.resize(NumericCast<idx_t>(row_count + 1));
+            result[index].bytes.resize(
+                NumericCast<idx_t>(outputs[index].required_string_bytes));
+            outputs[index].string_offsets = result[index].offsets.data();
+            outputs[index].string_offsets_capacity = row_count + 1;
+            outputs[index].string_bytes = result[index].bytes.empty()
+                                              ? nullptr
+                                              : result[index].bytes.data();
+            outputs[index].string_bytes_capacity =
+                outputs[index].required_string_bytes;
+        } else if (outputs[index].scalar_type == TQEX_SORT_SCALAR_INT64) {
+            result[index].numeric_values.resize(NumericCast<idx_t>(row_count));
+            outputs[index].values = result[index].numeric_values.data();
+            outputs[index].values_capacity = row_count;
+        } else {
+            throw ExecutorException("TQEX persistent row Top-N output type is unsupported");
+        }
+    }
+    if (finalize(program.state, outputs.data(), NumericCast<int64_t>(outputs.size()),
+                 &row_count, error.data(), error.size()) != 0) {
+        throw ExecutorException("TQEX persistent row Top-N finalize failed: " +
+                                string(error.data()));
+    }
+    return result;
+}
+
 vector<int64_t> NativeAggregateBackend::ExportBatchSelection(
     const tqex_batch_state *batch) const {
     if (!batch) {
@@ -3674,12 +3880,18 @@ int32_t NativeAggregateBackend::ApplyStringFilterAppendBool(const NativeStringPr
 
 shared_ptr<NativeStringTransformProgram>
 NativeAggregateBackend::CreateStringTransform(int32_t kind) const {
-    const auto output_scalar_type = StringTransformOutputScalarType(kind);
+    tqex_string_transform_spec spec {};
+    spec.kind = kind;
+    return CreateStringTransform(spec);
+}
+
+shared_ptr<NativeStringTransformProgram>
+NativeAggregateBackend::CreateStringTransform(
+    const tqex_string_transform_spec &spec) const {
+    const auto output_scalar_type = StringTransformOutputScalarType(spec.kind);
     auto create_fn = RequireFeature(string_transform_create, "string transform", "creation");
     auto destroy_fn =
         RequireFeature(string_transform_destroy, "string transform", "destruction");
-    tqex_string_transform_spec spec {};
-    spec.kind = kind;
     tqex_string_transform_state *state = nullptr;
     std::array<char, TQEX_STRING_TRANSFORM_C_API_ERROR_CAPACITY> error {};
     if (create_fn(&spec, device_index, &state, error.data(), error.size()) != 0 || !state) {
@@ -3688,7 +3900,7 @@ NativeAggregateBackend::CreateStringTransform(int32_t kind) const {
         throw ExecutorException("TQEX native string transform creation failed: " + detail);
     }
     return shared_ptr<NativeStringTransformProgram>(
-        new NativeStringTransformProgram(destroy_fn, state, kind,
+        new NativeStringTransformProgram(destroy_fn, state, spec.kind,
                                          output_scalar_type, device_index));
 }
 

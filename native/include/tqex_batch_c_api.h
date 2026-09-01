@@ -25,6 +25,13 @@ typedef enum tqex_batch_scalar_type {
     TQEX_BATCH_SCALAR_STRING = 6,
 } tqex_batch_scalar_type;
 
+typedef struct tqex_batch_scalar_value {
+    int32_t scalar_type;
+    int32_t is_null;
+    int64_t int64_value;
+    double double_value;
+} tqex_batch_scalar_value;
+
 typedef struct tqex_batch_state tqex_batch_state;
 
 TQEX_BATCH_C_API uint32_t tqex_batch_c_api_version(void);
@@ -42,6 +49,14 @@ TQEX_BATCH_C_API int32_t tqex_batch_add_column(tqex_batch_state *state, const vo
                                                int32_t scalar_type, const uint8_t *validity,
                                                int32_t *slot, char *error,
                                                size_t error_capacity);
+
+// Appends one scalar broadcast column directly on the batch device without a
+// host row array. FLOAT64 and INT64 are supported. is_null=1 creates a zero
+// payload with all-false validity; otherwise the selected typed value is
+// repeated for every row. The batch selection is never read or modified.
+TQEX_BATCH_C_API int32_t tqex_batch_append_scalar(
+    tqex_batch_state *state, const tqex_batch_scalar_value *value,
+    int32_t *slot, char *error, size_t error_capacity);
 
 // Adds one offsets+bytes string column. offsets contains row_count+1 entries,
 // offsets[0]=0, and offsets[row_count]=byte_length. dictionary_codes is optional.

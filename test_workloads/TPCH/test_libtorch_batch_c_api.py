@@ -47,6 +47,15 @@ class FilterClause(ctypes.Structure):
     ]
 
 
+class BatchScalarValue(ctypes.Structure):
+    _fields_ = [
+        ("scalar_type", ctypes.c_int32),
+        ("is_null", ctypes.c_int32),
+        ("int64_value", ctypes.c_int64),
+        ("double_value", ctypes.c_double),
+    ]
+
+
 class ResidentBatchCApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -75,6 +84,14 @@ class ResidentBatchCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_batch_add_column.restype = ctypes.c_int32
+        cls.library.tqex_batch_append_scalar.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(BatchScalarValue),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_append_scalar.restype = ctypes.c_int32
         cls.library.tqex_batch_row_count.argtypes = [ctypes.c_void_p]
         cls.library.tqex_batch_row_count.restype = ctypes.c_int64
         cls.library.tqex_batch_column_count.argtypes = [ctypes.c_void_p]
@@ -208,6 +225,131 @@ class ResidentBatchCApiTests(unittest.TestCase):
             batch, slot, error, len(error)
         )
         return status, error.value.decode()
+
+    def append_scalar(
+        self,
+        batch,
+        scalar_type,
+        *,
+        is_null=False,
+        int64_value=0,
+        double_value=0.0,
+    ):
+        value = BatchScalarValue(
+            scalar_type, int(is_null), int64_value, double_value
+        )
+        slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_append_scalar(
+            batch, ctypes.byref(value), ctypes.byref(slot), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        return slot.value
+
+    def aggregate_one(self, batch, slot, kind, scalar_type, device_index):
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        spec = (AggregateSpec * 1)(AggregateSpec(kind, scalar_type, 0))
+        self.assertEqual(
+            self.library.tqex_aggregate_state_create(
+                spec, 1, device_index, ctypes.byref(state), error, len(error)
+            ),
+            0,
+            error.value.decode(),
+        )
+        try:
+            self.assertEqual(
+                self.library.tqex_aggregate_state_update_batch(
+                    state, 0, batch, slot, error, len(error)
+                ),
+                0,
+                error.value.decode(),
+            )
+            result = AggregateResult()
+            self.assertEqual(
+                self.library.tqex_aggregate_state_finalize(
+                    state, ctypes.byref(result), 1, error, len(error)
+                ),
+                0,
+                error.value.decode(),
+            )
+            return result
+        finally:
+            self.library.tqex_aggregate_state_destroy(state)
+
+    def test_cpu_scalar_broadcast_float64_int64_null_and_selection(self):
+        batch = self.create_batch(5)
+        try:
+            selector = self.add_column(batch, 5, [1, 0, 1, 0, 1])
+            status, error = self.intersect_bool_selection(batch, selector)
+            self.assertEqual(status, 0, error)
+            before = self.export_selection(batch)
+
+            float_slot = self.append_scalar(
+                batch, 4, double_value=2.5
+            )
+            null_slot = self.append_scalar(batch, 4, is_null=True)
+            int_slot = self.append_scalar(batch, 2, int64_value=7)
+            self.assertEqual(self.export_selection(batch), before)
+            self.assertEqual(self.library.tqex_batch_column_count(batch), 4)
+
+            float_sum = self.aggregate_one(batch, float_slot, 3, 4, -1)
+            self.assertEqual(float_sum.is_null, 0)
+            self.assertAlmostEqual(float_sum.double_value, 7.5)
+            null_sum = self.aggregate_one(batch, null_slot, 3, 4, -1)
+            self.assertEqual(null_sum.is_null, 1)
+            int_min = self.aggregate_one(batch, int_slot, 5, 2, -1)
+            self.assertEqual(int_min.is_null, 0)
+            self.assertEqual(int_min.int64_value, 7)
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    def test_scalar_broadcast_rejects_malformed_arguments_without_publish(self):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        slot = ctypes.c_int32(99)
+        valid = BatchScalarValue(4, 0, 0, 1.0)
+        self.assertNotEqual(
+            self.library.tqex_batch_append_scalar(
+                None, ctypes.byref(valid), ctypes.byref(slot), error, len(error)
+            ),
+            0,
+        )
+        self.assertEqual(slot.value, -1)
+
+        batch = self.create_batch(3)
+        try:
+            for value, fragment in (
+                (BatchScalarValue(6, 0, 0, 0.0), "FLOAT64 or INT64"),
+                (BatchScalarValue(4, 2, 0, 0.0), "boolean"),
+            ):
+                slot = ctypes.c_int32(99)
+                error = ctypes.create_string_buffer(ERROR_CAPACITY)
+                status = self.library.tqex_batch_append_scalar(
+                    batch,
+                    ctypes.byref(value),
+                    ctypes.byref(slot),
+                    error,
+                    len(error),
+                )
+                self.assertNotEqual(status, 0)
+                self.assertEqual(slot.value, -1)
+                self.assertIn(fragment, error.value.decode())
+                self.assertEqual(self.library.tqex_batch_column_count(batch), 0)
+                self.assertEqual(self.export_selection(batch), [0, 1, 2])
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_scalar_broadcast_float64_matches_cpu_semantics(self):
+        batch = self.create_batch(3, device_index=0)
+        try:
+            slot = self.append_scalar(batch, 4, double_value=3.25)
+            self.assertEqual(self.export_selection(batch), [0, 1, 2])
+            result = self.aggregate_one(batch, slot, 3, 4, 0)
+            self.assertEqual(result.is_null, 0)
+            self.assertAlmostEqual(result.double_value, 9.75)
+        finally:
+            self.library.tqex_batch_destroy(batch)
 
     def test_native_batch_caps_libtorch_cpu_threads_at_eight(self):
         previous = os.environ.get("TQEX_MAX_CPU_THREADS")

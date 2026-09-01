@@ -1060,6 +1060,7 @@ extern "C" int32_t tqex_fused_expression_program_evaluate_batch(
                 }
             }
         });
+        batch->selection_pristine = false;
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));

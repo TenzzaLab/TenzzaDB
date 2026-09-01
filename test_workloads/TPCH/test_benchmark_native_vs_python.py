@@ -75,6 +75,26 @@ class _FakeExecutor:
 
 
 class BenchmarkNativeVsPythonTests(unittest.TestCase):
+    def test_duckdb_memory_limit_parser_accepts_decimal_and_binary_units(self):
+        self.assertEqual(benchmark._memory_limit_bytes("6GB"), 6_000_000_000)
+        self.assertEqual(
+            benchmark._memory_limit_bytes("5.5 GiB"),
+            int(5.5 * 1024**3),
+        )
+        with self.assertRaises(ValueError):
+            benchmark._memory_limit_bytes("unlimited")
+
+    def test_clickbench_source_digest_binds_equal_size_content(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            source = Path(temporary_directory) / "hits.csv"
+            source.write_bytes(b"row-a\n")
+            first = benchmark._source_file_sha256(source)
+            source.write_bytes(b"row-b\n")
+            second = benchmark._source_file_sha256(source)
+
+        self.assertNotEqual(first, second)
+        self.assertEqual(len(first), 64)
+
     def test_cuda_preflight_fails_clearly_when_wsl_gpu_is_unavailable(self):
         probe = type("Probe", (), {"returncode": 0, "stdout": "RTX 4090", "stderr": ""})()
         with (
@@ -234,6 +254,176 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertEqual(connect.call_args.kwargs["config"]["memory_limit"], "6GB")
         executor.close()
 
+    def test_tpch_legacy_executor_uses_a_source_bound_cache_by_default(self):
+        sentinel = object()
+        with patch.object(
+            benchmark,
+            "TpchLegacyPythonExecutor",
+            return_value=sentinel,
+        ) as executor:
+            built = benchmark._build_executor(
+                workload="tpch",
+                role="legacy",
+                database_path="/tmp/tpch-sf1.duckdb",
+                device="cuda:0",
+                native_mode="tqex-gpu",
+                baseline_mode="python",
+                hits_csv_path=None,
+                rebuild=False,
+                require_native=True,
+                legacy_database_name=None,
+            )
+
+        self.assertIs(built, sentinel)
+        self.assertIsNone(executor.call_args.kwargs["legacy_database_name"])
+        self.assertEqual(
+            executor.call_args.kwargs["canonical_database_path"],
+            "/tmp/tpch-sf1.duckdb",
+        )
+
+    def test_native_support_status_queries_are_outside_the_timed_sql_region(self):
+        class _Cursor:
+            description = [("answer", None)]
+
+            @staticmethod
+            def fetchall():
+                return [(42,)]
+
+        class _Connection:
+            def __init__(self):
+                self.status_calls = 0
+
+            def status(self):
+                self.status_calls += 1
+                return {
+                    "selected_engine": "tqex",
+                    "support_code": "SUPPORTED",
+                    "native_physical_children": 0,
+                    "cpu_fallback_executions": 0,
+                }
+
+            @staticmethod
+            def execute(sql):
+                self.assertEqual(sql, "SELECT 42")
+                return _Cursor()
+
+        native = object.__new__(benchmark._TqexSqlExecutor)
+        native.mode = "tqex-gpu"
+        native.device = "cpu"
+        native.connection = _Connection()
+
+        with patch.object(benchmark.time, "perf_counter", side_effect=[10.0, 10.25]):
+            elapsed, columns, rows, status = benchmark._measure_executor(
+                native, qid=1, sql="SELECT 42"
+            )
+
+        self.assertEqual(elapsed, 0.25)
+        self.assertEqual(columns, ["answer"])
+        self.assertEqual(rows, ((42,),))
+        self.assertEqual(status["selected_engine"], "tqex")
+        self.assertEqual(native.connection.status_calls, 2)
+
+    def test_run_samples_preserves_any_earlier_fallback_or_engine_change(self):
+        executor = _FakeExecutor(
+            {
+                1: [
+                    {
+                        "elapsed": 0.2,
+                        "columns": ["answer"],
+                        "rows": [(1,)],
+                        "status": {
+                            "selected_engine": "duckdb",
+                            "support_code": "UNSUPPORTED_OPERATOR",
+                            "native_physical_children": 1,
+                            "cpu_fallback_executions": 1,
+                        },
+                    },
+                    {
+                        "elapsed": 0.1,
+                        "columns": ["answer"],
+                        "rows": [(1,)],
+                        "status": {
+                            "selected_engine": "tqex",
+                            "support_code": "SUPPORTED",
+                            "native_physical_children": 0,
+                            "cpu_fallback_executions": 0,
+                        },
+                    },
+                ]
+            }
+        )
+
+        samples, _, _, status, error = benchmark._run_samples(
+            executor, qid=1, sql="SELECT 1", warmups=0, runs=2
+        )
+
+        self.assertEqual(samples, [0.2, 0.1])
+        self.assertEqual(error, "")
+        self.assertEqual(status["selected_engine"], "mixed")
+        self.assertEqual(status["support_code"], "MIXED_SUPPORT")
+        self.assertEqual(status["native_physical_children"], 1)
+        self.assertEqual(status["cpu_fallback_executions"], 1)
+
+    def test_run_samples_allows_warmup_transfer_but_preserves_any_timed_transfer(self):
+        base_status = {
+            "selected_engine": "tqex",
+            "support_code": "SUPPORTED",
+            "native_physical_children": 0,
+            "cpu_fallback_executions": 0,
+        }
+        executor = _FakeExecutor(
+            {
+                1: [
+                    {
+                        "elapsed": 1.0,
+                        "columns": ["answer"],
+                        "rows": [(1,)],
+                        "status": {
+                            **base_status,
+                            "native_scan_time_ns": 100,
+                            "native_append_time_ns": 200,
+                        },
+                    },
+                    {
+                        "elapsed": 0.2,
+                        "columns": ["answer"],
+                        "rows": [(1,)],
+                        "status": {
+                            **base_status,
+                            "native_scan_time_ns": 0,
+                            "native_append_time_ns": 0,
+                        },
+                    },
+                    {
+                        "elapsed": 0.3,
+                        "columns": ["answer"],
+                        "rows": [(1,)],
+                        "status": {
+                            **base_status,
+                            "native_scan_time_ns": 9,
+                            "native_append_time_ns": 11,
+                        },
+                    },
+                ]
+            }
+        )
+
+        samples, _, _, status, error = benchmark._run_samples(
+            executor, qid=1, sql="SELECT 1", warmups=1, runs=2
+        )
+        summary = benchmark._summarize_samples(samples, 1, status)
+
+        self.assertEqual(error, "")
+        self.assertEqual(status["native_scan_time_ns"], 9)
+        self.assertEqual(status["native_append_time_ns"], 11)
+        self.assertIn(
+            "missed resident data",
+            benchmark._pure_gpu_residency_error("tqex-gpu", summary),
+        )
+        self.assertIsNone(
+            benchmark._pure_gpu_residency_error("tqex-hybrid", summary)
+        )
+
     def test_required_native_rejects_unsupported_and_fallback_status(self):
         unsupported = benchmark._runner_requirement_error(
             selected_engine="duckdb",
@@ -305,9 +495,23 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
                 self.closed = True
 
         planner_session = _FakePlannerSession()
+        cache_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(cache_directory.cleanup)
+        (Path(cache_directory.name) / "HITS.tt").write_bytes(b"resident")
+
+        class _FakeMetadata:
+            @staticmethod
+            def list_tables(database_name):
+                return ["HITS"]
+
+            @staticmethod
+            def get_database_storage_path(database_name):
+                return cache_directory.name
 
         with (
+            patch.object(benchmark, "_source_file_sha256", return_value="a" * 64),
             patch.object(benchmark.tpch_main, "_load_tqex_database") as load_db,
+            patch.object(benchmark.tpch_main, "MetadataManager", return_value=_FakeMetadata()),
             patch.object(benchmark.tpch_main, "Table_Manager", return_value=manager) as table_manager,
             patch.object(benchmark.tpch_main, "_build_cpu_schema_context", return_value="schema"),
             patch.object(benchmark.tpch_main, "_new_planner_session", return_value=planner_session),
@@ -341,8 +545,9 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
             columns2, rows2, status2 = executor.execute(1, "SELECT 1")
             executor.close()
 
-        load_db.assert_called_once_with("CLICKBENCH_10000000", "/tmp/hits.csv", rebuild=False)
-        table_manager.assert_called_once_with("CLICKBENCH_10000000")
+        source_bound_name = "CLICKBENCH_10000000_" + "A" * 24
+        load_db.assert_called_once_with(source_bound_name, "/tmp/hits.csv", rebuild=False)
+        table_manager.assert_called_once_with(source_bound_name)
         self.assertEqual(residency_calls, [(1, "SELECT 1"), (1, "SELECT 1")])
         self.assertEqual(columns1, ["answer"])
         self.assertEqual(columns2, ["answer"])
@@ -358,7 +563,10 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertEqual(released_contexts.count("base-1.clone"), 2)
         self.assertEqual(released_contexts.count("base-1"), 2)
         self.assertTrue(planner_session.closed)
-        self.assertEqual(planner_session.thread_settings, ["SET threads=8"])
+        self.assertEqual(
+            planner_session.thread_settings,
+            ["SET threads=8", "SET memory_limit='6GB'"],
+        )
 
     def test_run_benchmark_records_symmetric_legacy_duckdb_and_native_timings(self):
         query = benchmark.QuerySpec(1, "SELECT 1")
@@ -447,10 +655,12 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertEqual(result.native.native_physical_children, 0)
         self.assertEqual(result.native.cpu_fallback_executions, 0)
         self.assertEqual(report.observed_native_duckdb_threads, 8)
+        self.assertEqual(report.observed_legacy_duckdb_threads, 8)
         self.assertEqual(report.observed_duckdb_baseline_threads, 8)
         self.assertEqual(report.observed_oracle_duckdb_threads, 8)
         self.assertEqual(report.duckdb_memory_limit, "6GB")
         self.assertEqual(report.observed_native_duckdb_memory_limit, "5.5 GiB")
+        self.assertEqual(report.observed_legacy_duckdb_memory_limit, "5.5 GiB")
         self.assertEqual(report.observed_duckdb_baseline_memory_limit, "5.5 GiB")
         self.assertEqual(report.observed_oracle_duckdb_memory_limit, "5.5 GiB")
         self.assertLessEqual(report.observed_torch_intraop_threads, 8)
@@ -458,9 +668,12 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertEqual(report.database_access, "read_only")
         self.assertEqual(report.residency_policy, "warm_read_only_query_residency")
         self.assertEqual(report.timing_scope, benchmark.TIMING_SCOPE)
-        self.assertEqual(report.schema_version, 2)
+        self.assertEqual(report.schema_version, 3)
         self.assertEqual(report.legacy_baseline, "master-era-python-tqex-adapter")
         self.assertTrue(report.duckdb_baseline.startswith("duckdb-"))
+        self.assertEqual(report.legacy_database_name, "")
+        self.assertEqual(report.legacy_source_sha256, "")
+        self.assertEqual(report.legacy_storage_path, "")
         self.assertEqual(result.legacy.timing_scope, benchmark.TIMING_SCOPE)
         self.assertEqual(result.duckdb.timing_scope, benchmark.TIMING_SCOPE)
         self.assertEqual(result.native.timing_scope, benchmark.TIMING_SCOPE)
@@ -579,16 +792,17 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         query = benchmark.QuerySpec(1, "SELECT 1")
         with (
             patch.object(benchmark, "_load_queries", return_value=[query]),
+            patch.object(benchmark, "_validate_cuda_health"),
         ):
             with self.assertRaisesRegex(ValueError, "acceptance mode requires queries=all"):
                 benchmark.run_benchmark(
                     workload="clickbench",
                     database="/tmp/clickbench.duckdb",
-                    device="cpu",
+                    device="cuda:0",
                     native_mode="tqex-gpu",
                     baseline_mode="auto",
                     hits_csv="/tmp/hits.csv",
-                    legacy_database_name="CLICKBENCH_1000000",
+                    legacy_database_name=None,
                     rows=1_000_000,
                     scale_factor=None,
                     queries="1",
@@ -624,6 +838,62 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
                 require_native=True,
             )
 
+        prepare.assert_not_called()
+
+    def test_acceptance_rejects_an_unresolved_auto_device_before_gpu_or_data(self):
+        with (
+            patch.object(benchmark, "_validate_cuda_health") as cuda_health,
+            patch.object(benchmark, "_prepare_clickbench_database") as prepare,
+            self.assertRaisesRegex(ValueError, "explicit cuda:N"),
+        ):
+            benchmark.run_benchmark(
+                workload="clickbench",
+                database="/tmp/clickbench.duckdb",
+                device="auto",
+                native_mode="tqex-gpu",
+                baseline_mode="python",
+                hits_csv="/tmp/hits.csv",
+                legacy_database_name=None,
+                rows=1_000_000,
+                scale_factor=None,
+                queries="all",
+                warmups=1,
+                runs=1,
+                threshold=2.0,
+                acceptance=True,
+                rebuild=False,
+                require_native=True,
+            )
+
+        cuda_health.assert_not_called()
+        prepare.assert_not_called()
+
+    def test_tpch_acceptance_rejects_an_explicit_legacy_cache_before_gpu_or_data(self):
+        with (
+            patch.object(benchmark, "_validate_cuda_health") as cuda_health,
+            patch.object(benchmark, "_prepare_tpch_database") as prepare,
+            self.assertRaisesRegex(ValueError, "source-bound legacy cache"),
+        ):
+            benchmark.run_benchmark(
+                workload="tpch",
+                database="/tmp/tpch-sf1.duckdb",
+                device="cuda:0",
+                native_mode="tqex-gpu",
+                baseline_mode="python",
+                hits_csv=None,
+                legacy_database_name="TPCH",
+                rows=None,
+                scale_factor=1.0,
+                queries="all",
+                warmups=0,
+                runs=1,
+                threshold=2.0,
+                acceptance=True,
+                rebuild=False,
+                require_native=True,
+            )
+
+        cuda_health.assert_not_called()
         prepare.assert_not_called()
 
     def test_run_samples_records_timeout_as_a_failed_runner(self):

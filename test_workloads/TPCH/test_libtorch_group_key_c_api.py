@@ -25,6 +25,8 @@ ERROR_CAPACITY = 256
 class BatchScalarType:
     INT32 = 1
     INT64 = 2
+    FLOAT32 = 3
+    FLOAT64 = 4
     STRING = 6
 
 
@@ -38,6 +40,9 @@ class FilterClauseKind:
 
 class GroupedAggregateKind:
     COUNT_STAR = 1
+    SUM = 3
+    MIN = 4
+    AVG = 6
 
 
 class ExpressionScalarType:
@@ -164,6 +169,15 @@ class _GroupKeyTestCase(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_group_key_state_encode_batch.restype = ctypes.c_int32
+        cls.library.tqex_group_key_state_lookup_batch.argtypes = [
+            ctypes.POINTER(GroupKeyState),
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_group_key_state_lookup_batch.restype = ctypes.c_int32
         cls.library.tqex_group_key_active_group_count.argtypes = [ctypes.POINTER(GroupKeyState)]
         cls.library.tqex_group_key_active_group_count.restype = ctypes.c_int64
         cls.library.tqex_group_key_null_group_id.argtypes = [ctypes.POINTER(GroupKeyState)]
@@ -262,6 +276,16 @@ class _GroupKeyTestCase(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_grouped_aggregate_state_update_batch.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_gather_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_gather_batch.restype = ctypes.c_int32
         cls.library.tqex_grouped_aggregate_state_finalize.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(GroupedAggregateResult),
@@ -570,6 +594,68 @@ class _GroupKeyTestCase(unittest.TestCase):
         self.assertEqual(status, 0, self._error_text(error))
         return output_slot.value
 
+    def lookup(self, state, batch, key_slot):
+        output_slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_group_key_state_lookup_batch(
+            state, batch, key_slot, ctypes.byref(output_slot), error, len(error)
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        return output_slot.value
+
+    def try_lookup(self, state, batch, key_slot):
+        output_slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_group_key_state_lookup_batch(
+            state, batch, key_slot, ctypes.byref(output_slot), error, len(error)
+        )
+        return status, output_slot.value, self._error_text(error)
+
+    def rows_equal(self, batch, slot, scalar_type, value):
+        self.reset_selection(batch)
+        scalar_ctype = {
+            BatchScalarType.INT32: ctypes.c_int32,
+            BatchScalarType.INT64: ctypes.c_int64,
+            BatchScalarType.FLOAT32: ctypes.c_float,
+            BatchScalarType.FLOAT64: ctypes.c_double,
+        }[scalar_type]
+        scalar_value = scalar_ctype(value)
+        clause = FilterClause(
+            kind=FilterClauseKind.COMPARE,
+            column_index=0,
+            compare_kind=FilterCompareKind.EQ,
+            scalar_type=scalar_type,
+            scalar_value=ctypes.cast(
+                ctypes.pointer(scalar_value), ctypes.c_void_p
+            ),
+            in_values=None,
+            in_value_count=0,
+            left_index=-1,
+            right_index=-1,
+        )
+        state = ctypes.POINTER(FilterState)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_filter_state_create(
+            ctypes.byref(clause),
+            1,
+            0,
+            self._batch_device_index(batch),
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        try:
+            slots = (ctypes.c_int32 * 1)(slot)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_filter_state_evaluate_batch(
+                state, batch, slots, 1, error, len(error)
+            )
+            self.assertEqual(status, 0, self._error_text(error))
+            return self.export_selection(batch)
+        finally:
+            self.library.tqex_filter_state_destroy(state)
+
     def append_date_trunc_minute(self, batch, input_slot):
         instructions = (ExpressionInstruction * 2)(
             ExpressionInstruction(
@@ -768,6 +854,64 @@ class _GroupKeyTestCase(unittest.TestCase):
             counts.append(result.int64_value)
         return counts
 
+    def create_min_avg_state(self, group_count, device_index):
+        specs = (GroupedAggregateSpec * 2)(
+            GroupedAggregateSpec(
+                GroupedAggregateKind.MIN, BatchScalarType.INT64, 0
+            ),
+            GroupedAggregateSpec(
+                GroupedAggregateKind.AVG, BatchScalarType.INT64, 0
+            ),
+        )
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_grouped_aggregate_state_create(
+            specs,
+            2,
+            group_count,
+            BatchScalarType.INT64,
+            device_index,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        update = self.create_batch(6, device_index=device_index)
+        try:
+            group_slot = self.add_int64_column(update, [0, 0, 1, 1, 2, 2])
+            data_slot = self.add_int64_column(
+                update, [8, 4, 10, 20, 90, 100], [1, 1, 1, 1, 0, 0]
+            )
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_grouped_aggregate_state_update_batch(
+                state,
+                0,
+                update,
+                group_slot,
+                data_slot,
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 0, self._error_text(error))
+        finally:
+            self.library.tqex_batch_destroy(update)
+        return state
+
+    def gather(self, state, aggregate_index, batch, group_id_slot):
+        output_slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_grouped_aggregate_state_gather_batch(
+            state,
+            aggregate_index,
+            batch,
+            group_id_slot,
+            ctypes.byref(output_slot),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        return output_slot.value
+
     def run_case(self, device_index, scalar_type, morsels):
         batch_records = []
         state = None
@@ -812,6 +956,73 @@ class _GroupKeyTestCase(unittest.TestCase):
                 self.library.tqex_batch_destroy(batch)
             if state:
                 self.library.tqex_group_key_state_destroy(state)
+
+    def run_numeric_lookup_case(self, device_index, scalar_type):
+        state = self.create_state(scalar_type, device_index=device_index)
+        build = self.create_batch(4, device_index=device_index)
+        probe = self.create_batch(5, device_index=device_index)
+        try:
+            build_slot = (
+                self.add_int32_column(build, [10, 20, 30, 0], [1, 1, 1, 0])
+                if scalar_type == BatchScalarType.INT32
+                else self.add_int64_column(build, [10, 20, 30, 0], [1, 1, 1, 0])
+            )
+            self.encode(state, build, build_slot)
+            self.assertEqual(
+                self.library.tqex_group_key_active_group_count(state), 4
+            )
+            probe_slot = (
+                self.add_int32_column(
+                    probe, [20, 99, 0, 10, 30], [1, 1, 0, 1, 1]
+                )
+                if scalar_type == BatchScalarType.INT32
+                else self.add_int64_column(
+                    probe, [20, 99, 0, 10, 30], [1, 1, 0, 1, 1]
+                )
+            )
+            output_slot = self.lookup(state, probe, probe_slot)
+            self.assertEqual(
+                self.library.tqex_group_key_active_group_count(state), 4
+            )
+            lookup = {
+                dense_id: self.rows_equal(
+                    probe, output_slot, BatchScalarType.INT64, dense_id
+                )
+                for dense_id in (0, 1, 2, 3)
+            }
+            grouped = self.create_min_avg_state(4, device_index)
+            try:
+                self.reset_selection(probe)
+                min_slot = self.gather(grouped, 0, probe, output_slot)
+                self.reset_selection(probe)
+                avg_slot = self.gather(grouped, 1, probe, output_slot)
+                gathered = {
+                    "min_0": self.rows_equal(
+                        probe, min_slot, BatchScalarType.INT64, 0
+                    ),
+                    "min_4": self.rows_equal(
+                        probe, min_slot, BatchScalarType.INT64, 4
+                    ),
+                    "min_10": self.rows_equal(
+                        probe, min_slot, BatchScalarType.INT64, 10
+                    ),
+                    "avg_6": self.rows_equal(
+                        probe, avg_slot, BatchScalarType.FLOAT64, 6.0
+                    ),
+                    "avg_15": self.rows_equal(
+                        probe, avg_slot, BatchScalarType.FLOAT64, 15.0
+                    ),
+                    "avg_0": self.rows_equal(
+                        probe, avg_slot, BatchScalarType.FLOAT64, 0.0
+                    ),
+                }
+            finally:
+                self.library.tqex_grouped_aggregate_state_destroy(grouped)
+            return {"lookup": lookup, "gathered": gathered}
+        finally:
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_group_key_state_destroy(state)
 
     def run_string_case(self, device_index, morsels):
         batch_records = []
@@ -915,15 +1126,102 @@ class _GroupKeyTestCase(unittest.TestCase):
         return dense_strings, dense_counts, selection_history, -1 if null_group_id is None else null_group_id
 
     def test_backend_version_and_cpu_probe(self):
-        self.assertEqual(self.library.tqex_group_key_c_api_version(), 5)
+        self.assertEqual(self.library.tqex_group_key_c_api_version(), 6)
         self.assertEqual(self.library.tqex_filter_c_api_version(), 2)
-        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 6)
+        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 7)
         self.assertEqual(self.library.tqex_group_key_null_group_id(None), -1)
 
         available, error = self._backend_available(self.library.tqex_group_key_backend_available, -1)
         self.assertTrue(available, error)
         available, error = self._backend_available(self.library.tqex_grouped_aggregate_backend_available, -1)
         self.assertTrue(available, error)
+
+    def test_numeric_lookup_cpu_present_absent_and_null(self):
+        for scalar_type in (BatchScalarType.INT32, BatchScalarType.INT64):
+            with self.subTest(scalar_type=scalar_type):
+                self.assertEqual(
+                    self.run_numeric_lookup_case(-1, scalar_type),
+                    {
+                        "lookup": {0: [3], 1: [0], 2: [4], 3: []},
+                        "gathered": {
+                            "min_0": [],
+                            "min_4": [3],
+                            "min_10": [0],
+                            "avg_6": [3],
+                            "avg_15": [0],
+                            "avg_0": [],
+                        },
+                    },
+                )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_numeric_lookup_cuda_matches_cpu(self):
+        cpu = self.run_numeric_lookup_case(-1, BatchScalarType.INT64)
+        cuda = self.run_numeric_lookup_case(0, BatchScalarType.INT64)
+        self.assertEqual(cuda, cpu)
+
+    def test_numeric_lookup_and_gather_reject_malformed_contracts(self):
+        state = self.create_state(BatchScalarType.STRING, device_index=-1)
+        batch = self.create_batch(1, device_index=-1)
+        try:
+            slot = self.add_string_column(batch, [b"x"], [1])
+            before_columns = self.library.tqex_batch_column_count(batch)
+            status, output_slot, error = self.try_lookup(state, batch, slot)
+            self.assertEqual(status, 1)
+            self.assertEqual(output_slot, -1)
+            self.assertIn("INT32/INT64", error)
+            self.assertEqual(
+                self.library.tqex_batch_column_count(batch), before_columns
+            )
+            self.assertEqual(
+                self.library.tqex_group_key_active_group_count(state), 0
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+        spec = (GroupedAggregateSpec * 1)(
+            GroupedAggregateSpec(
+                GroupedAggregateKind.SUM, BatchScalarType.INT64, 0
+            )
+        )
+        grouped = ctypes.c_void_p()
+        error_buffer = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_grouped_aggregate_state_create(
+            spec,
+            1,
+            1,
+            BatchScalarType.INT64,
+            -1,
+            ctypes.byref(grouped),
+            error_buffer,
+            len(error_buffer),
+        )
+        self.assertEqual(status, 0, self._error_text(error_buffer))
+        batch = self.create_batch(1, device_index=-1)
+        try:
+            group_slot = self.add_int64_column(batch, [0])
+            before_columns = self.library.tqex_batch_column_count(batch)
+            output_slot = ctypes.c_int32(-1)
+            error_buffer = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_grouped_aggregate_state_gather_batch(
+                grouped,
+                0,
+                batch,
+                group_slot,
+                ctypes.byref(output_slot),
+                error_buffer,
+                len(error_buffer),
+            )
+            self.assertEqual(status, 1)
+            self.assertEqual(output_slot.value, -1)
+            self.assertIn("MIN(INT64)", self._error_text(error_buffer))
+            self.assertEqual(
+                self.library.tqex_batch_column_count(batch), before_columns
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(grouped)
 
     def test_numeric_payload_accessors_record_successful_persistent_publication(self):
         state = self.create_state(BatchScalarType.INT64, device_index=-1)
@@ -947,6 +1245,72 @@ class _GroupKeyTestCase(unittest.TestCase):
             )
         finally:
             self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+    def test_bounded_numeric_live_and_group_limits_fail_before_publication(self):
+        rejected_live = self.create_bounded_state(
+            BatchScalarType.INT64,
+            max_groups=2,
+            max_string_bytes=0,
+            max_live_payload_bytes=2303,
+        )
+        rejected_batch = self.create_batch(2, device_index=-1)
+        try:
+            rejected_slot = self.add_int64_column(rejected_batch, [7, 8])
+            status, output_slot, error = self.try_encode(
+                rejected_live, rejected_batch, rejected_slot
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(output_slot, -1)
+            self.assertIn("numeric encode", error)
+            self.assertEqual(
+                self.library.tqex_group_key_active_group_count(rejected_live), 0
+            )
+        finally:
+            self.library.tqex_batch_destroy(rejected_batch)
+            self.library.tqex_group_key_state_destroy(rejected_live)
+
+        state = self.create_bounded_state(
+            BatchScalarType.INT64,
+            max_groups=2,
+            max_string_bytes=0,
+            max_live_payload_bytes=2304,
+        )
+        batches = []
+        try:
+            initial = self.create_batch(2, device_index=-1)
+            initial_slot = self.add_int64_column(initial, [7, 8])
+            self.encode(state, initial, initial_slot)
+            batches.append(initial)
+            self.assertEqual(
+                self.library.tqex_group_key_active_group_count(state), 2
+            )
+            self.assertEqual(self.export_dense_keys(state), [7, 8])
+
+            rejected = self.create_batch(1, device_index=-1)
+            rejected_slot = self.add_int64_column(rejected, [9])
+            status, output_slot, error = self.try_encode(
+                state, rejected, rejected_slot
+            )
+            batches.append(rejected)
+            self.assertNotEqual(status, 0)
+            self.assertEqual(output_slot, -1)
+            self.assertIn("max_groups", error)
+            self.assertEqual(
+                self.library.tqex_group_key_active_group_count(state), 2
+            )
+            self.assertEqual(self.export_dense_keys(state), [7, 8])
+
+            reusable = self.create_batch(1, device_index=-1)
+            reusable_slot = self.add_int64_column(reusable, [7])
+            self.encode(state, reusable, reusable_slot)
+            batches.append(reusable)
+            self.assertEqual(
+                self.library.tqex_group_key_active_group_count(state), 2
+            )
+        finally:
+            for batch in batches:
+                self.library.tqex_batch_destroy(batch)
             self.library.tqex_group_key_state_destroy(state)
 
     def test_bounded_string_create_accounts_for_zero_row_arena_sentinel_and_old_create_works(self):

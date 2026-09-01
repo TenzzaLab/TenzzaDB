@@ -2,6 +2,7 @@
 #include "tqex/native_stage_graph.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <sstream>
@@ -99,27 +100,89 @@ NativeGroupUpdateStageSpec::NativeGroupUpdateStageSpec(
       group_id_slot(group_id_slot_p), aggregates(std::move(aggregates_p)) {
 }
 
+NativeGroupLookupSumPredicateSpec::NativeGroupLookupSumPredicateSpec(
+    uint32_t aggregate_index_p, uint64_t constant_lower_p,
+    int64_t constant_upper_p, NativeSlotId output_slot_p)
+    : aggregate_index(aggregate_index_p), constant_lower(constant_lower_p),
+      constant_upper(constant_upper_p), output_slot(output_slot_p) {
+}
+
+NativeGroupLookupStageSpec::NativeGroupLookupStageSpec(
+    NativeStateId group_state_id_p, NativeStateId aggregate_state_id_p,
+    NativeSlotId key_slot_p, NativeSlotId group_id_slot_p,
+    std::vector<uint32_t> aggregate_indices_p,
+    std::vector<NativeSlotId> aggregate_output_slots_p,
+    std::vector<NativeGroupLookupSumPredicateSpec> sum_predicates_p,
+    bool intersect_selection_p)
+    : group_state_id(group_state_id_p),
+      aggregate_state_id(aggregate_state_id_p), key_slot(key_slot_p),
+      group_id_slot(group_id_slot_p),
+      aggregate_indices(std::move(aggregate_indices_p)),
+      aggregate_output_slots(std::move(aggregate_output_slots_p)),
+      sum_predicates(std::move(sum_predicates_p)),
+      intersect_selection(intersect_selection_p) {
+}
+
+NativeGlobalAggregateStageSpec::NativeGlobalAggregateStageSpec(
+    NativeStageAggregateKind kind_p, NativeSlotId input_slot_p,
+    NativeSlotId output_slot_p, double final_divisor_p,
+    NativeStateId state_id_p)
+    : kind(kind_p), input_slot(input_slot_p), output_slot(output_slot_p),
+      final_divisor(final_divisor_p), state_id(state_id_p) {
+}
+
+NativeScalarBroadcastStageSpec::NativeScalarBroadcastStageSpec(
+    NativeStateId state_id_p, NativeSlotId output_slot_p)
+    : state_id(state_id_p), output_slot(output_slot_p) {
+}
+
 NativeStageOrderKeySpec::NativeStageOrderKeySpec(NativeSlotId slot_p,
                                                  bool descending_p,
                                                  bool nulls_first_p)
     : slot(slot_p), descending(descending_p), nulls_first(nulls_first_p) {
 }
 
+NativeRowTopNStageSpec::NativeRowTopNStageSpec(
+    NativeStateId state_id_p, std::vector<NativeStageOrderKeySpec> keys_p,
+    std::vector<NativeSlotId> payload_slots_p, int64_t limit_p,
+    uint64_t offset_p, uint64_t max_input_rows_p,
+    uint64_t max_live_payload_bytes_p)
+    : state_id(state_id_p), keys(std::move(keys_p)),
+      payload_slots(std::move(payload_slots_p)), limit(limit_p),
+      offset(offset_p), max_input_rows(max_input_rows_p),
+      max_live_payload_bytes(max_live_payload_bytes_p) {
+}
+
 NativeFinalOrderStageSpec::NativeFinalOrderStageSpec(
     std::vector<NativeStageOrderKeySpec> keys_p,
     NativeSlotId output_group_id_slot_p, int64_t limit_p, uint64_t offset_p,
-    bool resident_p)
+    bool resident_p, uint32_t having_sum_aggregate_index_p,
+    NativeStateId having_global_state_id_p, uint64_t having_numerator_p,
+    uint64_t having_denominator_p)
     : keys(std::move(keys_p)), output_group_id_slot(output_group_id_slot_p),
-      limit(limit_p), offset(offset_p), resident(resident_p) {
+      limit(limit_p), offset(offset_p), resident(resident_p),
+      having_sum_aggregate_index(having_sum_aggregate_index_p),
+      having_global_state_id(having_global_state_id_p),
+      having_numerator(having_numerator_p),
+      having_denominator(having_denominator_p) {
+}
+
+NativeFinalProjectRatioSpec::NativeFinalProjectRatioSpec(
+    uint32_t output_index_p, NativeSlotId numerator_slot_p,
+    NativeSlotId denominator_slot_p)
+    : output_index(output_index_p), numerator_slot(numerator_slot_p),
+      denominator_slot(denominator_slot_p) {
 }
 
 NativeFinalProjectStageSpec::NativeFinalProjectStageSpec(
     NativeSlotId selected_group_id_slot_p,
     std::vector<NativeSlotId> input_slots_p,
-    std::vector<NativeSlotId> output_slots_p)
+    std::vector<NativeSlotId> output_slots_p,
+    std::vector<NativeFinalProjectRatioSpec> ratios_p)
     : selected_group_id_slot(selected_group_id_slot_p),
       input_slots(std::move(input_slots_p)),
-      output_slots(std::move(output_slots_p)) {
+      output_slots(std::move(output_slots_p)),
+      ratios(std::move(ratios_p)) {
 }
 
 NativeStageGraphBudget::NativeStageGraphBudget(
@@ -145,13 +208,44 @@ NativeStageGraph::NativeStageGraph(
     std::vector<NativeGroupUpdateStageSpec> group_updates_p,
     std::vector<NativeFinalOrderStageSpec> final_orders_p,
     std::vector<NativeFinalProjectStageSpec> final_projects_p,
-    NativeStageId sink_p, NativeStageGraphBudget budget_p)
+    NativeStageId sink_p, NativeStageGraphBudget budget_p,
+    std::vector<NativeScalarBroadcastStageSpec> scalar_broadcasts_p,
+    std::vector<NativeRowTopNStageSpec> row_topns_p)
+    : NativeStageGraph(
+          std::move(slots_p), std::move(nodes_p), std::move(scans_p),
+          std::move(evaluations_p), std::move(hash_builds_p),
+          std::move(hash_probes_p), std::move(group_encodes_p),
+          std::move(group_updates_p), {}, {}, std::move(final_orders_p),
+          std::move(final_projects_p), sink_p, std::move(budget_p),
+          std::move(scalar_broadcasts_p), std::move(row_topns_p)) {
+}
+
+NativeStageGraph::NativeStageGraph(
+    std::vector<NativeTypedSlot> slots_p,
+    std::vector<NativeStageNode> nodes_p,
+    std::vector<NativeScanStageSpec> scans_p,
+    std::vector<NativeEvaluateStageSpec> evaluations_p,
+    std::vector<NativeHashBuildStageSpec> hash_builds_p,
+    std::vector<NativeHashProbeStageSpec> hash_probes_p,
+    std::vector<NativeGroupEncodeStageSpec> group_encodes_p,
+    std::vector<NativeGroupUpdateStageSpec> group_updates_p,
+    std::vector<NativeGroupLookupStageSpec> group_lookups_p,
+    std::vector<NativeGlobalAggregateStageSpec> global_aggregates_p,
+    std::vector<NativeFinalOrderStageSpec> final_orders_p,
+    std::vector<NativeFinalProjectStageSpec> final_projects_p,
+    NativeStageId sink_p, NativeStageGraphBudget budget_p,
+    std::vector<NativeScalarBroadcastStageSpec> scalar_broadcasts_p,
+    std::vector<NativeRowTopNStageSpec> row_topns_p)
     : slots(std::move(slots_p)), nodes(std::move(nodes_p)),
       scans(std::move(scans_p)), evaluations(std::move(evaluations_p)),
       hash_builds(std::move(hash_builds_p)),
       hash_probes(std::move(hash_probes_p)),
       group_encodes(std::move(group_encodes_p)),
       group_updates(std::move(group_updates_p)),
+      group_lookups(std::move(group_lookups_p)),
+      global_aggregates(std::move(global_aggregates_p)),
+      scalar_broadcasts(std::move(scalar_broadcasts_p)),
+      row_topns(std::move(row_topns_p)),
       final_orders(std::move(final_orders_p)),
       final_projects(std::move(final_projects_p)), sink(sink_p),
       budget(std::move(budget_p)) {
@@ -165,6 +259,10 @@ const std::vector<NativeHashBuildStageSpec> &NativeStageGraph::HashBuilds() cons
 const std::vector<NativeHashProbeStageSpec> &NativeStageGraph::HashProbes() const { return hash_probes; }
 const std::vector<NativeGroupEncodeStageSpec> &NativeStageGraph::GroupEncodes() const { return group_encodes; }
 const std::vector<NativeGroupUpdateStageSpec> &NativeStageGraph::GroupUpdates() const { return group_updates; }
+const std::vector<NativeGroupLookupStageSpec> &NativeStageGraph::GroupLookups() const { return group_lookups; }
+const std::vector<NativeGlobalAggregateStageSpec> &NativeStageGraph::GlobalAggregates() const { return global_aggregates; }
+const std::vector<NativeScalarBroadcastStageSpec> &NativeStageGraph::ScalarBroadcasts() const { return scalar_broadcasts; }
+const std::vector<NativeRowTopNStageSpec> &NativeStageGraph::RowTopNs() const { return row_topns; }
 const std::vector<NativeFinalOrderStageSpec> &NativeStageGraph::FinalOrders() const { return final_orders; }
 const std::vector<NativeFinalProjectStageSpec> &NativeStageGraph::FinalProjects() const { return final_projects; }
 NativeStageId NativeStageGraph::Sink() const { return sink; }
@@ -337,6 +435,8 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
     std::unordered_map<NativeStateId, const NativeHashBuildStageSpec *> join_states;
     std::unordered_map<NativeStateId, const NativeGroupEncodeStageSpec *> group_states;
     std::unordered_map<NativeStateId, const NativeGroupUpdateStageSpec *> aggregate_states;
+    std::unordered_map<NativeStateId, const NativeGlobalAggregateStageSpec *>
+        global_states;
     std::unordered_map<NativeStateId, uint32_t> hash_probe_consumers;
     std::vector<uint32_t> spec_uses_scan(graph.Scans().size(), 0);
     std::vector<uint32_t> spec_uses_evaluate(graph.Evaluations().size(), 0);
@@ -344,6 +444,10 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
     std::vector<uint32_t> spec_uses_probe(graph.HashProbes().size(), 0);
     std::vector<uint32_t> spec_uses_encode(graph.GroupEncodes().size(), 0);
     std::vector<uint32_t> spec_uses_update(graph.GroupUpdates().size(), 0);
+    std::vector<uint32_t> spec_uses_lookup(graph.GroupLookups().size(), 0);
+    std::vector<uint32_t> spec_uses_global(graph.GlobalAggregates().size(), 0);
+    std::vector<uint32_t> spec_uses_scalar(graph.ScalarBroadcasts().size(), 0);
+    std::vector<uint32_t> spec_uses_row_topn(graph.RowTopNs().size(), 0);
     std::vector<uint32_t> spec_uses_order(graph.FinalOrders().size(), 0);
     std::vector<uint32_t> spec_uses_project(graph.FinalProjects().size(), 0);
 
@@ -421,6 +525,39 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                 return Invalid("stage graph state has multiple producers", node.id);
             aggregate_states.emplace(graph.GroupUpdates()[node.spec_index].state_id, &graph.GroupUpdates()[node.spec_index]);
             break;
+        case NativeStageKind::GROUP_LOOKUP:
+            if (node.spec_index >= graph.GroupLookups().size()) return Invalid("GROUP_LOOKUP spec index is out of range", node.id);
+            spec_uses_lookup[node.spec_index]++;
+            break;
+        case NativeStageKind::GLOBAL_AGGREGATE:
+            if (node.spec_index >= graph.GlobalAggregates().size()) return Invalid("GLOBAL_AGGREGATE spec index is out of range", node.id);
+            spec_uses_global[node.spec_index]++;
+            if (graph.GlobalAggregates()[node.spec_index].state_id !=
+                NATIVE_STAGE_INVALID_ID) {
+                if (!state_producers
+                         .emplace(graph.GlobalAggregates()[node.spec_index]
+                                      .state_id,
+                                  node.id)
+                         .second) {
+                    return Invalid("stage graph state has multiple producers",
+                                   node.id);
+                }
+                global_states.emplace(
+                    graph.GlobalAggregates()[node.spec_index].state_id,
+                    &graph.GlobalAggregates()[node.spec_index]);
+            }
+            break;
+        case NativeStageKind::SCALAR_BROADCAST:
+            if (node.spec_index >= graph.ScalarBroadcasts().size()) return Invalid("SCALAR_BROADCAST spec index is out of range", node.id);
+            spec_uses_scalar[node.spec_index]++;
+            break;
+        case NativeStageKind::ROW_TOP_N:
+            if (node.spec_index >= graph.RowTopNs().size()) return Invalid("ROW_TOP_N spec index is out of range", node.id);
+            spec_uses_row_topn[node.spec_index]++;
+            if (graph.RowTopNs()[node.spec_index].state_id == NATIVE_STAGE_INVALID_ID ||
+                !state_producers.emplace(graph.RowTopNs()[node.spec_index].state_id, node.id).second)
+                return Invalid("ROW_TOP_N state id is invalid or duplicated", node.id);
+            break;
         case NativeStageKind::FINAL_ORDER:
             if (node.spec_index >= graph.FinalOrders().size()) return Invalid("FINAL_ORDER spec index is out of range", node.id);
             spec_uses_order[node.spec_index]++;
@@ -441,6 +578,8 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
     if (!exactly_once(spec_uses_scan) || !exactly_once(spec_uses_evaluate) ||
         !exactly_once(spec_uses_build) || !exactly_once(spec_uses_probe) ||
         !exactly_once(spec_uses_encode) || !exactly_once(spec_uses_update) ||
+        !exactly_once(spec_uses_lookup) || !exactly_once(spec_uses_global) ||
+        !exactly_once(spec_uses_scalar) || !exactly_once(spec_uses_row_topn) ||
         !exactly_once(spec_uses_order) || !exactly_once(spec_uses_project)) {
         return Invalid("every kind-specific stage spec must be referenced exactly once");
     }
@@ -466,9 +605,7 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
             parents[index].push_back(found->second);
             data_parents[index].push_back(found->second);
             outgoing[found->second]++;
-            if (++data_consumers[found->second] > 1) {
-                return Invalid("first-slice stage graph forbids data fan-out", dependency);
-            }
+            data_consumers[found->second]++;
         }
         for (auto state : node.state_dependencies) {
             auto producer = state_producers.find(state);
@@ -483,6 +620,38 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
             outgoing[producer_index]++;
         }
     }
+    for (size_t producer = 0; producer < data_consumers.size(); ++producer) {
+        if (data_consumers[producer] <= 1) {
+            continue;
+        }
+        std::vector<const NativeStageNode *> consumers;
+        for (const auto &candidate : graph.Nodes()) {
+            if (Contains(candidate.data_dependencies,
+                         graph.Nodes()[producer].id)) {
+                consumers.push_back(&candidate);
+            }
+        }
+        const NativeStageNode *group = nullptr;
+        const NativeStageNode *global = nullptr;
+        for (const auto *consumer : consumers) {
+            if (consumer->kind == NativeStageKind::GROUP_ENCODE) {
+                group = consumer;
+            } else if (consumer->kind ==
+                       NativeStageKind::GLOBAL_AGGREGATE) {
+                global = consumer;
+            }
+        }
+        const bool exact_dual_sum =
+            consumers.size() == 2 && group && global &&
+            graph.GlobalAggregates()[global->spec_index].kind ==
+                NativeStageAggregateKind::SUM &&
+            graph.GlobalAggregates()[global->spec_index].state_id !=
+                NATIVE_STAGE_INVALID_ID;
+        if (!exact_dual_sum) {
+            return Invalid("first-slice stage graph forbids data fan-out",
+                           graph.Nodes()[producer].id);
+        }
+    }
     size_t sink_count = 0;
     NativeStageId discovered_sink = NATIVE_STAGE_INVALID_ID;
     for (size_t index = 0; index < outgoing.size(); ++index) {
@@ -491,9 +660,13 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
             discovered_sink = graph.Nodes()[index].id;
         }
     }
+    const auto sink_kind = graph.Nodes()[stage_indices.at(graph.Sink())].kind;
     if (sink_count != 1 || discovered_sink != graph.Sink() ||
-        graph.Nodes()[stage_indices.at(graph.Sink())].kind != NativeStageKind::FINAL_PROJECT) {
-        return Invalid("stage graph must have one declared FINAL_PROJECT sink");
+        (sink_kind != NativeStageKind::FINAL_PROJECT &&
+         sink_kind != NativeStageKind::GLOBAL_AGGREGATE &&
+         sink_kind != NativeStageKind::ROW_TOP_N)) {
+        return Invalid(
+            "stage graph must have one declared FINAL_PROJECT, GLOBAL_AGGREGATE, or ROW_TOP_N sink");
     }
 
     std::vector<uint8_t> reaches_sink(graph.Nodes().size(), 0);
@@ -539,6 +712,7 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
             if (slots.at(output)->type.physical_type ==
                     NativeStagePhysicalType::INT128_RESULT &&
                 node.kind != NativeStageKind::GROUP_UPDATE &&
+                node.kind != NativeStageKind::GLOBAL_AGGREGATE &&
                 node.kind != NativeStageKind::FINAL_PROJECT) {
                 return Invalid(
                     "INT128 result-only slots may only be produced by GROUP_UPDATE or FINAL_PROJECT",
@@ -558,7 +732,9 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
             return true;
         }
         if (kind != NativeStageKind::EVALUATE &&
-            kind != NativeStageKind::HASH_PROBE) {
+            kind != NativeStageKind::HASH_PROBE &&
+            kind != NativeStageKind::GROUP_LOOKUP &&
+            kind != NativeStageKind::SCALAR_BROADCAST) {
             streamable[index] = 0;
             return false;
         }
@@ -573,10 +749,41 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
             kind != NativeStageKind::GROUP_ENCODE) {
             continue;
         }
+        bool bounded_nested_group_input = false;
+        if (kind == NativeStageKind::GROUP_ENCODE &&
+            data_parents[index].size() == 1) {
+            const auto update_index = data_parents[index][0];
+            const auto &update_node = graph.Nodes()[update_index];
+            if (update_node.kind == NativeStageKind::GROUP_UPDATE &&
+                data_parents[update_index].size() == 1) {
+                const auto inner_group_index = data_parents[update_index][0];
+                const auto &inner_group_node =
+                    graph.Nodes()[inner_group_index];
+                if (inner_group_node.kind == NativeStageKind::GROUP_ENCODE &&
+                    data_parents[inner_group_index].size() == 1 &&
+                    graph.Nodes()[data_parents[inner_group_index][0]].kind !=
+                        NativeStageKind::GROUP_UPDATE) {
+                    bounded_nested_group_input = true;
+                    for (auto input : graph.Nodes()[index].inputs) {
+                        const auto slot = slots.find(input);
+                        if (!Contains(update_node.outputs, input) ||
+                            slot == slots.end() ||
+                            (slot->second->type.physical_type !=
+                                 NativeStagePhysicalType::INT32 &&
+                             slot->second->type.physical_type !=
+                                 NativeStagePhysicalType::INT64)) {
+                            bounded_nested_group_input = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if (data_parents[index].size() != 1 ||
-            !is_streamable(data_parents[index][0])) {
+            (!is_streamable(data_parents[index][0]) &&
+             !bounded_nested_group_input)) {
             return Invalid(
-                "blocking HASH_BUILD/GROUP_ENCODE input must be a SCAN/EVALUATE/HASH_PROBE streaming chain",
+                "blocking HASH_BUILD/GROUP_ENCODE input must be a streaming chain or one bounded numeric GROUP_UPDATE materialization",
                 graph.Nodes()[index].id);
         }
     }
@@ -622,9 +829,15 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
             const bool streamable_input =
                 dependency_kind == NativeStageKind::SCAN ||
                 dependency_kind == NativeStageKind::EVALUATE ||
-                dependency_kind == NativeStageKind::HASH_PROBE;
+                dependency_kind == NativeStageKind::HASH_PROBE ||
+                dependency_kind == NativeStageKind::GROUP_LOOKUP ||
+                dependency_kind == NativeStageKind::SCALAR_BROADCAST;
             const bool supported_shape =
                 (spec.join_kind == NativeStageJoinKind::INNER &&
+                 spec.probe_is_left) ||
+                (spec.join_kind == NativeStageJoinKind::LEFT &&
+                 spec.probe_is_left) ||
+                (spec.join_kind == NativeStageJoinKind::ANTI &&
                  spec.probe_is_left) ||
                 (spec.join_kind == NativeStageJoinKind::SEMI &&
                  !spec.probe_is_left && !spec.payload_slots.empty());
@@ -633,7 +846,7 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                 spec.key_slots.empty() || spec.key_slots.size() > 8 ||
                 spec.initial_capacity > spec.max_build_rows || spec.max_build_rows == 0 ||
                 spec.max_build_rows > ABSOLUTE_MAX_BUILD_ROWS) {
-                return Invalid("HASH_BUILD stage violates its supported INNER or build-output SEMI contract", node.id);
+                return Invalid("HASH_BUILD stage violates its supported probe-left INNER/LEFT/ANTI or build-output SEMI contract", node.id);
             }
             if (spec.max_build_rows > budget.max_build_rows) {
                 return Invalid("HASH_BUILD max rows exceeds the stage graph resource budget",
@@ -654,7 +867,8 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
             auto build = join_states.find(spec.state_id);
             const bool joined_rows =
                 build != join_states.end() &&
-                build->second->join_kind == NativeStageJoinKind::INNER &&
+                (build->second->join_kind == NativeStageJoinKind::INNER ||
+                 build->second->join_kind == NativeStageJoinKind::LEFT) &&
                 build->second->probe_is_left &&
                 spec.output_mode == NativeHashProbeOutputMode::JOINED_ROWS &&
                 spec.output_slots.size() ==
@@ -670,12 +884,24 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                 !spec.build_payload_slots.empty() &&
                 spec.output_slots.size() ==
                     spec.build_payload_slots.size();
+            const bool anti_rows =
+                build != join_states.end() &&
+                build->second->join_kind == NativeStageJoinKind::ANTI &&
+                build->second->probe_is_left &&
+                spec.output_mode == NativeHashProbeOutputMode::JOINED_ROWS &&
+                spec.build_payload_slots.empty() &&
+                spec.output_slots.size() == spec.probe_payload_slots.size();
+            const bool build_projection_matches =
+                anti_rows ? spec.build_payload_slots.empty()
+                          : build != join_states.end() &&
+                                spec.build_payload_slots ==
+                                    build->second->payload_slots;
             if (node.data_dependencies.size() != 1 || node.state_dependencies.size() != 1 ||
                 node.state_dependencies[0] != spec.state_id || build == join_states.end() ||
                 spec.key_slots.size() != build->second->key_slots.size() ||
                 spec.output_slots != node.outputs ||
-                (!joined_rows && !matched_build_rows) ||
-                spec.build_payload_slots != build->second->payload_slots) {
+                (!joined_rows && !matched_build_rows && !anti_rows) ||
+                !build_projection_matches) {
                 return Invalid("HASH_PROBE stage violates its state or projection contract", node.id);
             }
             for (size_t key = 0; key < spec.key_slots.size(); ++key) {
@@ -691,8 +917,19 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                     return Invalid("HASH_PROBE probe payload output type differs", node.id);
             }
             for (auto input : spec.build_payload_slots) {
-                if (!SameType(slots.at(input)->type, slots.at(spec.output_slots[output_index++])->type))
+                const auto &input_type = slots.at(input)->type;
+                const auto &output_type =
+                    slots.at(spec.output_slots[output_index++])->type;
+                if (build->second->join_kind == NativeStageJoinKind::LEFT) {
+                    if (!SameValueType(input_type, output_type) ||
+                        !output_type.nullable) {
+                        return Invalid(
+                            "HASH_PROBE LEFT requires a nullable build payload output with the same value type",
+                            node.id);
+                    }
+                } else if (!SameType(input_type, output_type)) {
                     return Invalid("HASH_PROBE build payload output type differs", node.id);
+                }
             }
             break;
         }
@@ -731,11 +968,31 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                 !Contains(node.inputs, spec.group_id_slot) || node.outputs.size() != spec.aggregates.size()) {
                 return Invalid("GROUP_UPDATE stage violates its state or aggregate contract", node.id);
             }
+            const auto group_node_index =
+                stage_indices.at(state_producers.at(spec.group_state_id));
+            const auto &group_node = graph.Nodes()[group_node_index];
+            const NativeStageNode *materialized_update = nullptr;
+            if (group_node.data_dependencies.size() == 1) {
+                const auto input_index = stage_indices.at(
+                    group_node.data_dependencies[0]);
+                if (graph.Nodes()[input_index].kind ==
+                    NativeStageKind::GROUP_UPDATE) {
+                    materialized_update = &graph.Nodes()[input_index];
+                }
+            }
             for (size_t aggregate = 0; aggregate < spec.aggregates.size(); ++aggregate) {
                 const auto &item = spec.aggregates[aggregate];
                 if (item.output_slot != node.outputs[aggregate]) return Invalid("GROUP_UPDATE output ordering differs from aggregate specs", node.id);
                 if (item.kind != NativeStageAggregateKind::COUNT_STAR && !Contains(node.inputs, item.input_slot))
                     return Invalid("GROUP_UPDATE aggregate input is unavailable", node.id);
+                if (materialized_update &&
+                    item.kind != NativeStageAggregateKind::COUNT_STAR &&
+                    !Contains(materialized_update->outputs,
+                              item.input_slot)) {
+                    return Invalid(
+                        "nested GROUP_UPDATE inputs must be materialized inner aggregate results",
+                        node.id);
+                }
                 const auto &output_type = slots.at(item.output_slot)->type;
                 const NativeStageSlotType *input_type =
                     item.kind == NativeStageAggregateKind::COUNT_STAR
@@ -787,12 +1044,265 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                          input_type->physical_type != NativeStagePhysicalType::INT64 &&
                          input_type->physical_type != NativeStagePhysicalType::FLOAT32 &&
                          input_type->physical_type != NativeStagePhysicalType::FLOAT64) ||
-                        input_type->logical_type == NativeStageLogicalType::DECIMAL ||
                         output_type.logical_type != NativeStageLogicalType::DOUBLE ||
                         output_type.physical_type != NativeStagePhysicalType::FLOAT64 ||
                         !output_type.nullable)
                         return Invalid("GROUP_UPDATE AVG requires a nullable DOUBLE result over a numeric batch input", node.id);
                     break;
+                }
+            }
+            break;
+        }
+        case NativeStageKind::GROUP_LOOKUP: {
+            const auto &spec = graph.GroupLookups()[node.spec_index];
+            auto group = group_states.find(spec.group_state_id);
+            auto aggregate = aggregate_states.find(spec.aggregate_state_id);
+            if (node.data_dependencies.size() != 1 ||
+                node.state_dependencies.size() != 2 ||
+                node.state_dependencies[0] != spec.group_state_id ||
+                node.state_dependencies[1] != spec.aggregate_state_id ||
+                group == group_states.end() ||
+                aggregate == aggregate_states.end() ||
+                aggregate->second->group_state_id != spec.group_state_id ||
+                group->second->key_slots.size() != 1 ||
+                node.inputs != std::vector<NativeSlotId> {spec.key_slot} ||
+                spec.aggregate_indices.size() !=
+                    spec.aggregate_output_slots.size() ||
+                (spec.aggregate_indices.empty() &&
+                 spec.sum_predicates.empty())) {
+                return Invalid(
+                    "GROUP_LOOKUP stage violates its blocking-state contract",
+                    node.id);
+            }
+            if (spec.sum_predicates.size() > 1) {
+                return Invalid(
+                    "GROUP_LOOKUP supports at most one SUM predicate",
+                    node.id);
+            }
+            if (!spec.sum_predicates.empty() &&
+                !spec.intersect_selection) {
+                return Invalid(
+                    "GROUP_LOOKUP SUM predicate requires selection intersection",
+                    node.id);
+            }
+            if (spec.sum_predicates.empty() && spec.intersect_selection) {
+                return Invalid(
+                    "GROUP_LOOKUP selection intersection requires one SUM predicate",
+                    node.id);
+            }
+            std::vector<NativeSlotId> expected_outputs {spec.group_id_slot};
+            expected_outputs.insert(expected_outputs.end(),
+                                    spec.aggregate_output_slots.begin(),
+                                    spec.aggregate_output_slots.end());
+            for (const auto &predicate : spec.sum_predicates) {
+                expected_outputs.push_back(predicate.output_slot);
+            }
+            if (node.outputs != expected_outputs) {
+                return Invalid(
+                    "GROUP_LOOKUP output ordering differs from its result specs",
+                    node.id);
+            }
+            if (!SameValueType(slots.at(spec.key_slot)->type,
+                               slots.at(group->second->key_slots[0])->type) ||
+                (slots.at(spec.key_slot)->type.physical_type !=
+                     NativeStagePhysicalType::INT32 &&
+                 slots.at(spec.key_slot)->type.physical_type !=
+                     NativeStagePhysicalType::INT64) ||
+                slots.at(spec.group_id_slot)->type.logical_type !=
+                    NativeStageLogicalType::BIGINT ||
+                slots.at(spec.group_id_slot)->type.physical_type !=
+                    NativeStagePhysicalType::INT64 ||
+                !slots.at(spec.group_id_slot)->type.nullable) {
+                return Invalid(
+                    "GROUP_LOOKUP key or dense-id output type is invalid",
+                    node.id);
+            }
+            for (size_t index = 0; index < spec.aggregate_indices.size();
+                 ++index) {
+                const auto aggregate_index = spec.aggregate_indices[index];
+                if (aggregate_index >= aggregate->second->aggregates.size()) {
+                    return Invalid(
+                        "GROUP_LOOKUP aggregate index is out of range",
+                        node.id);
+                }
+                const auto &source =
+                    aggregate->second->aggregates[aggregate_index];
+                const auto &input_type = slots.at(source.input_slot)->type;
+                const auto &output_type =
+                    slots.at(spec.aggregate_output_slots[index])->type;
+                if (input_type.physical_type !=
+                        NativeStagePhysicalType::INT64 ||
+                    (source.kind != NativeStageAggregateKind::MIN &&
+                     source.kind != NativeStageAggregateKind::AVG)) {
+                    return Invalid(
+                        "GROUP_LOOKUP supports MIN/AVG over INT64 inputs only",
+                        node.id);
+                }
+                if (source.kind == NativeStageAggregateKind::MIN) {
+                    if (!SameValueType(input_type, output_type) ||
+                        !output_type.nullable) {
+                        return Invalid(
+                            "GROUP_LOOKUP MIN output type differs from its input",
+                            node.id);
+                    }
+                } else if (output_type.logical_type !=
+                               NativeStageLogicalType::DOUBLE ||
+                           output_type.physical_type !=
+                               NativeStagePhysicalType::FLOAT64 ||
+                           !output_type.nullable) {
+                    return Invalid(
+                        "GROUP_LOOKUP AVG output must be nullable DOUBLE",
+                        node.id);
+                }
+            }
+            for (const auto &predicate : spec.sum_predicates) {
+                if (predicate.aggregate_index >=
+                    aggregate->second->aggregates.size()) {
+                    return Invalid(
+                        "GROUP_LOOKUP SUM predicate aggregate index is out of range",
+                        node.id);
+                }
+                const auto &source = aggregate->second->aggregates[
+                    predicate.aggregate_index];
+                const auto &input_type = slots.at(source.input_slot)->type;
+                if (source.kind != NativeStageAggregateKind::SUM ||
+                    (input_type.physical_type !=
+                         NativeStagePhysicalType::INT32 &&
+                     input_type.physical_type !=
+                         NativeStagePhysicalType::INT64)) {
+                    return Invalid(
+                        "GROUP_LOOKUP SUM predicate requires SUM over INT32/INT64 input",
+                        node.id);
+                }
+                const auto &output_type =
+                    slots.at(predicate.output_slot)->type;
+                if (output_type.logical_type !=
+                        NativeStageLogicalType::BOOLEAN ||
+                    output_type.physical_type !=
+                        NativeStagePhysicalType::BOOL ||
+                    !output_type.nullable) {
+                    return Invalid(
+                        "GROUP_LOOKUP SUM predicate output must be nullable BOOL",
+                        node.id);
+                }
+            }
+            break;
+        }
+        case NativeStageKind::GLOBAL_AGGREGATE: {
+            const auto &spec = graph.GlobalAggregates()[node.spec_index];
+            const auto &input_type = slots.at(spec.input_slot)->type;
+            const auto &output_type = slots.at(spec.output_slot)->type;
+            const bool common_input_contract =
+                node.data_dependencies.size() == 1 &&
+                node.state_dependencies.empty() &&
+                node.inputs == std::vector<NativeSlotId> {spec.input_slot} &&
+                node.outputs == std::vector<NativeSlotId> {spec.output_slot} &&
+                input_type.physical_type == NativeStagePhysicalType::INT64 &&
+                (input_type.logical_type == NativeStageLogicalType::BIGINT ||
+                 input_type.logical_type == NativeStageLogicalType::DECIMAL) &&
+                std::isfinite(spec.final_divisor);
+            const bool double_output =
+                output_type.logical_type == NativeStageLogicalType::DOUBLE &&
+                output_type.physical_type ==
+                    NativeStagePhysicalType::FLOAT64 &&
+                output_type.nullable;
+            const bool legacy_sum_sink =
+                spec.state_id == NATIVE_STAGE_INVALID_ID &&
+                node.id == graph.Sink() &&
+                spec.kind == NativeStageAggregateKind::SUM &&
+                spec.final_divisor != 0.0 && double_output;
+            const bool blocking_avg =
+                spec.state_id != NATIVE_STAGE_INVALID_ID &&
+                node.id != graph.Sink() &&
+                spec.kind == NativeStageAggregateKind::AVG &&
+                spec.final_divisor > 0.0 && double_output;
+            const bool blocking_exact_sum =
+                spec.state_id != NATIVE_STAGE_INVALID_ID &&
+                node.id != graph.Sink() &&
+                spec.kind == NativeStageAggregateKind::SUM &&
+                spec.final_divisor == 1.0 &&
+                output_type.logical_type == NativeStageLogicalType::HUGEINT &&
+                output_type.physical_type ==
+                    NativeStagePhysicalType::INT128_RESULT &&
+                output_type.nullable;
+            if (!common_input_contract ||
+                (!legacy_sum_sink && !blocking_avg &&
+                 !blocking_exact_sum)) {
+                return Invalid(
+                    "GLOBAL_AGGREGATE must be a nullable DOUBLE legacy SUM sink or blocking AVG state over INT64, or an exact blocking SUM state",
+                    node.id);
+            }
+            if ((blocking_avg || blocking_exact_sum) &&
+                !is_streamable(stage_indices.at(node.data_dependencies[0]))) {
+                return Invalid(
+                    "blocking GLOBAL_AGGREGATE input must be a streaming chain",
+                    node.id);
+            }
+            break;
+        }
+        case NativeStageKind::SCALAR_BROADCAST: {
+            const auto &spec = graph.ScalarBroadcasts()[node.spec_index];
+            auto global = global_states.find(spec.state_id);
+            if (node.data_dependencies.size() != 1 ||
+                node.state_dependencies !=
+                    std::vector<NativeStateId> {spec.state_id} ||
+                !node.inputs.empty() ||
+                node.outputs != std::vector<NativeSlotId> {spec.output_slot} ||
+                global == global_states.end() ||
+                !is_streamable(stage_indices.at(node.data_dependencies[0]))) {
+                return Invalid(
+                    "SCALAR_BROADCAST requires one streaming input and one global aggregate state",
+                    node.id);
+            }
+            const auto &global_output_type =
+                slots.at(global->second->output_slot)->type;
+            const auto &output_type = slots.at(spec.output_slot)->type;
+            if (!SameType(global_output_type, output_type) ||
+                output_type.logical_type != NativeStageLogicalType::DOUBLE ||
+                output_type.physical_type !=
+                    NativeStagePhysicalType::FLOAT64 ||
+                !output_type.nullable) {
+                return Invalid(
+                    "SCALAR_BROADCAST output must match its nullable DOUBLE global state",
+                    node.id);
+            }
+            break;
+        }
+        case NativeStageKind::ROW_TOP_N: {
+            const auto &spec = graph.RowTopNs()[node.spec_index];
+            std::vector<NativeSlotId> expected_inputs;
+            for (const auto &key : spec.keys) {
+                if (!Contains(expected_inputs, key.slot)) expected_inputs.push_back(key.slot);
+                auto type = slots.find(key.slot);
+                if (type == slots.end() ||
+                    (type->second->type.physical_type != NativeStagePhysicalType::INT64 &&
+                     type->second->type.physical_type != NativeStagePhysicalType::STRING)) {
+                    return Invalid("ROW_TOP_N keys must be resident INT64 or STRING slots", node.id);
+                }
+            }
+            for (auto payload : spec.payload_slots) {
+                if (!Contains(expected_inputs, payload)) expected_inputs.push_back(payload);
+            }
+            if (node.id != graph.Sink() || node.data_dependencies.size() != 1 ||
+                !node.state_dependencies.empty() || !node.outputs.size() ||
+                expected_inputs != node.inputs || node.outputs.size() != spec.payload_slots.size() ||
+                spec.keys.empty() || spec.keys.size() > 8 || spec.payload_slots.empty() ||
+                spec.payload_slots.size() > 8 || spec.limit <= 0 ||
+                spec.offset > 100 || static_cast<uint64_t>(spec.limit) > 100 - spec.offset ||
+                spec.max_input_rows == 0 || spec.max_input_rows > budget.max_morsel_rows ||
+                spec.max_live_payload_bytes == 0 ||
+                spec.max_live_payload_bytes > budget.max_live_resident_bytes ||
+                !is_streamable(stage_indices.at(node.data_dependencies[0]))) {
+                return Invalid("ROW_TOP_N violates its bounded streaming sink contract", node.id);
+            }
+            for (size_t index = 0; index < spec.payload_slots.size(); ++index) {
+                auto input = slots.find(spec.payload_slots[index]);
+                auto output = slots.find(node.outputs[index]);
+                if (input == slots.end() || output == slots.end() ||
+                    !SameType(input->second->type, output->second->type) ||
+                    (input->second->type.physical_type != NativeStagePhysicalType::INT64 &&
+                     input->second->type.physical_type != NativeStagePhysicalType::STRING)) {
+                    return Invalid("ROW_TOP_N payload/output types must match INT64 or STRING", node.id);
                 }
             }
             break;
@@ -810,8 +1320,11 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                     update_spec = &graph.GroupUpdates()[update_node->spec_index];
                 }
             }
+            const bool has_dynamic_having =
+                spec.having_global_state_id != NATIVE_STAGE_INVALID_ID;
             if (!update_node || !update_spec ||
-                node.state_dependencies.size() != 2 ||
+                node.state_dependencies.size() !=
+                    (has_dynamic_having ? 3 : 2) ||
                 node.state_dependencies[0] != update_spec->group_state_id ||
                 node.state_dependencies[1] != update_spec->state_id ||
                 group_states.find(update_spec->group_state_id) ==
@@ -828,6 +1341,51 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
             }
             const auto &group_spec =
                 *group_states.at(update_spec->group_state_id);
+            if (has_dynamic_having) {
+                auto global = global_states.find(
+                    spec.having_global_state_id);
+                const auto group_producer = state_producers.find(
+                    update_spec->group_state_id);
+                const auto global_producer = state_producers.find(
+                    spec.having_global_state_id);
+                if (node.state_dependencies[2] !=
+                        spec.having_global_state_id ||
+                    spec.having_numerator == 0 ||
+                    spec.having_denominator == 0 ||
+                    spec.having_sum_aggregate_index >=
+                        update_spec->aggregates.size() ||
+                    global == global_states.end() ||
+                    group_producer == state_producers.end() ||
+                    global_producer == state_producers.end()) {
+                    return Invalid(
+                        "FINAL_ORDER dynamic SUM HAVING metadata is invalid",
+                        node.id);
+                }
+                const auto &having_aggregate = update_spec->aggregates[
+                    spec.having_sum_aggregate_index];
+                const auto &global_spec = *global->second;
+                const auto &global_node = graph.Nodes()[stage_indices.at(
+                    global_producer->second)];
+                const auto &group_node = graph.Nodes()[stage_indices.at(
+                    group_producer->second)];
+                if (having_aggregate.kind !=
+                        NativeStageAggregateKind::SUM ||
+                    global_spec.kind != NativeStageAggregateKind::SUM ||
+                    global_spec.input_slot != having_aggregate.input_slot ||
+                    group_node.data_dependencies.size() != 1 ||
+                    global_node.data_dependencies !=
+                        group_node.data_dependencies) {
+                    return Invalid(
+                        "FINAL_ORDER dynamic SUM HAVING must share the grouped input stream",
+                        node.id);
+                }
+            } else if (spec.having_sum_aggregate_index != UINT32_MAX ||
+                       spec.having_numerator != 0 ||
+                       spec.having_denominator != 1) {
+                return Invalid(
+                    "FINAL_ORDER without dynamic HAVING carries predicate metadata",
+                    node.id);
+            }
             std::vector<NativeSlotId> expected_order_inputs;
             expected_order_inputs.reserve(spec.keys.size());
             for (const auto &key : spec.keys) {
@@ -857,8 +1415,9 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                 if (limit > budget.max_final_rows || spec.offset > budget.max_final_rows - limit)
                     return Invalid("FINAL_ORDER window exceeds the final-row budget", node.id);
             } else {
-                if (group_states.at(update_spec->group_state_id)->max_groups >
-                    budget.max_final_rows)
+                if (!has_dynamic_having &&
+                    group_states.at(update_spec->group_state_id)->max_groups >
+                        budget.max_final_rows)
                     return Invalid("unbounded FINAL_ORDER requires a bounded group domain", node.id);
             }
             break;
@@ -866,17 +1425,37 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
         case NativeStageKind::FINAL_PROJECT: {
             const auto &spec = graph.FinalProjects()[node.spec_index];
             std::vector<NativeSlotId> expected_inputs;
-            expected_inputs.reserve(spec.input_slots.size() + 1);
+            expected_inputs.reserve(spec.input_slots.size() +
+                                    spec.ratios.size() + 1);
             expected_inputs.push_back(spec.selected_group_id_slot);
             expected_inputs.insert(expected_inputs.end(), spec.input_slots.begin(),
                                    spec.input_slots.end());
+            for (const auto &ratio : spec.ratios) {
+                if (!Contains(expected_inputs, ratio.denominator_slot)) {
+                    expected_inputs.push_back(ratio.denominator_slot);
+                }
+            }
             const NativeStageNode *order_node = nullptr;
+            const NativeStageNode *update_node = nullptr;
+            const NativeGroupUpdateStageSpec *update_spec = nullptr;
             if (node.data_dependencies.size() == 1) {
                 auto order_index = stage_indices.find(node.data_dependencies[0]);
                 if (order_index != stage_indices.end() &&
                     graph.Nodes()[order_index->second].kind ==
                         NativeStageKind::FINAL_ORDER) {
                     order_node = &graph.Nodes()[order_index->second];
+                    if (order_node->data_dependencies.size() == 1) {
+                        auto update_index = stage_indices.find(
+                            order_node->data_dependencies[0]);
+                        if (update_index != stage_indices.end() &&
+                            graph.Nodes()[update_index->second].kind ==
+                                NativeStageKind::GROUP_UPDATE) {
+                            update_node =
+                                &graph.Nodes()[update_index->second];
+                            update_spec = &graph.GroupUpdates()[
+                                update_node->spec_index];
+                        }
+                    }
                 }
             }
             if (node.id != graph.Sink() || node.data_dependencies.size() != 1 ||
@@ -897,8 +1476,51 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                     "FINAL_PROJECT selector must be produced by its FINAL_ORDER dependency",
                     node.id);
             }
+            std::vector<const NativeFinalProjectRatioSpec *> ratios_by_output(
+                spec.output_slots.size(), nullptr);
+            for (const auto &ratio : spec.ratios) {
+                if (!update_spec || ratio.output_index >= spec.output_slots.size() ||
+                    ratios_by_output[ratio.output_index] ||
+                    ratio.numerator_slot !=
+                        spec.input_slots[ratio.output_index] ||
+                    !Contains(node.inputs, ratio.numerator_slot) ||
+                    !Contains(node.inputs, ratio.denominator_slot)) {
+                    return Invalid(
+                        "FINAL_PROJECT ratio descriptor is inconsistent",
+                        node.id);
+                }
+                const auto is_update_output = [&](NativeSlotId slot) {
+                    return std::find_if(
+                               update_spec->aggregates.begin(),
+                               update_spec->aggregates.end(),
+                               [&](const NativeStageAggregateSpec &aggregate) {
+                                   return aggregate.output_slot == slot;
+                               }) != update_spec->aggregates.end();
+                };
+                const auto &numerator =
+                    slots.at(ratio.numerator_slot)->type;
+                const auto &denominator =
+                    slots.at(ratio.denominator_slot)->type;
+                const auto &output =
+                    slots.at(spec.output_slots[ratio.output_index])->type;
+                if (!is_update_output(ratio.numerator_slot) ||
+                    !is_update_output(ratio.denominator_slot) ||
+                    !SameType(numerator, denominator) ||
+                    numerator.logical_type != NativeStageLogicalType::DECIMAL ||
+                    numerator.physical_type !=
+                        NativeStagePhysicalType::INT128_RESULT ||
+                    output.logical_type != NativeStageLogicalType::DOUBLE ||
+                    output.physical_type != NativeStagePhysicalType::FLOAT64 ||
+                    !output.nullable) {
+                    return Invalid(
+                        "FINAL_PROJECT ratio requires same-update DECIMAL INT128 inputs and nullable DOUBLE output",
+                        node.id);
+                }
+                ratios_by_output[ratio.output_index] = &ratio;
+            }
             for (size_t index = 0; index < spec.input_slots.size(); ++index) {
-                if (!SameType(slots.at(spec.input_slots[index])->type,
+                if (!ratios_by_output[index] &&
+                    !SameType(slots.at(spec.input_slots[index])->type,
                               slots.at(spec.output_slots[index])->type))
                     return Invalid("FINAL_PROJECT output type differs from its input", node.id);
             }

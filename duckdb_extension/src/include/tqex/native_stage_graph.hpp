@@ -21,8 +21,12 @@ enum class NativeStageKind : uint8_t {
     HASH_PROBE,
     GROUP_ENCODE,
     GROUP_UPDATE,
+    GROUP_LOOKUP,
+    GLOBAL_AGGREGATE,
     FINAL_ORDER,
     FINAL_PROJECT,
+    SCALAR_BROADCAST,
+    ROW_TOP_N,
 };
 
 enum class NativeStageLogicalType : uint8_t {
@@ -52,7 +56,9 @@ enum class NativeStagePhysicalType : uint8_t {
 
 enum class NativeStageJoinKind : uint8_t {
     INNER,
+    LEFT,
     SEMI,
+    ANTI,
 };
 
 // Describes when and from which side HASH_PROBE materializes its output.
@@ -204,6 +210,61 @@ struct NativeGroupUpdateStageSpec {
     const std::vector<NativeStageAggregateSpec> aggregates;
 };
 
+struct NativeGroupLookupSumPredicateSpec {
+    NativeGroupLookupSumPredicateSpec(uint32_t aggregate_index_p,
+                                      uint64_t constant_lower_p,
+                                      int64_t constant_upper_p,
+                                      NativeSlotId output_slot_p);
+
+    const uint32_t aggregate_index;
+    const uint64_t constant_lower;
+    const int64_t constant_upper;
+    const NativeSlotId output_slot;
+};
+
+struct NativeGroupLookupStageSpec {
+    NativeGroupLookupStageSpec(
+        NativeStateId group_state_id_p,
+        NativeStateId aggregate_state_id_p, NativeSlotId key_slot_p,
+        NativeSlotId group_id_slot_p,
+        std::vector<uint32_t> aggregate_indices_p,
+        std::vector<NativeSlotId> aggregate_output_slots_p,
+        std::vector<NativeGroupLookupSumPredicateSpec> sum_predicates_p = {},
+        bool intersect_selection_p = false);
+
+    const NativeStateId group_state_id;
+    const NativeStateId aggregate_state_id;
+    const NativeSlotId key_slot;
+    const NativeSlotId group_id_slot;
+    const std::vector<uint32_t> aggregate_indices;
+    const std::vector<NativeSlotId> aggregate_output_slots;
+    const std::vector<NativeGroupLookupSumPredicateSpec> sum_predicates;
+    const bool intersect_selection;
+};
+
+struct NativeGlobalAggregateStageSpec {
+    NativeGlobalAggregateStageSpec(NativeStageAggregateKind kind_p,
+                                   NativeSlotId input_slot_p,
+                                   NativeSlotId output_slot_p,
+                                   double final_divisor_p,
+                                   NativeStateId state_id_p =
+                                       NATIVE_STAGE_INVALID_ID);
+
+    const NativeStageAggregateKind kind;
+    const NativeSlotId input_slot;
+    const NativeSlotId output_slot;
+    const double final_divisor;
+    const NativeStateId state_id;
+};
+
+struct NativeScalarBroadcastStageSpec {
+    NativeScalarBroadcastStageSpec(NativeStateId state_id_p,
+                                   NativeSlotId output_slot_p);
+
+    const NativeStateId state_id;
+    const NativeSlotId output_slot;
+};
+
 struct NativeStageOrderKeySpec {
     NativeStageOrderKeySpec(NativeSlotId slot_p, bool descending_p,
                             bool nulls_first_p);
@@ -213,29 +274,70 @@ struct NativeStageOrderKeySpec {
     const bool nulls_first;
 };
 
+struct NativeRowTopNStageSpec {
+    NativeRowTopNStageSpec(
+        NativeStateId state_id_p,
+        std::vector<NativeStageOrderKeySpec> keys_p,
+        std::vector<NativeSlotId> payload_slots_p,
+        int64_t limit_p, uint64_t offset_p, uint64_t max_input_rows_p,
+        uint64_t max_live_payload_bytes_p);
+
+    const NativeStateId state_id;
+    const std::vector<NativeStageOrderKeySpec> keys;
+    const std::vector<NativeSlotId> payload_slots;
+    const int64_t limit;
+    const uint64_t offset;
+    const uint64_t max_input_rows;
+    const uint64_t max_live_payload_bytes;
+};
+
 struct NativeFinalOrderStageSpec {
     NativeFinalOrderStageSpec(std::vector<NativeStageOrderKeySpec> keys_p,
                               NativeSlotId output_group_id_slot_p,
                               int64_t limit_p, uint64_t offset_p,
-                              bool resident_p);
+                              bool resident_p,
+                              uint32_t having_sum_aggregate_index_p = UINT32_MAX,
+                              NativeStateId having_global_state_id_p =
+                                  NATIVE_STAGE_INVALID_ID,
+                              uint64_t having_numerator_p = 0,
+                              uint64_t having_denominator_p = 1);
 
     const std::vector<NativeStageOrderKeySpec> keys;
     const NativeSlotId output_group_id_slot;
     const int64_t limit;
     const uint64_t offset;
     const bool resident;
+    // Optional exact HAVING SUM(group) > SUM(all) * numerator / denominator.
+    // Both sums use signed INT128 carriers; the runtime derives the constant
+    // threshold once, then reuses the grouped v8 resident predicate gather.
+    const uint32_t having_sum_aggregate_index;
+    const NativeStateId having_global_state_id;
+    const uint64_t having_numerator;
+    const uint64_t having_denominator;
+};
+
+struct NativeFinalProjectRatioSpec {
+    NativeFinalProjectRatioSpec(uint32_t output_index_p,
+                                NativeSlotId numerator_slot_p,
+                                NativeSlotId denominator_slot_p);
+
+    const uint32_t output_index;
+    const NativeSlotId numerator_slot;
+    const NativeSlotId denominator_slot;
 };
 
 struct NativeFinalProjectStageSpec {
     NativeFinalProjectStageSpec(NativeSlotId selected_group_id_slot_p,
                                 std::vector<NativeSlotId> input_slots_p,
-                                std::vector<NativeSlotId> output_slots_p);
+                                std::vector<NativeSlotId> output_slots_p,
+                                std::vector<NativeFinalProjectRatioSpec> ratios_p = {});
 
     // Control selector produced by FINAL_ORDER. It chooses and orders rows but
     // is not itself part of the public result projection.
     const NativeSlotId selected_group_id_slot;
     const std::vector<NativeSlotId> input_slots;
     const std::vector<NativeSlotId> output_slots;
+    const std::vector<NativeFinalProjectRatioSpec> ratios;
 };
 
 struct NativeStageGraphBudget {
@@ -272,7 +374,26 @@ public:
         std::vector<NativeGroupUpdateStageSpec> group_updates_p,
         std::vector<NativeFinalOrderStageSpec> final_orders_p,
         std::vector<NativeFinalProjectStageSpec> final_projects_p,
-        NativeStageId sink_p, NativeStageGraphBudget budget_p);
+        NativeStageId sink_p, NativeStageGraphBudget budget_p,
+        std::vector<NativeScalarBroadcastStageSpec> scalar_broadcasts_p = {},
+        std::vector<NativeRowTopNStageSpec> row_topns_p = {});
+
+    NativeStageGraph(
+        std::vector<NativeTypedSlot> slots_p,
+        std::vector<NativeStageNode> nodes_p,
+        std::vector<NativeScanStageSpec> scans_p,
+        std::vector<NativeEvaluateStageSpec> evaluations_p,
+        std::vector<NativeHashBuildStageSpec> hash_builds_p,
+        std::vector<NativeHashProbeStageSpec> hash_probes_p,
+        std::vector<NativeGroupEncodeStageSpec> group_encodes_p,
+        std::vector<NativeGroupUpdateStageSpec> group_updates_p,
+        std::vector<NativeGroupLookupStageSpec> group_lookups_p,
+        std::vector<NativeGlobalAggregateStageSpec> global_aggregates_p,
+        std::vector<NativeFinalOrderStageSpec> final_orders_p,
+        std::vector<NativeFinalProjectStageSpec> final_projects_p,
+        NativeStageId sink_p, NativeStageGraphBudget budget_p,
+        std::vector<NativeScalarBroadcastStageSpec> scalar_broadcasts_p = {},
+        std::vector<NativeRowTopNStageSpec> row_topns_p = {});
 
     const std::vector<NativeTypedSlot> &Slots() const;
     const std::vector<NativeStageNode> &Nodes() const;
@@ -282,6 +403,10 @@ public:
     const std::vector<NativeHashProbeStageSpec> &HashProbes() const;
     const std::vector<NativeGroupEncodeStageSpec> &GroupEncodes() const;
     const std::vector<NativeGroupUpdateStageSpec> &GroupUpdates() const;
+    const std::vector<NativeGroupLookupStageSpec> &GroupLookups() const;
+    const std::vector<NativeGlobalAggregateStageSpec> &GlobalAggregates() const;
+    const std::vector<NativeScalarBroadcastStageSpec> &ScalarBroadcasts() const;
+    const std::vector<NativeRowTopNStageSpec> &RowTopNs() const;
     const std::vector<NativeFinalOrderStageSpec> &FinalOrders() const;
     const std::vector<NativeFinalProjectStageSpec> &FinalProjects() const;
     NativeStageId Sink() const;
@@ -296,6 +421,10 @@ private:
     const std::vector<NativeHashProbeStageSpec> hash_probes;
     const std::vector<NativeGroupEncodeStageSpec> group_encodes;
     const std::vector<NativeGroupUpdateStageSpec> group_updates;
+    const std::vector<NativeGroupLookupStageSpec> group_lookups;
+    const std::vector<NativeGlobalAggregateStageSpec> global_aggregates;
+    const std::vector<NativeScalarBroadcastStageSpec> scalar_broadcasts;
+    const std::vector<NativeRowTopNStageSpec> row_topns;
     const std::vector<NativeFinalOrderStageSpec> final_orders;
     const std::vector<NativeFinalProjectStageSpec> final_projects;
     const NativeStageId sink;

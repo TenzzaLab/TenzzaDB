@@ -114,13 +114,15 @@ TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_create(
     int64_t max_build_rows, int32_t device_index,
     tqex_hash_join_state **state, char *error, size_t error_capacity);
 
-// Creates a bounded persistent INNER state with 1..8 INT32/INT64 keys and a
-// hard logical ATen tensor payload budget. The first build update fixes a
-// schema of 0..8 payload columns; supported payload types are INT32, INT64,
-// FLOAT32, FLOAT64, BOOL, and VARCHAR. The budget covers typed arenas/indexes
-// and conservative transient upper bounds while growing, merging, and
-// gathering. It excludes host staging containers, allocator metadata, and
-// caching allocator reserves.
+// Creates a bounded persistent INNER, probe-left LEFT, or probe-output ANTI
+// state with 1..8 INT32/INT64 keys and a hard logical ATen tensor payload
+// budget. The first build update fixes a schema of 0..8 payload columns;
+// supported payload types are INT32, INT64, FLOAT32, FLOAT64, BOOL, and
+// VARCHAR. ANTI returns probe payloads only. The budget covers typed
+// arenas/indexes and conservative transient upper bounds while growing,
+// merging, existence matching, adding unmatched probe rows, and gathering. It
+// excludes host staging containers, allocator metadata, and caching allocator
+// reserves.
 // Budget failures occur before state mutation and leave the state reusable.
 TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_create_bounded(
     const int32_t *key_scalar_types, int64_t key_count, int32_t join_kind,
@@ -180,8 +182,10 @@ TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_probe_batch_project(
     tqex_batch_state **result_batch, tqex_hash_join_result *result,
     char *error, size_t error_capacity);
 
-// Bounded INNER probe with 0..8 supported payload columns. Output columns are
-// requested probe payloads followed by the persisted build payload schema.
+// Bounded INNER/LEFT/ANTI probe with 0..8 supported payload columns. INNER and
+// LEFT output requested probe payloads followed by the persisted build payload
+// schema; LEFT-unmatched build payloads and build row ids are NULL. ANTI emits
+// requested probe payloads only and returns selected probe rows with no match.
 // Candidate expansion, exact matches, output row count, fixed/VARCHAR result
 // bytes, per-column gather workspaces, and total logical tensor payload are
 // checked before the corresponding allocations. A budget failure is read-only

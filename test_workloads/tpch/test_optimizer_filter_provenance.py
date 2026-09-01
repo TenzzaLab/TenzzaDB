@@ -232,6 +232,42 @@ def test_canonical_q6_strict_decimal_and_date_filters_are_not_ambiguous():
     assert status["native_physical_children"] == 0
 
 
+def test_canonical_q16_mark_chunk_get_in_survives_provenance():
+    connection = _connect_q19()
+    try:
+        query = load_tpch_queries(TPCH_EXTENSION_PATH)[15].sql.rstrip().rstrip(";")
+        connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+        connection.execute("SET tqex_device='cpu'")
+        connection.execute("SET tqex_required=true")
+        with pytest.raises(duckdb.NotImplementedException):
+            connection.execute("PREPARE provenance_q16 AS " + query)
+        status = _status(connection)
+    finally:
+        connection.close()
+    assert status["support_code"] == "UNSUPPORTED_EXPRESSION"
+    assert "ambiguous integral predicate" not in status["support_message"]
+    assert "multi-join revenue requires" in status["support_message"]
+
+
+def test_q16_derived_numeric_in_key_remains_fail_closed():
+    connection = _connect_q19()
+    try:
+        query = load_tpch_queries(TPCH_EXTENSION_PATH)[15].sql.replace(
+            "p_size IN (", "p_size + 0 IN ("
+        )
+        connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+        connection.execute("SET tqex_device='cpu'")
+        connection.execute("SET tqex_required=true")
+        with pytest.raises(duckdb.NotImplementedException):
+            connection.execute("PREPARE derived_q16 AS " + query.rstrip().rstrip(";"))
+        status = _status(connection)
+    finally:
+        connection.close()
+    assert status["selected_engine"] == "none"
+    assert status["support_code"] == "UNSUPPORTED_EXPRESSION"
+    assert "ambiguous integral predicate" in status["support_message"]
+
+
 @pytest.mark.parametrize("query_id", [16, 22])
 def test_duckdb_mode_never_applies_native_provenance_rejection(query_id):
     connection = _connect_q19()

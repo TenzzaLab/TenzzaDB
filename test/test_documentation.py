@@ -164,14 +164,22 @@ def test_tpch_sf1_dual_mode_correctness_evidence_is_consistent():
             encoding="utf-8"
         )
     )
-    expected_queries = [1, 3, 4, 6, 10, 12, 14, 19]
+    expected_queries = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 17, 18, 19, 22
+    ]
+    remaining_queries = [15, 16, 20, 21]
     assert matrix["scale_factor"] == 1
     assert matrix["max_cpu_cores"] == 8
     assert matrix["summary"]["canonical_query_count"] == 22
     assert matrix["summary"]["passed_query_count"] == len(expected_queries)
     assert matrix["summary"]["passed_query_ids"] == expected_queries
+    assert matrix["summary"]["remaining_query_ids"] == remaining_queries
+    assert matrix["summary"]["tqex_gpu_passed"] == len(expected_queries)
+    assert matrix["summary"]["tqex_hybrid_passed"] == len(expected_queries)
     assert matrix["summary"]["duckdb_fallbacks"] == 0
     assert matrix["performance_acceptance"]["status"] == "NOT_MEASURED"
+    assert matrix["q6_development_performance"]["speedup_vs_duckdb"] == 1.891
+    assert matrix["q6_development_performance"]["passes_required_speedup"] is False
     for result in matrix["query_results"]:
         assert result["tqex_gpu"] == "PASS"
         assert result["tqex_hybrid"] == "PASS"

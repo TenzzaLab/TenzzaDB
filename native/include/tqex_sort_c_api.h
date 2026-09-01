@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_SORT_C_API_VERSION 3u
+#define TQEX_SORT_C_API_VERSION 4u
 #define TQEX_SORT_C_API_ERROR_CAPACITY 256u
 
 typedef struct tqex_batch_state tqex_batch_state;
@@ -40,6 +40,26 @@ typedef struct tqex_sort_batch_key_spec {
     int32_t descending;
     int32_t nulls_first;
 } tqex_sort_batch_key_spec;
+
+typedef struct tqex_row_topn_column_spec {
+    int32_t slot;
+    int32_t scalar_type;
+} tqex_row_topn_column_spec;
+
+typedef struct tqex_row_topn_output_column {
+    int32_t scalar_type;
+    void *values;
+    int64_t values_capacity;
+    int64_t *string_offsets;
+    int64_t string_offsets_capacity;
+    uint8_t *string_bytes;
+    int64_t string_bytes_capacity;
+    uint8_t *validity;
+    int64_t validity_capacity;
+    int64_t required_string_bytes;
+} tqex_row_topn_output_column;
+
+typedef struct tqex_row_topn_state tqex_row_topn_state;
 
 TQEX_SORT_C_API uint32_t tqex_sort_c_api_version(void);
 
@@ -71,6 +91,30 @@ TQEX_SORT_C_API int32_t tqex_sort_row_indices_batch(const tqex_batch_state *batc
                                                     int64_t row_indices_capacity,
                                                     int64_t *row_indices_count, char *error,
                                                     size_t error_capacity);
+
+// Maintains a bounded stable ROW_TOP_N window across resident batches. The
+// state retains limit+offset rows (at most 100) and all key/payload tensors on
+// the requested device. max_input_rows bounds each update; max_live_payload_bytes
+// bounds old+incoming candidates and the published retained state.
+TQEX_SORT_C_API int32_t tqex_row_topn_state_create(
+    const tqex_sort_batch_key_spec *keys, int64_t key_count,
+    const tqex_row_topn_column_spec *payloads, int64_t payload_count,
+    int64_t limit, int64_t offset, int64_t max_input_rows,
+    int64_t max_live_payload_bytes, int32_t device_index,
+    tqex_row_topn_state **state, char *error, size_t error_capacity);
+
+TQEX_SORT_C_API int32_t tqex_row_topn_state_update(
+    tqex_row_topn_state *state, const tqex_batch_state *batch,
+    char *error, size_t error_capacity);
+
+// Sizing calls may pass null buffers with zero capacities. row_count and each
+// output's required_string_bytes are always populated on success.
+TQEX_SORT_C_API int32_t tqex_row_topn_state_finalize(
+    const tqex_row_topn_state *state, tqex_row_topn_output_column *outputs,
+    int64_t output_count, int64_t *row_count, char *error,
+    size_t error_capacity);
+
+TQEX_SORT_C_API void tqex_row_topn_state_destroy(tqex_row_topn_state *state);
 
 #ifdef __cplusplus
 }

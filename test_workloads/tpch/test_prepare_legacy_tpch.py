@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -85,6 +86,52 @@ class _FakeMetadataManager:
 
 
 class PrepareLegacyTpchTests(unittest.TestCase):
+    def test_default_legacy_name_is_bound_to_the_canonical_database_snapshot(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            first = Path(temporary_directory) / "first.duckdb"
+            second = Path(temporary_directory) / "second.duckdb"
+            first.write_bytes(b"same snapshot")
+            second.write_bytes(b"same snapshot")
+
+            first_name = legacy._source_bound_legacy_database_name(first)
+            self.assertEqual(first_name, legacy._source_bound_legacy_database_name(first))
+            self.assertRegex(first_name, r"^TPCH_LEGACY_[0-9A-F]{24}$")
+            self.assertEqual(first_name, legacy._source_bound_legacy_database_name(second))
+
+            original_stat = first.stat()
+            first.write_bytes(b"diff snapshot")
+            self.assertEqual(first.stat().st_size, original_stat.st_size)
+            first.touch()
+            os.utime(first, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+            self.assertNotEqual(first_name, legacy._source_bound_legacy_database_name(first))
+
+            first.write_bytes(b"same snapshot")
+            without_wal = legacy._source_bound_legacy_database_name(first)
+            Path(str(first) + ".wal").write_bytes(b"pending changes")
+            self.assertNotEqual(
+                without_wal, legacy._source_bound_legacy_database_name(first)
+            )
+
+    def test_legacy_cache_completeness_requires_all_nonempty_storage_files(self):
+        fake_metadata = _FakeMetadataManager()
+        database_name = "TPCH_LEGACY_CACHE"
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            storage = Path(temporary_directory)
+            fake_metadata.databases[database_name] = {"storage_path": str(storage)}
+            for table_name in legacy.CANONICAL_TPCH_TABLES:
+                fake_metadata.loaded_tables.append(
+                    (database_name, table_name.upper(), "unused.csv")
+                )
+                (storage / f"{table_name.upper()}.tt").write_bytes(b"data")
+
+            self.assertTrue(
+                legacy._legacy_cache_is_complete(fake_metadata, database_name)
+            )
+            (storage / "LINEITEM.tt").unlink()
+            self.assertFalse(
+                legacy._legacy_cache_is_complete(fake_metadata, database_name)
+            )
+
     def test_prepare_legacy_tpch_exports_all_tables_and_loads_metadata(self):
         table_rows = [
             ("customer", "CREATE TABLE customer(name VARCHAR NOT NULL);"),
@@ -116,6 +163,7 @@ class PrepareLegacyTpchTests(unittest.TestCase):
 
         self.assertEqual(preparation.canonical_database_path, str(canonical_database.resolve()))
         self.assertEqual(preparation.legacy_database_name, "TPCH_LEGACY")
+        self.assertRegex(preparation.source_sha256, r"^[0-9a-f]{64}$")
         self.assertEqual(preparation.table_names, tuple(legacy.CANONICAL_TPCH_TABLES))
         self.assertEqual(preparation.table_csv_paths, {})
         self.assertEqual(set(preparation.table_ddls), set(legacy.CANONICAL_TPCH_TABLES))

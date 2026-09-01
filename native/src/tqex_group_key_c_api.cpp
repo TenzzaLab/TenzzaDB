@@ -47,6 +47,7 @@ struct tqex_group_key_state {
     int32_t scalar_type;
     int64_t null_group_id = -1;
     bool poisoned = false;
+    bool resource_bounded = false;
     int64_t max_groups = std::numeric_limits<int64_t>::max();
     int64_t max_string_bytes = std::numeric_limits<int64_t>::max();
     int64_t max_live_payload_bytes = std::numeric_limits<int64_t>::max();
@@ -361,6 +362,37 @@ int64_t NumericGroupCount(const tqex_group_key_state *state) {
     return state->numeric_dense_keys.numel();
 }
 
+int64_t ConservativeNumericEncodePayload(
+    const tqex_group_key_state *state, int64_t row_count) {
+    auto payload = PersistentPayloadBytes(state);
+    const auto worst_groups = SaturatingAdd(NumericGroupCount(state),
+                                            row_count);
+    // Numeric encoding keeps the caller batch resident while it builds
+    // selected/value/validity vectors, unique+inverse metadata, candidate
+    // discovery order, append cat destinations, merged sorted lookup columns,
+    // and two stable-sort outputs. The coefficient is deliberately
+    // conservative and bounds the all-distinct morsel without relying on host
+    // cardinality guesses.
+    payload = SaturatingAdd(
+        payload,
+        SaturatingMultiply(SaturatingAdd(row_count, 1), 512));
+    payload = SaturatingAdd(
+        payload,
+        SaturatingMultiply(SaturatingAdd(worst_groups, 1), 256));
+    return payload;
+}
+
+void EnforceNumericPersistentLimits(const tqex_group_key_state *state,
+                                    int64_t appended_groups) {
+    const auto required_groups = SaturatingAdd(
+        NumericGroupCount(state), appended_groups);
+    if (required_groups > state->max_groups) {
+        throw std::runtime_error(
+            "group key group count " + std::to_string(required_groups) +
+            " exceeds max_groups " + std::to_string(state->max_groups));
+    }
+}
+
 int64_t StringGroupCount(const tqex_group_key_state *state) {
     return state->string_dense_count;
 }
@@ -460,6 +492,11 @@ at::Tensor SelectNumericDenseIdWindow(const tqex_group_key_state *state,
 at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchColumn &column,
                                  const at::Tensor &selection, int64_t row_count,
                                  bool &persistent_update_started) {
+    if (state->resource_bounded) {
+        AdmitLivePayload(
+            state, ConservativeNumericEncodePayload(state, row_count),
+            "numeric encode");
+    }
     const auto long_options = at::TensorOptions().dtype(at::kLong).device(state->device);
     auto output = at::zeros({row_count}, long_options);
     auto selected_rows = SelectRows(selection);
@@ -517,6 +554,9 @@ at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchCol
     }
 
     if (candidate_tokens.numel() > 0) {
+        if (state->resource_bounded) {
+            EnforceNumericPersistentLimits(state, candidate_tokens.numel());
+        }
         auto discovery_order = at::argsort(candidate_positions, true, -1, false);
         auto ordered_tokens = candidate_tokens.index_select(0, discovery_order);
         auto ordered_dense_ids = at::arange(candidate_tokens.numel(), long_options) + NumericGroupCount(state);
@@ -568,6 +608,49 @@ at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchCol
     }
     output.index_copy_(0, selected_rows, selected_dense_ids);
     return output;
+}
+
+std::pair<at::Tensor, at::Tensor> LookupNumericResident(
+    const tqex_group_key_state *state, const TqexBatchColumn &column,
+    const at::Tensor &selection, int64_t row_count) {
+    if (IsStringScalarType(state->scalar_type)) {
+        throw std::invalid_argument(
+            "resident group key lookup supports INT32/INT64 states only");
+    }
+    auto values = LoadResidentValues(column, state->scalar_type, state->device,
+                                     row_count)
+                      .to(at::kLong);
+    auto input_validity =
+        LoadResidentValidity(column, state->device, row_count).to(at::kBool);
+    auto output = at::zeros(
+        {row_count}, at::TensorOptions().dtype(at::kLong).device(state->device));
+    auto output_validity = at::zeros(
+        {row_count}, at::TensorOptions().dtype(at::kBool).device(state->device));
+    auto eligible_rows = SelectRows(selection.logical_and(input_validity));
+    if (eligible_rows.numel() == 0 ||
+        state->numeric_sorted_values.numel() == 0) {
+        return {std::move(output), std::move(output_validity)};
+    }
+
+    auto queries = values.index_select(0, eligible_rows);
+    auto positions = at::searchsorted(state->numeric_sorted_values, queries);
+    auto bounded = positions.clamp_max(state->numeric_sorted_values.numel() - 1);
+    auto found = positions.lt(state->numeric_sorted_values.numel())
+                     .logical_and(state->numeric_sorted_values
+                                      .index_select(0, bounded)
+                                      .eq(queries));
+    auto found_positions = SelectRows(found);
+    if (found_positions.numel() == 0) {
+        return {std::move(output), std::move(output_validity)};
+    }
+    auto found_rows = eligible_rows.index_select(0, found_positions);
+    auto found_sorted_positions = bounded.index_select(0, found_positions);
+    output.index_copy_(
+        0, found_rows,
+        state->numeric_sorted_dense_ids.index_select(0,
+                                                     found_sorted_positions));
+    output_validity.index_fill_(0, found_rows, true);
+    return {std::move(output), std::move(output_validity)};
 }
 
 struct ResidentStringBuffer {
@@ -1713,24 +1796,23 @@ std::unique_ptr<tqex_group_key_state> CreateGroupKeyState(
         throw std::invalid_argument("unsupported group key scalar type");
     }
     if (resource_bounded) {
-        if (!IsStringScalarType(scalar_type)) {
-            throw std::invalid_argument(
-                "bounded group key state currently supports VARCHAR only");
-        }
         if (max_groups < 0 || max_string_bytes < 0 ||
             max_live_payload_bytes < 0) {
             throw std::invalid_argument(
                 "bounded group key limits must be non-negative");
         }
-        // Constructor arena capacities are 16 INT64 offsets (including the
-        // required zero sentinel) and 64 raw bytes. Reject before allocating.
-        constexpr int64_t kInitialStringPayloadBytes =
-            16 * static_cast<int64_t>(sizeof(int64_t)) + 64;
-        if (max_live_payload_bytes < kInitialStringPayloadBytes) {
-            throw std::runtime_error(
-                "initial group key live payload 192 exceeds "
-                "max_live_payload_bytes " +
-                std::to_string(max_live_payload_bytes));
+        if (IsStringScalarType(scalar_type)) {
+            // Constructor arena capacities are 16 INT64 offsets (including
+            // the required zero sentinel) and 64 raw bytes. Reject before
+            // allocating.
+            constexpr int64_t kInitialStringPayloadBytes =
+                16 * static_cast<int64_t>(sizeof(int64_t)) + 64;
+            if (max_live_payload_bytes < kInitialStringPayloadBytes) {
+                throw std::runtime_error(
+                    "initial group key live payload 192 exceeds "
+                    "max_live_payload_bytes " +
+                    std::to_string(max_live_payload_bytes));
+            }
         }
     }
 
@@ -1742,6 +1824,7 @@ std::unique_ptr<tqex_group_key_state> CreateGroupKeyState(
         (void)probe;
     }
     auto created = std::make_unique<tqex_group_key_state>(device, scalar_type);
+    created->resource_bounded = resource_bounded;
     created->max_groups = max_groups;
     created->max_string_bytes = max_string_bytes;
     created->max_live_payload_bytes = max_live_payload_bytes;
@@ -1899,6 +1982,59 @@ extern "C" int32_t tqex_group_key_state_encode_batch(tqex_group_key_state *state
             state->poisoned = true;
         }
         CopyError(error, error_capacity, "unknown native group key encoding error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_group_key_state_lookup_batch(
+    const tqex_group_key_state *state, tqex_batch_state *batch,
+    int32_t key_slot, int32_t *output_slot, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (output_slot) {
+        *output_slot = -1;
+    }
+    try {
+        if (!state || !batch) {
+            throw std::invalid_argument(
+                "group key lookup state and resident batch must not be null");
+        }
+        EnsureStateUsable(state);
+        if (!output_slot) {
+            throw std::invalid_argument(
+                "group key lookup output slot must not be null");
+        }
+        EnsureCpuThreadCap();
+        if (batch->device != state->device) {
+            throw std::invalid_argument(
+                "resident batch device differs from group key lookup state device");
+        }
+        if (batch->row_count < 0 || !batch->selection.defined() ||
+            batch->selection.device() != state->device ||
+            batch->selection.scalar_type() != at::kBool ||
+            batch->selection.numel() != batch->row_count) {
+            throw std::invalid_argument(
+                "resident group key lookup selection has an invalid layout");
+        }
+        if (key_slot < 0 ||
+            static_cast<size_t>(key_slot) >= batch->columns.size()) {
+            throw std::out_of_range(
+                "resident group key lookup slot is out of range");
+        }
+        const auto &column =
+            batch->columns[static_cast<size_t>(key_slot)];
+        auto result = LookupNumericResident(
+            state, column, batch->selection, batch->row_count);
+        AppendResidentInt64Column(batch, std::move(result.first),
+                                  std::move(result.second), output_slot,
+                                  state->device);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native group key lookup error");
         return 1;
     }
 }

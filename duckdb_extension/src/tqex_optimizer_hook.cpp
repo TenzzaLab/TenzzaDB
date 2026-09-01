@@ -27,6 +27,7 @@
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/filter/optional_filter.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_column_data_get.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_execute.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -417,6 +418,8 @@ bool CanonicalSemanticFilter(ClientContext &context,
             children.push_back(std::move(child));
         }
         std::sort(children.begin(), children.end());
+        children.erase(std::unique(children.begin(), children.end()),
+                       children.end());
         result = "OR{" + StringUtil::Join(children, ";") + "}";
         return true;
     }
@@ -438,6 +441,126 @@ bool CanonicalSemanticFilter(ClientContext &context,
     result = expression.GetExpressionType() == ExpressionType::CONJUNCTION_AND
                  ? "AND{" : "OR{";
     result += StringUtil::Join(children, ";") + "}";
+    return true;
+}
+
+idx_t CountColumnBindingReferences(const Expression &expression,
+                                   const ColumnBinding &binding) {
+    idx_t count = 0;
+    if (expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+        expression.Cast<BoundColumnRefExpression>().binding == binding) {
+        count++;
+    }
+    ExpressionIterator::EnumerateChildren(
+        expression, [&](const Expression &child) {
+            count += CountColumnBindingReferences(child, binding);
+        });
+    return count;
+}
+
+bool CanonicalMarkJoinInFilter(const LogicalFilter &filter,
+                               const BaseColumnResolver &resolver,
+                               string &result) {
+    if (filter.children.size() != 1 ||
+        filter.children[0]->type !=
+            LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+        return false;
+    }
+    auto &join = filter.children[0]->Cast<LogicalComparisonJoin>();
+    if (join.join_type != JoinType::MARK || join.children.size() != 2 ||
+        join.conditions.size() != 1 ||
+        join.conditions[0].comparison != ExpressionType::COMPARE_EQUAL ||
+        join.children[1]->type != LogicalOperatorType::LOGICAL_CHUNK_GET) {
+        return false;
+    }
+    auto &chunk = join.children[1]->Cast<LogicalColumnDataGet>();
+    const ColumnBinding marker_binding(join.mark_index, 0);
+    if (join.mark_index != chunk.table_index || filter.expressions.empty() ||
+        filter.projection_map.empty() || chunk.chunk_types.size() != 1 ||
+        !chunk.chunk_types[0].IsIntegral() || !chunk.collection ||
+        chunk.collection->ColumnCount() != 1 || chunk.collection->Count() == 0) {
+        return false;
+    }
+
+    idx_t marker_references = 0;
+    bool direct_marker_filter = false;
+    for (auto &expression : filter.expressions) {
+        marker_references +=
+            CountColumnBindingReferences(*expression, marker_binding);
+        if (expression->GetExpressionClass() ==
+                ExpressionClass::BOUND_COLUMN_REF &&
+            expression->Cast<BoundColumnRefExpression>().depth == 0 &&
+            expression->Cast<BoundColumnRefExpression>().binding ==
+                marker_binding &&
+            expression->return_type.id() == LogicalTypeId::BOOLEAN) {
+            direct_marker_filter = true;
+        }
+    }
+    if (!direct_marker_filter || marker_references != 1) {
+        return false;
+    }
+    const auto child_bindings = join.GetColumnBindings();
+    for (auto projected : filter.projection_map) {
+        if (projected >= child_bindings.size() ||
+            child_bindings[projected] == marker_binding) {
+            return false;
+        }
+    }
+
+    auto &condition = join.conditions[0];
+    const Expression *base_expression = nullptr;
+    const BoundColumnRefExpression *chunk_expression = nullptr;
+    if (condition.right->GetExpressionClass() ==
+            ExpressionClass::BOUND_COLUMN_REF &&
+        condition.right->Cast<BoundColumnRefExpression>().depth == 0 &&
+        condition.right->Cast<BoundColumnRefExpression>().binding ==
+            ColumnBinding(chunk.table_index, 0)) {
+        base_expression = condition.left.get();
+        chunk_expression = &condition.right->Cast<BoundColumnRefExpression>();
+    } else if (condition.left->GetExpressionClass() ==
+                   ExpressionClass::BOUND_COLUMN_REF &&
+               condition.left->Cast<BoundColumnRefExpression>().depth == 0 &&
+               condition.left->Cast<BoundColumnRefExpression>().binding ==
+                   ColumnBinding(chunk.table_index, 0)) {
+        base_expression = condition.right.get();
+        chunk_expression = &condition.left->Cast<BoundColumnRefExpression>();
+    } else {
+        return false;
+    }
+    if (!base_expression || !chunk_expression ||
+        base_expression->GetExpressionClass() !=
+            ExpressionClass::BOUND_COLUMN_REF ||
+        base_expression->return_type != chunk.chunk_types[0]) {
+        return false;
+    }
+    BaseColumnIdentity identity;
+    if (!resolver.ResolveExpression(*base_expression, identity) ||
+        !identity.type.IsIntegral() || identity.type != chunk.chunk_types[0]) {
+        return false;
+    }
+
+    auto rows = chunk.collection->GetRows();
+    if (rows.size() != chunk.collection->Count()) {
+        return false;
+    }
+    vector<string> children;
+    children.reserve(rows.size());
+    for (idx_t row = 0; row < rows.size(); row++) {
+        auto constant = rows.GetValue(0, row);
+        if (constant.IsNull()) {
+            return false;
+        }
+        auto child = CanonicalColumnComparison(
+            identity, ExpressionType::COMPARE_EQUAL, constant);
+        if (child.empty()) {
+            return false;
+        }
+        children.push_back(std::move(child));
+    }
+    std::sort(children.begin(), children.end());
+    children.erase(std::unique(children.begin(), children.end()),
+                   children.end());
+    result = "OR{" + StringUtil::Join(children, ";") + "}";
     return true;
 }
 
@@ -714,6 +837,12 @@ bool VerifyIncompleteSemanticFiltersSurvive(ClientContext &context,
             if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
                 for (auto &expression : op.expressions) {
                     collect_expression_signatures(*expression);
+                }
+                string mark_join_in_signature;
+                if (CanonicalMarkJoinInFilter(op.Cast<LogicalFilter>(), resolver,
+                                              mark_join_in_signature)) {
+                    surviving_signatures.push_back(
+                        std::move(mark_join_in_signature));
                 }
             }
             for (auto &child : op.children) {

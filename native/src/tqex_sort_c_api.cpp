@@ -8,11 +8,48 @@
 #include <exception>
 #include <numeric>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+struct PersistentTopNColumn {
+    int32_t scalar_type = 0;
+    at::Tensor values;
+    at::Tensor validity;
+    at::Tensor offsets;
+    at::Tensor bytes;
+};
+
+struct tqex_row_topn_state {
+    tqex_row_topn_state(at::Device device_p, int32_t device_index_p,
+                        int64_t limit_p, int64_t offset_p,
+                        int64_t max_input_rows_p, int64_t max_live_payload_bytes_p,
+                        std::vector<tqex_sort_batch_key_spec> keys_p,
+                        std::vector<tqex_row_topn_column_spec> payloads_p)
+        : device(std::move(device_p)), device_index(device_index_p),
+          limit(limit_p), offset(offset_p), window_rows(limit_p + offset_p),
+          max_input_rows(max_input_rows_p),
+          max_live_payload_bytes(max_live_payload_bytes_p),
+          keys(std::move(keys_p)), payloads(std::move(payloads_p)) {
+    }
+
+    at::Device device;
+    int32_t device_index;
+    int64_t limit;
+    int64_t offset;
+    int64_t window_rows;
+    int64_t max_input_rows;
+    int64_t max_live_payload_bytes;
+    int64_t retained_rows = 0;
+    int64_t retained_payload_bytes = 0;
+    std::vector<tqex_sort_batch_key_spec> keys;
+    std::vector<tqex_row_topn_column_spec> payloads;
+    std::vector<PersistentTopNColumn> key_columns;
+    std::vector<PersistentTopNColumn> payload_columns;
+};
 
 namespace {
 
@@ -28,6 +65,39 @@ struct ResidentSortKey {
     at::Tensor offsets;
     at::Tensor bytes;
 };
+
+at::ScalarType ToAtenScalarType(int32_t scalar_type);
+
+int64_t ScalarWidth(int32_t scalar_type) {
+    switch (scalar_type) {
+    case TQEX_SORT_SCALAR_INT32:
+    case TQEX_SORT_SCALAR_FLOAT32:
+        return 4;
+    case TQEX_SORT_SCALAR_INT64:
+    case TQEX_SORT_SCALAR_FLOAT64:
+        return 8;
+    default:
+        throw std::invalid_argument("persistent Top-N numeric scalar type is invalid");
+    }
+}
+
+PersistentTopNColumn EmptyPersistentColumn(int32_t scalar_type,
+                                           const at::Device &device) {
+    PersistentTopNColumn result;
+    result.scalar_type = scalar_type;
+    result.validity = at::empty(
+        {0}, at::TensorOptions().dtype(at::kBool).device(device));
+    if (scalar_type == TQEX_SORT_SCALAR_STRING) {
+        result.offsets = at::zeros(
+            {1}, at::TensorOptions().dtype(at::kLong).device(device));
+        result.bytes = at::empty(
+            {0}, at::TensorOptions().dtype(at::kByte).device(device));
+    } else {
+        result.values = at::empty(
+            {0}, at::TensorOptions().dtype(ToAtenScalarType(scalar_type)).device(device));
+    }
+    return result;
+}
 
 constexpr int64_t kStringChunkWidth = 7;
 
@@ -261,6 +331,165 @@ ResidentSortKey LoadResidentSortKey(const tqex_batch_state *batch, const tqex_so
     return loaded;
 }
 
+PersistentTopNColumn GatherTopNColumn(const tqex_batch_state *batch,
+                                      int32_t slot, int32_t scalar_type,
+                                      const at::Tensor &rows) {
+    if (slot < 0 || static_cast<size_t>(slot) >= batch->columns.size()) {
+        throw std::out_of_range("persistent Top-N column slot is out of range");
+    }
+    const auto &source = batch->columns[static_cast<size_t>(slot)];
+    PersistentTopNColumn result;
+    result.scalar_type = scalar_type;
+    if (!source.validity.defined() || source.validity.device() != batch->device ||
+        source.validity.numel() != batch->row_count) {
+        throw std::invalid_argument("persistent Top-N column validity is invalid");
+    }
+    result.validity = source.validity.index_select(0, rows);
+    if (scalar_type != TQEX_SORT_SCALAR_STRING) {
+        (void)ToAtenScalarType(scalar_type);
+        if (source.scalar_type != scalar_type || !source.values.defined() ||
+            source.values.device() != batch->device ||
+            source.values.numel() != batch->row_count) {
+            throw std::invalid_argument("persistent Top-N numeric column is invalid");
+        }
+        result.values = source.values.index_select(0, rows);
+        return result;
+    }
+    if (source.scalar_type != TQEX_BATCH_SCALAR_STRING ||
+        !source.offsets.defined() || !source.bytes.defined() ||
+        source.offsets.device() != batch->device ||
+        source.bytes.device() != batch->device ||
+        source.offsets.numel() != batch->row_count + 1) {
+        throw std::invalid_argument("persistent Top-N string column is invalid");
+    }
+    if (rows.numel() == 0) {
+        result.offsets = at::zeros(
+            {1}, at::TensorOptions().dtype(at::kLong).device(batch->device));
+        result.bytes = source.bytes.narrow(0, 0, 0);
+        return result;
+    }
+    auto starts = source.offsets.index_select(0, rows);
+    auto ends = source.offsets.index_select(0, rows + 1);
+    auto lengths = ends - starts;
+    auto cumulative = at::cumsum(lengths, 0);
+    result.offsets = at::cat(
+        {at::zeros({1}, at::TensorOptions().dtype(at::kLong).device(batch->device)),
+         cumulative},
+        0);
+    const auto byte_count = cumulative[-1].item<int64_t>();
+    if (byte_count == 0) {
+        result.bytes = source.bytes.narrow(0, 0, 0);
+        return result;
+    }
+    auto destination = at::arange(
+        byte_count, at::TensorOptions().dtype(at::kLong).device(batch->device));
+    auto owner = at::bucketize(destination, cumulative, false, true);
+    auto destination_starts = cumulative - lengths;
+    auto source_positions = starts.index_select(0, owner) + destination -
+                            destination_starts.index_select(0, owner);
+    result.bytes = source.bytes.index_select(0, source_positions);
+    return result;
+}
+
+PersistentTopNColumn ConcatTopNColumn(const PersistentTopNColumn &left,
+                                      const PersistentTopNColumn &right) {
+    if (left.scalar_type != right.scalar_type) {
+        throw std::invalid_argument("persistent Top-N column types changed across updates");
+    }
+    PersistentTopNColumn result;
+    result.scalar_type = left.scalar_type;
+    result.validity = at::cat({left.validity, right.validity}, 0);
+    if (left.scalar_type != TQEX_SORT_SCALAR_STRING) {
+        result.values = at::cat({left.values, right.values}, 0);
+        return result;
+    }
+    const auto left_bytes = left.bytes.numel();
+    auto shifted_right = right.offsets.narrow(0, 1, right.offsets.numel() - 1) +
+                         left_bytes;
+    result.offsets = at::cat({left.offsets, shifted_right}, 0);
+    result.bytes = at::cat({left.bytes, right.bytes}, 0);
+    return result;
+}
+
+int64_t TopNColumnPayloadBytes(const PersistentTopNColumn &column) {
+    int64_t bytes = column.validity.numel();
+    if (column.scalar_type == TQEX_SORT_SCALAR_STRING) {
+        return bytes + column.offsets.numel() * int64_t(sizeof(int64_t)) +
+               column.bytes.numel();
+    }
+    return bytes + column.values.numel() * ScalarWidth(column.scalar_type);
+}
+
+PersistentTopNColumn SelectTopNColumn(const PersistentTopNColumn &source,
+                                      const at::Tensor &rows) {
+    PersistentTopNColumn result;
+    result.scalar_type = source.scalar_type;
+    result.validity = source.validity.index_select(0, rows);
+    if (source.scalar_type != TQEX_SORT_SCALAR_STRING) {
+        result.values = source.values.index_select(0, rows);
+        return result;
+    }
+    if (rows.numel() == 0) {
+        result.offsets = at::zeros(
+            {1}, at::TensorOptions().dtype(at::kLong).device(rows.device()));
+        result.bytes = source.bytes.narrow(0, 0, 0);
+        return result;
+    }
+    auto starts = source.offsets.index_select(0, rows);
+    auto ends = source.offsets.index_select(0, rows + 1);
+    auto lengths = ends - starts;
+    auto cumulative = at::cumsum(lengths, 0);
+    result.offsets = at::cat(
+        {at::zeros({1}, at::TensorOptions().dtype(at::kLong).device(rows.device())),
+         cumulative},
+        0);
+    const auto byte_count = cumulative[-1].item<int64_t>();
+    if (byte_count == 0) {
+        result.bytes = source.bytes.narrow(0, 0, 0);
+        return result;
+    }
+    auto destination = at::arange(
+        byte_count, at::TensorOptions().dtype(at::kLong).device(rows.device()));
+    auto owner = at::bucketize(destination, cumulative, false, true);
+    auto destination_starts = cumulative - lengths;
+    auto source_positions = starts.index_select(0, owner) + destination -
+                            destination_starts.index_select(0, owner);
+    result.bytes = source.bytes.index_select(0, source_positions);
+    return result;
+}
+
+TqexBatchColumn BatchColumnFromTopN(const PersistentTopNColumn &source) {
+    TqexBatchColumn result;
+    result.scalar_type = source.scalar_type == TQEX_SORT_SCALAR_STRING
+                             ? TQEX_BATCH_SCALAR_STRING
+                             : source.scalar_type;
+    result.values = source.values;
+    result.validity = source.validity;
+    result.offsets = source.offsets;
+    result.bytes = source.bytes;
+    return result;
+}
+
+at::Tensor SortResidentOrder(const tqex_batch_state *batch,
+                             const tqex_sort_batch_key_spec *keys,
+                             int64_t key_count) {
+    auto order = LoadSelectionRows(batch);
+    for (int64_t key_index = key_count - 1; key_index >= 0; --key_index) {
+        const auto loaded = LoadResidentSortKey(batch, keys[key_index]);
+        if (loaded.scalar_type == TQEX_SORT_SCALAR_STRING) {
+            order = StableSortByResidentString(
+                order, loaded.offsets, loaded.bytes, loaded.validity,
+                loaded.descending != 0, loaded.nulls_first != 0);
+        } else {
+            order = StableSortByValue(order, loaded.values,
+                                      loaded.descending != 0);
+            order = StableSortByNulls(order, loaded.validity.to(at::kLong),
+                                      loaded.nulls_first != 0);
+        }
+    }
+    return order;
+}
+
 int64_t ComputeOutputCount(int64_t row_count, int64_t limit, int64_t offset) {
     if (row_count <= 0 || offset >= row_count) {
         return 0;
@@ -397,24 +626,13 @@ extern "C" int32_t tqex_sort_row_indices_batch(const tqex_batch_state *batch,
             throw std::invalid_argument("resident sort keys must not be null when key_count is non-zero");
         }
 
-        auto order = LoadSelectionRows(batch);
+        auto order = SortResidentOrder(batch, keys, key_count);
         const auto output_count = ComputeOutputCount(order.numel(), limit, offset);
         if (output_count > row_indices_capacity) {
             throw std::invalid_argument("row_indices_capacity is too small for the requested window");
         }
         if (output_count > 0 && !row_indices) {
             throw std::invalid_argument("row_indices must not be null when the requested window is non-empty");
-        }
-
-        for (int64_t key_index = key_count - 1; key_index >= 0; --key_index) {
-            const auto loaded = LoadResidentSortKey(batch, keys[key_index]);
-            if (loaded.scalar_type == TQEX_SORT_SCALAR_STRING) {
-                order = StableSortByResidentString(order, loaded.offsets, loaded.bytes, loaded.validity,
-                                                   loaded.descending != 0, loaded.nulls_first != 0);
-            } else {
-                order = StableSortByValue(order, loaded.values, loaded.descending != 0);
-                order = StableSortByNulls(order, loaded.validity.to(at::kLong), loaded.nulls_first != 0);
-            }
         }
 
         if (output_count == 0) {
@@ -445,4 +663,262 @@ extern "C" int32_t tqex_sort_row_indices_batch(const tqex_batch_state *batch,
         }
         return 1;
     }
+}
+
+extern "C" int32_t tqex_row_topn_state_create(
+    const tqex_sort_batch_key_spec *keys, int64_t key_count,
+    const tqex_row_topn_column_spec *payloads, int64_t payload_count,
+    int64_t limit, int64_t offset, int64_t max_input_rows,
+    int64_t max_live_payload_bytes, int32_t device_index,
+    tqex_row_topn_state **state, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (state) {
+        *state = nullptr;
+    }
+    try {
+        if (!state) {
+            throw std::invalid_argument("persistent Top-N state output must not be null");
+        }
+        if (!keys || key_count <= 0 || key_count > 8) {
+            throw std::invalid_argument("persistent Top-N requires one to eight sort keys");
+        }
+        if (!payloads || payload_count <= 0 || payload_count > 8) {
+            throw std::invalid_argument("persistent Top-N requires one to eight payload columns");
+        }
+        if (limit <= 0 || offset < 0 || offset > 100 || limit > 100 - offset) {
+            throw std::invalid_argument("persistent Top-N limit+offset must be between 1 and 100");
+        }
+        if (max_input_rows <= 0 || max_live_payload_bytes <= 0) {
+            throw std::invalid_argument("persistent Top-N row and payload budgets must be positive");
+        }
+        vector<tqex_sort_batch_key_spec> copied_keys(keys, keys + key_count);
+        for (auto &key : copied_keys) {
+            if (key.slot < 0) {
+                throw std::invalid_argument("persistent Top-N key slot must be non-negative");
+            }
+            ValidateBinaryFlag(key.descending, "descending");
+            ValidateBinaryFlag(key.nulls_first, "nulls_first");
+            if (key.scalar_type != TQEX_SORT_SCALAR_STRING) {
+                (void)ToAtenScalarType(key.scalar_type);
+            }
+        }
+        vector<tqex_row_topn_column_spec> copied_payloads(
+            payloads, payloads + payload_count);
+        for (auto &payload : copied_payloads) {
+            if (payload.slot < 0) {
+                throw std::invalid_argument("persistent Top-N payload slot must be non-negative");
+            }
+            if (payload.scalar_type != TQEX_SORT_SCALAR_STRING) {
+                (void)ToAtenScalarType(payload.scalar_type);
+            }
+        }
+        const auto device = ResolveDevice(device_index);
+        auto created = std::make_unique<tqex_row_topn_state>(
+            device, device_index, limit, offset, max_input_rows,
+            max_live_payload_bytes, std::move(copied_keys),
+            std::move(copied_payloads));
+        created->key_columns.reserve(static_cast<size_t>(key_count));
+        for (auto &key : created->keys) {
+            created->key_columns.push_back(
+                EmptyPersistentColumn(key.scalar_type, device));
+        }
+        created->payload_columns.reserve(static_cast<size_t>(payload_count));
+        for (auto &payload : created->payloads) {
+            created->payload_columns.push_back(
+                EmptyPersistentColumn(payload.scalar_type, device));
+        }
+        *state = created.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown persistent Top-N creation error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_row_topn_state_update(
+    tqex_row_topn_state *state, const tqex_batch_state *batch,
+    char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    try {
+        if (!state || !batch) {
+            throw std::invalid_argument("persistent Top-N state and batch must not be null");
+        }
+        if (batch->device != state->device) {
+            throw std::invalid_argument("persistent Top-N batch device changed across updates");
+        }
+        if (batch->row_count < 0 || batch->row_count > state->max_input_rows) {
+            throw std::invalid_argument("persistent Top-N batch exceeds max_input_rows");
+        }
+        auto selected_rows = LoadSelectionRows(batch);
+        if (selected_rows.numel() == 0) {
+            return 0;
+        }
+
+        vector<PersistentTopNColumn> combined_keys;
+        vector<PersistentTopNColumn> combined_payloads;
+        combined_keys.reserve(state->keys.size());
+        combined_payloads.reserve(state->payloads.size());
+        int64_t live_payload = 0;
+        for (size_t index = 0; index < state->keys.size(); index++) {
+            auto incoming = GatherTopNColumn(
+                batch, state->keys[index].slot,
+                state->keys[index].scalar_type, selected_rows);
+            auto combined = ConcatTopNColumn(state->key_columns[index], incoming);
+            const auto bytes = TopNColumnPayloadBytes(combined);
+            if (bytes > state->max_live_payload_bytes - live_payload) {
+                throw std::overflow_error("persistent Top-N live payload budget exceeded");
+            }
+            live_payload += bytes;
+            combined_keys.push_back(std::move(combined));
+        }
+        for (size_t index = 0; index < state->payloads.size(); index++) {
+            auto incoming = GatherTopNColumn(
+                batch, state->payloads[index].slot,
+                state->payloads[index].scalar_type, selected_rows);
+            auto combined = ConcatTopNColumn(state->payload_columns[index], incoming);
+            const auto bytes = TopNColumnPayloadBytes(combined);
+            if (bytes > state->max_live_payload_bytes - live_payload) {
+                throw std::overflow_error("persistent Top-N live payload budget exceeded");
+            }
+            live_payload += bytes;
+            combined_payloads.push_back(std::move(combined));
+        }
+
+        const auto combined_rows = state->retained_rows + selected_rows.numel();
+        tqex_batch_state combined_batch(combined_rows, state->device_index,
+                                        state->device);
+        combined_batch.selection = at::ones(
+            {combined_rows}, at::TensorOptions().dtype(at::kBool).device(state->device));
+        for (auto &column : combined_keys) {
+            combined_batch.columns.push_back(BatchColumnFromTopN(column));
+        }
+        for (auto &column : combined_payloads) {
+            combined_batch.columns.push_back(BatchColumnFromTopN(column));
+        }
+        vector<tqex_sort_batch_key_spec> sort_keys = state->keys;
+        for (size_t index = 0; index < sort_keys.size(); index++) {
+            sort_keys[index].slot = static_cast<int32_t>(index);
+        }
+        auto order = SortResidentOrder(&combined_batch, sort_keys.data(),
+                                       static_cast<int64_t>(sort_keys.size()));
+        const auto keep_count = std::min<int64_t>(state->window_rows, order.numel());
+        auto keep_rows = order.narrow(0, 0, keep_count);
+        vector<PersistentTopNColumn> next_keys;
+        vector<PersistentTopNColumn> next_payloads;
+        next_keys.reserve(combined_keys.size());
+        next_payloads.reserve(combined_payloads.size());
+        int64_t retained_payload = 0;
+        for (auto &column : combined_keys) {
+            auto retained = SelectTopNColumn(column, keep_rows);
+            retained_payload += TopNColumnPayloadBytes(retained);
+            next_keys.push_back(std::move(retained));
+        }
+        for (auto &column : combined_payloads) {
+            auto retained = SelectTopNColumn(column, keep_rows);
+            retained_payload += TopNColumnPayloadBytes(retained);
+            next_payloads.push_back(std::move(retained));
+        }
+        if (retained_payload > state->max_live_payload_bytes) {
+            throw std::overflow_error("persistent Top-N retained payload budget exceeded");
+        }
+        state->key_columns = std::move(next_keys);
+        state->payload_columns = std::move(next_payloads);
+        state->retained_rows = keep_count;
+        state->retained_payload_bytes = retained_payload;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown persistent Top-N update error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_row_topn_state_finalize(
+    const tqex_row_topn_state *state, tqex_row_topn_output_column *outputs,
+    int64_t output_count, int64_t *row_count, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (row_count) {
+        *row_count = 0;
+    }
+    try {
+        if (!state || !row_count || output_count < 0 ||
+            output_count != static_cast<int64_t>(state->payloads.size()) ||
+            (output_count > 0 && !outputs)) {
+            throw std::invalid_argument("persistent Top-N finalize arguments are invalid");
+        }
+        const auto result_count = ComputeOutputCount(
+            state->retained_rows, state->limit, state->offset);
+        auto rows = at::arange(
+            state->offset, state->offset + result_count,
+            at::TensorOptions().dtype(at::kLong).device(state->device));
+        for (int64_t index = 0; index < output_count; index++) {
+            auto &output = outputs[index];
+            const auto &spec = state->payloads[static_cast<size_t>(index)];
+            if (output.scalar_type != spec.scalar_type) {
+                throw std::invalid_argument("persistent Top-N output scalar type differs from payload spec");
+            }
+            output.required_string_bytes = 0;
+            auto selected = SelectTopNColumn(
+                state->payload_columns[static_cast<size_t>(index)], rows);
+            const bool sizing = !output.values && !output.string_offsets &&
+                                !output.string_bytes && !output.validity;
+            if (spec.scalar_type == TQEX_SORT_SCALAR_STRING) {
+                output.required_string_bytes = selected.bytes.numel();
+                if (sizing) {
+                    continue;
+                }
+                if (!output.string_offsets || !output.validity ||
+                    output.string_offsets_capacity < result_count + 1 ||
+                    output.validity_capacity < result_count ||
+                    output.string_bytes_capacity < selected.bytes.numel() ||
+                    (selected.bytes.numel() > 0 && !output.string_bytes)) {
+                    throw std::invalid_argument("persistent Top-N string output capacity is too small");
+                }
+                auto cpu_offsets = selected.offsets.to(at::kCPU).contiguous();
+                auto cpu_validity = selected.validity.to(at::kByte).to(at::kCPU).contiguous();
+                auto cpu_bytes = selected.bytes.to(at::kCPU).contiguous();
+                std::memcpy(output.string_offsets, cpu_offsets.data_ptr<int64_t>(),
+                            static_cast<size_t>(result_count + 1) * sizeof(int64_t));
+                std::memcpy(output.validity, cpu_validity.data_ptr<uint8_t>(),
+                            static_cast<size_t>(result_count));
+                if (selected.bytes.numel() > 0) {
+                    std::memcpy(output.string_bytes, cpu_bytes.data_ptr<uint8_t>(),
+                                static_cast<size_t>(selected.bytes.numel()));
+                }
+            } else {
+                if (sizing) {
+                    continue;
+                }
+                if (!output.values || !output.validity ||
+                    output.values_capacity < result_count ||
+                    output.validity_capacity < result_count) {
+                    throw std::invalid_argument("persistent Top-N numeric output capacity is too small");
+                }
+                auto cpu_values = selected.values.to(at::kCPU).contiguous();
+                auto cpu_validity = selected.validity.to(at::kByte).to(at::kCPU).contiguous();
+                std::memcpy(output.values, cpu_values.data_ptr(),
+                            static_cast<size_t>(result_count * ScalarWidth(spec.scalar_type)));
+                std::memcpy(output.validity, cpu_validity.data_ptr<uint8_t>(),
+                            static_cast<size_t>(result_count));
+            }
+        }
+        *row_count = result_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown persistent Top-N finalize error");
+        return 1;
+    }
+}
+
+extern "C" void tqex_row_topn_state_destroy(tqex_row_topn_state *state) {
+    delete state;
 }

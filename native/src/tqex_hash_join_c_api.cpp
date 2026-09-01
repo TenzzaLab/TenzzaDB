@@ -2118,9 +2118,46 @@ PersistentMatches MatchPersistentProbePairs(
                               std::move(build_has_match)};
 }
 
+void PreflightPersistentProbeExistence(
+    const tqex_hash_join_state *state, const PersistentProbeInput &probe,
+    int64_t probe_row_count, PersistentProbeBudget *budget) {
+    if (!budget) {
+        return;
+    }
+    constexpr int64_t kProbeChunkRows = 4096;
+    constexpr int64_t kSmallHashRange = 64;
+    constexpr int64_t kCollisionBuildBlockRows = 256;
+    const auto chunk_rows = std::min<int64_t>(
+        probe.valid_rows.numel(), kProbeChunkRows);
+    const auto small_candidates = CheckedPayloadMultiply(
+        chunk_rows, kSmallHashRange);
+    const auto collision_cells = CheckedPayloadMultiply(
+        chunk_rows, kCollisionBuildBlockRows);
+
+    // Conservatively cover the simultaneously-live existence bitmaps, one
+    // probe chunk, the <=64-candidate exact path, the collision fallback
+    // matrix, and one run's matched-group expansion. The constants include all
+    // INT64 indices and temporary BOOL comparisons used by the current ATen
+    // implementation; only one run/chunk/block is processed at a time.
+    auto requested = budget->base_live_payload_bytes;
+    requested = CheckedPayloadAdd(
+        requested, CheckedPayloadMultiply(probe_row_count, 16));
+    requested = CheckedPayloadAdd(
+        requested, CheckedPayloadMultiply(state->build_row_count, 96));
+    requested = CheckedPayloadAdd(
+        requested, CheckedPayloadMultiply(chunk_rows, 256));
+    requested = CheckedPayloadAdd(
+        requested, CheckedPayloadMultiply(small_candidates, 128));
+    requested = CheckedPayloadAdd(
+        requested, CheckedPayloadMultiply(collision_cells, 4));
+    requested = CheckedPayloadAdd(requested, 4096);
+    PreflightPersistentProbePayload(
+        state, budget, requested, "probe existence match");
+}
+
 PersistentMatches MatchPersistentProbeExistence(
     const tqex_hash_join_state *state, const PersistentProbeInput &probe,
-    int64_t probe_row_count) {
+    int64_t probe_row_count, PersistentProbeBudget *budget) {
     constexpr int64_t kProbeChunkRows = 4096;
     constexpr int64_t kSmallHashRange = 64;
     constexpr int64_t kCollisionBuildBlockRows = 256;
@@ -2128,6 +2165,8 @@ PersistentMatches MatchPersistentProbeExistence(
         at::TensorOptions().dtype(at::kLong).device(state->device);
     const auto bool_options =
         at::TensorOptions().dtype(at::kBool).device(state->device);
+    PreflightPersistentProbeExistence(
+        state, probe, probe_row_count, budget);
     auto probe_has_match = at::zeros({probe_row_count}, bool_options);
     auto build_has_match =
         at::zeros({state->build_row_count}, bool_options);
@@ -2258,14 +2297,16 @@ PersistentMatches MatchPersistentProbeExistence(
 PersistentMatches MatchPersistentProbe(
     const tqex_hash_join_state *state, const PersistentProbeInput &probe,
     int64_t probe_row_count, PersistentProbeBudget *budget) {
-    if (budget && state->join_kind != TQEX_HASH_JOIN_KIND_INNER) {
+    if (budget && state->join_kind != TQEX_HASH_JOIN_KIND_INNER &&
+        state->join_kind != TQEX_HASH_JOIN_KIND_LEFT &&
+        state->join_kind != TQEX_HASH_JOIN_KIND_ANTI) {
         throw std::invalid_argument(
-            "bounded persistent probe first slice supports INNER only");
+            "bounded persistent probe supports INNER, LEFT, or ANTI only");
     }
     if (state->join_kind == TQEX_HASH_JOIN_KIND_SEMI ||
         state->join_kind == TQEX_HASH_JOIN_KIND_ANTI) {
         return MatchPersistentProbeExistence(
-            state, probe, probe_row_count);
+            state, probe, probe_row_count, budget);
     }
     return MatchPersistentProbePairs(state, probe, probe_row_count, budget);
 }
@@ -2317,12 +2358,23 @@ TqexBatchColumn MakePersistentRowIdColumn(at::Tensor values,
 }
 
 int64_t SelectedPersistentStringBytes(const at::Tensor &offsets,
-                                      const at::Tensor &rows) {
+                                      const at::Tensor &rows,
+                                      const at::Tensor *include_rows = nullptr) {
     if (rows.numel() == 0) {
         return 0;
     }
-    auto starts = offsets.index_select(0, rows);
-    auto lengths = offsets.index_select(0, rows + 1) - starts;
+    auto safe_rows = include_rows ? rows.clamp_min(0) : rows;
+    auto starts = offsets.index_select(0, safe_rows);
+    auto lengths = offsets.index_select(0, safe_rows + 1) - starts;
+    if (include_rows) {
+        if (include_rows->numel() != rows.numel() ||
+            include_rows->device() != rows.device()) {
+            throw std::invalid_argument(
+                "persistent string payload estimate mask is inconsistent");
+        }
+        lengths = at::where(include_rows->to(at::kBool), lengths,
+                            at::zeros_like(lengths));
+    }
     return lengths.sum().item<int64_t>();
 }
 
@@ -2378,8 +2430,9 @@ PersistentProbeOutputPayloadEstimate PersistentProbeOutputPayloadBytes(
                 bytes = CheckedPayloadAdd(
                     bytes, CheckedPayloadMultiply(row_count, 9));
                 bytes = CheckedPayloadAdd(bytes, 8);
+                auto build_validity = output_build_rows.ge(0);
                 const auto selected_bytes = SelectedPersistentStringBytes(
-                    arena.offsets, output_build_rows);
+                    arena.offsets, output_build_rows, &build_validity);
                 estimate.string_bytes = CheckedPayloadAdd(
                     estimate.string_bytes, selected_bytes);
                 bytes = CheckedPayloadAdd(bytes, selected_bytes);
@@ -2533,6 +2586,52 @@ std::unique_ptr<tqex_batch_state> ProbePersistentJoin(
         state, probe_batch, probe_key_slots, probe_key_count);
     auto matches = MatchPersistentProbe(
         state, probe, probe_batch->row_count, budget);
+    if (budget && (state->join_kind == TQEX_HASH_JOIN_KIND_LEFT ||
+                   state->join_kind == TQEX_HASH_JOIN_KIND_ANTI)) {
+        // LEFT and ANTI both select unmatched probe rows. Account for the
+        // unmatched mask/ids before allocating them; LEFT additionally retains
+        // exact pairs and performs stable probe-major ordering.
+        const auto selected_probe_count =
+            probe.selection.sum().item<int64_t>();
+        const auto matched_probe_count =
+            matches.probe_has_match.sum().item<int64_t>();
+        if (matched_probe_count < 0 ||
+            matched_probe_count > selected_probe_count) {
+            throw std::runtime_error(
+                "bounded persistent LEFT match count is invalid");
+        }
+        const auto unmatched_probe_count =
+            selected_probe_count - matched_probe_count;
+        const auto output_count =
+            state->join_kind == TQEX_HASH_JOIN_KIND_LEFT
+                ? CheckedPayloadAdd(
+                      matches.probe_rows.numel(), unmatched_probe_count)
+                : unmatched_probe_count;
+        if (output_count > budget->max_output_rows) {
+            throw std::length_error(
+                "persistent hash join output rows requested=" +
+                std::to_string(output_count) + " budget=" +
+                std::to_string(budget->max_output_rows));
+        }
+        auto selection_preflight = budget->base_live_payload_bytes;
+        selection_preflight = CheckedPayloadAdd(
+            selection_preflight,
+            CheckedPayloadMultiply(budget->candidate_rows, 192));
+        selection_preflight = CheckedPayloadAdd(
+            selection_preflight,
+            CheckedPayloadMultiply(probe_batch->row_count, 4));
+        selection_preflight = CheckedPayloadAdd(
+            selection_preflight,
+            CheckedPayloadMultiply(unmatched_probe_count, 24));
+        selection_preflight = CheckedPayloadAdd(
+            selection_preflight,
+            CheckedPayloadMultiply(output_count, 160));
+        PreflightPersistentProbePayload(
+            state, budget, selection_preflight,
+            state->join_kind == TQEX_HASH_JOIN_KIND_LEFT
+                ? "LEFT output selection"
+                : "ANTI output selection");
+    }
     auto output_rows = SelectPersistentJoinOutputRows(state, probe, matches);
 
     if (budget) {
@@ -2543,6 +2642,11 @@ std::unique_ptr<tqex_batch_state> ProbePersistentJoin(
                 std::to_string(output_count) + " budget=" +
                 std::to_string(budget->max_output_rows));
         }
+        const auto build_payload_count =
+            state->join_kind == TQEX_HASH_JOIN_KIND_INNER ||
+                    state->join_kind == TQEX_HASH_JOIN_KIND_LEFT
+                ? static_cast<int64_t>(state->build_payloads.size())
+                : 0;
         auto gather_preflight = budget->base_live_payload_bytes;
         gather_preflight = CheckedPayloadAdd(
             gather_preflight,
@@ -2552,7 +2656,7 @@ std::unique_ptr<tqex_batch_state> ProbePersistentJoin(
                     80,
                     CheckedPayloadMultiply(
                         probe_payload_count +
-                            static_cast<int64_t>(state->build_payloads.size()),
+                            build_payload_count,
                         24))));
         gather_preflight = CheckedPayloadAdd(
             gather_preflight,
@@ -2704,10 +2808,15 @@ extern "C" int32_t tqex_hash_join_state_create_bounded(
         *state = nullptr;
     }
     try {
+        const auto normalized_join_kind = ToJoinKind(join_kind);
         if (!state || !key_scalar_types || key_count < 1 || key_count > 8 ||
-            ToJoinKind(join_kind) != TQEX_HASH_JOIN_KIND_INNER) {
+            (normalized_join_kind != TQEX_HASH_JOIN_KIND_INNER &&
+             normalized_join_kind != TQEX_HASH_JOIN_KIND_LEFT &&
+             normalized_join_kind != TQEX_HASH_JOIN_KIND_ANTI) ||
+            (normalized_join_kind != TQEX_HASH_JOIN_KIND_INNER &&
+             probe_is_left != 1)) {
             throw std::invalid_argument(
-                "bounded persistent hash join requires INNER and 1..8 keys");
+                "bounded persistent hash join requires INNER, probe-left LEFT, or probe-output ANTI and 1..8 keys");
         }
         if (max_resident_payload_bytes <= 0) {
             throw std::invalid_argument(
@@ -3074,7 +3183,7 @@ extern "C" int32_t tqex_hash_join_state_accumulate_build_matches(
         auto probe = LoadPersistentProbeInput(
             state, probe_batch, probe_key_slots, probe_key_count);
         auto matches = MatchPersistentProbeExistence(
-            state, probe, probe_batch->row_count);
+            state, probe, probe_batch->row_count, nullptr);
         auto accumulated =
             state->accumulated_build_matches | matches.build_has_match;
 

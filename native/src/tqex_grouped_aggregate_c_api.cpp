@@ -1242,6 +1242,167 @@ at::Tensor ValidateSelectedGroupIds(tqex_grouped_aggregate_state *state,
     return selected;
 }
 
+void AppendGroupedGatherColumn(tqex_batch_state *batch, int32_t scalar_type,
+                               at::Tensor values, at::Tensor validity,
+                               int32_t *output_slot,
+                               const at::Device &device) {
+    if (!output_slot) {
+        throw std::invalid_argument(
+            "grouped gather output slot must not be null");
+    }
+    if (batch->columns.size() >=
+        static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        throw std::overflow_error(
+            "grouped gather batch column count exceeds int32 range");
+    }
+    const auto expected = scalar_type == TQEX_BATCH_SCALAR_BOOL
+                              ? at::kBool
+                              : ToAtenScalarType(scalar_type);
+    if (!values.defined() || values.device() != device ||
+        values.scalar_type() != expected ||
+        values.numel() != batch->row_count || !validity.defined() ||
+        validity.device() != device || validity.scalar_type() != at::kBool ||
+        validity.numel() != batch->row_count) {
+        throw std::invalid_argument(
+            "grouped gather result has an invalid resident layout");
+    }
+    TqexBatchColumn output;
+    output.scalar_type = scalar_type;
+    output.values = std::move(values);
+    output.validity = std::move(validity);
+    *output_slot = static_cast<int32_t>(batch->columns.size());
+    batch->columns.push_back(std::move(output));
+}
+
+std::pair<at::Tensor, at::Tensor> GatherInt64Aggregate(
+    const tqex_grouped_aggregate_state *state,
+    const GroupedAggregateSpecState &aggregate,
+    const TqexBatchColumn &group_column, const at::Tensor &selection,
+    int64_t row_count) {
+    auto group_ids = group_column.values.to(at::kLong);
+    auto group_validity = group_column.validity.defined()
+                              ? group_column.validity.to(at::kBool)
+                              : at::ones({row_count}, selection.options());
+    auto valid_group = selection.logical_and(group_validity)
+                           .logical_and(group_ids.ge(0))
+                           .logical_and(group_ids.lt(state->active_group_count));
+    const auto output_type =
+        aggregate.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_MIN
+            ? at::kLong
+            : at::kDouble;
+    auto output = at::zeros(
+        {row_count},
+        at::TensorOptions().dtype(output_type).device(state->device));
+    if (state->active_group_count == 0 || !valid_group.any().item<bool>()) {
+        return {std::move(output), std::move(valid_group)};
+    }
+
+    auto safe_ids = group_ids.clamp(0, state->active_group_count - 1);
+    if (aggregate.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_MIN) {
+        auto has_value = aggregate.has_value.index_select(0, safe_ids);
+        auto validity = valid_group.logical_and(has_value);
+        auto values = aggregate.int64_value.index_select(0, safe_ids);
+        output = at::where(validity, values, output);
+        return {std::move(output), std::move(validity)};
+    }
+
+    auto counts = aggregate.count.index_select(0, safe_ids);
+    auto validity = valid_group.logical_and(counts.gt(0));
+    auto limb0 = aggregate.int128_limbs[0].index_select(0, safe_ids);
+    auto limb1 = aggregate.int128_limbs[1].index_select(0, safe_ids);
+    auto limb2 = aggregate.int128_limbs[2].index_select(0, safe_ids);
+    auto limb3 = aggregate.int128_limbs[3].index_select(0, safe_ids);
+    constexpr int64_t kUnsignedLimbMax = (1LL << 32) - 1;
+    constexpr int64_t kSignedHighLimit = 1LL << 21;
+    auto signed_high = at::where(limb1.ge(1LL << 31),
+                                 limb1 - (1LL << 32), limb1);
+    auto negative = signed_high.lt(0);
+    auto canonical =
+        negative.logical_and(limb2.eq(kUnsignedLimbMax))
+            .logical_and(limb3.eq(-1))
+            .logical_or(negative.logical_not().logical_and(limb2.eq(0))
+                            .logical_and(limb3.eq(0)));
+    auto within_exact =
+        negative.logical_and(signed_high.ge(-kSignedHighLimit))
+            .logical_or(negative.logical_not()
+                            .logical_and(signed_high.lt(kSignedHighLimit)
+                                            .logical_or(
+                                                signed_high.eq(kSignedHighLimit)
+                                                    .logical_and(limb0.eq(0)))));
+    auto exact = canonical.logical_and(within_exact)
+                     .logical_and(counts.le(1LL << 53));
+    if (validity.logical_and(exact.logical_not()).any().item<bool>()) {
+        throw std::overflow_error(
+            "grouped AVG resident gather exceeds the exact signed 2^53 guard");
+    }
+    auto sums = signed_high.to(at::kDouble) *
+                    static_cast<double>(kInt128Base) +
+                limb0.to(at::kDouble);
+    auto averages = sums / counts.clamp_min(1).to(at::kDouble);
+    output = at::where(validity, averages, output);
+    return {std::move(output), std::move(validity)};
+}
+
+std::pair<at::Tensor, at::Tensor> GatherIntegerSumGreaterThan(
+    const tqex_grouped_aggregate_state *state,
+    const GroupedAggregateSpecState &aggregate,
+    const TqexBatchColumn &group_column, const at::Tensor &selection,
+    int64_t row_count, uint64_t constant_lower, int64_t constant_upper) {
+    const auto bool_options =
+        at::TensorOptions().dtype(at::kBool).device(state->device);
+    auto group_ids = group_column.values.to(at::kLong);
+    auto group_validity = group_column.validity.defined()
+                              ? group_column.validity.to(at::kBool)
+                              : at::ones({row_count}, bool_options);
+    auto valid_group = selection.logical_and(group_validity)
+                           .logical_and(group_ids.ge(0))
+                           .logical_and(group_ids.lt(state->active_group_count));
+    auto output = at::zeros({row_count}, bool_options);
+    if (state->active_group_count == 0 || !valid_group.any().item<bool>()) {
+        return {std::move(output), std::move(valid_group)};
+    }
+
+    auto safe_ids = group_ids.clamp(0, state->active_group_count - 1);
+    auto counts = aggregate.count.index_select(0, safe_ids);
+    auto validity = valid_group.logical_and(counts.gt(0));
+    auto limb0 = aggregate.int128_limbs[0].index_select(0, safe_ids);
+    auto limb1 = aggregate.int128_limbs[1].index_select(0, safe_ids);
+    auto limb2 = aggregate.int128_limbs[2].index_select(0, safe_ids);
+    auto limb3 = aggregate.int128_limbs[3].index_select(0, safe_ids);
+
+    const auto constant_limb0 =
+        static_cast<int64_t>(constant_lower & kInt128Mask32);
+    const auto constant_limb1 =
+        static_cast<int64_t>((constant_lower >> 32U) & kInt128Mask32);
+    uint64_t constant_upper_bits = 0;
+    static_assert(sizeof(constant_upper_bits) == sizeof(constant_upper),
+                  "INT128 comparison requires 64-bit words");
+    std::memcpy(&constant_upper_bits, &constant_upper,
+                sizeof(constant_upper_bits));
+    const auto constant_limb2 =
+        static_cast<int64_t>(constant_upper_bits & kInt128Mask32);
+    const auto constant_limb3_bits =
+        static_cast<uint32_t>(constant_upper_bits >> 32U);
+    int32_t constant_limb3_signed = 0;
+    std::memcpy(&constant_limb3_signed, &constant_limb3_bits,
+                sizeof(constant_limb3_signed));
+    const auto constant_limb3 =
+        static_cast<int64_t>(constant_limb3_signed);
+
+    auto equal = limb3.eq(constant_limb3);
+    auto greater = limb3.gt(constant_limb3);
+    greater = greater.logical_or(
+        equal.logical_and(limb2.gt(constant_limb2)));
+    equal = equal.logical_and(limb2.eq(constant_limb2));
+    greater = greater.logical_or(
+        equal.logical_and(limb1.gt(constant_limb1)));
+    equal = equal.logical_and(limb1.eq(constant_limb1));
+    greater = greater.logical_or(
+        equal.logical_and(limb0.gt(constant_limb0)));
+    output = validity.logical_and(greater);
+    return {std::move(output), std::move(validity)};
+}
+
 std::unique_ptr<tqex_grouped_aggregate_state> MakeGroupedAggregateState(
     const tqex_grouped_aggregate_spec *specs, int64_t spec_count,
     int64_t initial_group_capacity, int64_t active_group_count,
@@ -1564,6 +1725,167 @@ extern "C" int32_t tqex_grouped_aggregate_state_update_batch(
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_grouped_aggregate_state_gather_batch(
+    const tqex_grouped_aggregate_state *state, int32_t aggregate_index,
+    tqex_batch_state *batch, int32_t group_id_slot, int32_t *output_slot,
+    char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (output_slot) {
+        *output_slot = -1;
+    }
+    try {
+        if (!state || !batch) {
+            throw std::invalid_argument(
+                "grouped gather state and resident batch must not be null");
+        }
+        if (!output_slot) {
+            throw std::invalid_argument(
+                "grouped gather output slot must not be null");
+        }
+        EnsureGroupedAggregateCpuThreadCap();
+        if (aggregate_index < 0 ||
+            static_cast<size_t>(aggregate_index) >= state->specs.size()) {
+            throw std::out_of_range(
+                "grouped gather aggregate_index is out of range");
+        }
+        const auto &aggregate =
+            state->specs[static_cast<size_t>(aggregate_index)];
+        if ((aggregate.spec.kind != TQEX_GROUPED_AGGREGATE_KIND_MIN &&
+             aggregate.spec.kind != TQEX_GROUPED_AGGREGATE_KIND_AVG) ||
+            aggregate.spec.scalar_type !=
+                TQEX_GROUPED_AGGREGATE_SCALAR_INT64) {
+            throw std::invalid_argument(
+                "grouped gather supports MIN(INT64) and AVG(INT64) only");
+        }
+        if (batch->device != state->device || batch->row_count < 0 ||
+            !batch->selection.defined() ||
+            batch->selection.device() != state->device ||
+            batch->selection.scalar_type() != at::kBool ||
+            batch->selection.numel() != batch->row_count) {
+            throw std::invalid_argument(
+                "grouped gather batch selection has an invalid layout");
+        }
+        if (group_id_slot < 0 ||
+            static_cast<size_t>(group_id_slot) >= batch->columns.size()) {
+            throw std::out_of_range(
+                "grouped gather group-id slot is out of range");
+        }
+        const auto &group_column =
+            batch->columns[static_cast<size_t>(group_id_slot)];
+        if ((group_column.scalar_type != TQEX_BATCH_SCALAR_INT32 &&
+             group_column.scalar_type != TQEX_BATCH_SCALAR_INT64) ||
+            !group_column.values.defined() ||
+            group_column.values.device() != state->device ||
+            group_column.values.scalar_type() !=
+                ToAtenScalarType(group_column.scalar_type) ||
+            group_column.values.numel() != batch->row_count ||
+            (group_column.validity.defined() &&
+             (group_column.validity.device() != state->device ||
+              group_column.validity.scalar_type() != at::kBool ||
+              group_column.validity.numel() != batch->row_count))) {
+            throw std::invalid_argument(
+                "grouped gather group-id column has an invalid resident layout");
+        }
+        auto gathered = GatherInt64Aggregate(
+            state, aggregate, group_column, batch->selection,
+            batch->row_count);
+        const auto output_type =
+            aggregate.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_MIN
+                ? TQEX_GROUPED_AGGREGATE_SCALAR_INT64
+                : TQEX_GROUPED_AGGREGATE_SCALAR_FLOAT64;
+        AppendGroupedGatherColumn(
+            batch, output_type, std::move(gathered.first),
+            std::move(gathered.second), output_slot, state->device);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native grouped gather error");
+        return 1;
+    }
+}
+
+extern "C" int32_t
+tqex_grouped_aggregate_state_gather_sum_greater_than_batch(
+    const tqex_grouped_aggregate_state *state, int32_t aggregate_index,
+    uint64_t constant_lower, int64_t constant_upper,
+    tqex_batch_state *batch, int32_t group_id_slot, int32_t *output_slot,
+    char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (output_slot) {
+        *output_slot = -1;
+    }
+    try {
+        if (!state || !batch) {
+            throw std::invalid_argument(
+                "grouped SUM predicate state and resident batch must not be null");
+        }
+        if (!output_slot) {
+            throw std::invalid_argument(
+                "grouped SUM predicate output slot must not be null");
+        }
+        EnsureGroupedAggregateCpuThreadCap();
+        if (aggregate_index < 0 ||
+            static_cast<size_t>(aggregate_index) >= state->specs.size()) {
+            throw std::out_of_range(
+                "grouped SUM predicate aggregate_index is out of range");
+        }
+        const auto &aggregate =
+            state->specs[static_cast<size_t>(aggregate_index)];
+        if (aggregate.spec.kind != TQEX_GROUPED_AGGREGATE_KIND_SUM ||
+            !IsIntegerScalarType(aggregate.spec.scalar_type)) {
+            throw std::invalid_argument(
+                "grouped SUM predicate requires an integer SUM aggregate");
+        }
+        if (batch->device != state->device || batch->row_count < 0 ||
+            !batch->selection.defined() ||
+            batch->selection.device() != state->device ||
+            batch->selection.scalar_type() != at::kBool ||
+            batch->selection.numel() != batch->row_count) {
+            throw std::invalid_argument(
+                "grouped SUM predicate batch selection has an invalid layout");
+        }
+        if (group_id_slot < 0 ||
+            static_cast<size_t>(group_id_slot) >= batch->columns.size()) {
+            throw std::out_of_range(
+                "grouped SUM predicate group-id slot is out of range");
+        }
+        const auto &group_column =
+            batch->columns[static_cast<size_t>(group_id_slot)];
+        if ((group_column.scalar_type != TQEX_BATCH_SCALAR_INT32 &&
+             group_column.scalar_type != TQEX_BATCH_SCALAR_INT64) ||
+            !group_column.values.defined() ||
+            group_column.values.device() != state->device ||
+            group_column.values.scalar_type() !=
+                ToAtenScalarType(group_column.scalar_type) ||
+            group_column.values.numel() != batch->row_count ||
+            (group_column.validity.defined() &&
+             (group_column.validity.device() != state->device ||
+              group_column.validity.scalar_type() != at::kBool ||
+              group_column.validity.numel() != batch->row_count))) {
+            throw std::invalid_argument(
+                "grouped SUM predicate group-id column has an invalid resident layout");
+        }
+
+        auto gathered = GatherIntegerSumGreaterThan(
+            state, aggregate, group_column, batch->selection,
+            batch->row_count, constant_lower, constant_upper);
+        AppendGroupedGatherColumn(
+            batch, TQEX_BATCH_SCALAR_BOOL, std::move(gathered.first),
+            std::move(gathered.second), output_slot, state->device);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native grouped SUM predicate gather error");
         return 1;
     }
 }

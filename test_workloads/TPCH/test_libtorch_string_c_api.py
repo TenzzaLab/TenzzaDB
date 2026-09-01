@@ -117,6 +117,7 @@ class StringLikeKind:
     PREFIX = 2
     SUFFIX = 3
     CONTAINS = 4
+    ORDERED_SEGMENTS = 5
 
 
 class StringLiteral(ctypes.Structure):
@@ -283,7 +284,7 @@ class LibtorchStringCApiTests(unittest.TestCase):
             libraries.extend(["-ltorch_cuda"])
         cmd = [
             os.environ.get("CXX", "c++"),
-            "-std=c++17",
+            "-std=c++20",
             "-O2",
             "-fPIC",
             abi_flag,
@@ -439,11 +440,212 @@ class LibtorchStringCApiTests(unittest.TestCase):
         )
         return predicate, literal_buffer
 
+    def _evaluate_strings(self, predicate, strings, validity=None, device_index=-1):
+        offsets = [0]
+        flat = bytearray()
+        for value in strings:
+            flat.extend(value)
+            offsets.append(len(flat))
+        offsets_arr = _i64_array(offsets)
+        bytes_arr = _u8_array(flat) if flat else None
+        validity_arr = _u8_array(validity) if validity is not None else None
+        status, state, error = self._create_state(predicate, device_index=device_index)
+        self.assertEqual(status, 0, error)
+        try:
+            status, output, error = self._evaluate(
+                state,
+                offsets_arr,
+                bytes_arr,
+                len(strings),
+                validity=validity_arr,
+            )
+            self.assertEqual(status, 0, error)
+            return output
+        finally:
+            self.library.tqex_string_state_destroy(state)
+
     def test_version_and_cpu_backend_health(self):
-        self.assertEqual(self.library.tqex_string_c_api_version(), 4)
+        self.assertEqual(self.library.tqex_string_c_api_version(), 5)
         self.assertEqual(self.library.tqex_batch_c_api_version(), 4)
         available, error = self._backend_available(-1)
         self.assertTrue(available, error)
+
+    def test_ordered_like_segments_preserve_sql_percent_byte_semantics(self):
+        strings = [
+            b"Customer says Complaints",
+            b"Complaints before Customer",
+            b"CustomerComplaints",
+            b"Customer only",
+            b"Customer-xx-Customer-Complaints",
+            b"Customer-Complaints-null",
+            "Customer-\u96ea\u4eba-Complaints".encode("utf-8"),
+            b"Customer\x00middle\x00Complaints",
+            b"",
+        ]
+        validity = [1, 1, 1, 1, 1, 0, 1, 1, 1]
+        predicate, predicate_buffer = self._make_predicate(
+            StringPredicateKind.LIKE,
+            StringLikeKind.ORDERED_SEGMENTS,
+            b"%Customer%%Complaints%%%",
+        )
+        self.assertEqual(
+            self._evaluate_strings(predicate, strings, validity=validity),
+            [1, 0, 1, 0, 1, 0, 1, 1, 0],
+        )
+        _ = predicate_buffer
+
+        nul_predicate, nul_buffer = self._make_predicate(
+            StringPredicateKind.LIKE,
+            StringLikeKind.ORDERED_SEGMENTS,
+            b"%Customer\x00middle%Complaints%",
+        )
+        self.assertEqual(
+            self._evaluate_strings(nul_predicate, strings, validity=validity),
+            [0, 0, 0, 0, 0, 0, 0, 1, 0],
+        )
+        _ = nul_buffer
+
+    def test_ordered_like_segments_handle_anchors_empty_all_percent_and_overlap(self):
+        strings = [b"", b"a", b"aa", b"aaa", b"aaaa", b"baab", b"aabb"]
+        cases = [
+            (b"", [1, 0, 0, 0, 0, 0, 0]),
+            (b"%%%", [1, 1, 1, 1, 1, 1, 1]),
+            (b"a%", [0, 1, 1, 1, 1, 0, 1]),
+            (b"%a", [0, 1, 1, 1, 1, 0, 0]),
+            (b"a%a", [0, 0, 1, 1, 1, 0, 0]),
+            (b"%aa%aa%", [0, 0, 0, 0, 1, 0, 0]),
+            (b"%bb%aa%", [0, 0, 0, 0, 0, 0, 0]),
+        ]
+        for pattern, expected in cases:
+            with self.subTest(pattern=pattern):
+                predicate, predicate_buffer = self._make_predicate(
+                    StringPredicateKind.LIKE,
+                    StringLikeKind.ORDERED_SEGMENTS,
+                    pattern,
+                )
+                self.assertEqual(self._evaluate_strings(predicate, strings), expected)
+                _ = predicate_buffer
+
+    def test_ordered_like_segments_cpu_and_cuda_parity(self):
+        available, _ = self._backend_available(0)
+        if not available or not torch.cuda.is_available():
+            self.skipTest("CUDA backend is unavailable in this environment")
+        strings = [
+            b"Customer--Complaints",
+            b"Complaints--Customer",
+            "Customer-\u96ea\u4eba-Complaints".encode("utf-8"),
+            b"Customer\x00Complaints",
+            b"",
+            b"Customer-null-Complaints",
+        ]
+        validity = [1, 1, 1, 1, 1, 0]
+        predicate, predicate_buffer = self._make_predicate(
+            StringPredicateKind.LIKE,
+            StringLikeKind.ORDERED_SEGMENTS,
+            b"%Customer%Complaints%",
+            negate=1,
+        )
+        cpu = self._evaluate_strings(predicate, strings, validity=validity, device_index=-1)
+        cuda = self._evaluate_strings(predicate, strings, validity=validity, device_index=0)
+        self.assertEqual(cpu, [0, 1, 0, 0, 1, 0])
+        self.assertEqual(cuda, cpu)
+        _ = predicate_buffer
+
+    def test_ordered_like_segments_long_payload_crosses_candidate_chunk(self):
+        payload = b"x" * ((1 << 20) + 17) + b"Customer" + b"y" * 31 + b"Complaints"
+        predicate, predicate_buffer = self._make_predicate(
+            StringPredicateKind.LIKE,
+            StringLikeKind.ORDERED_SEGMENTS,
+            b"%Customer%Complaints%",
+        )
+        self.assertEqual(self._evaluate_strings(predicate, [payload, payload[:-10]]), [1, 0])
+        _ = predicate_buffer
+
+    def test_ordered_like_segments_intersect_selection_before_search(self):
+        strings = [
+            b"drop-" + b"x" * ((1 << 20) + 17),
+            b"keep-Customer-Complaints",
+            b"drop-Customer-Complaints",
+            b"keep-Complaints-Customer",
+            b"keep-Customer-null-Complaints",
+        ]
+        batch = self._create_batch(len(strings))
+        try:
+            slot = self._add_string_column(batch, strings, validity=[1, 1, 1, 1, 0])
+            keep_predicate, keep_buffer = self._make_predicate(
+                StringPredicateKind.LIKE,
+                StringLikeKind.PREFIX,
+                b"keep-",
+            )
+            ordered_predicate, ordered_buffer = self._make_predicate(
+                StringPredicateKind.LIKE,
+                StringLikeKind.ORDERED_SEGMENTS,
+                b"%Customer%Complaints%",
+            )
+            status, keep_state, error = self._create_state(keep_predicate)
+            self.assertEqual(status, 0, error)
+            status, ordered_state, error = self._create_state(ordered_predicate)
+            self.assertEqual(status, 0, error)
+            try:
+                error_buf = ctypes.create_string_buffer(ERROR_CAPACITY)
+                self.assertEqual(
+                    self.library.tqex_string_state_evaluate_batch(
+                        keep_state, batch, slot, error_buf, len(error_buf)
+                    ),
+                    0,
+                    error_buf.value.decode("utf-8", errors="replace"),
+                )
+                self.assertEqual(self._export_selection(batch), [1, 3])
+                self.assertEqual(
+                    self.library.tqex_string_state_evaluate_batch(
+                        ordered_state, batch, slot, error_buf, len(error_buf)
+                    ),
+                    0,
+                    error_buf.value.decode("utf-8", errors="replace"),
+                )
+                self.assertEqual(self._export_selection(batch), [1])
+            finally:
+                self.library.tqex_string_state_destroy(ordered_state)
+                self.library.tqex_string_state_destroy(keep_state)
+                _ = keep_buffer, ordered_buffer
+        finally:
+            self._destroy_batch(batch)
+
+    def test_ordered_like_segments_reject_unsupported_contracts(self):
+        underscore, underscore_buffer = self._make_predicate(
+            StringPredicateKind.LIKE,
+            StringLikeKind.ORDERED_SEGMENTS,
+            b"%Customer_Complaints%",
+        )
+        status, state, error = self._create_state(underscore)
+        self.assertNotEqual(status, 0)
+        self.assertFalse(bool(state))
+        self.assertIn("'_' is unsupported", error)
+        _ = underscore_buffer
+
+        dictionary, dictionary_buffer = self._make_predicate(
+            StringPredicateKind.LIKE,
+            StringLikeKind.ORDERED_SEGMENTS,
+            b"%Customer%Complaints%",
+            dictionary_code_valid=1,
+            dictionary_code=7,
+        )
+        status, state, error = self._create_state(dictionary)
+        self.assertNotEqual(status, 0)
+        self.assertFalse(bool(state))
+        self.assertIn("does not support a dictionary-code fast path", error)
+        _ = dictionary_buffer
+
+        wrong_predicate, wrong_buffer = self._make_predicate(
+            StringPredicateKind.EQ,
+            StringLikeKind.ORDERED_SEGMENTS,
+            b"Customer",
+        )
+        status, state, error = self._create_state(wrong_predicate)
+        self.assertNotEqual(status, 0)
+        self.assertFalse(bool(state))
+        self.assertIn("like_kind must be zero for non-LIKE predicates", error)
+        _ = wrong_buffer
 
     def test_resident_append_handles_empty_utf8_and_nulls(self):
         batch = self._create_batch(4)
@@ -700,6 +902,9 @@ class LibtorchStringCApiTests(unittest.TestCase):
         self.assertNotIn("candidate_starts.unsqueeze(1)", source)
         self.assertNotIn("flat_indices = (candidate_starts", source)
         self.assertIn("for (int64_t pattern_offset = 0;", source)
+        self.assertIn("constexpr int64_t kCandidateChunk = 1LL << 20;", source)
+        header = STRING_HEADER.read_text(encoding="utf-8")
+        self.assertIn("ESCAPE/ILIKE/collation", header)
 
     def test_invalid_inputs_are_rejected(self):
         bad_predicate, bad_buffer = self._make_predicate(99, 0, b"")

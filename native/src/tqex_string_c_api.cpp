@@ -10,15 +10,28 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 struct tqex_string_state {
-    tqex_string_state(at::Device device_p, tqex_string_predicate predicate_p, at::Tensor literal_bytes_p)
-        : device(std::move(device_p)), predicate(predicate_p), literal_bytes(std::move(literal_bytes_p)) {
+    tqex_string_state(at::Device device_p, tqex_string_predicate predicate_p,
+                      at::Tensor literal_bytes_p, std::vector<at::Tensor> like_segments_p,
+                      bool like_has_percent_p, bool like_starts_with_percent_p,
+                      bool like_ends_with_percent_p)
+        : device(std::move(device_p)), predicate(predicate_p),
+          literal_bytes(std::move(literal_bytes_p)),
+          like_segments(std::move(like_segments_p)),
+          like_has_percent(like_has_percent_p),
+          like_starts_with_percent(like_starts_with_percent_p),
+          like_ends_with_percent(like_ends_with_percent_p) {
     }
 
     at::Device device;
     tqex_string_predicate predicate {};
     at::Tensor literal_bytes;
+    std::vector<at::Tensor> like_segments;
+    bool like_has_percent = false;
+    bool like_starts_with_percent = false;
+    bool like_ends_with_percent = false;
 };
 
 namespace {
@@ -53,7 +66,8 @@ bool IsSupportedPredicateKind(int32_t kind) {
 
 bool IsSupportedLikeKind(int32_t like_kind) {
     return like_kind == TQEX_STRING_LIKE_EXACT || like_kind == TQEX_STRING_LIKE_PREFIX ||
-           like_kind == TQEX_STRING_LIKE_SUFFIX || like_kind == TQEX_STRING_LIKE_CONTAINS;
+           like_kind == TQEX_STRING_LIKE_SUFFIX || like_kind == TQEX_STRING_LIKE_CONTAINS ||
+           like_kind == TQEX_STRING_LIKE_ORDERED_SEGMENTS;
 }
 
 template <typename T>
@@ -114,6 +128,49 @@ at::Tensor BuildLiteralTensor(const tqex_string_predicate &predicate, const at::
                                       at::Device(at::kCPU));
     auto literal = device.is_cpu() ? cpu_literal.clone() : cpu_literal.to(device);
     return literal.contiguous();
+}
+
+struct OrderedLikePattern {
+    std::vector<at::Tensor> segments;
+    bool has_percent = false;
+    bool starts_with_percent = false;
+    bool ends_with_percent = false;
+};
+
+OrderedLikePattern ParseOrderedLikePattern(const tqex_string_predicate &predicate,
+                                           const at::Tensor &literal) {
+    OrderedLikePattern parsed;
+    if (predicate.kind != TQEX_STRING_PREDICATE_LIKE ||
+        predicate.like_kind != TQEX_STRING_LIKE_ORDERED_SEGMENTS) {
+        return parsed;
+    }
+    const auto pattern_length = predicate.literal.byte_length;
+    const auto *pattern = predicate.literal.bytes;
+    parsed.starts_with_percent = pattern_length > 0 && pattern[0] == static_cast<uint8_t>('%');
+    parsed.ends_with_percent = pattern_length > 0 &&
+                               pattern[pattern_length - 1] == static_cast<uint8_t>('%');
+    int64_t segment_start = 0;
+    for (int64_t offset = 0; offset < pattern_length; ++offset) {
+        const auto byte = pattern[offset];
+        if (byte == static_cast<uint8_t>('_')) {
+            throw std::invalid_argument(
+                "ordered string LIKE supports '%' wildcards only; '_' is unsupported");
+        }
+        if (byte != static_cast<uint8_t>('%')) {
+            continue;
+        }
+        parsed.has_percent = true;
+        if (offset > segment_start) {
+            parsed.segments.push_back(
+                literal.narrow(0, segment_start, offset - segment_start).contiguous());
+        }
+        segment_start = offset + 1;
+    }
+    if (segment_start < pattern_length) {
+        parsed.segments.push_back(
+            literal.narrow(0, segment_start, pattern_length - segment_start).contiguous());
+    }
+    return parsed;
 }
 
 at::Tensor CompareFixedLength(const at::Tensor &bytes, const at::Tensor &starts,
@@ -195,6 +252,145 @@ at::Tensor EvaluateContains(const at::Tensor &bytes, const at::Tensor &starts,
     return found;
 }
 
+at::Tensor CompareAtPositions(const at::Tensor &bytes, const at::Tensor &candidate_starts,
+                              const at::Tensor &pattern, const at::Tensor &valid_rows) {
+    const auto row_count = candidate_starts.numel();
+    const auto bool_options = at::TensorOptions().dtype(at::kBool).device(bytes.device());
+    auto result = at::zeros({row_count}, bool_options);
+    if (!valid_rows.any().item<bool>()) {
+        return result;
+    }
+    auto row_ids = valid_rows.nonzero().view(-1);
+    auto selected_starts = candidate_starts.index_select(0, row_ids);
+    auto matched = at::ones({row_ids.numel()}, bool_options);
+    for (int64_t pattern_offset = 0; pattern_offset < pattern.numel(); ++pattern_offset) {
+        matched = matched.logical_and(
+            bytes.index_select(0, selected_starts + pattern_offset)
+                .eq(pattern.select(0, pattern_offset)));
+    }
+    auto matched_positions = matched.nonzero().view(-1);
+    if (matched_positions.numel() > 0) {
+        result.index_fill_(0, row_ids.index_select(0, matched_positions), true);
+    }
+    return result;
+}
+
+std::pair<at::Tensor, at::Tensor> FindFirstSegment(
+    const at::Tensor &bytes, const at::Tensor &search_starts,
+    const at::Tensor &row_ends, const at::Tensor &pattern,
+    const at::Tensor &active_mask) {
+    const auto row_count = search_starts.numel();
+    const auto pattern_length = pattern.numel();
+    const auto bool_options = at::TensorOptions().dtype(at::kBool).device(bytes.device());
+    const auto long_options = at::TensorOptions().dtype(at::kLong).device(bytes.device());
+    auto found = at::zeros({row_count}, bool_options);
+    auto next_starts = search_starts.clone();
+    auto valid_rows = active_mask.logical_and((row_ends - search_starts).ge(pattern_length));
+    if (!valid_rows.any().item<bool>()) {
+        return {std::move(found), std::move(next_starts)};
+    }
+
+    auto valid_row_ids = valid_rows.nonzero().view(-1);
+    auto valid_starts = search_starts.index_select(0, valid_row_ids);
+    auto candidate_counts = row_ends.index_select(0, valid_row_ids) - valid_starts -
+                            pattern_length + 1;
+    auto candidate_ends = at::cumsum(candidate_counts, 0);
+    auto candidate_begins = candidate_ends - candidate_counts;
+    const auto total_candidates = candidate_ends.select(0, candidate_ends.numel() - 1).item<int64_t>();
+
+    // Each pass owns only O(candidate chunk) indices and comparison values.
+    // Pattern bytes are compared serially, never as candidates x pattern.
+    constexpr int64_t kCandidateChunk = 1LL << 20;
+    for (int64_t candidate_offset = 0; candidate_offset < total_candidates;
+         candidate_offset += kCandidateChunk) {
+        const auto candidate_end =
+            std::min(total_candidates, candidate_offset + kCandidateChunk);
+        auto linear_candidates = at::arange(candidate_offset, candidate_end, long_options);
+        auto local_row_ids = at::searchsorted(candidate_ends, linear_candidates, false, true);
+        auto pending = found.index_select(0, valid_row_ids.index_select(0, local_row_ids))
+                           .logical_not();
+        if (!pending.any().item<bool>()) {
+            continue;
+        }
+        auto within_row = linear_candidates - candidate_begins.index_select(0, local_row_ids);
+        auto candidate_starts = valid_starts.index_select(0, local_row_ids) + within_row;
+        auto matched = pending;
+        for (int64_t pattern_offset = 0; pattern_offset < pattern_length;
+             ++pattern_offset) {
+            matched = matched.logical_and(
+                bytes.index_select(0, candidate_starts + pattern_offset)
+                    .eq(pattern.select(0, pattern_offset)));
+        }
+        auto matched_positions = matched.nonzero().view(-1);
+        if (matched_positions.numel() == 0) {
+            continue;
+        }
+
+        auto matched_local_rows = local_row_ids.index_select(0, matched_positions);
+        auto first_in_row = at::ones({matched_local_rows.numel()}, bool_options);
+        if (matched_local_rows.numel() > 1) {
+            first_in_row.narrow(0, 1, matched_local_rows.numel() - 1)
+                .copy_(matched_local_rows.narrow(0, 1, matched_local_rows.numel() - 1)
+                           .ne(matched_local_rows.narrow(0, 0, matched_local_rows.numel() - 1)));
+        }
+        auto first_positions = first_in_row.nonzero().view(-1);
+        auto first_candidate_positions = matched_positions.index_select(0, first_positions);
+        auto first_local_rows = matched_local_rows.index_select(0, first_positions);
+        auto first_rows = valid_row_ids.index_select(0, first_local_rows);
+        auto first_starts = candidate_starts.index_select(0, first_candidate_positions);
+        found.index_fill_(0, first_rows, true);
+        next_starts.index_copy_(0, first_rows, first_starts + pattern_length);
+    }
+    return {std::move(found), std::move(next_starts)};
+}
+
+at::Tensor EvaluateOrderedLike(const tqex_string_state &state, const at::Tensor &bytes,
+                               const at::Tensor &starts, const at::Tensor &lengths,
+                               const at::Tensor &active_mask) {
+    const auto row_count = starts.numel();
+    const auto bool_options = at::TensorOptions().dtype(at::kBool).device(bytes.device());
+    auto matched = active_mask.defined() ? active_mask.clone()
+                                        : at::ones({row_count}, bool_options);
+    auto row_ends = starts + lengths;
+    if (state.like_segments.empty()) {
+        return state.like_has_percent ? matched : matched.logical_and(lengths.eq(0));
+    }
+
+    auto cursor = starts.clone();
+    for (size_t segment_index = 0; segment_index < state.like_segments.size();
+         ++segment_index) {
+        const auto &segment = state.like_segments[segment_index];
+        const auto segment_length = segment.numel();
+        const bool first_segment = segment_index == 0;
+        const bool last_segment = segment_index + 1 == state.like_segments.size();
+
+        if (first_segment && !state.like_starts_with_percent) {
+            auto valid = matched.logical_and(lengths.ge(segment_length));
+            auto segment_match = CompareAtPositions(bytes, starts, segment, valid);
+            matched = matched.logical_and(segment_match);
+            cursor = at::where(matched, starts + segment_length, cursor);
+            if (last_segment && !state.like_ends_with_percent) {
+                matched = matched.logical_and(cursor.eq(row_ends));
+            }
+            continue;
+        }
+
+        if (last_segment && !state.like_ends_with_percent) {
+            auto candidate_starts = row_ends - segment_length;
+            auto valid = matched.logical_and(candidate_starts.ge(cursor));
+            matched = matched.logical_and(
+                CompareAtPositions(bytes, candidate_starts, segment, valid));
+            cursor = at::where(matched, row_ends, cursor);
+            continue;
+        }
+
+        auto first_match = FindFirstSegment(bytes, cursor, row_ends, segment, matched);
+        matched = matched.logical_and(first_match.first);
+        cursor = std::move(first_match.second);
+    }
+    return matched;
+}
+
 at::Tensor EvaluateResidentStringPredicateValues(const tqex_string_state &state,
                                                  const at::Tensor &offsets,
                                                  const at::Tensor &bytes,
@@ -209,6 +405,10 @@ at::Tensor EvaluateResidentStringPredicateValues(const tqex_string_state &state,
     auto finish = [&](at::Tensor result) {
         return state.predicate.negate != 0 ? result.logical_not() : result;
     };
+    if (predicate_kind == TQEX_STRING_PREDICATE_LIKE &&
+        like_kind == TQEX_STRING_LIKE_ORDERED_SEGMENTS) {
+        return finish(EvaluateOrderedLike(state, bytes, starts, lengths, active_mask));
+    }
     if (literal_length > bytes.numel()) {
         return finish(at::zeros(
             {row_count}, at::TensorOptions().dtype(at::kBool).device(bytes.device())));
@@ -366,6 +566,12 @@ extern "C" int32_t tqex_string_state_create(const tqex_string_predicate *predica
         if (predicate->kind == TQEX_STRING_PREDICATE_LIKE && !IsSupportedLikeKind(predicate->like_kind)) {
             throw std::invalid_argument("unsupported string LIKE kind");
         }
+        if (predicate->kind == TQEX_STRING_PREDICATE_LIKE &&
+            predicate->like_kind == TQEX_STRING_LIKE_ORDERED_SEGMENTS &&
+            predicate->dictionary_code_valid != 0) {
+            throw std::invalid_argument(
+                "ordered string LIKE does not support a dictionary-code fast path");
+        }
         if (predicate->kind != TQEX_STRING_PREDICATE_LIKE) {
             if (predicate->like_kind != 0 && predicate->like_kind != TQEX_STRING_LIKE_EXACT) {
                 throw std::invalid_argument("like_kind must be zero for non-LIKE predicates");
@@ -374,7 +580,11 @@ extern "C" int32_t tqex_string_state_create(const tqex_string_predicate *predica
 
         const auto device = ResolveDevice(device_index);
         auto literal = BuildLiteralTensor(*predicate, device);
-        *state = new tqex_string_state(device, *predicate, std::move(literal));
+        auto ordered_like = ParseOrderedLikePattern(*predicate, literal);
+        *state = new tqex_string_state(
+            device, *predicate, std::move(literal), std::move(ordered_like.segments),
+            ordered_like.has_percent, ordered_like.starts_with_percent,
+            ordered_like.ends_with_percent);
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));
@@ -429,6 +639,7 @@ extern "C" int32_t tqex_string_state_evaluate_batch(
             *state, column.offsets, column.bytes, column.dictionary_codes,
             active_mask).logical_and(column.validity);
         batch->selection = at::logical_and(batch->selection, predicate);
+        batch->selection_pristine = false;
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));

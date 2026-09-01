@@ -27,6 +27,7 @@ ERROR_CAPACITY = 256
 class TransformKind:
     UTF8_CODEPOINT_LENGTH = 1
     CLICKBENCH_REFERER_DOMAIN = 2
+    UTF8_SUBSTRING = 3
 
 
 class BatchScalarType:
@@ -46,8 +47,11 @@ class FilterCompareKind:
 class TransformSpec(ctypes.Structure):
     _fields_ = [
         ("kind", ctypes.c_int32),
-        ("reserved0", ctypes.c_int32),
-        ("reserved1", ctypes.c_int64),
+        ("reserved", ctypes.c_int32),
+        ("start", ctypes.c_int64),
+        ("length", ctypes.c_int64),
+        ("max_output_payload_bytes", ctypes.c_int64),
+        ("max_temporary_payload_bytes", ctypes.c_int64),
     ]
 
 
@@ -93,6 +97,26 @@ _DOMAIN_ORACLE = re.compile(rb"^https?://(?:www\.)?([^/]+)/[^\n]*\Z")
 def _referer_domain_oracle(value):
     match = _DOMAIN_ORACLE.match(value)
     return match.group(1) if match else value
+
+
+def _utf8_substring_oracle(value, start, length):
+    return value.decode("utf-8")[start - 1 : start - 1 + length].encode("utf-8")
+
+
+def _substring_output_payload(values, start, length):
+    output_bytes = sum(
+        len(_utf8_substring_oracle(_raw(value), start, length))
+        for value in values
+    )
+    return (len(values) + 1) * 8 + output_bytes + len(values)
+
+
+def _substring_temporary_payload(values):
+    return (
+        4096
+        + 96 * sum(len(_raw(value)) for value in values)
+        + 160 * len(values)
+    )
 
 
 def _discovery_categories(values, validity, selection):
@@ -395,9 +419,25 @@ class StringTransformCApiTests(unittest.TestCase):
         self.assertEqual(status, 0, self._error(error))
         return list(rows[: written.value])
 
-    def _create_transform(self, kind, device_index):
+    def _create_transform(
+        self,
+        kind,
+        device_index,
+        *,
+        start=0,
+        length=0,
+        max_output_payload_bytes=0,
+        max_temporary_payload_bytes=0,
+    ):
         state = ctypes.POINTER(TransformState)()
-        spec = TransformSpec(kind, 0, 0)
+        spec = TransformSpec(
+            kind,
+            0,
+            start,
+            length,
+            max_output_payload_bytes,
+            max_temporary_payload_bytes,
+        )
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         status = self.transform.tqex_string_transform_state_create(
             ctypes.byref(spec),
@@ -422,6 +462,22 @@ class StringTransformCApiTests(unittest.TestCase):
         )
         self.assertEqual(status, 0, self._error(error))
         return output_slot.value
+
+    def _evaluate_failure(self, state, batch, input_slot):
+        output_slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.transform.tqex_string_transform_state_evaluate_batch(
+            state,
+            batch,
+            input_slot,
+            ctypes.byref(output_slot),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 1)
+        self.assertEqual(output_slot.value, -1)
+        self.assertTrue(self._error(error))
+        return self._error(error)
 
     def _output_categories(
         self, batch, output_slot, scalar_type, device_index, byte_capacity
@@ -450,6 +506,9 @@ class StringTransformCApiTests(unittest.TestCase):
             self.assertEqual(status, 0, self._error(error))
             group_count = self.base.tqex_group_key_active_group_count(state)
             null_group = self.base.tqex_group_key_null_group_id(state)
+            if group_count == 0:
+                self.assertEqual(null_group, -1)
+                return []
             if scalar_type == BatchScalarType.INT64:
                 values = (ctypes.c_int64 * group_count)()
                 written = ctypes.c_int64(-1)
@@ -508,6 +567,10 @@ class StringTransformCApiTests(unittest.TestCase):
         selection=None,
         device_index=-1,
         reset_selection=False,
+        start=0,
+        length=0,
+        max_output_payload_bytes=0,
+        max_temporary_payload_bytes=0,
     ):
         values = [_raw(value) for value in values]
         validity = list(validity or [1] * len(values))
@@ -519,7 +582,14 @@ class StringTransformCApiTests(unittest.TestCase):
             if not all(selection):
                 self._apply_selection(batch, selection, device_index)
             selection_before = self._selection(batch, len(values))
-            transform = self._create_transform(kind, device_index)
+            transform = self._create_transform(
+                kind,
+                device_index,
+                start=start,
+                length=length,
+                max_output_payload_bytes=max_output_payload_bytes,
+                max_temporary_payload_bytes=max_temporary_payload_bytes,
+            )
             try:
                 output_slot = self._evaluate(transform, batch, input_slot)
             finally:
@@ -561,7 +631,8 @@ class StringTransformCApiTests(unittest.TestCase):
             self.base.tqex_batch_destroy(batch)
 
     def test_version_backend_and_spec_are_strict(self):
-        self.assertEqual(self.transform.tqex_string_transform_c_api_version(), 1)
+        self.assertEqual(self.transform.tqex_string_transform_c_api_version(), 2)
+        self.assertEqual(ctypes.sizeof(TransformSpec), 40)
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         self.assertEqual(
             self.transform.tqex_string_transform_backend_available(
@@ -570,7 +641,14 @@ class StringTransformCApiTests(unittest.TestCase):
             1,
             self._error(error),
         )
-        for spec in (TransformSpec(99, 0, 0), TransformSpec(1, 1, 0)):
+        invalid_specs = (
+            TransformSpec(99, 0, 0, 0, 0, 0),
+            TransformSpec(1, 1, 0, 0, 0, 0),
+            TransformSpec(TransformKind.UTF8_SUBSTRING, 0, 0, 1, 64, 4096),
+            TransformSpec(TransformKind.UTF8_SUBSTRING, 0, 1, -1, 64, 4096),
+            TransformSpec(TransformKind.UTF8_SUBSTRING, 0, 1, 1, -1, 4096),
+        )
+        for spec in invalid_specs:
             state = ctypes.POINTER(TransformState)()
             error = ctypes.create_string_buffer(ERROR_CAPACITY)
             status = self.transform.tqex_string_transform_state_create(
@@ -605,6 +683,116 @@ class StringTransformCApiTests(unittest.TestCase):
             TransformKind.UTF8_CODEPOINT_LENGTH, values, validity=validity
         )
         self.assertEqual(result["categories"], expected)
+
+    def test_utf8_substring_uses_one_based_strict_codepoint_semantics(self):
+        values = [
+            b"",
+            b"A",
+            "é中😀",
+            "e\u0301x",
+            b"a\x00b",
+            "短",
+            b"abcd",
+            b"ignored-null",
+        ]
+        validity = [1] * (len(values) - 1) + [0]
+        selection = [1, 1, 1, 1, 1, 0, 1, 1]
+        start = 2
+        length = 2
+        transformed = [
+            _utf8_substring_oracle(_raw(value), start, length)
+            for value in values
+        ]
+        expected = _discovery_categories(transformed, validity, selection)
+        expected_after_reset = _discovery_categories(
+            transformed, validity, [1] * len(values)
+        )
+        result = self._run_case(
+            TransformKind.UTF8_SUBSTRING,
+            values,
+            validity=validity,
+            selection=selection,
+            reset_selection=True,
+            start=start,
+            length=length,
+            max_output_payload_bytes=_substring_output_payload(
+                values, start, length
+            ),
+            max_temporary_payload_bytes=_substring_temporary_payload(values),
+        )
+        self.assertEqual(result["categories"], expected)
+        self.assertEqual(result["reset_categories"], expected_after_reset)
+        self.assertEqual(result["selection_before"], [0, 1, 2, 3, 4, 6, 7])
+        self.assertEqual(result["selection_after"], result["selection_before"])
+        self.assertIn("\u0301x".encode("utf-8"), result["categories"])
+        self.assertIn(b"\x00b", result["categories"])
+
+    def test_utf8_substring_malformed_and_budget_smoke(self):
+        malformed = [b"\xed\xa0\x80"]
+        malformed_batch, malformed_slot, _ = self._create_batch(
+            malformed, [1], -1
+        )
+        malformed_transform = self._create_transform(
+            TransformKind.UTF8_SUBSTRING,
+            -1,
+            start=1,
+            length=1,
+            max_output_payload_bytes=1 << 20,
+            max_temporary_payload_bytes=_substring_temporary_payload(
+                malformed
+            ),
+        )
+        try:
+            message = self._evaluate_failure(
+                malformed_transform, malformed_batch, malformed_slot
+            )
+            self.assertIn("UTF-8", message)
+        finally:
+            self.transform.tqex_string_transform_state_destroy(
+                malformed_transform
+            )
+            self.base.tqex_batch_destroy(malformed_batch)
+
+        values = ["é中😀", b"abcd", b"a\x00b"]
+        start = 2
+        length = 2
+        output_budget = _substring_output_payload(values, start, length)
+        temporary_budget = _substring_temporary_payload(values)
+        self._run_case(
+            TransformKind.UTF8_SUBSTRING,
+            values,
+            start=start,
+            length=length,
+            max_output_payload_bytes=output_budget,
+            max_temporary_payload_bytes=temporary_budget,
+        )
+
+        for output_limit, temporary_limit, expected_text in (
+            (output_budget - 1, temporary_budget, "output payload budget"),
+            (output_budget, temporary_budget - 1, "temporary payload budget"),
+        ):
+            with self.subTest(expected_text=expected_text):
+                batch, input_slot, _ = self._create_batch(
+                    values, [1] * len(values), -1
+                )
+                transform = self._create_transform(
+                    TransformKind.UTF8_SUBSTRING,
+                    -1,
+                    start=start,
+                    length=length,
+                    max_output_payload_bytes=output_limit,
+                    max_temporary_payload_bytes=temporary_limit,
+                )
+                try:
+                    message = self._evaluate_failure(
+                        transform, batch, input_slot
+                    )
+                    self.assertIn(expected_text, message)
+                finally:
+                    self.transform.tqex_string_transform_state_destroy(
+                        transform
+                    )
+                    self.base.tqex_batch_destroy(batch)
 
     def test_domain_specialization_matches_old_master_edge_rules(self):
         values = [
@@ -804,6 +992,46 @@ class StringTransformCApiTests(unittest.TestCase):
             )
             self.assertEqual(cuda, cpu)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_matches_cpu_for_utf8_substring(self):
+        values = [
+            b"",
+            "é中😀",
+            "e\u0301x",
+            b"a\x00b",
+            "短",
+            b"selection-off",
+            b"null",
+        ]
+        validity = [1, 1, 1, 1, 1, 1, 0]
+        selection = [1, 1, 1, 1, 1, 0, 1]
+        start = 2
+        length = 2
+        arguments = {
+            "validity": validity,
+            "selection": selection,
+            "reset_selection": True,
+            "start": start,
+            "length": length,
+            "max_output_payload_bytes": _substring_output_payload(
+                values, start, length
+            ),
+            "max_temporary_payload_bytes": _substring_temporary_payload(values),
+        }
+        cpu = self._run_case(
+            TransformKind.UTF8_SUBSTRING,
+            values,
+            device_index=-1,
+            **arguments,
+        )
+        cuda = self._run_case(
+            TransformKind.UTF8_SUBSTRING,
+            values,
+            device_index=0,
+            **arguments,
+        )
+        self.assertEqual(cuda, cpu)
+
     def test_source_has_no_host_regex_or_unbounded_byte_row_ids(self):
         source = SOURCE.read_text(encoding="utf-8")
         header = HEADER.read_text(encoding="utf-8")
@@ -822,7 +1050,8 @@ class StringTransformCApiTests(unittest.TestCase):
         self.assertIn("last_newline.scatter_reduce_", source)
         self.assertIn("input.validity.clone()", source)
         self.assertNotIn("batch->selection =", source)
-        self.assertIn("TQEX_STRING_TRANSFORM_C_API_VERSION 1u", header)
+        self.assertIn("TQEX_STRING_TRANSFORM_C_API_VERSION 2u", header)
+        self.assertIn("TQEX_STRING_TRANSFORM_UTF8_SUBSTRING = 3", header)
         self.assertIn("^https?://(?:www\\.)?([^/]+)/.*$", header)
         compact_start = source.index(
             "std::pair<at::Tensor, at::Tensor> CompactSlices"
@@ -835,6 +1064,19 @@ class StringTransformCApiTests(unittest.TestCase):
         self.assertNotIn("at::arange(output_byte_count", compact_source)
         self.assertNotIn("at::arange(source_bytes.numel()", compact_source)
         self.assertEqual(compact_source.count(".item<int64_t>()"), 1)
+
+        substring_start = source.index("at::Tensor StrictUtf8CodepointStarts")
+        substring_end = source.index("at::Tensor GatherFixedWidth", substring_start)
+        substring_source = source[substring_start:substring_end]
+        self.assertIn("at::searchsorted", substring_source)
+        self.assertIn("codepoint_starts.nonzero()", substring_source)
+        self.assertIn("padded_positions.index_select", substring_source)
+        self.assertNotIn("std::wstring", substring_source)
+        self.assertNotIn("std::u8string", substring_source)
+        self.assertNotIn("for (int64_t row", substring_source)
+        self.assertNotIn("for (auto row", substring_source)
+        self.assertIn("SubstringTemporaryPayloadUpper", source)
+        self.assertIn("SubstringOutputPayload", source)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@
 #include "tqex_linear_aggregate_c_api.h"
 #include "tqex/native_stage_graph.hpp"
 #include "tqex_sort_c_api.h"
+#include "tqex_string_transform_c_api.h"
 #include "tqex_support.hpp"
 
 namespace duckdb {
@@ -148,6 +149,12 @@ struct NativeStageStringBoolRuntimeSpec {
     NativeStringFilterSpec predicate;
 };
 
+struct NativeStageStringTransformRuntimeSpec {
+    NativeSlotId input_slot = NATIVE_STAGE_INVALID_ID;
+    NativeSlotId output_slot = NATIVE_STAGE_INVALID_ID;
+    tqex_string_transform_spec transform {};
+};
+
 struct NativeStageScanRuntimeSpec {
     NativeStageId stage_id = NATIVE_STAGE_INVALID_ID;
     unique_ptr<NativeScanSpec> scan;
@@ -161,6 +168,7 @@ struct NativeStageEvaluateRuntimeSpec {
     vector<NativeSlotId> filter_input_slots;
     vector<int32_t> filter_input_scalar_types;
     int32_t filter_root_index = -1;
+    vector<NativeStageStringTransformRuntimeSpec> string_transforms;
     vector<NativeStageStringBoolRuntimeSpec> string_bools;
     vector<NativeSlotId> expression_input_slots;
     vector<tqex_expression_instruction> expression_instructions;
@@ -270,6 +278,8 @@ struct NativePlan {
     // Keep every prepared stage program after the backend so reverse member
     // destruction releases programs before the backend can dlclose it.
     vector<shared_ptr<NativeFilterProgram>> stage_filter_programs;
+    vector<vector<shared_ptr<NativeStringTransformProgram>>>
+        stage_string_transform_programs;
     vector<vector<shared_ptr<NativeStringProgram>>> stage_string_programs;
     vector<shared_ptr<NativeExpressionProgram>> stage_expression_programs;
     shared_ptr<NativeFilterProgram> filter_program;

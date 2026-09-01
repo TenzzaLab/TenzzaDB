@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#define TQEX_STRING_TRANSFORM_C_API_VERSION 1u
+#define TQEX_STRING_TRANSFORM_C_API_VERSION 2u
 #define TQEX_STRING_TRANSFORM_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_string_transform_kind {
@@ -27,12 +27,25 @@ typedef enum tqex_string_transform_kind {
     //   regexp_replace(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1')
     // No other regular expression or replacement is represented by this ABI.
     TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN = 2,
+
+    // SQL substring(VARCHAR, start, length) over strict UTF-8 codepoints.
+    // start is one-based and positive; length is non-negative. Invalid UTF-8
+    // is rejected before an output column is appended.
+    TQEX_STRING_TRANSFORM_UTF8_SUBSTRING = 3,
 } tqex_string_transform_kind;
 
 typedef struct tqex_string_transform_spec {
     int32_t kind;
-    int32_t reserved0;
-    int64_t reserved1;
+    int32_t reserved;
+    int64_t start;
+    int64_t length;
+    // Hard logical ATen tensor payload limits for UTF8_SUBSTRING. Output
+    // payload is offsets + bytes + validity. Temporary payload is preflighted
+    // conservatively as 4096 + 96 * input_bytes + 160 * row_count. Input and
+    // pre-existing batch columns are excluded. Existing transform kinds
+    // require every parameter field below `kind` to be zero.
+    int64_t max_output_payload_bytes;
+    int64_t max_temporary_payload_bytes;
 } tqex_string_transform_spec;
 
 typedef struct tqex_string_transform_state tqex_string_transform_state;
@@ -47,14 +60,17 @@ TQEX_STRING_TRANSFORM_C_API int32_t
 tqex_string_transform_backend_available(int32_t device_index, char *error,
                                         size_t error_capacity);
 
-// Creates one strictly validated transform. Both reserved fields must be zero.
+// Creates one strictly validated transform. UTF8_SUBSTRING requires start > 0,
+// length >= 0, and non-negative output/temporary payload limits. Other kinds
+// require every field after kind to be zero.
 TQEX_STRING_TRANSFORM_C_API int32_t
 tqex_string_transform_state_create(
     const tqex_string_transform_spec *spec, int32_t device_index,
     tqex_string_transform_state **state, char *error, size_t error_capacity);
 
 // Evaluates a resident VARCHAR slot and appends one resident result slot:
-// INT64 for UTF8_CODEPOINT_LENGTH, VARCHAR for CLICKBENCH_REFERER_DOMAIN.
+// INT64 for UTF8_CODEPOINT_LENGTH, VARCHAR for
+// CLICKBENCH_REFERER_DOMAIN/UTF8_SUBSTRING.
 // SQL validity is cloned from the input and batch selection is left unchanged.
 // String payloads never cross to the host in this call.
 TQEX_STRING_TRANSFORM_C_API int32_t

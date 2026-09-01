@@ -2,9 +2,15 @@
 #include "tqex_batch_internal.hpp"
 
 #include <ATen/ATen.h>
+#if defined(TQEX_HAS_CUDA_GRAPH)
+#include <ATen/cuda/CUDAGraph.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#endif
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -20,13 +26,18 @@ struct CompiledClause {
 };
 
 struct tqex_filter_state {
-    explicit tqex_filter_state(at::Device device_p, int64_t root_p, std::vector<CompiledClause> clauses_p)
-        : device(std::move(device_p)), root(root_p), clauses(std::move(clauses_p)) {
+    explicit tqex_filter_state(at::Device device_p, int64_t root_p,
+                               std::vector<CompiledClause> clauses_p,
+                               std::string graph_key_p, bool graphable_p)
+        : device(std::move(device_p)), root(root_p), clauses(std::move(clauses_p)),
+          graph_key(std::move(graph_key_p)), graphable(graphable_p) {
     }
 
     at::Device device;
     int64_t root;
     std::vector<CompiledClause> clauses;
+    std::string graph_key;
+    bool graphable = false;
 };
 
 namespace {
@@ -73,6 +84,51 @@ at::ScalarType NormalizeScalarType(int32_t scalar_type) {
     default:
         throw std::invalid_argument("unsupported filter scalar type");
     }
+}
+
+size_t ScalarByteWidth(int32_t scalar_type) {
+    switch (scalar_type) {
+    case TQEX_FILTER_SCALAR_INT32:
+    case TQEX_FILTER_SCALAR_DATE:
+    case TQEX_FILTER_SCALAR_FLOAT32:
+        return 4;
+    case TQEX_FILTER_SCALAR_INT64:
+    case TQEX_FILTER_SCALAR_TIMESTAMP:
+    case TQEX_FILTER_SCALAR_FLOAT64:
+        return 8;
+    default:
+        throw std::invalid_argument("unsupported filter scalar type");
+    }
+}
+
+template <class T>
+void AppendGraphKey(std::string &key, const T &value) {
+    key.append(reinterpret_cast<const char *>(&value), sizeof(value));
+}
+
+std::string BuildGraphKey(const tqex_filter_clause *clauses,
+                          int64_t clause_count, int32_t root_index,
+                          bool &graphable) {
+    graphable = clause_count >= 5 && root_index == clause_count - 1;
+    std::string key;
+    AppendGraphKey(key, clause_count);
+    AppendGraphKey(key, root_index);
+    for (int64_t index = 0; index < clause_count; index++) {
+        const auto &clause = clauses[index];
+        AppendGraphKey(key, clause.kind);
+        AppendGraphKey(key, clause.column_index);
+        AppendGraphKey(key, clause.scalar_type);
+        AppendGraphKey(key, clause.compare_kind);
+        AppendGraphKey(key, clause.left_index);
+        AppendGraphKey(key, clause.right_index);
+        if (clause.kind == TQEX_FILTER_CLAUSE_COMPARE) {
+            const auto width = ScalarByteWidth(clause.scalar_type);
+            key.append(reinterpret_cast<const char *>(clause.scalar_value), width);
+        } else if (clause.kind != TQEX_FILTER_CLAUSE_AND) {
+            graphable = false;
+        }
+    }
+    return key;
 }
 
 bool IsIntegralFilterType(int32_t scalar_type) {
@@ -281,6 +337,88 @@ at::Tensor EvaluateCompiled(const tqex_filter_state &state,
     return results[static_cast<size_t>(state.root)];
 }
 
+#if defined(TQEX_HAS_CUDA_GRAPH)
+struct CapturedFilterGraph : public TqexBatchFilterGraphCache {
+    explicit CapturedFilterGraph(int32_t device_index)
+        : stream(c10::cuda::getStreamFromPool(false, device_index)), graph() {
+    }
+
+    c10::cuda::CUDAStream stream;
+    at::cuda::CUDAGraph graph;
+    at::Tensor input_selection;
+    at::Tensor output_selection;
+    std::vector<at::Tensor> retained_literals;
+};
+
+std::string BatchGraphKey(const tqex_filter_state &state,
+                          const int32_t *column_slots, int64_t column_count) {
+    auto key = state.graph_key;
+    AppendGraphKey(key, column_count);
+    for (int64_t index = 0; index < column_count; index++) {
+        AppendGraphKey(key, column_slots[index]);
+    }
+    return key;
+}
+
+bool TryApplyCapturedFilter(const tqex_filter_state &state,
+                            tqex_batch_state *batch,
+                            const int32_t *column_slots, int64_t column_count,
+                            const std::vector<at::Tensor> &column_data,
+                            const std::vector<at::Tensor> &column_validity) {
+    constexpr int64_t MIN_GRAPH_ROWS = 1LL << 20;
+    if (!state.graphable || !batch->selection_pristine ||
+        !batch->device.is_cuda() || batch->row_count < MIN_GRAPH_ROWS) {
+        return false;
+    }
+    const auto key = BatchGraphKey(state, column_slots, column_count);
+    auto cached = std::dynamic_pointer_cast<CapturedFilterGraph>(
+        batch->filter_graph_cache);
+    if (cached && cached->key == key) {
+        cached->graph.replay();
+        batch->selection = cached->output_selection;
+        batch->selection_pristine = false;
+        return true;
+    }
+
+    batch->filter_graph_cache.reset();
+    const auto device_index = batch->device.index();
+    auto captured = std::make_shared<CapturedFilterGraph>(device_index);
+    captured->key = key;
+    captured->input_selection = at::ones_like(batch->selection);
+    for (auto &clause : state.clauses) {
+        if (clause.scalar_value.defined()) {
+            captured->retained_literals.push_back(clause.scalar_value);
+        }
+        if (clause.in_values.defined()) {
+            captured->retained_literals.push_back(clause.in_values);
+        }
+    }
+
+    c10::cuda::getCurrentCUDAStream(device_index).synchronize();
+    {
+        c10::cuda::CUDAStreamGuard guard(captured->stream);
+        {
+            auto warmup_predicate =
+                EvaluateCompiled(state, column_data, column_validity);
+            auto warmup_output = captured->input_selection.logical_and(
+                warmup_predicate);
+            (void)warmup_output;
+            captured->stream.synchronize();
+        }
+        captured->graph.capture_begin();
+        auto predicate = EvaluateCompiled(state, column_data, column_validity);
+        captured->output_selection =
+            captured->input_selection.logical_and(predicate);
+        captured->graph.capture_end();
+        captured->stream.synchronize();
+    }
+    batch->selection = captured->output_selection;
+    batch->selection_pristine = false;
+    batch->filter_graph_cache = std::move(captured);
+    return true;
+}
+#endif
+
 } // namespace
 
 extern "C" uint32_t tqex_filter_c_api_version(void) {
@@ -330,7 +468,10 @@ extern "C" int32_t tqex_filter_state_create(const tqex_filter_clause *clauses, i
             ValidateClause(clauses[index], clause_count, index);
             compiled.push_back(CompileClause(clauses[index], device));
         }
-        *state = new tqex_filter_state(device, root_index, std::move(compiled));
+        bool graphable = false;
+        auto graph_key = BuildGraphKey(clauses, clause_count, root_index, graphable);
+        *state = new tqex_filter_state(device, root_index, std::move(compiled),
+                                       std::move(graph_key), graphable);
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));
@@ -413,8 +554,15 @@ extern "C" int32_t tqex_filter_state_evaluate_batch(
             column_data.push_back(column.values);
             column_validity.push_back(column.validity);
         }
+#if defined(TQEX_HAS_CUDA_GRAPH)
+        if (TryApplyCapturedFilter(*state, batch, column_slots, column_count,
+                                   column_data, column_validity)) {
+            return 0;
+        }
+#endif
         auto predicate = EvaluateCompiled(*state, column_data, column_validity);
         batch->selection = at::logical_and(batch->selection, predicate);
+        batch->selection_pristine = false;
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));

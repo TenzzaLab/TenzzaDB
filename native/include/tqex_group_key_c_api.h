@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_GROUP_KEY_C_API_VERSION 5u
+#define TQEX_GROUP_KEY_C_API_VERSION 6u
 #define TQEX_GROUP_KEY_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_group_key_scalar_type {
@@ -50,13 +50,14 @@ TQEX_GROUP_KEY_C_API int32_t tqex_group_key_state_create(int32_t scalar_type,
                                                          char *error,
                                                          size_t error_capacity);
 
-// Creates a resource-bounded persistent VARCHAR encoder. All limits are hard,
-// non-negative upper bounds. max_groups counts NULL as a group;
-// max_string_bytes counts only authoritative raw VARCHAR bytes; and
+// Creates a resource-bounded persistent INT32, INT64, or VARCHAR encoder. All
+// limits are hard, non-negative upper bounds. max_groups counts NULL as a
+// group; max_string_bytes counts only authoritative raw VARCHAR bytes; and
 // max_live_payload_bytes bounds the conservatively preflighted logical ATen
-// tensor payload, including persistent tensors, geometric arena growth overlap,
-// lookup/radix workspaces, and exact ordering. Allocator metadata and allocator
-// caches are intentionally outside this logical-payload contract.
+// tensor payload, including persistent tensors, numeric unique/sort workspaces,
+// geometric string arena growth overlap, lookup/radix workspaces, and exact
+// ordering. Allocator metadata and allocator caches are intentionally outside
+// this logical-payload contract.
 //
 // Resource-limit failures occur before persistent mutation and leave the state
 // reusable. The legacy create entry point remains unbounded and ABI-compatible.
@@ -70,6 +71,16 @@ TQEX_GROUP_KEY_C_API int32_t tqex_group_key_state_create_bounded(
 TQEX_GROUP_KEY_C_API int32_t tqex_group_key_state_encode_batch(
     tqex_group_key_state *state, tqex_batch_state *batch, int32_t key_slot,
     int32_t *output_slot, char *error, size_t error_capacity);
+
+// Looks up one resident INT32/INT64 key column without mutating the persistent
+// dictionary. Existing keys produce their stable dense INT64 id. Absent keys,
+// SQL NULLs, and rows outside the current batch selection produce NULL. The
+// lookup result remains invalid if selection is reset later. VARCHAR states
+// are deliberately rejected by this MVP entry point.
+TQEX_GROUP_KEY_C_API int32_t tqex_group_key_state_lookup_batch(
+    const tqex_group_key_state *state, tqex_batch_state *batch,
+    int32_t key_slot, int32_t *output_slot, char *error,
+    size_t error_capacity);
 
 // Returns the number of active dense keys currently owned by the state, or -1
 // when a failed encode poisoned a partially published persistent state.

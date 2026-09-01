@@ -4,8 +4,15 @@
 
 #include <ATen/ATen.h>
 
+#include <memory>
+#include <string>
 #include <vector>
 #include <utility>
+
+struct TqexBatchFilterGraphCache {
+    virtual ~TqexBatchFilterGraphCache() = default;
+    std::string key;
+};
 
 struct TqexBatchColumn {
     int32_t scalar_type = 0;
@@ -26,4 +33,6 @@ struct tqex_batch_state {
     at::Device device;
     std::vector<TqexBatchColumn> columns;
     at::Tensor selection;
+    bool selection_pristine = true;
+    std::shared_ptr<TqexBatchFilterGraphCache> filter_graph_cache;
 };

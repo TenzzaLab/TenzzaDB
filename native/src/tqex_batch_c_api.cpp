@@ -186,6 +186,77 @@ extern "C" int32_t tqex_batch_add_column(tqex_batch_state *state, const void *da
     }
 }
 
+extern "C" int32_t tqex_batch_append_scalar(
+    tqex_batch_state *state, const tqex_batch_scalar_value *value,
+    int32_t *slot, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (slot) {
+        *slot = -1;
+    }
+    try {
+        EnsureCpuThreadCap();
+        if (!state || !value || !slot) {
+            throw std::invalid_argument(
+                "batch scalar state, value, and slot output must not be null");
+        }
+        if (value->is_null != 0 && value->is_null != 1) {
+            throw std::invalid_argument(
+                "batch scalar is_null must be a boolean flag");
+        }
+        if (value->scalar_type != TQEX_BATCH_SCALAR_FLOAT64 &&
+            value->scalar_type != TQEX_BATCH_SCALAR_INT64) {
+            throw std::invalid_argument(
+                "batch scalar broadcast supports FLOAT64 or INT64");
+        }
+        if (state->columns.size() >=
+            static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            throw std::overflow_error(
+                "batch column count exceeds int32 range");
+        }
+
+        TqexBatchColumn column;
+        column.scalar_type = value->scalar_type;
+        if (value->scalar_type == TQEX_BATCH_SCALAR_FLOAT64) {
+            const auto options = at::TensorOptions()
+                                     .dtype(at::kDouble)
+                                     .device(state->device);
+            column.values = value->is_null != 0
+                                ? at::zeros({state->row_count}, options)
+                                : at::full({state->row_count},
+                                           value->double_value, options);
+        } else {
+            const auto options = at::TensorOptions()
+                                     .dtype(at::kLong)
+                                     .device(state->device);
+            column.values = value->is_null != 0
+                                ? at::zeros({state->row_count}, options)
+                                : at::full({state->row_count},
+                                           value->int64_value, options);
+        }
+        column.validity = value->is_null != 0
+                              ? at::zeros(
+                                    {state->row_count},
+                                    at::TensorOptions()
+                                        .dtype(at::kBool)
+                                        .device(state->device))
+                              : at::ones(
+                                    {state->row_count},
+                                    at::TensorOptions()
+                                        .dtype(at::kBool)
+                                        .device(state->device));
+        *slot = static_cast<int32_t>(state->columns.size());
+        state->columns.push_back(std::move(column));
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native batch scalar broadcast error");
+        return 1;
+    }
+}
+
 extern "C" int32_t tqex_batch_add_string_column(
     tqex_batch_state *state, const int64_t *offsets, const uint8_t *bytes,
     int64_t byte_length, const uint8_t *validity, const int32_t *dictionary_codes,
@@ -335,6 +406,7 @@ extern "C" int32_t tqex_batch_reset_selection(tqex_batch_state *state, char *err
         } else {
             state->selection.fill_(true);
         }
+        state->selection_pristine = true;
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));
@@ -379,6 +451,7 @@ extern "C" int32_t tqex_batch_intersect_selection_bool_slot(
         }
         state->selection = state->selection.logical_and(column.validity)
                                .logical_and(column.values);
+        state->selection_pristine = false;
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));

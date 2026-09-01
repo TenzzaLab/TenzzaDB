@@ -14,11 +14,22 @@
 #include <utility>
 
 struct tqex_string_transform_state {
-    tqex_string_transform_state(int32_t kind_p, at::Device device_p)
-        : kind(kind_p), device(std::move(device_p)) {
+    tqex_string_transform_state(int32_t kind_p, int64_t start_p,
+                                int64_t length_p,
+                                int64_t max_output_payload_bytes_p,
+                                int64_t max_temporary_payload_bytes_p,
+                                at::Device device_p)
+        : kind(kind_p), start(start_p), length(length_p),
+          max_output_payload_bytes(max_output_payload_bytes_p),
+          max_temporary_payload_bytes(max_temporary_payload_bytes_p),
+          device(std::move(device_p)) {
     }
 
     int32_t kind;
+    int64_t start;
+    int64_t length;
+    int64_t max_output_payload_bytes;
+    int64_t max_temporary_payload_bytes;
     at::Device device;
 };
 
@@ -28,6 +39,9 @@ namespace {
 // transform creates the old global INT64 row-id tensor for the whole payload.
 constexpr int64_t kByteChunk = 1LL << 20;
 constexpr int64_t kRowChunk = 1LL << 18;
+constexpr int64_t kSubstringTemporaryBaseBytes = 4096;
+constexpr int64_t kSubstringTemporaryBytesPerInputByte = 96;
+constexpr int64_t kSubstringTemporaryBytesPerRow = 160;
 
 void CopyError(char *destination, size_t capacity, const std::string &message) {
     if (!destination || capacity == 0) {
@@ -56,7 +70,56 @@ at::Device ResolveDevice(int32_t device_index) {
 
 bool IsSupportedKind(int32_t kind) {
     return kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH ||
-           kind == TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN;
+           kind == TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN ||
+           kind == TQEX_STRING_TRANSFORM_UTF8_SUBSTRING;
+}
+
+int64_t CheckedPayloadAdd(int64_t left, int64_t right,
+                          const char *label) {
+    if (left < 0 || right < 0 ||
+        left > std::numeric_limits<int64_t>::max() - right) {
+        throw std::overflow_error(std::string(label) +
+                                  " payload byte count overflow");
+    }
+    return left + right;
+}
+
+int64_t CheckedPayloadMultiply(int64_t value, int64_t multiplier,
+                               const char *label) {
+    if (value < 0 || multiplier < 0 ||
+        (value != 0 &&
+         multiplier > std::numeric_limits<int64_t>::max() / value)) {
+        throw std::overflow_error(std::string(label) +
+                                  " payload byte count overflow");
+    }
+    return value * multiplier;
+}
+
+int64_t SubstringTemporaryPayloadUpper(int64_t row_count,
+                                       int64_t input_byte_count) {
+    auto result = kSubstringTemporaryBaseBytes;
+    result = CheckedPayloadAdd(
+        result,
+        CheckedPayloadMultiply(input_byte_count,
+                               kSubstringTemporaryBytesPerInputByte,
+                               "UTF8_SUBSTRING temporary"),
+        "UTF8_SUBSTRING temporary");
+    return CheckedPayloadAdd(
+        result,
+        CheckedPayloadMultiply(row_count, kSubstringTemporaryBytesPerRow,
+                               "UTF8_SUBSTRING temporary"),
+        "UTF8_SUBSTRING temporary");
+}
+
+int64_t SubstringOutputPayload(int64_t row_count,
+                               int64_t output_byte_count) {
+    auto result = CheckedPayloadMultiply(
+        CheckedPayloadAdd(row_count, 1, "UTF8_SUBSTRING output"),
+        static_cast<int64_t>(sizeof(int64_t)), "UTF8_SUBSTRING output");
+    result = CheckedPayloadAdd(result, output_byte_count,
+                               "UTF8_SUBSTRING output");
+    return CheckedPayloadAdd(result, row_count,
+                             "UTF8_SUBSTRING output");
 }
 
 const TqexBatchColumn &ValidateInput(
@@ -156,6 +219,151 @@ struct DomainSlices {
     at::Tensor starts;
     at::Tensor lengths;
 };
+
+at::Tensor ShiftMaskRight(const at::Tensor &mask, int64_t distance) {
+    const auto count = mask.numel();
+    auto prefix = at::zeros(
+        {std::min(distance, count)},
+        at::TensorOptions().dtype(at::kBool).device(mask.device()));
+    if (count <= distance) {
+        return prefix;
+    }
+    return at::cat({prefix, mask.narrow(0, 0, count - distance)}, 0);
+}
+
+at::Tensor ShiftBytesLeft(const at::Tensor &bytes, int64_t distance) {
+    const auto count = bytes.numel();
+    auto suffix = at::zeros(
+        {std::min(distance, count)},
+        at::TensorOptions().dtype(at::kLong).device(bytes.device()));
+    if (count <= distance) {
+        return suffix;
+    }
+    return at::cat({bytes.narrow(0, distance, count - distance), suffix}, 0);
+}
+
+void RequireUtf8LeadFitsRow(const at::Tensor &lead_mask,
+                            const at::Tensor &row_ends, int64_t width) {
+    auto positions = lead_mask.nonzero().reshape({-1}).to(at::kLong);
+    if (positions.numel() == 0) {
+        return;
+    }
+    auto rows = at::searchsorted(row_ends, positions, false, true);
+    auto fits = positions.le(row_ends.index_select(0, rows) - width);
+    if (!fits.all().item<bool>()) {
+        throw std::invalid_argument(
+            "UTF8_SUBSTRING input contains truncated UTF-8");
+    }
+}
+
+at::Tensor StrictUtf8CodepointStarts(const TqexBatchColumn &column) {
+    const auto byte_count = column.bytes.numel();
+    const auto bool_options =
+        at::TensorOptions().dtype(at::kBool).device(column.bytes.device());
+    if (byte_count == 0) {
+        return at::empty({0}, bool_options);
+    }
+
+    auto bytes = column.bytes.to(at::kLong);
+    auto ascii = bytes.le(0x7F);
+    auto continuation = bytes.ge(0x80).logical_and(bytes.le(0xBF));
+    auto lead2 = bytes.ge(0xC2).logical_and(bytes.le(0xDF));
+    auto lead3 = bytes.ge(0xE0).logical_and(bytes.le(0xEF));
+    auto lead4 = bytes.ge(0xF0).logical_and(bytes.le(0xF4));
+
+    auto next1 = ShiftBytesLeft(bytes, 1);
+    auto next2 = ShiftBytesLeft(bytes, 2);
+    auto next3 = ShiftBytesLeft(bytes, 3);
+    auto next1_cont = next1.ge(0x80).logical_and(next1.le(0xBF));
+    auto next2_cont = next2.ge(0x80).logical_and(next2.le(0xBF));
+    auto next3_cont = next3.ge(0x80).logical_and(next3.le(0xBF));
+
+    auto valid_lead2 = lead2.logical_and(next1_cont);
+    auto valid_lead3 = lead3.logical_and(next1_cont).logical_and(next2_cont);
+    valid_lead3 = valid_lead3.logical_and(
+        bytes.ne(0xE0).logical_or(next1.ge(0xA0)));
+    valid_lead3 = valid_lead3.logical_and(
+        bytes.ne(0xED).logical_or(next1.le(0x9F)));
+    auto valid_lead4 = lead4.logical_and(next1_cont)
+                           .logical_and(next2_cont)
+                           .logical_and(next3_cont);
+    valid_lead4 = valid_lead4.logical_and(
+        bytes.ne(0xF0).logical_or(next1.ge(0x90)));
+    valid_lead4 = valid_lead4.logical_and(
+        bytes.ne(0xF4).logical_or(next1.le(0x8F)));
+
+    auto expected_continuation =
+        ShiftMaskRight(lead2.logical_or(lead3).logical_or(lead4), 1)
+            .logical_or(ShiftMaskRight(lead3.logical_or(lead4), 2))
+            .logical_or(ShiftMaskRight(lead4, 3));
+    auto valid = ascii.logical_or(valid_lead2)
+                     .logical_or(valid_lead3)
+                     .logical_or(valid_lead4)
+                     .logical_or(continuation.logical_and(
+                         expected_continuation));
+
+    auto row_ends = column.offsets.narrow(0, 1, column.offsets.numel() - 1);
+    RequireUtf8LeadFitsRow(lead2, row_ends, 2);
+    RequireUtf8LeadFitsRow(lead3, row_ends, 3);
+    RequireUtf8LeadFitsRow(lead4, row_ends, 4);
+    if (!valid.all().item<bool>()) {
+        throw std::invalid_argument(
+            "UTF8_SUBSTRING input contains malformed UTF-8");
+    }
+    return ascii.logical_or(lead2).logical_or(lead3).logical_or(lead4);
+}
+
+DomainSlices Utf8SubstringSlices(const TqexBatchColumn &column,
+                                 int64_t start, int64_t length) {
+    const auto row_count = column.offsets.numel() - 1;
+    auto row_starts = column.offsets.narrow(0, 0, row_count);
+    auto row_ends = column.offsets.narrow(0, 1, row_count);
+    if (row_count == 0) {
+        return {row_starts, row_starts};
+    }
+
+    auto codepoint_starts = StrictUtf8CodepointStarts(column);
+    auto codepoint_positions =
+        codepoint_starts.nonzero().reshape({-1}).to(at::kLong);
+    auto row_codepoint_begin =
+        at::searchsorted(codepoint_positions, row_starts, false, false);
+    auto row_codepoint_end =
+        at::searchsorted(codepoint_positions, row_ends, false, false);
+    auto row_codepoint_count = row_codepoint_end - row_codepoint_begin;
+    const auto start_ordinal = start - 1;
+    const auto end_ordinal = start_ordinal + length;
+    auto has_start = row_codepoint_count.gt(start_ordinal);
+
+    auto padded_positions = at::cat(
+        {codepoint_positions,
+         at::zeros({1}, at::TensorOptions()
+                            .dtype(at::kLong)
+                            .device(column.offsets.device()))},
+        0);
+    auto start_indices = row_codepoint_begin + at::where(
+        has_start, at::full_like(row_codepoint_begin, start_ordinal),
+        at::zeros_like(row_codepoint_begin));
+    auto safe_start_indices = at::where(
+        has_start, start_indices,
+        at::full_like(start_indices, codepoint_positions.numel()));
+    auto substring_starts = at::where(
+        has_start, padded_positions.index_select(0, safe_start_indices),
+        row_ends);
+
+    auto bounded_end_ordinal = at::minimum(
+        row_codepoint_count,
+        at::full_like(row_codepoint_count, end_ordinal));
+    auto end_before_row =
+        has_start.logical_and(bounded_end_ordinal.lt(row_codepoint_count));
+    auto end_indices = row_codepoint_begin + bounded_end_ordinal;
+    auto safe_end_indices = at::where(
+        end_before_row, end_indices,
+        at::full_like(end_indices, codepoint_positions.numel()));
+    auto substring_ends = at::where(
+        end_before_row, padded_positions.index_select(0, safe_end_indices),
+        row_ends);
+    return {substring_starts, substring_ends - substring_starts};
+}
 
 at::Tensor GatherFixedWidth(const at::Tensor &bytes, const at::Tensor &starts,
                             const at::Tensor &lengths, int64_t width) {
@@ -383,6 +591,46 @@ void AppendDomainColumn(tqex_batch_state *batch,
     batch->columns.push_back(std::move(output));
 }
 
+void AppendSubstringColumn(const tqex_string_transform_state &state,
+                           tqex_batch_state *batch,
+                           const TqexBatchColumn &input,
+                           int32_t *output_slot) {
+    const auto row_count = batch->row_count;
+    const auto temporary_payload =
+        SubstringTemporaryPayloadUpper(row_count, input.bytes.numel());
+    if (temporary_payload > state.max_temporary_payload_bytes) {
+        throw std::invalid_argument(
+            "UTF8_SUBSTRING temporary payload budget exceeded: requires " +
+            std::to_string(temporary_payload) + " bytes, budget is " +
+            std::to_string(state.max_temporary_payload_bytes));
+    }
+
+    auto slices = Utf8SubstringSlices(input, state.start, state.length);
+    const auto output_byte_count =
+        slices.lengths.sum().item<int64_t>();
+    const auto output_payload =
+        SubstringOutputPayload(row_count, output_byte_count);
+    if (output_payload > state.max_output_payload_bytes) {
+        throw std::invalid_argument(
+            "UTF8_SUBSTRING output payload budget exceeded: requires " +
+            std::to_string(output_payload) + " bytes, budget is " +
+            std::to_string(state.max_output_payload_bytes));
+    }
+
+    auto compact = CompactSlices(input.bytes, slices);
+    if (compact.second.numel() != output_byte_count) {
+        throw std::runtime_error(
+            "UTF8_SUBSTRING compact output byte count is inconsistent");
+    }
+    TqexBatchColumn output;
+    output.scalar_type = TQEX_BATCH_SCALAR_STRING;
+    output.offsets = std::move(compact.first);
+    output.bytes = std::move(compact.second);
+    output.validity = input.validity.clone();
+    *output_slot = static_cast<int32_t>(batch->columns.size());
+    batch->columns.push_back(std::move(output));
+}
+
 } // namespace
 
 extern "C" uint32_t tqex_string_transform_c_api_version(void) {
@@ -424,12 +672,40 @@ extern "C" int32_t tqex_string_transform_state_create(
         if (!IsSupportedKind(spec->kind)) {
             throw std::invalid_argument("unsupported string transform kind");
         }
-        if (spec->reserved0 != 0 || spec->reserved1 != 0) {
+        if (spec->reserved != 0) {
             throw std::invalid_argument(
-                "string transform reserved fields must be zero");
+                "string transform reserved field must be zero");
+        }
+        if (spec->kind == TQEX_STRING_TRANSFORM_UTF8_SUBSTRING) {
+            if (spec->start <= 0) {
+                throw std::invalid_argument(
+                    "UTF8_SUBSTRING start must be positive");
+            }
+            if (spec->length < 0) {
+                throw std::invalid_argument(
+                    "UTF8_SUBSTRING length must be non-negative");
+            }
+            if (spec->max_output_payload_bytes < 0 ||
+                spec->max_temporary_payload_bytes < 0) {
+                throw std::invalid_argument(
+                    "UTF8_SUBSTRING payload budgets must be non-negative");
+            }
+            if (spec->start - 1 >
+                std::numeric_limits<int64_t>::max() - spec->length) {
+                throw std::invalid_argument(
+                    "UTF8_SUBSTRING start plus length exceeds int64 range");
+            }
+        } else if (spec->start != 0 || spec->length != 0 ||
+                   spec->max_output_payload_bytes != 0 ||
+                   spec->max_temporary_payload_bytes != 0) {
+            throw std::invalid_argument(
+                "non-substring transform parameters must be zero");
         }
         auto created = std::make_unique<tqex_string_transform_state>(
-            spec->kind, ResolveDevice(device_index));
+            spec->kind, spec->start, spec->length,
+            spec->max_output_payload_bytes,
+            spec->max_temporary_payload_bytes,
+            ResolveDevice(device_index));
         *state = created.release();
         return 0;
     } catch (const std::exception &exception) {
@@ -458,6 +734,9 @@ extern "C" int32_t tqex_string_transform_state_evaluate_batch(
         } else if (state->kind ==
                    TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN) {
             AppendDomainColumn(batch, input, output_slot);
+        } else if (state->kind ==
+                   TQEX_STRING_TRANSFORM_UTF8_SUBSTRING) {
+            AppendSubstringColumn(*state, batch, input, output_slot);
         } else {
             throw std::invalid_argument("unsupported string transform kind");
         }

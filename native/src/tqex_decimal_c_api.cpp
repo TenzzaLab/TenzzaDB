@@ -5,6 +5,7 @@
 #include <ATen/ATen.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -258,20 +259,25 @@ tqex_decimal_affine_product_sum_spec NormalizeLegacySpec(const tqex_decimal_prod
     return result;
 }
 
-void ValidateSelectedOperands(const at::Tensor &lhs, const at::Tensor &rhs,
-                              const tqex_decimal_affine_product_sum_spec &spec) {
+unsigned __int128 ValidateSelectedOperands(
+    const at::Tensor &lhs, const at::Tensor &rhs,
+    const tqex_decimal_affine_product_sum_spec &spec) {
     const auto min_value = std::numeric_limits<int64_t>::min();
     const auto invalid = lhs.eq(min_value).logical_or(rhs.eq(min_value));
     if (invalid.any().item<bool>()) {
         throw std::overflow_error("decimal carrier or product exceeds declared DECIMAL width");
     }
 
-    const auto extrema = at::amax(at::stack({SafeAbsInt64(lhs), SafeAbsInt64(rhs)}, 0), 1)
+    const auto extrema = at::amax(
+                             at::stack({SafeAbsInt64(lhs), SafeAbsInt64(rhs)}, 0),
+                             1)
                              .to(at::kCPU)
                              .contiguous();
     const auto *extrema_ptr = extrema.data_ptr<int64_t>();
-    const auto lhs_max_abs = static_cast<unsigned __int128>(extrema_ptr[0]);
-    const auto rhs_max_abs = static_cast<unsigned __int128>(extrema_ptr[1]);
+    const auto lhs_max_abs =
+        static_cast<unsigned __int128>(extrema_ptr[0]);
+    const auto rhs_max_abs =
+        static_cast<unsigned __int128>(extrema_ptr[1]);
     const auto lhs_limit = Pow10Unsigned128(spec.lhs_width);
     const auto rhs_limit = Pow10Unsigned128(spec.rhs_width);
     if (lhs_max_abs >= lhs_limit || rhs_max_abs >= rhs_limit) {
@@ -293,9 +299,21 @@ void ValidateSelectedOperands(const at::Tensor &lhs, const at::Tensor &rhs,
     if (rhs_bound != 0 && lhs_max_abs > (product_limit - 1) / rhs_bound) {
         throw std::overflow_error("decimal carrier or product exceeds declared DECIMAL width");
     }
+    return lhs_max_abs * rhs_bound;
 }
 
-Wide128 SumInt64Tensor(const at::Tensor &values) {
+Wide128 SumInt64Tensor(const at::Tensor &values,
+                       unsigned __int128 max_abs_per_value) {
+    if (values.numel() == 0) {
+        return Wide128 {};
+    }
+    const auto count = static_cast<unsigned __int128>(values.numel());
+    if (max_abs_per_value == 0 ||
+        max_abs_per_value <=
+            static_cast<unsigned __int128>(std::numeric_limits<int64_t>::max()) /
+                count) {
+        return WideFromInt64(values.sum().item<int64_t>());
+    }
     Wide128 total {};
     for (int64_t offset = 0; offset < values.numel(); offset += kProductRowBatch) {
         const auto end = std::min(offset + kProductRowBatch, values.numel());
@@ -443,13 +461,18 @@ extern "C" int32_t tqex_decimal_affine_product_sum_state_update_batch(
             return 0;
         }
 
-        ValidateSelectedOperands(selected_lhs, selected_rhs, state->spec);
-        auto affine_rhs = selected_rhs.mul(at::Scalar(state->spec.rhs_multiplier));
+        const auto product_abs_bound =
+            ValidateSelectedOperands(selected_lhs, selected_rhs, state->spec);
+        auto affine_rhs = selected_rhs;
+        if (state->spec.rhs_multiplier != 1) {
+            affine_rhs = affine_rhs.mul(at::Scalar(state->spec.rhs_multiplier));
+        }
         if (state->spec.rhs_offset != 0) {
             affine_rhs = affine_rhs.add(at::Scalar(state->spec.rhs_offset));
         }
         auto product = selected_lhs * affine_rhs;
-        if (!WideAddInPlace(state->total, SumInt64Tensor(product))) {
+        if (!WideAddInPlace(state->total,
+                            SumInt64Tensor(product, product_abs_bound))) {
             throw std::overflow_error("decimal SUM exceeds signed 128-bit range");
         }
         state->valid_row_count = state->valid_row_count + product.numel();

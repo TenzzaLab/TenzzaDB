@@ -36,6 +36,25 @@ class ResidentSortKeySpec(ctypes.Structure):
     ]
 
 
+class RowTopNColumnSpec(ctypes.Structure):
+    _fields_ = [("slot", ctypes.c_int32), ("scalar_type", ctypes.c_int32)]
+
+
+class RowTopNOutputColumn(ctypes.Structure):
+    _fields_ = [
+        ("scalar_type", ctypes.c_int32),
+        ("values", ctypes.c_void_p),
+        ("values_capacity", ctypes.c_int64),
+        ("string_offsets", ctypes.POINTER(ctypes.c_int64)),
+        ("string_offsets_capacity", ctypes.c_int64),
+        ("string_bytes", ctypes.POINTER(ctypes.c_uint8)),
+        ("string_bytes_capacity", ctypes.c_int64),
+        ("validity", ctypes.POINTER(ctypes.c_uint8)),
+        ("validity_capacity", ctypes.c_int64),
+        ("required_string_bytes", ctypes.c_int64),
+    ]
+
+
 class FilterClause(ctypes.Structure):
     _fields_ = [
         ("kind", ctypes.c_int32),
@@ -106,7 +125,7 @@ class SortCApiTests(unittest.TestCase):
         try:
             library = ctypes.CDLL(str(path))
             library.tqex_sort_c_api_version.restype = ctypes.c_uint32
-            if library.tqex_sort_c_api_version() != 3:
+            if library.tqex_sort_c_api_version() != 4:
                 raise AttributeError("sort ABI version mismatch")
             getattr(library, "tqex_sort_row_indices_batch")
         except (OSError, AttributeError):
@@ -200,6 +219,24 @@ class SortCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_sort_row_indices_batch.restype = ctypes.c_int32
+        cls.library.tqex_row_topn_state_create.argtypes = [
+            ctypes.POINTER(ResidentSortKeySpec), ctypes.c_int64,
+            ctypes.POINTER(RowTopNColumnSpec), ctypes.c_int64,
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_row_topn_state_create.restype = ctypes.c_int32
+        cls.library.tqex_row_topn_state_update.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t
+        ]
+        cls.library.tqex_row_topn_state_update.restype = ctypes.c_int32
+        cls.library.tqex_row_topn_state_finalize.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(RowTopNOutputColumn), ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64), ctypes.c_char_p, ctypes.c_size_t,
+        ]
+        cls.library.tqex_row_topn_state_finalize.restype = ctypes.c_int32
+        cls.library.tqex_row_topn_state_destroy.argtypes = [ctypes.c_void_p]
 
     def backend_available(self, device_index):
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
@@ -375,10 +412,141 @@ class SortCApiTests(unittest.TestCase):
             "utf-8", errors="replace"
         )
 
+    def exercise_persistent_row_topn(self, device_index):
+        keys = (ResidentSortKeySpec * 2)(
+            self.make_resident_key(0, 2, descending=True, nulls_first=False),
+            self.make_resident_key(1, 5, descending=False, nulls_first=False),
+        )
+        payloads = (RowTopNColumnSpec * 2)(
+            RowTopNColumnSpec(2, 2), RowTopNColumnSpec(3, 5)
+        )
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_row_topn_state_create(
+            keys, 2, payloads, 2, 3, 1, 10, 1 << 20, device_index,
+            ctypes.byref(state), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        try:
+            batches = [
+                ([50, 70, 70], ["b", "c", "a"], [1, 2, 3], ["p1", "p2", "p3"], None),
+                ([80, 70, 0], ["z", "b", "x"], [4, 5, 6], ["p4", "p5", "p6"], [1, 1, 0]),
+            ]
+            for numeric_key, string_key, ids, labels, validity in batches:
+                batch = self.create_batch(len(ids), device_index)
+                try:
+                    key_values = (ctypes.c_int64 * len(ids))(*numeric_key)
+                    key_validity = (
+                        (ctypes.c_uint8 * len(ids))(*validity) if validity else None
+                    )
+                    id_values = (ctypes.c_int64 * len(ids))(*ids)
+                    self.assertEqual(self.add_column(batch, key_values, 2, key_validity), 0)
+                    self.assertEqual(self.add_string_column(batch, string_key), 1)
+                    self.assertEqual(self.add_column(batch, id_values, 2), 2)
+                    self.assertEqual(self.add_string_column(batch, labels), 3)
+                    error.value = b""
+                    status = self.library.tqex_row_topn_state_update(
+                        state, batch, error, len(error)
+                    )
+                    self.assertEqual(status, 0, error.value.decode())
+                finally:
+                    self.library.tqex_batch_destroy(batch)
+
+            sizing = (RowTopNOutputColumn * 2)(
+                RowTopNOutputColumn(2, None, 0, None, 0, None, 0, None, 0, 0),
+                RowTopNOutputColumn(5, None, 0, None, 0, None, 0, None, 0, 0),
+            )
+            row_count = ctypes.c_int64()
+            status = self.library.tqex_row_topn_state_finalize(
+                state, sizing, 2, ctypes.byref(row_count), error, len(error)
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            self.assertEqual(row_count.value, 3)
+            ids = (ctypes.c_int64 * 3)()
+            id_validity = (ctypes.c_uint8 * 3)()
+            offsets = (ctypes.c_int64 * 4)()
+            string_bytes = (ctypes.c_uint8 * sizing[1].required_string_bytes)()
+            string_validity = (ctypes.c_uint8 * 3)()
+            outputs = (RowTopNOutputColumn * 2)(
+                RowTopNOutputColumn(
+                    2, ctypes.cast(ids, ctypes.c_void_p), 3, None, 0, None, 0,
+                    id_validity, 3, 0
+                ),
+                RowTopNOutputColumn(
+                    5, None, 0, offsets, 4, string_bytes,
+                    len(string_bytes), string_validity, 3, 0
+                ),
+            )
+            status = self.library.tqex_row_topn_state_finalize(
+                state, outputs, 2, ctypes.byref(row_count), error, len(error)
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            self.assertEqual(list(ids), [3, 5, 2])
+            packed = bytes(string_bytes)
+            labels = [
+                packed[offsets[i] : offsets[i + 1]].decode("utf-8")
+                for i in range(3)
+            ]
+            self.assertEqual(labels, ["p3", "p5", "p2"])
+            self.assertEqual(list(id_validity), [1, 1, 1])
+            self.assertEqual(list(string_validity), [1, 1, 1])
+        finally:
+            self.library.tqex_row_topn_state_destroy(state)
+
     def test_version_and_cpu_backend(self):
-        self.assertEqual(self.library.tqex_sort_c_api_version(), 3)
+        self.assertEqual(self.library.tqex_sort_c_api_version(), 4)
         available, error = self.backend_available(-1)
         self.assertTrue(available, error)
+
+    def test_cpu_persistent_row_topn_two_morsels_mixed_keys_and_payloads(self):
+        self.exercise_persistent_row_topn(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_cuda_persistent_row_topn_matches_cpu(self):
+        available, error = self.backend_available(0)
+        self.assertTrue(available, error)
+        self.exercise_persistent_row_topn(0)
+
+    def test_persistent_row_topn_rejects_malformed_and_budget_without_publish(self):
+        key = ResidentSortKeySpec(0, 2, 0, 0)
+        payload = RowTopNColumnSpec(1, 5)
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_row_topn_state_create(
+            ctypes.byref(key), 1, ctypes.byref(payload), 1,
+            100, 1, 10, 64, -1, ctypes.byref(state), error, len(error)
+        )
+        self.assertNotEqual(status, 0)
+        self.assertIn("limit+offset", error.value.decode())
+
+        error.value = b""
+        status = self.library.tqex_row_topn_state_create(
+            ctypes.byref(key), 1, ctypes.byref(payload), 1,
+            2, 0, 10, 64, -1, ctypes.byref(state), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        try:
+            batch = self.create_batch(2)
+            try:
+                values = (ctypes.c_int64 * 2)(1, 2)
+                self.assertEqual(self.add_column(batch, values, 2), 0)
+                self.assertEqual(self.add_string_column(batch, ["x" * 80, "y" * 80]), 1)
+                status = self.library.tqex_row_topn_state_update(
+                    state, batch, error, len(error)
+                )
+                self.assertNotEqual(status, 0)
+                self.assertIn("payload budget", error.value.decode())
+            finally:
+                self.library.tqex_batch_destroy(batch)
+            sizing = RowTopNOutputColumn(5, None, 0, None, 0, None, 0, None, 0, 0)
+            row_count = ctypes.c_int64(-1)
+            status = self.library.tqex_row_topn_state_finalize(
+                state, ctypes.byref(sizing), 1, ctypes.byref(row_count), error, len(error)
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            self.assertEqual(row_count.value, 0)
+        finally:
+            self.library.tqex_row_topn_state_destroy(state)
 
     def test_stable_multi_key_sort_with_null_order_and_window(self):
         key_a_values = (ctypes.c_int64 * 6)(2, 0, 1, 2, 1, 0)

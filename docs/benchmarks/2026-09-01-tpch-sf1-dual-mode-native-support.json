@@ -24,45 +24,58 @@
   },
   "summary": {
     "canonical_query_count": 22,
-    "passed_query_count": 8,
-    "passed_query_ids": [1, 3, 4, 6, 10, 12, 14, 19],
-    "tqex_gpu_passed": 8,
-    "tqex_hybrid_passed": 8,
+    "passed_query_count": 18,
+    "passed_query_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 17, 18, 19, 22],
+    "remaining_query_ids": [15, 16, 20, 21],
+    "tqex_gpu_passed": 18,
+    "tqex_hybrid_passed": 18,
     "mismatches": 0,
     "duckdb_fallbacks": 0
   },
   "query_results": [
     {"query_id": 1, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
+    {"query_id": 2, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
     {"query_id": 3, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
     {"query_id": 4, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
+    {"query_id": 5, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
     {"query_id": 6, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
+    {"query_id": 7, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
+    {"query_id": 8, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
+    {"query_id": 9, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
     {"query_id": 10, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
+    {"query_id": 11, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
     {"query_id": 12, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
+    {"query_id": 13, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
     {"query_id": 14, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
-    {"query_id": 19, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0}
+    {"query_id": 17, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
+    {"query_id": 18, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
+    {"query_id": 19, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0},
+    {"query_id": 22, "tqex_gpu": "PASS", "tqex_hybrid": "PASS", "oracle_match": true, "native_physical_children": 0, "duckdb_fallbacks": 0}
   ],
   "validation_runs": [
     {
-      "scope": "Q1/Q3/Q4/Q10/Q12/Q19 canonical SF1 required-native CUDA execution",
-      "result": "13 passed"
-    },
-    {
-      "scope": "Q6 canonical SF1 verifier",
+      "scope": "18-query canonical SF1 required-native correctness checkpoint",
+      "passed_query_ids": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 17, 18, 19, 22],
       "tqex_gpu": "PASS",
       "tqex_hybrid": "PASS"
-    },
-    {
-      "scope": "Q14 canonical SF1 CUDA execution",
-      "tqex_gpu": "PASS",
-      "tqex_hybrid": "PASS",
-      "evidence": "docs/benchmarks/tpch-q14-sf1-native-support.json"
     }
   ],
+  "q6_development_performance": {
+    "dataset": "TPC-H SF1",
+    "native_path": "resident large morsel plus filter CUDA Graph",
+    "native_ms": 2.377,
+    "duckdb_cpu_ms": 4.496,
+    "speedup_vs_duckdb": 1.891,
+    "required_speedup": 2.0,
+    "passes_required_speedup": false,
+    "decimal_cuda_graph_experiment": "REVERTED_AFTER_REGRESSION",
+    "interpretation": "Focused Q6 development evidence only; not a full-workload or dual-baseline acceptance result."
+  },
   "performance_acceptance": {
     "threshold": 2.0,
     "baselines": ["master-era Python TQEX adapter", "independently timed DuckDB CPU"],
     "status": "NOT_MEASURED",
     "interpretation": "These are correctness and native-ownership results. No per-query or workload-level >=2x performance claim is made."
   },
-  "scope_note": "Current TPC-H SF1 dual-mode required-native correctness is 8/22. Full acceptance still requires all 22 queries in both modes plus the separate per-query dual-baseline performance gate."
+  "scope_note": "Current TPC-H SF1 dual-mode required-native correctness is 18/22; Q15, Q16, Q20, and Q21 remain. Full acceptance still requires all 22 queries in both modes plus the separate per-query dual-baseline performance gate."
 }

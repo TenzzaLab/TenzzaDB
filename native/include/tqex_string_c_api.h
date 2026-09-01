@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_STRING_C_API_VERSION 4u
+#define TQEX_STRING_C_API_VERSION 5u
 #define TQEX_STRING_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_string_predicate_kind {
@@ -27,6 +27,10 @@ typedef enum tqex_string_like_kind {
     TQEX_STRING_LIKE_PREFIX = 2,
     TQEX_STRING_LIKE_SUFFIX = 3,
     TQEX_STRING_LIKE_CONTAINS = 4,
+    // The literal stores the complete constant LIKE pattern. Every '%' byte is
+    // a wildcard; '_' and higher-level ESCAPE/ILIKE/collation semantics are not
+    // supported by this ABI kind and must remain fail-closed in the caller.
+    TQEX_STRING_LIKE_ORDERED_SEGMENTS = 5,
 } tqex_string_like_kind;
 
 typedef struct tqex_string_literal {
@@ -65,7 +69,7 @@ TQEX_STRING_C_API int32_t tqex_string_backend_available(int32_t device_index, ch
                                                         size_t error_capacity);
 
 // Compiles a single string predicate against a literal byte pattern. LIKE
-// supports the exact/prefix/suffix/contains shapes used by ClickBench.
+// supports exact/prefix/suffix/contains plus ordered constant '%' segments.
 // dictionary_code_valid enables an optional code fast path for exact EQ/NE.
 TQEX_STRING_C_API int32_t tqex_string_state_create(const tqex_string_predicate *predicate,
                                                    int32_t device_index,

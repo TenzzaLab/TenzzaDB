@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -64,7 +65,7 @@ DEFAULT_NATIVE_MODE = "tqex-gpu"
 DEFAULT_BASELINE_MODE = "auto"
 TIMING_SCOPE = (
     "sql_to_python_tuple_rows_with_query_prepare_warm_residency_reuse_execute_and_"
-    "materialization_excluding_storage_connection_and_warmup"
+    "materialization_excluding_storage_connection_warmup_and_validation_status"
 )
 DUCKDB_TEMP_ROOT = _REPO_ROOT / ".duckdb-tmp" / "benchmark"
 
@@ -73,6 +74,28 @@ def _duckdb_temp_directory(role: str) -> str:
     path = (DUCKDB_TEMP_ROOT / role).resolve()
     path.mkdir(parents=True, exist_ok=True)
     return str(path)
+
+
+def _synchronize_cuda(device: str) -> None:
+    if str(device).startswith("cuda:"):
+        torch.cuda.synchronize(device)
+
+
+def _memory_limit_bytes(value: str) -> int:
+    match = re.fullmatch(
+        r"\s*([0-9]+(?:\.[0-9]+)?)\s*([kmgt]?i?b)\s*",
+        str(value),
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        raise ValueError(f"cannot parse DuckDB memory limit: {value!r}")
+    unit = match.group(2).casefold()
+    decimal_units = {"b": 1, "kb": 1000, "mb": 1000**2, "gb": 1000**3, "tb": 1000**4}
+    binary_units = {"kib": 1024, "mib": 1024**2, "gib": 1024**3, "tib": 1024**4}
+    multiplier = decimal_units.get(unit, binary_units.get(unit))
+    if multiplier is None:
+        raise ValueError(f"unsupported DuckDB memory-limit unit: {unit}")
+    return int(Decimal(match.group(1)) * multiplier)
 
 TIE_POLICIES: dict[int, tuple[int | None, int, int]] = {
     9: (1, 10, 0),
@@ -164,6 +187,9 @@ class BenchmarkReport:
     native_mode: str
     baseline_mode: str
     legacy_baseline: str
+    legacy_database_name: str
+    legacy_source_sha256: str
+    legacy_storage_path: str
     duckdb_baseline: str
     warmups: int
     runs: int
@@ -175,9 +201,11 @@ class BenchmarkReport:
     max_cpu_cores: int
     duckdb_memory_limit: str
     observed_native_duckdb_threads: int
+    observed_legacy_duckdb_threads: int
     observed_duckdb_baseline_threads: int
     observed_oracle_duckdb_threads: int
     observed_native_duckdb_memory_limit: str
+    observed_legacy_duckdb_memory_limit: str
     observed_duckdb_baseline_memory_limit: str
     observed_oracle_duckdb_memory_limit: str
     observed_torch_intraop_threads: int
@@ -260,13 +288,31 @@ def _default_database_path(workload: str) -> Path:
     raise ValueError(f"unsupported workload: {workload}")
 
 
-def _legacy_database_name(workload: str, rows: int | None, explicit: str | None) -> str:
+def _source_file_sha256(source_path: str | os.PathLike[str]) -> str:
+    source = Path(source_path).expanduser().resolve()
+    if not source.is_file():
+        raise FileNotFoundError(f"benchmark source file is missing: {source}")
+    digest = hashlib.sha256()
+    with source.open("rb") as input_file:
+        while block := input_file.read(8 * 1024 * 1024):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _legacy_database_name(
+    workload: str,
+    rows: int | None,
+    explicit: str | None,
+    source_sha256: str | None = None,
+) -> str:
     if explicit:
         return explicit
     if workload == "clickbench":
         if rows is None:
             raise ValueError("clickbench legacy database name requires --rows or --legacy-database-name")
-        return f"CLICKBENCH_{rows}"
+        if not source_sha256 or not re.fullmatch(r"[0-9a-f]{64}", source_sha256):
+            raise ValueError("clickbench legacy database name requires a valid source digest")
+        return f"CLICKBENCH_{rows}_{source_sha256[:24].upper()}"
     if workload == "tpch":
         return tpch_config.database_name
     raise ValueError(f"unsupported workload: {workload}")
@@ -477,21 +523,40 @@ class ClickbenchLegacyPythonExecutor:
     ):
         self.device = device
         self.rows = rows
-        self.legacy_database_name = _legacy_database_name("clickbench", rows, legacy_database_name)
         self.hits_csv_path = os.fspath(hits_csv_path)
+        self.source_sha256 = _source_file_sha256(self.hits_csv_path)
+        self.legacy_database_name = _legacy_database_name(
+            "clickbench", rows, legacy_database_name, self.source_sha256
+        )
         self.rebuild = rebuild
         self._closed = False
 
         tpch_main._load_tqex_database(self.legacy_database_name, self.hits_csv_path, rebuild=rebuild)
+        metadata = tpch_main.MetadataManager()
+        tables = {str(table).upper() for table in metadata.list_tables(self.legacy_database_name)}
+        self.legacy_storage_path = str(
+            metadata.get_database_storage_path(self.legacy_database_name) or ""
+        )
+        hits_storage = Path(self.legacy_storage_path) / "HITS.tt"
+        if tables != {"HITS"} or not hits_storage.is_file() or hits_storage.stat().st_size <= 0:
+            raise RuntimeError(
+                "ClickBench legacy cache is incomplete; rerun with --rebuild: "
+                f"{self.legacy_database_name}"
+            )
         self.table_buffer = tpch_main.Table_Manager(self.legacy_database_name)
         self.schema_context = tpch_main._build_cpu_schema_context(self.table_buffer)
         self.planner_session = tpch_main._new_planner_session(self.schema_context)
         self.planner_session.con.execute(f"SET threads={MAX_CPU_CORES}")
+        self.planner_session.con.execute("SET memory_limit='6GB'")
 
-    def execute(self, qid: int, sql: str) -> tuple[list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
+    def measure(
+        self, qid: int, sql: str
+    ) -> tuple[float, list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
         if self._closed:
             raise RuntimeError("legacy clickbench executor is already closed")
         with contextlib.redirect_stdout(sys.stderr):
+            _synchronize_cuda(self.device)
+            started = time.perf_counter()
             residency = tpch_main._prepare_query_residency(
                 qid,
                 self.table_buffer,
@@ -504,7 +569,9 @@ class ClickbenchLegacyPythonExecutor:
             try:
                 result_table = tpch_main.execute_tqex_plan(cloned_context, residency.plan)
                 column_names, rows = _materialize_result_rows(result_table)
-                return column_names, rows, {
+                _synchronize_cuda(self.device)
+                elapsed = time.perf_counter() - started
+                status = {
                     "timing_scope": TIMING_SCOPE,
                     "selected_engine": "tqex",
                     "support_code": "SUPPORTED",
@@ -515,6 +582,21 @@ class ClickbenchLegacyPythonExecutor:
                 tpch_main._release_query_context(cloned_context)
                 with contextlib.suppress(Exception):
                     tpch_main._release_query_context(residency.context)
+        return elapsed, column_names, rows, status
+
+    def execute(self, qid: int, sql: str) -> tuple[list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
+        _, column_names, rows, status = self.measure(qid, sql)
+        return column_names, rows, status
+
+    def duckdb_threads(self) -> int:
+        return int(self.planner_session.con.execute("SELECT current_setting('threads')").fetchone()[0])
+
+    def duckdb_memory_limit(self) -> str:
+        return str(
+            self.planner_session.con.execute(
+                "SELECT current_setting('memory_limit')"
+            ).fetchone()[0]
+        )
 
     def close(self) -> None:
         if self._closed:
@@ -679,6 +761,13 @@ class _BaseExecutor:
     def execute(self, qid: int, sql: str) -> tuple[list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
         raise NotImplementedError
 
+    def measure(
+        self, qid: int, sql: str
+    ) -> tuple[float, list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
+        started = time.perf_counter()
+        column_names, rows, status = self.execute(qid, sql)
+        return time.perf_counter() - started, column_names, rows, status
+
     def close(self) -> None:
         return None
 
@@ -707,6 +796,21 @@ class _DuckDBExecutor(_BaseExecutor):
         description = [str(item[0]) for item in cursor.description]
         rows = tuple(cursor.fetchall())
         return description, rows, {
+            "selected_engine": "duckdb",
+            "support_code": "MODE_DUCKDB",
+            "native_physical_children": 0,
+            "cpu_fallback_executions": 0,
+        }
+
+    def measure(
+        self, qid: int, sql: str
+    ) -> tuple[float, list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
+        started = time.perf_counter()
+        cursor = self.connection.execute(sql)
+        rows = tuple(cursor.fetchall())
+        description = [str(item[0]) for item in cursor.description]
+        elapsed = time.perf_counter() - started
+        return elapsed, description, rows, {
             "selected_engine": "duckdb",
             "support_code": "MODE_DUCKDB",
             "native_physical_children": 0,
@@ -748,15 +852,25 @@ class _TqexSqlExecutor(_BaseExecutor):
             temp_directory=_duckdb_temp_directory("shared"),
         )
 
-    def execute(self, qid: int, sql: str) -> tuple[list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
+    def measure(
+        self, qid: int, sql: str
+    ) -> tuple[float, list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
+        # Support counters are validation instrumentation, not part of the
+        # public SQL request.  Keep them outside the timed region so native is
+        # compared with DuckDB and legacy Python on the same SQL-to-tuples
+        # boundary.
         before_fallbacks = (
             int(self.connection.status()["cpu_fallback_executions"])
             if self.mode != "duckdb"
             else 0
         )
+        _synchronize_cuda(self.device)
+        started = time.perf_counter()
         cursor = self.connection.execute(sql)
         rows = tuple(cursor.fetchall())
         description = [str(item[0]) for item in cursor.description]
+        _synchronize_cuda(self.device)
+        elapsed = time.perf_counter() - started
         if self.mode == "duckdb":
             snapshot = {
                 "selected_engine": "duckdb",
@@ -775,6 +889,10 @@ class _TqexSqlExecutor(_BaseExecutor):
                 "native_append_time_ns": int(status.get("native_append_time_ns", 0)),
                 "native_compute_time_ns": int(status.get("native_compute_time_ns", 0)),
             }
+        return elapsed, description, rows, snapshot
+
+    def execute(self, qid: int, sql: str) -> tuple[list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
+        _, description, rows, snapshot = self.measure(qid, sql)
         return description, rows, snapshot
 
     def close(self) -> None:
@@ -828,7 +946,7 @@ def _build_executor(
                 canonical_database_path=database_path,
                 device=device,
                 rebuild=rebuild,
-                legacy_database_name=legacy_database_name or tpch_config.database_name,
+                legacy_database_name=legacy_database_name,
                 max_cpu_cores=MAX_CPU_CORES,
             )
         raise ValueError(
@@ -845,10 +963,55 @@ def _measure_executor(
     qid: int,
     sql: str,
 ) -> tuple[float, list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
+    measure = getattr(executor, "measure", None)
+    if callable(measure):
+        return measure(qid, sql)
     started = time.perf_counter()
     column_names, rows, status = executor.execute(qid, sql)
     elapsed = time.perf_counter() - started
     return elapsed, column_names, rows, status
+
+
+def _merge_runner_status(
+    accumulated: dict[str, Any], observed: dict[str, Any]
+) -> dict[str, Any]:
+    if not accumulated:
+        return dict(observed)
+    merged = dict(observed)
+    for counter in (
+        "cpu_fallback_executions",
+        "native_physical_children",
+        "native_scan_time_ns",
+        "native_append_time_ns",
+    ):
+        merged[counter] = max(
+            int(accumulated.get(counter, 0)), int(observed.get(counter, 0))
+        )
+    for field, mixed_value in (
+        ("selected_engine", "mixed"),
+        ("support_code", "MIXED_SUPPORT"),
+    ):
+        previous = str(accumulated.get(field, ""))
+        current = str(observed.get(field, ""))
+        if previous and current and previous != current:
+            merged[field] = mixed_value
+        elif previous and not current:
+            merged[field] = previous
+    return merged
+
+
+def _pure_gpu_residency_error(
+    native_mode: str, status: RunnerOutcome
+) -> str | None:
+    if native_mode != "tqex-gpu":
+        return None
+    if status.native_scan_time_ns == 0 and status.native_append_time_ns == 0:
+        return None
+    return (
+        "pure-GPU timed sample missed resident data: "
+        f"scan_time_ns={status.native_scan_time_ns}, "
+        f"append_time_ns={status.native_append_time_ns}"
+    )
 
 
 def _run_samples(
@@ -866,18 +1029,37 @@ def _run_samples(
     sampled: list[float] = []
     last_columns: list[str] = []
     last_rows: tuple[tuple[Any, ...], ...] = tuple()
-    last_status: dict[str, Any] = {}
+    accumulated_status: dict[str, Any] = {}
+    timed_status: dict[str, Any] = {}
     error = ""
 
     try:
         for _ in range(warmups):
-            _measure_executor(executor, qid=qid, sql=sql)
+            _, _, _, warmup_status = _measure_executor(
+                executor, qid=qid, sql=sql
+            )
+            accumulated_status = _merge_runner_status(
+                accumulated_status, warmup_status
+            )
         for _ in range(runs):
-            elapsed, last_columns, last_rows, last_status = _measure_executor(executor, qid=qid, sql=sql)
+            elapsed, last_columns, last_rows, observed_status = _measure_executor(
+                executor, qid=qid, sql=sql
+            )
+            accumulated_status = _merge_runner_status(
+                accumulated_status, observed_status
+            )
+            timed_status = _merge_runner_status(timed_status, observed_status)
             sampled.append(elapsed)
     except Exception as exception:  # noqa: BLE001 - benchmark records executor-level failures
         error = f"{type(exception).__name__}: {exception}"
-    return sampled, last_columns, last_rows, last_status, error
+    if accumulated_status:
+        for field in (
+            "native_scan_time_ns",
+            "native_append_time_ns",
+            "native_compute_time_ns",
+        ):
+            accumulated_status[field] = int(timed_status.get(field, 0))
+    return sampled, last_columns, last_rows, accumulated_status, error
 
 
 def _summarize_samples(
@@ -993,6 +1175,15 @@ def run_benchmark(
         raise ValueError("acceptance mode requires native execution with zero fallback")
     if acceptance and native_mode not in ("tqex-gpu", "tqex-hybrid"):
         raise ValueError("acceptance mode requires tqex-gpu or tqex-hybrid")
+    if acceptance and not str(device).startswith("cuda:"):
+        raise ValueError(
+            "acceptance mode requires an explicit cuda:N device for synchronized GPU timing"
+        )
+    if acceptance and legacy_database_name is not None:
+        raise ValueError(
+            "acceptance requires the source-bound legacy cache; "
+            "omit --legacy-database-name"
+        )
     _validate_cuda_health(device)
     baseline_mode = _resolve_baseline_mode(workload, baseline_mode)
     if workload == "tpch" and scale_factor is None:
@@ -1095,6 +1286,8 @@ def run_benchmark(
             legacy_database_name=legacy_database_name,
         )
         startup_cleanup.callback(native_executor.close)
+        observed_legacy_duckdb_threads = legacy_executor.duckdb_threads()
+        observed_legacy_duckdb_memory_limit = legacy_executor.duckdb_memory_limit()
         observed_native_duckdb_threads = native_executor.duckdb_threads()
         observed_native_duckdb_memory_limit = native_executor.duckdb_memory_limit()
         observed_duckdb_baseline_threads = duckdb_executor.duckdb_threads()
@@ -1108,6 +1301,7 @@ def run_benchmark(
         observed_torch_intraop_threads = int(torch.get_num_threads())
         observed_torch_interop_threads = int(torch.get_num_interop_threads())
         observed_thread_counts = {
+            "legacy planner DuckDB": observed_legacy_duckdb_threads,
             "native DuckDB": observed_native_duckdb_threads,
             "timed DuckDB baseline": observed_duckdb_baseline_threads,
             "oracle DuckDB": observed_oracle_duckdb_threads,
@@ -1119,12 +1313,49 @@ def run_benchmark(
                 raise RuntimeError(
                     f"{owner} reports {observed!r} CPU threads; expected 1..{MAX_CPU_CORES}"
                 )
-        if (
-            not observed_native_duckdb_memory_limit
-            or not observed_duckdb_baseline_memory_limit
-            or not observed_oracle_duckdb_memory_limit
-        ):
-            raise RuntimeError("DuckDB memory-limit observation is missing")
+        observed_memory_limits = {
+            "legacy planner DuckDB": observed_legacy_duckdb_memory_limit,
+            "native DuckDB": observed_native_duckdb_memory_limit,
+            "timed DuckDB baseline": observed_duckdb_baseline_memory_limit,
+            "oracle DuckDB": observed_oracle_duckdb_memory_limit,
+        }
+        configured_memory_limit_bytes = _memory_limit_bytes(DUCKDB_MEMORY_LIMIT)
+        for owner, observed in observed_memory_limits.items():
+            if not observed:
+                raise RuntimeError(f"{owner} memory-limit observation is missing")
+            try:
+                observed_bytes = _memory_limit_bytes(observed)
+            except ValueError as exception:
+                raise RuntimeError(
+                    f"{owner} reports an invalid memory limit: {observed!r}"
+                ) from exception
+            if observed_bytes > configured_memory_limit_bytes:
+                raise RuntimeError(
+                    f"{owner} reports memory_limit={observed}; expected <= "
+                    f"{DUCKDB_MEMORY_LIMIT}"
+                )
+        legacy_preparation = getattr(legacy_executor, "preparation", None)
+        actual_legacy_database_name = str(
+            getattr(
+                legacy_preparation,
+                "legacy_database_name",
+                getattr(legacy_executor, "legacy_database_name", ""),
+            )
+        )
+        legacy_source_sha256 = str(
+            getattr(
+                legacy_preparation,
+                "source_sha256",
+                getattr(legacy_executor, "source_sha256", ""),
+            )
+        )
+        legacy_storage_path = str(
+            getattr(
+                legacy_preparation,
+                "storage_path",
+                getattr(legacy_executor, "legacy_storage_path", ""),
+            )
+        )
         startup_cleanup.pop_all()
     except Exception:
         startup_cleanup.close()
@@ -1229,6 +1460,9 @@ def run_benchmark(
                 fallback_delta=fallback_delta,
                 require_native=require_native,
             )
+            pure_gpu_residency_error = _pure_gpu_residency_error(
+                native_mode, native_summary
+            )
 
             legacy_ms = legacy_summary.median * 1000.0 if legacy_summary.median is not None else None
             duckdb_ms = duckdb_summary.median * 1000.0 if duckdb_summary.median is not None else None
@@ -1255,8 +1489,14 @@ def run_benchmark(
                     detail_parts.append(f"native oracle mismatch: {native_detail}")
             if native_requirement_error is not None:
                 detail_parts.append(native_requirement_error)
+            if pure_gpu_residency_error is not None:
+                detail_parts.append(pure_gpu_residency_error)
             all_correct = legacy_ok and duckdb_ok and native_ok
-            if all_correct and native_requirement_error is None:
+            if (
+                all_correct
+                and native_requirement_error is None
+                and pure_gpu_residency_error is None
+            ):
                 if (
                     native_summary.median is None
                     or native_summary.median <= 0
@@ -1321,7 +1561,7 @@ def run_benchmark(
         oracle.close()
 
     return BenchmarkReport(
-        schema_version=2,
+        schema_version=3,
         workload=workload,
         database=str(database_path),
         device=device,
@@ -1329,6 +1569,9 @@ def run_benchmark(
         native_mode=native_mode,
         baseline_mode=baseline_mode,
         legacy_baseline="master-era-python-tqex-adapter",
+        legacy_database_name=actual_legacy_database_name,
+        legacy_source_sha256=legacy_source_sha256,
+        legacy_storage_path=legacy_storage_path,
         duckdb_baseline=f"duckdb-{duckdb.__version__}-cpu",
         warmups=warmups,
         runs=runs,
@@ -1339,9 +1582,11 @@ def run_benchmark(
         query_count=len(results),
         max_cpu_cores=MAX_CPU_CORES,
         duckdb_memory_limit=DUCKDB_MEMORY_LIMIT,
+        observed_legacy_duckdb_threads=observed_legacy_duckdb_threads,
         observed_native_duckdb_threads=observed_native_duckdb_threads,
         observed_duckdb_baseline_threads=observed_duckdb_baseline_threads,
         observed_oracle_duckdb_threads=observed_oracle_duckdb_threads,
+        observed_legacy_duckdb_memory_limit=observed_legacy_duckdb_memory_limit,
         observed_native_duckdb_memory_limit=observed_native_duckdb_memory_limit,
         observed_duckdb_baseline_memory_limit=observed_duckdb_baseline_memory_limit,
         observed_oracle_duckdb_memory_limit=observed_oracle_duckdb_memory_limit,
@@ -1429,11 +1674,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"native={report.native_mode} "
         f"warmups={report.warmups} runs={report.runs} threshold={report.threshold:.3f} "
         f"cpu_cores<={report.max_cpu_cores} "
-        f"observed_threads=native:{report.observed_native_duckdb_threads},"
+        f"observed_threads=legacy:{report.observed_legacy_duckdb_threads},"
+        f"native:{report.observed_native_duckdb_threads},"
         f"duckdb-baseline:{report.observed_duckdb_baseline_threads},"
         f"oracle:{report.observed_oracle_duckdb_threads},"
         f"torch:{report.observed_torch_intraop_threads}/"
         f"{report.observed_torch_interop_threads} memory_limit={report.duckdb_memory_limit} "
+        f"legacy_cache={report.legacy_database_name or '-'} "
         f"acceptance={report.acceptance} "
         f"label={_acceptance_label(report.workload, report.rows, report.scale_factor)}"
     )

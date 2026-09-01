@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import os
 import tempfile
 import sys
 import re
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import duckdb
+import torch
 
 from src.Metadata_Controller import MetadataManager
 from test_workloads.TPCH import main as tpch_main
-from test_workloads.TPCH import tpch_config
 
 
 MAX_CPU_CORES = 8
@@ -24,7 +26,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DUCKDB_TEMP_DIRECTORY = PROJECT_ROOT / ".duckdb-tmp" / "tpch-legacy-prepare"
 TIMING_SCOPE = (
     "sql_to_python_tuple_rows_with_query_prepare_warm_residency_reuse_execute_and_"
-    "materialization_excluding_storage_connection_and_warmup"
+    "materialization_excluding_storage_connection_warmup_and_validation_status"
 )
 CANONICAL_TPCH_TABLES = (
     "customer",
@@ -51,6 +53,57 @@ def _resolve_canonical_database_path(canonical_database_path: str | os.PathLike[
     if not source.is_file():
         raise FileNotFoundError(f"canonical TPC-H database is missing: {source}")
     return source
+
+
+def _canonical_database_sha256(source_database: Path) -> str:
+    source_database = source_database.resolve()
+    digest = hashlib.sha256()
+    for label, path in (
+        (b"database", source_database),
+        (b"wal", Path(str(source_database) + ".wal")),
+    ):
+        digest.update(label)
+        if not path.is_file():
+            digest.update(b"missing")
+            continue
+        digest.update(str(path.stat().st_size).encode("ascii"))
+        with path.open("rb") as source:
+            while block := source.read(8 * 1024 * 1024):
+                digest.update(block)
+    return digest.hexdigest()
+
+
+def _source_bound_legacy_database_name(
+    source_database: Path, source_sha256: str | None = None
+) -> str:
+    """Return an ignored cache name bound to one canonical database snapshot.
+
+    The repository still contains master-era ``TPCH`` metadata with an absolute
+    author-machine storage path.  Reusing that global name makes a benchmark
+    silently read unrelated or missing storage.  Bind the generated legacy
+    cache to a content digest of the database and any DuckDB WAL instead.
+    """
+
+    source_sha256 = source_sha256 or _canonical_database_sha256(source_database)
+    if not re.fullmatch(r"[0-9a-f]{64}", source_sha256):
+        raise ValueError("canonical TPC-H source digest is malformed")
+    return f"TPCH_LEGACY_{source_sha256[:24].upper()}"
+
+
+def _legacy_cache_is_complete(metadata, legacy_database_name: str) -> bool:
+    expected_tables = {table.upper() for table in CANONICAL_TPCH_TABLES}
+    actual_tables = {str(table).upper() for table in metadata.list_tables(legacy_database_name)}
+    if actual_tables != expected_tables:
+        return False
+    storage_path = metadata.get_database_storage_path(legacy_database_name)
+    if not storage_path:
+        return False
+    storage = Path(storage_path)
+    return all(
+        (storage / f"{table}.tt").is_file()
+        and (storage / f"{table}.tt").stat().st_size > 0
+        for table in expected_tables
+    )
 
 
 def _discover_tpch_tables(connection) -> list[tuple[str, str]]:
@@ -118,6 +171,7 @@ class LegacyTpchPreparation:
     table_csv_paths: dict[str, str]
     table_ddls: dict[str, str]
     storage_path: str
+    source_sha256: str = ""
 
 
 class TpchLegacyPythonExecutor:
@@ -129,7 +183,7 @@ class TpchLegacyPythonExecutor:
         canonical_database_path: str | os.PathLike[str],
         device: str,
         rebuild: bool,
-        legacy_database_name: str = tpch_config.database_name,
+        legacy_database_name: str | None = None,
         max_cpu_cores: int = MAX_CPU_CORES,
     ):
         self.device = device
@@ -145,12 +199,18 @@ class TpchLegacyPythonExecutor:
         self.schema_context = _build_tpch_cpu_schema_context(self.table_buffer)
         self.planner_session = tpch_main._new_planner_session(self.schema_context)
         self.planner_session.con.execute(f"SET threads={max_cpu_cores}")
+        self.planner_session.con.execute("SET memory_limit='6GB'")
         self._closed = False
 
-    def execute(self, qid: int, sql: str) -> tuple[list[str], tuple[tuple[object, ...], ...], dict[str, object]]:
+    def measure(
+        self, qid: int, sql: str
+    ) -> tuple[float, list[str], tuple[tuple[object, ...], ...], dict[str, object]]:
         if self._closed:
             raise RuntimeError("legacy tpch executor is already closed")
         with contextlib.redirect_stdout(sys.stderr):
+            if str(self.device).startswith("cuda:"):
+                torch.cuda.synchronize(self.device)
+            started = time.perf_counter()
             residency = tpch_main._prepare_query_residency(
                 qid,
                 self.table_buffer,
@@ -163,7 +223,10 @@ class TpchLegacyPythonExecutor:
             try:
                 result_table = tpch_main.execute_tqex_plan(cloned_context, residency.plan)
                 column_names, rows = _materialize_result_rows(result_table)
-                return column_names, rows, {
+                if str(self.device).startswith("cuda:"):
+                    torch.cuda.synchronize(self.device)
+                elapsed = time.perf_counter() - started
+                status = {
                     "timing_scope": TIMING_SCOPE,
                     "selected_engine": "tqex",
                     "support_code": "SUPPORTED",
@@ -174,6 +237,21 @@ class TpchLegacyPythonExecutor:
                 tpch_main._release_query_context(cloned_context)
                 with contextlib.suppress(Exception):
                     tpch_main._release_query_context(residency.context)
+        return elapsed, column_names, rows, status
+
+    def execute(self, qid: int, sql: str) -> tuple[list[str], tuple[tuple[object, ...], ...], dict[str, object]]:
+        _, column_names, rows, status = self.measure(qid, sql)
+        return column_names, rows, status
+
+    def duckdb_threads(self) -> int:
+        return int(self.planner_session.con.execute("SELECT current_setting('threads')").fetchone()[0])
+
+    def duckdb_memory_limit(self) -> str:
+        return str(
+            self.planner_session.con.execute(
+                "SELECT current_setting('memory_limit')"
+            ).fetchone()[0]
+        )
 
     def close(self) -> None:
         if self._closed:
@@ -186,7 +264,7 @@ class TpchLegacyPythonExecutor:
 def prepare_legacy_tpch(
     canonical_database_path: str | os.PathLike[str],
     *,
-    legacy_database_name: str = tpch_config.database_name,
+    legacy_database_name: str | None = None,
     rebuild: bool = False,
     force: bool = False,
     max_cpu_cores: int = MAX_CPU_CORES,
@@ -199,11 +277,21 @@ def prepare_legacy_tpch(
         raise ValueError(f"max_cpu_cores must be <= {MAX_CPU_CORES}")
 
     source_database = _resolve_canonical_database_path(canonical_database_path)
+    source_sha256 = _canonical_database_sha256(source_database)
     metadata = MetadataManager()
+    if legacy_database_name is None:
+        legacy_database_name = _source_bound_legacy_database_name(
+            source_database, source_sha256
+        )
     legacy_database_name = str(legacy_database_name).upper()
 
     if metadata.exists_database(legacy_database_name):
         if not (rebuild or force):
+            if not _legacy_cache_is_complete(metadata, legacy_database_name):
+                raise RuntimeError(
+                    "legacy TPC-H cache is incomplete; rerun with --rebuild: "
+                    f"{legacy_database_name}"
+                )
             tables = tuple(metadata.list_tables(legacy_database_name))
             storage_path = metadata.get_database_storage_path(legacy_database_name) or ""
             return LegacyTpchPreparation(
@@ -213,6 +301,7 @@ def prepare_legacy_tpch(
                 table_csv_paths={},
                 table_ddls={},
                 storage_path=storage_path,
+                source_sha256=source_sha256,
             )
         metadata.drop_database(legacy_database_name, force=True)
 
@@ -270,6 +359,7 @@ def prepare_legacy_tpch(
             table_csv_paths={},
             table_ddls=table_ddls,
             storage_path=storage_path,
+            source_sha256=source_sha256,
         )
 
 
@@ -278,8 +368,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--canonical-database", required=True, help="Canonical DuckDB TPCH database")
     parser.add_argument(
         "--legacy-database-name",
-        default=tpch_config.database_name,
-        help="Legacy TQEX database name to populate",
+        default=None,
+        help=(
+            "Legacy TQEX database name to populate. By default an ignored cache "
+            "name is derived from the canonical database snapshot."
+        ),
     )
     parser.add_argument("--rebuild", action="store_true", help="Rebuild the legacy database if present")
     parser.add_argument("--force", action="store_true", help="Drop any existing legacy database before loading")

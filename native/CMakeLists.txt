@@ -33,6 +33,9 @@ add_library(tqex_libtorch SHARED
     src/tqex_aggregate_c_api.cpp)
 target_include_directories(tqex_libtorch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tqex_libtorch PRIVATE "${TORCH_LIBRARIES}")
+if(TORCH_CUDA_LIBRARIES)
+    target_compile_definitions(tqex_libtorch PRIVATE TQEX_HAS_CUDA_GRAPH=1)
+endif()
 set_target_properties(tqex_libtorch PROPERTIES
     CXX_STANDARD ${TQEX_CXX_STANDARD}
     CXX_STANDARD_REQUIRED ON

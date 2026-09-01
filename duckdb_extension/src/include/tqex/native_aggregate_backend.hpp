@@ -38,6 +38,27 @@ class NativeStringDistinctProgram;
 class NativeStringCaseProgram;
 class NativeStringTransformProgram;
 class NativePersistentHashJoinProgram;
+class NativeRowTopNProgram;
+
+struct NativeRowTopNOutputColumn {
+    int32_t scalar_type = 0;
+    vector<int64_t> numeric_values;
+    vector<int64_t> offsets {0};
+    vector<uint8_t> bytes;
+    vector<uint8_t> validity;
+};
+
+class NativeRowTopNProgram {
+public:
+    NativeRowTopNProgram(void (*destroy_p)(tqex_row_topn_state *),
+                         tqex_row_topn_state *state_p,
+                         vector<tqex_row_topn_column_spec> payloads_p);
+    ~NativeRowTopNProgram();
+
+    void (*destroy)(tqex_row_topn_state *);
+    tqex_row_topn_state *state;
+    vector<tqex_row_topn_column_spec> payloads;
+};
 
 struct NativeAggregateBackendRequirements {
     bool standard_aggregate = false;
@@ -410,11 +431,16 @@ public:
     tqex_batch_state *CreateBatch(idx_t row_count) const;
     int32_t AddBatchColumn(tqex_batch_state *batch, const void *data, int32_t scalar_type,
                            const uint8_t *validity) const;
+    int32_t AppendBatchScalar(tqex_batch_state *batch,
+                              const tqex_batch_scalar_value &value) const;
     shared_ptr<NativeGroupKeyProgram> CreateGroupKey(int32_t scalar_type) const;
     shared_ptr<NativeGroupKeyProgram> CreateGroupKeyBounded(
         int32_t scalar_type, int64_t max_groups, int64_t max_string_bytes,
         int64_t max_live_payload_bytes) const;
     int32_t EncodeGroupKeyBatch(const NativeGroupKeyProgram &program, tqex_batch_state *batch,
+                                int32_t key_slot) const;
+    int32_t LookupGroupKeyBatch(const NativeGroupKeyProgram &program,
+                                tqex_batch_state *batch,
                                 int32_t key_slot) const;
     int64_t ActiveGroupCount(const NativeGroupKeyProgram &program) const;
     int64_t NullGroupId(const NativeGroupKeyProgram &program) const;
@@ -472,6 +498,15 @@ public:
     void UpdateGroupedFromBatch(NativeGroupedAggregateProgram &program,
                                 int32_t input_index, const tqex_batch_state *batch,
                                 int32_t group_id_slot, int32_t data_slot) const;
+    int32_t GatherGroupedFromBatch(
+        const NativeGroupedAggregateProgram &program,
+        int32_t aggregate_index, tqex_batch_state *batch,
+        int32_t group_id_slot) const;
+    int32_t GatherGroupedSumGreaterThanFromBatch(
+        const NativeGroupedAggregateProgram &program,
+        int32_t aggregate_index, uint64_t constant_lower,
+        int64_t constant_upper, tqex_batch_state *batch,
+        int32_t group_id_slot) const;
     vector<tqex_grouped_aggregate_result> FinalizeGrouped(
         const NativeGroupedAggregateProgram &program, idx_t result_count) const;
     vector<int64_t> SelectGroupedTopN(const NativeGroupedAggregateProgram &program,
@@ -548,6 +583,15 @@ public:
     vector<int64_t> SortRowIndicesBatch(const tqex_batch_state *batch,
                                        const vector<tqex_sort_batch_key_spec> &keys,
                                        int64_t limit, int64_t offset) const;
+    shared_ptr<NativeRowTopNProgram> CreateRowTopN(
+        const vector<tqex_sort_batch_key_spec> &keys,
+        const vector<tqex_row_topn_column_spec> &payloads,
+        int64_t limit, int64_t offset, int64_t max_input_rows,
+        int64_t max_live_payload_bytes) const;
+    void UpdateRowTopN(const NativeRowTopNProgram &program,
+                       const tqex_batch_state *batch) const;
+    vector<NativeRowTopNOutputColumn> FinalizeRowTopN(
+        const NativeRowTopNProgram &program, int64_t &row_count) const;
     vector<int64_t> ExportBatchSelection(const tqex_batch_state *batch) const;
     void ResetBatchSelection(tqex_batch_state *batch) const;
     void IntersectBatchSelectionBool(tqex_batch_state *batch, int32_t bool_slot) const;
@@ -581,6 +625,8 @@ public:
     int32_t ApplyStringFilterAppendBool(const NativeStringProgram &program,
                                         tqex_batch_state *batch, int32_t column_slot) const;
     shared_ptr<NativeStringTransformProgram> CreateStringTransform(int32_t kind) const;
+    shared_ptr<NativeStringTransformProgram> CreateStringTransform(
+        const tqex_string_transform_spec &spec) const;
     int32_t EvaluateStringTransformBatch(
         const NativeStringTransformProgram &program, tqex_batch_state *batch,
         int32_t input_slot) const;
@@ -691,6 +737,12 @@ private:
     using GroupedUpdateBatchFunction = int32_t (*)(tqex_grouped_aggregate_state *, int32_t,
                                                   const tqex_batch_state *, int32_t, int32_t,
                                                   char *, size_t);
+    using GroupedGatherBatchFunction = int32_t (*)(
+        const tqex_grouped_aggregate_state *, int32_t, tqex_batch_state *,
+        int32_t, int32_t *, char *, size_t);
+    using GroupedGatherSumGreaterThanBatchFunction = int32_t (*)(
+        const tqex_grouped_aggregate_state *, int32_t, uint64_t, int64_t,
+        tqex_batch_state *, int32_t, int32_t *, char *, size_t);
     using GroupedFinalizeFunction = int32_t (*)(tqex_grouped_aggregate_state *, tqex_grouped_aggregate_result *,
                                                 int64_t, char *, size_t);
     using GroupedSelectTopNFunction = int32_t (*)(
@@ -734,6 +786,9 @@ private:
         tqex_group_key_state **, char *, size_t);
     using GroupKeyEncodeBatchFunction = int32_t (*)(tqex_group_key_state *, tqex_batch_state *,
                                                     int32_t, int32_t *, char *, size_t);
+    using GroupKeyLookupBatchFunction = int32_t (*)(
+        const tqex_group_key_state *, tqex_batch_state *, int32_t, int32_t *,
+        char *, size_t);
     using GroupKeyActiveGroupCountFunction = int64_t (*)(const tqex_group_key_state *);
     using GroupKeyNullGroupIdFunction = int64_t (*)(const tqex_group_key_state *);
     using GroupKeyPayloadBytesFunction = int64_t (*)(const tqex_group_key_state *);
@@ -804,6 +859,9 @@ private:
     using BatchCreateFunction = int32_t (*)(int64_t, int32_t, tqex_batch_state **, char *, size_t);
     using BatchAddColumnFunction = int32_t (*)(tqex_batch_state *, const void *, int32_t,
                                                const uint8_t *, int32_t *, char *, size_t);
+    using BatchAppendScalarFunction = int32_t (*)(tqex_batch_state *,
+                                                  const tqex_batch_scalar_value *,
+                                                  int32_t *, char *, size_t);
     using BatchDestroyFunction = void (*)(tqex_batch_state *);
     using BatchRowCountFunction = int64_t (*)(const tqex_batch_state *);
     using BatchColumnCountFunction = int32_t (*)(const tqex_batch_state *);
@@ -928,6 +986,7 @@ private:
                            UpdateBatchFunction update_batch_p, FinalizeFunction finalize_p,
                            DestroyFunction destroy_p, BatchCreateFunction batch_create_p,
                            BatchAddColumnFunction batch_add_column_p,
+                           BatchAppendScalarFunction batch_append_scalar_p,
                            BatchAddStringColumnFunction batch_add_string_column_p,
                            BatchDestroyFunction batch_destroy_p, BatchRowCountFunction batch_row_count_p,
                            BatchColumnCountFunction batch_column_count_p,
@@ -944,6 +1003,9 @@ private:
                            GroupedCountFunction grouped_max_group_count_p,
                            GroupedUpdateFunction grouped_update_p,
                            GroupedUpdateBatchFunction grouped_update_batch_p,
+                           GroupedGatherBatchFunction grouped_gather_batch_p,
+                           GroupedGatherSumGreaterThanBatchFunction
+                               grouped_gather_sum_greater_than_batch_p,
                            GroupedFinalizeFunction grouped_finalize_p,
                            GroupedSelectTopNFunction grouped_select_topn_p,
                            GroupedSelectFilteredTopNFunction grouped_select_filtered_topn_p,
@@ -964,6 +1026,7 @@ private:
                            GroupKeyCreateFunction group_key_create_p,
                            GroupKeyCreateBoundedFunction group_key_create_bounded_p,
                            GroupKeyEncodeBatchFunction group_key_encode_batch_p,
+                           GroupKeyLookupBatchFunction group_key_lookup_batch_p,
                            GroupKeyActiveGroupCountFunction group_key_active_group_count_p,
                            GroupKeyNullGroupIdFunction group_key_null_group_id_p,
                            GroupKeyPayloadBytesFunction group_key_current_payload_bytes_p,
@@ -1070,6 +1133,7 @@ private:
     DestroyFunction destroy;
     BatchCreateFunction batch_create;
     BatchAddColumnFunction batch_add_column;
+    BatchAppendScalarFunction batch_append_scalar;
     BatchAddStringColumnFunction batch_add_string_column;
     BatchDestroyFunction batch_destroy;
     BatchRowCountFunction batch_row_count;
@@ -1086,6 +1150,9 @@ private:
     GroupedCountFunction grouped_max_group_count;
     GroupedUpdateFunction grouped_update;
     GroupedUpdateBatchFunction grouped_update_batch;
+    GroupedGatherBatchFunction grouped_gather_batch;
+    GroupedGatherSumGreaterThanBatchFunction
+        grouped_gather_sum_greater_than_batch;
     GroupedFinalizeFunction grouped_finalize;
     GroupedSelectTopNFunction grouped_select_topn;
     GroupedSelectFilteredTopNFunction grouped_select_filtered_topn;
@@ -1104,6 +1171,7 @@ private:
     GroupKeyCreateFunction group_key_create;
     GroupKeyCreateBoundedFunction group_key_create_bounded;
     GroupKeyEncodeBatchFunction group_key_encode_batch;
+    GroupKeyLookupBatchFunction group_key_lookup_batch;
     GroupKeyActiveGroupCountFunction group_key_active_group_count;
     GroupKeyNullGroupIdFunction group_key_null_group_id;
     GroupKeyPayloadBytesFunction group_key_current_payload_bytes;

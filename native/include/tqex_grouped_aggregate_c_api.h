@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_GROUPED_AGGREGATE_C_API_VERSION 6u
+#define TQEX_GROUPED_AGGREGATE_C_API_VERSION 8u
 #define TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_grouped_aggregate_scalar_type {
@@ -127,6 +127,29 @@ TQEX_GROUPED_AGGREGATE_C_API int32_t tqex_grouped_aggregate_state_update(
 TQEX_GROUPED_AGGREGATE_C_API int32_t tqex_grouped_aggregate_state_update_batch(
     tqex_grouped_aggregate_state *state, int32_t input_index, const tqex_batch_state *batch,
     int32_t group_id_slot, int32_t data_slot, char *error, size_t error_capacity);
+
+// Gathers one resident MIN(INT64) or AVG(INT64) result by a batch group-id
+// column and appends it to that batch. MIN produces INT64; AVG produces
+// FLOAT64. NULL/absent/out-of-range group ids, rows outside selection, and
+// groups without values produce NULL. Integer AVG fails closed when its exact
+// sum is outside the signed 2^53 range required for CPU/CUDA parity.
+TQEX_GROUPED_AGGREGATE_C_API int32_t
+tqex_grouped_aggregate_state_gather_batch(
+    const tqex_grouped_aggregate_state *state, int32_t aggregate_index,
+    tqex_batch_state *batch, int32_t group_id_slot, int32_t *output_slot,
+    char *error, size_t error_capacity);
+
+// Gathers the SQL predicate integer SUM(group) > constant as a resident BOOL
+// column without changing batch selection. The constant is a signed two's-
+// complement INT128 split into low unsigned and high signed 64-bit words.
+// Invalid/out-of-range group ids, groups with no SUM input, and rows outside
+// the current selection produce NULL (and therefore filter as false in WHERE).
+TQEX_GROUPED_AGGREGATE_C_API int32_t
+tqex_grouped_aggregate_state_gather_sum_greater_than_batch(
+    const tqex_grouped_aggregate_state *state, int32_t aggregate_index,
+    uint64_t constant_lower, int64_t constant_upper,
+    tqex_batch_state *batch, int32_t group_id_slot, int32_t *output_slot,
+    char *error, size_t error_capacity);
 TQEX_GROUPED_AGGREGATE_C_API int32_t tqex_grouped_aggregate_state_finalize(
     tqex_grouped_aggregate_state *state, tqex_grouped_aggregate_result *results,
     int64_t result_count, char *error, size_t error_capacity);
