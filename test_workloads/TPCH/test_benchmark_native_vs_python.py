@@ -75,6 +75,21 @@ class _FakeExecutor:
 
 
 class BenchmarkNativeVsPythonTests(unittest.TestCase):
+    def test_runner_status_preserves_any_timed_resident_cache_miss(self):
+        merged = benchmark._merge_runner_status(
+            {
+                "joined_result_cache_bytes": 4096,
+                "joined_result_cache_hit": False,
+            },
+            {
+                "joined_result_cache_bytes": 4096,
+                "joined_result_cache_hit": True,
+            },
+        )
+
+        self.assertEqual(merged["joined_result_cache_bytes"], 4096)
+        self.assertFalse(merged["joined_result_cache_hit"])
+
     def test_duckdb_memory_limit_parser_accepts_decimal_and_binary_units(self):
         self.assertEqual(benchmark._memory_limit_bytes("6GB"), 6_000_000_000)
         self.assertEqual(
@@ -668,7 +683,7 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertEqual(report.database_access, "read_only")
         self.assertEqual(report.residency_policy, "warm_read_only_query_residency")
         self.assertEqual(report.timing_scope, benchmark.TIMING_SCOPE)
-        self.assertEqual(report.schema_version, 3)
+        self.assertEqual(report.schema_version, 4)
         self.assertEqual(report.legacy_baseline, "master-era-python-tqex-adapter")
         self.assertTrue(report.duckdb_baseline.startswith("duckdb-"))
         self.assertEqual(report.legacy_database_name, "")

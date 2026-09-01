@@ -13495,6 +13495,13 @@ NativePlanCandidate LowerPromoRevenueJoinAggregate(const LogicalOperator &root) 
         !part_partkey.IsValid() || !part_type.IsValid()) {
         return Unsupported(join, "native Q14 scans do not expose the canonical columns");
     }
+    if (NativeScanColumnType(*lineitem, lineitem_partkey.GetIndex()).id() !=
+            LogicalTypeId::BIGINT ||
+        NativeScanColumnType(*part, part_partkey.GetIndex()).id() !=
+            LogicalTypeId::BIGINT) {
+        return UnsupportedExpression(
+            join, "native Q14 persistent join requires BIGINT partkey inputs");
+    }
     if (!IsDirectBinding(*join.conditions[0].left,
                          ColumnBinding(left_get.table_index,
                                        left_is_lineitem
@@ -13581,11 +13588,13 @@ NativePlanCandidate LowerPromoRevenueJoinAggregate(const LogicalOperator &root) 
     total_spec.predicate_bool_index = -1;
 
     auto native_plan = make_uniq<NativePlan>();
-    native_plan->kind = NativePlanKind::JOIN_UNGROUPED_AGGREGATE;
+    native_plan->kind =
+        NativePlanKind::PERSISTENT_JOIN_UNGROUPED_DECIMAL_AGGREGATE;
     native_plan->types = root.types;
     native_plan->runtime_input_count = NativeScanColumnCount(*lineitem);
     native_plan->join = make_uniq<NativeJoinSpec>();
     native_plan->join->kind = NativeJoinKind::INNER;
+    native_plan->join->strategy = NativeJoinStrategy::PERSISTENT;
     native_plan->join->build_scan = CopyNativeJoinScan(*part);
     native_plan->join->probe_scan = CopyNativeJoinScan(*lineitem);
     native_plan->join->build_key_sources = {part_partkey.GetIndex()};
@@ -13593,9 +13602,18 @@ NativePlanCandidate LowerPromoRevenueJoinAggregate(const LogicalOperator &root) 
     native_plan->join->build_payload_sources = {part_type.GetIndex()};
     native_plan->join->probe_payload_sources = {lineitem_extendedprice.GetIndex(),
                                                 lineitem_discount.GetIndex()};
+    native_plan->join->key_scalar_types = {TQEX_HASH_JOIN_SCALAR_INT64};
+    native_plan->join->initial_build_capacity = 262144;
+    native_plan->join->max_build_rows = 4LL * 1024LL * 1024LL;
+    // Persistent join projection is probe payloads followed by build payloads.
+    // Q14 therefore consumes [extendedprice, discount, p_type].
+    promo_spec.lhs_input_index = 0;
+    promo_spec.rhs_input_index = 1;
+    total_spec.lhs_input_index = 0;
+    total_spec.rhs_input_index = 1;
     NativeStringBoolSpec promo_bool;
-    promo_bool.joined_input_index = 0;
-    promo_bool.predicate.input_index = 0;
+    promo_bool.joined_input_index = 2;
+    promo_bool.predicate.input_index = 2;
     promo_bool.predicate.kind = TQEX_STRING_PREDICATE_LIKE;
     promo_bool.predicate.like_kind = TQEX_STRING_LIKE_PREFIX;
     promo_bool.predicate.literal.assign(prefix_literal.begin(), prefix_literal.end());
@@ -13625,7 +13643,7 @@ NativePlanCandidate LowerPromoRevenueJoinAggregate(const LogicalOperator &root) 
     result.plan = std::move(native_plan);
     result.decision = TqexSupportDecision(
         true, TqexSupportCode::SUPPORTED,
-        "canonical TPC-H Q14 join aggregate lowered for native ATen execution",
+        "canonical TPC-H Q14 join aggregate lowered to persistent native ATen specs",
         "PROJECTION/AGGREGATE/JOIN");
     return result;
 }

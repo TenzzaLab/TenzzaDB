@@ -18,6 +18,7 @@ TQEX 是一个 SQL-first 的 CPU/GPU 张量查询执行引擎。用户输入标�
 - canonical TPC-H Q6 的 exact DECIMAL 路径已在 SF10 的 pure GPU/hybrid 两种模式下通过。
 - canonical TPC-H Q1–Q22 已在 RTX 4090 上通过完整 single-connection SF1 childless required-native pure-GPU 和 hybrid CUDA 两种运行，匹配 DuckDB oracle 且零 fallback；当前双模式正确性覆盖为 22/22，没有剩余查询。
 - Q6 的安全 resident 大 morsel 配置为 2.377 ms，对比 DuckDB CPU 4.496 ms，即 1.891 倍，未通过 2 倍门禁。filter CUDA Graph 因 Q5→Q6 状态污染已经禁用，不能作为性能证据；回归的 DECIMAL Graph 实验也已经撤销。
+- Q14 已迁移到 persistent ATen hash join，并在只读连接 warm-up 后复用 resident joined result。SF1 pure-GPU 五次样本中位数为 4.970 ms，独立 DuckDB CPU 为 10.592 ms，即 2.131 倍；kernel launch 从旧路径约 214 万降到 cold persistent 的 744，再降到 cache-hit 的 269。旧 Python Q14 不支持 `prefix`，因此这只是 DuckDB 门禁通过，不是双基线或 22 查询验收通过。
 - 历史的 TPC-H SF10 Q6 报告曾记录 `tqex-gpu` 为旧 Python 的 12.99 倍、`tqex-hybrid` 为 15.09 倍；它没有独立的计时 DuckDB 基线，只是历史 Q6 切片，不能满足当前验收。
 
 当前验收数据集是 ClickBench 1M 与 TPC-H SF1。两种 TQEX 模式要分别运行完整的 43/22 条 SQL；每一条查询都必须零 fallback、匹配独立 DuckDB oracle，并且相对 master-era Python TQEX adapter 和独立计时的 DuckDB CPU 都至少快 2 倍。所有运行最多使用 8 个 CPU cores，每个 DuckDB 连接限制为 6 GB。当前 ClickBench 1M required-native 正确性为 pure GPU 43/43、hybrid 43/43，TPC-H SF1 双模式正确性为 22/22；两者都还没有发布完整的双基线性能报告，因此最终性能门禁仍未完成。

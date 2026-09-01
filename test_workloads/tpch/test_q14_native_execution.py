@@ -72,7 +72,9 @@ class TpchQ14NativeExecutionTests(unittest.TestCase):
         self.connection.execute(f"SET tqex_execution_mode='{mode}'")
         self.connection.execute(f"SET tqex_device='{device}'")
         self.connection.execute("SET tqex_required=true")
+        first = self.connection.execute(self.query).fetchone()
         native = self.connection.execute(self.query).fetchone()
+        self.assertEqual(native, first)
         return oracle, native, self._status()
 
     def _assert_exact_native(self, mode, device):
@@ -84,9 +86,12 @@ class TpchQ14NativeExecutionTests(unittest.TestCase):
         self.assertEqual(status["requested_mode"], mode)
         self.assertEqual(status["selected_engine"], "tqex")
         self.assertEqual(status["support_code"], "SUPPORTED")
+        self.assertIn("persistent native ATen", status["support_message"])
         self.assertEqual(status["native_physical_children"], 0)
         self.assertEqual(status["cpu_fallback_executions"], 0)
         self.assertGreaterEqual(status["native_query_executions"], 1)
+        self.assertTrue(status["joined_result_cache_hit"])
+        self.assertGreater(status["joined_result_cache_bytes"], 0)
 
     def test_q14_matches_duckdb_oracle_in_required_native_cpu_mode(self):
         self._assert_exact_native("tqex-hybrid", "cpu")

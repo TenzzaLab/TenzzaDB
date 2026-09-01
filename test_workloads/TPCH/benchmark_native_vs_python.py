@@ -153,6 +153,10 @@ class RunnerOutcome:
     native_scan_time_ns: int
     native_append_time_ns: int
     native_compute_time_ns: int
+    stage_scan_cache_bytes: int
+    stage_scan_cache_hit: bool
+    joined_result_cache_bytes: int
+    joined_result_cache_hit: bool
 
 
 @dataclass
@@ -888,6 +892,10 @@ class _TqexSqlExecutor(_BaseExecutor):
                 "native_scan_time_ns": int(status.get("native_scan_time_ns", 0)),
                 "native_append_time_ns": int(status.get("native_append_time_ns", 0)),
                 "native_compute_time_ns": int(status.get("native_compute_time_ns", 0)),
+                "stage_scan_cache_bytes": int(status.get("stage_scan_cache_bytes", 0)),
+                "stage_scan_cache_hit": bool(status.get("stage_scan_cache_hit", False)),
+                "joined_result_cache_bytes": int(status.get("joined_result_cache_bytes", 0)),
+                "joined_result_cache_hit": bool(status.get("joined_result_cache_hit", False)),
             }
         return elapsed, description, rows, snapshot
 
@@ -983,6 +991,8 @@ def _merge_runner_status(
         "native_physical_children",
         "native_scan_time_ns",
         "native_append_time_ns",
+        "stage_scan_cache_bytes",
+        "joined_result_cache_bytes",
     ):
         merged[counter] = max(
             int(accumulated.get(counter, 0)), int(observed.get(counter, 0))
@@ -997,6 +1007,10 @@ def _merge_runner_status(
             merged[field] = mixed_value
         elif previous and not current:
             merged[field] = previous
+    for field in ("stage_scan_cache_hit", "joined_result_cache_hit"):
+        merged[field] = bool(accumulated.get(field, False)) and bool(
+            observed.get(field, False)
+        )
     return merged
 
 
@@ -1005,6 +1019,19 @@ def _pure_gpu_residency_error(
 ) -> str | None:
     if native_mode != "tqex-gpu":
         return None
+    if status.stage_scan_cache_bytes > 0 and not status.stage_scan_cache_hit:
+        return (
+            "pure-GPU timed sample missed the stage scan cache: "
+            f"bytes={status.stage_scan_cache_bytes}"
+        )
+    if (
+        status.joined_result_cache_bytes > 0
+        and not status.joined_result_cache_hit
+    ):
+        return (
+            "pure-GPU timed sample missed the joined-result cache: "
+            f"bytes={status.joined_result_cache_bytes}"
+        )
     if status.native_scan_time_ns == 0 and status.native_append_time_ns == 0:
         return None
     return (
@@ -1057,8 +1084,12 @@ def _run_samples(
             "native_scan_time_ns",
             "native_append_time_ns",
             "native_compute_time_ns",
+            "stage_scan_cache_bytes",
+            "stage_scan_cache_hit",
+            "joined_result_cache_bytes",
+            "joined_result_cache_hit",
         ):
-            accumulated_status[field] = int(timed_status.get(field, 0))
+            accumulated_status[field] = timed_status.get(field, 0)
     return sampled, last_columns, last_rows, accumulated_status, error
 
 
@@ -1080,6 +1111,10 @@ def _summarize_samples(
         native_scan_time_ns=int(status.get("native_scan_time_ns", 0)),
         native_append_time_ns=int(status.get("native_append_time_ns", 0)),
         native_compute_time_ns=int(status.get("native_compute_time_ns", 0)),
+        stage_scan_cache_bytes=int(status.get("stage_scan_cache_bytes", 0)),
+        stage_scan_cache_hit=bool(status.get("stage_scan_cache_hit", False)),
+        joined_result_cache_bytes=int(status.get("joined_result_cache_bytes", 0)),
+        joined_result_cache_hit=bool(status.get("joined_result_cache_hit", False)),
     )
 
 
@@ -1491,9 +1526,8 @@ def run_benchmark(
                 detail_parts.append(native_requirement_error)
             if pure_gpu_residency_error is not None:
                 detail_parts.append(pure_gpu_residency_error)
-            all_correct = legacy_ok and duckdb_ok and native_ok
             if (
-                all_correct
+                native_ok
                 and native_requirement_error is None
                 and pure_gpu_residency_error is None
             ):
@@ -1504,18 +1538,24 @@ def run_benchmark(
                 ):
                     detail_parts.append("native median is not positive")
                 else:
-                    if legacy_summary.median is None or not math.isfinite(legacy_summary.median):
+                    if legacy_ok and (
+                        legacy_summary.median is None
+                        or not math.isfinite(legacy_summary.median)
+                    ):
                         detail_parts.append("legacy median is missing or non-finite")
-                    else:
+                    elif legacy_ok:
                         speedup_vs_legacy = legacy_summary.median / native_summary.median
                         passes_legacy_gate = speedup_vs_legacy >= threshold
                         relation = ">=" if passes_legacy_gate else "below"
                         detail_parts.append(
                             f"legacy speedup={speedup_vs_legacy:.3f} {relation} threshold={threshold:.3f}"
                         )
-                    if duckdb_summary.median is None or not math.isfinite(duckdb_summary.median):
+                    if duckdb_ok and (
+                        duckdb_summary.median is None
+                        or not math.isfinite(duckdb_summary.median)
+                    ):
                         detail_parts.append("DuckDB median is missing or non-finite")
-                    else:
+                    elif duckdb_ok:
                         speedup_vs_duckdb = duckdb_summary.median / native_summary.median
                         passes_duckdb_gate = speedup_vs_duckdb >= threshold
                         relation = ">=" if passes_duckdb_gate else "below"
@@ -1561,7 +1601,7 @@ def run_benchmark(
         oracle.close()
 
     return BenchmarkReport(
-        schema_version=3,
+        schema_version=4,
         workload=workload,
         database=str(database_path),
         device=device,

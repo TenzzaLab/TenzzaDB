@@ -37,6 +37,8 @@ struct TqexHookSnapshot {
     bool expression_fusion_selected = false;
     idx_t stage_scan_cache_bytes = 0;
     bool stage_scan_cache_hit = false;
+    idx_t joined_result_cache_bytes = 0;
+    bool joined_result_cache_hit = false;
 };
 
 struct TqexSemanticFilterSignature {
@@ -102,6 +104,7 @@ public:
                              idx_t compute_time_ns);
     void RecordFusionDecision(TqexFusionPolicy policy, bool selected);
     void RecordStageScanCache(bool hit, idx_t byte_size);
+    void RecordJoinedResultCache(bool hit, idx_t byte_size);
     void RecordSupportDecision(TqexExecutionMode requested_mode, string selected_engine,
                                const TqexSupportDecision &decision, idx_t native_physical_children);
     TqexOptimizerEpoch BeginOptimizerPlanning();

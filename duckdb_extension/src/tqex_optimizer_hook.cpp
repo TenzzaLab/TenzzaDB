@@ -1187,6 +1187,8 @@ unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctio
         LogicalType::BOOLEAN,
         LogicalType::UBIGINT,
         LogicalType::BOOLEAN,
+        LogicalType::UBIGINT,
+        LogicalType::BOOLEAN,
     };
     names = {
         "captured_plans",
@@ -1214,6 +1216,8 @@ unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctio
         "expression_fusion_selected",
         "stage_scan_cache_bytes",
         "stage_scan_cache_hit",
+        "joined_result_cache_bytes",
+        "joined_result_cache_hit",
     };
     auto state = GetOrCreateTqexState(context);
     state->MarkHookOptIn();
@@ -1257,6 +1261,8 @@ void TqexHookStatusFunction(ClientContext &context, TableFunctionInput &input, D
     output.SetValue(22, 0, Value::BOOLEAN(snapshot.expression_fusion_selected));
     output.SetValue(23, 0, Value::UBIGINT(snapshot.stage_scan_cache_bytes));
     output.SetValue(24, 0, Value::BOOLEAN(snapshot.stage_scan_cache_hit));
+    output.SetValue(25, 0, Value::UBIGINT(snapshot.joined_result_cache_bytes));
+    output.SetValue(26, 0, Value::BOOLEAN(snapshot.joined_result_cache_hit));
     data.finished = true;
 }
 
@@ -1490,6 +1496,9 @@ void TqexClientContextState::RecordNativeQueryExecution() {
     state.native_append_time_ns = 0;
     state.native_compute_time_ns = 0;
     state.stage_scan_cache_hit = false;
+    state.stage_scan_cache_bytes = 0;
+    state.joined_result_cache_hit = false;
+    state.joined_result_cache_bytes = 0;
 }
 
 void TqexClientContextState::RecordNativeProfile(idx_t scan_time_ns,
@@ -1512,6 +1521,13 @@ void TqexClientContextState::RecordStageScanCache(bool hit,
     lock_guard<mutex> guard(state_lock);
     state.stage_scan_cache_hit = hit;
     state.stage_scan_cache_bytes = byte_size;
+}
+
+void TqexClientContextState::RecordJoinedResultCache(bool hit,
+                                                     idx_t byte_size) {
+    lock_guard<mutex> guard(state_lock);
+    state.joined_result_cache_hit = hit;
+    state.joined_result_cache_bytes = byte_size;
 }
 
 void TqexClientContextState::RecordSupportDecision(TqexExecutionMode requested_mode_p,

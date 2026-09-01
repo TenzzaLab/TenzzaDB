@@ -13,12 +13,13 @@ This repository keeps benchmark numbers in dated reports rather than in the READ
 - `docs/benchmarks/tpch-sf001-foundation.json` records the 22-query DuckDB baseline and initial required-native support burn-down.
 - `docs/benchmarks/tpch-q6-sf10-native-support.json` records a historical exact DECIMAL Q6 correctness slice in both TQEX modes at SF10.
 - `docs/benchmarks/tpch-q14-sf1-native-support.json` records the first canonical native join-aggregate slice: exact Q14 correctness in CPU, pure-GPU, and hybrid development runs at SF1.
+- `docs/benchmarks/2026-09-02-tpch-q14-resident-performance.json` records the current focused Q14 SF1 resident pure-GPU result and Nsight launch-count reduction. It clears 2x versus DuckDB but remains non-accepting because the master-era Python adapter cannot execute Q14.
 - `docs/benchmarks/2026-09-01-tpch-sf1-dual-mode-native-support.json` is the current SF1 dual-mode correctness matrix: Q1–Q22 pass childless required-native pure-GPU and hybrid CUDA execution with zero fallback on an RTX 4090. The checkpoint includes one full single-connection all-22 run per mode; no correctness queries remain.
 - `docs/benchmarks/tpch-q12-sf1-native-support.json` records the first validated typed stage-graph slice: exact childless CPU, pure-GPU, and hybrid correctness at SF1.
 - `docs/benchmarks/tpch-q4-sf1-native-support.json` records the first build-output SEMI/EXISTS stage-graph slice: exact childless CPU, pure-GPU, and hybrid correctness at SF1 with bounded matched-build state/windows.
 - `docs/benchmarks/tpch-sf001-native-vs-python-smoke.json` records a historical development smoke of the canonical legacy-Python adapter and native comparison. It is below SF1 and has no timed DuckDB baseline.
 - `docs/benchmarks/tpch-sf10-q6-native-vs-python.json` consolidates the historical focused SF10 Q6 result: 12.99x in pure-GPU mode and 15.09x in hybrid mode versus legacy Python. The per-mode raw reports are `tpch-sf10-q6-native-vs-python-gpu.json` and `tpch-sf10-q6-native-vs-python-hybrid.json`; none is current 22-query acceptance evidence.
-- `test_workloads/TPCH/benchmark_native_vs_python.py` is the current schema-v3 gate. Acceptance mode requires all 43 ClickBench queries at 1M or all 22 TPC-H queries at SF1, with at most 8 CPU cores. It times native TQEX, the master-era Python TQEX adapter, and DuckDB CPU independently; schema v3 adds source-bound legacy-cache identity, all-sample ownership aggregation, explicit CUDA synchronization, and four-connection resource observations.
+- `test_workloads/TPCH/benchmark_native_vs_python.py` is the current schema-v4 gate. Acceptance mode requires all 43 ClickBench queries at 1M or all 22 TPC-H queries at SF1, with at most 8 CPU cores. It times native TQEX, the master-era Python TQEX adapter, and DuckDB CPU independently. Schema v4 retains the source-bound cache identity, all-sample ownership aggregation, CUDA synchronization, and four-connection resource observations from v3; it adds stage/joined resident-cache provenance and reports each available baseline speedup independently when another baseline is unsupported.
 
 ## What is measured
 
@@ -32,7 +33,9 @@ Native support/status snapshots are also collected outside the timed SQL region,
 so validation instrumentation is not charged to only one runner.
 Pure-GPU measurements use an already-resident-data contract: untimed warm-ups
 may populate the GPU cache, but every timed sample must report zero native scan
-and append time or the query fails as a residency miss. CUDA is synchronized
+and append time or the query fails as a residency miss. When a stage-scan or
+joined-result cache reports nonzero resident bytes, every timed sample must
+also report a hit for that cache. CUDA is synchronized
 immediately before and after each native and legacy-GPU timed region. DuckDB is
 measured with its CPU buffer state warmed under the same warm-up count.
 

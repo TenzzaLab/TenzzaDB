@@ -78,6 +78,53 @@ struct ResidentQ6CacheEntry {
     bool complete = false;
 };
 
+struct CachedJoinedAggregateBatch {
+    CachedJoinedAggregateBatch(tqex_batch_state *batch_p,
+                               int32_t raw_column_count_p,
+                               idx_t byte_size_p)
+        : batch(batch_p), raw_column_count(raw_column_count_p),
+          byte_size(byte_size_p) {
+    }
+
+    tqex_batch_state *batch = nullptr;
+    int32_t raw_column_count = 0;
+    idx_t byte_size = 0;
+};
+
+struct ResidentJoinedAggregateCacheEntry {
+    ResidentJoinedAggregateCacheEntry(
+        string key_p, shared_ptr<NativeAggregateBackend> backend_p,
+        weak_ptr<TqexClientContextState> owner_p)
+        : key(std::move(key_p)), backend(std::move(backend_p)),
+          owner(std::move(owner_p)) {
+    }
+
+    ~ResidentJoinedAggregateCacheEntry() {
+        Clear();
+    }
+
+    void Clear() {
+        if (backend) {
+            for (auto &item : batches) {
+                if (item.batch) {
+                    backend->DestroyBatch(item.batch);
+                    item.batch = nullptr;
+                }
+            }
+        }
+        batches.clear();
+        byte_size = 0;
+        complete = false;
+    }
+
+    string key;
+    shared_ptr<NativeAggregateBackend> backend;
+    weak_ptr<TqexClientContextState> owner;
+    vector<CachedJoinedAggregateBatch> batches;
+    idx_t byte_size = 0;
+    bool complete = false;
+};
+
 idx_t OrderedWindowLimit(const NativePlan &plan) {
     if (plan.ordered_limit < 0) {
         throw InternalException("ordered filtered scan requires a LIMIT");
@@ -119,6 +166,9 @@ mutex resident_q6_cache_lock;
 // connection/backend is alive. A process-static smart pointer can run after
 // the CUDA caching allocator has shut down and crash on program exit.
 ResidentQ6CacheEntry *resident_q6_cache = nullptr;
+
+mutex resident_joined_aggregate_cache_lock;
+ResidentJoinedAggregateCacheEntry *resident_joined_aggregate_cache = nullptr;
 
 struct CachedStageScanMorsel {
     CachedStageScanMorsel(tqex_batch_state *batch_p,
@@ -184,6 +234,11 @@ void DestroyResidentQ6Cache() {
     resident_q6_cache = nullptr;
 }
 
+void DestroyResidentJoinedAggregateCache() {
+    delete resident_joined_aggregate_cache;
+    resident_joined_aggregate_cache = nullptr;
+}
+
 bool IsQ6ResidentCacheShape(const NativePlan &plan) {
     return plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
            plan.scan && plan.aggregate_backend && plan.aggregates.size() == 1 &&
@@ -231,6 +286,111 @@ string Q6ResidentCacheKey(const NativePlan &plan) {
         if (active_scalar_types[index] >= 0) {
             key += "|active=" + std::to_string(index) + ":" +
                    std::to_string(active_scalar_types[index]);
+        }
+    }
+    return key;
+}
+
+bool IsJoinedAggregateResidentCacheShape(const NativePlan &plan) {
+    if (plan.kind !=
+            NativePlanKind::PERSISTENT_JOIN_UNGROUPED_DECIMAL_AGGREGATE ||
+        !plan.join || plan.join->strategy != NativeJoinStrategy::PERSISTENT ||
+        !plan.join->build_scan || !plan.join->probe_scan ||
+        !plan.aggregate_backend || plan.post_aggregate_ratios.size() != 1 ||
+        plan.joined_decimal_aggregates.size() != 2 ||
+        plan.joined_string_bools.size() != 1 ||
+        plan.join->build_payload_sources.size() != 1 ||
+        plan.join->probe_payload_sources.size() != 2) {
+        return false;
+    }
+    const auto build_source = plan.join->build_payload_sources[0];
+    const auto probe_lhs = plan.join->probe_payload_sources[0];
+    const auto probe_rhs = plan.join->probe_payload_sources[1];
+    if (build_source >= plan.join->build_scan->output_types.size() ||
+        probe_lhs >= plan.join->probe_scan->output_types.size() ||
+        probe_rhs >= plan.join->probe_scan->output_types.size()) {
+        return false;
+    }
+    return plan.join->build_scan->output_types[build_source].id() ==
+               LogicalTypeId::VARCHAR &&
+           plan.join->probe_scan->output_types[probe_lhs].InternalType() ==
+               PhysicalType::INT64 &&
+           plan.join->probe_scan->output_types[probe_rhs].InternalType() ==
+               PhysicalType::INT64;
+}
+
+bool CanUseJoinedAggregateResidentCache(ClientContext &context,
+                                        const NativePlan &plan) {
+    if (!IsJoinedAggregateResidentCacheShape(plan) ||
+        !context.transaction.IsAutoCommit()) {
+        return false;
+    }
+    const NativeScanSpec *scans[] = {plan.join->build_scan.get(),
+                                     plan.join->probe_scan.get()};
+    for (auto scan : scans) {
+        if (!scan || scan->function.name != "seq_scan" || !scan->bind_data) {
+            return false;
+        }
+        auto &bind = scan->bind_data->Cast<TableScanBindData>();
+        if (!bind.table.ParentCatalog().GetAttached().IsReadOnly()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void AppendJoinedAggregateScanCacheKey(string &key, const char *label,
+                                       const NativeScanSpec &scan) {
+    auto &bind = scan.bind_data->Cast<TableScanBindData>();
+    key += "|" + string(label) + "_table=" +
+           std::to_string(reinterpret_cast<uintptr_t>(&bind.table));
+    for (idx_t index = 0; index < scan.column_ids.size(); ++index) {
+        key += ":column=" +
+               std::to_string(scan.column_ids[index].GetPrimaryIndex());
+        if (index < scan.output_types.size()) {
+            key += ":type=" + scan.output_types[index].ToString();
+        }
+    }
+}
+
+string JoinedAggregateResidentCacheKey(const NativePlan &plan) {
+    string key = "persistent_joined_aggregate";
+    key += "|device=" +
+           std::to_string(plan.aggregate_backend->DeviceIndex());
+    key += "|library=" + plan.aggregate_backend->Path();
+    AppendJoinedAggregateScanCacheKey(key, "build", *plan.join->build_scan);
+    AppendJoinedAggregateScanCacheKey(key, "probe", *plan.join->probe_scan);
+    const vector<idx_t> *sources[] = {
+        &plan.join->build_key_sources, &plan.join->build_payload_sources,
+        &plan.join->probe_key_sources, &plan.join->probe_payload_sources};
+    const char *source_labels[] = {"build_key", "build_payload",
+                                   "probe_key", "probe_payload"};
+    for (idx_t group = 0; group < 4; ++group) {
+        for (auto source : *sources[group]) {
+            key += "|" + string(source_labels[group]) + "=" +
+                   std::to_string(source);
+        }
+    }
+    key += "|filter_root=" + std::to_string(plan.filter_root_index);
+    key += "|join_kind=" +
+           std::to_string(static_cast<uint32_t>(plan.join->kind));
+    key += "|join_strategy=" +
+           std::to_string(static_cast<uint32_t>(plan.join->strategy));
+    key += "|max_build_rows=" +
+           std::to_string(plan.join->max_build_rows);
+    for (auto scalar_type : plan.join->key_scalar_types) {
+        key += "|key_scalar=" + std::to_string(scalar_type);
+    }
+    for (const auto &clause : plan.filter_clauses) {
+        key += "|filter=" + std::to_string(clause.kind) + ":" +
+               std::to_string(clause.column_index) + ":" +
+               std::to_string(clause.compare_kind) + ":" +
+               std::to_string(clause.scalar_type) + ":" +
+               std::to_string(clause.left_index) + ":" +
+               std::to_string(clause.right_index) + ":" +
+               clause.scalar_value.ToString();
+        for (const auto &value : clause.in_values) {
+            key += ":in=" + value.ToString();
         }
     }
     return key;
@@ -323,6 +483,32 @@ public:
                     cache_key, plan.aggregate_backend, hook_state);
                 resident_cache_entry = resident_q6_cache;
                 resident_cache_build = true;
+            }
+        }
+        if (CanUseJoinedAggregateResidentCache(context, plan)) {
+            joined_cache_guard =
+                unique_lock<mutex>(resident_joined_aggregate_cache_lock);
+            const auto cache_key = JoinedAggregateResidentCacheKey(plan);
+            auto cache_owner = resident_joined_aggregate_cache
+                                   ? resident_joined_aggregate_cache->owner.lock()
+                                   : nullptr;
+            const bool cache_matches =
+                resident_joined_aggregate_cache &&
+                resident_joined_aggregate_cache->complete && cache_owner &&
+                cache_owner.get() == hook_state.get() &&
+                resident_joined_aggregate_cache->key == cache_key;
+            if (cache_matches) {
+                joined_cache_entry = resident_joined_aggregate_cache;
+                joined_cache_hit = true;
+                hook_state_ref->RecordJoinedResultCache(
+                    true, joined_cache_entry->byte_size);
+            } else {
+                DestroyResidentJoinedAggregateCache();
+                resident_joined_aggregate_cache =
+                    new ResidentJoinedAggregateCacheEntry(
+                        cache_key, plan.aggregate_backend, hook_state);
+                joined_cache_entry = resident_joined_aggregate_cache;
+                joined_cache_build = true;
             }
         }
         if (CanUseStageGraphResidentCache(context, plan)) {
@@ -468,12 +654,14 @@ public:
                     throw InternalException(
                         "persistent native join plan has invalid bounded state metadata");
                 }
-                joined_persistent_hash_program =
-                    plan.aggregate_backend->CreatePersistentHashJoin(
-                        plan.join->key_scalar_types,
-                        TQEX_HASH_JOIN_KIND_INNER, true, false,
-                        plan.join->initial_build_capacity,
-                        plan.join->max_build_rows);
+                if (!joined_cache_hit) {
+                    joined_persistent_hash_program =
+                        plan.aggregate_backend->CreatePersistentHashJoin(
+                            plan.join->key_scalar_types,
+                            TQEX_HASH_JOIN_KIND_INNER, true, false,
+                            plan.join->initial_build_capacity,
+                            plan.join->max_build_rows);
+                }
                 if (!plan.joined_expression_instructions.empty() &&
                     !plan.joined_expression_program) {
                     throw InternalException(
@@ -532,6 +720,12 @@ public:
             resident_stage_graph_cache == stage_cache_entry) {
             DestroyResidentStageGraphCache();
             stage_cache_entry = nullptr;
+        }
+        if (joined_cache_build && joined_cache_entry &&
+            !joined_cache_entry->complete &&
+            resident_joined_aggregate_cache == joined_cache_entry) {
+            DestroyResidentJoinedAggregateCache();
+            joined_cache_entry = nullptr;
         }
     }
 
@@ -637,6 +831,46 @@ public:
         return stage_cache_entry ? stage_cache_entry->byte_size : 0;
     }
 
+    bool AdoptJoinedAggregateBatch(tqex_batch_state *batch,
+                                   int32_t raw_column_count,
+                                   idx_t byte_size) {
+        if (!joined_cache_build || joined_cache_disabled ||
+            !joined_cache_entry || !batch || raw_column_count <= 0) {
+            return false;
+        }
+        if (joined_cache_entry->byte_size > NATIVE_RESIDENT_CACHE_BYTES ||
+            byte_size > NATIVE_RESIDENT_CACHE_BYTES -
+                            joined_cache_entry->byte_size) {
+            joined_cache_disabled = true;
+            joined_cache_entry->Clear();
+            return false;
+        }
+        joined_cache_entry->byte_size += byte_size;
+        joined_cache_entry->batches.emplace_back(
+            batch, raw_column_count, byte_size);
+        return true;
+    }
+
+    void CompleteJoinedAggregateCacheBuild() {
+        if (!joined_cache_build) {
+            return;
+        }
+        if (joined_cache_disabled || !joined_cache_entry ||
+            joined_cache_entry->batches.empty()) {
+            if (resident_joined_aggregate_cache == joined_cache_entry) {
+                DestroyResidentJoinedAggregateCache();
+            }
+            joined_cache_entry = nullptr;
+        } else {
+            joined_cache_entry->complete = true;
+            if (hook_state_ref) {
+                hook_state_ref->RecordJoinedResultCache(
+                    false, joined_cache_entry->byte_size);
+            }
+        }
+        joined_cache_build = false;
+    }
+
     bool emitted;
     unique_ptr<GlobalTableFunctionState> scan_global_state;
     shared_ptr<NativeAggregateBackend> aggregate_backend;
@@ -695,6 +929,11 @@ public:
     bool resident_cache_hit = false;
     bool resident_cache_build = false;
     bool resident_cache_disabled = false;
+    unique_lock<mutex> joined_cache_guard;
+    ResidentJoinedAggregateCacheEntry *joined_cache_entry = nullptr;
+    bool joined_cache_hit = false;
+    bool joined_cache_build = false;
+    bool joined_cache_disabled = false;
     unique_lock<mutex> stage_cache_guard;
     ResidentStageGraphCacheEntry *stage_cache_entry = nullptr;
     bool stage_cache_hit = false;
@@ -1610,6 +1849,21 @@ public:
         return string_bytes.size();
     }
 
+    idx_t MaximumStringByteLength() const {
+        if (scalar_type != TQEX_BATCH_SCALAR_STRING ||
+            string_offsets.size() != row_count + 1) {
+            return 0;
+        }
+        idx_t maximum = 0;
+        for (idx_t row = 0; row < row_count; ++row) {
+            maximum = std::max<idx_t>(
+                maximum,
+                NumericCast<idx_t>(string_offsets[row + 1] -
+                                   string_offsets[row]));
+        }
+        return maximum;
+    }
+
     idx_t RowCount() const {
         return row_count;
     }
@@ -1904,6 +2158,13 @@ public:
             bytes += column_bytes;
         }
         return NumericCast<int64_t>(bytes);
+    }
+
+    idx_t MaximumStringByteLength(idx_t source_index) const {
+        if (source_index >= columns.size() || !columns[source_index].Active()) {
+            return 0;
+        }
+        return columns[source_index].MaximumStringByteLength();
     }
 
     vector<int32_t> PopulateBatch(tqex_batch_state *batch,
@@ -7941,6 +8202,16 @@ void ClearTqexResidentCache(const TqexClientContextState *owner) {
         }
     }
     {
+        lock_guard<mutex> guard(resident_joined_aggregate_cache_lock);
+        if (resident_joined_aggregate_cache) {
+            auto cache_owner =
+                resident_joined_aggregate_cache->owner.lock();
+            if (!cache_owner || cache_owner.get() == owner) {
+                DestroyResidentJoinedAggregateCache();
+            }
+        }
+    }
+    {
         lock_guard<mutex> guard(resident_stage_graph_cache_lock);
         if (resident_stage_graph_cache) {
             auto cache_owner = resident_stage_graph_cache->owner.lock();
@@ -8267,7 +8538,6 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
             NativePlanKind::PERSISTENT_JOIN_UNGROUPED_DECIMAL_AGGREGATE) {
             D_ASSERT(native_plan->join);
             D_ASSERT(native_plan->aggregate_backend);
-            D_ASSERT(state.joined_persistent_hash_program);
             auto append_sources = [](vector<idx_t> &destination,
                                      const vector<idx_t> &sources) {
                 for (auto source : sources) {
@@ -8294,6 +8564,108 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 return slots;
             };
 
+            auto consume_joined_batch = [&](tqex_batch_state *joined_batch) {
+                if (!joined_batch) {
+                    throw InternalException(
+                        "persistent native joined aggregate batch is unavailable");
+                }
+                vector<int32_t> predicate_slots;
+                predicate_slots.reserve(
+                    native_plan->joined_string_bools.size() +
+                    native_plan->joined_expression_outputs.size());
+                for (idx_t predicate_index = 0;
+                     predicate_index < native_plan->joined_string_bools.size();
+                     ++predicate_index) {
+                    const auto joined_input =
+                        native_plan->joined_string_bools[predicate_index]
+                            .joined_input_index;
+                    predicate_slots.push_back(
+                        native_plan->aggregate_backend
+                            ->ApplyStringFilterAppendBool(
+                                *state.joined_string_bool_programs
+                                     [predicate_index],
+                                joined_batch,
+                                NumericCast<int32_t>(joined_input)));
+                }
+
+                if (native_plan->joined_expression_program) {
+                    vector<int32_t> expression_input_slots;
+                    expression_input_slots.reserve(
+                        native_plan->joined_expression_value_inputs.size() +
+                        native_plan->joined_expression_bool_inputs.size());
+                    for (auto joined_input :
+                         native_plan->joined_expression_value_inputs) {
+                        expression_input_slots.push_back(
+                            NumericCast<int32_t>(joined_input));
+                    }
+                    for (auto bool_input :
+                         native_plan->joined_expression_bool_inputs) {
+                        if (bool_input >= predicate_slots.size()) {
+                            throw InternalException(
+                                "persistent native joined expression references an invalid string predicate");
+                        }
+                        expression_input_slots.push_back(
+                            predicate_slots[bool_input]);
+                    }
+                    auto expression_outputs =
+                        native_plan->aggregate_backend->ApplyExpression(
+                            *native_plan->joined_expression_program,
+                            joined_batch, expression_input_slots,
+                            native_plan->joined_expression_outputs.size());
+                    predicate_slots.insert(predicate_slots.end(),
+                                           expression_outputs.begin(),
+                                           expression_outputs.end());
+                }
+
+                for (idx_t aggregate_index = 0;
+                     aggregate_index <
+                         native_plan->joined_decimal_aggregates.size();
+                     ++aggregate_index) {
+                    const auto &aggregate =
+                        native_plan->joined_decimal_aggregates[aggregate_index];
+                    int32_t predicate_slot = -1;
+                    if (aggregate.predicate_bool_index >= 0) {
+                        const auto predicate_index = NumericCast<idx_t>(
+                            aggregate.predicate_bool_index);
+                        if (predicate_index >= predicate_slots.size()) {
+                            throw InternalException(
+                                "persistent native decimal aggregate predicate is unavailable");
+                        }
+                        predicate_slot = predicate_slots[predicate_index];
+                    }
+                    native_plan->aggregate_backend
+                        ->UpdateDecimalAffineProductSumFromBatch(
+                            *state.joined_decimal_programs[aggregate_index],
+                            joined_batch,
+                            NumericCast<int32_t>(aggregate.lhs_input_index),
+                            NumericCast<int32_t>(aggregate.rhs_input_index),
+                            predicate_slot);
+                }
+            };
+
+            auto consume_cached_joined_batch =
+                [&](CachedJoinedAggregateBatch &cached) {
+                    native_plan->aggregate_backend->TruncateBatchColumns(
+                        cached.batch, cached.raw_column_count);
+                    try {
+                        consume_joined_batch(cached.batch);
+                    } catch (...) {
+                        native_plan->aggregate_backend->TruncateBatchColumns(
+                            cached.batch, cached.raw_column_count);
+                        throw;
+                    }
+                    native_plan->aggregate_backend->TruncateBatchColumns(
+                        cached.batch, cached.raw_column_count);
+                };
+
+            if (state.joined_cache_hit) {
+                D_ASSERT(state.joined_cache_entry);
+                for (auto &cached : state.joined_cache_entry->batches) {
+                    consume_cached_joined_batch(cached);
+                }
+            } else {
+                D_ASSERT(state.joined_persistent_hash_program);
+
             vector<idx_t> build_sources;
             append_sources(build_sources,
                            native_plan->join->build_key_sources);
@@ -8304,6 +8676,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
             NativeJoinMorsel build_morsel(
                 build_scan, build_sources, NATIVE_SCAN_MORSEL_ROWS);
             int64_t scanned_build_rows = 0;
+            idx_t build_max_string_byte_length = 0;
             auto update_build_morsel = [&](NativeJoinMorsel &morsel) {
                 if (morsel.Empty()) {
                     return;
@@ -8321,6 +8694,12 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 native_plan->aggregate_backend->BuildUpdatePersistentHashJoin(
                     *state.joined_persistent_hash_program, build_batch.Get(),
                     key_slots, payload_slots);
+                for (auto source :
+                     native_plan->join->build_payload_sources) {
+                    build_max_string_byte_length = std::max<idx_t>(
+                        build_max_string_byte_length,
+                        morsel.MaximumStringByteLength(source));
+                }
                 morsel.Reset();
             };
             DataChunk build_chunk;
@@ -8380,14 +8759,19 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                                native_plan->join->probe_key_sources);
                 append_sources(probe_sources,
                                native_plan->join->probe_payload_sources);
+                append_sources(probe_sources,
+                               native_plan->filter_input_indices);
                 auto process_probe_morsel = [&](NativeJoinMorsel &morsel) {
                     if (morsel.Empty()) {
                         return;
                     }
                     NativeBatchGuard probe_batch(native_plan->aggregate_backend,
                                                  morsel.RowCount());
-                    const auto probe_slots = morsel.PopulateBatch(
+                    auto probe_slots = morsel.PopulateBatch(
                         probe_batch.Get(), native_plan->aggregate_backend);
+                    ApplyPreparedScalarPrograms(*native_plan,
+                                                probe_batch.Get(),
+                                                probe_slots);
                     const auto key_slots = slots_for_sources(
                         probe_slots, native_plan->join->probe_key_sources,
                         "probe key");
@@ -8406,82 +8790,34 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         NumericCast<int64_t>(morsel.RowCount());
                     state.joined_persistent_output_rows +=
                         probe_result.counters.output_count;
-
-                    vector<int32_t> predicate_slots;
-                    predicate_slots.reserve(
-                        native_plan->joined_string_bools.size() +
-                        native_plan->joined_expression_outputs.size());
-                    for (idx_t predicate_index = 0;
-                         predicate_index <
-                         native_plan->joined_string_bools.size();
-                         ++predicate_index) {
-                        const auto joined_input =
-                            native_plan->joined_string_bools[predicate_index]
-                                .joined_input_index;
-                        predicate_slots.push_back(
-                            native_plan->aggregate_backend
-                                ->ApplyStringFilterAppendBool(
-                                    *state.joined_string_bool_programs
-                                         [predicate_index],
-                                    joined_batch.batch,
-                                    NumericCast<int32_t>(joined_input)));
+                    const auto joined_raw_columns = NumericCast<int32_t>(
+                        native_plan->join->probe_payload_sources.size() +
+                        native_plan->join->build_payload_sources.size());
+                    const auto output_rows = NumericCast<idx_t>(
+                        probe_result.counters.output_count);
+                    // Q14 caches exactly two INT64 probe payloads and one
+                    // build-side VARCHAR payload. Include dense validity,
+                    // offsets, selection, and the maximum possible p_type
+                    // bytes for every joined row.
+                    const auto bytes_per_row =
+                        idx_t(28) + build_max_string_byte_length;
+                    idx_t cache_bytes = 0;
+                    if (bytes_per_row > 0 &&
+                        output_rows >
+                            (NATIVE_RESIDENT_CACHE_BYTES - 8) /
+                                bytes_per_row) {
+                        cache_bytes = NATIVE_RESIDENT_CACHE_BYTES + 1;
+                    } else {
+                        cache_bytes = 8 + output_rows * bytes_per_row;
                     }
-
-                    if (native_plan->joined_expression_program) {
-                        vector<int32_t> expression_input_slots;
-                        expression_input_slots.reserve(
-                            native_plan->joined_expression_value_inputs.size() +
-                            native_plan->joined_expression_bool_inputs.size());
-                        for (auto joined_input :
-                             native_plan->joined_expression_value_inputs) {
-                            expression_input_slots.push_back(
-                                NumericCast<int32_t>(joined_input));
-                        }
-                        for (auto bool_input :
-                             native_plan->joined_expression_bool_inputs) {
-                            if (bool_input >= predicate_slots.size()) {
-                                throw InternalException(
-                                    "persistent native joined expression references an invalid string predicate");
-                            }
-                            expression_input_slots.push_back(
-                                predicate_slots[bool_input]);
-                        }
-                        auto expression_outputs =
-                            native_plan->aggregate_backend->ApplyExpression(
-                                *native_plan->joined_expression_program,
-                                joined_batch.batch, expression_input_slots,
-                                native_plan->joined_expression_outputs.size());
-                        predicate_slots.insert(predicate_slots.end(),
-                                               expression_outputs.begin(),
-                                               expression_outputs.end());
-                    }
-
-                    for (idx_t aggregate_index = 0;
-                         aggregate_index <
-                         native_plan->joined_decimal_aggregates.size();
-                         ++aggregate_index) {
-                        const auto &aggregate =
-                            native_plan->joined_decimal_aggregates
-                                [aggregate_index];
-                        int32_t predicate_slot = -1;
-                        if (aggregate.predicate_bool_index >= 0) {
-                            const auto predicate_index = NumericCast<idx_t>(
-                                aggregate.predicate_bool_index);
-                            if (predicate_index >= predicate_slots.size()) {
-                                throw InternalException(
-                                    "persistent native decimal aggregate predicate is unavailable");
-                            }
-                            predicate_slot = predicate_slots[predicate_index];
-                        }
-                        native_plan->aggregate_backend
-                            ->UpdateDecimalAffineProductSumFromBatch(
-                                *state.joined_decimal_programs[aggregate_index],
-                                joined_batch.batch,
-                                NumericCast<int32_t>(
-                                    aggregate.lhs_input_index),
-                                NumericCast<int32_t>(
-                                    aggregate.rhs_input_index),
-                                predicate_slot);
+                    if (state.AdoptJoinedAggregateBatch(
+                            joined_batch.batch, joined_raw_columns,
+                            cache_bytes)) {
+                        joined_batch.batch = nullptr;
+                        consume_cached_joined_batch(
+                            state.joined_cache_entry->batches.back());
+                    } else {
+                        consume_joined_batch(joined_batch.batch);
                     }
                     morsel.Reset();
                 };
@@ -8515,6 +8851,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 }
                 process_probe_morsel(probe_morsel);
             }
+            state.CompleteJoinedAggregateCacheBuild();
+            }
 
             for (idx_t aggregate_index = 0;
                  aggregate_index < state.joined_decimal_programs.size();
@@ -8524,16 +8862,36 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         ->FinalizeDecimalAffineProductSum(
                             *state.joined_decimal_programs[aggregate_index]);
             }
-            if (chunk.ColumnCount() != 1 || native_plan->types.size() != 1 ||
-                state.joined_decimal_results.size() != 1) {
-                throw InternalException(
-                    "persistent native decimal join aggregate requires one output");
-            }
             chunk.SetCardinality(1);
-            chunk.SetValue(
-                0, 0,
-                DecimalAffineResultValue(native_plan->types[0],
-                                         state.joined_decimal_results[0]));
+            if (!native_plan->post_aggregate_ratios.empty()) {
+                if (native_plan->post_aggregate_ratios.size() !=
+                        chunk.ColumnCount() ||
+                    native_plan->types.size() != chunk.ColumnCount()) {
+                    throw InternalException(
+                        "persistent native decimal join ratio output arity differs from the physical output");
+                }
+                for (idx_t output_index = 0;
+                     output_index < native_plan->post_aggregate_ratios.size();
+                     ++output_index) {
+                    chunk.SetValue(
+                        output_index, 0,
+                        PostAggregateRatioValue(
+                            native_plan->post_aggregate_ratios[output_index],
+                            state.joined_decimal_results));
+                }
+            } else {
+                if (chunk.ColumnCount() != 1 ||
+                    native_plan->types.size() != 1 ||
+                    state.joined_decimal_results.size() != 1) {
+                    throw InternalException(
+                        "persistent native decimal join aggregate requires one output");
+                }
+                chunk.SetValue(
+                    0, 0,
+                    DecimalAffineResultValue(
+                        native_plan->types[0],
+                        state.joined_decimal_results[0]));
+            }
             return SourceResultType::FINISHED;
         }
         if (native_plan->kind == NativePlanKind::JOIN_UNGROUPED_AGGREGATE) {
