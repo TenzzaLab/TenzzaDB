@@ -441,7 +441,7 @@ class LibtorchStringCApiTests(unittest.TestCase):
 
     def test_version_and_cpu_backend_health(self):
         self.assertEqual(self.library.tqex_string_c_api_version(), 4)
-        self.assertEqual(self.library.tqex_batch_c_api_version(), 3)
+        self.assertEqual(self.library.tqex_batch_c_api_version(), 4)
         available, error = self._backend_available(-1)
         self.assertTrue(available, error)
 

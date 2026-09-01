@@ -5,7 +5,9 @@
 #include "tqex_plan_generator.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
@@ -14,10 +16,27 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/conjunction_filter.hpp"
+#include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/planner/filter/optional_filter.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_execute.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_prepare.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+
+#if __has_include("duckdb/main/extension_callback_manager.hpp")
+#define TQEX_DUCKDB_HAS_EXTENSION_CALLBACK_MANAGER 1
+#endif
 
 namespace duckdb {
 namespace tqex {
@@ -28,6 +47,846 @@ constexpr const char *TQEX_STATE_KEY = "tqex_optimizer_hook";
 constexpr const char *TQEX_STATUS_FUNCTION = "tqex_hook_status";
 
 bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op);
+
+bool TqexHookEnabledForConnection(ClientContext &context) {
+    auto state = context.registered_state->Get<TqexClientContextState>(
+        TQEX_STATE_KEY);
+    return state && state->IsHookOptedIn();
+}
+
+struct BaseColumnIdentity {
+    idx_t table_index;
+    idx_t physical_column_id;
+    LogicalType type;
+};
+
+bool SameBaseColumn(const BaseColumnIdentity &left, const BaseColumnIdentity &right) {
+    return left.table_index == right.table_index &&
+           left.physical_column_id == right.physical_column_id;
+}
+
+class BaseColumnResolver {
+public:
+    explicit BaseColumnResolver(LogicalOperator &plan) {
+        Collect(plan);
+    }
+
+    bool Resolve(const BoundColumnRefExpression &column, BaseColumnIdentity &result) const {
+        if (column.depth != 0 || IsAmbiguous(column.binding)) {
+            return false;
+        }
+        for (auto &entry : bindings) {
+            if (entry.first == column.binding) {
+                result = entry.second;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool ResolveExpression(const Expression &expression,
+                           BaseColumnIdentity &result) const {
+        if (expression.GetExpressionClass() ==
+            ExpressionClass::BOUND_COLUMN_REF) {
+            return Resolve(expression.Cast<BoundColumnRefExpression>(), result);
+        }
+        if (expression.GetExpressionClass() != ExpressionClass::BOUND_CAST) {
+            return false;
+        }
+        auto &cast = expression.Cast<BoundCastExpression>();
+        if (cast.try_cast || !cast.child->return_type.IsIntegral() ||
+            !cast.return_type.IsIntegral() ||
+            !BoundCastExpression::CastIsInvertible(cast.child->return_type,
+                                                   cast.return_type)) {
+            return false;
+        }
+        return ResolveExpression(*cast.child, result);
+    }
+
+private:
+    void Add(ColumnBinding binding, BaseColumnIdentity identity) {
+        for (auto &entry : bindings) {
+            if (entry.first != binding) {
+                continue;
+            }
+            if (!SameBaseColumn(entry.second, identity)) {
+                ambiguous_bindings.push_back(binding);
+            }
+            return;
+        }
+        bindings.emplace_back(binding, std::move(identity));
+    }
+
+    bool IsAmbiguous(const ColumnBinding &binding) const {
+        for (auto &entry : ambiguous_bindings) {
+            if (entry == binding) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Collect(LogicalOperator &op) {
+        for (auto &child : op.children) {
+            Collect(*child);
+        }
+        if (op.type == LogicalOperatorType::LOGICAL_GET) {
+            auto &get = op.Cast<LogicalGet>();
+            auto &column_ids = get.GetColumnIds();
+            for (idx_t index = 0; index < column_ids.size(); index++) {
+                const auto &column_id = column_ids[index];
+                if (column_id.IsRowIdColumn() || column_id.IsEmptyColumn()) {
+                    continue;
+                }
+                Add(ColumnBinding(get.table_index, index),
+                    BaseColumnIdentity {get.table_index, column_id.GetPrimaryIndex(),
+                                        get.GetColumnType(column_id)});
+            }
+            return;
+        }
+        if (op.type != LogicalOperatorType::LOGICAL_PROJECTION) {
+            return;
+        }
+        auto &projection = op.Cast<LogicalProjection>();
+        for (idx_t index = 0; index < projection.expressions.size(); index++) {
+            BaseColumnIdentity identity;
+            if (ResolveExpression(*projection.expressions[index], identity)) {
+                Add(ColumnBinding(projection.table_index, index), std::move(identity));
+            }
+        }
+    }
+
+private:
+    vector<std::pair<ColumnBinding, BaseColumnIdentity>> bindings;
+    vector<ColumnBinding> ambiguous_bindings;
+};
+
+bool ContainsIntegralConstant(const Expression &expression) {
+    if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+        auto &constant = expression.Cast<BoundConstantExpression>();
+        return !constant.value.IsNull() && constant.value.type().IsIntegral();
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expression, [&](const Expression &child) {
+        if (!found && ContainsIntegralConstant(child)) {
+            found = true;
+        }
+    });
+    return found;
+}
+
+void AddPassthroughColumn(const BaseColumnIdentity &identity,
+                          TqexSemanticFilterCapture &capture) {
+    for (auto &column : capture.passthrough_columns) {
+        if (column.table_index == identity.table_index &&
+            column.physical_column_id == identity.physical_column_id) {
+            return;
+        }
+    }
+    TqexSemanticFilterColumn column;
+    column.table_index = identity.table_index;
+    column.physical_column_id = identity.physical_column_id;
+    column.column_type = identity.type;
+    capture.passthrough_columns.push_back(std::move(column));
+}
+
+void RecordPassthroughColumns(const Expression &expression,
+                              const BaseColumnResolver &resolver,
+                              TqexSemanticFilterCapture &capture) {
+    if (expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        BaseColumnIdentity identity;
+        if (!resolver.Resolve(expression.Cast<BoundColumnRefExpression>(), identity)) {
+            capture.has_unresolved_ambiguity = true;
+        } else {
+            AddPassthroughColumn(identity, capture);
+        }
+        return;
+    }
+    ExpressionIterator::EnumerateChildren(expression, [&](const Expression &child) {
+        RecordPassthroughColumns(child, resolver, capture);
+    });
+}
+
+bool IsConstantFilterComparison(ExpressionType comparison) {
+    switch (comparison) {
+    case ExpressionType::COMPARE_EQUAL:
+    case ExpressionType::COMPARE_NOTEQUAL:
+    case ExpressionType::COMPARE_LESSTHAN:
+    case ExpressionType::COMPARE_GREATERTHAN:
+    case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+    case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsExactSurvivalWhitelistedFilter(const Expression &expression) {
+    return expression.GetExpressionType() == ExpressionType::COMPARE_IN ||
+           (expression.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+            expression.GetExpressionType() == ExpressionType::CONJUNCTION_OR);
+}
+
+bool ContainsResolvedBaseColumn(const Expression &expression,
+                                const BaseColumnResolver &resolver) {
+    if (expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        BaseColumnIdentity identity;
+        return resolver.Resolve(expression.Cast<BoundColumnRefExpression>(),
+                                identity);
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(
+        expression, [&](const Expression &child) {
+            if (!found && ContainsResolvedBaseColumn(child, resolver)) {
+                found = true;
+            }
+        });
+    return found;
+}
+
+bool HasAmbiguousIntegralFilterConstant(
+    const Expression &expression, const BaseColumnResolver &resolver) {
+    if (expression.GetExpressionClass() == ExpressionClass::BOUND_COMPARISON) {
+        auto &comparison = expression.Cast<BoundComparisonExpression>();
+        const bool left_has_base =
+            ContainsResolvedBaseColumn(*comparison.left, resolver);
+        const bool right_has_base =
+            ContainsResolvedBaseColumn(*comparison.right, resolver);
+        BaseColumnIdentity direct_left;
+        BaseColumnIdentity direct_right;
+        const bool left_is_direct =
+            resolver.ResolveExpression(*comparison.left, direct_left);
+        const bool right_is_direct =
+            resolver.ResolveExpression(*comparison.right, direct_right);
+        return (left_has_base && comparison.right->IsFoldable() &&
+                (ContainsIntegralConstant(*comparison.right) ||
+                 (!left_is_direct && comparison.left->return_type.IsNumeric()))) ||
+               (right_has_base && comparison.left->IsFoldable() &&
+                (ContainsIntegralConstant(*comparison.left) ||
+                 (!right_is_direct && comparison.right->return_type.IsNumeric())));
+    }
+    if (expression.GetExpressionClass() != ExpressionClass::BOUND_OPERATOR ||
+        expression.GetExpressionType() != ExpressionType::COMPARE_IN) {
+        return false;
+    }
+    auto &in = expression.Cast<BoundOperatorExpression>();
+    if (in.children.size() < 2 ||
+        !ContainsResolvedBaseColumn(*in.children[0], resolver)) {
+        return false;
+    }
+    for (idx_t index = 1; index < in.children.size(); index++) {
+        if (in.children[index]->IsFoldable() &&
+            ContainsIntegralConstant(*in.children[index])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void MarkIncompleteFilterCapture(const Expression &expression,
+                                 const BaseColumnResolver &resolver,
+                                 TqexSemanticFilterCapture &capture) {
+    if (!ContainsResolvedBaseColumn(expression, resolver)) {
+        return;
+    }
+    capture.complete = false;
+    const bool whitelisted = IsExactSurvivalWhitelistedFilter(expression);
+    capture.incomplete_allows_exact_survival =
+        capture.incomplete_allows_exact_survival &&
+        whitelisted;
+    if (whitelisted) {
+        capture.passthrough_expressions.push_back(expression.Copy());
+    }
+    RecordPassthroughColumns(expression, resolver, capture);
+}
+
+void CaptureExactSurvivalExpression(const Expression &expression,
+                                    const BaseColumnResolver &resolver,
+                                    TqexSemanticFilterCapture &capture) {
+    capture.complete = false;
+    capture.passthrough_expressions.push_back(expression.Copy());
+    RecordPassthroughColumns(expression, resolver, capture);
+}
+
+bool TryGetStrictConstant(const Expression &expression, Value &result) {
+    if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+        auto &constant = expression.Cast<BoundConstantExpression>();
+        if (constant.value.IsNull()) {
+            return false;
+        }
+        result = constant.value.Copy();
+        return true;
+    }
+    if (expression.GetExpressionClass() != ExpressionClass::BOUND_CAST) {
+        return false;
+    }
+    auto &cast = expression.Cast<BoundCastExpression>();
+    if (cast.try_cast || cast.child->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    auto &constant = cast.child->Cast<BoundConstantExpression>();
+    if (constant.value.IsNull()) {
+        return false;
+    }
+    try {
+        result = constant.value.DefaultCastAs(expression.return_type, true);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool TryGetFoldableConstant(ClientContext &context,
+                            const Expression &expression, Value &result) {
+    if (TryGetStrictConstant(expression, result)) {
+        return true;
+    }
+    if (!expression.IsFoldable()) {
+        return false;
+    }
+    try {
+        if (!ExpressionExecutor::TryEvaluateScalar(context, expression, result) ||
+            result.IsNull()) {
+            return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+string CanonicalColumnComparison(const BaseColumnIdentity &column,
+                                 ExpressionType comparison, const Value &constant) {
+    Value normalized;
+    try {
+        normalized = constant.DefaultCastAs(column.type, true);
+    } catch (...) {
+        return string();
+    }
+    return to_string(column.table_index) + ":" +
+           to_string(column.physical_column_id) + ":" +
+           column.type.ToString() + ":" +
+           to_string(static_cast<uint8_t>(comparison)) + ":" +
+           normalized.type().ToString() + ":" + normalized.ToSQLString();
+}
+
+bool CanonicalSemanticFilter(ClientContext &context,
+                             const Expression &expression,
+                             const BaseColumnResolver &resolver, string &result) {
+    if (expression.GetExpressionClass() == ExpressionClass::BOUND_COMPARISON &&
+        IsConstantFilterComparison(expression.GetExpressionType())) {
+        auto &comparison = expression.Cast<BoundComparisonExpression>();
+        const Expression *column = nullptr;
+        Value constant;
+        auto comparison_type = comparison.GetExpressionType();
+        BaseColumnIdentity identity;
+        if (TryGetFoldableConstant(context, *comparison.right, constant) &&
+            resolver.ResolveExpression(*comparison.left, identity)) {
+            column = comparison.left.get();
+        } else if (TryGetFoldableConstant(context, *comparison.left, constant) &&
+                   resolver.ResolveExpression(*comparison.right, identity)) {
+            column = comparison.right.get();
+            comparison_type = FlipComparisonExpression(comparison_type);
+        } else {
+            return false;
+        }
+        result = CanonicalColumnComparison(identity, comparison_type, constant);
+        return !result.empty();
+    }
+    if (expression.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
+        expression.GetExpressionType() == ExpressionType::COMPARE_IN) {
+        auto &in = expression.Cast<BoundOperatorExpression>();
+        if (in.children.size() < 2) {
+            return false;
+        }
+        BaseColumnIdentity identity;
+        if (!resolver.ResolveExpression(*in.children[0], identity)) {
+            return false;
+        }
+        vector<string> children;
+        for (idx_t index = 1; index < in.children.size(); index++) {
+            Value constant;
+            if (!TryGetFoldableConstant(context, *in.children[index], constant)) {
+                return false;
+            }
+            auto child = CanonicalColumnComparison(
+                identity, ExpressionType::COMPARE_EQUAL, constant);
+            if (child.empty()) {
+                return false;
+            }
+            children.push_back(std::move(child));
+        }
+        std::sort(children.begin(), children.end());
+        result = "OR{" + StringUtil::Join(children, ";") + "}";
+        return true;
+    }
+    if (expression.GetExpressionClass() != ExpressionClass::BOUND_CONJUNCTION ||
+        (expression.GetExpressionType() != ExpressionType::CONJUNCTION_AND &&
+         expression.GetExpressionType() != ExpressionType::CONJUNCTION_OR)) {
+        return false;
+    }
+    auto &conjunction = expression.Cast<BoundConjunctionExpression>();
+    vector<string> children;
+    for (auto &child_expression : conjunction.children) {
+        string child;
+        if (!CanonicalSemanticFilter(context, *child_expression, resolver, child)) {
+            return false;
+        }
+        children.push_back(std::move(child));
+    }
+    std::sort(children.begin(), children.end());
+    result = expression.GetExpressionType() == ExpressionType::CONJUNCTION_AND
+                 ? "AND{" : "OR{";
+    result += StringUtil::Join(children, ";") + "}";
+    return true;
+}
+
+void CaptureNestedWhitelistedFilters(
+    ClientContext &context, const Expression &expression,
+    const BaseColumnResolver &resolver, TqexSemanticFilterCapture &capture) {
+    if (expression.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
+        expression.GetExpressionType() == ExpressionType::COMPARE_IN) {
+        string canonical;
+        if (CanonicalSemanticFilter(context, expression, resolver, canonical) ||
+            HasAmbiguousIntegralFilterConstant(expression, resolver)) {
+            MarkIncompleteFilterCapture(expression, resolver, capture);
+        }
+        return;
+    }
+    if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
+        string canonical;
+        if (expression.GetExpressionType() == ExpressionType::CONJUNCTION_OR &&
+            CanonicalSemanticFilter(context, expression, resolver, canonical)) {
+            MarkIncompleteFilterCapture(expression, resolver, capture);
+            return;
+        }
+        auto &conjunction = expression.Cast<BoundConjunctionExpression>();
+        for (auto &child : conjunction.children) {
+            CaptureNestedWhitelistedFilters(context, *child, resolver, capture);
+        }
+        return;
+    }
+    if (expression.GetExpressionClass() == ExpressionClass::BOUND_COMPARISON &&
+        IsConstantFilterComparison(expression.GetExpressionType())) {
+        auto &comparison = expression.Cast<BoundComparisonExpression>();
+        BaseColumnIdentity left;
+        BaseColumnIdentity right;
+        const bool left_is_column =
+            resolver.ResolveExpression(*comparison.left, left);
+        const bool right_is_column =
+            resolver.ResolveExpression(*comparison.right, right);
+        if (left_is_column && right_is_column) {
+            return;
+        }
+        const Expression *constant_expression = nullptr;
+        if (left_is_column) {
+            constant_expression = comparison.right.get();
+        } else if (right_is_column) {
+            constant_expression = comparison.left.get();
+        }
+        if (constant_expression) {
+            Value constant;
+            if (TryGetStrictConstant(*constant_expression, constant)) {
+                return;
+            }
+            if (TryGetFoldableConstant(context, *constant_expression,
+                                       constant)) {
+                CaptureExactSurvivalExpression(expression, resolver, capture);
+                return;
+            }
+        }
+    }
+    if (HasAmbiguousIntegralFilterConstant(expression, resolver)) {
+        MarkIncompleteFilterCapture(expression, resolver, capture);
+    }
+}
+
+void CaptureFilterExpression(ClientContext &context, const Expression &expression,
+                             const BaseColumnResolver &resolver,
+                             TqexSemanticFilterCapture &capture) {
+    if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+        expression.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+        auto &conjunction = expression.Cast<BoundConjunctionExpression>();
+        for (auto &child : conjunction.children) {
+            CaptureFilterExpression(context, *child, resolver, capture);
+        }
+        return;
+    }
+    if (expression.GetExpressionClass() != ExpressionClass::BOUND_COMPARISON) {
+        if (expression.GetExpressionType() == ExpressionType::COMPARE_IN ||
+            (expression.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+             expression.GetExpressionType() == ExpressionType::CONJUNCTION_OR)) {
+            CaptureNestedWhitelistedFilters(context, expression, resolver, capture);
+        } else if (HasAmbiguousIntegralFilterConstant(expression, resolver)) {
+            MarkIncompleteFilterCapture(expression, resolver, capture);
+        }
+        return;
+    }
+
+    auto &comparison = expression.Cast<BoundComparisonExpression>();
+    if (!IsConstantFilterComparison(comparison.GetExpressionType())) {
+        if (HasAmbiguousIntegralFilterConstant(expression, resolver)) {
+            MarkIncompleteFilterCapture(expression, resolver, capture);
+        }
+        return;
+    }
+    Value constant;
+    const Expression *column = nullptr;
+    BaseColumnIdentity identity;
+    auto comparison_type = comparison.GetExpressionType();
+    if (TryGetFoldableConstant(context, *comparison.right, constant) &&
+        resolver.ResolveExpression(*comparison.left, identity)) {
+        column = comparison.left.get();
+    } else if (TryGetFoldableConstant(context, *comparison.left, constant) &&
+               resolver.ResolveExpression(*comparison.right, identity)) {
+        column = comparison.right.get();
+        comparison_type = FlipComparisonExpression(comparison_type);
+    } else {
+        if (HasAmbiguousIntegralFilterConstant(expression, resolver)) {
+            MarkIncompleteFilterCapture(expression, resolver, capture);
+        }
+        return;
+    }
+
+    if (!column) {
+        MarkIncompleteFilterCapture(expression, resolver, capture);
+        return;
+    }
+    Value normalized;
+    try {
+        normalized = constant.DefaultCastAs(identity.type, true);
+    } catch (...) {
+        MarkIncompleteFilterCapture(expression, resolver, capture);
+        return;
+    }
+    TqexSemanticFilterSignature signature;
+    signature.table_index = identity.table_index;
+    signature.physical_column_id = identity.physical_column_id;
+    signature.column_type = identity.type;
+    signature.comparison = comparison_type;
+    signature.constant = std::move(normalized);
+    capture.signatures.push_back(std::move(signature));
+}
+
+TqexSemanticFilterCapture CaptureSemanticFilters(ClientContext &context,
+                                                 LogicalOperator &plan) {
+    TqexSemanticFilterCapture capture;
+    capture.complete = true;
+    try {
+        BaseColumnResolver resolver(plan);
+        std::function<void(LogicalOperator &)> visit = [&](LogicalOperator &op) {
+            if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+                for (auto &expression : op.expressions) {
+                    CaptureFilterExpression(context, *expression, resolver,
+                                            capture);
+                }
+            }
+            for (auto &child : op.children) {
+                visit(*child);
+            }
+        };
+        visit(plan);
+    } catch (...) {
+        capture.complete = false;
+        capture.signatures.clear();
+        capture.passthrough_columns.clear();
+        capture.passthrough_expressions.clear();
+        capture.has_unresolved_ambiguity = true;
+    }
+    return capture;
+}
+
+bool IsInnerOrSemiJoin(JoinType type) {
+    return type == JoinType::INNER || type == JoinType::SEMI;
+}
+
+void CollectEqualityJoinColumns(LogicalOperator &plan, const BaseColumnResolver &resolver,
+                                vector<BaseColumnIdentity> &columns) {
+    if (plan.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+        auto &join = plan.Cast<LogicalComparisonJoin>();
+        if (IsInnerOrSemiJoin(join.join_type)) {
+            for (auto &condition : join.conditions) {
+                if (condition.comparison != ExpressionType::COMPARE_EQUAL) {
+                    continue;
+                }
+                BaseColumnIdentity left;
+                BaseColumnIdentity right;
+                if (!resolver.ResolveExpression(*condition.left, left) ||
+                    !resolver.ResolveExpression(*condition.right, right) ||
+                    !left.type.IsIntegral() || !right.type.IsIntegral()) {
+                    continue;
+                }
+                columns.push_back(std::move(left));
+                columns.push_back(std::move(right));
+            }
+        }
+    }
+    for (auto &child : plan.children) {
+        CollectEqualityJoinColumns(*child, resolver, columns);
+    }
+}
+
+bool ContainsBaseColumn(const vector<BaseColumnIdentity> &columns,
+                        const BaseColumnIdentity &candidate) {
+    for (auto &column : columns) {
+        if (SameBaseColumn(column, candidate)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool CaptureContainsPassthroughColumn(const TqexSemanticFilterCapture &capture,
+                                      const BaseColumnIdentity &identity) {
+    for (auto &column : capture.passthrough_columns) {
+        if (column.table_index == identity.table_index &&
+            column.physical_column_id == identity.physical_column_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool VerifyIncompleteSemanticFiltersSurvive(ClientContext &context,
+                                            unique_ptr<LogicalOperator> &plan,
+                                            const TqexSemanticFilterCapture &capture) {
+    if (capture.complete) {
+        return true;
+    }
+    if (capture.has_unresolved_ambiguity ||
+        !capture.incomplete_allows_exact_survival ||
+        capture.passthrough_expressions.empty()) {
+        return false;
+    }
+
+    BaseColumnResolver resolver(*plan);
+    bool bindings_match = true;
+    vector<BaseColumnIdentity> resolved_columns;
+    std::function<void(const Expression &)> validate_expression =
+        [&](const Expression &expression) {
+            if (expression.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                BaseColumnIdentity identity;
+                if (!resolver.Resolve(expression.Cast<BoundColumnRefExpression>(), identity) ||
+                    !CaptureContainsPassthroughColumn(capture, identity)) {
+                    bindings_match = false;
+                    return;
+                }
+                if (!ContainsBaseColumn(resolved_columns, identity)) {
+                    resolved_columns.push_back(std::move(identity));
+                }
+                return;
+            }
+            ExpressionIterator::EnumerateChildren(
+                expression, [&](const Expression &child) {
+                    validate_expression(child);
+                });
+        };
+    for (auto &captured : capture.passthrough_expressions) {
+        validate_expression(*captured);
+        if (!bindings_match) {
+            return false;
+        }
+    }
+    for (auto &expected : capture.passthrough_columns) {
+        BaseColumnIdentity identity {expected.table_index,
+                                     expected.physical_column_id,
+                                     expected.column_type};
+        if (!ContainsBaseColumn(resolved_columns, identity)) {
+            return false;
+        }
+    }
+
+    vector<string> surviving_signatures;
+    std::function<void(const Expression &)> collect_expression_signatures =
+        [&](const Expression &expression) {
+            string signature;
+            if (CanonicalSemanticFilter(context, expression, resolver,
+                                        signature)) {
+                surviving_signatures.push_back(std::move(signature));
+            }
+            ExpressionIterator::EnumerateChildren(
+                expression, [&](const Expression &child) {
+                    collect_expression_signatures(child);
+                });
+        };
+    std::function<void(LogicalOperator &)> collect_surviving =
+        [&](LogicalOperator &op) {
+            if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+                for (auto &expression : op.expressions) {
+                    collect_expression_signatures(*expression);
+                }
+            }
+            for (auto &child : op.children) {
+                collect_surviving(*child);
+            }
+        };
+    collect_surviving(*plan);
+    for (auto &expression : capture.passthrough_expressions) {
+        string captured_signature;
+        if (!CanonicalSemanticFilter(context, *expression, resolver,
+                                     captured_signature)) {
+            return false;
+        }
+        bool found = false;
+        for (auto &surviving : surviving_signatures) {
+            if (captured_signature == surviving) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HasSemanticFilterOnColumn(const TqexSemanticFilterCapture &capture,
+                               const BaseColumnIdentity &candidate) {
+    for (auto &signature : capture.signatures) {
+        if (signature.table_index == candidate.table_index &&
+            signature.physical_column_id == candidate.physical_column_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ConstantMatchesSignature(const ConstantFilter &filter,
+                              const TqexSemanticFilterSignature &signature) {
+    if (filter.comparison_type != signature.comparison || filter.constant.IsNull()) {
+        return false;
+    }
+    Value normalized;
+    try {
+        normalized = filter.constant.DefaultCastAs(signature.column_type);
+    } catch (...) {
+        return false;
+    }
+    return normalized.type() == signature.constant.type() &&
+           normalized == signature.constant;
+}
+
+bool PromoteSemanticFilter(unique_ptr<TableFilter> &filter,
+                           const TqexSemanticFilterSignature &signature) {
+    if (!filter) {
+        return false;
+    }
+    if (filter->filter_type == TableFilterType::CONSTANT_COMPARISON) {
+        return ConstantMatchesSignature(filter->Cast<ConstantFilter>(), signature);
+    }
+    if (filter->filter_type == TableFilterType::CONJUNCTION_AND) {
+        auto &conjunction = filter->Cast<ConjunctionAndFilter>();
+        bool found = false;
+        for (auto &child : conjunction.child_filters) {
+            found = PromoteSemanticFilter(child, signature) || found;
+        }
+        return found;
+    }
+    if (filter->filter_type != TableFilterType::OPTIONAL_FILTER) {
+        return false;
+    }
+    auto &optional = filter->Cast<OptionalFilter>();
+    if (!optional.child_filter ||
+        optional.child_filter->filter_type !=
+            TableFilterType::CONSTANT_COMPARISON ||
+        !ConstantMatchesSignature(
+            optional.child_filter->Cast<ConstantFilter>(), signature)) {
+        return false;
+    }
+    filter = std::move(optional.child_filter);
+    return true;
+}
+
+void PreserveSemanticFilters(LogicalOperator &plan,
+                             const TqexSemanticFilterCapture &capture) {
+    if (capture.signatures.empty()) {
+        return;
+    }
+    std::function<void(LogicalOperator &)> visit = [&](LogicalOperator &op) {
+        if (op.type == LogicalOperatorType::LOGICAL_GET) {
+            auto &get = op.Cast<LogicalGet>();
+            for (auto &signature : capture.signatures) {
+                if (signature.table_index != get.table_index) {
+                    continue;
+                }
+                auto entry = get.table_filters.filters.find(
+                    signature.physical_column_id);
+                if (entry != get.table_filters.filters.end() &&
+                    PromoteSemanticFilter(entry->second, signature)) {
+                    continue;
+                }
+                get.table_filters.PushFilter(
+                    ColumnIndex(signature.physical_column_id),
+                    make_uniq<ConstantFilter>(signature.comparison,
+                                              signature.constant.Copy()));
+            }
+        }
+        for (auto &child : op.children) {
+            visit(*child);
+        }
+    };
+    visit(plan);
+}
+
+void MarkDerivedJoinRangeFilter(unique_ptr<TableFilter> &filter,
+                                const BaseColumnIdentity &column,
+                                const vector<BaseColumnIdentity> &join_columns,
+                                const TqexSemanticFilterCapture &capture) {
+    if (!filter || filter->filter_type == TableFilterType::OPTIONAL_FILTER) {
+        return;
+    }
+    if (filter->filter_type == TableFilterType::CONJUNCTION_AND) {
+        auto &conjunction = filter->Cast<ConjunctionAndFilter>();
+        for (auto &child : conjunction.child_filters) {
+            MarkDerivedJoinRangeFilter(child, column, join_columns, capture);
+        }
+        return;
+    }
+    if (filter->filter_type != TableFilterType::CONSTANT_COMPARISON ||
+        !column.type.IsIntegral() || !ContainsBaseColumn(join_columns, column) ||
+        HasSemanticFilterOnColumn(capture, column)) {
+        return;
+    }
+    auto &constant = filter->Cast<ConstantFilter>();
+    if ((constant.comparison_type != ExpressionType::COMPARE_GREATERTHANOREQUALTO &&
+         constant.comparison_type != ExpressionType::COMPARE_LESSTHANOREQUALTO) ||
+        constant.constant.IsNull() || !constant.constant.type().IsIntegral()) {
+        return;
+    }
+    filter = make_uniq<OptionalFilter>(std::move(filter));
+}
+
+void MarkOptimizerDerivedJoinRangeFilters(LogicalOperator &plan,
+                                          const TqexSemanticFilterCapture &capture) {
+    if (!capture.complete) {
+        return;
+    }
+    BaseColumnResolver resolver(plan);
+    vector<BaseColumnIdentity> join_columns;
+    CollectEqualityJoinColumns(plan, resolver, join_columns);
+    if (join_columns.empty()) {
+        return;
+    }
+    std::function<void(LogicalOperator &)> visit = [&](LogicalOperator &op) {
+        if (op.type == LogicalOperatorType::LOGICAL_GET) {
+            auto &get = op.Cast<LogicalGet>();
+            for (auto &entry : get.table_filters.filters) {
+                const ColumnIndex column_id(entry.first);
+                if (column_id.IsRowIdColumn() || column_id.IsEmptyColumn()) {
+                    continue;
+                }
+                BaseColumnIdentity column {get.table_index, entry.first,
+                                           get.GetColumnType(column_id)};
+                MarkDerivedJoinRangeFilter(entry.second, column, join_columns, capture);
+            }
+        }
+        for (auto &child : op.children) {
+            visit(*child);
+        }
+    };
+    visit(plan);
+}
 
 struct TqexHookStatusBindData : public TableFunctionData {
     explicit TqexHookStatusBindData(shared_ptr<TqexClientContextState> state_p) : state(std::move(state_p)) {
@@ -94,25 +953,73 @@ bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op) {
     return false;
 }
 
-void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
-    if (GetTqexExecutionMode(input.context) == TqexExecutionMode::DUCKDB) {
-        return;
-    }
-    if (PlanContainsStatusFunction(*plan)) {
+void CapturePreOptimizedSemanticFilters(OptimizerExtensionInput &input,
+                                        unique_ptr<LogicalOperator> &plan) {
+    if (!TqexHookEnabledForConnection(input.context)) {
         return;
     }
     auto state = GetOrCreateTqexState(input.context);
     if (state->IsInternalPlanningActive()) {
         return;
     }
+    const auto epoch = state->BeginOptimizerPlanning();
+    if (GetTqexExecutionMode(input.context) == TqexExecutionMode::DUCKDB ||
+        PlanContainsStatusFunction(*plan)) {
+        state->AbandonOptimizerPlanning(epoch);
+        return;
+    }
+    if (!state->CaptureSemanticFilters(
+            epoch, CaptureSemanticFilters(input.context, *plan))) {
+        state->AbandonOptimizerPlanning(epoch);
+    }
+}
+
+void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+    if (!TqexHookEnabledForConnection(input.context)) {
+        return;
+    }
+    auto state = GetOrCreateTqexState(input.context);
+    if (state->IsInternalPlanningActive()) {
+        return;
+    }
+    if (GetTqexExecutionMode(input.context) == TqexExecutionMode::DUCKDB ||
+        PlanContainsStatusFunction(*plan)) {
+        state->InvalidateOptimizerPlanning();
+        return;
+    }
+    TqexOptimizerEpoch epoch;
+    TqexSemanticFilterCapture semantic_filters;
+    if (!state->TakeSemanticFiltersForPost(epoch, semantic_filters)) {
+        state->InvalidateOptimizerPlanning();
+        return;
+    }
     try {
-        state->CaptureNativeCandidate(LowerTqexPlan(*plan));
+        PreserveSemanticFilters(*plan, semantic_filters);
+        if (!VerifyIncompleteSemanticFiltersSurvive(
+                input.context, plan, semantic_filters)) {
+            NativePlanCandidate candidate;
+            candidate.decision = TqexSupportDecision(
+                false, TqexSupportCode::UNSUPPORTED_EXPRESSION,
+                "optimizer provenance cannot safely preserve an ambiguous integral predicate");
+            state->CaptureNativeCandidate(epoch, std::move(candidate), true);
+        } else {
+            if (semantic_filters.complete) {
+                MarkOptimizerDerivedJoinRangeFilters(*plan, semantic_filters);
+            }
+            state->CaptureNativeCandidate(epoch, LowerTqexPlan(*plan));
+        }
     } catch (const std::exception &exception) {
         NativePlanCandidate candidate;
         candidate.decision = TqexSupportDecision(
             false, TqexSupportCode::NATIVE_PLAN_UNAVAILABLE,
             "native lowering raised an exception: " + string(exception.what()));
-        state->CaptureNativeCandidate(std::move(candidate));
+        state->CaptureNativeCandidate(epoch, std::move(candidate));
+    } catch (...) {
+        NativePlanCandidate candidate;
+        candidate.decision = TqexSupportDecision(
+            false, TqexSupportCode::NATIVE_PLAN_UNAVAILABLE,
+            "native lowering raised a non-standard exception");
+        state->CaptureNativeCandidate(epoch, std::move(candidate));
     }
     try {
         state->CapturePlan(TqexPlanGenerator::CreatePlanJson(*plan));
@@ -175,7 +1082,9 @@ unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctio
         "expression_fusion_policy",
         "expression_fusion_selected",
     };
-    return make_uniq<TqexHookStatusBindData>(GetOrCreateTqexState(context));
+    auto state = GetOrCreateTqexState(context);
+    state->MarkHookOptIn();
+    return make_uniq<TqexHookStatusBindData>(std::move(state));
 }
 
 unique_ptr<GlobalTableFunctionState> TqexHookStatusInit(ClientContext &context, TableFunctionInitInput &input) {
@@ -222,22 +1131,64 @@ TqexClientContextState::~TqexClientContextState() {
     ClearTqexResidentCache(this);
 }
 
+void TqexClientContextState::QueryBegin(ClientContext &) {
+    lock_guard<mutex> guard(state_lock);
+    if (internal_planning_depth > 0) {
+        return;
+    }
+    query_epoch_sequence++;
+    if (query_epoch_sequence == 0) {
+        query_epoch_sequence++;
+    }
+    current_query_epoch = query_epoch_sequence;
+    InvalidateOptimizerPlanningLocked();
+}
+
+void TqexClientContextState::QueryEnd(ClientContext &,
+                                      optional_ptr<ErrorData>) {
+    lock_guard<mutex> guard(state_lock);
+    if (internal_planning_depth > 0) {
+        return;
+    }
+    InvalidateOptimizerPlanningLocked();
+    current_query_epoch = 0;
+}
+
 bool TqexClientContextState::CanRequestRebind() {
     return true;
 }
 
+RebindQueryInfo TqexClientContextState::OnPlanningError(ClientContext &,
+                                                        SQLStatement &,
+                                                        ErrorData &) {
+    if (!IsInternalPlanningActive()) {
+        InvalidateOptimizerPlanning();
+    }
+    return RebindQueryInfo::DO_NOT_REBIND;
+}
+
 RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context,
                                                           PreparedStatementData &prepared_statement,
-                                                          PreparedStatementMode mode) {
+                                                          PreparedStatementMode) {
+    if (IsInternalPlanningActive()) {
+        return RebindQueryInfo::DO_NOT_REBIND;
+    }
+    if (!TqexHookEnabledForConnection(context)) {
+        InvalidateOptimizerPlanning();
+        return RebindQueryInfo::DO_NOT_REBIND;
+    }
     if (!prepared_statement.physical_plan) {
+        InvalidateOptimizerPlanning();
         return RebindQueryInfo::DO_NOT_REBIND;
     }
     if (PhysicalPlanContainsStatusFunction(prepared_statement.physical_plan->Root())) {
+        InvalidateOptimizerPlanning();
         return RebindQueryInfo::DO_NOT_REBIND;
     }
     const auto execution_mode = GetTqexExecutionMode(context);
     const auto fusion_policy = GetTqexFusionPolicy(context);
     if (execution_mode == TqexExecutionMode::DUCKDB) {
+        InvalidateOptimizerPlanning();
         RecordFusionDecision(fusion_policy, false);
         RecordSupportDecision(execution_mode, "duckdb",
                               TqexSupportDecision(false, TqexSupportCode::MODE_DUCKDB,
@@ -259,12 +1210,18 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
     }
 
     NativePlanCandidate candidate;
+    bool reject_duckdb_fallback = false;
+    bool candidate_epoch_matched = false;
     if (prepares_select) {
-        candidate = TakeNativeCandidate();
+        candidate = TakeNativeCandidate(reject_duckdb_fallback,
+                                        candidate_epoch_matched);
+    } else {
+        InvalidateOptimizerPlanning();
     }
     const bool has_native_candidate_decision =
-        static_cast<bool>(candidate.plan) ||
-        candidate.decision.code != TqexSupportCode::NOT_EVALUATED;
+        candidate_epoch_matched &&
+        (static_cast<bool>(candidate.plan) ||
+         candidate.decision.code != TqexSupportCode::NOT_EVALUATED);
     if (candidate.plan && execution_mode == TqexExecutionMode::TQEX_GPU &&
         !candidate.plan->supports_gpu) {
         candidate.plan.reset();
@@ -310,7 +1267,8 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
 
     const bool complete_native_required = execution_mode == TqexExecutionMode::TQEX_GPU ||
                                           execution_mode == TqexExecutionMode::TQEX_HYBRID ||
-                                          IsTqexRequired(context);
+                                          IsTqexRequired(context) ||
+                                          reject_duckdb_fallback;
     if (prepares_select && complete_native_required) {
         const auto support_code = candidate.decision.code == TqexSupportCode::NOT_EVALUATED
                                       ? TqexSupportCode::NATIVE_PLAN_UNAVAILABLE
@@ -426,16 +1384,123 @@ void TqexClientContextState::RecordSupportDecision(TqexExecutionMode requested_m
     state.native_physical_children = native_physical_children_p;
 }
 
-void TqexClientContextState::CaptureNativeCandidate(NativePlanCandidate candidate) {
-    lock_guard<mutex> guard(state_lock);
-    pending_native_candidate = std::move(candidate);
+void TqexClientContextState::InvalidateOptimizerPlanningLocked() {
+    active_optimizer_epoch = TqexOptimizerEpoch();
+    pending_semantic_filters_epoch = TqexOptimizerEpoch();
+    pending_native_candidate_epoch = TqexOptimizerEpoch();
+    optimizer_epoch_armed = false;
+    optimizer_post_completed = false;
+    pending_native_candidate = NativePlanCandidate();
+    pending_reject_duckdb_fallback = false;
+    pending_semantic_filters = TqexSemanticFilterCapture();
 }
 
-NativePlanCandidate TqexClientContextState::TakeNativeCandidate() {
+bool TqexClientContextState::IsActiveOptimizerEpochLocked(
+    const TqexOptimizerEpoch &epoch) const {
+    return epoch.IsValid() && optimizer_epoch_armed &&
+           epoch == active_optimizer_epoch &&
+           epoch.query == current_query_epoch;
+}
+
+TqexOptimizerEpoch TqexClientContextState::BeginOptimizerPlanning() {
     lock_guard<mutex> guard(state_lock);
-    NativePlanCandidate result = std::move(pending_native_candidate);
-    pending_native_candidate = NativePlanCandidate();
+    if (current_query_epoch == 0) {
+        query_epoch_sequence++;
+        if (query_epoch_sequence == 0) {
+            query_epoch_sequence++;
+        }
+        current_query_epoch = query_epoch_sequence;
+    }
+    InvalidateOptimizerPlanningLocked();
+    optimizer_epoch_sequence++;
+    if (optimizer_epoch_sequence == 0) {
+        optimizer_epoch_sequence++;
+    }
+    active_optimizer_epoch.query = current_query_epoch;
+    active_optimizer_epoch.optimizer = optimizer_epoch_sequence;
+    optimizer_epoch_armed = true;
+    return active_optimizer_epoch;
+}
+
+void TqexClientContextState::AbandonOptimizerPlanning(
+    const TqexOptimizerEpoch &epoch) {
+    lock_guard<mutex> guard(state_lock);
+    if (IsActiveOptimizerEpochLocked(epoch)) {
+        InvalidateOptimizerPlanningLocked();
+    }
+}
+
+bool TqexClientContextState::CaptureSemanticFilters(
+    const TqexOptimizerEpoch &epoch, TqexSemanticFilterCapture capture) {
+    lock_guard<mutex> guard(state_lock);
+    if (!IsActiveOptimizerEpochLocked(epoch) || optimizer_post_completed) {
+        return false;
+    }
+    pending_semantic_filters = std::move(capture);
+    pending_semantic_filters_epoch = epoch;
+    return true;
+}
+
+bool TqexClientContextState::TakeSemanticFiltersForPost(
+    TqexOptimizerEpoch &epoch, TqexSemanticFilterCapture &capture) {
+    lock_guard<mutex> guard(state_lock);
+    if (!optimizer_epoch_armed || optimizer_post_completed ||
+        !pending_semantic_filters_epoch.IsValid() ||
+        pending_semantic_filters_epoch != active_optimizer_epoch ||
+        active_optimizer_epoch.query != current_query_epoch) {
+        return false;
+    }
+    epoch = active_optimizer_epoch;
+    capture = std::move(pending_semantic_filters);
+    pending_semantic_filters = TqexSemanticFilterCapture();
+    pending_semantic_filters_epoch = TqexOptimizerEpoch();
+    return true;
+}
+
+bool TqexClientContextState::CaptureNativeCandidate(
+    const TqexOptimizerEpoch &epoch, NativePlanCandidate candidate,
+    bool reject_duckdb_fallback) {
+    lock_guard<mutex> guard(state_lock);
+    if (!IsActiveOptimizerEpochLocked(epoch) || optimizer_post_completed) {
+        return false;
+    }
+    pending_native_candidate = std::move(candidate);
+    pending_reject_duckdb_fallback = reject_duckdb_fallback;
+    pending_native_candidate_epoch = epoch;
+    optimizer_post_completed = true;
+    return true;
+}
+
+NativePlanCandidate TqexClientContextState::TakeNativeCandidate(
+    bool &reject_duckdb_fallback, bool &epoch_matched) {
+    lock_guard<mutex> guard(state_lock);
+    epoch_matched = optimizer_epoch_armed && optimizer_post_completed &&
+                    pending_native_candidate_epoch.IsValid() &&
+                    pending_native_candidate_epoch == active_optimizer_epoch &&
+                    active_optimizer_epoch.query == current_query_epoch;
+    NativePlanCandidate result;
+    reject_duckdb_fallback = false;
+    if (epoch_matched) {
+        result = std::move(pending_native_candidate);
+        reject_duckdb_fallback = pending_reject_duckdb_fallback;
+    }
+    InvalidateOptimizerPlanningLocked();
     return result;
+}
+
+void TqexClientContextState::InvalidateOptimizerPlanning() {
+    lock_guard<mutex> guard(state_lock);
+    InvalidateOptimizerPlanningLocked();
+}
+
+void TqexClientContextState::MarkHookOptIn() {
+    lock_guard<mutex> guard(state_lock);
+    hook_opted_in = true;
+}
+
+bool TqexClientContextState::IsHookOptedIn() {
+    lock_guard<mutex> guard(state_lock);
+    return hook_opted_in;
 }
 
 void TqexClientContextState::BeginInternalPlanning() {
@@ -476,8 +1541,13 @@ shared_ptr<TqexClientContextState> GetOrCreateTqexState(ClientContext &context) 
 
 void RegisterTqexOptimizerHook(const Connection &connection) {
     OptimizerExtension extension;
+    extension.pre_optimize_function = CapturePreOptimizedSemanticFilters;
     extension.optimize_function = CaptureOptimizedPlan;
+#if defined(TQEX_DUCKDB_HAS_EXTENSION_CALLBACK_MANAGER)
+    OptimizerExtension::Register(DBConfig::GetConfig(*connection.context), std::move(extension));
+#else
     DBConfig::GetConfig(*connection.context).optimizer_extensions.push_back(std::move(extension));
+#endif
 }
 
 void RegisterTqexHookStatusFunction(const Connection &connection) {

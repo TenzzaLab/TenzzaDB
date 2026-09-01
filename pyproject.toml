@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tqex"
-version = "0.1.0"
+version = "0.1.0.dev0"
 description = "SQL-first CPU/GPU tensor query execution with DuckDB and LibTorch"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {file = "LICENSE"}
 authors = [{name = "TenzzaLab"}]
+maintainers = [{name = "TenzzaLab"}]
 classifiers = [
   "License :: OSI Approved :: Apache Software License",
   "Programming Language :: Python :: 3",
@@ -28,6 +29,9 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/TenzzaLab/TQEX"
 Repository = "https://github.com/TenzzaLab/TQEX"
+Documentation = "https://github.com/TenzzaLab/TQEX#readme"
+Issues = "https://github.com/TenzzaLab/TQEX/issues"
+Changelog = "https://github.com/TenzzaLab/TQEX/blob/main/CHANGELOG.md"
 
 [tool.setuptools]
 packages = ["tqex"]

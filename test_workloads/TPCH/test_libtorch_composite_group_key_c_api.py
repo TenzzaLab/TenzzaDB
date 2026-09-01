@@ -106,6 +106,18 @@ class CompositeGroupKeyTest(unittest.TestCase):
             ctypes.c_size_t,
         ]
         lib.tqex_composite_group_key_state_create.restype = ctypes.c_int32
+        lib.tqex_composite_group_key_state_create_bounded.argtypes = [
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.POINTER(CompositeState)),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.tqex_composite_group_key_state_create_bounded.restype = ctypes.c_int32
         lib.tqex_composite_group_key_state_encode_batch.argtypes = [
             ctypes.POINTER(CompositeState),
             ctypes.c_void_p,
@@ -120,6 +132,18 @@ class CompositeGroupKeyTest(unittest.TestCase):
             ctypes.POINTER(CompositeState)
         ]
         lib.tqex_composite_group_key_active_group_count.restype = ctypes.c_int64
+        lib.tqex_composite_group_key_current_string_bytes.argtypes = [
+            ctypes.POINTER(CompositeState)
+        ]
+        lib.tqex_composite_group_key_current_string_bytes.restype = ctypes.c_int64
+        lib.tqex_composite_group_key_current_live_payload_bytes.argtypes = [
+            ctypes.POINTER(CompositeState)
+        ]
+        lib.tqex_composite_group_key_current_live_payload_bytes.restype = ctypes.c_int64
+        lib.tqex_composite_group_key_peak_live_payload_bytes.argtypes = [
+            ctypes.POINTER(CompositeState)
+        ]
+        lib.tqex_composite_group_key_peak_live_payload_bytes.restype = ctypes.c_int64
         lib.tqex_composite_group_key_state_export_dense_component.argtypes = [
             ctypes.POINTER(CompositeState),
             ctypes.c_int32,
@@ -271,6 +295,31 @@ class CompositeGroupKeyTest(unittest.TestCase):
         self.assertEqual(status, 0, self._error(error))
         return state
 
+    def create_bounded_state(
+        self,
+        scalar_types,
+        max_groups,
+        max_string_bytes,
+        max_live_payload_bytes,
+        device_index=-1,
+    ):
+        types = (ctypes.c_int32 * len(scalar_types))(*scalar_types)
+        state = ctypes.POINTER(CompositeState)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_composite_group_key_state_create_bounded(
+            types,
+            len(scalar_types),
+            device_index,
+            max_groups,
+            max_string_bytes,
+            max_live_payload_bytes,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error(error))
+        return state
+
     def create_batch(self, row_count, device_index=-1):
         batch = ctypes.c_void_p()
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
@@ -388,6 +437,23 @@ class CompositeGroupKeyTest(unittest.TestCase):
         )
         self.assertEqual(status, 0, self._error(error))
         return output_slot.value
+
+    def encode_failure(self, state, batch, key_slots, expected_error):
+        slots = (ctypes.c_int32 * len(key_slots))(*key_slots)
+        output_slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_composite_group_key_state_encode_batch(
+            state,
+            batch,
+            slots,
+            len(key_slots),
+            ctypes.byref(output_slot),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 1)
+        self.assertEqual(output_slot.value, -1)
+        self.assertIn(expected_error, self._error(error))
 
     def export_component(self, state, component, start=0, capacity=None):
         group_count = self.library.tqex_composite_group_key_active_group_count(state)
@@ -518,8 +584,18 @@ class CompositeGroupKeyTest(unittest.TestCase):
                 counts[key_to_dense[key]] += 1
         return dense_keys, counts
 
-    def run_case(self, scalar_types, morsels, device_index=-1):
-        state = self.create_state(scalar_types, device_index)
+    def run_case(self, scalar_types, morsels, device_index=-1, bounds=None):
+        state = (
+            self.create_state(scalar_types, device_index)
+            if bounds is None
+            else self.create_bounded_state(
+                scalar_types,
+                max_groups=bounds[0],
+                max_string_bytes=bounds[1],
+                max_live_payload_bytes=bounds[2],
+                device_index=device_index,
+            )
+        )
         batches = []
         try:
             for columns, validities, selector in morsels:
@@ -553,7 +629,7 @@ class CompositeGroupKeyTest(unittest.TestCase):
             self.library.tqex_composite_group_key_state_destroy(state)
 
     def test_version_and_cpu_backend_probe(self):
-        self.assertEqual(self.library.tqex_composite_group_key_c_api_version(), 2)
+        self.assertEqual(self.library.tqex_composite_group_key_c_api_version(), 3)
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         self.assertEqual(
             self.library.tqex_composite_group_key_backend_available(-1, error, len(error)),
@@ -561,6 +637,13 @@ class CompositeGroupKeyTest(unittest.TestCase):
             self._error(error),
         )
         self.assertEqual(self.library.tqex_composite_group_key_active_group_count(None), 0)
+        self.assertEqual(self.library.tqex_composite_group_key_current_string_bytes(None), -1)
+        self.assertEqual(
+            self.library.tqex_composite_group_key_current_live_payload_bytes(None), -1
+        )
+        self.assertEqual(
+            self.library.tqex_composite_group_key_peak_live_payload_bytes(None), -1
+        )
 
     def test_invalid_key_count_scalar_slot_and_device_fail_closed(self):
         def assert_create_fails(scalar_types, key_count, expected):
@@ -582,6 +665,30 @@ class CompositeGroupKeyTest(unittest.TestCase):
         assert_create_fails([ScalarType.INT32], 0, "between one and eight")
         assert_create_fails([ScalarType.INT32] * 9, 9, "between one and eight")
         assert_create_fails([ScalarType.INT32, 99], 2, "unsupported")
+
+        types = (ctypes.c_int32 * 1)(ScalarType.INT32)
+        for bounds, expected in (
+            ((-1, 0, 1024), "non-negative"),
+            ((1, -1, 1024), "non-negative"),
+            ((1, 0, -1), "non-negative"),
+            ((1, 0, 0), "initial resident arenas"),
+        ):
+            state = ctypes.POINTER(CompositeState)()
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_composite_group_key_state_create_bounded(
+                types,
+                1,
+                -1,
+                bounds[0],
+                bounds[1],
+                bounds[2],
+                ctypes.byref(state),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertFalse(state)
+            self.assertIn(expected, self._error(error))
 
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         self.assertEqual(
@@ -1283,6 +1390,736 @@ class CompositeGroupKeyTest(unittest.TestCase):
             self.library.tqex_batch_destroy(batch)
             self.library.tqex_composite_group_key_state_destroy(state)
 
+    def test_bounded_q3_shape_enforces_group_cap_before_mutation_and_retries(self):
+        scalar_types = [ScalarType.INT64, ScalarType.INT64, ScalarType.INT32]
+        max_groups = 262_144
+        state = self.create_bounded_state(
+            scalar_types,
+            max_groups=max_groups,
+            max_string_bytes=0,
+            max_live_payload_bytes=6 * 1024 * 1024 * 1024,
+        )
+        first = self.create_batch(max_groups)
+        overflow = self.create_batch(2)
+        retry = self.create_batch(2)
+        try:
+            first_slots = [
+                self.add_column(first, ScalarType.INT64, range(max_groups)),
+                self.add_column(
+                    first,
+                    ScalarType.INT64,
+                    [value * 1_000_003 for value in range(max_groups)],
+                ),
+                self.add_column(
+                    first,
+                    ScalarType.INT32,
+                    [value % 17 for value in range(max_groups)],
+                ),
+            ]
+            self.encode(state, first, first_slots)
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state),
+                max_groups,
+            )
+
+            overflow_slots = [
+                self.add_column(overflow, ScalarType.INT64, [0, max_groups]),
+                self.add_column(
+                    overflow,
+                    ScalarType.INT64,
+                    [0, max_groups * 1_000_003],
+                ),
+                self.add_column(overflow, ScalarType.INT32, [0, max_groups % 17]),
+            ]
+            self.encode_failure(state, overflow, overflow_slots, "max_groups")
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state),
+                max_groups,
+            )
+
+            retry_slots = [
+                self.add_column(retry, ScalarType.INT64, [3, 7]),
+                self.add_column(
+                    retry,
+                    ScalarType.INT64,
+                    [3 * 1_000_003, 7 * 1_000_003],
+                ),
+                self.add_column(retry, ScalarType.INT32, [3 % 17, 7 % 17]),
+            ]
+            self.encode(state, retry, retry_slots)
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state),
+                max_groups,
+            )
+        finally:
+            self.library.tqex_batch_destroy(retry)
+            self.library.tqex_batch_destroy(overflow)
+            self.library.tqex_batch_destroy(first)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_bounded_q10_shape_preserves_mixed_varchar_and_dense_ids(self):
+        scalar_types = [
+            ScalarType.INT64,
+            ScalarType.STRING,
+            ScalarType.STRING,
+            ScalarType.INT32,
+            ScalarType.STRING,
+            ScalarType.INT64,
+            ScalarType.STRING,
+        ]
+        prefix = b"same-prefix-" * 3
+        morsels = [
+            (
+                [
+                    [1, 2, 3, 4],
+                    [b"", "雪", b"a\x00b", prefix + b"A"],
+                    [b"x", b"x", b"", prefix + b"B"],
+                    [7, 8, 9, 10],
+                    [b"m", b"n", b"o", b"p"],
+                    [100, 200, 300, 400],
+                    [b"tail", b"tail", b"\xff", b"tail"],
+                ],
+                [
+                    [1, 1, 1, 1],
+                    [1, 1, 1, 1],
+                    [1, 1, 1, 1],
+                    [1, 1, 1, 1],
+                    [1, 1, 0, 1],
+                    [1, 1, 1, 1],
+                    [1, 1, 1, 1],
+                ],
+                [1, 1, 1, 1],
+            ),
+            (
+                [
+                    [2, 5, 1],
+                    ["雪", prefix + b"C", b""],
+                    [b"x", b"z", b"x"],
+                    [8, 11, 7],
+                    [b"n", b"q", b"m"],
+                    [200, 500, 100],
+                    [b"tail", b"new", b"tail"],
+                ],
+                [
+                    [1, 1, 1],
+                    [1, 1, 1],
+                    [1, 1, 1],
+                    [1, 1, 1],
+                    [1, 1, 1],
+                    [1, 1, 1],
+                    [1, 1, 1],
+                ],
+                [1, 1, 1],
+            ),
+        ]
+        expected = self.expected(scalar_types, morsels)
+        state = self.create_bounded_state(
+            scalar_types,
+            max_groups=2048,
+            max_string_bytes=1024 * 1024,
+            max_live_payload_bytes=128 * 1024 * 1024,
+        )
+        batches = []
+        try:
+            for columns, validities, selector in morsels:
+                batch = self.create_batch(len(selector))
+                slots = [
+                    self.add_column(
+                        batch, scalar_types[index], columns[index], validities[index]
+                    )
+                    for index in range(len(scalar_types))
+                ]
+                selector_slot = self.add_column(batch, ScalarType.INT32, selector)
+                self.apply_selection(batch, selector_slot)
+                batches.append((batch, self.encode(state, batch, slots)))
+            group_count = self.library.tqex_composite_group_key_active_group_count(state)
+            dense_components = [
+                self.export_string_component(state, component)
+                if scalar_types[component] == ScalarType.STRING
+                else self.export_component(state, component)
+                for component in range(len(scalar_types))
+            ]
+            dense_keys = [
+                tuple(
+                    dense_components[component][group]
+                    for component in range(len(scalar_types))
+                )
+                for group in range(group_count)
+            ]
+            self.assertEqual((dense_keys, self.count_groups(batches, group_count, -1)), expected)
+            string_components = [
+                index
+                for index, scalar_type in enumerate(scalar_types)
+                if scalar_type == ScalarType.STRING
+            ]
+            expected_string_bytes = sum(
+                len(key[component])
+                for key in expected[0]
+                for component in string_components
+                if key[component] is not None
+            )
+            self.assertEqual(
+                self.library.tqex_composite_group_key_current_string_bytes(state),
+                expected_string_bytes,
+            )
+        finally:
+            for batch, _ in batches:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_bounded_string_and_live_caps_accept_equality_reject_minus_one_and_retry(self):
+        scalar_types = [ScalarType.STRING, ScalarType.INT64]
+        values = [b"", b"a\x00b", "雪".encode("utf-8"), b"common-prefix-0123456789-A"]
+        validity = [1, 1, 1, 1]
+
+        def measure():
+            state = self.create_state(scalar_types)
+            batch = self.create_batch(len(values))
+            try:
+                slots = [
+                    self.add_string_column(batch, values, validity),
+                    self.add_column(batch, ScalarType.INT64, [1, 2, 3, 4]),
+                ]
+                self.encode(state, batch, slots)
+                return (
+                    self.library.tqex_composite_group_key_current_string_bytes(state),
+                    self.library.tqex_composite_group_key_peak_live_payload_bytes(state),
+                )
+            finally:
+                self.library.tqex_batch_destroy(batch)
+                self.library.tqex_composite_group_key_state_destroy(state)
+
+        string_bytes, peak_bytes = measure()
+        self.assertEqual(string_bytes, sum(map(len, values)))
+        self.assertGreater(peak_bytes, string_bytes)
+
+        exact_state = self.create_bounded_state(
+            scalar_types, len(values), string_bytes, peak_bytes
+        )
+        exact_batch = self.create_batch(len(values))
+        try:
+            exact_slots = [
+                self.add_string_column(exact_batch, values, validity),
+                self.add_column(exact_batch, ScalarType.INT64, [1, 2, 3, 4]),
+            ]
+            self.encode(exact_state, exact_batch, exact_slots)
+            self.assertEqual(
+                self.library.tqex_composite_group_key_peak_live_payload_bytes(exact_state),
+                peak_bytes,
+            )
+        finally:
+            self.library.tqex_batch_destroy(exact_batch)
+            self.library.tqex_composite_group_key_state_destroy(exact_state)
+
+        string_state = self.create_bounded_state(
+            scalar_types, len(values), string_bytes - 1, peak_bytes * 2
+        )
+        string_batch = self.create_batch(len(values))
+        string_retry = self.create_batch(1)
+        try:
+            slots = [
+                self.add_string_column(string_batch, values, validity),
+                self.add_column(string_batch, ScalarType.INT64, [1, 2, 3, 4]),
+            ]
+            self.encode_failure(string_state, string_batch, slots, "max_string_bytes")
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(string_state), 0
+            )
+            retry_slots = [
+                self.add_string_column(string_retry, [b"ok"]),
+                self.add_column(string_retry, ScalarType.INT64, [9]),
+            ]
+            self.encode(string_state, string_retry, retry_slots)
+        finally:
+            self.library.tqex_batch_destroy(string_retry)
+            self.library.tqex_batch_destroy(string_batch)
+            self.library.tqex_composite_group_key_state_destroy(string_state)
+
+        live_state = self.create_bounded_state(
+            scalar_types, len(values), string_bytes, peak_bytes - 1
+        )
+        live_batch = self.create_batch(len(values))
+        live_retry = self.create_batch(1)
+        try:
+            slots = [
+                self.add_string_column(live_batch, values, validity),
+                self.add_column(live_batch, ScalarType.INT64, [1, 2, 3, 4]),
+            ]
+            self.encode_failure(live_state, live_batch, slots, "max_live_payload_bytes")
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(live_state), 0
+            )
+            retry_slots = [
+                self.add_string_column(live_retry, [b"x"]),
+                self.add_column(live_retry, ScalarType.INT64, [1]),
+            ]
+            self.encode(live_state, live_retry, retry_slots)
+        finally:
+            self.library.tqex_batch_destroy(live_retry)
+            self.library.tqex_batch_destroy(live_batch)
+            self.library.tqex_composite_group_key_state_destroy(live_state)
+
+    def test_bounded_empty_state_metrics_and_zero_row_encode(self):
+        state = self.create_bounded_state(
+            [ScalarType.STRING],
+            max_groups=0,
+            max_string_bytes=0,
+            max_live_payload_bytes=1024 * 1024,
+        )
+        batch = self.create_batch(0)
+        try:
+            slot = self.add_string_column(batch, [])
+            self.encode(state, batch, [slot])
+            self.assertEqual(self.library.tqex_composite_group_key_active_group_count(state), 0)
+            self.assertEqual(self.library.tqex_composite_group_key_current_string_bytes(state), 0)
+            current = self.library.tqex_composite_group_key_current_live_payload_bytes(state)
+            peak = self.library.tqex_composite_group_key_peak_live_payload_bytes(state)
+            self.assertGreater(current, 0)
+            self.assertEqual(peak, current)
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_bounded_forced_collision_keeps_exact_raw_string_identity(self):
+        row_count = 128
+        prefix = b"collision-prefix-" + b"x" * 32
+        strings = [
+            prefix + value.to_bytes(2, "little") + b"\x00\xff"
+            for value in range(row_count)
+        ]
+        numbers = [value * 97 - 11 for value in range(row_count)]
+        valid = [1] * row_count
+        selected = [1] * row_count
+        morsels = [
+            ([strings, numbers], [valid, valid], selected),
+            (
+                [list(reversed(strings)), list(reversed(numbers))],
+                [valid, valid],
+                selected,
+            ),
+        ]
+        variable = "TQEX_TEST_COMPOSITE_FINGERPRINT_BITS"
+        previous = os.environ.get(variable)
+        os.environ[variable] = "0"
+        try:
+            expected = self.expected(
+                [ScalarType.STRING, ScalarType.INT64], morsels
+            )
+            self.assertEqual(
+                self.run_case(
+                    [ScalarType.STRING, ScalarType.INT64],
+                    morsels,
+                    bounds=(row_count, sum(map(len, strings)), 128 * 1024 * 1024),
+                ),
+                expected,
+            )
+        finally:
+            if previous is None:
+                os.environ.pop(variable, None)
+            else:
+                os.environ[variable] = previous
+
+    def test_bounded_null_string_payload_does_not_consume_authoritative_bytes(self):
+        state = self.create_bounded_state(
+            [ScalarType.STRING],
+            max_groups=1,
+            max_string_bytes=0,
+            max_live_payload_bytes=4 * 1024 * 1024,
+        )
+        batch = self.create_batch(1)
+        try:
+            slot = self.add_string_column(
+                batch, [b"ignored-invalid-payload" * 256], [0]
+            )
+            self.encode(state, batch, [slot])
+            self.assertEqual(
+                self.library.tqex_composite_group_key_current_string_bytes(state), 0
+            )
+            self.assertEqual(self.export_string_component(state, 0), [None])
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_bounded_seven_key_262k_row_morsel_is_admitted_under_six_gib(self):
+        row_count = 262_144
+        distinct = 2048
+        scalar_types = [
+            ScalarType.INT64,
+            ScalarType.STRING,
+            ScalarType.STRING,
+            ScalarType.INT32,
+            ScalarType.STRING,
+            ScalarType.INT64,
+            ScalarType.STRING,
+        ]
+        ids = [row % distinct for row in range(row_count)]
+        state = self.create_bounded_state(
+            scalar_types,
+            max_groups=262_144,
+            max_string_bytes=64 * 1024 * 1024,
+            max_live_payload_bytes=6 * 1024 * 1024 * 1024,
+        )
+        batch = self.create_batch(row_count)
+        try:
+            slots = [
+                self.add_column(batch, ScalarType.INT64, ids),
+                self.add_string_column(
+                    batch, [f"name-{value % 97}".encode() for value in ids]
+                ),
+                self.add_string_column(
+                    batch, [b"a\x00b" if value % 2 else b"" for value in ids]
+                ),
+                self.add_column(batch, ScalarType.INT32, [value % 31 for value in ids]),
+                self.add_string_column(
+                    batch, [(b"common-prefix-" + bytes([value % 251])) for value in ids]
+                ),
+                self.add_column(
+                    batch, ScalarType.INT64, [value * 1_000_003 for value in ids]
+                ),
+                self.add_string_column(
+                    batch, ["雪".encode() if value % 3 else b"tail" for value in ids]
+                ),
+            ]
+            self.encode(state, batch, slots)
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state),
+                distinct,
+            )
+            self.assertLess(
+                self.library.tqex_composite_group_key_peak_live_payload_bytes(state),
+                6 * 1024 * 1024 * 1024,
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_reached_group_cap_accepts_large_existing_batch_and_rejects_new_early(self):
+        state = self.create_bounded_state(
+            [ScalarType.STRING, ScalarType.INT64],
+            max_groups=1,
+            max_string_bytes=4,
+            max_live_payload_bytes=128 * 1024 * 1024,
+        )
+        seed = self.create_batch(1)
+        duplicates = self.create_batch(65_536)
+        new_value = self.create_batch(65_536)
+        try:
+            seed_slots = [
+                self.add_string_column(seed, [b"same"]),
+                self.add_column(seed, ScalarType.INT64, [7]),
+            ]
+            self.encode(state, seed, seed_slots)
+
+            duplicate_slots = [
+                self.add_string_column(duplicates, [b"same"] * 65_536),
+                self.add_column(duplicates, ScalarType.INT64, [7] * 65_536),
+            ]
+            self.encode(state, duplicates, duplicate_slots)
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), 1
+            )
+
+            strings = [b"new"] + [b"same"] * 65_535
+            numbers = [8] + [7] * 65_535
+            new_slots = [
+                self.add_string_column(new_value, strings),
+                self.add_column(new_value, ScalarType.INT64, numbers),
+            ]
+            started = time.monotonic()
+            self.encode_failure(state, new_value, new_slots, "max_groups")
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), 1
+            )
+        finally:
+            self.library.tqex_batch_destroy(new_value)
+            self.library.tqex_batch_destroy(duplicates)
+            self.library.tqex_batch_destroy(seed)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_reached_string_cap_accepts_duplicates_and_rejects_new_payload(self):
+        state = self.create_bounded_state(
+            [ScalarType.STRING, ScalarType.INT64],
+            max_groups=2,
+            max_string_bytes=4,
+            max_live_payload_bytes=128 * 1024 * 1024,
+        )
+        seed = self.create_batch(1)
+        duplicates = self.create_batch(32_768)
+        new_value = self.create_batch(32_768)
+        try:
+            seed_slots = [
+                self.add_string_column(seed, [b"same"]),
+                self.add_column(seed, ScalarType.INT64, [7]),
+            ]
+            self.encode(state, seed, seed_slots)
+            duplicate_slots = [
+                self.add_string_column(duplicates, [b"same"] * 32_768),
+                self.add_column(duplicates, ScalarType.INT64, [7] * 32_768),
+            ]
+            self.encode(state, duplicates, duplicate_slots)
+
+            new_slots = [
+                self.add_string_column(
+                    new_value, [b"new"] + [b"same"] * 32_767
+                ),
+                self.add_column(new_value, ScalarType.INT64, [7] * 32_768),
+            ]
+            self.encode_failure(
+                state, new_value, new_slots, "max_string_bytes"
+            )
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), 1
+            )
+            self.assertEqual(
+                self.library.tqex_composite_group_key_current_string_bytes(state), 4
+            )
+        finally:
+            self.library.tqex_batch_destroy(new_value)
+            self.library.tqex_batch_destroy(duplicates)
+            self.library.tqex_batch_destroy(seed)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_zero_group_cap_rejects_large_new_batch_after_one_probe_chunk(self):
+        state = self.create_bounded_state(
+            [ScalarType.INT64],
+            max_groups=0,
+            max_string_bytes=0,
+            max_live_payload_bytes=64 * 1024 * 1024,
+        )
+        batch = self.create_batch(65_536)
+        try:
+            slot = self.add_column(batch, ScalarType.INT64, range(65_536))
+            started = time.monotonic()
+            self.encode_failure(state, batch, [slot], "max_groups")
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), 0
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_fault_after_arena_append_poisons_getters_and_both_exports(self):
+        state = self.create_bounded_state(
+            [ScalarType.STRING, ScalarType.INT64],
+            max_groups=8,
+            max_string_bytes=1024,
+            max_live_payload_bytes=8 * 1024 * 1024,
+        )
+        batch = self.create_batch(1)
+        slots = [
+            self.add_string_column(batch, [b"fault"]),
+            self.add_column(batch, ScalarType.INT64, [11]),
+        ]
+        variable = "TQEX_TEST_COMPOSITE_FAULT_AFTER_ARENA_APPEND"
+        previous = os.environ.get(variable)
+        os.environ[variable] = "1"
+        try:
+            self.encode_failure(state, batch, slots, "injected composite fault")
+        finally:
+            if previous is None:
+                os.environ.pop(variable, None)
+            else:
+                os.environ[variable] = previous
+
+        try:
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), -1
+            )
+            self.assertEqual(
+                self.library.tqex_composite_group_key_current_string_bytes(state), -1
+            )
+            self.assertEqual(
+                self.library.tqex_composite_group_key_current_live_payload_bytes(state), -1
+            )
+            self.assertEqual(
+                self.library.tqex_composite_group_key_peak_live_payload_bytes(state), -1
+            )
+            self.encode_failure(state, batch, slots, "poisoned")
+
+            values = (ctypes.c_int64 * 1)()
+            validity = (ctypes.c_uint8 * 1)()
+            written = ctypes.c_int64(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_composite_group_key_state_export_dense_component(
+                state,
+                1,
+                0,
+                values,
+                validity,
+                1,
+                ctypes.byref(written),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertIn("poisoned", self._error(error))
+
+            offsets = (ctypes.c_int64 * 2)()
+            raw = (ctypes.c_uint8 * 16)()
+            offsets_written = ctypes.c_int64(-1)
+            bytes_written = ctypes.c_int64(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_composite_group_key_state_export_dense_string_component(
+                state,
+                0,
+                0,
+                offsets,
+                2,
+                raw,
+                16,
+                validity,
+                1,
+                ctypes.byref(offsets_written),
+                ctypes.byref(bytes_written),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertIn("poisoned", self._error(error))
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_later_chunk_budget_failure_poisons_partial_publication(self):
+        state = self.create_bounded_state(
+            [ScalarType.INT64],
+            max_groups=4500,
+            max_string_bytes=0,
+            max_live_payload_bytes=128 * 1024 * 1024,
+        )
+        batch = self.create_batch(5000)
+        slot = self.add_column(batch, ScalarType.INT64, range(5000))
+        try:
+            self.encode_failure(state, batch, [slot], "max_groups")
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), -1
+            )
+            self.assertEqual(
+                self.library.tqex_composite_group_key_current_string_bytes(state), -1
+            )
+            self.assertEqual(
+                self.library.tqex_composite_group_key_current_live_payload_bytes(state), -1
+            )
+            self.assertEqual(
+                self.library.tqex_composite_group_key_peak_live_payload_bytes(state), -1
+            )
+            self.encode_failure(state, batch, [slot], "poisoned")
+
+            values = (ctypes.c_int64 * 1)()
+            validity = (ctypes.c_uint8 * 1)()
+            written = ctypes.c_int64(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_composite_group_key_state_export_dense_component(
+                state,
+                0,
+                0,
+                values,
+                validity,
+                1,
+                ctypes.byref(written),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertIn("poisoned", self._error(error))
+
+            offsets = (ctypes.c_int64 * 2)()
+            raw = (ctypes.c_uint8 * 1)()
+            offsets_written = ctypes.c_int64(-1)
+            bytes_written = ctypes.c_int64(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_composite_group_key_state_export_dense_string_component(
+                state,
+                0,
+                0,
+                offsets,
+                2,
+                raw,
+                1,
+                validity,
+                1,
+                ctypes.byref(offsets_written),
+                ctypes.byref(bytes_written),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertIn("poisoned", self._error(error))
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_exact_collision_fallback_peak_is_recorded_for_existing_only_call(self):
+        row_count = 768
+        prefix = b"long-collision-key-" + b"x" * 1980
+        strings = [
+            prefix + value.to_bytes(4, "little") + b"\x00\xff"
+            for value in range(row_count)
+        ]
+        raw_string_bytes = sum(map(len, strings))
+        numbers = [value * 101 - 13 for value in range(row_count)]
+        variable = "TQEX_TEST_COMPOSITE_FINGERPRINT_BITS"
+        previous = os.environ.get(variable)
+        os.environ[variable] = "0"
+        state = self.create_bounded_state(
+            [ScalarType.STRING, ScalarType.INT64],
+            max_groups=4096,
+            max_string_bytes=raw_string_bytes,
+            max_live_payload_bytes=128 * 1024 * 1024,
+        )
+        first = self.create_batch(row_count)
+        second = self.create_batch(row_count)
+        try:
+            first_slots = [
+                self.add_string_column(first, strings),
+                self.add_column(first, ScalarType.INT64, numbers),
+            ]
+            self.encode(state, first, first_slots)
+            peak_before = self.library.tqex_composite_group_key_peak_live_payload_bytes(
+                state
+            )
+            current_before = (
+                self.library.tqex_composite_group_key_current_live_payload_bytes(state)
+            )
+
+            second_slots = [
+                self.add_string_column(second, list(reversed(strings))),
+                self.add_column(second, ScalarType.INT64, list(reversed(numbers))),
+            ]
+            self.encode(state, second, second_slots)
+            peak_after = self.library.tqex_composite_group_key_peak_live_payload_bytes(
+                state
+            )
+            fallback_rows = row_count * 2
+            candidate_rows = row_count + fallback_rows
+            fallback_requested = (
+                current_before
+                + row_count * 17
+                + fallback_rows * (2 * 26 + 320 + 224)
+                + (raw_string_bytes * 2) * 4
+                + candidate_rows * 32
+            )
+            self.assertGreater(peak_after, peak_before)
+            self.assertGreaterEqual(peak_after, fallback_requested)
+            self.assertGreaterEqual(
+                peak_after,
+                self.library.tqex_composite_group_key_current_live_payload_bytes(state),
+            )
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state),
+                row_count,
+            )
+        finally:
+            if previous is None:
+                os.environ.pop(variable, None)
+            else:
+                os.environ[variable] = previous
+            self.library.tqex_batch_destroy(second)
+            self.library.tqex_batch_destroy(first)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
     def test_source_contract_has_no_hash_packing_or_host_key_transfer(self):
         source = (
             PROJECT_ROOT / "native" / "src" / "tqex_composite_group_key_c_api.cpp"
@@ -1342,7 +2179,9 @@ class CompositeGroupKeyTest(unittest.TestCase):
             / "include"
             / "tqex_composite_group_key_c_api.h"
         ).read_text(encoding="utf-8")
-        self.assertIn("TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 2u", header)
+        self.assertIn("TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 3u", header)
+        self.assertIn("tqex_composite_group_key_state_create_bounded", header)
+        self.assertIn("tqex_composite_group_key_current_live_payload_bytes", header)
         self.assertIn("TQEX_COMPOSITE_GROUP_KEY_SCALAR_STRING = 6", header)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
@@ -1361,6 +2200,42 @@ class CompositeGroupKeyTest(unittest.TestCase):
             ),
         ]
         self.assertEqual(self.run_case(scalar_types, morsels, 0), self.run_case(scalar_types, morsels, -1))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_bounded_mixed_varchar_parity_matches_cpu(self):
+        scalar_types = [
+            ScalarType.STRING,
+            ScalarType.INT64,
+            ScalarType.STRING,
+            ScalarType.INT32,
+        ]
+        morsels = [
+            (
+                [
+                    [b"", b"a\x00b", "雪".encode("utf-8"), b"prefix-123456789-A"],
+                    [1, 2, 3, 4],
+                    [b"z", b"y", b"\xff", b"prefix-123456789-B"],
+                    [7, 8, 9, 10],
+                ],
+                [[1, 1, 1, 1], [1, 1, 1, 1], [1, 0, 1, 1], [1, 1, 1, 1]],
+                [1, 1, 1, 1],
+            ),
+            (
+                [
+                    ["雪".encode("utf-8"), b"new"],
+                    [3, 5],
+                    [b"\xff", b"tail"],
+                    [9, 11],
+                ],
+                [[1, 1], [1, 1], [1, 1], [1, 1]],
+                [1, 1],
+            ),
+        ]
+        bounds = (64, 1024 * 1024, 64 * 1024 * 1024)
+        self.assertEqual(
+            self.run_case(scalar_types, morsels, 0, bounds=bounds),
+            self.run_case(scalar_types, morsels, -1, bounds=bounds),
+        )
 
 
 if __name__ == "__main__":

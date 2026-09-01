@@ -10,7 +10,9 @@
 #include "tqex_execution_mode.hpp"
 #include "tqex_expression_c_api.h"
 #include "tqex_grouped_aggregate_c_api.h"
+#include "tqex_hash_join_c_api.h"
 #include "tqex_linear_aggregate_c_api.h"
+#include "tqex/native_stage_graph.hpp"
 #include "tqex_sort_c_api.h"
 #include "tqex_support.hpp"
 
@@ -26,6 +28,8 @@ enum class NativePlanKind : uint8_t {
     GROUPED_AGGREGATE_SCAN,
     LINEAR_AGGREGATE_SCAN,
     JOIN_UNGROUPED_AGGREGATE,
+    PERSISTENT_JOIN_UNGROUPED_DECIMAL_AGGREGATE,
+    STAGE_GRAPH,
 };
 
 class NativeAggregateBackend;
@@ -114,19 +118,56 @@ enum class NativeJoinKind : uint8_t {
     INNER,
 };
 
+enum class NativeJoinStrategy : uint8_t {
+    ONESHOT,
+    PERSISTENT,
+};
+
 struct NativeJoinSpec {
     NativeJoinKind kind = NativeJoinKind::INNER;
+    NativeJoinStrategy strategy = NativeJoinStrategy::ONESHOT;
     unique_ptr<NativeScanSpec> build_scan;
     unique_ptr<NativeScanSpec> probe_scan;
     vector<idx_t> build_key_sources;
     vector<idx_t> probe_key_sources;
     vector<idx_t> build_payload_sources;
     vector<idx_t> probe_payload_sources;
+    vector<int32_t> key_scalar_types;
+    int64_t initial_build_capacity = 0;
+    int64_t max_build_rows = 0;
 };
 
 struct NativeStringBoolSpec {
     idx_t joined_input_index = 0;
     NativeStringFilterSpec predicate;
+};
+
+struct NativeStageStringBoolRuntimeSpec {
+    NativeSlotId input_slot = NATIVE_STAGE_INVALID_ID;
+    NativeSlotId output_slot = NATIVE_STAGE_INVALID_ID;
+    NativeStringFilterSpec predicate;
+};
+
+struct NativeStageScanRuntimeSpec {
+    NativeStageId stage_id = NATIVE_STAGE_INVALID_ID;
+    unique_ptr<NativeScanSpec> scan;
+    vector<NativeSlotId> output_slots;
+    vector<idx_t> output_sources;
+};
+
+struct NativeStageEvaluateRuntimeSpec {
+    NativeStageId stage_id = NATIVE_STAGE_INVALID_ID;
+    vector<NativeFilterClauseSpec> filter_clauses;
+    vector<NativeSlotId> filter_input_slots;
+    vector<int32_t> filter_input_scalar_types;
+    int32_t filter_root_index = -1;
+    vector<NativeStageStringBoolRuntimeSpec> string_bools;
+    vector<NativeSlotId> expression_input_slots;
+    vector<tqex_expression_instruction> expression_instructions;
+    vector<tqex_expression_output_spec> expression_outputs;
+    vector<NativeSlotId> expression_output_slots;
+    bool intersect_selection = false;
+    NativeSlotId predicate_slot = NATIVE_STAGE_INVALID_ID;
 };
 
 struct NativeDecimalAffineProductSumSpec {
@@ -171,6 +212,7 @@ struct NativePlan {
     vector<int32_t> grouped_order_descending;
     vector<int32_t> grouped_order_nulls_first;
     bool grouped_unordered_limit = false;
+    bool grouped_ordered_full = false;
     bool grouped_filtered_topn = false;
     idx_t grouped_having_count_aggregate_index = 0;
     idx_t grouped_order_avg_aggregate_index = 0;
@@ -195,7 +237,19 @@ struct NativePlan {
     int64_t linear_filter_int64_value = 0;
     double linear_filter_double_value = 0.0;
     unique_ptr<NativeJoinSpec> join;
+    unique_ptr<const NativeStageGraph> stage_graph;
+    vector<NativeStageScanRuntimeSpec> stage_scan_runtime_specs;
+    vector<NativeStageEvaluateRuntimeSpec> stage_evaluate_runtime_specs;
+    vector<NativeStageId> stage_prepared_evaluate_stage_ids;
+    bool stage_requires_batch_bool_selection = false;
     vector<NativeStringBoolSpec> joined_string_bools;
+    // Joined expression inputs are resident joined-batch slots followed by
+    // indices into joined_string_bools. This keeps the expression program
+    // independent of the concrete probe/build payload layout.
+    vector<idx_t> joined_expression_value_inputs;
+    vector<idx_t> joined_expression_bool_inputs;
+    vector<tqex_expression_instruction> joined_expression_instructions;
+    vector<tqex_expression_output_spec> joined_expression_outputs;
     vector<NativeDecimalAffineProductSumSpec> joined_decimal_aggregates;
     vector<NativePostAggregateRatioSpec> post_aggregate_ratios;
     vector<NativeFilterClauseSpec> filter_clauses;
@@ -212,8 +266,15 @@ struct NativePlan {
     vector<idx_t> expression_output_indices;
     idx_t runtime_input_count = 0;
     shared_ptr<NativeAggregateBackend> aggregate_backend;
+    // Program destroy callbacks live in aggregate_backend's dynamic library.
+    // Keep every prepared stage program after the backend so reverse member
+    // destruction releases programs before the backend can dlclose it.
+    vector<shared_ptr<NativeFilterProgram>> stage_filter_programs;
+    vector<vector<shared_ptr<NativeStringProgram>>> stage_string_programs;
+    vector<shared_ptr<NativeExpressionProgram>> stage_expression_programs;
     shared_ptr<NativeFilterProgram> filter_program;
     shared_ptr<NativeExpressionProgram> expression_program;
+    shared_ptr<NativeExpressionProgram> joined_expression_program;
     shared_ptr<NativeFusedExpressionProgram> fused_expression_program;
     vector<shared_ptr<NativeStringProgram>> string_filter_programs;
     shared_ptr<NativeStringCaseProgram> string_case_program;

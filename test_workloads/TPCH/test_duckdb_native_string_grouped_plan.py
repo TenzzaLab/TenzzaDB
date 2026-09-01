@@ -465,12 +465,13 @@ class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
         try:
             connection.execute(
                 "CREATE TABLE transform_unsupported("
-                "k INTEGER, value_list INTEGER[], url VARCHAR, referer VARCHAR)"
+                "k INTEGER, value_list INTEGER[], url VARCHAR, referer VARCHAR, "
+                "n BIGINT)"
             )
             connection.execute(
                 "INSERT INTO transform_unsupported VALUES "
-                "(1, [1, 2], 'abc', 'http://www.example/x'), "
-                "(1, [3], 'é', 'https://example/y')"
+                "(1, [1, 2], 'abc', 'http://www.example/x', 10), "
+                "(1, [3], 'é', 'https://example/y', 20)"
             )
             self._configure_native(connection, "tqex-hybrid", "cpu")
             unsupported = (
@@ -518,6 +519,56 @@ class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
                         str(caught.exception),
                         "NATIVE_(OPERATOR|PLAN)_UNAVAILABLE",
                     )
+                    status = self._status(connection)
+                    self.assertEqual(status["selected_engine"], "none")
+                    self.assertNotEqual(status["support_code"], "SUPPORTED")
+                    self.assertEqual(status["cpu_fallback_executions"], before)
+        finally:
+            connection.close()
+
+    def test_filtered_avg_requires_exact_same_source_utf8_length_slot(self):
+        connection = self._open_connection()
+        try:
+            connection.execute(
+                "CREATE TABLE filtered_avg_slots("
+                "k INTEGER, url VARCHAR, referer VARCHAR, n BIGINT)"
+            )
+            connection.execute(
+                "INSERT INTO filtered_avg_slots VALUES "
+                "(1, 'abc', 'http://www.example/x', 10), "
+                "(1, 'é', 'https://example/y', 20)"
+            )
+            self._configure_native(connection, "tqex-hybrid", "cpu")
+            rejected = (
+                (
+                    "SELECT k, AVG(n) AS l, AVG(length(url)), COUNT(*) AS c "
+                    "FROM filtered_avg_slots GROUP BY k "
+                    "HAVING COUNT(*) > 0 ORDER BY l DESC LIMIT 10",
+                    "exact UTF8_LENGTH transform output",
+                ),
+                (
+                    "SELECT REGEXP_REPLACE(referer, "
+                    "'^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS d, "
+                    "AVG(n) AS l, COUNT(*) AS c FROM filtered_avg_slots "
+                    "GROUP BY d HAVING COUNT(*) > 0 ORDER BY l DESC LIMIT 10",
+                    "exact UTF8_LENGTH transform output",
+                ),
+                (
+                    "SELECT REGEXP_REPLACE(referer, "
+                    "'^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS d, "
+                    "AVG(length(url)) AS l, COUNT(*) AS c "
+                    "FROM filtered_avg_slots GROUP BY d "
+                    "HAVING COUNT(*) > 0 ORDER BY l DESC LIMIT 10",
+                    "same direct VARCHAR column",
+                ),
+            )
+            for query, detail in rejected:
+                with self.subTest(query=query):
+                    before = self._status(connection)["cpu_fallback_executions"]
+                    with self.assertRaisesRegex(
+                        duckdb.NotImplementedException, detail
+                    ):
+                        connection.execute(query).fetchall()
                     status = self._status(connection)
                     self.assertEqual(status["selected_engine"], "none")
                     self.assertNotEqual(status["support_code"], "SUPPORTED")

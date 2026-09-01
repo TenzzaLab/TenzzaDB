@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "date": "2026-09-01",
+  "workload": "TPC-H",
+  "query_ids": [4],
+  "scale_factors": [1],
+  "max_cpu_cores": 8,
+  "duckdb_memory_limit": "6GB",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "vram_mib": 24564,
+    "driver": "610.43.02",
+    "kmd": "610.47",
+    "cuda": "13.3"
+  },
+  "software": {
+    "pytorch": "2.11.0+cu130"
+  },
+  "required_native": true,
+  "semantics": {
+    "plan": "validated typed stage graph with build-output SEMI/EXISTS",
+    "join": "filtered candidate rows remain the bounded build side; streamed probes accumulate an exact resident matched-build bitmap",
+    "duplicate_semantics": "duplicate probe matches are idempotent while duplicate build rows remain independently observable",
+    "grouping": "exact raw-byte VARCHAR dense grouping followed by COUNT_STAR and ascending SQL ordering",
+    "query_identity_matching": false,
+    "duckdb_physical_children": 0
+  },
+  "tqex_hybrid_cpu": {
+    "sf1": "PASS",
+    "rows": 5,
+    "schema": "VARCHAR,BIGINT",
+    "result": [
+      ["1-URGENT", 10594],
+      ["2-HIGH", 10476],
+      ["3-MEDIUM", 10410],
+      ["4-NOT SPECIFIED", 10556],
+      ["5-LOW", 10487]
+    ],
+    "native_physical_children": 0,
+    "duckdb_fallbacks": 0
+  },
+  "tqex_gpu": {
+    "sf1": "PASS",
+    "rows": 5,
+    "schema": "VARCHAR,BIGINT",
+    "native_physical_children": 0,
+    "duckdb_fallbacks": 0,
+    "oracle_match": true
+  },
+  "tqex_hybrid": {
+    "sf1": "PASS",
+    "rows": 5,
+    "schema": "VARCHAR,BIGINT",
+    "native_physical_children": 0,
+    "duckdb_fallbacks": 0,
+    "oracle_match": true
+  },
+  "cuda_environment": {
+    "status": "PASS",
+    "nvidia_smi": "PASS",
+    "torch_cuda_available": true,
+    "device_count": 1,
+    "allocation_math_and_synchronize": "PASS"
+  },
+  "resource_contract": {
+    "scope": "logical ATen tensor payload",
+    "max_live_resident_bytes": 6442450944,
+    "max_build_rows": 4194304,
+    "max_groups_and_final_rows": 2048,
+    "allocator_metadata_and_caching_reserves_included": false,
+    "bounded_match_bitmap_cache_and_windows": true
+  },
+  "focused_test": {
+    "command": ".venv/bin/python -m pytest -q test_workloads/tpch/test_q4_stage_graph_plan.py test_workloads/tpch/test_q4_stage_graph.py",
+    "result": "33 passed, 2 skipped"
+  },
+  "native_regression": {
+    "result": "196 passed, 34 skipped",
+    "scope": "native LibTorch C API suite"
+  },
+  "cuda_regression": {
+    "result": "included in the 13-test focused CUDA PASS summary",
+    "scope": "Q1/Q3/Q4/Q10/Q12/Q19 canonical SF1 required-native CUDA execution"
+  },
+  "scope_note": "This proves Q4 correctness in the current 8/22 SF1 dual-mode matrix. It contains no symmetric legacy-Python or independently timed DuckDB performance samples and is not >=2x performance evidence."
+}

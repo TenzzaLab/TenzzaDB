@@ -3,10 +3,12 @@ PYTHON ?= $(REPO_ROOT)/.venv/bin/python
 CMAKE ?= $(REPO_ROOT)/.venv/bin/cmake
 NINJA ?= $(REPO_ROOT)/.venv/bin/ninja
 CUDA_ARCH_LIST ?= 8.9
+TQEX_CXX_STANDARD ?= 20
 TORCH_CMAKE_PREFIX := $(shell $(PYTHON) -c 'import torch; print(torch.utils.cmake_prefix_path)')
 BUILD_NINJA := $(CURDIR)/build/build.ninja
+CANARY_BUILD_DIR := $(CURDIR)/build-cxx23
 
-.PHONY: all configure build test
+.PHONY: all configure build test canary-cxx23
 
 all: build
 
@@ -17,6 +19,7 @@ $(BUILD_NINJA): CMakeLists.txt
 		-DCMAKE_MAKE_PROGRAM=$(NINJA) \
 		-DCMAKE_CXX_COMPILER=/usr/bin/c++ \
 		-DCMAKE_PREFIX_PATH=$(TORCH_CMAKE_PREFIX) \
+		-DTQEX_CXX_STANDARD=$(TQEX_CXX_STANDARD) \
 		-DCMAKE_BUILD_TYPE=Release
 
 build: configure
@@ -38,3 +41,12 @@ test: build
 		test_workloads.TPCH.test_libtorch_batch_c_api \
 		test_workloads.TPCH.test_libtorch_aggregate_c_api \
 		test_workloads.TPCH.test_libtorch_linear_aggregate_c_api
+
+canary-cxx23:
+	TORCH_CUDA_ARCH_LIST=$(CUDA_ARCH_LIST) $(CMAKE) -S $(CURDIR) -B $(CANARY_BUILD_DIR) -G Ninja \
+		-DCMAKE_MAKE_PROGRAM=$(NINJA) \
+		-DCMAKE_CXX_COMPILER=/usr/bin/c++ \
+		-DCMAKE_PREFIX_PATH=$(TORCH_CMAKE_PREFIX) \
+		-DTQEX_CXX_STANDARD=23 \
+		-DCMAKE_BUILD_TYPE=Release
+	$(CMAKE) --build $(CANARY_BUILD_DIR) --config Release --parallel 2

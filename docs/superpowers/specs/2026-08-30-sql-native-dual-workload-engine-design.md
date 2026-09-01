@@ -27,13 +27,13 @@ The project is complete only when all of the following hold:
 2. All 43 ClickBench SQL statements pass a DuckDB oracle in `tqex_required=true` with zero DuckDB fallback.
 3. All 22 standard TPC-H SQL statements pass a DuckDB oracle in `tqex_required=true` with zero DuckDB fallback.
 4. Both `tqex-gpu` and `tqex-hybrid` pass the same correctness suites.
-5. TPC-H SF10 completes on the RTX 4090 in both TQEX modes.
-6. ClickBench 10M is the maximum and final ClickBench scale.
-7. At ClickBench 10M and TPC-H SF10, the migrated C++/LibTorch/ATen path is at least 2x faster than legacy Python TQEX under identical SQL, data, device, result-validation, warm-up/run count, and cold/hot rules. Pure GPU and hybrid are reported separately. Both sides must complete and match the oracle: OOMs, timeouts, failed queries, and small-scale extrapolations are not accepted as numeric speedups. Smaller datasets are development regressions only and cannot satisfy this requirement.
+5. TPC-H SF1 completes on the RTX 4090 in both TQEX modes.
+6. ClickBench 1M completes all 43 queries in both TQEX modes.
+7. At ClickBench 1M and TPC-H SF1, the migrated C++/LibTorch/ATen path is at least 2x faster than both the master-era Python TQEX adapter and a separately timed DuckDB CPU runner under identical SQL, data, result validation, warm-up/run count, hotness, and result-materialization rules. Pure GPU and hybrid are reported separately. Every query must clear both thresholds; an aggregate average cannot hide an unsupported, mismatched, OOM, timed-out, or slow query. The independent DuckDB oracle is not reused as the timed DuckDB baseline.
 8. Every engine and benchmark process uses at most 8 CPU cores; reports record the configured core cap.
-8. The ClickBench performance report compares identical SQL/data/hotness rules against DuckDB, ClickHouse, and Sirius. TQEX must remain faster than Sirius and ClickHouse on the agreed RTX 4090 configuration.
-9. Every benchmark report records commit IDs, versions, hardware, data source, row count/SF, load rules, cold/hot state, fallback counters, result-validation status, and exact commands.
-10. The repository has English-first, verified, top-tier open-source documentation and an Apache-2.0 license. A Chinese README is optional and links back to the English source of truth.
+9. ClickHouse and Sirius comparisons remain follow-up competitive evidence on the agreed RTX 4090 configuration; they do not replace either required acceptance baseline.
+10. Every benchmark report records commit IDs, versions, hardware, data source, row count/SF, load rules, cold/hot state, fallback counters, result-validation status, and exact commands.
+11. The repository has English-first, verified, top-tier open-source documentation and an Apache-2.0 license. A Chinese README is optional and links back to the English source of truth.
 
 ## 3. Architecture
 
@@ -111,7 +111,7 @@ Initial scans use a TQEX-owned adapter over DuckDB-native table storage and Parq
 - VARCHAR: offsets/chars/validity or dictionary representation;
 - fixed-width values plus validity bitmap.
 
-The scan manager supports column pruning, row-group/segment statistics, async host reads, pinned staging, and cancellation. SF10 and ClickBench 10M must not require full GPU materialization.
+The scan manager supports column pruning, row-group/segment statistics, async host reads, pinned staging, and cancellation. Current SF1/ClickBench 1M acceptance and deferred larger-scale studies must not require full GPU materialization.
 
 ### 3.5 Native operator catalog
 
@@ -167,15 +167,15 @@ Useful ideas from `heterogeneous_sql.zip` are retained: morsel streaming, GPU fo
 
 ### 4.4 Large-table residency strategy
 
-For SF10 and ClickBench 10M, hybrid mode can keep compact join/filter keys and row IDs on GPU while payload columns remain in host/DuckDB storage. After GPU filtering/joining, surviving row IDs drive late payload fetch into bounded GPU batches. Residency decisions are query-plan-owned and recorded in profiling output.
+For the current gates and deferred larger-scale studies, hybrid mode can keep compact join/filter keys and row IDs on GPU while payload columns remain in host/DuckDB storage. After GPU filtering/joining, surviving row IDs drive late payload fetch into bounded GPU batches. Residency decisions are query-plan-owned and recorded in profiling output.
 
 ## 5. Workload and data layout
 
 ### 5.1 ClickBench
 
 - Source: official ClickBench compatible CSV.
-- Development gates: 100K and 1M rows.
-- Completion/performance gate: 10M.
+- Development gate: 100K rows.
+- Completion/performance gate: 1M rows; 10M is deferred optional scaling evidence.
 - SQL: the canonical 43-query corpus.
 - Oracle: DuckDB with tie-aware validation only where SQL ordering is under-specified.
 
@@ -183,8 +183,8 @@ For SF10 and ClickBench 10M, hybrid mode can keep compact join/filter keys and r
 
 - SQL: the canonical 22 queries from DuckDB’s TPC-H extension source.
 - Generator: DuckDB `dbgen` from the pinned DuckDB 1.3 source.
-- Development gates: SF0.01, SF0.1, SF1.
-- Completion gate: SF10.
+- Development gates: SF0.01 and SF0.1.
+- Completion/performance gate: SF1; SF10 is deferred optional scaling evidence.
 - Oracle: DuckDB on the same generated database and transaction snapshot.
 
 The legacy hand-written Python `queries/Q1.py..Q22.py` files are not acceptance inputs. They remain reference material until removed.
@@ -242,7 +242,7 @@ Required-native verification asserts:
 5. Port join kinds, subquery/delim semantics, and CTEs.
 6. Add pure-GPU scan/runtime and pass all 65 SQL queries at small scale.
 7. Add internal CPU/GPU fragments, bounded exchange, late materialization, and cost placement.
-8. Enforce the >=2x gate against legacy Python TQEX while validating SF10 and ClickBench 10M with an 8-core CPU cap; smaller scales remain non-acceptance regressions.
+8. Enforce the per-query >=2x gate against both the master-era Python TQEX adapter and separately timed DuckDB CPU while validating TPC-H SF1 and ClickBench 1M with an 8-core CPU cap.
 9. Optimize the complete workloads against Sirius and ClickHouse using the same benchmark contract.
 10. Retire the Python plan executor after correctness and performance parity gates pass. The child-driven AVG scaffold was already deleted at the ungrouped-aggregate milestone.
 
@@ -270,8 +270,8 @@ Technical docs cover architecture, SQL/API, build, workload preparation, support
 |---|---|
 | Partial fallback hides missing native work | Required-native mode and whole-query engine counters |
 | Python and C++ semantic divergence | DuckDB oracle tests; retire Python path after parity |
-| A correct native port regresses versus Python | Same-SQL/data/device/hotness benchmark gate at ClickBench 10M and TPC-H SF10 requiring at least 2x speedup in both TQEX modes with at most 8 CPU cores |
-| SF10 or ClickBench 10M exceeds VRAM | Bounded scan/exchange, admission control, host residency, late materialization |
+| A correct native port regresses versus Python or DuckDB | Same-SQL/data/hotness/materialization gate at ClickBench 1M and TPC-H SF1 requiring every query to be at least 2x faster than both baselines in both TQEX modes with at most 8 CPU cores |
+| Current or deferred larger datasets exceed VRAM | Bounded scan/exchange, admission control, host residency, late materialization |
 | Hybrid transfer dominates compute | Costed placement, residency reuse, explicit byte telemetry |
 | TPC-H DECIMAL/date/string errors | Typed carriers and focused null/overflow tests |
 | Runtime native failure after DuckDB root removal | Clear failure, no unsafe replay; retry is a new query |

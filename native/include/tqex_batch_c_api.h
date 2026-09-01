@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_BATCH_C_API_VERSION 3u
+#define TQEX_BATCH_C_API_VERSION 4u
 #define TQEX_BATCH_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_batch_scalar_type {
@@ -58,6 +58,13 @@ TQEX_BATCH_C_API int32_t tqex_batch_export_selection(
     int64_t *row_indices_count, char *error, size_t error_capacity);
 TQEX_BATCH_C_API int32_t tqex_batch_reset_selection(tqex_batch_state *state, char *error,
                                                     size_t error_capacity);
+// Intersects the resident selection with one resident BOOL column. SQL WHERE
+// semantics retain only rows where the BOOL is both valid and TRUE:
+// selection = selection & bool_validity & bool_value. The operation is
+// append-only across repeated calls until tqex_batch_reset_selection.
+TQEX_BATCH_C_API int32_t tqex_batch_intersect_selection_bool_slot(
+    tqex_batch_state *state, int32_t bool_slot, char *error,
+    size_t error_capacity);
 TQEX_BATCH_C_API void tqex_batch_destroy(tqex_batch_state *state);
 
 #ifdef __cplusplus

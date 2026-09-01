@@ -12,6 +12,7 @@ set(EXTENSION_SOURCES
     src/tqex_execution_mode.cpp
     src/tqex_support.cpp
     src/tqex/native_aggregate_backend.cpp
+    src/tqex/native_stage_graph.cpp
     src/tqex/native_plan.cpp
     src/tqex/physical_tqex_execution.cpp
     src/tqex_plan_generator.cpp
@@ -19,8 +20,33 @@ set(EXTENSION_SOURCES
 
 add_library(${EXTENSION_NAME} STATIC ${EXTENSION_SOURCES})
 
+# DuckDB 1.5 replaced the C++ extension Load(DuckDB &) contract and the
+# loadable-extension entrypoint with ExtensionLoader.  Keep the distinction at
+# the extension boundary so the migration can still be regression-tested with
+# the repository's previous 1.3 checkout.
+if((DUCKDB_MAJOR_VERSION GREATER 1) OR
+   ((DUCKDB_MAJOR_VERSION EQUAL 1) AND (DUCKDB_MINOR_VERSION GREATER_EQUAL 5)))
+  target_compile_definitions(${EXTENSION_NAME} PRIVATE TQEX_DUCKDB_EXTENSION_LOADER_API=1)
+endif()
+
+add_executable(
+  tqex_stage_graph_validator_test
+  test/native_stage_graph_validator_test.cpp
+  src/tqex/native_stage_graph.cpp)
+target_include_directories(
+  tqex_stage_graph_validator_test PRIVATE src/include)
+enable_testing()
+add_test(
+  NAME tqex_stage_graph_validator
+  COMMAND tqex_stage_graph_validator_test)
+
 set(PARAMETERS "-warnings")
 build_loadable_extension(${TARGET_NAME} ${PARAMETERS} ${EXTENSION_SOURCES})
+
+if((DUCKDB_MAJOR_VERSION GREATER 1) OR
+   ((DUCKDB_MAJOR_VERSION EQUAL 1) AND (DUCKDB_MINOR_VERSION GREATER_EQUAL 5)))
+  target_compile_definitions(${TARGET_NAME}_loadable_extension PRIVATE TQEX_DUCKDB_EXTENSION_LOADER_API=1)
+endif()
 
 install(
   TARGETS ${EXTENSION_NAME}

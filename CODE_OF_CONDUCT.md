@@ -18,6 +18,8 @@ Harassment, discriminatory language, threats, sexualized attention, doxxing, sus
 
 ## Enforcement
 
-Report conduct issues privately through the repository maintainers or GitHub's private vulnerability-reporting channel when confidentiality is required. Maintainers may remove content, restrict participation, or ban contributors when necessary to protect the community.
+Report conduct issues to a TenzzaLab organization owner through a privately published contact method. If no private maintainer contact is available, use [GitHub's report-abuse form](https://support.github.com/contact/report-abuse); do not use the vulnerability channel for conduct reports. Maintainers may remove content, restrict participation, or ban contributors when necessary to protect the community.
 
 This policy applies in repository discussions, reviews, issues, project events, and public representation of the project.
+
+This project-specific policy is informed by the [Contributor Covenant](https://www.contributor-covenant.org/version/2/1/code_of_conduct/). Enforcement decisions consider context, impact, prior behavior, and the safety of affected participants.

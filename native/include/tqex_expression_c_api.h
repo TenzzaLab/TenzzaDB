@@ -13,8 +13,12 @@
 extern "C" {
 #endif
 
-#define TQEX_EXPRESSION_C_API_VERSION 4u
+#define TQEX_EXPRESSION_C_API_VERSION 5u
 #define TQEX_EXPRESSION_C_API_ERROR_CAPACITY 256u
+#define TQEX_EXPRESSION_DECIMAL_WIDTH_SHIFT 32u
+#define TQEX_EXPRESSION_DECIMAL_METADATA(width, scale)                                      \
+    ((int64_t)(((uint64_t)(uint32_t)(width) << TQEX_EXPRESSION_DECIMAL_WIDTH_SHIFT) |       \
+               (uint64_t)(uint32_t)(scale)))
 
 typedef enum tqex_expression_scalar_type {
     TQEX_EXPRESSION_SCALAR_BOOL = 1,
@@ -47,6 +51,17 @@ typedef enum tqex_expression_opcode {
     TQEX_EXPRESSION_OPCODE_EXTRACT_YEAR = 18,
     TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE = 19,
     TQEX_EXPRESSION_OPCODE_EXTRACT_MINUTE = 20,
+    // Exact fixed-point operations over physical INT64 DECIMAL carriers. The
+    // result DECIMAL(width, scale) is packed into instruction.int64_value as
+    // width in the upper 32 bits and scale in the lower 32 bits. Operands and
+    // result must all use TQEX_EXPRESSION_SCALAR_INT64. The caller must only
+    // emit shapes whose bound operand scales require no runtime rescaling:
+    // equal scales for ADD/SUBTRACT and result_scale=lhs_scale+rhs_scale for
+    // MULTIPLY. The evaluator performs checked INT64 arithmetic followed by
+    // the exact declared DECIMAL-width bound check.
+    TQEX_EXPRESSION_OPCODE_DECIMAL_ADD = 21,
+    TQEX_EXPRESSION_OPCODE_DECIMAL_SUBTRACT = 22,
+    TQEX_EXPRESSION_OPCODE_DECIMAL_MULTIPLY = 23,
 } tqex_expression_opcode;
 
 typedef struct tqex_expression_instruction {

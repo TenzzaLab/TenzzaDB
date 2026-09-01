@@ -345,6 +345,51 @@ extern "C" int32_t tqex_batch_reset_selection(tqex_batch_state *state, char *err
     }
 }
 
+extern "C" int32_t tqex_batch_intersect_selection_bool_slot(
+    tqex_batch_state *state, int32_t bool_slot, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    try {
+        if (!state) {
+            throw std::invalid_argument("batch state must not be null");
+        }
+        if (bool_slot < 0 ||
+            static_cast<size_t>(bool_slot) >= state->columns.size()) {
+            throw std::out_of_range("batch BOOL selection slot is out of range");
+        }
+        if (!state->selection.defined() ||
+            state->selection.scalar_type() != at::kBool ||
+            state->selection.device() != state->device ||
+            state->selection.numel() != state->row_count) {
+            throw std::invalid_argument(
+                "resident batch selection physical layout is invalid");
+        }
+        const auto &column = state->columns[static_cast<size_t>(bool_slot)];
+        if (column.scalar_type != TQEX_BATCH_SCALAR_BOOL ||
+            !column.values.defined() ||
+            column.values.scalar_type() != at::kBool ||
+            column.values.device() != state->device ||
+            column.values.numel() != state->row_count ||
+            !column.validity.defined() ||
+            column.validity.scalar_type() != at::kBool ||
+            column.validity.device() != state->device ||
+            column.validity.numel() != state->row_count) {
+            throw std::invalid_argument(
+                "batch BOOL selection slot physical layout is invalid");
+        }
+        state->selection = state->selection.logical_and(column.validity)
+                               .logical_and(column.values);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown BOOL selection intersection error");
+        return 1;
+    }
+}
+
 extern "C" void tqex_batch_destroy(tqex_batch_state *state) {
     delete state;
 }

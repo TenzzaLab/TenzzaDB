@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 2u
+#define TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 3u
 #define TQEX_COMPOSITE_GROUP_KEY_C_API_ERROR_CAPACITY 256u
 #define TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS 8u
 
@@ -40,6 +40,27 @@ TQEX_COMPOSITE_GROUP_KEY_C_API int32_t tqex_composite_group_key_state_create(
     const int32_t *scalar_types, int32_t key_count, int32_t device_index,
     tqex_composite_group_key_state **state, char *error, size_t error_capacity);
 
+// Creates the same append-only encoder with hard logical and resident-payload
+// bounds. max_groups counts exact tuple identities. max_string_bytes counts
+// the authoritative raw bytes retained across every VARCHAR component (NULL
+// contributes zero). max_live_payload_bytes includes state-owned resident
+// tensor payload, conservative in-call ATen workspace, encoded output and
+// validity, and old/new tensor overlap during arena growth and LSM merges.
+// Caller-owned NativeBatch input payload, host-side objects/buffers, allocator
+// metadata, caching allocator reserves, and framework/runtime overhead are not
+// included. All bounds are non-negative; INT64_MAX disables an individual
+// bound. A budget rejection before the call's first persistent publication
+// leaves the state reusable. If an adaptive multi-chunk call has already
+// published a complete prefix, any later budget rejection or other exception
+// poisons the state so no partial-call state can be observed through encode,
+// metrics, or exports.
+TQEX_COMPOSITE_GROUP_KEY_C_API int32_t
+tqex_composite_group_key_state_create_bounded(
+    const int32_t *scalar_types, int32_t key_count, int32_t device_index,
+    int64_t max_groups, int64_t max_string_bytes,
+    int64_t max_live_payload_bytes, tqex_composite_group_key_state **state,
+    char *error, size_t error_capacity);
+
 // Encodes the selected rows into one resident INT64 dense-id column and appends
 // it to batch. output_slot receives the appended slot. Dense ids are stable
 // across calls and follow first-selected-row discovery order.
@@ -50,6 +71,21 @@ TQEX_COMPOSITE_GROUP_KEY_C_API int32_t tqex_composite_group_key_state_encode_bat
 
 TQEX_COMPOSITE_GROUP_KEY_C_API int64_t
 tqex_composite_group_key_active_group_count(const tqex_composite_group_key_state *state);
+
+// Metric getters return -1 for a null or poisoned state. A valid empty state
+// reports zero logical groups/string bytes; live payload includes the encoder's
+// initial resident arenas. current_string_bytes is the authoritative raw byte
+// total across all retained VARCHAR components. peak_live_payload_bytes is the
+// largest conservative live-payload estimate reached by a successful call.
+TQEX_COMPOSITE_GROUP_KEY_C_API int64_t
+tqex_composite_group_key_current_string_bytes(
+    const tqex_composite_group_key_state *state);
+TQEX_COMPOSITE_GROUP_KEY_C_API int64_t
+tqex_composite_group_key_current_live_payload_bytes(
+    const tqex_composite_group_key_state *state);
+TQEX_COMPOSITE_GROUP_KEY_C_API int64_t
+tqex_composite_group_key_peak_live_payload_bytes(
+    const tqex_composite_group_key_state *state);
 
 // Exports one numeric component in dense-id order. INT32 values are widened to
 // INT64. NULL values have validity_out[i]==0 and a canonical value of zero.

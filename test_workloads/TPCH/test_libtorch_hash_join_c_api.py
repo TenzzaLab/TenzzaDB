@@ -1,7 +1,9 @@
 import ctypes
+import concurrent.futures
 import hashlib
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -180,14 +182,20 @@ class HashJoinCApiTests(unittest.TestCase):
                     raise AttributeError("default hash join library is stale")
             library = ctypes.CDLL(str(path))
             library.tqex_hash_join_c_api_version.restype = ctypes.c_uint32
-            if library.tqex_hash_join_c_api_version() != 5:
+            if library.tqex_hash_join_c_api_version() != 8:
                 raise AttributeError("hash join ABI version mismatch")
             getattr(library, "tqex_hash_join_execute_batch")
             getattr(library, "tqex_hash_join_execute_batch_project")
             getattr(library, "tqex_hash_join_state_create")
+            getattr(library, "tqex_hash_join_state_create_bounded")
             getattr(library, "tqex_hash_join_state_build_update_batch")
             getattr(library, "tqex_hash_join_state_finalize_build")
             getattr(library, "tqex_hash_join_state_probe_batch_project")
+            getattr(library, "tqex_hash_join_state_probe_batch_project_bounded")
+            getattr(library, "tqex_hash_join_state_create_build_output_bounded")
+            getattr(library, "tqex_hash_join_state_accumulate_build_matches")
+            getattr(library, "tqex_hash_join_state_finalize_build_matches")
+            getattr(library, "tqex_hash_join_state_project_matched_build_window")
             getattr(library, "tqex_string_c_api_version")
             getattr(library, "tqex_linear_aggregate_c_api_version")
         except (OSError, AttributeError):
@@ -273,6 +281,13 @@ class HashJoinCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_batch_reset_selection.restype = ctypes.c_int32
+        cls.library.tqex_batch_intersect_selection_bool_slot.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_intersect_selection_bool_slot.restype = ctypes.c_int32
         cls.library.tqex_filter_state_create.argtypes = [
             ctypes.POINTER(FilterClause),
             ctypes.c_int64,
@@ -342,6 +357,36 @@ class HashJoinCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_hash_join_state_create.restype = ctypes.c_int32
+        cls.library.tqex_hash_join_state_create_bounded.argtypes = [
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_hash_join_state_create_bounded.restype = ctypes.c_int32
+        cls.library.tqex_hash_join_state_create_build_output_bounded.argtypes = [
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_hash_join_state_create_build_output_bounded.restype = (
+            ctypes.c_int32
+        )
         cls.library.tqex_hash_join_state_build_update_batch.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -374,12 +419,73 @@ class HashJoinCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_hash_join_state_probe_batch_project.restype = ctypes.c_int32
+        cls.library.tqex_hash_join_state_probe_batch_project_bounded.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(HashJoinResult),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_hash_join_state_probe_batch_project_bounded.restype = ctypes.c_int32
+        cls.library.tqex_hash_join_state_accumulate_build_matches.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.POINTER(HashJoinResult),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_hash_join_state_accumulate_build_matches.restype = (
+            ctypes.c_int32
+        )
+        cls.library.tqex_hash_join_state_finalize_build_matches.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(HashJoinResult),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_hash_join_state_finalize_build_matches.restype = (
+            ctypes.c_int32
+        )
+        cls.library.tqex_hash_join_state_project_matched_build_window.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_hash_join_state_project_matched_build_window.restype = (
+            ctypes.c_int32
+        )
         cls.library.tqex_hash_join_state_build_row_count.argtypes = [ctypes.c_void_p]
         cls.library.tqex_hash_join_state_build_row_count.restype = ctypes.c_int64
         cls.library.tqex_hash_join_state_allocated_build_capacity.argtypes = [ctypes.c_void_p]
         cls.library.tqex_hash_join_state_allocated_build_capacity.restype = ctypes.c_int64
         cls.library.tqex_hash_join_state_index_run_count.argtypes = [ctypes.c_void_p]
         cls.library.tqex_hash_join_state_index_run_count.restype = ctypes.c_int64
+        cls.library.tqex_hash_join_state_current_payload_bytes.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_hash_join_state_current_payload_bytes.restype = ctypes.c_int64
+        cls.library.tqex_hash_join_state_peak_payload_bytes.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_hash_join_state_peak_payload_bytes.restype = ctypes.c_int64
         cls.library.tqex_hash_join_state_destroy.argtypes = [ctypes.c_void_p]
         cls.library.tqex_string_c_api_version.restype = ctypes.c_uint32
         cls.library.tqex_string_backend_available.argtypes = [
@@ -663,6 +769,66 @@ class HashJoinCApiTests(unittest.TestCase):
         )
         return state, status, error.value.decode("utf-8", errors="replace")
 
+    def create_bounded_persistent_state(
+        self,
+        key_scalar_types,
+        max_resident_payload_bytes,
+        initial_build_capacity=0,
+        max_build_rows=1_000_000,
+        device_index=-1,
+    ):
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        scalar_types = (ctypes.c_int32 * len(key_scalar_types))(
+            *key_scalar_types
+        )
+        status = self.library.tqex_hash_join_state_create_bounded(
+            scalar_types,
+            len(key_scalar_types),
+            1,
+            1,
+            initial_build_capacity,
+            max_build_rows,
+            max_resident_payload_bytes,
+            device_index,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        return state, status, error.value.decode("utf-8", errors="replace")
+
+    def create_build_output_persistent_state(
+        self,
+        key_scalar_types,
+        max_resident_payload_bytes=256 * 1024 * 1024,
+        initial_build_capacity=0,
+        max_build_rows=1_000_000,
+        device_index=-1,
+        join_kind=3,
+        probe_is_left=0,
+    ):
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        scalar_types = (
+            (ctypes.c_int32 * len(key_scalar_types))(*key_scalar_types)
+            if key_scalar_types
+            else None
+        )
+        status = self.library.tqex_hash_join_state_create_build_output_bounded(
+            scalar_types,
+            len(key_scalar_types),
+            join_kind,
+            probe_is_left,
+            initial_build_capacity,
+            max_build_rows,
+            max_resident_payload_bytes,
+            device_index,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        return state, status, error.value.decode("utf-8", errors="replace")
+
     def persistent_build_update(self, state, batch, key_slots, payload_slots=()):
         key_array = (
             (ctypes.c_int32 * len(key_slots))(*key_slots) if key_slots else None
@@ -733,6 +899,126 @@ class HashJoinCApiTests(unittest.TestCase):
             "error": error.value.decode("utf-8", errors="replace"),
         }
 
+    def persistent_probe_bounded(
+        self,
+        state,
+        batch,
+        key_slots,
+        payload_slots=(),
+        max_output_rows=1_000_000,
+        max_output_payload_bytes=64 * 1024 * 1024,
+        max_live_payload_bytes=256 * 1024 * 1024,
+    ):
+        key_array = (ctypes.c_int32 * len(key_slots))(*key_slots)
+        payload_array = (
+            (ctypes.c_int32 * len(payload_slots))(*payload_slots)
+            if payload_slots
+            else None
+        )
+        output_batch = ctypes.c_void_p()
+        result = HashJoinResult()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_hash_join_state_probe_batch_project_bounded(
+            state,
+            batch,
+            key_array,
+            len(key_slots),
+            payload_array,
+            len(payload_slots),
+            0,
+            -1,
+            max_output_rows,
+            max_output_payload_bytes,
+            max_live_payload_bytes,
+            ctypes.byref(output_batch),
+            ctypes.byref(result),
+            error,
+            len(error),
+        )
+        return {
+            "status": status,
+            "result": result,
+            "batch": output_batch,
+            "error": error.value.decode("utf-8", errors="replace"),
+        }
+
+    def persistent_accumulate_build_matches(
+        self,
+        state,
+        batch,
+        key_slots,
+        max_probe_rows=1_000_000,
+        max_live_payload_bytes=256 * 1024 * 1024,
+    ):
+        key_array = (
+            (ctypes.c_int32 * len(key_slots))(*key_slots) if key_slots else None
+        )
+        result = HashJoinResult()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_hash_join_state_accumulate_build_matches(
+            state,
+            batch,
+            key_array,
+            len(key_slots),
+            max_probe_rows,
+            max_live_payload_bytes,
+            ctypes.byref(result),
+            error,
+            len(error),
+        )
+        return {
+            "status": status,
+            "result": result,
+            "error": error.value.decode("utf-8", errors="replace"),
+        }
+
+    def persistent_finalize_build_matches(self, state):
+        result = HashJoinResult()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_hash_join_state_finalize_build_matches(
+            state, ctypes.byref(result), error, len(error)
+        )
+        return {
+            "status": status,
+            "result": result,
+            "error": error.value.decode("utf-8", errors="replace"),
+        }
+
+    def persistent_project_matched_build_window(
+        self,
+        state,
+        offset,
+        max_output_rows,
+        max_output_payload_bytes=64 * 1024 * 1024,
+        max_live_payload_bytes=256 * 1024 * 1024,
+    ):
+        output_batch = ctypes.c_void_p()
+        total = ctypes.c_int64()
+        window = ctypes.c_int64()
+        next_offset = ctypes.c_int64()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_hash_join_state_project_matched_build_window(
+            state,
+            offset,
+            max_output_rows,
+            max_output_payload_bytes,
+            max_live_payload_bytes,
+            ctypes.byref(output_batch),
+            ctypes.byref(total),
+            ctypes.byref(window),
+            ctypes.byref(next_offset),
+            error,
+            len(error),
+        )
+        return {
+            "status": status,
+            "batch": output_batch,
+            "total": total.value,
+            "window": window.value,
+            "next": next_offset.value,
+            "error": error.value.decode("utf-8", errors="replace"),
+        }
+
     def selected_positions_for_predicate(self, batch, clause, slot, device_index=-1):
         state = self.create_filter_state([clause], device_index=device_index)
         try:
@@ -761,6 +1047,45 @@ class HashJoinCApiTests(unittest.TestCase):
             slot,
             device_index,
         )
+
+    def selected_positions_equal_numeric(
+        self, batch, slot, value, scalar_type, device_index=-1
+    ):
+        scalar_ctype = {
+            1: ctypes.c_int32,
+            2: ctypes.c_int64,
+            3: ctypes.c_float,
+            4: ctypes.c_double,
+        }[scalar_type]
+        scalar = scalar_ctype(value)
+        return self.selected_positions_for_predicate(
+            batch,
+            FilterClause(
+                1,
+                0,
+                1,
+                scalar_type,
+                ctypes.cast(ctypes.pointer(scalar), ctypes.c_void_p),
+                None,
+                0,
+                -1,
+                -1,
+            ),
+            slot,
+            device_index,
+        )
+
+    def selected_positions_bool_true(self, batch, slot):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_intersect_selection_bool_slot(
+            batch, slot, error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode("utf-8", errors="replace"))
+        try:
+            _, positions = self.export_selection_count(batch)
+            return positions
+        finally:
+            self.reset_selection(batch)
 
     def selected_positions_is_null(self, batch, slot, device_index=-1):
         return self.selected_positions_for_predicate(
@@ -811,6 +1136,21 @@ class HashJoinCApiTests(unittest.TestCase):
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         status = self.library.tqex_string_state_evaluate_batch(state, batch, slot, error, len(error))
         self.assertEqual(status, 0, error.value.decode("utf-8", errors="replace"))
+
+    def assert_string_column_values(self, batch, slot, expected, device_index=-1):
+        self.assertEqual(self.library.tqex_batch_row_count(batch), len(expected))
+        for position, literal in enumerate(expected):
+            string_state, literal_buf = self.create_string_state(
+                literal, device_index=device_index
+            )
+            try:
+                self.apply_string_filter(string_state, batch, slot)
+                selected_count, selected = self.export_selection_count(batch)
+                self.assertEqual(selected_count, 1)
+                self.assertEqual(selected, [position])
+            finally:
+                self.library.tqex_string_state_destroy(string_state)
+                self.reset_selection(batch)
 
     def create_linear_state(self, scalar_type, device_index=-1):
         spec = (LinearAggregateSpec * 1)(LinearAggregateSpec(1, 0))
@@ -885,9 +1225,1119 @@ class HashJoinCApiTests(unittest.TestCase):
         }
 
     def test_version_and_cpu_backend(self):
-        self.assertEqual(self.library.tqex_hash_join_c_api_version(), 5)
+        self.assertEqual(self.library.tqex_hash_join_c_api_version(), 8)
         available, error = self.backend_available(-1)
         self.assertTrue(available, error)
+
+    def test_bounded_probe_null_batch_fails_closed_in_subprocess(self):
+        script = r'''
+import ctypes
+import sys
+
+CAP = 256
+
+class Result(ctypes.Structure):
+    _fields_ = [
+        ("status", ctypes.c_int32),
+        ("join_kind", ctypes.c_int32),
+        ("output_count", ctypes.c_int64),
+        ("matched_build_count", ctypes.c_int64),
+        ("unmatched_build_count", ctypes.c_int64),
+        ("marker_count", ctypes.c_int64),
+        ("error", ctypes.c_char * CAP),
+    ]
+
+lib = ctypes.CDLL(sys.argv[1])
+lib.tqex_hash_join_state_create_bounded.argtypes = [
+    ctypes.POINTER(ctypes.c_int32), ctypes.c_int64, ctypes.c_int32,
+    ctypes.c_int32, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+    ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p,
+    ctypes.c_size_t,
+]
+lib.tqex_hash_join_state_create_bounded.restype = ctypes.c_int32
+lib.tqex_hash_join_state_probe_batch_project_bounded.argtypes = [
+    ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32),
+    ctypes.c_int64, ctypes.POINTER(ctypes.c_int32), ctypes.c_int64,
+    ctypes.c_int32, ctypes.c_int32, ctypes.c_int64, ctypes.c_int64,
+    ctypes.c_int64, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(Result),
+    ctypes.c_char_p, ctypes.c_size_t,
+]
+lib.tqex_hash_join_state_probe_batch_project_bounded.restype = ctypes.c_int32
+lib.tqex_hash_join_state_destroy.argtypes = [ctypes.c_void_p]
+
+state = ctypes.c_void_p()
+error = ctypes.create_string_buffer(CAP)
+keys = (ctypes.c_int32 * 1)(2)
+status = lib.tqex_hash_join_state_create_bounded(
+    keys, 1, 1, 1, 0, 8, 1024 * 1024, -1,
+    ctypes.byref(state), error, len(error)
+)
+if status != 0:
+    raise SystemExit("create failed: " + error.value.decode())
+try:
+    output = ctypes.c_void_p()
+    result = Result()
+    probe_slots = (ctypes.c_int32 * 1)(0)
+    error = ctypes.create_string_buffer(CAP)
+    status = lib.tqex_hash_join_state_probe_batch_project_bounded(
+        state, None, probe_slots, 1, None, 0, 0, -1,
+        1, 1024, 1024 * 1024, ctypes.byref(output),
+        ctypes.byref(result), error, len(error)
+    )
+    message = error.value.decode("utf-8", errors="replace")
+    if status == 0 or output.value or "state, batch, outputs" not in message:
+        raise SystemExit("unexpected null-batch result: " + message)
+finally:
+    lib.tqex_hash_join_state_destroy(state)
+'''
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(Path(self.library._name).resolve())],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+
+    def test_bounded_probe_eight_key_collision_and_eight_by_eight_payload_boundary(self):
+        multiplier = 1099511628211
+        state, status, error = self.create_bounded_persistent_state(
+            [2] * 8,
+            max_resident_payload_bytes=256 * 1024 * 1024,
+            max_build_rows=8,
+        )
+        self.assertEqual(status, 0, error)
+        build = self.create_batch(1)
+        collision_probe = self.create_batch(1)
+        exact_probe = self.create_batch(1)
+        outputs = []
+        try:
+            build_keys = [
+                self.add_column(build, (ctypes.c_int64 * 1)(0), 2)
+                for _ in range(8)
+            ]
+            build_payloads = [
+                self.add_column(build, (ctypes.c_int32 * 1)(11), 1),
+                self.add_column(build, (ctypes.c_int64 * 1)(22), 2),
+                self.add_column(build, (ctypes.c_float * 1)(3.5), 3),
+                self.add_column(build, (ctypes.c_double * 1)(4.5), 4),
+                self.add_column(build, (ctypes.c_uint8 * 1)(1), 5),
+                self.add_string_column(build, [b"build-six"]),
+                self.add_column(build, (ctypes.c_int32 * 1)(77), 1),
+                self.add_string_column(build, [b"build\x00eight"]),
+            ]
+            update_status, update_error = self.persistent_build_update(
+                state, build, build_keys, build_payloads
+            )
+            self.assertEqual(update_status, 0, update_error)
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+
+            collision_values = [1, -multiplier] + [0] * 6
+            collision_keys = [
+                self.add_column(
+                    collision_probe, (ctypes.c_int64 * 1)(value), 2
+                )
+                for value in collision_values
+            ]
+            collision_payloads = [
+                self.add_column(collision_probe, (ctypes.c_int32 * 1)(1), 1),
+                self.add_column(collision_probe, (ctypes.c_int64 * 1)(2), 2),
+                self.add_column(collision_probe, (ctypes.c_float * 1)(3.0), 3),
+                self.add_column(collision_probe, (ctypes.c_double * 1)(4.0), 4),
+                self.add_column(collision_probe, (ctypes.c_uint8 * 1)(1), 5),
+                self.add_string_column(collision_probe, [b"collision-six"]),
+                self.add_column(collision_probe, (ctypes.c_int32 * 1)(7), 1),
+                self.add_string_column(collision_probe, [b"collision-eight"]),
+            ]
+            collision = self.persistent_probe_bounded(
+                state,
+                collision_probe,
+                collision_keys,
+                collision_payloads,
+                max_output_rows=0,
+            )
+            self.assertEqual(collision["status"], 0, collision["error"])
+            outputs.append(collision["batch"])
+            self.assertEqual(collision["result"].output_count, 0)
+            self.assertEqual(self.library.tqex_batch_column_count(collision["batch"]), 16)
+
+            exact_keys = [
+                self.add_column(exact_probe, (ctypes.c_int64 * 1)(0), 2)
+                for _ in range(8)
+            ]
+            exact_payloads = [
+                self.add_column(exact_probe, (ctypes.c_int32 * 1)(101), 1),
+                self.add_column(exact_probe, (ctypes.c_int64 * 1)(202), 2),
+                self.add_column(exact_probe, (ctypes.c_float * 1)(3.25), 3),
+                self.add_column(exact_probe, (ctypes.c_double * 1)(4.25), 4),
+                self.add_column(exact_probe, (ctypes.c_uint8 * 1)(1), 5),
+                self.add_string_column(exact_probe, [b"probe-six"]),
+                self.add_column(exact_probe, (ctypes.c_int32 * 1)(707), 1),
+                self.add_string_column(exact_probe, [b"probe\x00eight"]),
+            ]
+            input_limited = self.persistent_probe_bounded(
+                state,
+                exact_probe,
+                exact_keys,
+                exact_payloads,
+                max_output_rows=1,
+                max_live_payload_bytes=1,
+            )
+            self.assertNotEqual(input_limited["status"], 0)
+            self.assertIn("probe input", input_limited["error"])
+            input_required = int(
+                input_limited["error"].split("requested=", 1)[1].split(" ", 1)[0]
+            )
+            candidate_limited = self.persistent_probe_bounded(
+                state,
+                exact_probe,
+                exact_keys,
+                exact_payloads,
+                max_output_rows=1,
+                max_live_payload_bytes=input_required,
+            )
+            self.assertNotEqual(candidate_limited["status"], 0)
+            self.assertIn("candidate expansion", candidate_limited["error"])
+
+            exact = self.persistent_probe_bounded(
+                state,
+                exact_probe,
+                exact_keys,
+                exact_payloads,
+                max_output_rows=1,
+            )
+            self.assertEqual(exact["status"], 0, exact["error"])
+            outputs.append(exact["batch"])
+            self.assertEqual(exact["result"].output_count, 1)
+            self.assertEqual(self.library.tqex_batch_column_count(exact["batch"]), 16)
+            self.assert_string_column_values(
+                exact["batch"], 5, [b"probe-six"]
+            )
+            self.assert_string_column_values(
+                exact["batch"], 7, [b"probe\x00eight"]
+            )
+            self.assert_string_column_values(
+                exact["batch"], 13, [b"build-six"]
+            )
+            self.assert_string_column_values(
+                exact["batch"], 15, [b"build\x00eight"]
+            )
+        finally:
+            for output in outputs:
+                if output:
+                    self.library.tqex_batch_destroy(output)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_batch_destroy(collision_probe)
+            self.library.tqex_batch_destroy(exact_probe)
+            self.library.tqex_hash_join_state_destroy(state)
+
+    def test_bounded_concurrent_probe_peak_is_atomic_and_results_match(self):
+        state, status, error = self.create_bounded_persistent_state(
+            [2], max_resident_payload_bytes=128 * 1024 * 1024,
+            max_build_rows=8
+        )
+        self.assertEqual(status, 0, error)
+        build = self.create_batch(2)
+        probe = self.create_batch(2)
+        try:
+            build_key = self.add_column(
+                build, (ctypes.c_int64 * 2)(7, 8), 2
+            )
+            build_text = self.add_string_column(build, [b"seven", b"eight"])
+            update_status, update_error = self.persistent_build_update(
+                state, build, [build_key], [build_text]
+            )
+            self.assertEqual(update_status, 0, update_error)
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+            probe_key = self.add_column(
+                probe, (ctypes.c_int64 * 2)(8, 7), 2
+            )
+            probe_value = self.add_column(
+                probe, (ctypes.c_int64 * 2)(80, 70), 2
+            )
+
+            def run_probe(_):
+                projected = self.persistent_probe_bounded(
+                    state, probe, [probe_key], [probe_value]
+                )
+                if projected["status"] != 0:
+                    return projected["status"], projected["error"], -1, -1
+                output = projected["batch"]
+                try:
+                    return (
+                        0,
+                        "",
+                        projected["result"].output_count,
+                        self.library.tqex_batch_column_count(output),
+                    )
+                finally:
+                    self.library.tqex_batch_destroy(output)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                observed = list(pool.map(run_probe, range(64)))
+            self.assertEqual(observed, [(0, "", 2, 2)] * 64)
+            current = self.library.tqex_hash_join_state_current_payload_bytes(state)
+            peak = self.library.tqex_hash_join_state_peak_payload_bytes(state)
+            self.assertGreaterEqual(peak, current)
+        finally:
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_hash_join_state_destroy(state)
+
+    def test_bounded_inner_zero_build_payload_projects_three_numeric_probe_payloads(self):
+        state, status, error = self.create_bounded_persistent_state(
+            [2], max_resident_payload_bytes=128 * 1024 * 1024,
+            max_build_rows=8
+        )
+        self.assertEqual(status, 0, error)
+        build = self.create_batch(3)
+        probe = self.create_batch(2)
+        output = None
+        try:
+            build_key = self.add_column(
+                build,
+                (ctypes.c_int64 * 3)(7, 7, 8),
+                2,
+                (ctypes.c_uint8 * 3)(1, 1, 0),
+            )
+            update_status, update_error = self.persistent_build_update(
+                state, build, [build_key], []
+            )
+            self.assertEqual(update_status, 0, update_error)
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+
+            probe_key = self.add_column(
+                probe, (ctypes.c_int64 * 2)(7, 9), 2
+            )
+            probe_i32 = self.add_column(
+                probe, (ctypes.c_int32 * 2)(10, 90), 1
+            )
+            probe_i64 = self.add_column(
+                probe, (ctypes.c_int64 * 2)(100, 900), 2
+            )
+            probe_f64 = self.add_column(
+                probe, (ctypes.c_double * 2)(1.5, 9.5), 4
+            )
+            projected = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_i32, probe_i64, probe_f64],
+            )
+            self.assertEqual(projected["status"], 0, projected["error"])
+            output = projected["batch"]
+            self.assertEqual(projected["result"].output_count, 2)
+            self.assertEqual(projected["result"].matched_build_count, 2)
+            self.assertEqual(self.library.tqex_batch_column_count(output), 3)
+            self.assertEqual(
+                self.selected_positions_equal_numeric(output, 0, 10, 1), [0, 1]
+            )
+            self.assertEqual(
+                self.selected_positions_equal_numeric(output, 1, 100, 2), [0, 1]
+            )
+            self.assertEqual(
+                self.selected_positions_equal_numeric(output, 2, 1.5, 4), [0, 1]
+            )
+        finally:
+            if output:
+                self.library.tqex_batch_destroy(output)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_hash_join_state_destroy(state)
+
+    def test_bounded_inner_two_numeric_build_and_multi_numeric_probe_payloads(self):
+        state, status, error = self.create_bounded_persistent_state(
+            [2, 1], max_resident_payload_bytes=128 * 1024 * 1024,
+            max_build_rows=8
+        )
+        self.assertEqual(status, 0, error)
+        build = self.create_batch(2)
+        probe = self.create_batch(3)
+        output = None
+        try:
+            build_key64 = self.add_column(
+                build, (ctypes.c_int64 * 2)(10, 20), 2
+            )
+            build_key32 = self.add_column(
+                build, (ctypes.c_int32 * 2)(1, 2), 1
+            )
+            build_date = self.add_column(
+                build, (ctypes.c_int32 * 2)(19940101, 19940202), 1
+            )
+            build_integer = self.add_column(
+                build,
+                (ctypes.c_int32 * 2)(5, 6),
+                1,
+                (ctypes.c_uint8 * 2)(0, 1),
+            )
+            update_status, update_error = self.persistent_build_update(
+                state,
+                build,
+                [build_key64, build_key32],
+                [build_date, build_integer],
+            )
+            self.assertEqual(update_status, 0, update_error)
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+
+            probe_key64 = self.add_column(
+                probe, (ctypes.c_int64 * 3)(20, 10, 10), 2
+            )
+            probe_key32 = self.add_column(
+                probe,
+                (ctypes.c_int32 * 3)(2, 1, 1),
+                1,
+                (ctypes.c_uint8 * 3)(1, 1, 0),
+            )
+            probe_i64 = self.add_column(
+                probe, (ctypes.c_int64 * 3)(100, 200, 300), 2
+            )
+            probe_f32 = self.add_column(
+                probe, (ctypes.c_float * 3)(2.5, 1.5, 3.5), 3
+            )
+            probe_bool = self.add_column(
+                probe, (ctypes.c_uint8 * 3)(1, 0, 1), 5
+            )
+            projected = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key64, probe_key32],
+                [probe_i64, probe_f32, probe_bool],
+            )
+            self.assertEqual(projected["status"], 0, projected["error"])
+            output = projected["batch"]
+            self.assertEqual(projected["result"].output_count, 2)
+            self.assertEqual(self.library.tqex_batch_column_count(output), 5)
+            self.assertEqual(
+                self.selected_positions_equal_numeric(output, 0, 100, 2), [0]
+            )
+            self.assertEqual(
+                self.selected_positions_equal_numeric(output, 0, 200, 2), [1]
+            )
+            self.assertEqual(
+                self.selected_positions_equal_numeric(output, 1, 2.5, 3), [0]
+            )
+            self.assertEqual(self.selected_positions_bool_true(output, 2), [0])
+            self.assertEqual(
+                self.selected_positions_equal_numeric(output, 3, 19940202, 1),
+                [0],
+            )
+            self.assertEqual(
+                self.selected_positions_equal_numeric(output, 3, 19940101, 1),
+                [1],
+            )
+            self.assertEqual(self.selected_positions_is_null(output, 4), [1])
+        finally:
+            if output:
+                self.library.tqex_batch_destroy(output)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_hash_join_state_destroy(state)
+
+    def test_bounded_inner_mixed_multi_varchar_numeric_q10_shape(self):
+        state, status, error = self.create_bounded_persistent_state(
+            [2], max_resident_payload_bytes=256 * 1024 * 1024,
+            max_build_rows=8
+        )
+        self.assertEqual(status, 0, error)
+        build = self.create_batch(2)
+        probe = self.create_batch(3)
+        output = None
+        try:
+            build_key = self.add_column(
+                build, (ctypes.c_int64 * 2)(1, 2), 2
+            )
+            build_id = self.add_column(
+                build, (ctypes.c_int64 * 2)(101, 202), 2
+            )
+            build_name = self.add_string_column(
+                build,
+                ["客户甲".encode("utf-8"), b""],
+                validity=[1, 0],
+            )
+            build_comment = self.add_string_column(
+                build, [b"long-" + b"x" * 4096, b"nul\x00comment"]
+            )
+            update_status, update_error = self.persistent_build_update(
+                state,
+                build,
+                [build_key],
+                [build_id, build_name, build_comment],
+            )
+            self.assertEqual(update_status, 0, update_error)
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+
+            probe_key = self.add_column(
+                probe, (ctypes.c_int64 * 3)(2, 1, 3), 2
+            )
+            probe_order = self.add_string_column(
+                probe, [b"order\x00two", "订单一".encode("utf-8"), b"miss"]
+            )
+            probe_qty = self.add_column(
+                probe, (ctypes.c_int32 * 3)(20, 10, 30), 1
+            )
+            probe_note = self.add_string_column(
+                probe, [b"", b"note-" + b"y" * 2048, b"miss"]
+            )
+            projected = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_order, probe_qty, probe_note],
+            )
+            self.assertEqual(projected["status"], 0, projected["error"])
+            output = projected["batch"]
+            self.assertEqual(projected["result"].output_count, 2)
+            self.assertEqual(self.library.tqex_batch_column_count(output), 6)
+            self.assert_string_column_values(
+                output, 0, [b"order\x00two", "订单一".encode("utf-8")]
+            )
+            self.assertEqual(
+                self.selected_positions_equal_numeric(output, 1, 20, 1), [0]
+            )
+            self.assertEqual(
+                self.selected_positions_equal_numeric(output, 1, 10, 1), [1]
+            )
+            self.assert_string_column_values(
+                output, 2, [b"", b"note-" + b"y" * 2048]
+            )
+            self.assertEqual(
+                self.selected_positions_equal_numeric(output, 3, 202, 2), [0]
+            )
+            self.assertEqual(
+                self.selected_positions_equal_numeric(output, 3, 101, 2), [1]
+            )
+            self.assertEqual(self.selected_positions_is_null(output, 4), [0])
+            name_state, name_buffer = self.create_string_state(
+                "客户甲".encode("utf-8")
+            )
+            try:
+                self.apply_string_filter(name_state, output, 4)
+                self.assertEqual(self.export_selection_count(output)[1], [1])
+            finally:
+                self.library.tqex_string_state_destroy(name_state)
+                self.reset_selection(output)
+            self.assert_string_column_values(
+                output,
+                5,
+                [b"nul\x00comment", b"long-" + b"x" * 4096],
+            )
+        finally:
+            if output:
+                self.library.tqex_batch_destroy(output)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_hash_join_state_destroy(state)
+
+    def test_bounded_inner_generic_budget_equality_and_minus_one(self):
+        def requested_bytes(message):
+            return int(message.split("requested=", 1)[1].split(" ", 1)[0])
+
+        def attempt_build(resident_budget, keep=False):
+            state, status, error = self.create_bounded_persistent_state(
+                [2],
+                max_resident_payload_bytes=resident_budget,
+                max_build_rows=8,
+            )
+            if status != 0:
+                return None, None, None, status, error
+            build = self.create_batch(2)
+            build_key = self.add_column(
+                build, (ctypes.c_int64 * 2)(7, 7), 2
+            )
+            build_i32 = self.add_column(
+                build, (ctypes.c_int32 * 2)(11, 22), 1
+            )
+            build_text = self.add_string_column(
+                build, [b"left", b"right\x00payload"]
+            )
+            update_status, update_error = self.persistent_build_update(
+                state, build, [build_key], [build_i32, build_text]
+            )
+            if update_status == 0 and keep:
+                return state, build, build_key, update_status, update_error
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_hash_join_state_destroy(state)
+            return None, None, None, update_status, update_error
+
+        build_budget = 1
+        for _ in range(8):
+            _, _, _, status, error = attempt_build(build_budget)
+            if status == 0:
+                break
+            self.assertIn("requested=", error)
+            next_budget = requested_bytes(error)
+            self.assertGreater(next_budget, build_budget)
+            build_budget = next_budget
+        else:
+            self.fail("generic bounded build budget did not converge")
+
+        _, _, _, status, error = attempt_build(build_budget - 1)
+        self.assertNotEqual(status, 0)
+        self.assertIn(f"requested={build_budget}", error)
+        state, build, _, status, error = attempt_build(build_budget, keep=True)
+        self.assertEqual(status, 0, error)
+        probe = self.create_batch(1)
+        outputs = []
+        try:
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+            probe_key = self.add_column(
+                probe, (ctypes.c_int64 * 1)(7), 2
+            )
+            probe_i64 = self.add_column(
+                probe, (ctypes.c_int64 * 1)(99), 2
+            )
+            probe_text = self.add_string_column(probe, [b"probe"])
+
+            row_limited = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_i64, probe_text],
+                max_output_rows=1,
+            )
+            self.assertNotEqual(row_limited["status"], 0)
+            self.assertFalse(row_limited["batch"].value)
+            self.assertIn("output rows requested=2 budget=1", row_limited["error"])
+
+            byte_limited = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_i64, probe_text],
+                max_output_rows=2,
+                max_output_payload_bytes=1,
+            )
+            self.assertNotEqual(byte_limited["status"], 0)
+            self.assertIn("output payload requested=", byte_limited["error"])
+            output_budget = requested_bytes(byte_limited["error"])
+            byte_minus_one = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_i64, probe_text],
+                max_output_rows=2,
+                max_output_payload_bytes=output_budget - 1,
+            )
+            self.assertNotEqual(byte_minus_one["status"], 0)
+            self.assertIn(f"requested={output_budget}", byte_minus_one["error"])
+
+            live_budget = 1
+            for _ in range(8):
+                attempt = self.persistent_probe_bounded(
+                    state,
+                    probe,
+                    [probe_key],
+                    [probe_i64, probe_text],
+                    max_output_rows=2,
+                    max_output_payload_bytes=output_budget,
+                    max_live_payload_bytes=live_budget,
+                )
+                if attempt["status"] == 0:
+                    outputs.append(attempt["batch"])
+                    break
+                self.assertIn("requested=", attempt["error"])
+                next_budget = requested_bytes(attempt["error"])
+                self.assertGreater(next_budget, live_budget)
+                live_budget = next_budget
+            else:
+                self.fail("generic bounded probe live budget did not converge")
+
+            live_minus_one = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_i64, probe_text],
+                max_output_rows=2,
+                max_output_payload_bytes=output_budget,
+                max_live_payload_bytes=live_budget - 1,
+            )
+            self.assertNotEqual(live_minus_one["status"], 0)
+            self.assertFalse(live_minus_one["batch"].value)
+            self.assertIn(f"requested={live_budget}", live_minus_one["error"])
+            equality = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_i64, probe_text],
+                max_output_rows=2,
+                max_output_payload_bytes=output_budget,
+                max_live_payload_bytes=live_budget,
+            )
+            self.assertEqual(equality["status"], 0, equality["error"])
+            outputs.append(equality["batch"])
+            self.assertEqual(equality["result"].output_count, 2)
+            self.assertEqual(self.library.tqex_batch_column_count(equality["batch"]), 4)
+        finally:
+            for output in outputs:
+                if output:
+                    self.library.tqex_batch_destroy(output)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_hash_join_state_destroy(state)
+
+    def test_bounded_inner_zero_schema_empty_then_multimorsel_build(self):
+        state, status, error = self.create_bounded_persistent_state(
+            [2], max_resident_payload_bytes=128 * 1024 * 1024,
+            max_build_rows=8
+        )
+        self.assertEqual(status, 0, error)
+        empty_build = self.create_batch(0)
+        first_build = self.create_batch(2)
+        second_build = self.create_batch(2)
+        probe = self.create_batch(3)
+        output = None
+        try:
+            empty_key = self.add_column(empty_build, None, 2)
+            update_status, update_error = self.persistent_build_update(
+                state, empty_build, [empty_key], []
+            )
+            self.assertEqual(update_status, 0, update_error)
+            first_key = self.add_column(
+                first_build, (ctypes.c_int64 * 2)(1, 2), 2
+            )
+            second_key = self.add_column(
+                second_build,
+                (ctypes.c_int64 * 2)(1, 3),
+                2,
+                (ctypes.c_uint8 * 2)(1, 0),
+            )
+            self.assertEqual(
+                self.persistent_build_update(
+                    state, first_build, [first_key], []
+                )[0],
+                0,
+            )
+            self.assertEqual(
+                self.persistent_build_update(
+                    state, second_build, [second_key], []
+                )[0],
+                0,
+            )
+            self.assertEqual(self.library.tqex_hash_join_state_build_row_count(state), 4)
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+
+            probe_key = self.add_column(
+                probe, (ctypes.c_int64 * 3)(1, 2, 3), 2
+            )
+            projected = self.persistent_probe_bounded(
+                state, probe, [probe_key], []
+            )
+            self.assertEqual(projected["status"], 0, projected["error"])
+            output = projected["batch"]
+            self.assertEqual(projected["result"].output_count, 3)
+            self.assertEqual(self.library.tqex_batch_column_count(output), 0)
+        finally:
+            if output:
+                self.library.tqex_batch_destroy(output)
+            self.library.tqex_batch_destroy(empty_build)
+            self.library.tqex_batch_destroy(first_build)
+            self.library.tqex_batch_destroy(second_build)
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_hash_join_state_destroy(state)
+
+    def test_build_output_semi_accumulates_exact_matches_and_pages_payload(self):
+        multiplier = 1099511628211
+        payloads = [
+            b"",
+            "优先级".encode("utf-8"),
+            b"collision-only",
+            b"nul\x00inside",
+            b"x" * 4097,
+            b"last",
+            b"null-key",
+        ]
+        state, status, error = self.create_build_output_persistent_state(
+            [2, 2], max_build_rows=16
+        )
+        self.assertEqual(status, 0, error)
+        build = self.create_batch(len(payloads))
+        probe_one = self.create_batch(5)
+        probe_two = self.create_batch(4)
+        pages = []
+        try:
+            build_a = self.add_column(
+                build, (ctypes.c_int64 * 7)(0, 0, 1, 9, 9, 12, 50), 2
+            )
+            build_b = self.add_column(
+                build,
+                (ctypes.c_int64 * 7)(
+                    0, 0, -multiplier, 9, 9, 12, 50
+                ),
+                2,
+                (ctypes.c_uint8 * 7)(1, 1, 1, 1, 1, 1, 0),
+            )
+            build_payload = self.add_string_column(build, payloads)
+            update_status, update_error = self.persistent_build_update(
+                state, build, [build_a, build_b], [build_payload]
+            )
+            self.assertEqual(update_status, 0, update_error)
+            before_bitmap = self.library.tqex_hash_join_state_current_payload_bytes(
+                state
+            )
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+            after_bitmap = self.library.tqex_hash_join_state_current_payload_bytes(
+                state
+            )
+            self.assertEqual(after_bitmap, before_bitmap + len(payloads))
+
+            # (0, 0) and (1, -multiplier) have the same combined fingerprint;
+            # the latter must remain unmatched after the exact-key guard.
+            probe_one_a = self.add_column(
+                probe_one, (ctypes.c_int64 * 5)(0, 0, 0, 50, 99), 2
+            )
+            probe_one_b = self.add_column(
+                probe_one,
+                (ctypes.c_int64 * 5)(0, 0, 0, 50, 99),
+                2,
+                (ctypes.c_uint8 * 5)(1, 1, 0, 0, 1),
+            )
+            first = self.persistent_accumulate_build_matches(
+                state, probe_one, [probe_one_a, probe_one_b]
+            )
+            self.assertEqual(first["status"], 0, first["error"])
+
+            probe_two_a = self.add_column(
+                probe_two, (ctypes.c_int64 * 4)(9, 9, 12, 12), 2
+            )
+            probe_two_b = self.add_column(
+                probe_two, (ctypes.c_int64 * 4)(9, 9, 12, 12), 2
+            )
+            second = self.persistent_accumulate_build_matches(
+                state, probe_two, [probe_two_a, probe_two_b]
+            )
+            self.assertEqual(second["status"], 0, second["error"])
+            repeated = self.persistent_accumulate_build_matches(
+                state, probe_two, [probe_two_a, probe_two_b]
+            )
+            self.assertEqual(repeated["status"], 0, repeated["error"])
+
+            frozen = self.persistent_finalize_build_matches(state)
+            self.assertEqual(frozen["status"], 0, frozen["error"])
+            self.assertEqual(frozen["result"].matched_build_count, 5)
+            frozen_again = self.persistent_finalize_build_matches(state)
+            self.assertEqual(frozen_again["status"], 0, frozen_again["error"])
+            self.assertEqual(frozen_again["result"].matched_build_count, 5)
+
+            expected_pages = [payloads[0:2], payloads[3:5], payloads[5:6], []]
+            offset = 0
+            for expected in expected_pages:
+                page = self.persistent_project_matched_build_window(
+                    state, offset, 2
+                )
+                self.assertEqual(page["status"], 0, page["error"])
+                self.assertEqual(page["total"], 5)
+                self.assertEqual(page["window"], len(expected))
+                self.assertEqual(page["next"], offset + len(expected))
+                pages.append(page["batch"])
+                self.assertEqual(self.library.tqex_batch_column_count(page["batch"]), 1)
+                self.assert_string_column_values(page["batch"], 0, expected)
+                offset = page["next"]
+            self.assertEqual(offset, 5)
+
+            rejected = self.persistent_accumulate_build_matches(
+                state, probe_two, [probe_two_a, probe_two_b]
+            )
+            self.assertNotEqual(rejected["status"], 0)
+            self.assertIn("already been finalized", rejected["error"])
+            current = self.library.tqex_hash_join_state_current_payload_bytes(
+                state
+            )
+            peak = self.library.tqex_hash_join_state_peak_payload_bytes(state)
+            self.assertGreaterEqual(current, after_bitmap + 5 * 8)
+            self.assertGreaterEqual(peak, current)
+        finally:
+            for page in pages:
+                if page:
+                    self.library.tqex_batch_destroy(page)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_batch_destroy(probe_one)
+            self.library.tqex_batch_destroy(probe_two)
+            self.library.tqex_hash_join_state_destroy(state)
+
+    def test_build_output_semi_empty_build_probe_and_zero_match(self):
+        state, status, error = self.create_build_output_persistent_state(
+            [2], max_build_rows=8
+        )
+        self.assertEqual(status, 0, error)
+        build = self.create_batch(0)
+        probe = self.create_batch(0)
+        output = None
+        try:
+            build_key = self.add_column(build, None, 2)
+            build_payload = self.add_string_column(build, [])
+            self.assertEqual(
+                self.persistent_build_update(
+                    state, build, [build_key], [build_payload]
+                )[0],
+                0,
+            )
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+            probe_key = self.add_column(probe, None, 2)
+            accumulated = self.persistent_accumulate_build_matches(
+                state, probe, [probe_key], max_probe_rows=0
+            )
+            self.assertEqual(accumulated["status"], 0, accumulated["error"])
+            frozen = self.persistent_finalize_build_matches(state)
+            self.assertEqual(frozen["status"], 0, frozen["error"])
+            window = self.persistent_project_matched_build_window(state, 0, 0)
+            self.assertEqual(window["status"], 0, window["error"])
+            output = window["batch"]
+            self.assertEqual((window["total"], window["window"], window["next"]), (0, 0, 0))
+            self.assertEqual(self.library.tqex_batch_row_count(output), 0)
+            self.assertEqual(self.library.tqex_batch_column_count(output), 1)
+        finally:
+            if output:
+                self.library.tqex_batch_destroy(output)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_hash_join_state_destroy(state)
+
+        state, status, error = self.create_build_output_persistent_state(
+            [2], max_build_rows=8
+        )
+        self.assertEqual(status, 0, error)
+        build = self.create_batch(2)
+        probe = self.create_batch(2)
+        output = None
+        try:
+            build_key = self.add_column(
+                build, (ctypes.c_int64 * 2)(1, 2), 2
+            )
+            build_payload = self.add_string_column(build, [b"a", b"b"])
+            self.assertEqual(
+                self.persistent_build_update(
+                    state, build, [build_key], [build_payload]
+                )[0],
+                0,
+            )
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+            probe_key = self.add_column(
+                probe, (ctypes.c_int64 * 2)(3, 4), 2
+            )
+            no_match = self.persistent_accumulate_build_matches(
+                state, probe, [probe_key]
+            )
+            self.assertEqual(no_match["status"], 0, no_match["error"])
+            frozen = self.persistent_finalize_build_matches(state)
+            self.assertEqual(frozen["status"], 0, frozen["error"])
+            self.assertEqual(frozen["result"].matched_build_count, 0)
+            window = self.persistent_project_matched_build_window(state, 0, 2)
+            self.assertEqual(window["status"], 0, window["error"])
+            output = window["batch"]
+            self.assertEqual((window["total"], window["window"]), (0, 0))
+        finally:
+            if output:
+                self.library.tqex_batch_destroy(output)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_hash_join_state_destroy(state)
+
+    def test_build_output_semi_budget_failures_are_preallocation_and_retriable(self):
+        for join_kind, probe_is_left in ((1, 0), (3, 1)):
+            rejected, status, error = self.create_build_output_persistent_state(
+                [2], join_kind=join_kind, probe_is_left=probe_is_left
+            )
+            self.assertNotEqual(status, 0)
+            self.assertFalse(rejected.value)
+            self.assertIn("requires SEMI", error)
+
+        state, status, error = self.create_build_output_persistent_state(
+            [2], max_build_rows=8
+        )
+        self.assertEqual(status, 0, error)
+        build = self.create_batch(1)
+        probe = self.create_batch(1)
+        output = None
+        try:
+            build_key = self.add_column(build, (ctypes.c_int64 * 1)(7), 2)
+            build_payload = self.add_string_column(build, [b"payload"])
+            self.assertEqual(
+                self.persistent_build_update(
+                    state, build, [build_key], [build_payload]
+                )[0],
+                0,
+            )
+            probe_key = self.add_column(probe, (ctypes.c_int64 * 1)(7), 2)
+
+            early = self.persistent_accumulate_build_matches(
+                state, probe, [probe_key]
+            )
+            self.assertNotEqual(early["status"], 0)
+            self.assertIn("finalized build", early["error"])
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+
+            row_limited = self.persistent_accumulate_build_matches(
+                state, probe, [probe_key], max_probe_rows=0
+            )
+            self.assertNotEqual(row_limited["status"], 0)
+            self.assertIn("probe rows requested=1 budget=0", row_limited["error"])
+            live_limited = self.persistent_accumulate_build_matches(
+                state, probe, [probe_key], max_live_payload_bytes=1
+            )
+            self.assertNotEqual(live_limited["status"], 0)
+            self.assertIn("probe accumulation", live_limited["error"])
+            success = self.persistent_accumulate_build_matches(
+                state, probe, [probe_key]
+            )
+            self.assertEqual(success["status"], 0, success["error"])
+            self.assertEqual(
+                self.persistent_finalize_build_matches(state)["status"], 0
+            )
+
+            byte_limited = self.persistent_project_matched_build_window(
+                state, 0, 1, max_output_payload_bytes=1
+            )
+            self.assertNotEqual(byte_limited["status"], 0)
+            self.assertFalse(byte_limited["batch"].value)
+            self.assertIn("output payload requested=", byte_limited["error"])
+            live_window_limited = self.persistent_project_matched_build_window(
+                state, 0, 1, max_live_payload_bytes=1
+            )
+            self.assertNotEqual(live_window_limited["status"], 0)
+            self.assertFalse(live_window_limited["batch"].value)
+            self.assertIn("window metadata", live_window_limited["error"])
+            recovered = self.persistent_project_matched_build_window(
+                state, 0, 1
+            )
+            self.assertEqual(recovered["status"], 0, recovered["error"])
+            output = recovered["batch"]
+            self.assert_string_column_values(output, 0, [b"payload"])
+        finally:
+            if output:
+                self.library.tqex_batch_destroy(output)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_hash_join_state_destroy(state)
+
+    def test_build_output_semi_fault_before_publish_is_unchanged_and_retriable(self):
+        variable = "TQEX_TEST_HASH_JOIN_FAIL_BEFORE_BUILD_MATCH_PUBLISH"
+        previous = os.environ.get(variable)
+
+        def create_ready_state():
+            state, status, error = self.create_build_output_persistent_state(
+                [2], max_build_rows=8
+            )
+            self.assertEqual(status, 0, error)
+            build = self.create_batch(1)
+            probe = self.create_batch(1)
+            build_key = self.add_column(
+                build, (ctypes.c_int64 * 1)(7), 2
+            )
+            build_payload = self.add_string_column(build, [b"seven"])
+            update_status, update_error = self.persistent_build_update(
+                state, build, [build_key], [build_payload]
+            )
+            self.assertEqual(update_status, 0, update_error)
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+            probe_key = self.add_column(
+                probe, (ctypes.c_int64 * 1)(7), 2
+            )
+            return state, build, probe, probe_key
+
+        states = []
+        batches = []
+        try:
+            unchanged_state, build, probe, probe_key = create_ready_state()
+            states.append(unchanged_state)
+            batches.extend((build, probe))
+            os.environ[variable] = "1"
+            injected = self.persistent_accumulate_build_matches(
+                unchanged_state, probe, [probe_key]
+            )
+            self.assertNotEqual(injected["status"], 0)
+            self.assertIn("before build-match bitmap publish", injected["error"])
+            os.environ.pop(variable, None)
+            unchanged = self.persistent_finalize_build_matches(unchanged_state)
+            self.assertEqual(unchanged["status"], 0, unchanged["error"])
+            self.assertEqual(unchanged["result"].matched_build_count, 0)
+
+            retry_state, build, probe, probe_key = create_ready_state()
+            states.append(retry_state)
+            batches.extend((build, probe))
+            os.environ[variable] = "1"
+            injected = self.persistent_accumulate_build_matches(
+                retry_state, probe, [probe_key]
+            )
+            self.assertNotEqual(injected["status"], 0)
+            os.environ.pop(variable, None)
+            retried = self.persistent_accumulate_build_matches(
+                retry_state, probe, [probe_key]
+            )
+            self.assertEqual(retried["status"], 0, retried["error"])
+            frozen = self.persistent_finalize_build_matches(retry_state)
+            self.assertEqual(frozen["status"], 0, frozen["error"])
+            self.assertEqual(frozen["result"].matched_build_count, 1)
+        finally:
+            if previous is None:
+                os.environ.pop(variable, None)
+            else:
+                os.environ[variable] = previous
+            for batch in batches:
+                self.library.tqex_batch_destroy(batch)
+            for state in states:
+                self.library.tqex_hash_join_state_destroy(state)
+
+    def test_build_output_semi_rechecks_thread_cap_at_every_phase(self):
+        previous_threads = torch.get_num_threads()
+        previous_cap = os.environ.get("TQEX_MAX_CPU_THREADS")
+        state = None
+        build = None
+        probe = None
+        output = None
+        try:
+            os.environ["TQEX_MAX_CPU_THREADS"] = "8"
+            state, status, error = self.create_build_output_persistent_state(
+                [2], max_build_rows=8
+            )
+            self.assertEqual(status, 0, error)
+            build = self.create_batch(1)
+            probe = self.create_batch(1)
+            build_key = self.add_column(
+                build, (ctypes.c_int64 * 1)(7), 2
+            )
+            build_payload = self.add_string_column(build, [b"seven"])
+            update_status, update_error = self.persistent_build_update(
+                state, build, [build_key], [build_payload]
+            )
+            self.assertEqual(update_status, 0, update_error)
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+            probe_key = self.add_column(
+                probe, (ctypes.c_int64 * 1)(7), 2
+            )
+
+            torch.set_num_threads(16)
+            accumulated = self.persistent_accumulate_build_matches(
+                state, probe, [probe_key]
+            )
+            self.assertEqual(accumulated["status"], 0, accumulated["error"])
+            self.assertLessEqual(torch.get_num_threads(), 8)
+
+            torch.set_num_threads(16)
+            frozen = self.persistent_finalize_build_matches(state)
+            self.assertEqual(frozen["status"], 0, frozen["error"])
+            self.assertLessEqual(torch.get_num_threads(), 8)
+
+            torch.set_num_threads(16)
+            window = self.persistent_project_matched_build_window(state, 0, 1)
+            self.assertEqual(window["status"], 0, window["error"])
+            output = window["batch"]
+            self.assertLessEqual(torch.get_num_threads(), 8)
+        finally:
+            if output:
+                self.library.tqex_batch_destroy(output)
+            if build:
+                self.library.tqex_batch_destroy(build)
+            if probe:
+                self.library.tqex_batch_destroy(probe)
+            if state:
+                self.library.tqex_hash_join_state_destroy(state)
+            torch.set_num_threads(previous_threads)
+            if previous_cap is None:
+                os.environ.pop("TQEX_MAX_CPU_THREADS", None)
+            else:
+                os.environ["TQEX_MAX_CPU_THREADS"] = previous_cap
 
     def test_persistent_thread_cap_never_increases_a_lower_limit_and_rechecks_execution(self):
         previous_threads = torch.get_num_threads()
@@ -1514,6 +2964,315 @@ class HashJoinCApiTests(unittest.TestCase):
                 self.library.tqex_batch_destroy(payload_only_batch)
             if probe_batch:
                 self.library.tqex_batch_destroy(probe_batch)
+            self.library.tqex_hash_join_state_destroy(state)
+
+    def test_bounded_persistent_payload_caps_fail_before_mutation_and_are_reusable(self):
+        state, status, error = self.create_bounded_persistent_state(
+            [2], max_resident_payload_bytes=10_000, max_build_rows=1_000
+        )
+        self.assertEqual(status, 0, error)
+        large_build = self.create_batch(100)
+        small_build = self.create_batch(1)
+        probe = self.create_batch(10)
+        output_batch = None
+        try:
+            large_key = self.add_column(
+                large_build, (ctypes.c_int64 * 100)(*([7] * 100)), 2
+            )
+            large_payload = self.add_string_column(
+                large_build, [b"m"] * 100
+            )
+            failed_status, failed_error = self.persistent_build_update(
+                state, large_build, [large_key], [large_payload]
+            )
+            self.assertNotEqual(failed_status, 0)
+            self.assertIn("requested=", failed_error)
+            self.assertIn("budget=10000", failed_error)
+            self.assertEqual(
+                self.library.tqex_hash_join_state_build_row_count(state), 0
+            )
+
+            small_key = self.add_column(
+                small_build, (ctypes.c_int64 * 1)(7), 2
+            )
+            small_payload = self.add_string_column(small_build, [b"m"])
+            ok_status, ok_error = self.persistent_build_update(
+                state, small_build, [small_key], [small_payload]
+            )
+            self.assertEqual(ok_status, 0, ok_error)
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+            current = self.library.tqex_hash_join_state_current_payload_bytes(
+                state
+            )
+            peak = self.library.tqex_hash_join_state_peak_payload_bytes(state)
+            self.assertGreater(current, 0)
+            self.assertGreaterEqual(peak, current)
+            self.assertLessEqual(peak, 10_000)
+
+            probe_key = self.add_column(
+                probe, (ctypes.c_int64 * 10)(*([7] * 10)), 2
+            )
+            probe_payload = self.add_string_column(
+                probe, [b"priority"] * 10
+            )
+            null_payload_batch = ctypes.c_void_p()
+            null_payload_result = HashJoinResult()
+            null_payload_error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            null_payload_status = (
+                self.library.tqex_hash_join_state_probe_batch_project_bounded(
+                    state,
+                    probe,
+                    (ctypes.c_int32 * 1)(probe_key),
+                    1,
+                    None,
+                    1,
+                    0,
+                    -1,
+                    20,
+                    10_000,
+                    500_000,
+                    ctypes.byref(null_payload_batch),
+                    ctypes.byref(null_payload_result),
+                    null_payload_error,
+                    len(null_payload_error),
+                )
+            )
+            self.assertNotEqual(null_payload_status, 0)
+            self.assertFalse(null_payload_batch)
+            self.assertIn(
+                "0..8 payloads per side",
+                null_payload_error.value.decode("utf-8", errors="replace"),
+            )
+            row_limited = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_payload],
+                max_output_rows=5,
+                max_output_payload_bytes=10_000,
+                max_live_payload_bytes=10_000,
+            )
+            self.assertNotEqual(row_limited["status"], 0)
+            self.assertFalse(row_limited["batch"])
+            self.assertIn("output rows requested=10 budget=5", row_limited["error"])
+
+            byte_limited = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_payload],
+                max_output_rows=20,
+                max_output_payload_bytes=100,
+                max_live_payload_bytes=10_000,
+            )
+            self.assertNotEqual(byte_limited["status"], 0)
+            self.assertFalse(byte_limited["batch"])
+            self.assertIn("output payload", byte_limited["error"])
+
+            live_limited = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_payload],
+                max_output_rows=20,
+                max_output_payload_bytes=10_000,
+                max_live_payload_bytes=100,
+            )
+            self.assertNotEqual(live_limited["status"], 0)
+            self.assertFalse(live_limited["batch"])
+            self.assertIn("requested=", live_limited["error"])
+            self.assertIn("budget=100", live_limited["error"])
+
+            success = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_payload],
+                max_output_rows=20,
+                max_output_payload_bytes=10_000,
+                max_live_payload_bytes=500_000,
+            )
+            self.assertEqual(success["status"], 0, success["error"])
+            output_batch = success["batch"]
+            self.assertEqual(success["result"].output_count, 10)
+        finally:
+            if output_batch:
+                self.library.tqex_batch_destroy(output_batch)
+            self.library.tqex_batch_destroy(large_build)
+            self.library.tqex_batch_destroy(small_build)
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_hash_join_state_destroy(state)
+
+    def test_bounded_zero_row_varchar_sentinel_is_preflighted_and_retriable(self):
+        rejected_state, status, error = self.create_bounded_persistent_state(
+            [2],
+            max_resident_payload_bytes=1,
+            initial_build_capacity=1,
+            max_build_rows=10,
+        )
+        self.assertNotEqual(status, 0)
+        self.assertFalse(rejected_state)
+        self.assertIn("requested=", error)
+        self.assertIn("budget=1", error)
+
+        state, status, error = self.create_bounded_persistent_state(
+            [2], max_resident_payload_bytes=1, max_build_rows=10
+        )
+        self.assertEqual(status, 0, error)
+        empty = self.create_batch(0)
+        try:
+            key_slot = self.add_column(empty, None, 2)
+            payload_slot = self.add_string_column(empty, [])
+            for _ in range(2):
+                update_status, update_error = self.persistent_build_update(
+                    state, empty, [key_slot], [payload_slot]
+                )
+                self.assertNotEqual(update_status, 0)
+                self.assertIn("requested=4104", update_error)
+                self.assertIn("budget=1", update_error)
+                self.assertNotIn("poison", update_error.lower())
+                self.assertEqual(
+                    self.library.tqex_hash_join_state_build_row_count(state), 0
+                )
+            finalize_status, finalize_error = self.persistent_finalize_build(state)
+            self.assertNotEqual(finalize_status, 0)
+            self.assertIn("schema", finalize_error)
+            self.assertNotIn("poison", finalize_error.lower())
+        finally:
+            self.library.tqex_batch_destroy(empty)
+            self.library.tqex_hash_join_state_destroy(state)
+
+    def test_bounded_probe_accounts_large_build_masks_before_empty_probe(self):
+        state, status, error = self.create_bounded_persistent_state(
+            [2], max_resident_payload_bytes=100 * 1024 * 1024,
+            max_build_rows=2_000
+        )
+        self.assertEqual(status, 0, error)
+        build = self.create_batch(1_000)
+        probe = self.create_batch(0)
+        output_batch = None
+        try:
+            build_key = self.add_column(
+                build, (ctypes.c_int64 * 1_000)(*range(1_000)), 2
+            )
+            build_payload = self.add_string_column(build, [b"m"] * 1_000)
+            update_status, update_error = self.persistent_build_update(
+                state, build, [build_key], [build_payload]
+            )
+            self.assertEqual(update_status, 0, update_error)
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+            current = self.library.tqex_hash_join_state_current_payload_bytes(
+                state
+            )
+            probe_key = self.add_column(probe, None, 2)
+            probe_payload = self.add_string_column(probe, [])
+
+            limited = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_payload],
+                max_output_rows=1,
+                max_output_payload_bytes=100,
+                max_live_payload_bytes=current + 100,
+            )
+            self.assertNotEqual(limited["status"], 0)
+            self.assertFalse(limited["batch"])
+            self.assertIn("probe input", limited["error"])
+            self.assertIn("requested=", limited["error"])
+
+            success = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_payload],
+                max_output_rows=1,
+                max_output_payload_bytes=100,
+                max_live_payload_bytes=current + 100_000,
+            )
+            self.assertEqual(success["status"], 0, success["error"])
+            output_batch = success["batch"]
+            self.assertEqual(success["result"].output_count, 0)
+        finally:
+            if output_batch:
+                self.library.tqex_batch_destroy(output_batch)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_hash_join_state_destroy(state)
+
+    def test_bounded_probe_long_varchar_gather_preflight_is_recoverable(self):
+        state, status, error = self.create_bounded_persistent_state(
+            [2], max_resident_payload_bytes=100 * 1024 * 1024,
+            max_build_rows=10
+        )
+        self.assertEqual(status, 0, error)
+        build = self.create_batch(1)
+        probe = self.create_batch(2)
+        output_batch = None
+        try:
+            build_key = self.add_column(build, (ctypes.c_int64 * 1)(7), 2)
+            build_payload = self.add_string_column(build, [b""])
+            update_status, update_error = self.persistent_build_update(
+                state, build, [build_key], [build_payload]
+            )
+            self.assertEqual(update_status, 0, update_error)
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+            current = self.library.tqex_hash_join_state_current_payload_bytes(
+                state
+            )
+            probe_key = self.add_column(
+                probe, (ctypes.c_int64 * 2)(7, 7), 2
+            )
+            probe_payload = self.add_string_column(
+                probe, [b"y" * 8192, b"z" * 8192]
+            )
+
+            limited = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_payload],
+                max_output_rows=10,
+                max_output_payload_bytes=40_000,
+                max_live_payload_bytes=current + 600_000,
+            )
+            self.assertNotEqual(limited["status"], 0)
+            self.assertFalse(limited["batch"])
+            self.assertIn("probe projection", limited["error"])
+            requested = int(
+                limited["error"].split("requested=", 1)[1].split(" ", 1)[0]
+            )
+
+            just_below = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_payload],
+                max_output_rows=10,
+                max_output_payload_bytes=40_000,
+                max_live_payload_bytes=requested - 1,
+            )
+            self.assertNotEqual(just_below["status"], 0)
+            self.assertFalse(just_below["batch"])
+            self.assertIn(f"requested={requested}", just_below["error"])
+
+            success = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key],
+                [probe_payload],
+                max_output_rows=10,
+                max_output_payload_bytes=40_000,
+                max_live_payload_bytes=requested,
+            )
+            self.assertEqual(success["status"], 0, success["error"])
+            output_batch = success["batch"]
+            self.assertEqual(success["result"].output_count, 2)
+        finally:
+            if output_batch:
+                self.library.tqex_batch_destroy(output_batch)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_batch_destroy(probe)
             self.library.tqex_hash_join_state_destroy(state)
 
     def test_persistent_left_semi_anti_stream_probe_left_without_probe_history(self):
@@ -2348,11 +4107,143 @@ class HashJoinCApiTests(unittest.TestCase):
         self.assertIn("kProbeChunkRows = 4096", persistent)
         self.assertIn("kSmallHashRange = 64", persistent)
         self.assertIn("kCollisionBuildBlockRows = 256", persistent)
+        self.assertIn("PreflightPersistentBuildUpdate", persistent)
+        self.assertIn("probe candidate expansion", persistent)
+        self.assertIn("PersistentProbeOutputPayloadBytes", persistent)
         self.assertNotIn(".to(at::kCPU)", persistent)
         self.assertNotIn(".cpu()", persistent)
         self.assertNotIn("data_ptr<", persistent)
         self.assertNotIn("unordered_map", persistent)
         self.assertNotIn("at::_unique2", persistent)
+        self.assertIn("std::atomic<int64_t> peak_resident_payload_bytes", persistent)
+        self.assertIn("compare_exchange_weak", persistent)
+        accumulation = source.split(
+            'extern "C" int32_t tqex_hash_join_state_accumulate_build_matches', 1
+        )[1].split(
+            'extern "C" int32_t tqex_hash_join_state_finalize_build_matches', 1
+        )[0]
+        self.assertIn("MatchPersistentProbeExistence", accumulation)
+        self.assertIn(
+            "accumulated_build_matches = std::move(accumulated)", accumulation
+        )
+        self.assertNotIn("accumulated_build_matches.copy_", accumulation)
+        self.assertNotIn(".to(at::kCPU)", accumulation)
+        self.assertNotIn(".cpu()", accumulation)
+        self.assertNotIn("data_ptr<", accumulation)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_bounded_inner_generic_payload_cuda_smoke(self):
+        state, status, error = self.create_bounded_persistent_state(
+            [2, 1],
+            max_resident_payload_bytes=128 * 1024 * 1024,
+            max_build_rows=8,
+            device_index=0,
+        )
+        self.assertEqual(status, 0, error)
+        build = self.create_batch(2, device_index=0)
+        probe = self.create_batch(2, device_index=0)
+        output = None
+        try:
+            build_key64 = self.add_column(
+                build, (ctypes.c_int64 * 2)(7, 8), 2
+            )
+            build_key32 = self.add_column(
+                build, (ctypes.c_int32 * 2)(70, 80), 1
+            )
+            build_i32 = self.add_column(
+                build, (ctypes.c_int32 * 2)(700, 800), 1
+            )
+            build_text = self.add_string_column(build, [b"gpu-7", b"gpu-8"])
+            update_status, update_error = self.persistent_build_update(
+                state,
+                build,
+                [build_key64, build_key32],
+                [build_i32, build_text],
+            )
+            self.assertEqual(update_status, 0, update_error)
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+            probe_key64 = self.add_column(
+                probe, (ctypes.c_int64 * 2)(8, 9), 2
+            )
+            probe_key32 = self.add_column(
+                probe, (ctypes.c_int32 * 2)(80, 90), 1
+            )
+            probe_i64 = self.add_column(
+                probe, (ctypes.c_int64 * 2)(8_000, 9_000), 2
+            )
+            probe_bool = self.add_column(
+                probe, (ctypes.c_uint8 * 2)(1, 0), 5
+            )
+            projected = self.persistent_probe_bounded(
+                state,
+                probe,
+                [probe_key64, probe_key32],
+                [probe_i64, probe_bool],
+            )
+            self.assertEqual(projected["status"], 0, projected["error"])
+            output = projected["batch"]
+            self.assertEqual(projected["result"].output_count, 1)
+            self.assertEqual(self.library.tqex_batch_column_count(output), 4)
+            self.assertEqual(
+                self.selected_positions_equal_numeric(
+                    output, 0, 8_000, 2, device_index=0
+                ),
+                [0],
+            )
+            self.assertEqual(self.selected_positions_bool_true(output, 1), [0])
+            self.assert_string_column_values(
+                output, 3, [b"gpu-8"], device_index=0
+            )
+        finally:
+            if output:
+                self.library.tqex_batch_destroy(output)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_hash_join_state_destroy(state)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_build_output_semi_cuda_duplicate_and_window_smoke(self):
+        state, status, error = self.create_build_output_persistent_state(
+            [2], max_build_rows=8, device_index=0
+        )
+        self.assertEqual(status, 0, error)
+        build = self.create_batch(3, device_index=0)
+        probe = self.create_batch(2, device_index=0)
+        output = None
+        try:
+            build_key = self.add_column(
+                build, (ctypes.c_int64 * 3)(7, 7, 8), 2
+            )
+            build_payload = self.add_string_column(
+                build, [b"gpu-a", b"gpu-b", b"other"]
+            )
+            update_status, update_error = self.persistent_build_update(
+                state, build, [build_key], [build_payload]
+            )
+            self.assertEqual(update_status, 0, update_error)
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+            probe_key = self.add_column(
+                probe, (ctypes.c_int64 * 2)(7, 7), 2
+            )
+            accumulated = self.persistent_accumulate_build_matches(
+                state, probe, [probe_key]
+            )
+            self.assertEqual(accumulated["status"], 0, accumulated["error"])
+            frozen = self.persistent_finalize_build_matches(state)
+            self.assertEqual(frozen["status"], 0, frozen["error"])
+            window = self.persistent_project_matched_build_window(state, 0, 8)
+            self.assertEqual(window["status"], 0, window["error"])
+            output = window["batch"]
+            self.assertEqual((window["total"], window["window"]), (2, 2))
+            self.assert_string_column_values(
+                output, 0, [b"gpu-a", b"gpu-b"], device_index=0
+            )
+        finally:
+            if output:
+                self.library.tqex_batch_destroy(output)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_hash_join_state_destroy(state)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_persistent_cpu_cuda_parity(self):

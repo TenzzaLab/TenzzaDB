@@ -15,7 +15,7 @@ body:
     attributes:
       label: SQL and reproduction
       description: Include the smallest SQL, data preparation, and exact command.
-      render: shell
+      render: sql
     validations:
       required: true
   - type: dropdown

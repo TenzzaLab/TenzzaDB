@@ -11,6 +11,9 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
+#ifdef TQEX_DUCKDB_EXTENSION_LOADER_API
+#include "duckdb/main/extension/extension_loader.hpp"
+#endif
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/parser.hpp"
@@ -144,15 +147,25 @@ static void RegisterTqexPlanFunctions(const Connection &con) {
 
 } // namespace
 
-void TqexPlannerExtension::Load(DuckDB &db) {
-    tqex::RegisterTqexExecutionOptions(*db.instance);
-    Connection con(db);
+static void LoadTqexPlanner(DatabaseInstance &database) {
+    tqex::RegisterTqexExecutionOptions(database);
+    Connection con(database);
     tqex::RegisterTqexOptimizerHook(con);
     con.BeginTransaction();
     RegisterTqexPlanFunctions(con);
     tqex::RegisterTqexHookStatusFunction(con);
     con.Commit();
 }
+
+#ifdef TQEX_DUCKDB_EXTENSION_LOADER_API
+void TqexPlannerExtension::Load(ExtensionLoader &loader) {
+    LoadTqexPlanner(loader.GetDatabaseInstance());
+}
+#else
+void TqexPlannerExtension::Load(DuckDB &db) {
+    LoadTqexPlanner(*db.instance);
+}
+#endif
 
 std::string TqexPlannerExtension::Name() {
 	return "tqex_planner";
@@ -162,6 +175,11 @@ std::string TqexPlannerExtension::Name() {
 
 extern "C" {
 
+#ifdef TQEX_DUCKDB_EXTENSION_LOADER_API
+DUCKDB_CPP_EXTENSION_ENTRY(tqex_planner, loader) {
+	duckdb::LoadTqexPlanner(loader.GetDatabaseInstance());
+}
+#else
 DUCKDB_EXTENSION_API void tqex_planner_init(duckdb::DatabaseInstance &db) {
 	duckdb::DuckDB db_wrapper(db);
 	db_wrapper.LoadExtension<duckdb::TqexPlannerExtension>();
@@ -170,6 +188,7 @@ DUCKDB_EXTENSION_API void tqex_planner_init(duckdb::DatabaseInstance &db) {
 DUCKDB_EXTENSION_API const char *tqex_planner_version() {
 	return duckdb::DuckDB::LibraryVersion();
 }
+#endif
 }
 
 #ifndef DUCKDB_EXTENSION_MAIN

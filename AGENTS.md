@@ -2,7 +2,7 @@
 
 ## Project Layout
 
-`tqex/` is the public Python package and SQL/CLI entry point. The migration-era Python engine remains under `src/`, with storage in `src/storage/`, operators in `src/execution/operator/`, and DuckDB planning in `src/planner/`. The C++17 LibTorch backend and C ABI live in `native/`; public C headers belong in `native/include/` and implementations in `native/src/`. The DuckDB extension is under `duckdb_extension/`. ClickBench tooling uses the historical `test_workloads/TPCH/` path, while canonical TPC-H tooling uses `test_workloads/tpch/`. Treat `test/` as a mixture of contract tests and profiling experiments.
+`tqex/` is the public Python package and SQL/CLI entry point. The migration-era Python engine remains under `src/`, with storage in `src/storage/`, operators in `src/execution/operator/`, and DuckDB planning in `src/planner/`. The C++20 LibTorch backend and C ABI live in `native/`; public C headers belong in `native/include/` and implementations in `native/src/`. The DuckDB extension is under `duckdb_extension/`. ClickBench tooling uses the historical `test_workloads/TPCH/` path, while canonical TPC-H tooling uses `test_workloads/tpch/`. Treat `test/` as a mixture of contract tests and profiling experiments.
 
 ## Setup, Build, and Run
 
@@ -22,7 +22,7 @@ The extension build requires DuckDB and extension-ci-tools v1.3.0 checkouts unde
 
 Keep SQL as the public input and preserve whole-query engine ownership: a query runs entirely in DuckDB, `tqex-gpu`, or `tqex-hybrid`. Native plans must be childless and must never splice DuckDB physical operators into TQEX execution. Unsupported `--require-native` plans must fail with a stable support reason, not silently fall back.
 
-Use four spaces and `snake_case`/`PascalCase`/`UPPER_CASE` in Python. Follow nearby C++ style, compile as C++17, keep ABI declarations in `native/include/`, and avoid exposing LibTorch objects through the C ABI. Preserve legacy mixed-case Python paths rather than renaming them incidentally. Reuse existing helpers and add no dependency without an explicit need.
+Use four spaces and `snake_case`/`PascalCase`/`UPPER_CASE` in Python. Follow nearby C++ style, compile the production backend as C++20, keep the C++23 canary warning-clean, keep ABI declarations in `native/include/`, and avoid exposing LibTorch objects through the C ABI. Preserve legacy mixed-case Python paths rather than renaming them incidentally. Reuse existing helpers and add no dependency without an explicit need.
 
 ## Verification
 

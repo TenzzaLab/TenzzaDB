@@ -43,6 +43,7 @@ CLICKBENCH_MEMORY_LIMIT = tqex.DEFAULT_MEMORY_LIMIT
 CLICKBENCH_THREADS = 4
 MAX_RESULT_ROWS = 1_000_000
 MAX_FUZZY_COMPARE_ROWS = 10_000
+MAX_TIE_CANDIDATE_ROWS = 4_096
 
 # Queries whose ORDER BY does not form a total order at the LIMIT/OFFSET
 # boundary. Values are (output sort-key column, limit, offset); None denotes an
@@ -199,6 +200,94 @@ def _rows_match_unordered(left_rows: list[tuple], right_rows: list[tuple]) -> bo
     return True
 
 
+def _rows_are_unordered_subset(
+    candidate_rows: list[tuple],
+    universe_rows: list[tuple],
+) -> bool:
+    """Return whether candidate_rows is a multiplicity-preserving fuzzy subset."""
+    remaining = list(universe_rows)
+    for candidate_row in candidate_rows:
+        candidate_norm = _normalize_row(candidate_row)
+        for index, universe_row in enumerate(remaining):
+            if rows_eq(candidate_norm, _normalize_row(universe_row)):
+                del remaining[index]
+                break
+        else:
+            return False
+    return True
+
+
+def _keys_equal(left: object, right: object) -> bool:
+    if pd.isna(left) and pd.isna(right):
+        return True
+    if pd.isna(left) or pd.isna(right):
+        return False
+    return cell_eq(str(left), str(right))
+
+
+def _fetch_bounded_candidates_with_membership(
+    oracle: duckdb.DuckDBPyConnection,
+    bounded_sql: str,
+    target_rows: list[tuple],
+    max_rows: int,
+) -> tuple[list[tuple], dict[int, int]]:
+    """Fetch bounded candidates and exact memberships from one materialized run.
+
+    The oracle query remains bounded inside the CTE. Target values are supplied
+    as parameters, including NULLs, so fabricated payload columns cannot pass
+    merely because their ORDER BY key happens to be at the tie boundary.
+
+    Keeping both outputs in one statement matters for large nondeterministic
+    ties: executing the same parallel GROUP BY twice can legitimately choose a
+    different physical ordering at OFFSET.
+    """
+    if not target_rows:
+        return _fetch_rows(oracle, bounded_sql, max_rows=max_rows), {}
+    width = len(target_rows[0])
+    if width == 0 or any(len(row) != width for row in target_rows):
+        raise ValueError("candidate rows must have one consistent non-zero width")
+
+    row_parameters = ", ".join("?" for _ in range(width))
+    values_sql = ", ".join(
+        f"(CAST(? AS INTEGER), row({row_parameters}))"
+        for _ in target_rows
+    )
+    parameters: list[object] = []
+    for candidate_id, row in enumerate(target_rows):
+        parameters.append(candidate_id)
+        parameters.extend(row)
+
+    membership_sql = (
+        "WITH raw_oracle_candidates AS MATERIALIZED ("
+        + bounded_sql.rstrip().rstrip(";")
+        + "), oracle_candidates AS ("
+        "SELECT row_number() OVER () AS candidate_row_id, "
+        "raw_oracle_candidates AS payload FROM raw_oracle_candidates"
+        + "), target_rows(candidate_id, payload) AS (VALUES "
+        + values_sql
+        + ") "
+        "SELECT oracle_candidates.candidate_row_id, oracle_candidates.payload, "
+        "(SELECT list(target_rows.candidate_id) FROM target_rows WHERE "
+        "oracle_candidates.payload IS NOT DISTINCT FROM target_rows.payload) "
+        "AS matching_target_ids FROM oracle_candidates "
+        "ORDER BY oracle_candidates.candidate_row_id "
+        f"LIMIT {max_rows}"
+    )
+    fetched = oracle.execute(membership_sql, parameters).fetchall()
+    if len(fetched) > max_rows:
+        raise RuntimeError("bounded membership query exceeded its row limit")
+    oracle_rows: list[tuple] = []
+    membership_counts = {candidate_id: 0 for candidate_id in range(len(target_rows))}
+    for _, payload, matching_target_ids in fetched:
+        if isinstance(payload, dict):
+            oracle_rows.append(tuple(payload.values()))
+        else:
+            oracle_rows.append(tuple(payload))
+        for candidate_id in matching_target_ids or ():
+            membership_counts[int(candidate_id)] += 1
+    return oracle_rows, membership_counts
+
+
 def compare_rows(left_rows: list[tuple], right_rows: list[tuple]) -> tuple[bool, str]:
     left = [_normalize_row(row) for row in left_rows]
     right = [_normalize_row(row) for row in right_rows]
@@ -226,7 +315,7 @@ def compare_rows(left_rows: list[tuple], right_rows: list[tuple]) -> tuple[bool,
 
 def _validate_ordered_prefix_window(
     tqex_rows: list[tuple],
-    oracle_prefix_rows: list[tuple],
+    oracle_candidate_rows: list[tuple],
     order_column: int,
     limit: int,
     offset: int,
@@ -234,33 +323,39 @@ def _validate_ordered_prefix_window(
 ) -> tuple[bool, str]:
     if len(tqex_rows) != limit:
         return False, f"tie window rows: tqex={len(tqex_rows)} expected={limit}"
-    if len(oracle_prefix_rows) < limit + offset:
-        return False, f"oracle prefix rows: got={len(oracle_prefix_rows)} expected_at_least={limit + offset}"
-    boundary_row = oracle_prefix_rows[-1]
-    boundary_key = boundary_row[order_column]
-    direction = _query_order_direction(sql)
-    prefix_required = [
-        row
-        for row in oracle_prefix_rows
-        if _order_key_is_strictly_better(row[order_column], boundary_key, direction)
-    ]
-    target_required = [
-        row
-        for row in tqex_rows
-        if _order_key_is_strictly_better(row[order_column], boundary_key, direction)
-    ]
-    target_boundary = [
-        row for row in tqex_rows if cell_eq(str(row[order_column]), str(boundary_key))
-    ]
-    if any(
-        _order_key_is_strictly_better(boundary_key, row[order_column], direction)
-        for row in tqex_rows
+    prefix_size = limit + offset
+    if len(oracle_candidate_rows) < prefix_size:
+        return False, (
+            f"oracle prefix rows: got={len(oracle_candidate_rows)} "
+            f"expected_at_least={prefix_size}"
+        )
+    if any(order_column >= len(row) for row in tqex_rows + oracle_candidate_rows):
+        return False, "ORDER BY output column is outside the result row"
+
+    expected_window = oracle_candidate_rows[offset:prefix_size]
+    target_keys = [row[order_column] for row in tqex_rows]
+    expected_keys = [row[order_column] for row in expected_window]
+    if not all(
+        _keys_equal(target_key, expected_key)
+        for target_key, expected_key in zip(target_keys, expected_keys)
     ):
-        return False, "tie window contains a row outside the oracle boundary key"
-    if not _rows_match_unordered(target_required, prefix_required):
-        return False, "rows before the boundary differ from the bounded oracle prefix"
-    if len(target_boundary) != limit - len(prefix_required):
-        return False, "tie window boundary row count differs from the bounded oracle prefix"
+        return False, "tie window ORDER BY key sequence differs from oracle prefix slice"
+
+    # Only rows whose key occurs in the expected window can be alternatives.
+    # A row that this oracle run happened to place before OFFSET remains a
+    # valid alternative when it has the same ORDER BY key: ties do not define
+    # a total order. Strictly better pre-OFFSET keys are already excluded by
+    # the expected key-sequence check above.
+    eligible_rows = [
+        row
+        for row in oracle_candidate_rows
+        if any(_keys_equal(row[order_column], key) for key in expected_keys)
+    ]
+    if not _rows_are_unordered_subset(tqex_rows, eligible_rows):
+        return False, (
+            "tie window contains a fabricated, duplicate, or out-of-boundary "
+            "payload row"
+        )
     return True, f"valid bounded nondeterministic window, {len(tqex_rows)} rows"
 
 
@@ -343,6 +438,131 @@ def _validate_q25_window_bounded(
     if any(remaining[value] > boundary_counts[value] for value in remaining):
         return False, "Q25 result contains a row outside the boundary timestamp candidates"
     return True, f"valid bounded nondeterministic EventTime boundary, {len(tqex_rows)} rows"
+
+
+def _validate_q32_q33_composite_window_bounded(
+    qid: int,
+    tqex_rows: list[tuple],
+    oracle: duckdb.DuckDBPyConnection,
+    oracle_rows: list[tuple] | None = None,
+) -> tuple[bool, str]:
+    """Validate Q32/Q33 without enumerating their potentially huge COUNT tie.
+
+    At ClickBench scale nearly every ``(WatchID, ClientIP)`` group can have
+    ``COUNT(*) = 1``.  A fixed-size prefix therefore cannot establish payload
+    membership: a native executor may legally select a group outside that
+    arbitrary prefix.  Re-aggregate only the returned composite keys instead,
+    while retaining the bounded DuckDB LIMIT result for the order boundary.
+    """
+    if qid not in (32, 33):
+        raise ValueError(f"composite tie validation is unavailable for Q{qid}")
+    order_column, limit, offset = TIE_POLICIES[qid]
+    if order_column is None or offset != 0:
+        return False, "Q32/Q33 composite tie policy is inconsistent"
+    if any(len(row) != 5 for row in tqex_rows):
+        return False, "Q32/Q33 result row does not have five columns"
+
+    normalized_keys = [_normalize_row(tuple(row[:2])) for row in tqex_rows]
+    if len(set(normalized_keys)) != len(normalized_keys):
+        return False, "Q32/Q33 result contains a duplicate composite group key"
+
+    if oracle_rows is None:
+        oracle_rows = _fetch_rows(oracle, execution_sql(qid), max_rows=limit)
+    if len(tqex_rows) != len(oracle_rows):
+        return False, (
+            f"Q32/Q33 tie window rows: tqex={len(tqex_rows)} "
+            f"expected={len(oracle_rows)}"
+        )
+    if any(order_column >= len(row) for row in tqex_rows + oracle_rows):
+        return False, "Q32/Q33 ORDER BY output column is outside the result row"
+    if not all(
+        _keys_equal(target[order_column], expected[order_column])
+        for target, expected in zip(tqex_rows, oracle_rows)
+    ):
+        return False, "Q32/Q33 tie window ORDER BY key sequence differs from oracle"
+    if not tqex_rows:
+        return True, "valid empty Q32/Q33 composite group window"
+
+    values_sql = ", ".join(
+        "(CAST(? AS INTEGER), CAST(? AS BIGINT), CAST(? AS INTEGER))"
+        for _ in tqex_rows
+    )
+    parameters: list[object] = []
+    for candidate_id, row in enumerate(tqex_rows):
+        parameters.extend((candidate_id, row[0], row[1]))
+    search_predicate = " AND h.SearchPhrase <> ''" if qid == 32 else ""
+    validation_sql = (
+        "WITH candidates(candidate_id, watch_id, client_ip) AS (VALUES "
+        + values_sql
+        + ") "
+        "SELECT candidates.watch_id, candidates.client_ip, "
+        "COUNT(h.rowid), SUM(h.IsRefresh), AVG(h.ResolutionWidth) "
+        "FROM candidates LEFT JOIN hits h ON "
+        "h.WatchID IS NOT DISTINCT FROM candidates.watch_id AND "
+        "h.ClientIP IS NOT DISTINCT FROM candidates.client_ip"
+        + search_predicate
+        + " GROUP BY candidates.candidate_id, candidates.watch_id, "
+        "candidates.client_ip ORDER BY candidates.candidate_id "
+        f"LIMIT {len(tqex_rows)}"
+    )
+    actual_rows = [
+        tuple(row) for row in oracle.execute(validation_sql, parameters).fetchall()
+    ]
+    if len(actual_rows) > len(tqex_rows):
+        return False, "Q32/Q33 candidate aggregate lookup exceeded its row bound"
+    payload_ok, payload_detail = compare_rows(tqex_rows, actual_rows)
+    if not payload_ok:
+        return False, f"Q32/Q33 aggregate payload differs from oracle: {payload_detail}"
+    return True, f"valid bounded Q32/Q33 validated composite groups, {len(tqex_rows)} rows"
+
+
+def _validate_ordered_result_bounded(
+    qid: int,
+    tqex_rows: list[tuple],
+    oracle: duckdb.DuckDBPyConnection,
+) -> tuple[bool, str]:
+    order_column, limit, offset = TIE_POLICIES[qid]
+    if order_column is None:
+        return False, "unordered LIMIT has no generic ordered validation policy"
+
+    candidate_limit = min(
+        MAX_RESULT_ROWS,
+        offset + limit + MAX_TIE_CANDIDATE_ROWS,
+    )
+    sql = execution_sql(qid)
+    bounded_sql = _bounded_prefix_sql(sql, candidate_limit)
+    oracle_candidate_rows, membership_counts = _fetch_bounded_candidates_with_membership(
+        oracle,
+        bounded_sql,
+        tqex_rows,
+        candidate_limit,
+    )
+    missing_candidates = [
+        candidate_id
+        for candidate_id in range(len(tqex_rows))
+        if membership_counts.get(candidate_id, 0) == 0
+    ]
+    if missing_candidates:
+        return False, (
+            "tie window contains payload rows absent from the bounded oracle "
+            f"candidate set: indexes={missing_candidates}"
+        )
+    return _validate_ordered_prefix_window(
+        tqex_rows,
+        oracle_candidate_rows,
+        order_column,
+        limit,
+        offset,
+        sql,
+    )
+
+
+def _validate_q24_window_bounded(
+    tqex_rows: list[tuple],
+    oracle: duckdb.DuckDBPyConnection,
+) -> tuple[bool, str]:
+    """Validate Q24's wide raw rows without materializing all matching hits."""
+    return _validate_ordered_result_bounded(24, tqex_rows, oracle)
 
 
 def bridge_ddl() -> str:
@@ -471,15 +691,6 @@ def _validate_q25_window(
     return True, f"valid nondeterministic EventTime boundary, {len(tqex_df)} rows"
 
 
-def _without_limit_offset(sql: str) -> str:
-    return re.sub(
-        r"\s+LIMIT\s+\d+(?:\s+OFFSET\s+\d+)?\s*;?\s*$",
-        ";",
-        sql,
-        flags=re.IGNORECASE,
-    )
-
-
 def validate_nondeterministic_result(
     qid: int,
     tqex_rows: list[tuple],
@@ -496,18 +707,13 @@ def validate_nondeterministic_result(
         return _validate_q18_unordered_groups_bounded(tqex_rows, oracle, oracle_rows)
     if qid == 25:
         return _validate_q25_window_bounded(tqex_rows, oracle, limit=limit)
-    order_column, _, _ = TIE_POLICIES[qid]
-    if order_column is None:
-        return False, "unordered LIMIT requires full-oracle materialization; refusing unsafe tie validation"
-    oracle_prefix_rows = _fetch_rows(oracle, _bounded_prefix_sql(execution_sql(qid), limit + offset))
-    return _validate_ordered_prefix_window(
-        tqex_rows,
-        oracle_prefix_rows,
-        order_column,
-        limit,
-        offset,
-        execution_sql(qid),
-    )
+    if qid == 24:
+        return _validate_q24_window_bounded(tqex_rows, oracle)
+    if qid in (32, 33):
+        return _validate_q32_q33_composite_window_bounded(
+            qid, tqex_rows, oracle, oracle_rows=oracle_rows
+        )
+    return _validate_ordered_result_bounded(qid, tqex_rows, oracle)
 
 
 def build_oracle(
@@ -569,7 +775,12 @@ def _status_snapshot(connection) -> dict[str, object]:
         }
 
 
-def main() -> None:
+def verification_exit_code(results: list[dict[str, object]]) -> int:
+    """Return success only when every requested query passed verification."""
+    return 0 if all(result.get("status") == "PASS" for result in results) else 1
+
+
+def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", default=config_master_device(), help="Execution device, e.g. cuda:0")
     parser.add_argument("--hits-csv", default=os.path.join(tpch_config.original_path, "hits.csv"))
@@ -732,6 +943,7 @@ def main() -> None:
         with open(args.results_json, "w") as f:
             json.dump(results, f, indent=1, default=str)
         print("results written to", args.results_json)
+    return verification_exit_code(results)
 
 
 def config_master_device() -> str:
@@ -744,4 +956,4 @@ def config_master_device() -> str:
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

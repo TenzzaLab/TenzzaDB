@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_GROUPED_AGGREGATE_C_API_VERSION 5u
+#define TQEX_GROUPED_AGGREGATE_C_API_VERSION 6u
 #define TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_grouped_aggregate_scalar_type {
@@ -64,6 +64,17 @@ typedef struct tqex_grouped_filtered_topn_spec {
     int64_t limit;
     int64_t offset;
 } tqex_grouped_filtered_topn_spec;
+
+// One key in a stable ordered aggregate selection. aggregate_index addresses
+// the state creation spec array. The generic ordered selector accepts
+// COUNT_STAR/COUNT_VALUE, integer SUM (ordered exactly as signed INT128), and
+// integer MIN/MAX. COUNT_DISTINCT is rejected before its lazy cache can be
+// materialized; AVG is rejected until exact rational ordering is available.
+typedef struct tqex_grouped_order_key_spec {
+    int32_t aggregate_index;
+    int32_t descending;
+    int32_t nulls_first;
+} tqex_grouped_order_key_spec;
 
 typedef struct tqex_grouped_aggregate_result {
     int32_t status;
@@ -128,6 +139,26 @@ TQEX_GROUPED_AGGREGATE_C_API int32_t
 tqex_grouped_aggregate_state_select_filtered_topn_group_ids(
     tqex_grouped_aggregate_state *state,
     const tqex_grouped_filtered_topn_spec *spec,
+    int64_t *group_ids_out, int64_t capacity, int64_t *written,
+    char *error, size_t error_capacity);
+// Returns the conservative peak logical ATen payload required by the generic
+// ordered selector. The estimate excludes the persistent aggregate input state,
+// allocator/cache metadata, and the caller-owned output buffer. Selection
+// preflights this value before allocating resident sort/limb/validity/index
+// tensors, so a budget equal to the returned value is accepted deterministically.
+TQEX_GROUPED_AGGREGATE_C_API int32_t
+tqex_grouped_aggregate_state_estimate_ordered_topn_workspace(
+    const tqex_grouped_aggregate_state *state,
+    const tqex_grouped_order_key_spec *keys, int64_t key_count,
+    int64_t active_group_count, int64_t limit, int64_t offset,
+    int64_t *required_workspace_payload_bytes,
+    char *error, size_t error_capacity);
+TQEX_GROUPED_AGGREGATE_C_API int32_t
+tqex_grouped_aggregate_state_select_ordered_topn_group_ids(
+    tqex_grouped_aggregate_state *state,
+    const tqex_grouped_order_key_spec *keys, int64_t key_count,
+    int64_t active_group_count, int64_t limit, int64_t offset,
+    int64_t max_workspace_payload_bytes,
     int64_t *group_ids_out, int64_t capacity, int64_t *written,
     char *error, size_t error_capacity);
 TQEX_GROUPED_AGGREGATE_C_API int32_t

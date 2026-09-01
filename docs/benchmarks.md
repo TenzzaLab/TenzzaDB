@@ -7,35 +7,41 @@ This repository keeps benchmark numbers in dated reports rather than in the READ
 - `docs/benchmarks/2026-08-30-rtx4090-clickbench-1m.md` records the current ClickBench 1M comparison set.
 - `docs/benchmarks/clickbench-1m-verification.json` stores the machine-readable query-by-query verification result.
 - `docs/benchmarks/clickbench-1m-native-support.json` tracks required-native pure-GPU/hybrid support without accepting fallback.
-- `docs/benchmarks/2026-08-31-clickbench-1m-tqex-gpu-support-matrix.json` and `docs/benchmarks/2026-08-31-clickbench-1m-tqex-hybrid-support-matrix.json` are the current full 43-query, one-subprocess-per-query support matrices: 37 PASS, 6 fail-closed, zero mismatch, and zero fallback in each mode.
-- `docs/benchmarks/clickbench-10m-native-support.json` records the current eleven-query required-native correctness checkpoint at the maximum 10M scale.
-- `docs/benchmarks/clickbench-1m-native-vs-python.json` records provisional small-scale migration signals against legacy Python TQEX; it is not a final acceptance artifact.
+- `docs/benchmarks/2026-08-31-clickbench-1m-tqex-gpu-support-matrix.json` and `docs/benchmarks/2026-08-31-clickbench-1m-tqex-hybrid-support-matrix.json` are the current full 43-query, one-subprocess-per-query support matrices: 43 PASS, zero fail, zero mismatch, and zero fallback in each mode.
+- `docs/benchmarks/clickbench-10m-native-support.json` is a historical eleven-query required-native correctness slice at 10M. It is retained as scaling evidence, not a current acceptance artifact.
+- `docs/benchmarks/clickbench-1m-native-vs-python.json` records historical migration signals against legacy Python TQEX. It predates the separately timed DuckDB baseline and cannot satisfy the current gate.
 - `docs/benchmarks/tpch-sf001-foundation.json` records the 22-query DuckDB baseline and initial required-native support burn-down.
-- `docs/benchmarks/tpch-q6-sf10-native-support.json` records exact DECIMAL Q6 correctness in both TQEX modes at the maximum SF10 scale.
+- `docs/benchmarks/tpch-q6-sf10-native-support.json` records a historical exact DECIMAL Q6 correctness slice in both TQEX modes at SF10.
 - `docs/benchmarks/tpch-q14-sf1-native-support.json` records the first canonical native join-aggregate slice: exact Q14 correctness in CPU, pure-GPU, and hybrid development runs at SF1.
-- `docs/benchmarks/tpch-sf001-native-vs-python-smoke.json` records a development-only real smoke of the canonical legacy-Python adapter and symmetric native comparison.
-- `docs/benchmarks/tpch-sf10-q6-native-vs-python.json` consolidates the focused SF10 Q6 result: 12.99x in pure-GPU mode and 15.09x in hybrid mode versus legacy Python. The per-mode raw reports are `tpch-sf10-q6-native-vs-python-gpu.json` and `tpch-sf10-q6-native-vs-python-hybrid.json`; this is not full 22-query acceptance.
-- `test_workloads/TPCH/benchmark_native_vs_python.py` enforces the final
-  same-phase native-versus-legacy-Python gate. Acceptance mode requires all 43
-  or all 22 canonical SQL statements and rejects every scale except ClickBench
-  10M or TPC-H SF10, with at most 8 CPU cores.
+- `docs/benchmarks/2026-09-01-tpch-sf1-dual-mode-native-support.json` is the current SF1 dual-mode correctness matrix: Q1, Q3, Q4, Q6, Q10, Q12, Q14, and Q19 pass childless required-native pure-GPU and hybrid CUDA execution with zero fallback on an RTX 4090.
+- `docs/benchmarks/tpch-q12-sf1-native-support.json` records the first validated typed stage-graph slice: exact childless CPU, pure-GPU, and hybrid correctness at SF1.
+- `docs/benchmarks/tpch-q4-sf1-native-support.json` records the first build-output SEMI/EXISTS stage-graph slice: exact childless CPU, pure-GPU, and hybrid correctness at SF1 with bounded matched-build state/windows.
+- `docs/benchmarks/tpch-sf001-native-vs-python-smoke.json` records a historical development smoke of the canonical legacy-Python adapter and native comparison. It is below SF1 and has no timed DuckDB baseline.
+- `docs/benchmarks/tpch-sf10-q6-native-vs-python.json` consolidates the historical focused SF10 Q6 result: 12.99x in pure-GPU mode and 15.09x in hybrid mode versus legacy Python. The per-mode raw reports are `tpch-sf10-q6-native-vs-python-gpu.json` and `tpch-sf10-q6-native-vs-python-hybrid.json`; none is current 22-query acceptance evidence.
+- `test_workloads/TPCH/benchmark_native_vs_python.py` is the current schema-v2 gate. Acceptance mode requires all 43 ClickBench queries at 1M or all 22 TPC-H queries at SF1, with at most 8 CPU cores. It times native TQEX, the master-era Python TQEX adapter, and DuckDB CPU independently.
 
 ## What is measured
 
-The current ClickBench 1M development signals are Q2 at 22.50x, Q3 at 11.57x,
-Q5 at 6.76x, and Q21 at 3.78x on the RTX 4090. They guide migration work but do
-not satisfy final performance acceptance. The >=2x gate is measured separately
-for pure GPU and hybrid at ClickBench 10M and TPC-H SF10, with an 8-core CPU cap.
-Both engines use the same SQL, data, device, warm-up/run count, result
-materialization, and DuckDB-oracle validation as the legacy Python comparison.
-Both sides must finish and match the oracle; an OOM, timeout, failed query, or
-small-scale extrapolation is not a numeric speedup and cannot satisfy the gate.
+The current acceptance datasets are ClickBench 1M and TPC-H SF1. Pure GPU and
+hybrid are gated separately with an 8-core CPU cap. For each query, the harness
+uses the same SQL and source rows, warm-up count, timed-run count, warm-residency
+policy, and conversion to Python tuple rows for native TQEX, the master-era
+Python adapter, and DuckDB CPU. A fourth, untimed DuckDB connection supplies
+the correctness oracle; its work is never reused as the timed DuckDB sample.
+
+Each JSON query record includes `native_ms`, `legacy_ms`, `duckdb_ms`,
+`speedup_vs_legacy`, `speedup_vs_duckdb`, `passes_legacy_gate`, and
+`passes_duckdb_gate`. Both speedups must be at least 2.0 for every query. There
+is no suite-average escape hatch: an unsupported plan, DuckDB fallback,
+mismatch, OOM, timeout, missing/non-finite timing, or sub-threshold query makes
+the report fail. The existing historical speedup files do not have this schema
+and must not be presented as current acceptance.
 
 ## Resource safety
 
-- Complete operator coverage at ClickBench 1M and TPC-H SF1 before scaling.
-- Cap every DuckDB target/oracle connection at 6 GB and 8 CPU threads, using the same spill directory configuration when DuckDB shares one database instance.
-- Run high-risk queries in bounded batches; never launch a 43-query 100M verifier. ClickBench is hard-capped at 10M and TPC-H at SF10.
+- Run the required all-query gates at ClickBench 1M and TPC-H SF1 before scaling.
+- Cap every DuckDB target/baseline/oracle connection at 6 GB and 8 CPU threads, with an explicit spill directory.
+- Run deferred larger-scale studies in bounded batches; never launch the known-unsafe 43-query 100M verifier. The harness does not prohibit 10M/SF10 experiments, but they are not current acceptance.
 - Compare bounded result chunks. Tie validation uses bounded prefixes and refuses an unsafe full-oracle rewrite.
 - Before CUDA work, require both `nvidia-smi` and a small PyTorch allocation/kernel/synchronization probe to pass.
 
@@ -90,54 +96,70 @@ TQEX_REQUIRE_LIBTORCH=1 .venv/bin/python test_workloads/TPCH/verify_clickbench.p
 
 ## TPC-H gates
 
-Generate canonical data with the pinned DuckDB 1.3 TPC-H extension:
+Generate the canonical SF1 acceptance data with the pinned DuckDB 1.3 TPC-H extension:
 
 ```bash
 .venv/bin/python -m test_workloads.tpch.prepare_tpch \
-  --scale-factor 0.01 \
-  --database /tmp/tpch-sf001.duckdb
+  --scale-factor 1 \
+  --database /tmp/tpch-sf1.duckdb
 ```
 
 Verify the canonical 22 SQL baseline:
 
 ```bash
 .venv/bin/python -m test_workloads.tpch.verify_tpch \
-  --database /tmp/tpch-sf001.duckdb \
+  --database /tmp/tpch-sf1.duckdb \
   --mode duckdb \
   --queries all
 ```
 
-Development scales are SF0.01, SF0.1, and SF1. Completion requires correctness and >=2x versus legacy Python TQEX at SF10 in both required TQEX modes. Reports must include the 8-core cap, peak CPU/GPU memory, H2D/D2H bytes, spill/rehydration, and fragment placement.
+SF0.01 and SF0.1 remain useful debugging scales. Completion requires all 22 queries at SF1 to match the oracle with zero fallback and to clear >=2x versus both legacy Python TQEX and DuckDB in both required TQEX modes. Reports must include the 8-core cap, peak CPU/GPU memory, H2D/D2H bytes, spill/rehydration, and fragment placement.
 
-## Large ClickBench gates
+The current SF1 dual-mode correctness matrix is 8/22: Q1, Q3, Q4, Q6, Q10, Q12, Q14, and Q19 each pass required-native pure-GPU and hybrid CUDA execution, match the DuckDB oracle, have no DuckDB physical child, and report zero fallback. The runs used an NVIDIA GeForce RTX 4090 with 24,564 MiB VRAM, NVIDIA driver 610.43.02 / KMD 610.47, CUDA 13.3, and PyTorch 2.11.0+cu130. This matrix is correctness evidence only: it contains no symmetric timings against the master-era Python adapter or the independent DuckDB CPU baseline and therefore proves neither a per-query >=2x result nor the all-22 performance gate.
 
-Use 1M for fast iteration. ClickBench 10M is the maximum correctness and
->=2x-vs-Python acceptance scale. Always state whether data is cold, warm,
-pinned, cached, or streamed, and cap CPU use at 8 cores.
+## Current all-query acceptance
 
-The machine-readable gate uses one declared timing scope on both sides: after
-symmetric warm-ups establish each engine's documented residency, every timed
-call includes SQL/query preparation, residency lookup/reuse, execution, and
-conversion to Python tuple rows. One-time storage construction, connection
-construction, and warm-up admission are excluded. Reports label the database
-access and residency policy, take medians, and refuse partial query selections
-in acceptance mode.
+ClickBench 1M is the current 43-query correctness and performance scale. TPC-H
+SF1 is the corresponding 22-query scale. Always state whether data is cold,
+warm, pinned, cached, or streamed, and cap CPU use at 8 cores.
+
+The machine-readable gate uses one declared timing scope for all three timed
+runners. After symmetric warm-ups establish each engine's documented
+residency, every timed call includes SQL/query preparation, residency
+lookup/reuse, execution, and conversion to Python tuple rows. One-time storage
+construction, connection construction, and warm-up admission are excluded.
+Reports label the database access and residency policy, take per-query medians,
+and refuse partial query selections in acceptance mode.
 
 ```bash
 .venv/bin/python test_workloads/TPCH/benchmark_native_vs_python.py \
   --workload clickbench \
-  --database test_workloads/TPCH/generate_data/clickbench-official-10000000.duckdb \
-  --hits-csv test_workloads/TPCH/generate_data/hits-official-10000000.csv \
-  --rows 10000000 \
+  --database test_workloads/TPCH/generate_data/clickbench-small-1000000.duckdb \
+  --hits-csv test_workloads/TPCH/generate_data/hits-small-1000000.csv \
+  --rows 1000000 \
   --queries all \
   --native-mode tqex-gpu \
   --device cuda:0 \
   --acceptance \
-  --results-json clickbench-10m-native-vs-python.json
+  --results-json clickbench-1m-native-vs-legacy-and-duckdb-gpu.json
 ```
 
+Run the same command again with `--native-mode tqex-hybrid` and a distinct JSON
+path. TPC-H uses the same contract with `--workload tpch --scale-factor 1` and
+the SF1 database. Acceptance refuses `--threshold` values below 2.0.
+
 The ClickBench and canonical TPC-H legacy-Python adapters are runnable and
-retain the historical whole-table residency model. The TPC-H preparer exports
+retain the master-era whole-table residency model. The TPC-H preparer exports
 the eight canonical DuckDB tables into the old metadata/storage layout before
 timing. An OOM or unsupported legacy query is recorded as a failed gate, never
-as a speedup, and DuckDB is not substituted under the Python label.
+as a speedup, and DuckDB is not substituted under the Python label. The
+separately timed DuckDB runner must also finish and match the independent
+oracle.
+
+## Deferred larger scales
+
+ClickBench 10M and TPC-H SF10 may be used later for bounded scaling and memory-
+pressure studies. Historical files at those scales remain useful slices, but
+they neither strengthen nor replace the current 1M/SF1 all-query acceptance.
+Do not infer missing query results from a subset or extrapolate a speedup from a
+smaller/larger scale.

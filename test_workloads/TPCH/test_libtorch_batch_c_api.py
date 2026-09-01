@@ -8,6 +8,7 @@ import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LIBRARY = PROJECT_ROOT / "native" / "build" / "libtqex_libtorch.so"
+BATCH_SOURCE = PROJECT_ROOT / "native" / "src" / "tqex_batch_c_api.cpp"
 ERROR_CAPACITY = 256
 
 
@@ -95,6 +96,13 @@ class ResidentBatchCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_batch_reset_selection.restype = ctypes.c_int32
+        cls.library.tqex_batch_intersect_selection_bool_slot.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_intersect_selection_bool_slot.restype = ctypes.c_int32
         cls.library.tqex_batch_destroy.argtypes = [ctypes.c_void_p]
 
         cls.library.tqex_filter_state_create.argtypes = [
@@ -166,6 +174,41 @@ class ResidentBatchCApiTests(unittest.TestCase):
         self.assertEqual(status, 0, error.value.decode())
         return [row_indices[index] for index in range(row_indices_count.value)]
 
+    def add_column(self, batch, scalar_type, values, validity=None):
+        ctype = {
+            1: ctypes.c_int32,
+            2: ctypes.c_int64,
+            5: ctypes.c_uint8,
+        }[scalar_type]
+        value_buffer = None if not values else (ctype * len(values))(*values)
+        validity_buffer = (
+            None
+            if validity is None
+            else (ctypes.c_uint8 * len(validity))(*validity)
+        )
+        slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_add_column(
+            batch,
+            None
+            if value_buffer is None
+            else ctypes.cast(value_buffer, ctypes.c_void_p),
+            scalar_type,
+            validity_buffer,
+            ctypes.byref(slot),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        return slot.value
+
+    def intersect_bool_selection(self, batch, slot):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_intersect_selection_bool_slot(
+            batch, slot, error, len(error)
+        )
+        return status, error.value.decode()
+
     def test_native_batch_caps_libtorch_cpu_threads_at_eight(self):
         previous = os.environ.get("TQEX_MAX_CPU_THREADS")
         try:
@@ -188,7 +231,7 @@ class ResidentBatchCApiTests(unittest.TestCase):
                 os.environ["TQEX_MAX_CPU_THREADS"] = previous
 
     def test_cpu_batch_metadata_and_resident_aggregate(self):
-        self.assertEqual(self.library.tqex_batch_c_api_version(), 3)
+        self.assertEqual(self.library.tqex_batch_c_api_version(), 4)
         batch = self.create_batch(4)
         aggregate = ctypes.c_void_p()
         filter_state = ctypes.c_void_p()
@@ -357,6 +400,121 @@ class ResidentBatchCApiTests(unittest.TestCase):
                 self.library.tqex_filter_state_destroy(filter_state)
             self.library.tqex_batch_destroy(batch)
 
+    def test_bool_slot_intersection_uses_sql_true_semantics_and_is_repeated(self):
+        batch = self.create_batch(6)
+        try:
+            first = self.add_column(
+                batch,
+                5,
+                [1, 0, 1, 1, 1, 0],
+                [1, 1, 0, 1, 1, 1],
+            )
+            second = self.add_column(
+                batch,
+                5,
+                [0, 1, 1, 1, 0, 1],
+                [1, 1, 1, 1, 1, 1],
+            )
+            all_false = self.add_column(batch, 5, [0, 0, 0, 0, 0, 0])
+
+            status, error = self.intersect_bool_selection(batch, first)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(self.export_selection(batch), [0, 3, 4])
+
+            status, error = self.intersect_bool_selection(batch, second)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(self.export_selection(batch), [3])
+
+            status, error = self.intersect_bool_selection(batch, second)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(self.export_selection(batch), [3])
+
+            status, error = self.intersect_bool_selection(batch, all_false)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(self.export_selection(batch), [])
+
+            reset_error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            self.assertEqual(
+                self.library.tqex_batch_reset_selection(
+                    batch, reset_error, len(reset_error)
+                ),
+                0,
+                reset_error.value.decode(),
+            )
+            self.assertEqual(self.export_selection(batch), [0, 1, 2, 3, 4, 5])
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    def test_empty_batch_bool_intersection_and_reset_are_noops(self):
+        batch = self.create_batch(0)
+        try:
+            slot = self.add_column(batch, 5, [])
+            for _ in range(2):
+                status, error = self.intersect_bool_selection(batch, slot)
+                self.assertEqual(status, 0, error)
+                self.assertEqual(self.export_selection(batch), [])
+            reset_error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            self.assertEqual(
+                self.library.tqex_batch_reset_selection(
+                    batch, reset_error, len(reset_error)
+                ),
+                0,
+                reset_error.value.decode(),
+            )
+            self.assertEqual(self.export_selection(batch), [])
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    def test_bool_slot_intersection_rejects_null_state_slot_and_wrong_type(self):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        self.assertNotEqual(
+            self.library.tqex_batch_intersect_selection_bool_slot(
+                None, 0, error, len(error)
+            ),
+            0,
+        )
+        self.assertIn("state", error.value.decode())
+
+        batch = self.create_batch(2)
+        try:
+            int_slot = self.add_column(batch, 2, [1, 0])
+            for bad_slot, fragment in ((-1, "range"), (99, "range"), (int_slot, "BOOL")):
+                with self.subTest(slot=bad_slot):
+                    status, message = self.intersect_bool_selection(batch, bad_slot)
+                    self.assertNotEqual(status, 0)
+                    self.assertIn(fragment, message)
+                    self.assertEqual(self.export_selection(batch), [0, 1])
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+        invalid_state = ctypes.c_void_p()
+        invalid_error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        self.assertNotEqual(
+            self.library.tqex_batch_create(
+                1,
+                -2,
+                ctypes.byref(invalid_state),
+                invalid_error,
+                len(invalid_error),
+            ),
+            0,
+        )
+        self.assertFalse(invalid_state.value)
+        self.assertIn("device", invalid_error.value.decode())
+
+    def test_bool_slot_intersection_has_no_host_materialization(self):
+        source = BATCH_SOURCE.read_text(encoding="utf-8")
+        start = source.index(
+            'extern "C" int32_t tqex_batch_intersect_selection_bool_slot'
+        )
+        end = source.index('extern "C" void tqex_batch_destroy', start)
+        implementation = source[start:end]
+        self.assertNotIn("at::kCPU", implementation)
+        self.assertNotIn(".to(", implementation)
+        self.assertNotIn(".item<", implementation)
+        self.assertIn("logical_and(column.validity)", implementation)
+        self.assertIn("logical_and(column.values)", implementation)
+
     def test_empty_batch_accepts_null_column_pointer(self):
         batch = self.create_batch(0)
         try:
@@ -394,6 +552,22 @@ class ResidentBatchCApiTests(unittest.TestCase):
                 error.value.decode(),
             )
             self.assertEqual(self.library.tqex_batch_device_index(batch), 0)
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_bool_slot_intersection_matches_cpu_semantics(self):
+        batch = self.create_batch(5, device_index=0)
+        try:
+            first = self.add_column(
+                batch, 5, [1, 0, 1, 1, 1], [1, 1, 0, 1, 1]
+            )
+            second = self.add_column(batch, 5, [0, 1, 1, 1, 0])
+            status, error = self.intersect_bool_selection(batch, first)
+            self.assertEqual(status, 0, error)
+            status, error = self.intersect_bool_selection(batch, second)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(self.export_selection(batch), [3])
         finally:
             self.library.tqex_batch_destroy(batch)
 

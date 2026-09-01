@@ -11,6 +11,7 @@
 /test_workloads/tpch/*.duckdb
 /duckdb_extension/build/
 /native/build/
+/native/build-cxx23/
 /build/
 /.duckdb-tmp/
 /*.egg-info/

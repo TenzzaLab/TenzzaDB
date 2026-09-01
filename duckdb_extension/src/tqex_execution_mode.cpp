@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex_execution_mode.hpp"
+#include "tqex_optimizer_hook.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -13,14 +14,21 @@ namespace {
 
 void ValidateExecutionMode(ClientContext &context, SetScope scope, Value &parameter) {
     ParseTqexExecutionMode(parameter.ToString());
+    GetOrCreateTqexState(context)->MarkHookOptIn();
+}
+
+void ValidateRequired(ClientContext &context, SetScope scope, Value &parameter) {
+    GetOrCreateTqexState(context)->MarkHookOptIn();
 }
 
 void ValidateDevice(ClientContext &context, SetScope scope, Value &parameter) {
     NormalizeTqexDevice(parameter.ToString());
+    GetOrCreateTqexState(context)->MarkHookOptIn();
 }
 
 void ValidateFusionPolicy(ClientContext &context, SetScope scope, Value &parameter) {
     ParseTqexFusionPolicy(parameter.ToString());
+    GetOrCreateTqexState(context)->MarkHookOptIn();
 }
 
 } // namespace
@@ -141,7 +149,7 @@ void RegisterTqexExecutionOptions(DatabaseInstance &database) {
                               LogicalType::VARCHAR, Value("auto"), ValidateExecutionMode);
     config.AddExtensionOption("tqex_required",
                               "Fail at prepare time when the complete query cannot run in TQEX",
-                              LogicalType::BOOLEAN, Value::BOOLEAN(false));
+                              LogicalType::BOOLEAN, Value::BOOLEAN(false), ValidateRequired);
     config.AddExtensionOption("tqex_device",
                               "Native device: auto, cpu, or cuda:N",
                               LogicalType::VARCHAR, Value("auto"), ValidateDevice);

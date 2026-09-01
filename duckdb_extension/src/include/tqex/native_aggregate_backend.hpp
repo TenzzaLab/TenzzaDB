@@ -37,14 +37,17 @@ class NativeStringProgram;
 class NativeStringDistinctProgram;
 class NativeStringCaseProgram;
 class NativeStringTransformProgram;
+class NativePersistentHashJoinProgram;
 
 struct NativeAggregateBackendRequirements {
     bool standard_aggregate = false;
     bool grouped_aggregate = false;
+    bool grouped_ordered_topn = false;
     bool grouped_string_min = false;
     bool group_key = false;
     bool string_group_key = false;
     bool composite_group_key = false;
+    bool bounded_composite_group_key = false;
     bool linear_aggregate = false;
     bool decimal_product_sum = false;
     bool decimal_affine_product_sum = false;
@@ -56,6 +59,8 @@ struct NativeAggregateBackendRequirements {
     bool string_case = false;
     bool string_transform = false;
     bool hash_join_batch_project = false;
+    bool persistent_hash_join = false;
+    bool persistent_hash_join_build_output = false;
     bool sort = false;
     bool batch_selection_export = false;
 };
@@ -86,6 +91,27 @@ struct NativeSelectedGroupedStrings {
     vector<int64_t> offsets {0};
     vector<uint8_t> bytes;
     vector<uint8_t> validity;
+};
+
+// One instance is shared by every VARCHAR payload materialized for a selected
+// grouped-output window. It deliberately counts packed bytes (not characters),
+// so embedded NUL and multibyte UTF-8 payloads use their exact storage size.
+class NativeSelectedVarcharByteBudget {
+public:
+    static constexpr int64_t MAX_BYTES = 64LL * 1024LL * 1024LL;
+
+    explicit NativeSelectedVarcharByteBudget(int64_t byte_limit = MAX_BYTES);
+    NativeSelectedVarcharByteBudget(const NativeSelectedVarcharByteBudget &) = delete;
+    NativeSelectedVarcharByteBudget &operator=(
+        const NativeSelectedVarcharByteBudget &) = delete;
+
+    void PreflightAndReserve(int64_t byte_count, const string &payload_name);
+    int64_t RemainingBytes() const;
+    int64_t ReservedBytes() const;
+
+private:
+    int64_t byte_limit;
+    int64_t remaining_bytes;
 };
 
 class NativeFilterProgram {
@@ -323,6 +349,49 @@ private:
     tqex_string_distinct_state *state;
 };
 
+struct NativePersistentHashJoinProbeResult {
+    // Caller owns this resident batch and must destroy it with DestroyBatch(...).
+    tqex_batch_state *batch = nullptr;
+    tqex_hash_join_result counters {};
+};
+
+struct NativePersistentHashJoinMatchedBuildWindow {
+    // Caller owns this resident batch and must destroy it with DestroyBatch(...).
+    tqex_batch_state *batch = nullptr;
+    int64_t matched_build_total = 0;
+    int64_t window_row_count = 0;
+    int64_t next_window_offset = 0;
+};
+
+class NativePersistentHashJoinProgram {
+public:
+    ~NativePersistentHashJoinProgram();
+    NativePersistentHashJoinProgram(const NativePersistentHashJoinProgram &) = delete;
+    NativePersistentHashJoinProgram &operator=(const NativePersistentHashJoinProgram &) = delete;
+
+    int32_t JoinKind() const;
+    bool ProbeIsLeft() const;
+    bool IncludeRowIds() const;
+
+private:
+    friend class NativeAggregateBackend;
+    NativePersistentHashJoinProgram(
+        void (*destroy_p)(tqex_hash_join_state *), tqex_hash_join_state *state_p,
+        vector<int32_t> key_scalar_types_p, int32_t join_kind_p,
+        bool probe_is_left_p, bool include_row_ids_p, int32_t device_index_p);
+
+    void (*destroy)(tqex_hash_join_state *);
+    tqex_hash_join_state *state;
+    vector<int32_t> key_scalar_types;
+    int32_t join_kind;
+    bool probe_is_left;
+    bool include_row_ids;
+    int32_t device_index;
+    int64_t build_payload_count = -1;
+    bool build_finalized = false;
+    bool build_matches_finalized = false;
+};
+
 class NativeAggregateBackend {
 public:
     ~NativeAggregateBackend();
@@ -342,10 +411,17 @@ public:
     int32_t AddBatchColumn(tqex_batch_state *batch, const void *data, int32_t scalar_type,
                            const uint8_t *validity) const;
     shared_ptr<NativeGroupKeyProgram> CreateGroupKey(int32_t scalar_type) const;
+    shared_ptr<NativeGroupKeyProgram> CreateGroupKeyBounded(
+        int32_t scalar_type, int64_t max_groups, int64_t max_string_bytes,
+        int64_t max_live_payload_bytes) const;
     int32_t EncodeGroupKeyBatch(const NativeGroupKeyProgram &program, tqex_batch_state *batch,
                                 int32_t key_slot) const;
     int64_t ActiveGroupCount(const NativeGroupKeyProgram &program) const;
     int64_t NullGroupId(const NativeGroupKeyProgram &program) const;
+    int64_t GroupKeyCurrentPayloadBytes(
+        const NativeGroupKeyProgram &program) const;
+    int64_t GroupKeyPeakPayloadBytes(
+        const NativeGroupKeyProgram &program) const;
     vector<int64_t> SelectGroupKeyTopN(const NativeGroupKeyProgram &program,
                                        bool descending, bool nulls_first,
                                        int64_t limit, int64_t offset) const;
@@ -356,10 +432,19 @@ public:
                                                  int64_t key_count) const;
     shared_ptr<NativeCompositeGroupKeyProgram> CreateCompositeGroupKey(
         const vector<int32_t> &scalar_types) const;
+    shared_ptr<NativeCompositeGroupKeyProgram> CreateCompositeGroupKeyBounded(
+        const vector<int32_t> &scalar_types, int64_t max_groups,
+        int64_t max_string_bytes, int64_t max_live_payload_bytes) const;
     int32_t EncodeCompositeGroupKeyBatch(const NativeCompositeGroupKeyProgram &program,
                                          tqex_batch_state *batch,
                                          const vector<int32_t> &key_slots) const;
     int64_t ActiveGroupCount(const NativeCompositeGroupKeyProgram &program) const;
+    int64_t CompositeGroupKeyCurrentStringBytes(
+        const NativeCompositeGroupKeyProgram &program) const;
+    int64_t CompositeGroupKeyCurrentPayloadBytes(
+        const NativeCompositeGroupKeyProgram &program) const;
+    int64_t CompositeGroupKeyPeakPayloadBytes(
+        const NativeCompositeGroupKeyProgram &program) const;
     NativeDenseCompositeComponent ExportDenseCompositeComponent(
         const NativeCompositeGroupKeyProgram &program, int32_t component_index,
         int64_t start_index, int64_t key_count) const;
@@ -369,6 +454,10 @@ public:
     NativeDenseCompositeComponent ExportSelectedDenseCompositeComponent(
         const NativeCompositeGroupKeyProgram &program, int32_t component_index,
         const vector<int64_t> &selected_dense_ids) const;
+    NativeDenseCompositeComponent ExportSelectedDenseCompositeComponent(
+        const NativeCompositeGroupKeyProgram &program, int32_t component_index,
+        const vector<int64_t> &selected_dense_ids,
+        NativeSelectedVarcharByteBudget &varchar_budget) const;
     shared_ptr<NativeGroupedAggregateProgram> CreateGroupedAggregate(
         const vector<tqex_grouped_aggregate_spec> &specs, int64_t group_count,
         int32_t group_id_scalar_type) const;
@@ -378,6 +467,8 @@ public:
         int32_t group_id_scalar_type) const;
     void ReserveGroupedAggregate(NativeGroupedAggregateProgram &program,
                                  int64_t active_group_count) const;
+    int64_t AllocatedGroupedAggregateCapacity(
+        const NativeGroupedAggregateProgram &program) const;
     void UpdateGroupedFromBatch(NativeGroupedAggregateProgram &program,
                                 int32_t input_index, const tqex_batch_state *batch,
                                 int32_t group_id_slot, int32_t data_slot) const;
@@ -387,6 +478,15 @@ public:
                                       int32_t aggregate_index, bool descending,
                                       bool nulls_first, int64_t active_group_count,
                                       int64_t limit, int64_t offset) const;
+    int64_t EstimateGroupedOrderedTopNWorkspace(
+        const NativeGroupedAggregateProgram &program,
+        const vector<tqex_grouped_order_key_spec> &keys,
+        int64_t active_group_count, int64_t limit, int64_t offset) const;
+    vector<int64_t> SelectGroupedOrderedTopN(
+        const NativeGroupedAggregateProgram &program,
+        const vector<tqex_grouped_order_key_spec> &keys,
+        int64_t active_group_count, int64_t limit, int64_t offset,
+        int64_t max_workspace_payload_bytes) const;
     vector<int64_t> SelectGroupedFilteredTopN(
         const NativeGroupedAggregateProgram &program,
         int32_t having_count_aggregate_index,
@@ -407,6 +507,10 @@ public:
     NativeSelectedGroupedStrings FinalizeGroupedStringMinSelected(
         const NativeGroupedStringMinProgram &program,
         const vector<int64_t> &group_ids) const;
+    NativeSelectedGroupedStrings FinalizeGroupedStringMinSelected(
+        const NativeGroupedStringMinProgram &program,
+        const vector<int64_t> &group_ids,
+        NativeSelectedVarcharByteBudget &varchar_budget) const;
     shared_ptr<NativeLinearAggregateProgram> CreateLinearAggregate(
         const vector<tqex_linear_aggregate_spec> &specs, int32_t scalar_type) const;
     shared_ptr<NativeLinearAggregateProgram> CreateFilteredLinearAggregate(
@@ -446,6 +550,7 @@ public:
                                        int64_t limit, int64_t offset) const;
     vector<int64_t> ExportBatchSelection(const tqex_batch_state *batch) const;
     void ResetBatchSelection(tqex_batch_state *batch) const;
+    void IntersectBatchSelectionBool(tqex_batch_state *batch, int32_t bool_slot) const;
     void UpdateFromBatch(tqex_aggregate_state *state, int32_t input_index,
                          const tqex_batch_state *batch, int32_t column_slot) const;
     void DestroyBatch(tqex_batch_state *batch) const;
@@ -494,6 +599,60 @@ public:
         const vector<int32_t> &build_payload_slots, const tqex_batch_state *probe_batch,
         const vector<int32_t> &probe_key_slots,
         const vector<int32_t> &probe_payload_slots) const;
+    shared_ptr<NativePersistentHashJoinProgram> CreatePersistentHashJoin(
+        const vector<int32_t> &key_scalar_types, int32_t join_kind,
+        bool probe_is_left, bool include_row_ids, int64_t initial_build_capacity,
+        int64_t max_build_rows) const;
+    shared_ptr<NativePersistentHashJoinProgram> CreatePersistentHashJoinBounded(
+        const vector<int32_t> &key_scalar_types, int32_t join_kind,
+        bool probe_is_left, bool include_row_ids,
+        int64_t initial_build_capacity, int64_t max_build_rows,
+        int64_t max_resident_payload_bytes) const;
+    shared_ptr<NativePersistentHashJoinProgram>
+    CreatePersistentHashJoinBuildOutputBounded(
+        const vector<int32_t> &key_scalar_types, int32_t join_kind,
+        bool probe_is_left, int64_t initial_build_capacity,
+        int64_t max_build_rows, int64_t max_resident_payload_bytes) const;
+    void BuildUpdatePersistentHashJoin(
+        NativePersistentHashJoinProgram &program, const tqex_batch_state *build_batch,
+        const vector<int32_t> &build_key_slots,
+        const vector<int32_t> &build_payload_slots) const;
+    void FinalizePersistentHashJoinBuild(NativePersistentHashJoinProgram &program) const;
+    NativePersistentHashJoinProbeResult ProbePersistentHashJoinBatchProject(
+        const NativePersistentHashJoinProgram &program,
+        const tqex_batch_state *probe_batch, const vector<int32_t> &probe_key_slots,
+        const vector<int32_t> &probe_payload_slots, int32_t probe_row_id_slot = -1) const;
+    NativePersistentHashJoinProbeResult
+    ProbePersistentHashJoinBatchProjectBounded(
+        const NativePersistentHashJoinProgram &program,
+        const tqex_batch_state *probe_batch,
+        const vector<int32_t> &probe_key_slots,
+        const vector<int32_t> &probe_payload_slots,
+        int64_t max_output_rows, int64_t max_output_payload_bytes,
+        int64_t max_live_payload_bytes, int32_t probe_row_id_slot = -1) const;
+    tqex_hash_join_result AccumulatePersistentHashJoinBuildMatches(
+        NativePersistentHashJoinProgram &program,
+        const tqex_batch_state *probe_batch,
+        const vector<int32_t> &probe_key_slots, int64_t max_probe_rows,
+        int64_t max_live_payload_bytes) const;
+    tqex_hash_join_result FinalizePersistentHashJoinBuildMatches(
+        NativePersistentHashJoinProgram &program) const;
+    NativePersistentHashJoinMatchedBuildWindow
+    ProjectPersistentHashJoinMatchedBuildWindow(
+        const NativePersistentHashJoinProgram &program,
+        int64_t window_offset, int64_t max_output_rows,
+        int64_t max_output_payload_bytes,
+        int64_t max_live_payload_bytes) const;
+    int64_t PersistentHashJoinBuildRowCount(
+        const NativePersistentHashJoinProgram &program) const;
+    int64_t PersistentHashJoinAllocatedBuildCapacity(
+        const NativePersistentHashJoinProgram &program) const;
+    int64_t PersistentHashJoinIndexRunCount(
+        const NativePersistentHashJoinProgram &program) const;
+    int64_t PersistentHashJoinCurrentPayloadBytes(
+        const NativePersistentHashJoinProgram &program) const;
+    int64_t PersistentHashJoinPeakPayloadBytes(
+        const NativePersistentHashJoinProgram &program) const;
     int32_t AddBatchStringColumn(tqex_batch_state *batch, const int64_t *offsets,
                                  const uint8_t *bytes, int64_t byte_length,
                                  const uint8_t *validity, const int32_t *dictionary_codes) const;
@@ -540,6 +699,14 @@ private:
     using GroupedSelectFilteredTopNFunction = int32_t (*)(
         tqex_grouped_aggregate_state *, const tqex_grouped_filtered_topn_spec *,
         int64_t *, int64_t, int64_t *, char *, size_t);
+    using GroupedEstimateOrderedTopNWorkspaceFunction = int32_t (*)(
+        const tqex_grouped_aggregate_state *,
+        const tqex_grouped_order_key_spec *, int64_t, int64_t, int64_t,
+        int64_t, int64_t *, char *, size_t);
+    using GroupedSelectOrderedTopNFunction = int32_t (*)(
+        tqex_grouped_aggregate_state *, const tqex_grouped_order_key_spec *,
+        int64_t, int64_t, int64_t, int64_t, int64_t, int64_t *, int64_t,
+        int64_t *, char *, size_t);
     using GroupedFinalizeSelectedFunction = int32_t (*)(
         tqex_grouped_aggregate_state *, const int64_t *, int64_t,
         tqex_grouped_aggregate_result *, int64_t, char *, size_t);
@@ -562,10 +729,14 @@ private:
     using GroupKeyAvailableFunction = int32_t (*)(int32_t, char *, size_t);
     using GroupKeyCreateFunction = int32_t (*)(int32_t, int32_t, tqex_group_key_state **,
                                                 char *, size_t);
+    using GroupKeyCreateBoundedFunction = int32_t (*)(
+        int32_t, int32_t, int64_t, int64_t, int64_t,
+        tqex_group_key_state **, char *, size_t);
     using GroupKeyEncodeBatchFunction = int32_t (*)(tqex_group_key_state *, tqex_batch_state *,
                                                     int32_t, int32_t *, char *, size_t);
     using GroupKeyActiveGroupCountFunction = int64_t (*)(const tqex_group_key_state *);
     using GroupKeyNullGroupIdFunction = int64_t (*)(const tqex_group_key_state *);
+    using GroupKeyPayloadBytesFunction = int64_t (*)(const tqex_group_key_state *);
     using GroupKeySelectTopNFunction = int32_t (*)(
         const tqex_group_key_state *, const tqex_group_key_topn_spec *, int64_t *, int64_t,
         int64_t *, char *, size_t);
@@ -580,10 +751,15 @@ private:
     using CompositeGroupKeyAvailableFunction = int32_t (*)(int32_t, char *, size_t);
     using CompositeGroupKeyCreateFunction = int32_t (*)(
         const int32_t *, int32_t, int32_t, tqex_composite_group_key_state **, char *, size_t);
+    using CompositeGroupKeyCreateBoundedFunction = int32_t (*)(
+        const int32_t *, int32_t, int32_t, int64_t, int64_t, int64_t,
+        tqex_composite_group_key_state **, char *, size_t);
     using CompositeGroupKeyEncodeBatchFunction = int32_t (*)(
         tqex_composite_group_key_state *, tqex_batch_state *, const int32_t *, int32_t,
         int32_t *, char *, size_t);
     using CompositeGroupKeyActiveGroupCountFunction =
+        int64_t (*)(const tqex_composite_group_key_state *);
+    using CompositeGroupKeyCountFunction =
         int64_t (*)(const tqex_composite_group_key_state *);
     using CompositeGroupKeyExportDenseComponentFunction = int32_t (*)(
         const tqex_composite_group_key_state *, int32_t, int64_t, int64_t *, uint8_t *,
@@ -635,6 +811,8 @@ private:
     using BatchExportSelectionFunction = int32_t (*)(const tqex_batch_state *, int64_t *,
                                                      int64_t, int64_t *, char *, size_t);
     using BatchResetSelectionFunction = int32_t (*)(tqex_batch_state *, char *, size_t);
+    using BatchIntersectSelectionBoolSlotFunction = int32_t (*)(
+        tqex_batch_state *, int32_t, char *, size_t);
     using BatchAddStringColumnFunction = int32_t (*)(tqex_batch_state *, const int64_t *,
                                                       const uint8_t *, int64_t, const uint8_t *,
                                                       const int32_t *, int32_t *, char *, size_t);
@@ -703,6 +881,39 @@ private:
         const tqex_batch_state *, const int32_t *, int64_t, const int32_t *, int64_t,
         const tqex_batch_state *, const int32_t *, int64_t, const int32_t *, int64_t,
         tqex_batch_state **, tqex_hash_join_result *, char *, size_t);
+    using HashJoinStateCreateFunction = int32_t (*)(
+        const int32_t *, int64_t, int32_t, int32_t, int64_t, int64_t, int32_t,
+        tqex_hash_join_state **, char *, size_t);
+    using HashJoinStateCreateBoundedFunction = int32_t (*)(
+        const int32_t *, int64_t, int32_t, int32_t, int64_t, int64_t,
+        int64_t, int32_t, tqex_hash_join_state **, char *, size_t);
+    using HashJoinStateCreateBuildOutputBoundedFunction = int32_t (*)(
+        const int32_t *, int64_t, int32_t, int32_t, int64_t, int64_t,
+        int64_t, int32_t, tqex_hash_join_state **, char *, size_t);
+    using HashJoinStateBuildUpdateBatchFunction = int32_t (*)(
+        tqex_hash_join_state *, const tqex_batch_state *, const int32_t *, int64_t,
+        const int32_t *, int64_t, char *, size_t);
+    using HashJoinStateFinalizeBuildFunction = int32_t (*)(
+        tqex_hash_join_state *, char *, size_t);
+    using HashJoinStateProbeBatchProjectFunction = int32_t (*)(
+        const tqex_hash_join_state *, const tqex_batch_state *, const int32_t *, int64_t,
+        const int32_t *, int64_t, int32_t, int32_t, tqex_batch_state **,
+        tqex_hash_join_result *, char *, size_t);
+    using HashJoinStateProbeBatchProjectBoundedFunction = int32_t (*)(
+        const tqex_hash_join_state *, const tqex_batch_state *,
+        const int32_t *, int64_t, const int32_t *, int64_t, int32_t, int32_t,
+        int64_t, int64_t, int64_t, tqex_batch_state **,
+        tqex_hash_join_result *, char *, size_t);
+    using HashJoinStateAccumulateBuildMatchesFunction = int32_t (*)(
+        tqex_hash_join_state *, const tqex_batch_state *, const int32_t *,
+        int64_t, int64_t, int64_t, tqex_hash_join_result *, char *, size_t);
+    using HashJoinStateFinalizeBuildMatchesFunction = int32_t (*)(
+        tqex_hash_join_state *, tqex_hash_join_result *, char *, size_t);
+    using HashJoinStateProjectMatchedBuildWindowFunction = int32_t (*)(
+        const tqex_hash_join_state *, int64_t, int64_t, int64_t, int64_t,
+        tqex_batch_state **, int64_t *, int64_t *, int64_t *, char *, size_t);
+    using HashJoinStateCountFunction = int64_t (*)(const tqex_hash_join_state *);
+    using HashJoinStateDestroyFunction = void (*)(tqex_hash_join_state *);
     using SortVersionFunction = uint32_t (*)(void);
     using SortAvailableFunction = int32_t (*)(int32_t, char *, size_t);
     using SortRowIndicesFunction = int32_t (*)(const tqex_sort_key_spec *, int64_t, int64_t, int64_t,
@@ -723,6 +934,8 @@ private:
                            BatchDeviceIndexFunction batch_device_index_p,
                            BatchExportSelectionFunction batch_export_selection_p,
                            BatchResetSelectionFunction batch_reset_selection_p,
+                           BatchIntersectSelectionBoolSlotFunction
+                               batch_intersect_selection_bool_slot_p,
                            GroupedCreateFunction grouped_create_p,
                            GroupedCreateBoundedFunction grouped_create_bounded_p,
                            GroupedReserveFunction grouped_reserve_p,
@@ -734,6 +947,10 @@ private:
                            GroupedFinalizeFunction grouped_finalize_p,
                            GroupedSelectTopNFunction grouped_select_topn_p,
                            GroupedSelectFilteredTopNFunction grouped_select_filtered_topn_p,
+                           GroupedEstimateOrderedTopNWorkspaceFunction
+                               grouped_estimate_ordered_topn_workspace_p,
+                           GroupedSelectOrderedTopNFunction
+                               grouped_select_ordered_topn_p,
                            GroupedFinalizeSelectedFunction grouped_finalize_selected_p,
                            GroupedDestroyFunction grouped_destroy_p,
                            GroupedStringMinCreateFunction grouped_string_min_create_p,
@@ -745,9 +962,12 @@ private:
                            GroupKeyVersionFunction group_key_version_p,
                            GroupKeyAvailableFunction group_key_available_p,
                            GroupKeyCreateFunction group_key_create_p,
+                           GroupKeyCreateBoundedFunction group_key_create_bounded_p,
                            GroupKeyEncodeBatchFunction group_key_encode_batch_p,
                            GroupKeyActiveGroupCountFunction group_key_active_group_count_p,
                            GroupKeyNullGroupIdFunction group_key_null_group_id_p,
+                           GroupKeyPayloadBytesFunction group_key_current_payload_bytes_p,
+                           GroupKeyPayloadBytesFunction group_key_peak_payload_bytes_p,
                            GroupKeySelectTopNFunction group_key_select_topn_p,
                            GroupKeyExportDenseKeysFunction group_key_export_dense_keys_p,
                            GroupKeyExportDenseStringsFunction group_key_export_dense_strings_p,
@@ -755,9 +975,17 @@ private:
                            CompositeGroupKeyVersionFunction composite_group_key_version_p,
                            CompositeGroupKeyAvailableFunction composite_group_key_available_p,
                            CompositeGroupKeyCreateFunction composite_group_key_create_p,
+                           CompositeGroupKeyCreateBoundedFunction
+                               composite_group_key_create_bounded_p,
                            CompositeGroupKeyEncodeBatchFunction composite_group_key_encode_batch_p,
                            CompositeGroupKeyActiveGroupCountFunction
                                composite_group_key_active_group_count_p,
+                           CompositeGroupKeyCountFunction
+                               composite_group_key_current_string_bytes_p,
+                           CompositeGroupKeyCountFunction
+                               composite_group_key_current_payload_bytes_p,
+                           CompositeGroupKeyCountFunction
+                               composite_group_key_peak_payload_bytes_p,
                            CompositeGroupKeyExportDenseComponentFunction
                                composite_group_key_export_dense_component_p,
                            CompositeGroupKeyExportDenseStringComponentFunction
@@ -803,6 +1031,33 @@ private:
                            HashJoinVersionFunction hash_join_version_p,
                            HashJoinAvailableFunction hash_join_available_p,
                            HashJoinExecuteBatchProjectFunction hash_join_execute_batch_project_p,
+                           HashJoinStateCreateFunction hash_join_state_create_p,
+                           HashJoinStateCreateBoundedFunction
+                               hash_join_state_create_bounded_p,
+                           HashJoinStateCreateBuildOutputBoundedFunction
+                               hash_join_state_create_build_output_bounded_p,
+                           HashJoinStateBuildUpdateBatchFunction
+                               hash_join_state_build_update_batch_p,
+                           HashJoinStateFinalizeBuildFunction hash_join_state_finalize_build_p,
+                           HashJoinStateProbeBatchProjectFunction
+                               hash_join_state_probe_batch_project_p,
+                           HashJoinStateProbeBatchProjectBoundedFunction
+                               hash_join_state_probe_batch_project_bounded_p,
+                           HashJoinStateAccumulateBuildMatchesFunction
+                               hash_join_state_accumulate_build_matches_p,
+                           HashJoinStateFinalizeBuildMatchesFunction
+                               hash_join_state_finalize_build_matches_p,
+                           HashJoinStateProjectMatchedBuildWindowFunction
+                               hash_join_state_project_matched_build_window_p,
+                           HashJoinStateCountFunction hash_join_state_build_row_count_p,
+                           HashJoinStateCountFunction
+                               hash_join_state_allocated_build_capacity_p,
+                           HashJoinStateCountFunction hash_join_state_index_run_count_p,
+                           HashJoinStateCountFunction
+                               hash_join_state_current_payload_bytes_p,
+                           HashJoinStateCountFunction
+                               hash_join_state_peak_payload_bytes_p,
+                           HashJoinStateDestroyFunction hash_join_state_destroy_p,
                            SortRowIndicesFunction sort_row_indices_p,
                            SortRowIndicesBatchFunction sort_row_indices_batch_p,
                            int32_t device_index_p, string path_p);
@@ -822,6 +1077,7 @@ private:
     BatchDeviceIndexFunction batch_device_index;
     BatchExportSelectionFunction batch_export_selection;
     BatchResetSelectionFunction batch_reset_selection;
+    BatchIntersectSelectionBoolSlotFunction batch_intersect_selection_bool_slot;
     GroupedCreateFunction grouped_create;
     GroupedCreateBoundedFunction grouped_create_bounded;
     GroupedReserveFunction grouped_reserve;
@@ -833,6 +1089,9 @@ private:
     GroupedFinalizeFunction grouped_finalize;
     GroupedSelectTopNFunction grouped_select_topn;
     GroupedSelectFilteredTopNFunction grouped_select_filtered_topn;
+    GroupedEstimateOrderedTopNWorkspaceFunction
+        grouped_estimate_ordered_topn_workspace;
+    GroupedSelectOrderedTopNFunction grouped_select_ordered_topn;
     GroupedFinalizeSelectedFunction grouped_finalize_selected;
     GroupedDestroyFunction grouped_destroy;
     GroupedStringMinCreateFunction grouped_string_min_create;
@@ -843,9 +1102,12 @@ private:
     GroupKeyVersionFunction group_key_version;
     GroupKeyAvailableFunction group_key_available;
     GroupKeyCreateFunction group_key_create;
+    GroupKeyCreateBoundedFunction group_key_create_bounded;
     GroupKeyEncodeBatchFunction group_key_encode_batch;
     GroupKeyActiveGroupCountFunction group_key_active_group_count;
     GroupKeyNullGroupIdFunction group_key_null_group_id;
+    GroupKeyPayloadBytesFunction group_key_current_payload_bytes;
+    GroupKeyPayloadBytesFunction group_key_peak_payload_bytes;
     GroupKeySelectTopNFunction group_key_select_topn;
     GroupKeyExportDenseKeysFunction group_key_export_dense_keys;
     GroupKeyExportDenseStringsFunction group_key_export_dense_strings;
@@ -853,8 +1115,12 @@ private:
     CompositeGroupKeyVersionFunction composite_group_key_version;
     CompositeGroupKeyAvailableFunction composite_group_key_available;
     CompositeGroupKeyCreateFunction composite_group_key_create;
+    CompositeGroupKeyCreateBoundedFunction composite_group_key_create_bounded;
     CompositeGroupKeyEncodeBatchFunction composite_group_key_encode_batch;
     CompositeGroupKeyActiveGroupCountFunction composite_group_key_active_group_count;
+    CompositeGroupKeyCountFunction composite_group_key_current_string_bytes;
+    CompositeGroupKeyCountFunction composite_group_key_current_payload_bytes;
+    CompositeGroupKeyCountFunction composite_group_key_peak_payload_bytes;
     CompositeGroupKeyExportDenseComponentFunction composite_group_key_export_dense_component;
     CompositeGroupKeyExportDenseStringComponentFunction
         composite_group_key_export_dense_string_component;
@@ -897,6 +1163,27 @@ private:
     HashJoinVersionFunction hash_join_version;
     HashJoinAvailableFunction hash_join_available;
     HashJoinExecuteBatchProjectFunction hash_join_execute_batch_project;
+    HashJoinStateCreateFunction hash_join_state_create;
+    HashJoinStateCreateBoundedFunction hash_join_state_create_bounded;
+    HashJoinStateCreateBuildOutputBoundedFunction
+        hash_join_state_create_build_output_bounded;
+    HashJoinStateBuildUpdateBatchFunction hash_join_state_build_update_batch;
+    HashJoinStateFinalizeBuildFunction hash_join_state_finalize_build;
+    HashJoinStateProbeBatchProjectFunction hash_join_state_probe_batch_project;
+    HashJoinStateProbeBatchProjectBoundedFunction
+        hash_join_state_probe_batch_project_bounded;
+    HashJoinStateAccumulateBuildMatchesFunction
+        hash_join_state_accumulate_build_matches;
+    HashJoinStateFinalizeBuildMatchesFunction
+        hash_join_state_finalize_build_matches;
+    HashJoinStateProjectMatchedBuildWindowFunction
+        hash_join_state_project_matched_build_window;
+    HashJoinStateCountFunction hash_join_state_build_row_count;
+    HashJoinStateCountFunction hash_join_state_allocated_build_capacity;
+    HashJoinStateCountFunction hash_join_state_index_run_count;
+    HashJoinStateCountFunction hash_join_state_current_payload_bytes;
+    HashJoinStateCountFunction hash_join_state_peak_payload_bytes;
+    HashJoinStateDestroyFunction hash_join_state_destroy;
     SortRowIndicesFunction sort_row_indices;
     SortRowIndicesBatchFunction sort_row_indices_batch;
     int32_t device_index;

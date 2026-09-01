@@ -32,8 +32,15 @@ struct CompositeStringArena {
 
 struct tqex_composite_group_key_state {
     tqex_composite_group_key_state(at::Device device_p,
-                                   std::vector<int32_t> scalar_types_p)
-        : device(std::move(device_p)), scalar_types(std::move(scalar_types_p)) {
+                                   std::vector<int32_t> scalar_types_p,
+                                   int64_t max_groups_p,
+                                   int64_t max_string_bytes_p,
+                                   int64_t max_live_payload_bytes_p,
+                                   bool bounded_p)
+        : device(std::move(device_p)), scalar_types(std::move(scalar_types_p)),
+          max_groups(max_groups_p), max_string_bytes(max_string_bytes_p),
+          max_live_payload_bytes(max_live_payload_bytes_p),
+          bounded(bounded_p) {
         const auto long_options = at::TensorOptions().dtype(at::kLong).device(device);
         const auto bool_options = at::TensorOptions().dtype(at::kBool).device(device);
         dense_values.reserve(scalar_types.size());
@@ -69,6 +76,13 @@ struct tqex_composite_group_key_state {
     int64_t dense_capacity = 16;
     int32_t fingerprint_bits = 64;
     std::vector<CompositeLookupRun> lookup_levels;
+    int64_t max_groups = std::numeric_limits<int64_t>::max();
+    int64_t max_string_bytes = std::numeric_limits<int64_t>::max();
+    int64_t max_live_payload_bytes = std::numeric_limits<int64_t>::max();
+    int64_t current_live_payload_bytes = 0;
+    int64_t peak_live_payload_bytes = 0;
+    bool poisoned = false;
+    bool bounded = false;
 };
 
 namespace {
@@ -83,6 +97,59 @@ constexpr int64_t kCandidateQueryChunk = kMaxCandidatePairs;
 constexpr int64_t kMaxAverageCandidatePairs = 8;
 constexpr int64_t kStringRadix = 257;
 constexpr int64_t kStringRadixBytes = 7;
+constexpr int64_t kBoundedEncodeChunkRows = 4096;
+constexpr int64_t kMinimumBudgetProbeRows = 256;
+constexpr int64_t kBoundedChunkStringBytes = 8LL << 20;
+
+class CompositeBudgetExceeded : public std::runtime_error {
+public:
+    explicit CompositeBudgetExceeded(const std::string &message)
+        : std::runtime_error(message) {
+    }
+};
+
+int64_t CheckedAdd(int64_t left, int64_t right,
+                   const char *description) {
+    if (left < 0 || right < 0 ||
+        right > std::numeric_limits<int64_t>::max() - left) {
+        throw std::overflow_error(description);
+    }
+    return left + right;
+}
+
+int64_t CheckedMultiply(int64_t left, int64_t right,
+                        const char *description) {
+    if (left < 0 || right < 0 ||
+        (left != 0 && right > std::numeric_limits<int64_t>::max() / left)) {
+        throw std::overflow_error(description);
+    }
+    return left * right;
+}
+
+int64_t TensorPayloadBytes(const at::Tensor &tensor) {
+    if (!tensor.defined()) {
+        return 0;
+    }
+    return CheckedMultiply(
+        tensor.numel(), static_cast<int64_t>(tensor.element_size()),
+        "composite tensor payload exceeds signed 64-bit range");
+}
+
+void EnsureStateUsable(const tqex_composite_group_key_state *state) {
+    if (!state) {
+        throw std::invalid_argument("composite group key state must not be null");
+    }
+    if (state->poisoned) {
+        throw std::runtime_error(
+            "composite group key state is poisoned by an interrupted mutation");
+    }
+}
+
+bool FaultAfterArenaAppendEnabled() {
+    const auto configured =
+        std::getenv("TQEX_TEST_COMPOSITE_FAULT_AFTER_ARENA_APPEND");
+    return configured && std::strcmp(configured, "1") == 0;
+}
 
 int32_t ConfiguredCpuThreadCap() {
     const auto configured = std::getenv("TQEX_MAX_CPU_THREADS");
@@ -1014,6 +1081,12 @@ void ApplyExactCandidatePairs(
         candidate_dense_ids.index_select(0, exact_pairs));
 }
 
+int64_t ChunkWorkspacePayloadBytes(
+    const tqex_composite_group_key_state *state, int64_t row_count,
+    const std::vector<int64_t> &string_bytes);
+void EnforceLivePayloadBudget(
+    const tqex_composite_group_key_state *state, int64_t projected_peak);
+
 // Pathological dual-fingerprint collisions fall back to one exact resident
 // tuple sort/merge for the run. This preserves the old TQEX exact tuple
 // semantics while keeping work O((R+Q) log(R+Q)), rather than scanning R for
@@ -1022,7 +1095,35 @@ void ExactLookupRunFallback(
     const tqex_composite_group_key_state *state,
     const ResidentMixedTuple &queries, const CompositeLookupRun &run,
     const at::Tensor &unresolved,
-    at::Tensor *matched_dense_ids) {
+    at::Tensor *matched_dense_ids, int64_t call_owned_payload_bytes,
+    int64_t *peak_live_payload_bytes) {
+    std::vector<int64_t> fallback_string_bytes(
+        state->scalar_types.size(), 0);
+    for (size_t component = 0; component < state->scalar_types.size();
+         ++component) {
+        if (IsStringScalarType(state->scalar_types[component])) {
+            fallback_string_bytes[component] = CheckedAdd(
+                state->dense_strings[component].byte_size,
+                queries.strings[component].bytes.numel(),
+                "composite exact-fallback strings exceed signed 64-bit range");
+        }
+    }
+    auto fallback_peak = CheckedAdd(
+        state->current_live_payload_bytes, call_owned_payload_bytes,
+        "composite exact-fallback live payload exceeds signed 64-bit range");
+    fallback_peak = CheckedAdd(
+        fallback_peak,
+        ChunkWorkspacePayloadBytes(
+            state,
+            CheckedAdd(
+                run.row_count, unresolved.numel(),
+                "composite exact-fallback rows exceed signed 64-bit range"),
+            fallback_string_bytes),
+        "composite exact-fallback live payload exceeds signed 64-bit range");
+    EnforceLivePayloadBudget(state, fallback_peak);
+    *peak_live_payload_bytes =
+        std::max(*peak_live_payload_bytes, fallback_peak);
+
     ResidentMixedTuple run_categories;
     run_categories.values.reserve(state->scalar_types.size());
     run_categories.validity.reserve(state->scalar_types.size());
@@ -1146,7 +1247,9 @@ void ResolveBoundedCandidatePairs(
 at::Tensor LookupExistingDenseIds(
     const tqex_composite_group_key_state *state,
     const ResidentMixedTuple &queries,
-    const TupleFingerprints &fingerprints) {
+    const TupleFingerprints &fingerprints,
+    int64_t call_owned_payload_bytes,
+    int64_t *peak_live_payload_bytes) {
     const auto query_count = queries.RowCount();
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(state->device);
@@ -1173,7 +1276,8 @@ at::Tensor LookupExistingDenseIds(
         auto counts = pair_upper - pair_lower;
         if (RequiresExactRunFallback(counts, unresolved.numel())) {
             ExactLookupRunFallback(
-                state, queries, run, unresolved, &matched_dense_ids);
+                state, queries, run, unresolved, &matched_dense_ids,
+                call_owned_payload_bytes, peak_live_payload_bytes);
             continue;
         }
         ResolveBoundedCandidatePairs(
@@ -1193,6 +1297,245 @@ int64_t GeometricCapacity(int64_t current, int64_t required) {
         capacity *= 2;
     }
     return capacity;
+}
+
+int64_t CurrentStringBytes(
+    const tqex_composite_group_key_state *state) {
+    int64_t total = 0;
+    for (size_t component = 0; component < state->scalar_types.size();
+         ++component) {
+        if (IsStringScalarType(state->scalar_types[component])) {
+            total = CheckedAdd(
+                total, state->dense_strings[component].byte_size,
+                "composite authoritative string bytes exceed signed 64-bit range");
+        }
+    }
+    return total;
+}
+
+int64_t CurrentPersistentPayloadBytes(
+    const tqex_composite_group_key_state *state) {
+    int64_t total = 0;
+    for (size_t component = 0; component < state->scalar_types.size();
+         ++component) {
+        total = CheckedAdd(
+            total, TensorPayloadBytes(state->dense_validity[component]),
+            "composite persistent payload exceeds signed 64-bit range");
+        total = CheckedAdd(
+            total, TensorPayloadBytes(state->dense_values[component]),
+            "composite persistent payload exceeds signed 64-bit range");
+        total = CheckedAdd(
+            total, TensorPayloadBytes(state->dense_strings[component].offsets),
+            "composite persistent payload exceeds signed 64-bit range");
+        total = CheckedAdd(
+            total, TensorPayloadBytes(state->dense_strings[component].bytes),
+            "composite persistent payload exceeds signed 64-bit range");
+    }
+    for (const auto &run : state->lookup_levels) {
+        total = CheckedAdd(
+            total, TensorPayloadBytes(run.primary),
+            "composite persistent payload exceeds signed 64-bit range");
+        total = CheckedAdd(
+            total, TensorPayloadBytes(run.secondary),
+            "composite persistent payload exceeds signed 64-bit range");
+        total = CheckedAdd(
+            total, TensorPayloadBytes(run.dense_ids),
+            "composite persistent payload exceeds signed 64-bit range");
+    }
+    return total;
+}
+
+int64_t ProjectedPersistentPayloadBytes(
+    const tqex_composite_group_key_state *state, int64_t appended_groups,
+    const std::vector<int64_t> &appended_string_bytes) {
+    const auto required_groups = CheckedAdd(
+        state->dense_count, appended_groups,
+        "composite projected group count exceeds signed 64-bit range");
+    const auto dense_capacity =
+        GeometricCapacity(state->dense_capacity, required_groups);
+    int64_t total = 0;
+    for (size_t component = 0; component < state->scalar_types.size();
+         ++component) {
+        total = CheckedAdd(
+            total, dense_capacity,
+            "composite projected validity payload exceeds signed 64-bit range");
+        if (IsStringScalarType(state->scalar_types[component])) {
+            const auto required_offsets = CheckedAdd(
+                required_groups, 1,
+                "composite projected string offsets exceed signed 64-bit range");
+            const auto offset_capacity = GeometricCapacity(
+                state->dense_strings[component].offsets.numel(),
+                required_offsets);
+            total = CheckedAdd(
+                total,
+                CheckedMultiply(
+                    offset_capacity, static_cast<int64_t>(sizeof(int64_t)),
+                    "composite projected string offsets exceed signed 64-bit range"),
+                "composite projected payload exceeds signed 64-bit range");
+            const auto required_bytes = CheckedAdd(
+                state->dense_strings[component].byte_size,
+                appended_string_bytes[component],
+                "composite projected string bytes exceed signed 64-bit range");
+            const auto byte_capacity = GeometricCapacity(
+                state->dense_strings[component].bytes.numel(),
+                required_bytes);
+            total = CheckedAdd(
+                total, byte_capacity,
+                "composite projected payload exceeds signed 64-bit range");
+        } else {
+            total = CheckedAdd(
+                total,
+                CheckedMultiply(
+                    dense_capacity, static_cast<int64_t>(sizeof(int64_t)),
+                    "composite projected numeric payload exceeds signed 64-bit range"),
+                "composite projected payload exceeds signed 64-bit range");
+        }
+    }
+    const auto lookup_rows = CheckedAdd(
+        state->dense_count, appended_groups,
+        "composite projected lookup rows exceed signed 64-bit range");
+    total = CheckedAdd(
+        total,
+        CheckedMultiply(
+            lookup_rows, 3 * static_cast<int64_t>(sizeof(int64_t)),
+            "composite projected lookup payload exceeds signed 64-bit range"),
+        "composite projected payload exceeds signed 64-bit range");
+    return total;
+}
+
+void ValidateEncodeColumns(
+    const tqex_composite_group_key_state *state,
+    const tqex_batch_state *batch, const int32_t *key_slots) {
+    for (size_t component = 0; component < state->scalar_types.size();
+         ++component) {
+        const auto slot = key_slots[component];
+        if (slot < 0 || static_cast<size_t>(slot) >= batch->columns.size()) {
+            throw std::out_of_range("composite group key slot is out of range");
+        }
+        const auto &column = batch->columns[static_cast<size_t>(slot)];
+        if (column.validity.defined() &&
+            (column.validity.device() != state->device ||
+             column.validity.scalar_type() != at::kBool ||
+             column.validity.numel() != batch->row_count)) {
+            throw std::invalid_argument(
+                "resident composite component validity is invalid");
+        }
+        if (IsStringScalarType(state->scalar_types[component])) {
+            ValidateResidentStringColumn(column, state->device,
+                                         batch->row_count);
+        } else if (column.scalar_type != state->scalar_types[component] ||
+                   !column.values.defined() ||
+                   column.values.device() != state->device ||
+                   column.values.numel() != batch->row_count) {
+            throw std::invalid_argument(
+                "resident composite numeric component type, device, or row count differs from state");
+        }
+    }
+}
+
+std::vector<int64_t> SelectedStringBytesByComponent(
+    const tqex_composite_group_key_state *state,
+    const tqex_batch_state *batch, const int32_t *key_slots,
+    const at::Tensor &selected_rows) {
+    std::vector<int64_t> string_bytes(state->scalar_types.size(), 0);
+    for (size_t component = 0; component < state->scalar_types.size();
+         ++component) {
+        if (!IsStringScalarType(state->scalar_types[component]) ||
+            selected_rows.numel() == 0) {
+            continue;
+        }
+        const auto &column =
+            batch->columns[static_cast<size_t>(key_slots[component])];
+        auto starts = column.offsets.index_select(0, selected_rows);
+        auto lengths =
+            column.offsets.index_select(0, selected_rows + 1) - starts;
+        if (column.validity.defined()) {
+            auto validity =
+                column.validity.index_select(0, selected_rows).to(at::kBool);
+            lengths = at::where(validity, lengths, at::zeros_like(lengths));
+        }
+        string_bytes[component] = lengths.sum().item<int64_t>();
+    }
+    return string_bytes;
+}
+
+int64_t SumStringBytes(const std::vector<int64_t> &string_bytes) {
+    int64_t total = 0;
+    for (const auto bytes : string_bytes) {
+        total = CheckedAdd(
+            total, bytes,
+            "composite string payload exceeds signed 64-bit range");
+    }
+    return total;
+}
+
+int64_t CallOwnedPayloadBytes(int64_t row_count) {
+    // Encoded INT64 output, copied BOOL validity, and selected-row INT64
+    // indices are the only whole-call resident tensors. The caller-owned input
+    // NativeBatch is intentionally excluded by the ABI contract.
+    return CheckedMultiply(
+        row_count,
+        2 * static_cast<int64_t>(sizeof(int64_t)) +
+            static_cast<int64_t>(sizeof(uint8_t)),
+        "composite call-owned payload exceeds signed 64-bit range");
+}
+
+int64_t ChunkWorkspacePayloadBytes(
+    const tqex_composite_group_key_state *state, int64_t row_count,
+    const std::vector<int64_t> &string_bytes) {
+    if (row_count == 0) {
+        return 0;
+    }
+    const auto component_count =
+        static_cast<int64_t>(state->scalar_types.size());
+    // Simultaneous per-row tensors, audited from the implementation below:
+    // selected mixed tuple (value/offset + validity), retained sortable codes,
+    // gathered local categories, tuple-sort order/permutation/boundaries,
+    // two fingerprints, local/dense-id maps, and lookup bounds. ExactLexEncode
+    // processes VARCHAR components one at a time; its seven-byte radix matrix
+    // and refinement vectors contribute the separate 224-byte scratch term.
+    const auto retained_component_bytes = CheckedMultiply(
+        component_count, 26,
+        "composite retained tuple width exceeds signed 64-bit range");
+    const auto per_row_bytes = CheckedAdd(
+        retained_component_bytes, 320,
+        "composite workspace row width exceeds signed 64-bit range");
+    auto workspace = CheckedMultiply(
+        row_count, per_row_bytes,
+        "composite workspace payload exceeds signed 64-bit range");
+    workspace = CheckedAdd(
+        workspace,
+        CheckedMultiply(
+            row_count, 224,
+            "composite VARCHAR radix workspace exceeds signed 64-bit range"),
+        "composite workspace payload exceeds signed 64-bit range");
+    workspace = CheckedAdd(
+        workspace,
+        CheckedMultiply(
+            SumStringBytes(string_bytes), 4,
+            "composite string workspace exceeds signed 64-bit range"),
+        "composite workspace payload exceeds signed 64-bit range");
+    // Normal lookup expands no more than kMaxCandidatePairs resident candidate
+    // tuples at once. Pathological whole-run collisions have their own
+    // preflight immediately before ExactLookupRunFallback materializes them.
+    const auto candidate_rows = std::min<int64_t>(
+        CheckedAdd(state->dense_count, row_count,
+                   "composite candidate rows exceed signed 64-bit range"),
+        kMaxCandidatePairs);
+    return CheckedAdd(
+        workspace,
+        CheckedMultiply(
+            candidate_rows, 4 * static_cast<int64_t>(sizeof(int64_t)),
+            "composite candidate workspace exceeds signed 64-bit range"),
+        "composite workspace payload exceeds signed 64-bit range");
+}
+
+void EnforceLivePayloadBudget(const tqex_composite_group_key_state *state,
+                              int64_t projected_peak) {
+    if (projected_peak > state->max_live_payload_bytes) {
+        throw CompositeBudgetExceeded(
+            "composite max_live_payload_bytes budget exceeded before mutation");
+    }
 }
 
 void EnsureDenseCapacity(tqex_composite_group_key_state *state,
@@ -1326,25 +1669,118 @@ int64_t ActiveGroupCount(const tqex_composite_group_key_state *state) {
     return state->dense_count;
 }
 
-at::Tensor EncodeResidentTuple(tqex_composite_group_key_state *state,
-                               const tqex_batch_state *batch,
-                               const int32_t *key_slots) {
-    const auto long_options =
-        at::TensorOptions().dtype(at::kLong).device(state->device);
-    auto output = at::zeros({batch->row_count}, long_options);
-    auto selected_rows = SelectRows(batch->selection);
-    if (selected_rows.numel() == 0) {
-        return output;
+void EnforceLogicalBudgetsBeforeMutation(
+    const tqex_composite_group_key_state *state,
+    const ResidentMixedTuple &new_categories) {
+    const auto required_groups = CheckedAdd(
+        state->dense_count, new_categories.RowCount(),
+        "composite category count exceeds signed 64-bit range");
+    if (required_groups > state->max_groups) {
+        throw CompositeBudgetExceeded(
+            "composite max_groups budget exceeded before mutation");
+    }
+    auto required_string_bytes = CurrentStringBytes(state);
+    for (size_t component = 0; component < state->scalar_types.size();
+         ++component) {
+        if (IsStringScalarType(state->scalar_types[component])) {
+            required_string_bytes = CheckedAdd(
+                required_string_bytes,
+                new_categories.strings[component].bytes.numel(),
+                "composite authoritative string bytes exceed signed 64-bit range");
+        }
+    }
+    if (required_string_bytes > state->max_string_bytes) {
+        throw CompositeBudgetExceeded(
+            "composite max_string_bytes budget exceeded before mutation");
+    }
+}
+
+struct CompositeEncodeChunkPlan {
+    at::Tensor selected_rows;
+    std::vector<int64_t> string_bytes;
+    int64_t workspace_peak_bytes = 0;
+};
+
+CompositeEncodeChunkPlan PlanEncodeChunk(
+    const tqex_composite_group_key_state *state,
+    const tqex_batch_state *batch, const int32_t *key_slots,
+    const at::Tensor &all_selected_rows, int64_t start,
+    int64_t call_owned_payload_bytes) {
+    const auto rows_remaining = all_selected_rows.numel() - start;
+    auto candidate_count = rows_remaining;
+    if (state->bounded) {
+        const auto remaining_groups =
+            std::max<int64_t>(0, state->max_groups - state->dense_count);
+        const auto budget_probe_rows =
+            remaining_groups >= kBoundedEncodeChunkRows
+                ? kBoundedEncodeChunkRows
+                : remaining_groups + 1;
+        const auto logical_probe_rows = std::max<int64_t>(
+            kMinimumBudgetProbeRows,
+            budget_probe_rows);
+        candidate_count = std::min(candidate_count, logical_probe_rows);
     }
 
-    auto local =
-        LoadSelectedMixedTuple(state, batch, key_slots, selected_rows);
+    for (;;) {
+        auto rows = all_selected_rows.narrow(0, start, candidate_count);
+        auto string_bytes = SelectedStringBytesByComponent(
+            state, batch, key_slots, rows);
+        const auto workspace =
+            ChunkWorkspacePayloadBytes(state, candidate_count, string_bytes);
+        auto peak = CheckedAdd(
+            state->current_live_payload_bytes, call_owned_payload_bytes,
+            "composite chunk live payload exceeds signed 64-bit range");
+        peak = CheckedAdd(
+            peak, workspace,
+            "composite chunk live payload exceeds signed 64-bit range");
+        const auto too_many_string_bytes =
+            SumStringBytes(string_bytes) > kBoundedChunkStringBytes;
+        const auto exceeds_live_budget =
+            peak > state->max_live_payload_bytes;
+        if (state->bounded && candidate_count > 1 &&
+            (too_many_string_bytes || exceeds_live_budget)) {
+            candidate_count = std::max<int64_t>(1, candidate_count / 2);
+            continue;
+        }
+        EnforceLivePayloadBudget(state, peak);
+        return {std::move(rows), std::move(string_bytes), peak};
+    }
+}
+
+int64_t LookupMergeWorkspaceBytes(int64_t existing_groups,
+                                  int64_t appended_groups) {
+    if (appended_groups == 0) {
+        return 0;
+    }
+    const auto merge_rows = CheckedAdd(
+        existing_groups, appended_groups,
+        "composite lookup merge rows exceed signed 64-bit range");
+    // MergeLookupRuns retains old runs while constructing three concatenated
+    // columns, stable-sort order/permutations, and the three final columns.
+    return CheckedMultiply(
+        merge_rows, 12 * static_cast<int64_t>(sizeof(int64_t)),
+        "composite lookup merge workspace exceeds signed 64-bit range");
+}
+
+void EncodeResidentTupleChunk(
+    tqex_composite_group_key_state *state,
+    const tqex_batch_state *batch, const int32_t *key_slots,
+    const CompositeEncodeChunkPlan &chunk, at::Tensor *output,
+    bool *mutation_started, int64_t call_owned_payload_bytes,
+    int64_t *peak_live_payload_bytes) {
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(state->device);
+    const auto &selected_rows = chunk.selected_rows;
+    auto local = LoadSelectedMixedTuple(
+        state, batch, key_slots, selected_rows);
     auto local_encoded = ExactMixedTupleEncode(state, local);
     auto local_categories = GatherMixedTuple(
         state, local, local_encoded.representatives);
     auto fingerprints = BuildTupleFingerprints(state, local_categories);
     auto dense_ids_by_local_category =
-        LookupExistingDenseIds(state, local_categories, fingerprints);
+        LookupExistingDenseIds(
+            state, local_categories, fingerprints,
+            call_owned_payload_bytes, peak_live_payload_bytes);
 
     const auto local_category_count = local_categories.RowCount();
     auto first_positions = at::full(
@@ -1367,21 +1803,160 @@ at::Tensor EncodeResidentTuple(tqex_composite_group_key_state *state,
         dense_ids_by_local_category.index_copy_(
             0, ordered_new_categories, ordered_dense_ids);
 
-        AppendDenseCategories(
-            state, GatherMixedTuple(
-                state, local_categories, ordered_new_categories));
+        auto categories_to_append = GatherMixedTuple(
+            state, local_categories, ordered_new_categories);
+        EnforceLogicalBudgetsBeforeMutation(state, categories_to_append);
+        std::vector<int64_t> appended_string_bytes(
+            state->scalar_types.size(), 0);
+        for (size_t component = 0;
+             component < state->scalar_types.size(); ++component) {
+            if (IsStringScalarType(state->scalar_types[component])) {
+                appended_string_bytes[component] =
+                    categories_to_append.strings[component].bytes.numel();
+            }
+        }
+        const auto projected_persistent = ProjectedPersistentPayloadBytes(
+            state, ordered_new_categories.numel(), appended_string_bytes);
+        auto mutation_peak = CheckedAdd(
+            state->current_live_payload_bytes, projected_persistent,
+            "composite mutation overlap exceeds signed 64-bit range");
+        mutation_peak = CheckedAdd(
+            mutation_peak, call_owned_payload_bytes,
+            "composite mutation live payload exceeds signed 64-bit range");
+        mutation_peak = CheckedAdd(
+            mutation_peak,
+            ChunkWorkspacePayloadBytes(
+                state, selected_rows.numel(), chunk.string_bytes),
+            "composite mutation live payload exceeds signed 64-bit range");
+        mutation_peak = CheckedAdd(
+            mutation_peak,
+            LookupMergeWorkspaceBytes(
+                state->dense_count, ordered_new_categories.numel()),
+            "composite mutation live payload exceeds signed 64-bit range");
+        EnforceLivePayloadBudget(state, mutation_peak);
+        *peak_live_payload_bytes =
+            std::max(*peak_live_payload_bytes, mutation_peak);
+        *mutation_started = true;
+        AppendDenseCategories(state, categories_to_append);
+        if (FaultAfterArenaAppendEnabled()) {
+            throw std::runtime_error(
+                "injected composite fault after arena append");
+        }
         InsertLookupRun(
             state,
             MakeLookupRun(
                 fingerprints.primary.index_select(0, ordered_new_categories),
                 fingerprints.secondary.index_select(0, ordered_new_categories),
                 ordered_dense_ids));
+        state->current_live_payload_bytes =
+            CurrentPersistentPayloadBytes(state);
     }
 
-    output.index_copy_(
+    output->index_copy_(
         0, selected_rows,
         dense_ids_by_local_category.index_select(0, local_encoded.codes));
+}
+
+at::Tensor EncodeResidentTuple(tqex_composite_group_key_state *state,
+                               const tqex_batch_state *batch,
+                               const int32_t *key_slots,
+                               bool *mutation_started,
+                               int64_t call_owned_payload_bytes,
+                               int64_t *peak_live_payload_bytes) {
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(state->device);
+    auto output = at::zeros({batch->row_count}, long_options);
+    auto selected_rows = SelectRows(batch->selection);
+    if (selected_rows.numel() == 0) {
+        *peak_live_payload_bytes = std::max(
+            *peak_live_payload_bytes,
+            state->current_live_payload_bytes);
+        return output;
+    }
+
+    for (int64_t start = 0; start < selected_rows.numel();) {
+        auto chunk = PlanEncodeChunk(
+            state, batch, key_slots, selected_rows, start,
+            call_owned_payload_bytes);
+        *peak_live_payload_bytes = std::max(
+            *peak_live_payload_bytes, chunk.workspace_peak_bytes);
+        EncodeResidentTupleChunk(
+            state, batch, key_slots, chunk, &output, mutation_started,
+            call_owned_payload_bytes, peak_live_payload_bytes);
+        start += chunk.selected_rows.numel();
+    }
     return output;
+}
+
+int64_t InitialPersistentPayloadBytes(
+    const std::vector<int32_t> &scalar_types) {
+    int64_t total = 0;
+    for (const auto scalar_type : scalar_types) {
+        total = CheckedAdd(
+            total, 16,
+            "composite initial validity payload exceeds signed 64-bit range");
+        if (IsStringScalarType(scalar_type)) {
+            total = CheckedAdd(
+                total, 16 * static_cast<int64_t>(sizeof(int64_t)) + 64,
+                "composite initial VARCHAR payload exceeds signed 64-bit range");
+        } else {
+            total = CheckedAdd(
+                total, 16 * static_cast<int64_t>(sizeof(int64_t)),
+                "composite initial numeric payload exceeds signed 64-bit range");
+        }
+    }
+    return total;
+}
+
+void CreateCompositeState(
+    const int32_t *scalar_types, int32_t key_count, int32_t device_index,
+    int64_t max_groups, int64_t max_string_bytes,
+    int64_t max_live_payload_bytes, bool bounded,
+    tqex_composite_group_key_state **state) {
+    if (!state || !scalar_types) {
+        throw std::invalid_argument(
+            "composite scalar types and state output must not be null");
+    }
+    if (key_count < 1 ||
+        key_count >
+            static_cast<int32_t>(TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS)) {
+        throw std::invalid_argument(
+            "composite key count must be between one and eight");
+    }
+    if (max_groups < 0 || max_string_bytes < 0 ||
+        max_live_payload_bytes < 0) {
+        throw std::invalid_argument(
+            "composite group, string, and live payload bounds must be non-negative");
+    }
+    std::vector<int32_t> types;
+    types.reserve(static_cast<size_t>(key_count));
+    for (int32_t component = 0; component < key_count; ++component) {
+        if (!IsSupportedScalarType(scalar_types[component])) {
+            throw std::invalid_argument(
+                "unsupported composite group key scalar type");
+        }
+        types.push_back(scalar_types[component]);
+    }
+    const auto initial_payload = InitialPersistentPayloadBytes(types);
+    if (initial_payload > max_live_payload_bytes) {
+        throw CompositeBudgetExceeded(
+            "composite max_live_payload_bytes budget is smaller than the initial resident arenas");
+    }
+    EnsureCpuThreadCap();
+    auto device = ResolveDevice(device_index);
+    if (!device.is_cpu()) {
+        auto probe = at::empty(
+            {0}, at::TensorOptions().dtype(at::kByte).device(device));
+        (void)probe;
+    }
+    auto created = std::make_unique<tqex_composite_group_key_state>(
+        device, std::move(types), max_groups, max_string_bytes,
+        max_live_payload_bytes, bounded);
+    created->fingerprint_bits = ConfiguredFingerprintBits();
+    created->current_live_payload_bytes =
+        CurrentPersistentPayloadBytes(created.get());
+    created->peak_live_payload_bytes = created->current_live_payload_bytes;
+    *state = created.release();
 }
 
 } // namespace
@@ -1420,35 +1995,11 @@ extern "C" int32_t tqex_composite_group_key_state_create(
         *state = nullptr;
     }
     try {
-        if (!state || !scalar_types) {
-            throw std::invalid_argument(
-                "composite scalar types and state output must not be null");
-        }
-        if (key_count < 1 ||
-            key_count > static_cast<int32_t>(TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS)) {
-            throw std::invalid_argument(
-                "composite key count must be between one and eight");
-        }
-        std::vector<int32_t> types;
-        types.reserve(static_cast<size_t>(key_count));
-        for (int32_t component = 0; component < key_count; ++component) {
-            if (!IsSupportedScalarType(scalar_types[component])) {
-                throw std::invalid_argument(
-                    "unsupported composite group key scalar type");
-            }
-            types.push_back(scalar_types[component]);
-        }
-        EnsureCpuThreadCap();
-        auto device = ResolveDevice(device_index);
-        if (!device.is_cpu()) {
-            auto probe = at::empty(
-                {0}, at::TensorOptions().dtype(at::kByte).device(device));
-            (void)probe;
-        }
-        auto created = std::make_unique<tqex_composite_group_key_state>(
-            device, std::move(types));
-        created->fingerprint_bits = ConfiguredFingerprintBits();
-        *state = created.release();
+        CreateCompositeState(
+            scalar_types, key_count, device_index,
+            std::numeric_limits<int64_t>::max(),
+            std::numeric_limits<int64_t>::max(),
+            std::numeric_limits<int64_t>::max(), false, state);
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));
@@ -1456,6 +2007,30 @@ extern "C" int32_t tqex_composite_group_key_state_create(
     } catch (...) {
         CopyError(error, error_capacity,
                   "unknown native composite group key creation error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_composite_group_key_state_create_bounded(
+    const int32_t *scalar_types, int32_t key_count, int32_t device_index,
+    int64_t max_groups, int64_t max_string_bytes,
+    int64_t max_live_payload_bytes, tqex_composite_group_key_state **state,
+    char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (state) {
+        *state = nullptr;
+    }
+    try {
+        CreateCompositeState(
+            scalar_types, key_count, device_index, max_groups,
+            max_string_bytes, max_live_payload_bytes, true, state);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native bounded composite group key creation error");
         return 1;
     }
 }
@@ -1468,11 +2043,13 @@ extern "C" int32_t tqex_composite_group_key_state_encode_batch(
     if (output_slot) {
         *output_slot = -1;
     }
+    bool mutation_started = false;
     try {
         if (!state || !batch || !key_slots || !output_slot) {
             throw std::invalid_argument(
                 "composite state, batch, key slots, and output slot must not be null");
         }
+        EnsureStateUsable(state);
         if (key_count != static_cast<int32_t>(state->scalar_types.size())) {
             throw std::invalid_argument(
                 "composite encode key count differs from state");
@@ -1486,15 +2063,41 @@ extern "C" int32_t tqex_composite_group_key_state_encode_batch(
             throw std::invalid_argument(
                 "resident batch device, row count, or selection is invalid");
         }
-        auto encoded = EncodeResidentTuple(state, batch, key_slots);
+        ValidateEncodeColumns(state, batch, key_slots);
+        const auto call_owned_payload_bytes =
+            CallOwnedPayloadBytes(batch->row_count);
+        auto call_peak = CheckedAdd(
+            state->current_live_payload_bytes, call_owned_payload_bytes,
+            "composite call live payload exceeds signed 64-bit range");
+        EnforceLivePayloadBudget(state, call_peak);
+        auto output_validity = batch->selection.clone();
+        auto encoded = EncodeResidentTuple(
+            state, batch, key_slots, &mutation_started,
+            call_owned_payload_bytes, &call_peak);
         AppendResidentInt64Column(batch, std::move(encoded),
-                                  batch->selection.clone(), output_slot,
+                                  std::move(output_validity), output_slot,
                                   state->device);
+        state->current_live_payload_bytes =
+            CurrentPersistentPayloadBytes(state);
+        state->peak_live_payload_bytes =
+            std::max(state->peak_live_payload_bytes, call_peak);
         return 0;
+    } catch (const CompositeBudgetExceeded &exception) {
+        if (state && mutation_started) {
+            state->poisoned = true;
+        }
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
     } catch (const std::exception &exception) {
+        if (state && mutation_started) {
+            state->poisoned = true;
+        }
         CopyError(error, error_capacity, ExceptionMessage(exception));
         return 1;
     } catch (...) {
+        if (state && mutation_started) {
+            state->poisoned = true;
+        }
         CopyError(error, error_capacity,
                   "unknown native composite group key encoding error");
         return 1;
@@ -1503,7 +2106,24 @@ extern "C" int32_t tqex_composite_group_key_state_encode_batch(
 
 extern "C" int64_t tqex_composite_group_key_active_group_count(
     const tqex_composite_group_key_state *state) {
-    return state ? ActiveGroupCount(state) : 0;
+    return state ? (state->poisoned ? -1 : ActiveGroupCount(state)) : 0;
+}
+
+extern "C" int64_t tqex_composite_group_key_current_string_bytes(
+    const tqex_composite_group_key_state *state) {
+    return !state || state->poisoned ? -1 : CurrentStringBytes(state);
+}
+
+extern "C" int64_t tqex_composite_group_key_current_live_payload_bytes(
+    const tqex_composite_group_key_state *state) {
+    return !state || state->poisoned ? -1
+                                     : state->current_live_payload_bytes;
+}
+
+extern "C" int64_t tqex_composite_group_key_peak_live_payload_bytes(
+    const tqex_composite_group_key_state *state) {
+    return !state || state->poisoned ? -1
+                                     : state->peak_live_payload_bytes;
 }
 
 extern "C" int32_t tqex_composite_group_key_state_export_dense_component(
@@ -1520,6 +2140,7 @@ extern "C" int32_t tqex_composite_group_key_state_export_dense_component(
             throw std::invalid_argument(
                 "composite state and written output must not be null");
         }
+        EnsureStateUsable(state);
         if (component_index < 0 ||
             static_cast<size_t>(component_index) >= state->dense_values.size()) {
             throw std::out_of_range(
@@ -1595,6 +2216,7 @@ tqex_composite_group_key_state_export_dense_string_component(
             throw std::invalid_argument(
                 "composite string state and output counters must not be null");
         }
+        EnsureStateUsable(state);
         if (component_index < 0 ||
             static_cast<size_t>(component_index) >=
                 state->dense_strings.size()) {

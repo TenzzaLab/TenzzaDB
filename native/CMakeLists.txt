@@ -2,6 +2,13 @@ cmake_minimum_required(VERSION 3.18 FATAL_ERROR)
 
 project(tqex_libtorch LANGUAGES CXX)
 
+set(TQEX_CXX_STANDARD "20" CACHE STRING "C++ standard for the LibTorch backend (20 or 23)")
+set_property(CACHE TQEX_CXX_STANDARD PROPERTY STRINGS 20 23)
+if(NOT TQEX_CXX_STANDARD STREQUAL "20" AND
+   NOT TQEX_CXX_STANDARD STREQUAL "23")
+    message(FATAL_ERROR "TQEX_CXX_STANDARD must be 20 or 23")
+endif()
+
 find_package(Torch REQUIRED)
 
 add_library(tqex_libtorch SHARED
@@ -26,5 +33,8 @@ add_library(tqex_libtorch SHARED
     src/tqex_aggregate_c_api.cpp)
 target_include_directories(tqex_libtorch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tqex_libtorch PRIVATE "${TORCH_LIBRARIES}")
-target_compile_features(tqex_libtorch PRIVATE cxx_std_17)
+set_target_properties(tqex_libtorch PROPERTIES
+    CXX_STANDARD ${TQEX_CXX_STANDARD}
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${TORCH_CXX_FLAGS}")

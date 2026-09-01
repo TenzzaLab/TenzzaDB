@@ -144,6 +144,17 @@ class _GroupKeyTestCase(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_group_key_state_create.restype = ctypes.c_int32
+        cls.library.tqex_group_key_state_create_bounded.argtypes = [
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.POINTER(GroupKeyState)),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_group_key_state_create_bounded.restype = ctypes.c_int32
         cls.library.tqex_group_key_state_encode_batch.argtypes = [
             ctypes.POINTER(GroupKeyState),
             ctypes.c_void_p,
@@ -157,6 +168,14 @@ class _GroupKeyTestCase(unittest.TestCase):
         cls.library.tqex_group_key_active_group_count.restype = ctypes.c_int64
         cls.library.tqex_group_key_null_group_id.argtypes = [ctypes.POINTER(GroupKeyState)]
         cls.library.tqex_group_key_null_group_id.restype = ctypes.c_int64
+        cls.library.tqex_group_key_state_current_payload_bytes.argtypes = [
+            ctypes.POINTER(GroupKeyState)
+        ]
+        cls.library.tqex_group_key_state_current_payload_bytes.restype = ctypes.c_int64
+        cls.library.tqex_group_key_state_peak_payload_bytes.argtypes = [
+            ctypes.POINTER(GroupKeyState)
+        ]
+        cls.library.tqex_group_key_state_peak_payload_bytes.restype = ctypes.c_int64
         cls.library.tqex_group_key_state_select_topn_dense_ids.argtypes = [
             ctypes.POINTER(GroupKeyState),
             ctypes.POINTER(GroupKeyTopNSpec),
@@ -369,6 +388,61 @@ class _GroupKeyTestCase(unittest.TestCase):
         )
         self.assertEqual(status, 0, self._error_text(error))
         return state
+
+    def create_bounded_state(
+        self,
+        scalar_type,
+        *,
+        max_groups,
+        max_string_bytes,
+        max_live_payload_bytes,
+        device_index=-1,
+    ):
+        state = ctypes.POINTER(GroupKeyState)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_group_key_state_create_bounded(
+            scalar_type,
+            device_index,
+            max_groups,
+            max_string_bytes,
+            max_live_payload_bytes,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error_text(error))
+        return state
+
+    def try_create_bounded_state(
+        self,
+        scalar_type,
+        *,
+        max_groups,
+        max_string_bytes,
+        max_live_payload_bytes,
+        device_index=-1,
+    ):
+        state = ctypes.POINTER(GroupKeyState)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_group_key_state_create_bounded(
+            scalar_type,
+            device_index,
+            max_groups,
+            max_string_bytes,
+            max_live_payload_bytes,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        return status, state, self._error_text(error)
+
+    def try_encode(self, state, batch, key_slot):
+        output_slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_group_key_state_encode_batch(
+            state, batch, key_slot, ctypes.byref(output_slot), error, len(error)
+        )
+        return status, output_slot.value, self._error_text(error)
 
     def add_int64_column(self, batch, values, validity=None):
         slot = ctypes.c_int32(-1)
@@ -841,15 +915,304 @@ class _GroupKeyTestCase(unittest.TestCase):
         return dense_strings, dense_counts, selection_history, -1 if null_group_id is None else null_group_id
 
     def test_backend_version_and_cpu_probe(self):
-        self.assertEqual(self.library.tqex_group_key_c_api_version(), 4)
+        self.assertEqual(self.library.tqex_group_key_c_api_version(), 5)
         self.assertEqual(self.library.tqex_filter_c_api_version(), 2)
-        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 5)
+        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 6)
         self.assertEqual(self.library.tqex_group_key_null_group_id(None), -1)
 
         available, error = self._backend_available(self.library.tqex_group_key_backend_available, -1)
         self.assertTrue(available, error)
         available, error = self._backend_available(self.library.tqex_grouped_aggregate_backend_available, -1)
         self.assertTrue(available, error)
+
+    def test_numeric_payload_accessors_record_successful_persistent_publication(self):
+        state = self.create_state(BatchScalarType.INT64, device_index=-1)
+        batch = self.create_batch(3, device_index=-1)
+        try:
+            self.assertEqual(
+                self.library.tqex_group_key_state_current_payload_bytes(state), 0
+            )
+            self.assertEqual(
+                self.library.tqex_group_key_state_peak_payload_bytes(state), 0
+            )
+            key_slot = self.add_int64_column(batch, [30, 10, 20], [1, 1, 1])
+            self.encode(state, batch, key_slot)
+            # Three resident INT64 tensors each own three values: discovery
+            # arena, sorted lookup values, and sorted dense ids.
+            self.assertEqual(
+                self.library.tqex_group_key_state_current_payload_bytes(state), 72
+            )
+            self.assertEqual(
+                self.library.tqex_group_key_state_peak_payload_bytes(state), 72
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+    def test_bounded_string_create_accounts_for_zero_row_arena_sentinel_and_old_create_works(self):
+        old_state = self.create_state(BatchScalarType.STRING, device_index=-1)
+        self.library.tqex_group_key_state_destroy(old_state)
+
+        status, rejected, error = self.try_create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=0,
+            max_string_bytes=0,
+            max_live_payload_bytes=191,
+        )
+        self.assertNotEqual(status, 0)
+        self.assertFalse(bool(rejected))
+        self.assertIn("live payload", error)
+
+        state = self.create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=0,
+            max_string_bytes=0,
+            max_live_payload_bytes=192,
+        )
+        batch = self.create_batch(0, device_index=-1)
+        try:
+            key_slot = self.add_string_column(batch, [])
+            self.encode(state, batch, key_slot)
+            status, selected, written, error = self.select_topn_dense_ids(
+                state, limit=0, offset=0, capacity=0
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual((selected, written), ([], 0))
+            self.assertEqual(self.library.tqex_group_key_active_group_count(state), 0)
+            self.assertEqual(
+                self.library.tqex_group_key_state_current_payload_bytes(state), 192
+            )
+            self.assertEqual(
+                self.library.tqex_group_key_state_peak_payload_bytes(state), 192
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+    def test_bounded_string_max_groups_rejects_before_mutation_and_state_is_reusable(self):
+        state = self.create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=2,
+            max_string_bytes=1024,
+            max_live_payload_bytes=1 << 40,
+        )
+        batches = []
+        try:
+            initial = self.create_batch(2, device_index=-1)
+            initial_slot = self.add_string_column(initial, [b"alpha", b"beta"])
+            self.encode(state, initial, initial_slot)
+            batches.append(initial)
+            self.assertEqual(self.library.tqex_group_key_active_group_count(state), 2)
+
+            rejected = self.create_batch(1, device_index=-1)
+            rejected_slot = self.add_string_column(rejected, [b"gamma"])
+            status, output_slot, error = self.try_encode(state, rejected, rejected_slot)
+            batches.append(rejected)
+            self.assertNotEqual(status, 0)
+            self.assertEqual(output_slot, -1)
+            self.assertIn("max_groups", error)
+            self.assertEqual(self.library.tqex_group_key_active_group_count(state), 2)
+            self.assertEqual(self.export_dense_strings(state)[0], [b"alpha", b"beta"])
+
+            reusable = self.create_batch(1, device_index=-1)
+            reusable_slot = self.add_string_column(reusable, [b"alpha"])
+            self.encode(state, reusable, reusable_slot)
+            batches.append(reusable)
+            self.assertEqual(self.library.tqex_group_key_active_group_count(state), 2)
+        finally:
+            for batch in batches:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+    def test_bounded_string_byte_equality_succeeds_and_next_byte_is_recoverable(self):
+        left = b"l" * 257
+        right = b"r" * 263
+        byte_limit = len(left) + len(right)
+        state = self.create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=3,
+            max_string_bytes=byte_limit,
+            max_live_payload_bytes=1 << 42,
+        )
+        batches = []
+        try:
+            initial = self.create_batch(2, device_index=-1)
+            initial_slot = self.add_string_column(initial, [left, right])
+            self.encode(state, initial, initial_slot)
+            batches.append(initial)
+            self.assertEqual(self.export_dense_strings(state)[0], [left, right])
+
+            rejected = self.create_batch(1, device_index=-1)
+            rejected_slot = self.add_string_column(rejected, [b"x"])
+            status, _, error = self.try_encode(state, rejected, rejected_slot)
+            batches.append(rejected)
+            self.assertNotEqual(status, 0)
+            self.assertIn("max_string_bytes", error)
+            self.assertEqual(self.library.tqex_group_key_active_group_count(state), 2)
+
+            duplicate = self.create_batch(2, device_index=-1)
+            duplicate_slot = self.add_string_column(duplicate, [right, left])
+            self.encode(state, duplicate, duplicate_slot)
+            batches.append(duplicate)
+            self.assertEqual(self.export_dense_strings(state)[0], [left, right])
+        finally:
+            for batch in batches:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+    def test_bounded_long_string_encode_and_topn_live_preflights_are_exactly_enforced(self):
+        values = [b"shared-prefix-" + b"a" * 4096, b"shared-prefix-" + b"b" * 4096]
+        probe = self.create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=2,
+            max_string_bytes=sum(map(len, values)),
+            max_live_payload_bytes=1 << 50,
+        )
+        probe_batch = self.create_batch(2, device_index=-1)
+        try:
+            probe_slot = self.add_string_column(probe_batch, values)
+            self.encode(probe, probe_batch, probe_slot)
+            encode_peak = self.library.tqex_group_key_state_peak_payload_bytes(probe)
+            self.assertGreater(
+                encode_peak,
+                self.library.tqex_group_key_state_current_payload_bytes(probe),
+            )
+            status, selected, written, error = self.select_topn_dense_ids(
+                probe, limit=2, offset=0
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual((selected, written), ([0, 1], 2))
+            topn_peak = self.library.tqex_group_key_state_peak_payload_bytes(probe)
+            self.assertGreater(topn_peak, encode_peak)
+        finally:
+            self.library.tqex_batch_destroy(probe_batch)
+            self.library.tqex_group_key_state_destroy(probe)
+
+        equality = self.create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=2,
+            max_string_bytes=sum(map(len, values)),
+            max_live_payload_bytes=topn_peak,
+        )
+        equality_batch = self.create_batch(2, device_index=-1)
+        try:
+            equality_slot = self.add_string_column(equality_batch, values)
+            self.encode(equality, equality_batch, equality_slot)
+            status, selected, written, error = self.select_topn_dense_ids(
+                equality, limit=2, offset=0
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual((selected, written), ([0, 1], 2))
+            self.assertEqual(
+                self.library.tqex_group_key_state_peak_payload_bytes(equality),
+                topn_peak,
+            )
+        finally:
+            self.library.tqex_batch_destroy(equality_batch)
+            self.library.tqex_group_key_state_destroy(equality)
+
+        topn_tight = self.create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=2,
+            max_string_bytes=sum(map(len, values)),
+            max_live_payload_bytes=topn_peak - 1,
+        )
+        topn_tight_batch = self.create_batch(2, device_index=-1)
+        try:
+            topn_tight_slot = self.add_string_column(topn_tight_batch, values)
+            self.encode(topn_tight, topn_tight_batch, topn_tight_slot)
+            payload_before_topn = (
+                self.library.tqex_group_key_state_current_payload_bytes(topn_tight)
+            )
+            status, _, written, error = self.select_topn_dense_ids(
+                topn_tight, limit=2, offset=0
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(written, 0)
+            self.assertIn(str(topn_peak), error)
+            self.assertIn(str(topn_peak - 1), error)
+            # A failed uncached preflight cannot publish the sorted rank.
+            self.assertEqual(
+                self.library.tqex_group_key_state_current_payload_bytes(topn_tight),
+                payload_before_topn,
+            )
+            self.assertEqual(self.library.tqex_group_key_active_group_count(topn_tight), 2)
+
+            # The same state remains usable. A one-row window has a 64-byte
+            # smaller admitted output term, builds the exact rank, and then the
+            # full window succeeds through the resident cache.
+            status, selected, written, error = self.select_topn_dense_ids(
+                topn_tight, limit=1, offset=0
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual((selected, written), ([0], 1))
+            status, selected, written, error = self.select_topn_dense_ids(
+                topn_tight, limit=2, offset=0
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual((selected, written), ([0, 1], 2))
+        finally:
+            self.library.tqex_batch_destroy(topn_tight_batch)
+            self.library.tqex_group_key_state_destroy(topn_tight)
+
+        rejected = self.create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=2,
+            max_string_bytes=sum(map(len, values)),
+            max_live_payload_bytes=encode_peak - 1,
+        )
+        rejected_batch = self.create_batch(2, device_index=-1)
+        empty_batch = self.create_batch(0, device_index=-1)
+        try:
+            rejected_slot = self.add_string_column(rejected_batch, values)
+            status, output_slot, error = self.try_encode(
+                rejected, rejected_batch, rejected_slot
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(output_slot, -1)
+            self.assertIn("live payload", error)
+            self.assertEqual(self.library.tqex_group_key_active_group_count(rejected), 0)
+
+            empty_slot = self.add_string_column(empty_batch, [])
+            self.encode(rejected, empty_batch, empty_slot)
+            self.assertEqual(self.library.tqex_group_key_active_group_count(rejected), 0)
+        finally:
+            self.library.tqex_batch_destroy(rejected_batch)
+            self.library.tqex_batch_destroy(empty_batch)
+            self.library.tqex_group_key_state_destroy(rejected)
+
+    def test_bounded_string_source_preflights_before_large_work_and_publication(self):
+        source = (PROJECT_ROOT / "native" / "src" / "tqex_group_key_c_api.cpp").read_text()
+        encode_start = source.index("at::Tensor EncodeStringsResident")
+        encode_end = source.index("std::unique_ptr<tqex_group_key_state>", encode_start)
+        encode_source = source[encode_start:encode_end]
+        self.assertLess(
+            encode_source.index("ConservativeStringEncodePayload"),
+            encode_source.index("auto output = at::zeros"),
+        )
+        self.assertLess(
+            encode_source.index("EnforceStringPersistentLimits"),
+            encode_source.index("state->null_group_id ="),
+        )
+        self.assertLess(
+            encode_source.index("EnforceStringPersistentLimits"),
+            encode_source.index("AppendDenseStrings"),
+        )
+
+        topn_start = source.index("at::Tensor SelectStringDenseIdWindow")
+        topn_end = source.index("at::Tensor ApplyFingerprintMask", topn_start)
+        topn_source = source[topn_start:topn_end]
+        self.assertLess(
+            topn_source.index("ConservativeStringTopNPayload"),
+            topn_source.index("RefreshStringSortedDenseIds"),
+        )
+        estimator_start = source.index("int64_t StringArenaGrowthOverlapPayload")
+        estimator_end = source.index("void EnsureStringArenaCapacity", estimator_start)
+        estimator_source = source[estimator_start:estimator_end]
+        self.assertIn("GeometricCapacity", estimator_source)
+        self.assertIn("old arena", estimator_source)
+        self.assertIn("SaturatingMultiply(row_count, old_groups)", estimator_source)
+        self.assertIn("SaturatingMultiply(input_bytes, old_groups)", estimator_source)
 
     def test_int64_null_encode_tracks_selection_validity_dense_ids_and_null_group_id(self):
         morsels = [
@@ -986,14 +1349,339 @@ class _GroupKeyTestCase(unittest.TestCase):
 
         string_state = self.create_state(BatchScalarType.STRING, device_index=-1)
         try:
-            status, _, written, error = self.select_topn_dense_ids(
+            status, selected, written, error = self.select_topn_dense_ids(
                 string_state, limit=1, offset=0, capacity=1
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(written, 0)
+            self.assertEqual(selected, [])
+        finally:
+            self.library.tqex_group_key_state_destroy(string_state)
+
+    def test_string_topn_is_exact_byte_lexicographic_and_windowed(self):
+        state = self.create_state(BatchScalarType.STRING, device_index=-1)
+        batches = []
+        try:
+            first_values = [
+                b"",
+                b"prefix-aaaaaaa-Z",
+                b"prefix-aaaaaaa-A",
+                b"\x00",
+                b"a\x00b",
+                b"\xff",
+                b"ignored-null-payload",
+            ]
+            first = self.create_batch(len(first_values), device_index=-1)
+            first_slot = self.add_string_column(
+                first, first_values, [1, 1, 1, 1, 1, 1, 0]
+            )
+            self.encode(state, first, first_slot)
+            batches.append(first)
+
+            status, selected, written, error = self.select_topn_dense_ids(
+                state, limit=7, offset=0
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(written, 7)
+            self.assertEqual(selected, [0, 3, 4, 2, 1, 5, 6])
+
+            second_values = [
+                "é".encode("utf-8"),
+                b"e",
+                b"prefix-aaaaaaa-M",
+                b"\xff\x00",
+                b"prefix-aaaaaaa-A",
+                b"",
+            ]
+            second = self.create_batch(len(second_values), device_index=-1)
+            second_slot = self.add_string_column(
+                second, second_values, [1] * len(second_values)
+            )
+            self.encode(state, second, second_slot)
+            batches.append(second)
+            self.assertEqual(
+                self.library.tqex_group_key_active_group_count(state), 11
+            )
+            self.assertEqual(self.library.tqex_group_key_null_group_id(state), 6)
+
+            cases = (
+                (False, False, [0, 3, 4, 8, 2, 9, 1, 7, 5, 10, 6]),
+                (True, False, [10, 5, 7, 1, 9, 2, 8, 4, 3, 0, 6]),
+                (False, True, [6, 0, 3, 4, 8, 2, 9, 1, 7, 5, 10]),
+                (True, True, [6, 10, 5, 7, 1, 9, 2, 8, 4, 3, 0]),
+            )
+            for descending, nulls_first, expected in cases:
+                with self.subTest(
+                    descending=descending, nulls_first=nulls_first
+                ):
+                    status, selected, written, error = self.select_topn_dense_ids(
+                        state,
+                        descending=descending,
+                        nulls_first=nulls_first,
+                        limit=11,
+                        offset=0,
+                    )
+                    self.assertEqual(status, 0, error)
+                    self.assertEqual(written, 11)
+                    self.assertEqual(selected, expected)
+
+            status, selected, written, error = self.select_topn_dense_ids(
+                state, descending=False, nulls_first=False, limit=5, offset=3
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual((selected, written), ([8, 2, 9, 1, 7], 5))
+
+            status, selected, written, error = self.select_topn_dense_ids(
+                state, descending=True, nulls_first=True, limit=4, offset=2
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual((selected, written), ([5, 7, 1, 9], 4))
+
+            status, selected, written, error = self.select_topn_dense_ids(
+                state, limit=0, offset=11
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual((selected, written), ([], 0))
+
+            status, _, written, error = self.select_topn_dense_ids(
+                state, limit=2, offset=0, capacity=1
             )
             self.assertNotEqual(status, 0)
             self.assertEqual(written, 0)
-            self.assertIn("string", error)
+            self.assertIn("capacity", error)
+
+            status, _, written, error = self.select_topn_dense_ids(
+                state, limit=1, offset=12
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(written, 0)
+            self.assertIn("past", error)
         finally:
-            self.library.tqex_group_key_state_destroy(string_state)
+            for batch in batches:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+    def test_string_topn_cache_invalidates_when_only_null_is_new(self):
+        state = self.create_state(BatchScalarType.STRING, device_index=-1)
+        batches = []
+        try:
+            first = self.create_batch(2, device_index=-1)
+            first_slot = self.add_string_column(first, [b"b", b"a"], [1, 1])
+            self.encode(state, first, first_slot)
+            batches.append(first)
+            status, selected, _, error = self.select_topn_dense_ids(
+                state, limit=2, offset=0
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [1, 0])
+
+            second = self.create_batch(1, device_index=-1)
+            second_slot = self.add_string_column(
+                second, [b"noncanonical-null-payload"], [0]
+            )
+            self.encode(state, second, second_slot)
+            batches.append(second)
+            self.assertEqual(self.library.tqex_group_key_null_group_id(state), 2)
+
+            status, selected, _, error = self.select_topn_dense_ids(
+                state, nulls_first=True, limit=3, offset=0
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [2, 1, 0])
+            status, selected, _, error = self.select_topn_dense_ids(
+                state, nulls_first=False, limit=3, offset=0
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [1, 0, 2])
+        finally:
+            for batch in batches:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+    def test_string_discovery_keeps_null_between_new_valid_categories(self):
+        state = self.create_state(BatchScalarType.STRING, device_index=-1)
+        batches = []
+        try:
+            first = self.create_batch(1, device_index=-1)
+            first_slot = self.add_string_column(first, [b"m"], [1])
+            self.encode(state, first, first_slot)
+            batches.append(first)
+            self.select_topn_dense_ids(state, limit=1, offset=0)
+
+            second = self.create_batch(3, device_index=-1)
+            second_slot = self.add_string_column(
+                second, [b"z", b"ignored", b"a"], [1, 0, 1]
+            )
+            self.encode(state, second, second_slot)
+            batches.append(second)
+            self.assertEqual(self.library.tqex_group_key_null_group_id(state), 2)
+            exported, null_id = self.export_dense_strings(
+                state, offsets_capacity=5, bytes_capacity=16
+            )
+            self.assertEqual(null_id, 2)
+            self.assertEqual(exported, [b"m", b"z", b"", b"a"])
+
+            status, selected, _, error = self.select_topn_dense_ids(
+                state, limit=4, offset=0
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(selected, [3, 0, 1, 2])
+        finally:
+            for batch in batches:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+    def test_failed_string_encode_poison_gates_all_state_reuse(self):
+        state = self.create_state(BatchScalarType.STRING, device_index=-1)
+        batch = self.create_batch(2, device_index=-1)
+        try:
+            slot = self.add_string_column(batch, [b"alpha", b"beta"], [1, 1])
+            output_slot = ctypes.c_int32(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            with mock.patch.dict(
+                os.environ,
+                {"TQEX_TEST_GROUP_KEY_FAIL_AFTER_STRING_APPEND": "1"},
+            ):
+                status = self.library.tqex_group_key_state_encode_batch(
+                    state,
+                    batch,
+                    slot,
+                    ctypes.byref(output_slot),
+                    error,
+                    len(error),
+                )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(output_slot.value, -1)
+            self.assertIn("injected", self._error_text(error))
+            self.assertEqual(
+                self.library.tqex_group_key_active_group_count(state), -1
+            )
+            self.assertEqual(self.library.tqex_group_key_null_group_id(state), -2)
+
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_group_key_state_encode_batch(
+                state,
+                batch,
+                slot,
+                ctypes.byref(output_slot),
+                error,
+                len(error),
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("poisoned", self._error_text(error))
+
+            spec = GroupKeyTopNSpec(0, 0, 1, 0)
+            selected = (ctypes.c_int64 * 1)()
+            written = ctypes.c_int64(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_group_key_state_select_topn_dense_ids(
+                state,
+                ctypes.byref(spec),
+                selected,
+                1,
+                ctypes.byref(written),
+                error,
+                len(error),
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(written.value, 0)
+            self.assertIn("poisoned", self._error_text(error))
+
+            offsets = (ctypes.c_int64 * 2)()
+            payload = (ctypes.c_uint8 * 8)()
+            offsets_written = ctypes.c_int64(-1)
+            bytes_written = ctypes.c_int64(-1)
+            null_id = ctypes.c_int64(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_group_key_state_export_dense_strings(
+                state,
+                0,
+                offsets,
+                2,
+                payload,
+                8,
+                ctypes.byref(offsets_written),
+                ctypes.byref(bytes_written),
+                ctypes.byref(null_id),
+                error,
+                len(error),
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(offsets_written.value, 0)
+            self.assertEqual(bytes_written.value, 0)
+            self.assertEqual(null_id.value, -1)
+            self.assertIn("poisoned", self._error_text(error))
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+    def test_string_input_type_error_does_not_poison_unchanged_state(self):
+        state = self.create_state(BatchScalarType.STRING, device_index=-1)
+        batch = self.create_batch(2, device_index=-1)
+        try:
+            wrong_slot = self.add_int32_column(batch, [1, 2], [1, 1])
+            output_slot = ctypes.c_int32(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_group_key_state_encode_batch(
+                state,
+                batch,
+                wrong_slot,
+                ctypes.byref(output_slot),
+                error,
+                len(error),
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("string", self._error_text(error).lower())
+            self.assertEqual(
+                self.library.tqex_group_key_active_group_count(state), 0
+            )
+            self.assertEqual(self.library.tqex_group_key_null_group_id(state), -1)
+
+            correct_slot = self.add_string_column(
+                batch, [b"b", b"a"], [1, 1]
+            )
+            self.encode(state, batch, correct_slot)
+            status, selected, written, error = self.select_topn_dense_ids(
+                state, limit=2, offset=0
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual((selected, written), ([1, 0], 2))
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+    def test_numeric_input_type_error_does_not_poison_unchanged_state(self):
+        state = self.create_state(BatchScalarType.INT64, device_index=-1)
+        batch = self.create_batch(2, device_index=-1)
+        try:
+            wrong_slot = self.add_string_column(batch, [b"1", b"2"], [1, 1])
+            output_slot = ctypes.c_int32(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_group_key_state_encode_batch(
+                state,
+                batch,
+                wrong_slot,
+                ctypes.byref(output_slot),
+                error,
+                len(error),
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("scalar type", self._error_text(error))
+            self.assertEqual(
+                self.library.tqex_group_key_active_group_count(state), 0
+            )
+            self.assertEqual(self.library.tqex_group_key_null_group_id(state), -1)
+
+            correct_slot = self.add_int64_column(batch, [20, 10], [1, 1])
+            self.encode(state, batch, correct_slot)
+            status, selected, written, error = self.select_topn_dense_ids(
+                state, limit=2, offset=0
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual((selected, written), ([1, 0], 2))
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
 
     def test_timestamp_expression_carrier_can_feed_numeric_group_key(self):
         batch = self.create_batch(4, device_index=-1)
@@ -1270,6 +1958,12 @@ class _GroupKeyTestCase(unittest.TestCase):
         self.assertIn("ExactCandidateMatches", resident_encode_source)
         self.assertIn("InsertLookupRun", resident_encode_source)
         self.assertIn("TQEX_TEST_STRING_FINGERPRINT_BITS", resident_encode_source)
+        self.assertIn("persistent_update_started", resident_encode_source)
+        self.assertIn("state->poisoned = true", resident_encode_source)
+        self.assertIn(
+            "TQEX_TEST_GROUP_KEY_FAIL_AFTER_STRING_APPEND",
+            resident_encode_source,
+        )
         arena_source = resident_encode_source[
             resident_encode_source.index("void AppendDenseStrings") :
             resident_encode_source.index("at::Tensor EncodeStringsResident")
@@ -1287,6 +1981,23 @@ class _GroupKeyTestCase(unittest.TestCase):
         self.assertEqual(selector_source.count(".to(at::kCPU)"), 1)
         self.assertIn("selected.to(at::kCPU)", selector_source)
         self.assertNotIn("numeric_dense_keys.to(at::kCPU)", selector_source)
+        string_selector_start = source.index(
+            "at::Tensor SelectStringDenseIdWindow"
+        )
+        string_selector_end = source.index(
+            "at::Tensor ApplyFingerprintMask", string_selector_start
+        )
+        string_selector_source = source[
+            string_selector_start:string_selector_end
+        ]
+        self.assertNotIn(".to(at::kCPU)", string_selector_source)
+        self.assertNotIn("string_dense_offsets.to", string_selector_source)
+        self.assertNotIn("string_dense_bytes.to", string_selector_source)
+        self.assertIn("RefreshStringSortedDenseIds", string_selector_source)
+        self.assertIn("ExactLexEncode", source[
+            source.index("void RefreshStringSortedDenseIds"):
+            string_selector_end
+        ])
 
     def test_encoded_column_survives_selection_reset(self):
         batch = self.create_batch(4, device_index=-1)
@@ -1341,6 +2052,37 @@ class _GroupKeyTestCase(unittest.TestCase):
             self.library.tqex_grouped_aggregate_backend_available, 0
         )
         self.assertTrue(available, error_text)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_bounded_string_state_enforces_the_same_resident_contract(self):
+        state = self.create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=4,
+            max_string_bytes=4096,
+            max_live_payload_bytes=1 << 40,
+            device_index=0,
+        )
+        batch = self.create_batch(4, device_index=0)
+        try:
+            key_slot = self.add_string_column(
+                batch,
+                [b"", b"prefix-aaaaaaa-Z", b"prefix-aaaaaaa-A", b"ignored"],
+                [1, 1, 1, 0],
+            )
+            self.encode(state, batch, key_slot)
+            status, selected, written, error = self.select_topn_dense_ids(
+                state, nulls_first=True, limit=4, offset=0
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(written, 4)
+            self.assertEqual(selected, [3, 0, 2, 1])
+            self.assertGreater(
+                self.library.tqex_group_key_state_peak_payload_bytes(state),
+                self.library.tqex_group_key_state_current_payload_bytes(state),
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_null_two_morsel_encode_export_parity_matches_cpu_expectation(self):
@@ -1426,6 +2168,51 @@ class _GroupKeyTestCase(unittest.TestCase):
         self.assertEqual(cuda_result["counts"], cpu_result["counts"])
         self.assertEqual(cuda_result["group_count"], cpu_result["group_count"])
         self.assertEqual(cuda_result["null_group_id"], cpu_result["null_group_id"])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_string_topn_matches_cpu_exactly(self):
+        morsels = (
+            ([b"", b"prefix-1234567-z", b"prefix-1234567-a", b"\x00", b"\xff"],
+             [1, 1, 1, 1, 0]),
+            (["é".encode("utf-8"), b"a\x00b", b"\xff\x00", b"prefix-1234567-m"],
+             [1, 1, 1, 1]),
+        )
+
+        def run(device_index):
+            state = self.create_state(
+                BatchScalarType.STRING, device_index=device_index
+            )
+            batches = []
+            try:
+                for values, validity in morsels:
+                    batch = self.create_batch(
+                        len(values), device_index=device_index
+                    )
+                    slot = self.add_string_column(batch, values, validity)
+                    self.encode(state, batch, slot)
+                    batches.append(batch)
+                selections = []
+                for descending, nulls_first, limit, offset in (
+                    (False, False, 9, 0),
+                    (True, True, 4, 1),
+                    (False, True, 3, 2),
+                ):
+                    status, selected, _, error = self.select_topn_dense_ids(
+                        state,
+                        descending=descending,
+                        nulls_first=nulls_first,
+                        limit=limit,
+                        offset=offset,
+                    )
+                    self.assertEqual(status, 0, error)
+                    selections.append(selected)
+                return selections
+            finally:
+                for batch in batches:
+                    self.library.tqex_batch_destroy(batch)
+                self.library.tqex_group_key_state_destroy(state)
+
+        self.assertEqual(run(0), run(-1))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_forced_fingerprint_collision_matches_cpu_exactly(self):

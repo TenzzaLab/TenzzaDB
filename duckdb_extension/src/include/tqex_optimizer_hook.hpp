@@ -3,8 +3,11 @@
 #include "tqex_execution_mode.hpp"
 #include "tqex/native_plan.hpp"
 #include "tqex_support.hpp"
+#include "duckdb/common/enums/expression_type.hpp"
+#include "duckdb/common/types/value.hpp"
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/planner/expression.hpp"
 
 namespace duckdb {
 namespace tqex {
@@ -34,10 +37,54 @@ struct TqexHookSnapshot {
     bool expression_fusion_selected = false;
 };
 
+struct TqexSemanticFilterSignature {
+    idx_t table_index = DConstants::INVALID_INDEX;
+    idx_t physical_column_id = DConstants::INVALID_INDEX;
+    LogicalType column_type;
+    ExpressionType comparison = ExpressionType::INVALID;
+    Value constant;
+};
+
+struct TqexSemanticFilterColumn {
+    idx_t table_index = DConstants::INVALID_INDEX;
+    idx_t physical_column_id = DConstants::INVALID_INDEX;
+    LogicalType column_type;
+};
+
+struct TqexSemanticFilterCapture {
+    bool complete = false;
+    vector<TqexSemanticFilterSignature> signatures;
+    vector<TqexSemanticFilterColumn> passthrough_columns;
+    vector<unique_ptr<Expression>> passthrough_expressions;
+    bool has_unresolved_ambiguity = false;
+    bool incomplete_allows_exact_survival = true;
+};
+
+struct TqexOptimizerEpoch {
+    idx_t query = 0;
+    idx_t optimizer = 0;
+
+    bool IsValid() const {
+        return query != 0 && optimizer != 0;
+    }
+
+    bool operator==(const TqexOptimizerEpoch &other) const {
+        return query == other.query && optimizer == other.optimizer;
+    }
+
+    bool operator!=(const TqexOptimizerEpoch &other) const {
+        return !(*this == other);
+    }
+};
+
 class TqexClientContextState : public ClientContextState {
 public:
     ~TqexClientContextState() override;
+    void QueryBegin(ClientContext &context) override;
+    void QueryEnd(ClientContext &context, optional_ptr<ErrorData> error) override;
     bool CanRequestRebind() override;
+    RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &statement,
+                                    ErrorData &error) override;
     RebindQueryInfo OnFinalizePrepare(ClientContext &context, PreparedStatementData &prepared_statement,
                                       PreparedStatementMode mode) override;
 
@@ -54,17 +101,43 @@ public:
     void RecordFusionDecision(TqexFusionPolicy policy, bool selected);
     void RecordSupportDecision(TqexExecutionMode requested_mode, string selected_engine,
                                const TqexSupportDecision &decision, idx_t native_physical_children);
-    void CaptureNativeCandidate(NativePlanCandidate candidate);
-    NativePlanCandidate TakeNativeCandidate();
+    TqexOptimizerEpoch BeginOptimizerPlanning();
+    void AbandonOptimizerPlanning(const TqexOptimizerEpoch &epoch);
+    bool CaptureSemanticFilters(const TqexOptimizerEpoch &epoch,
+                                TqexSemanticFilterCapture capture);
+    bool TakeSemanticFiltersForPost(TqexOptimizerEpoch &epoch,
+                                    TqexSemanticFilterCapture &capture);
+    bool CaptureNativeCandidate(const TqexOptimizerEpoch &epoch,
+                                NativePlanCandidate candidate,
+                                bool reject_duckdb_fallback = false);
+    NativePlanCandidate TakeNativeCandidate(bool &reject_duckdb_fallback,
+                                            bool &epoch_matched);
+    void InvalidateOptimizerPlanning();
+    void MarkHookOptIn();
+    bool IsHookOptedIn();
     void BeginInternalPlanning();
     void EndInternalPlanning();
     bool IsInternalPlanningActive();
     TqexHookSnapshot Snapshot();
 
 private:
+    void InvalidateOptimizerPlanningLocked();
+    bool IsActiveOptimizerEpochLocked(const TqexOptimizerEpoch &epoch) const;
+
     mutex state_lock;
     TqexHookSnapshot state;
+    idx_t query_epoch_sequence = 0;
+    idx_t optimizer_epoch_sequence = 0;
+    idx_t current_query_epoch = 0;
+    TqexOptimizerEpoch active_optimizer_epoch;
+    TqexOptimizerEpoch pending_semantic_filters_epoch;
+    TqexOptimizerEpoch pending_native_candidate_epoch;
+    bool optimizer_epoch_armed = false;
+    bool optimizer_post_completed = false;
+    bool hook_opted_in = false;
     NativePlanCandidate pending_native_candidate;
+    bool pending_reject_duckdb_fallback = false;
+    TqexSemanticFilterCapture pending_semantic_filters;
     idx_t internal_planning_depth = 0;
 };
 

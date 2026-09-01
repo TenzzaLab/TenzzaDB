@@ -12,6 +12,7 @@ def test_required_community_files_exist():
         "README.md",
         "README.zh-CN.md",
         "LICENSE",
+        "NOTICE",
         "CONTRIBUTING.md",
         "CODE_OF_CONDUCT.md",
         "SECURITY.md",
@@ -22,6 +23,8 @@ def test_required_community_files_exist():
         ".github/ISSUE_TEMPLATE/bug_report.yml",
         ".github/ISSUE_TEMPLATE/feature_request.yml",
         ".github/ISSUE_TEMPLATE/benchmark.yml",
+        ".github/ISSUE_TEMPLATE/config.yml",
+        ".github/workflows/ci.yml",
     ]
     assert all((PROJECT_ROOT / path).is_file() for path in required)
 
@@ -56,7 +59,39 @@ def test_english_readme_is_source_of_truth_and_links_chinese_option():
     )
     assert "[project.scripts]" not in pyproject
     assert 'authors = [{name = "TenzzaLab"}]' in pyproject
+    assert 'maintainers = [{name = "TenzzaLab"}]' in pyproject
     assert "  - name: TenzzaLab" in citation
+    assert 'version = "0.1.0.dev0"' in pyproject
+    assert "version: 0.1.0.dev0" in citation
+    assert "date-released:" not in citation
+    assert "ClickBench 100M" in readme
+    assert "not yet claimed as implemented" in readme
+
+
+def test_release_security_and_ci_metadata_are_consistent():
+    changelog = (PROJECT_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    security = (PROJECT_ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    support = (PROJECT_ROOT / "SUPPORT.md").read_text(encoding="utf-8")
+    conduct = (PROJECT_ROOT / "CODE_OF_CONDUCT.md").read_text(encoding="utf-8")
+    notice = (PROJECT_ROOT / "NOTICE").read_text(encoding="utf-8")
+    workflow = (PROJECT_ROOT / ".github/workflows/ci.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "Unreleased" in changelog
+    assert "has not published a stable release or Git tag" in changelog
+    private_report = "https://github.com/TenzzaLab/TQEX/security/advisories/new"
+    assert private_report in security
+    assert private_report in support
+    assert "Do not open a public issue" in security
+    assert "do not use the vulnerability channel for conduct reports" in conduct
+    assert "Copyright 2026 TenzzaLab" in notice
+    assert "permissions:\n  contents: read" in workflow
+    assert "test/test_documentation.py" in workflow
+    assert "test_libtorch_hash_join_c_api.py" in workflow
+    assert "make -C duckdb_extension" in workflow
+    assert "canary-cxx23" in workflow
+    assert workflow.count("duckdb==1.3.0") >= 2
+    assert workflow.count("https://download.pytorch.org/whl/cpu") >= 2
 
 
 def test_apache_license_is_canonical_system_copy():
@@ -120,3 +155,35 @@ def test_all_machine_readable_benchmark_artifacts_are_valid_json():
             assert payload["schema_version"] >= 1, artifact
         else:
             assert isinstance(payload, list), artifact
+
+
+def test_tpch_sf1_dual_mode_correctness_evidence_is_consistent():
+    benchmark_dir = PROJECT_ROOT / "docs" / "benchmarks"
+    matrix = json.loads(
+        (benchmark_dir / "2026-09-01-tpch-sf1-dual-mode-native-support.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    expected_queries = [1, 3, 4, 6, 10, 12, 14, 19]
+    assert matrix["scale_factor"] == 1
+    assert matrix["max_cpu_cores"] == 8
+    assert matrix["summary"]["canonical_query_count"] == 22
+    assert matrix["summary"]["passed_query_count"] == len(expected_queries)
+    assert matrix["summary"]["passed_query_ids"] == expected_queries
+    assert matrix["summary"]["duckdb_fallbacks"] == 0
+    assert matrix["performance_acceptance"]["status"] == "NOT_MEASURED"
+    for result in matrix["query_results"]:
+        assert result["tqex_gpu"] == "PASS"
+        assert result["tqex_hybrid"] == "PASS"
+        assert result["oracle_match"] is True
+        assert result["native_physical_children"] == 0
+        assert result["duckdb_fallbacks"] == 0
+    for query_id in (4, 12):
+        detail = json.loads(
+            (benchmark_dir / f"tpch-q{query_id}-sf1-native-support.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert detail["cuda_environment"]["status"] == "PASS"
+        assert detail["tqex_gpu"]["sf1"] == "PASS"
+        assert detail["tqex_hybrid"]["sf1"] == "PASS"

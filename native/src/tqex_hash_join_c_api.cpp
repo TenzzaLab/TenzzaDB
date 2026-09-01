@@ -5,6 +5,7 @@
 #include <ATen/Parallel.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -998,11 +999,19 @@ struct tqex_hash_join_state {
     std::vector<TqexPersistentColumnArena> build_keys;
     std::vector<TqexPersistentColumnArena> build_payloads;
     std::vector<TqexPersistentIndexRun> index_levels;
+    at::Tensor accumulated_build_matches;
+    at::Tensor matched_build_rows_cache;
     int64_t build_row_count = 0;
     int64_t build_capacity = 0;
     int64_t max_build_rows = 0;
+    int64_t max_resident_payload_bytes =
+        std::numeric_limits<int64_t>::max();
+    mutable std::atomic<int64_t> peak_resident_payload_bytes {0};
+    bool bounded_payload = false;
+    bool build_output_existence = false;
     bool payload_schema_initialized = false;
     bool build_finalized = false;
+    bool build_matches_finalized = false;
     bool mutation_in_progress = false;
     bool poisoned = false;
 };
@@ -1012,11 +1021,122 @@ namespace {
 constexpr int32_t kPersistentHashJoinMaxCpuThreads = 8;
 constexpr int64_t kPersistentHashJoinMinimumCapacity = 16;
 
+int64_t CheckedPayloadAdd(int64_t left, int64_t right) {
+    if (left < 0 || right < 0 ||
+        left > std::numeric_limits<int64_t>::max() - right) {
+        throw std::overflow_error(
+            "persistent hash join logical payload byte count overflow");
+    }
+    return left + right;
+}
+
+int64_t CheckedPayloadMultiply(int64_t count, int64_t width) {
+    if (count < 0 || width < 0 ||
+        (count != 0 && width > std::numeric_limits<int64_t>::max() / count)) {
+        throw std::overflow_error(
+            "persistent hash join logical payload byte count overflow");
+    }
+    return count * width;
+}
+
+int64_t TensorLogicalPayloadBytes(const at::Tensor &tensor) {
+    if (!tensor.defined()) {
+        return 0;
+    }
+    return CheckedPayloadMultiply(tensor.numel(), tensor.element_size());
+}
+
+int64_t PersistentStateLogicalPayloadBytes(
+    const tqex_hash_join_state *state) {
+    if (!state) {
+        return -1;
+    }
+    int64_t bytes = 0;
+    const auto add_arena = [&](const TqexPersistentColumnArena &arena) {
+        bytes = CheckedPayloadAdd(bytes,
+                                  TensorLogicalPayloadBytes(arena.values));
+        bytes = CheckedPayloadAdd(bytes,
+                                  TensorLogicalPayloadBytes(arena.validity));
+        bytes = CheckedPayloadAdd(bytes,
+                                  TensorLogicalPayloadBytes(arena.offsets));
+        bytes = CheckedPayloadAdd(bytes,
+                                  TensorLogicalPayloadBytes(arena.bytes));
+    };
+    for (const auto &arena : state->build_keys) {
+        add_arena(arena);
+    }
+    for (const auto &arena : state->build_payloads) {
+        add_arena(arena);
+    }
+    for (const auto &run : state->index_levels) {
+        bytes = CheckedPayloadAdd(bytes,
+                                  TensorLogicalPayloadBytes(run.hashes));
+        bytes = CheckedPayloadAdd(bytes,
+                                  TensorLogicalPayloadBytes(run.build_rows));
+        bytes = CheckedPayloadAdd(
+            bytes, TensorLogicalPayloadBytes(run.existence_hashes));
+        bytes = CheckedPayloadAdd(
+            bytes, TensorLogicalPayloadBytes(run.existence_rows));
+        bytes = CheckedPayloadAdd(
+            bytes,
+            TensorLogicalPayloadBytes(run.existence_group_starts));
+        bytes = CheckedPayloadAdd(
+            bytes,
+            TensorLogicalPayloadBytes(run.existence_group_lengths));
+    }
+    bytes = CheckedPayloadAdd(
+        bytes, TensorLogicalPayloadBytes(state->accumulated_build_matches));
+    bytes = CheckedPayloadAdd(
+        bytes, TensorLogicalPayloadBytes(state->matched_build_rows_cache));
+    return bytes;
+}
+
+void RecordPersistentPeakPayload(const tqex_hash_join_state *state,
+                                 int64_t requested_bytes) {
+    auto observed = state->peak_resident_payload_bytes.load(
+        std::memory_order_relaxed);
+    while (observed < requested_bytes &&
+           !state->peak_resident_payload_bytes.compare_exchange_weak(
+               observed, requested_bytes, std::memory_order_relaxed,
+               std::memory_order_relaxed)) {
+    }
+}
+
+void PreflightPersistentPayload(const tqex_hash_join_state *state,
+                                int64_t requested_bytes,
+                                const char *operation) {
+    if (!state || requested_bytes < 0) {
+        throw std::invalid_argument(
+            "persistent hash join payload preflight is invalid");
+    }
+    if (requested_bytes > state->max_resident_payload_bytes) {
+        throw std::length_error(
+            std::string("persistent hash join ") + operation +
+            " logical tensor payload requested=" +
+            std::to_string(requested_bytes) + " budget=" +
+            std::to_string(state->max_resident_payload_bytes));
+    }
+    RecordPersistentPeakPayload(state, requested_bytes);
+}
+
+void RecordPersistentCurrentPayload(const tqex_hash_join_state *state) {
+    const auto current = PersistentStateLogicalPayloadBytes(state);
+    PreflightPersistentPayload(state, current, "state");
+}
+
 struct PersistentProbeInput {
     std::vector<LoadedKey> keys;
     at::Tensor selection;
     at::Tensor valid_rows;
     at::Tensor row_hashes;
+};
+
+struct PersistentProbeBudget {
+    int64_t max_output_rows = std::numeric_limits<int64_t>::max();
+    int64_t max_output_payload_bytes = std::numeric_limits<int64_t>::max();
+    int64_t max_live_payload_bytes = std::numeric_limits<int64_t>::max();
+    int64_t candidate_rows = 0;
+    int64_t base_live_payload_bytes = 0;
 };
 
 struct PersistentMatches {
@@ -1025,6 +1145,44 @@ struct PersistentMatches {
     at::Tensor probe_has_match;
     at::Tensor build_has_match;
 };
+
+int64_t ResidentBatchLogicalPayloadBytes(const tqex_batch_state *batch) {
+    if (!batch) {
+        return 0;
+    }
+    int64_t bytes = TensorLogicalPayloadBytes(batch->selection);
+    for (const auto &column : batch->columns) {
+        bytes = CheckedPayloadAdd(bytes,
+                                  TensorLogicalPayloadBytes(column.values));
+        bytes = CheckedPayloadAdd(bytes,
+                                  TensorLogicalPayloadBytes(column.validity));
+        bytes = CheckedPayloadAdd(bytes,
+                                  TensorLogicalPayloadBytes(column.offsets));
+        bytes = CheckedPayloadAdd(bytes,
+                                  TensorLogicalPayloadBytes(column.bytes));
+        bytes = CheckedPayloadAdd(
+            bytes, TensorLogicalPayloadBytes(column.dictionary_codes));
+    }
+    return bytes;
+}
+
+void PreflightPersistentProbePayload(const tqex_hash_join_state *state,
+                                     PersistentProbeBudget *budget,
+                                     int64_t requested_bytes,
+                                     const char *operation) {
+    if (!budget) {
+        return;
+    }
+    if (requested_bytes < 0 ||
+        requested_bytes > budget->max_live_payload_bytes) {
+        throw std::length_error(
+            std::string("persistent hash join ") + operation +
+            " logical tensor payload requested=" +
+            std::to_string(requested_bytes) + " budget=" +
+            std::to_string(budget->max_live_payload_bytes));
+    }
+    RecordPersistentPeakPayload(state, requested_bytes);
+}
 
 int32_t PersistentConfiguredCpuThreadCap() {
     const auto configured = std::getenv("TQEX_MAX_CPU_THREADS");
@@ -1043,6 +1201,12 @@ int32_t PersistentConfiguredCpuThreadCap() {
 bool PersistentFailAfterAppendForTesting() {
     const auto configured =
         std::getenv("TQEX_TEST_HASH_JOIN_FAIL_AFTER_APPEND");
+    return configured && std::strcmp(configured, "1") == 0;
+}
+
+bool PersistentFailBeforeBuildMatchPublishForTesting() {
+    const auto configured =
+        std::getenv("TQEX_TEST_HASH_JOIN_FAIL_BEFORE_BUILD_MATCH_PUBLISH");
     return configured && std::strcmp(configured, "1") == 0;
 }
 
@@ -1092,6 +1256,34 @@ at::ScalarType PersistentAtenScalarType(int32_t scalar_type) {
     }
 }
 
+int64_t PersistentScalarWidth(int32_t scalar_type) {
+    switch (scalar_type) {
+    case TQEX_BATCH_SCALAR_INT32:
+    case TQEX_BATCH_SCALAR_FLOAT32:
+        return 4;
+    case TQEX_BATCH_SCALAR_INT64:
+    case TQEX_BATCH_SCALAR_FLOAT64:
+        return 8;
+    case TQEX_BATCH_SCALAR_BOOL:
+        return 1;
+    default:
+        throw std::invalid_argument(
+            "persistent fixed-width payload scalar type is unsupported");
+    }
+}
+
+int64_t PersistentArenaCapacityBytes(int32_t scalar_type,
+                                     int64_t row_capacity,
+                                     int64_t byte_capacity) {
+    if (scalar_type == TQEX_BATCH_SCALAR_STRING) {
+        auto bytes = CheckedPayloadMultiply(row_capacity, 9);
+        bytes = CheckedPayloadAdd(bytes, 8);
+        return CheckedPayloadAdd(bytes, byte_capacity);
+    }
+    return CheckedPayloadMultiply(
+        row_capacity, CheckedPayloadAdd(PersistentScalarWidth(scalar_type), 1));
+}
+
 int64_t GeometricCapacity(int64_t current, int64_t required, int64_t maximum) {
     if (current < 0 || required < 0 || maximum <= 0 || required > maximum) {
         throw std::overflow_error(
@@ -1115,6 +1307,106 @@ int64_t GeometricCapacity(int64_t current, int64_t required, int64_t maximum) {
             "persistent hash join arena capacity exceeds signed 64-bit range");
     }
     return capacity;
+}
+
+void PreflightPersistentBuildUpdate(
+    const tqex_hash_join_state *state,
+    const tqex_batch_state *build_batch,
+    const std::vector<const TqexBatchColumn *> &payload_columns,
+    int64_t append_count) {
+    if (!state->bounded_payload) {
+        return;
+    }
+    const auto valid_key_shape = !state->key_scalar_types.empty() &&
+                                 state->key_scalar_types.size() <= 8;
+    if (!valid_key_shape || payload_columns.size() > 8) {
+        throw std::invalid_argument(
+            "bounded persistent hash join requires 1..8 keys and 0..8 build payloads");
+    }
+    if (state->build_output_existence &&
+        (payload_columns.size() != 1 ||
+         payload_columns[0]->scalar_type != TQEX_BATCH_SCALAR_STRING)) {
+        throw std::invalid_argument(
+            "build-output persistent hash join requires one VARCHAR build payload");
+    }
+    if (!build_batch || append_count < 0 ||
+        append_count > build_batch->row_count) {
+        throw std::invalid_argument(
+            "bounded persistent hash join append count is invalid");
+    }
+    const auto required_rows = CheckedPayloadAdd(
+        state->build_row_count, append_count);
+    const auto future_capacity = GeometricCapacity(
+        state->build_capacity, required_rows, state->max_build_rows);
+    auto requested = PersistentStateLogicalPayloadBytes(state);
+    int64_t projected_row_bytes = 0;
+    for (const auto scalar_type : state->key_scalar_types) {
+        requested = CheckedPayloadAdd(
+            requested,
+            PersistentArenaCapacityBytes(scalar_type, future_capacity, 0));
+        projected_row_bytes = CheckedPayloadAdd(
+            projected_row_bytes,
+            CheckedPayloadAdd(PersistentScalarWidth(scalar_type), 17));
+    }
+    for (size_t index = 0; index < payload_columns.size(); ++index) {
+        const auto *column = payload_columns[index];
+        if (!column || !IsPersistentPayloadType(column->scalar_type)) {
+            throw std::invalid_argument(
+                "bounded persistent hash join build payload type is unsupported");
+        }
+        int64_t future_byte_capacity = 0;
+        if (column->scalar_type == TQEX_BATCH_SCALAR_STRING) {
+            int64_t current_byte_count = 0;
+            int64_t current_byte_capacity = 0;
+            if (state->payload_schema_initialized) {
+                current_byte_count = state->build_payloads[index].byte_count;
+                current_byte_capacity =
+                    state->build_payloads[index].byte_capacity;
+            }
+            const auto required_string_bytes = CheckedPayloadAdd(
+                current_byte_count, column->bytes.numel());
+            future_byte_capacity = GeometricCapacity(
+                current_byte_capacity, required_string_bytes,
+                std::numeric_limits<int64_t>::max());
+            projected_row_bytes = CheckedPayloadAdd(projected_row_bytes, 33);
+            requested = CheckedPayloadAdd(
+                requested,
+                CheckedPayloadMultiply(column->bytes.numel(), 40));
+        } else {
+            projected_row_bytes = CheckedPayloadAdd(
+                projected_row_bytes,
+                CheckedPayloadAdd(PersistentScalarWidth(column->scalar_type),
+                                  1));
+        }
+        requested = CheckedPayloadAdd(
+            requested,
+            PersistentArenaCapacityBytes(
+                column->scalar_type, future_capacity, future_byte_capacity));
+    }
+
+    // Conservative simultaneously-live upper bound: current state plus future
+    // typed arenas (covering growth overlap), projected selected columns,
+    // binary-carry index creation/merge/sort workspaces, and selection tensors.
+    // The 160 bytes per future indexed row cover all retained run tensors and
+    // their cat/order/exact-key temporaries. String gather expansion is charged
+    // separately at 40 bytes per input byte. Host containers and allocator
+    // metadata remain outside this logical ATen payload contract.
+    requested = CheckedPayloadAdd(
+        requested, CheckedPayloadMultiply(append_count, projected_row_bytes));
+    requested = CheckedPayloadAdd(
+        requested, CheckedPayloadMultiply(required_rows, 160));
+    requested = CheckedPayloadAdd(
+        requested,
+        CheckedPayloadMultiply(build_batch->row_count, 16));
+    requested = CheckedPayloadAdd(requested, 4096);
+    if (state->build_output_existence) {
+        // Reserve the exact persistent match bitmap and worst-case finalized
+        // INT64 row-id cache in this build-update preflight as well. Finalize
+        // repeats the check against the then-current exact state payload.
+        requested = CheckedPayloadAdd(
+            requested, CheckedPayloadMultiply(required_rows, 9));
+    }
+    PreflightPersistentPayload(state, requested, "build update");
 }
 
 TqexPersistentColumnArena CreatePersistentArena(
@@ -1581,6 +1873,15 @@ void PersistentBuildUpdate(
         }
     }
 
+    if (state->bounded_payload) {
+        auto selection_preflight = PersistentStateLogicalPayloadBytes(state);
+        selection_preflight = CheckedPayloadAdd(
+            selection_preflight,
+            CheckedPayloadMultiply(build_batch->row_count, 16));
+        PreflightPersistentPayload(state, selection_preflight,
+                                   "build selection");
+    }
+
     auto selected_rows = PersistentSelectedRows(build_batch);
     const auto append_count = selected_rows.numel();
     if (append_count > state->max_build_rows - state->build_row_count) {
@@ -1588,6 +1889,8 @@ void PersistentBuildUpdate(
             "persistent hash join maximum build row count exceeded");
     }
     const auto required_count = state->build_row_count + append_count;
+    PreflightPersistentBuildUpdate(state, build_batch, payload_columns,
+                                   append_count);
 
     std::vector<TqexBatchColumn> projected_keys;
     projected_keys.reserve(key_columns.size());
@@ -1645,6 +1948,7 @@ void PersistentBuildUpdate(
         state, hashes.index_select(0, valid_positions),
         valid_positions + old_count);
     InsertPersistentIndexRun(state, std::move(run));
+    RecordPersistentCurrentPayload(state);
     state->mutation_in_progress = false;
 }
 
@@ -1739,7 +2043,7 @@ at::Tensor ExactPersistentCandidateMask(
 
 PersistentMatches MatchPersistentProbePairs(
     const tqex_hash_join_state *state, const PersistentProbeInput &probe,
-    int64_t probe_row_count) {
+    int64_t probe_row_count, PersistentProbeBudget *budget) {
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(state->device);
     const auto bool_options =
@@ -1758,6 +2062,21 @@ PersistentMatches MatchPersistentProbePairs(
         auto lower = at::searchsorted(run.hashes, query_hashes);
         auto upper = at::searchsorted(run.hashes, query_hashes, false, true);
         auto lengths = upper - lower;
+        if (budget) {
+            // This scalar control D2H happens before repeat_interleave so an
+            // adversarial multiplicity cannot allocate its candidate vectors.
+            // No key, row-id, or payload tensor is copied to the host.
+            const auto candidate_count =
+                lengths.sum().item<int64_t>();
+            budget->candidate_rows = CheckedPayloadAdd(
+                budget->candidate_rows, candidate_count);
+            auto requested = budget->base_live_payload_bytes;
+            requested = CheckedPayloadAdd(
+                requested,
+                CheckedPayloadMultiply(budget->candidate_rows, 192));
+            PreflightPersistentProbePayload(
+                state, budget, requested, "probe candidate expansion");
+        }
         auto candidate_probe_rows =
             at::repeat_interleave(probe.valid_rows, lengths);
         const auto candidate_count = candidate_probe_rows.numel();
@@ -1938,13 +2257,17 @@ PersistentMatches MatchPersistentProbeExistence(
 
 PersistentMatches MatchPersistentProbe(
     const tqex_hash_join_state *state, const PersistentProbeInput &probe,
-    int64_t probe_row_count) {
+    int64_t probe_row_count, PersistentProbeBudget *budget) {
+    if (budget && state->join_kind != TQEX_HASH_JOIN_KIND_INNER) {
+        throw std::invalid_argument(
+            "bounded persistent probe first slice supports INNER only");
+    }
     if (state->join_kind == TQEX_HASH_JOIN_KIND_SEMI ||
         state->join_kind == TQEX_HASH_JOIN_KIND_ANTI) {
         return MatchPersistentProbeExistence(
             state, probe, probe_row_count);
     }
-    return MatchPersistentProbePairs(state, probe, probe_row_count);
+    return MatchPersistentProbePairs(state, probe, probe_row_count, budget);
 }
 
 std::pair<at::Tensor, at::Tensor> SelectPersistentJoinOutputRows(
@@ -1991,6 +2314,85 @@ TqexBatchColumn MakePersistentRowIdColumn(at::Tensor values,
     column.values = std::move(values);
     column.validity = std::move(validity);
     return column;
+}
+
+int64_t SelectedPersistentStringBytes(const at::Tensor &offsets,
+                                      const at::Tensor &rows) {
+    if (rows.numel() == 0) {
+        return 0;
+    }
+    auto starts = offsets.index_select(0, rows);
+    auto lengths = offsets.index_select(0, rows + 1) - starts;
+    return lengths.sum().item<int64_t>();
+}
+
+struct PersistentProbeOutputPayloadEstimate {
+    int64_t payload_bytes = 0;
+    int64_t string_bytes = 0;
+    int64_t string_columns = 0;
+    int64_t fixed_columns = 0;
+};
+
+PersistentProbeOutputPayloadEstimate PersistentProbeOutputPayloadBytes(
+    const tqex_hash_join_state *state, const tqex_batch_state *probe_batch,
+    const int32_t *probe_payload_slots, int64_t probe_payload_count,
+    int32_t include_row_ids, const at::Tensor &output_probe_rows,
+    const at::Tensor &output_build_rows) {
+    const auto row_count = output_probe_rows.numel();
+    PersistentProbeOutputPayloadEstimate estimate;
+    auto &bytes = estimate.payload_bytes;
+    bytes = row_count; // NativeBatch selection.
+    if (include_row_ids != 0) {
+        bytes = CheckedPayloadAdd(
+            bytes, CheckedPayloadMultiply(row_count, 18));
+        estimate.fixed_columns = CheckedPayloadAdd(
+            estimate.fixed_columns, 2);
+    }
+    for (int64_t index = 0; index < probe_payload_count; ++index) {
+        const auto &column = RequirePersistentColumn(
+            probe_batch, probe_payload_slots[index],
+            "bounded persistent probe payload");
+        if (column.scalar_type == TQEX_BATCH_SCALAR_STRING) {
+            estimate.string_columns++;
+            bytes = CheckedPayloadAdd(
+                bytes, CheckedPayloadMultiply(row_count, 9));
+            bytes = CheckedPayloadAdd(bytes, 8);
+            const auto selected_bytes = SelectedPersistentStringBytes(
+                column.offsets, output_probe_rows);
+            estimate.string_bytes = CheckedPayloadAdd(
+                estimate.string_bytes, selected_bytes);
+            bytes = CheckedPayloadAdd(bytes, selected_bytes);
+        } else {
+            estimate.fixed_columns++;
+            bytes = CheckedPayloadAdd(
+                bytes, CheckedPayloadMultiply(
+                           row_count,
+                           PersistentScalarWidth(column.scalar_type) + 1));
+        }
+    }
+    if (state->join_kind == TQEX_HASH_JOIN_KIND_INNER ||
+        state->join_kind == TQEX_HASH_JOIN_KIND_LEFT) {
+        for (const auto &arena : state->build_payloads) {
+            if (arena.scalar_type == TQEX_BATCH_SCALAR_STRING) {
+                estimate.string_columns++;
+                bytes = CheckedPayloadAdd(
+                    bytes, CheckedPayloadMultiply(row_count, 9));
+                bytes = CheckedPayloadAdd(bytes, 8);
+                const auto selected_bytes = SelectedPersistentStringBytes(
+                    arena.offsets, output_build_rows);
+                estimate.string_bytes = CheckedPayloadAdd(
+                    estimate.string_bytes, selected_bytes);
+                bytes = CheckedPayloadAdd(bytes, selected_bytes);
+            } else {
+                estimate.fixed_columns++;
+                bytes = CheckedPayloadAdd(
+                    bytes, CheckedPayloadMultiply(
+                               row_count,
+                               PersistentScalarWidth(arena.scalar_type) + 1));
+            }
+        }
+    }
+    return estimate;
 }
 
 std::unique_ptr<tqex_batch_state> BuildPersistentProbeOutput(
@@ -2084,11 +2486,114 @@ std::unique_ptr<tqex_batch_state> ProbePersistentJoin(
     const int32_t *probe_key_slots, int64_t probe_key_count,
     const int32_t *probe_payload_slots, int64_t probe_payload_count,
     int32_t include_row_ids, int32_t probe_row_id_slot,
-    tqex_hash_join_result *result) {
+    tqex_hash_join_result *result, PersistentProbeBudget *budget) {
+    if (state && state->build_output_existence) {
+        throw std::invalid_argument(
+            "build-output persistent states require accumulate/finalize/window APIs");
+    }
+    if (budget) {
+        if (probe_payload_count < 0 || probe_payload_count > 8 ||
+            (probe_payload_count > 0 && !probe_payload_slots) ||
+            state->build_payloads.size() > 8) {
+            throw std::invalid_argument(
+                "bounded persistent probe requires 0..8 payloads per side");
+        }
+        for (int64_t index = 0; index < probe_payload_count; ++index) {
+            const auto &column = RequirePersistentColumn(
+                probe_batch, probe_payload_slots[index],
+                "bounded persistent probe payload");
+            if (!IsPersistentPayloadType(column.scalar_type)) {
+                throw std::invalid_argument(
+                    "bounded persistent probe payload type is unsupported");
+            }
+            ValidatePersistentColumn(
+                column, column.scalar_type, probe_batch->row_count,
+                state->device, "bounded persistent probe payload");
+        }
+        auto requested = PersistentStateLogicalPayloadBytes(state);
+        requested = CheckedPayloadAdd(
+            requested, ResidentBatchLogicalPayloadBytes(probe_batch));
+        requested = CheckedPayloadAdd(
+            requested,
+            CheckedPayloadMultiply(
+                probe_batch->row_count,
+                CheckedPayloadAdd(
+                    80,
+                    CheckedPayloadMultiply(
+                        static_cast<int64_t>(state->key_scalar_types.size()),
+                        16))));
+        requested = CheckedPayloadAdd(
+            requested,
+            CheckedPayloadMultiply(state->build_row_count, 9));
+        budget->base_live_payload_bytes = requested;
+        PreflightPersistentProbePayload(
+            state, budget, requested, "probe input");
+    }
     auto probe = LoadPersistentProbeInput(
         state, probe_batch, probe_key_slots, probe_key_count);
-    auto matches = MatchPersistentProbe(state, probe, probe_batch->row_count);
+    auto matches = MatchPersistentProbe(
+        state, probe, probe_batch->row_count, budget);
     auto output_rows = SelectPersistentJoinOutputRows(state, probe, matches);
+
+    if (budget) {
+        const auto output_count = output_rows.first.numel();
+        if (output_count > budget->max_output_rows) {
+            throw std::length_error(
+                "persistent hash join output rows requested=" +
+                std::to_string(output_count) + " budget=" +
+                std::to_string(budget->max_output_rows));
+        }
+        auto gather_preflight = budget->base_live_payload_bytes;
+        gather_preflight = CheckedPayloadAdd(
+            gather_preflight,
+            CheckedPayloadMultiply(
+                output_count,
+                CheckedPayloadAdd(
+                    80,
+                    CheckedPayloadMultiply(
+                        probe_payload_count +
+                            static_cast<int64_t>(state->build_payloads.size()),
+                        24))));
+        gather_preflight = CheckedPayloadAdd(
+            gather_preflight,
+            CheckedPayloadMultiply(budget->candidate_rows, 192));
+        PreflightPersistentProbePayload(
+            state, budget, gather_preflight,
+            "probe VARCHAR byte preflight");
+        const auto output_payload = PersistentProbeOutputPayloadBytes(
+            state, probe_batch, probe_payload_slots, probe_payload_count,
+            include_row_ids, output_rows.first, output_rows.second);
+        if (output_payload.payload_bytes >
+            budget->max_output_payload_bytes) {
+            throw std::length_error(
+                "persistent hash join output payload requested=" +
+                std::to_string(output_payload.payload_bytes) + " budget=" +
+                std::to_string(budget->max_output_payload_bytes));
+        }
+        auto requested = budget->base_live_payload_bytes;
+        requested = CheckedPayloadAdd(
+            requested,
+            CheckedPayloadMultiply(budget->candidate_rows, 192));
+        requested = CheckedPayloadAdd(
+            requested, output_payload.payload_bytes);
+        requested = CheckedPayloadAdd(
+            requested,
+            CheckedPayloadMultiply(output_payload.string_bytes, 40));
+        const auto per_string_row_tensors = CheckedPayloadAdd(
+            CheckedPayloadMultiply(output_count, 40), 8);
+        requested = CheckedPayloadAdd(
+            requested,
+            CheckedPayloadMultiply(
+                per_string_row_tensors,
+                output_payload.string_columns));
+        requested = CheckedPayloadAdd(
+            requested,
+            CheckedPayloadMultiply(
+                CheckedPayloadMultiply(output_count, 16),
+                output_payload.fixed_columns));
+        PreflightPersistentProbePayload(
+            state, budget, requested, "probe projection");
+    }
 
     const auto matched_build_count =
         matches.build_has_match.nonzero().numel();
@@ -2175,6 +2680,7 @@ extern "C" int32_t tqex_hash_join_state_create(
             created->build_keys.push_back(CreatePersistentArena(
                 scalar_type, initial_build_capacity, device));
         }
+        RecordPersistentCurrentPayload(created.get());
         *state = created.release();
         return 0;
     } catch (const std::exception &exception) {
@@ -2183,6 +2689,148 @@ extern "C" int32_t tqex_hash_join_state_create(
     } catch (...) {
         CopyError(error, error_capacity,
                   "unknown persistent hash join creation error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_hash_join_state_create_bounded(
+    const int32_t *key_scalar_types, int64_t key_count, int32_t join_kind,
+    int32_t probe_is_left, int64_t initial_build_capacity,
+    int64_t max_build_rows, int64_t max_resident_payload_bytes,
+    int32_t device_index, tqex_hash_join_state **state, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (state) {
+        *state = nullptr;
+    }
+    try {
+        if (!state || !key_scalar_types || key_count < 1 || key_count > 8 ||
+            ToJoinKind(join_kind) != TQEX_HASH_JOIN_KIND_INNER) {
+            throw std::invalid_argument(
+                "bounded persistent hash join requires INNER and 1..8 keys");
+        }
+        if (max_resident_payload_bytes <= 0) {
+            throw std::invalid_argument(
+                "bounded persistent hash join payload budget must be positive");
+        }
+        int64_t initial_payload = 0;
+        for (int64_t index = 0; index < key_count; ++index) {
+            const auto scalar_type = key_scalar_types[index];
+            if (!IsPersistentKeyType(scalar_type)) {
+                throw std::invalid_argument(
+                    "bounded persistent hash join keys must be INT32 or INT64");
+            }
+            initial_payload = CheckedPayloadAdd(
+                initial_payload,
+                PersistentArenaCapacityBytes(
+                    scalar_type, initial_build_capacity, 0));
+        }
+        if (initial_payload > max_resident_payload_bytes) {
+            throw std::length_error(
+                "bounded persistent hash join creation logical tensor payload requested=" +
+                std::to_string(initial_payload) + " budget=" +
+                std::to_string(max_resident_payload_bytes));
+        }
+        const auto status = tqex_hash_join_state_create(
+            key_scalar_types, key_count, join_kind, probe_is_left,
+            initial_build_capacity, max_build_rows, device_index, state,
+            error, error_capacity);
+        if (status != 0) {
+            return status;
+        }
+        (*state)->max_resident_payload_bytes = max_resident_payload_bytes;
+        (*state)->bounded_payload = true;
+        RecordPersistentCurrentPayload(*state);
+        return 0;
+    } catch (const std::exception &exception) {
+        if (state && *state) {
+            delete *state;
+            *state = nullptr;
+        }
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        if (state && *state) {
+            delete *state;
+            *state = nullptr;
+        }
+        CopyError(error, error_capacity,
+                  "unknown bounded persistent hash join creation error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_hash_join_state_create_build_output_bounded(
+    const int32_t *key_scalar_types, int64_t key_count, int32_t join_kind,
+    int32_t probe_is_left, int64_t initial_build_capacity,
+    int64_t max_build_rows, int64_t max_resident_payload_bytes,
+    int32_t device_index, tqex_hash_join_state **state, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (state) {
+        *state = nullptr;
+    }
+    try {
+        if (!state || !key_scalar_types || key_count < 1 || key_count > 8 ||
+            ToJoinKind(join_kind) != TQEX_HASH_JOIN_KIND_SEMI ||
+            probe_is_left != 0) {
+            throw std::invalid_argument(
+                "build-output persistent hash join requires SEMI, probe_is_left=0, and 1..8 keys");
+        }
+        if (max_resident_payload_bytes <= 0) {
+            throw std::invalid_argument(
+                "build-output persistent hash join payload budget must be positive");
+        }
+        int64_t initial_payload = 0;
+        for (int64_t index = 0; index < key_count; ++index) {
+            const auto scalar_type = key_scalar_types[index];
+            if (!IsPersistentKeyType(scalar_type)) {
+                throw std::invalid_argument(
+                    "build-output persistent hash join keys must be INT32 or INT64");
+            }
+            const auto width =
+                scalar_type == TQEX_HASH_JOIN_SCALAR_INT32 ? 4 : 8;
+            initial_payload = CheckedPayloadAdd(
+                initial_payload,
+                CheckedPayloadMultiply(initial_build_capacity, width + 1));
+        }
+        if (initial_payload > max_resident_payload_bytes) {
+            throw std::length_error(
+                "build-output persistent hash join creation logical tensor payload requested=" +
+                std::to_string(initial_payload) + " budget=" +
+                std::to_string(max_resident_payload_bytes));
+        }
+
+        // Reuse the v6 arena construction path with INNER only while the state
+        // is private, then publish the additive SEMI/build-output phase mode.
+        const auto status = tqex_hash_join_state_create(
+            key_scalar_types, key_count, TQEX_HASH_JOIN_KIND_INNER, 0,
+            initial_build_capacity, max_build_rows, device_index, state,
+            error, error_capacity);
+        if (status != 0) {
+            return status;
+        }
+        (*state)->join_kind = TQEX_HASH_JOIN_KIND_SEMI;
+        (*state)->probe_is_left = 0;
+        (*state)->max_resident_payload_bytes = max_resident_payload_bytes;
+        (*state)->bounded_payload = true;
+        (*state)->build_output_existence = true;
+        RecordPersistentCurrentPayload(*state);
+        return 0;
+    } catch (const std::exception &exception) {
+        if (state && *state) {
+            delete *state;
+            *state = nullptr;
+        }
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        if (state && *state) {
+            delete *state;
+            *state = nullptr;
+        }
+        CopyError(error, error_capacity,
+                  "unknown build-output persistent hash join creation error");
         return 1;
     }
 }
@@ -2232,6 +2880,23 @@ extern "C" int32_t tqex_hash_join_state_finalize_build(
             throw std::invalid_argument(
                 "persistent hash join finalize requires at least one build schema update");
         }
+        if (state->build_finalized) {
+            return 0;
+        }
+        at::Tensor build_matches;
+        if (state->build_output_existence) {
+            auto requested = PersistentStateLogicalPayloadBytes(state);
+            requested = CheckedPayloadAdd(requested, state->build_row_count);
+            PreflightPersistentPayload(
+                state, requested, "build-match bitmap finalize");
+            build_matches = at::zeros(
+                {state->build_row_count},
+                at::TensorOptions().dtype(at::kBool).device(state->device));
+        }
+        if (state->build_output_existence) {
+            state->accumulated_build_matches = std::move(build_matches);
+            RecordPersistentCurrentPayload(state);
+        }
         state->build_finalized = true;
         return 0;
     } catch (const std::exception &exception) {
@@ -2270,7 +2935,7 @@ extern "C" int32_t tqex_hash_join_state_probe_batch_project(
         auto output = ProbePersistentJoin(
             state, probe_batch, probe_key_slots, probe_key_count,
             probe_payload_slots, probe_payload_count, include_row_ids,
-            probe_row_id_slot, result);
+            probe_row_id_slot, result, nullptr);
         *result_batch = output.release();
         return 0;
     } catch (const std::exception &exception) {
@@ -2289,6 +2954,327 @@ extern "C" int32_t tqex_hash_join_state_probe_batch_project(
             CopyError(result->error, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY,
                       "unknown persistent hash join probe error");
         }
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_hash_join_state_probe_batch_project_bounded(
+    const tqex_hash_join_state *state, const tqex_batch_state *probe_batch,
+    const int32_t *probe_key_slots, int64_t probe_key_count,
+    const int32_t *probe_payload_slots, int64_t probe_payload_count,
+    int32_t include_row_ids, int32_t probe_row_id_slot,
+    int64_t max_output_rows, int64_t max_output_payload_bytes,
+    int64_t max_live_payload_bytes, tqex_batch_state **result_batch,
+    tqex_hash_join_result *result, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (result) {
+        ResetResult(result);
+    }
+    if (result_batch) {
+        *result_batch = nullptr;
+    }
+    try {
+        if (!state || !state->bounded_payload || !probe_batch || !result ||
+            !result_batch ||
+            max_output_rows < 0 || max_output_payload_bytes < 0 ||
+            max_live_payload_bytes <= 0) {
+            throw std::invalid_argument(
+                "bounded persistent probe state, batch, outputs, and budgets are invalid");
+        }
+        PersistentProbeBudget budget;
+        budget.max_output_rows = max_output_rows;
+        budget.max_output_payload_bytes = max_output_payload_bytes;
+        budget.max_live_payload_bytes = max_live_payload_bytes;
+        auto output = ProbePersistentJoin(
+            state, probe_batch, probe_key_slots, probe_key_count,
+            probe_payload_slots, probe_payload_count, include_row_ids,
+            probe_row_id_slot, result, &budget);
+        *result_batch = output.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        if (result) {
+            result->status = 1;
+            CopyError(result->error, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY,
+                      ExceptionMessage(exception));
+        }
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown bounded persistent hash join probe error");
+        if (result) {
+            result->status = 1;
+            CopyError(result->error, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY,
+                      "unknown bounded persistent hash join probe error");
+        }
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_hash_join_state_accumulate_build_matches(
+    tqex_hash_join_state *state, const tqex_batch_state *probe_batch,
+    const int32_t *probe_key_slots, int64_t probe_key_count,
+    int64_t max_probe_rows, int64_t max_live_payload_bytes,
+    tqex_hash_join_result *result, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (result) {
+        ResetResult(result);
+    }
+    try {
+        if (!state || !probe_batch || !result ||
+            !state->build_output_existence ||
+            state->join_kind != TQEX_HASH_JOIN_KIND_SEMI ||
+            state->probe_is_left != 0) {
+            throw std::invalid_argument(
+                "build-output match accumulation requires a SEMI build-output state, probe batch, and result");
+        }
+        EnsurePersistentCpuThreadCap();
+        if (!state->build_finalized ||
+            !state->accumulated_build_matches.defined()) {
+            throw std::invalid_argument(
+                "build-output match accumulation requires a finalized build");
+        }
+        if (state->build_matches_finalized) {
+            throw std::invalid_argument(
+                "build-output matches have already been finalized");
+        }
+        if (max_probe_rows < 0 || max_live_payload_bytes <= 0) {
+            throw std::invalid_argument(
+                "build-output probe row/live budgets are invalid");
+        }
+        if (probe_batch->row_count > max_probe_rows) {
+            throw std::length_error(
+                "build-output probe rows requested=" +
+                std::to_string(probe_batch->row_count) + " budget=" +
+                std::to_string(max_probe_rows));
+        }
+
+        PersistentProbeBudget budget;
+        budget.max_live_payload_bytes = max_live_payload_bytes;
+        auto requested = PersistentStateLogicalPayloadBytes(state);
+        requested = CheckedPayloadAdd(
+            requested, ResidentBatchLogicalPayloadBytes(probe_batch));
+        const auto per_probe = CheckedPayloadAdd(
+            96,
+            CheckedPayloadMultiply(
+                static_cast<int64_t>(state->key_scalar_types.size()), 16));
+        requested = CheckedPayloadAdd(
+            requested,
+            CheckedPayloadMultiply(probe_batch->row_count, per_probe));
+        requested = CheckedPayloadAdd(
+            requested,
+            CheckedPayloadMultiply(state->build_row_count, 64));
+        // MatchPersistentProbeExistence bounds collision work to 4096 probe
+        // rows by 64 small candidates or 256 large-collision build rows.
+        requested = CheckedPayloadAdd(requested, 16 * 1024 * 1024);
+        budget.base_live_payload_bytes = requested;
+        PreflightPersistentProbePayload(
+            state, &budget, requested, "build-output probe accumulation");
+
+        auto probe = LoadPersistentProbeInput(
+            state, probe_batch, probe_key_slots, probe_key_count);
+        auto matches = MatchPersistentProbeExistence(
+            state, probe, probe_batch->row_count);
+        auto accumulated =
+            state->accumulated_build_matches | matches.build_has_match;
+
+        if (PersistentFailBeforeBuildMatchPublishForTesting()) {
+            throw std::runtime_error(
+                "injected failure before build-match bitmap publish");
+        }
+
+        // Publish a fully prepared independent tensor by move replacement.
+        // No fallible in-place copy can leave a partially updated bitmap.
+        state->accumulated_build_matches = std::move(accumulated);
+        result->join_kind = TQEX_HASH_JOIN_KIND_SEMI;
+        result->output_count = 0;
+        result->matched_build_count = 0;
+        result->unmatched_build_count = 0;
+        result->marker_count = state->build_row_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        if (result) {
+            result->status = 1;
+            CopyError(result->error, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY,
+                      ExceptionMessage(exception));
+        }
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown build-output match accumulation error");
+        if (result) {
+            result->status = 1;
+            CopyError(result->error, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY,
+                      "unknown build-output match accumulation error");
+        }
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_hash_join_state_finalize_build_matches(
+    tqex_hash_join_state *state, tqex_hash_join_result *result,
+    char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (result) {
+        ResetResult(result);
+    }
+    try {
+        if (!state || !result || !state->build_output_existence ||
+            state->join_kind != TQEX_HASH_JOIN_KIND_SEMI ||
+            state->probe_is_left != 0) {
+            throw std::invalid_argument(
+                "build-output match finalize requires a SEMI build-output state and result");
+        }
+        EnsurePersistentCpuThreadCap();
+        if (!state->build_finalized ||
+            !state->accumulated_build_matches.defined()) {
+            throw std::invalid_argument(
+                "build-output match finalize requires a finalized build");
+        }
+        if (!state->build_matches_finalized) {
+            auto requested = PersistentStateLogicalPayloadBytes(state);
+            requested = CheckedPayloadAdd(
+                requested,
+                CheckedPayloadMultiply(state->build_row_count, 8));
+            PreflightPersistentPayload(
+                state, requested, "matched build-row cache finalize");
+            auto matched_rows =
+                state->accumulated_build_matches.nonzero().reshape({-1});
+            state->matched_build_rows_cache = std::move(matched_rows);
+            RecordPersistentCurrentPayload(state);
+            state->build_matches_finalized = true;
+        }
+        const auto matched_count = state->matched_build_rows_cache.numel();
+        result->join_kind = TQEX_HASH_JOIN_KIND_SEMI;
+        result->output_count = matched_count;
+        result->matched_build_count = matched_count;
+        result->unmatched_build_count =
+            state->build_row_count - matched_count;
+        result->marker_count = state->build_row_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        if (result) {
+            result->status = 1;
+            CopyError(result->error, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY,
+                      ExceptionMessage(exception));
+        }
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown build-output match finalize error");
+        if (result) {
+            result->status = 1;
+            CopyError(result->error, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY,
+                      "unknown build-output match finalize error");
+        }
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_hash_join_state_project_matched_build_window(
+    const tqex_hash_join_state *state, int64_t window_offset,
+    int64_t max_output_rows, int64_t max_output_payload_bytes,
+    int64_t max_live_payload_bytes, tqex_batch_state **result_batch,
+    int64_t *matched_build_total, int64_t *window_row_count,
+    int64_t *next_window_offset, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (result_batch) {
+        *result_batch = nullptr;
+    }
+    if (matched_build_total) {
+        *matched_build_total = 0;
+    }
+    if (window_row_count) {
+        *window_row_count = 0;
+    }
+    if (next_window_offset) {
+        *next_window_offset = 0;
+    }
+    try {
+        if (!state || !result_batch || !matched_build_total ||
+            !window_row_count || !next_window_offset ||
+            !state->build_output_existence ||
+            !state->build_matches_finalized ||
+            !state->matched_build_rows_cache.defined()) {
+            throw std::invalid_argument(
+                "matched build window requires a finalized build-output state and outputs");
+        }
+        EnsurePersistentCpuThreadCap();
+        if (state->build_payloads.size() != 1 ||
+            state->build_payloads[0].scalar_type !=
+                TQEX_BATCH_SCALAR_STRING) {
+            throw std::invalid_argument(
+                "matched build window requires one persisted VARCHAR payload");
+        }
+        if (window_offset < 0 || max_output_rows < 0 ||
+            max_output_payload_bytes < 0 || max_live_payload_bytes <= 0) {
+            throw std::invalid_argument(
+                "matched build window offset or budgets are invalid");
+        }
+        const auto total = state->matched_build_rows_cache.numel();
+        if (window_offset > total) {
+            throw std::out_of_range(
+                "matched build window offset exceeds the total");
+        }
+        const auto count =
+            std::min(max_output_rows, total - window_offset);
+
+        PersistentProbeBudget budget;
+        budget.max_live_payload_bytes = max_live_payload_bytes;
+        auto metadata_live = PersistentStateLogicalPayloadBytes(state);
+        metadata_live = CheckedPayloadAdd(
+            metadata_live, CheckedPayloadMultiply(count, 64));
+        budget.base_live_payload_bytes = metadata_live;
+        PreflightPersistentProbePayload(
+            state, &budget, metadata_live, "matched build window metadata");
+
+        auto rows = state->matched_build_rows_cache.narrow(
+            0, window_offset, count);
+        const auto &payload = state->build_payloads[0];
+        const auto string_bytes =
+            SelectedPersistentStringBytes(payload.offsets, rows);
+        auto output_payload_bytes = CheckedPayloadAdd(
+            CheckedPayloadMultiply(count, 10), 8);
+        output_payload_bytes = CheckedPayloadAdd(
+            output_payload_bytes, string_bytes);
+        if (output_payload_bytes > max_output_payload_bytes) {
+            throw std::length_error(
+                "matched build window output payload requested=" +
+                std::to_string(output_payload_bytes) + " budget=" +
+                std::to_string(max_output_payload_bytes));
+        }
+        auto projection_live = metadata_live;
+        projection_live = CheckedPayloadAdd(
+            projection_live, output_payload_bytes);
+        projection_live = CheckedPayloadAdd(
+            projection_live,
+            CheckedPayloadMultiply(string_bytes, 40));
+        projection_live = CheckedPayloadAdd(
+            projection_live, CheckedPayloadMultiply(count, 40));
+        PreflightPersistentProbePayload(
+            state, &budget, projection_live,
+            "matched build window projection");
+
+        auto output = CreateResidentBatch(count, state->device);
+        auto row_validity = at::ones(
+            {count},
+            at::TensorOptions().dtype(at::kBool).device(state->device));
+        output->columns.push_back(ProjectPersistentArena(
+            payload, rows, row_validity, state->device));
+
+        *matched_build_total = total;
+        *window_row_count = count;
+        *next_window_offset = window_offset + count;
+        *result_batch = output.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown matched build window projection error");
         return 1;
     }
 }
@@ -2313,6 +3299,22 @@ extern "C" int64_t tqex_hash_join_state_index_run_count(
         count += run.row_count > 0 ? 1 : 0;
     }
     return count;
+}
+
+extern "C" int64_t tqex_hash_join_state_current_payload_bytes(
+    const tqex_hash_join_state *state) {
+    try {
+        return PersistentStateLogicalPayloadBytes(state);
+    } catch (...) {
+        return -1;
+    }
+}
+
+extern "C" int64_t tqex_hash_join_state_peak_payload_bytes(
+    const tqex_hash_join_state *state) {
+    return state ? state->peak_resident_payload_bytes.load(
+                       std::memory_order_relaxed)
+                 : -1;
 }
 
 extern "C" void tqex_hash_join_state_destroy(tqex_hash_join_state *state) {

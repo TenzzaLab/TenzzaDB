@@ -115,6 +115,38 @@ int32_t StringTransformOutputScalarType(int32_t kind) {
 
 } // namespace
 
+NativeSelectedVarcharByteBudget::NativeSelectedVarcharByteBudget(
+    int64_t byte_limit_p)
+    : byte_limit(byte_limit_p), remaining_bytes(byte_limit_p) {
+    if (byte_limit_p < 0 || byte_limit_p > MAX_BYTES) {
+        throw InvalidInputException(
+            "TQEX selected VARCHAR output byte budget must be between 0 and 64 MiB");
+    }
+}
+
+void NativeSelectedVarcharByteBudget::PreflightAndReserve(
+    int64_t byte_count, const string &payload_name) {
+    if (byte_count < 0) {
+        throw ExecutorException(
+            "TQEX selected VARCHAR output byte budget received a negative payload size for " +
+            payload_name);
+    }
+    if (byte_count > remaining_bytes) {
+        throw ExecutorException(
+            "TQEX selected VARCHAR output exceeds the shared 64 MiB byte budget while exporting " +
+            payload_name);
+    }
+    remaining_bytes -= byte_count;
+}
+
+int64_t NativeSelectedVarcharByteBudget::RemainingBytes() const {
+    return remaining_bytes;
+}
+
+int64_t NativeSelectedVarcharByteBudget::ReservedBytes() const {
+    return byte_limit - remaining_bytes;
+}
+
 NativeFilterProgram::NativeFilterProgram(void (*destroy_p)(tqex_filter_state *),
                                          tqex_filter_state *state_p)
     : destroy(destroy_p), state(state_p) {
@@ -296,6 +328,34 @@ NativeStringDistinctProgram::~NativeStringDistinctProgram() {
     }
 }
 
+NativePersistentHashJoinProgram::NativePersistentHashJoinProgram(
+    void (*destroy_p)(tqex_hash_join_state *), tqex_hash_join_state *state_p,
+    vector<int32_t> key_scalar_types_p, int32_t join_kind_p,
+    bool probe_is_left_p, bool include_row_ids_p, int32_t device_index_p)
+    : destroy(destroy_p), state(state_p),
+      key_scalar_types(std::move(key_scalar_types_p)), join_kind(join_kind_p),
+      probe_is_left(probe_is_left_p), include_row_ids(include_row_ids_p),
+      device_index(device_index_p) {
+}
+
+NativePersistentHashJoinProgram::~NativePersistentHashJoinProgram() {
+    if (destroy && state) {
+        destroy(state);
+    }
+}
+
+int32_t NativePersistentHashJoinProgram::JoinKind() const {
+    return join_kind;
+}
+
+bool NativePersistentHashJoinProgram::ProbeIsLeft() const {
+    return probe_is_left;
+}
+
+bool NativePersistentHashJoinProgram::IncludeRowIds() const {
+    return include_row_ids;
+}
+
 NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction create_p,
                                                UpdateFunction update_p,
                                                UpdateBatchFunction update_batch_p,
@@ -310,6 +370,8 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                BatchDeviceIndexFunction batch_device_index_p,
                                                BatchExportSelectionFunction batch_export_selection_p,
                                                BatchResetSelectionFunction batch_reset_selection_p,
+                                               BatchIntersectSelectionBoolSlotFunction
+                                                   batch_intersect_selection_bool_slot_p,
                                                GroupedCreateFunction grouped_create_p,
                                                GroupedCreateBoundedFunction grouped_create_bounded_p,
                                                GroupedReserveFunction grouped_reserve_p,
@@ -322,6 +384,10 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                GroupedSelectTopNFunction grouped_select_topn_p,
                                                GroupedSelectFilteredTopNFunction
                                                    grouped_select_filtered_topn_p,
+                                               GroupedEstimateOrderedTopNWorkspaceFunction
+                                                   grouped_estimate_ordered_topn_workspace_p,
+                                               GroupedSelectOrderedTopNFunction
+                                                   grouped_select_ordered_topn_p,
                                                GroupedFinalizeSelectedFunction
                                                    grouped_finalize_selected_p,
                                                GroupedDestroyFunction grouped_destroy_p,
@@ -338,11 +404,17 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                GroupKeyVersionFunction group_key_version_p,
                                                GroupKeyAvailableFunction group_key_available_p,
                                                GroupKeyCreateFunction group_key_create_p,
+                                               GroupKeyCreateBoundedFunction
+                                                   group_key_create_bounded_p,
                                                GroupKeyEncodeBatchFunction group_key_encode_batch_p,
                                                GroupKeyActiveGroupCountFunction
                                                    group_key_active_group_count_p,
                                                GroupKeyNullGroupIdFunction
                                                    group_key_null_group_id_p,
+                                               GroupKeyPayloadBytesFunction
+                                                   group_key_current_payload_bytes_p,
+                                               GroupKeyPayloadBytesFunction
+                                                   group_key_peak_payload_bytes_p,
                                                GroupKeySelectTopNFunction
                                                    group_key_select_topn_p,
                                                GroupKeyExportDenseKeysFunction
@@ -356,10 +428,18 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                    composite_group_key_available_p,
                                                CompositeGroupKeyCreateFunction
                                                    composite_group_key_create_p,
+                                               CompositeGroupKeyCreateBoundedFunction
+                                                   composite_group_key_create_bounded_p,
                                                CompositeGroupKeyEncodeBatchFunction
                                                    composite_group_key_encode_batch_p,
                                                CompositeGroupKeyActiveGroupCountFunction
                                                    composite_group_key_active_group_count_p,
+                                               CompositeGroupKeyCountFunction
+                                                   composite_group_key_current_string_bytes_p,
+                                               CompositeGroupKeyCountFunction
+                                                   composite_group_key_current_payload_bytes_p,
+                                               CompositeGroupKeyCountFunction
+                                                   composite_group_key_peak_payload_bytes_p,
                                                CompositeGroupKeyExportDenseComponentFunction
                                                    composite_group_key_export_dense_component_p,
                                                CompositeGroupKeyExportDenseStringComponentFunction
@@ -413,6 +493,37 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                HashJoinVersionFunction hash_join_version_p,
                                                HashJoinAvailableFunction hash_join_available_p,
                                                HashJoinExecuteBatchProjectFunction hash_join_execute_batch_project_p,
+                                               HashJoinStateCreateFunction hash_join_state_create_p,
+                                               HashJoinStateCreateBoundedFunction
+                                                   hash_join_state_create_bounded_p,
+                                               HashJoinStateCreateBuildOutputBoundedFunction
+                                                   hash_join_state_create_build_output_bounded_p,
+                                               HashJoinStateBuildUpdateBatchFunction
+                                                   hash_join_state_build_update_batch_p,
+                                               HashJoinStateFinalizeBuildFunction
+                                                   hash_join_state_finalize_build_p,
+                                               HashJoinStateProbeBatchProjectFunction
+                                                   hash_join_state_probe_batch_project_p,
+                                               HashJoinStateProbeBatchProjectBoundedFunction
+                                                   hash_join_state_probe_batch_project_bounded_p,
+                                               HashJoinStateAccumulateBuildMatchesFunction
+                                                   hash_join_state_accumulate_build_matches_p,
+                                               HashJoinStateFinalizeBuildMatchesFunction
+                                                   hash_join_state_finalize_build_matches_p,
+                                               HashJoinStateProjectMatchedBuildWindowFunction
+                                                   hash_join_state_project_matched_build_window_p,
+                                               HashJoinStateCountFunction
+                                                   hash_join_state_build_row_count_p,
+                                               HashJoinStateCountFunction
+                                                   hash_join_state_allocated_build_capacity_p,
+                                               HashJoinStateCountFunction
+                                                   hash_join_state_index_run_count_p,
+                                               HashJoinStateCountFunction
+                                                   hash_join_state_current_payload_bytes_p,
+                                               HashJoinStateCountFunction
+                                                   hash_join_state_peak_payload_bytes_p,
+                                               HashJoinStateDestroyFunction
+                                                   hash_join_state_destroy_p,
                                                SortRowIndicesFunction sort_row_indices_p,
                                                SortRowIndicesBatchFunction sort_row_indices_batch_p,
                                                int32_t device_index_p, string path_p)
@@ -423,6 +534,7 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       batch_column_count(batch_column_count_p), batch_device_index(batch_device_index_p),
       batch_export_selection(batch_export_selection_p),
       batch_reset_selection(batch_reset_selection_p),
+      batch_intersect_selection_bool_slot(batch_intersect_selection_bool_slot_p),
       grouped_create(grouped_create_p),
       grouped_create_bounded(grouped_create_bounded_p),
       grouped_reserve(grouped_reserve_p),
@@ -433,6 +545,9 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       grouped_update_batch(grouped_update_batch_p), grouped_finalize(grouped_finalize_p),
       grouped_select_topn(grouped_select_topn_p),
       grouped_select_filtered_topn(grouped_select_filtered_topn_p),
+      grouped_estimate_ordered_topn_workspace(
+          grouped_estimate_ordered_topn_workspace_p),
+      grouped_select_ordered_topn(grouped_select_ordered_topn_p),
       grouped_finalize_selected(grouped_finalize_selected_p),
       grouped_destroy(grouped_destroy_p),
       grouped_string_min_create(grouped_string_min_create_p),
@@ -441,9 +556,13 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       grouped_string_min_finalize_selected(grouped_string_min_finalize_selected_p),
       grouped_string_min_destroy(grouped_string_min_destroy_p),
       group_key_version(group_key_version_p), group_key_available(group_key_available_p),
-      group_key_create(group_key_create_p), group_key_encode_batch(group_key_encode_batch_p),
+      group_key_create(group_key_create_p),
+      group_key_create_bounded(group_key_create_bounded_p),
+      group_key_encode_batch(group_key_encode_batch_p),
       group_key_active_group_count(group_key_active_group_count_p),
       group_key_null_group_id(group_key_null_group_id_p),
+      group_key_current_payload_bytes(group_key_current_payload_bytes_p),
+      group_key_peak_payload_bytes(group_key_peak_payload_bytes_p),
       group_key_select_topn(group_key_select_topn_p),
       group_key_export_dense_keys(group_key_export_dense_keys_p),
       group_key_export_dense_strings(group_key_export_dense_strings_p),
@@ -451,8 +570,15 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       composite_group_key_version(composite_group_key_version_p),
       composite_group_key_available(composite_group_key_available_p),
       composite_group_key_create(composite_group_key_create_p),
+      composite_group_key_create_bounded(composite_group_key_create_bounded_p),
       composite_group_key_encode_batch(composite_group_key_encode_batch_p),
       composite_group_key_active_group_count(composite_group_key_active_group_count_p),
+      composite_group_key_current_string_bytes(
+          composite_group_key_current_string_bytes_p),
+      composite_group_key_current_payload_bytes(
+          composite_group_key_current_payload_bytes_p),
+      composite_group_key_peak_payload_bytes(
+          composite_group_key_peak_payload_bytes_p),
       composite_group_key_export_dense_component(composite_group_key_export_dense_component_p),
       composite_group_key_export_dense_string_component(
           composite_group_key_export_dense_string_component_p),
@@ -489,6 +615,29 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       string_case_destroy(string_case_destroy_p),
       hash_join_version(hash_join_version_p), hash_join_available(hash_join_available_p),
       hash_join_execute_batch_project(hash_join_execute_batch_project_p),
+      hash_join_state_create(hash_join_state_create_p),
+      hash_join_state_create_bounded(hash_join_state_create_bounded_p),
+      hash_join_state_create_build_output_bounded(
+          hash_join_state_create_build_output_bounded_p),
+      hash_join_state_build_update_batch(hash_join_state_build_update_batch_p),
+      hash_join_state_finalize_build(hash_join_state_finalize_build_p),
+      hash_join_state_probe_batch_project(hash_join_state_probe_batch_project_p),
+      hash_join_state_probe_batch_project_bounded(
+          hash_join_state_probe_batch_project_bounded_p),
+      hash_join_state_accumulate_build_matches(
+          hash_join_state_accumulate_build_matches_p),
+      hash_join_state_finalize_build_matches(
+          hash_join_state_finalize_build_matches_p),
+      hash_join_state_project_matched_build_window(
+          hash_join_state_project_matched_build_window_p),
+      hash_join_state_build_row_count(hash_join_state_build_row_count_p),
+      hash_join_state_allocated_build_capacity(hash_join_state_allocated_build_capacity_p),
+      hash_join_state_index_run_count(hash_join_state_index_run_count_p),
+      hash_join_state_current_payload_bytes(
+          hash_join_state_current_payload_bytes_p),
+      hash_join_state_peak_payload_bytes(
+          hash_join_state_peak_payload_bytes_p),
+      hash_join_state_destroy(hash_join_state_destroy_p),
       sort_row_indices(sort_row_indices_p),
       sort_row_indices_batch(sort_row_indices_batch_p),
       device_index(device_index_p), path(std::move(path_p)) {
@@ -505,10 +654,12 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(int32_t device_i
     NativeAggregateBackendRequirements requirements;
     requirements.standard_aggregate = true;
     requirements.grouped_aggregate = true;
+    requirements.grouped_ordered_topn = true;
     requirements.grouped_string_min = true;
     requirements.group_key = true;
     requirements.string_group_key = true;
     requirements.composite_group_key = true;
+    requirements.bounded_composite_group_key = true;
     requirements.linear_aggregate = true;
     requirements.decimal_product_sum = true;
     requirements.decimal_affine_product_sum = true;
@@ -520,6 +671,8 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(int32_t device_i
     requirements.string_case = true;
     requirements.string_transform = true;
     requirements.hash_join_batch_project = true;
+    requirements.persistent_hash_join = true;
+    requirements.persistent_hash_join_build_output = true;
     requirements.sort = true;
     requirements.batch_selection_export = true;
     return Open(device_index, requirements, error);
@@ -564,27 +717,105 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
         const bool string_derived_features =
             requirements.string_transform || requirements.string_case;
         const bool string_batch_features = string_features || string_derived_features;
+        const bool any_hash_join = requirements.hash_join_batch_project ||
+                                   requirements.persistent_hash_join ||
+                                   requirements.persistent_hash_join_build_output;
+        const bool persistent_hash_join_features =
+            requirements.persistent_hash_join ||
+            requirements.persistent_hash_join_build_output;
+        const bool bounded_group_key = persistent_hash_join_features &&
+                                       requirements.group_key;
+        const bool any_composite_group_key =
+            requirements.composite_group_key ||
+            requirements.bounded_composite_group_key;
         auto batch_add_string_column = LoadSymbol<BatchAddStringColumnFunction>(
             handle, "tqex_batch_add_string_column");
         auto batch_row_count = LoadOptionalSymbol<BatchRowCountFunction>(
-            handle, requirements.sort || requirements.batch_selection_export,
+            handle, requirements.sort || requirements.batch_selection_export ||
+                        persistent_hash_join_features,
             "tqex_batch_row_count");
         auto batch_column_count = LoadOptionalSymbol<BatchColumnCountFunction>(
-            handle, string_derived_features, "tqex_batch_column_count");
-        auto batch_device_index = LoadOptionalSymbol<BatchDeviceIndexFunction>(
-            handle, string_derived_features, "tqex_batch_device_index");
+            handle, string_derived_features || persistent_hash_join_features,
+            "tqex_batch_column_count");
+        auto batch_device_index = LoadSymbol<BatchDeviceIndexFunction>(
+            handle, "tqex_batch_device_index");
         auto batch_export_selection = LoadOptionalSymbol<BatchExportSelectionFunction>(
             handle, requirements.batch_selection_export, "tqex_batch_export_selection");
         auto batch_reset_selection =
             LoadSymbol<BatchResetSelectionFunction>(handle, "tqex_batch_reset_selection");
+        auto batch_intersect_selection_bool_slot =
+            LoadSymbol<BatchIntersectSelectionBoolSlotFunction>(
+                handle, "tqex_batch_intersect_selection_bool_slot");
         auto hash_join_version = LoadOptionalSymbol<HashJoinVersionFunction>(
-            handle, requirements.hash_join_batch_project, "tqex_hash_join_c_api_version");
+            handle, any_hash_join, "tqex_hash_join_c_api_version");
         auto hash_join_available = LoadOptionalSymbol<HashJoinAvailableFunction>(
-            handle, requirements.hash_join_batch_project, "tqex_hash_join_backend_available");
+            handle, any_hash_join, "tqex_hash_join_backend_available");
         auto hash_join_execute_batch_project =
             LoadOptionalSymbol<HashJoinExecuteBatchProjectFunction>(
                 handle, requirements.hash_join_batch_project,
                 "tqex_hash_join_execute_batch_project");
+        auto hash_join_state_create = LoadOptionalSymbol<HashJoinStateCreateFunction>(
+            handle, persistent_hash_join_features,
+            "tqex_hash_join_state_create");
+        auto hash_join_state_create_bounded =
+            LoadOptionalSymbol<HashJoinStateCreateBoundedFunction>(
+                handle, requirements.persistent_hash_join,
+                "tqex_hash_join_state_create_bounded");
+        auto hash_join_state_create_build_output_bounded =
+            LoadOptionalSymbol<HashJoinStateCreateBuildOutputBoundedFunction>(
+                handle, requirements.persistent_hash_join_build_output,
+                "tqex_hash_join_state_create_build_output_bounded");
+        auto hash_join_state_build_update_batch =
+            LoadOptionalSymbol<HashJoinStateBuildUpdateBatchFunction>(
+                handle, persistent_hash_join_features,
+                "tqex_hash_join_state_build_update_batch");
+        auto hash_join_state_finalize_build =
+            LoadOptionalSymbol<HashJoinStateFinalizeBuildFunction>(
+                handle, persistent_hash_join_features,
+                "tqex_hash_join_state_finalize_build");
+        auto hash_join_state_probe_batch_project =
+            LoadOptionalSymbol<HashJoinStateProbeBatchProjectFunction>(
+                handle, requirements.persistent_hash_join,
+                "tqex_hash_join_state_probe_batch_project");
+        auto hash_join_state_probe_batch_project_bounded =
+            LoadOptionalSymbol<HashJoinStateProbeBatchProjectBoundedFunction>(
+                handle, requirements.persistent_hash_join,
+                "tqex_hash_join_state_probe_batch_project_bounded");
+        auto hash_join_state_accumulate_build_matches =
+            LoadOptionalSymbol<HashJoinStateAccumulateBuildMatchesFunction>(
+                handle, requirements.persistent_hash_join_build_output,
+                "tqex_hash_join_state_accumulate_build_matches");
+        auto hash_join_state_finalize_build_matches =
+            LoadOptionalSymbol<HashJoinStateFinalizeBuildMatchesFunction>(
+                handle, requirements.persistent_hash_join_build_output,
+                "tqex_hash_join_state_finalize_build_matches");
+        auto hash_join_state_project_matched_build_window =
+            LoadOptionalSymbol<HashJoinStateProjectMatchedBuildWindowFunction>(
+                handle, requirements.persistent_hash_join_build_output,
+                "tqex_hash_join_state_project_matched_build_window");
+        auto hash_join_state_build_row_count =
+            LoadOptionalSymbol<HashJoinStateCountFunction>(
+                handle, persistent_hash_join_features,
+                "tqex_hash_join_state_build_row_count");
+        auto hash_join_state_allocated_build_capacity =
+            LoadOptionalSymbol<HashJoinStateCountFunction>(
+                handle, persistent_hash_join_features,
+                "tqex_hash_join_state_allocated_build_capacity");
+        auto hash_join_state_index_run_count =
+            LoadOptionalSymbol<HashJoinStateCountFunction>(
+                handle, persistent_hash_join_features,
+                "tqex_hash_join_state_index_run_count");
+        auto hash_join_state_current_payload_bytes =
+            LoadOptionalSymbol<HashJoinStateCountFunction>(
+                handle, persistent_hash_join_features,
+                "tqex_hash_join_state_current_payload_bytes");
+        auto hash_join_state_peak_payload_bytes =
+            LoadOptionalSymbol<HashJoinStateCountFunction>(
+                handle, persistent_hash_join_features,
+                "tqex_hash_join_state_peak_payload_bytes");
+        auto hash_join_state_destroy = LoadOptionalSymbol<HashJoinStateDestroyFunction>(
+            handle, persistent_hash_join_features,
+            "tqex_hash_join_state_destroy");
         auto grouped_version = LoadOptionalSymbol<GroupedVersionFunction>(
             handle, requirements.grouped_aggregate, "tqex_grouped_aggregate_c_api_version");
         auto grouped_available = LoadOptionalSymbol<GroupedAvailableFunction>(
@@ -619,6 +850,14 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             LoadOptionalSymbol<GroupedSelectFilteredTopNFunction>(
                 handle, requirements.grouped_aggregate,
                 "tqex_grouped_aggregate_state_select_filtered_topn_group_ids");
+        auto grouped_estimate_ordered_topn_workspace =
+            LoadOptionalSymbol<GroupedEstimateOrderedTopNWorkspaceFunction>(
+                handle, requirements.grouped_ordered_topn,
+                "tqex_grouped_aggregate_state_estimate_ordered_topn_workspace");
+        auto grouped_select_ordered_topn =
+            LoadOptionalSymbol<GroupedSelectOrderedTopNFunction>(
+                handle, requirements.grouped_ordered_topn,
+                "tqex_grouped_aggregate_state_select_ordered_topn_group_ids");
         auto grouped_finalize_selected =
             LoadOptionalSymbol<GroupedFinalizeSelectedFunction>(
                 handle, requirements.grouped_aggregate,
@@ -659,6 +898,10 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             handle, requirements.group_key, "tqex_group_key_backend_available");
         auto group_key_create = LoadOptionalSymbol<GroupKeyCreateFunction>(
             handle, requirements.group_key, "tqex_group_key_state_create");
+        auto group_key_create_bounded =
+            LoadOptionalSymbol<GroupKeyCreateBoundedFunction>(
+                handle, bounded_group_key,
+                "tqex_group_key_state_create_bounded");
         auto group_key_encode_batch = LoadOptionalSymbol<GroupKeyEncodeBatchFunction>(
             handle, requirements.group_key, "tqex_group_key_state_encode_batch");
         auto group_key_active_group_count =
@@ -666,6 +909,14 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
                 handle, requirements.group_key, "tqex_group_key_active_group_count");
         auto group_key_null_group_id = LoadOptionalSymbol<GroupKeyNullGroupIdFunction>(
             handle, requirements.group_key, "tqex_group_key_null_group_id");
+        auto group_key_current_payload_bytes =
+            LoadOptionalSymbol<GroupKeyPayloadBytesFunction>(
+                handle, bounded_group_key,
+                "tqex_group_key_state_current_payload_bytes");
+        auto group_key_peak_payload_bytes =
+            LoadOptionalSymbol<GroupKeyPayloadBytesFunction>(
+                handle, bounded_group_key,
+                "tqex_group_key_state_peak_payload_bytes");
         auto group_key_select_topn = LoadOptionalSymbol<GroupKeySelectTopNFunction>(
             handle, requirements.group_key,
             "tqex_group_key_state_select_topn_dense_ids");
@@ -679,35 +930,51 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             handle, requirements.group_key, "tqex_group_key_state_destroy");
         auto composite_group_key_version =
             LoadOptionalSymbol<CompositeGroupKeyVersionFunction>(
-                handle, requirements.composite_group_key,
+                handle, any_composite_group_key,
                 "tqex_composite_group_key_c_api_version");
         auto composite_group_key_available =
             LoadOptionalSymbol<CompositeGroupKeyAvailableFunction>(
-                handle, requirements.composite_group_key,
+                handle, any_composite_group_key,
                 "tqex_composite_group_key_backend_available");
         auto composite_group_key_create =
             LoadOptionalSymbol<CompositeGroupKeyCreateFunction>(
                 handle, requirements.composite_group_key,
                 "tqex_composite_group_key_state_create");
+        auto composite_group_key_create_bounded =
+            LoadOptionalSymbol<CompositeGroupKeyCreateBoundedFunction>(
+                handle, requirements.bounded_composite_group_key,
+                "tqex_composite_group_key_state_create_bounded");
         auto composite_group_key_encode_batch =
             LoadOptionalSymbol<CompositeGroupKeyEncodeBatchFunction>(
-                handle, requirements.composite_group_key,
+                handle, any_composite_group_key,
                 "tqex_composite_group_key_state_encode_batch");
         auto composite_group_key_active_group_count =
             LoadOptionalSymbol<CompositeGroupKeyActiveGroupCountFunction>(
-                handle, requirements.composite_group_key,
+                handle, any_composite_group_key,
                 "tqex_composite_group_key_active_group_count");
+        auto composite_group_key_current_string_bytes =
+            LoadOptionalSymbol<CompositeGroupKeyCountFunction>(
+                handle, requirements.bounded_composite_group_key,
+                "tqex_composite_group_key_current_string_bytes");
+        auto composite_group_key_current_payload_bytes =
+            LoadOptionalSymbol<CompositeGroupKeyCountFunction>(
+                handle, requirements.bounded_composite_group_key,
+                "tqex_composite_group_key_current_live_payload_bytes");
+        auto composite_group_key_peak_payload_bytes =
+            LoadOptionalSymbol<CompositeGroupKeyCountFunction>(
+                handle, requirements.bounded_composite_group_key,
+                "tqex_composite_group_key_peak_live_payload_bytes");
         auto composite_group_key_export_dense_component =
             LoadOptionalSymbol<CompositeGroupKeyExportDenseComponentFunction>(
-                handle, requirements.composite_group_key,
+                handle, any_composite_group_key,
                 "tqex_composite_group_key_state_export_dense_component");
         auto composite_group_key_export_dense_string_component =
             LoadOptionalSymbol<CompositeGroupKeyExportDenseStringComponentFunction>(
-                handle, requirements.composite_group_key,
+                handle, any_composite_group_key,
                 "tqex_composite_group_key_state_export_dense_string_component");
         auto composite_group_key_destroy =
             LoadOptionalSymbol<CompositeGroupKeyDestroyFunction>(
-                handle, requirements.composite_group_key,
+                handle, any_composite_group_key,
                 "tqex_composite_group_key_state_destroy");
         auto linear_version = LoadOptionalSymbol<LinearVersionFunction>(
             handle, requirements.linear_aggregate, "tqex_linear_aggregate_c_api_version");
@@ -857,11 +1124,16 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
         };
 
         if (!batch_version || !batch_create || !batch_add_column || !batch_destroy ||
-            !batch_reset_selection) {
+            !batch_device_index || !batch_reset_selection ||
+            !batch_intersect_selection_bool_slot) {
             missing_required("aggregate/batch");
         }
         if (candidate_ok && string_batch_features && !batch_add_string_column) {
             missing_required("string batch columns");
+        }
+        if (candidate_ok && persistent_hash_join_features &&
+            (!batch_row_count || !batch_column_count || !batch_device_index)) {
+            missing_required("persistent hash join batch metadata");
         }
         if (candidate_ok && requirements.standard_aggregate &&
             (!version || !available || !create || !update || !update_batch || !finalize ||
@@ -894,6 +1166,11 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
              !grouped_select_filtered_topn ||
              !grouped_finalize_selected || !grouped_destroy)) {
             missing_required("grouped aggregate");
+        }
+        if (candidate_ok && requirements.grouped_ordered_topn &&
+            (!grouped_estimate_ordered_topn_workspace ||
+             !grouped_select_ordered_topn)) {
+            missing_required("grouped ordered Top-N");
         }
         if (candidate_ok && requirements.grouped_aggregate &&
             grouped_version() != TQEX_GROUPED_AGGREGATE_C_API_VERSION) {
@@ -940,6 +1217,12 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
              !group_key_destroy)) {
             missing_required("group key");
         }
+        if (candidate_ok && bounded_group_key &&
+            (!group_key_create_bounded ||
+             !group_key_current_payload_bytes ||
+             !group_key_peak_payload_bytes)) {
+            missing_required("bounded group key");
+        }
         if (candidate_ok && requirements.group_key &&
             group_key_version() != TQEX_GROUP_KEY_C_API_VERSION) {
             reject("unsupported TQEX group key C API version " +
@@ -952,9 +1235,9 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
                 reject(group_key_health_error.data());
             }
         }
-        if (candidate_ok && requirements.composite_group_key &&
+        if (candidate_ok && any_composite_group_key &&
             (!composite_group_key_version || !composite_group_key_available ||
-             !composite_group_key_create || !composite_group_key_encode_batch ||
+             !composite_group_key_encode_batch ||
              !composite_group_key_active_group_count ||
              !composite_group_key_export_dense_component ||
              !composite_group_key_export_dense_string_component ||
@@ -962,11 +1245,30 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             missing_required("composite group key");
         }
         if (candidate_ok && requirements.composite_group_key &&
-            composite_group_key_version() != TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION) {
+            !composite_group_key_create) {
+            missing_required("unbounded composite group key");
+        }
+        if (candidate_ok && requirements.bounded_composite_group_key &&
+            (!composite_group_key_create_bounded ||
+             !composite_group_key_current_string_bytes ||
+             !composite_group_key_current_payload_bytes ||
+             !composite_group_key_peak_payload_bytes)) {
+            missing_required("bounded composite group key");
+        }
+        if (candidate_ok && requirements.bounded_composite_group_key &&
+            composite_group_key_version() !=
+                TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION) {
             reject("unsupported TQEX composite group key C API version " +
                    std::to_string(composite_group_key_version()));
         }
-        if (candidate_ok && requirements.composite_group_key) {
+        if (candidate_ok && requirements.composite_group_key &&
+            (composite_group_key_version() < 2u ||
+             composite_group_key_version() >
+                 TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION)) {
+            reject("unsupported TQEX composite group key C API version " +
+                   std::to_string(composite_group_key_version()));
+        }
+        if (candidate_ok && any_composite_group_key) {
             std::array<char, TQEX_COMPOSITE_GROUP_KEY_C_API_ERROR_CAPACITY>
                 composite_group_key_health_error {};
             if (!composite_group_key_available(
@@ -1029,16 +1331,49 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             reject("unsupported TQEX expression C API version " +
                    std::to_string(expression_version()));
         }
-        if (candidate_ok && requirements.hash_join_batch_project &&
-            (!hash_join_version || !hash_join_available || !hash_join_execute_batch_project)) {
-            missing_required("hash join batch project");
+        if (candidate_ok && any_hash_join &&
+            (!hash_join_version || !hash_join_available)) {
+            missing_required("hash join");
         }
         if (candidate_ok && requirements.hash_join_batch_project &&
+            !hash_join_execute_batch_project) {
+            missing_required("hash join batch project");
+        }
+        if (candidate_ok && persistent_hash_join_features &&
+            (!hash_join_state_create || !hash_join_state_build_update_batch ||
+             !hash_join_state_finalize_build ||
+             !hash_join_state_build_row_count ||
+             !hash_join_state_allocated_build_capacity ||
+             !hash_join_state_index_run_count ||
+             !hash_join_state_current_payload_bytes ||
+             !hash_join_state_peak_payload_bytes || !hash_join_state_destroy)) {
+            missing_required("persistent hash join");
+        }
+        if (candidate_ok && requirements.persistent_hash_join &&
+            (!hash_join_state_create_bounded ||
+             !hash_join_state_probe_batch_project ||
+             !hash_join_state_probe_batch_project_bounded)) {
+            missing_required("persistent probe-output hash join");
+        }
+        if (candidate_ok && requirements.persistent_hash_join_build_output &&
+            (!hash_join_state_create_build_output_bounded ||
+             !hash_join_state_accumulate_build_matches ||
+             !hash_join_state_finalize_build_matches ||
+             !hash_join_state_project_matched_build_window)) {
+            missing_required("persistent build-output hash join");
+        }
+        if (candidate_ok && requirements.persistent_hash_join_build_output &&
             hash_join_version() != TQEX_HASH_JOIN_C_API_VERSION) {
             reject("unsupported TQEX hash join C API version " +
                    std::to_string(hash_join_version()));
         }
-        if (candidate_ok && requirements.hash_join_batch_project) {
+        if (candidate_ok && any_hash_join &&
+            (hash_join_version() < 6u ||
+             hash_join_version() > TQEX_HASH_JOIN_C_API_VERSION)) {
+            reject("unsupported TQEX hash join C API version " +
+                   std::to_string(hash_join_version()));
+        }
+        if (candidate_ok && any_hash_join) {
             std::array<char, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY> hash_join_health_error {};
             if (!hash_join_available(device_index, hash_join_health_error.data(),
                                      hash_join_health_error.size())) {
@@ -1149,23 +1484,33 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             handle, create, update, update_batch, finalize, destroy, batch_create,
             batch_add_column, batch_add_string_column, batch_destroy, batch_row_count,
             batch_column_count, batch_device_index,
-            batch_export_selection, batch_reset_selection, grouped_create,
+            batch_export_selection, batch_reset_selection,
+            batch_intersect_selection_bool_slot, grouped_create,
             grouped_create_bounded, grouped_reserve, grouped_active_group_count,
             grouped_allocated_group_capacity, grouped_max_group_count, grouped_update,
             grouped_update_batch, grouped_finalize, grouped_select_topn,
             grouped_select_filtered_topn,
+            grouped_estimate_ordered_topn_workspace,
+            grouped_select_ordered_topn,
             grouped_finalize_selected, grouped_destroy,
             grouped_string_min_create, grouped_string_min_reserve,
             grouped_string_min_update_batch,
             grouped_string_min_finalize_selected,
             grouped_string_min_destroy, group_key_version,
-            group_key_available, group_key_create, group_key_encode_batch,
-            group_key_active_group_count, group_key_null_group_id, group_key_select_topn,
+            group_key_available, group_key_create,
+            group_key_create_bounded, group_key_encode_batch,
+            group_key_active_group_count, group_key_null_group_id,
+            group_key_current_payload_bytes,
+            group_key_peak_payload_bytes, group_key_select_topn,
             group_key_export_dense_keys,
             group_key_export_dense_strings, group_key_destroy,
             composite_group_key_version, composite_group_key_available,
-            composite_group_key_create, composite_group_key_encode_batch,
+            composite_group_key_create, composite_group_key_create_bounded,
+            composite_group_key_encode_batch,
             composite_group_key_active_group_count,
+            composite_group_key_current_string_bytes,
+            composite_group_key_current_payload_bytes,
+            composite_group_key_peak_payload_bytes,
             composite_group_key_export_dense_component,
             composite_group_key_export_dense_string_component,
             composite_group_key_destroy,
@@ -1184,8 +1529,21 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             string_case_create, string_case_evaluate_batch,
             string_case_destroy,
             hash_join_version, hash_join_available,
-            hash_join_execute_batch_project, sort_row_indices, sort_row_indices_batch, device_index,
-            candidate));
+            hash_join_execute_batch_project, hash_join_state_create,
+            hash_join_state_create_bounded,
+            hash_join_state_create_build_output_bounded,
+            hash_join_state_build_update_batch, hash_join_state_finalize_build,
+            hash_join_state_probe_batch_project,
+            hash_join_state_probe_batch_project_bounded,
+            hash_join_state_accumulate_build_matches,
+            hash_join_state_finalize_build_matches,
+            hash_join_state_project_matched_build_window,
+            hash_join_state_build_row_count,
+            hash_join_state_allocated_build_capacity,
+            hash_join_state_index_run_count,
+            hash_join_state_current_payload_bytes,
+            hash_join_state_peak_payload_bytes, hash_join_state_destroy,
+            sort_row_indices, sort_row_indices_batch, device_index, candidate));
     }
     return nullptr;
 }
@@ -1252,6 +1610,33 @@ shared_ptr<NativeGroupKeyProgram> NativeAggregateBackend::CreateGroupKey(int32_t
     return shared_ptr<NativeGroupKeyProgram>(new NativeGroupKeyProgram(group_key_destroy_fn, state));
 }
 
+shared_ptr<NativeGroupKeyProgram>
+NativeAggregateBackend::CreateGroupKeyBounded(
+    int32_t scalar_type, int64_t max_groups, int64_t max_string_bytes,
+    int64_t max_live_payload_bytes) const {
+    auto create_fn = RequireFeature(
+        group_key_create_bounded, "bounded group key", "creation");
+    auto destroy_fn = RequireFeature(
+        group_key_destroy, "bounded group key", "destruction");
+    tqex_group_key_state *state = nullptr;
+    std::array<char, TQEX_GROUP_KEY_C_API_ERROR_CAPACITY> error {};
+    if (create_fn(scalar_type, device_index, max_groups, max_string_bytes,
+                  max_live_payload_bytes, &state, error.data(),
+                  error.size()) != 0 ||
+        !state) {
+        if (state) {
+            destroy_fn(state);
+        }
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown bounded group key creation failure";
+        throw ExecutorException(
+            "TQEX bounded group key creation failed: " + detail);
+    }
+    return shared_ptr<NativeGroupKeyProgram>(
+        new NativeGroupKeyProgram(destroy_fn, state));
+}
+
 int32_t NativeAggregateBackend::EncodeGroupKeyBatch(const NativeGroupKeyProgram &program,
                                                     tqex_batch_state *batch,
                                                     int32_t key_slot) const {
@@ -1277,6 +1662,32 @@ int64_t NativeAggregateBackend::NullGroupId(const NativeGroupKeyProgram &program
     auto group_key_null_group_id_fn =
         RequireFeature(group_key_null_group_id, "group key", "null group id");
     return group_key_null_group_id_fn(program.state);
+}
+
+int64_t NativeAggregateBackend::GroupKeyCurrentPayloadBytes(
+    const NativeGroupKeyProgram &program) const {
+    auto count_fn = RequireFeature(
+        group_key_current_payload_bytes, "bounded group key",
+        "current logical payload bytes");
+    const auto count = count_fn(program.state);
+    if (count < 0) {
+        throw ExecutorException(
+            "TQEX bounded group key returned invalid current payload bytes");
+    }
+    return count;
+}
+
+int64_t NativeAggregateBackend::GroupKeyPeakPayloadBytes(
+    const NativeGroupKeyProgram &program) const {
+    auto count_fn = RequireFeature(
+        group_key_peak_payload_bytes, "bounded group key",
+        "peak logical payload bytes");
+    const auto count = count_fn(program.state);
+    if (count < 0) {
+        throw ExecutorException(
+            "TQEX bounded group key returned invalid peak payload bytes");
+    }
+    return count;
 }
 
 vector<int64_t> NativeAggregateBackend::SelectGroupKeyTopN(
@@ -1543,6 +1954,50 @@ shared_ptr<NativeCompositeGroupKeyProgram> NativeAggregateBackend::CreateComposi
         new NativeCompositeGroupKeyProgram(destroy_fn, state, scalar_types));
 }
 
+shared_ptr<NativeCompositeGroupKeyProgram>
+NativeAggregateBackend::CreateCompositeGroupKeyBounded(
+    const vector<int32_t> &scalar_types, int64_t max_groups,
+    int64_t max_string_bytes, int64_t max_live_payload_bytes) const {
+    auto create_fn = RequireFeature(
+        composite_group_key_create_bounded, "bounded composite group key",
+        "creation");
+    auto destroy_fn = RequireFeature(
+        composite_group_key_destroy, "bounded composite group key",
+        "destruction");
+    if (scalar_types.empty() ||
+        scalar_types.size() > TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS ||
+        max_groups < 0 || max_string_bytes < 0 ||
+        max_live_payload_bytes < 0) {
+        throw ExecutorException(
+            "TQEX bounded composite group key creation contract is invalid");
+    }
+    for (auto scalar_type : scalar_types) {
+        if (scalar_type != TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT32 &&
+            scalar_type != TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT64 &&
+            scalar_type != TQEX_COMPOSITE_GROUP_KEY_SCALAR_STRING) {
+            throw ExecutorException(
+                "TQEX bounded composite group key creation has an unsupported component type");
+        }
+    }
+    tqex_composite_group_key_state *state = nullptr;
+    std::array<char, TQEX_COMPOSITE_GROUP_KEY_C_API_ERROR_CAPACITY> error {};
+    if (create_fn(scalar_types.data(),
+                  NumericCast<int32_t>(scalar_types.size()), device_index,
+                  max_groups, max_string_bytes, max_live_payload_bytes,
+                  &state, error.data(), error.size()) != 0 || !state) {
+        if (state) {
+            destroy_fn(state);
+        }
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown bounded composite group key creation failure";
+        throw ExecutorException(
+            "TQEX bounded composite group key creation failed: " + detail);
+    }
+    return shared_ptr<NativeCompositeGroupKeyProgram>(
+        new NativeCompositeGroupKeyProgram(destroy_fn, state, scalar_types));
+}
+
 int32_t NativeAggregateBackend::EncodeCompositeGroupKeyBatch(
     const NativeCompositeGroupKeyProgram &program, tqex_batch_state *batch,
     const vector<int32_t> &key_slots) const {
@@ -1585,6 +2040,45 @@ int64_t NativeAggregateBackend::ActiveGroupCount(
             "TQEX native composite group key count failed: backend returned a negative count");
     }
     return group_count;
+}
+
+int64_t NativeAggregateBackend::CompositeGroupKeyCurrentStringBytes(
+    const NativeCompositeGroupKeyProgram &program) const {
+    auto count_fn = RequireFeature(
+        composite_group_key_current_string_bytes,
+        "bounded composite group key", "current retained VARCHAR bytes");
+    const auto count = count_fn(program.state);
+    if (count < 0) {
+        throw ExecutorException(
+            "TQEX bounded composite group key returned invalid current VARCHAR bytes");
+    }
+    return count;
+}
+
+int64_t NativeAggregateBackend::CompositeGroupKeyCurrentPayloadBytes(
+    const NativeCompositeGroupKeyProgram &program) const {
+    auto count_fn = RequireFeature(
+        composite_group_key_current_payload_bytes,
+        "bounded composite group key", "current logical payload bytes");
+    const auto count = count_fn(program.state);
+    if (count < 0) {
+        throw ExecutorException(
+            "TQEX bounded composite group key returned invalid current payload bytes");
+    }
+    return count;
+}
+
+int64_t NativeAggregateBackend::CompositeGroupKeyPeakPayloadBytes(
+    const NativeCompositeGroupKeyProgram &program) const {
+    auto count_fn = RequireFeature(
+        composite_group_key_peak_payload_bytes,
+        "bounded composite group key", "peak logical payload bytes");
+    const auto count = count_fn(program.state);
+    if (count < 0) {
+        throw ExecutorException(
+            "TQEX bounded composite group key returned invalid peak payload bytes");
+    }
+    return count;
 }
 
 NativeDenseCompositeComponent NativeAggregateBackend::ExportDenseCompositeComponent(
@@ -1820,6 +2314,16 @@ NativeDenseCompositeComponent
 NativeAggregateBackend::ExportSelectedDenseCompositeComponent(
     const NativeCompositeGroupKeyProgram &program, int32_t component_index,
     const vector<int64_t> &selected_dense_ids) const {
+    NativeSelectedVarcharByteBudget varchar_budget;
+    return ExportSelectedDenseCompositeComponent(
+        program, component_index, selected_dense_ids, varchar_budget);
+}
+
+NativeDenseCompositeComponent
+NativeAggregateBackend::ExportSelectedDenseCompositeComponent(
+    const NativeCompositeGroupKeyProgram &program, int32_t component_index,
+    const vector<int64_t> &selected_dense_ids,
+    NativeSelectedVarcharByteBudget &varchar_budget) const {
     if (component_index < 0 ||
         NumericCast<size_t>(component_index) >= program.scalar_types.size()) {
         throw ExecutorException(
@@ -1908,6 +2412,10 @@ NativeAggregateBackend::ExportSelectedDenseCompositeComponent(
                 throw ExecutorException(
                     "TQEX native selected composite export failed: selected VARCHAR window exceeds the 64 MiB export limit");
             }
+            varchar_budget.PreflightAndReserve(
+                range_bytes,
+                "composite VARCHAR group-key component " +
+                    std::to_string(component_index));
             selected_string_byte_count += range_bytes;
         }
         if (!is_string && exported.values.size() != range_count) {
@@ -2117,6 +2625,16 @@ void NativeAggregateBackend::ReserveGroupedAggregate(
     program.allocated_group_capacity = actual_allocated;
 }
 
+int64_t NativeAggregateBackend::AllocatedGroupedAggregateCapacity(
+    const NativeGroupedAggregateProgram &program) const {
+    if (program.allocated_group_capacity < 0 ||
+        program.allocated_group_capacity > program.max_group_count) {
+        throw ExecutorException(
+            "TQEX grouped aggregate cached capacity is invalid");
+    }
+    return program.allocated_group_capacity;
+}
+
 void NativeAggregateBackend::UpdateGroupedFromBatch(NativeGroupedAggregateProgram &program,
                                                     int32_t input_index,
                                                     const tqex_batch_state *batch,
@@ -2238,6 +2756,87 @@ vector<int64_t> NativeAggregateBackend::SelectGroupedTopN(
         if (group_id < 0 || group_id >= active_group_count) {
             throw ExecutorException(
                 "TQEX grouped Top-N selection failed: backend returned an out-of-range group id");
+        }
+    }
+    return group_ids;
+}
+
+int64_t NativeAggregateBackend::EstimateGroupedOrderedTopNWorkspace(
+    const NativeGroupedAggregateProgram &program,
+    const vector<tqex_grouped_order_key_spec> &keys,
+    int64_t active_group_count, int64_t limit, int64_t offset) const {
+    auto estimate_fn = RequireFeature(
+        grouped_estimate_ordered_topn_workspace, "grouped aggregate",
+        "ordered Top-N workspace estimation");
+    if (keys.empty() || active_group_count < 0 ||
+        active_group_count > program.active_group_count || limit < 0 ||
+        offset < 0 || offset > active_group_count ||
+        limit > std::numeric_limits<int64_t>::max() - offset) {
+        throw ExecutorException(
+            "TQEX grouped ordered Top-N workspace contract is invalid");
+    }
+    for (const auto &key : keys) {
+        if (key.aggregate_index < 0 ||
+            key.aggregate_index >= program.spec_count) {
+            throw ExecutorException(
+                "TQEX grouped ordered Top-N aggregate index is out of range");
+        }
+    }
+    int64_t required = -1;
+    std::array<char, TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY> error {};
+    if (estimate_fn(program.state, keys.data(),
+                    NumericCast<int64_t>(keys.size()), active_group_count,
+                    limit, offset, &required, error.data(), error.size()) != 0 ||
+        required < 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown ordered Top-N workspace estimation failure";
+        throw ExecutorException(
+            "TQEX grouped ordered Top-N workspace estimation failed: " +
+            detail);
+    }
+    return required;
+}
+
+vector<int64_t> NativeAggregateBackend::SelectGroupedOrderedTopN(
+    const NativeGroupedAggregateProgram &program,
+    const vector<tqex_grouped_order_key_spec> &keys,
+    int64_t active_group_count, int64_t limit, int64_t offset,
+    int64_t max_workspace_payload_bytes) const {
+    auto select_fn = RequireFeature(grouped_select_ordered_topn,
+                                    "grouped aggregate",
+                                    "ordered Top-N group selection");
+    const auto required = EstimateGroupedOrderedTopNWorkspace(
+        program, keys, active_group_count, limit, offset);
+    if (max_workspace_payload_bytes < 0 ||
+        required > max_workspace_payload_bytes) {
+        throw ExecutorException(
+            "TQEX grouped ordered Top-N workspace exceeds its physical budget");
+    }
+    const auto expected_count =
+        std::min<int64_t>(limit, active_group_count - offset);
+    vector<int64_t> group_ids(NumericCast<size_t>(expected_count));
+    int64_t written = -1;
+    std::array<char, TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY> error {};
+    if (select_fn(program.state, keys.data(),
+                  NumericCast<int64_t>(keys.size()), active_group_count,
+                  limit, offset, max_workspace_payload_bytes,
+                  group_ids.empty() ? nullptr : group_ids.data(),
+                  expected_count, &written, error.data(), error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown grouped ordered Top-N failure";
+        throw ExecutorException(
+            "TQEX grouped ordered Top-N selection failed: " + detail);
+    }
+    if (written != expected_count) {
+        throw ExecutorException(
+            "TQEX grouped ordered Top-N selection returned an incomplete window");
+    }
+    for (auto group_id : group_ids) {
+        if (group_id < 0 || group_id >= active_group_count) {
+            throw ExecutorException(
+                "TQEX grouped ordered Top-N returned an out-of-range group id");
         }
     }
     return group_ids;
@@ -2474,6 +3073,15 @@ NativeSelectedGroupedStrings
 NativeAggregateBackend::FinalizeGroupedStringMinSelected(
     const NativeGroupedStringMinProgram &program,
     const vector<int64_t> &group_ids) const {
+    NativeSelectedVarcharByteBudget varchar_budget;
+    return FinalizeGroupedStringMinSelected(program, group_ids, varchar_budget);
+}
+
+NativeSelectedGroupedStrings
+NativeAggregateBackend::FinalizeGroupedStringMinSelected(
+    const NativeGroupedStringMinProgram &program,
+    const vector<int64_t> &group_ids,
+    NativeSelectedVarcharByteBudget &varchar_budget) const {
     auto finalize_fn = RequireFeature(grouped_string_min_finalize_selected,
                                       "grouped string MIN",
                                       "selected finalize");
@@ -2518,6 +3126,8 @@ NativeAggregateBackend::FinalizeGroupedStringMinSelected(
         throw ExecutorException(
             "TQEX grouped string MIN selected finalize failed: selected byte payload exceeds the 64 MiB safety cap");
     }
+    varchar_budget.PreflightAndReserve(required_bytes,
+                                       "grouped string MIN aggregate");
     result.offsets.resize(NumericCast<size_t>(group_id_count + 1));
     result.bytes.resize(NumericCast<size_t>(required_bytes));
     result.validity.resize(NumericCast<size_t>(group_id_count));
@@ -2861,6 +3471,35 @@ void NativeAggregateBackend::ResetBatchSelection(tqex_batch_state *batch) const 
     if (batch_reset_selection(batch, error.data(), error.size()) != 0) {
         const string detail = error[0] ? string(error.data()) : "unknown selection reset failure";
         throw ExecutorException("TQEX native batch selection reset failed: " + detail);
+    }
+}
+
+void NativeAggregateBackend::IntersectBatchSelectionBool(
+    tqex_batch_state *batch, int32_t bool_slot) const {
+    if (!batch) {
+        throw InvalidInputException(
+            "TQEX native BOOL selection intersection requires a resident batch");
+    }
+    if (bool_slot < 0) {
+        throw InvalidInputException(
+            "TQEX native BOOL selection intersection requires a non-negative slot");
+    }
+    auto device_index_fn = RequireFeature(
+        batch_device_index, "batch device metadata", "BOOL selection intersection");
+    if (device_index_fn(batch) != device_index) {
+        throw InvalidInputException(
+            "TQEX native BOOL selection intersection batch belongs to another backend device");
+    }
+    auto intersect_fn = RequireFeature(
+        batch_intersect_selection_bool_slot, "batch BOOL selection intersection",
+        "selection intersection");
+    std::array<char, TQEX_BATCH_C_API_ERROR_CAPACITY> error {};
+    if (intersect_fn(batch, bool_slot, error.data(), error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown BOOL selection intersection failure";
+        throw ExecutorException(
+            "TQEX native BOOL selection intersection failed: " + detail);
     }
 }
 
@@ -3209,6 +3848,47 @@ struct NativeBatchOwnership {
     }
 };
 
+void ValidatePersistentHashJoinBatch(
+    const tqex_batch_state *batch, int32_t expected_device,
+    int32_t (*column_count_fn)(const tqex_batch_state *),
+    int32_t (*device_index_fn)(const tqex_batch_state *),
+    const vector<int32_t> &slots, const char *description) {
+    if (!batch) {
+        throw InvalidInputException("TQEX persistent hash join " + string(description) +
+                                    " batch must not be null");
+    }
+    const auto batch_device = device_index_fn(batch);
+    if (batch_device != expected_device) {
+        throw InvalidInputException(
+            "TQEX persistent hash join " + string(description) +
+            " batch device does not match the backend device");
+    }
+    const auto column_count = column_count_fn(batch);
+    if (column_count < 0) {
+        throw ExecutorException("TQEX persistent hash join " + string(description) +
+                                " batch returned an invalid column count");
+    }
+    for (const auto slot : slots) {
+        if (slot < 0 || slot >= column_count) {
+            throw InvalidInputException(
+                "TQEX persistent hash join " + string(description) +
+                " slot is outside the resident batch schema");
+        }
+    }
+}
+
+int32_t PersistentHashJoinExpectedOutputColumns(
+    int32_t join_kind, bool include_row_ids, idx_t probe_payload_count,
+    int64_t build_payload_count) {
+    int64_t result = include_row_ids ? 2 : 0;
+    result += NumericCast<int64_t>(probe_payload_count);
+    if (join_kind == TQEX_HASH_JOIN_KIND_INNER ||
+        join_kind == TQEX_HASH_JOIN_KIND_LEFT) {
+        result += build_payload_count;
+    }
+    return NumericCast<int32_t>(result);
+}
+
 } // namespace
 
 tqex_batch_state *NativeAggregateBackend::ExecuteHashJoinBatchProject(
@@ -3243,6 +3923,636 @@ tqex_batch_state *NativeAggregateBackend::ExecuteHashJoinBatchProject(
         throw ExecutorException("TQEX native hash join batch project failed: returned batch was null");
     }
     return result_batch_guard.Release();
+}
+
+shared_ptr<NativePersistentHashJoinProgram>
+NativeAggregateBackend::CreatePersistentHashJoin(
+    const vector<int32_t> &key_scalar_types, int32_t join_kind,
+    bool probe_is_left, bool include_row_ids, int64_t initial_build_capacity,
+    int64_t max_build_rows) const {
+    auto state_create_fn = RequireFeature(
+        hash_join_state_create, "persistent hash join", "state creation");
+    auto state_destroy_fn = RequireFeature(
+        hash_join_state_destroy, "persistent hash join", "state destruction");
+    tqex_hash_join_state *state = nullptr;
+    std::array<char, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY> error {};
+    const auto status = state_create_fn(
+        key_scalar_types.empty() ? nullptr : key_scalar_types.data(),
+        NumericCast<int64_t>(key_scalar_types.size()), join_kind,
+        probe_is_left ? 1 : 0, initial_build_capacity, max_build_rows,
+        device_index, &state, error.data(), error.size());
+    if (status != 0 || !state) {
+        if (state) {
+            state_destroy_fn(state);
+        }
+        const string detail = error[0] ? string(error.data())
+                                       : "unknown persistent hash join state creation failure";
+        throw ExecutorException(
+            "TQEX persistent hash join state creation failed: " + detail);
+    }
+    std::unique_ptr<tqex_hash_join_state, HashJoinStateDestroyFunction> state_guard(
+        state, state_destroy_fn);
+    auto program = shared_ptr<NativePersistentHashJoinProgram>(
+        new NativePersistentHashJoinProgram(
+            state_destroy_fn, state, key_scalar_types, join_kind, probe_is_left,
+            include_row_ids, device_index));
+    state_guard.release();
+    return program;
+}
+
+shared_ptr<NativePersistentHashJoinProgram>
+NativeAggregateBackend::CreatePersistentHashJoinBounded(
+    const vector<int32_t> &key_scalar_types, int32_t join_kind,
+    bool probe_is_left, bool include_row_ids, int64_t initial_build_capacity,
+    int64_t max_build_rows, int64_t max_resident_payload_bytes) const {
+    auto state_create_fn = RequireFeature(
+        hash_join_state_create_bounded, "bounded persistent hash join",
+        "state creation");
+    auto state_destroy_fn = RequireFeature(
+        hash_join_state_destroy, "bounded persistent hash join",
+        "state destruction");
+    tqex_hash_join_state *state = nullptr;
+    std::array<char, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY> error {};
+    const auto status = state_create_fn(
+        key_scalar_types.empty() ? nullptr : key_scalar_types.data(),
+        NumericCast<int64_t>(key_scalar_types.size()), join_kind,
+        probe_is_left ? 1 : 0, initial_build_capacity, max_build_rows,
+        max_resident_payload_bytes, device_index, &state, error.data(),
+        error.size());
+    if (status != 0 || !state) {
+        if (state) {
+            state_destroy_fn(state);
+        }
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown bounded persistent hash join state creation failure";
+        throw ExecutorException(
+            "TQEX bounded persistent hash join state creation failed: " +
+            detail);
+    }
+    std::unique_ptr<tqex_hash_join_state, HashJoinStateDestroyFunction>
+        state_guard(state, state_destroy_fn);
+    auto program = shared_ptr<NativePersistentHashJoinProgram>(
+        new NativePersistentHashJoinProgram(
+            state_destroy_fn, state, key_scalar_types, join_kind,
+            probe_is_left, include_row_ids, device_index));
+    state_guard.release();
+    return program;
+}
+
+shared_ptr<NativePersistentHashJoinProgram>
+NativeAggregateBackend::CreatePersistentHashJoinBuildOutputBounded(
+    const vector<int32_t> &key_scalar_types, int32_t join_kind,
+    bool probe_is_left, int64_t initial_build_capacity,
+    int64_t max_build_rows, int64_t max_resident_payload_bytes) const {
+    auto state_create_fn = RequireFeature(
+        hash_join_state_create_build_output_bounded,
+        "build-output persistent hash join", "state creation");
+    auto state_destroy_fn = RequireFeature(
+        hash_join_state_destroy, "build-output persistent hash join",
+        "state destruction");
+    if (join_kind != TQEX_HASH_JOIN_KIND_SEMI || probe_is_left) {
+        throw InvalidInputException(
+            "TQEX build-output persistent hash join requires SEMI with probe_is_left=false");
+    }
+    tqex_hash_join_state *state = nullptr;
+    std::array<char, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY> error {};
+    const auto status = state_create_fn(
+        key_scalar_types.empty() ? nullptr : key_scalar_types.data(),
+        NumericCast<int64_t>(key_scalar_types.size()), join_kind, 0,
+        initial_build_capacity, max_build_rows, max_resident_payload_bytes,
+        device_index, &state, error.data(), error.size());
+    if (status != 0 || !state) {
+        if (state) {
+            state_destroy_fn(state);
+        }
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown build-output persistent hash join state creation failure";
+        throw ExecutorException(
+            "TQEX build-output persistent hash join state creation failed: " +
+            detail);
+    }
+    std::unique_ptr<tqex_hash_join_state, HashJoinStateDestroyFunction>
+        state_guard(state, state_destroy_fn);
+    auto program = shared_ptr<NativePersistentHashJoinProgram>(
+        new NativePersistentHashJoinProgram(
+            state_destroy_fn, state, key_scalar_types, join_kind,
+            probe_is_left, false, device_index));
+    state_guard.release();
+    return program;
+}
+
+void NativeAggregateBackend::BuildUpdatePersistentHashJoin(
+    NativePersistentHashJoinProgram &program,
+    const tqex_batch_state *build_batch,
+    const vector<int32_t> &build_key_slots,
+    const vector<int32_t> &build_payload_slots) const {
+    auto build_update_fn = RequireFeature(
+        hash_join_state_build_update_batch, "persistent hash join", "build update");
+    auto column_count_fn = RequireFeature(
+        batch_column_count, "persistent hash join batch metadata", "build validation");
+    auto device_index_fn = RequireFeature(
+        batch_device_index, "persistent hash join batch metadata", "build validation");
+    if (program.device_index != device_index) {
+        throw InvalidInputException(
+            "TQEX persistent hash join program belongs to another backend device");
+    }
+    if (program.build_finalized) {
+        throw InvalidInputException(
+            "TQEX persistent hash join build was already finalized");
+    }
+    if (build_key_slots.size() != program.key_scalar_types.size()) {
+        throw InvalidInputException(
+            "TQEX persistent hash join build key count does not match the state schema");
+    }
+    if (program.build_payload_count >= 0 &&
+        program.build_payload_count != NumericCast<int64_t>(build_payload_slots.size())) {
+        throw InvalidInputException(
+            "TQEX persistent hash join build payload count changed between morsels");
+    }
+    vector<int32_t> referenced_slots = build_key_slots;
+    referenced_slots.insert(referenced_slots.end(), build_payload_slots.begin(),
+                            build_payload_slots.end());
+    ValidatePersistentHashJoinBatch(
+        build_batch, device_index, column_count_fn, device_index_fn,
+        referenced_slots, "build");
+
+    std::array<char, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY> error {};
+    if (build_update_fn(
+            program.state, build_batch,
+            build_key_slots.empty() ? nullptr : build_key_slots.data(),
+            NumericCast<int64_t>(build_key_slots.size()),
+            build_payload_slots.empty() ? nullptr : build_payload_slots.data(),
+            NumericCast<int64_t>(build_payload_slots.size()), error.data(),
+            error.size()) != 0) {
+        const string detail = error[0] ? string(error.data())
+                                       : "unknown persistent hash join build update failure";
+        throw ExecutorException(
+            "TQEX persistent hash join build update failed: " + detail);
+    }
+    program.build_payload_count = NumericCast<int64_t>(build_payload_slots.size());
+
+    const auto build_rows = PersistentHashJoinBuildRowCount(program);
+    const auto allocated_capacity = PersistentHashJoinAllocatedBuildCapacity(program);
+    if (allocated_capacity < build_rows) {
+        throw ExecutorException(
+            "TQEX persistent hash join reported build capacity below its row count");
+    }
+    PersistentHashJoinIndexRunCount(program);
+}
+
+void NativeAggregateBackend::FinalizePersistentHashJoinBuild(
+    NativePersistentHashJoinProgram &program) const {
+    auto finalize_build_fn = RequireFeature(
+        hash_join_state_finalize_build, "persistent hash join", "build finalization");
+    if (program.device_index != device_index) {
+        throw InvalidInputException(
+            "TQEX persistent hash join program belongs to another backend device");
+    }
+    if (program.build_payload_count < 0) {
+        throw InvalidInputException(
+            "TQEX persistent hash join build finalization requires a schema update");
+    }
+    std::array<char, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY> error {};
+    if (finalize_build_fn(program.state, error.data(), error.size()) != 0) {
+        const string detail = error[0] ? string(error.data())
+                                       : "unknown persistent hash join build finalization failure";
+        throw ExecutorException(
+            "TQEX persistent hash join build finalization failed: " + detail);
+    }
+    program.build_finalized = true;
+}
+
+NativePersistentHashJoinProbeResult
+NativeAggregateBackend::ProbePersistentHashJoinBatchProject(
+    const NativePersistentHashJoinProgram &program,
+    const tqex_batch_state *probe_batch,
+    const vector<int32_t> &probe_key_slots,
+    const vector<int32_t> &probe_payload_slots,
+    int32_t probe_row_id_slot) const {
+    auto probe_fn = RequireFeature(
+        hash_join_state_probe_batch_project, "persistent hash join", "probe projection");
+    auto row_count_fn = RequireFeature(
+        batch_row_count, "persistent hash join batch metadata", "result validation");
+    auto column_count_fn = RequireFeature(
+        batch_column_count, "persistent hash join batch metadata", "probe validation");
+    auto device_index_fn = RequireFeature(
+        batch_device_index, "persistent hash join batch metadata", "probe validation");
+    if (program.device_index != device_index) {
+        throw InvalidInputException(
+            "TQEX persistent hash join program belongs to another backend device");
+    }
+    if (!program.build_finalized || program.build_payload_count < 0) {
+        throw InvalidInputException(
+            "TQEX persistent hash join build must be finalized before probing");
+    }
+    if (probe_key_slots.size() != program.key_scalar_types.size()) {
+        throw InvalidInputException(
+            "TQEX persistent hash join probe key count does not match the state schema");
+    }
+    if (!program.include_row_ids && probe_row_id_slot != -1) {
+        throw InvalidInputException(
+            "TQEX persistent hash join probe row-id slot requires row-id output");
+    }
+    vector<int32_t> referenced_slots = probe_key_slots;
+    referenced_slots.insert(referenced_slots.end(), probe_payload_slots.begin(),
+                            probe_payload_slots.end());
+    if (probe_row_id_slot >= 0) {
+        referenced_slots.push_back(probe_row_id_slot);
+    }
+    ValidatePersistentHashJoinBatch(
+        probe_batch, device_index, column_count_fn, device_index_fn,
+        referenced_slots, "probe");
+
+    NativeBatchOwnership result_batch_guard;
+    result_batch_guard.backend = this;
+    tqex_hash_join_result counters {};
+    std::array<char, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY> error {};
+    if (probe_fn(
+            program.state, probe_batch,
+            probe_key_slots.empty() ? nullptr : probe_key_slots.data(),
+            NumericCast<int64_t>(probe_key_slots.size()),
+            probe_payload_slots.empty() ? nullptr : probe_payload_slots.data(),
+            NumericCast<int64_t>(probe_payload_slots.size()),
+            program.include_row_ids ? 1 : 0, probe_row_id_slot,
+            &result_batch_guard.batch, &counters, error.data(), error.size()) != 0) {
+        const string detail = error[0] ? string(error.data())
+                                       : "unknown persistent hash join probe failure";
+        throw ExecutorException(
+            "TQEX persistent hash join probe projection failed: " + detail);
+    }
+    if (counters.status != 0) {
+        const string detail = counters.error[0]
+                                  ? string(counters.error)
+                                  : "unknown persistent hash join probe result failure";
+        throw ExecutorException(
+            "TQEX persistent hash join probe projection failed: " + detail);
+    }
+    if (!result_batch_guard.batch) {
+        throw ExecutorException(
+            "TQEX persistent hash join probe projection returned a null batch");
+    }
+
+    const auto result_row_count = row_count_fn(result_batch_guard.batch);
+    const auto result_column_count = column_count_fn(result_batch_guard.batch);
+    const auto result_device = device_index_fn(result_batch_guard.batch);
+    const auto expected_column_count = PersistentHashJoinExpectedOutputColumns(
+        program.join_kind, program.include_row_ids, probe_payload_slots.size(),
+        program.build_payload_count);
+    const auto build_row_count = PersistentHashJoinBuildRowCount(program);
+    if (counters.join_kind != program.join_kind || counters.output_count < 0 ||
+        counters.matched_build_count < 0 ||
+        counters.matched_build_count > build_row_count ||
+        counters.unmatched_build_count !=
+            build_row_count - counters.matched_build_count ||
+        counters.marker_count != 0) {
+        throw ExecutorException(
+            "TQEX persistent hash join probe returned invalid counters");
+    }
+    if (result_row_count != counters.output_count ||
+        result_column_count != expected_column_count || result_device != device_index) {
+        throw ExecutorException(
+            "TQEX persistent hash join probe returned an invalid resident batch schema");
+    }
+
+    NativePersistentHashJoinProbeResult result;
+    result.batch = result_batch_guard.Release();
+    result.counters = counters;
+    return result;
+}
+
+NativePersistentHashJoinProbeResult
+NativeAggregateBackend::ProbePersistentHashJoinBatchProjectBounded(
+    const NativePersistentHashJoinProgram &program,
+    const tqex_batch_state *probe_batch,
+    const vector<int32_t> &probe_key_slots,
+    const vector<int32_t> &probe_payload_slots,
+    int64_t max_output_rows, int64_t max_output_payload_bytes,
+    int64_t max_live_payload_bytes, int32_t probe_row_id_slot) const {
+    auto probe_fn = RequireFeature(
+        hash_join_state_probe_batch_project_bounded,
+        "bounded persistent hash join", "probe projection");
+    auto row_count_fn = RequireFeature(
+        batch_row_count, "bounded persistent hash join batch metadata",
+        "result validation");
+    auto column_count_fn = RequireFeature(
+        batch_column_count, "bounded persistent hash join batch metadata",
+        "probe validation");
+    auto device_index_fn = RequireFeature(
+        batch_device_index, "bounded persistent hash join batch metadata",
+        "probe validation");
+    if (program.device_index != device_index || !program.build_finalized ||
+        program.build_payload_count < 0 ||
+        probe_key_slots.size() != program.key_scalar_types.size() ||
+        (!program.include_row_ids && probe_row_id_slot != -1) ||
+        max_output_rows < 0 || max_output_payload_bytes < 0 ||
+        max_live_payload_bytes <= 0) {
+        throw InvalidInputException(
+            "TQEX bounded persistent hash join probe contract is invalid");
+    }
+    vector<int32_t> referenced_slots = probe_key_slots;
+    referenced_slots.insert(referenced_slots.end(),
+                            probe_payload_slots.begin(),
+                            probe_payload_slots.end());
+    if (probe_row_id_slot >= 0) {
+        referenced_slots.push_back(probe_row_id_slot);
+    }
+    ValidatePersistentHashJoinBatch(
+        probe_batch, device_index, column_count_fn, device_index_fn,
+        referenced_slots, "bounded probe");
+
+    NativeBatchOwnership result_batch_guard;
+    result_batch_guard.backend = this;
+    tqex_hash_join_result counters {};
+    std::array<char, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY> error {};
+    if (probe_fn(
+            program.state, probe_batch,
+            probe_key_slots.empty() ? nullptr : probe_key_slots.data(),
+            NumericCast<int64_t>(probe_key_slots.size()),
+            probe_payload_slots.empty() ? nullptr
+                                        : probe_payload_slots.data(),
+            NumericCast<int64_t>(probe_payload_slots.size()),
+            program.include_row_ids ? 1 : 0, probe_row_id_slot,
+            max_output_rows, max_output_payload_bytes,
+            max_live_payload_bytes, &result_batch_guard.batch, &counters,
+            error.data(), error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown bounded persistent hash join probe failure";
+        throw ExecutorException(
+            "TQEX bounded persistent hash join probe projection failed: " +
+            detail);
+    }
+    if (counters.status != 0 || !result_batch_guard.batch) {
+        const string detail = counters.error[0]
+                                  ? string(counters.error)
+                                  : "bounded persistent hash join returned an invalid result";
+        throw ExecutorException(
+            "TQEX bounded persistent hash join probe projection failed: " +
+            detail);
+    }
+    const auto result_row_count = row_count_fn(result_batch_guard.batch);
+    const auto result_column_count = column_count_fn(result_batch_guard.batch);
+    const auto result_device = device_index_fn(result_batch_guard.batch);
+    const auto expected_column_count = PersistentHashJoinExpectedOutputColumns(
+        program.join_kind, program.include_row_ids,
+        probe_payload_slots.size(), program.build_payload_count);
+    const auto build_row_count = PersistentHashJoinBuildRowCount(program);
+    if (counters.join_kind != program.join_kind ||
+        counters.output_count < 0 ||
+        counters.output_count > max_output_rows ||
+        counters.matched_build_count < 0 ||
+        counters.matched_build_count > build_row_count ||
+        counters.unmatched_build_count !=
+            build_row_count - counters.matched_build_count ||
+        counters.marker_count != 0 ||
+        result_row_count != counters.output_count ||
+        result_column_count != expected_column_count ||
+        result_device != device_index) {
+        throw ExecutorException(
+            "TQEX bounded persistent hash join returned invalid counters or batch schema");
+    }
+    NativePersistentHashJoinProbeResult result;
+    result.batch = result_batch_guard.Release();
+    result.counters = counters;
+    return result;
+}
+
+tqex_hash_join_result
+NativeAggregateBackend::AccumulatePersistentHashJoinBuildMatches(
+    NativePersistentHashJoinProgram &program,
+    const tqex_batch_state *probe_batch,
+    const vector<int32_t> &probe_key_slots, int64_t max_probe_rows,
+    int64_t max_live_payload_bytes) const {
+    auto accumulate_fn = RequireFeature(
+        hash_join_state_accumulate_build_matches,
+        "build-output persistent hash join", "probe accumulation");
+    auto column_count_fn = RequireFeature(
+        batch_column_count, "build-output persistent hash join batch metadata",
+        "probe validation");
+    auto device_index_fn = RequireFeature(
+        batch_device_index, "build-output persistent hash join batch metadata",
+        "probe validation");
+    if (program.device_index != device_index || !program.build_finalized ||
+        program.build_matches_finalized ||
+        program.join_kind != TQEX_HASH_JOIN_KIND_SEMI ||
+        program.probe_is_left || program.build_payload_count != 1 ||
+        probe_key_slots.size() != program.key_scalar_types.size() ||
+        max_probe_rows < 0 || max_live_payload_bytes <= 0) {
+        throw InvalidInputException(
+            "TQEX build-output persistent hash join accumulation contract is invalid");
+    }
+    ValidatePersistentHashJoinBatch(
+        probe_batch, device_index, column_count_fn, device_index_fn,
+        probe_key_slots, "build-output probe");
+
+    tqex_hash_join_result result {};
+    std::array<char, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY> error {};
+    if (accumulate_fn(
+            program.state, probe_batch,
+            probe_key_slots.empty() ? nullptr : probe_key_slots.data(),
+            NumericCast<int64_t>(probe_key_slots.size()), max_probe_rows,
+            max_live_payload_bytes, &result, error.data(), error.size()) != 0 ||
+        result.status != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : result.error[0]
+                                        ? string(result.error)
+                                        : "unknown build-output match accumulation failure";
+        throw ExecutorException(
+            "TQEX build-output persistent hash join accumulation failed: " +
+            detail);
+    }
+    const auto build_rows = PersistentHashJoinBuildRowCount(program);
+    if (result.join_kind != program.join_kind || result.output_count != 0 ||
+        result.matched_build_count != 0 ||
+        result.unmatched_build_count != 0 ||
+        result.marker_count != build_rows) {
+        throw ExecutorException(
+            "TQEX build-output persistent hash join accumulation returned invalid counters");
+    }
+    return result;
+}
+
+tqex_hash_join_result
+NativeAggregateBackend::FinalizePersistentHashJoinBuildMatches(
+    NativePersistentHashJoinProgram &program) const {
+    auto finalize_fn = RequireFeature(
+        hash_join_state_finalize_build_matches,
+        "build-output persistent hash join", "match finalization");
+    if (program.device_index != device_index || !program.build_finalized ||
+        program.join_kind != TQEX_HASH_JOIN_KIND_SEMI ||
+        program.probe_is_left || program.build_payload_count != 1) {
+        throw InvalidInputException(
+            "TQEX build-output persistent hash join match finalization contract is invalid");
+    }
+    tqex_hash_join_result result {};
+    std::array<char, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY> error {};
+    if (finalize_fn(program.state, &result, error.data(), error.size()) != 0 ||
+        result.status != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : result.error[0]
+                                        ? string(result.error)
+                                        : "unknown build-output match finalization failure";
+        throw ExecutorException(
+            "TQEX build-output persistent hash join match finalization failed: " +
+            detail);
+    }
+    const auto build_rows = PersistentHashJoinBuildRowCount(program);
+    if (result.join_kind != program.join_kind || result.output_count < 0 ||
+        result.output_count != result.matched_build_count ||
+        result.matched_build_count > build_rows ||
+        result.unmatched_build_count !=
+            build_rows - result.matched_build_count ||
+        result.marker_count != build_rows) {
+        throw ExecutorException(
+            "TQEX build-output persistent hash join match finalization returned invalid counters");
+    }
+    program.build_matches_finalized = true;
+    return result;
+}
+
+NativePersistentHashJoinMatchedBuildWindow
+NativeAggregateBackend::ProjectPersistentHashJoinMatchedBuildWindow(
+    const NativePersistentHashJoinProgram &program, int64_t window_offset,
+    int64_t max_output_rows, int64_t max_output_payload_bytes,
+    int64_t max_live_payload_bytes) const {
+    auto project_fn = RequireFeature(
+        hash_join_state_project_matched_build_window,
+        "build-output persistent hash join", "matched build projection");
+    auto row_count_fn = RequireFeature(
+        batch_row_count, "build-output persistent hash join batch metadata",
+        "result validation");
+    auto column_count_fn = RequireFeature(
+        batch_column_count, "build-output persistent hash join batch metadata",
+        "result validation");
+    auto device_index_fn = RequireFeature(
+        batch_device_index, "build-output persistent hash join batch metadata",
+        "result validation");
+    if (program.device_index != device_index ||
+        !program.build_matches_finalized ||
+        program.join_kind != TQEX_HASH_JOIN_KIND_SEMI ||
+        program.probe_is_left || program.build_payload_count != 1 ||
+        window_offset < 0 || max_output_rows < 0 ||
+        max_output_payload_bytes < 0 || max_live_payload_bytes <= 0) {
+        throw InvalidInputException(
+            "TQEX build-output persistent hash join window contract is invalid");
+    }
+    NativeBatchOwnership batch_guard;
+    batch_guard.backend = this;
+    NativePersistentHashJoinMatchedBuildWindow result;
+    std::array<char, TQEX_HASH_JOIN_C_API_ERROR_CAPACITY> error {};
+    if (project_fn(
+            program.state, window_offset, max_output_rows,
+            max_output_payload_bytes, max_live_payload_bytes,
+            &batch_guard.batch, &result.matched_build_total,
+            &result.window_row_count, &result.next_window_offset,
+            error.data(), error.size()) != 0 || !batch_guard.batch) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown matched build window projection failure";
+        throw ExecutorException(
+            "TQEX build-output persistent hash join window projection failed: " +
+            detail);
+    }
+    if (result.matched_build_total < 0 || result.window_row_count < 0 ||
+        result.window_row_count > max_output_rows ||
+        result.next_window_offset !=
+            window_offset + result.window_row_count ||
+        result.next_window_offset > result.matched_build_total ||
+        row_count_fn(batch_guard.batch) != result.window_row_count ||
+        column_count_fn(batch_guard.batch) != 1 ||
+        device_index_fn(batch_guard.batch) != device_index) {
+        throw ExecutorException(
+            "TQEX build-output persistent hash join window returned invalid metadata or batch schema");
+    }
+    result.batch = batch_guard.Release();
+    return result;
+}
+
+int64_t NativeAggregateBackend::PersistentHashJoinBuildRowCount(
+    const NativePersistentHashJoinProgram &program) const {
+    auto count_fn = RequireFeature(
+        hash_join_state_build_row_count, "persistent hash join", "build row count");
+    if (program.device_index != device_index) {
+        throw InvalidInputException(
+            "TQEX persistent hash join program belongs to another backend device");
+    }
+    const auto count = count_fn(program.state);
+    if (count < 0) {
+        throw ExecutorException(
+            "TQEX persistent hash join returned an invalid build row count");
+    }
+    return count;
+}
+
+int64_t NativeAggregateBackend::PersistentHashJoinAllocatedBuildCapacity(
+    const NativePersistentHashJoinProgram &program) const {
+    auto count_fn = RequireFeature(
+        hash_join_state_allocated_build_capacity, "persistent hash join",
+        "allocated build capacity");
+    if (program.device_index != device_index) {
+        throw InvalidInputException(
+            "TQEX persistent hash join program belongs to another backend device");
+    }
+    const auto count = count_fn(program.state);
+    if (count < 0) {
+        throw ExecutorException(
+            "TQEX persistent hash join returned an invalid allocated build capacity");
+    }
+    return count;
+}
+
+int64_t NativeAggregateBackend::PersistentHashJoinIndexRunCount(
+    const NativePersistentHashJoinProgram &program) const {
+    auto count_fn = RequireFeature(
+        hash_join_state_index_run_count, "persistent hash join", "index run count");
+    if (program.device_index != device_index) {
+        throw InvalidInputException(
+            "TQEX persistent hash join program belongs to another backend device");
+    }
+    const auto count = count_fn(program.state);
+    if (count < 0) {
+        throw ExecutorException(
+            "TQEX persistent hash join returned an invalid index run count");
+    }
+    return count;
+}
+
+int64_t NativeAggregateBackend::PersistentHashJoinCurrentPayloadBytes(
+    const NativePersistentHashJoinProgram &program) const {
+    auto count_fn = RequireFeature(
+        hash_join_state_current_payload_bytes, "bounded persistent hash join",
+        "current logical payload bytes");
+    if (program.device_index != device_index) {
+        throw InvalidInputException(
+            "TQEX persistent hash join program belongs to another backend device");
+    }
+    const auto count = count_fn(program.state);
+    if (count < 0) {
+        throw ExecutorException(
+            "TQEX bounded persistent hash join returned invalid current payload bytes");
+    }
+    return count;
+}
+
+int64_t NativeAggregateBackend::PersistentHashJoinPeakPayloadBytes(
+    const NativePersistentHashJoinProgram &program) const {
+    auto count_fn = RequireFeature(
+        hash_join_state_peak_payload_bytes, "bounded persistent hash join",
+        "peak logical payload bytes");
+    if (program.device_index != device_index) {
+        throw InvalidInputException(
+            "TQEX persistent hash join program belongs to another backend device");
+    }
+    const auto count = count_fn(program.state);
+    if (count < 0) {
+        throw ExecutorException(
+            "TQEX bounded persistent hash join returned invalid peak payload bytes");
+    }
+    return count;
 }
 
 shared_ptr<NativeStringDistinctProgram> NativeAggregateBackend::CreateStringDistinct() const {

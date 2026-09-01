@@ -39,12 +39,18 @@ struct tqex_group_key_state {
             string_dense_offsets.narrow(0, 0, 1).zero_();
             string_dense_bytes = at::empty(
                 {64}, at::TensorOptions().dtype(at::kByte).device(device));
+            string_sorted_dense_ids = at::empty({0}, options);
         }
     }
 
     at::Device device;
     int32_t scalar_type;
     int64_t null_group_id = -1;
+    bool poisoned = false;
+    int64_t max_groups = std::numeric_limits<int64_t>::max();
+    int64_t max_string_bytes = std::numeric_limits<int64_t>::max();
+    int64_t max_live_payload_bytes = std::numeric_limits<int64_t>::max();
+    mutable int64_t peak_live_payload_bytes = 0;
 
     // Dense ids preserve selected-row discovery order. Lookup rank is kept in
     // separate sorted resident tensors and is never exposed as a group id.
@@ -60,6 +66,11 @@ struct tqex_group_key_state {
     int64_t string_dense_byte_size = 0;
     int32_t string_fingerprint_bits = 64;
     std::vector<StringLookupRun> string_lookup_levels;
+    // Exact byte-lexicographic rank, rebuilt lazily after append-only growth.
+    // The tensor and TCR payload remain resident; only the final selected
+    // dense-id window crosses the C ABI boundary.
+    mutable at::Tensor string_sorted_dense_ids;
+    mutable int64_t string_sorted_group_count = -1;
 };
 
 namespace {
@@ -187,6 +198,96 @@ bool IsSupportedScalarType(int32_t scalar_type) {
 
 bool IsStringScalarType(int32_t scalar_type) {
     return scalar_type == TQEX_GROUP_KEY_SCALAR_STRING;
+}
+
+int64_t SaturatingAdd(int64_t left, int64_t right) {
+    if (left < 0 || right < 0) {
+        throw std::invalid_argument("logical tensor payload terms must be non-negative");
+    }
+    if (left > std::numeric_limits<int64_t>::max() - right) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    return left + right;
+}
+
+int64_t SaturatingMultiply(int64_t left, int64_t right) {
+    if (left < 0 || right < 0) {
+        throw std::invalid_argument("logical tensor payload terms must be non-negative");
+    }
+    if (left == 0 || right == 0) {
+        return 0;
+    }
+    if (left > std::numeric_limits<int64_t>::max() / right) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    return left * right;
+}
+
+int64_t TensorPayloadBytes(const at::Tensor &tensor) {
+    if (!tensor.defined()) {
+        return 0;
+    }
+    return SaturatingMultiply(
+        tensor.numel(), static_cast<int64_t>(tensor.element_size()));
+}
+
+int64_t PersistentPayloadBytes(const tqex_group_key_state *state) {
+    int64_t payload = 0;
+    const auto add_tensor = [&](const at::Tensor &tensor) {
+        payload = SaturatingAdd(payload, TensorPayloadBytes(tensor));
+    };
+    add_tensor(state->numeric_dense_keys);
+    add_tensor(state->numeric_sorted_values);
+    add_tensor(state->numeric_sorted_dense_ids);
+    add_tensor(state->string_dense_offsets);
+    add_tensor(state->string_dense_bytes);
+    add_tensor(state->string_sorted_dense_ids);
+    for (const auto &run : state->string_lookup_levels) {
+        add_tensor(run.primary);
+        add_tensor(run.secondary);
+        add_tensor(run.lengths);
+        add_tensor(run.dense_ids);
+    }
+    return payload;
+}
+
+void AdmitLivePayload(const tqex_group_key_state *state, int64_t required,
+                      const char *phase) {
+    if (required > state->max_live_payload_bytes) {
+        throw std::runtime_error(
+            std::string("group key ") + phase +
+            " live payload " + std::to_string(required) +
+            " exceeds max_live_payload_bytes " +
+            std::to_string(state->max_live_payload_bytes));
+    }
+    state->peak_live_payload_bytes =
+        std::max(state->peak_live_payload_bytes, required);
+}
+
+void RecordPersistentPayload(const tqex_group_key_state *state) {
+    const auto current = PersistentPayloadBytes(state);
+    if (current > state->max_live_payload_bytes) {
+        throw std::runtime_error(
+            "group key persistent payload " + std::to_string(current) +
+            " exceeds max_live_payload_bytes " +
+            std::to_string(state->max_live_payload_bytes) +
+            " after an underestimated preflight");
+    }
+    state->peak_live_payload_bytes =
+        std::max(state->peak_live_payload_bytes, current);
+}
+
+void EnsureStateUsable(const tqex_group_key_state *state) {
+    if (state->poisoned) {
+        throw std::runtime_error(
+            "group key state is poisoned after a failed encode");
+    }
+}
+
+bool InjectFailureAfterStringAppend() {
+    const auto configured =
+        std::getenv("TQEX_TEST_GROUP_KEY_FAIL_AFTER_STRING_APPEND");
+    return configured && configured[0] == '1' && configured[1] == '\0';
 }
 
 at::Tensor LoadResidentValues(const TqexBatchColumn &column, int32_t scalar_type, const at::Device &device,
@@ -357,7 +458,8 @@ at::Tensor SelectNumericDenseIdWindow(const tqex_group_key_state *state,
 }
 
 at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchColumn &column,
-                                 const at::Tensor &selection, int64_t row_count) {
+                                 const at::Tensor &selection, int64_t row_count,
+                                 bool &persistent_update_started) {
     const auto long_options = at::TensorOptions().dtype(at::kLong).device(state->device);
     auto output = at::zeros({row_count}, long_options);
     auto selected_rows = SelectRows(selection);
@@ -428,6 +530,7 @@ at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchCol
                 dense_ids_by_candidate.index_select(0, valid_candidate_indices));
         }
         if (create_null) {
+            persistent_update_started = true;
             auto null_candidate_index = SelectRows(candidate_tokens.lt(0));
             state->null_group_id = dense_ids_by_candidate.index_select(0, null_candidate_index).item<int64_t>();
         }
@@ -439,6 +542,7 @@ at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchCol
             unique_values.numel() == 0 ? at::zeros_like(ordered_tokens)
                                        : unique_values.index_select(0, safe_tokens),
             at::zeros_like(ordered_tokens));
+        persistent_update_started = true;
         state->numeric_dense_keys = at::cat({state->numeric_dense_keys, appended_values}, 0);
 
         auto new_valid_positions = SelectRows(ordered_valid);
@@ -535,6 +639,9 @@ struct LexEncodeResult {
     at::Tensor codes;
     at::Tensor representatives;
 };
+
+int64_t ConservativeStringTopNPayload(const tqex_group_key_state *state,
+                                      int64_t selected_count);
 
 at::Tensor BuildRadixWords(const at::Tensor &starts, const at::Tensor &lengths,
                            const at::Tensor &bytes, int64_t base);
@@ -699,6 +806,146 @@ LexEncodeResult ExactLexEncode(const ResidentStringBuffer &strings,
     auto dense_sequence = at::cumsum(boundary.to(at::kLong), 0) - 1;
     groups.index_copy_(0, order, dense_sequence);
     return {groups, order.index_select(0, SelectRows(boundary))};
+}
+
+void RefreshStringSortedDenseIds(const tqex_group_key_state *state) {
+    const auto group_count = StringGroupCount(state);
+    const bool has_null = state->null_group_id >= 0;
+    const auto valid_count = group_count - (has_null ? 1 : 0);
+    if (state->string_sorted_group_count == group_count &&
+        state->string_sorted_dense_ids.defined() &&
+        state->string_sorted_dense_ids.device() == state->device &&
+        state->string_sorted_dense_ids.scalar_type() == at::kLong &&
+        state->string_sorted_dense_ids.numel() == valid_count) {
+        return;
+    }
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(state->device);
+    if (valid_count == 0) {
+        state->string_sorted_dense_ids = at::empty({0}, long_options);
+        state->string_sorted_group_count = group_count;
+        return;
+    }
+    auto dense_ids = at::arange(group_count, long_options);
+    if (has_null) {
+        dense_ids = dense_ids.masked_select(dense_ids.ne(state->null_group_id));
+    }
+    if (dense_ids.numel() != valid_count) {
+        throw std::runtime_error(
+            "string group key NULL id and dense arena are inconsistent");
+    }
+    auto dense_strings = GatherStrings(
+        state->string_dense_offsets, state->string_dense_bytes, dense_ids);
+    auto exact = ExactLexEncode(dense_strings);
+    if (exact.representatives.numel() != valid_count) {
+        throw std::runtime_error(
+            "string group key exact lex ordering found duplicate dense keys");
+    }
+    state->string_sorted_dense_ids =
+        dense_ids.index_select(0, exact.representatives).contiguous();
+    state->string_sorted_group_count = group_count;
+}
+
+at::Tensor SelectStringDenseIdWindow(
+    const tqex_group_key_state *state,
+    const tqex_group_key_topn_spec &spec) {
+    if (!IsStringScalarType(state->scalar_type)) {
+        throw std::invalid_argument(
+            "string dense-id ordering requires a string group key state");
+    }
+    if ((spec.descending != 0 && spec.descending != 1) ||
+        (spec.nulls_first != 0 && spec.nulls_first != 1)) {
+        throw std::invalid_argument(
+            "group key Top-N direction and null ordering must be boolean flags");
+    }
+    if (spec.limit < 0 || spec.offset < 0) {
+        throw std::invalid_argument(
+            "group key Top-N limit and offset must be non-negative");
+    }
+    if (spec.limit > std::numeric_limits<int64_t>::max() - spec.offset) {
+        throw std::overflow_error(
+            "group key Top-N limit plus offset exceeds signed 64-bit range");
+    }
+
+    const auto group_count = StringGroupCount(state);
+    if (spec.offset > group_count) {
+        throw std::out_of_range(
+            "group key Top-N offset is past the active dense-id range");
+    }
+    const auto selected_count =
+        std::min(spec.limit, group_count - spec.offset);
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(state->device);
+    if (selected_count == 0) {
+        return at::empty({0}, long_options);
+    }
+    AdmitLivePayload(
+        state, ConservativeStringTopNPayload(state, selected_count),
+        "string Top-N");
+    RefreshStringSortedDenseIds(state);
+    const bool has_null = state->null_group_id >= 0;
+    const auto valid_count = state->string_sorted_dense_ids.numel();
+    if (valid_count + (has_null ? 1 : 0) != group_count) {
+        throw std::runtime_error(
+            "string group key sorted rank and dense arena are inconsistent");
+    }
+    const auto window_start = spec.offset;
+    const auto window_end = window_start + selected_count;
+    const int64_t valid_logical_start =
+        has_null && spec.nulls_first != 0 ? 1 : 0;
+    const auto valid_logical_end = valid_logical_start + valid_count;
+    const auto valid_window_start =
+        std::max<int64_t>(window_start, valid_logical_start);
+    const auto valid_window_end =
+        std::min<int64_t>(window_end, valid_logical_end);
+    const int64_t null_position =
+        !has_null ? -1 : (spec.nulls_first != 0 ? 0 : valid_count);
+
+    std::vector<at::Tensor> pieces;
+    pieces.reserve(2);
+    const auto append_null_if_selected = [&]() {
+        if (has_null && window_start <= null_position &&
+            null_position < window_end) {
+            pieces.push_back(
+                at::full({1}, state->null_group_id, long_options));
+        }
+    };
+    const auto append_valid_window = [&]() {
+        if (valid_window_start >= valid_window_end) {
+            return;
+        }
+        const auto local_start =
+            valid_window_start - valid_logical_start;
+        const auto local_count = valid_window_end - valid_window_start;
+        if (spec.descending == 0) {
+            pieces.push_back(state->string_sorted_dense_ids.narrow(
+                0, local_start, local_count));
+        } else {
+            const auto source_start =
+                valid_count - local_start - local_count;
+            pieces.push_back(state->string_sorted_dense_ids
+                                 .narrow(0, source_start, local_count)
+                                 .flip({0}));
+        }
+    };
+    if (has_null && spec.nulls_first != 0) {
+        append_null_if_selected();
+        append_valid_window();
+    } else {
+        append_valid_window();
+        append_null_if_selected();
+    }
+    if (pieces.empty()) {
+        throw std::runtime_error(
+            "string group key Top-N selected window is unexpectedly empty");
+    }
+    auto selected = pieces.size() == 1 ? pieces.front().contiguous()
+                                       : at::cat(pieces, 0).contiguous();
+    if (selected.numel() != selected_count) {
+        throw std::runtime_error(
+            "string group key Top-N selected window has inconsistent length");
+    }
+    return selected;
 }
 
 at::Tensor ApplyFingerprintMask(const at::Tensor &fingerprint, int32_t bits) {
@@ -1141,6 +1388,121 @@ int64_t GeometricCapacity(int64_t current, int64_t required, int64_t minimum) {
     return capacity;
 }
 
+int64_t StringArenaGrowthOverlapPayload(const tqex_group_key_state *state,
+                                        int64_t required_groups,
+                                        int64_t required_bytes) {
+    auto payload = PersistentPayloadBytes(state);
+    const auto required_offsets = SaturatingAdd(required_groups, 1);
+    if (required_offsets > state->string_dense_offsets.numel()) {
+        const auto new_capacity = GeometricCapacity(
+            state->string_dense_offsets.numel(), required_offsets, 16);
+        // The old arena is already part of payload. Count the new allocation as
+        // well because copy-and-swap keeps both logical tensor payloads live.
+        payload = SaturatingAdd(
+            payload,
+            SaturatingMultiply(
+                new_capacity, static_cast<int64_t>(sizeof(int64_t))));
+    }
+    if (required_bytes > state->string_dense_bytes.numel()) {
+        const auto new_capacity = GeometricCapacity(
+            state->string_dense_bytes.numel(), required_bytes, 64);
+        payload = SaturatingAdd(payload, new_capacity);
+    }
+    return payload;
+}
+
+int64_t ConservativeStringEncodePayload(const tqex_group_key_state *state,
+                                        int64_t row_count,
+                                        int64_t input_bytes) {
+    if (row_count == 0) {
+        return PersistentPayloadBytes(state);
+    }
+    const auto old_groups = StringGroupCount(state);
+    const auto worst_groups = SaturatingAdd(old_groups, row_count);
+    const auto worst_bytes =
+        SaturatingAdd(state->string_dense_byte_size, input_bytes);
+    auto payload = StringArenaGrowthOverlapPayload(
+        state, worst_groups, worst_bytes);
+
+    // Logical tensor upper bound for the resident string pipeline. Per-row and
+    // per-byte factors cover both sides of every GatherStrings copy, all
+    // base-257 matrices and stable-sort products in ExactLexEncode, the nine
+    // sampled fingerprint passes, local category materialization, and the four
+    // INT64 columns of new/merged LSM lookup runs. Candidate and exact-byte
+    // products cover the deliberately adversarial all-fingerprints-collide
+    // case. Loop temporaries do not accumulate across radix rounds.
+    payload = SaturatingAdd(
+        payload, SaturatingMultiply(SaturatingAdd(row_count, 1), 8192));
+    payload = SaturatingAdd(
+        payload, SaturatingMultiply(SaturatingAdd(input_bytes, 1), 128));
+    payload = SaturatingAdd(
+        payload,
+        SaturatingMultiply(SaturatingAdd(worst_groups, 1), 512));
+    payload = SaturatingAdd(
+        payload,
+        SaturatingMultiply(
+            SaturatingMultiply(row_count, old_groups), 512));
+    payload = SaturatingAdd(
+        payload,
+        SaturatingMultiply(
+            SaturatingMultiply(input_bytes, old_groups), 64));
+    return payload;
+}
+
+int64_t ConservativeStringTopNPayload(const tqex_group_key_state *state,
+                                      int64_t selected_count) {
+    auto payload = PersistentPayloadBytes(state);
+    const auto group_count = StringGroupCount(state);
+    const bool cache_valid =
+        state->string_sorted_group_count == group_count &&
+        state->string_sorted_dense_ids.defined() &&
+        state->string_sorted_dense_ids.numel() ==
+            group_count - (state->null_group_id >= 0 ? 1 : 0);
+    if (cache_valid) {
+        // narrow/flip/cat/contiguous and the final CPU copy can coexist.
+        return SaturatingAdd(
+            payload,
+            SaturatingMultiply(SaturatingAdd(selected_count, 1), 64));
+    }
+
+    // The old (possibly stale) sorted rank remains live until replacement.
+    // Count a complete new rank, full TCR gather, and the exact base-257
+    // ordering workspace. The byte coefficient includes gather destination,
+    // owner/source position vectors, and gathered byte payload.
+    payload = SaturatingAdd(
+        payload, SaturatingMultiply(SaturatingAdd(group_count, 1), 8192));
+    payload = SaturatingAdd(
+        payload,
+        SaturatingMultiply(
+            SaturatingAdd(state->string_dense_byte_size, 1), 256));
+    payload = SaturatingAdd(
+        payload, SaturatingMultiply(SaturatingAdd(group_count, 1), 8));
+    payload = SaturatingAdd(
+        payload,
+        SaturatingMultiply(SaturatingAdd(selected_count, 1), 64));
+    return payload;
+}
+
+void EnforceStringPersistentLimits(const tqex_group_key_state *state,
+                                   int64_t appended_groups,
+                                   int64_t appended_bytes) {
+    const auto required_groups =
+        SaturatingAdd(StringGroupCount(state), appended_groups);
+    if (required_groups > state->max_groups) {
+        throw std::runtime_error(
+            "group key group count " + std::to_string(required_groups) +
+            " exceeds max_groups " + std::to_string(state->max_groups));
+    }
+    const auto required_bytes =
+        SaturatingAdd(state->string_dense_byte_size, appended_bytes);
+    if (required_bytes > state->max_string_bytes) {
+        throw std::runtime_error(
+            "group key string bytes " + std::to_string(required_bytes) +
+            " exceeds max_string_bytes " +
+            std::to_string(state->max_string_bytes));
+    }
+}
+
 void EnsureStringArenaCapacity(tqex_group_key_state *state,
                                int64_t required_groups,
                                int64_t required_bytes) {
@@ -1192,11 +1554,18 @@ void AppendDenseStrings(tqex_group_key_state *state,
     }
     state->string_dense_count = new_group_count;
     state->string_dense_byte_size = new_byte_size;
+    state->string_sorted_dense_ids = at::Tensor();
+    state->string_sorted_group_count = -1;
 }
 
 at::Tensor EncodeStringsResident(tqex_group_key_state *state, const TqexBatchColumn &column,
-                                 const at::Tensor &selection, int64_t row_count) {
+                                 const at::Tensor &selection, int64_t row_count,
+                                 bool &persistent_update_started) {
     ValidateResidentStringColumn(column, state->device, row_count);
+    AdmitLivePayload(
+        state,
+        ConservativeStringEncodePayload(state, row_count, column.bytes.numel()),
+        "string encode");
     StringPhaseProfile profile;
     profile.enabled = StringProfilingEnabled();
     const auto long_options = at::TensorOptions().dtype(at::kLong).device(state->device);
@@ -1244,6 +1613,17 @@ at::Tensor EncodeStringsResident(tqex_group_key_state *state, const TqexBatchCol
     }
 
     const bool create_null = state->null_group_id < 0 && null_positions.numel() > 0;
+    int64_t appended_bytes = 0;
+    if (new_local_categories.numel() > 0) {
+        auto new_starts = local_categories.offsets.index_select(
+            0, new_local_categories);
+        auto new_ends = local_categories.offsets.index_select(
+            0, new_local_categories + 1);
+        appended_bytes = (new_ends - new_starts).sum().item<int64_t>();
+    }
+    EnforceStringPersistentLimits(
+        state, new_local_categories.numel() + (create_null ? 1 : 0),
+        appended_bytes);
     auto candidate_tokens = new_local_categories;
     auto candidate_positions = new_local_categories.numel() == 0
                                    ? at::empty({0}, long_options)
@@ -1269,6 +1649,7 @@ at::Tensor EncodeStringsResident(tqex_group_key_state *state, const TqexBatchCol
                 dense_ids_by_candidate.index_select(0, valid_candidate_indices));
         }
         if (create_null) {
+            persistent_update_started = true;
             state->null_group_id = dense_ids_by_candidate
                                        .index_select(0, SelectRows(candidate_tokens.lt(0)))
                                        .item<int64_t>();
@@ -1287,8 +1668,13 @@ at::Tensor EncodeStringsResident(tqex_group_key_state *state, const TqexBatchCol
         }
         auto candidate_rows = selected_rows.index_select(0, candidate_selected_positions);
         auto append_started = ProfileClock::now();
+        persistent_update_started = true;
         AppendDenseStrings(
             state, GatherStrings(column.offsets, column.bytes, candidate_rows, ordered_valid));
+        if (InjectFailureAfterStringAppend()) {
+            throw std::runtime_error(
+                "injected group key failure after string arena append");
+        }
 
         if (new_local_categories.numel() > 0) {
             InsertLookupRun(
@@ -1317,6 +1703,54 @@ at::Tensor EncodeStringsResident(tqex_group_key_state *state, const TqexBatchCol
     output.index_copy_(0, selected_rows, selected_dense_ids);
     EmitStringProfile(profile);
     return output;
+}
+
+std::unique_ptr<tqex_group_key_state> CreateGroupKeyState(
+    int32_t scalar_type, int32_t device_index, bool resource_bounded,
+    int64_t max_groups, int64_t max_string_bytes,
+    int64_t max_live_payload_bytes) {
+    if (!IsSupportedScalarType(scalar_type)) {
+        throw std::invalid_argument("unsupported group key scalar type");
+    }
+    if (resource_bounded) {
+        if (!IsStringScalarType(scalar_type)) {
+            throw std::invalid_argument(
+                "bounded group key state currently supports VARCHAR only");
+        }
+        if (max_groups < 0 || max_string_bytes < 0 ||
+            max_live_payload_bytes < 0) {
+            throw std::invalid_argument(
+                "bounded group key limits must be non-negative");
+        }
+        // Constructor arena capacities are 16 INT64 offsets (including the
+        // required zero sentinel) and 64 raw bytes. Reject before allocating.
+        constexpr int64_t kInitialStringPayloadBytes =
+            16 * static_cast<int64_t>(sizeof(int64_t)) + 64;
+        if (max_live_payload_bytes < kInitialStringPayloadBytes) {
+            throw std::runtime_error(
+                "initial group key live payload 192 exceeds "
+                "max_live_payload_bytes " +
+                std::to_string(max_live_payload_bytes));
+        }
+    }
+
+    EnsureCpuThreadCap();
+    auto device = ResolveDevice(device_index);
+    if (!device.is_cpu()) {
+        auto probe =
+            at::empty({0}, at::TensorOptions().dtype(at::kByte).device(device));
+        (void)probe;
+    }
+    auto created = std::make_unique<tqex_group_key_state>(device, scalar_type);
+    created->max_groups = max_groups;
+    created->max_string_bytes = max_string_bytes;
+    created->max_live_payload_bytes = max_live_payload_bytes;
+    if (IsStringScalarType(scalar_type)) {
+        created->string_fingerprint_bits = ConfiguredFingerprintBits();
+    }
+    const auto initial_payload = PersistentPayloadBytes(created.get());
+    AdmitLivePayload(created.get(), initial_payload, "creation");
+    return created;
 }
 
 } // namespace
@@ -1356,19 +1790,11 @@ extern "C" int32_t tqex_group_key_state_create(int32_t scalar_type, int32_t devi
         if (!state) {
             throw std::invalid_argument("group key state output pointer must not be null");
         }
-        if (!IsSupportedScalarType(scalar_type)) {
-            throw std::invalid_argument("unsupported group key scalar type");
-        }
-        EnsureCpuThreadCap();
-        auto device = ResolveDevice(device_index);
-        if (!device.is_cpu()) {
-            auto probe = at::empty({0}, at::TensorOptions().dtype(at::kByte).device(device));
-            (void)probe;
-        }
-        auto created = std::make_unique<tqex_group_key_state>(device, scalar_type);
-        if (IsStringScalarType(scalar_type)) {
-            created->string_fingerprint_bits = ConfiguredFingerprintBits();
-        }
+        auto created = CreateGroupKeyState(
+            scalar_type, device_index, false,
+            std::numeric_limits<int64_t>::max(),
+            std::numeric_limits<int64_t>::max(),
+            std::numeric_limits<int64_t>::max());
         *state = created.release();
         return 0;
     } catch (const std::exception &exception) {
@@ -1376,6 +1802,34 @@ extern "C" int32_t tqex_group_key_state_create(int32_t scalar_type, int32_t devi
         return 1;
     } catch (...) {
         CopyError(error, error_capacity, "unknown native group key creation error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_group_key_state_create_bounded(
+    int32_t scalar_type, int32_t device_index, int64_t max_groups,
+    int64_t max_string_bytes, int64_t max_live_payload_bytes,
+    tqex_group_key_state **state, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (state) {
+        *state = nullptr;
+    }
+    try {
+        if (!state) {
+            throw std::invalid_argument(
+                "group key state output pointer must not be null");
+        }
+        auto created = CreateGroupKeyState(
+            scalar_type, device_index, true, max_groups, max_string_bytes,
+            max_live_payload_bytes);
+        *state = created.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown bounded native group key creation error");
         return 1;
     }
 }
@@ -1388,10 +1842,12 @@ extern "C" int32_t tqex_group_key_state_encode_batch(tqex_group_key_state *state
     if (output_slot) {
         *output_slot = -1;
     }
+    bool persistent_update_started = false;
     try {
         if (!state) {
             throw std::invalid_argument("group key state must not be null");
         }
+        EnsureStateUsable(state);
         if (!batch) {
             throw std::invalid_argument("resident batch must not be null");
         }
@@ -1415,17 +1871,33 @@ extern "C" int32_t tqex_group_key_state_encode_batch(tqex_group_key_state *state
         const auto &column = batch->columns[static_cast<size_t>(key_slot)];
         auto selected_mask = batch->selection;
         auto resident_encoded = IsStringScalarType(state->scalar_type)
-                                    ? EncodeStringsResident(state, column, selected_mask, batch->row_count)
-                                    : EncodeNumericResident(state, column, selected_mask, batch->row_count);
+                                    ? EncodeStringsResident(
+                                          state, column, selected_mask,
+                                          batch->row_count,
+                                          persistent_update_started)
+                                    : EncodeNumericResident(
+                                          state, column, selected_mask,
+                                          batch->row_count,
+                                          persistent_update_started);
+        // Payload accessors are defined for every state kind. Record successful
+        // numeric publication too, and verify bounded string preflights before
+        // transferring the encoded output into the caller-owned batch.
+        RecordPersistentPayload(state);
         // The encoded column outlives the current selection state. Keep an
         // independent validity mask so a later reset cannot expose filtered rows.
         AppendResidentInt64Column(batch, std::move(resident_encoded), selected_mask.clone(), output_slot,
                                   state->device);
         return 0;
     } catch (const std::exception &exception) {
+        if (state && persistent_update_started) {
+            state->poisoned = true;
+        }
         CopyError(error, error_capacity, ExceptionMessage(exception));
         return 1;
     } catch (...) {
+        if (state && persistent_update_started) {
+            state->poisoned = true;
+        }
         CopyError(error, error_capacity, "unknown native group key encoding error");
         return 1;
     }
@@ -1434,6 +1906,9 @@ extern "C" int32_t tqex_group_key_state_encode_batch(tqex_group_key_state *state
 extern "C" int64_t tqex_group_key_active_group_count(const tqex_group_key_state *state) {
     if (!state) {
         return 0;
+    }
+    if (state->poisoned) {
+        return -1;
     }
     if (IsStringScalarType(state->scalar_type)) {
         return StringGroupCount(state);
@@ -1445,7 +1920,30 @@ extern "C" int64_t tqex_group_key_null_group_id(const tqex_group_key_state *stat
     if (!state) {
         return -1;
     }
+    if (state->poisoned) {
+        return -2;
+    }
     return state->null_group_id;
+}
+
+extern "C" int64_t tqex_group_key_state_current_payload_bytes(
+    const tqex_group_key_state *state) {
+    if (!state || state->poisoned) {
+        return -1;
+    }
+    try {
+        return PersistentPayloadBytes(state);
+    } catch (...) {
+        return -1;
+    }
+}
+
+extern "C" int64_t tqex_group_key_state_peak_payload_bytes(
+    const tqex_group_key_state *state) {
+    if (!state || state->poisoned) {
+        return -1;
+    }
+    return state->peak_live_payload_bytes;
 }
 
 extern "C" int32_t tqex_group_key_state_export_dense_keys(const tqex_group_key_state *state,
@@ -1461,6 +1959,7 @@ extern "C" int32_t tqex_group_key_state_export_dense_keys(const tqex_group_key_s
         if (!state) {
             throw std::invalid_argument("group key state must not be null");
         }
+        EnsureStateUsable(state);
         if (IsStringScalarType(state->scalar_type)) {
             throw std::invalid_argument("numeric dense key export is not available for string group keys");
         }
@@ -1514,11 +2013,14 @@ extern "C" int32_t tqex_group_key_state_select_topn_dense_ids(
             throw std::invalid_argument(
                 "group key Top-N state, spec, and written output must not be null");
         }
+        EnsureStateUsable(state);
         if (group_ids_out_capacity < 0) {
             throw std::invalid_argument(
                 "group key Top-N output capacity must be non-negative");
         }
-        auto selected = SelectNumericDenseIdWindow(state, *spec);
+        auto selected = IsStringScalarType(state->scalar_type)
+                            ? SelectStringDenseIdWindow(state, *spec)
+                            : SelectNumericDenseIdWindow(state, *spec);
         const auto selected_count = selected.numel();
         if (selected_count > group_ids_out_capacity) {
             throw std::invalid_argument(
@@ -1566,6 +2068,7 @@ extern "C" int32_t tqex_group_key_state_export_dense_strings(
         if (!state) {
             throw std::invalid_argument("group key state must not be null");
         }
+        EnsureStateUsable(state);
         if (!IsStringScalarType(state->scalar_type)) {
             throw std::invalid_argument("string dense key export is only available for string group keys");
         }

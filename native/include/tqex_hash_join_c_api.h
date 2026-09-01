@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_HASH_JOIN_C_API_VERSION 5u
+#define TQEX_HASH_JOIN_C_API_VERSION 8u
 #define TQEX_HASH_JOIN_C_API_ERROR_CAPACITY 256u
 
 typedef struct tqex_batch_state tqex_batch_state;
@@ -114,6 +114,35 @@ TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_create(
     int64_t max_build_rows, int32_t device_index,
     tqex_hash_join_state **state, char *error, size_t error_capacity);
 
+// Creates a bounded persistent INNER state with 1..8 INT32/INT64 keys and a
+// hard logical ATen tensor payload budget. The first build update fixes a
+// schema of 0..8 payload columns; supported payload types are INT32, INT64,
+// FLOAT32, FLOAT64, BOOL, and VARCHAR. The budget covers typed arenas/indexes
+// and conservative transient upper bounds while growing, merging, and
+// gathering. It excludes host staging containers, allocator metadata, and
+// caching allocator reserves.
+// Budget failures occur before state mutation and leave the state reusable.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_create_bounded(
+    const int32_t *key_scalar_types, int64_t key_count, int32_t join_kind,
+    int32_t probe_is_left, int64_t initial_build_capacity,
+    int64_t max_build_rows, int64_t max_resident_payload_bytes,
+    int32_t device_index, tqex_hash_join_state **state, char *error,
+    size_t error_capacity);
+
+// Creates the bounded build-output SEMI/EXISTS state used when the persisted
+// build side is the logical left input (probe_is_left=0). This is additive to
+// the v6 probe-output state: join_kind must be SEMI, keys are 1..8 INT32/INT64
+// components, and the first build update establishes exactly one VARCHAR
+// payload column. Every selected build row remains independently observable,
+// including duplicate keys. The resident budget covers build arenas, indexes,
+// the matched-build bitmap, and the finalized matched-row cache.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_create_build_output_bounded(
+    const int32_t *key_scalar_types, int64_t key_count, int32_t join_kind,
+    int32_t probe_is_left, int64_t initial_build_capacity,
+    int64_t max_build_rows, int64_t max_resident_payload_bytes,
+    int32_t device_index, tqex_hash_join_state **state, char *error,
+    size_t error_capacity);
+
 // Appends the selected build rows to geometrically grown resident arenas and
 // inserts one exact-key hash run into a binary-carry index. Payload slots are
 // fixed by the first update and must have the same schema on later morsels.
@@ -151,6 +180,58 @@ TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_probe_batch_project(
     tqex_batch_state **result_batch, tqex_hash_join_result *result,
     char *error, size_t error_capacity);
 
+// Bounded INNER probe with 0..8 supported payload columns. Output columns are
+// requested probe payloads followed by the persisted build payload schema.
+// Candidate expansion, exact matches, output row count, fixed/VARCHAR result
+// bytes, per-column gather workspaces, and total logical tensor payload are
+// checked before the corresponding allocations. A budget failure is read-only
+// and leaves the finalized state reusable. No bulk key, row-id, or payload
+// tensor is materialized on the host; dynamic-shape metadata synchronization
+// remains subject to the final performance gate.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_probe_batch_project_bounded(
+    const tqex_hash_join_state *state, const tqex_batch_state *probe_batch,
+    const int32_t *probe_key_slots, int64_t probe_key_count,
+    const int32_t *probe_payload_slots, int64_t probe_payload_count,
+    int32_t include_row_ids, int32_t probe_row_id_slot,
+    int64_t max_output_rows, int64_t max_output_payload_bytes,
+    int64_t max_live_payload_bytes, tqex_batch_state **result_batch,
+    tqex_hash_join_result *result, char *error, size_t error_capacity);
+
+// Accumulates exact EXISTS matches from one selected probe morsel into the
+// resident matched-build bitmap. Duplicate probes, within or across morsels,
+// are idempotent; NULL keys never match. The row/live caps are checked before
+// match workspaces are allocated. A rejected morsel does not mutate the state
+// and may be retried. No bulk key, row-id, or payload tensor is materialized
+// on the host. CUDA nonzero/dynamic-shape metadata synchronization remains a
+// known performance risk and must therefore qualify at the final 2x gate.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_accumulate_build_matches(
+    tqex_hash_join_state *state, const tqex_batch_state *probe_batch,
+    const int32_t *probe_key_slots, int64_t probe_key_count,
+    int64_t max_probe_rows, int64_t max_live_payload_bytes,
+    tqex_hash_join_result *result, char *error, size_t error_capacity);
+
+// Freezes build-match accumulation and creates an append-order resident cache
+// of matched build row ids. This is idempotent. It never copies the id set to
+// the host; only scalar counts cross the API boundary. Accumulation is rejected
+// after this call. A resident-budget failure happens before cache allocation
+// and leaves the state retryable.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_finalize_build_matches(
+    tqex_hash_join_state *state, tqex_hash_join_result *result,
+    char *error, size_t error_capacity);
+
+// Projects one append-order window of the persisted build VARCHAR payload.
+// window_offset is an offset into matched rows, not a build row id. At most
+// max_output_rows are returned. matched_build_total, window_row_count, and
+// next_window_offset are scalar control metadata; next_window_offset equals
+// matched_build_total at end-of-stream. Row/output-byte/live-byte limits are
+// hard pre-allocation budgets. Budget failures are read-only and retryable.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_project_matched_build_window(
+    const tqex_hash_join_state *state, int64_t window_offset,
+    int64_t max_output_rows, int64_t max_output_payload_bytes,
+    int64_t max_live_payload_bytes, tqex_batch_state **result_batch,
+    int64_t *matched_build_total, int64_t *window_row_count,
+    int64_t *next_window_offset, char *error, size_t error_capacity);
+
 // Read-only host metadata. These functions never inspect resident key data and
 // return -1 for a null state.
 TQEX_HASH_JOIN_C_API int64_t tqex_hash_join_state_build_row_count(
@@ -158,6 +239,16 @@ TQEX_HASH_JOIN_C_API int64_t tqex_hash_join_state_build_row_count(
 TQEX_HASH_JOIN_C_API int64_t tqex_hash_join_state_allocated_build_capacity(
     const tqex_hash_join_state *state);
 TQEX_HASH_JOIN_C_API int64_t tqex_hash_join_state_index_run_count(
+    const tqex_hash_join_state *state);
+// Exact sum of currently state-owned logical ATen tensor payloads, including
+// the v7 matched-build bitmap/cache. Aliased tensor views may be counted more
+// than once, making this conservative.
+TQEX_HASH_JOIN_C_API int64_t tqex_hash_join_state_current_payload_bytes(
+    const tqex_hash_join_state *state);
+// Maximum conservative payload preflight observed by bounded build/probe.
+// Probe peaks include the simultaneously-live probe/result/transient tensor
+// payload upper bound. Allocator metadata and caching reserves are excluded.
+TQEX_HASH_JOIN_C_API int64_t tqex_hash_join_state_peak_payload_bytes(
     const tqex_hash_join_state *state);
 
 TQEX_HASH_JOIN_C_API void tqex_hash_join_state_destroy(

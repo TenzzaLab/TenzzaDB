@@ -48,6 +48,9 @@ constexpr int32_t OP_CASE_WHEN = TQEX_EXPRESSION_OPCODE_CASE_WHEN;
 constexpr int32_t OP_EXTRACT_YEAR = TQEX_EXPRESSION_OPCODE_EXTRACT_YEAR;
 constexpr int32_t OP_DATE_TRUNC_MINUTE = TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE;
 constexpr int32_t OP_EXTRACT_MINUTE = TQEX_EXPRESSION_OPCODE_EXTRACT_MINUTE;
+constexpr int32_t OP_DECIMAL_ADD = TQEX_EXPRESSION_OPCODE_DECIMAL_ADD;
+constexpr int32_t OP_DECIMAL_SUBTRACT = TQEX_EXPRESSION_OPCODE_DECIMAL_SUBTRACT;
+constexpr int32_t OP_DECIMAL_MULTIPLY = TQEX_EXPRESSION_OPCODE_DECIMAL_MULTIPLY;
 
 constexpr int64_t MICROSECONDS_PER_SECOND = 1'000'000LL;
 constexpr int64_t MICROSECONDS_PER_MINUTE = 60LL * MICROSECONDS_PER_SECOND;
@@ -58,6 +61,11 @@ struct ExpressionValue {
     at::Tensor values;
     at::Tensor validity;
     int32_t scalar_type = 0;
+};
+
+struct DecimalResultMetadata {
+    int32_t width = 0;
+    int32_t scale = 0;
 };
 
 void CopyError(char *destination, size_t capacity, const string &message) {
@@ -107,6 +115,11 @@ bool IsIntegerScalarType(int32_t scalar_type) {
 
 bool IsOrderedComparableScalarType(int32_t scalar_type) {
     return IsNumericScalarType(scalar_type) || IsTemporalScalarType(scalar_type);
+}
+
+bool IsDecimalArithmeticOpcode(int32_t opcode) {
+    return opcode == OP_DECIMAL_ADD || opcode == OP_DECIMAL_SUBTRACT ||
+           opcode == OP_DECIMAL_MULTIPLY;
 }
 
 const char *ScalarTypeName(int32_t scalar_type) {
@@ -170,11 +183,41 @@ const char *OpcodeName(int32_t opcode) {
         return "DATE_TRUNC_MINUTE";
     case OP_EXTRACT_MINUTE:
         return "EXTRACT_MINUTE";
+    case OP_DECIMAL_ADD:
+        return "DECIMAL_ADD";
+    case OP_DECIMAL_SUBTRACT:
+        return "DECIMAL_SUBTRACT";
+    case OP_DECIMAL_MULTIPLY:
+        return "DECIMAL_MULTIPLY";
     case OP_CASE_WHEN:
         return "CASE_WHEN";
     default:
         return "UNKNOWN";
     }
+}
+
+DecimalResultMetadata DecodeDecimalResultMetadata(int64_t packed) {
+    const auto bits = static_cast<uint64_t>(packed);
+    const auto width = static_cast<uint32_t>(bits >> 32U);
+    const auto scale = static_cast<uint32_t>(bits & 0xFFFFFFFFULL);
+    if (width == 0 || width > 18) {
+        throw std::invalid_argument(
+            "decimal result width must be between 1 and 18 for an INT64 carrier");
+    }
+    if (scale > width) {
+        throw std::invalid_argument(
+            "decimal result scale must be between 0 and its width");
+    }
+    return DecimalResultMetadata {static_cast<int32_t>(width),
+                                  static_cast<int32_t>(scale)};
+}
+
+int64_t DecimalCarrierMaximum(int32_t width) {
+    int64_t maximum = 0;
+    for (int32_t digit = 0; digit < width; ++digit) {
+        maximum = maximum * 10 + 9;
+    }
+    return maximum;
 }
 
 at::ScalarType ToAtenScalarType(int32_t scalar_type) {
@@ -358,6 +401,54 @@ ExpressionValue MakeBinaryNumericValue(const ExpressionValue &left, const Expres
         }
     }
     return ExpressionValue {values, validity, result_type};
+}
+
+ExpressionValue MakeDecimalBinaryValue(
+    const ExpressionValue &left, const ExpressionValue &right,
+    const tqex_expression_instruction &instruction) {
+    if (left.scalar_type != TQEX_EXPRESSION_SCALAR_INT64 ||
+        right.scalar_type != TQEX_EXPRESSION_SCALAR_INT64 ||
+        instruction.result_type != TQEX_EXPRESSION_SCALAR_INT64) {
+        throw std::invalid_argument(
+            "decimal arithmetic requires INT64 physical carriers");
+    }
+    const auto metadata = DecodeDecimalResultMetadata(instruction.int64_value);
+    int32_t checked_opcode = 0;
+    std::function<at::Tensor(const at::Tensor &, const at::Tensor &)> operation;
+    switch (instruction.opcode) {
+    case OP_DECIMAL_ADD:
+        checked_opcode = OP_ADD;
+        operation = [](const at::Tensor &a, const at::Tensor &b) {
+            return at::add(a, b);
+        };
+        break;
+    case OP_DECIMAL_SUBTRACT:
+        checked_opcode = OP_SUBTRACT;
+        operation = [](const at::Tensor &a, const at::Tensor &b) {
+            return at::sub(a, b);
+        };
+        break;
+    case OP_DECIMAL_MULTIPLY:
+        checked_opcode = OP_MULTIPLY;
+        operation = [](const at::Tensor &a, const at::Tensor &b) {
+            return at::mul(a, b);
+        };
+        break;
+    default:
+        throw std::invalid_argument("unsupported decimal arithmetic opcode");
+    }
+
+    auto result = MakeBinaryNumericValue(
+        left, right, TQEX_EXPRESSION_SCALAR_INT64, checked_opcode, operation);
+    const auto maximum = DecimalCarrierMaximum(metadata.width);
+    const auto width_overflow = result.values.lt(-maximum).logical_or(
+        result.values.gt(maximum));
+    if (width_overflow.logical_and(result.validity).any().item<bool>()) {
+        throw std::overflow_error(
+            "DECIMAL(" + std::to_string(metadata.width) + "," +
+            std::to_string(metadata.scale) + ") arithmetic overflow");
+    }
+    return result;
 }
 
 ExpressionValue MakeComparisonValue(const ExpressionValue &left, const ExpressionValue &right,
@@ -582,6 +673,13 @@ ExpressionValue EvaluateInstruction(const tqex_expression_instruction &instructi
         auto left = pop("MULTIPLY requires two inputs");
         return MakeBinaryNumericValue(left, right, instruction.result_type, instruction.opcode,
                                       [](const at::Tensor &a, const at::Tensor &b) { return at::mul(a, b); });
+    }
+    case OP_DECIMAL_ADD:
+    case OP_DECIMAL_SUBTRACT:
+    case OP_DECIMAL_MULTIPLY: {
+        auto right = pop("decimal arithmetic requires two inputs");
+        auto left = pop("decimal arithmetic requires two inputs");
+        return MakeDecimalBinaryValue(left, right, instruction);
     }
     case OP_DIVIDE: {
         auto right = pop("DIVIDE requires two inputs");
@@ -901,6 +999,13 @@ extern "C" int32_t tqex_expression_program_create(
             if (instruction.opcode == OP_CONSTANT && instruction.is_null != 0 && instruction.is_null != 1) {
                 throw std::invalid_argument("constant null flag must be 0 or 1");
             }
+            if (IsDecimalArithmeticOpcode(instruction.opcode)) {
+                if (instruction.result_type != TQEX_EXPRESSION_SCALAR_INT64) {
+                    throw std::invalid_argument(
+                        "decimal arithmetic result must use an INT64 physical carrier");
+                }
+                (void)DecodeDecimalResultMetadata(instruction.int64_value);
+            }
         }
 
         for (const auto &output : created->outputs) {
@@ -952,6 +1057,27 @@ extern "C" int32_t tqex_expression_program_create(
                         throw std::invalid_argument("binary arithmetic op requires matching numeric operand types");
                     }
                     stack.push_back(instruction.result_type);
+                    break;
+                }
+                case OP_DECIMAL_ADD:
+                case OP_DECIMAL_SUBTRACT:
+                case OP_DECIMAL_MULTIPLY: {
+                    if (stack.size() < 2) {
+                        throw std::invalid_argument(
+                            "decimal arithmetic op underflow");
+                    }
+                    const auto right = stack.back();
+                    stack.pop_back();
+                    const auto left = stack.back();
+                    stack.pop_back();
+                    if (left != TQEX_EXPRESSION_SCALAR_INT64 ||
+                        right != TQEX_EXPRESSION_SCALAR_INT64 ||
+                        instruction.result_type !=
+                            TQEX_EXPRESSION_SCALAR_INT64) {
+                        throw std::invalid_argument(
+                            "decimal arithmetic requires matching INT64 physical carriers");
+                    }
+                    stack.push_back(TQEX_EXPRESSION_SCALAR_INT64);
                     break;
                 }
                 case OP_EQUAL:

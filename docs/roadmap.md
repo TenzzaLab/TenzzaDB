@@ -12,10 +12,15 @@ The completion target is 65 canonical SQL queries—ClickBench 43 plus TPC-H 22�
 - Removal of the child-driven AVG splice; public modes are whole-query exclusive.
 - ClickBench 1M oracle: 43/43 PASS through the legacy Python migration path.
 - Canonical TPC-H dbgen/query harness: 22/22 DuckDB baseline PASS.
-- Required-native development coverage: ClickBench 1M 37/43 and TPC-H SF1 2/22 (Q6 and Q14), in both pure-GPU and hybrid modes with zero mismatch and zero fallback.
+- Required-native correctness coverage: ClickBench 1M 43/43 and TPC-H SF1 8/22 (Q1, Q3, Q4, Q6, Q10, Q12, Q14, and Q19), in both pure-GPU and hybrid modes with zero mismatch and zero fallback.
 - LibTorch dispatcher kernels, streaming C ABI, and RTX 4090 tests.
 - Device-resident INT32/INT64/VARCHAR group-key encoding with stable dense IDs across morsels. VARCHAR uses an exact base-257 LibTorch radix dictionary derived from the original TQEX TCR categories/inverse design; NULL and empty strings remain distinct.
 - Exact 2–8 component tuple grouping with independent per-component NULL validity, resident dense IDs, late selected-window export, and old-TQEX-derived VARCHAR components. Current mixed and fixed-width SQL coverage includes ClickBench Q12, Q15, Q17, Q31–Q33, Q36, and Q41–Q43.
+- Exact INT64-carrier DECIMAL add/subtract/multiply expressions plus bounded full-order composite grouping; this is the generic Q1 path, not a query-ID specialization.
+- Bounded persistent numeric hash join with resident post-join string/expression filtering and exact DECIMAL aggregation; this is the generic Q19 path and preserves duplicate/NULL semantics.
+- A validated stage-graph slice now composes filtered scan, persistent hash build/probe, resident boolean/expression evaluation, exact VARCHAR grouping, grouped SUM, final ordering, and projection; canonical Q12 is its first SF1 CPU proof, not a query-ID specialization.
+- Build-output SEMI stages now accumulate exact matched-build bitmaps across streamed probe morsels and project bounded resident windows; canonical Q4 is the first SF1 CPU EXISTS proof and preserves duplicate-build/duplicate-probe/NULL semantics.
+- Generic chained multi-hash stage graphs now cover canonical Q3 and Q10 at SF1, including composite mixed-type grouping, exact DECIMAL(38) aggregation, and the hidden minimum-date state needed for Q3's SQL tie order.
 - Apache-2.0 and English-first repository documentation baseline.
 
 ## Native operator migration
@@ -38,22 +43,24 @@ The completion target is 65 canonical SQL queries—ClickBench 43 plus TPC-H 22�
 
 | Gate | Purpose |
 |---|---|
-| ClickBench 1M | First complete 43-query correctness gate in both native modes |
-| TPC-H SF1 | First complete 22-query correctness gate in both native modes |
-| ClickBench 10M | Required native correctness and >=2x-vs-Python gate |
-| TPC-H SF10 | Required native correctness, >=2x-vs-Python, and memory-pressure gate |
+| ClickBench 1M | Current 43-query correctness and dual-baseline >=2x acceptance gate in both native modes |
+| TPC-H SF1 | Current 22-query correctness and dual-baseline >=2x acceptance gate in both native modes |
+| ClickBench 10M | Deferred optional scaling evidence after 1M acceptance |
+| TPC-H SF10 | Deferred optional scaling and memory-pressure evidence after SF1 acceptance |
 
-The gates are sequential. A query is debugged with focused unit/synthetic cases, then admitted to the 1M/SF1 full-query matrix. Only a fully green development matrix is promoted to cautious, batched 10M/SF10 runs. The project does not run ClickBench 100M or TPC-H above SF10.
+Queries are debugged with focused unit/synthetic cases and then admitted to the 1M/SF1 full-query matrix. Larger 10M/SF10 runs may follow in cautious batches, but they are not required for the current release and cannot replace missing 1M/SF1 evidence. The known-unsafe all-query ClickBench 100M verifier remains out of scope.
 
 ## Performance gate
 
-Benchmark identical SQL, data, hotness, and result materialization against DuckDB, ClickHouse, and Sirius. Reports must include native support/fallback counters and cannot combine partial DuckDB execution with TQEX timings.
+Benchmark identical SQL, data, warm-ups, timed runs, hotness, and result materialization against the master-era Python TQEX adapter and a separately timed DuckDB CPU runner. DuckDB oracle execution is independent and cannot be reused as a zero-cost timing sample. External ClickHouse and Sirius comparisons remain useful follow-up evidence, but they do not replace either required baseline. Reports must include native support/fallback counters and cannot combine partial DuckDB execution with TQEX timings.
 
-The final C++/LibTorch/ATen acceptance gate is at least 2x versus legacy Python
-TQEX at the maximum required scales: ClickBench 10M and TPC-H SF10. Pure GPU
-and hybrid are reported separately under the same
-SQL/data/device/hotness/result-materialization rules. A 1M or small-SF result is
-only a development regression signal and cannot satisfy final acceptance. All
-runs are capped at 8 CPU cores and each DuckDB connection is capped at 6 GB with an explicit spill directory. Both
-the native and legacy Python runs must complete and match the oracle; OOM,
-timeout, or extrapolated timings do not count as a 2x result.
+The C++/LibTorch/ATen acceptance datasets are ClickBench 1M and TPC-H SF1.
+Pure GPU and hybrid are reported separately. Every one of the 43 or 22 queries
+must be at least 2x faster than both required baselines; an aggregate mean or a
+fast subset cannot hide a slow, unsupported, mismatched, OOM, or timed-out
+query. All runs are capped at 8 CPU cores, and every DuckDB connection is
+capped at 6 GB with an explicit spill directory. Current acceptance is not yet
+complete: ClickBench has full 1M native correctness but lacks the new 43-query
+dual-baseline performance artifact, while TPC-H still lacks full SF1 dual-mode
+native coverage beyond the current 8/22 and the corresponding 22-query
+performance artifacts.

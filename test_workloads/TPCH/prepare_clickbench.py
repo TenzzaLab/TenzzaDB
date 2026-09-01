@@ -76,7 +76,7 @@ def iter_csv_prefix_rows(
         raise ValueError("--sample-rows must be >= 1")
     if sample_rows > MAX_SAMPLE_ROWS:
         raise ValueError(
-            f"--sample-rows must be <= {MAX_SAMPLE_ROWS}; validate at 1M before the final 10M gate"
+            f"--sample-rows must be <= {MAX_SAMPLE_ROWS}; current acceptance is at 1M"
         )
     if expected_columns < 1:
         raise ValueError("--expected-columns must be >= 1")

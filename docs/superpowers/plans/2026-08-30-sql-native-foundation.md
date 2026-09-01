@@ -17,7 +17,7 @@
 - `tqex_required=true` turns unsupported native lowering into a prepare-time error.
 - `tqex-hybrid` CPU work is native TQEX work, never DuckDB fallback.
 - DuckDB version remains exactly 1.3.0; no new runtime dependency is added.
-- Final C++/LibTorch/ATen acceptance requires at least 2x versus the matching legacy Python TQEX path at ClickBench 10M and TPC-H SF10, under identical SQL, data, device, result-validation, warm-up/run count, and cold/hot rules in both TQEX modes. Every run is capped at 8 CPU cores. Smaller scales are development regressions only.
+- Current C++/LibTorch/ATen acceptance requires every query to be at least 2x faster than both the master-era Python TQEX adapter and separately timed DuckDB CPU at ClickBench 1M and TPC-H SF1, under identical SQL, data, result-validation, warm-up/run count, hotness, and materialization rules in both TQEX modes. Every run is capped at 8 CPU cores; 10M/SF10 are deferred optional scaling studies.
 - English documentation is authoritative; optional Chinese docs link to it.
 - License is Apache-2.0.
 - Preserve user-owned `.omx/` and `AGENTS.md`.

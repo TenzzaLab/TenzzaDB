@@ -63,6 +63,9 @@ OP_CASE_WHEN = 17
 OP_EXTRACT_YEAR = 18
 OP_DATE_TRUNC_MINUTE = 19
 OP_EXTRACT_MINUTE = 20
+OP_DECIMAL_ADD = 21
+OP_DECIMAL_SUBTRACT = 22
+OP_DECIMAL_MULTIPLY = 23
 
 AGGREGATE_KIND_MIN = 4
 AGGREGATE_KIND_COUNT_VALUE = 2
@@ -179,6 +182,10 @@ def _make_instruction(opcode, result_type, input_index=0, is_null=0, int64_value
 
 def _make_output_spec(offset, count, result_type):
     return ExpressionOutputSpec(offset, count, result_type, 0)
+
+
+def _decimal_metadata(width, scale):
+    return (width << 32) | scale
 
 
 def _to_ctypes_values(scalar_type, values):
@@ -898,6 +905,319 @@ class ExpressionCApiTests(unittest.TestCase):
                 finally:
                     self.destroy_program(program)
 
+    def assert_decimal_q1_chain(self, device_index):
+        discounted = [
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=0),
+            _make_instruction(OP_CONSTANT, SCALAR_INT64, int64_value=100),
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=1),
+            _make_instruction(
+                OP_DECIMAL_SUBTRACT,
+                SCALAR_INT64,
+                int64_value=_decimal_metadata(16, 2),
+            ),
+            _make_instruction(
+                OP_DECIMAL_MULTIPLY,
+                SCALAR_INT64,
+                int64_value=_decimal_metadata(18, 4),
+            ),
+        ]
+        charge = [
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=0),
+            _make_instruction(OP_CONSTANT, SCALAR_INT64, int64_value=100),
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=1),
+            _make_instruction(
+                OP_DECIMAL_SUBTRACT,
+                SCALAR_INT64,
+                int64_value=_decimal_metadata(16, 2),
+            ),
+            _make_instruction(
+                OP_DECIMAL_MULTIPLY,
+                SCALAR_INT64,
+                int64_value=_decimal_metadata(18, 4),
+            ),
+            _make_instruction(OP_CONSTANT, SCALAR_INT64, int64_value=100),
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=2),
+            _make_instruction(
+                OP_DECIMAL_ADD,
+                SCALAR_INT64,
+                int64_value=_decimal_metadata(16, 2),
+            ),
+            _make_instruction(
+                OP_DECIMAL_MULTIPLY,
+                SCALAR_INT64,
+                int64_value=_decimal_metadata(18, 6),
+            ),
+        ]
+        instructions = discounted + charge
+        outputs = [
+            _make_output_spec(0, len(discounted), SCALAR_INT64),
+            _make_output_spec(len(discounted), len(charge), SCALAR_INT64),
+        ]
+        status, program, error = self.create_program(instructions, outputs)
+        self.assertEqual(status, 0, error)
+        try:
+            price, price_values, price_validity = self.make_input_view(
+                SCALAR_INT64, [10_000, 25_050, -10_000, 50_000]
+            )
+            discount, discount_values, discount_validity = self.make_input_view(
+                SCALAR_INT64, [5, 7, 10, 5], [1, 1, 1, 0]
+            )
+            tax, tax_values, tax_validity = self.make_input_view(
+                SCALAR_INT64, [8, 2, 5, 1]
+            )
+            discounted_output = self.make_output_view(SCALAR_INT64, 4)
+            charge_output = self.make_output_view(SCALAR_INT64, 4)
+            status, error = self.evaluate_program(
+                program,
+                [price, discount, tax],
+                [discounted_output[0], charge_output[0]],
+                4,
+                device_index=device_index,
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(
+                _read_values(discounted_output[1], SCALAR_INT64),
+                [950_000, 2_329_650, -900_000, 0],
+            )
+            self.assertEqual(
+                _read_values(charge_output[1], SCALAR_INT64),
+                [102_600_000, 237_624_300, -94_500_000, 0],
+            )
+            self.assertEqual(_read_validity(discounted_output[2]), [1, 1, 1, 0])
+            self.assertEqual(_read_validity(charge_output[2]), [1, 1, 1, 0])
+        finally:
+            self.destroy_program(program)
+
+    def assert_decimal_boundaries_and_selection(self, device_index):
+        instructions = [
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=0),
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=1),
+            _make_instruction(
+                OP_DECIMAL_ADD,
+                SCALAR_INT64,
+                int64_value=_decimal_metadata(3, 0),
+            ),
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=0),
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=2),
+            _make_instruction(
+                OP_DECIMAL_SUBTRACT,
+                SCALAR_INT64,
+                int64_value=_decimal_metadata(3, 0),
+            ),
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=3),
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=4),
+            _make_instruction(
+                OP_DECIMAL_MULTIPLY,
+                SCALAR_INT64,
+                int64_value=_decimal_metadata(6, 0),
+            ),
+        ]
+        outputs = [
+            _make_output_spec(0, 3, SCALAR_INT64),
+            _make_output_spec(3, 3, SCALAR_INT64),
+            _make_output_spec(6, 3, SCALAR_INT64),
+        ]
+        status, program, error = self.create_program(instructions, outputs)
+        self.assertEqual(status, 0, error)
+        try:
+            input_owners = [
+                self.make_input_view(SCALAR_INT64, [500, -500]),
+                self.make_input_view(SCALAR_INT64, [499, -499]),
+                self.make_input_view(SCALAR_INT64, [-499, 499]),
+                self.make_input_view(SCALAR_INT64, [999, -999]),
+                self.make_input_view(SCALAR_INT64, [999, 999]),
+            ]
+            inputs = [owner[0] for owner in input_owners]
+            output_views = [self.make_output_view(SCALAR_INT64, 2) for _ in outputs]
+            status, error = self.evaluate_program(
+                program,
+                inputs,
+                [output[0] for output in output_views],
+                2,
+                device_index=device_index,
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(_read_values(output_views[0][1], SCALAR_INT64), [999, -999])
+            self.assertEqual(_read_values(output_views[1][1], SCALAR_INT64), [999, -999])
+            self.assertEqual(
+                _read_values(output_views[2][1], SCALAR_INT64),
+                [998_001, -998_001],
+            )
+        finally:
+            self.destroy_program(program)
+
+        overflow_cases = (
+            (OP_DECIMAL_ADD, 3, 0, 500, 500, "DECIMAL(3,0)"),
+            (OP_DECIMAL_SUBTRACT, 3, 0, -500, 500, "DECIMAL(3,0)"),
+            (OP_DECIMAL_MULTIPLY, 6, 0, 1_000, 1_000, "DECIMAL(6,0)"),
+            (
+                OP_DECIMAL_MULTIPLY,
+                18,
+                0,
+                2**63 - 1,
+                2,
+                "INT64 arithmetic overflow",
+            ),
+        )
+        for opcode, width, scale, lhs, rhs, expected_error in overflow_cases:
+            with self.subTest(
+                decimal_opcode=opcode, device=device_index, overflow=expected_error
+            ):
+                case_instructions = [
+                    _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=0),
+                    _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=1),
+                    _make_instruction(
+                        opcode,
+                        SCALAR_INT64,
+                        int64_value=_decimal_metadata(width, scale),
+                    ),
+                ]
+                status, case_program, error = self.create_program(
+                    case_instructions,
+                    [_make_output_spec(0, 3, SCALAR_INT64)],
+                )
+                self.assertEqual(status, 0, error)
+                try:
+                    left, left_values, left_validity = self.make_input_view(
+                        SCALAR_INT64, [lhs]
+                    )
+                    right, right_values, right_validity = self.make_input_view(
+                        SCALAR_INT64, [rhs]
+                    )
+                    output = self.make_output_view(SCALAR_INT64, 1)
+                    status, error = self.evaluate_program(
+                        case_program,
+                        [left, right],
+                        [output[0]],
+                        1,
+                        device_index=device_index,
+                    )
+                    self.assertNotEqual(status, 0)
+                    self.assertIn(expected_error, error)
+                finally:
+                    self.destroy_program(case_program)
+
+        overflow_instructions = [
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=0),
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=1),
+            _make_instruction(
+                OP_DECIMAL_ADD,
+                SCALAR_INT64,
+                int64_value=_decimal_metadata(3, 0),
+            ),
+        ]
+        status, program, error = self.create_program(
+            overflow_instructions,
+            [_make_output_spec(0, 3, SCALAR_INT64)],
+        )
+        self.assertEqual(status, 0, error)
+        try:
+            left, left_values, left_validity = self.make_input_view(
+                SCALAR_INT64, [500]
+            )
+            right, right_values, right_validity = self.make_input_view(
+                SCALAR_INT64, [500]
+            )
+            output = self.make_output_view(SCALAR_INT64, 1)
+            status, error = self.evaluate_program(
+                program, [left, right], [output[0]], 1,
+                device_index=device_index,
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("DECIMAL(3,0) arithmetic overflow", error)
+
+            null_left, null_left_values, null_left_validity = self.make_input_view(
+                SCALAR_INT64, [500], [0]
+            )
+            null_output = self.make_output_view(SCALAR_INT64, 1)
+            status, error = self.evaluate_program(
+                program, [null_left, right], [null_output[0]], 1,
+                device_index=device_index,
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(_read_values(null_output[1], SCALAR_INT64), [0])
+            self.assertEqual(_read_validity(null_output[2]), [0])
+
+            for select_overflow, should_succeed in ((0, True), (1, False)):
+                status, batch, error = self.create_batch(
+                    2, device_index=device_index
+                )
+                self.assertEqual(status, 0, error)
+                try:
+                    status, left_slot, error = self.add_batch_column(
+                        batch, BATCH_SCALAR_INT64, [400, 500], [1, 1]
+                    )
+                    self.assertEqual(status, 0, error)
+                    status, right_slot, error = self.add_batch_column(
+                        batch, BATCH_SCALAR_INT64, [500, 500], [1, 1]
+                    )
+                    self.assertEqual(status, 0, error)
+                    status, selector_slot, error = self.add_batch_column(
+                        batch,
+                        BATCH_SCALAR_INT32,
+                        [1, select_overflow],
+                        [1, 1],
+                    )
+                    self.assertEqual(status, 0, error)
+                    self.apply_int32_selection(
+                        batch, selector_slot, device_index=device_index
+                    )
+                    input_slots = (ctypes.c_int32 * 2)(left_slot, right_slot)
+                    output_slots = (ctypes.c_int32 * 1)(-1)
+                    error_buffer = ctypes.create_string_buffer(ERROR_CAPACITY)
+                    status = self.library.tqex_expression_program_evaluate_batch(
+                        program,
+                        batch,
+                        input_slots,
+                        2,
+                        output_slots,
+                        1,
+                        error_buffer,
+                        len(error_buffer),
+                    )
+                    if should_succeed:
+                        self.assertEqual(status, 0, _error_message(error_buffer))
+                        aggregate_spec = [
+                            AggregateSpec(
+                                AGGREGATE_KIND_MIN,
+                                AGGREGATE_SCALAR_INT64,
+                                0,
+                            )
+                        ]
+                        create_status, aggregate, aggregate_error = (
+                            self.create_aggregate(
+                                aggregate_spec, device_index=device_index
+                            )
+                        )
+                        self.assertEqual(create_status, 0, aggregate_error)
+                        try:
+                            update_status, update_error = (
+                                self.update_aggregate_batch(
+                                    aggregate,
+                                    0,
+                                    batch,
+                                    output_slots[0],
+                                )
+                            )
+                            self.assertEqual(update_status, 0, update_error)
+                            finalize_status, results, finalize_error = (
+                                self.finalize_aggregate(aggregate, 1)
+                            )
+                            self.assertEqual(finalize_status, 0, finalize_error)
+                            self.assertEqual(results[0].int64_value, 900)
+                        finally:
+                            self.destroy_aggregate(aggregate)
+                    else:
+                        self.assertNotEqual(status, 0)
+                        self.assertIn(
+                            "DECIMAL(3,0) arithmetic overflow",
+                            _error_message(error_buffer),
+                        )
+                finally:
+                    self.destroy_batch(batch)
+        finally:
+            self.destroy_program(program)
+
     def assert_resident_extract_minute_selection(self, device_index):
         instructions = [
             _make_instruction(OP_COLUMN, SCALAR_TIMESTAMP, input_index=0),
@@ -969,10 +1289,80 @@ class ExpressionCApiTests(unittest.TestCase):
             self.destroy_program(program)
 
     def test_version_and_cpu_backend(self):
-        self.assertEqual(self.library.tqex_expression_c_api_version(), 4)
+        self.assertEqual(self.library.tqex_expression_c_api_version(), 5)
         status, error = self.backend_available(-1)
         self.assertEqual(status, 1, error)
         self.assertEqual(error, "")
+
+    def test_cpu_exact_decimal_q1_projection_chain(self):
+        self.assert_decimal_q1_chain(-1)
+
+    def test_cpu_decimal_boundaries_nulls_and_resident_selection(self):
+        self.assert_decimal_boundaries_and_selection(-1)
+
+    def test_decimal_program_rejects_malformed_metadata_and_carriers(self):
+        for metadata, expected in (
+            (_decimal_metadata(0, 0), "width"),
+            (_decimal_metadata(19, 0), "width"),
+            (_decimal_metadata(3, 4), "scale"),
+            (-1, "width"),
+        ):
+            with self.subTest(metadata=metadata):
+                self.assert_program_error(
+                    [
+                        _make_instruction(
+                            OP_CONSTANT, SCALAR_INT64, int64_value=1
+                        ),
+                        _make_instruction(
+                            OP_CONSTANT, SCALAR_INT64, int64_value=1
+                        ),
+                        _make_instruction(
+                            OP_DECIMAL_ADD,
+                            SCALAR_INT64,
+                            int64_value=metadata,
+                        ),
+                    ],
+                    [_make_output_spec(0, 3, SCALAR_INT64)],
+                    expected,
+                )
+
+        self.assert_program_error(
+            [
+                _make_instruction(OP_CONSTANT, SCALAR_INT32, int64_value=1),
+                _make_instruction(OP_CONSTANT, SCALAR_INT32, int64_value=1),
+                _make_instruction(
+                    OP_DECIMAL_ADD,
+                    SCALAR_INT32,
+                    int64_value=_decimal_metadata(3, 0),
+                ),
+            ],
+            [_make_output_spec(0, 3, SCALAR_INT32)],
+            "INT64 physical carrier",
+        )
+        self.assert_program_error(
+            [
+                _make_instruction(OP_CONSTANT, SCALAR_INT32, int64_value=1),
+                _make_instruction(OP_CONSTANT, SCALAR_INT64, int64_value=1),
+                _make_instruction(
+                    OP_DECIMAL_MULTIPLY,
+                    SCALAR_INT64,
+                    int64_value=_decimal_metadata(6, 0),
+                ),
+            ],
+            [_make_output_spec(0, 3, SCALAR_INT64)],
+            "matching INT64 physical carriers",
+        )
+        self.assert_program_error(
+            [
+                _make_instruction(
+                    OP_DECIMAL_SUBTRACT,
+                    SCALAR_INT64,
+                    int64_value=_decimal_metadata(3, 0),
+                )
+            ],
+            [_make_output_spec(0, 1, SCALAR_INT64)],
+            "underflow",
+        )
 
     def test_cpu_arithmetic_and_null_propagation(self):
         instructions = [
@@ -1915,6 +2305,14 @@ class ExpressionCApiTests(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_cuda_resident_extract_minute_selection_matches_cpu(self):
         self.assert_resident_extract_minute_selection(0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_exact_decimal_q1_projection_chain(self):
+        self.assert_decimal_q1_chain(0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_decimal_boundaries_nulls_and_resident_selection(self):
+        self.assert_decimal_boundaries_and_selection(0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_cuda_backend_and_execution(self):

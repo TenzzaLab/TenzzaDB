@@ -48,9 +48,54 @@ NATIVE_BACKEND_SOURCE = (
     PROJECT_ROOT / "duckdb_extension" / "src" / "tqex" / "native_aggregate_backend.cpp"
 )
 COMPOSITE_QUERY_IDS = (12, 15, 18, 31, 32, 33, 41, 42)
+STRING_CASE_QUERY_ID = 40
 
 
 class DuckdbNativeCompositeGroupedPlanTests(unittest.TestCase):
+    def test_q40_string_case_preserves_resident_slot_mapping_and_stage_order(self):
+        plan_source = NATIVE_PLAN_SOURCE.read_text(encoding="utf-8")
+        physical_source = PHYSICAL_EXECUTION_SOURCE.read_text(encoding="utf-8")
+
+        self.assertIn("struct NativeStringCaseSpec", (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "include"
+            / "tqex"
+            / "native_plan.hpp"
+        ).read_text(encoding="utf-8"))
+        self.assertIn("TryLowerStringCaseKey", plan_source)
+        self.assertIn("requirements.string_case", plan_source)
+        self.assertIn("CreateStringCase()", plan_source)
+        self.assertIn("case_expression.case_checks.size() != 1", plan_source)
+        self.assertIn("conjunction.children.size() != 2", plan_source)
+        self.assertIn("first_condition_index == second_condition_index", plan_source)
+
+        grouped_source = physical_source[
+            physical_source.index("class NativeGroupedScanMorsel") :
+        ]
+        scalar_stage = grouped_source.index(
+            "ApplyPreparedScalarPrograms(plan, resident_batch.Get(), resident_slots);"
+        )
+        case_stage = grouped_source.index(
+            "ApplyPreparedStringCase(plan, resident_batch.Get(), resident_slots);",
+            scalar_stage,
+        )
+        transform_stage = grouped_source.index(
+            "ApplyPreparedStringTransforms(plan, resident_batch.Get(), resident_slots);",
+            case_stage,
+        )
+        self.assertLess(scalar_stage, case_stage)
+        self.assertLess(case_stage, transform_stage)
+        self.assertIn(
+            "resident_slots[spec.search_engine_input_index]",
+            physical_source,
+        )
+        self.assertIn(
+            "resident_slots[spec.output_index] =",
+            physical_source,
+        )
+
     def test_encoded_grouped_topn_uses_selected_only_finalize(self):
         source = PHYSICAL_EXECUTION_SOURCE.read_text(encoding="utf-8")
         search_from = source.index("state.grouped_sort_indices.clear();")
@@ -168,6 +213,72 @@ class DuckdbNativeCompositeGroupedPlanTests(unittest.TestCase):
                         )
                         self.assertTrue(valid, detail)
                     self._assert_native_status(status, mode, before)
+        finally:
+            oracle.close()
+            target.close()
+
+    def _assert_clickbench_q40(self, mode, device):
+        if not CLICKBENCH_1M_PATH.is_file():
+            self.skipTest("ClickBench 1M database has not been prepared")
+        target = self._open_connection(CLICKBENCH_1M_PATH, read_only=True)
+        oracle = duckdb.connect(
+            str(CLICKBENCH_1M_PATH),
+            read_only=True,
+            config={
+                "allow_unsigned_extensions": "true",
+                "threads": "4",
+                "memory_limit": "6GB",
+                "temp_directory": str(PROJECT_ROOT / ".duckdb-tmp"),
+            },
+        )
+        try:
+            query = sqls[STRING_CASE_QUERY_ID - 1]
+            expected = oracle.execute(query).fetchall()
+            self._configure_native(target, mode, device)
+            before = self._status(target)["cpu_fallback_executions"]
+            actual = target.execute(query).fetchall()
+            status = self._status(target)
+            if actual != expected:
+                prefix_query = (
+                    query.rsplit(" LIMIT ", 1)[0] + " LIMIT 1010;"
+                )
+                prefix = oracle.execute(prefix_query).fetchall()
+                self.assertGreaterEqual(len(prefix), 1010)
+                self.assertEqual(
+                    [row[5] for row in actual],
+                    [row[5] for row in prefix[1000:1010]],
+                    "Q40 tie window has an incorrect COUNT(*) ordering key",
+                )
+                self.assertEqual(len({row[:5] for row in actual}), len(actual))
+                value_rows = []
+                parameters = []
+                for candidate_id, row in enumerate(actual):
+                    value_rows.append("(?, ?, ?, ?, ?, ?)")
+                    parameters.extend((candidate_id, *row[:5]))
+                validation_sql = (
+                    "WITH candidates(candidate_id, traffic, search_id, adv_id, src, dst) "
+                    "AS (VALUES " + ", ".join(value_rows) + ") "
+                    "SELECT candidates.candidate_id, COUNT(hits.rowid) "
+                    "FROM candidates LEFT JOIN hits ON "
+                    "hits.TraficSourceID IS NOT DISTINCT FROM candidates.traffic AND "
+                    "hits.SearchEngineID IS NOT DISTINCT FROM candidates.search_id AND "
+                    "hits.AdvEngineID IS NOT DISTINCT FROM candidates.adv_id AND "
+                    "(CASE WHEN hits.SearchEngineID = 0 AND hits.AdvEngineID = 0 "
+                    "THEN hits.Referer ELSE '' END) IS NOT DISTINCT FROM candidates.src AND "
+                    "hits.URL IS NOT DISTINCT FROM candidates.dst AND "
+                    "hits.CounterID = 62 AND hits.EventDate >= DATE '2013-07-01' AND "
+                    "hits.EventDate <= DATE '2013-07-31' AND hits.IsRefresh = 0 "
+                    "GROUP BY candidates.candidate_id ORDER BY candidates.candidate_id"
+                )
+                recounted = oracle.execute(
+                    validation_sql, parameters
+                ).fetchall()
+                self.assertEqual(
+                    [row[1] for row in recounted],
+                    [row[5] for row in actual],
+                    "Q40 candidate groups do not match their reported counts",
+                )
+            self._assert_native_status(status, mode, before)
         finally:
             oracle.close()
             target.close()
@@ -308,6 +419,16 @@ class DuckdbNativeCompositeGroupedPlanTests(unittest.TestCase):
                     "GROUP BY GROUPING SETS ((a, s), (a)) LIMIT 3",
                     "canonical grouping set",
                 ),
+                (
+                    "SELECT a, s, COUNT(*) FROM unordered_pairs "
+                    "GROUP BY ROLLUP(a, s) LIMIT 3",
+                    "canonical grouping set",
+                ),
+                (
+                    "SELECT a, s, COUNT(*) FROM unordered_pairs "
+                    "GROUP BY CUBE(a, s) LIMIT 3",
+                    "canonical grouping set",
+                ),
             )
             for rejected_sql, detail in rejected:
                 with self.subTest(rejected_sql=rejected_sql):
@@ -324,6 +445,59 @@ class DuckdbNativeCompositeGroupedPlanTests(unittest.TestCase):
                     "SELECT a, s, COUNT(*) FROM unordered_pairs "
                     "GROUP BY a, s LIMIT $1"
                 )
+        finally:
+            connection.close()
+
+    def test_grouping_extensions_fail_closed_before_all_grouped_execution_paths(self):
+        connection = self._open_connection()
+        try:
+            connection.execute(
+                "CREATE TABLE grouping_shapes AS SELECT "
+                "CAST(i % 3 AS INTEGER) AS a, "
+                "CAST(i % 5 AS BIGINT) AS b FROM range(30) source(i)"
+            )
+            self._configure_native(connection, "tqex-hybrid", "cpu")
+            rejected = (
+                (
+                    "SELECT a, b, COUNT(*) AS c FROM grouping_shapes "
+                    "GROUP BY ROLLUP(a, b) ORDER BY c DESC LIMIT 10",
+                    "canonical grouping set",
+                ),
+                (
+                    "SELECT a, b, COUNT(*) AS c FROM grouping_shapes "
+                    "GROUP BY CUBE(a, b) ORDER BY c DESC LIMIT 10",
+                    "canonical grouping set",
+                ),
+                (
+                    "SELECT a, b, COUNT(*) AS c FROM grouping_shapes "
+                    "GROUP BY GROUPING SETS ((a, b), (a)) "
+                    "ORDER BY c DESC LIMIT 10",
+                    "canonical grouping set",
+                ),
+                (
+                    "SELECT a, GROUPING(a) AS g, COUNT(*) AS c "
+                    "FROM grouping_shapes GROUP BY ROLLUP(a) "
+                    "ORDER BY c DESC LIMIT 10",
+                    "GROUPING functions",
+                ),
+                # No LIMIT routes through the legacy grouped ORDER BY parser.
+                (
+                    "SELECT a, COUNT(*) AS c FROM grouping_shapes "
+                    "GROUP BY ROLLUP(a) ORDER BY c DESC",
+                    "canonical grouping set",
+                ),
+            )
+            for query, detail in rejected:
+                with self.subTest(query=query):
+                    before = self._status(connection)["cpu_fallback_executions"]
+                    with self.assertRaisesRegex(
+                        duckdb.NotImplementedException, detail
+                    ):
+                        connection.execute(query).fetchall()
+                    status = self._status(connection)
+                    self.assertEqual(status["selected_engine"], "none")
+                    self.assertNotEqual(status["support_code"], "SUPPORTED")
+                    self.assertEqual(status["cpu_fallback_executions"], before)
         finally:
             connection.close()
 
@@ -759,6 +933,200 @@ class DuckdbNativeCompositeGroupedPlanTests(unittest.TestCase):
                     connection.execute(f"DEALLOCATE tqex_composite_q{query_id}")
         finally:
             connection.close()
+
+    def test_q40_case_shape_prepares_as_childless_native(self):
+        if not CLICKBENCH_1M_PATH.is_file():
+            self.skipTest("ClickBench 1M database has not been prepared")
+        connection = self._open_connection(CLICKBENCH_1M_PATH, read_only=True)
+        try:
+            plan = json.loads(
+                connection.execute(
+                    "SELECT tqex_plan_json FROM get_tqex_plan_json(?, enable_optimizer := true)",
+                    [sqls[STRING_CASE_QUERY_ID - 1]],
+                ).fetchone()[0]
+            )
+            self.assertEqual(plan["op"], "TOP_N")
+            self.assertEqual(plan["params"]["limit"], 10)
+            self.assertEqual(plan["params"]["offset"], 1000)
+            grouped = plan["children"][0]
+            while grouped["op"] == "PROJECTION":
+                grouped = grouped["children"][0]
+            self.assertEqual(grouped["op"], "HASH_GROUP_BY")
+            self.assertEqual(len(grouped["params"]["groups"]), 5)
+            case_key = grouped["params"]["groups"][3]
+            self.assertEqual(len(case_key["case"]), 1)
+            self.assertEqual(case_key["case"][0]["when"]["fn"], "and")
+            self.assertEqual(
+                [arg["fn"] for arg in case_key["case"][0]["when"]["args"]],
+                ["eq", "eq"],
+            )
+
+            self._configure_native(connection, "tqex-hybrid", "cpu")
+            before = self._status(connection)["cpu_fallback_executions"]
+            connection.execute(
+                f"PREPARE tqex_string_case_q40 AS {sqls[STRING_CASE_QUERY_ID - 1]}"
+            )
+            self._assert_native_status(
+                self._status(connection), "tqex-hybrid", before
+            )
+            connection.execute("DEALLOCATE tqex_string_case_q40")
+        finally:
+            connection.close()
+
+    def test_string_case_null_bytes_and_cross_morsel_groups_are_exact(self):
+        connection = self._open_connection()
+        try:
+            connection.execute(
+                "CREATE TABLE string_case_rows AS SELECT "
+                "CAST(i % 7 AS INTEGER) AS traffic, "
+                "CAST(CASE i % 4 WHEN 0 THEN NULL WHEN 1 THEN 0 "
+                "WHEN 2 THEN 0 ELSE 1 END AS INTEGER) AS search_id, "
+                "CAST(CASE (i // 4) % 4 WHEN 0 THEN NULL WHEN 1 THEN 0 "
+                "WHEN 2 THEN 0 ELSE 2 END AS INTEGER) AS adv_id, "
+                "CASE (i // 16) % 5 WHEN 0 THEN NULL WHEN 1 THEN '' "
+                "WHEN 2 THEN 'a' || chr(0) || 'b' WHEN 3 THEN '雪' "
+                "ELSE repeat('shared-prefix-', 5) END "
+                "AS referer, "
+                "CASE (i // 80) % 5 WHEN 0 THEN '' WHEN 1 THEN 'd' || chr(0) "
+                "WHEN 2 THEN '终' WHEN 3 THEN 'plain' ELSE NULL END AS dst, "
+                "CAST(i % 9 AS INTEGER) AS keep "
+                "FROM range(2100123) source(i)"
+            )
+            query = (
+                "SELECT traffic, search_id, adv_id, "
+                "CASE WHEN search_id = 0 AND adv_id = 0 "
+                "THEN referer ELSE '' END AS src, dst, COUNT(*) AS n "
+                "FROM string_case_rows WHERE keep <> 8 "
+                "GROUP BY traffic, search_id, adv_id, src, dst "
+                "ORDER BY n DESC LIMIT 4096"
+            )
+            connection.execute("SET tqex_execution_mode='duckdb'")
+            expected = connection.execute(query).fetchall()
+            self._configure_native(connection, "tqex-hybrid", "cpu")
+            before = self._status(connection)["cpu_fallback_executions"]
+            actual = connection.execute(query).fetchall()
+            status = self._status(connection)
+
+            self.assertEqual(Counter(actual), Counter(expected))
+            source_values = {row[3] for row in actual}
+            self.assertIn(None, source_values)
+            self.assertIn("", source_values)
+            self.assertIn("a\x00b", source_values)
+            self.assertIn("雪", source_values)
+            self._assert_native_status(status, "tqex-hybrid", before)
+
+            swapped = query.replace(
+                "search_id = 0 AND adv_id = 0",
+                "0 = adv_id AND 0 = search_id",
+            )
+            connection.execute("SET tqex_execution_mode='duckdb'")
+            swapped_expected = connection.execute(swapped).fetchall()
+            self._configure_native(connection, "tqex-hybrid", "cpu")
+            before = self._status(connection)["cpu_fallback_executions"]
+            swapped_actual = connection.execute(swapped).fetchall()
+            self.assertEqual(Counter(swapped_actual), Counter(swapped_expected))
+            self._assert_native_status(
+                self._status(connection), "tqex-hybrid", before
+            )
+        finally:
+            connection.close()
+
+    def test_string_case_noncanonical_shapes_remain_fail_closed(self):
+        connection = self._open_connection()
+        try:
+            connection.execute(
+                "CREATE TABLE string_case_strict("
+                "traffic INTEGER, search_id INTEGER, adv_id INTEGER, "
+                "referer VARCHAR, dst VARCHAR)"
+            )
+            connection.execute(
+                "INSERT INTO string_case_strict VALUES "
+                "(1, 0, 0, NULL, ''), (1, 0, 1, '', 'd'), "
+                "(2, NULL, 0, 'a' || chr(0) || 'b', '雪'), "
+                "(2, 0, 0, '终', 'x')"
+            )
+            self._configure_native(connection, "tqex-hybrid", "cpu")
+
+            def grouped(case_expression, extra_key=""):
+                prefix = f"{extra_key}, " if extra_key else ""
+                group_prefix = f"{extra_key}, " if extra_key else ""
+                return (
+                    f"SELECT {prefix}traffic, search_id, adv_id, "
+                    f"{case_expression} AS src, dst, COUNT(*) AS n "
+                    "FROM string_case_strict GROUP BY "
+                    f"{group_prefix}traffic, search_id, adv_id, src, dst "
+                    "ORDER BY n DESC LIMIT 10"
+                )
+
+            canonical = (
+                "CASE WHEN search_id = 0 AND adv_id = 0 "
+                "THEN referer ELSE '' END"
+            )
+            rejected = (
+                grouped(
+                    "CASE WHEN CAST(search_id AS VARCHAR) = '0' AND adv_id = 0 "
+                    "THEN referer ELSE '' END"
+                ),
+                grouped(
+                    "CASE WHEN search_id = 0 OR adv_id = 0 "
+                    "THEN referer ELSE '' END"
+                ),
+                grouped(
+                    "CASE WHEN NOT (search_id = 0 AND adv_id = 0) "
+                    "THEN referer ELSE '' END"
+                ),
+                grouped(
+                    "CASE WHEN search_id = 0 AND adv_id = 1 "
+                    "THEN referer ELSE '' END"
+                ),
+                grouped(
+                    "CASE WHEN search_id = 0 AND search_id = 0 "
+                    "THEN referer ELSE '' END"
+                ),
+                grouped(
+                    "CASE WHEN search_id = 0 AND adv_id = 0 "
+                    "THEN referer ELSE 'not-empty' END"
+                ),
+                grouped(
+                    "CASE WHEN search_id = 0 AND adv_id = 0 THEN referer "
+                    "WHEN search_id = 1 THEN dst ELSE '' END"
+                ),
+                grouped(
+                    "CASE WHEN search_id = 0 AND adv_id = 0 "
+                    "THEN referer || '' ELSE '' END"
+                ),
+                grouped(canonical, "search_id - 1"),
+                (
+                    "SELECT traffic, " + canonical + " AS src1, " +
+                    canonical.replace("referer", "dst") +
+                    " AS src2, COUNT(*) AS n FROM string_case_strict "
+                    "GROUP BY traffic, src1, src2 ORDER BY n DESC LIMIT 10"
+                ),
+            )
+            for query in rejected:
+                with self.subTest(query=query):
+                    before = self._status(connection)["cpu_fallback_executions"]
+                    with self.assertRaises(duckdb.NotImplementedException):
+                        connection.execute(query).fetchall()
+                    status = self._status(connection)
+                    self.assertEqual(status["selected_engine"], "none")
+                    self.assertNotEqual(status["support_code"], "SUPPORTED")
+                    self.assertEqual(
+                        status["cpu_fallback_executions"], before
+                    )
+        finally:
+            connection.close()
+
+    def test_clickbench_q40_is_exact_on_cpu(self):
+        self._assert_clickbench_q40("tqex-hybrid", "cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_clickbench_q40_is_exact_on_gpu(self):
+        self._assert_clickbench_q40("tqex-gpu", "cuda:0")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_clickbench_q40_is_exact_on_hybrid_cuda(self):
+        self._assert_clickbench_q40("tqex-hybrid", "cuda:0")
 
     def test_clickbench_composite_queries_are_exact_on_cpu(self):
         self._assert_clickbench_queries("tqex-hybrid", "cpu")

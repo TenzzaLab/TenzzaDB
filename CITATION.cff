@@ -4,7 +4,7 @@ title: "TQEX: Tensor Query Execution with DuckDB and LibTorch"
 type: software
 authors:
   - name: TenzzaLab
-version: 0.1.0
-date-released: 2026-08-30
+version: 0.1.0.dev0
 url: "https://github.com/TenzzaLab/TQEX"
+repository-code: "https://github.com/TenzzaLab/TQEX"
 license: Apache-2.0

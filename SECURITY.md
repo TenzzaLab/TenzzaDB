@@ -12,15 +12,14 @@ TQEX is a research project with a small native surface area, but the DuckDB exte
 
 ## How to report
 
-If your GitHub instance supports private security reporting, use that route.
-Otherwise, open a minimal issue and avoid including secrets, tokens, or proprietary data.
+Use TQEX's [private vulnerability reporting form](https://github.com/TenzzaLab/TQEX/security/advisories/new). Do not open a public issue for a suspected vulnerability. If the private form is unavailable, contact a TenzzaLab organization owner through a privately published contact method before sharing technical details.
 
 Include:
 
 - the exact command you ran
 - the relevant dataset or query id
 - the DuckDB and PyTorch versions you used
-- whether the problem reproduces with `TQEX_REQUIRE_LIBTORCH=1`
+- whether the problem reproduces with `tqex_required=true`
 - `tqex_execution_mode`, `tqex_required`, and the observer-safe status snapshot
 
 ## Safe defaults
@@ -28,3 +27,7 @@ Include:
 - Do not paste secrets into issues or logs.
 - Do not share private benchmark datasets.
 - Prefer reproducible command lines over screenshots.
+
+## Response expectations
+
+Maintainers aim to acknowledge a private report within seven days. Validation, remediation, disclosure timing, and any supported-version decision are coordinated in the advisory thread. No version is currently designated as a stable security-supported release.
