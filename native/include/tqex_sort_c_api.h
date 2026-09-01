@@ -13,8 +13,9 @@
 extern "C" {
 #endif
 
-#define TQEX_SORT_C_API_VERSION 4u
+#define TQEX_SORT_C_API_VERSION 5u
 #define TQEX_SORT_C_API_ERROR_CAPACITY 256u
+#define TQEX_ROW_TOPN_MAX_WINDOW 2048u
 
 typedef struct tqex_batch_state tqex_batch_state;
 
@@ -93,9 +94,10 @@ TQEX_SORT_C_API int32_t tqex_sort_row_indices_batch(const tqex_batch_state *batc
                                                     size_t error_capacity);
 
 // Maintains a bounded stable ROW_TOP_N window across resident batches. The
-// state retains limit+offset rows (at most 100) and all key/payload tensors on
-// the requested device. max_input_rows bounds each update; max_live_payload_bytes
-// bounds old+incoming candidates and the published retained state.
+// state retains limit+offset rows (at most TQEX_ROW_TOPN_MAX_WINDOW) and all
+// key/payload tensors on the requested device. max_input_rows bounds each
+// update; max_live_payload_bytes bounds old+incoming candidates and the
+// published retained state.
 TQEX_SORT_C_API int32_t tqex_row_topn_state_create(
     const tqex_sort_batch_key_spec *keys, int64_t key_count,
     const tqex_row_topn_column_spec *payloads, int64_t payload_count,

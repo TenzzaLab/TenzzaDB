@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 3u
+#define TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 4u
 #define TQEX_COMPOSITE_GROUP_KEY_C_API_ERROR_CAPACITY 256u
 #define TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS 8u
 
@@ -66,6 +66,15 @@ tqex_composite_group_key_state_create_bounded(
 // across calls and follow first-selected-row discovery order.
 TQEX_COMPOSITE_GROUP_KEY_C_API int32_t tqex_composite_group_key_state_encode_batch(
     tqex_composite_group_key_state *state, tqex_batch_state *batch,
+    const int32_t *key_slots, int32_t key_count, int32_t *output_slot,
+    char *error, size_t error_capacity);
+
+// Looks up the selected rows without inserting keys. The MVP accepts one to
+// eight INT32/INT64 components and appends one resident INT64 dense-id column.
+// Present non-NULL tuples are valid; absent tuples, tuples containing SQL NULL,
+// and unselected rows have invalid output with a canonical zero value.
+TQEX_COMPOSITE_GROUP_KEY_C_API int32_t tqex_composite_group_key_state_lookup_batch(
+    const tqex_composite_group_key_state *state, tqex_batch_state *batch,
     const int32_t *key_slots, int32_t key_count, int32_t *output_slot,
     char *error, size_t error_capacity);
 

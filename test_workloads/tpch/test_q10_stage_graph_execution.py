@@ -150,6 +150,33 @@ def test_q10_sf1_matches_duckdb_with_zero_fallback():
     assert len(result) == 20
 
 
+def test_q10_sf1_prepared_stage_scan_cache_hits_without_reloading():
+    if not SF1_DATABASE.is_file():
+        pytest.skip(f"required Q10 SF1 fixture is missing: {SF1_DATABASE}")
+    connection = _connect(SF1_DATABASE, read_only=True)
+    try:
+        query = _canonical_q10()
+        connection.execute("SET tqex_execution_mode='duckdb'")
+        connection.execute("SET tqex_required=false")
+        expected = connection.execute(query).fetchall()
+        connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+        connection.execute("SET tqex_device='cpu'")
+        connection.execute("SET tqex_required=true")
+        connection.execute(f"PREPARE q10_stage_cache AS {query}")
+        first = connection.execute("EXECUTE q10_stage_cache").fetchall()
+        first_status = _status(connection)
+        second = connection.execute("EXECUTE q10_stage_cache").fetchall()
+        second_status = _status(connection)
+    finally:
+        connection.close()
+    assert first == expected
+    assert second == expected
+    assert first_status["stage_scan_cache_hit"] is False
+    assert first_status["stage_scan_cache_bytes"] > 0
+    assert second_status["stage_scan_cache_hit"] is True
+    assert second_status["stage_scan_cache_bytes"] == first_status["stage_scan_cache_bytes"]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.parametrize("mode", ["tqex-gpu", "tqex-hybrid"])
 def test_q10_sf1_matches_duckdb_with_zero_fallback_cuda(mode):

@@ -128,6 +128,16 @@ class CompositeGroupKeyTest(unittest.TestCase):
             ctypes.c_size_t,
         ]
         lib.tqex_composite_group_key_state_encode_batch.restype = ctypes.c_int32
+        lib.tqex_composite_group_key_state_lookup_batch.argtypes = [
+            ctypes.POINTER(CompositeState),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.tqex_composite_group_key_state_lookup_batch.restype = ctypes.c_int32
         lib.tqex_composite_group_key_active_group_count.argtypes = [
             ctypes.POINTER(CompositeState)
         ]
@@ -455,6 +465,66 @@ class CompositeGroupKeyTest(unittest.TestCase):
         self.assertEqual(output_slot.value, -1)
         self.assertIn(expected_error, self._error(error))
 
+    def lookup(self, state, batch, key_slots):
+        slots = (ctypes.c_int32 * len(key_slots))(*key_slots)
+        output_slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_composite_group_key_state_lookup_batch(
+            state,
+            batch,
+            slots,
+            len(key_slots),
+            ctypes.byref(output_slot),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error(error))
+        return output_slot.value
+
+    def run_numeric_lookup_case(self, device_index=-1):
+        state = self.create_state(
+            [ScalarType.INT32, ScalarType.INT64], device_index
+        )
+        build = self.create_batch(2, device_index)
+        probe = self.create_batch(6, device_index)
+        try:
+            build_slots = [
+                self.add_column(build, ScalarType.INT32, [1, 2]),
+                self.add_column(build, ScalarType.INT64, [10, 20]),
+            ]
+            self.encode(state, build, build_slots)
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), 2
+            )
+
+            probe_slots = [
+                self.add_column(
+                    probe,
+                    ScalarType.INT32,
+                    [1, 9, 2, 1, 1, 2],
+                    [1, 1, 1, 1, 0, 1],
+                ),
+                self.add_column(
+                    probe,
+                    ScalarType.INT64,
+                    [10, 90, 20, 10, 10, 20],
+                    [1, 1, 1, 1, 1, 1],
+                ),
+            ]
+            selector = self.add_column(
+                probe, ScalarType.INT32, [1, 1, 1, 1, 1, 0]
+            )
+            self.apply_selection(probe, selector)
+            output_slot = self.lookup(state, probe, probe_slots)
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), 2
+            )
+            return self.count_groups([(probe, output_slot)], 2, device_index)
+        finally:
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
     def export_component(self, state, component, start=0, capacity=None):
         group_count = self.library.tqex_composite_group_key_active_group_count(state)
         capacity = group_count - start if capacity is None else capacity
@@ -629,7 +699,7 @@ class CompositeGroupKeyTest(unittest.TestCase):
             self.library.tqex_composite_group_key_state_destroy(state)
 
     def test_version_and_cpu_backend_probe(self):
-        self.assertEqual(self.library.tqex_composite_group_key_c_api_version(), 3)
+        self.assertEqual(self.library.tqex_composite_group_key_c_api_version(), 4)
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         self.assertEqual(
             self.library.tqex_composite_group_key_backend_available(-1, error, len(error)),
@@ -644,6 +714,33 @@ class CompositeGroupKeyTest(unittest.TestCase):
         self.assertEqual(
             self.library.tqex_composite_group_key_peak_live_payload_bytes(None), -1
         )
+
+    def test_numeric_lookup_is_read_only_and_invalidates_absent_null_and_unselected(self):
+        self.assertEqual(self.run_numeric_lookup_case(), [2, 1])
+
+    def test_numeric_lookup_rejects_malformed_key_count(self):
+        state = self.create_state([ScalarType.INT32, ScalarType.INT64])
+        batch = self.create_batch(1)
+        try:
+            slot = self.add_column(batch, ScalarType.INT32, [1])
+            slots = (ctypes.c_int32 * 1)(slot)
+            output_slot = ctypes.c_int32(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_composite_group_key_state_lookup_batch(
+                state,
+                batch,
+                slots,
+                1,
+                ctypes.byref(output_slot),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertEqual(output_slot.value, -1)
+            self.assertIn("key count differs", self._error(error))
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
 
     def test_invalid_key_count_scalar_slot_and_device_fail_closed(self):
         def assert_create_fails(scalar_types, key_count, expected):
@@ -2179,10 +2276,18 @@ class CompositeGroupKeyTest(unittest.TestCase):
             / "include"
             / "tqex_composite_group_key_c_api.h"
         ).read_text(encoding="utf-8")
-        self.assertIn("TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 3u", header)
+        self.assertIn("TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 4u", header)
         self.assertIn("tqex_composite_group_key_state_create_bounded", header)
+        self.assertIn("tqex_composite_group_key_state_lookup_batch", header)
         self.assertIn("tqex_composite_group_key_current_live_payload_bytes", header)
         self.assertIn("TQEX_COMPOSITE_GROUP_KEY_SCALAR_STRING = 6", header)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_numeric_lookup_matches_cpu(self):
+        self.assertEqual(
+            self.run_numeric_lookup_case(0),
+            self.run_numeric_lookup_case(-1),
+        )
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_four_component_parity_matches_cpu(self):

@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_GROUPED_AGGREGATE_C_API_VERSION 8u
+#define TQEX_GROUPED_AGGREGATE_C_API_VERSION 10u
 #define TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_grouped_aggregate_scalar_type {
@@ -128,11 +128,11 @@ TQEX_GROUPED_AGGREGATE_C_API int32_t tqex_grouped_aggregate_state_update_batch(
     tqex_grouped_aggregate_state *state, int32_t input_index, const tqex_batch_state *batch,
     int32_t group_id_slot, int32_t data_slot, char *error, size_t error_capacity);
 
-// Gathers one resident MIN(INT64) or AVG(INT64) result by a batch group-id
-// column and appends it to that batch. MIN produces INT64; AVG produces
-// FLOAT64. NULL/absent/out-of-range group ids, rows outside selection, and
-// groups without values produce NULL. Integer AVG fails closed when its exact
-// sum is outside the signed 2^53 range required for CPU/CUDA parity.
+// Gathers one resident MIN(INT64), MAX(INT64), or AVG(INT64) result by a batch
+// group-id column and appends it to that batch. MIN/MAX produce INT64; AVG
+// produces FLOAT64. NULL/absent/out-of-range group ids, rows outside selection,
+// and groups without values produce NULL. Integer AVG fails closed when its
+// exact sum is outside the signed 2^53 range required for CPU/CUDA parity.
 TQEX_GROUPED_AGGREGATE_C_API int32_t
 tqex_grouped_aggregate_state_gather_batch(
     const tqex_grouped_aggregate_state *state, int32_t aggregate_index,
@@ -150,6 +150,20 @@ tqex_grouped_aggregate_state_gather_sum_greater_than_batch(
     uint64_t constant_lower, int64_t constant_upper,
     tqex_batch_state *batch, int32_t group_id_slot, int32_t *output_slot,
     char *error, size_t error_capacity);
+
+// Appends the exact SQL predicate
+//   probe_value * probe_multiplier > SUM(group) * sum_multiplier
+// as a resident nullable BOOL column. SUM must use an INT64 input and its
+// exact INT128 state; probe may be INT32 or INT64. Multipliers must be
+// positive. Invalid/absent groups, NULL probes, empty SUM groups, and rows
+// outside selection produce FALSE with invalid output validity. The batch
+// selection itself is never modified.
+TQEX_GROUPED_AGGREGATE_C_API int32_t
+tqex_grouped_aggregate_state_gather_probe_scaled_greater_than_sum_batch(
+    const tqex_grouped_aggregate_state *state, int32_t aggregate_index,
+    uint64_t probe_multiplier, uint64_t sum_multiplier,
+    tqex_batch_state *batch, int32_t group_id_slot, int32_t probe_slot,
+    int32_t *output_slot, char *error, size_t error_capacity);
 TQEX_GROUPED_AGGREGATE_C_API int32_t tqex_grouped_aggregate_state_finalize(
     tqex_grouped_aggregate_state *state, tqex_grouped_aggregate_result *results,
     int64_t result_count, char *error, size_t error_capacity);

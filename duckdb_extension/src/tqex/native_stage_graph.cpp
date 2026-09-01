@@ -95,9 +95,11 @@ NativeStageAggregateSpec::NativeStageAggregateSpec(
 NativeGroupUpdateStageSpec::NativeGroupUpdateStageSpec(
     NativeStateId state_id_p, NativeStateId group_state_id_p,
     NativeSlotId group_id_slot_p,
-    std::vector<NativeStageAggregateSpec> aggregates_p)
+    std::vector<NativeStageAggregateSpec> aggregates_p,
+    uint64_t max_distinct_pairs_p)
     : state_id(state_id_p), group_state_id(group_state_id_p),
-      group_id_slot(group_id_slot_p), aggregates(std::move(aggregates_p)) {
+      group_id_slot(group_id_slot_p), aggregates(std::move(aggregates_p)),
+      max_distinct_pairs(max_distinct_pairs_p) {
 }
 
 NativeGroupLookupSumPredicateSpec::NativeGroupLookupSumPredicateSpec(
@@ -107,20 +109,42 @@ NativeGroupLookupSumPredicateSpec::NativeGroupLookupSumPredicateSpec(
       constant_upper(constant_upper_p), output_slot(output_slot_p) {
 }
 
+NativeGroupLookupSumMaxPredicateSpec::NativeGroupLookupSumMaxPredicateSpec(
+    uint32_t aggregate_index_p, NativeSlotId output_slot_p)
+    : aggregate_index(aggregate_index_p), output_slot(output_slot_p) {
+}
+
+NativeGroupLookupScaledSumPredicateSpec::
+NativeGroupLookupScaledSumPredicateSpec(
+    uint32_t aggregate_index_p, NativeSlotId probe_slot_p,
+    uint64_t probe_multiplier_p, uint64_t sum_multiplier_p,
+    NativeSlotId output_slot_p)
+    : aggregate_index(aggregate_index_p), probe_slot(probe_slot_p),
+      probe_multiplier(probe_multiplier_p),
+      sum_multiplier(sum_multiplier_p), output_slot(output_slot_p) {
+}
+
 NativeGroupLookupStageSpec::NativeGroupLookupStageSpec(
     NativeStateId group_state_id_p, NativeStateId aggregate_state_id_p,
     NativeSlotId key_slot_p, NativeSlotId group_id_slot_p,
     std::vector<uint32_t> aggregate_indices_p,
     std::vector<NativeSlotId> aggregate_output_slots_p,
     std::vector<NativeGroupLookupSumPredicateSpec> sum_predicates_p,
-    bool intersect_selection_p)
+    bool intersect_selection_p,
+    std::vector<NativeGroupLookupSumMaxPredicateSpec> sum_max_predicates_p,
+    std::vector<NativeSlotId> composite_key_slots_p,
+    std::vector<NativeGroupLookupScaledSumPredicateSpec>
+        scaled_sum_predicates_p)
     : group_state_id(group_state_id_p),
       aggregate_state_id(aggregate_state_id_p), key_slot(key_slot_p),
       group_id_slot(group_id_slot_p),
       aggregate_indices(std::move(aggregate_indices_p)),
       aggregate_output_slots(std::move(aggregate_output_slots_p)),
       sum_predicates(std::move(sum_predicates_p)),
-      intersect_selection(intersect_selection_p) {
+      intersect_selection(intersect_selection_p),
+      sum_max_predicates(std::move(sum_max_predicates_p)),
+      composite_key_slots(std::move(composite_key_slots_p)),
+      scaled_sum_predicates(std::move(scaled_sum_predicates_p)) {
 }
 
 NativeGlobalAggregateStageSpec::NativeGlobalAggregateStageSpec(
@@ -146,11 +170,20 @@ NativeRowTopNStageSpec::NativeRowTopNStageSpec(
     NativeStateId state_id_p, std::vector<NativeStageOrderKeySpec> keys_p,
     std::vector<NativeSlotId> payload_slots_p, int64_t limit_p,
     uint64_t offset_p, uint64_t max_input_rows_p,
-    uint64_t max_live_payload_bytes_p)
+    uint64_t max_live_payload_bytes_p,
+    NativeStateId constant_group_state_id_p,
+    NativeStateId constant_aggregate_state_id_p,
+    uint32_t constant_aggregate_index_p,
+    NativeSlotId constant_output_slot_p, bool require_full_window_p)
     : state_id(state_id_p), keys(std::move(keys_p)),
       payload_slots(std::move(payload_slots_p)), limit(limit_p),
       offset(offset_p), max_input_rows(max_input_rows_p),
-      max_live_payload_bytes(max_live_payload_bytes_p) {
+      max_live_payload_bytes(max_live_payload_bytes_p),
+      constant_group_state_id(constant_group_state_id_p),
+      constant_aggregate_state_id(constant_aggregate_state_id_p),
+      constant_aggregate_index(constant_aggregate_index_p),
+      constant_output_slot(constant_output_slot_p),
+      require_full_window(require_full_window_p) {
 }
 
 NativeFinalOrderStageSpec::NativeFinalOrderStageSpec(
@@ -283,7 +316,7 @@ constexpr uint64_t ABSOLUTE_MAX_STRING_BYTES = 64ULL * 1024ULL * 1024ULL;
 constexpr uint64_t ABSOLUTE_MAX_BUILD_ROWS = 10ULL * 1024ULL * 1024ULL;
 constexpr uint64_t ABSOLUTE_MAX_GROUPS = 10ULL * 1024ULL * 1024ULL;
 // Physical sources return one DuckDB vector per one-shot stage graph.
-constexpr uint64_t ABSOLUTE_MAX_FINAL_ROWS = 2048;
+constexpr uint64_t ABSOLUTE_MAX_FINAL_ROWS = 65536;
 constexpr uint64_t ABSOLUTE_MAX_LIVE_BYTES = 6ULL * 1024ULL * 1024ULL * 1024ULL;
 
 NativeStageGraphValidationResult Invalid(const std::string &message,
@@ -713,9 +746,10 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                     NativeStagePhysicalType::INT128_RESULT &&
                 node.kind != NativeStageKind::GROUP_UPDATE &&
                 node.kind != NativeStageKind::GLOBAL_AGGREGATE &&
+                node.kind != NativeStageKind::ROW_TOP_N &&
                 node.kind != NativeStageKind::FINAL_PROJECT) {
                 return Invalid(
-                    "INT128 result-only slots may only be produced by GROUP_UPDATE or FINAL_PROJECT",
+                    "INT128 result-only slots may only be produced by GROUP_UPDATE, GLOBAL_AGGREGATE, ROW_TOP_N, or FINAL_PROJECT",
                     node.id);
             }
         }
@@ -840,6 +874,8 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                 (spec.join_kind == NativeStageJoinKind::ANTI &&
                  spec.probe_is_left) ||
                 (spec.join_kind == NativeStageJoinKind::SEMI &&
+                 spec.probe_is_left) ||
+                (spec.join_kind == NativeStageJoinKind::SEMI &&
                  !spec.probe_is_left && !spec.payload_slots.empty());
             if (node.data_dependencies.size() != 1 || !node.state_dependencies.empty() ||
                 !node.outputs.empty() || !supported_shape || !streamable_input ||
@@ -891,8 +927,15 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                 spec.output_mode == NativeHashProbeOutputMode::JOINED_ROWS &&
                 spec.build_payload_slots.empty() &&
                 spec.output_slots.size() == spec.probe_payload_slots.size();
+            const bool semi_rows =
+                build != join_states.end() &&
+                build->second->join_kind == NativeStageJoinKind::SEMI &&
+                build->second->probe_is_left &&
+                spec.output_mode == NativeHashProbeOutputMode::JOINED_ROWS &&
+                spec.build_payload_slots.empty() &&
+                spec.output_slots.size() == spec.probe_payload_slots.size();
             const bool build_projection_matches =
-                anti_rows ? spec.build_payload_slots.empty()
+                (anti_rows || semi_rows) ? spec.build_payload_slots.empty()
                           : build != join_states.end() &&
                                 spec.build_payload_slots ==
                                     build->second->payload_slots;
@@ -900,7 +943,8 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                 node.state_dependencies[0] != spec.state_id || build == join_states.end() ||
                 spec.key_slots.size() != build->second->key_slots.size() ||
                 spec.output_slots != node.outputs ||
-                (!joined_rows && !matched_build_rows && !anti_rows) ||
+                (!joined_rows && !matched_build_rows && !anti_rows &&
+                 !semi_rows) ||
                 !build_projection_matches) {
                 return Invalid("HASH_PROBE stage violates its state or projection contract", node.id);
             }
@@ -980,6 +1024,7 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                     materialized_update = &graph.Nodes()[input_index];
                 }
             }
+            bool has_count_distinct = false;
             for (size_t aggregate = 0; aggregate < spec.aggregates.size(); ++aggregate) {
                 const auto &item = spec.aggregates[aggregate];
                 if (item.output_slot != node.outputs[aggregate]) return Invalid("GROUP_UPDATE output ordering differs from aggregate specs", node.id);
@@ -1012,6 +1057,26 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                         output_type.physical_type != NativeStagePhysicalType::INT64 ||
                         output_type.nullable)
                         return Invalid("GROUP_UPDATE COUNT output must be non-null BIGINT", node.id);
+                    break;
+                case NativeStageAggregateKind::COUNT_DISTINCT:
+                    has_count_distinct = true;
+                    if ((input_type->physical_type !=
+                             NativeStagePhysicalType::INT32 &&
+                         input_type->physical_type !=
+                             NativeStagePhysicalType::INT64) ||
+                        (input_type->logical_type !=
+                             NativeStageLogicalType::INTEGER &&
+                         input_type->logical_type !=
+                             NativeStageLogicalType::BIGINT) ||
+                        output_type.logical_type !=
+                            NativeStageLogicalType::BIGINT ||
+                        output_type.physical_type !=
+                            NativeStagePhysicalType::INT64 ||
+                        output_type.nullable) {
+                        return Invalid(
+                            "GROUP_UPDATE COUNT_DISTINCT requires an exact integral input and non-null BIGINT output",
+                            node.id);
+                    }
                     break;
                 case NativeStageAggregateKind::SUM:
                     if (input_type->logical_type == NativeStageLogicalType::DECIMAL) {
@@ -1051,12 +1116,30 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                     break;
                 }
             }
+            if ((has_count_distinct &&
+                 (spec.max_distinct_pairs == 0 ||
+                  spec.max_distinct_pairs > budget.max_build_rows)) ||
+                (!has_count_distinct && spec.max_distinct_pairs != 0)) {
+                return Invalid(
+                    "GROUP_UPDATE COUNT_DISTINCT pair cap is inconsistent with the graph budget",
+                    node.id);
+            }
             break;
         }
         case NativeStageKind::GROUP_LOOKUP: {
             const auto &spec = graph.GroupLookups()[node.spec_index];
             auto group = group_states.find(spec.group_state_id);
             auto aggregate = aggregate_states.find(spec.aggregate_state_id);
+            std::vector<NativeSlotId> lookup_keys =
+                spec.composite_key_slots.empty()
+                    ? std::vector<NativeSlotId> {spec.key_slot}
+                    : spec.composite_key_slots;
+            std::vector<NativeSlotId> expected_inputs = lookup_keys;
+            for (const auto &predicate : spec.scaled_sum_predicates) {
+                if (!Contains(expected_inputs, predicate.probe_slot)) {
+                    expected_inputs.push_back(predicate.probe_slot);
+                }
+            }
             if (node.data_dependencies.size() != 1 ||
                 node.state_dependencies.size() != 2 ||
                 node.state_dependencies[0] != spec.group_state_id ||
@@ -1064,12 +1147,19 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                 group == group_states.end() ||
                 aggregate == aggregate_states.end() ||
                 aggregate->second->group_state_id != spec.group_state_id ||
-                group->second->key_slots.size() != 1 ||
-                node.inputs != std::vector<NativeSlotId> {spec.key_slot} ||
+                group->second->key_slots.size() != lookup_keys.size() ||
+                lookup_keys.empty() || node.inputs != expected_inputs ||
+                (spec.composite_key_slots.empty()
+                     ? (group->second->key_slots.size() != 1 ||
+                        spec.key_slot == NATIVE_STAGE_INVALID_ID)
+                     : (group->second->key_slots.size() < 2 ||
+                        spec.key_slot != NATIVE_STAGE_INVALID_ID)) ||
                 spec.aggregate_indices.size() !=
                     spec.aggregate_output_slots.size() ||
                 (spec.aggregate_indices.empty() &&
-                 spec.sum_predicates.empty())) {
+                 spec.sum_predicates.empty() &&
+                 spec.sum_max_predicates.empty() &&
+                 spec.scaled_sum_predicates.empty())) {
                 return Invalid(
                     "GROUP_LOOKUP stage violates its blocking-state contract",
                     node.id);
@@ -1079,13 +1169,35 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                     "GROUP_LOOKUP supports at most one SUM predicate",
                     node.id);
             }
-            if (!spec.sum_predicates.empty() &&
-                !spec.intersect_selection) {
+            if (spec.sum_max_predicates.size() > 1) {
+                return Invalid(
+                    "GROUP_LOOKUP supports at most one SUM max predicate",
+                    node.id);
+            }
+            if (spec.scaled_sum_predicates.size() > 1) {
+                return Invalid(
+                    "GROUP_LOOKUP supports at most one scaled SUM predicate",
+                    node.id);
+            }
+            const auto predicate_kinds =
+                (!spec.sum_predicates.empty() ? 1 : 0) +
+                (!spec.sum_max_predicates.empty() ? 1 : 0) +
+                (!spec.scaled_sum_predicates.empty() ? 1 : 0);
+            if (predicate_kinds > 1) {
+                return Invalid(
+                    "GROUP_LOOKUP SUM predicate kinds are mutually exclusive",
+                    node.id);
+            }
+            const bool has_sum_predicate =
+                !spec.sum_predicates.empty() ||
+                !spec.sum_max_predicates.empty() ||
+                !spec.scaled_sum_predicates.empty();
+            if (has_sum_predicate && !spec.intersect_selection) {
                 return Invalid(
                     "GROUP_LOOKUP SUM predicate requires selection intersection",
                     node.id);
             }
-            if (spec.sum_predicates.empty() && spec.intersect_selection) {
+            if (!has_sum_predicate && spec.intersect_selection) {
                 return Invalid(
                     "GROUP_LOOKUP selection intersection requires one SUM predicate",
                     node.id);
@@ -1097,18 +1209,31 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
             for (const auto &predicate : spec.sum_predicates) {
                 expected_outputs.push_back(predicate.output_slot);
             }
+            for (const auto &predicate : spec.sum_max_predicates) {
+                expected_outputs.push_back(predicate.output_slot);
+            }
+            for (const auto &predicate : spec.scaled_sum_predicates) {
+                expected_outputs.push_back(predicate.output_slot);
+            }
             if (node.outputs != expected_outputs) {
                 return Invalid(
                     "GROUP_LOOKUP output ordering differs from its result specs",
                     node.id);
             }
-            if (!SameValueType(slots.at(spec.key_slot)->type,
-                               slots.at(group->second->key_slots[0])->type) ||
-                (slots.at(spec.key_slot)->type.physical_type !=
-                     NativeStagePhysicalType::INT32 &&
-                 slots.at(spec.key_slot)->type.physical_type !=
-                     NativeStagePhysicalType::INT64) ||
-                slots.at(spec.group_id_slot)->type.logical_type !=
+            for (size_t key = 0; key < lookup_keys.size(); ++key) {
+                if (!SameValueType(
+                        slots.at(lookup_keys[key])->type,
+                        slots.at(group->second->key_slots[key])->type) ||
+                    (slots.at(lookup_keys[key])->type.physical_type !=
+                         NativeStagePhysicalType::INT32 &&
+                     slots.at(lookup_keys[key])->type.physical_type !=
+                         NativeStagePhysicalType::INT64)) {
+                    return Invalid(
+                        "GROUP_LOOKUP key carrier differs from its grouped key",
+                        node.id);
+                }
+            }
+            if (slots.at(spec.group_id_slot)->type.logical_type !=
                     NativeStageLogicalType::BIGINT ||
                 slots.at(spec.group_id_slot)->type.physical_type !=
                     NativeStagePhysicalType::INT64 ||
@@ -1133,16 +1258,18 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                 if (input_type.physical_type !=
                         NativeStagePhysicalType::INT64 ||
                     (source.kind != NativeStageAggregateKind::MIN &&
+                     source.kind != NativeStageAggregateKind::MAX &&
                      source.kind != NativeStageAggregateKind::AVG)) {
                     return Invalid(
-                        "GROUP_LOOKUP supports MIN/AVG over INT64 inputs only",
+                        "GROUP_LOOKUP supports MIN/MAX/AVG over INT64 inputs only",
                         node.id);
                 }
-                if (source.kind == NativeStageAggregateKind::MIN) {
+                if (source.kind == NativeStageAggregateKind::MIN ||
+                    source.kind == NativeStageAggregateKind::MAX) {
                     if (!SameValueType(input_type, output_type) ||
                         !output_type.nullable) {
                         return Invalid(
-                            "GROUP_LOOKUP MIN output type differs from its input",
+                            "GROUP_LOOKUP MIN/MAX output type differs from its input",
                             node.id);
                     }
                 } else if (output_type.logical_type !=
@@ -1164,12 +1291,16 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                 }
                 const auto &source = aggregate->second->aggregates[
                     predicate.aggregate_index];
+                if (source.kind != NativeStageAggregateKind::SUM) {
+                    return Invalid(
+                        "GROUP_LOOKUP SUM predicate requires SUM over INT32/INT64 input",
+                        node.id);
+                }
                 const auto &input_type = slots.at(source.input_slot)->type;
-                if (source.kind != NativeStageAggregateKind::SUM ||
-                    (input_type.physical_type !=
+                if (input_type.physical_type !=
                          NativeStagePhysicalType::INT32 &&
-                     input_type.physical_type !=
-                         NativeStagePhysicalType::INT64)) {
+                    input_type.physical_type !=
+                        NativeStagePhysicalType::INT64) {
                     return Invalid(
                         "GROUP_LOOKUP SUM predicate requires SUM over INT32/INT64 input",
                         node.id);
@@ -1183,6 +1314,74 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                     !output_type.nullable) {
                     return Invalid(
                         "GROUP_LOOKUP SUM predicate output must be nullable BOOL",
+                        node.id);
+                }
+            }
+            for (const auto &predicate : spec.sum_max_predicates) {
+                if (predicate.aggregate_index >=
+                    aggregate->second->aggregates.size()) {
+                    return Invalid(
+                        "GROUP_LOOKUP SUM max predicate aggregate index is out of range",
+                        node.id);
+                }
+                const auto &source = aggregate->second->aggregates[
+                    predicate.aggregate_index];
+                if (source.kind != NativeStageAggregateKind::SUM) {
+                    return Invalid(
+                        "GROUP_LOOKUP SUM max predicate requires SUM over INT32/INT64 input",
+                        node.id);
+                }
+                const auto &input_type = slots.at(source.input_slot)->type;
+                if (input_type.physical_type !=
+                         NativeStagePhysicalType::INT32 &&
+                    input_type.physical_type !=
+                        NativeStagePhysicalType::INT64) {
+                    return Invalid(
+                        "GROUP_LOOKUP SUM max predicate requires SUM over INT32/INT64 input",
+                        node.id);
+                }
+                const auto &output_type =
+                    slots.at(predicate.output_slot)->type;
+                if (output_type.logical_type !=
+                        NativeStageLogicalType::BOOLEAN ||
+                    output_type.physical_type !=
+                        NativeStagePhysicalType::BOOL ||
+                    !output_type.nullable) {
+                    return Invalid(
+                        "GROUP_LOOKUP SUM max predicate output must be nullable BOOL",
+                        node.id);
+                }
+            }
+            for (const auto &predicate : spec.scaled_sum_predicates) {
+                if (predicate.aggregate_index >=
+                    aggregate->second->aggregates.size() ||
+                    predicate.probe_multiplier == 0 ||
+                    predicate.sum_multiplier == 0) {
+                    return Invalid(
+                        "GROUP_LOOKUP scaled SUM predicate contract is invalid",
+                        node.id);
+                }
+                const auto &source = aggregate->second->aggregates[
+                    predicate.aggregate_index];
+                const auto &sum_input = slots.at(source.input_slot)->type;
+                const auto &probe_input =
+                    slots.at(predicate.probe_slot)->type;
+                const auto &output_type =
+                    slots.at(predicate.output_slot)->type;
+                if (source.kind != NativeStageAggregateKind::SUM ||
+                    sum_input.physical_type !=
+                        NativeStagePhysicalType::INT64 ||
+                    (probe_input.physical_type !=
+                         NativeStagePhysicalType::INT32 &&
+                     probe_input.physical_type !=
+                         NativeStagePhysicalType::INT64) ||
+                    output_type.logical_type !=
+                        NativeStageLogicalType::BOOLEAN ||
+                    output_type.physical_type !=
+                        NativeStagePhysicalType::BOOL ||
+                    !output_type.nullable) {
+                    return Invalid(
+                        "GROUP_LOOKUP scaled SUM predicate types are invalid",
                         node.id);
                 }
             }
@@ -1270,6 +1469,29 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
         }
         case NativeStageKind::ROW_TOP_N: {
             const auto &spec = graph.RowTopNs()[node.spec_index];
+            const bool has_any_constant =
+                spec.constant_group_state_id != NATIVE_STAGE_INVALID_ID ||
+                spec.constant_aggregate_state_id != NATIVE_STAGE_INVALID_ID ||
+                spec.constant_aggregate_index != UINT32_MAX ||
+                spec.constant_output_slot != NATIVE_STAGE_INVALID_ID;
+            const bool has_constant =
+                spec.constant_group_state_id != NATIVE_STAGE_INVALID_ID &&
+                spec.constant_aggregate_state_id != NATIVE_STAGE_INVALID_ID &&
+                spec.constant_aggregate_index != UINT32_MAX &&
+                spec.constant_output_slot != NATIVE_STAGE_INVALID_ID;
+            if (has_any_constant != has_constant) {
+                return Invalid(
+                    "ROW_TOP_N grouped MAX constant contract must be fully specified",
+                    node.id);
+            }
+            if (spec.require_full_window &&
+                (has_constant || spec.offset != 0 ||
+                 static_cast<uint64_t>(spec.limit) !=
+                     budget.max_final_rows)) {
+                return Invalid(
+                    "ROW_TOP_N full-window contract must use the complete bounded output window",
+                    node.id);
+            }
             std::vector<NativeSlotId> expected_inputs;
             for (const auto &key : spec.keys) {
                 if (!Contains(expected_inputs, key.slot)) expected_inputs.push_back(key.slot);
@@ -1283,12 +1505,23 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
             for (auto payload : spec.payload_slots) {
                 if (!Contains(expected_inputs, payload)) expected_inputs.push_back(payload);
             }
+            const std::vector<NativeStateId> expected_state_dependencies =
+                has_constant
+                    ? std::vector<NativeStateId> {
+                          spec.constant_group_state_id,
+                          spec.constant_aggregate_state_id}
+                    : std::vector<NativeStateId> {};
+            const auto expected_output_count =
+                spec.payload_slots.size() + (has_constant ? 1U : 0U);
             if (node.id != graph.Sink() || node.data_dependencies.size() != 1 ||
-                !node.state_dependencies.empty() || !node.outputs.size() ||
-                expected_inputs != node.inputs || node.outputs.size() != spec.payload_slots.size() ||
+                node.state_dependencies != expected_state_dependencies ||
+                !node.outputs.size() || expected_inputs != node.inputs ||
+                node.outputs.size() != expected_output_count ||
                 spec.keys.empty() || spec.keys.size() > 8 || spec.payload_slots.empty() ||
                 spec.payload_slots.size() > 8 || spec.limit <= 0 ||
-                spec.offset > 100 || static_cast<uint64_t>(spec.limit) > 100 - spec.offset ||
+                spec.offset > budget.max_final_rows ||
+                static_cast<uint64_t>(spec.limit) >
+                    budget.max_final_rows - spec.offset ||
                 spec.max_input_rows == 0 || spec.max_input_rows > budget.max_morsel_rows ||
                 spec.max_live_payload_bytes == 0 ||
                 spec.max_live_payload_bytes > budget.max_live_resident_bytes ||
@@ -1303,6 +1536,56 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                     (input->second->type.physical_type != NativeStagePhysicalType::INT64 &&
                      input->second->type.physical_type != NativeStagePhysicalType::STRING)) {
                     return Invalid("ROW_TOP_N payload/output types must match INT64 or STRING", node.id);
+                }
+            }
+            if (has_constant) {
+                if (node.outputs.back() != spec.constant_output_slot) {
+                    return Invalid(
+                        "ROW_TOP_N grouped MAX constant output must follow every payload output",
+                        node.id);
+                }
+                const auto group =
+                    group_states.find(spec.constant_group_state_id);
+                const auto aggregate =
+                    aggregate_states.find(spec.constant_aggregate_state_id);
+                if (group == group_states.end() ||
+                    aggregate == aggregate_states.end() ||
+                    aggregate->second->group_state_id !=
+                        spec.constant_group_state_id) {
+                    return Invalid(
+                        "ROW_TOP_N grouped MAX constant states are incompatible",
+                        node.id);
+                }
+                if (spec.constant_aggregate_index >=
+                    aggregate->second->aggregates.size()) {
+                    return Invalid(
+                        "ROW_TOP_N grouped MAX aggregate index is out of range",
+                        node.id);
+                }
+                const auto &source = aggregate->second->aggregates[
+                    spec.constant_aggregate_index];
+                if (source.kind != NativeStageAggregateKind::SUM) {
+                    return Invalid(
+                        "ROW_TOP_N grouped MAX constant requires SUM over INT32/INT64 input",
+                        node.id);
+                }
+                const auto &input_type = slots.at(source.input_slot)->type;
+                if (input_type.physical_type !=
+                         NativeStagePhysicalType::INT32 &&
+                    input_type.physical_type !=
+                        NativeStagePhysicalType::INT64) {
+                    return Invalid(
+                        "ROW_TOP_N grouped MAX constant requires SUM over INT32/INT64 input",
+                        node.id);
+                }
+                const auto &output_type =
+                    slots.at(spec.constant_output_slot)->type;
+                if (output_type.physical_type !=
+                        NativeStagePhysicalType::INT128_RESULT ||
+                    !output_type.nullable) {
+                    return Invalid(
+                        "ROW_TOP_N grouped MAX constant output must be nullable INT128_RESULT",
+                        node.id);
                 }
             }
             break;

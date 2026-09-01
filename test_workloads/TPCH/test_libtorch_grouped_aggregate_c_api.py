@@ -169,6 +169,16 @@ class GroupedAggregateCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_grouped_aggregate_state_update_batch.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_gather_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_gather_batch.restype = ctypes.c_int32
         cls.library.tqex_grouped_aggregate_state_gather_sum_greater_than_batch.argtypes = [
             ctypes.c_void_p,
             ctypes.c_int32,
@@ -183,6 +193,19 @@ class GroupedAggregateCApiTests(unittest.TestCase):
         cls.library.tqex_grouped_aggregate_state_gather_sum_greater_than_batch.restype = (
             ctypes.c_int32
         )
+        cls.library.tqex_grouped_aggregate_state_gather_probe_scaled_greater_than_sum_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_gather_probe_scaled_greater_than_sum_batch.restype = ctypes.c_int32
         cls.library.tqex_grouped_aggregate_state_finalize.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(GroupedAggregateResult),
@@ -530,6 +553,50 @@ class GroupedAggregateCApiTests(unittest.TestCase):
             error.value.decode("utf-8", errors="replace"),
         )
 
+    def gather_grouped(self, state, aggregate_index, batch, group_id_slot):
+        output_slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_grouped_aggregate_state_gather_batch(
+            state,
+            aggregate_index,
+            batch,
+            group_id_slot,
+            ctypes.byref(output_slot),
+            error,
+            len(error),
+        )
+        return status, output_slot.value, error.value.decode(
+            "utf-8", errors="replace"
+        )
+
+    def gather_probe_scaled_greater_than_sum(
+        self,
+        state,
+        aggregate_index,
+        probe_multiplier,
+        sum_multiplier,
+        batch,
+        group_id_slot,
+        probe_slot,
+    ):
+        output_slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_grouped_aggregate_state_gather_probe_scaled_greater_than_sum_batch(
+            state,
+            aggregate_index,
+            probe_multiplier,
+            sum_multiplier,
+            batch,
+            group_id_slot,
+            probe_slot,
+            ctypes.byref(output_slot),
+            error,
+            len(error),
+        )
+        return status, output_slot.value, error.value.decode(
+            "utf-8", errors="replace"
+        )
+
     def update_state(self, state, input_index, group_ids, data, count, validity=None):
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         validity_ptr = ctypes.cast(validity, ctypes.POINTER(ctypes.c_uint8)) if validity is not None else None
@@ -729,9 +796,284 @@ class GroupedAggregateCApiTests(unittest.TestCase):
         )
 
     def test_version_and_cpu_backend(self):
-        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 8)
+        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 10)
         available, error = self.backend_available(-1)
         self.assertTrue(available, error)
+
+    def _run_min_max_gather(self, device_index):
+        status, state, error = self.create_state(
+            [GroupedAggregateSpec(4, 2, 0), GroupedAggregateSpec(5, 2, 0)],
+            group_count=3,
+            device_index=device_index,
+        )
+        self.assertEqual(status, 0, error)
+        batch = ctypes.c_void_p()
+        filter_states = []
+        try:
+            groups = (ctypes.c_int64 * 3)(0, 0, 1)
+            values = (ctypes.c_int64 * 3)(10, 30, -5)
+            status, error = self.update_state(state, 0, groups, values, 3)
+            self.assertEqual(status, 0, error)
+
+            status, batch, error = self.create_batch(5, device_index=device_index)
+            self.assertEqual(status, 0, error)
+            lookup = (ctypes.c_int64 * 5)(0, 1, 2, -1, 99)
+            status, group_slot, error = self.add_batch_column(batch, lookup, 2)
+            self.assertEqual(status, 0, error)
+            status, min_slot, error = self.gather_grouped(
+                state, 0, batch, group_slot
+            )
+            self.assertEqual(status, 0, error)
+            status, max_slot, error = self.gather_grouped(
+                state, 1, batch, group_slot
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual((min_slot, max_slot), (1, 2))
+
+            def selected_equal(slot, value):
+                self.reset_batch_selection(batch)
+                constant = ctypes.c_int64(value)
+                clause = FilterClause(
+                    1, 0, FILTER_COMPARE_EQ, 2,
+                    ctypes.cast(ctypes.pointer(constant), ctypes.c_void_p),
+                    None, 0, -1, -1,
+                )
+                status, filter_state, error = self.create_filter_state(
+                    [clause], device_index=device_index
+                )
+                self.assertEqual(status, 0, error)
+                filter_states.append(filter_state)
+                status, error = self.evaluate_batch_selection(
+                    filter_state, batch, [slot]
+                )
+                self.assertEqual(status, 0, error)
+                return self.export_batch_selection(batch)
+
+            def selected_null(slot):
+                self.reset_batch_selection(batch)
+                clause = FilterClause(2, 0, 0, 2, None, None, 0, -1, -1)
+                status, filter_state, error = self.create_filter_state(
+                    [clause], device_index=device_index
+                )
+                self.assertEqual(status, 0, error)
+                filter_states.append(filter_state)
+                status, error = self.evaluate_batch_selection(
+                    filter_state, batch, [slot]
+                )
+                self.assertEqual(status, 0, error)
+                return self.export_batch_selection(batch)
+
+            return (
+                selected_equal(min_slot, 10),
+                selected_equal(max_slot, 30),
+                selected_equal(min_slot, -5),
+                selected_equal(max_slot, -5),
+                selected_null(min_slot),
+                selected_null(max_slot),
+            )
+        finally:
+            for filter_state in filter_states:
+                self.batch_library.tqex_filter_state_destroy(filter_state)
+            if batch:
+                self.batch_library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_min_max_gather_values_and_absent_groups_cpu(self):
+        self.assertEqual(
+            self._run_min_max_gather(-1),
+            ([0], [0], [1], [1], [2, 3, 4], [2, 3, 4]),
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_min_max_gather_matches_cpu(self):
+        self.assertEqual(
+            self._run_min_max_gather(0),
+            self._run_min_max_gather(-1),
+        )
+
+    def test_max_gather_rejects_non_int64_state(self):
+        status, state, error = self.create_state(
+            [GroupedAggregateSpec(5, 1, 0)], group_count=1
+        )
+        self.assertEqual(status, 0, error)
+        batch = ctypes.c_void_p()
+        try:
+            status, batch, error = self.create_batch(1)
+            self.assertEqual(status, 0, error)
+            group = (ctypes.c_int64 * 1)(0)
+            status, group_slot, error = self.add_batch_column(batch, group, 2)
+            self.assertEqual(status, 0, error)
+            status, output_slot, error = self.gather_grouped(
+                state, 0, batch, group_slot
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(output_slot, -1)
+            self.assertIn("INT64", error)
+            self.assertEqual(
+                self.batch_library.tqex_batch_column_count(batch), 1
+            )
+        finally:
+            if batch:
+                self.batch_library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def _run_probe_scaled_sum_compare(self, device_index):
+        status, state, error = self.create_state(
+            [GroupedAggregateSpec(3, 2, 0)],
+            group_count=4,
+            device_index=device_index,
+        )
+        self.assertEqual(status, 0, error)
+        batches = []
+        filter_states = []
+        try:
+            groups = (ctypes.c_int64 * 4)(0, 0, 1, 3)
+            values = (ctypes.c_int64 * 4)(
+                (1 << 63) - 1, (1 << 63) - 1, 100, -100
+            )
+            status, error = self.update_state(state, 0, groups, values, 4)
+            self.assertEqual(status, 0, error)
+
+            status, batch64, error = self.create_batch(8, device_index=device_index)
+            self.assertEqual(status, 0, error)
+            batches.append(batch64)
+            lookup64 = (ctypes.c_int64 * 8)(0, 0, 1, 2, -1, 0, 3, 3)
+            probes64 = (ctypes.c_int64 * 8)(
+                92_233_720_368_547_758,
+                92_233_720_368_547_759,
+                1,
+                1,
+                1,
+                1,
+                0,
+                -1,
+            )
+            probe_validity64 = (ctypes.c_uint8 * 8)(1, 1, 1, 1, 1, 0, 1, 1)
+            status, group_slot64, error = self.add_batch_column(
+                batch64, lookup64, 2
+            )
+            self.assertEqual(status, 0, error)
+            status, probe_slot64, error = self.add_batch_column(
+                batch64, probes64, 2, probe_validity64
+            )
+            self.assertEqual(status, 0, error)
+            selection_before64 = self.export_batch_selection(batch64)
+            status, output64, error = self.gather_probe_scaled_greater_than_sum(
+                state, 0, 200, 1, batch64, group_slot64, probe_slot64
+            )
+            self.assertEqual(status, 0, error)
+            selection_after64 = self.export_batch_selection(batch64)
+            null_clause = FilterClause(2, 0, 0, 5, None, None, 0, -1, -1)
+            status, null_filter64, error = self.create_filter_state(
+                [null_clause], device_index=device_index
+            )
+            self.assertEqual(status, 0, error)
+            filter_states.append(null_filter64)
+            status, error = self.evaluate_batch_selection(
+                null_filter64, batch64, [output64]
+            )
+            self.assertEqual(status, 0, error)
+            null64 = self.export_batch_selection(batch64)
+            self.reset_batch_selection(batch64)
+            self.intersect_batch_bool(batch64, output64)
+            selected64 = self.export_batch_selection(batch64)
+
+            status, batch32, error = self.create_batch(4, device_index=device_index)
+            self.assertEqual(status, 0, error)
+            batches.append(batch32)
+            lookup32 = (ctypes.c_int64 * 4)(1, 1, 2, 99)
+            probes32 = (ctypes.c_int32 * 4)(1, 0, 1, 1)
+            status, group_slot32, error = self.add_batch_column(
+                batch32, lookup32, 2
+            )
+            self.assertEqual(status, 0, error)
+            status, probe_slot32, error = self.add_batch_column(
+                batch32, probes32, 1
+            )
+            self.assertEqual(status, 0, error)
+            selection_before32 = self.export_batch_selection(batch32)
+            status, output32, error = self.gather_probe_scaled_greater_than_sum(
+                state, 0, 200, 1, batch32, group_slot32, probe_slot32
+            )
+            self.assertEqual(status, 0, error)
+            selection_after32 = self.export_batch_selection(batch32)
+            status, null_filter32, error = self.create_filter_state(
+                [null_clause], device_index=device_index
+            )
+            self.assertEqual(status, 0, error)
+            filter_states.append(null_filter32)
+            status, error = self.evaluate_batch_selection(
+                null_filter32, batch32, [output32]
+            )
+            self.assertEqual(status, 0, error)
+            null32 = self.export_batch_selection(batch32)
+            self.reset_batch_selection(batch32)
+            self.intersect_batch_bool(batch32, output32)
+            selected32 = self.export_batch_selection(batch32)
+            return (
+                selection_before64,
+                selection_after64,
+                null64,
+                selected64,
+                selection_before32,
+                selection_after32,
+                null32,
+                selected32,
+            )
+        finally:
+            for filter_state in filter_states:
+                self.batch_library.tqex_filter_state_destroy(filter_state)
+            for batch in batches:
+                self.batch_library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_probe_scaled_sum_compare_exact_int128_cpu(self):
+        self.assertEqual(
+            self._run_probe_scaled_sum_compare(-1),
+            (
+                [0, 1, 2, 3, 4, 5, 6, 7],
+                [0, 1, 2, 3, 4, 5, 6, 7],
+                [3, 4, 5],
+                [1, 2, 6],
+                [0, 1, 2, 3],
+                [0, 1, 2, 3],
+                [2, 3],
+                [0],
+            ),
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_probe_scaled_sum_compare_matches_cpu(self):
+        self.assertEqual(
+            self._run_probe_scaled_sum_compare(0),
+            self._run_probe_scaled_sum_compare(-1),
+        )
+
+    def test_probe_scaled_sum_compare_rejects_zero_multiplier(self):
+        status, state, error = self.create_state(
+            [GroupedAggregateSpec(3, 2, 0)], group_count=1
+        )
+        self.assertEqual(status, 0, error)
+        batch = ctypes.c_void_p()
+        try:
+            status, batch, error = self.create_batch(1)
+            self.assertEqual(status, 0, error)
+            group = (ctypes.c_int64 * 1)(0)
+            probe = (ctypes.c_int64 * 1)(1)
+            status, group_slot, error = self.add_batch_column(batch, group, 2)
+            self.assertEqual(status, 0, error)
+            status, probe_slot, error = self.add_batch_column(batch, probe, 2)
+            self.assertEqual(status, 0, error)
+            status, output_slot, error = self.gather_probe_scaled_greater_than_sum(
+                state, 0, 0, 1, batch, group_slot, probe_slot
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(output_slot, -1)
+            self.assertIn("positive", error)
+        finally:
+            if batch:
+                self.batch_library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(state)
 
     def _run_sum_greater_than_gather(self, device_index):
         status, state, error = self.create_state(

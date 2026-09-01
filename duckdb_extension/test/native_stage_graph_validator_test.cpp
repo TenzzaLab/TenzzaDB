@@ -86,6 +86,8 @@ struct GraphFaults {
     bool anti_wrong_output_mode = false;
     bool anti_wrong_orientation = false;
     bool final_rows_over_vector = false;
+    bool count_distinct = false;
+    bool missing_distinct_cap = false;
 };
 
 NativeStageGraph MakeGraph(const GraphFaults &faults = GraphFaults()) {
@@ -105,12 +107,16 @@ NativeStageGraph MakeGraph(const GraphFaults &faults = GraphFaults()) {
     slots.emplace_back(6, Varchar(!faults.nullable_join_output_mismatch));
     slots.emplace_back(7, Integer());
     slots.emplace_back(8, Bigint());
-    slots.emplace_back(9, faults.bad_sum_output ? Bigint() : Hugeint());
+    slots.emplace_back(9, faults.count_distinct || faults.bad_sum_output
+                              ? Bigint()
+                              : Hugeint());
     slots.emplace_back(10, Bigint());
     slots.emplace_back(11, Varchar(faults.semi_build_output));
     // Sparse but live: runtime maps are budget-indexed, not sized from the
     // declared slot count or largest observed id.
-    slots.emplace_back(31, faults.bad_sum_output ? Bigint() : Hugeint());
+    slots.emplace_back(31, faults.count_distinct || faults.bad_sum_output
+                               ? Bigint()
+                               : Hugeint());
     if (faults.extra_sink) {
         slots.emplace_back(13, Bigint());
     }
@@ -265,7 +271,12 @@ NativeStageGraph MakeGraph(const GraphFaults &faults = GraphFaults()) {
     updates.emplace_back(
         201, 200, 8,
         std::vector<NativeStageAggregateSpec> {
-            NativeStageAggregateSpec(NativeStageAggregateKind::SUM, 7, 9)});
+            NativeStageAggregateSpec(
+                faults.count_distinct
+                    ? NativeStageAggregateKind::COUNT_DISTINCT
+                    : NativeStageAggregateKind::SUM,
+                7, 9)},
+        faults.count_distinct && !faults.missing_distinct_cap ? 1000 : 0);
     std::vector<NativeFinalOrderStageSpec> orders;
     orders.emplace_back(
         std::vector<NativeStageOrderKeySpec> {NativeStageOrderKeySpec(
@@ -288,7 +299,7 @@ NativeStageGraph MakeGraph(const GraphFaults &faults = GraphFaults()) {
         faults.sentinel_sink_id ? NATIVE_STAGE_INVALID_ID : 8,
         NativeStageGraphBudget(16, 32, 8, 2048, 2 * 1024 * 1024, 1000,
                                100,
-                               faults.final_rows_over_vector ? 2049 : 100,
+                               faults.final_rows_over_vector ? 65537 : 100,
                                64 * 1024 * 1024));
 }
 
@@ -507,6 +518,8 @@ NativeStageGraph MakeNestedGroupedGraph() {
 struct GroupLookupSumPredicateFaults {
     bool omit_predicate = false;
     bool intersect_selection = true;
+    bool use_max_predicate = false;
+    bool both_predicate_kinds = false;
     bool second_predicate = false;
     bool aggregate_index_out_of_range = false;
     bool aggregate_is_not_sum = false;
@@ -540,6 +553,7 @@ NativeStageGraph MakeGroupLookupSumPredicateGraph(
     std::vector<uint32_t> lookup_aggregate_indices;
     std::vector<NativeSlotId> lookup_aggregate_outputs;
     std::vector<NativeGroupLookupSumPredicateSpec> sum_predicates;
+    std::vector<NativeGroupLookupSumMaxPredicateSpec> sum_max_predicates;
     if (faults.omit_predicate) {
         lookup_aggregate_indices.push_back(1);
         lookup_aggregate_outputs.push_back(15);
@@ -549,11 +563,27 @@ NativeStageGraph MakeGroupLookupSumPredicateGraph(
             faults.aggregate_index_out_of_range
                 ? 2U
                 : faults.aggregate_is_not_sum ? 1U : 0U;
-        sum_predicates.emplace_back(aggregate_index, 300, 0, 8);
-        lookup_outputs.push_back(8);
-        if (faults.second_predicate) {
-            sum_predicates.emplace_back(0, 600, 0, 13);
-            lookup_outputs.push_back(13);
+        if (faults.use_max_predicate) {
+            if (faults.both_predicate_kinds) {
+                sum_predicates.emplace_back(aggregate_index, 300, 0, 8);
+                lookup_outputs.push_back(8);
+                sum_max_predicates.emplace_back(aggregate_index, 13);
+                lookup_outputs.push_back(13);
+            } else {
+                sum_max_predicates.emplace_back(aggregate_index, 8);
+                lookup_outputs.push_back(8);
+            }
+            if (faults.second_predicate) {
+                sum_max_predicates.emplace_back(0, 13);
+                lookup_outputs.push_back(13);
+            }
+        } else {
+            sum_predicates.emplace_back(aggregate_index, 300, 0, 8);
+            lookup_outputs.push_back(8);
+            if (faults.second_predicate) {
+                sum_predicates.emplace_back(0, 600, 0, 13);
+                lookup_outputs.push_back(13);
+            }
         }
     }
     if (faults.wrong_output_order && lookup_outputs.size() > 1) {
@@ -631,7 +661,7 @@ NativeStageGraph MakeGroupLookupSumPredicateGraph(
         lookups.emplace_back(
             10, 11, 5, 7, lookup_aggregate_indices,
             lookup_aggregate_outputs, std::move(sum_predicates),
-            faults.intersect_selection);
+            faults.intersect_selection, std::move(sum_max_predicates));
     }
     std::vector<NativeFinalOrderStageSpec> orders;
     orders.emplace_back(
@@ -801,6 +831,148 @@ NativeStageGraph MakeLegacyGlobalSumGraph() {
                                100, 64 * 1024 * 1024));
 }
 
+struct RowTopNConstantFaults {
+    bool partial_constant = false;
+    bool reverse_state_dependencies = false;
+    bool aggregate_index_out_of_range = false;
+    bool aggregate_is_not_sum = false;
+    bool constant_output_not_int128 = false;
+    bool constant_output_not_nullable = false;
+    bool window_over_budget = false;
+    bool input_over_budget = false;
+};
+
+NativeStageGraph MakeRowTopNConstantGraph(
+    const RowTopNConstantFaults &faults = RowTopNConstantFaults()) {
+    std::vector<NativeTypedSlot> slots;
+    slots.emplace_back(1, Bigint());
+    slots.emplace_back(2, Bigint());
+    slots.emplace_back(3, Bigint());
+    slots.emplace_back(4, faults.aggregate_is_not_sum ? Bigint(true)
+                                                       : Hugeint());
+    slots.emplace_back(5, Bigint());
+    slots.emplace_back(6, Varchar());
+    slots.emplace_back(7, Bigint());
+    slots.emplace_back(8, Varchar());
+    slots.emplace_back(
+        9, faults.constant_output_not_int128
+               ? Bigint(true)
+               : NativeStageSlotType(NativeStageLogicalType::HUGEINT,
+                                     NativeStagePhysicalType::INT128_RESULT,
+                                     !faults.constant_output_not_nullable));
+
+    std::vector<NativeStageNode> nodes;
+    nodes.emplace_back(0, NativeStageKind::SCAN,
+                       std::vector<NativeStageId> {},
+                       std::vector<NativeStateId> {},
+                       std::vector<NativeSlotId> {},
+                       std::vector<NativeSlotId> {1, 2}, 0);
+    nodes.emplace_back(1, NativeStageKind::GROUP_ENCODE,
+                       std::vector<NativeStageId> {0},
+                       std::vector<NativeStateId> {},
+                       std::vector<NativeSlotId> {1},
+                       std::vector<NativeSlotId> {3}, 0);
+    nodes.emplace_back(2, NativeStageKind::GROUP_UPDATE,
+                       std::vector<NativeStageId> {1},
+                       std::vector<NativeStateId> {10},
+                       std::vector<NativeSlotId> {3, 2},
+                       std::vector<NativeSlotId> {4}, 0);
+    nodes.emplace_back(3, NativeStageKind::SCAN,
+                       std::vector<NativeStageId> {},
+                       std::vector<NativeStateId> {},
+                       std::vector<NativeSlotId> {},
+                       std::vector<NativeSlotId> {5, 6}, 1);
+    auto row_state_dependencies =
+        faults.reverse_state_dependencies
+            ? std::vector<NativeStateId> {11, 10}
+            : std::vector<NativeStateId> {10, 11};
+    std::vector<NativeSlotId> row_outputs {7, 8, 9};
+    nodes.emplace_back(4, NativeStageKind::ROW_TOP_N,
+                       std::vector<NativeStageId> {3},
+                       std::move(row_state_dependencies),
+                       std::vector<NativeSlotId> {5, 6},
+                       std::move(row_outputs), 0);
+
+    std::vector<NativeScanStageSpec> scans;
+    scans.emplace_back(0, std::vector<NativeSlotId> {1, 2}, 1024, 1024);
+    scans.emplace_back(1, std::vector<NativeSlotId> {5, 6}, 1024, 1024);
+    std::vector<NativeGroupEncodeStageSpec> encodes;
+    encodes.emplace_back(10, std::vector<NativeSlotId> {1}, 3, 1000);
+    std::vector<NativeGroupUpdateStageSpec> updates;
+    updates.emplace_back(
+        11, 10, 3,
+        std::vector<NativeStageAggregateSpec> {NativeStageAggregateSpec(
+            faults.aggregate_is_not_sum ? NativeStageAggregateKind::MIN
+                                        : NativeStageAggregateKind::SUM,
+            2, 4)});
+    std::vector<NativeRowTopNStageSpec> row_topns;
+    row_topns.emplace_back(
+        20,
+        std::vector<NativeStageOrderKeySpec> {
+            NativeStageOrderKeySpec(5, false, false)},
+        std::vector<NativeSlotId> {5, 6},
+        faults.window_over_budget ? 207 : 150, 50,
+        faults.input_over_budget ? 1025 : 1024, 4 * 1024 * 1024, 10,
+        faults.partial_constant ? NATIVE_STAGE_INVALID_ID : 11,
+        faults.aggregate_index_out_of_range ? 1U : 0U, 9);
+    return NativeStageGraph(
+        std::move(slots), std::move(nodes), std::move(scans),
+        std::vector<NativeEvaluateStageSpec> {},
+        std::vector<NativeHashBuildStageSpec> {},
+        std::vector<NativeHashProbeStageSpec> {}, std::move(encodes),
+        std::move(updates), std::vector<NativeGroupLookupStageSpec> {},
+        std::vector<NativeGlobalAggregateStageSpec> {},
+        std::vector<NativeFinalOrderStageSpec> {},
+        std::vector<NativeFinalProjectStageSpec> {}, 4,
+        NativeStageGraphBudget(8, 16, 8, 1024, 1024 * 1024, 1000, 1000,
+                               256, 64 * 1024 * 1024),
+        std::vector<NativeScalarBroadcastStageSpec> {},
+        std::move(row_topns));
+}
+
+NativeStageGraph MakeLegacyRowTopNGraph() {
+    std::vector<NativeTypedSlot> slots;
+    slots.emplace_back(1, Bigint());
+    slots.emplace_back(2, Varchar());
+    slots.emplace_back(3, Bigint());
+    slots.emplace_back(4, Varchar());
+    std::vector<NativeStageNode> nodes;
+    nodes.emplace_back(0, NativeStageKind::SCAN,
+                       std::vector<NativeStageId> {},
+                       std::vector<NativeStateId> {},
+                       std::vector<NativeSlotId> {},
+                       std::vector<NativeSlotId> {1, 2}, 0);
+    nodes.emplace_back(1, NativeStageKind::ROW_TOP_N,
+                       std::vector<NativeStageId> {0},
+                       std::vector<NativeStateId> {},
+                       std::vector<NativeSlotId> {1, 2},
+                       std::vector<NativeSlotId> {3, 4}, 0);
+    std::vector<NativeScanStageSpec> scans;
+    scans.emplace_back(0, std::vector<NativeSlotId> {1, 2}, 1024, 1024);
+    std::vector<NativeRowTopNStageSpec> row_topns;
+    row_topns.emplace_back(
+        20,
+        std::vector<NativeStageOrderKeySpec> {
+            NativeStageOrderKeySpec(1, false, false)},
+        std::vector<NativeSlotId> {1, 2}, 100, 0, 1024,
+        4 * 1024 * 1024);
+    return NativeStageGraph(
+        std::move(slots), std::move(nodes), std::move(scans),
+        std::vector<NativeEvaluateStageSpec> {},
+        std::vector<NativeHashBuildStageSpec> {},
+        std::vector<NativeHashProbeStageSpec> {},
+        std::vector<NativeGroupEncodeStageSpec> {},
+        std::vector<NativeGroupUpdateStageSpec> {},
+        std::vector<NativeGroupLookupStageSpec> {},
+        std::vector<NativeGlobalAggregateStageSpec> {},
+        std::vector<NativeFinalOrderStageSpec> {},
+        std::vector<NativeFinalProjectStageSpec> {}, 1,
+        NativeStageGraphBudget(4, 8, 2, 1024, 1024 * 1024, 1000, 1000,
+                               100, 64 * 1024 * 1024),
+        std::vector<NativeScalarBroadcastStageSpec> {},
+        std::move(row_topns));
+}
+
 void Require(bool condition, const std::string &message) {
     if (!condition) {
         std::cerr << message << std::endl;
@@ -813,7 +985,8 @@ void RequireInvalid(const NativeStageGraph &graph,
     auto result = ValidateNativeStageGraph(graph);
     Require(!result.valid, "expected invalid graph");
     Require(result.error.find(expected_fragment) != std::string::npos,
-            "unexpected validation error: " + result.error);
+            "unexpected validation error: " + result.error +
+                "; expected fragment: " + expected_fragment);
 }
 
 } // namespace
@@ -851,6 +1024,14 @@ int main() {
 
     auto valid = ValidateNativeStageGraph(MakeGraph());
     Require(valid.valid, "valid stage graph rejected: " + valid.error);
+    GraphFaults distinct_fault;
+    distinct_fault.count_distinct = true;
+    auto valid_distinct = ValidateNativeStageGraph(MakeGraph(distinct_fault));
+    Require(valid_distinct.valid,
+            "valid COUNT_DISTINCT stage rejected: " + valid_distinct.error);
+    distinct_fault.missing_distinct_cap = true;
+    RequireInvalid(MakeGraph(distinct_fault),
+                   "COUNT_DISTINCT pair cap");
     auto valid_chained = ValidateNativeStageGraph(MakeChainedCompositeGraph());
     Require(valid_chained.valid,
             "valid chained composite graph rejected: " +
@@ -863,6 +1044,13 @@ int main() {
     Require(valid_sum_predicate.valid,
             "valid GROUP_LOOKUP SUM predicate rejected: " +
                 valid_sum_predicate.error);
+    GroupLookupSumPredicateFaults max_lookup_fault;
+    max_lookup_fault.use_max_predicate = true;
+    auto valid_sum_max_predicate = ValidateNativeStageGraph(
+        MakeGroupLookupSumPredicateGraph(max_lookup_fault));
+    Require(valid_sum_max_predicate.valid,
+            "valid GROUP_LOOKUP SUM max predicate rejected: " +
+                valid_sum_max_predicate.error);
     GroupLookupSumPredicateFaults lookup_fault;
     lookup_fault.omit_predicate = true;
     lookup_fault.intersect_selection = false;
@@ -881,6 +1069,16 @@ int main() {
     Require(valid_legacy_global_sum.valid,
             "source-compatible GLOBAL_AGGREGATE SUM sink rejected: " +
                 valid_legacy_global_sum.error);
+    auto valid_row_topn_constant =
+        ValidateNativeStageGraph(MakeRowTopNConstantGraph());
+    Require(valid_row_topn_constant.valid,
+            "valid ROW_TOP_N grouped MAX constant rejected: " +
+                valid_row_topn_constant.error);
+    auto valid_legacy_row_topn =
+        ValidateNativeStageGraph(MakeLegacyRowTopNGraph());
+    Require(valid_legacy_row_topn.valid,
+            "source-compatible ROW_TOP_N rejected: " +
+                valid_legacy_row_topn.error);
     ScalarBroadcastFaults scalar_fault;
     scalar_fault.global_is_sum = true;
     RequireInvalid(MakeScalarBroadcastGraph(scalar_fault),
@@ -936,6 +1134,68 @@ int main() {
     lookup_fault.wrong_output_order = true;
     RequireInvalid(MakeGroupLookupSumPredicateGraph(lookup_fault),
                    "output ordering differs");
+    lookup_fault = GroupLookupSumPredicateFaults();
+    lookup_fault.use_max_predicate = true;
+    lookup_fault.intersect_selection = false;
+    RequireInvalid(MakeGroupLookupSumPredicateGraph(lookup_fault),
+                   "SUM predicate requires selection intersection");
+    lookup_fault = GroupLookupSumPredicateFaults();
+    lookup_fault.use_max_predicate = true;
+    lookup_fault.both_predicate_kinds = true;
+    RequireInvalid(MakeGroupLookupSumPredicateGraph(lookup_fault),
+                   "mutually exclusive");
+    lookup_fault = GroupLookupSumPredicateFaults();
+    lookup_fault.use_max_predicate = true;
+    lookup_fault.second_predicate = true;
+    RequireInvalid(MakeGroupLookupSumPredicateGraph(lookup_fault),
+                   "at most one SUM max predicate");
+    lookup_fault = GroupLookupSumPredicateFaults();
+    lookup_fault.use_max_predicate = true;
+    lookup_fault.aggregate_index_out_of_range = true;
+    RequireInvalid(MakeGroupLookupSumPredicateGraph(lookup_fault),
+                   "SUM max predicate aggregate index is out of range");
+    lookup_fault = GroupLookupSumPredicateFaults();
+    lookup_fault.use_max_predicate = true;
+    lookup_fault.aggregate_is_not_sum = true;
+    RequireInvalid(MakeGroupLookupSumPredicateGraph(lookup_fault),
+                   "SUM max predicate requires SUM over INT32/INT64 input");
+    lookup_fault = GroupLookupSumPredicateFaults();
+    lookup_fault.use_max_predicate = true;
+    lookup_fault.predicate_output_not_nullable_bool = true;
+    RequireInvalid(MakeGroupLookupSumPredicateGraph(lookup_fault),
+                   "SUM max predicate output must be nullable BOOL");
+    RowTopNConstantFaults row_fault;
+    row_fault.partial_constant = true;
+    RequireInvalid(MakeRowTopNConstantGraph(row_fault),
+                   "grouped MAX constant contract must be fully specified");
+    row_fault = RowTopNConstantFaults();
+    row_fault.reverse_state_dependencies = true;
+    RequireInvalid(MakeRowTopNConstantGraph(row_fault),
+                   "bounded streaming sink contract");
+    row_fault = RowTopNConstantFaults();
+    row_fault.aggregate_index_out_of_range = true;
+    RequireInvalid(MakeRowTopNConstantGraph(row_fault),
+                   "grouped MAX aggregate index is out of range");
+    row_fault = RowTopNConstantFaults();
+    row_fault.aggregate_is_not_sum = true;
+    RequireInvalid(MakeRowTopNConstantGraph(row_fault),
+                   "grouped MAX constant requires SUM over INT32/INT64 input");
+    row_fault = RowTopNConstantFaults();
+    row_fault.constant_output_not_int128 = true;
+    RequireInvalid(MakeRowTopNConstantGraph(row_fault),
+                   "constant output must be nullable INT128_RESULT");
+    row_fault = RowTopNConstantFaults();
+    row_fault.constant_output_not_nullable = true;
+    RequireInvalid(MakeRowTopNConstantGraph(row_fault),
+                   "constant output must be nullable INT128_RESULT");
+    row_fault = RowTopNConstantFaults();
+    row_fault.window_over_budget = true;
+    RequireInvalid(MakeRowTopNConstantGraph(row_fault),
+                   "bounded streaming sink contract");
+    row_fault = RowTopNConstantFaults();
+    row_fault.input_over_budget = true;
+    RequireInvalid(MakeRowTopNConstantGraph(row_fault),
+                   "bounded streaming sink contract");
     GraphFaults semi;
     semi.semi_build_output = true;
     auto valid_semi = ValidateNativeStageGraph(MakeGraph(semi));
@@ -948,7 +1208,7 @@ int main() {
     RequireInvalid(MakeGraph(semi), "state or projection contract");
     semi.semi_wrong_output_mode = false;
     semi.semi_wrong_orientation = true;
-    RequireInvalid(MakeGraph(semi), "probe-left INNER/LEFT");
+    RequireInvalid(MakeGraph(semi), "state or projection contract");
     GraphFaults anti;
     anti.anti_probe_output = true;
     auto valid_anti = ValidateNativeStageGraph(MakeGraph(anti));

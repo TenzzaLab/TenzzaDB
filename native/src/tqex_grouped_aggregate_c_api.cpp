@@ -1286,10 +1286,10 @@ std::pair<at::Tensor, at::Tensor> GatherInt64Aggregate(
     auto valid_group = selection.logical_and(group_validity)
                            .logical_and(group_ids.ge(0))
                            .logical_and(group_ids.lt(state->active_group_count));
-    const auto output_type =
-        aggregate.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_MIN
-            ? at::kLong
-            : at::kDouble;
+    const bool integer_extrema =
+        aggregate.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_MIN ||
+        aggregate.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_MAX;
+    const auto output_type = integer_extrema ? at::kLong : at::kDouble;
     auto output = at::zeros(
         {row_count},
         at::TensorOptions().dtype(output_type).device(state->device));
@@ -1298,7 +1298,7 @@ std::pair<at::Tensor, at::Tensor> GatherInt64Aggregate(
     }
 
     auto safe_ids = group_ids.clamp(0, state->active_group_count - 1);
-    if (aggregate.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_MIN) {
+    if (integer_extrema) {
         auto has_value = aggregate.has_value.index_select(0, safe_ids);
         auto validity = valid_group.logical_and(has_value);
         auto values = aggregate.int64_value.index_select(0, safe_ids);
@@ -1400,6 +1400,151 @@ std::pair<at::Tensor, at::Tensor> GatherIntegerSumGreaterThan(
     greater = greater.logical_or(
         equal.logical_and(limb0.gt(constant_limb0)));
     output = validity.logical_and(greater);
+    return {std::move(output), std::move(validity)};
+}
+
+std::vector<at::Tensor> MagnitudeBase16FromSignedLimbs32(
+    const std::vector<at::Tensor> &signed_limbs,
+    const at::Tensor &negative) {
+    constexpr int64_t kBase16 = 1LL << 16;
+    constexpr int64_t kMask32 = (1LL << 32) - 1;
+    std::vector<at::Tensor> raw;
+    raw.reserve(signed_limbs.size());
+    for (const auto &limb : signed_limbs) {
+        raw.push_back(at::remainder(limb, at::Scalar(kInt128Base)));
+    }
+    auto carry = at::ones_like(raw[0]);
+    std::vector<at::Tensor> magnitude32;
+    magnitude32.reserve(raw.size());
+    for (const auto &limb : raw) {
+        auto negated = (kMask32 - limb) + carry;
+        carry = at::floor_divide(negated, at::Scalar(kInt128Base));
+        negated = at::remainder(negated, at::Scalar(kInt128Base));
+        magnitude32.push_back(at::where(negative, negated, limb));
+    }
+    std::vector<at::Tensor> digits;
+    digits.reserve(magnitude32.size() * 2);
+    for (const auto &limb : magnitude32) {
+        digits.push_back(at::remainder(limb, at::Scalar(kBase16)));
+        digits.push_back(at::floor_divide(limb, at::Scalar(kBase16)));
+    }
+    return digits;
+}
+
+std::vector<at::Tensor> MultiplyMagnitudeBase16(
+    const std::vector<at::Tensor> &digits, uint64_t multiplier,
+    int64_t output_digit_count) {
+    constexpr int64_t kBase16 = 1LL << 16;
+    std::array<int64_t, 4> multiplier_digits {};
+    for (size_t index = 0; index < multiplier_digits.size(); ++index) {
+        multiplier_digits[index] =
+            static_cast<int64_t>((multiplier >> (index * 16U)) & 0xFFFFU);
+    }
+    std::vector<at::Tensor> result;
+    result.reserve(static_cast<size_t>(output_digit_count));
+    for (int64_t index = 0; index < output_digit_count; ++index) {
+        result.push_back(at::zeros_like(digits[0]));
+    }
+    for (size_t left = 0; left < digits.size(); ++left) {
+        for (size_t right = 0; right < multiplier_digits.size(); ++right) {
+            const auto target = left + right;
+            if (target >= result.size() || multiplier_digits[right] == 0) {
+                continue;
+            }
+            result[target] = result[target] +
+                             digits[left] * multiplier_digits[right];
+        }
+    }
+    for (size_t index = 0; index + 1 < result.size(); ++index) {
+        auto carry = at::floor_divide(result[index], at::Scalar(kBase16));
+        result[index] = at::remainder(result[index], at::Scalar(kBase16));
+        result[index + 1] = result[index + 1] + carry;
+    }
+    return result;
+}
+
+at::Tensor MagnitudeGreaterBase16(
+    const std::vector<at::Tensor> &left,
+    const std::vector<at::Tensor> &right) {
+    if (left.size() != right.size() || left.empty()) {
+        throw std::invalid_argument(
+            "scaled SUM comparison digit widths differ");
+    }
+    auto equal = at::ones_like(left[0], left[0].options().dtype(at::kBool));
+    auto greater = at::zeros_like(equal);
+    for (size_t reverse = left.size(); reverse > 0; --reverse) {
+        const auto index = reverse - 1;
+        greater = greater.logical_or(
+            equal.logical_and(left[index].gt(right[index])));
+        equal = equal.logical_and(left[index].eq(right[index]));
+    }
+    return greater;
+}
+
+std::pair<at::Tensor, at::Tensor> GatherProbeScaledGreaterThanSum(
+    const tqex_grouped_aggregate_state *state,
+    const GroupedAggregateSpecState &aggregate,
+    const TqexBatchColumn &group_column,
+    const TqexBatchColumn &probe_column, const at::Tensor &selection,
+    int64_t row_count, uint64_t probe_multiplier,
+    uint64_t sum_multiplier) {
+    const auto bool_options =
+        at::TensorOptions().dtype(at::kBool).device(state->device);
+    auto group_ids = group_column.values.to(at::kLong);
+    auto group_validity = group_column.validity.defined()
+                              ? group_column.validity.to(at::kBool)
+                              : at::ones({row_count}, bool_options);
+    auto probe_validity = probe_column.validity.defined()
+                              ? probe_column.validity.to(at::kBool)
+                              : at::ones({row_count}, bool_options);
+    auto valid_group = selection.logical_and(group_validity)
+                           .logical_and(probe_validity)
+                           .logical_and(group_ids.ge(0))
+                           .logical_and(group_ids.lt(state->active_group_count));
+    auto output = at::zeros({row_count}, bool_options);
+    if (state->active_group_count == 0 || !valid_group.any().item<bool>()) {
+        return {std::move(output), std::move(valid_group)};
+    }
+    auto safe_ids = group_ids.clamp(0, state->active_group_count - 1);
+    auto counts = aggregate.count.index_select(0, safe_ids);
+    auto validity = valid_group.logical_and(counts.gt(0));
+
+    std::vector<at::Tensor> sum_limbs;
+    sum_limbs.reserve(4);
+    for (const auto &limb : aggregate.int128_limbs) {
+        sum_limbs.push_back(limb.index_select(0, safe_ids));
+    }
+    auto sum_negative = sum_limbs[3].lt(0);
+    auto sum_magnitude = MagnitudeBase16FromSignedLimbs32(
+        sum_limbs, sum_negative);
+
+    auto probe_values = probe_column.values.to(at::kLong);
+    auto probe_negative = probe_values.lt(0);
+    auto probe_low = at::remainder(probe_values, at::Scalar(kInt128Base));
+    auto probe_high = at::floor_divide(probe_values,
+                                       at::Scalar(kInt128Base));
+    auto probe_magnitude = MagnitudeBase16FromSignedLimbs32(
+        {probe_low, probe_high}, probe_negative);
+
+    constexpr int64_t kProductDigits = 13;
+    auto probe_product = MultiplyMagnitudeBase16(
+        probe_magnitude, probe_multiplier, kProductDigits);
+    auto sum_product = MultiplyMagnitudeBase16(
+        sum_magnitude, sum_multiplier, kProductDigits);
+    auto probe_greater = MagnitudeGreaterBase16(probe_product, sum_product);
+    auto sum_greater = MagnitudeGreaterBase16(sum_product, probe_product);
+    auto different_sign = probe_negative.logical_xor(sum_negative);
+    auto positive_over_negative = probe_negative.logical_not()
+                                      .logical_and(sum_negative);
+    auto same_positive = different_sign.logical_not()
+                             .logical_and(probe_negative.logical_not())
+                             .logical_and(probe_greater);
+    auto same_negative = different_sign.logical_not()
+                             .logical_and(probe_negative)
+                             .logical_and(sum_greater);
+    auto comparison = positive_over_negative.logical_or(same_positive)
+                          .logical_or(same_negative);
+    output = validity.logical_and(comparison);
     return {std::move(output), std::move(validity)};
 }
 
@@ -1755,11 +1900,12 @@ extern "C" int32_t tqex_grouped_aggregate_state_gather_batch(
         const auto &aggregate =
             state->specs[static_cast<size_t>(aggregate_index)];
         if ((aggregate.spec.kind != TQEX_GROUPED_AGGREGATE_KIND_MIN &&
+             aggregate.spec.kind != TQEX_GROUPED_AGGREGATE_KIND_MAX &&
              aggregate.spec.kind != TQEX_GROUPED_AGGREGATE_KIND_AVG) ||
             aggregate.spec.scalar_type !=
                 TQEX_GROUPED_AGGREGATE_SCALAR_INT64) {
             throw std::invalid_argument(
-                "grouped gather supports MIN(INT64) and AVG(INT64) only");
+                "grouped gather supports MIN(INT64), MAX(INT64), and AVG(INT64) only");
         }
         if (batch->device != state->device || batch->row_count < 0 ||
             !batch->selection.defined() ||
@@ -1794,9 +1940,9 @@ extern "C" int32_t tqex_grouped_aggregate_state_gather_batch(
             state, aggregate, group_column, batch->selection,
             batch->row_count);
         const auto output_type =
-            aggregate.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_MIN
-                ? TQEX_GROUPED_AGGREGATE_SCALAR_INT64
-                : TQEX_GROUPED_AGGREGATE_SCALAR_FLOAT64;
+            aggregate.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_AVG
+                ? TQEX_GROUPED_AGGREGATE_SCALAR_FLOAT64
+                : TQEX_GROUPED_AGGREGATE_SCALAR_INT64;
         AppendGroupedGatherColumn(
             batch, output_type, std::move(gathered.first),
             std::move(gathered.second), output_slot, state->device);
@@ -1886,6 +2032,107 @@ tqex_grouped_aggregate_state_gather_sum_greater_than_batch(
     } catch (...) {
         CopyError(error, error_capacity,
                   "unknown native grouped SUM predicate gather error");
+        return 1;
+    }
+}
+
+extern "C" int32_t
+tqex_grouped_aggregate_state_gather_probe_scaled_greater_than_sum_batch(
+    const tqex_grouped_aggregate_state *state, int32_t aggregate_index,
+    uint64_t probe_multiplier, uint64_t sum_multiplier,
+    tqex_batch_state *batch, int32_t group_id_slot, int32_t probe_slot,
+    int32_t *output_slot, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (output_slot) {
+        *output_slot = -1;
+    }
+    try {
+        if (!state || !batch) {
+            throw std::invalid_argument(
+                "scaled SUM comparison state and resident batch must not be null");
+        }
+        if (!output_slot) {
+            throw std::invalid_argument(
+                "scaled SUM comparison output slot must not be null");
+        }
+        if (probe_multiplier == 0 || sum_multiplier == 0) {
+            throw std::invalid_argument(
+                "scaled SUM comparison multipliers must be positive");
+        }
+        EnsureGroupedAggregateCpuThreadCap();
+        if (aggregate_index < 0 ||
+            static_cast<size_t>(aggregate_index) >= state->specs.size()) {
+            throw std::out_of_range(
+                "scaled SUM comparison aggregate_index is out of range");
+        }
+        const auto &aggregate =
+            state->specs[static_cast<size_t>(aggregate_index)];
+        if (aggregate.spec.kind != TQEX_GROUPED_AGGREGATE_KIND_SUM ||
+            aggregate.spec.scalar_type !=
+                TQEX_GROUPED_AGGREGATE_SCALAR_INT64) {
+            throw std::invalid_argument(
+                "scaled SUM comparison requires SUM(INT64) with exact INT128 state");
+        }
+        if (batch->device != state->device || batch->row_count < 0 ||
+            !batch->selection.defined() ||
+            batch->selection.device() != state->device ||
+            batch->selection.scalar_type() != at::kBool ||
+            batch->selection.numel() != batch->row_count) {
+            throw std::invalid_argument(
+                "scaled SUM comparison batch selection has an invalid layout");
+        }
+        if (group_id_slot < 0 || probe_slot < 0 ||
+            static_cast<size_t>(group_id_slot) >= batch->columns.size() ||
+            static_cast<size_t>(probe_slot) >= batch->columns.size()) {
+            throw std::out_of_range(
+                "scaled SUM comparison batch slot is out of range");
+        }
+        const auto &group_column =
+            batch->columns[static_cast<size_t>(group_id_slot)];
+        const auto &probe_column =
+            batch->columns[static_cast<size_t>(probe_slot)];
+        if ((group_column.scalar_type != TQEX_BATCH_SCALAR_INT32 &&
+             group_column.scalar_type != TQEX_BATCH_SCALAR_INT64) ||
+            !group_column.values.defined() ||
+            group_column.values.device() != state->device ||
+            group_column.values.scalar_type() !=
+                ToAtenScalarType(group_column.scalar_type) ||
+            group_column.values.numel() != batch->row_count ||
+            (group_column.validity.defined() &&
+             (group_column.validity.device() != state->device ||
+              group_column.validity.scalar_type() != at::kBool ||
+              group_column.validity.numel() != batch->row_count))) {
+            throw std::invalid_argument(
+                "scaled SUM comparison group-id column has an invalid resident layout");
+        }
+        if ((probe_column.scalar_type != TQEX_BATCH_SCALAR_INT32 &&
+             probe_column.scalar_type != TQEX_BATCH_SCALAR_INT64) ||
+            !probe_column.values.defined() ||
+            probe_column.values.device() != state->device ||
+            probe_column.values.scalar_type() !=
+                ToAtenScalarType(probe_column.scalar_type) ||
+            probe_column.values.numel() != batch->row_count ||
+            (probe_column.validity.defined() &&
+             (probe_column.validity.device() != state->device ||
+              probe_column.validity.scalar_type() != at::kBool ||
+              probe_column.validity.numel() != batch->row_count))) {
+            throw std::invalid_argument(
+                "scaled SUM comparison probe column must be resident INT32 or INT64");
+        }
+        auto gathered = GatherProbeScaledGreaterThanSum(
+            state, aggregate, group_column, probe_column,
+            batch->selection, batch->row_count, probe_multiplier,
+            sum_multiplier);
+        AppendGroupedGatherColumn(
+            batch, TQEX_BATCH_SCALAR_BOOL, std::move(gathered.first),
+            std::move(gathered.second), output_slot, state->device);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown scaled SUM comparison gather error");
         return 1;
     }
 }

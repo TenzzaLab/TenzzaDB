@@ -2299,9 +2299,10 @@ PersistentMatches MatchPersistentProbe(
     int64_t probe_row_count, PersistentProbeBudget *budget) {
     if (budget && state->join_kind != TQEX_HASH_JOIN_KIND_INNER &&
         state->join_kind != TQEX_HASH_JOIN_KIND_LEFT &&
+        state->join_kind != TQEX_HASH_JOIN_KIND_SEMI &&
         state->join_kind != TQEX_HASH_JOIN_KIND_ANTI) {
         throw std::invalid_argument(
-            "bounded persistent probe supports INNER, LEFT, or ANTI only");
+            "bounded persistent probe supports INNER, LEFT, SEMI, or ANTI only");
     }
     if (state->join_kind == TQEX_HASH_JOIN_KIND_SEMI ||
         state->join_kind == TQEX_HASH_JOIN_KIND_ANTI) {
@@ -2812,11 +2813,12 @@ extern "C" int32_t tqex_hash_join_state_create_bounded(
         if (!state || !key_scalar_types || key_count < 1 || key_count > 8 ||
             (normalized_join_kind != TQEX_HASH_JOIN_KIND_INNER &&
              normalized_join_kind != TQEX_HASH_JOIN_KIND_LEFT &&
+             normalized_join_kind != TQEX_HASH_JOIN_KIND_SEMI &&
              normalized_join_kind != TQEX_HASH_JOIN_KIND_ANTI) ||
             (normalized_join_kind != TQEX_HASH_JOIN_KIND_INNER &&
              probe_is_left != 1)) {
             throw std::invalid_argument(
-                "bounded persistent hash join requires INNER, probe-left LEFT, or probe-output ANTI and 1..8 keys");
+                "bounded persistent hash join requires INNER or probe-left LEFT/SEMI/ANTI and 1..8 keys");
         }
         if (max_resident_payload_bytes <= 0) {
             throw std::invalid_argument(

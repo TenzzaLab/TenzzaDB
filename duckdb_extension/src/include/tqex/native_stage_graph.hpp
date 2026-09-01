@@ -77,6 +77,7 @@ enum class NativeStageAggregateKind : uint8_t {
     MIN,
     MAX,
     AVG,
+    COUNT_DISTINCT,
 };
 
 struct NativeStageSlotType {
@@ -202,12 +203,14 @@ struct NativeGroupUpdateStageSpec {
     NativeGroupUpdateStageSpec(NativeStateId state_id_p,
                                NativeStateId group_state_id_p,
                                NativeSlotId group_id_slot_p,
-                               std::vector<NativeStageAggregateSpec> aggregates_p);
+                               std::vector<NativeStageAggregateSpec> aggregates_p,
+                               uint64_t max_distinct_pairs_p = 0);
 
     const NativeStateId state_id;
     const NativeStateId group_state_id;
     const NativeSlotId group_id_slot;
     const std::vector<NativeStageAggregateSpec> aggregates;
+    const uint64_t max_distinct_pairs;
 };
 
 struct NativeGroupLookupSumPredicateSpec {
@@ -222,6 +225,27 @@ struct NativeGroupLookupSumPredicateSpec {
     const NativeSlotId output_slot;
 };
 
+struct NativeGroupLookupSumMaxPredicateSpec {
+    NativeGroupLookupSumMaxPredicateSpec(uint32_t aggregate_index_p,
+                                         NativeSlotId output_slot_p);
+
+    const uint32_t aggregate_index;
+    const NativeSlotId output_slot;
+};
+
+struct NativeGroupLookupScaledSumPredicateSpec {
+    NativeGroupLookupScaledSumPredicateSpec(
+        uint32_t aggregate_index_p, NativeSlotId probe_slot_p,
+        uint64_t probe_multiplier_p, uint64_t sum_multiplier_p,
+        NativeSlotId output_slot_p);
+
+    const uint32_t aggregate_index;
+    const NativeSlotId probe_slot;
+    const uint64_t probe_multiplier;
+    const uint64_t sum_multiplier;
+    const NativeSlotId output_slot;
+};
+
 struct NativeGroupLookupStageSpec {
     NativeGroupLookupStageSpec(
         NativeStateId group_state_id_p,
@@ -230,7 +254,12 @@ struct NativeGroupLookupStageSpec {
         std::vector<uint32_t> aggregate_indices_p,
         std::vector<NativeSlotId> aggregate_output_slots_p,
         std::vector<NativeGroupLookupSumPredicateSpec> sum_predicates_p = {},
-        bool intersect_selection_p = false);
+        bool intersect_selection_p = false,
+        std::vector<NativeGroupLookupSumMaxPredicateSpec>
+            sum_max_predicates_p = {},
+        std::vector<NativeSlotId> composite_key_slots_p = {},
+        std::vector<NativeGroupLookupScaledSumPredicateSpec>
+            scaled_sum_predicates_p = {});
 
     const NativeStateId group_state_id;
     const NativeStateId aggregate_state_id;
@@ -240,6 +269,11 @@ struct NativeGroupLookupStageSpec {
     const std::vector<NativeSlotId> aggregate_output_slots;
     const std::vector<NativeGroupLookupSumPredicateSpec> sum_predicates;
     const bool intersect_selection;
+    const std::vector<NativeGroupLookupSumMaxPredicateSpec>
+        sum_max_predicates;
+    const std::vector<NativeSlotId> composite_key_slots;
+    const std::vector<NativeGroupLookupScaledSumPredicateSpec>
+        scaled_sum_predicates;
 };
 
 struct NativeGlobalAggregateStageSpec {
@@ -280,7 +314,13 @@ struct NativeRowTopNStageSpec {
         std::vector<NativeStageOrderKeySpec> keys_p,
         std::vector<NativeSlotId> payload_slots_p,
         int64_t limit_p, uint64_t offset_p, uint64_t max_input_rows_p,
-        uint64_t max_live_payload_bytes_p);
+        uint64_t max_live_payload_bytes_p,
+        NativeStateId constant_group_state_id_p = NATIVE_STAGE_INVALID_ID,
+        NativeStateId constant_aggregate_state_id_p =
+            NATIVE_STAGE_INVALID_ID,
+        uint32_t constant_aggregate_index_p = UINT32_MAX,
+        NativeSlotId constant_output_slot_p = NATIVE_STAGE_INVALID_ID,
+        bool require_full_window_p = false);
 
     const NativeStateId state_id;
     const std::vector<NativeStageOrderKeySpec> keys;
@@ -289,6 +329,11 @@ struct NativeRowTopNStageSpec {
     const uint64_t offset;
     const uint64_t max_input_rows;
     const uint64_t max_live_payload_bytes;
+    const NativeStateId constant_group_state_id;
+    const NativeStateId constant_aggregate_state_id;
+    const uint32_t constant_aggregate_index;
+    const NativeSlotId constant_output_slot;
+    const bool require_full_window;
 };
 
 struct NativeFinalOrderStageSpec {

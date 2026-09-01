@@ -12,7 +12,7 @@ The completion target is 65 canonical SQL queries—ClickBench 43 plus TPC-H 22�
 - Removal of the child-driven AVG splice; public modes are whole-query exclusive.
 - ClickBench 1M oracle: 43/43 PASS through the legacy Python migration path.
 - Canonical TPC-H dbgen/query harness: 22/22 DuckDB baseline PASS.
-- Required-native correctness coverage: ClickBench 1M 43/43 and TPC-H SF1 18/22 (Q1–Q14, Q17–Q19, and Q22), in both pure-GPU and hybrid modes with zero mismatch and zero fallback. Q15, Q16, Q20, and Q21 remain.
+- Required-native correctness coverage: ClickBench 1M 43/43 and TPC-H SF1 Q1–Q22, in both pure-GPU and hybrid modes with zero mismatch and zero fallback. The TPC-H evidence includes one full single-connection all-22 run per mode; no SF1 correctness queries remain.
 - LibTorch dispatcher kernels, streaming C ABI, and RTX 4090 tests.
 - Device-resident INT32/INT64/VARCHAR group-key encoding with stable dense IDs across morsels. VARCHAR uses an exact base-257 LibTorch radix dictionary derived from the original TQEX TCR categories/inverse design; NULL and empty strings remain distinct.
 - Exact 2–8 component tuple grouping with independent per-component NULL validity, resident dense IDs, late selected-window export, and old-TQEX-derived VARCHAR components. Current mixed and fixed-width SQL coverage includes ClickBench Q12, Q15, Q17, Q31–Q33, Q36, and Q41–Q43.
@@ -61,6 +61,6 @@ fast subset cannot hide a slow, unsupported, mismatched, OOM, or timed-out
 query. All runs are capped at 8 CPU cores, and every DuckDB connection is
 capped at 6 GB with an explicit spill directory. Current acceptance is not yet
 complete: ClickBench has full 1M native correctness but lacks the new 43-query
-dual-baseline performance artifact, while TPC-H still lacks full SF1 dual-mode
-native coverage beyond the current 18/22 and the corresponding 22-query
-performance artifacts.
+dual-baseline performance artifact, while TPC-H has full SF1 dual-mode 22/22
+native correctness but still lacks the corresponding 22-query performance
+artifacts.

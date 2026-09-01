@@ -2105,6 +2105,38 @@ int32_t NativeAggregateBackend::EncodeCompositeGroupKeyBatch(
     return output_slot;
 }
 
+int32_t NativeAggregateBackend::LookupCompositeGroupKeyBatch(
+    const NativeCompositeGroupKeyProgram &program, tqex_batch_state *batch,
+    const vector<int32_t> &key_slots) const {
+    using LookupFn = int32_t (*)(
+        const tqex_composite_group_key_state *, tqex_batch_state *,
+        const int32_t *, int32_t, int32_t *, char *, size_t);
+    auto lookup_fn = LoadSymbol<LookupFn>(
+        handle, "tqex_composite_group_key_state_lookup_batch");
+    if (!batch || key_slots.size() != program.scalar_types.size()) {
+        throw ExecutorException(
+            "TQEX native composite group key lookup contract is invalid");
+    }
+    for (auto key_slot : key_slots) {
+        if (key_slot < 0) {
+            throw ExecutorException(
+                "TQEX native composite group key lookup slots must be non-negative");
+        }
+    }
+    int32_t output_slot = -1;
+    std::array<char, TQEX_COMPOSITE_GROUP_KEY_C_API_ERROR_CAPACITY> error {};
+    if (lookup_fn(program.state, batch, key_slots.data(),
+                  NumericCast<int32_t>(key_slots.size()), &output_slot,
+                  error.data(), error.size()) != 0 || output_slot < 0) {
+        const string detail =
+            error[0] ? string(error.data())
+                     : "unknown composite group key lookup failure";
+        throw ExecutorException(
+            "TQEX native composite group key lookup failed: " + detail);
+    }
+    return output_slot;
+}
+
 int64_t NativeAggregateBackend::ActiveGroupCount(
     const NativeCompositeGroupKeyProgram &program) const {
     auto active_count_fn = RequireFeature(composite_group_key_active_group_count,
@@ -2784,6 +2816,33 @@ int32_t NativeAggregateBackend::GatherGroupedSumGreaterThanFromBatch(
         throw ExecutorException(
             "TQEX native grouped aggregate SUM predicate gather failed: " +
             detail);
+    }
+    return output_slot;
+}
+
+int32_t NativeAggregateBackend::
+GatherGroupedProbeScaledGreaterThanSumFromBatch(
+    const NativeGroupedAggregateProgram &program, int32_t aggregate_index,
+    uint64_t probe_multiplier, uint64_t sum_multiplier,
+    tqex_batch_state *batch, int32_t group_id_slot,
+    int32_t probe_slot) const {
+    using GatherFn = int32_t (*)(
+        const tqex_grouped_aggregate_state *, int32_t, uint64_t, uint64_t,
+        tqex_batch_state *, int32_t, int32_t, int32_t *, char *, size_t);
+    auto gather_fn = LoadSymbol<GatherFn>(
+        handle,
+        "tqex_grouped_aggregate_state_gather_probe_scaled_greater_than_sum_batch");
+    int32_t output_slot = -1;
+    std::array<char, TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY> error {};
+    if (gather_fn(program.state, aggregate_index, probe_multiplier,
+                  sum_multiplier, batch, group_id_slot, probe_slot,
+                  &output_slot, error.data(), error.size()) != 0 ||
+        output_slot < 0) {
+        const string detail =
+            error[0] ? string(error.data())
+                     : "unknown grouped scaled SUM comparison failure";
+        throw ExecutorException(
+            "TQEX native grouped scaled SUM comparison failed: " + detail);
     }
     return output_slot;
 }
@@ -3677,6 +3736,19 @@ void NativeAggregateBackend::ResetBatchSelection(tqex_batch_state *batch) const 
     if (batch_reset_selection(batch, error.data(), error.size()) != 0) {
         const string detail = error[0] ? string(error.data()) : "unknown selection reset failure";
         throw ExecutorException("TQEX native batch selection reset failed: " + detail);
+    }
+}
+
+void NativeAggregateBackend::TruncateBatchColumns(
+    tqex_batch_state *batch, int32_t raw_column_count) const {
+    using TruncateFn = int32_t (*)(tqex_batch_state *, int32_t, char *, size_t);
+    auto truncate = LoadSymbol<TruncateFn>(
+        handle, "tqex_batch_truncate_columns");
+    std::array<char, TQEX_BATCH_C_API_ERROR_CAPACITY> error {};
+    if (truncate(batch, raw_column_count, error.data(), error.size()) != 0) {
+        throw ExecutorException(
+            "TQEX native batch column truncation failed: " +
+            string(error.data()));
     }
 }
 

@@ -417,6 +417,43 @@ extern "C" int32_t tqex_batch_reset_selection(tqex_batch_state *state, char *err
     }
 }
 
+extern "C" int32_t tqex_batch_truncate_columns(
+    tqex_batch_state *state, int32_t raw_column_count, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    try {
+        if (!state) {
+            throw std::invalid_argument("batch state must not be null");
+        }
+        if (raw_column_count < 0 ||
+            static_cast<size_t>(raw_column_count) > state->columns.size()) {
+            throw std::out_of_range(
+                "raw_column_count exceeds resident batch columns");
+        }
+        state->columns.resize(static_cast<size_t>(raw_column_count));
+        state->filter_graph_cache.reset();
+        if (!state->selection.defined() ||
+            state->selection.scalar_type() != at::kBool ||
+            state->selection.device() != state->device ||
+            state->selection.numel() != state->row_count) {
+            state->selection = at::ones(
+                {state->row_count},
+                at::TensorOptions().dtype(at::kBool).device(state->device));
+        } else {
+            state->selection.fill_(true);
+        }
+        state->selection_pristine = true;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown batch column truncation error");
+        return 1;
+    }
+}
+
 extern "C" int32_t tqex_batch_intersect_selection_bool_slot(
     tqex_batch_state *state, int32_t bool_slot, char *error,
     size_t error_capacity) {

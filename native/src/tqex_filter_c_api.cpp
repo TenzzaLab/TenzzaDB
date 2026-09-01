@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -28,9 +29,11 @@ struct CompiledClause {
 struct tqex_filter_state {
     explicit tqex_filter_state(at::Device device_p, int64_t root_p,
                                std::vector<CompiledClause> clauses_p,
-                               std::string graph_key_p, bool graphable_p)
+                               std::string graph_key_p, bool graphable_p,
+                               uint64_t graph_generation_p)
         : device(std::move(device_p)), root(root_p), clauses(std::move(clauses_p)),
-          graph_key(std::move(graph_key_p)), graphable(graphable_p) {
+          graph_key(std::move(graph_key_p)), graphable(graphable_p),
+          graph_generation(graph_generation_p) {
     }
 
     at::Device device;
@@ -38,9 +41,19 @@ struct tqex_filter_state {
     std::vector<CompiledClause> clauses;
     std::string graph_key;
     bool graphable = false;
+    uint64_t graph_generation = 0;
 };
 
 namespace {
+
+uint64_t NextFilterGraphGeneration() {
+    static std::atomic<uint64_t> generation {1};
+    const auto value = generation.fetch_add(1, std::memory_order_relaxed);
+    if (value == 0) {
+        throw std::overflow_error("filter graph generation exhausted");
+    }
+    return value;
+}
 
 void CopyError(char *destination, size_t capacity, const std::string &message) {
     if (!destination || capacity == 0) {
@@ -353,6 +366,7 @@ struct CapturedFilterGraph : public TqexBatchFilterGraphCache {
 std::string BatchGraphKey(const tqex_filter_state &state,
                           const int32_t *column_slots, int64_t column_count) {
     auto key = state.graph_key;
+    AppendGraphKey(key, state.graph_generation);
     AppendGraphKey(key, column_count);
     for (int64_t index = 0; index < column_count; index++) {
         AppendGraphKey(key, column_slots[index]);
@@ -365,8 +379,13 @@ bool TryApplyCapturedFilter(const tqex_filter_state &state,
                             const int32_t *column_slots, int64_t column_count,
                             const std::vector<at::Tensor> &column_data,
                             const std::vector<at::Tensor> &column_validity) {
+    // Disabled until graph ownership can be proven across full mixed-query
+    // connection lifecycles. The ordinary ATen path below this fast path is
+    // exact on CPU/CUDA and remains the correctness baseline.
+    constexpr bool ENABLE_FILTER_CUDA_GRAPH = false;
     constexpr int64_t MIN_GRAPH_ROWS = 1LL << 20;
-    if (!state.graphable || !batch->selection_pristine ||
+    if (!ENABLE_FILTER_CUDA_GRAPH || !state.graphable ||
+        !batch->selection_pristine ||
         !batch->device.is_cuda() || batch->row_count < MIN_GRAPH_ROWS) {
         return false;
     }
@@ -374,7 +393,11 @@ bool TryApplyCapturedFilter(const tqex_filter_state &state,
     auto cached = std::dynamic_pointer_cast<CapturedFilterGraph>(
         batch->filter_graph_cache);
     if (cached && cached->key == key) {
-        cached->graph.replay();
+        {
+            c10::cuda::CUDAStreamGuard guard(cached->stream);
+            cached->graph.replay();
+            cached->stream.synchronize();
+        }
         batch->selection = cached->output_selection;
         batch->selection_pristine = false;
         return true;
@@ -410,6 +433,7 @@ bool TryApplyCapturedFilter(const tqex_filter_state &state,
         captured->output_selection =
             captured->input_selection.logical_and(predicate);
         captured->graph.capture_end();
+        captured->graph.replay();
         captured->stream.synchronize();
     }
     batch->selection = captured->output_selection;
@@ -470,8 +494,9 @@ extern "C" int32_t tqex_filter_state_create(const tqex_filter_clause *clauses, i
         }
         bool graphable = false;
         auto graph_key = BuildGraphKey(clauses, clause_count, root_index, graphable);
-        *state = new tqex_filter_state(device, root_index, std::move(compiled),
-                                       std::move(graph_key), graphable);
+        *state = new tqex_filter_state(
+            device, root_index, std::move(compiled), std::move(graph_key),
+            graphable, NextFilterGraphGeneration());
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));

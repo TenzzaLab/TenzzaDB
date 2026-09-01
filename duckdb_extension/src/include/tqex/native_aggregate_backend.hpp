@@ -464,6 +464,9 @@ public:
     int32_t EncodeCompositeGroupKeyBatch(const NativeCompositeGroupKeyProgram &program,
                                          tqex_batch_state *batch,
                                          const vector<int32_t> &key_slots) const;
+    int32_t LookupCompositeGroupKeyBatch(
+        const NativeCompositeGroupKeyProgram &program,
+        tqex_batch_state *batch, const vector<int32_t> &key_slots) const;
     int64_t ActiveGroupCount(const NativeCompositeGroupKeyProgram &program) const;
     int64_t CompositeGroupKeyCurrentStringBytes(
         const NativeCompositeGroupKeyProgram &program) const;
@@ -507,6 +510,11 @@ public:
         int32_t aggregate_index, uint64_t constant_lower,
         int64_t constant_upper, tqex_batch_state *batch,
         int32_t group_id_slot) const;
+    int32_t GatherGroupedProbeScaledGreaterThanSumFromBatch(
+        const NativeGroupedAggregateProgram &program,
+        int32_t aggregate_index, uint64_t probe_multiplier,
+        uint64_t sum_multiplier, tqex_batch_state *batch,
+        int32_t group_id_slot, int32_t probe_slot) const;
     vector<tqex_grouped_aggregate_result> FinalizeGrouped(
         const NativeGroupedAggregateProgram &program, idx_t result_count) const;
     vector<int64_t> SelectGroupedTopN(const NativeGroupedAggregateProgram &program,
@@ -594,6 +602,8 @@ public:
         const NativeRowTopNProgram &program, int64_t &row_count) const;
     vector<int64_t> ExportBatchSelection(const tqex_batch_state *batch) const;
     void ResetBatchSelection(tqex_batch_state *batch) const;
+    void TruncateBatchColumns(tqex_batch_state *batch,
+                              int32_t raw_column_count) const;
     void IntersectBatchSelectionBool(tqex_batch_state *batch, int32_t bool_slot) const;
     void UpdateFromBatch(tqex_aggregate_state *state, int32_t input_index,
                          const tqex_batch_state *batch, int32_t column_slot) const;

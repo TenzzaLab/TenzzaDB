@@ -1480,6 +1480,17 @@ int64_t CallOwnedPayloadBytes(int64_t row_count) {
         "composite call-owned payload exceeds signed 64-bit range");
 }
 
+int64_t LookupCallOwnedPayloadBytes(int64_t row_count) {
+    // Row-aligned dense-id output, output validity, selected-row indices, and
+    // the non-NULL lookup mask. Query tuple/fingerprint tensors are covered by
+    // ChunkWorkspacePayloadBytes.
+    return CheckedMultiply(
+        row_count,
+        2 * static_cast<int64_t>(sizeof(int64_t)) +
+            2 * static_cast<int64_t>(sizeof(uint8_t)),
+        "composite lookup call-owned payload exceeds signed 64-bit range");
+}
+
 int64_t ChunkWorkspacePayloadBytes(
     const tqex_composite_group_key_state *state, int64_t row_count,
     const std::vector<int64_t> &string_bytes) {
@@ -2100,6 +2111,96 @@ extern "C" int32_t tqex_composite_group_key_state_encode_batch(
         }
         CopyError(error, error_capacity,
                   "unknown native composite group key encoding error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_composite_group_key_state_lookup_batch(
+    const tqex_composite_group_key_state *state, tqex_batch_state *batch,
+    const int32_t *key_slots, int32_t key_count, int32_t *output_slot,
+    char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (output_slot) {
+        *output_slot = -1;
+    }
+    try {
+        if (!state || !batch || !key_slots || !output_slot) {
+            throw std::invalid_argument(
+                "composite lookup state, batch, key slots, and output slot must not be null");
+        }
+        EnsureStateUsable(state);
+        if (key_count != static_cast<int32_t>(state->scalar_types.size())) {
+            throw std::invalid_argument(
+                "composite lookup key count differs from state");
+        }
+        for (const auto scalar_type : state->scalar_types) {
+            if (scalar_type != TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT32 &&
+                scalar_type != TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT64) {
+                throw std::invalid_argument(
+                    "composite lookup supports INT32/INT64 components only");
+            }
+        }
+        EnsureCpuThreadCap();
+        if (batch->device != state->device || batch->row_count < 0 ||
+            !batch->selection.defined() ||
+            batch->selection.device() != state->device ||
+            batch->selection.scalar_type() != at::kBool ||
+            batch->selection.numel() != batch->row_count) {
+            throw std::invalid_argument(
+                "resident lookup batch device, row count, or selection is invalid");
+        }
+        ValidateEncodeColumns(state, batch, key_slots);
+        const auto bool_options =
+            at::TensorOptions().dtype(at::kBool).device(state->device);
+        const auto long_options =
+            at::TensorOptions().dtype(at::kLong).device(state->device);
+        auto lookup_mask = batch->selection.clone();
+        for (int32_t component = 0; component < key_count; ++component) {
+            const auto &column =
+                batch->columns[static_cast<size_t>(key_slots[component])];
+            if (column.validity.defined()) {
+                lookup_mask &= column.validity;
+            }
+        }
+        auto lookup_rows = SelectRows(lookup_mask);
+        auto output = at::zeros({batch->row_count}, long_options);
+        auto output_validity = at::zeros({batch->row_count}, bool_options);
+        const auto call_owned_payload_bytes =
+            LookupCallOwnedPayloadBytes(batch->row_count);
+        auto call_peak = CheckedAdd(
+            state->current_live_payload_bytes, call_owned_payload_bytes,
+            "composite lookup live payload exceeds signed 64-bit range");
+        if (lookup_rows.numel() > 0) {
+            std::vector<int64_t> string_bytes(
+                state->scalar_types.size(), 0);
+            call_peak = CheckedAdd(
+                call_peak,
+                ChunkWorkspacePayloadBytes(
+                    state, lookup_rows.numel(), string_bytes),
+                "composite lookup workspace exceeds signed 64-bit range");
+        }
+        EnforceLivePayloadBudget(state, call_peak);
+        if (lookup_rows.numel() > 0 && state->dense_count > 0) {
+            auto queries = LoadSelectedMixedTuple(
+                state, batch, key_slots, lookup_rows);
+            auto fingerprints = BuildTupleFingerprints(state, queries);
+            auto matched = LookupExistingDenseIds(
+                state, queries, fingerprints, call_owned_payload_bytes,
+                &call_peak);
+            auto found = matched.ge(0);
+            output.index_copy_(0, lookup_rows, matched.clamp_min(0));
+            output_validity.index_copy_(0, lookup_rows, found);
+        }
+        AppendResidentInt64Column(
+            batch, std::move(output), std::move(output_validity),
+            output_slot, state->device);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native composite group key lookup error");
         return 1;
     }
 }

@@ -386,6 +386,11 @@ class LibtorchFilterCApiTests(unittest.TestCase):
         finally:
             self.library.tqex_filter_state_destroy(state)
 
+    def test_cuda_graph_fast_path_is_fail_closed(self):
+        source = FILTER_SOURCE.read_text(encoding="utf-8")
+        self.assertIn("constexpr bool ENABLE_FILTER_CUDA_GRAPH = false", source)
+        self.assertIn("!ENABLE_FILTER_CUDA_GRAPH || !state.graphable", source)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_cuda_backend_matches_cpu_exactly(self):
         available, error = self._backend_available(0)

@@ -685,8 +685,12 @@ extern "C" int32_t tqex_row_topn_state_create(
         if (!payloads || payload_count <= 0 || payload_count > 8) {
             throw std::invalid_argument("persistent Top-N requires one to eight payload columns");
         }
-        if (limit <= 0 || offset < 0 || offset > 100 || limit > 100 - offset) {
-            throw std::invalid_argument("persistent Top-N limit+offset must be between 1 and 100");
+        constexpr int64_t max_window =
+            static_cast<int64_t>(TQEX_ROW_TOPN_MAX_WINDOW);
+        if (limit <= 0 || offset < 0 || offset > max_window ||
+            limit > max_window - offset) {
+            throw std::invalid_argument(
+                "persistent Top-N limit+offset must be between 1 and 2048");
         }
         if (max_input_rows <= 0 || max_live_payload_bytes <= 0) {
             throw std::invalid_argument("persistent Top-N row and payload budgets must be positive");

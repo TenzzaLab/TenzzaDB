@@ -373,7 +373,7 @@ class ResidentBatchCApiTests(unittest.TestCase):
                 os.environ["TQEX_MAX_CPU_THREADS"] = previous
 
     def test_cpu_batch_metadata_and_resident_aggregate(self):
-        self.assertEqual(self.library.tqex_batch_c_api_version(), 4)
+        self.assertEqual(self.library.tqex_batch_c_api_version(), 5)
         batch = self.create_batch(4)
         aggregate = ctypes.c_void_p()
         filter_state = ctypes.c_void_p()

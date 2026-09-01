@@ -120,6 +120,65 @@ mutex resident_q6_cache_lock;
 // the CUDA caching allocator has shut down and crash on program exit.
 ResidentQ6CacheEntry *resident_q6_cache = nullptr;
 
+struct CachedStageScanMorsel {
+    CachedStageScanMorsel(tqex_batch_state *batch_p,
+                          vector<int32_t> resident_slots_p,
+                          idx_t byte_size_p, int32_t raw_column_count_p,
+                          int64_t row_count_p)
+        : batch(batch_p), resident_slots(std::move(resident_slots_p)),
+          byte_size(byte_size_p), raw_column_count(raw_column_count_p),
+          row_count(row_count_p) {
+    }
+    tqex_batch_state *batch = nullptr;
+    vector<int32_t> resident_slots;
+    idx_t byte_size = 0;
+    int32_t raw_column_count = 0;
+    int64_t row_count = 0;
+};
+
+struct ResidentStageGraphCacheEntry {
+    ResidentStageGraphCacheEntry(
+        string key_p, shared_ptr<NativeAggregateBackend> backend_p,
+        weak_ptr<TqexClientContextState> owner_p)
+        : key(std::move(key_p)), backend(std::move(backend_p)),
+          owner(std::move(owner_p)) {
+    }
+    ~ResidentStageGraphCacheEntry() {
+        Clear();
+    }
+    void Clear() {
+        if (backend) {
+            for (auto &stage : stages) {
+                for (auto &morsel : stage.second) {
+                    if (morsel.batch) {
+                        backend->DestroyBatch(morsel.batch);
+                        morsel.batch = nullptr;
+                    }
+                }
+            }
+        }
+        stages.clear();
+        completed_stages.clear();
+        byte_size = 0;
+        complete = false;
+    }
+    string key;
+    shared_ptr<NativeAggregateBackend> backend;
+    weak_ptr<TqexClientContextState> owner;
+    std::unordered_map<NativeStageId, vector<CachedStageScanMorsel>> stages;
+    std::unordered_set<NativeStageId> completed_stages;
+    idx_t byte_size = 0;
+    bool complete = false;
+};
+
+mutex resident_stage_graph_cache_lock;
+ResidentStageGraphCacheEntry *resident_stage_graph_cache = nullptr;
+
+void DestroyResidentStageGraphCache() {
+    delete resident_stage_graph_cache;
+    resident_stage_graph_cache = nullptr;
+}
+
 void DestroyResidentQ6Cache() {
     delete resident_q6_cache;
     resident_q6_cache = nullptr;
@@ -177,6 +236,62 @@ string Q6ResidentCacheKey(const NativePlan &plan) {
     return key;
 }
 
+bool CanUseStageGraphResidentCache(ClientContext &context,
+                                   const NativePlan &plan) {
+    if (plan.kind != NativePlanKind::STAGE_GRAPH || !plan.stage_graph ||
+        !plan.aggregate_backend ||
+        !context.transaction.IsAutoCommit() ||
+        plan.stage_scan_runtime_specs.empty()) {
+        return false;
+    }
+    for (const auto &runtime : plan.stage_scan_runtime_specs) {
+        if (!runtime.scan || runtime.scan->function.name != "seq_scan" ||
+            !runtime.scan->bind_data) {
+            return false;
+        }
+        auto &bind = runtime.scan->bind_data->Cast<TableScanBindData>();
+        if (!bind.table.ParentCatalog().GetAttached().IsReadOnly()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+string StageGraphResidentCacheKey(const NativePlan &plan) {
+    string key = "nodes=" +
+                 std::to_string(plan.stage_graph->Nodes().size());
+    for (const auto &node : plan.stage_graph->Nodes()) {
+        key += ":node=" + std::to_string(node.id) + ":" +
+               std::to_string(static_cast<uint32_t>(node.kind));
+        for (auto dependency : node.data_dependencies) {
+            key += ":d=" + std::to_string(dependency);
+        }
+        for (auto state : node.state_dependencies) {
+            key += ":s=" + std::to_string(state);
+        }
+    }
+    key += "|device=" +
+           std::to_string(plan.aggregate_backend->DeviceIndex());
+    key += "|library=" + plan.aggregate_backend->Path();
+    for (const auto &runtime : plan.stage_scan_runtime_specs) {
+        auto &scan = *runtime.scan;
+        auto &bind = scan.bind_data->Cast<TableScanBindData>();
+        key += "|stage=" + std::to_string(runtime.stage_id);
+        key += ":table=" + std::to_string(
+            reinterpret_cast<uintptr_t>(&bind.table));
+        key += ":outputs=" + std::to_string(runtime.output_slots.size());
+        for (idx_t index = 0; index < runtime.output_sources.size(); ++index) {
+            const auto source = runtime.output_sources[index];
+            key += ":source=" + std::to_string(source);
+            key += ":column=" + std::to_string(
+                scan.column_ids[source].GetPrimaryIndex());
+            key += ":type=" + scan.output_types[source].ToString();
+            key += ":slot=" + std::to_string(runtime.output_slots[index]);
+        }
+    }
+    return key;
+}
+
 class NativeHostColumnBuffer;
 bool TryMapBatchScalarType(const LogicalType &type, int32_t &scalar_type);
 
@@ -185,6 +300,7 @@ public:
     TqexExecutionSourceState(ClientContext &context, const NativePlan &plan,
                              const shared_ptr<TqexClientContextState> &hook_state)
         : emitted(false), aggregate_backend(plan.aggregate_backend), aggregate_state(nullptr) {
+        hook_state_ref = hook_state;
         hook_state->RecordNativeQueryExecution();
         hook_state->RecordFusionDecision(
             plan.fusion_policy,
@@ -207,6 +323,31 @@ public:
                     cache_key, plan.aggregate_backend, hook_state);
                 resident_cache_entry = resident_q6_cache;
                 resident_cache_build = true;
+            }
+        }
+        if (CanUseStageGraphResidentCache(context, plan)) {
+            stage_cache_guard =
+                unique_lock<mutex>(resident_stage_graph_cache_lock);
+            const auto cache_key = StageGraphResidentCacheKey(plan);
+            auto cache_owner = resident_stage_graph_cache
+                                   ? resident_stage_graph_cache->owner.lock()
+                                   : nullptr;
+            const bool cache_matches =
+                resident_stage_graph_cache &&
+                resident_stage_graph_cache->complete && cache_owner &&
+                cache_owner.get() == hook_state.get() &&
+                resident_stage_graph_cache->key == cache_key;
+            if (cache_matches) {
+                stage_cache_entry = resident_stage_graph_cache;
+                stage_cache_hit = true;
+                hook_state_ref->RecordStageScanCache(
+                    true, stage_cache_entry->byte_size);
+            } else {
+                DestroyResidentStageGraphCache();
+                resident_stage_graph_cache = new ResidentStageGraphCacheEntry(
+                    cache_key, plan.aggregate_backend, hook_state);
+                stage_cache_entry = resident_stage_graph_cache;
+                stage_cache_build = true;
             }
         }
         if (plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN ||
@@ -386,6 +527,12 @@ public:
             DestroyResidentQ6Cache();
             resident_cache_entry = nullptr;
         }
+        if (stage_cache_build && stage_cache_entry &&
+            !stage_cache_entry->complete &&
+            resident_stage_graph_cache == stage_cache_entry) {
+            DestroyResidentStageGraphCache();
+            stage_cache_entry = nullptr;
+        }
     }
 
     bool AdoptResidentBatch(tqex_batch_state *batch, vector<int32_t> resident_slots,
@@ -422,9 +569,78 @@ public:
         resident_cache_build = false;
     }
 
+    const vector<CachedStageScanMorsel> *CachedStageScan(
+        NativeStageId stage_id) const {
+        if (!stage_cache_hit || !stage_cache_entry) {
+            return nullptr;
+        }
+        auto found = stage_cache_entry->stages.find(stage_id);
+        if (found == stage_cache_entry->stages.end()) {
+            throw InternalException(
+                "resident stage cache omits a declared scan stage");
+        }
+        return &found->second;
+    }
+
+    bool AdoptStageScanMorsel(NativeStageId stage_id,
+                              tqex_batch_state *batch,
+                              vector<int32_t> resident_slots,
+                              idx_t byte_size, int32_t raw_column_count,
+                              int64_t row_count) {
+        if (!stage_cache_build || stage_cache_disabled ||
+            !stage_cache_entry || !batch) {
+            return false;
+        }
+        if (stage_cache_entry->byte_size > NATIVE_RESIDENT_CACHE_BYTES ||
+            byte_size >
+                NATIVE_RESIDENT_CACHE_BYTES - stage_cache_entry->byte_size) {
+            stage_cache_disabled = true;
+            stage_cache_entry->Clear();
+            return false;
+        }
+        stage_cache_entry->byte_size += byte_size;
+        stage_cache_entry->stages[stage_id].push_back(
+            {batch, std::move(resident_slots), byte_size, raw_column_count,
+             row_count});
+        return true;
+    }
+
+    void CompleteStageScan(NativeStageId stage_id) {
+        if (stage_cache_build && !stage_cache_disabled && stage_cache_entry) {
+            (void)stage_cache_entry->stages[stage_id];
+            stage_cache_entry->completed_stages.insert(stage_id);
+        }
+    }
+
+    void CompleteStageCacheBuild(const NativePlan &plan) {
+        if (!stage_cache_build) {
+            return;
+        }
+        const auto expected = plan.stage_scan_runtime_specs.size();
+        if (stage_cache_disabled || !stage_cache_entry ||
+            stage_cache_entry->completed_stages.size() != expected) {
+            if (resident_stage_graph_cache == stage_cache_entry) {
+                DestroyResidentStageGraphCache();
+            }
+            stage_cache_entry = nullptr;
+        } else {
+            stage_cache_entry->complete = true;
+            if (hook_state_ref) {
+                hook_state_ref->RecordStageScanCache(
+                    false, stage_cache_entry->byte_size);
+            }
+        }
+        stage_cache_build = false;
+    }
+
+    idx_t StageCachePayloadBytes() const {
+        return stage_cache_entry ? stage_cache_entry->byte_size : 0;
+    }
+
     bool emitted;
     unique_ptr<GlobalTableFunctionState> scan_global_state;
     shared_ptr<NativeAggregateBackend> aggregate_backend;
+    shared_ptr<TqexClientContextState> hook_state_ref;
     tqex_aggregate_state *aggregate_state;
     shared_ptr<NativeGroupedAggregateProgram> grouped_state;
     vector<shared_ptr<NativeGroupedStringMinProgram>> grouped_string_min_programs;
@@ -447,6 +663,9 @@ public:
     vector<int64_t> grouped_sort_indices;
     idx_t grouped_output_offset = 0;
     vector<NativeHostColumnBuffer> grouped_order_candidate_columns;
+    bool stage_materialized = false;
+    idx_t stage_output_offset = 0;
+    vector<vector<Value>> stage_output_columns;
     vector<tqex_aggregate_result> aggregate_results;
     vector<shared_ptr<NativeStringDistinctProgram>> string_distinct_programs;
     vector<shared_ptr<NativeDecimalProductSumProgram>> decimal_product_sum_programs;
@@ -476,6 +695,11 @@ public:
     bool resident_cache_hit = false;
     bool resident_cache_build = false;
     bool resident_cache_disabled = false;
+    unique_lock<mutex> stage_cache_guard;
+    ResidentStageGraphCacheEntry *stage_cache_entry = nullptr;
+    bool stage_cache_hit = false;
+    bool stage_cache_build = false;
+    bool stage_cache_disabled = false;
 };
 
 class TqexExecutionLocalSourceState : public LocalSourceState {
@@ -1225,8 +1449,14 @@ public:
         case LogicalTypeId::BIGINT:
         case LogicalTypeId::TIMESTAMP:
         case LogicalTypeId::TIMESTAMP_TZ:
-        case LogicalTypeId::DECIMAL:
             AppendValues<int64_t>(format, count, identity, int64_values);
+            break;
+        case LogicalTypeId::DECIMAL:
+            if (scalar_type == TQEX_BATCH_SCALAR_INT32) {
+                AppendValues<int32_t>(format, count, identity, int32_values);
+            } else {
+                AppendValues<int64_t>(format, count, identity, int64_values);
+            }
             break;
         case LogicalTypeId::UBIGINT:
             AppendConverted<uint64_t, int64_t>(format, count, int64_values);
@@ -1298,7 +1528,13 @@ public:
             int64_values.push_back(value_is_valid ? value.GetValue<timestamp_tz_t>().value : 0);
             break;
         case LogicalTypeId::DECIMAL:
-            int64_values.push_back(value_is_valid ? value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>() : 0);
+            if (scalar_type == TQEX_BATCH_SCALAR_INT32) {
+                int32_values.push_back(
+                    value_is_valid ? value.GetValueUnsafe<int32_t>() : 0);
+            } else {
+                int64_values.push_back(
+                    value_is_valid ? value.GetValueUnsafe<int64_t>() : 0);
+            }
             break;
         case LogicalTypeId::UBIGINT:
             int64_values.push_back(value_is_valid ? NumericCast<int64_t>(value.GetValue<uint64_t>()) : 0);
@@ -1435,7 +1671,11 @@ public:
         case LogicalTypeId::TIMESTAMP_TZ:
             return Value::TIMESTAMPTZ(timestamp_tz_t(int64_values[row]));
         case LogicalTypeId::DECIMAL:
-            return Value::DECIMAL(int64_values[row], DecimalType::GetWidth(type),
+            return Value::DECIMAL(
+                                  scalar_type == TQEX_BATCH_SCALAR_INT32
+                                      ? int64_t(int32_values[row])
+                                      : int64_values[row],
+                                  DecimalType::GetWidth(type),
                                   DecimalType::GetScale(type));
         case LogicalTypeId::VARCHAR: {
             const auto start = string_offsets[row];
@@ -1527,8 +1767,16 @@ int32_t BatchScalarTypeForLogical(const LogicalType &type) {
     case LogicalTypeId::UBIGINT:
     case LogicalTypeId::TIMESTAMP:
     case LogicalTypeId::TIMESTAMP_TZ:
-    case LogicalTypeId::DECIMAL:
         return TQEX_BATCH_SCALAR_INT64;
+    case LogicalTypeId::DECIMAL:
+        if (type.InternalType() == PhysicalType::INT32) {
+            return TQEX_BATCH_SCALAR_INT32;
+        }
+        if (type.InternalType() == PhysicalType::INT64) {
+            return TQEX_BATCH_SCALAR_INT64;
+        }
+        throw InternalException(
+            "native batch DECIMAL carrier must be INT32 or INT64");
     case LogicalTypeId::FLOAT:
         return TQEX_BATCH_SCALAR_FLOAT32;
     case LogicalTypeId::DOUBLE:
@@ -2747,6 +2995,51 @@ NativeDenseStringKeys ExportSelectedDenseStringKeys(
     return result;
 }
 
+NativeDenseCompositeComponent ExportSelectedDenseCompositeComponentPaged(
+    const NativeAggregateBackend &backend,
+    const NativeCompositeGroupKeyProgram &program, int32_t component_index,
+    const vector<int64_t> &selected_dense_ids,
+    NativeSelectedVarcharByteBudget &varchar_budget) {
+    NativeDenseCompositeComponent result;
+    result.offsets.clear();
+    constexpr idx_t PAGE_ROWS = 4096;
+    for (idx_t offset = 0; offset < selected_dense_ids.size();
+         offset += PAGE_ROWS) {
+        const auto count = std::min<idx_t>(
+            PAGE_ROWS, selected_dense_ids.size() - offset);
+        vector<int64_t> page(selected_dense_ids.begin() + offset,
+                             selected_dense_ids.begin() + offset + count);
+        auto exported = backend.ExportSelectedDenseCompositeComponent(
+            program, component_index, page, varchar_budget);
+        if (offset == 0) {
+            result.scalar_type = exported.scalar_type;
+        } else if (result.scalar_type != exported.scalar_type) {
+            throw InternalException(
+                "native paged composite export scalar type changed between pages");
+        }
+        result.dense_ids.insert(result.dense_ids.end(),
+                                exported.dense_ids.begin(),
+                                exported.dense_ids.end());
+        result.validity.insert(result.validity.end(),
+                               exported.validity.begin(),
+                               exported.validity.end());
+        result.values.insert(result.values.end(), exported.values.begin(),
+                             exported.values.end());
+        const auto byte_base = NumericCast<int64_t>(result.bytes.size());
+        result.bytes.insert(result.bytes.end(), exported.bytes.begin(),
+                            exported.bytes.end());
+        if (!exported.offsets.empty()) {
+            if (result.offsets.empty()) {
+                result.offsets.push_back(0);
+            }
+            for (idx_t index = 1; index < exported.offsets.size(); ++index) {
+                result.offsets.push_back(byte_base + exported.offsets[index]);
+            }
+        }
+    }
+    return result;
+}
+
 vector<int64_t> ExportSelectedDenseNumericKeys(
     const NativeAggregateBackend &backend, const NativeGroupKeyProgram &program,
     const vector<int64_t> &selected_dense_ids, idx_t active_group_count) {
@@ -3440,6 +3733,8 @@ int32_t NativeStageGroupedKind(NativeStageAggregateKind kind) {
         return TQEX_GROUPED_AGGREGATE_KIND_MAX;
     case NativeStageAggregateKind::AVG:
         return TQEX_GROUPED_AGGREGATE_KIND_AVG;
+    case NativeStageAggregateKind::COUNT_DISTINCT:
+        return TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT;
     }
     throw InternalException("native stage aggregate kind is unsupported");
 }
@@ -3624,13 +3919,20 @@ int64_t NativeStageEvaluateWorkspaceUpper(
     if (!runtime.filter_clauses.empty()) {
         for (const auto &clause : runtime.filter_clauses) {
             if (clause.kind == TQEX_FILTER_CLAUSE_IN) {
-                throw InternalException(
-                    "native stage resident payload accounting does not admit IN filter workspaces");
+                filter_workspace = std::max(
+                    filter_workspace,
+                    CheckedNativeStagePayloadAdd(
+                        CheckedNativeStagePayloadMultiply(row_count, 16),
+                        CheckedNativeStagePayloadMultiply(
+                            NumericCast<int64_t>(clause.in_values.size()),
+                            8)));
             }
         }
-        filter_workspace = CheckedNativeStagePayloadMultiply(
-            row_count,
-            NumericCast<int64_t>(runtime.filter_clauses.size() + 1));
+        filter_workspace = std::max(
+            filter_workspace,
+            CheckedNativeStagePayloadMultiply(
+                row_count,
+                NumericCast<int64_t>(runtime.filter_clauses.size() + 1)));
     }
     const auto selection_workspace = runtime.intersect_selection
                                          ? CheckedNativeStagePayloadMultiply(
@@ -3666,6 +3968,7 @@ struct NativeStageGroupedFirstSliceShape {
     int64_t count_specs = 0;
     int64_t integer_sum_specs = 0;
     int64_t integer_minmax_specs = 0;
+    int64_t distinct_specs = 0;
 };
 
 NativeStageGroupedFirstSliceShape NativeStageGroupedShape(
@@ -3681,6 +3984,18 @@ NativeStageGroupedFirstSliceShape NativeStageGroupedShape(
         if (aggregate.kind == NativeStageAggregateKind::COUNT_STAR ||
             aggregate.kind == NativeStageAggregateKind::COUNT_VALUE) {
             shape.count_specs++;
+            continue;
+        }
+        if (aggregate.kind == NativeStageAggregateKind::COUNT_DISTINCT) {
+            const auto physical =
+                RequireNativeStageSlotType(plan, aggregate.input_slot)
+                    .physical_type;
+            if (physical != NativeStagePhysicalType::INT32 &&
+                physical != NativeStagePhysicalType::INT64) {
+                throw InvalidInputException(
+                    "native stage grouped COUNT_DISTINCT requires INT32 or INT64 input");
+            }
+            shape.distinct_specs++;
             continue;
         }
         if (aggregate.kind == NativeStageAggregateKind::SUM ||
@@ -3710,10 +4025,10 @@ NativeStageGroupedFirstSliceShape NativeStageGroupedShape(
             continue;
         }
         throw InvalidInputException(
-            "native stage grouped workspace accounting only admits COUNT, integer SUM/AVG, and integer MIN/MAX");
+            "native stage grouped workspace accounting only admits COUNT, COUNT_DISTINCT, integer SUM/AVG, and integer MIN/MAX");
     }
     if (shape.count_specs == 0 && shape.integer_sum_specs == 0 &&
-        shape.integer_minmax_specs == 0) {
+        shape.integer_minmax_specs == 0 && shape.distinct_specs == 0) {
         throw InvalidInputException(
             "native stage grouped workspace accounting requires an aggregate");
     }
@@ -4843,9 +5158,13 @@ bool NativeStageNeedsChainedExecutor(const NativeStageGraph &graph) {
 class NativeStageChainedExecutor {
 public:
     NativeStageChainedExecutor(ExecutionContext &context_p, DataChunk &chunk_p,
-                               const NativePlan &plan_p)
+                               const NativePlan &plan_p,
+                               vector<vector<Value>> *materialized_output_p = nullptr,
+                               TqexExecutionSourceState *source_state_p = nullptr)
         : context(context_p), chunk(chunk_p), plan(plan_p),
           graph(*plan_p.stage_graph),
+          materialized_output(materialized_output_p),
+          source_state(source_state_p),
           live_budget(NumericCast<int64_t>(
               plan_p.stage_graph->Budget().max_live_resident_bytes)),
           prepared_literals(NativeStagePreparedLiteralPayloadUpper(plan_p)),
@@ -4902,7 +5221,8 @@ public:
         const auto &order_spec = graph.FinalOrders()[order_node.spec_index];
         const auto &project_spec = graph.FinalProjects()[project_node.spec_index];
 
-        if (graph.Budget().max_final_rows > STANDARD_VECTOR_SIZE) {
+        if (!materialized_output &&
+            graph.Budget().max_final_rows > STANDARD_VECTOR_SIZE) {
             throw InvalidInputException(
                 "native chained stage final output exceeds one DuckDB vector");
         }
@@ -5006,9 +5326,22 @@ private:
     SourceResultType ExecuteRowTopN(const NativeStageNode &node) {
         const auto &spec = graph.RowTopNs()[node.spec_index];
         const auto &input = RequireNativeStageDataDependency(plan, node);
+        uint64_t selected_input_rows = 0;
         StreamNode(input, [&](tqex_batch_state *batch,
                               NativeStageResidentSlots &slots,
-                              int64_t, int64_t, int64_t) {
+                              int64_t, int64_t, int64_t live_batches) {
+            if (spec.constant_output_slot != NATIVE_STAGE_INVALID_ID ||
+                spec.require_full_window) {
+                const auto selected =
+                    plan.aggregate_backend->ExportBatchSelection(batch);
+                selected_input_rows +=
+                    NumericCast<uint64_t>(selected.size());
+                if (selected_input_rows >
+                    NumericCast<uint64_t>(spec.limit)) {
+                    throw InvalidInputException(
+                        "native ROW_TOP_N full result exceeds the bounded output row cap");
+                }
+            }
             if (!row_topn_program) {
                 vector<tqex_sort_batch_key_spec> keys;
                 for (const auto &key : spec.keys) {
@@ -5028,10 +5361,22 @@ private:
                                             ? TQEX_SORT_SCALAR_STRING
                                             : TQEX_SORT_SCALAR_INT64});
                 }
+                auto external = CheckedNativeStagePayloadAdd(
+                    CheckedNativeStagePayloadAdd(HashPayload(), GroupPayload()),
+                    CheckedNativeStagePayloadAdd(GroupedPayload(),
+                                                 prepared_literals));
+                external = CheckedNativeStagePayloadAdd(external, live_batches);
+                if (external >= live_budget) {
+                    RequireLive(live_batches, 1,
+                                "row Top-N state admission");
+                }
+                const auto row_topn_budget = std::min<int64_t>(
+                    NumericCast<int64_t>(spec.max_live_payload_bytes),
+                    live_budget - external);
                 row_topn_program = plan.aggregate_backend->CreateRowTopN(
                     keys, payloads, spec.limit, NumericCast<int64_t>(spec.offset),
                     NumericCast<int64_t>(spec.max_input_rows),
-                    NumericCast<int64_t>(spec.max_live_payload_bytes));
+                    row_topn_budget);
             }
             plan.aggregate_backend->UpdateRowTopN(*row_topn_program, batch);
         });
@@ -5043,8 +5388,12 @@ private:
         int64_t row_count = 0;
         auto outputs = plan.aggregate_backend->FinalizeRowTopN(
             *row_topn_program, row_count);
+        const bool has_constant_output =
+            spec.constant_output_slot != NATIVE_STAGE_INVALID_ID;
         if (row_count < 0 || row_count > STANDARD_VECTOR_SIZE ||
-            outputs.size() != chunk.ColumnCount() ||
+            outputs.size() != spec.payload_slots.size() ||
+            chunk.ColumnCount() !=
+                outputs.size() + (has_constant_output ? 1 : 0) ||
             plan.types.size() != chunk.ColumnCount()) {
             throw InternalException("native ROW_TOP_N final output is inconsistent");
         }
@@ -5071,19 +5420,152 @@ private:
                 }
             }
         }
+        if (has_constant_output) {
+            auto lookup = lookup_states.find(
+                spec.constant_aggregate_state_id);
+            if (lookup == lookup_states.end() ||
+                lookup->second.group_state_id !=
+                    spec.constant_group_state_id ||
+                !lookup->second.sum_max_ready ||
+                lookup->second.sum_max_result.is_null ||
+                lookup->second.sum_max_result.value_kind !=
+                    TQEX_GROUPED_AGGREGATE_VALUE_KIND_INT128 ||
+                spec.constant_aggregate_index !=
+                    lookup->second.sum_max_aggregate_index) {
+                throw InternalException(
+                    "native ROW_TOP_N grouped MAX constant is unavailable");
+            }
+            const auto constant_column = outputs.size();
+            if (node.outputs[constant_column] != spec.constant_output_slot) {
+                throw InternalException(
+                    "native ROW_TOP_N grouped MAX output slot is inconsistent");
+            }
+            const auto value = NativeStageGroupedResultValue(
+                plan.types[constant_column],
+                lookup->second.sum_max_result);
+            for (idx_t row = 0; row < NumericCast<idx_t>(row_count); ++row) {
+                chunk.SetValue(constant_column, row, value);
+            }
+        }
         return SourceResultType::FINISHED;
     }
 
-    void EnsureLookupGroupState(const NativeGroupLookupStageSpec &lookup) {
-        if (lookup_group_finalized) {
-            if (lookup.group_state_id != lookup_group_state_id ||
-                lookup.aggregate_state_id != lookup_aggregate_state_id) {
+    struct LookupRuntime {
+        NativeStateId group_state_id = NATIVE_STAGE_INVALID_ID;
+        NativeStateId aggregate_state_id = NATIVE_STAGE_INVALID_ID;
+        shared_ptr<NativeGroupKeyProgram> group;
+        shared_ptr<NativeCompositeGroupKeyProgram> composite_group;
+        shared_ptr<NativeGroupedAggregateProgram> aggregates;
+        NativeStageGroupedFirstSliceShape shape;
+        bool building = false;
+        bool finalized = false;
+        tqex_grouped_aggregate_result sum_max_result {};
+        uint32_t sum_max_aggregate_index = UINT32_MAX;
+        uint64_t sum_max_threshold_lower = 0;
+        int64_t sum_max_threshold_upper = 0;
+        bool sum_max_ready = false;
+    };
+
+    void EnsureLookupSumMax(LookupRuntime &runtime,
+                            uint32_t aggregate_index) {
+        if (runtime.sum_max_ready) {
+            if (runtime.sum_max_aggregate_index != aggregate_index) {
                 throw InvalidInputException(
-                    "native chained GROUP_LOOKUP references multiple grouped states");
+                    "native GROUP_LOOKUP references multiple SUM MAX aggregates");
             }
             return;
         }
-        if (lookup_group_building) {
+        if (!runtime.finalized || !runtime.group || runtime.composite_group ||
+            !runtime.aggregates) {
+            throw InternalException(
+                "native GROUP_LOOKUP SUM MAX requires a finalized grouped state");
+        }
+        const auto active =
+            plan.aggregate_backend->ActiveGroupCount(*runtime.group);
+        if (active <= 0) {
+            throw InvalidInputException(
+                "native GROUP_LOOKUP SUM MAX requires at least one active group");
+        }
+        tqex_grouped_order_key_spec order {};
+        order.aggregate_index = NumericCast<int32_t>(aggregate_index);
+        order.descending = 1;
+        order.nulls_first = 0;
+        const vector<tqex_grouped_order_key_spec> orders {order};
+        const auto workspace =
+            plan.aggregate_backend->EstimateGroupedOrderedTopNWorkspace(
+                *runtime.aggregates, orders, active, 1, 0);
+        RequireLive(0, workspace, "GROUP_LOOKUP exact SUM MAX");
+        const auto fixed = CheckedNativeStagePayloadAdd(
+            CheckedNativeStagePayloadAdd(HashPayload(), GroupPayload()),
+            CheckedNativeStagePayloadAdd(GroupedPayload(),
+                                         prepared_literals));
+        auto selected = plan.aggregate_backend->SelectGroupedOrderedTopN(
+            *runtime.aggregates, orders, active, 1, 0,
+            live_budget - fixed);
+        if (selected.size() != 1) {
+            throw InternalException(
+                "native GROUP_LOOKUP exact SUM MAX selection is incomplete");
+        }
+        auto results = plan.aggregate_backend->FinalizeGroupedSelected(
+            *runtime.aggregates, selected);
+        if (results.size() <= aggregate_index ||
+            results[aggregate_index].spec_index !=
+                NumericCast<int32_t>(aggregate_index) ||
+            results[aggregate_index].group_index != selected[0] ||
+            results[aggregate_index].is_null ||
+            results[aggregate_index].value_kind !=
+                TQEX_GROUPED_AGGREGATE_VALUE_KIND_INT128) {
+            throw InternalException(
+                "native GROUP_LOOKUP exact SUM MAX result is invalid");
+        }
+        runtime.sum_max_result = results[aggregate_index];
+        runtime.sum_max_aggregate_index = aggregate_index;
+        if (runtime.sum_max_result.int128_lower == 0 &&
+            runtime.sum_max_result.int128_upper ==
+                std::numeric_limits<int64_t>::min()) {
+            throw OutOfRangeException(
+                "native GROUP_LOOKUP SUM MAX cannot form max-1 at INT128_MIN");
+        }
+        runtime.sum_max_threshold_lower =
+            runtime.sum_max_result.int128_lower;
+        runtime.sum_max_threshold_upper =
+            runtime.sum_max_result.int128_upper;
+        if (runtime.sum_max_threshold_lower == 0) {
+            runtime.sum_max_threshold_lower =
+                std::numeric_limits<uint64_t>::max();
+            runtime.sum_max_threshold_upper--;
+        } else {
+            runtime.sum_max_threshold_lower--;
+        }
+        runtime.sum_max_ready = true;
+    }
+
+    LookupRuntime &EnsureLookupGroupState(
+        const NativeGroupLookupStageSpec &lookup) {
+        auto found = lookup_states.find(lookup.aggregate_state_id);
+        if (found == lookup_states.end()) {
+            LookupRuntime runtime;
+            runtime.group_state_id = lookup.group_state_id;
+            runtime.aggregate_state_id = lookup.aggregate_state_id;
+            found = lookup_states.emplace(lookup.aggregate_state_id,
+                                          std::move(runtime)).first;
+        }
+        auto &runtime = found->second;
+        if (runtime.group_state_id != lookup.group_state_id ||
+            runtime.aggregate_state_id != lookup.aggregate_state_id) {
+            throw InvalidInputException(
+                "native chained GROUP_LOOKUP state identity is inconsistent");
+        }
+        if (runtime.finalized) {
+            if ((!runtime.group && !runtime.composite_group) ||
+                (runtime.group && runtime.composite_group) ||
+                !runtime.aggregates) {
+                throw InvalidInputException(
+                    "native chained GROUP_LOOKUP finalized state is incomplete");
+            }
+            return runtime;
+        }
+        if (runtime.building) {
             throw InternalException(
                 "native chained GROUP_LOOKUP state schedule contains a cycle");
         }
@@ -5113,7 +5595,7 @@ private:
             throw InternalException(
                 "native chained GROUP_LOOKUP must build before final grouped output state");
         }
-        lookup_group_building = true;
+        runtime.building = true;
         InitializeGroups(group_spec, update_spec, group_input);
         StreamNode(group_input, [&](tqex_batch_state *batch,
                                     NativeStageResidentSlots &slots,
@@ -5122,19 +5604,20 @@ private:
             UpdateGroups(group_spec, update_spec, batch, slots, row_count,
                          live_batches);
         });
-        if (!single_group || composite_group || !grouped_program) {
+        if ((!single_group && !composite_group) ||
+            (single_group && composite_group) || !grouped_program) {
             throw InternalException(
-                "native chained GROUP_LOOKUP requires one single-key grouped state");
+                "native chained GROUP_LOOKUP requires one finalized grouped key state");
         }
-        lookup_single_group = std::move(single_group);
-        lookup_grouped_program = std::move(grouped_program);
-        lookup_grouped_shape = grouped_shape;
+        runtime.group = std::move(single_group);
+        runtime.composite_group = std::move(composite_group);
+        runtime.aggregates = std::move(grouped_program);
+        runtime.shape = grouped_shape;
         composite_key_scalars.clear();
         composite_group_input_payload_upper = 0;
-        lookup_group_building = false;
-        lookup_group_finalized = true;
-        lookup_group_state_id = lookup.group_state_id;
-        lookup_aggregate_state_id = lookup.aggregate_state_id;
+        runtime.building = false;
+        runtime.finalized = true;
+        return runtime;
     }
 
     SourceResultType ExecuteGlobalAggregate() {
@@ -5320,25 +5803,42 @@ private:
                      : plan.aggregate_backend->CompositeGroupKeyCurrentPayloadBytes(
                            *composite_group));
         }
-        if (lookup_single_group) {
-            payload = CheckedNativeStagePayloadAdd(
-                payload,
-                peak ? plan.aggregate_backend->GroupKeyPeakPayloadBytes(
-                           *lookup_single_group)
-                     : plan.aggregate_backend->GroupKeyCurrentPayloadBytes(
-                           *lookup_single_group));
+        for (const auto &entry : lookup_states) {
+            if (entry.second.group) {
+                payload = CheckedNativeStagePayloadAdd(
+                    payload,
+                    peak ? plan.aggregate_backend->GroupKeyPeakPayloadBytes(
+                               *entry.second.group)
+                         : plan.aggregate_backend->GroupKeyCurrentPayloadBytes(
+                               *entry.second.group));
+            } else if (entry.second.composite_group) {
+                payload = CheckedNativeStagePayloadAdd(
+                    payload,
+                    peak ? plan.aggregate_backend
+                               ->CompositeGroupKeyPeakPayloadBytes(
+                                   *entry.second.composite_group)
+                         : plan.aggregate_backend
+                               ->CompositeGroupKeyCurrentPayloadBytes(
+                                   *entry.second.composite_group));
+            }
         }
         return payload;
     }
 
     int64_t LookupGroupedPayload() const {
-        if (!lookup_grouped_program) {
-            return 0;
+        int64_t payload = 0;
+        for (const auto &entry : lookup_states) {
+            if (!entry.second.aggregates) {
+                continue;
+            }
+            payload = CheckedNativeStagePayloadAdd(
+                payload, NativeStageGroupedOwnedPayloadUpper(
+                             entry.second.shape,
+                             plan.aggregate_backend
+                                 ->AllocatedGroupedAggregateCapacity(
+                                     *entry.second.aggregates)));
         }
-        return NativeStageGroupedOwnedPayloadUpper(
-            lookup_grouped_shape,
-            plan.aggregate_backend->AllocatedGroupedAggregateCapacity(
-                *lookup_grouped_program));
+        return payload;
     }
 
     int64_t GroupedPayload() const {
@@ -5350,6 +5850,8 @@ private:
                              plan.aggregate_backend->AllocatedGroupedAggregateCapacity(
                                  *grouped_program)));
         }
+        payload = CheckedNativeStagePayloadAdd(
+            payload, grouped_distinct_payload_upper);
         return payload;
     }
 
@@ -5362,6 +5864,11 @@ private:
             GroupPayload(group_peak));
         requested = CheckedNativeStagePayloadAdd(requested, GroupedPayload());
         requested = CheckedNativeStagePayloadAdd(requested, prepared_literals);
+        if (source_state) {
+            requested = CheckedNativeStagePayloadAdd(
+                requested,
+                NumericCast<int64_t>(source_state->StageCachePayloadBytes()));
+        }
         requested = CheckedNativeStagePayloadAdd(requested, live_batches);
         requested = CheckedNativeStagePayloadAdd(requested, workspace);
         RequireNativeStageLivePayload(requested, live_budget, operation);
@@ -5507,7 +6014,7 @@ private:
             return;
         case NativeStageKind::GROUP_LOOKUP: {
             const auto &spec = graph.GroupLookups()[node.spec_index];
-            EnsureLookupGroupState(spec);
+            auto &lookup_runtime = EnsureLookupGroupState(spec);
             const auto &input = RequireNativeStageDataDependency(plan, node);
             StreamNode(input, [&](tqex_batch_state *batch,
                                   NativeStageResidentSlots &slots,
@@ -5520,17 +6027,22 @@ private:
                     CheckedNativeStagePayloadAdd(live_batches, appended), 0,
                     "chained group lookup");
                 const auto group_id_slot =
-                    plan.aggregate_backend->LookupGroupKeyBatch(
-                        *lookup_single_group, batch,
-                        slots.Require(spec.key_slot,
-                                      "group lookup key"));
+                    spec.composite_key_slots.empty()
+                        ? plan.aggregate_backend->LookupGroupKeyBatch(
+                              *lookup_runtime.group, batch,
+                              slots.Require(spec.key_slot,
+                                            "group lookup key"))
+                        : plan.aggregate_backend->LookupCompositeGroupKeyBatch(
+                              *lookup_runtime.composite_group, batch,
+                              slots.RequireAll(spec.composite_key_slots,
+                                               "composite group lookup keys"));
                 slots.Assign(spec.group_id_slot, group_id_slot,
                              "group lookup dense id");
                 for (idx_t index = 0;
                      index < spec.aggregate_indices.size(); ++index) {
                     const auto output_slot =
                         plan.aggregate_backend->GatherGroupedFromBatch(
-                            *lookup_grouped_program,
+                            *lookup_runtime.aggregates,
                             NumericCast<int32_t>(
                                 spec.aggregate_indices[index]),
                             batch, group_id_slot);
@@ -5542,7 +6054,7 @@ private:
                     const auto output_slot =
                         plan.aggregate_backend
                             ->GatherGroupedSumGreaterThanFromBatch(
-                                *lookup_grouped_program,
+                                *lookup_runtime.aggregates,
                                 NumericCast<int32_t>(
                                     predicate.aggregate_index),
                                 predicate.constant_lower,
@@ -5550,6 +6062,44 @@ private:
                                 group_id_slot);
                     slots.Assign(predicate.output_slot, output_slot,
                                  "group lookup SUM predicate");
+                    if (spec.intersect_selection) {
+                        plan.aggregate_backend->IntersectBatchSelectionBool(
+                            batch, output_slot);
+                    }
+                }
+                for (const auto &predicate : spec.sum_max_predicates) {
+                    EnsureLookupSumMax(lookup_runtime,
+                                       predicate.aggregate_index);
+                    const auto output_slot =
+                        plan.aggregate_backend
+                            ->GatherGroupedSumGreaterThanFromBatch(
+                                *lookup_runtime.aggregates,
+                                NumericCast<int32_t>(
+                                    predicate.aggregate_index),
+                                lookup_runtime.sum_max_threshold_lower,
+                                lookup_runtime.sum_max_threshold_upper, batch,
+                                group_id_slot);
+                    slots.Assign(predicate.output_slot, output_slot,
+                                 "group lookup SUM MAX tie predicate");
+                    if (spec.intersect_selection) {
+                        plan.aggregate_backend->IntersectBatchSelectionBool(
+                            batch, output_slot);
+                    }
+                }
+                for (const auto &predicate : spec.scaled_sum_predicates) {
+                    const auto output_slot =
+                        plan.aggregate_backend
+                            ->GatherGroupedProbeScaledGreaterThanSumFromBatch(
+                                *lookup_runtime.aggregates,
+                                NumericCast<int32_t>(
+                                    predicate.aggregate_index),
+                                predicate.probe_multiplier,
+                                predicate.sum_multiplier, batch,
+                                group_id_slot,
+                                slots.Require(predicate.probe_slot,
+                                              "scaled SUM probe"));
+                    slots.Assign(predicate.output_slot, output_slot,
+                                 "group lookup scaled SUM predicate");
                     if (spec.intersect_selection) {
                         plan.aggregate_backend->IntersectBatchSelectionBool(
                             batch, output_slot);
@@ -5605,6 +6155,34 @@ private:
             throw InternalException(
                 "native chained scan runtime differs from its graph bounds");
         }
+        if (source_state) {
+            const auto *cached = source_state->CachedStageScan(node.id);
+            if (cached) {
+                for (const auto &morsel : *cached) {
+                    if (empty_result) {
+                        break;
+                    }
+                    plan.aggregate_backend->TruncateBatchColumns(
+                        morsel.batch, morsel.raw_column_count);
+                    NativeStageResidentSlots slots(graph);
+                    AssignNativeStageScanSlots(runtime, morsel.resident_slots,
+                                               slots);
+                    try {
+                        consumer(morsel.batch, slots,
+                                 morsel.row_count,
+                                 NumericCast<int64_t>(morsel.byte_size),
+                                 NumericCast<int64_t>(morsel.byte_size));
+                        plan.aggregate_backend->TruncateBatchColumns(
+                            morsel.batch, morsel.raw_column_count);
+                    } catch (...) {
+                        plan.aggregate_backend->TruncateBatchColumns(
+                            morsel.batch, morsel.raw_column_count);
+                        throw;
+                    }
+                }
+                return;
+            }
+        }
         auto &scan = *runtime.scan;
         auto scan_state = CreateNativeScanRuntimeState(context, scan);
         NativeJoinMorsel morsel(
@@ -5625,10 +6203,22 @@ private:
             consumer(batch.Get(), slots,
                      NumericCast<int64_t>(current.RowCount()), payload,
                      payload);
+            if (source_state && source_state->stage_cache_build &&
+                !source_state->stage_cache_disabled) {
+                plan.aggregate_backend->TruncateBatchColumns(
+                    batch.Get(), NumericCast<int32_t>(resident.size()));
+                if (source_state->AdoptStageScanMorsel(
+                        node.id, batch.Get(), resident, payload,
+                        NumericCast<int32_t>(resident.size()),
+                        NumericCast<int64_t>(current.RowCount()))) {
+                    (void)batch.Release();
+                }
+            }
             current.Reset();
         };
         DataChunk scan_chunk;
         scan_chunk.Initialize(context.client, scan.output_types);
+        bool reached_eof = false;
         while (!empty_result) {
             scan_chunk.Reset();
             TableFunctionInput input(scan.bind_data.get(),
@@ -5636,11 +6226,15 @@ private:
                                      scan_state.global_state.get());
             scan.function.function(context.client, input, scan_chunk);
             if (scan_chunk.size() == 0) {
+                reached_eof = true;
                 break;
             }
             AppendNativeStageChunkBounded(morsel, scan_chunk, flush);
         }
         flush(morsel);
+        if (source_state && reached_eof) {
+            source_state->CompleteStageScan(node.id);
+        }
     }
 
     void EnsureHashState(NativeStateId state_id) {
@@ -5661,6 +6255,7 @@ private:
         const auto &spec = *runtime.spec;
         if ((spec.join_kind != NativeStageJoinKind::INNER &&
              spec.join_kind != NativeStageJoinKind::LEFT &&
+             spec.join_kind != NativeStageJoinKind::SEMI &&
              spec.join_kind != NativeStageJoinKind::ANTI) ||
             !spec.probe_is_left) {
             throw InternalException(
@@ -5725,7 +6320,8 @@ private:
                         state_id);
         });
         if (!saw_batch) {
-            if (spec.join_kind == NativeStageJoinKind::INNER) {
+            if (spec.join_kind == NativeStageJoinKind::INNER ||
+                spec.join_kind == NativeStageJoinKind::SEMI) {
                 empty_result = true;
                 runtime.building = false;
                 return;
@@ -5773,7 +6369,8 @@ private:
         runtime.building = false;
         ReleaseInputHashStates(input.id, state_id);
         if (build_rows == 0 &&
-            spec.join_kind == NativeStageJoinKind::INNER) {
+            (spec.join_kind == NativeStageJoinKind::INNER ||
+             spec.join_kind == NativeStageJoinKind::SEMI)) {
             empty_result = true;
         }
     }
@@ -5981,6 +6578,8 @@ private:
                           const NativeGroupUpdateStageSpec &update_spec,
                           const NativeStageNode &group_input) {
         grouped_shape = NativeStageGroupedShape(plan, group_spec, update_spec);
+        grouped_distinct_pairs = 0;
+        grouped_distinct_payload_upper = 0;
         if (group_spec.key_slots.size() == 1) {
             const auto scalar = NativeStageGroupKeyScalar(
                 RequireNativeStageSlotType(plan, group_spec.key_slots[0]));
@@ -6169,13 +6768,7 @@ private:
             CheckedNativeStagePayloadAdd(prepared_literals,
                                          batch_with_group_id));
         const auto without_current_grouped = CheckedNativeStagePayloadAdd(
-            without_grouped,
-            lookup_grouped_program
-                ? NativeStageGroupedOwnedPayloadUpper(
-                      lookup_grouped_shape,
-                      plan.aggregate_backend->AllocatedGroupedAggregateCapacity(
-                          *lookup_grouped_program))
-                : 0);
+            without_grouped, LookupGroupedPayload());
         RequireNativeStageLivePayload(
             CheckedNativeStagePayloadAdd(without_current_grouped, reserve_peak),
             live_budget, "chained grouped reserve");
@@ -6186,7 +6779,28 @@ private:
                 *grouped_program);
         const auto workspace = NativeStageGroupedUpdateWorkspaceUpper(
             grouped_shape, row_count, actual_capacity);
-        RequireLive(batch_with_group_id, workspace,
+        uint64_t next_distinct_pairs = grouped_distinct_pairs;
+        int64_t next_distinct_payload = grouped_distinct_payload_upper;
+        if (grouped_shape.distinct_specs > 0) {
+            const auto selected =
+                plan.aggregate_backend->ExportBatchSelection(batch).size();
+            if (selected > update_spec.max_distinct_pairs -
+                               std::min<uint64_t>(grouped_distinct_pairs,
+                                                  update_spec.max_distinct_pairs)) {
+                throw InvalidInputException(
+                    "native COUNT_DISTINCT selected-pair cap exceeded");
+            }
+            next_distinct_pairs += NumericCast<uint64_t>(selected);
+            next_distinct_payload = CheckedNativeStagePayloadMultiply(
+                NumericCast<int64_t>(next_distinct_pairs),
+                CheckedNativeStagePayloadMultiply(
+                    grouped_shape.distinct_specs, 64));
+        }
+        RequireLive(batch_with_group_id,
+                    CheckedNativeStagePayloadAdd(
+                        workspace,
+                        next_distinct_payload -
+                            grouped_distinct_payload_upper),
                     "chained grouped update workspace");
         vector<int32_t> updated_inputs;
         for (const auto &aggregate : update_spec.aggregates) {
@@ -6205,6 +6819,8 @@ private:
                                           "chained aggregate input"));
             updated_inputs.push_back(input);
         }
+        grouped_distinct_pairs = next_distinct_pairs;
+        grouped_distinct_payload_upper = next_distinct_payload;
     }
 
     void FinalizeNestedGroups(
@@ -6727,6 +7343,252 @@ private:
         return selected;
     }
 
+    vector<int64_t> SelectSingleStringGroupMixedOrder(
+        const NativeGroupEncodeStageSpec &group_spec,
+        const NativeGroupUpdateStageSpec &update_spec,
+        const NativeFinalOrderStageSpec &order_spec, int64_t active) {
+        if (!single_group || group_spec.key_slots.size() != 1 ||
+            RequireNativeStageSlotType(plan, group_spec.key_slots[0])
+                    .physical_type != NativeStagePhysicalType::STRING ||
+            order_spec.limit < 0 || order_spec.keys.empty()) {
+            throw InvalidInputException(
+                "native mixed grouped order requires one VARCHAR group key and a bounded window");
+        }
+        vector<int64_t> dense_ids(NumericCast<idx_t>(active));
+        std::iota(dense_ids.begin(), dense_ids.end(), int64_t(0));
+        auto results = plan.aggregate_backend->FinalizeGroupedSelected(
+            *grouped_program, dense_ids);
+        if (results.size() !=
+            update_spec.aggregates.size() * dense_ids.size()) {
+            throw InternalException(
+                "native mixed grouped order aggregate export is incomplete");
+        }
+        NativeSelectedVarcharByteBudget varchar_budget(
+            NumericCast<int64_t>(graph.Budget().max_string_bytes));
+        const auto null_group_id =
+            plan.aggregate_backend->NullGroupId(*single_group);
+        auto string_keys = ExportSelectedDenseStringKeys(
+            *plan.aggregate_backend, *single_group, dense_ids,
+            NumericCast<idx_t>(active), null_group_id, varchar_budget);
+        vector<uint8_t> string_validity(NumericCast<idx_t>(active), 1);
+        if (null_group_id >= 0 && null_group_id < active) {
+            string_validity[NumericCast<idx_t>(null_group_id)] = 0;
+        }
+        NativeBatchGuard sort_batch(plan.aggregate_backend,
+                                    NumericCast<idx_t>(active));
+        vector<vector<int64_t>> aggregate_values;
+        vector<vector<uint8_t>> aggregate_validity;
+        vector<tqex_sort_batch_key_spec> native_keys;
+        aggregate_values.reserve(order_spec.keys.size());
+        aggregate_validity.reserve(order_spec.keys.size());
+        native_keys.reserve(order_spec.keys.size());
+        for (const auto &key : order_spec.keys) {
+            tqex_sort_batch_key_spec native_key {};
+            if (key.slot == group_spec.key_slots[0]) {
+                native_key.slot = plan.aggregate_backend->AddBatchStringColumn(
+                    sort_batch.Get(), string_keys.offsets.data(),
+                    string_keys.bytes.empty() ? nullptr
+                                              : string_keys.bytes.data(),
+                    NumericCast<int64_t>(string_keys.bytes.size()),
+                    string_validity.data(), nullptr);
+                native_key.scalar_type = TQEX_SORT_SCALAR_STRING;
+            } else {
+                optional_idx aggregate_index;
+                for (idx_t index = 0;
+                     index < update_spec.aggregates.size(); ++index) {
+                    if (update_spec.aggregates[index].output_slot == key.slot) {
+                        aggregate_index = index;
+                        break;
+                    }
+                }
+                if (!aggregate_index.IsValid()) {
+                    throw InvalidInputException(
+                        "native mixed grouped order key is not group- or aggregate-backed");
+                }
+                aggregate_values.emplace_back(NumericCast<idx_t>(active));
+                aggregate_validity.emplace_back(NumericCast<idx_t>(active));
+                auto &values = aggregate_values.back();
+                auto &validity = aggregate_validity.back();
+                for (idx_t row = 0; row < dense_ids.size(); ++row) {
+                    const auto &result = results[
+                        aggregate_index.GetIndex() * dense_ids.size() + row];
+                    if (result.spec_index != NumericCast<int32_t>(
+                                                 aggregate_index.GetIndex()) ||
+                        result.group_index != dense_ids[row] ||
+                        (!result.is_null &&
+                         result.value_kind !=
+                             TQEX_GROUPED_AGGREGATE_VALUE_KIND_INT64)) {
+                        throw InternalException(
+                            "native mixed grouped order aggregate result is invalid");
+                    }
+                    validity[row] = result.is_null ? 0 : 1;
+                    values[row] = result.is_null ? 0 : result.int64_value;
+                }
+                native_key.slot = plan.aggregate_backend->AddBatchColumn(
+                    sort_batch.Get(), values.data(),
+                    TQEX_BATCH_SCALAR_INT64, validity.data());
+                native_key.scalar_type = TQEX_SORT_SCALAR_INT64;
+            }
+            native_key.descending = key.descending ? 1 : 0;
+            native_key.nulls_first = key.nulls_first ? 1 : 0;
+            native_keys.push_back(native_key);
+        }
+        auto positions = plan.aggregate_backend->SortRowIndicesBatch(
+            sort_batch.Get(), native_keys, order_spec.limit,
+            NumericCast<int64_t>(order_spec.offset));
+        vector<int64_t> selected;
+        selected.reserve(positions.size());
+        for (auto position : positions) {
+            if (position < 0 || position >= active) {
+                throw InternalException(
+                    "native mixed grouped order returned an invalid position");
+            }
+            selected.push_back(dense_ids[NumericCast<idx_t>(position)]);
+        }
+        return selected;
+    }
+
+    vector<int64_t> SelectCompositeMixedOrder(
+        const NativeGroupEncodeStageSpec &group_spec,
+        const NativeGroupUpdateStageSpec &update_spec,
+        const NativeFinalOrderStageSpec &order_spec, int64_t active) {
+        if (!composite_group || group_spec.key_slots.size() < 2 ||
+            order_spec.keys.empty()) {
+            throw InvalidInputException(
+                "native composite mixed order requires a composite group state");
+        }
+        vector<int64_t> dense_ids(NumericCast<idx_t>(active));
+        std::iota(dense_ids.begin(), dense_ids.end(), int64_t(0));
+        auto aggregate_results =
+            plan.aggregate_backend->FinalizeGroupedSelected(
+                *grouped_program, dense_ids);
+        if (aggregate_results.size() !=
+            update_spec.aggregates.size() * dense_ids.size()) {
+            throw InternalException(
+                "native composite mixed order aggregate export is incomplete");
+        }
+        NativeSelectedVarcharByteBudget varchar_budget(
+            NumericCast<int64_t>(graph.Budget().max_string_bytes));
+        NativeBatchGuard sort_batch(plan.aggregate_backend,
+                                    NumericCast<idx_t>(active));
+        vector<NativeDenseCompositeComponent> components;
+        vector<vector<int64_t>> aggregate_values;
+        vector<vector<uint8_t>> aggregate_validity;
+        vector<vector<int32_t>> int32_values;
+        vector<tqex_sort_batch_key_spec> native_keys;
+        components.reserve(order_spec.keys.size());
+        aggregate_values.reserve(order_spec.keys.size());
+        aggregate_validity.reserve(order_spec.keys.size());
+        int32_values.reserve(order_spec.keys.size());
+        for (const auto &key : order_spec.keys) {
+            optional_idx aggregate_index;
+            optional_idx component_index;
+            for (idx_t index = 0; index < update_spec.aggregates.size(); ++index) {
+                if (update_spec.aggregates[index].output_slot == key.slot) {
+                    aggregate_index = index;
+                    break;
+                }
+            }
+            for (idx_t index = 0; index < group_spec.key_slots.size(); ++index) {
+                if (group_spec.key_slots[index] == key.slot) {
+                    component_index = index;
+                    break;
+                }
+            }
+            tqex_sort_batch_key_spec native_key {};
+            if (aggregate_index.IsValid()) {
+                aggregate_values.emplace_back(NumericCast<idx_t>(active));
+                aggregate_validity.emplace_back(NumericCast<idx_t>(active));
+                auto &values = aggregate_values.back();
+                auto &validity = aggregate_validity.back();
+                for (idx_t row = 0; row < dense_ids.size(); ++row) {
+                    const auto &result = aggregate_results[
+                        aggregate_index.GetIndex() * dense_ids.size() + row];
+                    if (result.spec_index != NumericCast<int32_t>(
+                                                 aggregate_index.GetIndex()) ||
+                        result.group_index != dense_ids[row] ||
+                        (!result.is_null &&
+                         result.value_kind !=
+                             TQEX_GROUPED_AGGREGATE_VALUE_KIND_INT64)) {
+                        throw InternalException(
+                            "native composite mixed order aggregate result is invalid");
+                    }
+                    validity[row] = result.is_null ? 0 : 1;
+                    values[row] = result.is_null ? 0 : result.int64_value;
+                }
+                native_key.slot = plan.aggregate_backend->AddBatchColumn(
+                    sort_batch.Get(), values.data(), TQEX_BATCH_SCALAR_INT64,
+                    validity.data());
+                native_key.scalar_type = TQEX_SORT_SCALAR_INT64;
+            } else if (component_index.IsValid()) {
+                components.push_back(
+                    ExportSelectedDenseCompositeComponentPaged(
+                        *plan.aggregate_backend, *composite_group,
+                        NumericCast<int32_t>(component_index.GetIndex()),
+                        dense_ids, varchar_budget));
+                const auto &component = components.back();
+                const auto &type = RequireNativeStageSlotType(
+                    plan, group_spec.key_slots[component_index.GetIndex()]);
+                if (component.dense_ids != dense_ids ||
+                    component.validity.size() != dense_ids.size()) {
+                    throw InternalException(
+                        "native composite mixed order key export is inconsistent");
+                }
+                if (type.physical_type == NativeStagePhysicalType::STRING) {
+                    native_key.slot =
+                        plan.aggregate_backend->AddBatchStringColumn(
+                            sort_batch.Get(), component.offsets.data(),
+                            component.bytes.empty() ? nullptr
+                                                    : component.bytes.data(),
+                            NumericCast<int64_t>(component.bytes.size()),
+                            component.validity.data(), nullptr);
+                    native_key.scalar_type = TQEX_SORT_SCALAR_STRING;
+                } else if (type.physical_type ==
+                           NativeStagePhysicalType::INT64) {
+                    native_key.slot = plan.aggregate_backend->AddBatchColumn(
+                        sort_batch.Get(), component.values.data(),
+                        TQEX_BATCH_SCALAR_INT64,
+                        component.validity.data());
+                    native_key.scalar_type = TQEX_SORT_SCALAR_INT64;
+                } else if (type.physical_type ==
+                           NativeStagePhysicalType::INT32) {
+                    int32_values.emplace_back(component.values.size());
+                    for (idx_t row = 0; row < component.values.size(); ++row) {
+                        int32_values.back()[row] =
+                            NumericCast<int32_t>(component.values[row]);
+                    }
+                    native_key.slot = plan.aggregate_backend->AddBatchColumn(
+                        sort_batch.Get(), int32_values.back().data(),
+                        TQEX_BATCH_SCALAR_INT32,
+                        component.validity.data());
+                    native_key.scalar_type = TQEX_SORT_SCALAR_INT32;
+                } else {
+                    throw InvalidInputException(
+                        "native composite mixed order group component type is unsupported");
+                }
+            } else {
+                throw InvalidInputException(
+                    "native composite mixed order key is not group- or aggregate-backed");
+            }
+            native_key.descending = key.descending ? 1 : 0;
+            native_key.nulls_first = key.nulls_first ? 1 : 0;
+            native_keys.push_back(native_key);
+        }
+        auto positions = plan.aggregate_backend->SortRowIndicesBatch(
+            sort_batch.Get(), native_keys, order_spec.limit,
+            NumericCast<int64_t>(order_spec.offset));
+        vector<int64_t> selected;
+        selected.reserve(positions.size());
+        for (auto position : positions) {
+            if (position < 0 || position >= active) {
+                throw InternalException(
+                    "native composite mixed order returned an invalid position");
+            }
+            selected.push_back(dense_ids[NumericCast<idx_t>(position)]);
+        }
+        return selected;
+    }
+
     void FinalizeOutput(const NativeGroupEncodeStageSpec &group_spec,
                         const NativeGroupUpdateStageSpec &update_spec,
                         const NativeFinalOrderStageSpec &order_spec,
@@ -6819,22 +7681,48 @@ private:
             }
         } else if (composite_group &&
                    order_spec.limit < 0 && order_spec.offset == 0) {
-            selected = SelectCompositeGroupComponentOrder(
-                group_spec, order_spec, active);
+            const bool has_aggregate_key = std::find_if(
+                order_spec.keys.begin(), order_spec.keys.end(),
+                [&](const NativeStageOrderKeySpec &key) {
+                    return std::find_if(
+                        update_spec.aggregates.begin(),
+                        update_spec.aggregates.end(),
+                        [&](const NativeStageAggregateSpec &aggregate) {
+                            return aggregate.output_slot == key.slot;
+                        }) != update_spec.aggregates.end();
+                }) != order_spec.keys.end();
+            selected = has_aggregate_key
+                           ? SelectCompositeMixedOrder(
+                                 group_spec, update_spec, order_spec, active)
+                           : SelectCompositeGroupComponentOrder(
+                                 group_spec, order_spec, active);
         } else if (single_group && order_spec.keys.size() == 1 &&
                    order_spec.keys[0].slot == group_spec.key_slots[0]) {
             selected = plan.aggregate_backend->SelectGroupKeyTopN(
                 *single_group, order_spec.keys[0].descending,
                 order_spec.keys[0].nulls_first, limit,
                 NumericCast<int64_t>(order_spec.offset));
+        } else if (single_group &&
+                   RequireNativeStageSlotType(plan,
+                                              group_spec.key_slots[0])
+                           .physical_type ==
+                       NativeStagePhysicalType::STRING &&
+                   std::find_if(
+                       order_spec.keys.begin(), order_spec.keys.end(),
+                       [&](const NativeStageOrderKeySpec &key) {
+                           return key.slot == group_spec.key_slots[0];
+                       }) != order_spec.keys.end()) {
+            selected = SelectSingleStringGroupMixedOrder(
+                group_spec, update_spec, order_spec, active);
         } else {
             throw InvalidInputException(
                 "native chained FINAL_ORDER requires aggregate-backed keys; planner may add hidden MIN/MAX for group-key tie breaks");
         }
         if (selected.size() > graph.Budget().max_final_rows ||
-            selected.size() > STANDARD_VECTOR_SIZE) {
+            (!materialized_output &&
+             selected.size() > STANDARD_VECTOR_SIZE)) {
             throw InternalException(
-                "native chained selected output exceeds one DuckDB vector");
+                "native chained selected output exceeds its physical bound");
         }
         auto results = plan.aggregate_backend->FinalizeGroupedSelected(
             *grouped_program, selected);
@@ -6853,9 +7741,10 @@ private:
             for (idx_t component = 0; component < group_spec.key_slots.size();
                  ++component) {
                 composite_values.push_back(
-                    plan.aggregate_backend->ExportSelectedDenseCompositeComponent(
-                        *composite_group, NumericCast<int32_t>(component),
-                        selected, varchar_budget));
+                    ExportSelectedDenseCompositeComponentPaged(
+                        *plan.aggregate_backend, *composite_group,
+                        NumericCast<int32_t>(component), selected,
+                        varchar_budget));
             }
         } else {
             const auto &type = RequireNativeStageSlotType(
@@ -6873,12 +7762,27 @@ private:
             }
         }
 
-        if (project_spec.input_slots.size() != chunk.ColumnCount() ||
-            plan.types.size() != chunk.ColumnCount()) {
+        if (project_spec.input_slots.size() != plan.types.size() ||
+            (!materialized_output &&
+             plan.types.size() != chunk.ColumnCount())) {
             throw InternalException(
                 "native chained final projection arity differs");
         }
-        chunk.SetCardinality(selected.size());
+        if (materialized_output) {
+            materialized_output->assign(plan.types.size(), {});
+            for (auto &column : *materialized_output) {
+                column.reserve(selected.size());
+            }
+        } else {
+            chunk.SetCardinality(selected.size());
+        }
+        const auto emit = [&](idx_t output, idx_t row, Value value) {
+            if (materialized_output) {
+                (*materialized_output)[output].push_back(std::move(value));
+            } else {
+                chunk.SetValue(output, row, std::move(value));
+            }
+        };
         for (idx_t output = 0; output < project_spec.input_slots.size(); ++output) {
             const auto slot = project_spec.input_slots[output];
             const NativeFinalProjectRatioSpec *ratio = nullptr;
@@ -6920,7 +7824,7 @@ private:
                         denominator_aggregate_index.GetIndex() *
                             selected.size() +
                         row];
-                    chunk.SetValue(
+                    emit(
                         output, row,
                         NativeStageGroupedRatioValue(plan.types[output],
                                                      numerator,
@@ -6931,7 +7835,7 @@ private:
                         key.logical_type = plan.types[output];
                         key.encoder_scalar_type =
                             composite_key_scalars[key_index.GetIndex()];
-                        chunk.SetValue(
+                        emit(
                             output, row,
                             GroupedCompositeKeyValue(
                                 key, composite_values[key_index.GetIndex()],
@@ -6939,14 +7843,14 @@ private:
                     } else if (RequireNativeStageSlotType(plan, slot)
                                    .physical_type ==
                                NativeStagePhysicalType::STRING) {
-                        chunk.SetValue(
+                        emit(
                             output, row,
                             selected[row] == null_group_id
                                 ? Value(plan.types[output])
                                 : GroupedStringKeyValue(
                                       string_values, row, selected.size()));
                     } else {
-                        chunk.SetValue(
+                        emit(
                             output, row,
                             selected[row] == null_group_id
                                 ? Value(plan.types[output])
@@ -6963,8 +7867,8 @@ private:
                         throw InternalException(
                             "native chained aggregate result identity differs");
                     }
-                    chunk.SetValue(output, row, NativeStageGroupedResultValue(
-                                                    plan.types[output], result));
+                    emit(output, row, NativeStageGroupedResultValue(
+                                          plan.types[output], result));
                 } else {
                     throw InternalException(
                         "native chained final projection input is unavailable");
@@ -6977,6 +7881,8 @@ private:
     DataChunk &chunk;
     const NativePlan &plan;
     const NativeStageGraph &graph;
+    vector<vector<Value>> *materialized_output;
+    TqexExecutionSourceState *source_state;
     const int64_t live_budget;
     const int64_t prepared_literals;
     const int64_t max_morsel_rows;
@@ -6987,21 +7893,19 @@ private:
     vector<int32_t> composite_key_scalars;
     shared_ptr<NativeGroupedAggregateProgram> grouped_program;
     NativeStageGroupedFirstSliceShape grouped_shape;
-    shared_ptr<NativeGroupKeyProgram> lookup_single_group;
-    shared_ptr<NativeGroupedAggregateProgram> lookup_grouped_program;
+    std::unordered_map<NativeStateId, LookupRuntime> lookup_states;
     shared_ptr<NativeRowTopNProgram> row_topn_program;
-    NativeStageGroupedFirstSliceShape lookup_grouped_shape;
     int64_t composite_group_input_payload_upper = 0;
-    bool lookup_group_building = false;
-    bool lookup_group_finalized = false;
-    NativeStateId lookup_group_state_id = NATIVE_STAGE_INVALID_ID;
-    NativeStateId lookup_aggregate_state_id = NATIVE_STAGE_INVALID_ID;
+    uint64_t grouped_distinct_pairs = 0;
+    int64_t grouped_distinct_payload_upper = 0;
     bool empty_result = false;
 };
 
 SourceResultType ExecuteNativeStageGraph(ExecutionContext &context,
                                          DataChunk &chunk,
-                                         const NativePlan &plan) {
+                                         const NativePlan &plan,
+                                         vector<vector<Value>> *materialized_output = nullptr,
+                                         TqexExecutionSourceState *source_state = nullptr) {
     if (!plan.stage_graph || !plan.aggregate_backend) {
         throw InternalException(
             "native stage execution requires a prepared graph and backend");
@@ -7012,8 +7916,14 @@ SourceResultType ExecuteNativeStageGraph(ExecutionContext &context,
                                 validation.error);
     }
     if (NativeStageNeedsChainedExecutor(*plan.stage_graph)) {
-        NativeStageChainedExecutor executor(context, chunk, plan);
-        return executor.Execute();
+        NativeStageChainedExecutor executor(context, chunk, plan,
+                                            materialized_output,
+                                            source_state);
+        auto result = executor.Execute();
+        if (source_state) {
+            source_state->CompleteStageCacheBuild(plan);
+        }
+        return result;
     }
     return ExecuteNativeStageGraphSingleHash(context, chunk, plan);
 }
@@ -7021,13 +7931,23 @@ SourceResultType ExecuteNativeStageGraph(ExecutionContext &context,
 } // namespace
 
 void ClearTqexResidentCache(const TqexClientContextState *owner) {
-    lock_guard<mutex> guard(resident_q6_cache_lock);
-    if (!resident_q6_cache) {
-        return;
+    {
+        lock_guard<mutex> guard(resident_q6_cache_lock);
+        if (resident_q6_cache) {
+            auto cache_owner = resident_q6_cache->owner.lock();
+            if (!cache_owner || cache_owner.get() == owner) {
+                DestroyResidentQ6Cache();
+            }
+        }
     }
-    auto cache_owner = resident_q6_cache->owner.lock();
-    if (!cache_owner || cache_owner.get() == owner) {
-        DestroyResidentQ6Cache();
+    {
+        lock_guard<mutex> guard(resident_stage_graph_cache_lock);
+        if (resident_stage_graph_cache) {
+            auto cache_owner = resident_stage_graph_cache->owner.lock();
+            if (!cache_owner || cache_owner.get() == owner) {
+                DestroyResidentStageGraphCache();
+            }
+        }
     }
 }
 
@@ -7067,6 +7987,46 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                                                 OperatorSourceInput &input) const {
     auto &state = input.global_state.Cast<TqexExecutionSourceState>();
     try {
+        if (native_plan->kind == NativePlanKind::STAGE_GRAPH &&
+            native_plan->stage_graph &&
+            native_plan->stage_graph->Budget().max_final_rows >
+                STANDARD_VECTOR_SIZE) {
+            if (!state.stage_materialized) {
+                ExecuteNativeStageGraph(context, chunk, *native_plan,
+                                        &state.stage_output_columns, &state);
+                state.stage_materialized = true;
+                state.stage_output_offset = 0;
+            }
+            const auto total = state.stage_output_columns.empty()
+                                   ? idx_t(0)
+                                   : state.stage_output_columns[0].size();
+            if (state.stage_output_offset >= total) {
+                return SourceResultType::FINISHED;
+            }
+            if (state.stage_output_columns.size() != chunk.ColumnCount()) {
+                throw InternalException(
+                    "native paginated stage output arity differs");
+            }
+            const auto count = std::min<idx_t>(
+                STANDARD_VECTOR_SIZE, total - state.stage_output_offset);
+            chunk.SetCardinality(count);
+            for (idx_t column = 0; column < chunk.ColumnCount(); ++column) {
+                if (state.stage_output_columns[column].size() != total) {
+                    throw InternalException(
+                        "native paginated stage columns have inconsistent lengths");
+                }
+                for (idx_t row = 0; row < count; ++row) {
+                    chunk.SetValue(
+                        column, row,
+                        state.stage_output_columns[column]
+                                                  [state.stage_output_offset + row]);
+                }
+            }
+            state.stage_output_offset += count;
+            return state.stage_output_offset >= total
+                       ? SourceResultType::FINISHED
+                       : SourceResultType::HAVE_MORE_OUTPUT;
+        }
         if (native_plan->kind != NativePlanKind::GROUPED_AGGREGATE_SCAN &&
             native_plan->kind != NativePlanKind::FILTERED_SCAN) {
             if (state.emitted) {
@@ -7078,7 +8038,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
             return SourceResultType::FINISHED;
         }
         if (native_plan->kind == NativePlanKind::STAGE_GRAPH) {
-            return ExecuteNativeStageGraph(context, chunk, *native_plan);
+            return ExecuteNativeStageGraph(context, chunk, *native_plan,
+                                           nullptr, &state);
         }
         if (native_plan->kind == NativePlanKind::FILTERED_SCAN) {
             auto pending_count = state.filtered_output_columns.empty()

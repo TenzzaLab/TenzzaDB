@@ -125,7 +125,7 @@ class SortCApiTests(unittest.TestCase):
         try:
             library = ctypes.CDLL(str(path))
             library.tqex_sort_c_api_version.restype = ctypes.c_uint32
-            if library.tqex_sort_c_api_version() != 4:
+            if library.tqex_sort_c_api_version() != 5:
                 raise AttributeError("sort ABI version mismatch")
             getattr(library, "tqex_sort_row_indices_batch")
         except (OSError, AttributeError):
@@ -493,19 +493,88 @@ class SortCApiTests(unittest.TestCase):
         finally:
             self.library.tqex_row_topn_state_destroy(state)
 
+    def exercise_persistent_row_topn_full_window(self, device_index):
+        row_count = 186
+        key_values = [((row * 37) % 29) - 14 for row in range(row_count)]
+        expected = sorted(range(row_count), key=lambda row: (key_values[row], row))
+        key = ResidentSortKeySpec(0, 2, 0, 0)
+        payload = RowTopNColumnSpec(1, 2)
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_row_topn_state_create(
+            ctypes.byref(key), 1, ctypes.byref(payload), 1,
+            row_count, 0, 93, 1 << 22, device_index,
+            ctypes.byref(state), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        try:
+            for start in (0, 93):
+                batch = self.create_batch(93, device_index)
+                try:
+                    keys = (ctypes.c_int64 * 93)(*key_values[start : start + 93])
+                    rows = (ctypes.c_int64 * 93)(*range(start, start + 93))
+                    self.assertEqual(self.add_column(batch, keys, 2), 0)
+                    self.assertEqual(self.add_column(batch, rows, 2), 1)
+                    status = self.library.tqex_row_topn_state_update(
+                        state, batch, error, len(error)
+                    )
+                    self.assertEqual(status, 0, error.value.decode())
+                finally:
+                    self.library.tqex_batch_destroy(batch)
+
+            sizing = RowTopNOutputColumn(
+                2, None, 0, None, 0, None, 0, None, 0, 0
+            )
+            result_count = ctypes.c_int64(-1)
+            status = self.library.tqex_row_topn_state_finalize(
+                state, ctypes.byref(sizing), 1,
+                ctypes.byref(result_count), error, len(error)
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            self.assertEqual(result_count.value, row_count)
+            rows = (ctypes.c_int64 * row_count)()
+            validity = (ctypes.c_uint8 * row_count)()
+            output = RowTopNOutputColumn(
+                2, ctypes.cast(rows, ctypes.c_void_p), row_count,
+                None, 0, None, 0, validity, row_count, 0
+            )
+            status = self.library.tqex_row_topn_state_finalize(
+                state, ctypes.byref(output), 1,
+                ctypes.byref(result_count), error, len(error)
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            self.assertEqual(list(validity), [1] * row_count)
+            result = list(rows)
+            self.assertEqual(result, expected)
+            return result
+        finally:
+            self.library.tqex_row_topn_state_destroy(state)
+
     def test_version_and_cpu_backend(self):
-        self.assertEqual(self.library.tqex_sort_c_api_version(), 4)
+        self.assertEqual(self.library.tqex_sort_c_api_version(), 5)
         available, error = self.backend_available(-1)
         self.assertTrue(available, error)
 
     def test_cpu_persistent_row_topn_two_morsels_mixed_keys_and_payloads(self):
         self.exercise_persistent_row_topn(-1)
 
+    def test_cpu_persistent_row_topn_retains_full_186_row_window_in_order(self):
+        self.exercise_persistent_row_topn_full_window(-1)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
     def test_cuda_persistent_row_topn_matches_cpu(self):
         available, error = self.backend_available(0)
         self.assertTrue(available, error)
         self.exercise_persistent_row_topn(0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_cuda_persistent_row_topn_full_window_matches_cpu(self):
+        available, error = self.backend_available(0)
+        self.assertTrue(available, error)
+        self.assertEqual(
+            self.exercise_persistent_row_topn_full_window(0),
+            self.exercise_persistent_row_topn_full_window(-1),
+        )
 
     def test_persistent_row_topn_rejects_malformed_and_budget_without_publish(self):
         key = ResidentSortKeySpec(0, 2, 0, 0)
@@ -514,7 +583,7 @@ class SortCApiTests(unittest.TestCase):
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         status = self.library.tqex_row_topn_state_create(
             ctypes.byref(key), 1, ctypes.byref(payload), 1,
-            100, 1, 10, 64, -1, ctypes.byref(state), error, len(error)
+            2048, 1, 10, 64, -1, ctypes.byref(state), error, len(error)
         )
         self.assertNotEqual(status, 0)
         self.assertIn("limit+offset", error.value.decode())

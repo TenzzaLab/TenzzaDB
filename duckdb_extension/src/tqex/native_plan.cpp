@@ -29,6 +29,8 @@
 #include "duckdb/planner/filter/optional_filter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_column_data_get.hpp"
+#include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_delim_get.hpp"
 #include "duckdb/planner/operator/logical_dummy_scan.hpp"
 #include "duckdb/planner/operator/logical_empty_result.hpp"
@@ -36,11 +38,13 @@
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
 #include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_prepare.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/storage/data_table.hpp"
+#include "duckdb/parser/constraints/not_null_constraint.hpp"
 
 namespace duckdb {
 namespace tqex {
@@ -9099,7 +9103,8 @@ unique_ptr<NativePlan> BuildStageMultiJoinRevenuePlan(
             const auto scan_spec_index = scan_specs.size();
             scan_specs.emplace_back(
                 NumericCast<uint32_t>(scan_spec_index), scan_slots,
-                256ULL * 1024ULL, 64ULL * 1024ULL * 1024ULL);
+                2ULL * 1024ULL * 1024ULL,
+                64ULL * 1024ULL * 1024ULL);
             const auto scan_stage = next_stage++;
             nodes.emplace_back(
                 scan_stage, NativeStageKind::SCAN,
@@ -9714,7 +9719,7 @@ unique_ptr<NativePlan> BuildStageMultiJoinRevenuePlan(
         vector<NativeStateId> {}, project_inputs, public_slots, 0);
 
     NativeStageGraphBudget budget(
-        64, 256, 32, 256ULL * 1024ULL,
+        64, 256, 32, 2ULL * 1024ULL * 1024ULL,
         64ULL * 1024ULL * 1024ULL,
         10ULL * (1024ULL * 1024ULL),
         roles.dynamic_sum_having ? 10ULL * 1024ULL * 1024ULL : 2048,
@@ -12928,9 +12933,6 @@ NativePlanCandidate LowerGroupedAggregateScan(const LogicalOperator &root) {
     if (root.type == LogicalOperatorType::LOGICAL_TOP_N) {
         return LowerGroupedTopNScan(root);
     }
-    if (IsStageMultiJoinRevenueCandidate(root)) {
-        return LowerStageMultiJoinRevenue(root);
-    }
     if (IsStageNestedCountLeftCandidate(root)) {
         return LowerStageNestedCountLeftScan(root);
     }
@@ -12939,6 +12941,9 @@ NativePlanCandidate LowerGroupedAggregateScan(const LogicalOperator &root) {
     }
     if (IsStageGroupedJoinCandidate(root)) {
         return LowerStageGroupedJoinScan(root);
+    }
+    if (IsStageMultiJoinRevenueCandidate(root)) {
+        return LowerStageMultiJoinRevenue(root);
     }
     if (IsGroupedFullOrderCandidate(root)) {
         return LowerGroupedFullOrderScan(root);
@@ -16138,6 +16143,7 @@ struct StageCorrelatedMinBuildContext {
     vector<NativeEvaluateStageSpec> &evaluations;
     vector<NativeHashBuildStageSpec> &builds;
     vector<NativeHashProbeStageSpec> &probes;
+    uint64_t scan_morsel_rows;
     NativeSlotId &next_slot;
     NativeStageId &next_stage;
     NativeStateId &next_state;
@@ -16191,7 +16197,7 @@ struct StageCorrelatedMinBuildContext {
             }
             const auto scan_index = scans.size();
             scans.emplace_back(NumericCast<uint32_t>(scan_index), scan_slots,
-                               1024ULL * 1024ULL,
+                               scan_morsel_rows,
                                64ULL * 1024ULL * 1024ULL);
             const auto scan_stage = next_stage++;
             nodes.emplace_back(
@@ -16405,6 +16411,7 @@ unique_ptr<NativePlan> BuildStageCorrelatedMinTopNPlan(
     NativeStateId next_state = 0;
     StageCorrelatedMinBuildContext context {
         *plan, slots, nodes, scans, evaluations, builds, probes,
+        1024ULL * 1024ULL,
         next_slot, next_stage, next_state};
 
     vector<StageMultiJoinColumn> min_needed;
@@ -16607,6 +16614,1578 @@ NativePlanCandidate LowerStageCorrelatedMinTopN(
         true, TqexSupportCode::SUPPORTED,
         "complete correlated MIN GROUP_LOOKUP and ROW_TOP_N lowered to a validated native stage graph",
         "TOP_N/PROJECTION/FILTER/RIGHT_DELIM/correlated_min/ROW_TOP_N");
+    return result;
+}
+
+struct StageCorrelatedExtremaBranch {
+    StageMultiJoinRevenueShape shape;
+    vector<StageMultiJoinLeafFilter> filters;
+    StageMultiJoinColumn order_key;
+    StageMultiJoinColumn supplier_key;
+    StageMultiJoinColumn receipt_date;
+    StageMultiJoinColumn commit_date;
+    bool late_only = false;
+};
+
+bool StageSameBoundTable(const LogicalGet &left, const LogicalGet &right);
+
+struct StageCorrelatedExtremaTopNShape {
+    const LogicalTopN *top_n = nullptr;
+    const LogicalProjection *projection = nullptr;
+    const LogicalAggregate *aggregate = nullptr;
+    const LogicalOperator *aggregate_input = nullptr;
+    const LogicalComparisonJoin *anti_join = nullptr;
+    const LogicalComparisonJoin *semi_join = nullptr;
+    StageCorrelatedExtremaBranch all_branch;
+    StageCorrelatedExtremaBranch late_branch;
+    StageMultiJoinRevenueShape outer_shape;
+    vector<StageMultiJoinLeafFilter> outer_filters;
+    StageMultiJoinColumn outer_order_key;
+    StageMultiJoinColumn outer_supplier_key;
+    StageMultiJoinColumn outer_receipt_date;
+    StageMultiJoinColumn outer_commit_date;
+    StageMultiJoinColumn supplier_name;
+    bool count_descending = true;
+    bool name_nulls_first = false;
+};
+
+bool TryStageCorrelatedExtremaResidual(
+    const LogicalOperator *source,
+    const StageMultiJoinRevenueShape &shape,
+    StageMultiJoinColumn &left, StageMultiJoinColumn &right,
+    string &error) {
+    const LogicalOperator *current = source;
+    const LogicalFilter *filter = nullptr;
+    while (current &&
+           (current->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+            current->type == LogicalOperatorType::LOGICAL_FILTER) &&
+           current->children.size() == 1) {
+        if (current->type == LogicalOperatorType::LOGICAL_FILTER) {
+            if (filter) {
+                error = "correlated extrema branch contains multiple residual filters";
+                return false;
+            }
+            filter = &current->Cast<LogicalFilter>();
+        }
+        current = current->children[0].get();
+    }
+    if (!filter || filter->expressions.size() != 1 ||
+        filter->expressions[0]->GetExpressionClass() !=
+            ExpressionClass::BOUND_COMPARISON) {
+        error = "correlated extrema late branch requires one direct comparison";
+        return false;
+    }
+    auto &comparison = filter->expressions[0]
+                           ->Cast<BoundComparisonExpression>();
+    if (comparison.GetExpressionType() !=
+            ExpressionType::COMPARE_GREATERTHAN) {
+        error = "correlated extrema late predicate must use greater-than";
+        return false;
+    }
+    const auto *lhs = StripNativeCasts(comparison.left.get());
+    const auto *rhs = StripNativeCasts(comparison.right.get());
+    if (!lhs || !rhs || lhs->GetExpressionClass() !=
+                             ExpressionClass::BOUND_COLUMN_REF ||
+        rhs->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+        !TryResolveStageMultiJoinColumn(
+            lhs->Cast<BoundColumnRefExpression>(), shape, left, error) ||
+        !TryResolveStageMultiJoinColumn(
+            rhs->Cast<BoundColumnRefExpression>(), shape, right, error)) {
+        error = "correlated extrema late predicate must compare two base columns";
+        return false;
+    }
+    const auto &left_type = NativeScanColumnType(
+        *shape.leaves[left.leaf_index].get, left.scan_index);
+    const auto &right_type = NativeScanColumnType(
+        *shape.leaves[right.leaf_index].get, right.scan_index);
+    if (left_type != right_type || left_type.id() != LogicalTypeId::DATE ||
+        left.leaf_index != right.leaf_index) {
+        error = "correlated extrema late predicate requires same-scan DATE columns";
+        return false;
+    }
+    return true;
+}
+
+bool TryParseStageCorrelatedExtremaBranch(
+    const LogicalOperator *source, bool require_late,
+    StageCorrelatedExtremaBranch &branch, string &error) {
+    const LogicalOperator *current = source;
+    while (current->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           current->children.size() == 1) {
+        current = current->children[0].get();
+    }
+    if (current->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+        current->children.size() != 2) {
+        error = "correlated extrema branch requires one delimiter comparison join";
+        return false;
+    }
+    auto &join = current->Cast<LogicalComparisonJoin>();
+    if (join.join_type != JoinType::INNER || join.predicate ||
+        join.conditions.size() != 2) {
+        error = "correlated extrema delimiter join requires equality and inequality keys";
+        return false;
+    }
+    const bool left_delim = StageCorrelatedMinIsColumnData(
+        current->children[0].get());
+    const bool right_delim = StageCorrelatedMinIsColumnData(
+        current->children[1].get());
+    if (left_delim == right_delim) {
+        error = "correlated extrema branch requires exactly one delimiter child";
+        return false;
+    }
+    const auto *base_source = current->children[left_delim ? 1 : 0].get();
+    branch.shape.aggregate_input = base_source;
+    branch.shape.join_source = PeelStageCorrelatedMinUnary(base_source);
+    if (!CollectStageMultiJoinTree(
+            base_source, branch.shape, branch.shape.root, error) ||
+        branch.shape.leaves.size() != 1 ||
+        !ParseStageMultiJoinConditions(
+            *branch.shape.root, branch.shape, error)) {
+        return false;
+    }
+    bool saw_equal = false;
+    bool saw_not_equal = false;
+    for (const auto &condition : join.conditions) {
+        const Expression *base_expression =
+            left_delim ? condition.right.get() : condition.left.get();
+        base_expression = StripNativeCasts(base_expression);
+        if (!base_expression || base_expression->GetExpressionClass() !=
+                                   ExpressionClass::BOUND_COLUMN_REF) {
+            error = "correlated extrema delimiter key must resolve to a base column";
+            return false;
+        }
+        StageMultiJoinColumn column;
+        if (!TryResolveStageMultiJoinColumn(
+                base_expression->Cast<BoundColumnRefExpression>(),
+                branch.shape, column, error)) {
+            return false;
+        }
+        if (condition.comparison == ExpressionType::COMPARE_EQUAL &&
+            !saw_equal) {
+            branch.order_key = column;
+            saw_equal = true;
+        } else if (condition.comparison ==
+                       ExpressionType::COMPARE_NOTEQUAL &&
+                   !saw_not_equal) {
+            branch.supplier_key = column;
+            saw_not_equal = true;
+        } else {
+            error = "correlated extrema delimiter predicates must be one equality and one inequality";
+            return false;
+        }
+    }
+    const auto &order_type = NativeScanColumnType(
+        *branch.shape.leaves[branch.order_key.leaf_index].get,
+        branch.order_key.scan_index);
+    const auto &supplier_type = NativeScanColumnType(
+        *branch.shape.leaves[branch.supplier_key.leaf_index].get,
+        branch.supplier_key.scan_index);
+    if (!saw_equal || !saw_not_equal || order_type != supplier_type ||
+        (order_type.id() != LogicalTypeId::INTEGER &&
+         order_type.id() != LogicalTypeId::BIGINT)) {
+        error = "correlated extrema keys must share one exact integral type";
+        return false;
+    }
+    StageMultiJoinRevenueRoles filter_roles;
+    if (!ParseStageMultiJoinLeafFilters(branch.shape, filter_roles, error)) {
+        return false;
+    }
+    branch.filters = std::move(filter_roles.leaf_filters);
+    branch.late_only = require_late;
+    if (require_late) {
+        return TryStageCorrelatedExtremaResidual(
+            base_source, branch.shape, branch.receipt_date,
+            branch.commit_date, error);
+    }
+    const LogicalOperator *scan = base_source;
+    while (scan->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           scan->children.size() == 1) {
+        scan = scan->children[0].get();
+    }
+    if (scan->type == LogicalOperatorType::LOGICAL_FILTER) {
+        error = "correlated extrema all-row branch must not carry a residual filter";
+        return false;
+    }
+    return true;
+}
+
+bool StageCorrelatedExtremaSamePhysicalColumn(
+    const StageCorrelatedExtremaBranch &left,
+    const StageMultiJoinColumn &left_column,
+    const StageCorrelatedExtremaBranch &right,
+    const StageMultiJoinColumn &right_column) {
+    if (!StageSameBoundTable(*left.shape.leaves[0].get,
+                             *right.shape.leaves[0].get)) {
+        return false;
+    }
+    return left.shape.leaves[0]
+               .get->GetColumnIds()[left_column.scan_index]
+               .GetPrimaryIndex() ==
+           right.shape.leaves[0]
+               .get->GetColumnIds()[right_column.scan_index]
+               .GetPrimaryIndex();
+}
+
+bool TryMapStageCorrelatedExtremaOuterColumn(
+    const StageCorrelatedExtremaBranch &source,
+    const StageMultiJoinColumn &source_column,
+    const StageMultiJoinRevenueShape &outer_shape,
+    idx_t outer_leaf, StageMultiJoinColumn &result, string &error) {
+    const auto &column_id = source.shape.leaves[0]
+                                .get->GetColumnIds()[source_column.scan_index];
+    auto scan_index = FindScanColumn(*outer_shape.leaves[outer_leaf].get,
+                                     column_id.GetPrimaryIndex());
+    if (!scan_index.IsValid()) {
+        error = "correlated extrema outer scan omits a required physical column";
+        return false;
+    }
+    result = StageMultiJoinColumn {outer_leaf, scan_index.GetIndex()};
+    return true;
+}
+
+bool TryParseStageCorrelatedExtremaTopN(
+    const LogicalOperator &root, StageCorrelatedExtremaTopNShape &shape,
+    string &error) {
+    if (root.type != LogicalOperatorType::LOGICAL_TOP_N ||
+        root.children.size() != 1) {
+        return false;
+    }
+    shape.top_n = &root.Cast<LogicalTopN>();
+    if (shape.top_n->limit != 100 || shape.top_n->offset != 0 ||
+        shape.top_n->orders.size() != 2) {
+        return false;
+    }
+    const LogicalOperator *current = root.children[0].get();
+    if (current->type != LogicalOperatorType::LOGICAL_PROJECTION ||
+        current->children.size() != 1) {
+        return false;
+    }
+    shape.projection = &current->Cast<LogicalProjection>();
+    while (current->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           current->children.size() == 1) {
+        current = current->children[0].get();
+    }
+    if (current->type !=
+            LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
+        current->children.size() != 1) {
+        return false;
+    }
+    shape.aggregate = &current->Cast<LogicalAggregate>();
+    if (shape.aggregate->groups.size() != 1 ||
+        shape.aggregate->expressions.size() != 1 ||
+        !TryValidateCanonicalGroupingSet(*shape.aggregate, error)) {
+        return false;
+    }
+    auto &count_expression = *shape.aggregate->expressions[0];
+    if (count_expression.GetExpressionClass() !=
+            ExpressionClass::BOUND_AGGREGATE) {
+        error = "correlated extrema result aggregate is not bound";
+        return false;
+    }
+    auto &count = count_expression.Cast<BoundAggregateExpression>();
+    if (!StringUtil::CIEquals(count.function.name, "count_star") ||
+        count.IsDistinct() || count.filter || count.order_bys ||
+        !count.children.empty()) {
+        error = "correlated extrema result requires canonical COUNT_STAR";
+        return false;
+    }
+    shape.aggregate_input = current->children[0].get();
+    current = shape.aggregate_input;
+    while (current->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           current->children.size() == 1) {
+        current = current->children[0].get();
+    }
+    if ((current->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+         current->type != LogicalOperatorType::LOGICAL_DELIM_JOIN) ||
+        current->children.size() != 2) {
+        return false;
+    }
+    shape.anti_join = &current->Cast<LogicalComparisonJoin>();
+    if (shape.anti_join->join_type != JoinType::RIGHT_ANTI ||
+        shape.anti_join->predicate ||
+        shape.anti_join->conditions.size() != 2) {
+        return false;
+    }
+    const LogicalOperator *semi_source = current->children[1].get();
+    if ((semi_source->type !=
+             LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+         semi_source->type != LogicalOperatorType::LOGICAL_DELIM_JOIN) ||
+        semi_source->children.size() != 2) {
+        error = "correlated extrema anti branch requires a nested RIGHT_SEMI";
+        return false;
+    }
+    shape.semi_join = &semi_source->Cast<LogicalComparisonJoin>();
+    if (shape.semi_join->join_type != JoinType::RIGHT_SEMI ||
+        shape.semi_join->predicate ||
+        shape.semi_join->conditions.size() != 2 ||
+        !TryParseStageCorrelatedExtremaBranch(
+            shape.semi_join->children[0].get(), false,
+            shape.all_branch, error) ||
+        !TryParseStageCorrelatedExtremaBranch(
+            shape.anti_join->children[0].get(), true,
+            shape.late_branch, error)) {
+        return false;
+    }
+    if (!StageCorrelatedExtremaSamePhysicalColumn(
+            shape.all_branch, shape.all_branch.order_key,
+            shape.late_branch, shape.late_branch.order_key) ||
+        !StageCorrelatedExtremaSamePhysicalColumn(
+            shape.all_branch, shape.all_branch.supplier_key,
+            shape.late_branch, shape.late_branch.supplier_key)) {
+        error = "correlated extrema all/late branches use different key columns";
+        return false;
+    }
+
+    const LogicalOperator *outer_source =
+        shape.semi_join->children[1].get();
+    shape.outer_shape.aggregate_input = outer_source;
+    shape.outer_shape.join_source =
+        PeelStageCorrelatedMinUnary(outer_source);
+    if (!CollectStageMultiJoinTree(
+            outer_source, shape.outer_shape, shape.outer_shape.root,
+            error) ||
+        shape.outer_shape.leaves.size() < 2 ||
+        shape.outer_shape.leaves.size() > 8 ||
+        !ParseStageMultiJoinConditions(
+            *shape.outer_shape.root, shape.outer_shape, error)) {
+        return false;
+    }
+    StageMultiJoinRevenueRoles outer_filter_roles;
+    if (!ParseStageMultiJoinLeafFilters(
+            shape.outer_shape, outer_filter_roles, error)) {
+        return false;
+    }
+    shape.outer_filters = std::move(outer_filter_roles.leaf_filters);
+    optional_idx fact_leaf;
+    for (idx_t index = 0; index < shape.outer_shape.leaves.size(); ++index) {
+        if (StageSameBoundTable(
+                *shape.all_branch.shape.leaves[0].get,
+                *shape.outer_shape.leaves[index].get)) {
+            if (fact_leaf.IsValid()) {
+                error = "correlated extrema outer fact mapping is ambiguous";
+                return false;
+            }
+            fact_leaf = index;
+        }
+    }
+    if (!fact_leaf.IsValid() ||
+        !TryMapStageCorrelatedExtremaOuterColumn(
+            shape.all_branch, shape.all_branch.order_key,
+            shape.outer_shape, fact_leaf.GetIndex(),
+            shape.outer_order_key, error) ||
+        !TryMapStageCorrelatedExtremaOuterColumn(
+            shape.all_branch, shape.all_branch.supplier_key,
+            shape.outer_shape, fact_leaf.GetIndex(),
+            shape.outer_supplier_key, error) ||
+        !TryMapStageCorrelatedExtremaOuterColumn(
+            shape.late_branch, shape.late_branch.receipt_date,
+            shape.outer_shape, fact_leaf.GetIndex(),
+            shape.outer_receipt_date, error) ||
+        !TryMapStageCorrelatedExtremaOuterColumn(
+            shape.late_branch, shape.late_branch.commit_date,
+            shape.outer_shape, fact_leaf.GetIndex(),
+            shape.outer_commit_date, error)) {
+        return false;
+    }
+    StageMultiJoinColumn outer_residual_left;
+    StageMultiJoinColumn outer_residual_right;
+    if (!TryStageCorrelatedExtremaResidual(
+            shape.outer_shape.leaves[fact_leaf.GetIndex()].source,
+            shape.outer_shape, outer_residual_left,
+            outer_residual_right, error) ||
+        !(outer_residual_left == shape.outer_receipt_date) ||
+        !(outer_residual_right == shape.outer_commit_date)) {
+        error = "correlated extrema outer late predicate differs from its anti branch";
+        return false;
+    }
+
+    const auto *group_expression = ResolveStageSemiUnaryExpression(
+        *shape.aggregate->groups[0], *shape.aggregate_input,
+        *shape.anti_join, error);
+    group_expression = StripInternalGroupedKeyWrappers(group_expression);
+    if (!group_expression || group_expression->GetExpressionClass() !=
+                               ExpressionClass::BOUND_COLUMN_REF ||
+        !TryResolveStageMultiJoinColumn(
+            group_expression->Cast<BoundColumnRefExpression>(),
+            shape.outer_shape, shape.supplier_name, error) ||
+        NativeScanColumnType(
+            *shape.outer_shape.leaves[shape.supplier_name.leaf_index].get,
+            shape.supplier_name.scan_index).id() !=
+            LogicalTypeId::VARCHAR) {
+        error = "correlated extrema group must resolve to one VARCHAR base column";
+        return false;
+    }
+    if (shape.projection->expressions.size() != 2) {
+        error = "correlated extrema public projection requires group and count";
+        return false;
+    }
+    vector<idx_t> public_sources;
+    for (const auto &expression : shape.projection->expressions) {
+        idx_t source = 0;
+        if (!TryResolveStageAggregateOutput(
+                *expression, *shape.projection->children[0],
+                *shape.aggregate,
+                source, error)) {
+            return false;
+        }
+        public_sources.push_back(source);
+    }
+    if (public_sources != vector<idx_t> {0, 1}) {
+        error = "correlated extrema public output must be group then count";
+        return false;
+    }
+    vector<idx_t> order_sources;
+    for (const auto &order : shape.top_n->orders) {
+        idx_t source = 0;
+        if (!TryResolveStageAggregateOutput(
+                *order.expression, *shape.projection,
+                *shape.aggregate, source, error)) {
+            return false;
+        }
+        order_sources.push_back(source);
+    }
+    if (order_sources != vector<idx_t> {1, 0} ||
+        shape.top_n->orders[0].type != OrderType::DESCENDING ||
+        shape.top_n->orders[1].type != OrderType::ASCENDING) {
+        error = "correlated extrema Top100 must order count DESC then group ASC";
+        return false;
+    }
+    shape.count_descending = true;
+    shape.name_nulls_first =
+        shape.top_n->orders[1].null_order ==
+        OrderByNullType::NULLS_FIRST;
+    return true;
+}
+
+struct StageCorrelatedExtremaState {
+    NativeStateId group_state = NATIVE_STAGE_INVALID_ID;
+    NativeStateId aggregate_state = NATIVE_STAGE_INVALID_ID;
+};
+
+unique_ptr<NativePlan> BuildStageCorrelatedExtremaTopNPlan(
+    const StageCorrelatedExtremaTopNShape &shape, string &error) {
+    auto plan = make_uniq<NativePlan>();
+    plan->kind = NativePlanKind::STAGE_GRAPH;
+    plan->types = {LogicalType::VARCHAR, LogicalType::BIGINT};
+    plan->supports_gpu = true;
+    plan->supports_hybrid = true;
+    plan->stage_requires_batch_bool_selection = true;
+
+    vector<NativeTypedSlot> slots;
+    vector<NativeStageNode> nodes;
+    vector<NativeScanStageSpec> scans;
+    vector<NativeEvaluateStageSpec> evaluations;
+    vector<NativeHashBuildStageSpec> builds;
+    vector<NativeHashProbeStageSpec> probes;
+    vector<NativeGroupEncodeStageSpec> groups;
+    vector<NativeGroupUpdateStageSpec> updates;
+    vector<NativeGroupLookupStageSpec> lookups;
+    vector<NativeFinalOrderStageSpec> orders;
+    vector<NativeFinalProjectStageSpec> projects;
+    NativeSlotId next_slot = 0;
+    NativeStageId next_stage = 0;
+    NativeStateId next_state = 0;
+    StageCorrelatedMinBuildContext context {
+        *plan, slots, nodes, scans, evaluations, builds, probes,
+        64ULL * 1024ULL,
+        next_slot, next_stage, next_state};
+
+    const auto append_date_filter = [&] (
+        StageMultiJoinPipeline pipeline,
+        const StageMultiJoinColumn &receipt,
+        const StageMultiJoinColumn &commit) {
+        const auto receipt_slot = RequireStageMultiJoinSlot(pipeline, receipt);
+        const auto commit_slot = RequireStageMultiJoinSlot(pipeline, commit);
+        const auto predicate_slot = context.AddSlot(
+            NativeStageSlotType(NativeStageLogicalType::BOOLEAN,
+                                NativeStagePhysicalType::BOOL, true));
+        NativeStageEvaluateRuntimeSpec runtime;
+        runtime.stage_id = next_stage;
+        runtime.expression_input_slots = {receipt_slot, commit_slot};
+        AddStageExpressionColumn(runtime.expression_instructions, 0,
+                                 TQEX_EXPRESSION_SCALAR_DATE);
+        AddStageExpressionColumn(runtime.expression_instructions, 1,
+                                 TQEX_EXPRESSION_SCALAR_DATE);
+        AddStageExpressionOp(runtime.expression_instructions,
+                             TQEX_EXPRESSION_OPCODE_GREATER_THAN,
+                             TQEX_EXPRESSION_SCALAR_BOOL);
+        AddStageExpressionOutput(runtime, predicate_slot, 0,
+                                 TQEX_EXPRESSION_SCALAR_BOOL);
+        runtime.predicate_slot = predicate_slot;
+        runtime.intersect_selection = true;
+        const auto spec_index = evaluations.size();
+        evaluations.emplace_back(
+            vector<NativeSlotId> {receipt_slot, commit_slot},
+            vector<NativeSlotId> {predicate_slot}, predicate_slot, true,
+            NumericCast<uint32_t>(runtime.expression_instructions.size()));
+        const auto stage = next_stage++;
+        nodes.emplace_back(
+            stage, NativeStageKind::EVALUATE,
+            vector<NativeStageId> {pipeline.node},
+            vector<NativeStateId> {},
+            vector<NativeSlotId> {receipt_slot, commit_slot},
+            vector<NativeSlotId> {predicate_slot},
+            NumericCast<uint32_t>(spec_index));
+        plan->stage_evaluate_runtime_specs.push_back(std::move(runtime));
+        pipeline.node = stage;
+        return pipeline;
+    };
+
+    const auto build_extrema = [&] (
+        const StageCorrelatedExtremaBranch &branch) {
+        vector<StageMultiJoinColumn> needed;
+        StageMultiJoinAddUnique(needed, branch.order_key);
+        StageMultiJoinAddUnique(needed, branch.supplier_key);
+        if (branch.late_only) {
+            StageMultiJoinAddUnique(needed, branch.receipt_date);
+            StageMultiJoinAddUnique(needed, branch.commit_date);
+        }
+        auto pipeline = context.Build(
+            branch.shape, branch.filters, *branch.shape.root, needed);
+        if (branch.late_only) {
+            pipeline = append_date_filter(
+                std::move(pipeline), branch.receipt_date,
+                branch.commit_date);
+        }
+        const auto order_slot = RequireStageMultiJoinSlot(
+            pipeline, branch.order_key);
+        const auto supplier_slot = RequireStageMultiJoinSlot(
+            pipeline, branch.supplier_key);
+        StageCorrelatedExtremaState result;
+        result.group_state = next_state++;
+        result.aggregate_state = next_state++;
+        const auto group_id_slot = context.AddSlot(
+            NativeStageSlotType(NativeStageLogicalType::BIGINT,
+                                NativeStagePhysicalType::INT64, false));
+        const auto group_spec_index = groups.size();
+        groups.emplace_back(
+            result.group_state, vector<NativeSlotId> {order_slot},
+            group_id_slot, 2ULL * 1024ULL * 1024ULL);
+        const auto group_stage = next_stage++;
+        nodes.emplace_back(
+            group_stage, NativeStageKind::GROUP_ENCODE,
+            vector<NativeStageId> {pipeline.node},
+            vector<NativeStateId> {}, vector<NativeSlotId> {order_slot},
+            vector<NativeSlotId> {group_id_slot},
+            NumericCast<uint32_t>(group_spec_index));
+        const auto &supplier_type = NativeScanColumnType(
+            *branch.shape.leaves[branch.supplier_key.leaf_index].get,
+            branch.supplier_key.scan_index);
+        const auto min_slot = context.AddSlot(
+            StageMultiJoinSlotType(supplier_type, true));
+        const auto max_slot = context.AddSlot(
+            StageMultiJoinSlotType(supplier_type, true));
+        const auto update_spec_index = updates.size();
+        updates.emplace_back(
+            result.aggregate_state, result.group_state, group_id_slot,
+            vector<NativeStageAggregateSpec> {
+                NativeStageAggregateSpec(NativeStageAggregateKind::MIN,
+                                         supplier_slot, min_slot),
+                NativeStageAggregateSpec(NativeStageAggregateKind::MAX,
+                                         supplier_slot, max_slot)});
+        const auto update_stage = next_stage++;
+        nodes.emplace_back(
+            update_stage, NativeStageKind::GROUP_UPDATE,
+            vector<NativeStageId> {group_stage},
+            vector<NativeStateId> {result.group_state},
+            vector<NativeSlotId> {group_id_slot, supplier_slot},
+            vector<NativeSlotId> {min_slot, max_slot},
+            NumericCast<uint32_t>(update_spec_index));
+        return result;
+    };
+
+    const auto all_state = build_extrema(shape.all_branch);
+    const auto late_state = build_extrema(shape.late_branch);
+
+    vector<StageMultiJoinColumn> outer_needed {
+        shape.outer_order_key, shape.outer_supplier_key,
+        shape.outer_receipt_date, shape.outer_commit_date,
+        shape.supplier_name};
+    auto outer = context.Build(
+        shape.outer_shape, shape.outer_filters, *shape.outer_shape.root,
+        outer_needed);
+    outer = append_date_filter(
+        std::move(outer), shape.outer_receipt_date,
+        shape.outer_commit_date);
+    const auto order_slot = RequireStageMultiJoinSlot(
+        outer, shape.outer_order_key);
+    const auto supplier_slot = RequireStageMultiJoinSlot(
+        outer, shape.outer_supplier_key);
+    const auto name_slot = RequireStageMultiJoinSlot(
+        outer, shape.supplier_name);
+
+    const auto add_lookup = [&] (
+        StageMultiJoinPipeline pipeline,
+        const StageCorrelatedExtremaState &state,
+        NativeSlotId &min_slot, NativeSlotId &max_slot) {
+        const auto group_id_slot = context.AddSlot(
+            NativeStageSlotType(NativeStageLogicalType::BIGINT,
+                                NativeStagePhysicalType::INT64, true));
+        const auto &supplier_type = NativeScanColumnType(
+            *shape.outer_shape
+                 .leaves[shape.outer_supplier_key.leaf_index]
+                 .get,
+            shape.outer_supplier_key.scan_index);
+        min_slot = context.AddSlot(
+            StageMultiJoinSlotType(supplier_type, true));
+        max_slot = context.AddSlot(
+            StageMultiJoinSlotType(supplier_type, true));
+        const auto lookup_index = lookups.size();
+        lookups.emplace_back(
+            state.group_state, state.aggregate_state, order_slot,
+            group_id_slot, vector<uint32_t> {0, 1},
+            vector<NativeSlotId> {min_slot, max_slot});
+        const auto stage = next_stage++;
+        nodes.emplace_back(
+            stage, NativeStageKind::GROUP_LOOKUP,
+            vector<NativeStageId> {pipeline.node},
+            vector<NativeStateId> {state.group_state,
+                                   state.aggregate_state},
+            vector<NativeSlotId> {order_slot},
+            vector<NativeSlotId> {group_id_slot, min_slot, max_slot},
+            NumericCast<uint32_t>(lookup_index));
+        pipeline.node = stage;
+        return pipeline;
+    };
+    NativeSlotId all_min = NATIVE_STAGE_INVALID_ID;
+    NativeSlotId all_max = NATIVE_STAGE_INVALID_ID;
+    NativeSlotId late_min = NATIVE_STAGE_INVALID_ID;
+    NativeSlotId late_max = NATIVE_STAGE_INVALID_ID;
+    outer = add_lookup(std::move(outer), all_state, all_min, all_max);
+    outer = add_lookup(std::move(outer), late_state, late_min, late_max);
+
+    const auto eligibility_slot = context.AddSlot(
+        NativeStageSlotType(NativeStageLogicalType::BOOLEAN,
+                            NativeStagePhysicalType::BOOL, true));
+    NativeStageEvaluateRuntimeSpec eligibility;
+    eligibility.stage_id = next_stage;
+    eligibility.expression_input_slots = {
+        supplier_slot, all_min, all_max, late_min, late_max};
+    auto &instructions = eligibility.expression_instructions;
+    AddStageExpressionColumn(instructions, 1,
+                             TQEX_EXPRESSION_SCALAR_INT64);
+    AddStageExpressionColumn(instructions, 0,
+                             TQEX_EXPRESSION_SCALAR_INT64);
+    AddStageExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_NOT_EQUAL,
+                         TQEX_EXPRESSION_SCALAR_BOOL);
+    AddStageExpressionColumn(instructions, 2,
+                             TQEX_EXPRESSION_SCALAR_INT64);
+    AddStageExpressionColumn(instructions, 0,
+                             TQEX_EXPRESSION_SCALAR_INT64);
+    AddStageExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_NOT_EQUAL,
+                         TQEX_EXPRESSION_SCALAR_BOOL);
+    AddStageExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_OR,
+                         TQEX_EXPRESSION_SCALAR_BOOL);
+    AddStageExpressionColumn(instructions, 3,
+                             TQEX_EXPRESSION_SCALAR_INT64);
+    AddStageExpressionColumn(instructions, 0,
+                             TQEX_EXPRESSION_SCALAR_INT64);
+    AddStageExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_EQUAL,
+                         TQEX_EXPRESSION_SCALAR_BOOL);
+    AddStageExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_AND,
+                         TQEX_EXPRESSION_SCALAR_BOOL);
+    AddStageExpressionColumn(instructions, 4,
+                             TQEX_EXPRESSION_SCALAR_INT64);
+    AddStageExpressionColumn(instructions, 0,
+                             TQEX_EXPRESSION_SCALAR_INT64);
+    AddStageExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_EQUAL,
+                         TQEX_EXPRESSION_SCALAR_BOOL);
+    AddStageExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_AND,
+                         TQEX_EXPRESSION_SCALAR_BOOL);
+    AddStageExpressionOutput(eligibility, eligibility_slot, 0,
+                             TQEX_EXPRESSION_SCALAR_BOOL);
+    eligibility.predicate_slot = eligibility_slot;
+    eligibility.intersect_selection = true;
+    const auto eligibility_index = evaluations.size();
+    evaluations.emplace_back(
+        eligibility.expression_input_slots,
+        vector<NativeSlotId> {eligibility_slot}, eligibility_slot, true,
+        NumericCast<uint32_t>(instructions.size()));
+    const auto eligibility_stage = next_stage++;
+    nodes.emplace_back(
+        eligibility_stage, NativeStageKind::EVALUATE,
+        vector<NativeStageId> {outer.node}, vector<NativeStateId> {},
+        eligibility.expression_input_slots,
+        vector<NativeSlotId> {eligibility_slot},
+        NumericCast<uint32_t>(eligibility_index));
+    plan->stage_evaluate_runtime_specs.push_back(std::move(eligibility));
+
+    const auto output_group_state = next_state++;
+    const auto output_aggregate_state = next_state++;
+    const auto output_group_id = context.AddSlot(
+        NativeStageSlotType(NativeStageLogicalType::BIGINT,
+                            NativeStagePhysicalType::INT64, false));
+    const auto output_group_index = groups.size();
+    groups.emplace_back(
+        output_group_state, vector<NativeSlotId> {name_slot},
+        output_group_id, 256ULL * 1024ULL);
+    const auto output_group_stage = next_stage++;
+    nodes.emplace_back(
+        output_group_stage, NativeStageKind::GROUP_ENCODE,
+        vector<NativeStageId> {eligibility_stage},
+        vector<NativeStateId> {}, vector<NativeSlotId> {name_slot},
+        vector<NativeSlotId> {output_group_id},
+        NumericCast<uint32_t>(output_group_index));
+    const auto count_slot = context.AddSlot(
+        NativeStageSlotType(NativeStageLogicalType::BIGINT,
+                            NativeStagePhysicalType::INT64, false));
+    const auto output_update_index = updates.size();
+    updates.emplace_back(
+        output_aggregate_state, output_group_state, output_group_id,
+        vector<NativeStageAggregateSpec> {NativeStageAggregateSpec(
+            NativeStageAggregateKind::COUNT_STAR,
+            NATIVE_STAGE_INVALID_ID, count_slot)});
+    const auto output_update_stage = next_stage++;
+    nodes.emplace_back(
+        output_update_stage, NativeStageKind::GROUP_UPDATE,
+        vector<NativeStageId> {output_group_stage},
+        vector<NativeStateId> {output_group_state},
+        vector<NativeSlotId> {output_group_id},
+        vector<NativeSlotId> {count_slot},
+        NumericCast<uint32_t>(output_update_index));
+    const auto selected_slot = context.AddSlot(
+        NativeStageSlotType(NativeStageLogicalType::BIGINT,
+                            NativeStagePhysicalType::INT64, false));
+    orders.emplace_back(
+        vector<NativeStageOrderKeySpec> {
+            NativeStageOrderKeySpec(count_slot, true, false),
+            NativeStageOrderKeySpec(name_slot, false,
+                                    shape.name_nulls_first)},
+        selected_slot, 100, 0, true);
+    const auto order_stage = next_stage++;
+    nodes.emplace_back(
+        order_stage, NativeStageKind::FINAL_ORDER,
+        vector<NativeStageId> {output_update_stage},
+        vector<NativeStateId> {output_group_state,
+                               output_aggregate_state},
+        vector<NativeSlotId> {count_slot, name_slot},
+        vector<NativeSlotId> {selected_slot}, 0);
+    const auto public_name = context.AddSlot(
+        StageMultiJoinSlotType(LogicalType::VARCHAR, true));
+    const auto public_count = context.AddSlot(
+        StageMultiJoinSlotType(LogicalType::BIGINT, false));
+    projects.emplace_back(
+        selected_slot, vector<NativeSlotId> {name_slot, count_slot},
+        vector<NativeSlotId> {public_name, public_count});
+    const auto project_stage = next_stage++;
+    nodes.emplace_back(
+        project_stage, NativeStageKind::FINAL_PROJECT,
+        vector<NativeStageId> {order_stage}, vector<NativeStateId> {},
+        vector<NativeSlotId> {selected_slot, name_slot, count_slot},
+        vector<NativeSlotId> {public_name, public_count}, 0);
+
+    NativeStageGraphBudget budget(
+        64, 256, 32, 2ULL * 1024ULL * 1024ULL,
+        64ULL * 1024ULL * 1024ULL,
+        10ULL * 1024ULL * 1024ULL,
+        10ULL * 1024ULL * 1024ULL, 100,
+        6ULL * 1024ULL * 1024ULL * 1024ULL);
+    auto graph = make_uniq<NativeStageGraph>(
+        std::move(slots), std::move(nodes), std::move(scans),
+        std::move(evaluations), std::move(builds), std::move(probes),
+        std::move(groups), std::move(updates), std::move(lookups),
+        vector<NativeGlobalAggregateStageSpec> {}, std::move(orders),
+        std::move(projects), project_stage, std::move(budget));
+    const auto validation = ValidateNativeStageGraph(*graph);
+    if (!validation.valid) {
+        error = "correlated extrema Top100 stage graph validation failed";
+        if (validation.stage_id != NATIVE_STAGE_INVALID_ID) {
+            error += " at stage " +
+                     std::to_string(validation.stage_id);
+        }
+        error += ": " + validation.error;
+        return nullptr;
+    }
+    plan->stage_graph = std::move(graph);
+    return plan;
+}
+
+bool IsStageCorrelatedExtremaTopNCandidate(const LogicalOperator &root) {
+    StageCorrelatedExtremaTopNShape shape;
+    string error;
+    return TryParseStageCorrelatedExtremaTopN(root, shape, error);
+}
+
+bool LooksLikeStageCorrelatedExtremaTopN(const LogicalOperator &root) {
+    return root.type == LogicalOperatorType::LOGICAL_TOP_N &&
+           root.children.size() == 1 &&
+           root.Cast<LogicalTopN>().orders.size() == 2;
+}
+
+NativePlanCandidate LowerStageCorrelatedExtremaTopN(
+    const LogicalOperator &root) {
+    StageCorrelatedExtremaTopNShape shape;
+    string error;
+    if (!TryParseStageCorrelatedExtremaTopN(root, shape, error)) {
+        return UnsupportedExpression(
+            root, error.empty()
+                      ? "correlated extrema Top100 shape is unsupported"
+                      : error,
+            "TOP_N/COUNT/RIGHT_ANTI/RIGHT_SEMI/correlated_extrema");
+    }
+    auto plan = BuildStageCorrelatedExtremaTopNPlan(shape, error);
+    if (!plan) {
+        return UnsupportedExpression(
+            root, error,
+            "TOP_N/COUNT/RIGHT_ANTI/RIGHT_SEMI/correlated_extrema/stage_graph");
+    }
+    NativePlanCandidate result;
+    result.plan = std::move(plan);
+    result.decision = TqexSupportDecision(
+        true, TqexSupportCode::SUPPORTED,
+        "complete correlated MIN/MAX extrema lookups and mixed COUNT/VARCHAR Top100 lowered to a validated native stage graph",
+        "TOP_N/COUNT/RIGHT_ANTI/RIGHT_SEMI/GROUP_LOOKUP/FINAL_ORDER");
+    return result;
+}
+
+struct StageMarkDistinctTopNShape {
+    const LogicalOrder *order = nullptr;
+    const LogicalAggregate *aggregate = nullptr;
+    const LogicalGet *fact = nullptr;
+    const LogicalGet *dimension = nullptr;
+    const LogicalGet *excluded = nullptr;
+    idx_t fact_part_key = 0;
+    idx_t fact_supplier_key = 0;
+    idx_t dimension_part_key = 0;
+    idx_t dimension_brand = 0;
+    idx_t dimension_type = 0;
+    idx_t dimension_size = 0;
+    idx_t excluded_supplier_key = 0;
+    vector<Value> size_values;
+    vector<NativeStringFilterSpec> dimension_string_filters;
+    vector<NativeStringFilterSpec> excluded_string_filters;
+    bool count_nulls_first = false;
+    vector<bool> group_nulls_first;
+};
+
+const LogicalGet *StageMarkUnaryGet(const LogicalOperator *source) {
+    source = PeelStageCorrelatedMinUnary(source);
+    return source && source->type == LogicalOperatorType::LOGICAL_GET
+               ? &source->Cast<LogicalGet>()
+               : nullptr;
+}
+
+bool TryStageMarkDirectColumn(const Expression &expression,
+                              const LogicalGet &get, idx_t &scan_index) {
+    const auto *current = StripInternalGroupedKeyWrappers(&expression);
+    while (current && current->GetExpressionClass() ==
+                          ExpressionClass::BOUND_CAST) {
+        current = StripInternalGroupedKeyWrappers(
+            current->Cast<BoundCastExpression>().child.get());
+    }
+    if (!current || current->GetExpressionClass() !=
+                        ExpressionClass::BOUND_COLUMN_REF) {
+        return false;
+    }
+    string ignored;
+    return TryResolveGroupedScanBinding(
+        get, current->Cast<BoundColumnRefExpression>(), get, scan_index,
+        ignored);
+}
+
+bool StageMarkColumnNotNull(const LogicalGet &get, idx_t scan_index) {
+    if (!get.bind_data || scan_index >= get.GetColumnIds().size()) {
+        return false;
+    }
+    const auto &column_id = get.GetColumnIds()[scan_index];
+    if (column_id.IsVirtualColumn()) {
+        return false;
+    }
+    const auto &table = get.bind_data->Cast<TableScanBindData>().table;
+    const auto logical = column_id.ToLogical();
+    for (const auto &constraint : table.GetConstraints()) {
+        if (constraint->type == ConstraintType::NOT_NULL &&
+            constraint->Cast<NotNullConstraint>().index == logical) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool StageMarkDirectMarkerFilter(const LogicalFilter &filter,
+                                 const LogicalComparisonJoin &join,
+                                 bool negated) {
+    if (filter.expressions.size() != 1) {
+        return false;
+    }
+    const Expression *expression = filter.expressions[0].get();
+    if (negated) {
+        if (expression->GetExpressionClass() !=
+                ExpressionClass::BOUND_OPERATOR) {
+            return false;
+        }
+        auto &op = expression->Cast<BoundOperatorExpression>();
+        if (op.GetExpressionType() != ExpressionType::OPERATOR_NOT ||
+            op.children.size() != 1) {
+            return false;
+        }
+        expression = op.children[0].get();
+    }
+    return expression->GetExpressionClass() ==
+               ExpressionClass::BOUND_COLUMN_REF &&
+           expression->Cast<BoundColumnRefExpression>().depth == 0 &&
+           expression->Cast<BoundColumnRefExpression>().binding ==
+               ColumnBinding(join.mark_index, 0);
+}
+
+bool CollectStageMarkStringFilters(
+    const LogicalGet &get, vector<NativeStringFilterSpec> &filters,
+    string &error) {
+    NativePlan lowered;
+    for (const auto &entry : get.table_filters.filters) {
+        auto scan_index = FindScanColumn(get, entry.first);
+        if (!scan_index.IsValid()) {
+            error = "MARK lowering filter column is unavailable";
+            return false;
+        }
+        if (entry.second->filter_type == TableFilterType::OPTIONAL_FILTER) {
+            continue;
+        }
+        if (NativeScanColumnType(get, scan_index.GetIndex()).id() !=
+                LogicalTypeId::VARCHAR ||
+            !AppendNativeStringFilter(
+                *entry.second, scan_index.GetIndex(), lowered, error)) {
+            return false;
+        }
+    }
+    filters = std::move(lowered.string_filters);
+    return true;
+}
+
+bool TryParseStageMarkDistinctTopN(
+    const LogicalOperator &root, StageMarkDistinctTopNShape &shape,
+    string &error) {
+    const LogicalOperator *current = &root;
+    if (current->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+        current->children.size() == 1) {
+        current = current->children[0].get();
+    }
+    if (current->type != LogicalOperatorType::LOGICAL_ORDER_BY ||
+        current->children.size() != 1) {
+        return false;
+    }
+    shape.order = &current->Cast<LogicalOrder>();
+    const LogicalOperator *order_source = current->children[0].get();
+    current = order_source;
+    while (current->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           current->children.size() == 1) {
+        current = current->children[0].get();
+    }
+    if (current->type !=
+            LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
+        current->children.size() != 1) {
+        return false;
+    }
+    shape.aggregate = &current->Cast<LogicalAggregate>();
+    if (shape.aggregate->groups.size() != 3 ||
+        shape.aggregate->expressions.size() != 1 ||
+        !TryValidateCanonicalGroupingSet(*shape.aggregate, error)) {
+        return false;
+    }
+    auto &aggregate_expression = *shape.aggregate->expressions[0];
+    if (aggregate_expression.GetExpressionClass() !=
+            ExpressionClass::BOUND_AGGREGATE) {
+        return false;
+    }
+    auto &count = aggregate_expression.Cast<BoundAggregateExpression>();
+    if (!StringUtil::CIEquals(count.function.name, "count") ||
+        !count.IsDistinct() || count.filter || count.order_bys ||
+        count.children.size() != 1) {
+        error = "MARK grouped aggregate requires COUNT(DISTINCT direct integral column)";
+        return false;
+    }
+    const LogicalOperator *aggregate_input = current->children[0].get();
+    current = aggregate_input;
+    while (current->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           current->children.size() == 1) {
+        current = current->children[0].get();
+    }
+    if (current->type != LogicalOperatorType::LOGICAL_FILTER ||
+        current->children.size() != 1 ||
+        current->children[0]->type !=
+            LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+        return false;
+    }
+    auto &excluded_filter = current->Cast<LogicalFilter>();
+    auto &excluded_join =
+        current->children[0]->Cast<LogicalComparisonJoin>();
+    if (excluded_join.join_type != JoinType::MARK ||
+        excluded_join.children.size() != 2 ||
+        excluded_join.conditions.size() != 1 ||
+        excluded_join.conditions[0].comparison !=
+            ExpressionType::COMPARE_EQUAL ||
+        !StageMarkDirectMarkerFilter(excluded_filter, excluded_join, true)) {
+        error = "MARK grouped aggregate requires one direct NOT marker exclusion";
+        return false;
+    }
+    const LogicalOperator *joined_source = excluded_join.children[0].get();
+    if (joined_source->type !=
+            LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+        joined_source->children.size() != 2) {
+        return false;
+    }
+    auto &join = joined_source->Cast<LogicalComparisonJoin>();
+    if (join.join_type != JoinType::INNER || join.predicate ||
+        join.conditions.size() != 1 ||
+        join.conditions[0].comparison != ExpressionType::COMPARE_EQUAL) {
+        error = "MARK grouped aggregate requires one direct INNER equality";
+        return false;
+    }
+    shape.fact = StageMarkUnaryGet(join.children[0].get());
+    const LogicalOperator *dimension_source = join.children[1].get();
+    if (!shape.fact || dimension_source->type !=
+                           LogicalOperatorType::LOGICAL_FILTER ||
+        dimension_source->children.size() != 1 ||
+        dimension_source->children[0]->type !=
+            LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+        return false;
+    }
+    auto &in_filter = dimension_source->Cast<LogicalFilter>();
+    auto &in_join =
+        dimension_source->children[0]->Cast<LogicalComparisonJoin>();
+    if (in_join.join_type != JoinType::MARK ||
+        in_join.children.size() != 2 || in_join.conditions.size() != 1 ||
+        in_join.conditions[0].comparison != ExpressionType::COMPARE_EQUAL ||
+        in_join.children[1]->type !=
+            LogicalOperatorType::LOGICAL_CHUNK_GET ||
+        !StageMarkDirectMarkerFilter(in_filter, in_join, false)) {
+        error = "MARK grouped aggregate requires a direct IN marker over CHUNK_GET constants";
+        return false;
+    }
+    shape.dimension = StageMarkUnaryGet(in_join.children[0].get());
+    shape.excluded = StageMarkUnaryGet(excluded_join.children[1].get());
+    if (!shape.dimension || !shape.excluded) {
+        return false;
+    }
+    auto &chunk = in_join.children[1]->Cast<LogicalColumnDataGet>();
+    if (!chunk.collection || chunk.chunk_types.size() != 1 ||
+        !chunk.chunk_types[0].IsIntegral() ||
+        chunk.collection->ColumnCount() != 1 ||
+        chunk.collection->Count() == 0) {
+        error = "MARK IN constants collection is malformed";
+        return false;
+    }
+    auto rows = chunk.collection->GetRows();
+    for (idx_t row = 0; row < rows.size(); ++row) {
+        auto value = rows.GetValue(0, row);
+        if (value.IsNull()) {
+            error = "MARK IN constants must be non-null";
+            return false;
+        }
+        shape.size_values.push_back(std::move(value));
+    }
+    const auto resolve_join = [&](const JoinCondition &condition,
+                                  const LogicalGet &left,
+                                  const LogicalGet &right,
+                                  idx_t &left_index, idx_t &right_index) {
+        return TryStageMarkDirectColumn(*condition.left, left, left_index) &&
+               TryStageMarkDirectColumn(*condition.right, right,
+                                        right_index) ||
+               TryStageMarkDirectColumn(*condition.right, left, left_index) &&
+               TryStageMarkDirectColumn(*condition.left, right,
+                                        right_index);
+    };
+    const auto resolve_branch = [&](const Expression &expression,
+                                    const LogicalOperator &source,
+                                    const LogicalGet &get,
+                                    idx_t &scan_index) {
+        if (TryStageMarkDirectColumn(expression, get, scan_index)) {
+            return true;
+        }
+        string ignored;
+        const auto *resolved = ResolveStageSemiUnaryExpression(
+            expression, source, get, ignored);
+        return resolved &&
+               TryStageMarkDirectColumn(*resolved, get, scan_index);
+    };
+    if (!resolve_join(join.conditions[0], *shape.fact, *shape.dimension,
+                      shape.fact_part_key, shape.dimension_part_key)) {
+        error = "MARK join keys do not resolve to direct base columns";
+        return false;
+    }
+    auto &excluded_condition = excluded_join.conditions[0];
+    const bool excluded_normal =
+        TryStageMarkDirectColumn(*excluded_condition.left, *shape.fact,
+                                 shape.fact_supplier_key) &&
+        resolve_branch(*excluded_condition.right,
+                       *excluded_join.children[1], *shape.excluded,
+                       shape.excluded_supplier_key);
+    const bool excluded_reversed =
+        TryStageMarkDirectColumn(*excluded_condition.right, *shape.fact,
+                                 shape.fact_supplier_key) &&
+        resolve_branch(*excluded_condition.left,
+                       *excluded_join.children[1], *shape.excluded,
+                       shape.excluded_supplier_key);
+    if (excluded_normal == excluded_reversed) {
+        error = "MARK exclusion keys do not resolve uniquely to base columns";
+        return false;
+    }
+    const Expression *in_base = in_join.conditions[0].left.get();
+    if (!TryStageMarkDirectColumn(
+            *in_base, *shape.dimension, shape.dimension_size)) {
+        in_base = in_join.conditions[0].right.get();
+    }
+    if (!TryStageMarkDirectColumn(
+            *in_base, *shape.dimension, shape.dimension_size) ||
+        NativeScanColumnType(*shape.dimension, shape.dimension_size) !=
+            chunk.chunk_types[0]) {
+        error = "MARK IN base column differs from its constants";
+        return false;
+    }
+    if (!StageMarkColumnNotNull(*shape.fact, shape.fact_supplier_key) ||
+        !StageMarkColumnNotNull(*shape.excluded,
+                                shape.excluded_supplier_key)) {
+        error = "NOT MARK to ANTI requires NOT NULL keys on both sides";
+        return false;
+    }
+    for (idx_t group = 0; group < 3; ++group) {
+        idx_t scan_index = 0;
+        const auto *resolved_group = ResolveStageSemiUnaryExpression(
+            *shape.aggregate->groups[group], *aggregate_input,
+            excluded_filter, error);
+        if (!resolved_group ||
+            !TryStageMarkDirectColumn(*resolved_group,
+                                      *shape.dimension, scan_index)) {
+            error = "MARK grouped key is not a direct dimension column";
+            return false;
+        }
+        if (group == 0) shape.dimension_brand = scan_index;
+        if (group == 1) shape.dimension_type = scan_index;
+        if (group == 2) shape.dimension_size = scan_index;
+    }
+    const auto *resolved_count = ResolveStageSemiUnaryExpression(
+        *count.children[0], *aggregate_input, excluded_filter, error);
+    if (!resolved_count ||
+        !TryStageMarkDirectColumn(*resolved_count, *shape.fact,
+                                  shape.fact_supplier_key) ||
+        !CollectStageMarkStringFilters(
+            *shape.dimension, shape.dimension_string_filters, error) ||
+        !CollectStageMarkStringFilters(
+            *shape.excluded, shape.excluded_string_filters, error) ||
+        shape.dimension_string_filters.size() != 2 ||
+        shape.excluded_string_filters.size() != 1) {
+        if (error.empty()) {
+            error = "MARK grouped string predicate shape is unsupported";
+        }
+        return false;
+    }
+    vector<idx_t> order_sources;
+    if (shape.order->orders.size() != 4) {
+        error = "MARK grouped output requires four ORDER BY keys";
+        return false;
+    }
+    for (const auto &order : shape.order->orders) {
+        idx_t source = 0;
+        if (!TryResolveStageAggregateOutput(
+                *order.expression, *order_source, *shape.aggregate,
+                source, error)) {
+            return false;
+        }
+        order_sources.push_back(source);
+    }
+    if (order_sources != vector<idx_t> {3, 0, 1, 2} ||
+        shape.order->orders[0].type != OrderType::DESCENDING) {
+        error = "MARK grouped output order must be count DESC then three group keys ASC";
+        return false;
+    }
+    shape.count_nulls_first =
+        shape.order->orders[0].null_order == OrderByNullType::NULLS_FIRST;
+    for (idx_t index = 1; index < 4; ++index) {
+        if (shape.order->orders[index].type != OrderType::ASCENDING) {
+            return false;
+        }
+        shape.group_nulls_first.push_back(
+            shape.order->orders[index].null_order ==
+            OrderByNullType::NULLS_FIRST);
+    }
+    return true;
+}
+
+unique_ptr<NativePlan> BuildStageMarkDistinctTopNPlan(
+    const StageMarkDistinctTopNShape &shape, string &error) {
+    auto plan = make_uniq<NativePlan>();
+    plan->kind = NativePlanKind::STAGE_GRAPH;
+    plan->types = {
+        NativeScanColumnType(*shape.dimension, shape.dimension_brand),
+        NativeScanColumnType(*shape.dimension, shape.dimension_type),
+        NativeScanColumnType(*shape.dimension, shape.dimension_size),
+        LogicalType::BIGINT};
+    plan->supports_gpu = true;
+    plan->supports_hybrid = true;
+    plan->stage_requires_batch_bool_selection = true;
+
+    vector<NativeTypedSlot> slots;
+    vector<NativeStageNode> nodes;
+    vector<NativeScanStageSpec> scans;
+    vector<NativeEvaluateStageSpec> evaluations;
+    vector<NativeHashBuildStageSpec> builds;
+    vector<NativeHashProbeStageSpec> probes;
+    vector<NativeGroupEncodeStageSpec> groups;
+    vector<NativeGroupUpdateStageSpec> updates;
+    vector<NativeFinalOrderStageSpec> orders;
+    vector<NativeFinalProjectStageSpec> projects;
+    NativeSlotId next_slot = 0;
+    NativeStageId next_stage = 0;
+    NativeStateId next_state = 0;
+    const auto add_slot = [&](const LogicalType &type, bool nullable) {
+        const auto slot = next_slot++;
+        slots.emplace_back(slot, StageMultiJoinSlotType(type, nullable));
+        return slot;
+    };
+    struct ScanPipeline {
+        NativeStageId node = NATIVE_STAGE_INVALID_ID;
+        vector<idx_t> sources;
+        vector<NativeSlotId> slots;
+        NativeSlotId Require(idx_t source) const {
+            for (idx_t index = 0; index < sources.size(); ++index) {
+                if (sources[index] == source) return slots[index];
+            }
+            throw InternalException("MARK scan pipeline omits a required column");
+        }
+    };
+    const auto unique_sources = [](vector<idx_t> values) {
+        vector<idx_t> result;
+        for (auto value : values) {
+            if (std::find(result.begin(), result.end(), value) == result.end()) {
+                result.push_back(value);
+            }
+        }
+        return result;
+    };
+    const auto add_scan = [&](const LogicalGet &get,
+                              vector<idx_t> sources) {
+        ScanPipeline pipeline;
+        pipeline.sources = unique_sources(std::move(sources));
+        for (auto source : pipeline.sources) {
+            pipeline.slots.push_back(add_slot(
+                NativeScanColumnType(get, source), true));
+        }
+        const auto spec_index = scans.size();
+        scans.emplace_back(NumericCast<uint32_t>(spec_index), pipeline.slots,
+                           64ULL * 1024ULL,
+                           64ULL * 1024ULL * 1024ULL);
+        pipeline.node = next_stage++;
+        nodes.emplace_back(
+            pipeline.node, NativeStageKind::SCAN,
+            vector<NativeStageId> {}, vector<NativeStateId> {},
+            vector<NativeSlotId> {}, pipeline.slots,
+            NumericCast<uint32_t>(spec_index));
+        NativeStageScanRuntimeSpec runtime;
+        runtime.stage_id = pipeline.node;
+        runtime.scan = CopyStageGroupedScan(get);
+        runtime.output_slots = pipeline.slots;
+        runtime.output_sources = pipeline.sources;
+        plan->stage_scan_runtime_specs.push_back(std::move(runtime));
+        return pipeline;
+    };
+    const auto add_string_evaluate = [&] (
+        ScanPipeline pipeline,
+        const vector<NativeStringFilterSpec> &string_filters,
+        const vector<Value> *in_values, idx_t in_source) {
+        NativeStageEvaluateRuntimeSpec runtime;
+        runtime.stage_id = next_stage;
+        vector<NativeSlotId> inputs;
+        vector<NativeSlotId> outputs;
+        for (const auto &filter : string_filters) {
+            NativeStageStringBoolRuntimeSpec string_bool;
+            string_bool.input_slot = pipeline.Require(filter.input_index);
+            string_bool.output_slot = next_slot++;
+            slots.emplace_back(
+                string_bool.output_slot,
+                NativeStageSlotType(NativeStageLogicalType::BOOLEAN,
+                                    NativeStagePhysicalType::BOOL, true));
+            string_bool.predicate = filter;
+            string_bool.predicate.input_index = string_bool.input_slot;
+            runtime.string_bools.push_back(string_bool);
+            inputs.push_back(string_bool.input_slot);
+            outputs.push_back(string_bool.output_slot);
+        }
+        if (in_values) {
+            int32_t scalar_type = 0;
+            const auto &type = NativeScanColumnType(*shape.dimension,
+                                                    in_source);
+            if (!TryMapFilterScalarType(type, scalar_type)) {
+                throw InvalidInputException(
+                    "MARK IN filter type is not native integral");
+            }
+            NativeFilterClauseSpec clause;
+            clause.kind = TQEX_FILTER_CLAUSE_IN;
+            clause.column_index = 0;
+            clause.scalar_type = scalar_type;
+            clause.in_values = *in_values;
+            runtime.filter_clauses.push_back(std::move(clause));
+            runtime.filter_input_slots.push_back(pipeline.Require(in_source));
+            runtime.filter_input_scalar_types.push_back(
+                FilterBatchScalarType(scalar_type));
+            runtime.filter_root_index = 0;
+            inputs.push_back(pipeline.Require(in_source));
+        }
+        if (runtime.string_bools.empty()) {
+            throw InvalidInputException(
+                "MARK string evaluate requires at least one predicate");
+        }
+        if (runtime.string_bools.size() == 1) {
+            runtime.predicate_slot = runtime.string_bools[0].output_slot;
+        } else {
+            for (idx_t index = 0; index < runtime.string_bools.size(); ++index) {
+                runtime.expression_input_slots.push_back(
+                    runtime.string_bools[index].output_slot);
+                AddStageExpressionColumn(runtime.expression_instructions,
+                                         NumericCast<int32_t>(index),
+                                         TQEX_EXPRESSION_SCALAR_BOOL);
+                if (index > 0) {
+                    AddStageExpressionOp(runtime.expression_instructions,
+                                         TQEX_EXPRESSION_OPCODE_AND,
+                                         TQEX_EXPRESSION_SCALAR_BOOL);
+                }
+            }
+            runtime.predicate_slot = next_slot++;
+            slots.emplace_back(
+                runtime.predicate_slot,
+                NativeStageSlotType(NativeStageLogicalType::BOOLEAN,
+                                    NativeStagePhysicalType::BOOL, true));
+            AddStageExpressionOutput(runtime, runtime.predicate_slot, 0,
+                                     TQEX_EXPRESSION_SCALAR_BOOL);
+            outputs.push_back(runtime.predicate_slot);
+        }
+        runtime.intersect_selection = true;
+        inputs = [&] {
+            vector<NativeSlotId> unique;
+            for (auto input : inputs) {
+                if (std::find(unique.begin(), unique.end(), input) == unique.end())
+                    unique.push_back(input);
+            }
+            return unique;
+        }();
+        const auto spec_index = evaluations.size();
+        evaluations.emplace_back(
+            inputs, outputs, runtime.predicate_slot, true,
+            NumericCast<uint32_t>(runtime.filter_clauses.size() +
+                                  runtime.string_bools.size() +
+                                  runtime.expression_instructions.size()));
+        const auto stage = next_stage++;
+        nodes.emplace_back(
+            stage, NativeStageKind::EVALUATE,
+            vector<NativeStageId> {pipeline.node},
+            vector<NativeStateId> {}, inputs, outputs,
+            NumericCast<uint32_t>(spec_index));
+        plan->stage_evaluate_runtime_specs.push_back(std::move(runtime));
+        pipeline.node = stage;
+        return pipeline;
+    };
+
+    vector<idx_t> excluded_sources {shape.excluded_supplier_key};
+    for (const auto &filter : shape.excluded_string_filters)
+        excluded_sources.push_back(filter.input_index);
+    auto excluded = add_scan(*shape.excluded, excluded_sources);
+    excluded = add_string_evaluate(
+        std::move(excluded), shape.excluded_string_filters, nullptr, 0);
+    const auto anti_state = next_state++;
+    builds.emplace_back(
+        anti_state, NativeStageJoinKind::ANTI, true,
+        vector<NativeSlotId> {excluded.Require(shape.excluded_supplier_key)},
+        vector<NativeSlotId> {}, 1024, 10ULL * 1024ULL * 1024ULL);
+    const auto anti_build_stage = next_stage++;
+    nodes.emplace_back(
+        anti_build_stage, NativeStageKind::HASH_BUILD,
+        vector<NativeStageId> {excluded.node}, vector<NativeStateId> {},
+        vector<NativeSlotId> {excluded.Require(shape.excluded_supplier_key)},
+        vector<NativeSlotId> {}, 0);
+
+    vector<idx_t> dimension_sources {
+        shape.dimension_part_key, shape.dimension_brand,
+        shape.dimension_type, shape.dimension_size};
+    for (const auto &filter : shape.dimension_string_filters)
+        dimension_sources.push_back(filter.input_index);
+    auto dimension = add_scan(*shape.dimension, dimension_sources);
+    dimension = add_string_evaluate(
+        std::move(dimension), shape.dimension_string_filters,
+        &shape.size_values, shape.dimension_size);
+    const auto part_state = next_state++;
+    const vector<NativeSlotId> dimension_payload {
+        dimension.Require(shape.dimension_brand),
+        dimension.Require(shape.dimension_type),
+        dimension.Require(shape.dimension_size)};
+    builds.emplace_back(
+        part_state, NativeStageJoinKind::INNER, true,
+        vector<NativeSlotId> {dimension.Require(shape.dimension_part_key)},
+        dimension_payload, 1024, 10ULL * 1024ULL * 1024ULL);
+    const auto part_build_stage = next_stage++;
+    vector<NativeSlotId> part_build_inputs {
+        dimension.Require(shape.dimension_part_key)};
+    part_build_inputs.insert(part_build_inputs.end(),
+                             dimension_payload.begin(),
+                             dimension_payload.end());
+    nodes.emplace_back(
+        part_build_stage, NativeStageKind::HASH_BUILD,
+        vector<NativeStageId> {dimension.node}, vector<NativeStateId> {},
+        part_build_inputs, vector<NativeSlotId> {}, 1);
+
+    auto fact = add_scan(
+        *shape.fact,
+        {shape.fact_part_key, shape.fact_supplier_key});
+    const auto anti_part_out = add_slot(
+        NativeScanColumnType(*shape.fact, shape.fact_part_key), true);
+    const auto anti_supplier_out = add_slot(
+        NativeScanColumnType(*shape.fact, shape.fact_supplier_key), true);
+    probes.emplace_back(
+        anti_state, vector<NativeSlotId> {fact.Require(shape.fact_supplier_key)},
+        vector<NativeSlotId> {fact.Require(shape.fact_part_key),
+                              fact.Require(shape.fact_supplier_key)},
+        vector<NativeSlotId> {},
+        vector<NativeSlotId> {anti_part_out, anti_supplier_out});
+    const auto anti_probe_stage = next_stage++;
+    nodes.emplace_back(
+        anti_probe_stage, NativeStageKind::HASH_PROBE,
+        vector<NativeStageId> {fact.node},
+        vector<NativeStateId> {anti_state},
+        vector<NativeSlotId> {fact.Require(shape.fact_supplier_key),
+                              fact.Require(shape.fact_part_key)},
+        vector<NativeSlotId> {anti_part_out, anti_supplier_out}, 0);
+    const auto joined_supplier = add_slot(
+        NativeScanColumnType(*shape.fact, shape.fact_supplier_key), true);
+    const auto joined_brand = add_slot(
+        NativeScanColumnType(*shape.dimension, shape.dimension_brand), true);
+    const auto joined_type = add_slot(
+        NativeScanColumnType(*shape.dimension, shape.dimension_type), true);
+    const auto joined_size = add_slot(
+        NativeScanColumnType(*shape.dimension, shape.dimension_size), true);
+    probes.emplace_back(
+        part_state, vector<NativeSlotId> {anti_part_out},
+        vector<NativeSlotId> {anti_supplier_out}, dimension_payload,
+        vector<NativeSlotId> {joined_supplier, joined_brand,
+                              joined_type, joined_size});
+    const auto part_probe_stage = next_stage++;
+    nodes.emplace_back(
+        part_probe_stage, NativeStageKind::HASH_PROBE,
+        vector<NativeStageId> {anti_probe_stage},
+        vector<NativeStateId> {part_state},
+        vector<NativeSlotId> {anti_part_out, anti_supplier_out},
+        vector<NativeSlotId> {joined_supplier, joined_brand,
+                              joined_type, joined_size}, 1);
+
+    const auto group_state = next_state++;
+    const auto aggregate_state = next_state++;
+    const auto group_id = add_slot(LogicalType::BIGINT, false);
+    groups.emplace_back(
+        group_state,
+        vector<NativeSlotId> {joined_brand, joined_type, joined_size},
+        group_id, 65536);
+    const auto group_stage = next_stage++;
+    nodes.emplace_back(
+        group_stage, NativeStageKind::GROUP_ENCODE,
+        vector<NativeStageId> {part_probe_stage},
+        vector<NativeStateId> {},
+        vector<NativeSlotId> {joined_brand, joined_type, joined_size},
+        vector<NativeSlotId> {group_id}, 0);
+    const auto count_slot = add_slot(LogicalType::BIGINT, false);
+    updates.emplace_back(
+        aggregate_state, group_state, group_id,
+        vector<NativeStageAggregateSpec> {NativeStageAggregateSpec(
+            NativeStageAggregateKind::COUNT_DISTINCT, joined_supplier,
+            count_slot)},
+        2ULL * 1024ULL * 1024ULL);
+    const auto update_stage = next_stage++;
+    nodes.emplace_back(
+        update_stage, NativeStageKind::GROUP_UPDATE,
+        vector<NativeStageId> {group_stage},
+        vector<NativeStateId> {group_state},
+        vector<NativeSlotId> {group_id, joined_supplier},
+        vector<NativeSlotId> {count_slot}, 0);
+    const auto selected = add_slot(LogicalType::BIGINT, false);
+    orders.emplace_back(
+        vector<NativeStageOrderKeySpec> {
+            NativeStageOrderKeySpec(count_slot, true,
+                                    shape.count_nulls_first),
+            NativeStageOrderKeySpec(joined_brand, false,
+                                    shape.group_nulls_first[0]),
+            NativeStageOrderKeySpec(joined_type, false,
+                                    shape.group_nulls_first[1]),
+            NativeStageOrderKeySpec(joined_size, false,
+                                    shape.group_nulls_first[2])},
+        selected, -1, 0, true);
+    const auto order_stage = next_stage++;
+    nodes.emplace_back(
+        order_stage, NativeStageKind::FINAL_ORDER,
+        vector<NativeStageId> {update_stage},
+        vector<NativeStateId> {group_state, aggregate_state},
+        vector<NativeSlotId> {count_slot, joined_brand,
+                              joined_type, joined_size},
+        vector<NativeSlotId> {selected}, 0);
+    const auto public_brand = add_slot(plan->types[0], true);
+    const auto public_type = add_slot(plan->types[1], true);
+    const auto public_size = add_slot(plan->types[2], true);
+    const auto public_count = add_slot(plan->types[3], false);
+    projects.emplace_back(
+        selected,
+        vector<NativeSlotId> {joined_brand, joined_type, joined_size,
+                              count_slot},
+        vector<NativeSlotId> {public_brand, public_type, public_size,
+                              public_count});
+    const auto project_stage = next_stage++;
+    nodes.emplace_back(
+        project_stage, NativeStageKind::FINAL_PROJECT,
+        vector<NativeStageId> {order_stage}, vector<NativeStateId> {},
+        vector<NativeSlotId> {selected, joined_brand, joined_type,
+                              joined_size, count_slot},
+        vector<NativeSlotId> {public_brand, public_type, public_size,
+                              public_count}, 0);
+
+    NativeStageGraphBudget budget(
+        64, 256, 32, 64ULL * 1024ULL,
+        64ULL * 1024ULL * 1024ULL,
+        10ULL * 1024ULL * 1024ULL, 65536, 65536,
+        6ULL * 1024ULL * 1024ULL * 1024ULL);
+    auto graph = make_uniq<NativeStageGraph>(
+        std::move(slots), std::move(nodes), std::move(scans),
+        std::move(evaluations), std::move(builds), std::move(probes),
+        std::move(groups), std::move(updates),
+        vector<NativeGroupLookupStageSpec> {},
+        vector<NativeGlobalAggregateStageSpec> {}, std::move(orders),
+        std::move(projects), project_stage, std::move(budget));
+    const auto validation = ValidateNativeStageGraph(*graph);
+    if (!validation.valid) {
+        error = "MARK COUNT_DISTINCT stage graph validation failed";
+        if (validation.stage_id != NATIVE_STAGE_INVALID_ID)
+            error += " at stage " + std::to_string(validation.stage_id);
+        error += ": " + validation.error;
+        return nullptr;
+    }
+    plan->stage_graph = std::move(graph);
+    return plan;
+}
+
+bool LooksLikeStageMarkDistinctTopN(const LogicalOperator &root) {
+    const LogicalOperator *current = &root;
+    if (current->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+        current->children.size() == 1)
+        current = current->children[0].get();
+    return current->type == LogicalOperatorType::LOGICAL_ORDER_BY &&
+           current->Cast<LogicalOrder>().orders.size() == 4;
+}
+
+NativePlanCandidate LowerStageMarkDistinctTopN(const LogicalOperator &root) {
+    StageMarkDistinctTopNShape shape;
+    string error;
+    if (!TryParseStageMarkDistinctTopN(root, shape, error)) {
+        return UnsupportedExpression(
+            root, error.empty()
+                      ? "MARK COUNT_DISTINCT ordered shape is unsupported"
+                      : error,
+            "ORDER_BY/COUNT_DISTINCT/MARK/ANTI");
+    }
+    auto plan = BuildStageMarkDistinctTopNPlan(shape, error);
+    if (!plan) {
+        return UnsupportedExpression(
+            root, error,
+            "ORDER_BY/COUNT_DISTINCT/MARK/ANTI/stage_graph");
+    }
+    NativePlanCandidate result;
+    result.plan = std::move(plan);
+    result.decision = TqexSupportDecision(
+        true, TqexSupportCode::SUPPORTED,
+        "complete MARK IN/ANTI COUNT_DISTINCT composite ordering lowered to a paginated native stage graph",
+        "ORDER_BY/COUNT_DISTINCT/MARK/ANTI/FINAL_PROJECT");
     return result;
 }
 
@@ -19232,6 +20811,1793 @@ NativePlanCandidate LowerStageScalarHavingSum(const LogicalOperator &root) {
     return result;
 }
 
+bool LooksLikeStageMaterializedRevenueMax(const LogicalOperator &root) {
+    const LogicalOperator *current = &root;
+    if (current->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+        current->children.size() == 1) {
+        current = current->children[0].get();
+    }
+    if (current->type != LogicalOperatorType::LOGICAL_ORDER_BY ||
+        current->children.size() != 1) {
+        return false;
+    }
+    current = current->children[0].get();
+    while (current->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           current->children.size() == 1) {
+        current = current->children[0].get();
+    }
+    return current->type ==
+               LogicalOperatorType::LOGICAL_MATERIALIZED_CTE &&
+           current->children.size() == 2;
+}
+
+struct StageMaterializedRevenueMaxRoles {
+    StageMultiJoinRevenueShape revenue;
+    vector<StageMultiJoinLeafFilter> revenue_filters;
+    StageMultiJoinColumn group;
+    StageMultiJoinColumn price;
+    StageMultiJoinColumn discount;
+    const LogicalGet *supplier_get = nullptr;
+    const LogicalOperator *supplier_source = nullptr;
+    vector<idx_t> supplier_payloads;
+    idx_t supplier_key = 0;
+    LogicalType value_type;
+    LogicalType sum_type;
+    LogicalType subtract_type;
+    int64_t one_raw = 0;
+    vector<LogicalType> output_types;
+};
+
+const Expression *StripStageMaterializedRevenueCasts(
+    const Expression *expression) {
+    expression = StripInternalGroupedKeyWrappers(expression);
+    while (expression && expression->GetExpressionClass() ==
+                             ExpressionClass::BOUND_CAST) {
+        expression = StripInternalGroupedKeyWrappers(
+            expression->Cast<BoundCastExpression>().child.get());
+    }
+    return expression;
+}
+
+bool TryStageMaterializedRevenueRawConstant(const Expression &expression,
+                                            int64_t &raw) {
+    const auto *stripped = StripStageMaterializedRevenueCasts(&expression);
+    if (!stripped || stripped->GetExpressionClass() !=
+                         ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    const auto &value =
+        stripped->Cast<BoundConstantExpression>().value;
+    if (value.IsNull()) {
+        return false;
+    }
+    switch (value.type().InternalType()) {
+    case PhysicalType::INT16:
+        raw = value.GetValueUnsafe<int16_t>();
+        return true;
+    case PhysicalType::INT32:
+        raw = value.GetValueUnsafe<int32_t>();
+        return true;
+    case PhysicalType::INT64:
+        raw = value.GetValueUnsafe<int64_t>();
+        return true;
+    case PhysicalType::INT128:
+        return Hugeint::TryCast(value.GetValueUnsafe<hugeint_t>(), raw);
+    default:
+        return false;
+    }
+}
+
+bool TryStageMaterializedRevenueColumn(
+    const Expression &expression, const StageMultiJoinRevenueShape &shape,
+    StageMultiJoinColumn &column, string &error) {
+    const auto *stripped = StripStageMaterializedRevenueCasts(&expression);
+    if (!stripped || stripped->GetExpressionClass() !=
+                         ExpressionClass::BOUND_COLUMN_REF) {
+        error = "materialized revenue expression is not a direct scan column";
+        return false;
+    }
+    return TryResolveStageMultiJoinColumn(
+        stripped->Cast<BoundColumnRefExpression>(), shape, column, error);
+}
+
+void CollectStageMaterializedRevenueRefs(
+    const LogicalOperator &node, vector<const LogicalCTERef *> &refs,
+    vector<const BoundAggregateExpression *> &maxima) {
+    if (node.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+        refs.push_back(&node.Cast<LogicalCTERef>());
+    }
+    for (const auto &expression : node.expressions) {
+        if (expression->GetExpressionClass() !=
+            ExpressionClass::BOUND_AGGREGATE) {
+            continue;
+        }
+        auto &aggregate = expression->Cast<BoundAggregateExpression>();
+        if (StringUtil::CIEquals(aggregate.function.name, "max")) {
+            maxima.push_back(&aggregate);
+        }
+    }
+    for (const auto &child : node.children) {
+        CollectStageMaterializedRevenueRefs(*child, refs, maxima);
+    }
+}
+
+bool TryParseStageMaterializedRevenueMax(
+    const LogicalOperator &root, StageMaterializedRevenueMaxRoles &roles,
+    string &error) {
+    const LogicalOperator *current = &root;
+    if (current->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        if (current->children.size() != 1) {
+            error = "materialized revenue outer projection must be unary";
+            return false;
+        }
+        current = current->children[0].get();
+    }
+    if (current->type != LogicalOperatorType::LOGICAL_ORDER_BY ||
+        current->children.size() != 1) {
+        return false;
+    }
+    auto &order = current->Cast<LogicalOrder>();
+    const LogicalOperator *order_input = current->children[0].get();
+    const LogicalProjection *public_projection = nullptr;
+    current = order_input;
+    while (current->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        if (current->children.size() != 1) {
+            error = "materialized revenue output projection chain is malformed";
+            return false;
+        }
+        public_projection = &current->Cast<LogicalProjection>();
+        current = current->children[0].get();
+    }
+    if (!public_projection ||
+        current->type != LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ||
+        current->children.size() != 2) {
+        return false;
+    }
+    auto &cte = current->Cast<LogicalCTE>();
+    const LogicalOperator *definition = current->children[0].get();
+    while (definition->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        if (definition->children.size() != 1) {
+            error = "materialized revenue CTE definition projection is malformed";
+            return false;
+        }
+        definition = definition->children[0].get();
+    }
+    if (definition->type !=
+            LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
+        definition->children.size() != 1) {
+        error = "materialized revenue CTE must be one grouped aggregate";
+        return false;
+    }
+    roles.revenue.aggregate = &definition->Cast<LogicalAggregate>();
+    roles.revenue.aggregate_input = definition->children[0].get();
+    roles.revenue.join_source = roles.revenue.aggregate_input;
+    while ((roles.revenue.join_source->type ==
+                LogicalOperatorType::LOGICAL_PROJECTION ||
+            roles.revenue.join_source->type ==
+                LogicalOperatorType::LOGICAL_FILTER) &&
+           roles.revenue.join_source->children.size() == 1) {
+        roles.revenue.join_source =
+            roles.revenue.join_source->children[0].get();
+    }
+    if (roles.revenue.aggregate->groups.size() != 1 ||
+        roles.revenue.aggregate->expressions.size() != 1 ||
+        !TryValidateCanonicalGroupingSet(*roles.revenue.aggregate, error) ||
+        !CollectStageMultiJoinTree(roles.revenue.aggregate_input,
+                                   roles.revenue, roles.revenue.root,
+                                   error) ||
+        roles.revenue.leaves.size() != 1 ||
+        !ParseStageMultiJoinConditions(*roles.revenue.root, roles.revenue,
+                                       error)) {
+        if (error.empty()) {
+            error = "materialized revenue CTE requires one scan, one group, and one SUM";
+        }
+        return false;
+    }
+    StageMultiJoinRevenueRoles filter_roles;
+    if (!ParseStageMultiJoinLeafFilters(roles.revenue, filter_roles,
+                                        error)) {
+        return false;
+    }
+    roles.revenue_filters = std::move(filter_roles.leaf_filters);
+    if (!TryResolveStageMultiJoinAggregateColumn(
+            *roles.revenue.aggregate->groups[0], roles.revenue,
+            roles.group, error)) {
+        return false;
+    }
+    const auto &group_type = NativeScanColumnType(
+        *roles.revenue.leaves[0].get, roles.group.scan_index);
+    if (group_type.id() != LogicalTypeId::INTEGER &&
+        group_type.id() != LogicalTypeId::BIGINT) {
+        error = "materialized revenue group key must be INTEGER or BIGINT";
+        return false;
+    }
+    auto &sum_expression = *roles.revenue.aggregate->expressions[0];
+    if (sum_expression.GetExpressionClass() !=
+        ExpressionClass::BOUND_AGGREGATE) {
+        error = "materialized revenue aggregate is not bound";
+        return false;
+    }
+    auto &sum = sum_expression.Cast<BoundAggregateExpression>();
+    if ((!StringUtil::CIEquals(sum.function.name, "sum") &&
+         !StringUtil::CIEquals(sum.function.name, "sum_no_overflow")) ||
+        sum.IsDistinct() || sum.filter || sum.order_bys ||
+        sum.children.size() != 1 ||
+        sum.return_type.id() != LogicalTypeId::DECIMAL ||
+        sum.return_type.InternalType() != PhysicalType::INT128) {
+        error = "materialized revenue aggregate must be one exact DECIMAL SUM";
+        return false;
+    }
+    const auto *sum_input = ResolveStageMultiJoinAggregateInput(
+        *sum.children[0], roles.revenue, error);
+    sum_input = StripStageMaterializedRevenueCasts(sum_input);
+    if (!sum_input || sum_input->GetExpressionClass() !=
+                          ExpressionClass::BOUND_FUNCTION) {
+        error = "materialized revenue SUM input must be a product";
+        return false;
+    }
+    auto &product = sum_input->Cast<BoundFunctionExpression>();
+    if (product.function.name != "*" || product.children.size() != 2 ||
+        product.return_type.id() != LogicalTypeId::DECIMAL ||
+        product.return_type.InternalType() != PhysicalType::INT64) {
+        error = "materialized revenue SUM input must be a resident DECIMAL product";
+        return false;
+    }
+    const Expression *price_expression = product.children[0].get();
+    const Expression *factor_expression =
+        StripStageMaterializedRevenueCasts(product.children[1].get());
+    if (!factor_expression || factor_expression->GetExpressionClass() !=
+                                  ExpressionClass::BOUND_FUNCTION) {
+        std::swap(price_expression, factor_expression);
+        factor_expression =
+            StripStageMaterializedRevenueCasts(factor_expression);
+    }
+    if (!factor_expression || factor_expression->GetExpressionClass() !=
+                                  ExpressionClass::BOUND_FUNCTION) {
+        error = "materialized revenue product requires a subtraction factor";
+        return false;
+    }
+    auto &subtract = factor_expression->Cast<BoundFunctionExpression>();
+    if (subtract.function.name != "-" || subtract.children.size() != 2 ||
+        subtract.return_type.id() != LogicalTypeId::DECIMAL ||
+        subtract.return_type.InternalType() != PhysicalType::INT64 ||
+        !TryStageMaterializedRevenueRawConstant(*subtract.children[0],
+                                                roles.one_raw) ||
+        !TryStageMaterializedRevenueColumn(*price_expression,
+                                           roles.revenue, roles.price,
+                                           error) ||
+        !TryStageMaterializedRevenueColumn(*subtract.children[1],
+                                           roles.revenue, roles.discount,
+                                           error)) {
+        if (error.empty()) {
+            error = "materialized revenue expression must be price * (one - discount)";
+        }
+        return false;
+    }
+    const auto &price_type = NativeScanColumnType(
+        *roles.revenue.leaves[0].get, roles.price.scan_index);
+    const auto &discount_type = NativeScanColumnType(
+        *roles.revenue.leaves[0].get, roles.discount.scan_index);
+    uint64_t expected_one = 1;
+    for (uint8_t digit = 0;
+         digit < DecimalType::GetScale(subtract.return_type); ++digit) {
+        expected_one *= 10;
+    }
+    if (price_type.id() != LogicalTypeId::DECIMAL ||
+        price_type.InternalType() != PhysicalType::INT64 ||
+        discount_type.id() != LogicalTypeId::DECIMAL ||
+        (discount_type.InternalType() != PhysicalType::INT32 &&
+         discount_type.InternalType() != PhysicalType::INT64) ||
+        DecimalType::GetScale(discount_type) !=
+            DecimalType::GetScale(subtract.return_type) ||
+        DecimalType::GetScale(product.return_type) !=
+            DecimalType::GetScale(price_type) +
+                DecimalType::GetScale(subtract.return_type) ||
+        DecimalType::GetScale(sum.return_type) !=
+            DecimalType::GetScale(product.return_type) ||
+        roles.one_raw <= 0 ||
+        NumericCast<uint64_t>(roles.one_raw) != expected_one) {
+        error = "materialized revenue DECIMAL scales or exact one literal are inconsistent";
+        return false;
+    }
+    roles.value_type = product.return_type;
+    roles.sum_type = sum.return_type;
+    roles.subtract_type = subtract.return_type;
+
+    const LogicalOperator *body = current->children[1].get();
+    while (body->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           body->children.size() == 1) {
+        body = body->children[0].get();
+    }
+    if (body->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+        body->children.size() != 2) {
+        error = "materialized revenue body must join supplier rows to its CTE";
+        return false;
+    }
+    auto &supplier_join = body->Cast<LogicalComparisonJoin>();
+    if (supplier_join.join_type != JoinType::INNER || supplier_join.predicate ||
+        supplier_join.conditions.size() != 1 ||
+        supplier_join.conditions[0].comparison !=
+            ExpressionType::COMPARE_EQUAL) {
+        error = "materialized revenue supplier edge must be one INNER equality";
+        return false;
+    }
+    const LogicalGet *left_get =
+        FindStageUnaryBaseGet(*body->children[0], nullptr);
+    const LogicalGet *right_get =
+        FindStageUnaryBaseGet(*body->children[1], nullptr);
+    if ((left_get != nullptr) == (right_get != nullptr)) {
+        error = "materialized revenue body must contain exactly one supplier scan";
+        return false;
+    }
+    const idx_t supplier_side = left_get ? 0 : 1;
+    roles.supplier_get = left_get ? left_get : right_get;
+    roles.supplier_source = body->children[supplier_side].get();
+    const LogicalOperator *max_join_source =
+        body->children[1 - supplier_side].get();
+    const LogicalOperator *max_join_node = max_join_source;
+    while (max_join_node->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           max_join_node->children.size() == 1) {
+        max_join_node = max_join_node->children[0].get();
+    }
+    if (max_join_node->type !=
+            LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+        max_join_node->children.size() != 2 ||
+        max_join_node->Cast<LogicalComparisonJoin>().join_type !=
+            JoinType::INNER ||
+        max_join_node->Cast<LogicalComparisonJoin>().predicate ||
+        max_join_node->Cast<LogicalComparisonJoin>().conditions.size() != 1 ||
+        max_join_node->Cast<LogicalComparisonJoin>()
+                .conditions[0]
+                .comparison != ExpressionType::COMPARE_EQUAL) {
+        error = "materialized revenue MAX edge must be one INNER equality";
+        return false;
+    }
+    vector<const LogicalCTERef *> refs;
+    vector<const BoundAggregateExpression *> maxima;
+    CollectStageMaterializedRevenueRefs(*max_join_source, refs, maxima);
+    if (refs.size() != 2 || maxima.size() != 1 ||
+        !StringUtil::CIEquals(maxima[0]->function.name, "max") ||
+        maxima[0]->IsDistinct() || maxima[0]->filter ||
+        maxima[0]->order_bys || maxima[0]->children.size() != 1 ||
+        maxima[0]->return_type != roles.sum_type) {
+        error = "materialized revenue body requires two CTE consumers and one plain MAX";
+        return false;
+    }
+    for (const auto *ref : refs) {
+        if (ref->cte_index != cte.table_index ||
+            ref->chunk_types.size() != 2 ||
+            ref->chunk_types[0] != group_type ||
+            ref->chunk_types[1] != roles.sum_type) {
+            error = "materialized revenue consumers do not reference the grouped CTE schema";
+            return false;
+        }
+    }
+    if (!ValidateStageGroupedScan(*roles.supplier_get, error) ||
+        NativeScanColumnCount(*roles.supplier_get) != 4 ||
+        !roles.supplier_get->table_filters.filters.empty() ||
+        public_projection->expressions.size() != 5 ||
+        (!root.types.empty() && root.types.size() != 5)) {
+        error = "materialized revenue public supplier payload must contain four unfiltered columns and one SUM";
+        return false;
+    }
+    for (idx_t output = 0; output < 4; ++output) {
+        const auto *expression = StripStageMaterializedRevenueCasts(
+            public_projection->expressions[output].get());
+        idx_t scan_index = 0;
+        if (!expression || expression->GetExpressionClass() !=
+                               ExpressionClass::BOUND_COLUMN_REF ||
+            !TryResolveGroupedScanBinding(
+                *roles.supplier_source,
+                expression->Cast<BoundColumnRefExpression>(),
+                *roles.supplier_get, scan_index, error) ||
+            NativeScanColumnType(*roles.supplier_get, scan_index) !=
+                public_projection->expressions[output]->return_type ||
+            (!root.types.empty() &&
+             NativeScanColumnType(*roles.supplier_get, scan_index) !=
+                 root.types[output])) {
+            error = "materialized revenue public supplier output does not map directly to its scan";
+            return false;
+        }
+        roles.supplier_payloads.push_back(scan_index);
+    }
+    if (public_projection->expressions[4]->return_type != roles.sum_type ||
+        (!root.types.empty() && root.types[4] != roles.sum_type)) {
+        error = "materialized revenue public total does not preserve the exact SUM type";
+        return false;
+    }
+    const auto &supplier_condition = supplier_join.conditions[0];
+    idx_t resolved_key = 0;
+    uint32_t key_matches = 0;
+    for (const auto *candidate : {supplier_condition.left.get(),
+                                  supplier_condition.right.get()}) {
+        const auto *expression =
+            StripStageMaterializedRevenueCasts(candidate);
+        if (!expression || expression->GetExpressionClass() !=
+                               ExpressionClass::BOUND_COLUMN_REF) {
+            continue;
+        }
+        idx_t scan_index = 0;
+        string ignored;
+        if (TryResolveGroupedScanBinding(
+                *roles.supplier_source,
+                expression->Cast<BoundColumnRefExpression>(),
+                *roles.supplier_get, scan_index, ignored)) {
+            resolved_key = scan_index;
+            ++key_matches;
+        }
+    }
+    if (key_matches != 1 ||
+        NativeScanColumnType(*roles.supplier_get, resolved_key) !=
+            group_type ||
+        roles.supplier_payloads[0] != resolved_key ||
+        order.orders.size() != 1 ||
+        order.orders[0].type != OrderType::ASCENDING ||
+        order.orders[0].null_order == OrderByNullType::NULLS_FIRST) {
+        error = "materialized revenue supplier/group equality and ascending key order are inconsistent";
+        return false;
+    }
+    const auto *order_expression = ResolveStageSemiUnaryExpression(
+        *order.orders[0].expression, *order_input, *current, error);
+    order_expression =
+        StripStageMaterializedRevenueCasts(order_expression);
+    idx_t order_scan_index = 0;
+    if (!order_expression || order_expression->GetExpressionClass() !=
+                                 ExpressionClass::BOUND_COLUMN_REF ||
+        !TryResolveGroupedScanBinding(
+            *roles.supplier_source,
+            order_expression->Cast<BoundColumnRefExpression>(),
+            *roles.supplier_get, order_scan_index, error) ||
+        order_scan_index != resolved_key) {
+        error = "materialized revenue ORDER BY must be its ascending supplier key";
+        return false;
+    }
+    roles.supplier_key = resolved_key;
+    roles.output_types.clear();
+    for (auto scan_index : roles.supplier_payloads) {
+        roles.output_types.push_back(
+            NativeScanColumnType(*roles.supplier_get, scan_index));
+    }
+    roles.output_types.push_back(roles.sum_type);
+    return true;
+}
+
+NativeStageSlotType StageMaterializedRevenueScanSlotType(
+    const LogicalType &type, bool nullable) {
+    if (type.id() == LogicalTypeId::DECIMAL &&
+        type.InternalType() == PhysicalType::INT32) {
+        return NativeStageSlotType(NativeStageLogicalType::INTEGER,
+                                   NativeStagePhysicalType::INT32,
+                                   nullable);
+    }
+    return StageMultiJoinSlotType(type, nullable);
+}
+
+unique_ptr<NativePlan> BuildStageMaterializedRevenueMaxPlan(
+    const StageMaterializedRevenueMaxRoles &roles, string &error) {
+    auto plan = make_uniq<NativePlan>();
+    plan->kind = NativePlanKind::STAGE_GRAPH;
+    plan->types = roles.output_types;
+    plan->supports_gpu = true;
+    plan->supports_hybrid = true;
+    plan->stage_requires_batch_bool_selection = true;
+    vector<NativeTypedSlot> slots;
+    vector<NativeStageNode> nodes;
+    vector<NativeScanStageSpec> scans;
+    vector<NativeEvaluateStageSpec> evaluations;
+    vector<NativeGroupEncodeStageSpec> groups;
+    vector<NativeGroupUpdateStageSpec> updates;
+    vector<NativeGroupLookupStageSpec> lookups;
+    vector<NativeRowTopNStageSpec> row_topns;
+    NativeSlotId next_slot = 0;
+    NativeStageId next_stage = 0;
+    NativeStateId next_state = 0;
+    auto add_slot = [&](const NativeStageSlotType &type) {
+        const auto slot = next_slot++;
+        slots.emplace_back(slot, type);
+        return slot;
+    };
+    const auto unique = [](vector<NativeSlotId> values) {
+        vector<NativeSlotId> result;
+        for (auto value : values) {
+            if (std::find(result.begin(), result.end(), value) ==
+                result.end()) {
+                result.push_back(value);
+            }
+        }
+        return result;
+    };
+
+    vector<idx_t> revenue_sources {roles.group.scan_index,
+                                   roles.price.scan_index,
+                                   roles.discount.scan_index};
+    for (auto source : roles.revenue_filters[0].filter_scan_indices) {
+        if (std::find(revenue_sources.begin(), revenue_sources.end(), source) ==
+            revenue_sources.end()) {
+            revenue_sources.push_back(source);
+        }
+    }
+    vector<NativeSlotId> revenue_slots;
+    for (auto source : revenue_sources) {
+        revenue_slots.push_back(add_slot(StageMaterializedRevenueScanSlotType(
+            NativeScanColumnType(*roles.revenue.leaves[0].get, source), true)));
+    }
+    const auto revenue_slot = [&](idx_t source) {
+        auto found = std::find(revenue_sources.begin(), revenue_sources.end(),
+                               source);
+        if (found == revenue_sources.end()) {
+            throw InternalException("materialized revenue scan slot is missing");
+        }
+        return revenue_slots[NumericCast<idx_t>(found - revenue_sources.begin())];
+    };
+    scans.emplace_back(0, revenue_slots, 256ULL * 1024ULL,
+                       64ULL * 1024ULL * 1024ULL);
+    const auto revenue_scan_stage = next_stage++;
+    nodes.emplace_back(revenue_scan_stage, NativeStageKind::SCAN,
+                       vector<NativeStageId> {}, vector<NativeStateId> {},
+                       vector<NativeSlotId> {}, revenue_slots, 0);
+    NativeStageScanRuntimeSpec revenue_scan;
+    revenue_scan.stage_id = revenue_scan_stage;
+    revenue_scan.scan =
+        CopyStageGroupedScan(*roles.revenue.leaves[0].get);
+    revenue_scan.output_slots = revenue_slots;
+    revenue_scan.output_sources = revenue_sources;
+    plan->stage_scan_runtime_specs.push_back(std::move(revenue_scan));
+
+    NativeStageEvaluateRuntimeSpec value_runtime;
+    const auto value_stage = next_stage++;
+    value_runtime.stage_id = value_stage;
+    value_runtime.filter_clauses = roles.revenue_filters[0].filter_clauses;
+    value_runtime.filter_input_scalar_types =
+        roles.revenue_filters[0].filter_scalar_types;
+    value_runtime.filter_root_index =
+        roles.revenue_filters[0].filter_root_index;
+    for (auto source : roles.revenue_filters[0].filter_scan_indices) {
+        value_runtime.filter_input_slots.push_back(revenue_slot(source));
+    }
+    const auto price_slot = revenue_slot(roles.price.scan_index);
+    const auto discount_slot = revenue_slot(roles.discount.scan_index);
+    value_runtime.expression_input_slots = {price_slot, discount_slot};
+    auto &instructions = value_runtime.expression_instructions;
+    AddStageExpressionColumn(instructions, 0,
+                             TQEX_EXPRESSION_SCALAR_INT64);
+    AddStageExpressionConstant(instructions,
+                               TQEX_EXPRESSION_SCALAR_INT64,
+                               roles.one_raw);
+    const auto &discount_type = NativeScanColumnType(
+        *roles.revenue.leaves[0].get, roles.discount.scan_index);
+    AddStageExpressionColumn(
+        instructions, 1,
+        discount_type.InternalType() == PhysicalType::INT32
+            ? TQEX_EXPRESSION_SCALAR_INT32
+            : TQEX_EXPRESSION_SCALAR_INT64);
+    if (discount_type.InternalType() == PhysicalType::INT32) {
+        AddStageExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_CAST,
+                             TQEX_EXPRESSION_SCALAR_INT64);
+    }
+    tqex_expression_instruction subtract {};
+    subtract.opcode = TQEX_EXPRESSION_OPCODE_DECIMAL_SUBTRACT;
+    subtract.result_type = TQEX_EXPRESSION_SCALAR_INT64;
+    subtract.input_index = -1;
+    subtract.int64_value = TQEX_EXPRESSION_DECIMAL_METADATA(
+        DecimalType::GetWidth(roles.subtract_type),
+        DecimalType::GetScale(roles.subtract_type));
+    instructions.push_back(subtract);
+    tqex_expression_instruction multiply {};
+    multiply.opcode = TQEX_EXPRESSION_OPCODE_DECIMAL_MULTIPLY;
+    multiply.result_type = TQEX_EXPRESSION_SCALAR_INT64;
+    multiply.input_index = -1;
+    multiply.int64_value = TQEX_EXPRESSION_DECIMAL_METADATA(
+        DecimalType::GetWidth(roles.value_type),
+        DecimalType::GetScale(roles.value_type));
+    instructions.push_back(multiply);
+    const auto value_slot = add_slot(NativeStageSlotType(
+        NativeStageLogicalType::DECIMAL, NativeStagePhysicalType::INT64,
+        true, DecimalType::GetWidth(roles.value_type),
+        DecimalType::GetScale(roles.value_type)));
+    AddStageExpressionOutput(value_runtime, value_slot, 0,
+                             TQEX_EXPRESSION_SCALAR_INT64);
+    vector<NativeSlotId> value_inputs = value_runtime.filter_input_slots;
+    value_inputs.push_back(price_slot);
+    value_inputs.push_back(discount_slot);
+    value_inputs = unique(std::move(value_inputs));
+    evaluations.emplace_back(
+        value_inputs, vector<NativeSlotId> {value_slot},
+        NATIVE_STAGE_INVALID_ID, false,
+        NumericCast<uint32_t>(instructions.size() +
+                              value_runtime.filter_clauses.size()));
+    nodes.emplace_back(value_stage, NativeStageKind::EVALUATE,
+                       vector<NativeStageId> {revenue_scan_stage},
+                       vector<NativeStateId> {}, value_inputs,
+                       vector<NativeSlotId> {value_slot}, 0);
+    plan->stage_evaluate_runtime_specs.push_back(std::move(value_runtime));
+
+    const auto group_state = next_state++;
+    const auto aggregate_state = next_state++;
+    const auto group_id_slot = add_slot(NativeStageSlotType(
+        NativeStageLogicalType::BIGINT, NativeStagePhysicalType::INT64,
+        false));
+    groups.emplace_back(group_state,
+                        vector<NativeSlotId> {
+                            revenue_slot(roles.group.scan_index)},
+                        group_id_slot, 10ULL * 1024ULL * 1024ULL);
+    const auto group_stage = next_stage++;
+    nodes.emplace_back(
+        group_stage, NativeStageKind::GROUP_ENCODE,
+        vector<NativeStageId> {value_stage}, vector<NativeStateId> {},
+        vector<NativeSlotId> {revenue_slot(roles.group.scan_index)},
+        vector<NativeSlotId> {group_id_slot}, 0);
+    const auto sum_slot = add_slot(NativeStageSlotType(
+        NativeStageLogicalType::DECIMAL,
+        NativeStagePhysicalType::INT128_RESULT, true,
+        DecimalType::GetWidth(roles.sum_type),
+        DecimalType::GetScale(roles.sum_type)));
+    updates.emplace_back(
+        aggregate_state, group_state, group_id_slot,
+        vector<NativeStageAggregateSpec> {NativeStageAggregateSpec(
+            NativeStageAggregateKind::SUM, value_slot, sum_slot)});
+    const auto update_stage = next_stage++;
+    nodes.emplace_back(
+        update_stage, NativeStageKind::GROUP_UPDATE,
+        vector<NativeStageId> {group_stage},
+        vector<NativeStateId> {group_state},
+        vector<NativeSlotId> {group_id_slot, value_slot},
+        vector<NativeSlotId> {sum_slot}, 0);
+
+    vector<NativeSlotId> supplier_slots;
+    for (auto source : roles.supplier_payloads) {
+        supplier_slots.push_back(add_slot(StageMaterializedRevenueScanSlotType(
+            NativeScanColumnType(*roles.supplier_get, source), true)));
+    }
+    scans.emplace_back(1, supplier_slots, 256ULL * 1024ULL,
+                       64ULL * 1024ULL * 1024ULL);
+    const auto supplier_scan_stage = next_stage++;
+    nodes.emplace_back(supplier_scan_stage, NativeStageKind::SCAN,
+                       vector<NativeStageId> {}, vector<NativeStateId> {},
+                       vector<NativeSlotId> {}, supplier_slots, 1);
+    NativeStageScanRuntimeSpec supplier_scan;
+    supplier_scan.stage_id = supplier_scan_stage;
+    supplier_scan.scan = CopyStageGroupedScan(*roles.supplier_get);
+    supplier_scan.output_slots = supplier_slots;
+    supplier_scan.output_sources = roles.supplier_payloads;
+    plan->stage_scan_runtime_specs.push_back(std::move(supplier_scan));
+    const auto key_position = NumericCast<idx_t>(
+        std::find(roles.supplier_payloads.begin(),
+                  roles.supplier_payloads.end(), roles.supplier_key) -
+        roles.supplier_payloads.begin());
+    const auto supplier_key_slot = supplier_slots[key_position];
+    const auto lookup_group_slot = add_slot(NativeStageSlotType(
+        NativeStageLogicalType::BIGINT, NativeStagePhysicalType::INT64,
+        true));
+    const auto predicate_slot = add_slot(NativeStageSlotType(
+        NativeStageLogicalType::BOOLEAN, NativeStagePhysicalType::BOOL,
+        true));
+    lookups.emplace_back(
+        group_state, aggregate_state, supplier_key_slot, lookup_group_slot,
+        vector<uint32_t> {}, vector<NativeSlotId> {},
+        vector<NativeGroupLookupSumPredicateSpec> {}, true,
+        vector<NativeGroupLookupSumMaxPredicateSpec> {
+            NativeGroupLookupSumMaxPredicateSpec(0, predicate_slot)});
+    const auto lookup_stage = next_stage++;
+    nodes.emplace_back(
+        lookup_stage, NativeStageKind::GROUP_LOOKUP,
+        vector<NativeStageId> {supplier_scan_stage},
+        vector<NativeStateId> {group_state, aggregate_state},
+        vector<NativeSlotId> {supplier_key_slot},
+        vector<NativeSlotId> {lookup_group_slot, predicate_slot}, 0);
+
+    vector<NativeSlotId> public_slots;
+    for (idx_t output = 0; output < 4; ++output) {
+        public_slots.push_back(add_slot(StageMultiJoinSlotType(
+            roles.output_types[output], true)));
+    }
+    const auto public_sum_slot = add_slot(NativeStageSlotType(
+        NativeStageLogicalType::DECIMAL,
+        NativeStagePhysicalType::INT128_RESULT, true,
+        DecimalType::GetWidth(roles.sum_type),
+        DecimalType::GetScale(roles.sum_type)));
+    public_slots.push_back(public_sum_slot);
+    const auto row_state = next_state++;
+    row_topns.emplace_back(
+        row_state,
+        vector<NativeStageOrderKeySpec> {NativeStageOrderKeySpec(
+            supplier_key_slot, false, false)},
+        supplier_slots, 100, 0, 256ULL * 1024ULL,
+        6ULL * 1024ULL * 1024ULL * 1024ULL, group_state,
+        aggregate_state, 0, public_sum_slot);
+    const auto row_stage = next_stage++;
+    nodes.emplace_back(
+        row_stage, NativeStageKind::ROW_TOP_N,
+        vector<NativeStageId> {lookup_stage},
+        vector<NativeStateId> {group_state, aggregate_state},
+        supplier_slots, public_slots, 0);
+
+    NativeStageGraphBudget budget(
+        16, 64, 8, 256ULL * 1024ULL, 64ULL * 1024ULL * 1024ULL,
+        10ULL * 1024ULL * 1024ULL, 10ULL * 1024ULL * 1024ULL, 100,
+        6ULL * 1024ULL * 1024ULL * 1024ULL);
+    auto graph = make_uniq<NativeStageGraph>(
+        std::move(slots), std::move(nodes), std::move(scans),
+        std::move(evaluations), vector<NativeHashBuildStageSpec> {},
+        vector<NativeHashProbeStageSpec> {}, std::move(groups),
+        std::move(updates), std::move(lookups),
+        vector<NativeGlobalAggregateStageSpec> {},
+        vector<NativeFinalOrderStageSpec> {},
+        vector<NativeFinalProjectStageSpec> {}, row_stage,
+        std::move(budget), vector<NativeScalarBroadcastStageSpec> {},
+        std::move(row_topns));
+    const auto validation = ValidateNativeStageGraph(*graph);
+    if (!validation.valid) {
+        error = "materialized revenue/MAX stage graph validation failed";
+        if (validation.stage_id != NATIVE_STAGE_INVALID_ID) {
+            error += " at stage " + std::to_string(validation.stage_id);
+        }
+        error += ": " + validation.error;
+        return nullptr;
+    }
+    plan->stage_graph = std::move(graph);
+    return plan;
+}
+
+NativePlanCandidate LowerStageMaterializedRevenueMax(
+    const LogicalOperator &root) {
+    StageMaterializedRevenueMaxRoles roles;
+    string error;
+    if (!TryParseStageMaterializedRevenueMax(root, roles, error)) {
+        return UnsupportedExpression(
+            root,
+            error.empty() ? "materialized revenue/MAX CTE shape is unsupported"
+                          : error,
+            "ORDER_BY/PROJECTION/MATERIALIZED_CTE/GROUP_SUM/MAX_JOIN");
+    }
+    auto plan = BuildStageMaterializedRevenueMaxPlan(roles, error);
+    if (!plan) {
+        return UnsupportedExpression(
+            root, error,
+            "ORDER_BY/PROJECTION/MATERIALIZED_CTE/GROUP_SUM/MAX_JOIN/stage_graph");
+    }
+    NativePlanCandidate result;
+    result.plan = std::move(plan);
+    result.decision = TqexSupportDecision(
+        true, TqexSupportCode::SUPPORTED,
+        "complete materialized grouped revenue/MAX tie join lowered to a validated native stage graph",
+        "ORDER_BY/PROJECTION/MATERIALIZED_CTE/GROUP_SUM/MAX_JOIN/stage_graph");
+    return result;
+}
+
+bool LooksLikeStageCompositeCorrelatedSum(const LogicalOperator &root) {
+    const LogicalOperator *candidate = &root;
+    if (candidate->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+        candidate->children.size() == 1) {
+        candidate = candidate->children[0].get();
+    }
+    if (candidate->type != LogicalOperatorType::LOGICAL_ORDER_BY ||
+        candidate->children.size() != 1 || root.types.size() != 2 ||
+        root.types[0].id() != LogicalTypeId::VARCHAR ||
+        root.types[1].id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    bool saw_right_delim = false;
+    bool saw_two_group_sum = false;
+    std::function<void(const LogicalOperator &)> visit =
+        [&](const LogicalOperator &node) {
+            if (node.type == LogicalOperatorType::LOGICAL_DELIM_JOIN &&
+                node.Cast<LogicalComparisonJoin>().join_type ==
+                    JoinType::RIGHT) {
+                saw_right_delim = true;
+            }
+            if (node.type ==
+                    LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+                auto &aggregate = node.Cast<LogicalAggregate>();
+                saw_two_group_sum =
+                    saw_two_group_sum ||
+                    (aggregate.groups.size() == 2 &&
+                     aggregate.expressions.size() == 1);
+            }
+            for (const auto &child : node.children) {
+                visit(*child);
+            }
+        };
+    visit(*candidate);
+    return saw_right_delim && saw_two_group_sum;
+}
+
+struct StageCompositeCorrelatedSumRoles {
+    const LogicalGet *part = nullptr;
+    const LogicalGet *partsupp = nullptr;
+    const LogicalGet *lineitem = nullptr;
+    const LogicalGet *supplier = nullptr;
+    const LogicalGet *nation = nullptr;
+    idx_t part_key = 0;
+    idx_t partsupp_part_key = 0;
+    idx_t partsupp_supplier_key = 0;
+    idx_t partsupp_probe = 0;
+    idx_t lineitem_part_key = 0;
+    idx_t lineitem_supplier_key = 0;
+    idx_t lineitem_sum = 0;
+    idx_t supplier_key = 0;
+    idx_t supplier_nation_key = 0;
+    idx_t supplier_name = 0;
+    idx_t supplier_address = 0;
+    idx_t nation_key = 0;
+    StageMultiJoinLeafFilter part_filter;
+    StageMultiJoinLeafFilter lineitem_filter;
+    StageMultiJoinLeafFilter nation_filter;
+    uint64_t probe_multiplier = 0;
+    uint64_t sum_multiplier = 0;
+    LogicalType sum_type;
+    vector<LogicalType> output_types;
+};
+
+const LogicalOperator *PeelStageCompositeUnary(
+    const LogicalOperator *node) {
+    while (node &&
+           (node->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+            node->type == LogicalOperatorType::LOGICAL_FILTER) &&
+           node->children.size() == 1) {
+        node = node->children[0].get();
+    }
+    return node;
+}
+
+void CollectStageCompositeGets(const LogicalOperator &node,
+                               vector<const LogicalGet *> &gets) {
+    if (node.type == LogicalOperatorType::LOGICAL_GET) {
+        gets.push_back(&node.Cast<LogicalGet>());
+    }
+    for (const auto &child : node.children) {
+        CollectStageCompositeGets(*child, gets);
+    }
+}
+
+const LogicalAggregate *FindStageCompositeTwoKeySum(
+    const LogicalOperator &node) {
+    const LogicalAggregate *result = nullptr;
+    std::function<void(const LogicalOperator &)> visit =
+        [&](const LogicalOperator &candidate) {
+            if (candidate.type ==
+                LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+                auto &aggregate = candidate.Cast<LogicalAggregate>();
+                if (aggregate.groups.size() == 2 &&
+                    aggregate.expressions.size() == 1) {
+                    if (result) {
+                        result = reinterpret_cast<const LogicalAggregate *>(1);
+                        return;
+                    }
+                    result = &aggregate;
+                }
+            }
+            for (const auto &child : candidate.children) {
+                if (result != reinterpret_cast<const LogicalAggregate *>(1)) {
+                    visit(*child);
+                }
+            }
+        };
+    visit(node);
+    return result == reinterpret_cast<const LogicalAggregate *>(1)
+               ? nullptr
+               : result;
+}
+
+bool TryStageCompositeDirectGetColumn(
+    const Expression &expression, const LogicalGet &get, idx_t &scan_index) {
+    const auto *stripped = StripStageMaterializedRevenueCasts(&expression);
+    if (!stripped || stripped->GetExpressionClass() !=
+                         ExpressionClass::BOUND_COLUMN_REF) {
+        return false;
+    }
+    string ignored;
+    return TryResolveGroupedScanBinding(
+        get, stripped->Cast<BoundColumnRefExpression>(), get, scan_index,
+        ignored);
+}
+
+bool TryStageCompositeSourceGetColumn(
+    const Expression &expression, const LogicalOperator &source,
+    const LogicalGet &get, idx_t &scan_index) {
+    const auto *stripped = StripStageMaterializedRevenueCasts(&expression);
+    if (!stripped || stripped->GetExpressionClass() !=
+                         ExpressionClass::BOUND_COLUMN_REF) {
+        return false;
+    }
+    string ignored;
+    return TryResolveGroupedScanBinding(
+        source, stripped->Cast<BoundColumnRefExpression>(), get,
+        scan_index, ignored) ||
+           TryResolveGroupedScanBinding(
+               get, stripped->Cast<BoundColumnRefExpression>(), get,
+               scan_index, ignored);
+}
+
+bool StageCompositeContainsGet(const LogicalOperator &source,
+                               const LogicalGet &get) {
+    if (&source == &get) {
+        return true;
+    }
+    for (const auto &child : source.children) {
+        if (StageCompositeContainsGet(*child, get)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+StageMultiJoinRevenueShape StageCompositeSingleScanShape(
+    const LogicalGet &get) {
+    StageMultiJoinRevenueShape shape;
+    shape.aggregate_input = &get;
+    shape.join_source = &get;
+    StageMultiJoinRevenueShape::Leaf leaf;
+    leaf.source = &get;
+    leaf.get = &get;
+    shape.leaves.push_back(leaf);
+    shape.root = make_uniq<StageMultiJoinRevenueShape::Node>();
+    shape.root->leaf = true;
+    shape.root->leaf_index = 0;
+    shape.root->leaf_indices.push_back(0);
+    return shape;
+}
+
+bool ParseStageCompositeScanFilter(
+    const LogicalGet &get, StageMultiJoinLeafFilter &filter,
+    string &error) {
+    auto shape = StageCompositeSingleScanShape(get);
+    StageMultiJoinRevenueRoles filter_roles;
+    if (!ParseStageMultiJoinLeafFilters(shape, filter_roles, error) ||
+        filter_roles.leaf_filters.size() != 1) {
+        return false;
+    }
+    filter = std::move(filter_roles.leaf_filters[0]);
+    return true;
+}
+
+bool CollectStageCompositePrefixBounds(
+    const TableFilter &filter, string &lower, string &upper,
+    bool &saw_lower, bool &saw_upper) {
+    if (filter.filter_type == TableFilterType::OPTIONAL_FILTER) {
+        return true;
+    }
+    if (filter.filter_type == TableFilterType::CONJUNCTION_AND) {
+        auto &and_filter = filter.Cast<ConjunctionAndFilter>();
+        for (const auto &child : and_filter.child_filters) {
+            if (!CollectStageCompositePrefixBounds(
+                    *child, lower, upper, saw_lower, saw_upper)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (filter.filter_type != TableFilterType::CONSTANT_COMPARISON) {
+        return false;
+    }
+    auto &constant = filter.Cast<ConstantFilter>();
+    if (constant.constant.IsNull() ||
+        constant.constant.type().id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    int32_t compare = 0;
+    if (!TryMapFilterComparison(constant.comparison_type, compare)) {
+        return false;
+    }
+    const auto value = constant.constant.GetValue<string>();
+    if (compare == TQEX_FILTER_COMPARE_GE && !saw_lower) {
+        lower = value;
+        saw_lower = true;
+        return true;
+    }
+    if (compare == TQEX_FILTER_COMPARE_LT && !saw_upper) {
+        upper = value;
+        saw_upper = true;
+        return true;
+    }
+    return false;
+}
+
+bool ParseStageCompositePrefixFilter(
+    const LogicalGet &get, StageMultiJoinLeafFilter &filter,
+    string &error) {
+    bool saw_filter = false;
+    for (const auto &entry : get.table_filters.filters) {
+        const auto scan_index = FindScanColumn(get, entry.first);
+        if (!scan_index.IsValid() ||
+            NativeScanColumnType(get, scan_index.GetIndex()).id() !=
+                LogicalTypeId::VARCHAR ||
+            saw_filter) {
+            error = "composite correlated SUM prefix scan requires one VARCHAR filter";
+            return false;
+        }
+        string lower;
+        string upper;
+        bool saw_lower = false;
+        bool saw_upper = false;
+        if (!CollectStageCompositePrefixBounds(
+                *entry.second, lower, upper, saw_lower, saw_upper) ||
+            !saw_lower || !saw_upper || lower.empty() ||
+            upper.size() != lower.size()) {
+            error = "composite correlated SUM prefix range is malformed";
+            return false;
+        }
+        auto expected_upper = lower;
+        const auto last = static_cast<uint8_t>(expected_upper.back());
+        if (last == std::numeric_limits<uint8_t>::max()) {
+            error = "composite correlated SUM prefix upper bound is unsupported";
+            return false;
+        }
+        expected_upper.back() = static_cast<char>(last + 1);
+        if (upper != expected_upper) {
+            error = "composite correlated SUM VARCHAR range is not an exact prefix interval";
+            return false;
+        }
+        NativeStringFilterSpec prefix;
+        prefix.input_index = scan_index.GetIndex();
+        prefix.kind = TQEX_STRING_PREDICATE_LIKE;
+        prefix.like_kind = TQEX_STRING_LIKE_PREFIX;
+        prefix.negate = 0;
+        prefix.literal.assign(lower.begin(), lower.end());
+        filter.string_filters.push_back(std::move(prefix));
+        saw_filter = true;
+    }
+    if (!saw_filter) {
+        error = "composite correlated SUM prefix scan has no filter";
+    }
+    return saw_filter;
+}
+
+bool TryParseStageCompositeCorrelatedSum(
+    const LogicalOperator &root, StageCompositeCorrelatedSumRoles &roles,
+    string &error) {
+    if (!LooksLikeStageCompositeCorrelatedSum(root)) {
+        return false;
+    }
+    const LogicalOperator *order_node = &root;
+    if (order_node->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        order_node = order_node->children[0].get();
+    }
+    auto &order = order_node->Cast<LogicalOrder>();
+    if (order.orders.size() != 1 ||
+        order.orders[0].type != OrderType::ASCENDING ||
+        order.orders[0].null_order == OrderByNullType::NULLS_FIRST) {
+        error = "composite correlated SUM requires one ascending output key";
+        return false;
+    }
+    const LogicalOperator *current = order_node->children[0].get();
+    const LogicalProjection *public_projection = nullptr;
+    while (current->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           current->children.size() == 1) {
+        public_projection = &current->Cast<LogicalProjection>();
+        current = current->children[0].get();
+    }
+    if (!public_projection || public_projection->expressions.size() != 2 ||
+        current->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+        current->children.size() != 2) {
+        error = "composite correlated SUM requires projected RIGHT_SEMI output";
+        return false;
+    }
+    auto &outer = current->Cast<LogicalComparisonJoin>();
+    if (outer.join_type != JoinType::RIGHT_SEMI || outer.predicate ||
+        outer.conditions.size() != 1 ||
+        outer.conditions[0].comparison != ExpressionType::COMPARE_EQUAL) {
+        error = "composite correlated SUM outer edge must be one RIGHT_SEMI equality";
+        return false;
+    }
+    idx_t supplier_side = DConstants::INVALID_INDEX;
+    for (idx_t side = 0; side < 2; ++side) {
+        const auto *candidate =
+            PeelStageCompositeUnary(current->children[side].get());
+        if (candidate && candidate->type ==
+                             LogicalOperatorType::LOGICAL_COMPARISON_JOIN &&
+            candidate->Cast<LogicalComparisonJoin>().join_type ==
+                JoinType::INNER) {
+            vector<const LogicalGet *> gets;
+            CollectStageCompositeGets(*candidate, gets);
+            if (gets.size() == 2) {
+                supplier_side = side;
+            }
+        }
+    }
+    if (supplier_side == DConstants::INVALID_INDEX) {
+        error = "composite correlated SUM supplier/nation join is missing";
+        return false;
+    }
+    const auto *supplier_join_node = PeelStageCompositeUnary(
+        current->children[supplier_side].get());
+    auto &supplier_join =
+        supplier_join_node->Cast<LogicalComparisonJoin>();
+    if (supplier_join.conditions.size() != 1 || supplier_join.predicate ||
+        supplier_join.conditions[0].comparison !=
+            ExpressionType::COMPARE_EQUAL) {
+        error = "composite correlated SUM dimension edge must be one equality";
+        return false;
+    }
+    vector<const LogicalGet *> dimension_gets;
+    CollectStageCompositeGets(*supplier_join_node, dimension_gets);
+    for (const auto *get : dimension_gets) {
+        idx_t varchar_count = 0;
+        for (idx_t index = 0; index < NativeScanColumnCount(*get); ++index) {
+            varchar_count += NativeScanColumnType(*get, index).id() ==
+                                     LogicalTypeId::VARCHAR
+                                 ? 1
+                                 : 0;
+        }
+        if (varchar_count >= 2 && NativeScanColumnCount(*get) >= 4) {
+            roles.supplier = get;
+        } else if (varchar_count == 1) {
+            roles.nation = get;
+        }
+    }
+    if (!roles.supplier || !roles.nation ||
+        !ValidateStageGroupedScan(*roles.supplier, error) ||
+        !ValidateStageGroupedScan(*roles.nation, error) ||
+        !ParseStageCompositeScanFilter(*roles.nation, roles.nation_filter,
+                                       error) ||
+        roles.nation_filter.string_filters.size() != 1) {
+        if (error.empty()) {
+            error = "composite correlated SUM dimension scans are unsupported";
+        }
+        return false;
+    }
+    for (const auto *candidate : {supplier_join.conditions[0].left.get(),
+                                  supplier_join.conditions[0].right.get()}) {
+        idx_t index = 0;
+        if (TryStageCompositeDirectGetColumn(*candidate, *roles.supplier,
+                                             index)) {
+            roles.supplier_nation_key = index;
+        }
+        if (TryStageCompositeDirectGetColumn(*candidate, *roles.nation,
+                                             index)) {
+            roles.nation_key = index;
+        }
+    }
+    for (idx_t output = 0; output < 2; ++output) {
+        idx_t index = 0;
+        if (!TryStageCompositeDirectGetColumn(
+                *public_projection->expressions[output], *roles.supplier,
+                index) ||
+            NativeScanColumnType(*roles.supplier, index).id() !=
+                LogicalTypeId::VARCHAR) {
+            error = "composite correlated SUM outputs must be direct supplier VARCHAR columns";
+            return false;
+        }
+        if (output == 0) {
+            roles.supplier_name = index;
+        } else {
+            roles.supplier_address = index;
+        }
+    }
+    idx_t supplier_key_matches = 0;
+    for (const auto *candidate : {outer.conditions[0].left.get(),
+                                  outer.conditions[0].right.get()}) {
+        idx_t index = 0;
+        if (TryStageCompositeDirectGetColumn(*candidate, *roles.supplier,
+                                             index)) {
+            roles.supplier_key = index;
+            supplier_key_matches++;
+        }
+    }
+    if (supplier_key_matches != 1 ||
+        roles.supplier_name == roles.supplier_address ||
+        roles.supplier_key == roles.supplier_nation_key) {
+        error = "composite correlated SUM supplier roles are ambiguous";
+        return false;
+    }
+
+    const LogicalOperator *eligible =
+        current->children[1 - supplier_side].get();
+    const LogicalProjection *eligible_projection = nullptr;
+    while (eligible->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           eligible->children.size() == 1) {
+        eligible_projection = &eligible->Cast<LogicalProjection>();
+        eligible = eligible->children[0].get();
+    }
+    if (!eligible_projection ||
+        eligible_projection->expressions.size() != 1 ||
+        eligible->type != LogicalOperatorType::LOGICAL_FILTER ||
+        eligible->children.size() != 1 || eligible->expressions.size() != 1) {
+        error = "composite correlated SUM eligible branch is malformed";
+        return false;
+    }
+    auto &eligible_filter = eligible->Cast<LogicalFilter>();
+    const auto *delim_node =
+        PeelStageCompositeUnary(eligible->children[0].get());
+    if (!delim_node ||
+        delim_node->type != LogicalOperatorType::LOGICAL_DELIM_JOIN ||
+        delim_node->children.size() < 2 ||
+        delim_node->Cast<LogicalComparisonJoin>().join_type !=
+            JoinType::RIGHT) {
+        error = "composite correlated SUM requires RIGHT_DELIM correlation";
+        return false;
+    }
+    const auto *left_aggregate =
+        FindStageCompositeTwoKeySum(*delim_node->children[0]);
+    const auto *right_aggregate =
+        FindStageCompositeTwoKeySum(*delim_node->children[1]);
+    if ((left_aggregate != nullptr) == (right_aggregate != nullptr)) {
+        error = "composite correlated SUM must contain one two-key aggregate branch";
+        return false;
+    }
+    const idx_t aggregate_side = left_aggregate ? 0 : 1;
+    const auto *aggregate = left_aggregate ? left_aggregate : right_aggregate;
+    const auto *part_branch = delim_node->children[1 - aggregate_side].get();
+    const auto *part_join_node = PeelStageCompositeUnary(part_branch);
+    if (!part_join_node || part_join_node->type !=
+                                     LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+        part_join_node->Cast<LogicalComparisonJoin>().join_type !=
+            JoinType::SEMI ||
+        part_join_node->Cast<LogicalComparisonJoin>().conditions.size() != 1) {
+        error = "composite correlated SUM part filter branch must be SEMI";
+        return false;
+    }
+    auto &part_join = part_join_node->Cast<LogicalComparisonJoin>();
+    vector<const LogicalGet *> part_gets;
+    CollectStageCompositeGets(*part_join_node, part_gets);
+    for (const auto *get : part_gets) {
+        bool has_varchar = false;
+        for (idx_t index = 0; index < NativeScanColumnCount(*get); ++index) {
+            has_varchar = has_varchar ||
+                          NativeScanColumnType(*get, index).id() ==
+                              LogicalTypeId::VARCHAR;
+        }
+        if (has_varchar) {
+            roles.part = get;
+        } else if (NativeScanColumnCount(*get) >= 3) {
+            roles.partsupp = get;
+        }
+    }
+    if (!roles.part || !roles.partsupp ||
+        !ValidateStageGroupedScan(*roles.part, error) ||
+        !ValidateStageGroupedScan(*roles.partsupp, error) ||
+        !(ParseStageCompositeScanFilter(*roles.part, roles.part_filter,
+                                        error) ||
+          (roles.part_filter = StageMultiJoinLeafFilter {},
+           ParseStageCompositePrefixFilter(*roles.part,
+                                           roles.part_filter, error))) ||
+        roles.part_filter.string_filters.size() != 1) {
+        if (error.empty()) {
+            error = "composite correlated SUM part/partsupp scans are unsupported";
+        }
+        return false;
+    }
+    for (idx_t side = 0; side < 2; ++side) {
+        const auto &source = *part_join.children[side];
+        const auto &candidate = side == 0
+                                    ? *part_join.conditions[0].left
+                                    : *part_join.conditions[0].right;
+        idx_t index = 0;
+        if (StageCompositeContainsGet(source, *roles.part) &&
+            TryStageCompositeSourceGetColumn(candidate, source,
+                                              *roles.part, index)) {
+            roles.part_key = index;
+        }
+        if (StageCompositeContainsGet(source, *roles.partsupp) &&
+            TryStageCompositeSourceGetColumn(candidate, source,
+                                              *roles.partsupp, index)) {
+            roles.partsupp_part_key = index;
+        }
+    }
+    if (!TryStageCompositeDirectGetColumn(
+            *eligible_projection->expressions[0], *roles.partsupp,
+            roles.partsupp_supplier_key)) {
+        error = "composite correlated SUM eligible output must be the partsupp supplier key";
+        return false;
+    }
+    const auto *comparison_expression =
+        StripStageMaterializedRevenueCasts(
+            eligible_filter.expressions[0].get());
+    if (!comparison_expression ||
+        comparison_expression->GetExpressionClass() !=
+            ExpressionClass::BOUND_COMPARISON ||
+        comparison_expression->GetExpressionType() !=
+            ExpressionType::COMPARE_GREATERTHAN) {
+        error = "composite correlated SUM probe predicate must be greater-than";
+        return false;
+    }
+    auto &comparison =
+        comparison_expression->Cast<BoundComparisonExpression>();
+    if (!TryStageCompositeDirectGetColumn(
+            *comparison.left, *roles.partsupp, roles.partsupp_probe)) {
+        error = "composite correlated SUM probe must be a direct partsupp column";
+        return false;
+    }
+
+    vector<const LogicalGet *> aggregate_gets;
+    CollectStageCompositeGets(*delim_node->children[aggregate_side],
+                              aggregate_gets);
+    if (aggregate_gets.size() != 1) {
+        error = "composite correlated SUM aggregate branch must contain one base scan";
+        return false;
+    }
+    roles.lineitem = aggregate_gets[0];
+    if (!ValidateStageGroupedScan(*roles.lineitem, error) ||
+        !ParseStageCompositeScanFilter(*roles.lineitem,
+                                       roles.lineitem_filter, error)) {
+        return false;
+    }
+    StageMultiJoinRevenueShape aggregate_shape;
+    aggregate_shape.aggregate = aggregate;
+    aggregate_shape.aggregate_input = aggregate->children[0].get();
+    aggregate_shape.join_source = PeelStageCompositeUnary(
+        aggregate_shape.aggregate_input);
+    StageMultiJoinRevenueShape::Leaf aggregate_leaf;
+    aggregate_leaf.source = roles.lineitem;
+    aggregate_leaf.get = roles.lineitem;
+    aggregate_shape.leaves.push_back(aggregate_leaf);
+    StageMultiJoinColumn first_group;
+    StageMultiJoinColumn second_group;
+    StageMultiJoinColumn sum_input;
+    if (!TryResolveStageMultiJoinAggregateColumn(
+            *aggregate->groups[0], aggregate_shape, first_group, error) ||
+        !TryResolveStageMultiJoinAggregateColumn(
+            *aggregate->groups[1], aggregate_shape, second_group, error)) {
+        return false;
+    }
+    auto &sum_expression = aggregate->expressions[0]
+                               ->Cast<BoundAggregateExpression>();
+    if ((!StringUtil::CIEquals(sum_expression.function.name, "sum") &&
+         !StringUtil::CIEquals(sum_expression.function.name,
+                               "sum_no_overflow")) ||
+        sum_expression.IsDistinct() || sum_expression.filter ||
+        sum_expression.order_bys || sum_expression.children.size() != 1 ||
+        !TryResolveStageMultiJoinAggregateColumn(
+            *sum_expression.children[0], aggregate_shape, sum_input,
+            error)) {
+        error = "composite correlated SUM aggregate must be one plain direct-column SUM";
+        return false;
+    }
+    roles.lineitem_part_key = first_group.scan_index;
+    roles.lineitem_supplier_key = second_group.scan_index;
+    roles.lineitem_sum = sum_input.scan_index;
+    roles.sum_type = sum_expression.return_type;
+    uint32_t fraction_matches = 0;
+    FindStageScalarHavingFraction(
+        *delim_node->children[aggregate_side], roles.sum_multiplier,
+        roles.probe_multiplier, fraction_matches);
+    if (fraction_matches != 1 || roles.sum_multiplier == 0 ||
+        roles.probe_multiplier == 0 ||
+        roles.part_key == roles.partsupp_supplier_key ||
+        roles.partsupp_part_key == roles.partsupp_supplier_key ||
+        roles.partsupp_probe == roles.partsupp_part_key ||
+        roles.partsupp_probe == roles.partsupp_supplier_key) {
+        error = "composite correlated SUM key/probe/fraction roles are inconsistent";
+        return false;
+    }
+    const auto &probe_type = NativeScanColumnType(
+        *roles.partsupp, roles.partsupp_probe);
+    const auto &sum_input_type = NativeScanColumnType(
+        *roles.lineitem, roles.lineitem_sum);
+    const auto probe_scale = probe_type.id() == LogicalTypeId::DECIMAL
+                                 ? DecimalType::GetScale(probe_type)
+                                 : uint8_t(0);
+    const auto sum_scale = sum_input_type.id() == LogicalTypeId::DECIMAL
+                               ? DecimalType::GetScale(sum_input_type)
+                               : uint8_t(0);
+    for (uint8_t digit = 0; digit < sum_scale; ++digit) {
+        if (roles.probe_multiplier >
+            std::numeric_limits<uint64_t>::max() / 10) {
+            error = "composite correlated SUM probe scale multiplier overflows";
+            return false;
+        }
+        roles.probe_multiplier *= 10;
+    }
+    for (uint8_t digit = 0; digit < probe_scale; ++digit) {
+        if (roles.sum_multiplier >
+            std::numeric_limits<uint64_t>::max() / 10) {
+            error = "composite correlated SUM state scale multiplier overflows";
+            return false;
+        }
+        roles.sum_multiplier *= 10;
+    }
+    const auto &part_key_type =
+        NativeScanColumnType(*roles.part, roles.part_key);
+    const auto &partsupp_part_type =
+        NativeScanColumnType(*roles.partsupp, roles.partsupp_part_key);
+    const auto &partsupp_supplier_type =
+        NativeScanColumnType(*roles.partsupp,
+                             roles.partsupp_supplier_key);
+    const auto &line_part_type =
+        NativeScanColumnType(*roles.lineitem, roles.lineitem_part_key);
+    const auto &line_supplier_type = NativeScanColumnType(
+        *roles.lineitem, roles.lineitem_supplier_key);
+    if (part_key_type != partsupp_part_type ||
+        part_key_type != line_part_type ||
+        partsupp_supplier_type != line_supplier_type ||
+        NativeScanColumnType(*roles.supplier, roles.supplier_key) !=
+            partsupp_supplier_type ||
+        (part_key_type.id() != LogicalTypeId::INTEGER &&
+         part_key_type.id() != LogicalTypeId::BIGINT) ||
+        (partsupp_supplier_type.id() != LogicalTypeId::INTEGER &&
+         partsupp_supplier_type.id() != LogicalTypeId::BIGINT)) {
+        error = "composite correlated SUM key carriers do not match";
+        return false;
+    }
+    roles.output_types = root.types;
+    return true;
+}
+
+struct StageCompositePipeline {
+    NativeStageId node = NATIVE_STAGE_INVALID_ID;
+    vector<idx_t> sources;
+    vector<NativeSlotId> slots;
+
+    NativeSlotId Require(idx_t source) const {
+        auto found = std::find(sources.begin(), sources.end(), source);
+        if (found == sources.end()) {
+            throw InternalException(
+                "composite correlated SUM pipeline source is missing");
+        }
+        return slots[NumericCast<idx_t>(found - sources.begin())];
+    }
+};
+
+unique_ptr<NativePlan> BuildStageCompositeCorrelatedSumPlan(
+    const StageCompositeCorrelatedSumRoles &roles, string &error) {
+    auto plan = make_uniq<NativePlan>();
+    plan->kind = NativePlanKind::STAGE_GRAPH;
+    plan->types = roles.output_types;
+    plan->supports_gpu = true;
+    plan->supports_hybrid = true;
+    plan->stage_requires_batch_bool_selection = true;
+    vector<NativeTypedSlot> slots;
+    vector<NativeStageNode> nodes;
+    vector<NativeScanStageSpec> scans;
+    vector<NativeEvaluateStageSpec> evaluations;
+    vector<NativeHashBuildStageSpec> builds;
+    vector<NativeHashProbeStageSpec> probes;
+    vector<NativeGroupEncodeStageSpec> groups;
+    vector<NativeGroupUpdateStageSpec> updates;
+    vector<NativeGroupLookupStageSpec> lookups;
+    vector<NativeRowTopNStageSpec> row_topns;
+    NativeSlotId next_slot = 0;
+    NativeStageId next_stage = 0;
+    NativeStateId next_state = 0;
+    auto add_slot = [&](const NativeStageSlotType &type) {
+        const auto slot = next_slot++;
+        slots.emplace_back(slot, type);
+        return slot;
+    };
+    const auto unique_slots = [](vector<NativeSlotId> values) {
+        vector<NativeSlotId> result;
+        for (auto value : values) {
+            if (std::find(result.begin(), result.end(), value) ==
+                result.end()) {
+                result.push_back(value);
+            }
+        }
+        return result;
+    };
+    const auto slot_type = [&](NativeSlotId id) -> const NativeStageSlotType & {
+        for (const auto &slot : slots) {
+            if (slot.id == id) {
+                return slot.type;
+            }
+        }
+        throw InternalException(
+            "composite correlated SUM slot type is missing");
+    };
+
+    auto add_scan = [&](const LogicalGet &get, vector<idx_t> sources,
+                        const StageMultiJoinLeafFilter *filter) {
+        if (filter) {
+            for (auto source : filter->filter_scan_indices) {
+                if (std::find(sources.begin(), sources.end(), source) ==
+                    sources.end()) {
+                    sources.push_back(source);
+                }
+            }
+            for (const auto &string_filter : filter->string_filters) {
+                if (std::find(sources.begin(), sources.end(),
+                              string_filter.input_index) == sources.end()) {
+                    sources.push_back(string_filter.input_index);
+                }
+            }
+        }
+        StageCompositePipeline pipeline;
+        pipeline.sources = sources;
+        for (auto source : sources) {
+            pipeline.slots.push_back(add_slot(StageMultiJoinSlotType(
+                NativeScanColumnType(get, source), true)));
+        }
+        const auto scan_index = scans.size();
+        scans.emplace_back(NumericCast<uint32_t>(scan_index), pipeline.slots,
+                           256ULL * 1024ULL,
+                           64ULL * 1024ULL * 1024ULL);
+        const auto scan_stage = next_stage++;
+        nodes.emplace_back(
+            scan_stage, NativeStageKind::SCAN,
+            vector<NativeStageId> {}, vector<NativeStateId> {},
+            vector<NativeSlotId> {}, pipeline.slots,
+            NumericCast<uint32_t>(scan_index));
+        NativeStageScanRuntimeSpec scan_runtime;
+        scan_runtime.stage_id = scan_stage;
+        scan_runtime.scan = CopyStageGroupedScan(get);
+        scan_runtime.output_slots = pipeline.slots;
+        scan_runtime.output_sources = pipeline.sources;
+        plan->stage_scan_runtime_specs.push_back(std::move(scan_runtime));
+        pipeline.node = scan_stage;
+        if (!filter || (filter->filter_clauses.empty() &&
+                        filter->string_filters.empty())) {
+            return pipeline;
+        }
+        NativeStageEvaluateRuntimeSpec runtime;
+        runtime.stage_id = next_stage;
+        runtime.filter_clauses = filter->filter_clauses;
+        runtime.filter_input_scalar_types = filter->filter_scalar_types;
+        runtime.filter_root_index = filter->filter_root_index;
+        for (auto source : filter->filter_scan_indices) {
+            runtime.filter_input_slots.push_back(pipeline.Require(source));
+        }
+        vector<NativeSlotId> outputs;
+        for (const auto &predicate : filter->string_filters) {
+            NativeStageStringBoolRuntimeSpec string_bool;
+            string_bool.input_slot = pipeline.Require(predicate.input_index);
+            string_bool.output_slot = add_slot(NativeStageSlotType(
+                NativeStageLogicalType::BOOLEAN,
+                NativeStagePhysicalType::BOOL, true));
+            string_bool.predicate = predicate;
+            string_bool.predicate.input_index = string_bool.input_slot;
+            runtime.string_bools.push_back(string_bool);
+            outputs.push_back(string_bool.output_slot);
+            runtime.predicate_slot = string_bool.output_slot;
+            runtime.intersect_selection = true;
+        }
+        auto inputs = runtime.filter_input_slots;
+        for (const auto &string_bool : runtime.string_bools) {
+            inputs.push_back(string_bool.input_slot);
+        }
+        inputs = unique_slots(std::move(inputs));
+        const auto evaluate_index = evaluations.size();
+        evaluations.emplace_back(
+            inputs, outputs,
+            runtime.intersect_selection ? runtime.predicate_slot
+                                        : NATIVE_STAGE_INVALID_ID,
+            runtime.intersect_selection,
+            NumericCast<uint32_t>(runtime.filter_clauses.size() +
+                                  runtime.string_bools.size()));
+        const auto evaluate_stage = next_stage++;
+        nodes.emplace_back(
+            evaluate_stage, NativeStageKind::EVALUATE,
+            vector<NativeStageId> {scan_stage}, vector<NativeStateId> {},
+            inputs, outputs, NumericCast<uint32_t>(evaluate_index));
+        plan->stage_evaluate_runtime_specs.push_back(std::move(runtime));
+        pipeline.node = evaluate_stage;
+        return pipeline;
+    };
+
+    auto add_hash_build = [&](const StageCompositePipeline &input,
+                              vector<NativeSlotId> keys,
+                              vector<NativeSlotId> payload,
+                              NativeStageJoinKind kind) {
+        const auto state = next_state++;
+        const auto spec_index = builds.size();
+        builds.emplace_back(state, kind, true, keys, payload, 1024,
+                            10ULL * 1024ULL * 1024ULL);
+        auto inputs = keys;
+        inputs.insert(inputs.end(), payload.begin(), payload.end());
+        inputs = unique_slots(std::move(inputs));
+        const auto stage = next_stage++;
+        nodes.emplace_back(
+            stage, NativeStageKind::HASH_BUILD,
+            vector<NativeStageId> {input.node}, vector<NativeStateId> {},
+            inputs, vector<NativeSlotId> {},
+            NumericCast<uint32_t>(spec_index));
+        return state;
+    };
+
+    auto add_hash_probe = [&](const StageCompositePipeline &input,
+                              NativeStateId state,
+                              vector<NativeSlotId> keys,
+                              vector<NativeSlotId> payload) {
+        StageCompositePipeline result;
+        result.sources.resize(payload.size());
+        for (idx_t index = 0; index < payload.size(); ++index) {
+            result.sources[index] = index;
+            result.slots.push_back(add_slot(slot_type(payload[index])));
+        }
+        const auto spec_index = probes.size();
+        probes.emplace_back(state, keys, payload,
+                            vector<NativeSlotId> {}, result.slots);
+        auto inputs = keys;
+        inputs.insert(inputs.end(), payload.begin(), payload.end());
+        inputs = unique_slots(std::move(inputs));
+        const auto stage = next_stage++;
+        nodes.emplace_back(
+            stage, NativeStageKind::HASH_PROBE,
+            vector<NativeStageId> {input.node},
+            vector<NativeStateId> {state}, inputs, result.slots,
+            NumericCast<uint32_t>(spec_index));
+        result.node = stage;
+        return result;
+    };
+
+    auto part = add_scan(*roles.part, {roles.part_key}, &roles.part_filter);
+    const auto part_state = add_hash_build(
+        part, {part.Require(roles.part_key)}, {}, NativeStageJoinKind::INNER);
+    auto partsupp = add_scan(
+        *roles.partsupp,
+        {roles.partsupp_part_key, roles.partsupp_supplier_key,
+         roles.partsupp_probe},
+        nullptr);
+    auto eligible_candidates = add_hash_probe(
+        partsupp, part_state,
+        {partsupp.Require(roles.partsupp_part_key)},
+        {partsupp.Require(roles.partsupp_part_key),
+         partsupp.Require(roles.partsupp_supplier_key),
+         partsupp.Require(roles.partsupp_probe)});
+
+    auto lineitem = add_scan(
+        *roles.lineitem,
+        {roles.lineitem_part_key, roles.lineitem_supplier_key,
+         roles.lineitem_sum},
+        &roles.lineitem_filter);
+    const auto group_state = next_state++;
+    const auto aggregate_state = next_state++;
+    const auto line_group_id = add_slot(NativeStageSlotType(
+        NativeStageLogicalType::BIGINT, NativeStagePhysicalType::INT64,
+        false));
+    groups.emplace_back(
+        group_state,
+        vector<NativeSlotId> {
+            lineitem.Require(roles.lineitem_part_key),
+            lineitem.Require(roles.lineitem_supplier_key)},
+        line_group_id, 10ULL * 1024ULL * 1024ULL);
+    const auto group_stage = next_stage++;
+    nodes.emplace_back(
+        group_stage, NativeStageKind::GROUP_ENCODE,
+        vector<NativeStageId> {lineitem.node}, vector<NativeStateId> {},
+        vector<NativeSlotId> {
+            lineitem.Require(roles.lineitem_part_key),
+            lineitem.Require(roles.lineitem_supplier_key)},
+        vector<NativeSlotId> {line_group_id}, 0);
+    NativeStageSlotType sum_output_type(
+        roles.sum_type.id() == LogicalTypeId::DECIMAL
+            ? NativeStageLogicalType::DECIMAL
+            : NativeStageLogicalType::HUGEINT,
+        NativeStagePhysicalType::INT128_RESULT, true,
+        roles.sum_type.id() == LogicalTypeId::DECIMAL
+            ? DecimalType::GetWidth(roles.sum_type)
+            : 0,
+        roles.sum_type.id() == LogicalTypeId::DECIMAL
+            ? DecimalType::GetScale(roles.sum_type)
+            : 0);
+    const auto sum_output = add_slot(sum_output_type);
+    updates.emplace_back(
+        aggregate_state, group_state, line_group_id,
+        vector<NativeStageAggregateSpec> {NativeStageAggregateSpec(
+            NativeStageAggregateKind::SUM,
+            lineitem.Require(roles.lineitem_sum), sum_output)});
+    const auto update_stage = next_stage++;
+    nodes.emplace_back(
+        update_stage, NativeStageKind::GROUP_UPDATE,
+        vector<NativeStageId> {group_stage},
+        vector<NativeStateId> {group_state},
+        vector<NativeSlotId> {line_group_id,
+                              lineitem.Require(roles.lineitem_sum)},
+        vector<NativeSlotId> {sum_output}, 0);
+
+    const auto lookup_group_id = add_slot(NativeStageSlotType(
+        NativeStageLogicalType::BIGINT, NativeStagePhysicalType::INT64,
+        true));
+    const auto eligible_predicate = add_slot(NativeStageSlotType(
+        NativeStageLogicalType::BOOLEAN, NativeStagePhysicalType::BOOL,
+        true));
+    lookups.emplace_back(
+        group_state, aggregate_state, NATIVE_STAGE_INVALID_ID,
+        lookup_group_id, vector<uint32_t> {}, vector<NativeSlotId> {},
+        vector<NativeGroupLookupSumPredicateSpec> {}, true,
+        vector<NativeGroupLookupSumMaxPredicateSpec> {},
+        vector<NativeSlotId> {eligible_candidates.slots[0],
+                              eligible_candidates.slots[1]},
+        vector<NativeGroupLookupScaledSumPredicateSpec> {
+            NativeGroupLookupScaledSumPredicateSpec(
+                0, eligible_candidates.slots[2], roles.probe_multiplier,
+                roles.sum_multiplier, eligible_predicate)});
+    const auto lookup_stage = next_stage++;
+    nodes.emplace_back(
+        lookup_stage, NativeStageKind::GROUP_LOOKUP,
+        vector<NativeStageId> {eligible_candidates.node},
+        vector<NativeStateId> {group_state, aggregate_state},
+        vector<NativeSlotId> {eligible_candidates.slots[0],
+                              eligible_candidates.slots[1],
+                              eligible_candidates.slots[2]},
+        vector<NativeSlotId> {lookup_group_id, eligible_predicate}, 0);
+    StageCompositePipeline eligible;
+    eligible.node = lookup_stage;
+    eligible.sources = {0};
+    eligible.slots = {eligible_candidates.slots[1]};
+    const auto eligible_state = add_hash_build(
+        eligible, {eligible.slots[0]}, {}, NativeStageJoinKind::SEMI);
+
+    auto nation = add_scan(*roles.nation, {roles.nation_key},
+                           &roles.nation_filter);
+    const auto nation_state = add_hash_build(
+        nation, {nation.Require(roles.nation_key)}, {},
+        NativeStageJoinKind::INNER);
+    auto supplier = add_scan(
+        *roles.supplier,
+        {roles.supplier_key, roles.supplier_nation_key,
+         roles.supplier_name, roles.supplier_address},
+        nullptr);
+    auto national_suppliers = add_hash_probe(
+        supplier, nation_state,
+        {supplier.Require(roles.supplier_nation_key)},
+        {supplier.Require(roles.supplier_key),
+         supplier.Require(roles.supplier_name),
+         supplier.Require(roles.supplier_address)});
+    auto selected_suppliers = add_hash_probe(
+        national_suppliers, eligible_state,
+        {national_suppliers.slots[0]},
+        {national_suppliers.slots[1], national_suppliers.slots[2]});
+
+    vector<NativeSlotId> public_slots;
+    public_slots.push_back(add_slot(slot_type(selected_suppliers.slots[0])));
+    public_slots.push_back(add_slot(slot_type(selected_suppliers.slots[1])));
+    const auto row_state = next_state++;
+    row_topns.emplace_back(
+        row_state,
+        vector<NativeStageOrderKeySpec> {NativeStageOrderKeySpec(
+            selected_suppliers.slots[0], false, false)},
+        selected_suppliers.slots, 2048, 0, 256ULL * 1024ULL,
+        6ULL * 1024ULL * 1024ULL * 1024ULL,
+        NATIVE_STAGE_INVALID_ID, NATIVE_STAGE_INVALID_ID, UINT32_MAX,
+        NATIVE_STAGE_INVALID_ID, true);
+    const auto row_stage = next_stage++;
+    nodes.emplace_back(
+        row_stage, NativeStageKind::ROW_TOP_N,
+        vector<NativeStageId> {selected_suppliers.node},
+        vector<NativeStateId> {}, selected_suppliers.slots, public_slots, 0);
+
+    NativeStageGraphBudget budget(
+        32, 128, 16, 256ULL * 1024ULL,
+        64ULL * 1024ULL * 1024ULL, 10ULL * 1024ULL * 1024ULL,
+        10ULL * 1024ULL * 1024ULL, 2048,
+        6ULL * 1024ULL * 1024ULL * 1024ULL);
+    auto graph = make_uniq<NativeStageGraph>(
+        std::move(slots), std::move(nodes), std::move(scans),
+        std::move(evaluations), std::move(builds), std::move(probes),
+        std::move(groups), std::move(updates), std::move(lookups),
+        vector<NativeGlobalAggregateStageSpec> {},
+        vector<NativeFinalOrderStageSpec> {},
+        vector<NativeFinalProjectStageSpec> {}, row_stage,
+        std::move(budget), vector<NativeScalarBroadcastStageSpec> {},
+        std::move(row_topns));
+    const auto validation = ValidateNativeStageGraph(*graph);
+    if (!validation.valid) {
+        error = "composite correlated SUM stage graph validation failed";
+        if (validation.stage_id != NATIVE_STAGE_INVALID_ID) {
+            error += " at stage " + std::to_string(validation.stage_id);
+        }
+        error += ": " + validation.error;
+        return nullptr;
+    }
+    plan->stage_graph = std::move(graph);
+    return plan;
+}
+
+NativePlanCandidate LowerStageCompositeCorrelatedSum(
+    const LogicalOperator &root) {
+    StageCompositeCorrelatedSumRoles roles;
+    string error;
+    if (!TryParseStageCompositeCorrelatedSum(root, roles, error)) {
+        return UnsupportedExpression(
+            root, error.empty()
+                      ? "composite correlated SUM shape is unsupported"
+                      : error,
+            "ORDER_BY/RIGHT_SEMI/RIGHT_DELIM/COMPOSITE_GROUP_SUM");
+    }
+    auto plan = BuildStageCompositeCorrelatedSumPlan(roles, error);
+    if (!plan) {
+        return UnsupportedExpression(
+            root, error,
+            "ORDER_BY/RIGHT_SEMI/RIGHT_DELIM/COMPOSITE_GROUP_SUM/stage_graph");
+    }
+    NativePlanCandidate result;
+    result.plan = std::move(plan);
+    result.decision = TqexSupportDecision(
+        true, TqexSupportCode::SUPPORTED,
+        "complete composite correlated SUM and bounded supplier SEMI lowered to a validated native stage graph",
+        "ORDER_BY/RIGHT_SEMI/RIGHT_DELIM/COMPOSITE_GROUP_SUM/stage_graph");
+    return result;
+}
+
 } // namespace
 
 NativePlanCandidate LowerTqexPlan(const LogicalOperator &plan) {
@@ -19254,12 +22620,28 @@ NativePlanCandidate LowerTqexPlan(const LogicalOperator &plan) {
         return result;
     }
 
+    if (IsStageCorrelatedExtremaTopNCandidate(plan)) {
+        return LowerStageCorrelatedExtremaTopN(plan);
+    }
+
+    if (LooksLikeStageMarkDistinctTopN(plan)) {
+        return LowerStageMarkDistinctTopN(plan);
+    }
+
+    if (LooksLikeStageCompositeCorrelatedSum(plan)) {
+        return LowerStageCompositeCorrelatedSum(plan);
+    }
+
     if (LooksLikeLateMaterializedOrderedScan(plan)) {
         return LowerLateMaterializedOrderedScan(plan);
     }
 
     if (LooksLikeStageScalarHavingSum(plan)) {
         return LowerStageScalarHavingSum(plan);
+    }
+
+    if (LooksLikeStageMaterializedRevenueMax(plan)) {
+        return LowerStageMaterializedRevenueMax(plan);
     }
 
     OrderedFilteredScanShape ordered_shape;
@@ -19467,6 +22849,16 @@ NativeAggregateBackendRequirements BackendRequirementsForPlan(const NativePlan &
                 !plan.stage_graph->GlobalAggregates().empty();
             requirements.grouped_aggregate =
                 !plan.stage_graph->GroupUpdates().empty();
+            for (const auto &update : plan.stage_graph->GroupUpdates()) {
+                requirements.batch_selection_export =
+                    requirements.batch_selection_export ||
+                    std::find_if(
+                        update.aggregates.begin(), update.aggregates.end(),
+                        [](const NativeStageAggregateSpec &aggregate) {
+                            return aggregate.kind ==
+                                   NativeStageAggregateKind::COUNT_DISTINCT;
+                        }) != update.aggregates.end();
+            }
             for (auto &group : plan.stage_graph->GroupEncodes()) {
                 if (group.key_slots.size() > 1) {
                     requirements.composite_group_key = true;
@@ -19493,6 +22885,22 @@ NativeAggregateBackendRequirements BackendRequirementsForPlan(const NativePlan &
                     requirements.persistent_hash_join_build_output ||
                     probe.output_mode ==
                         NativeHashProbeOutputMode::MATCHED_BUILD_ROWS;
+            }
+            for (auto &lookup : plan.stage_graph->GroupLookups()) {
+                requirements.grouped_ordered_topn =
+                    requirements.grouped_ordered_topn ||
+                    !lookup.sum_max_predicates.empty();
+            }
+            for (auto &row_topn : plan.stage_graph->RowTopNs()) {
+                requirements.grouped_ordered_topn =
+                    requirements.grouped_ordered_topn ||
+                    row_topn.constant_aggregate_state_id !=
+                        NATIVE_STAGE_INVALID_ID;
+                requirements.batch_selection_export =
+                    requirements.batch_selection_export ||
+                    row_topn.constant_output_slot !=
+                        NATIVE_STAGE_INVALID_ID ||
+                    row_topn.require_full_window;
             }
             for (auto &order : plan.stage_graph->FinalOrders()) {
                 requirements.batch_selection_export =
