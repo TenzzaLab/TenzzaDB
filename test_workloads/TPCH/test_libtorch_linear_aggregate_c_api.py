@@ -11,6 +11,12 @@ from torch.utils.cpp_extension import include_paths, library_paths
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SOURCE_FILE = PROJECT_ROOT / "native" / "src" / "tqex_linear_aggregate_c_api.cpp"
+SOURCE_DEPENDENCIES = (
+    SOURCE_FILE,
+    PROJECT_ROOT / "native" / "src" / "tqex_batch_internal.hpp",
+    PROJECT_ROOT / "native" / "include" / "tqex_batch_c_api.h",
+    PROJECT_ROOT / "native" / "include" / "tqex_linear_aggregate_c_api.h",
+)
 DEFAULT_LINEAR_LIBRARY = PROJECT_ROOT / "native" / "build" / "libtqex_linear_aggregate.so"
 DEFAULT_NATIVE_LIBRARY = PROJECT_ROOT / "native" / "build" / "libtqex_libtorch.so"
 ERROR_CAPACITY = 256
@@ -179,7 +185,8 @@ class LinearAggregateCApiTests(unittest.TestCase):
         build_dir = Path(tempfile.gettempdir()) / "tqex-linear-aggregate-build"
         build_dir.mkdir(parents=True, exist_ok=True)
         library_path = build_dir / "libtqex_linear_aggregate.so"
-        if library_path.is_file() and library_path.stat().st_mtime >= SOURCE_FILE.stat().st_mtime:
+        newest_source_mtime = max(path.stat().st_mtime for path in SOURCE_DEPENDENCIES)
+        if library_path.is_file() and library_path.stat().st_mtime >= newest_source_mtime:
             return library_path
 
         abi = int(torch._C._GLIBCXX_USE_CXX11_ABI)
