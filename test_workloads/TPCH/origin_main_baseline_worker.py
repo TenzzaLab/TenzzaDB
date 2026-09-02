@@ -256,15 +256,17 @@ def _load_origin_modules(arguments: argparse.Namespace) -> dict[str, Any]:
         return state
     if arguments.workload != "clickbench":
         raise ValueError(f"unsupported workload: {arguments.workload}")
-    if not arguments.hits_csv:
-        raise ValueError("ClickBench origin/main baseline requires --hits-csv")
-    hits_csv = Path(arguments.hits_csv).resolve()
-    if not hits_csv.is_file():
-        raise FileNotFoundError(f"ClickBench hits.csv is missing: {hits_csv}")
     if arguments.rows is None or arguments.rows <= 0:
         raise ValueError("ClickBench origin/main baseline requires a positive --rows")
 
-    source_sha256 = _sha256_file(hits_csv)
+    hits_csv = Path(arguments.hits_csv).resolve() if arguments.hits_csv else None
+    source_available = hits_csv is not None and hits_csv.is_file()
+    if not source_available and (not arguments.legacy_database_name or arguments.rebuild):
+        if hits_csv is None:
+            raise ValueError("ClickBench origin/main baseline requires --hits-csv")
+        raise FileNotFoundError(f"ClickBench hits.csv is missing: {hits_csv}")
+
+    source_sha256 = _sha256_file(hits_csv) if source_available else ""
     database_name = arguments.legacy_database_name or (
         f"CLICKBENCH_{arguments.rows}_{source_sha256[:24].upper()}"
     )
@@ -289,7 +291,8 @@ def _load_origin_modules(arguments: argparse.Namespace) -> dict[str, Any]:
     ).hexdigest()
 
     tpch_config.database_name = database_name
-    tpch_main._load_tqex_database(str(hits_csv), rebuild=arguments.rebuild)
+    if source_available:
+        tpch_main._load_tqex_database(str(hits_csv), rebuild=arguments.rebuild)
     metadata = tpch_main.MetadataManager()
     tables = {str(table).upper() for table in metadata.list_tables(database_name)}
     storage_path = str(metadata.get_database_storage_path(database_name) or "")
