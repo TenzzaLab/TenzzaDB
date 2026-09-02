@@ -251,6 +251,22 @@ class _GroupKeyTestCase(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_group_key_unique_count_export_ordered.restype = ctypes.c_int32
+        cls.library.tqex_group_key_unique_count_export_ordered_window.argtypes = [
+            ctypes.POINTER(GroupKeyUniqueCountResult),
+            ctypes.POINTER(GroupKeyUniqueCountOrderSpec),
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_group_key_unique_count_export_ordered_window.restype = (
+            ctypes.c_int32
+        )
         cls.library.tqex_group_key_unique_count_destroy.argtypes = [
             ctypes.POINTER(GroupKeyUniqueCountResult)
         ]
@@ -779,6 +795,45 @@ class _GroupKeyTestCase(unittest.TestCase):
         status = self.library.tqex_group_key_unique_count_export_ordered(
             result,
             ctypes.byref(spec),
+            keys if capacity > 0 else None,
+            validity if capacity > 0 else None,
+            counts if capacity > 0 else None,
+            capacity,
+            ctypes.byref(written),
+            error,
+            len(error),
+        )
+        rows = [
+            (keys[index] if validity[index] else None, counts[index])
+            for index in range(max(written.value, 0))
+        ]
+        return status, rows, written.value, self._error_text(error)
+
+    def export_unique_count_ordered_window(
+        self,
+        result,
+        *,
+        descending,
+        nulls_first,
+        limit,
+        offset,
+        capacity=None,
+    ):
+        if capacity is None:
+            capacity = limit
+        keys = (ctypes.c_int64 * max(capacity, 0))()
+        validity = (ctypes.c_uint8 * max(capacity, 0))()
+        counts = (ctypes.c_int64 * max(capacity, 0))()
+        written = ctypes.c_int64(-1)
+        spec = GroupKeyUniqueCountOrderSpec(
+            int(bool(descending)), int(bool(nulls_first))
+        )
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_group_key_unique_count_export_ordered_window(
+            result,
+            ctypes.byref(spec),
+            limit,
+            offset,
             keys if capacity > 0 else None,
             validity if capacity > 0 else None,
             counts if capacity > 0 else None,
@@ -1669,6 +1724,70 @@ class _GroupKeyTestCase(unittest.TestCase):
 
             status, rows, written, error = self.export_unique_count_ordered(
                 result, descending=True, nulls_first=False, capacity=4
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(written, 0)
+            self.assertEqual(rows, [])
+            self.assertIn("capacity", error)
+        finally:
+            self.library.tqex_group_key_unique_count_destroy(result)
+            self.library.tqex_batch_destroy(batch)
+
+    def test_unique_count_ordered_window_cpu_applies_offset_before_host_export(self):
+        batch = self.create_batch(12)
+        result = None
+        try:
+            key_slot = self.add_int32_column(
+                batch,
+                [5, 5, 5, 1, 1, 9, 9, 4, 0, 0, 77, 88],
+                [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1],
+            )
+            selector_slot = self.add_int32_column(
+                batch, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0]
+            )
+            self.apply_selection_from_helper_column(batch, selector_slot)
+            result = self.create_unique_count(batch, key_slot)
+
+            status, rows, written, error = self.export_unique_count_ordered_window(
+                result,
+                descending=True,
+                nulls_first=False,
+                limit=2,
+                offset=1,
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(written, 2)
+            self.assertEqual(rows, [(1, 2), (9, 2)])
+
+            status, rows, written, error = self.export_unique_count_ordered_window(
+                result,
+                descending=False,
+                nulls_first=True,
+                limit=3,
+                offset=1,
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(written, 3)
+            self.assertEqual(rows, [(None, 2), (1, 2), (9, 2)])
+
+            status, rows, written, error = self.export_unique_count_ordered_window(
+                result,
+                descending=True,
+                nulls_first=False,
+                limit=2,
+                offset=99,
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(written, 0)
+            self.assertEqual(rows, [])
+
+            status, rows, written, error = self.export_unique_count_ordered_window(
+                result,
+                descending=True,
+                nulls_first=False,
+                limit=2,
+                offset=0,
+                capacity=1,
             )
             self.assertNotEqual(status, 0)
             self.assertEqual(written, 0)
@@ -3392,6 +3511,16 @@ class _GroupKeyTestCase(unittest.TestCase):
                     result, descending=False, nulls_first=True
                 )
                 self.assertEqual(status, 0, error)
+                status, ordered_window, _, error = (
+                    self.export_unique_count_ordered_window(
+                        result,
+                        descending=True,
+                        nulls_first=False,
+                        limit=2,
+                        offset=1,
+                    )
+                )
+                self.assertEqual(status, 0, error)
                 return {
                     "rows": rows,
                     "written": written,
@@ -3403,6 +3532,7 @@ class _GroupKeyTestCase(unittest.TestCase):
                     ),
                     "ordered_desc": ordered_desc,
                     "ordered_asc": ordered_asc,
+                    "ordered_window": ordered_window,
                 }
             finally:
                 self.library.tqex_group_key_unique_count_destroy(result)
@@ -3415,6 +3545,7 @@ class _GroupKeyTestCase(unittest.TestCase):
             "null_count": 1200,
             "ordered_desc": [(4, 1200), (9, 1200), (None, 1200), (2, 600)],
             "ordered_asc": [(2, 600), (None, 1200), (4, 1200), (9, 1200)],
+            "ordered_window": [(9, 1200), (None, 1200)],
         }
         for scalar_type in (BatchScalarType.INT32, BatchScalarType.INT64):
             with self.subTest(scalar_type=scalar_type):

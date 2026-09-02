@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_GROUP_KEY_C_API_VERSION 9u
+#define TQEX_GROUP_KEY_C_API_VERSION 10u
 #define TQEX_GROUP_KEY_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_group_key_scalar_type {
@@ -142,6 +142,19 @@ TQEX_GROUP_KEY_C_API int32_t tqex_group_key_unique_count_export_ordered(
     const tqex_group_key_unique_count_order_spec *spec, int64_t *keys_out,
     uint8_t *key_validity_out, int64_t *counts_out, int64_t output_capacity,
     int64_t *rows_written, char *error, size_t error_capacity);
+
+// Orders by the same exact COUNT/key/NULL contract as the full ordered export,
+// then applies offset/limit while the tensors are still resident. Only that
+// bounded window crosses the host boundary. output_capacity must accommodate
+// min(limit, max(0, complete_group_count - offset)); larger capacities are
+// accepted so callers can allocate directly from the SQL LIMIT.
+TQEX_GROUP_KEY_C_API int32_t
+tqex_group_key_unique_count_export_ordered_window(
+    const tqex_group_key_unique_count_result *result,
+    const tqex_group_key_unique_count_order_spec *spec, int64_t limit,
+    int64_t offset, int64_t *keys_out, uint8_t *key_validity_out,
+    int64_t *counts_out, int64_t output_capacity, int64_t *rows_written,
+    char *error, size_t error_capacity);
 
 TQEX_GROUP_KEY_C_API void tqex_group_key_unique_count_destroy(
     tqex_group_key_unique_count_result *result);

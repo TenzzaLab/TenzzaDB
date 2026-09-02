@@ -124,6 +124,7 @@ class DuckdbNativeOrderedFilteredScanPlanTests(unittest.TestCase):
             connection.execute("SET tqex_execution_mode='tqex-hybrid'")
             connection.execute(f"SET tqex_device='{device}'")
             connection.execute("SET tqex_required=true")
+            connection.execute("SET tqex_string_dictionary_cache='off'")
             off = connection.execute(sqls[25]).fetchall()
             off_status_row = connection.execute(
                 "SELECT * FROM tqex_hook_status()"
@@ -624,6 +625,21 @@ class DuckdbNativeOrderedFilteredScanPlanTests(unittest.TestCase):
 
 
 class DuckdbNativeOrderedFilteredSourceContractTests(unittest.TestCase):
+    def test_numeric_single_key_ordered_scan_uses_bounded_resident_topn(self):
+        source = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "tqex"
+            / "physical_tqex_execution.cpp"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("CanUseOrderedBoundedNumericTopN", source)
+        self.assertIn("TQEX_BOUNDED_TOPN_MAX_WINDOW", source)
+        self.assertIn("BoundedSortRowIndicesBatch", source)
+        self.assertNotIn("CanUseClickBenchQ24", source)
+        self.assertNotIn("CanUseClickBenchQ25", source)
+
     def test_persistent_q26_topn_uses_authoritative_dictionary_codes(self):
         source = (
             PROJECT_ROOT / "native" / "src" / "tqex_sort_c_api.cpp"
@@ -656,7 +672,10 @@ class DuckdbNativeOrderedFilteredSourceContractTests(unittest.TestCase):
             "idx_t resident_byte_size = row_count;", 1
         )[1].split("void FlushOrdered", 1)[0]
 
-        self.assertIn("resident_byte_size += column.ResidentByteSize()", q6_accounting)
+        self.assertIn(
+            "resident_byte_size += columns[column].ResidentByteSize()",
+            q6_accounting,
+        )
         self.assertIn("state.AdoptResidentBatch", q6_accounting)
         self.assertIn("ResidentCacheClass::COLUMN_PAGE", source)
 

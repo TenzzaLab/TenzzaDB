@@ -3257,6 +3257,46 @@ idx_t OrderedCandidateSourceIndex(const NativePlan &plan, idx_t candidate_index)
     return plan.ordered_output_sources[output_index];
 }
 
+bool CanUseOrderedBoundedNumericTopN(const NativePlan &plan) {
+    if (plan.kind != NativePlanKind::ORDERED_FILTERED_SCAN ||
+        plan.ordered_sort_keys.size() != 1 || plan.ordered_limit <= 0 ||
+        plan.ordered_offset < 0 ||
+        OrderedWindowLimit(plan) > TQEX_BOUNDED_TOPN_MAX_WINDOW) {
+        return false;
+    }
+    switch (plan.ordered_sort_keys[0].type.id()) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::DATE:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::UBIGINT:
+    case LogicalTypeId::TIMESTAMP:
+    case LogicalTypeId::TIMESTAMP_TZ:
+    case LogicalTypeId::DECIMAL:
+    case LogicalTypeId::FLOAT:
+    case LogicalTypeId::DOUBLE:
+        return true;
+    default:
+        return false;
+    }
+}
+
+vector<int64_t> OrderedSortRowIndices(
+    const NativePlan &plan, const tqex_batch_state *batch,
+    const vector<tqex_sort_batch_key_spec> &sort_keys) {
+    const auto window_limit = NumericCast<int64_t>(OrderedWindowLimit(plan));
+    if (CanUseOrderedBoundedNumericTopN(plan)) {
+        return plan.aggregate_backend->BoundedSortRowIndicesBatch(
+            batch, sort_keys, window_limit, 0);
+    }
+    return plan.aggregate_backend->SortRowIndicesBatch(
+        batch, sort_keys, window_limit, 0);
+}
+
 void InitializeOrderedCandidateColumns(TqexExecutionSourceState &state,
                                        const NativePlan &plan) {
     if (!state.ordered_candidate_columns.empty()) {
@@ -3309,8 +3349,8 @@ void PruneOrderedCandidates(TqexExecutionSourceState &state, const NativePlan &p
                              key_spec.order_type != 0 ? 1 : 0,
                              key_spec.null_order != 0 ? 1 : 0});
     }
-    const auto retained_rows = plan.aggregate_backend->SortRowIndicesBatch(
-        sort_batch.Get(), sort_keys, NumericCast<int64_t>(window_limit), 0);
+    const auto retained_rows =
+        OrderedSortRowIndices(plan, sort_batch.Get(), sort_keys);
 
     vector<NativeHostColumnBuffer> pruned_columns(state.ordered_candidate_columns.size());
     for (idx_t candidate_index = 0;
@@ -3756,9 +3796,8 @@ public:
             sort_keys.push_back({resident_slots[key.source_index], SortScalarTypeForLogical(key.type),
                                  key.order_type != 0 ? 1 : 0, key.null_order != 0 ? 1 : 0});
         }
-        const auto window_limit = OrderedWindowLimit(plan);
-        auto selected_rows = plan.aggregate_backend->SortRowIndicesBatch(
-            resident_batch.Get(), sort_keys, NumericCast<int64_t>(window_limit), 0);
+        auto selected_rows =
+            OrderedSortRowIndices(plan, resident_batch.Get(), sort_keys);
         for (auto row_index : selected_rows) {
             const auto row = NumericCast<idx_t>(row_index);
             for (idx_t index = 0; index < plan.ordered_sort_keys.size(); index++) {
@@ -3894,6 +3933,26 @@ public:
                 LogicalTypeId::BIGINT, TQEX_BATCH_SCALAR_INT64);
             if (state.CanOmitVarcharRaw(request)) {
                 omit_raw_varchar[request.output_source] = true;
+            }
+        }
+        if (target_rows < NATIVE_SCAN_MORSEL_ROWS) {
+            bool requires_raw_varchar = false;
+            for (idx_t column = 0; column < columns.size(); ++column) {
+                if (columns[column].Active() &&
+                    columns[column].ScalarType() ==
+                        TQEX_BATCH_SCALAR_STRING &&
+                    !omit_raw_varchar[column]) {
+                    requires_raw_varchar = true;
+                    break;
+                }
+            }
+            if (!requires_raw_varchar) {
+                // A warm authoritative dictionary supplies category codes to
+                // the predicate LUT.  With no remaining raw VARCHAR consumer,
+                // this is a numeric grouped morsel and can amortize the scan,
+                // H2D copies, composite-key encoding, and grouped updates over
+                // the regular 2M-row target.
+                target_rows = NATIVE_SCAN_MORSEL_ROWS;
             }
         }
     }
@@ -10794,13 +10853,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                                  key_spec.order_type != 0 ? 1 : 0,
                                  key_spec.null_order != 0 ? 1 : 0});
                         }
-                        state.ordered_sorted_indices =
-                            native_plan->aggregate_backend
-                                ->SortRowIndicesBatch(
-                                    sort_batch.Get(), sort_keys,
-                                    NumericCast<int64_t>(OrderedWindowLimit(
-                                        *native_plan)),
-                                    0);
+                        state.ordered_sorted_indices = OrderedSortRowIndices(
+                            *native_plan, sort_batch.Get(), sort_keys);
                         state.ordered_output_offset = NumericCast<idx_t>(
                             std::min<int64_t>(
                                 std::max<int64_t>(
@@ -11094,7 +11148,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             ->ExportOrderedGroupKeyUniqueCount(
                                 *state.grouped_unique_count_program,
                                 native_plan->grouped_order_descending[0] != 0,
-                                native_plan->grouped_order_nulls_first[0] != 0);
+                                native_plan->grouped_order_nulls_first[0] != 0,
+                                native_plan->grouped_limit,
+                                native_plan->grouped_offset);
                     const auto row_count =
                         state.grouped_unique_count_rows.keys.size();
                     if (state.grouped_unique_count_rows.counts.size() !=
@@ -11104,21 +11160,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         throw InternalException(
                             "native grouped unique-count export arity differs");
                     }
-                    state.grouped_output_offset = NumericCast<idx_t>(
-                        std::min<int64_t>(
-                            std::max<int64_t>(native_plan->grouped_offset, 0),
-                            NumericCast<int64_t>(row_count)));
-                    const auto available =
-                        row_count - state.grouped_output_offset;
-                    const auto selected =
-                        native_plan->grouped_limit < 0
-                            ? available
-                            : std::min<idx_t>(
-                                  available,
-                                  NumericCast<idx_t>(
-                                      native_plan->grouped_limit));
-                    state.grouped_unique_count_output_end =
-                        state.grouped_output_offset + selected;
+                    state.grouped_output_offset = 0;
+                    state.grouped_unique_count_output_end = row_count;
                 } else {
                 const auto aggregate_count = native_plan->grouped_aggregates.size();
                 const auto numeric_aggregate_count =

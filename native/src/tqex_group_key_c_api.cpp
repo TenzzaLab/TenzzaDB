@@ -2662,6 +2662,72 @@ extern "C" int32_t tqex_group_key_unique_count_export_ordered(
     }
 }
 
+extern "C" int32_t tqex_group_key_unique_count_export_ordered_window(
+    const tqex_group_key_unique_count_result *result,
+    const tqex_group_key_unique_count_order_spec *spec, int64_t limit,
+    int64_t offset, int64_t *keys_out, uint8_t *key_validity_out,
+    int64_t *counts_out, int64_t output_capacity, int64_t *rows_written,
+    char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (rows_written) {
+        *rows_written = 0;
+    }
+    try {
+        if (!result || !spec || !rows_written) {
+            throw std::invalid_argument(
+                "bounded ordered unique-count result, spec, and rows_written must not be null");
+        }
+        if (limit < 0 || offset < 0 || output_capacity < 0) {
+            throw std::invalid_argument(
+                "bounded ordered unique-count limit, offset, and capacity must be non-negative");
+        }
+        auto ordered = OrderUniqueCountResident(result, *spec);
+        const auto row_count = ordered.keys.numel();
+        const auto selected_count = offset >= row_count
+                                        ? int64_t {0}
+                                        : std::min<int64_t>(
+                                              limit, row_count - offset);
+        if (selected_count > output_capacity) {
+            throw std::invalid_argument(
+                "bounded ordered unique-count output capacity is below the selected window");
+        }
+        if (selected_count == 0) {
+            return 0;
+        }
+        if (!keys_out || !key_validity_out || !counts_out) {
+            throw std::invalid_argument(
+                "bounded ordered unique-count output buffers must not be null");
+        }
+
+        auto selected_keys =
+            ordered.keys.narrow(0, offset, selected_count).contiguous();
+        auto selected_validity =
+            ordered.validity.narrow(0, offset, selected_count).contiguous();
+        auto selected_counts =
+            ordered.counts.narrow(0, offset, selected_count).contiguous();
+        auto host_keys = selected_keys.to(at::kCPU).contiguous();
+        auto host_validity =
+            selected_validity.to(at::kByte).to(at::kCPU).contiguous();
+        auto host_counts = selected_counts.to(at::kCPU).contiguous();
+        std::memcpy(keys_out, host_keys.data_ptr<int64_t>(),
+                    static_cast<size_t>(selected_count) * sizeof(int64_t));
+        std::memcpy(key_validity_out, host_validity.data_ptr<uint8_t>(),
+                    static_cast<size_t>(selected_count) * sizeof(uint8_t));
+        std::memcpy(counts_out, host_counts.data_ptr<int64_t>(),
+                    static_cast<size_t>(selected_count) * sizeof(int64_t));
+        *rows_written = selected_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(
+            error, error_capacity,
+            "unknown bounded ordered native group key unique-count export error");
+        return 1;
+    }
+}
+
 extern "C" void tqex_group_key_unique_count_destroy(
     tqex_group_key_unique_count_result *result) {
     delete result;

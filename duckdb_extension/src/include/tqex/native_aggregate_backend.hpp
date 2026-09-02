@@ -591,7 +591,7 @@ public:
         int64_t output_capacity) const;
     NativeGroupKeyUniqueCountView ExportOrderedGroupKeyUniqueCount(
         const NativeGroupKeyUniqueCountProgram &program, bool descending,
-        bool nulls_first) const;
+        bool nulls_first, int64_t limit, int64_t offset) const;
     shared_ptr<NativeGroupKeyProgram> CreateGroupKey(int32_t scalar_type) const;
     shared_ptr<NativeGroupKeyProgram> CreateGroupKeyBounded(
         int32_t scalar_type, int64_t max_groups, int64_t max_string_bytes,
@@ -1072,6 +1072,10 @@ private:
         const tqex_group_key_unique_count_result *,
         const tqex_group_key_unique_count_order_spec *, int64_t *, uint8_t *,
         int64_t *, int64_t, int64_t *, char *, size_t);
+    using GroupKeyUniqueCountExportOrderedWindowFunction = int32_t (*)(
+        const tqex_group_key_unique_count_result *,
+        const tqex_group_key_unique_count_order_spec *, int64_t, int64_t,
+        int64_t *, uint8_t *, int64_t *, int64_t, int64_t *, char *, size_t);
     using GroupKeyUniqueCountDestroyFunction = void (*)(
         tqex_group_key_unique_count_result *);
     using GroupKeyCreateFunction = int32_t (*)(int32_t, int32_t, tqex_group_key_state **,
@@ -1465,6 +1469,8 @@ private:
                                group_key_unique_count_export_p,
                            GroupKeyUniqueCountExportOrderedFunction
                                group_key_unique_count_export_ordered_p,
+                           GroupKeyUniqueCountExportOrderedWindowFunction
+                               group_key_unique_count_export_ordered_window_p,
                            GroupKeyUniqueCountDestroyFunction
                                group_key_unique_count_destroy_p,
                            GroupKeyCreateFunction group_key_create_p,
@@ -1687,6 +1693,8 @@ private:
     GroupKeyUniqueCountExportFunction group_key_unique_count_export;
     GroupKeyUniqueCountExportOrderedFunction
         group_key_unique_count_export_ordered;
+    GroupKeyUniqueCountExportOrderedWindowFunction
+        group_key_unique_count_export_ordered_window;
     GroupKeyUniqueCountDestroyFunction group_key_unique_count_destroy;
     GroupKeyCreateFunction group_key_create;
     GroupKeyCreateBoundedFunction group_key_create_bounded;

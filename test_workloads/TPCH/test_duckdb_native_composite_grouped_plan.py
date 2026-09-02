@@ -52,6 +52,46 @@ STRING_CASE_QUERY_ID = 40
 
 
 class DuckdbNativeCompositeGroupedPlanTests(unittest.TestCase):
+    def test_warm_code_only_string_filter_uses_numeric_grouped_morsel(self):
+        physical_source = PHYSICAL_EXECUTION_SOURCE.read_text(encoding="utf-8")
+        constructor_start = physical_source.index(
+            "NativeGroupedScanMorsel(const NativePlan &plan_p"
+        )
+        constructor_end = physical_source.index(
+            "    void Append(DataChunk &chunk)", constructor_start
+        )
+        constructor = physical_source[constructor_start:constructor_end]
+
+        omit_raw = constructor.index("state.CanOmitVarcharRaw(request)")
+        promote = constructor.index(
+            "target_rows = NATIVE_SCAN_MORSEL_ROWS", omit_raw
+        )
+        self.assertLess(omit_raw, promote)
+        self.assertIn("columns[column].Active()", constructor)
+        self.assertIn(
+            "columns[column].ScalarType() ==\n"
+            "                        TQEX_BATCH_SCALAR_STRING",
+            constructor,
+        )
+        self.assertIn("!omit_raw_varchar[column]", constructor)
+        self.assertIn("if (!requires_raw_varchar)", constructor)
+        for forbidden in ('"Q31"', '"Q32"', '"SearchPhrase"', '"hits"'):
+            self.assertNotIn(forbidden, constructor)
+
+        plan_source = NATIVE_PLAN_SOURCE.read_text(encoding="utf-8")
+        topn_start = plan_source.index(
+            "NativePlanCandidate LowerGroupedTopNScan"
+        )
+        topn_end = plan_source.index(
+            "NativePlanCandidate LowerGroupedUnorderedLimitScan", topn_start
+        )
+        topn_lowering = plan_source[topn_start:topn_end]
+        self.assertIn(
+            "AddPrimaryScanVarcharDictionaryRequestsForStringFilters(",
+            topn_lowering,
+        )
+        self.assertIn("ConfigureVarcharDictionaryRawRequirements(plan)", plan_source)
+
     def test_q40_string_case_preserves_resident_slot_mapping_and_stage_order(self):
         plan_source = NATIVE_PLAN_SOURCE.read_text(encoding="utf-8")
         physical_source = PHYSICAL_EXECUTION_SOURCE.read_text(encoding="utf-8")

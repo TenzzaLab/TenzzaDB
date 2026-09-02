@@ -610,6 +610,8 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                    group_key_unique_count_export_p,
                                                GroupKeyUniqueCountExportOrderedFunction
                                                    group_key_unique_count_export_ordered_p,
+                                               GroupKeyUniqueCountExportOrderedWindowFunction
+                                                   group_key_unique_count_export_ordered_window_p,
                                                GroupKeyUniqueCountDestroyFunction
                                                    group_key_unique_count_destroy_p,
                                                GroupKeyCreateFunction group_key_create_p,
@@ -847,6 +849,8 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       group_key_unique_count_export(group_key_unique_count_export_p),
       group_key_unique_count_export_ordered(
           group_key_unique_count_export_ordered_p),
+      group_key_unique_count_export_ordered_window(
+          group_key_unique_count_export_ordered_window_p),
       group_key_unique_count_destroy(group_key_unique_count_destroy_p),
       group_key_create(group_key_create_p),
       group_key_create_bounded(group_key_create_bounded_p),
@@ -1384,6 +1388,10 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             LoadOptionalSymbol<GroupKeyUniqueCountExportOrderedFunction>(
                 handle, requirements.group_key,
                 "tqex_group_key_unique_count_export_ordered");
+        auto group_key_unique_count_export_ordered_window =
+            LoadOptionalSymbol<GroupKeyUniqueCountExportOrderedWindowFunction>(
+                handle, requirements.group_key,
+                "tqex_group_key_unique_count_export_ordered_window");
         auto group_key_unique_count_destroy =
             LoadOptionalSymbol<GroupKeyUniqueCountDestroyFunction>(
                 handle, requirements.group_key,
@@ -1843,6 +1851,7 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
              !group_key_unique_count_null_count ||
              !group_key_unique_count_export ||
              !group_key_unique_count_export_ordered ||
+             !group_key_unique_count_export_ordered_window ||
              !group_key_unique_count_destroy || !group_key_create ||
              !group_key_encode_batch || !group_key_active_group_count ||
              !group_key_lookup_batch ||
@@ -2214,6 +2223,7 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             group_key_unique_count_null_count,
             group_key_unique_count_export,
             group_key_unique_count_export_ordered,
+            group_key_unique_count_export_ordered_window,
             group_key_unique_count_destroy, group_key_create,
             group_key_create_bounded, group_key_encode_batch,
             group_key_lookup_batch,
@@ -2649,7 +2659,50 @@ NativeAggregateBackend::ExportGroupKeyUniqueCount(
 NativeGroupKeyUniqueCountView
 NativeAggregateBackend::ExportOrderedGroupKeyUniqueCount(
     const NativeGroupKeyUniqueCountProgram &program, bool descending,
-    bool nulls_first) const {
+    bool nulls_first, int64_t limit, int64_t offset) const {
+    if (offset < 0) {
+        throw ExecutorException(
+            "TQEX native ordered group key unique-count export failed: offset must be non-negative");
+    }
+    tqex_group_key_unique_count_order_spec spec {};
+    spec.descending = descending ? 1 : 0;
+    spec.nulls_first = nulls_first ? 1 : 0;
+
+    if (limit >= 0) {
+        auto export_window_fn = RequireFeature(
+            group_key_unique_count_export_ordered_window,
+            "group key unique-count", "bounded ordered export");
+        NativeGroupKeyUniqueCountView view;
+        view.keys.resize(NumericCast<size_t>(limit));
+        view.counts.resize(NumericCast<size_t>(limit));
+        view.key_validity.resize(NumericCast<size_t>(limit));
+        int64_t rows_written = -1;
+        std::array<char, TQEX_GROUP_KEY_C_API_ERROR_CAPACITY> error {};
+        if (export_window_fn(
+                program.result, &spec, limit, offset,
+                view.keys.empty() ? nullptr : view.keys.data(),
+                view.key_validity.empty() ? nullptr
+                                          : view.key_validity.data(),
+                view.counts.empty() ? nullptr : view.counts.data(), limit,
+                &rows_written, error.data(), error.size()) != 0) {
+            const string detail =
+                error[0]
+                    ? string(error.data())
+                    : "unknown bounded ordered group key unique-count export failure";
+            throw ExecutorException(
+                "TQEX native bounded ordered group key unique-count export failed: " +
+                detail);
+        }
+        if (rows_written < 0 || rows_written > limit) {
+            throw ExecutorException(
+                "TQEX native bounded ordered group key unique-count export failed: backend returned an invalid row count");
+        }
+        view.keys.resize(NumericCast<size_t>(rows_written));
+        view.counts.resize(NumericCast<size_t>(rows_written));
+        view.key_validity.resize(NumericCast<size_t>(rows_written));
+        return view;
+    }
+
     auto export_fn = RequireFeature(
         group_key_unique_count_export_ordered, "group key unique-count",
         "ordered export");
@@ -2661,9 +2714,6 @@ NativeAggregateBackend::ExportOrderedGroupKeyUniqueCount(
     view.keys.resize(NumericCast<size_t>(total_group_count));
     view.counts.resize(NumericCast<size_t>(total_group_count));
     view.key_validity.resize(NumericCast<size_t>(total_group_count));
-    tqex_group_key_unique_count_order_spec spec {};
-    spec.descending = descending ? 1 : 0;
-    spec.nulls_first = nulls_first ? 1 : 0;
     int64_t rows_written = -1;
     std::array<char, TQEX_GROUP_KEY_C_API_ERROR_CAPACITY> error {};
     if (export_fn(program.result, &spec,
@@ -2682,6 +2732,16 @@ NativeAggregateBackend::ExportOrderedGroupKeyUniqueCount(
     if (rows_written != total_group_count) {
         throw ExecutorException(
             "TQEX native ordered group key unique-count export failed: backend returned an incomplete result");
+    }
+    if (offset > 0) {
+        const auto selected_offset = std::min<int64_t>(offset, rows_written);
+        view.keys.erase(view.keys.begin(),
+                        view.keys.begin() + selected_offset);
+        view.counts.erase(view.counts.begin(),
+                          view.counts.begin() + selected_offset);
+        view.key_validity.erase(
+            view.key_validity.begin(),
+            view.key_validity.begin() + selected_offset);
     }
     return view;
 }

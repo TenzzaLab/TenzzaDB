@@ -267,7 +267,7 @@ class DuckdbNativeGroupedPlanTests(unittest.TestCase):
         finally:
             target.close()
 
-    def test_q35_projected_composite_cold_build_then_warm_hit(self):
+    def test_q35_constant_folded_string_group_cold_build_then_warm_hit(self):
         if not CLICKBENCH_1M_DATABASE.is_file():
             self.skipTest("ClickBench 1M database has not been prepared")
         device = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "cpu")
@@ -328,6 +328,10 @@ class DuckdbNativeGroupedPlanTests(unittest.TestCase):
                 cold_status["lex_dictionary_cache_resident_bytes"],
             )
             self.assertEqual(warm_status["native_physical_children"], 0)
+            self.assertIn(
+                "constant-group-keys-eliminated=1",
+                warm_status["support_message"],
+            )
             self.assertEqual(warm_status["cpu_fallback_executions"], 0)
         finally:
             target.close()
