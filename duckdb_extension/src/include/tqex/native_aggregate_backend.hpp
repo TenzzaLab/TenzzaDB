@@ -47,6 +47,7 @@ class NativeStringDistinctProgram;
 class NativeStringDictionaryProgram;
 class NativeStringCaseProgram;
 class NativeStringTransformProgram;
+class NativeStringTransformDictionaryResult;
 class NativePersistentHashJoinProgram;
 class NativeRowTopNProgram;
 
@@ -106,6 +107,7 @@ struct NativeAggregateBackendRequirements {
     bool string_dictionary = false;
     bool string_case = false;
     bool string_transform = false;
+    bool string_transform_dictionary_result = false;
     bool hash_join_batch_project = false;
     bool persistent_hash_join = false;
     bool persistent_hash_join_build_output = false;
@@ -197,6 +199,24 @@ struct NativeStringDictionarySelectedValues {
 struct NativeStringTransformEvaluationResult {
     int32_t output_slot = -1;
     bool used_dictionary_lut = false;
+};
+
+struct NativeStringTransformDictionaryInfo {
+    NativeStringDictionaryDomain source_domain;
+    uint64_t derived_domain_id = 0;
+    int64_t derived_cardinality = 0;
+    int64_t derived_string_bytes = 0;
+    int64_t resident_payload_bytes = 0;
+    int32_t derived_semantics = TQEX_DICTIONARY_SEMANTICS_NONE;
+    int32_t transform_kind = 0;
+    uint32_t lineage_version = 0;
+};
+
+struct NativeStringTransformSelectedValues {
+    vector<int32_t> category_codes;
+    vector<int64_t> offsets {0};
+    vector<uint8_t> bytes;
+    vector<uint8_t> validity;
 };
 
 // One instance is shared by every VARCHAR payload materialized for a selected
@@ -522,6 +542,35 @@ private:
     int32_t kind;
     int32_t output_scalar_type;
     int32_t device_index;
+};
+
+class NativeStringTransformDictionaryResult {
+public:
+    ~NativeStringTransformDictionaryResult();
+    NativeStringTransformDictionaryResult(
+        const NativeStringTransformDictionaryResult &) = delete;
+    NativeStringTransformDictionaryResult &operator=(
+        const NativeStringTransformDictionaryResult &) = delete;
+
+    const NativeStringTransformDictionaryInfo &Info() const;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeStringTransformDictionaryResult(
+        void (*destroy_p)(tqex_string_transform_dictionary_result *),
+        tqex_string_transform_dictionary_result *result_p,
+        NativeStringTransformDictionaryInfo info_p,
+        shared_ptr<const NativeAggregateBackend> backend_anchor_p,
+        shared_ptr<NativeStringDictionaryProgram> source_dictionary_p);
+
+    void (*destroy)(tqex_string_transform_dictionary_result *);
+    tqex_string_transform_dictionary_result *result;
+    NativeStringTransformDictionaryInfo info;
+    // Declaration order is intentional: after the destructor body releases
+    // result, reverse member destruction releases the dictionary before the
+    // backend module anchor that owns its destroy function.
+    shared_ptr<const NativeAggregateBackend> backend_anchor;
+    shared_ptr<NativeStringDictionaryProgram> source_dictionary;
 };
 
 class NativeStringCaseProgram {
@@ -963,6 +1012,25 @@ public:
         const NativeStringDictionaryProgram &dictionary,
         tqex_batch_state *batch, int32_t input_slot,
         int64_t max_transform_lut_cache_bytes) const;
+    bool SupportsStringTransformDictionaryResult() const;
+    shared_ptr<NativeStringTransformDictionaryResult>
+    PrepareStringTransformDictionaryResult(
+        const NativeStringTransformProgram &program,
+        shared_ptr<NativeStringDictionaryProgram> source_dictionary,
+        const tqex_batch_state *source_batch, int32_t source_slot,
+        int64_t max_resident_payload_bytes) const;
+    int32_t ApplyStringTransformDictionaryCodes(
+        const NativeStringTransformDictionaryResult &result,
+        tqex_batch_state *batch, int32_t source_slot) const;
+    int32_t ApplyStringTransformDictionarySourceLengths(
+        const NativeStringTransformDictionaryResult &result,
+        tqex_batch_state *batch, int32_t source_slot) const;
+    NativeStringTransformSelectedValues
+    ExportStringTransformDictionarySelected(
+        const NativeStringTransformDictionaryResult &result,
+        const vector<int32_t> &category_codes,
+        const vector<uint8_t> &validity,
+        int64_t max_selected_string_bytes) const;
     shared_ptr<NativeStringCaseProgram> CreateStringCase() const;
     int32_t EvaluateStringCaseBatch(
         const NativeStringCaseProgram &program, tqex_batch_state *batch,
@@ -1444,6 +1512,27 @@ private:
         const tqex_string_transform_state *, tqex_string_dictionary_state *,
         tqex_batch_state *, int32_t, int64_t, int32_t *, int32_t *, char *,
         size_t);
+    using StringTransformPrepareDictionaryResultFunction = int32_t (*)(
+        const tqex_string_transform_state *, tqex_string_dictionary_state *,
+        const tqex_batch_state *, int32_t, int64_t,
+        tqex_string_transform_dictionary_result **, char *, size_t);
+    using StringTransformDictionaryApplyBatchFunction = int32_t (*)(
+        const tqex_string_transform_dictionary_result *, tqex_batch_state *,
+        int32_t, int32_t *, char *, size_t);
+    using StringTransformDictionaryInfoFunction = int32_t (*)(
+        const tqex_string_transform_dictionary_result *,
+        tqex_string_transform_dictionary_info *, char *, size_t);
+    using StringTransformDictionaryExportSelectedFunction = int32_t (*)(
+        const tqex_string_transform_dictionary_result *, const int32_t *,
+        const uint8_t *, int64_t, int64_t,
+        tqex_string_transform_dictionary_selected_export **, char *, size_t);
+    using StringTransformDictionarySelectedViewFunction = int32_t (*)(
+        const tqex_string_transform_dictionary_selected_export *,
+        tqex_string_transform_dictionary_selected_view *, char *, size_t);
+    using StringTransformDictionarySelectedDestroyFunction = void (*)(
+        tqex_string_transform_dictionary_selected_export *);
+    using StringTransformDictionaryResultDestroyFunction = void (*)(
+        tqex_string_transform_dictionary_result *);
     using StringTransformDestroyFunction = void (*)(tqex_string_transform_state *);
     using StringCaseVersionFunction = uint32_t (*)(void);
     using StringCaseAvailableFunction = int32_t (*)(int32_t, char *, size_t);
@@ -1968,6 +2057,22 @@ private:
     StringTransformEvaluateBatchFunction string_transform_evaluate_batch;
     StringTransformEvaluateDictionaryBatchFunction
         string_transform_evaluate_dictionary_batch;
+    StringTransformPrepareDictionaryResultFunction
+        string_transform_prepare_dictionary_result = nullptr;
+    StringTransformDictionaryApplyBatchFunction
+        string_transform_dictionary_apply_codes_batch = nullptr;
+    StringTransformDictionaryApplyBatchFunction
+        string_transform_dictionary_apply_source_lengths_batch = nullptr;
+    StringTransformDictionaryInfoFunction
+        string_transform_dictionary_result_info = nullptr;
+    StringTransformDictionaryExportSelectedFunction
+        string_transform_dictionary_export_selected = nullptr;
+    StringTransformDictionarySelectedViewFunction
+        string_transform_dictionary_selected_view = nullptr;
+    StringTransformDictionarySelectedDestroyFunction
+        string_transform_dictionary_selected_destroy = nullptr;
+    StringTransformDictionaryResultDestroyFunction
+        string_transform_dictionary_result_destroy = nullptr;
     StringTransformDestroyFunction string_transform_destroy;
     StringCaseCreateFunction string_case_create;
     StringCaseEvaluateBatchFunction string_case_evaluate_batch;

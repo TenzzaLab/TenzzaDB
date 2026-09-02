@@ -79,6 +79,20 @@ class TransformDictionaryResult(ctypes.Structure):
     pass
 
 
+class TransformDictionarySelectedExport(ctypes.Structure):
+    pass
+
+
+class TransformDictionarySelectedView(ctypes.Structure):
+    _fields_ = [
+        ("offsets", ctypes.POINTER(ctypes.c_int64)),
+        ("bytes", ctypes.POINTER(ctypes.c_uint8)),
+        ("validity", ctypes.POINTER(ctypes.c_uint8)),
+        ("row_count", ctypes.c_int64),
+        ("byte_count", ctypes.c_int64),
+    ]
+
+
 class TransformDictionaryInfo(ctypes.Structure):
     _fields_ = [
         ("source_domain_id", ctypes.c_uint64),
@@ -308,6 +322,31 @@ class StringTransformCApiTests(unittest.TestCase):
         lib.tqex_string_transform_dictionary_result_copy_categories.restype = (
             ctypes.c_int32
         )
+        lib.tqex_string_transform_dictionary_result_export_selected.argtypes = [
+            ctypes.POINTER(TransformDictionaryResult),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.POINTER(TransformDictionarySelectedExport)),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.tqex_string_transform_dictionary_result_export_selected.restype = (
+            ctypes.c_int32
+        )
+        lib.tqex_string_transform_dictionary_selected_export_view.argtypes = [
+            ctypes.POINTER(TransformDictionarySelectedExport),
+            ctypes.POINTER(TransformDictionarySelectedView),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.tqex_string_transform_dictionary_selected_export_view.restype = (
+            ctypes.c_int32
+        )
+        lib.tqex_string_transform_dictionary_selected_export_destroy.argtypes = [
+            ctypes.POINTER(TransformDictionarySelectedExport)
+        ]
         lib.tqex_string_transform_dictionary_result_destroy.argtypes = [
             ctypes.POINTER(TransformDictionaryResult)
         ]
@@ -910,6 +949,60 @@ class StringTransformCApiTests(unittest.TestCase):
             raw[offsets[index] : offsets[index + 1]]
             for index in range(info.derived_cardinality)
         ]
+
+    def _dictionary_result_selected(
+        self, result, codes, validity=None, byte_budget=1 << 20
+    ):
+        code_buffer = (
+            (ctypes.c_int32 * len(codes))(*codes) if codes else None
+        )
+        validity_buffer = (
+            (ctypes.c_uint8 * len(validity))(*validity)
+            if validity is not None
+            else None
+        )
+        selected = ctypes.POINTER(TransformDictionarySelectedExport)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.transform.tqex_string_transform_dictionary_result_export_selected(
+            result,
+            code_buffer,
+            validity_buffer,
+            len(codes),
+            byte_budget,
+            ctypes.byref(selected),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error(error))
+        self.assertTrue(bool(selected))
+        try:
+            view = TransformDictionarySelectedView()
+            status = self.transform.tqex_string_transform_dictionary_selected_export_view(
+                selected, ctypes.byref(view), error, len(error)
+            )
+            self.assertEqual(status, 0, self._error(error))
+            self.assertEqual(view.row_count, len(codes))
+            offsets = [view.offsets[index] for index in range(len(codes) + 1)]
+            raw = (
+                ctypes.string_at(view.bytes, view.byte_count)
+                if view.byte_count
+                else b""
+            )
+            actual_validity = (
+                [view.validity[index] for index in range(len(codes))]
+                if codes
+                else []
+            )
+            return [
+                raw[offsets[index] : offsets[index + 1]]
+                if actual_validity[index]
+                else None
+                for index in range(len(codes))
+            ]
+        finally:
+            self.transform.tqex_string_transform_dictionary_selected_export_destroy(
+                selected
+            )
 
     def _truncate_columns(self, batch, raw_column_count):
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
@@ -1721,6 +1814,26 @@ class StringTransformCApiTests(unittest.TestCase):
                 for value, valid in zip(values, validity)
             ]
             self.assertEqual(actual_values, expected_values)
+            selected_rows = [4, 0, 7, 9, 3, 1, 0]
+            selected_codes = [codes[index] for index in selected_rows]
+            selected_validity = [
+                validity[index] for index in selected_rows
+            ]
+            selected_expected = [
+                expected_values[index] for index in selected_rows
+            ]
+            selected_budget = sum(
+                len(value) for value in selected_expected if value is not None
+            )
+            self.assertEqual(
+                self._dictionary_result_selected(
+                    prepared,
+                    selected_codes,
+                    selected_validity,
+                    selected_budget,
+                ),
+                selected_expected,
+            )
             self.assertEqual(
                 lengths,
                 [
@@ -1818,6 +1931,51 @@ class StringTransformCApiTests(unittest.TestCase):
             prepared = self._prepare_dictionary_result(
                 transform, dictionary, batch, string_slot
             )
+            info = self._dictionary_result_info(prepared)
+            self.assertEqual(
+                self._dictionary_result_selected(
+                    prepared,
+                    [info.derived_cardinality],
+                    [0],
+                    0,
+                ),
+                [None],
+            )
+            for selected_codes, selected_validity, row_count, budget, message in (
+                ([0], [1], 1, 0, "byte budget"),
+                (
+                    [info.derived_cardinality],
+                    [1],
+                    1,
+                    1 << 20,
+                    "out of range",
+                ),
+                ([0] * 10001, None, 10001, 1 << 20, "exceeds 10000"),
+            ):
+                code_buffer = (ctypes.c_int32 * row_count)(*selected_codes)
+                validity_buffer = (
+                    (ctypes.c_uint8 * row_count)(*selected_validity)
+                    if selected_validity is not None
+                    else None
+                )
+                rejected_selected = ctypes.POINTER(
+                    TransformDictionarySelectedExport
+                )()
+                error = ctypes.create_string_buffer(ERROR_CAPACITY)
+                status = self.transform.tqex_string_transform_dictionary_result_export_selected(
+                    prepared,
+                    code_buffer,
+                    validity_buffer,
+                    row_count,
+                    budget,
+                    ctypes.byref(rejected_selected),
+                    error,
+                    len(error),
+                )
+                self.assertEqual(status, 1)
+                self.assertFalse(bool(rejected_selected))
+                self.assertIn(message, self._error(error))
+
             output_slot = ctypes.c_int32(-1)
             error = ctypes.create_string_buffer(ERROR_CAPACITY)
             status = self.transform.tqex_string_transform_dictionary_result_apply_codes_batch(

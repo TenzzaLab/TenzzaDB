@@ -39,6 +39,12 @@ struct tqex_string_transform_dictionary_result {
     std::shared_ptr<const TqexStringTransformDictionaryPayload> payload;
 };
 
+struct tqex_string_transform_dictionary_selected_export {
+    std::vector<int64_t> offsets {0};
+    std::vector<uint8_t> bytes;
+    std::vector<uint8_t> validity;
+};
+
 struct tqex_string_transform_state {
     tqex_string_transform_state(int32_t kind_p, int64_t start_p,
                                 int64_t length_p,
@@ -1327,6 +1333,189 @@ tqex_string_transform_dictionary_result_copy_categories(
                   "unknown dictionary transform category export error");
         return 1;
     }
+}
+
+extern "C" int32_t
+tqex_string_transform_dictionary_result_export_selected(
+    const tqex_string_transform_dictionary_result *result,
+    const int32_t *category_codes, const uint8_t *validity,
+    int64_t row_count, int64_t max_selected_string_bytes,
+    tqex_string_transform_dictionary_selected_export **selected,
+    char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (selected) {
+        *selected = nullptr;
+    }
+    try {
+        if (!result || !result->payload || !selected) {
+            throw std::invalid_argument(
+                "dictionary transform result and selected export output must not be null");
+        }
+        if (row_count < 0 ||
+            row_count > static_cast<int64_t>(
+                            TQEX_STRING_TRANSFORM_DICTIONARY_SELECTED_MAX_ROWS)) {
+            throw std::invalid_argument(
+                "dictionary transform selected export row count exceeds 10000");
+        }
+        if (max_selected_string_bytes < 0) {
+            throw std::invalid_argument(
+                "dictionary transform selected byte budget must be non-negative");
+        }
+        if (row_count > 0 && !category_codes) {
+            throw std::invalid_argument(
+                "dictionary transform selected category codes must not be null");
+        }
+        const auto &payload = *result->payload;
+        const auto long_options = at::TensorOptions()
+                                      .dtype(at::kLong)
+                                      .device(payload.device);
+        const auto bool_options = at::TensorOptions()
+                                      .dtype(at::kBool)
+                                      .device(payload.device);
+        at::Tensor resident_codes;
+        at::Tensor resident_validity;
+        if (row_count == 0) {
+            resident_codes = at::empty({0}, long_options);
+            resident_validity = at::empty({0}, bool_options);
+        } else {
+            auto host_codes = at::from_blob(
+                const_cast<int32_t *>(category_codes), {row_count},
+                at::TensorOptions().dtype(at::kInt).device(at::kCPU));
+            resident_codes = host_codes.to(payload.device, at::kLong);
+            if (validity) {
+                auto host_validity = at::from_blob(
+                    const_cast<uint8_t *>(validity), {row_count},
+                    at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+                resident_validity =
+                    host_validity.to(payload.device, at::kBool);
+            } else {
+                resident_validity = at::ones({row_count}, bool_options);
+            }
+        }
+
+        const auto category_count =
+            payload.derived_offsets.numel() - 1;
+        if (row_count > 0) {
+            auto invalid_codes = resident_validity.logical_and(
+                resident_codes.lt(0).logical_or(
+                    resident_codes.ge(category_count)));
+            if (invalid_codes.any().item<bool>()) {
+                throw std::invalid_argument(
+                    "dictionary transform selected category code is out of range");
+            }
+        }
+        auto safe_codes = at::where(
+            resident_validity, resident_codes,
+            at::zeros_like(resident_codes));
+
+        tqex::string_tcr::ResidentStringBuffer gathered;
+        if (category_count == 0) {
+            gathered.offsets = at::zeros({row_count + 1}, long_options);
+            gathered.bytes = at::empty(
+                {0}, at::TensorOptions()
+                         .dtype(at::kByte)
+                         .device(payload.device));
+        } else {
+            auto starts = payload.derived_offsets.index_select(
+                0, safe_codes);
+            auto lengths = payload.derived_offsets.index_select(
+                               0, safe_codes + 1) -
+                           starts;
+            lengths = at::where(
+                resident_validity, lengths, at::zeros_like(lengths));
+            const auto selected_byte_count =
+                lengths.sum().item<int64_t>();
+            if (selected_byte_count > max_selected_string_bytes) {
+                throw std::runtime_error(
+                    "dictionary transform selected byte budget exceeded: requires " +
+                    std::to_string(selected_byte_count) +
+                    " bytes, budget is " +
+                    std::to_string(max_selected_string_bytes));
+            }
+            gathered = tqex::string_tcr::GatherStrings(
+                payload.derived_offsets, payload.derived_bytes,
+                safe_codes, resident_validity);
+        }
+        if (gathered.bytes.numel() > max_selected_string_bytes) {
+            throw std::runtime_error(
+                "dictionary transform selected byte budget was exceeded after gather");
+        }
+
+        auto created = std::make_unique<
+            tqex_string_transform_dictionary_selected_export>();
+        created->offsets.resize(static_cast<size_t>(row_count + 1));
+        created->bytes.resize(
+            static_cast<size_t>(gathered.bytes.numel()));
+        created->validity.resize(static_cast<size_t>(row_count));
+        auto host_offsets = at::from_blob(
+            created->offsets.data(), {row_count + 1},
+            at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+        host_offsets.copy_(gathered.offsets);
+        if (!created->bytes.empty()) {
+            auto host_bytes = at::from_blob(
+                created->bytes.data(),
+                {static_cast<int64_t>(created->bytes.size())},
+                at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+            host_bytes.copy_(gathered.bytes);
+        }
+        if (!created->validity.empty()) {
+            auto host_validity = at::from_blob(
+                created->validity.data(), {row_count},
+                at::TensorOptions().dtype(at::kByte).device(at::kCPU));
+            host_validity.copy_(resident_validity);
+        }
+        *selected = created.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown dictionary transform selected export error");
+        return 1;
+    }
+}
+
+extern "C" int32_t
+tqex_string_transform_dictionary_selected_export_view(
+    const tqex_string_transform_dictionary_selected_export *selected,
+    tqex_string_transform_dictionary_selected_view *view, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (view) {
+        *view = {};
+    }
+    try {
+        if (!selected || !view) {
+            throw std::invalid_argument(
+                "dictionary transform selected export and view must not be null");
+        }
+        view->offsets = selected->offsets.data();
+        view->bytes = selected->bytes.empty()
+                          ? nullptr
+                          : selected->bytes.data();
+        view->validity = selected->validity.empty()
+                             ? nullptr
+                             : selected->validity.data();
+        view->row_count =
+            static_cast<int64_t>(selected->validity.size());
+        view->byte_count =
+            static_cast<int64_t>(selected->bytes.size());
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown dictionary transform selected view error");
+        return 1;
+    }
+}
+
+extern "C" void
+tqex_string_transform_dictionary_selected_export_destroy(
+    tqex_string_transform_dictionary_selected_export *selected) {
+    delete selected;
 }
 
 extern "C" void

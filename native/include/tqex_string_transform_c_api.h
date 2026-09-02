@@ -17,6 +17,7 @@ extern "C" {
 #define TQEX_STRING_TRANSFORM_C_API_VERSION 4u
 #define TQEX_STRING_TRANSFORM_C_API_ERROR_CAPACITY 256u
 #define TQEX_STRING_TRANSFORM_DICTIONARY_LINEAGE_VERSION 1u
+#define TQEX_STRING_TRANSFORM_DICTIONARY_SELECTED_MAX_ROWS 10000u
 
 typedef enum tqex_string_transform_kind {
     // SQL length(VARCHAR): raw UTF-8 byte length minus bytes matching
@@ -52,6 +53,8 @@ typedef struct tqex_string_transform_spec {
 typedef struct tqex_string_transform_state tqex_string_transform_state;
 typedef struct tqex_string_transform_dictionary_result
     tqex_string_transform_dictionary_result;
+typedef struct tqex_string_transform_dictionary_selected_export
+    tqex_string_transform_dictionary_selected_export;
 typedef struct tqex_batch_state tqex_batch_state;
 typedef struct tqex_string_dictionary_state tqex_string_dictionary_state;
 
@@ -67,6 +70,14 @@ typedef struct tqex_string_transform_dictionary_info {
     int32_t transform_kind;
     uint32_t lineage_version;
 } tqex_string_transform_dictionary_info;
+
+typedef struct tqex_string_transform_dictionary_selected_view {
+    const int64_t *offsets;
+    const uint8_t *bytes;
+    const uint8_t *validity;
+    int64_t row_count;
+    int64_t byte_count;
+} tqex_string_transform_dictionary_selected_view;
 
 TQEX_STRING_TRANSFORM_C_API uint32_t
 tqex_string_transform_c_api_version(void);
@@ -167,6 +178,30 @@ tqex_string_transform_dictionary_result_copy_categories(
     int64_t *offsets_out, int64_t offsets_capacity,
     uint8_t *bytes_out, int64_t bytes_capacity, char *error,
     size_t error_capacity);
+
+// Gathers at most 10,000 caller-selected derived category codes on the result
+// device, then copies only the packed selected TCR and validity to host-owned
+// result buffers. validity may be NULL, meaning every code is valid. NULL
+// rows receive canonical empty spans and do not require a valid category code.
+// max_selected_string_bytes is checked before the selected payload crosses to
+// the host. The returned view stays valid until destroy.
+TQEX_STRING_TRANSFORM_C_API int32_t
+tqex_string_transform_dictionary_result_export_selected(
+    const tqex_string_transform_dictionary_result *result,
+    const int32_t *category_codes, const uint8_t *validity,
+    int64_t row_count, int64_t max_selected_string_bytes,
+    tqex_string_transform_dictionary_selected_export **selected,
+    char *error, size_t error_capacity);
+
+TQEX_STRING_TRANSFORM_C_API int32_t
+tqex_string_transform_dictionary_selected_export_view(
+    const tqex_string_transform_dictionary_selected_export *selected,
+    tqex_string_transform_dictionary_selected_view *view, char *error,
+    size_t error_capacity);
+
+TQEX_STRING_TRANSFORM_C_API void
+tqex_string_transform_dictionary_selected_export_destroy(
+    tqex_string_transform_dictionary_selected_export *selected);
 
 TQEX_STRING_TRANSFORM_C_API void
 tqex_string_transform_dictionary_result_destroy(
