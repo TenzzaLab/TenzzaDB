@@ -34,7 +34,9 @@ add_library(tqex_libtorch SHARED
     src/tqex_string_dictionary_c_api.cpp
     src/tqex_string_tcr_internal.cpp
     src/tqex_string_transform_c_api.cpp
+    src/tqex_temporal_count_once_c_api.cpp
     src/tqex_linear_aggregate_c_api.cpp
+    src/tqex_numeric_pair_count_window_c_api.cpp
     src/tqex_representative_payload_c_api.cpp
     src/tqex_c_api.cpp
     src/tqex_aggregate_c_api.cpp)

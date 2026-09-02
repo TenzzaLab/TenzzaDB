@@ -46,7 +46,9 @@ test: build
 		test_workloads.TPCH.test_libtorch_c_api \
 		test_workloads.TPCH.test_libtorch_batch_c_api \
 		test_workloads.TPCH.test_libtorch_aggregate_c_api \
-		test_workloads.TPCH.test_libtorch_linear_aggregate_c_api
+		test_workloads.TPCH.test_libtorch_linear_aggregate_c_api \
+		test_workloads.TPCH.test_libtorch_numeric_pair_count_window_c_api \
+		test_workloads.TPCH.test_libtorch_temporal_count_once_c_api
 
 canary-cxx23:
 	TORCH_CUDA_ARCH_LIST=$(CUDA_ARCH_LIST) $(CMAKE) -S $(CURDIR) -B $(CANARY_BUILD_DIR) -G Ninja \
