@@ -1,6 +1,7 @@
 #include "tqex_group_key_c_api.h"
 
 #include "tqex_batch_internal.hpp"
+#include "tqex_string_tcr_internal.hpp"
 
 #include <ATen/ATen.h>
 #include <ATen/Parallel.h>
@@ -25,6 +26,12 @@ struct StringLookupRun {
     at::Tensor lengths;
     at::Tensor dense_ids;
     int64_t row_count = 0;
+};
+
+enum class StringEncodingMode : uint8_t {
+    UNDECIDED,
+    RAW_EXACT,
+    AUTHORITATIVE_DICTIONARY,
 };
 
 struct tqex_group_key_state {
@@ -72,6 +79,10 @@ struct tqex_group_key_state {
     // dense-id window crosses the C ABI boundary.
     mutable at::Tensor string_sorted_dense_ids;
     mutable int64_t string_sorted_group_count = -1;
+    StringEncodingMode string_encoding_mode = StringEncodingMode::UNDECIDED;
+    TqexDictionaryDomain dictionary_domain;
+    at::Tensor dictionary_code_to_dense;
+    at::Tensor dictionary_dense_codes;
 };
 
 namespace {
@@ -243,6 +254,8 @@ int64_t PersistentPayloadBytes(const tqex_group_key_state *state) {
     add_tensor(state->string_dense_offsets);
     add_tensor(state->string_dense_bytes);
     add_tensor(state->string_sorted_dense_ids);
+    add_tensor(state->dictionary_code_to_dense);
+    add_tensor(state->dictionary_dense_codes);
     for (const auto &run : state->string_lookup_levels) {
         add_tensor(run.primary);
         add_tensor(run.secondary);
@@ -1634,9 +1647,10 @@ void AppendDenseStrings(tqex_group_key_state *state,
     state->string_sorted_group_count = -1;
 }
 
-at::Tensor EncodeStringsResident(tqex_group_key_state *state, const TqexBatchColumn &column,
-                                 const at::Tensor &selection, int64_t row_count,
-                                 bool &persistent_update_started) {
+at::Tensor EncodeStringsResidentRaw(
+    tqex_group_key_state *state, const TqexBatchColumn &column,
+    const at::Tensor &selection, int64_t row_count,
+    bool &persistent_update_started) {
     ValidateResidentStringColumn(column, state->device, row_count);
     AdmitLivePayload(
         state,
@@ -1779,6 +1793,262 @@ at::Tensor EncodeStringsResident(tqex_group_key_state *state, const TqexBatchCol
     output.index_copy_(0, selected_rows, selected_dense_ids);
     EmitStringProfile(profile);
     return output;
+}
+
+int64_t ConservativeDictionaryEncodePayload(
+    const tqex_group_key_state *state, int64_t row_count,
+    int64_t input_bytes, int64_t dictionary_cardinality) {
+    const auto required_groups = SaturatingAdd(
+        StringGroupCount(state), row_count);
+    const auto required_bytes = SaturatingAdd(
+        state->string_dense_byte_size, input_bytes);
+    auto payload = StringArenaGrowthOverlapPayload(
+        state, required_groups, required_bytes);
+    if (!state->dictionary_code_to_dense.defined()) {
+        payload = SaturatingAdd(
+            payload, SaturatingMultiply(dictionary_cardinality, 8));
+    }
+    payload = SaturatingAdd(payload, SaturatingMultiply(row_count, 192));
+    payload = SaturatingAdd(payload, input_bytes);
+    payload = SaturatingAdd(
+        payload,
+        tqex::string_tcr::GatherStringsWorkspaceBytes(input_bytes));
+    payload = SaturatingAdd(
+        payload,
+        SaturatingMultiply(SaturatingAdd(state->string_dense_count, row_count),
+                           24));
+    return payload;
+}
+
+bool SameDictionaryDomain(const TqexDictionaryDomain &left,
+                          const TqexDictionaryDomain &right) {
+    return left.id == right.id &&
+           left.cardinality == right.cardinality &&
+           left.semantics == right.semantics;
+}
+
+at::Tensor EncodeStringsResidentDictionary(
+    tqex_group_key_state *state, const TqexBatchColumn &column,
+    const at::Tensor &selection, int64_t row_count,
+    bool &persistent_update_started) {
+    ValidateResidentStringColumn(column, state->device, row_count);
+    const auto domain = TqexQueryDictionaryDomain(column);
+    if (domain.semantics !=
+            TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
+        !column.dictionary_codes.defined() ||
+        column.dictionary_codes.scalar_type() != at::kInt ||
+        column.dictionary_codes.device() != state->device ||
+        column.dictionary_codes.numel() != row_count) {
+        throw std::invalid_argument(
+            "dictionary-bound string group key requires authoritative resident INT32 codes");
+    }
+    if (state->string_encoding_mode ==
+            StringEncodingMode::AUTHORITATIVE_DICTIONARY &&
+        !SameDictionaryDomain(state->dictionary_domain, domain)) {
+        throw std::invalid_argument(
+            "string group key dictionary domain mismatch");
+    }
+    const bool bind_domain =
+        state->string_encoding_mode == StringEncodingMode::UNDECIDED;
+    AdmitLivePayload(
+        state,
+        ConservativeDictionaryEncodePayload(
+            state, row_count, column.bytes.numel(), domain.cardinality),
+        "authoritative dictionary encode");
+
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(state->device);
+    auto output = at::zeros({row_count}, long_options);
+    auto selected_rows = SelectRows(selection);
+    if (selected_rows.numel() == 0) {
+        if (bind_domain) {
+            persistent_update_started = true;
+            state->dictionary_code_to_dense =
+                at::full({domain.cardinality}, -1, long_options);
+            state->dictionary_dense_codes = at::empty({0}, long_options);
+            state->dictionary_domain = domain;
+            state->string_encoding_mode =
+                StringEncodingMode::AUTHORITATIVE_DICTIONARY;
+        }
+        return output;
+    }
+
+    auto selected_validity =
+        column.validity.index_select(0, selected_rows).to(at::kBool);
+    auto valid_positions = SelectRows(selected_validity);
+    auto null_positions = SelectRows(selected_validity.logical_not());
+    auto valid_rows = selected_rows.index_select(0, valid_positions);
+    auto valid_codes = column.dictionary_codes
+                           .index_select(0, valid_rows)
+                           .to(at::kLong);
+    if (valid_codes.numel() > 0 &&
+        valid_codes.lt(0)
+            .logical_or(valid_codes.ge(domain.cardinality))
+            .any()
+            .item<bool>()) {
+        throw std::out_of_range(
+            "authoritative dictionary group code is outside domain cardinality");
+    }
+    auto code_to_dense = bind_domain
+                             ? at::full({domain.cardinality}, -1, long_options)
+                             : state->dictionary_code_to_dense;
+
+    auto unique_codes = at::empty({0}, long_options);
+    auto first_positions = at::empty({0}, long_options);
+    auto new_unique_indices = at::empty({0}, long_options);
+    if (valid_codes.numel() > 0) {
+        auto unique_result = at::_unique2(valid_codes, true, true, false);
+        unique_codes = std::get<0>(unique_result).to(at::kLong);
+        auto inverse = std::get<1>(unique_result).to(at::kLong);
+        first_positions = at::full(
+            {unique_codes.numel()}, valid_codes.numel(), long_options);
+        first_positions.scatter_reduce_(
+            0, inverse, at::arange(valid_codes.numel(), long_options),
+            "amin", false);
+        auto existing = code_to_dense.index_select(0, unique_codes);
+        new_unique_indices = SelectRows(existing.lt(0));
+    }
+
+    auto new_codes = new_unique_indices.numel() == 0
+                         ? at::empty({0}, long_options)
+                         : unique_codes.index_select(0, new_unique_indices);
+    auto new_valid_positions = new_unique_indices.numel() == 0
+                                   ? at::empty({0}, long_options)
+                                   : first_positions.index_select(
+                                         0, new_unique_indices);
+    auto candidate_tokens = new_codes;
+    auto candidate_positions = new_valid_positions.numel() == 0
+                                   ? at::empty({0}, long_options)
+                                   : valid_positions.index_select(
+                                         0, new_valid_positions);
+    auto candidate_rows = new_valid_positions.numel() == 0
+                              ? at::empty({0}, long_options)
+                              : valid_rows.index_select(
+                                    0, new_valid_positions);
+    const bool create_null =
+        state->null_group_id < 0 && null_positions.numel() > 0;
+    if (create_null) {
+        candidate_tokens = at::cat(
+            {candidate_tokens, at::full({1}, -1, long_options)}, 0);
+        candidate_positions = at::cat(
+            {candidate_positions, null_positions.narrow(0, 0, 1)}, 0);
+        candidate_rows = at::cat(
+            {candidate_rows,
+             selected_rows.index_select(
+                 0, null_positions.narrow(0, 0, 1))},
+            0);
+    }
+
+    at::Tensor ordered_tokens = candidate_tokens;
+    at::Tensor ordered_rows = candidate_rows;
+    at::Tensor ordered_dense_ids = at::empty({0}, long_options);
+    at::Tensor ordered_valid = at::empty(
+        {0}, at::TensorOptions().dtype(at::kBool).device(state->device));
+    ResidentStringBuffer representatives = EmptyStringBuffer(state->device);
+    if (candidate_tokens.numel() > 0) {
+        const auto next_groups =
+            SaturatingAdd(StringGroupCount(state), candidate_tokens.numel());
+        if (next_groups > state->max_groups) {
+            throw std::runtime_error(
+                "group key group count exceeds max_groups before dictionary mutation");
+        }
+        auto order = at::argsort(candidate_positions, true, -1, false);
+        ordered_tokens = candidate_tokens.index_select(0, order);
+        ordered_rows = candidate_rows.index_select(0, order);
+        ordered_valid = ordered_tokens.ge(0);
+        auto bounded_representatives = tqex::string_tcr::GatherStrings(
+            column.offsets, column.bytes, ordered_rows, ordered_valid);
+        representatives = ResidentStringBuffer {
+            std::move(bounded_representatives.offsets),
+            std::move(bounded_representatives.bytes)};
+        if (representatives.bytes.numel() >
+            state->max_string_bytes - state->string_dense_byte_size) {
+            throw std::runtime_error(
+                "group key string bytes exceed max_string_bytes before dictionary mutation");
+        }
+        ordered_dense_ids =
+            at::arange(candidate_tokens.numel(), long_options) +
+            StringGroupCount(state);
+    }
+
+    persistent_update_started = bind_domain || candidate_tokens.numel() > 0;
+    if (bind_domain) {
+        state->dictionary_code_to_dense = std::move(code_to_dense);
+        state->dictionary_dense_codes = at::empty({0}, long_options);
+        state->dictionary_domain = domain;
+        state->string_encoding_mode =
+            StringEncodingMode::AUTHORITATIVE_DICTIONARY;
+    }
+    auto &published_code_to_dense = state->dictionary_code_to_dense;
+    if (candidate_tokens.numel() > 0) {
+        AppendDenseStrings(state, representatives);
+        auto valid_candidate_indices = SelectRows(ordered_valid);
+        if (valid_candidate_indices.numel() > 0) {
+            auto ordered_codes = ordered_tokens.index_select(
+                0, valid_candidate_indices);
+            auto valid_dense_ids = ordered_dense_ids.index_select(
+                0, valid_candidate_indices);
+            published_code_to_dense.index_copy_(0, ordered_codes,
+                                                valid_dense_ids);
+        }
+        auto dense_codes = at::where(
+            ordered_valid, ordered_tokens, at::zeros_like(ordered_tokens));
+        state->dictionary_dense_codes = at::cat(
+            {state->dictionary_dense_codes, dense_codes}, 0);
+        if (create_null) {
+            const auto null_index = SelectRows(ordered_valid.logical_not());
+            state->null_group_id = ordered_dense_ids
+                                       .index_select(0, null_index)
+                                       .item<int64_t>();
+        }
+    }
+
+    auto selected_dense_ids = at::zeros({selected_rows.numel()}, long_options);
+    if (valid_positions.numel() > 0) {
+        selected_dense_ids.index_copy_(
+            0, valid_positions,
+            published_code_to_dense.index_select(0, valid_codes));
+    }
+    if (null_positions.numel() > 0) {
+        if (state->null_group_id < 0) {
+            throw std::runtime_error(
+                "dictionary string NULL group was not assigned");
+        }
+        selected_dense_ids.index_fill_(0, null_positions,
+                                       state->null_group_id);
+    }
+    output.index_copy_(0, selected_rows, selected_dense_ids);
+    return output;
+}
+
+at::Tensor EncodeStringsResident(
+    tqex_group_key_state *state, const TqexBatchColumn &column,
+    const at::Tensor &selection, int64_t row_count,
+    bool &persistent_update_started) {
+    const auto domain = TqexQueryDictionaryDomain(column);
+    const bool authoritative =
+        domain.semantics ==
+        TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1;
+    if (state->string_encoding_mode ==
+        StringEncodingMode::AUTHORITATIVE_DICTIONARY) {
+        if (!authoritative) {
+            throw std::invalid_argument(
+                "dictionary-bound string group key cannot consume raw or batch-local codes");
+        }
+        return EncodeStringsResidentDictionary(
+            state, column, selection, row_count, persistent_update_started);
+    }
+    if (state->string_encoding_mode == StringEncodingMode::RAW_EXACT ||
+        !authoritative) {
+        auto result = EncodeStringsResidentRaw(
+            state, column, selection, row_count, persistent_update_started);
+        if (state->string_encoding_mode == StringEncodingMode::UNDECIDED) {
+            state->string_encoding_mode = StringEncodingMode::RAW_EXACT;
+        }
+        return result;
+    }
+    return EncodeStringsResidentDictionary(
+        state, column, selection, row_count, persistent_update_started);
 }
 
 std::unique_ptr<tqex_group_key_state> CreateGroupKeyState(

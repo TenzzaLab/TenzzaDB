@@ -189,6 +189,133 @@ class DuckdbNativeGroupedPlanTests(unittest.TestCase):
         finally:
             target.close()
 
+    def test_q35_projected_composite_cold_build_then_warm_hit(self):
+        if not CLICKBENCH_1M_DATABASE.is_file():
+            self.skipTest("ClickBench 1M database has not been prepared")
+        target = self._open_connection(CLICKBENCH_1M_DATABASE)
+        try:
+            target.execute("SET tqex_execution_mode='duckdb'")
+            target.execute("SET tqex_required=false")
+            expected = target.execute(clickbench_sqls[34]).fetchall()
+            target.execute("SET tqex_execution_mode='tqex-hybrid'")
+            target.execute("SET tqex_device='cpu'")
+            target.execute("SET tqex_required=true")
+            target.execute("SET tqex_string_dictionary_cache='required'")
+            target.execute("PREPARE cached_q35 AS " + clickbench_sqls[34])
+
+            cold = target.execute("EXECUTE cached_q35").fetchall()
+            cold_row = target.execute(
+                "SELECT * FROM tqex_hook_status()"
+            ).fetchone()
+            cold_status = dict(
+                zip([item[0] for item in target.description], cold_row)
+            )
+            warm = target.execute("EXECUTE cached_q35").fetchall()
+            warm_row = target.execute(
+                "SELECT * FROM tqex_hook_status()"
+            ).fetchone()
+            warm_status = dict(
+                zip([item[0] for item in target.description], warm_row)
+            )
+
+            target.execute("SET tqex_execution_mode='duckdb'")
+            target.execute("SET tqex_required=false")
+            cold_valid, cold_detail = validate_nondeterministic_result(
+                35, cold, target, oracle_rows=expected
+            )
+            warm_valid, warm_detail = validate_nondeterministic_result(
+                35, warm, target, oracle_rows=expected
+            )
+            self.assertTrue(cold_valid, cold_detail)
+            self.assertTrue(warm_valid, warm_detail)
+            self.assertTrue(all(row[0] == 1 for row in cold))
+            self.assertFalse(cold_status["lex_dictionary_cache_hit"])
+            self.assertEqual(cold_status["lex_dictionary_cache_reason"], "BUILT")
+            self.assertEqual(
+                cold_status["lex_dictionary_cache_columns_requested"], 1
+            )
+            self.assertEqual(cold_status["lex_dictionary_cache_columns_hit"], 0)
+            self.assertGreater(
+                cold_status["lex_dictionary_cache_resident_bytes"], 0
+            )
+            self.assertTrue(warm_status["lex_dictionary_cache_hit"])
+            self.assertEqual(warm_status["lex_dictionary_cache_reason"], "HIT")
+            self.assertEqual(
+                warm_status["lex_dictionary_cache_columns_requested"], 1
+            )
+            self.assertEqual(warm_status["lex_dictionary_cache_columns_hit"], 1)
+            self.assertEqual(
+                warm_status["lex_dictionary_cache_resident_bytes"],
+                cold_status["lex_dictionary_cache_resident_bytes"],
+            )
+            self.assertEqual(warm_status["native_physical_children"], 0)
+            self.assertEqual(warm_status["cpu_fallback_executions"], 0)
+        finally:
+            target.close()
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_q34_required_cache_cold_warm_exact_in_both_cuda_modes(self):
+        if not CLICKBENCH_1M_DATABASE.is_file():
+            self.skipTest("ClickBench 1M database has not been prepared")
+        oracle = duckdb.connect(
+            str(CLICKBENCH_1M_DATABASE),
+            read_only=True,
+            config={"threads": "8", "memory_limit": "6GB"},
+        )
+        try:
+            expected = oracle.execute(clickbench_sqls[33]).fetchall()
+        finally:
+            oracle.close()
+
+        for mode in ("tqex-gpu", "tqex-hybrid"):
+            with self.subTest(mode=mode):
+                target = self._open_connection(CLICKBENCH_1M_DATABASE)
+                try:
+                    target.execute(f"SET tqex_execution_mode='{mode}'")
+                    target.execute("SET tqex_device='cuda:0'")
+                    target.execute("SET tqex_required=true")
+                    target.execute(
+                        "SET tqex_string_dictionary_cache='required'"
+                    )
+                    target.execute("PREPARE cached_q34_cuda AS " + clickbench_sqls[33])
+                    cold = target.execute("EXECUTE cached_q34_cuda").fetchall()
+                    cold_row = target.execute(
+                        "SELECT * FROM tqex_hook_status()"
+                    ).fetchone()
+                    cold_status = dict(
+                        zip([item[0] for item in target.description], cold_row)
+                    )
+                    warm = target.execute("EXECUTE cached_q34_cuda").fetchall()
+                    warm_row = target.execute(
+                        "SELECT * FROM tqex_hook_status()"
+                    ).fetchone()
+                    warm_status = dict(
+                        zip([item[0] for item in target.description], warm_row)
+                    )
+                    self.assertEqual(cold, expected)
+                    self.assertEqual(warm, expected)
+                    self.assertEqual(
+                        cold_status["lex_dictionary_cache_reason"], "BUILT"
+                    )
+                    self.assertEqual(
+                        warm_status["lex_dictionary_cache_reason"], "HIT"
+                    )
+                    self.assertTrue(warm_status["lex_dictionary_cache_hit"])
+                    self.assertEqual(warm_status["native_physical_children"], 0)
+                    self.assertEqual(warm_status["cpu_fallback_executions"], 0)
+                finally:
+                    target.close()
+
+    def test_q34_group_key_source_binds_one_authoritative_domain(self):
+        source = (
+            PROJECT_ROOT / "native" / "src" / "tqex_group_key_c_api.cpp"
+        ).read_text(encoding="utf-8")
+        self.assertIn("StringEncodingMode::AUTHORITATIVE_DICTIONARY", source)
+        self.assertIn("SameDictionaryDomain", source)
+        self.assertIn("dictionary_code_to_dense", source)
+        self.assertIn("valid_codes.lt(0)", source)
+        self.assertIn("EncodeStringsResidentRaw", source)
+
     def test_q23_cold_builds_all_requested_columns_then_warm_hits_all(self):
         if not CLICKBENCH_1M_DATABASE.is_file():
             self.skipTest("ClickBench 1M database has not been prepared")
@@ -388,6 +515,21 @@ class DuckdbNativeGroupedPlanTests(unittest.TestCase):
         )
         self.assertNotIn("URL", grouped_tail)
         self.assertNotIn("SearchPhrase", grouped_tail)
+
+    def test_projected_composite_group_reserves_rowid_before_derived_keys(self):
+        source = (
+            PROJECT_ROOT / "duckdb_extension" / "src" / "tqex" / "native_plan.cpp"
+        ).read_text(encoding="utf-8")
+        lowering = source.split("LowerGroupedTopNScan", 1)[1].split(
+            "LowerGroupedUnorderedLimitScan", 1
+        )[0]
+        self.assertIn("direct_varchar_group_sources", lowering)
+        self.assertIn("TryResolveGroupedScanBinding", lowering)
+        self.assertIn("NativeScanColumnType(get, scan_index)", lowering)
+        self.assertIn("NativeScanColumnCount(get) + 1", lowering)
+        self.assertIn("AddPrimaryScanVarcharDictionaryRequest", lowering)
+        for forbidden in ('"Q35"', '"hits"', '"URL"', '"1"'):
+            self.assertNotIn(forbidden, lowering)
 
     def test_schema_collated_group_key_fails_closed(self):
         connection = duckdb.connect(

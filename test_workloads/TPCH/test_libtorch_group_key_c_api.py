@@ -20,6 +20,15 @@ LIBTORCH_LIBRARY_NAME = (
 )
 DEFAULT_LIBRARY = PROJECT_ROOT / "native" / "build" / LIBTORCH_LIBRARY_NAME
 ERROR_CAPACITY = 256
+DICTIONARY_GLOBAL_EXACT_BINARY_LEX_V1 = 2
+
+
+class DictionaryDomain(ctypes.Structure):
+    _fields_ = [
+        ("id", ctypes.c_uint64),
+        ("cardinality", ctypes.c_int64),
+        ("semantics", ctypes.c_int32),
+    ]
 
 
 class BatchScalarType:
@@ -326,6 +335,16 @@ class _GroupKeyTestCase(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_batch_add_string_column.restype = ctypes.c_int32
+        cls.library.tqex_batch_attach_dictionary_domain.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.POINTER(DictionaryDomain),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_attach_dictionary_domain.restype = ctypes.c_int32
         cls.library.tqex_batch_row_count.argtypes = [ctypes.c_void_p]
         cls.library.tqex_batch_row_count.restype = ctypes.c_int64
         cls.library.tqex_batch_column_count.argtypes = [ctypes.c_void_p]
@@ -533,6 +552,25 @@ class _GroupKeyTestCase(unittest.TestCase):
         )
         self.assertEqual(status, 0, self._error_text(error))
         return slot.value
+
+    def attach_dictionary_domain(self, batch, slot, codes, domain_id, cardinality):
+        code_buffer = (ctypes.c_int32 * len(codes))(*codes)
+        domain = DictionaryDomain(
+            domain_id,
+            cardinality,
+            DICTIONARY_GLOBAL_EXACT_BINARY_LEX_V1,
+        )
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_attach_dictionary_domain(
+            batch,
+            slot,
+            code_buffer,
+            len(codes),
+            ctypes.byref(domain),
+            error,
+            len(error),
+        )
+        return status, error.value.decode()
 
     def apply_selection_from_helper_column(self, batch, selector_slot):
         selector_value = ctypes.c_int32(1)
@@ -811,6 +849,234 @@ class _GroupKeyTestCase(unittest.TestCase):
             start_index += max(offsets_written - 1, 0)
             current_bytes_capacity = bytes_capacity
         return strings, null_group_id
+
+    def run_authoritative_dictionary_group_case(self, device_index):
+        state = self.create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=16,
+            max_string_bytes=256,
+            max_live_payload_bytes=64 * 1024 * 1024,
+            device_index=device_index,
+        )
+        batches = []
+        try:
+            first = self.create_batch(5, device_index=device_index)
+            batches.append(first)
+            first_slot = self.add_string_column(
+                first,
+                [b"z", b"a", b"z", b"", b"m"],
+                [1, 1, 1, 0, 1],
+            )
+            status, error = self.attach_dictionary_domain(
+                first, first_slot, [4, 0, 4, 0, 2], 91, 5
+            )
+            self.assertEqual(status, 0, error)
+            first_dense = self.encode(state, first, first_slot)
+            first_groups = [
+                self.rows_equal(first, first_dense, BatchScalarType.INT64, group)
+                for group in range(4)
+            ]
+
+            second = self.create_batch(4, device_index=device_index)
+            batches.append(second)
+            second_slot = self.add_string_column(
+                second,
+                [b"b", b"a", b"m", b""],
+                [1, 1, 1, 0],
+            )
+            status, error = self.attach_dictionary_domain(
+                second, second_slot, [1, 0, 2, 0], 91, 5
+            )
+            self.assertEqual(status, 0, error)
+            second_dense = self.encode(state, second, second_slot)
+            second_groups = [
+                self.rows_equal(second, second_dense, BatchScalarType.INT64, group)
+                for group in range(5)
+            ]
+            strings, null_group = self.export_dense_strings(
+                state, offsets_capacity=8, bytes_capacity=64
+            )
+            return {
+                "first_groups": first_groups,
+                "second_groups": second_groups,
+                "strings": strings,
+                "null_group": null_group,
+                "count": self.library.tqex_group_key_active_group_count(state),
+            }
+        finally:
+            for batch in batches:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+    def assert_authoritative_dictionary_large_representative_budget(self, device_index):
+        values = [b"a" * (600 * 1024), b"b" * (600 * 1024)]
+
+        def make_batch():
+            batch = self.create_batch(2, device_index=device_index)
+            slot = self.add_string_column(batch, values)
+            status, error = self.attach_dictionary_domain(
+                batch, slot, [0, 1], 700, 2
+            )
+            self.assertEqual(status, 0, error)
+            return batch, slot
+
+        probe = self.create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=2,
+            max_string_bytes=sum(map(len, values)),
+            max_live_payload_bytes=1 << 40,
+            device_index=device_index,
+        )
+        probe_batch, probe_slot = make_batch()
+        try:
+            self.encode(probe, probe_batch, probe_slot)
+            required = self.library.tqex_group_key_state_peak_payload_bytes(
+                probe
+            )
+        finally:
+            self.library.tqex_batch_destroy(probe_batch)
+            self.library.tqex_group_key_state_destroy(probe)
+
+        exact = self.create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=2,
+            max_string_bytes=sum(map(len, values)),
+            max_live_payload_bytes=required,
+            device_index=device_index,
+        )
+        exact_batch, exact_slot = make_batch()
+        try:
+            self.encode(exact, exact_batch, exact_slot)
+            self.assertEqual(
+                self.library.tqex_group_key_state_peak_payload_bytes(exact),
+                required,
+            )
+            self.assertEqual(
+                self.export_dense_strings(
+                    exact, offsets_capacity=4,
+                    bytes_capacity=sum(map(len, values))
+                )[0],
+                values,
+            )
+        finally:
+            self.library.tqex_batch_destroy(exact_batch)
+            self.library.tqex_group_key_state_destroy(exact)
+
+        tight = self.create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=2,
+            max_string_bytes=sum(map(len, values)),
+            max_live_payload_bytes=required - 1,
+            device_index=device_index,
+        )
+        tight_batch, tight_slot = make_batch()
+        try:
+            status, output_slot, error = self.try_encode(
+                tight, tight_batch, tight_slot
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(output_slot, -1)
+            self.assertIn(str(required), error)
+            self.assertIn(str(required - 1), error)
+            self.assertEqual(
+                self.library.tqex_group_key_active_group_count(tight), 0
+            )
+        finally:
+            self.library.tqex_batch_destroy(tight_batch)
+            self.library.tqex_group_key_state_destroy(tight)
+
+    def assert_authoritative_dictionary_cross_morsel_growth_budget(self, device_index):
+        first_values = [f"k{index:02d}".encode() for index in range(15)]
+        growth_values = [b"x" * (600 * 1024), b"y" * (600 * 1024)]
+        all_bytes = sum(map(len, first_values + growth_values))
+
+        def make_state(max_live):
+            return self.create_bounded_state(
+                BatchScalarType.STRING,
+                max_groups=17,
+                max_string_bytes=all_bytes,
+                max_live_payload_bytes=max_live,
+                device_index=device_index,
+            )
+
+        def make_batch(values, codes):
+            batch = self.create_batch(len(values), device_index=device_index)
+            slot = self.add_string_column(batch, values)
+            status, error = self.attach_dictionary_domain(
+                batch, slot, codes, 701, 17
+            )
+            self.assertEqual(status, 0, error)
+            return batch, slot
+
+        def encode_first(state):
+            batch, slot = make_batch(first_values, list(range(15)))
+            try:
+                self.encode(state, batch, slot)
+            finally:
+                self.library.tqex_batch_destroy(batch)
+
+        def encode_growth(state, expect_success):
+            batch, slot = make_batch(growth_values, [15, 16])
+            try:
+                if expect_success:
+                    self.encode(state, batch, slot)
+                    return 0, ""
+                status, output_slot, error = self.try_encode(state, batch, slot)
+                self.assertEqual(output_slot, -1)
+                return status, error
+            finally:
+                self.library.tqex_batch_destroy(batch)
+
+        probe = make_state(1 << 40)
+        try:
+            encode_first(probe)
+            encode_growth(probe, True)
+            required = self.library.tqex_group_key_state_peak_payload_bytes(
+                probe
+            )
+        finally:
+            self.library.tqex_group_key_state_destroy(probe)
+
+        exact = make_state(required)
+        try:
+            encode_first(exact)
+            encode_growth(exact, True)
+            self.assertEqual(
+                self.library.tqex_group_key_state_peak_payload_bytes(exact),
+                required,
+            )
+            self.assertEqual(
+                self.export_dense_strings(
+                    exact,
+                    offsets_capacity=19,
+                    bytes_capacity=all_bytes,
+                )[0],
+                first_values + growth_values,
+            )
+        finally:
+            self.library.tqex_group_key_state_destroy(exact)
+
+        tight = make_state(required - 1)
+        try:
+            encode_first(tight)
+            before = self.export_dense_strings(
+                tight, offsets_capacity=17, bytes_capacity=128
+            )[0]
+            status, error = encode_growth(tight, False)
+            self.assertNotEqual(status, 0)
+            self.assertIn(str(required), error)
+            self.assertIn(str(required - 1), error)
+            self.assertEqual(
+                self.library.tqex_group_key_active_group_count(tight), 15
+            )
+            self.assertEqual(
+                self.export_dense_strings(
+                    tight, offsets_capacity=17, bytes_capacity=128
+                )[0],
+                before,
+            )
+        finally:
+            self.library.tqex_group_key_state_destroy(tight)
 
     def create_count_state(self, group_count, device_index=-1):
         specs = (GroupedAggregateSpec * 1)(
@@ -1780,6 +2046,150 @@ class _GroupKeyTestCase(unittest.TestCase):
         finally:
             self.library.tqex_group_key_state_destroy(string_state)
 
+    def test_authoritative_dictionary_grouping_uses_query_dense_first_discovery(self):
+        result = self.run_authoritative_dictionary_group_case(-1)
+        self.assertEqual(result["first_groups"], [[0, 2], [1], [3], [4]])
+        self.assertEqual(result["second_groups"], [[], [1], [3], [2], [0]])
+        self.assertEqual(
+            result["strings"], [b"z", b"a", b"", b"m", b"b"]
+        )
+        self.assertEqual(result["null_group"], 2)
+        self.assertEqual(result["count"], 5)
+
+    def test_authoritative_dictionary_large_representatives_have_exact_live_budget(self):
+        self.assert_authoritative_dictionary_large_representative_budget(-1)
+
+    def test_authoritative_dictionary_cross_morsel_arena_growth_has_exact_live_budget(self):
+        self.assert_authoritative_dictionary_cross_morsel_growth_budget(-1)
+
+    def test_authoritative_dictionary_domain_mismatch_fails_before_state_mutation(self):
+        state = self.create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=8,
+            max_string_bytes=64,
+            max_live_payload_bytes=16 * 1024 * 1024,
+        )
+        batches = []
+        try:
+            first = self.create_batch(1)
+            batches.append(first)
+            first_slot = self.add_string_column(first, [b"x"])
+            self.assertEqual(
+                self.attach_dictionary_domain(first, first_slot, [1], 10, 3)[0],
+                0,
+            )
+            self.encode(state, first, first_slot)
+
+            mismatch = self.create_batch(1)
+            batches.append(mismatch)
+            mismatch_slot = self.add_string_column(mismatch, [b"y"])
+            self.assertEqual(
+                self.attach_dictionary_domain(
+                    mismatch, mismatch_slot, [2], 11, 3
+                )[0],
+                0,
+            )
+            status, output_slot, error = self.try_encode(
+                state, mismatch, mismatch_slot
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(output_slot, -1)
+            self.assertIn("dictionary domain", error)
+            self.assertEqual(
+                self.library.tqex_group_key_active_group_count(state), 1
+            )
+
+            raw_hint = self.create_batch(1)
+            batches.append(raw_hint)
+            raw_slot = self.add_string_column(raw_hint, [b"z"])
+            status, output_slot, error = self.try_encode(
+                state, raw_hint, raw_slot
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(output_slot, -1)
+            self.assertIn("dictionary-bound", error)
+        finally:
+            for batch in batches:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+    def test_invalid_authoritative_codes_fail_before_dictionary_mode_publish(self):
+        for code in (-1, 3):
+            with self.subTest(code=code):
+                state = self.create_bounded_state(
+                    BatchScalarType.STRING,
+                    max_groups=4,
+                    max_string_bytes=32,
+                    max_live_payload_bytes=8 * 1024 * 1024,
+                )
+                batch = self.create_batch(1)
+                try:
+                    slot = self.add_string_column(batch, [b"x"])
+                    status, error = self.attach_dictionary_domain(
+                        batch, slot, [code], 44, 3
+                    )
+                    self.assertNotEqual(status, 0)
+                    self.assertIn("range", error)
+                    dense = self.encode(state, batch, slot)
+                    self.assertEqual(
+                        self.rows_equal(
+                            batch, dense, BatchScalarType.INT64, 0
+                        ),
+                        [0],
+                    )
+                    self.assertEqual(
+                        self.export_dense_strings(state)[0], [b"x"]
+                    )
+                finally:
+                    self.library.tqex_batch_destroy(batch)
+                    self.library.tqex_group_key_state_destroy(state)
+
+        source = (
+            PROJECT_ROOT / "native" / "src" / "tqex_group_key_c_api.cpp"
+        ).read_text(encoding="utf-8")
+        start = source.index("at::Tensor EncodeStringsResidentDictionary")
+        end = source.index("at::Tensor EncodeStringsResident(", start)
+        implementation = source[start:end]
+        range_check = implementation.index("valid_codes.lt(0)")
+        first_lut_read = implementation.index(
+            "code_to_dense.index_select", range_check
+        )
+        self.assertLess(range_check, first_lut_read)
+
+    def test_raw_first_morsel_keeps_existing_exact_path_when_codes_arrive_later(self):
+        state = self.create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=8,
+            max_string_bytes=64,
+            max_live_payload_bytes=16 * 1024 * 1024,
+        )
+        batches = []
+        try:
+            first = self.create_batch(1)
+            batches.append(first)
+            first_slot = self.add_string_column(first, [b"x"])
+            self.encode(state, first, first_slot)
+
+            second = self.create_batch(1)
+            batches.append(second)
+            second_slot = self.add_string_column(second, [b"y"])
+            self.assertEqual(
+                self.attach_dictionary_domain(
+                    second, second_slot, [1], 55, 2
+                )[0],
+                0,
+            )
+            dense = self.encode(state, second, second_slot)
+            self.assertEqual(
+                self.rows_equal(second, dense, BatchScalarType.INT64, 1),
+                [0],
+            )
+            self.assertEqual(self.export_dense_strings(state)[0], [b"x", b"y"])
+        finally:
+            for batch in batches:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
     def test_string_topn_is_exact_byte_lexicographic_and_windowed(self):
         state = self.create_state(BatchScalarType.STRING, device_index=-1)
         batches = []
@@ -2562,6 +2972,21 @@ class _GroupKeyTestCase(unittest.TestCase):
                 self.library.tqex_batch_destroy(batch)
 
         self.assertEqual(run(0), run(-1))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_authoritative_dictionary_grouping_matches_cpu(self):
+        self.assertEqual(
+            self.run_authoritative_dictionary_group_case(0),
+            self.run_authoritative_dictionary_group_case(-1),
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_authoritative_dictionary_large_representative_budget_matches_cpu(self):
+        self.assert_authoritative_dictionary_large_representative_budget(0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_authoritative_dictionary_cross_morsel_growth_budget_matches_cpu(self):
+        self.assert_authoritative_dictionary_cross_morsel_growth_budget(0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_string_parity_matches_cpu_expectation(self):
