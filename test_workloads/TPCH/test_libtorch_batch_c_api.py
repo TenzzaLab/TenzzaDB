@@ -1,5 +1,6 @@
 import ctypes
 import os
+import re
 import unittest
 from pathlib import Path
 
@@ -10,6 +11,17 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LIBRARY = PROJECT_ROOT / "native" / "build" / "libtqex_libtorch.so"
 BATCH_SOURCE = PROJECT_ROOT / "native" / "src" / "tqex_batch_c_api.cpp"
 ERROR_CAPACITY = 256
+DICTIONARY_NONE = 0
+DICTIONARY_BATCH_LOCAL_HINT = 1
+DICTIONARY_GLOBAL_EXACT_BINARY_LEX_V1 = 2
+
+
+class DictionaryDomain(ctypes.Structure):
+    _fields_ = [
+        ("id", ctypes.c_uint64),
+        ("cardinality", ctypes.c_int64),
+        ("semantics", ctypes.c_int32),
+    ]
 
 
 class AggregateSpec(ctypes.Structure):
@@ -84,6 +96,43 @@ class ResidentBatchCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_batch_add_column.restype = ctypes.c_int32
+        cls.library.tqex_batch_add_string_column.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_add_string_column.restype = ctypes.c_int32
+        cls.library.tqex_batch_attach_dictionary_domain.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.POINTER(DictionaryDomain),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_attach_dictionary_domain.restype = ctypes.c_int32
+        cls.library.tqex_batch_query_dictionary_domain.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(DictionaryDomain),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_query_dictionary_domain.restype = ctypes.c_int32
+        cls.library.tqex_batch_clear_dictionary_domain.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_clear_dictionary_domain.restype = ctypes.c_int32
         cls.library.tqex_batch_append_scalar.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(BatchScalarValue),
@@ -218,6 +267,54 @@ class ResidentBatchCApiTests(unittest.TestCase):
         )
         self.assertEqual(status, 0, error.value.decode())
         return slot.value
+
+    def add_string_column(
+        self, batch, values, validity=None, dictionary_codes=None
+    ):
+        offsets = [0]
+        payload = bytearray()
+        for value in values:
+            encoded = b"" if value is None else value
+            payload.extend(encoded)
+            offsets.append(len(payload))
+        offset_buffer = (ctypes.c_int64 * len(offsets))(*offsets)
+        byte_buffer = (
+            (ctypes.c_uint8 * len(payload))(*payload) if payload else None
+        )
+        validity_values = (
+            [0 if value is None else 1 for value in values]
+            if validity is None
+            else validity
+        )
+        validity_buffer = (ctypes.c_uint8 * len(values))(*validity_values)
+        code_buffer = (
+            None
+            if dictionary_codes is None
+            else (ctypes.c_int32 * len(dictionary_codes))(*dictionary_codes)
+        )
+        slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_add_string_column(
+            batch,
+            offset_buffer,
+            byte_buffer,
+            len(payload),
+            validity_buffer,
+            code_buffer,
+            ctypes.byref(slot),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        return slot.value
+
+    def query_dictionary_domain(self, batch, slot):
+        domain = DictionaryDomain(999, -1, -1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_query_dictionary_domain(
+            batch, slot, ctypes.byref(domain), error, len(error)
+        )
+        return status, domain, error.value.decode()
 
     def intersect_bool_selection(self, batch, slot):
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
@@ -372,8 +469,200 @@ class ResidentBatchCApiTests(unittest.TestCase):
             else:
                 os.environ["TQEX_MAX_CPU_THREADS"] = previous
 
+    def test_dictionary_domain_legacy_codes_are_batch_local_only(self):
+        self.assertEqual(self.library.tqex_batch_c_api_version(), 6)
+        batch = self.create_batch(4)
+        try:
+            slot = self.add_string_column(
+                batch,
+                [b"beta", b"", None, b"alpha"],
+                dictionary_codes=[7, 8, 0, 9],
+            )
+            status, domain, error = self.query_dictionary_domain(batch, slot)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(
+                (domain.id, domain.cardinality, domain.semantics),
+                (0, 0, DICTIONARY_BATCH_LOCAL_HINT),
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    def test_dictionary_domain_attach_query_clear_and_preflight_cpu(self):
+        batch = self.create_batch(4)
+        try:
+            slot = self.add_string_column(
+                batch, [b"beta", b"", None, b"alpha"]
+            )
+            codes = (ctypes.c_int32 * 4)(2, 0, 0, 1)
+            domain = DictionaryDomain(
+                0x1234,
+                3,
+                DICTIONARY_GLOBAL_EXACT_BINARY_LEX_V1,
+            )
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            self.assertEqual(
+                self.library.tqex_batch_attach_dictionary_domain(
+                    batch,
+                    slot,
+                    codes,
+                    4,
+                    ctypes.byref(domain),
+                    error,
+                    len(error),
+                ),
+                0,
+                error.value.decode(),
+            )
+            status, actual, message = self.query_dictionary_domain(batch, slot)
+            self.assertEqual(status, 0, message)
+            self.assertEqual(
+                (actual.id, actual.cardinality, actual.semantics),
+                (domain.id, domain.cardinality, domain.semantics),
+            )
+
+            bad_codes = (ctypes.c_int32 * 4)(3, 0, 0, 1)
+            self.assertNotEqual(
+                self.library.tqex_batch_attach_dictionary_domain(
+                    batch,
+                    slot,
+                    bad_codes,
+                    4,
+                    ctypes.byref(domain),
+                    error,
+                    len(error),
+                ),
+                0,
+            )
+            self.assertIn("range", error.value.decode())
+            self.assertEqual(
+                self.query_dictionary_domain(batch, slot)[1].id,
+                domain.id,
+            )
+
+            self.assertEqual(
+                self.library.tqex_batch_clear_dictionary_domain(
+                    batch, slot, error, len(error)
+                ),
+                0,
+                error.value.decode(),
+            )
+            status, cleared, message = self.query_dictionary_domain(batch, slot)
+            self.assertEqual(status, 0, message)
+            self.assertEqual(
+                (cleared.id, cleared.cardinality, cleared.semantics),
+                (0, 0, DICTIONARY_NONE),
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    def test_dictionary_domain_internal_identity_and_clear_helpers_exist(self):
+        source = (
+            PROJECT_ROOT / "native" / "src" / "tqex_batch_internal.hpp"
+        ).read_text(encoding="utf-8")
+        for name in (
+            "TqexAttachDictionaryDomain",
+            "TqexAttachValidatedDictionaryDomain",
+            "TqexPropagateDictionaryDomain",
+            "TqexClearDictionaryDomain",
+            "TqexQueryDictionaryDomain",
+        ):
+            self.assertIn(name, source)
+
+    def test_dictionary_domain_attach_caps_cpu_threads_at_eight(self):
+        previous = os.environ.get("TQEX_MAX_CPU_THREADS")
+        batch = self.create_batch(1)
+        try:
+            slot = self.add_string_column(batch, [b"x"])
+            os.environ["TQEX_MAX_CPU_THREADS"] = "32"
+            codes = (ctypes.c_int32 * 1)(0)
+            domain = DictionaryDomain(
+                77, 1, DICTIONARY_GLOBAL_EXACT_BINARY_LEX_V1
+            )
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            self.assertEqual(
+                self.library.tqex_batch_attach_dictionary_domain(
+                    batch,
+                    slot,
+                    codes,
+                    1,
+                    ctypes.byref(domain),
+                    error,
+                    len(error),
+                ),
+                0,
+                error.value.decode(),
+            )
+            self.assertLessEqual(torch.get_num_threads(), 8)
+        finally:
+            if previous is None:
+                os.environ.pop("TQEX_MAX_CPU_THREADS", None)
+            else:
+                os.environ["TQEX_MAX_CPU_THREADS"] = previous
+            self.library.tqex_batch_destroy(batch)
+
+    def test_dictionary_domain_all_batch_column_producers_are_audited(self):
+        native_sources = PROJECT_ROOT / "native" / "src"
+        producers = {
+            path.name
+            for path in native_sources.glob("*.cpp")
+            if re.search(r"\bTqexBatchColumn\s+[A-Za-z_]", path.read_text(encoding="utf-8"))
+        }
+        self.assertEqual(
+            producers,
+            {
+                "tqex_batch_c_api.cpp",
+                "tqex_composite_group_key_c_api.cpp",
+                "tqex_expression_c_api.cpp",
+                "tqex_fused_expression_c_api.cpp",
+                "tqex_group_key_c_api.cpp",
+                "tqex_grouped_aggregate_c_api.cpp",
+                "tqex_hash_join_c_api.cpp",
+                "tqex_sort_c_api.cpp",
+                "tqex_string_c_api.cpp",
+                "tqex_string_case_c_api.cpp",
+                "tqex_string_transform_c_api.cpp",
+            },
+        )
+        internal = (
+            native_sources / "tqex_batch_internal.hpp"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "int32_t semantics = TQEX_DICTIONARY_SEMANTICS_NONE", internal
+        )
+
+        hash_source = (native_sources / "tqex_hash_join_c_api.cpp").read_text(
+            encoding="utf-8"
+        )
+        identity_start = hash_source.index("TqexBatchColumn ProjectStringColumn")
+        identity_end = hash_source.index("CreateResidentBatch", identity_start)
+        self.assertGreaterEqual(
+            hash_source[identity_start:identity_end].count(
+                "TqexPropagateDictionaryDomain"
+            ),
+            2,
+        )
+        for filename in producers - {
+            "tqex_batch_c_api.cpp",
+            "tqex_hash_join_c_api.cpp",
+        }:
+            source = (native_sources / filename).read_text(encoding="utf-8")
+            self.assertNotIn("TqexPropagateDictionaryDomain", source)
+
+        code_assignment_files = {
+            path.name
+            for path in native_sources.glob("*.cpp")
+            if re.search(r"dictionary_codes\s*=", path.read_text(encoding="utf-8"))
+        }
+        self.assertEqual(
+            code_assignment_files,
+            {
+                "tqex_batch_c_api.cpp",
+                "tqex_string_c_api.cpp",
+            },
+        )
+
     def test_cpu_batch_metadata_and_resident_aggregate(self):
-        self.assertEqual(self.library.tqex_batch_c_api_version(), 5)
+        self.assertEqual(self.library.tqex_batch_c_api_version(), 6)
         batch = self.create_batch(4)
         aggregate = ctypes.c_void_p()
         filter_state = ctypes.c_void_p()
@@ -694,6 +983,42 @@ class ResidentBatchCApiTests(unittest.TestCase):
                 error.value.decode(),
             )
             self.assertEqual(self.library.tqex_batch_device_index(batch), 0)
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_dictionary_domain_attach_matches_cpu_contract(self):
+        batch = self.create_batch(4, device_index=0)
+        try:
+            slot = self.add_string_column(
+                batch, [b"beta", b"", None, b"alpha"]
+            )
+            codes = (ctypes.c_int32 * 4)(2, 0, 0, 1)
+            domain = DictionaryDomain(
+                0xCAFE,
+                3,
+                DICTIONARY_GLOBAL_EXACT_BINARY_LEX_V1,
+            )
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            self.assertEqual(
+                self.library.tqex_batch_attach_dictionary_domain(
+                    batch,
+                    slot,
+                    codes,
+                    4,
+                    ctypes.byref(domain),
+                    error,
+                    len(error),
+                ),
+                0,
+                error.value.decode(),
+            )
+            status, actual, message = self.query_dictionary_domain(batch, slot)
+            self.assertEqual(status, 0, message)
+            self.assertEqual(
+                (actual.id, actual.cardinality, actual.semantics),
+                (domain.id, domain.cardinality, domain.semantics),
+            )
         finally:
             self.library.tqex_batch_destroy(batch)
 

@@ -14,6 +14,12 @@ struct TqexBatchFilterGraphCache {
     std::string key;
 };
 
+struct TqexDictionaryDomain {
+    uint64_t id = 0;
+    int64_t cardinality = 0;
+    int32_t semantics = TQEX_DICTIONARY_SEMANTICS_NONE;
+};
+
 struct TqexBatchColumn {
     int32_t scalar_type = 0;
     at::Tensor values;
@@ -21,7 +27,21 @@ struct TqexBatchColumn {
     at::Tensor offsets;
     at::Tensor bytes;
     at::Tensor dictionary_codes;
+    TqexDictionaryDomain dictionary_domain;
 };
+
+void TqexAttachDictionaryDomain(TqexBatchColumn &column,
+                                at::Tensor dictionary_codes,
+                                TqexDictionaryDomain domain);
+void TqexAttachValidatedDictionaryDomain(TqexBatchColumn &column,
+                                         at::Tensor dictionary_codes,
+                                         TqexDictionaryDomain domain);
+void TqexPropagateDictionaryDomain(const TqexBatchColumn &source,
+                                   TqexBatchColumn &target,
+                                   at::Tensor projected_codes);
+void TqexClearDictionaryDomain(TqexBatchColumn &column);
+TqexDictionaryDomain TqexQueryDictionaryDomain(
+    const TqexBatchColumn &column);
 
 struct tqex_batch_state {
     tqex_batch_state(int64_t row_count_p, int32_t device_index_p, at::Device device_p)

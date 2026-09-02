@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_BATCH_C_API_VERSION 5u
+#define TQEX_BATCH_C_API_VERSION 6u
 #define TQEX_BATCH_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_batch_scalar_type {
@@ -24,6 +24,18 @@ typedef enum tqex_batch_scalar_type {
     TQEX_BATCH_SCALAR_BOOL = 5,
     TQEX_BATCH_SCALAR_STRING = 6,
 } tqex_batch_scalar_type;
+
+typedef enum tqex_dictionary_semantics {
+    TQEX_DICTIONARY_SEMANTICS_NONE = 0,
+    TQEX_DICTIONARY_SEMANTICS_BATCH_LOCAL_HINT = 1,
+    TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 = 2,
+} tqex_dictionary_semantics;
+
+typedef struct tqex_dictionary_domain {
+    uint64_t id;
+    int64_t cardinality;
+    int32_t semantics;
+} tqex_dictionary_domain;
 
 typedef struct tqex_batch_scalar_value {
     int32_t scalar_type;
@@ -64,6 +76,27 @@ TQEX_BATCH_C_API int32_t tqex_batch_add_string_column(
     tqex_batch_state *state, const int64_t *offsets, const uint8_t *bytes,
     int64_t byte_length, const uint8_t *validity, const int32_t *dictionary_codes,
     int32_t *slot, char *error, size_t error_capacity);
+
+// Attaches authoritative INT32 codes to an existing resident VARCHAR column.
+// The code buffer contains exactly one entry per batch row. Valid rows use
+// [0, cardinality); NULL rows use canonical zero. Legacy dictionary_codes
+// supplied by add_string_column remain semantics NONE until explicitly
+// attached here.
+TQEX_BATCH_C_API int32_t tqex_batch_attach_dictionary_domain(
+    tqex_batch_state *state, int32_t string_slot, const int32_t *codes,
+    int64_t code_count, const tqex_dictionary_domain *domain, char *error,
+    size_t error_capacity);
+
+TQEX_BATCH_C_API int32_t tqex_batch_query_dictionary_domain(
+    const tqex_batch_state *state, int32_t string_slot,
+    tqex_dictionary_domain *domain, char *error, size_t error_capacity);
+
+// Clears both authoritative provenance and resident codes. Identity
+// projections/gathers reattach through the internal propagation helper;
+// transforms and concatenations must call clear.
+TQEX_BATCH_C_API int32_t tqex_batch_clear_dictionary_domain(
+    tqex_batch_state *state, int32_t string_slot, char *error,
+    size_t error_capacity);
 
 TQEX_BATCH_C_API int64_t tqex_batch_row_count(const tqex_batch_state *state);
 TQEX_BATCH_C_API int32_t tqex_batch_column_count(const tqex_batch_state *state);

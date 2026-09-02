@@ -372,7 +372,9 @@ TqexBatchColumn ProjectStringColumn(const TqexBatchColumn &column, const at::Ten
         projected.bytes = EmptyByte(rows.device());
         projected.validity = at::empty({0}, at::TensorOptions().dtype(at::kBool).device(rows.device()));
         if (column.dictionary_codes.defined()) {
-            projected.dictionary_codes = at::empty({0}, column.dictionary_codes.options());
+            TqexPropagateDictionaryDomain(
+                column, projected,
+                at::empty({0}, column.dictionary_codes.options()));
         }
         return projected;
     }
@@ -384,7 +386,9 @@ TqexBatchColumn ProjectStringColumn(const TqexBatchColumn &column, const at::Ten
     projected.validity = column.validity.defined() ? column.validity.index_select(0, rows)
                                                    : at::ones({rows.numel()}, at::TensorOptions().dtype(at::kBool).device(rows.device()));
     if (column.dictionary_codes.defined()) {
-        projected.dictionary_codes = column.dictionary_codes.index_select(0, rows);
+        TqexPropagateDictionaryDomain(
+            column, projected,
+            column.dictionary_codes.index_select(0, rows));
     }
     return projected;
 }

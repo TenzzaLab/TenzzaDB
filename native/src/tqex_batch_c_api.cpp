@@ -89,6 +89,102 @@ std::string ExceptionMessage(const std::exception &exception) {
 
 } // namespace
 
+void TqexAttachDictionaryDomain(TqexBatchColumn &column,
+                                at::Tensor dictionary_codes,
+                                TqexDictionaryDomain domain) {
+    if (column.scalar_type != TQEX_BATCH_SCALAR_STRING ||
+        !column.validity.defined()) {
+        throw std::invalid_argument(
+            "dictionary domain requires a resident VARCHAR column");
+    }
+    if (!dictionary_codes.defined() ||
+        dictionary_codes.scalar_type() != at::kInt ||
+        dictionary_codes.device() != column.validity.device() ||
+        dictionary_codes.numel() != column.validity.numel()) {
+        throw std::invalid_argument(
+            "dictionary domain codes must be resident INT32 at row cardinality");
+    }
+    if (domain.semantics !=
+            TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
+        domain.id == 0 || domain.cardinality < 0 ||
+        domain.cardinality > std::numeric_limits<int32_t>::max()) {
+        throw std::invalid_argument(
+            "authoritative dictionary domain metadata is invalid");
+    }
+    auto validity = column.validity.to(at::kBool);
+    auto valid_out_of_range = validity.logical_and(
+        dictionary_codes.lt(0).logical_or(
+            dictionary_codes.ge(domain.cardinality)));
+    if (valid_out_of_range.any().item<bool>()) {
+        throw std::out_of_range(
+            "authoritative dictionary code is outside the domain range");
+    }
+    if (validity.logical_not()
+            .logical_and(dictionary_codes.ne(0))
+            .any()
+            .item<bool>()) {
+        throw std::invalid_argument(
+            "NULL dictionary code payload must be canonical zero");
+    }
+    TqexAttachValidatedDictionaryDomain(column, std::move(dictionary_codes),
+                                        domain);
+}
+
+void TqexAttachValidatedDictionaryDomain(TqexBatchColumn &column,
+                                         at::Tensor dictionary_codes,
+                                         TqexDictionaryDomain domain) {
+    if (column.scalar_type != TQEX_BATCH_SCALAR_STRING ||
+        !column.validity.defined() || !dictionary_codes.defined() ||
+        dictionary_codes.scalar_type() != at::kInt ||
+        dictionary_codes.device() != column.validity.device() ||
+        dictionary_codes.numel() != column.validity.numel() ||
+        domain.semantics !=
+            TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
+        domain.id == 0 || domain.cardinality < 0 ||
+        domain.cardinality > std::numeric_limits<int32_t>::max()) {
+        throw std::invalid_argument(
+            "validated authoritative dictionary attachment is invalid");
+    }
+    column.dictionary_codes = std::move(dictionary_codes);
+    column.dictionary_domain = domain;
+}
+
+void TqexPropagateDictionaryDomain(const TqexBatchColumn &source,
+                                   TqexBatchColumn &target,
+                                   at::Tensor projected_codes) {
+    if (!source.dictionary_codes.defined()) {
+        TqexClearDictionaryDomain(target);
+        return;
+    }
+    if (source.dictionary_domain.semantics ==
+        TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1) {
+        TqexAttachValidatedDictionaryDomain(
+            target, std::move(projected_codes), source.dictionary_domain);
+        return;
+    }
+    if (target.scalar_type != TQEX_BATCH_SCALAR_STRING ||
+        !projected_codes.defined() ||
+        projected_codes.scalar_type() != at::kInt ||
+        !target.validity.defined() ||
+        projected_codes.device() != target.validity.device() ||
+        projected_codes.numel() != target.validity.numel()) {
+        throw std::invalid_argument(
+            "batch-local dictionary propagation layout is invalid");
+    }
+    target.dictionary_codes = std::move(projected_codes);
+    target.dictionary_domain = {};
+}
+
+void TqexClearDictionaryDomain(TqexBatchColumn &column) {
+    column.dictionary_codes = at::Tensor();
+    column.dictionary_domain = {};
+}
+
+TqexDictionaryDomain TqexQueryDictionaryDomain(
+    const TqexBatchColumn &column) {
+    return column.dictionary_domain;
+}
+
 extern "C" uint32_t tqex_batch_c_api_version(void) {
     return TQEX_BATCH_C_API_VERSION;
 }
@@ -329,6 +425,10 @@ extern "C" int32_t tqex_batch_add_string_column(
         column.offsets = std::move(resident_offsets);
         column.bytes = std::move(resident_bytes);
         column.dictionary_codes = std::move(resident_codes);
+        if (column.dictionary_codes.defined()) {
+            column.dictionary_domain = TqexDictionaryDomain {
+                0, 0, TQEX_DICTIONARY_SEMANTICS_BATCH_LOCAL_HINT};
+        }
         if (state->columns.size() >= static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
             throw std::overflow_error("batch column count exceeds int32 range");
         }
@@ -340,6 +440,117 @@ extern "C" int32_t tqex_batch_add_string_column(
         return 1;
     } catch (...) {
         CopyError(error, error_capacity, "unknown native string batch error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_batch_attach_dictionary_domain(
+    tqex_batch_state *state, int32_t string_slot, const int32_t *codes,
+    int64_t code_count, const tqex_dictionary_domain *domain, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    try {
+        EnsureCpuThreadCap();
+        if (!state || !domain || string_slot < 0 ||
+            static_cast<size_t>(string_slot) >= state->columns.size()) {
+            throw std::invalid_argument(
+                "batch dictionary attach arguments are invalid");
+        }
+        if (code_count != state->row_count ||
+            (code_count > 0 && !codes)) {
+            throw std::invalid_argument(
+                "batch dictionary code count differs from row cardinality");
+        }
+        if (domain->semantics !=
+            TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1) {
+            throw std::invalid_argument(
+                "batch dictionary attach requires authoritative exact-lex semantics");
+        }
+        at::Tensor resident_codes;
+        if (code_count == 0) {
+            resident_codes = at::empty(
+                {0}, at::TensorOptions().dtype(at::kInt).device(state->device));
+        } else {
+            auto cpu_codes = at::from_blob(
+                const_cast<int32_t *>(codes), {code_count},
+                at::TensorOptions().dtype(at::kInt).device(at::kCPU));
+            resident_codes = state->device.is_cpu()
+                                 ? cpu_codes.clone()
+                                 : cpu_codes.to(state->device);
+        }
+        TqexAttachDictionaryDomain(
+            state->columns[static_cast<size_t>(string_slot)],
+            std::move(resident_codes),
+            TqexDictionaryDomain {domain->id, domain->cardinality,
+                                  domain->semantics});
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown batch dictionary attach error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_batch_query_dictionary_domain(
+    const tqex_batch_state *state, int32_t string_slot,
+    tqex_dictionary_domain *domain, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (domain) {
+        *domain = tqex_dictionary_domain {0, 0,
+                                          TQEX_DICTIONARY_SEMANTICS_NONE};
+    }
+    try {
+        if (!state || !domain || string_slot < 0 ||
+            static_cast<size_t>(string_slot) >= state->columns.size()) {
+            throw std::invalid_argument(
+                "batch dictionary query arguments are invalid");
+        }
+        const auto &column =
+            state->columns[static_cast<size_t>(string_slot)];
+        if (column.scalar_type != TQEX_BATCH_SCALAR_STRING) {
+            throw std::invalid_argument(
+                "batch dictionary query requires a VARCHAR column");
+        }
+        const auto value = TqexQueryDictionaryDomain(column);
+        *domain = tqex_dictionary_domain {value.id, value.cardinality,
+                                          value.semantics};
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown batch dictionary query error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_batch_clear_dictionary_domain(
+    tqex_batch_state *state, int32_t string_slot, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    try {
+        if (!state || string_slot < 0 ||
+            static_cast<size_t>(string_slot) >= state->columns.size()) {
+            throw std::invalid_argument(
+                "batch dictionary clear arguments are invalid");
+        }
+        auto &column = state->columns[static_cast<size_t>(string_slot)];
+        if (column.scalar_type != TQEX_BATCH_SCALAR_STRING) {
+            throw std::invalid_argument(
+                "batch dictionary clear requires a VARCHAR column");
+        }
+        TqexClearDictionaryDomain(column);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown batch dictionary clear error");
         return 1;
     }
 }
