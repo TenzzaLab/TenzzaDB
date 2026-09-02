@@ -2082,12 +2082,12 @@ class CompositeGroupKeyTest(unittest.TestCase):
     def test_later_chunk_budget_failure_poisons_partial_publication(self):
         state = self.create_bounded_state(
             [ScalarType.INT64],
-            max_groups=4500,
+            max_groups=66000,
             max_string_bytes=0,
             max_live_payload_bytes=128 * 1024 * 1024,
         )
-        batch = self.create_batch(5000)
-        slot = self.add_column(batch, ScalarType.INT64, range(5000))
+        batch = self.create_batch(70000)
+        slot = self.add_column(batch, ScalarType.INT64, range(70000))
         try:
             self.encode_failure(state, batch, [slot], "max_groups")
             self.assertEqual(
@@ -2198,7 +2198,10 @@ class CompositeGroupKeyTest(unittest.TestCase):
                 + (raw_string_bytes * 2) * 4
                 + candidate_rows * 32
             )
-            self.assertGreater(peak_after, peak_before)
+            # The tensorized full-byte fingerprint workspace can already be
+            # the high-water mark from the first call. The exact fallback is
+            # still preflighted, while peak accounting remains monotonic max.
+            self.assertGreaterEqual(peak_after, peak_before)
             self.assertGreaterEqual(peak_after, fallback_requested)
             self.assertGreaterEqual(
                 peak_after,
@@ -2264,6 +2267,36 @@ class CompositeGroupKeyTest(unittest.TestCase):
         self.assertIn("ExactLexEncode", encode_source)
         self.assertIn("duplicate_checked", encode_source)
         self.assertIn("ExactStringCandidateMatches", encode_source)
+        self.assertIn("FingerprintFirstExactMixedTupleEncode", encode_source)
+        self.assertIn("ExactLocalTupleMatches", encode_source)
+        local_string_match = encode_source[
+            encode_source.index("at::Tensor ExactLocalStringMatches") :
+            encode_source.index("at::Tensor ExactLocalTupleMatches")
+        ]
+        self.assertIn("at::repeat_interleave", local_string_match)
+        self.assertIn("scatter_add_", local_string_match)
+        self.assertNotIn("BuildRadixWords", local_string_match)
+        self.assertNotIn(".item<", local_string_match)
+        self.assertNotIn("for (", local_string_match)
+        string_fingerprint = encode_source[
+            encode_source.index("TupleFingerprints BuildStringFingerprints") :
+            encode_source.index("TupleFingerprints BuildTupleFingerprints")
+        ]
+        self.assertIn("at::bucketize", string_fingerprint)
+        self.assertIn("scatter_add_", string_fingerprint)
+        self.assertNotIn("BuildRadixWordsAtOffsets", string_fingerprint)
+        self.assertNotIn("for (", string_fingerprint)
+        encode_chunk = encode_source[
+            encode_source.index("void EncodeResidentTupleChunk") :
+            encode_source.index("at::Tensor EncodeResidentTuple")
+        ]
+        self.assertIn("FingerprintFirstExactMixedTupleEncode", encode_chunk)
+        self.assertNotIn(
+            "auto local_encoded = ExactMixedTupleEncode", encode_chunk
+        )
+        self.assertNotIn(
+            "BuildTupleFingerprints(state, local_categories)", encode_chunk
+        )
         self.assertIn("dense_strings", encode_source)
         self.assertIn("dense_capacity", encode_source)
         self.assertIn("dense_values.push_back(at::Tensor())", encode_source)

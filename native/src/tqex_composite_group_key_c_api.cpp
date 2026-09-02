@@ -414,43 +414,6 @@ at::Tensor BuildRadixWords(
     return words;
 }
 
-at::Tensor BuildRadixWordsAtOffsets(
-    const at::Tensor &starts, const at::Tensor &lengths,
-    const at::Tensor &bytes, const at::Tensor &bases) {
-    const auto row_count = starts.numel();
-    const auto device = starts.device();
-    const auto long_options =
-        at::TensorOptions().dtype(at::kLong).device(device);
-    if (row_count == 0) {
-        return at::empty({0}, long_options);
-    }
-    auto offsets = at::arange(kStringRadixBytes, long_options);
-    auto positions = starts.reshape({-1, 1}) + bases.reshape({-1, 1}) +
-                     offsets.reshape({1, -1});
-    auto valid = offsets.reshape({1, -1}) <
-                 (lengths - bases).clamp_min(0).reshape({-1, 1});
-    auto safe_bytes = bytes.numel() == 0
-                          ? at::zeros(
-                                {1}, at::TensorOptions()
-                                         .dtype(at::kByte)
-                                         .device(device))
-                          : bytes;
-    auto characters = safe_bytes
-                          .index_select(
-                              0, positions
-                                     .clamp(0, safe_bytes.numel() - 1)
-                                     .reshape({-1}))
-                          .reshape({row_count, kStringRadixBytes})
-                          .to(at::kLong);
-    auto words = at::zeros({row_count}, long_options);
-    for (int64_t index = 0; index < kStringRadixBytes; ++index) {
-        auto digit = (characters.select(1, index) + 1) *
-                     valid.select(1, index).to(at::kLong);
-        words = words * kStringRadix + digit;
-    }
-    return words;
-}
-
 struct LexEncodeResult {
     at::Tensor codes;
     at::Tensor representatives;
@@ -793,19 +756,36 @@ TupleFingerprints BuildStringFingerprints(
     if (row_count == 0) {
         return {at::empty({0}, long_options), at::empty({0}, long_options)};
     }
+    // The TCR bytes are already compact and row ordered. Map every byte to its
+    // owner once, derive its within-string position once, then scatter two
+    // independent position-sensitive mixes. This replaces nine sampled
+    // seven-byte gathers (and their host loop) while retaining exact byte
+    // validation wherever the fingerprints meet. Integer overflow is the
+    // intended modulo-2^64 fingerprint arithmetic, never tuple identity.
+    auto byte_positions = at::arange(strings.bytes.numel(), long_options);
+    auto byte_owners = at::bucketize(
+        byte_positions,
+        strings.offsets.narrow(0, 1, row_count), false, true);
+    auto byte_ordinals =
+        byte_positions - starts.index_select(0, byte_owners) + 1;
+    auto byte_symbols = strings.bytes.to(at::kLong) + 1;
+
+    auto primary_terms =
+        (byte_ordinals * 6364136223846793005LL)
+            .bitwise_xor(byte_symbols * 1442695040888963407LL);
+    primary_terms = primary_terms.bitwise_xor(
+        primary_terms.bitwise_right_shift(29));
     auto primary = lengths * kFingerprintBase1;
+    primary.scatter_add_(0, byte_owners, primary_terms);
+
+    auto secondary_terms =
+        (byte_ordinals * byte_ordinals * 2862933555777941757LL)
+            .bitwise_xor(byte_symbols * 3202034522624059733LL +
+                         byte_ordinals * kFingerprintBase2);
+    secondary_terms = secondary_terms.bitwise_xor(
+        secondary_terms.bitwise_right_shift(31));
     auto secondary = lengths * kFingerprintBase2;
-    auto last_bases = (lengths - kStringRadixBytes).clamp_min(0);
-    constexpr int64_t kFingerprintSamples = 9;
-    for (int64_t sample = 0; sample < kFingerprintSamples; ++sample) {
-        auto bases = at::floor_divide(
-            last_bases * sample, kFingerprintSamples - 1);
-        auto word = BuildRadixWordsAtOffsets(
-            starts, lengths, strings.bytes, bases);
-        primary = primary * kFingerprintBase1 + word;
-        secondary = secondary * kFingerprintBase2 +
-                    word * (sample + 1);
-    }
+    secondary.scatter_add_(0, byte_owners, secondary_terms);
     return {primary.contiguous(), secondary.contiguous()};
 }
 
@@ -909,6 +889,151 @@ at::Tensor StableArgsort(const at::Tensor &values, const at::Tensor &order) {
     }
     return order.index_select(
         0, at::argsort(values.index_select(0, order), true, -1, false));
+}
+
+at::Tensor ExactLocalStringMatches(
+    const ResidentStringBuffer &strings, const at::Tensor &row_ids,
+    const at::Tensor &representative_ids) {
+    if (row_ids.numel() != representative_ids.numel()) {
+        throw std::invalid_argument(
+            "local string comparison row columns have different lengths");
+    }
+    const auto pair_count = row_ids.numel();
+    const auto device = row_ids.device();
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(device);
+    auto starts = strings.offsets.narrow(0, 0, strings.RowCount());
+    auto lengths = strings.offsets.narrow(0, 1, strings.RowCount()) -
+                   starts;
+    auto row_lengths = lengths.index_select(0, row_ids);
+    auto representative_lengths =
+        lengths.index_select(0, representative_ids);
+    auto same_length = row_lengths.eq(representative_lengths);
+
+    // Expand only equal-length pairs to their compact TCR byte positions.
+    // Every selected source row contributes at most its own payload once, so
+    // the surrounding bounded-morsel byte budget also bounds this workspace.
+    // This is one device-side ragged compare, rather than a host-controlled
+    // seven-byte loop with a synchronization on the maximum string length.
+    auto compared_lengths = at::where(
+        same_length, row_lengths, at::zeros_like(row_lengths));
+    auto pair_ids = at::arange(pair_count, long_options);
+    auto byte_pair_ids = at::repeat_interleave(pair_ids, compared_lengths);
+    auto byte_prefix = at::cumsum(compared_lengths, 0) - compared_lengths;
+    auto byte_offsets =
+        at::arange(byte_pair_ids.numel(), long_options) -
+        at::repeat_interleave(byte_prefix, compared_lengths);
+    auto row_byte_positions =
+        starts.index_select(0, row_ids.index_select(0, byte_pair_ids)) +
+        byte_offsets;
+    auto representative_byte_positions =
+        starts.index_select(
+            0, representative_ids.index_select(0, byte_pair_ids)) +
+        byte_offsets;
+    auto byte_mismatches =
+        strings.bytes.index_select(0, row_byte_positions)
+            .ne(strings.bytes.index_select(
+                0, representative_byte_positions));
+    auto mismatch_counts = at::zeros({pair_count}, long_options);
+    mismatch_counts.scatter_add_(
+        0, byte_pair_ids, byte_mismatches.to(at::kLong));
+    return same_length & mismatch_counts.eq(0);
+}
+
+at::Tensor ExactLocalTupleMatches(
+    const tqex_composite_group_key_state *state,
+    const ResidentMixedTuple &tuple, const at::Tensor &row_ids,
+    const at::Tensor &representative_ids) {
+    if (row_ids.numel() != representative_ids.numel()) {
+        throw std::invalid_argument(
+            "local tuple comparison row columns have different lengths");
+    }
+    auto matches = at::ones(
+        {row_ids.numel()},
+        at::TensorOptions().dtype(at::kBool).device(state->device));
+    for (size_t component = 0; component < state->scalar_types.size();
+         ++component) {
+        matches &= tuple.validity[component]
+                       .index_select(0, row_ids)
+                       .eq(tuple.validity[component].index_select(
+                           0, representative_ids));
+        if (IsStringScalarType(state->scalar_types[component])) {
+            matches &= ExactLocalStringMatches(
+                tuple.strings[component], row_ids, representative_ids);
+        } else {
+            matches &= tuple.values[component]
+                           .index_select(0, row_ids)
+                           .eq(tuple.values[component].index_select(
+                               0, representative_ids));
+        }
+    }
+    return matches;
+}
+
+struct FingerprintFirstEncodeResult {
+    TupleEncodeResult encoded;
+    TupleFingerprints row_fingerprints;
+};
+
+// Fuse local tuple discovery with the fingerprint metadata required by the
+// persistent lookup. This follows the old TQEX Group_By contract: stable
+// grouping tokens are only an acceleration structure, exact component/byte
+// equality remains tuple identity, and the later discovery-order pass assigns
+// dense ids from the first source row. A real dual-fingerprint collision is
+// exceptional and falls back to the original exact TCR/radix tuple encoder.
+FingerprintFirstEncodeResult FingerprintFirstExactMixedTupleEncode(
+    const tqex_composite_group_key_state *state,
+    const ResidentMixedTuple &tuple) {
+    const auto row_count = tuple.RowCount();
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(state->device);
+    auto fingerprints = BuildTupleFingerprints(state, tuple);
+    if (row_count == 0) {
+        return {{at::empty({0}, long_options),
+                 at::empty({0}, long_options)},
+                std::move(fingerprints)};
+    }
+
+    auto order = at::arange(row_count, long_options);
+    order = StableArgsort(fingerprints.secondary, order);
+    order = StableArgsort(fingerprints.primary, order);
+    auto ordered_primary = fingerprints.primary.index_select(0, order);
+    auto ordered_secondary = fingerprints.secondary.index_select(0, order);
+    auto boundary = at::ones(
+        {row_count},
+        at::TensorOptions().dtype(at::kBool).device(state->device));
+    if (row_count > 1) {
+        boundary.narrow(0, 1, row_count - 1)
+            .copy_(ordered_primary.narrow(0, 1, row_count - 1)
+                       .ne(ordered_primary.narrow(0, 0, row_count - 1)) |
+                   ordered_secondary.narrow(0, 1, row_count - 1)
+                       .ne(ordered_secondary.narrow(0, 0,
+                                                    row_count - 1)));
+    }
+    auto ordered_codes = at::cumsum(boundary.to(at::kLong), 0) - 1;
+    auto codes = at::empty({row_count}, long_options);
+    codes.index_copy_(0, order, ordered_codes);
+    auto representative_positions = SelectRows(boundary);
+    auto representatives = order.index_select(0, representative_positions);
+
+    // Only adjacent rows inside a dual-fingerprint run need exact validation:
+    // equality is transitive, so all adjacent matches prove the whole run is
+    // one exact tuple. SelectRows keeps the all-unique normal path empty and
+    // therefore avoids expanding any string bytes.
+    auto duplicate_positions = SelectRows(~boundary);
+    if (duplicate_positions.numel() == 0) {
+        return {{std::move(codes), std::move(representatives)},
+                std::move(fingerprints)};
+    }
+    auto exact = ExactLocalTupleMatches(
+        state, tuple, order.index_select(0, duplicate_positions),
+        order.index_select(0, duplicate_positions - 1));
+    if ((~exact).any().item<bool>()) {
+        return {ExactMixedTupleEncode(state, tuple),
+                std::move(fingerprints)};
+    }
+    return {{std::move(codes), std::move(representatives)},
+            std::move(fingerprints)};
 }
 
 CompositeLookupRun MakeLookupRun(at::Tensor primary, at::Tensor secondary,
@@ -1082,7 +1207,8 @@ void ApplyExactCandidatePairs(
 
 int64_t ChunkWorkspacePayloadBytes(
     const tqex_composite_group_key_state *state, int64_t row_count,
-    const std::vector<int64_t> &string_bytes);
+    const std::vector<int64_t> &string_bytes,
+    bool includes_fingerprint_workspace);
 void EnforceLivePayloadBudget(
     const tqex_composite_group_key_state *state, int64_t projected_peak);
 
@@ -1117,7 +1243,7 @@ void ExactLookupRunFallback(
             CheckedAdd(
                 run.row_count, unresolved.numel(),
                 "composite exact-fallback rows exceed signed 64-bit range"),
-            fallback_string_bytes),
+            fallback_string_bytes, false),
         "composite exact-fallback live payload exceeds signed 64-bit range");
     EnforceLivePayloadBudget(state, fallback_peak);
     *peak_live_payload_bytes =
@@ -1492,7 +1618,8 @@ int64_t LookupCallOwnedPayloadBytes(int64_t row_count) {
 
 int64_t ChunkWorkspacePayloadBytes(
     const tqex_composite_group_key_state *state, int64_t row_count,
-    const std::vector<int64_t> &string_bytes) {
+    const std::vector<int64_t> &string_bytes,
+    bool includes_fingerprint_workspace) {
     if (row_count == 0) {
         return 0;
     }
@@ -1519,10 +1646,19 @@ int64_t ChunkWorkspacePayloadBytes(
             row_count, 224,
             "composite VARCHAR radix workspace exceeds signed 64-bit range"),
         "composite workspace payload exceeds signed 64-bit range");
+    // The exact radix fallback retains only compact byte payload plus a small
+    // gather margin. The normal fingerprint path can additionally retain
+    // position, owner, ordinal, symbol, and one mixed INT64 term. A local
+    // dual-fingerprint collision can instead retain ragged pair ownership,
+    // offsets, positions, and gathered bytes. Eighty bytes per source byte
+    // conservatively covers the larger
+    // tensorized peak without relying on allocator reuse.
+    const auto string_workspace_multiplier =
+        includes_fingerprint_workspace ? 80 : 4;
     workspace = CheckedAdd(
         workspace,
         CheckedMultiply(
-            SumStringBytes(string_bytes), 4,
+            SumStringBytes(string_bytes), string_workspace_multiplier,
             "composite string workspace exceeds signed 64-bit range"),
         "composite workspace payload exceeds signed 64-bit range");
     // Normal lookup expands no more than kMaxCandidatePairs resident candidate
@@ -1732,7 +1868,8 @@ CompositeEncodeChunkPlan PlanEncodeChunk(
         auto string_bytes = SelectedStringBytesByComponent(
             state, batch, key_slots, rows);
         const auto workspace =
-            ChunkWorkspacePayloadBytes(state, candidate_count, string_bytes);
+            ChunkWorkspacePayloadBytes(
+                state, candidate_count, string_bytes, true);
         auto peak = CheckedAdd(
             state->current_live_payload_bytes, call_owned_payload_bytes,
             "composite chunk live payload exceeds signed 64-bit range");
@@ -1779,10 +1916,15 @@ void EncodeResidentTupleChunk(
     const auto &selected_rows = chunk.selected_rows;
     auto local = LoadSelectedMixedTuple(
         state, batch, key_slots, selected_rows);
-    auto local_encoded = ExactMixedTupleEncode(state, local);
+    auto local_result = FingerprintFirstExactMixedTupleEncode(state, local);
+    auto &local_encoded = local_result.encoded;
     auto local_categories = GatherMixedTuple(
         state, local, local_encoded.representatives);
-    auto fingerprints = BuildTupleFingerprints(state, local_categories);
+    TupleFingerprints fingerprints {
+        local_result.row_fingerprints.primary.index_select(
+            0, local_encoded.representatives),
+        local_result.row_fingerprints.secondary.index_select(
+            0, local_encoded.representatives)};
     auto dense_ids_by_local_category =
         LookupExistingDenseIds(
             state, local_categories, fingerprints,
@@ -1832,7 +1974,7 @@ void EncodeResidentTupleChunk(
         mutation_peak = CheckedAdd(
             mutation_peak,
             ChunkWorkspacePayloadBytes(
-                state, selected_rows.numel(), chunk.string_bytes),
+                state, selected_rows.numel(), chunk.string_bytes, true),
             "composite mutation live payload exceeds signed 64-bit range");
         mutation_peak = CheckedAdd(
             mutation_peak,
@@ -2166,12 +2308,12 @@ extern "C" int32_t tqex_composite_group_key_state_lookup_batch(
             state->current_live_payload_bytes, call_owned_payload_bytes,
             "composite lookup live payload exceeds signed 64-bit range");
         if (lookup_rows.numel() > 0) {
-            std::vector<int64_t> string_bytes(
-                state->scalar_types.size(), 0);
+            auto string_bytes = SelectedStringBytesByComponent(
+                state, batch, key_slots, lookup_rows);
             call_peak = CheckedAdd(
                 call_peak,
                 ChunkWorkspacePayloadBytes(
-                    state, lookup_rows.numel(), string_bytes),
+                    state, lookup_rows.numel(), string_bytes, true),
                 "composite lookup workspace exceeds signed 64-bit range");
         }
         EnforceLivePayloadBudget(state, call_peak);
