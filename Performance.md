@@ -95,9 +95,9 @@ resident misses or mismatched legacy results kept explicit.
 | Q22 | 125.024 ms | 134.554 ms | 5.278 ms | 33.572 ms | 0.269x / 0.042x | 0.251x / 0.038x | PASS; childless; 0 fallback | Below 2x gate |
 | Q23 | 299.178 ms | 279.216 ms | 6.022 ms | 44.942 ms | 0.150x / 0.020x | 0.161x / 0.024x | PASS; childless; 0 fallback | Below 2x gate |
 | Q24 | 98.476 ms | 111.322 ms | 13.684 ms | 51.416 ms‡ | — / 0.139x | — / 0.129x | PASS; childless; 0 fallback | Bounded numeric Top-N; master mismatch; below gate |
-| Q25 | 14.802 ms | 14.378 ms | 2.294 ms | 1.593 ms | 0.108x / 0.155x | 0.114x / 0.188x | PASS; childless; 0 fallback | Bounded numeric Top-N; below gate |
-| Q26 | 24.537 ms | 21.679 ms | 1.425 ms | 1.459 ms | 0.059x / 0.058x | 0.103x / 0.054x | PASS; childless; 0 fallback | Below 2x gate |
-| Q27 | 79.941 ms | 82.218 ms | 1.331 ms | 2.116 ms | 0.026x / 0.017x | 0.024x / 0.015x | PASS; childless; 0 fallback | Below 2x gate |
+| Q25 | 12.039 ms | 11.769 ms | 2.289 ms | 1.632 ms | 0.136x / 0.190x | 0.139x / 0.181x | PASS; childless; 0 fallback | Dictionary payload Top-N; below gate |
+| Q26 | 7.189 ms | 6.441 ms | 1.173 ms | 1.505 ms | 0.209x / 0.163x | 0.244x / 0.176x | PASS; childless; 0 fallback | Dictionary key/payload Top-N; below gate |
+| Q27 | 13.465 ms | 12.836 ms | 1.286 ms | 2.078 ms | 0.154x / 0.096x | 0.146x / 0.098x | PASS; childless; 0 fallback | Numeric + dictionary-key Top-N; below gate |
 | Q28 | 93.986 ms | 102.254 ms | 8.008 ms | 10.121 ms | 0.108x / 0.085x | 0.090x / 0.080x | PASS; childless; 0 fallback | Below 2x gate |
 | Q29 | 350.323 ms | 351.062 ms | 87.065 ms | 270.003 ms | 0.771x / 0.249x | 0.762x / 0.283x | PASS; childless; 0 fallback | Below 2x gate |
 | Q30 | 5.680 ms | 5.360 ms | 3.734 ms | 12.313 ms | 2.168x / 0.657x | 2.368x / 0.733x | PASS; childless; 0 fallback | Below 2x gate |
@@ -154,6 +154,7 @@ pass.
 | Native micro | Q28/Q29-like dictionary transforms, 1M rows | Category length / referer-domain LUT | 0.178 / 0.111 ms CUDA | — | 10.808 / 19.293 ms raw CUDA | 60.7x / 173.0x | Exact; backend/physical admission deferred |
 | Native micro | Q31-like fused grouped Top-N, 1M rows | Fixed-shape eager / CUDA Graph replay | 0.234 / 0.201 ms CUDA | — | — | 1.160x graph vs fused eager | Exact; backend wired, physical admission deferred |
 | ClickBench 1M | Q24/Q25 | Bounded numeric Top-N physical path | 98.476 / 14.802 ms | — | prior 111.750 / 15.775 ms | 1.135x / 1.066x GPU | Exact; childless; 0 fallback; gates `NOT_MET` |
+| ClickBench 1M | Q25-Q27 | Persistent per-slot dictionary Top-N | 12.039 / 7.189 / 13.465 ms | 11.769 / 6.441 / 12.836 ms | prior 14.802 / 24.537 / 79.941 ms GPU | 1.23x / 3.41x / 5.94x GPU; 1.22x / 3.37x / 6.41x hybrid | Exact; childless; 0 fallback; gates `NOT_MET` |
 | ClickBench 1M | Q31/Q32 | Warm dictionary code-only 2M morsel | 21.997 / 21.736 ms | 19.383 / 21.621 ms | prior warm path 219.329 / 196.722 ms GPU | 9.971x / 9.050x GPU; 10.684x / 9.498x hybrid | Exact; childless; 0 fallback; gates `NOT_MET` |
 | ClickBench 1M | Q31/Q32 | Snapshot-safe grouped resident replay | 6.257 / 9.749 ms | 6.571 / 6.850 ms | prior code-only path 21.997 / 21.736 ms GPU | 3.516x / 2.229x GPU; 2.950x / 3.157x hybrid | Exact; childless; 0 fallback; gates `NOT_MET` |
 | ClickBench 1M | Q34 | Dictionary COUNT one-shot + resident ROWID replay | 2.903 ms | 2.741 ms | 14.242 / 1.633 ms GPU DuckDB/master | 115.6x / 122.6x vs prior native GPU/hybrid; 4.906x / 5.877x vs DuckDB | Exact; childless; 0 fallback; DuckDB gate `MET`, master gate `NOT_MET` |
