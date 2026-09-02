@@ -75,6 +75,25 @@ class TransformState(ctypes.Structure):
     pass
 
 
+class TransformDictionaryResult(ctypes.Structure):
+    pass
+
+
+class TransformDictionaryInfo(ctypes.Structure):
+    _fields_ = [
+        ("source_domain_id", ctypes.c_uint64),
+        ("derived_domain_id", ctypes.c_uint64),
+        ("source_cardinality", ctypes.c_int64),
+        ("derived_cardinality", ctypes.c_int64),
+        ("derived_string_bytes", ctypes.c_int64),
+        ("resident_payload_bytes", ctypes.c_int64),
+        ("source_semantics", ctypes.c_int32),
+        ("derived_semantics", ctypes.c_int32),
+        ("transform_kind", ctypes.c_int32),
+        ("lineage_version", ctypes.c_uint32),
+    ]
+
+
 class DictionaryState(ctypes.Structure):
     pass
 
@@ -235,6 +254,63 @@ class StringTransformCApiTests(unittest.TestCase):
         lib.tqex_string_transform_state_evaluate_dictionary_batch.restype = (
             ctypes.c_int32
         )
+        lib.tqex_string_transform_state_prepare_dictionary_result.argtypes = [
+            ctypes.POINTER(TransformState),
+            ctypes.POINTER(DictionaryState),
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.POINTER(TransformDictionaryResult)),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.tqex_string_transform_state_prepare_dictionary_result.restype = (
+            ctypes.c_int32
+        )
+        lib.tqex_string_transform_dictionary_result_apply_codes_batch.argtypes = [
+            ctypes.POINTER(TransformDictionaryResult),
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.tqex_string_transform_dictionary_result_apply_codes_batch.restype = (
+            ctypes.c_int32
+        )
+        lib.tqex_string_transform_dictionary_result_apply_source_lengths_batch.argtypes = [
+            ctypes.POINTER(TransformDictionaryResult),
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.tqex_string_transform_dictionary_result_apply_source_lengths_batch.restype = (
+            ctypes.c_int32
+        )
+        lib.tqex_string_transform_dictionary_result_info.argtypes = [
+            ctypes.POINTER(TransformDictionaryResult),
+            ctypes.POINTER(TransformDictionaryInfo),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.tqex_string_transform_dictionary_result_info.restype = ctypes.c_int32
+        lib.tqex_string_transform_dictionary_result_copy_categories.argtypes = [
+            ctypes.POINTER(TransformDictionaryResult),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.tqex_string_transform_dictionary_result_copy_categories.restype = (
+            ctypes.c_int32
+        )
+        lib.tqex_string_transform_dictionary_result_destroy.argtypes = [
+            ctypes.POINTER(TransformDictionaryResult)
+        ]
         lib.tqex_string_transform_state_destroy.argtypes = [
             ctypes.POINTER(TransformState)
         ]
@@ -734,6 +810,107 @@ class StringTransformCApiTests(unittest.TestCase):
         self.assertEqual(metadata.scalar_type, BatchScalarType.INT64)
         return list(values), list(validity)
 
+    def _gather_int32(self, batch, output_slot, row_count):
+        metadata = BatchColumnExport()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.base.tqex_batch_export_column_metadata(
+            batch,
+            output_slot,
+            1,
+            None,
+            0,
+            ctypes.byref(metadata),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error(error))
+        values = (ctypes.c_int32 * row_count)()
+        validity = (ctypes.c_uint8 * row_count)()
+        status = self.base.tqex_batch_gather_column(
+            batch,
+            output_slot,
+            1,
+            None,
+            0,
+            ctypes.cast(values, ctypes.c_void_p),
+            ctypes.sizeof(values),
+            validity,
+            ctypes.sizeof(validity),
+            None,
+            0,
+            None,
+            0,
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error(error))
+        self.assertEqual(metadata.scalar_type, BatchScalarType.INT32)
+        return list(values), list(validity)
+
+    def _prepare_dictionary_result(
+        self, transform, dictionary, batch, source_slot, budget=1 << 30
+    ):
+        result = ctypes.POINTER(TransformDictionaryResult)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.transform.tqex_string_transform_state_prepare_dictionary_result(
+            transform,
+            dictionary,
+            batch,
+            source_slot,
+            budget,
+            ctypes.byref(result),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error(error))
+        self.assertTrue(bool(result))
+        return result
+
+    def _apply_dictionary_result(self, function, result, batch, source_slot):
+        output_slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = function(
+            result,
+            batch,
+            source_slot,
+            ctypes.byref(output_slot),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error(error))
+        return output_slot.value
+
+    def _dictionary_result_info(self, result):
+        info = TransformDictionaryInfo()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.transform.tqex_string_transform_dictionary_result_info(
+            result, ctypes.byref(info), error, len(error)
+        )
+        self.assertEqual(status, 0, self._error(error))
+        return info
+
+    def _dictionary_result_categories(self, result):
+        info = self._dictionary_result_info(result)
+        offsets = (ctypes.c_int64 * (info.derived_cardinality + 1))()
+        byte_capacity = max(info.derived_string_bytes, 1)
+        payload = (ctypes.c_uint8 * byte_capacity)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.transform.tqex_string_transform_dictionary_result_copy_categories(
+            result,
+            offsets,
+            len(offsets),
+            payload,
+            byte_capacity,
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error(error))
+        raw = bytes(payload[: offsets[-1]])
+        return [
+            raw[offsets[index] : offsets[index + 1]]
+            for index in range(info.derived_cardinality)
+        ]
+
     def _truncate_columns(self, batch, raw_column_count):
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         status = self.base.tqex_batch_truncate_columns(
@@ -893,7 +1070,7 @@ class StringTransformCApiTests(unittest.TestCase):
             self.base.tqex_batch_destroy(batch)
 
     def test_version_backend_and_spec_are_strict(self):
-        self.assertEqual(self.transform.tqex_string_transform_c_api_version(), 3)
+        self.assertEqual(self.transform.tqex_string_transform_c_api_version(), 4)
         self.assertEqual(ctypes.sizeof(TransformSpec), 40)
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         self.assertEqual(
@@ -1111,6 +1288,140 @@ class StringTransformCApiTests(unittest.TestCase):
                 self.base.tqex_batch_destroy(query)
             self.base.tqex_batch_destroy(build)
 
+    @unittest.skipUnless(
+        os.environ.get("TQEX_RUN_STRING_TRANSFORM_DICTIONARY_AB") == "1",
+        "set TQEX_RUN_STRING_TRANSFORM_DICTIONARY_AB=1 for the focused A/B",
+    )
+    def test_referer_dictionary_result_million_row_microbenchmark(self):
+        device_index = int(
+            os.environ.get("TQEX_STRING_TRANSFORM_DICTIONARY_AB_DEVICE", "-1")
+        )
+        row_count = int(
+            os.environ.get(
+                "TQEX_STRING_TRANSFORM_DICTIONARY_AB_ROWS", str(1 << 20)
+            )
+        )
+        category_count = 128
+        categories = [
+            f"http://www.host-{index:03d}.example/path/to/page".encode()
+            for index in range(category_count)
+        ]
+        build, build_slot, _ = self._create_batch(
+            categories, [1] * category_count, device_index
+        )
+        dictionary = domain_transform = length_transform = prepared = query = None
+        try:
+            build_row_slot = self._add_row_ids(
+                build, category_count, device_index
+            )
+            dictionary = self._create_dictionary(
+                build,
+                build_row_slot,
+                build_slot,
+                categories,
+                device_index,
+            )
+            domain = DictionaryDomain()
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.base.tqex_string_dictionary_state_domain_info(
+                dictionary, ctypes.byref(domain), error, len(error)
+            )
+            self.assertEqual(status, 0, self._error(error))
+
+            values = [categories[index % category_count] for index in range(row_count)]
+            query, string_slot, _ = self._create_batch(
+                values, [1] * row_count, device_index
+            )
+            codes = (ctypes.c_int32 * row_count)(
+                *(index % category_count for index in range(row_count))
+            )
+            status = self.base.tqex_batch_attach_dictionary_domain(
+                query,
+                string_slot,
+                codes,
+                row_count,
+                ctypes.byref(domain),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 0, self._error(error))
+            domain_transform = self._create_transform(
+                TransformKind.CLICKBENCH_REFERER_DOMAIN, device_index
+            )
+            length_transform = self._create_transform(
+                TransformKind.UTF8_CODEPOINT_LENGTH, device_index
+            )
+            prepared = self._prepare_dictionary_result(
+                domain_transform,
+                dictionary,
+                query,
+                string_slot,
+                64 << 20,
+            )
+
+            def synchronize():
+                if device_index >= 0:
+                    torch.cuda.synchronize(device_index)
+
+            def raw_evaluator():
+                self._evaluate(domain_transform, query, string_slot)
+                self._evaluate(length_transform, query, string_slot)
+
+            def category_evaluator():
+                self._apply_dictionary_result(
+                    self.transform.tqex_string_transform_dictionary_result_apply_codes_batch,
+                    prepared,
+                    query,
+                    string_slot,
+                )
+                self._apply_dictionary_result(
+                    self.transform.tqex_string_transform_dictionary_result_apply_source_lengths_batch,
+                    prepared,
+                    query,
+                    string_slot,
+                )
+
+            def timed(evaluator):
+                samples = []
+                for _ in range(5):
+                    self._truncate_columns(query, 1)
+                    synchronize()
+                    started = time.perf_counter()
+                    evaluator()
+                    synchronize()
+                    samples.append((time.perf_counter() - started) * 1000.0)
+                return statistics.median(samples)
+
+            category_evaluator()
+            self._truncate_columns(query, 1)
+            raw_ms = timed(raw_evaluator)
+            category_ms = timed(category_evaluator)
+            self.assertLess(category_ms, raw_ms)
+            print(
+                "referer-domain-category-result "
+                f"device={device_index} rows={row_count} categories={category_count} "
+                f"raw_ms={raw_ms:.3f} category_ms={category_ms:.3f} "
+                f"speedup={raw_ms / category_ms:.3f}x"
+            )
+        finally:
+            if prepared:
+                self.transform.tqex_string_transform_dictionary_result_destroy(
+                    prepared
+                )
+            if length_transform:
+                self.transform.tqex_string_transform_state_destroy(
+                    length_transform
+                )
+            if domain_transform:
+                self.transform.tqex_string_transform_state_destroy(
+                    domain_transform
+                )
+            if dictionary:
+                self.base.tqex_string_dictionary_state_destroy(dictionary)
+            if query:
+                self.base.tqex_batch_destroy(query)
+            self.base.tqex_batch_destroy(build)
+
     def test_utf8_substring_uses_one_based_strict_codepoint_semantics(self):
         values = [
             b"",
@@ -1316,6 +1627,226 @@ class StringTransformCApiTests(unittest.TestCase):
         )
         self.assertEqual(result["categories"], expected)
 
+    def _run_referer_dictionary_result_case(self, device_index):
+        values = [
+            b"http://www.alpha.example/x",
+            b"http://alpha.example/y",
+            "https://www.é.example/path",
+            b"http://nul\x00host/x",
+            b"http://\xffhost/x",
+            b"http://www./x",
+            b"not-a-url",
+            b"",
+            b"http://line\nhost/x",
+            b"ignored-null",
+        ]
+        values = [_raw(value) for value in values]
+        validity = [1] * (len(values) - 1) + [0]
+        selection = [1] * len(values)
+        batch, string_slot, _ = self._create_batch(
+            values, validity, device_index
+        )
+        dictionary = transform = prepared = reused = None
+        try:
+            row_slot = self._add_row_ids(batch, len(values), device_index)
+            dictionary = self._create_dictionary(
+                batch, row_slot, string_slot, values, device_index
+            )
+            self._attach_dictionary(
+                dictionary, batch, row_slot, string_slot
+            )
+            self._apply_selection(batch, selection, device_index)
+            selection_before = self._selection(batch, len(values))
+            transform = self._create_transform(
+                TransformKind.CLICKBENCH_REFERER_DOMAIN, device_index
+            )
+
+            prepared = self._prepare_dictionary_result(
+                transform, dictionary, batch, string_slot
+            )
+            reused = self._prepare_dictionary_result(
+                transform, dictionary, batch, string_slot
+            )
+            first_info = self._dictionary_result_info(prepared)
+            reused_info = self._dictionary_result_info(reused)
+            self.assertEqual(
+                first_info.derived_domain_id,
+                reused_info.derived_domain_id,
+            )
+            self.assertEqual(first_info.lineage_version, 1)
+            self.assertEqual(
+                first_info.transform_kind,
+                TransformKind.CLICKBENCH_REFERER_DOMAIN,
+            )
+            self.assertEqual(first_info.source_semantics, 2)
+            self.assertEqual(first_info.derived_semantics, 2)
+            self.assertGreater(first_info.resident_payload_bytes, 0)
+
+            codes_slot = self._apply_dictionary_result(
+                self.transform.tqex_string_transform_dictionary_result_apply_codes_batch,
+                prepared,
+                batch,
+                string_slot,
+            )
+            lengths_slot = self._apply_dictionary_result(
+                self.transform.tqex_string_transform_dictionary_result_apply_source_lengths_batch,
+                prepared,
+                batch,
+                string_slot,
+            )
+            codes, code_validity = self._gather_int32(
+                batch, codes_slot, len(values)
+            )
+            lengths, length_validity = self._gather_int64(
+                batch, lengths_slot, len(values)
+            )
+            categories = self._dictionary_result_categories(prepared)
+            expected_categories = sorted(
+                {
+                    _referer_domain_oracle(value)
+                    for value, valid in zip(values, validity)
+                    if valid
+                }
+            )
+            self.assertEqual(categories, expected_categories)
+            self.assertEqual(
+                first_info.derived_cardinality, len(expected_categories)
+            )
+            actual_values = [
+                categories[code] if valid else None
+                for code, valid in zip(codes, code_validity)
+            ]
+            expected_values = [
+                _referer_domain_oracle(value) if valid else None
+                for value, valid in zip(values, validity)
+            ]
+            self.assertEqual(actual_values, expected_values)
+            self.assertEqual(
+                lengths,
+                [
+                    _old_tqex_character_length(value) if valid else 0
+                    for value, valid in zip(values, validity)
+                ],
+            )
+            self.assertEqual(code_validity, validity)
+            self.assertEqual(length_validity, validity)
+            self.assertEqual(
+                self._selection(batch, len(values)), selection_before
+            )
+            return {
+                "categories": categories,
+                "codes": codes,
+                "validity": code_validity,
+                "lengths": lengths,
+                "derived_domain_id": first_info.derived_domain_id,
+            }
+        finally:
+            if reused:
+                self.transform.tqex_string_transform_dictionary_result_destroy(
+                    reused
+                )
+            if prepared:
+                self.transform.tqex_string_transform_dictionary_result_destroy(
+                    prepared
+                )
+            if transform:
+                self.transform.tqex_string_transform_state_destroy(transform)
+            if dictionary:
+                self.base.tqex_string_dictionary_state_destroy(dictionary)
+            self.base.tqex_batch_destroy(batch)
+
+    def test_referer_dictionary_result_is_exact_and_reusable_cpu(self):
+        self._run_referer_dictionary_result_case(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_referer_dictionary_result_matches_cpu_on_cuda(self):
+        cuda = self._run_referer_dictionary_result_case(0)
+        cpu = self._run_referer_dictionary_result_case(-1)
+        cuda.pop("derived_domain_id")
+        cpu.pop("derived_domain_id")
+        self.assertEqual(cuda, cpu)
+
+    def test_referer_dictionary_result_rejects_budget_and_domain_mismatch(self):
+        values = [b"http://a.example/x", b"http://b.example/y"]
+        batch, string_slot, _ = self._create_batch(values, [1, 1], -1)
+        other_batch, other_slot, _ = self._create_batch(values, [1, 1], -1)
+        dictionary = other_dictionary = transform = prepared = None
+        try:
+            row_slot = self._add_row_ids(batch, len(values), -1)
+            dictionary = self._create_dictionary(
+                batch, row_slot, string_slot, values, -1
+            )
+            self._attach_dictionary(
+                dictionary, batch, row_slot, string_slot
+            )
+            other_row_slot = self._add_row_ids(
+                other_batch, len(values), -1
+            )
+            other_dictionary = self._create_dictionary(
+                other_batch,
+                other_row_slot,
+                other_slot,
+                values,
+                -1,
+            )
+            self._attach_dictionary(
+                other_dictionary,
+                other_batch,
+                other_row_slot,
+                other_slot,
+            )
+            transform = self._create_transform(
+                TransformKind.CLICKBENCH_REFERER_DOMAIN, -1
+            )
+
+            rejected = ctypes.POINTER(TransformDictionaryResult)()
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.transform.tqex_string_transform_state_prepare_dictionary_result(
+                transform,
+                dictionary,
+                batch,
+                string_slot,
+                0,
+                ctypes.byref(rejected),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertFalse(bool(rejected))
+            self.assertIn("budget", self._error(error))
+
+            prepared = self._prepare_dictionary_result(
+                transform, dictionary, batch, string_slot
+            )
+            output_slot = ctypes.c_int32(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.transform.tqex_string_transform_dictionary_result_apply_codes_batch(
+                prepared,
+                other_batch,
+                other_slot,
+                ctypes.byref(output_slot),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertEqual(output_slot.value, -1)
+            self.assertIn("lineage mismatch", self._error(error))
+        finally:
+            if prepared:
+                self.transform.tqex_string_transform_dictionary_result_destroy(
+                    prepared
+                )
+            if transform:
+                self.transform.tqex_string_transform_state_destroy(transform)
+            if other_dictionary:
+                self.base.tqex_string_dictionary_state_destroy(
+                    other_dictionary
+                )
+            if dictionary:
+                self.base.tqex_string_dictionary_state_destroy(dictionary)
+            self.base.tqex_batch_destroy(other_batch)
+            self.base.tqex_batch_destroy(batch)
+
     def test_selection_is_unchanged_and_output_validity_survives_reset(self):
         values = [
             b"http://a.example/x",
@@ -1477,7 +2008,7 @@ class StringTransformCApiTests(unittest.TestCase):
         self.assertIn("last_newline.scatter_reduce_", source)
         self.assertIn("input.validity.clone()", source)
         self.assertNotIn("batch->selection =", source)
-        self.assertIn("TQEX_STRING_TRANSFORM_C_API_VERSION 3u", header)
+        self.assertIn("TQEX_STRING_TRANSFORM_C_API_VERSION 4u", header)
         self.assertIn(
             "tqex_string_transform_state_evaluate_dictionary_batch", header
         )

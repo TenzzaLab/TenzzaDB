@@ -14,8 +14,9 @@
 extern "C" {
 #endif
 
-#define TQEX_STRING_TRANSFORM_C_API_VERSION 3u
+#define TQEX_STRING_TRANSFORM_C_API_VERSION 4u
 #define TQEX_STRING_TRANSFORM_C_API_ERROR_CAPACITY 256u
+#define TQEX_STRING_TRANSFORM_DICTIONARY_LINEAGE_VERSION 1u
 
 typedef enum tqex_string_transform_kind {
     // SQL length(VARCHAR): raw UTF-8 byte length minus bytes matching
@@ -49,8 +50,23 @@ typedef struct tqex_string_transform_spec {
 } tqex_string_transform_spec;
 
 typedef struct tqex_string_transform_state tqex_string_transform_state;
+typedef struct tqex_string_transform_dictionary_result
+    tqex_string_transform_dictionary_result;
 typedef struct tqex_batch_state tqex_batch_state;
 typedef struct tqex_string_dictionary_state tqex_string_dictionary_state;
+
+typedef struct tqex_string_transform_dictionary_info {
+    uint64_t source_domain_id;
+    uint64_t derived_domain_id;
+    int64_t source_cardinality;
+    int64_t derived_cardinality;
+    int64_t derived_string_bytes;
+    int64_t resident_payload_bytes;
+    int32_t source_semantics;
+    int32_t derived_semantics;
+    int32_t transform_kind;
+    uint32_t lineage_version;
+} tqex_string_transform_dictionary_info;
 
 TQEX_STRING_TRANSFORM_C_API uint32_t
 tqex_string_transform_c_api_version(void);
@@ -93,6 +109,68 @@ tqex_string_transform_state_evaluate_dictionary_batch(
     int32_t input_slot, int64_t max_transform_lut_cache_bytes,
     int32_t *output_slot, int32_t *used_transform_lut, char *error,
     size_t error_capacity);
+
+// Prepares the exact ClickBench referer-domain specialization once over an
+// authoritative source dictionary's categories. The immutable result owns a
+// source-code -> derived-code INT32 LUT, a source-code -> UTF-8 length INT64
+// LUT for the same source VARCHAR, and an exact unsigned-byte-lex derived
+// category TCR. Its lineage is bound to source domain id/semantics/cardinality,
+// transform kind, and TQEX_STRING_TRANSFORM_DICTIONARY_LINEAGE_VERSION.
+//
+// max_resident_payload_bytes bounds the shared result/state LUT/category
+// tensors. Destroying the last result handle and its preparing transform state
+// releases them.
+// The dictionary additionally applies its own transform-cache and live-state
+// budgets atomically. Reuse one prepared result across morsels; no raw row
+// string payload is read by either apply call below.
+TQEX_STRING_TRANSFORM_C_API int32_t
+tqex_string_transform_state_prepare_dictionary_result(
+    const tqex_string_transform_state *state,
+    tqex_string_dictionary_state *dictionary,
+    const tqex_batch_state *source_batch, int32_t source_slot,
+    int64_t max_resident_payload_bytes,
+    tqex_string_transform_dictionary_result **result, char *error,
+    size_t error_capacity);
+
+// Validates the source domain lineage and appends one resident INT32 derived
+// category-code column. Valid rows execute only source-code index_select;
+// NULL rows use canonical code zero and retain cloned SQL validity. Batch
+// selection is unchanged.
+TQEX_STRING_TRANSFORM_C_API int32_t
+tqex_string_transform_dictionary_result_apply_codes_batch(
+    const tqex_string_transform_dictionary_result *result,
+    tqex_batch_state *batch, int32_t source_slot, int32_t *output_slot,
+    char *error, size_t error_capacity);
+
+// Appends source VARCHAR UTF-8 codepoint lengths from the category LUT built
+// during the same category traversal as the derived-domain preparation.
+TQEX_STRING_TRANSFORM_C_API int32_t
+tqex_string_transform_dictionary_result_apply_source_lengths_batch(
+    const tqex_string_transform_dictionary_result *result,
+    tqex_batch_state *batch, int32_t source_slot, int32_t *output_slot,
+    char *error, size_t error_capacity);
+
+TQEX_STRING_TRANSFORM_C_API int32_t
+tqex_string_transform_dictionary_result_info(
+    const tqex_string_transform_dictionary_result *result,
+    tqex_string_transform_dictionary_info *info, char *error,
+    size_t error_capacity);
+
+// Explicit diagnostic/final-materialization boundary. Copies the complete
+// derived category table to caller-owned host buffers; it is not part of the
+// per-morsel hot path. Capacities must be at least derived_cardinality + 1 and
+// the final offset respectively. NULL pointers are accepted only for zero
+// required elements.
+TQEX_STRING_TRANSFORM_C_API int32_t
+tqex_string_transform_dictionary_result_copy_categories(
+    const tqex_string_transform_dictionary_result *result,
+    int64_t *offsets_out, int64_t offsets_capacity,
+    uint8_t *bytes_out, int64_t bytes_capacity, char *error,
+    size_t error_capacity);
+
+TQEX_STRING_TRANSFORM_C_API void
+tqex_string_transform_dictionary_result_destroy(
+    tqex_string_transform_dictionary_result *result);
 
 TQEX_STRING_TRANSFORM_C_API void
 tqex_string_transform_state_destroy(tqex_string_transform_state *state);

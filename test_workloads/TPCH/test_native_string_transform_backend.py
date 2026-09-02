@@ -40,7 +40,7 @@ def test_native_string_transform_abi_v3_exports_dictionary_evaluation_when_built
         pytest.skip("LibTorch native library has not been built")
     library = ctypes.CDLL(str(NATIVE_LIBRARY))
     library.tqex_string_transform_c_api_version.restype = ctypes.c_uint32
-    assert library.tqex_string_transform_c_api_version() == 3
+    assert library.tqex_string_transform_c_api_version() == 4
     assert hasattr(
         library, "tqex_string_transform_state_evaluate_dictionary_batch"
     )
