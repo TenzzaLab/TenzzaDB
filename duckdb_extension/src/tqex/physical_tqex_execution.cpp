@@ -2818,8 +2818,12 @@ constexpr idx_t NATIVE_GROUPED_STRING_OUTPUT_MAX_ROWS = 4096;
 constexpr idx_t NATIVE_GROUPED_COMPOSITE_OUTPUT_MAX_ROWS = 4096;
 
 bool CanUseGroupedUniqueCount(const NativePlan &plan) {
+    const auto aggregate_source =
+        (plan.grouped_keys.empty() ? 1 : plan.grouped_keys.size()) +
+        plan.grouped_literal_outputs.size();
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
         !plan.scan->bind_data || plan.grouped_keys.size() > 1 ||
+        !plan.grouped_literal_outputs.empty() ||
         plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         plan.grouped_aggregates.size() != 1 ||
         plan.grouped_aggregates[0].backend_spec.kind !=
@@ -2827,9 +2831,9 @@ bool CanUseGroupedUniqueCount(const NativePlan &plan) {
         plan.grouped_aggregates[0].string_min ||
         plan.grouped_output_sources.size() != 2 ||
         plan.grouped_output_sources[0] != 0 ||
-        plan.grouped_output_sources[1] != 1 ||
+        plan.grouped_output_sources[1] != aggregate_source ||
         plan.grouped_order_sources.size() != 1 ||
-        plan.grouped_order_sources[0] != 1 ||
+        plan.grouped_order_sources[0] != aggregate_source ||
         plan.grouped_order_descending.size() != 1 ||
         plan.grouped_order_nulls_first.size() != 1) {
         return false;
@@ -2851,8 +2855,12 @@ bool CanUseGroupedUniqueCount(const NativePlan &plan) {
 }
 
 bool CanUseGroupedDistinctOnce(const NativePlan &plan) {
+    const auto aggregate_source =
+        (plan.grouped_keys.empty() ? 1 : plan.grouped_keys.size()) +
+        plan.grouped_literal_outputs.size();
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
         !plan.scan->bind_data || plan.grouped_keys.size() > 1 ||
+        !plan.grouped_literal_outputs.empty() ||
         plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         plan.grouped_aggregates.size() != 1 ||
         plan.grouped_aggregates[0].backend_spec.kind !=
@@ -2865,9 +2873,9 @@ bool CanUseGroupedDistinctOnce(const NativePlan &plan) {
              TQEX_GROUPED_AGGREGATE_SCALAR_INT64) ||
         plan.grouped_output_sources.size() != 2 ||
         plan.grouped_output_sources[0] != 0 ||
-        plan.grouped_output_sources[1] != 1 ||
+        plan.grouped_output_sources[1] != aggregate_source ||
         plan.grouped_order_sources.size() != 1 ||
-        plan.grouped_order_sources[0] != 1 ||
+        plan.grouped_order_sources[0] != aggregate_source ||
         plan.grouped_order_descending.size() != 1 ||
         plan.grouped_order_nulls_first.size() != 1 ||
         plan.grouped_limit <= 0 || plan.grouped_offset < 0) {
@@ -5047,6 +5055,19 @@ idx_t GroupedKeyCount(const NativePlan &plan) {
     return plan.grouped_keys.empty() ? 1 : plan.grouped_keys.size();
 }
 
+idx_t GroupedAggregateSourceOffset(const NativePlan &plan) {
+    return GroupedKeyCount(plan) + plan.grouped_literal_outputs.size();
+}
+
+Value GroupedLiteralOutputValue(const NativePlan &plan,
+                                idx_t literal_index) {
+    if (literal_index >= plan.grouped_literal_outputs.size()) {
+        throw InternalException(
+            "native grouped literal output index is out of range");
+    }
+    return plan.grouped_literal_outputs[literal_index].value;
+}
+
 const LogicalType &GroupedKeyType(const NativePlan &plan, idx_t key_index) {
     if (!plan.grouped_keys.empty()) {
         if (key_index >= plan.grouped_keys.size()) {
@@ -5655,7 +5676,11 @@ LogicalType GroupedOutputSourceType(const NativePlan &plan, idx_t source) {
     if (source < key_count) {
         return GroupedKeyType(plan, source);
     }
-    const auto aggregate_index = source - key_count;
+    const auto aggregate_source_offset = GroupedAggregateSourceOffset(plan);
+    if (source < aggregate_source_offset) {
+        return GroupedLiteralOutputValue(plan, source - key_count).type();
+    }
+    const auto aggregate_index = source - aggregate_source_offset;
     if (aggregate_index >= plan.grouped_aggregates.size()) {
         throw InternalException("native grouped output source is out of range");
     }
@@ -5759,7 +5784,11 @@ Value GroupedOutputSourceValue(const NativePlan &plan, idx_t source, idx_t row_i
         }
         return GroupedKeyValue(key_type, group_values[group_value_index]);
     }
-    const auto aggregate_index = source - key_count;
+    const auto aggregate_source_offset = GroupedAggregateSourceOffset(plan);
+    if (source < aggregate_source_offset) {
+        return GroupedLiteralOutputValue(plan, source - key_count);
+    }
+    const auto aggregate_index = source - aggregate_source_offset;
     if (aggregate_index >= plan.grouped_aggregates.size()) {
         throw InternalException("native grouped output source is out of range");
     }
@@ -5784,6 +5813,31 @@ Value GroupedOutputSourceValue(const NativePlan &plan, idx_t source, idx_t row_i
         throw InternalException("native grouped aggregate result index is out of range");
     }
     return GroupedAggregateResultValue(aggregate, results[result_index]);
+}
+
+Value GroupedDictionaryCountOnceOutputValue(
+    const NativePlan &plan, idx_t source, idx_t row_index,
+    const NativeStringDictionarySelectedValues &keys,
+    const NativeDictionaryGroupedCountView &rows) {
+    const auto key_count = GroupedKeyCount(plan);
+    if (source < key_count) {
+        if (key_count != 1 || source != 0) {
+            throw InternalException(
+                "native dictionary count-once key mapping is invalid");
+        }
+        return SelectedDictionaryStringValue(keys, row_index);
+    }
+    const auto aggregate_source_offset = GroupedAggregateSourceOffset(plan);
+    if (source < aggregate_source_offset) {
+        return GroupedLiteralOutputValue(plan, source - key_count);
+    }
+    if (source != aggregate_source_offset ||
+        plan.grouped_aggregates.size() != 1 ||
+        row_index >= rows.counts.size()) {
+        throw InternalException(
+            "native dictionary count-once aggregate mapping is invalid");
+    }
+    return Value::BIGINT(rows.counts[row_index]);
 }
 
 void InitializeGroupedCandidateColumns(TqexExecutionSourceState &state, const NativePlan &plan,
@@ -12335,6 +12389,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 if (native_plan->requires_group_key_encoding) {
                     state.grouped_finalized_group_count = finalized_group_count;
                     const auto key_count = GroupedKeyCount(*native_plan);
+                    const auto aggregate_source_offset =
+                        GroupedAggregateSourceOffset(*native_plan);
                     const bool unordered_limit =
                         native_plan->grouped_unordered_limit;
                     const bool ordered_full =
@@ -12398,7 +12454,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             }
                         } else if (native_plan->grouped_filtered_topn) {
                             if (order_source !=
-                                key_count +
+                                aggregate_source_offset +
                                     native_plan
                                         ->grouped_order_avg_aggregate_index) {
                                 throw InternalException(
@@ -12447,9 +12503,12 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                                     native_plan->grouped_order_nulls_first[0] != 0,
                                     native_plan->grouped_limit,
                                     native_plan->grouped_offset);
+                        } else if (order_source < aggregate_source_offset) {
+                            throw InternalException(
+                                "native grouped Top-N cannot order by a literal output");
                         } else {
                             const auto order_sql_aggregate_index =
-                                order_source - key_count;
+                                order_source - aggregate_source_offset;
                             const auto order_aggregate_index =
                                 NumericCast<int32_t>(GroupedNumericStateIndex(
                                     *native_plan,
@@ -12702,16 +12761,20 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 chunk.SetCardinality(output_count);
                 for (idx_t row = 0; row < output_count; ++row) {
                     const auto index = state.grouped_output_offset + row;
-                    chunk.SetValue(
-                        0, row,
-                        SelectedDictionaryStringValue(
-                            state.grouped_dictionary_count_once_keys,
-                            index));
-                    chunk.SetValue(
-                        1, row,
-                        Value::BIGINT(
-                            state.grouped_dictionary_count_once_rows
-                                .counts[index]));
+                    for (idx_t output_index = 0;
+                         output_index <
+                             native_plan->grouped_output_sources.size();
+                         ++output_index) {
+                        chunk.SetValue(
+                            output_index, row,
+                            GroupedDictionaryCountOnceOutputValue(
+                                *native_plan,
+                                native_plan
+                                    ->grouped_output_sources[output_index],
+                                index,
+                                state.grouped_dictionary_count_once_keys,
+                                state.grouped_dictionary_count_once_rows));
+                    }
                 }
                 state.grouped_output_offset += output_count;
                 if (state.grouped_output_offset >=

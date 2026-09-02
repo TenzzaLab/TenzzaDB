@@ -719,8 +719,9 @@ for mode in ("tqex-gpu", "tqex-hybrid"):
         self.assertIn("key.runtime_source_index", grouped_tail)
         self.assertIn("aggregate.string_min", grouped_tail)
         self.assertIn("aggregate.runtime_input_index", grouped_tail)
+        self.assertIn("transform.input_index", grouped_tail)
         self.assertEqual(
-            grouped_tail.count("AddPrimaryScanVarcharDictionaryRequest"), 2
+            grouped_tail.count("AddPrimaryScanVarcharDictionaryRequest"), 3
         )
         self.assertNotIn("URL", grouped_tail)
         self.assertNotIn("SearchPhrase", grouped_tail)

@@ -65,6 +65,12 @@ struct NativeGroupedKeySpec {
     int32_t encoder_scalar_type = 0;
 };
 
+struct NativeGroupedLiteralOutputSpec {
+    // DuckDB Value preserves the exact signed integral logical type and payload.
+    // Literal outputs never occupy a resident slot or grouped aggregate state.
+    Value value;
+};
+
 struct NativeGroupedTopNPipelineShape {
     idx_t key_sources[2] {0, 0};
     int32_t key_scalar_types[2] {0, 0};
@@ -256,6 +262,10 @@ struct NativePlan {
     int32_t grouped_group_key_scalar_type = 0;
     int32_t grouped_group_key_encoder_scalar_type = 0;
     vector<NativeGroupedKeySpec> grouped_keys;
+    // Grouped source ids are laid out as real keys, typed literal outputs, then
+    // real SQL aggregates. Keep this namespace stable for output and order
+    // mappings so constant group keys do not become backend aggregate states.
+    vector<NativeGroupedLiteralOutputSpec> grouped_literal_outputs;
     int64_t grouped_group_count = 0;
     vector<NativeGroupedAggregateSpec> grouped_aggregates;
     // Maps numeric grouped backend spec index -> SQL aggregate index.

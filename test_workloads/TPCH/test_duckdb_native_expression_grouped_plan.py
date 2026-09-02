@@ -123,7 +123,10 @@ class DuckdbNativeExpressionGroupedPlanTests(unittest.TestCase):
                         self.assertEqual(actual, expected)
                     self._assert_native_status(status, mode, before)
                     if fusion == "required":
-                        self.assertTrue(status["expression_fusion_selected"])
+                        self.assertEqual(
+                            status["expression_fusion_selected"],
+                            query_id != 35,
+                        )
         finally:
             oracle.close()
             target.close()
@@ -283,14 +286,17 @@ class DuckdbNativeExpressionGroupedPlanTests(unittest.TestCase):
                     self.assertEqual(
                         connection.execute(minute_query).fetchall(), expected_minute
                     )
+                    minute_status = self._status(connection)
                     self.assertEqual(
                         connection.execute(constant_query).fetchall(), expected_constant
                     )
                     status = self._status(connection)
                     self._assert_native_status(status, "tqex-hybrid", before)
                     self.assertEqual(
-                        status["expression_fusion_selected"], fusion == "required"
+                        minute_status["expression_fusion_selected"],
+                        fusion == "required",
                     )
+                    self.assertFalse(status["expression_fusion_selected"])
         finally:
             connection.close()
 
@@ -377,6 +383,39 @@ class DuckdbNativeExpressionGroupedPlanTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_constant_group_key_uses_typed_literal_output_not_hidden_aggregate(self):
+        header = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "include"
+            / "tqex"
+            / "native_plan.hpp"
+        ).read_text(encoding="utf-8")
+        lowering = (
+            PROJECT_ROOT / "duckdb_extension" / "src" / "tqex" / "native_plan.cpp"
+        ).read_text(encoding="utf-8")
+        execution = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "tqex"
+            / "physical_tqex_execution.cpp"
+        ).read_text(encoding="utf-8")
+
+        grouped_lowering = lowering.split("LowerGroupedTopNScan", 1)[1].split(
+            "LowerGroupedUnorderedLimitScan", 1
+        )[0]
+        self.assertIn("NativeGroupedLiteralOutputSpec", header)
+        self.assertIn("grouped_literal_outputs", header)
+        self.assertIn("TryBuildGroupedLiteralOutput", grouped_lowering)
+        self.assertNotIn("constant_output_aggregates", grouped_lowering)
+        self.assertIn("GroupedLiteralOutputValue", execution)
+        dictionary_output = execution.split(
+            "if (state.grouped_dictionary_count_once_enabled)", 1
+        )[1]
+        self.assertIn("grouped_output_sources", dictionary_output)
+
     def test_minute_and_constant_mixed_keys_are_exact_across_native_morsels(self):
         connection = self._open_connection()
         try:
@@ -415,6 +454,7 @@ class DuckdbNativeExpressionGroupedPlanTests(unittest.TestCase):
                     self.assertEqual(
                         connection.execute(minute_query).fetchall(), expected_minute
                     )
+                    minute_status = self._status(connection)
                     self.assertEqual(
                         connection.execute(constant_query).fetchall(),
                         expected_constant,
@@ -422,9 +462,10 @@ class DuckdbNativeExpressionGroupedPlanTests(unittest.TestCase):
                     status = self._status(connection)
                     self._assert_native_status(status, "tqex-hybrid", before)
                     self.assertEqual(
-                        status["expression_fusion_selected"],
+                        minute_status["expression_fusion_selected"],
                         fusion == "required",
                     )
+                    self.assertFalse(status["expression_fusion_selected"])
         finally:
             connection.close()
 
