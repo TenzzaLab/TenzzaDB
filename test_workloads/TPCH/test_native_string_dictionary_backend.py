@@ -149,5 +149,5 @@ def test_backend_dictionary_wrappers_are_raii_bounded_and_fail_closed():
     assert "TQEX_STRING_DICTIONARY_SELECTED_EXPORT_MAX_ROWS" in source
     assert "NativeSelectedVarcharByteBudget::MAX_BYTES" in source
     assert "dictionary belongs to another backend device" in source
-    assert "dictionary attach payload differs from the materialized INT32 codes" in source
+    assert "dictionary attach payload differs from its gathered tensors" in source
     assert "VARCHAR dictionary" in source
