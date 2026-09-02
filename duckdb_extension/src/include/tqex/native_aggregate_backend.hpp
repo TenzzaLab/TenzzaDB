@@ -19,6 +19,7 @@
 #include "tqex_string_c_api.h"
 #include "tqex_string_distinct_c_api.h"
 #include "tqex_string_case_c_api.h"
+#include "tqex_string_dictionary_c_api.h"
 #include "tqex_string_transform_c_api.h"
 
 namespace duckdb {
@@ -37,6 +38,7 @@ class NativeDecimalProductSumProgram;
 class NativeLinearAggregateProgram;
 class NativeStringProgram;
 class NativeStringDistinctProgram;
+class NativeStringDictionaryProgram;
 class NativeStringCaseProgram;
 class NativeStringTransformProgram;
 class NativePersistentHashJoinProgram;
@@ -80,6 +82,7 @@ struct NativeAggregateBackendRequirements {
     bool string_filter = false;
     bool string_append_bool = false;
     bool string_distinct = false;
+    bool string_dictionary = false;
     bool string_case = false;
     bool string_transform = false;
     bool hash_join_batch_project = false;
@@ -112,6 +115,36 @@ struct NativeDenseCompositeComponent {
 struct NativeSelectedGroupedStrings {
     // Preserves the caller's selected dense group-id order exactly.
     vector<int64_t> group_ids;
+    vector<int64_t> offsets {0};
+    vector<uint8_t> bytes;
+    vector<uint8_t> validity;
+};
+
+struct NativeStringDictionaryDomain {
+    uint64_t id = 0;
+    int64_t cardinality = 0;
+    int32_t semantics = TQEX_DICTIONARY_SEMANTICS_NONE;
+    int32_t device_index = -2;
+};
+
+struct NativeStringDictionaryMetrics {
+    int32_t phase = 0;
+    int32_t device_index = -2;
+    int64_t row_count = 0;
+    int64_t category_count = 0;
+    int64_t current_string_bytes = 0;
+    int64_t current_live_payload_bytes = 0;
+    int64_t peak_live_payload_bytes = 0;
+};
+
+struct NativeStringDictionaryAttachResult {
+    // Query/batch-owned materialized INT32 codes. Cache-owned persistent
+    // dictionary bytes are reported only through NativeStringDictionaryMetrics.
+    int64_t materialized_payload_bytes = 0;
+};
+
+struct NativeStringDictionarySelectedValues {
+    NativeStringDictionaryDomain domain;
     vector<int64_t> offsets {0};
     vector<uint8_t> bytes;
     vector<uint8_t> validity;
@@ -393,6 +426,23 @@ private:
 
     void (*destroy)(tqex_string_distinct_state *);
     tqex_string_distinct_state *state;
+};
+
+class NativeStringDictionaryProgram {
+public:
+    ~NativeStringDictionaryProgram();
+    NativeStringDictionaryProgram(const NativeStringDictionaryProgram &) = delete;
+    NativeStringDictionaryProgram &operator=(
+        const NativeStringDictionaryProgram &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeStringDictionaryProgram(
+        void (*destroy_p)(tqex_string_dictionary_state *),
+        tqex_string_dictionary_state *state_p);
+
+    void (*destroy)(tqex_string_dictionary_state *);
+    tqex_string_dictionary_state *state;
 };
 
 struct NativePersistentHashJoinProbeResult {
@@ -717,6 +767,32 @@ public:
     void UpdateStringDistinct(const NativeStringDistinctProgram &program,
                               const tqex_batch_state *batch, int32_t column_slot) const;
     int64_t FinalizeStringDistinct(const NativeStringDistinctProgram &program) const;
+    shared_ptr<NativeStringDictionaryProgram> CreateStringDictionary(
+        int64_t max_rows, int64_t max_unique_values,
+        int64_t max_string_bytes, int64_t max_live_payload_bytes) const;
+    void UpdateStringDictionaryFromBatch(
+        const NativeStringDictionaryProgram &program,
+        const tqex_batch_state *batch, int32_t row_id_slot,
+        int32_t string_slot) const;
+    void FinalizeStringDictionary(
+        const NativeStringDictionaryProgram &program,
+        int64_t expected_row_count_at_eof) const;
+    NativeStringDictionaryDomain StringDictionaryDomainInfo(
+        const NativeStringDictionaryProgram &program) const;
+    NativeStringDictionaryAttachResult AttachStringDictionaryToBatch(
+        const NativeStringDictionaryProgram &program,
+        tqex_batch_state *batch, int32_t row_id_slot,
+        int32_t string_slot, int64_t max_call_live_payload_bytes) const;
+    int64_t EstimateStringDictionaryLivePayload(
+        const NativeStringDictionaryProgram &program, int32_t operation,
+        int64_t row_count, int64_t string_bytes) const;
+    NativeStringDictionarySelectedValues ExportSelectedStringDictionary(
+        const NativeStringDictionaryProgram &program,
+        const vector<int32_t> &category_codes,
+        const vector<uint8_t> &validity,
+        int64_t max_selected_string_bytes) const;
+    NativeStringDictionaryMetrics StringDictionaryMetrics(
+        const NativeStringDictionaryProgram &program) const;
     // Caller owns the returned batch and must destroy it with DestroyBatch(...).
     tqex_batch_state *ExecuteHashJoinBatchProject(
         const tqex_batch_state *build_batch, const vector<int32_t> &build_key_slots,
@@ -992,6 +1068,40 @@ private:
     using BatchAddStringColumnFunction = int32_t (*)(tqex_batch_state *, const int64_t *,
                                                       const uint8_t *, int64_t, const uint8_t *,
                                                       const int32_t *, int32_t *, char *, size_t);
+    using StringDictionaryVersionFunction = uint32_t (*)(void);
+    using StringDictionaryAvailableFunction = int32_t (*)(int32_t, char *, size_t);
+    using StringDictionaryCreateFunction = int32_t (*)(
+        int64_t, int64_t, int64_t, int64_t, int32_t,
+        tqex_string_dictionary_state **, char *, size_t);
+    using StringDictionaryUpdateBatchFunction = int32_t (*)(
+        tqex_string_dictionary_state *, const tqex_batch_state *, int32_t,
+        int32_t, char *, size_t);
+    using StringDictionaryFinalizeFunction = int32_t (*)(
+        tqex_string_dictionary_state *, int64_t, char *, size_t);
+    using StringDictionaryAttachBatchFunction = int32_t (*)(
+        const tqex_string_dictionary_state *, tqex_batch_state *, int32_t,
+        int32_t, int64_t, int64_t *, char *, size_t);
+    using StringDictionaryEstimateLivePayloadFunction = int32_t (*)(
+        const tqex_string_dictionary_state *, int32_t, int64_t, int64_t,
+        int64_t *, char *, size_t);
+    using StringDictionaryDomainInfoFunction = int32_t (*)(
+        const tqex_string_dictionary_state *, tqex_dictionary_domain *, char *,
+        size_t);
+    using StringDictionaryExportSelectedFunction = int32_t (*)(
+        const tqex_string_dictionary_state *, const int32_t *, const uint8_t *,
+        int64_t, int64_t, tqex_string_dictionary_selected_export **, char *,
+        size_t);
+    using StringDictionarySelectedViewFunction = int32_t (*)(
+        const tqex_string_dictionary_selected_export *,
+        tqex_string_dictionary_selected_view *, char *, size_t);
+    using StringDictionarySelectedDestroyFunction = void (*)(
+        tqex_string_dictionary_selected_export *);
+    using StringDictionaryInt32MetricFunction = int32_t (*)(
+        const tqex_string_dictionary_state *);
+    using StringDictionaryInt64MetricFunction = int64_t (*)(
+        const tqex_string_dictionary_state *);
+    using StringDictionaryDestroyFunction = void (*)(
+        tqex_string_dictionary_state *);
     using FilterVersionFunction = uint32_t (*)(void);
     using FilterCreateFunction = int32_t (*)(const tqex_filter_clause *, int64_t, int32_t,
                                              int32_t, tqex_filter_state **, char *, size_t);
@@ -1113,6 +1223,44 @@ private:
                            BatchResetSelectionFunction batch_reset_selection_p,
                            BatchIntersectSelectionBoolSlotFunction
                                batch_intersect_selection_bool_slot_p,
+                           StringDictionaryVersionFunction
+                               string_dictionary_version_p,
+                           StringDictionaryAvailableFunction
+                               string_dictionary_available_p,
+                           StringDictionaryCreateFunction
+                               string_dictionary_create_p,
+                           StringDictionaryUpdateBatchFunction
+                               string_dictionary_update_batch_p,
+                           StringDictionaryFinalizeFunction
+                               string_dictionary_finalize_p,
+                           StringDictionaryAttachBatchFunction
+                               string_dictionary_attach_batch_p,
+                           StringDictionaryEstimateLivePayloadFunction
+                               string_dictionary_estimate_live_payload_p,
+                           StringDictionaryDomainInfoFunction
+                               string_dictionary_domain_info_p,
+                           StringDictionaryExportSelectedFunction
+                               string_dictionary_export_selected_p,
+                           StringDictionarySelectedViewFunction
+                               string_dictionary_selected_view_p,
+                           StringDictionarySelectedDestroyFunction
+                               string_dictionary_selected_destroy_p,
+                           StringDictionaryInt32MetricFunction
+                               string_dictionary_phase_p,
+                           StringDictionaryInt32MetricFunction
+                               string_dictionary_device_index_p,
+                           StringDictionaryInt64MetricFunction
+                               string_dictionary_row_count_p,
+                           StringDictionaryInt64MetricFunction
+                               string_dictionary_category_count_p,
+                           StringDictionaryInt64MetricFunction
+                               string_dictionary_current_string_bytes_p,
+                           StringDictionaryInt64MetricFunction
+                               string_dictionary_current_live_payload_bytes_p,
+                           StringDictionaryInt64MetricFunction
+                               string_dictionary_peak_live_payload_bytes_p,
+                           StringDictionaryDestroyFunction
+                               string_dictionary_destroy_p,
                            GroupedCreateFunction grouped_create_p,
                            GroupedCreateBoundedFunction grouped_create_bounded_p,
                            GroupedReserveFunction grouped_reserve_p,
@@ -1290,6 +1438,28 @@ private:
     BatchExportSelectionFunction batch_export_selection;
     BatchResetSelectionFunction batch_reset_selection;
     BatchIntersectSelectionBoolSlotFunction batch_intersect_selection_bool_slot;
+    StringDictionaryVersionFunction string_dictionary_version;
+    StringDictionaryAvailableFunction string_dictionary_available;
+    StringDictionaryCreateFunction string_dictionary_create;
+    StringDictionaryUpdateBatchFunction string_dictionary_update_batch;
+    StringDictionaryFinalizeFunction string_dictionary_finalize;
+    StringDictionaryAttachBatchFunction string_dictionary_attach_batch;
+    StringDictionaryEstimateLivePayloadFunction
+        string_dictionary_estimate_live_payload;
+    StringDictionaryDomainInfoFunction string_dictionary_domain_info;
+    StringDictionaryExportSelectedFunction string_dictionary_export_selected;
+    StringDictionarySelectedViewFunction string_dictionary_selected_view;
+    StringDictionarySelectedDestroyFunction string_dictionary_selected_destroy;
+    StringDictionaryInt32MetricFunction string_dictionary_phase;
+    StringDictionaryInt32MetricFunction string_dictionary_device_index;
+    StringDictionaryInt64MetricFunction string_dictionary_row_count;
+    StringDictionaryInt64MetricFunction string_dictionary_category_count;
+    StringDictionaryInt64MetricFunction string_dictionary_current_string_bytes;
+    StringDictionaryInt64MetricFunction
+        string_dictionary_current_live_payload_bytes;
+    StringDictionaryInt64MetricFunction
+        string_dictionary_peak_live_payload_bytes;
+    StringDictionaryDestroyFunction string_dictionary_destroy;
     GroupedCreateFunction grouped_create;
     GroupedCreateBoundedFunction grouped_create_bounded;
     GroupedReserveFunction grouped_reserve;

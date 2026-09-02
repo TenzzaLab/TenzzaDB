@@ -101,6 +101,29 @@ FUNCTION RequireFeature(FUNCTION function, const char *feature, const char *oper
     return function;
 }
 
+class NativeStringDictionarySelectedExportGuard {
+public:
+    NativeStringDictionarySelectedExportGuard(
+        tqex_string_dictionary_selected_export *result_p,
+        void (*destroy_p)(tqex_string_dictionary_selected_export *))
+        : result(result_p), destroy(destroy_p) {
+    }
+
+    ~NativeStringDictionarySelectedExportGuard() {
+        if (destroy && result) {
+            destroy(result);
+        }
+    }
+
+    tqex_string_dictionary_selected_export *Get() const {
+        return result;
+    }
+
+private:
+    tqex_string_dictionary_selected_export *result;
+    void (*destroy)(tqex_string_dictionary_selected_export *);
+};
+
 int32_t StringTransformOutputScalarType(int32_t kind) {
     switch (kind) {
     case TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH:
@@ -348,6 +371,18 @@ NativeStringDistinctProgram::~NativeStringDistinctProgram() {
     }
 }
 
+NativeStringDictionaryProgram::NativeStringDictionaryProgram(
+    void (*destroy_p)(tqex_string_dictionary_state *),
+    tqex_string_dictionary_state *state_p)
+    : destroy(destroy_p), state(state_p) {
+}
+
+NativeStringDictionaryProgram::~NativeStringDictionaryProgram() {
+    if (destroy && state) {
+        destroy(state);
+    }
+}
+
 NativePersistentHashJoinProgram::NativePersistentHashJoinProgram(
     void (*destroy_p)(tqex_hash_join_state *), tqex_hash_join_state *state_p,
     vector<int32_t> key_scalar_types_p, int32_t join_kind_p,
@@ -405,6 +440,44 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                BatchResetSelectionFunction batch_reset_selection_p,
                                                BatchIntersectSelectionBoolSlotFunction
                                                    batch_intersect_selection_bool_slot_p,
+                                               StringDictionaryVersionFunction
+                                                   string_dictionary_version_p,
+                                               StringDictionaryAvailableFunction
+                                                   string_dictionary_available_p,
+                                               StringDictionaryCreateFunction
+                                                   string_dictionary_create_p,
+                                               StringDictionaryUpdateBatchFunction
+                                                   string_dictionary_update_batch_p,
+                                               StringDictionaryFinalizeFunction
+                                                   string_dictionary_finalize_p,
+                                               StringDictionaryAttachBatchFunction
+                                                   string_dictionary_attach_batch_p,
+                                               StringDictionaryEstimateLivePayloadFunction
+                                                   string_dictionary_estimate_live_payload_p,
+                                               StringDictionaryDomainInfoFunction
+                                                   string_dictionary_domain_info_p,
+                                               StringDictionaryExportSelectedFunction
+                                                   string_dictionary_export_selected_p,
+                                               StringDictionarySelectedViewFunction
+                                                   string_dictionary_selected_view_p,
+                                               StringDictionarySelectedDestroyFunction
+                                                   string_dictionary_selected_destroy_p,
+                                               StringDictionaryInt32MetricFunction
+                                                   string_dictionary_phase_p,
+                                               StringDictionaryInt32MetricFunction
+                                                   string_dictionary_device_index_p,
+                                               StringDictionaryInt64MetricFunction
+                                                   string_dictionary_row_count_p,
+                                               StringDictionaryInt64MetricFunction
+                                                   string_dictionary_category_count_p,
+                                               StringDictionaryInt64MetricFunction
+                                                   string_dictionary_current_string_bytes_p,
+                                               StringDictionaryInt64MetricFunction
+                                                   string_dictionary_current_live_payload_bytes_p,
+                                               StringDictionaryInt64MetricFunction
+                                                   string_dictionary_peak_live_payload_bytes_p,
+                                               StringDictionaryDestroyFunction
+                                                   string_dictionary_destroy_p,
                                                GroupedCreateFunction grouped_create_p,
                                                GroupedCreateBoundedFunction grouped_create_bounded_p,
                                                GroupedReserveFunction grouped_reserve_p,
@@ -603,6 +676,29 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       batch_export_selection(batch_export_selection_p),
       batch_reset_selection(batch_reset_selection_p),
       batch_intersect_selection_bool_slot(batch_intersect_selection_bool_slot_p),
+      string_dictionary_version(string_dictionary_version_p),
+      string_dictionary_available(string_dictionary_available_p),
+      string_dictionary_create(string_dictionary_create_p),
+      string_dictionary_update_batch(string_dictionary_update_batch_p),
+      string_dictionary_finalize(string_dictionary_finalize_p),
+      string_dictionary_attach_batch(string_dictionary_attach_batch_p),
+      string_dictionary_estimate_live_payload(
+          string_dictionary_estimate_live_payload_p),
+      string_dictionary_domain_info(string_dictionary_domain_info_p),
+      string_dictionary_export_selected(string_dictionary_export_selected_p),
+      string_dictionary_selected_view(string_dictionary_selected_view_p),
+      string_dictionary_selected_destroy(string_dictionary_selected_destroy_p),
+      string_dictionary_phase(string_dictionary_phase_p),
+      string_dictionary_device_index(string_dictionary_device_index_p),
+      string_dictionary_row_count(string_dictionary_row_count_p),
+      string_dictionary_category_count(string_dictionary_category_count_p),
+      string_dictionary_current_string_bytes(
+          string_dictionary_current_string_bytes_p),
+      string_dictionary_current_live_payload_bytes(
+          string_dictionary_current_live_payload_bytes_p),
+      string_dictionary_peak_live_payload_bytes(
+          string_dictionary_peak_live_payload_bytes_p),
+      string_dictionary_destroy(string_dictionary_destroy_p),
       grouped_create(grouped_create_p),
       grouped_create_bounded(grouped_create_bounded_p),
       grouped_reserve(grouped_reserve_p),
@@ -768,6 +864,7 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(int32_t device_i
     requirements.expression = true;
     requirements.string_filter = true;
     requirements.string_distinct = true;
+    requirements.string_dictionary = true;
     requirements.string_append_bool = true;
     requirements.string_case = true;
     requirements.string_transform = true;
@@ -820,7 +917,8 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
         const bool string_derived_features =
             requirements.string_transform || requirements.string_case;
         const bool string_batch_features = string_features || string_derived_features ||
-                                           requirements.representative_payload;
+                                           requirements.representative_payload ||
+                                           requirements.string_dictionary;
         const bool any_hash_join = requirements.hash_join_batch_project ||
                                    requirements.persistent_hash_join ||
                                    requirements.persistent_hash_join_build_output;
@@ -836,7 +934,8 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             handle, "tqex_batch_add_string_column");
         auto batch_row_count = LoadOptionalSymbol<BatchRowCountFunction>(
             handle, requirements.sort || requirements.batch_selection_export ||
-                        persistent_hash_join_features,
+                        persistent_hash_join_features ||
+                        requirements.string_dictionary,
             "tqex_batch_row_count");
         auto batch_column_count = LoadOptionalSymbol<BatchColumnCountFunction>(
             handle, string_derived_features || persistent_hash_join_features,
@@ -920,6 +1019,82 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
         auto hash_join_state_destroy = LoadOptionalSymbol<HashJoinStateDestroyFunction>(
             handle, persistent_hash_join_features,
             "tqex_hash_join_state_destroy");
+        auto string_dictionary_version =
+            LoadOptionalSymbol<StringDictionaryVersionFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_c_api_version");
+        auto string_dictionary_available =
+            LoadOptionalSymbol<StringDictionaryAvailableFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_backend_available");
+        auto string_dictionary_create =
+            LoadOptionalSymbol<StringDictionaryCreateFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_state_create_bounded");
+        auto string_dictionary_update_batch =
+            LoadOptionalSymbol<StringDictionaryUpdateBatchFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_state_update_batch");
+        auto string_dictionary_finalize =
+            LoadOptionalSymbol<StringDictionaryFinalizeFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_state_finalize");
+        auto string_dictionary_attach_batch =
+            LoadOptionalSymbol<StringDictionaryAttachBatchFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_state_attach_batch");
+        auto string_dictionary_estimate_live_payload =
+            LoadOptionalSymbol<StringDictionaryEstimateLivePayloadFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_state_estimate_live_payload");
+        auto string_dictionary_domain_info =
+            LoadOptionalSymbol<StringDictionaryDomainInfoFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_state_domain_info");
+        auto string_dictionary_export_selected =
+            LoadOptionalSymbol<StringDictionaryExportSelectedFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_state_export_selected");
+        auto string_dictionary_selected_view =
+            LoadOptionalSymbol<StringDictionarySelectedViewFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_selected_export_view");
+        auto string_dictionary_selected_destroy =
+            LoadOptionalSymbol<StringDictionarySelectedDestroyFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_selected_export_destroy");
+        auto string_dictionary_phase =
+            LoadOptionalSymbol<StringDictionaryInt32MetricFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_state_phase");
+        auto string_dictionary_device_index =
+            LoadOptionalSymbol<StringDictionaryInt32MetricFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_state_device_index");
+        auto string_dictionary_row_count =
+            LoadOptionalSymbol<StringDictionaryInt64MetricFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_state_row_count");
+        auto string_dictionary_category_count =
+            LoadOptionalSymbol<StringDictionaryInt64MetricFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_state_category_count");
+        auto string_dictionary_current_string_bytes =
+            LoadOptionalSymbol<StringDictionaryInt64MetricFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_state_current_string_bytes");
+        auto string_dictionary_current_live_payload_bytes =
+            LoadOptionalSymbol<StringDictionaryInt64MetricFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_state_current_live_payload_bytes");
+        auto string_dictionary_peak_live_payload_bytes =
+            LoadOptionalSymbol<StringDictionaryInt64MetricFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_state_peak_live_payload_bytes");
+        auto string_dictionary_destroy =
+            LoadOptionalSymbol<StringDictionaryDestroyFunction>(
+                handle, requirements.string_dictionary,
+                "tqex_string_dictionary_state_destroy");
         auto grouped_version = LoadOptionalSymbol<GroupedVersionFunction>(
             handle, requirements.grouped_aggregate, "tqex_grouped_aggregate_c_api_version");
         auto grouped_available = LoadOptionalSymbol<GroupedAvailableFunction>(
@@ -1320,6 +1495,10 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             (!batch_row_count || !batch_column_count || !batch_device_index)) {
             missing_required("persistent hash join batch metadata");
         }
+        if (candidate_ok && requirements.string_dictionary &&
+            (!batch_row_count || !batch_device_index)) {
+            missing_required("VARCHAR dictionary batch metadata");
+        }
         if (candidate_ok && requirements.standard_aggregate &&
             (!version || !available || !create || !update || !update_batch || !finalize ||
              !destroy)) {
@@ -1341,6 +1520,39 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
         }
         if (candidate_ok && batch_version() != TQEX_BATCH_C_API_VERSION) {
             reject("unsupported TQEX batch C API version " + std::to_string(batch_version()));
+        }
+        if (candidate_ok && requirements.string_dictionary &&
+            (!string_dictionary_version || !string_dictionary_available ||
+             !string_dictionary_create || !string_dictionary_update_batch ||
+             !string_dictionary_finalize || !string_dictionary_attach_batch ||
+             !string_dictionary_estimate_live_payload ||
+             !string_dictionary_domain_info ||
+             !string_dictionary_export_selected ||
+             !string_dictionary_selected_view ||
+             !string_dictionary_selected_destroy ||
+             !string_dictionary_phase || !string_dictionary_device_index ||
+             !string_dictionary_row_count ||
+             !string_dictionary_category_count ||
+             !string_dictionary_current_string_bytes ||
+             !string_dictionary_current_live_payload_bytes ||
+             !string_dictionary_peak_live_payload_bytes ||
+             !string_dictionary_destroy)) {
+            missing_required("VARCHAR dictionary");
+        }
+        if (candidate_ok && requirements.string_dictionary &&
+            string_dictionary_version() !=
+                TQEX_STRING_DICTIONARY_C_API_VERSION) {
+            reject("unsupported TQEX VARCHAR dictionary C API version " +
+                   std::to_string(string_dictionary_version()));
+        }
+        if (candidate_ok && requirements.string_dictionary) {
+            std::array<char, TQEX_STRING_DICTIONARY_C_API_ERROR_CAPACITY>
+                dictionary_health_error {};
+            if (!string_dictionary_available(
+                    device_index, dictionary_health_error.data(),
+                    dictionary_health_error.size())) {
+                reject(dictionary_health_error.data());
+            }
         }
         if (candidate_ok && requirements.grouped_aggregate &&
             (!grouped_version || !grouped_available || !grouped_create ||
@@ -1716,7 +1928,21 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             batch_destroy, batch_row_count,
             batch_column_count, batch_device_index,
             batch_export_selection, batch_reset_selection,
-            batch_intersect_selection_bool_slot, grouped_create,
+            batch_intersect_selection_bool_slot,
+            string_dictionary_version, string_dictionary_available,
+            string_dictionary_create, string_dictionary_update_batch,
+            string_dictionary_finalize, string_dictionary_attach_batch,
+            string_dictionary_estimate_live_payload,
+            string_dictionary_domain_info,
+            string_dictionary_export_selected,
+            string_dictionary_selected_view,
+            string_dictionary_selected_destroy,
+            string_dictionary_phase, string_dictionary_device_index,
+            string_dictionary_row_count, string_dictionary_category_count,
+            string_dictionary_current_string_bytes,
+            string_dictionary_current_live_payload_bytes,
+            string_dictionary_peak_live_payload_bytes,
+            string_dictionary_destroy, grouped_create,
             grouped_create_bounded, grouped_reserve, grouped_active_group_count,
             grouped_allocated_group_capacity, grouped_max_group_count, grouped_update,
             grouped_update_batch, grouped_gather_batch,
@@ -5645,6 +5871,331 @@ int64_t NativeAggregateBackend::FinalizeStringDistinct(
         throw ExecutorException("TQEX native string distinct finalize failed: " + detail);
     }
     return distinct_count;
+}
+
+shared_ptr<NativeStringDictionaryProgram>
+NativeAggregateBackend::CreateStringDictionary(
+    int64_t max_rows, int64_t max_unique_values,
+    int64_t max_string_bytes, int64_t max_live_payload_bytes) const {
+    auto create_fn = RequireFeature(
+        string_dictionary_create, "VARCHAR dictionary", "bounded creation");
+    auto destroy_fn = RequireFeature(
+        string_dictionary_destroy, "VARCHAR dictionary", "destruction");
+    if (max_rows < 0 || max_unique_values < 0 ||
+        max_string_bytes < 0 || max_live_payload_bytes < 0) {
+        throw InvalidInputException(
+            "TQEX native VARCHAR dictionary bounds must be non-negative");
+    }
+    tqex_string_dictionary_state *state = nullptr;
+    std::array<char, TQEX_STRING_DICTIONARY_C_API_ERROR_CAPACITY> error {};
+    if (create_fn(
+            max_rows, max_unique_values, max_string_bytes,
+            max_live_payload_bytes, device_index, &state, error.data(),
+            error.size()) != 0 || !state) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown bounded dictionary creation failure";
+        throw ExecutorException(
+            "TQEX native VARCHAR dictionary creation failed: " + detail);
+    }
+    auto program = shared_ptr<NativeStringDictionaryProgram>(
+        new NativeStringDictionaryProgram(destroy_fn, state));
+    auto phase_fn = RequireFeature(
+        string_dictionary_phase, "VARCHAR dictionary", "phase inspection");
+    auto device_fn = RequireFeature(
+        string_dictionary_device_index, "VARCHAR dictionary", "device inspection");
+    if (phase_fn(state) != TQEX_STRING_DICTIONARY_BUILDING ||
+        device_fn(state) != device_index) {
+        throw ExecutorException(
+            "TQEX native VARCHAR dictionary creation returned invalid state metadata");
+    }
+    return program;
+}
+
+void NativeAggregateBackend::UpdateStringDictionaryFromBatch(
+    const NativeStringDictionaryProgram &program,
+    const tqex_batch_state *batch, int32_t row_id_slot,
+    int32_t string_slot) const {
+    auto update_fn = RequireFeature(
+        string_dictionary_update_batch, "VARCHAR dictionary", "build update");
+    auto device_fn = RequireFeature(
+        string_dictionary_device_index, "VARCHAR dictionary", "device inspection");
+    if (device_fn(program.state) != device_index || !batch ||
+        !batch_device_index || batch_device_index(batch) != device_index) {
+        throw InvalidInputException(
+            "TQEX native VARCHAR dictionary update belongs to another backend device");
+    }
+    std::array<char, TQEX_STRING_DICTIONARY_C_API_ERROR_CAPACITY> error {};
+    if (update_fn(program.state, batch, row_id_slot, string_slot, error.data(),
+                  error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown dictionary build update failure";
+        throw ExecutorException(
+            "TQEX native VARCHAR dictionary update failed: " + detail);
+    }
+}
+
+void NativeAggregateBackend::FinalizeStringDictionary(
+    const NativeStringDictionaryProgram &program,
+    int64_t expected_row_count_at_eof) const {
+    auto finalize_fn = RequireFeature(
+        string_dictionary_finalize, "VARCHAR dictionary", "finalize");
+    auto device_fn = RequireFeature(
+        string_dictionary_device_index, "VARCHAR dictionary", "device inspection");
+    if (device_fn(program.state) != device_index) {
+        throw InvalidInputException(
+            "TQEX native VARCHAR dictionary belongs to another backend device");
+    }
+    if (expected_row_count_at_eof < 0) {
+        throw InvalidInputException(
+            "TQEX native VARCHAR dictionary EOF row count must be non-negative");
+    }
+    std::array<char, TQEX_STRING_DICTIONARY_C_API_ERROR_CAPACITY> error {};
+    if (finalize_fn(program.state, expected_row_count_at_eof, error.data(),
+                    error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown dictionary finalize failure";
+        throw ExecutorException(
+            "TQEX native VARCHAR dictionary finalize failed: " + detail);
+    }
+    (void)StringDictionaryDomainInfo(program);
+}
+
+NativeStringDictionaryDomain NativeAggregateBackend::StringDictionaryDomainInfo(
+    const NativeStringDictionaryProgram &program) const {
+    auto domain_fn = RequireFeature(
+        string_dictionary_domain_info, "VARCHAR dictionary", "domain inspection");
+    auto device_fn = RequireFeature(
+        string_dictionary_device_index, "VARCHAR dictionary", "device inspection");
+    NativeStringDictionaryDomain result;
+    tqex_dictionary_domain domain {};
+    std::array<char, TQEX_STRING_DICTIONARY_C_API_ERROR_CAPACITY> error {};
+    result.device_index = device_fn(program.state);
+    if (result.device_index != device_index) {
+        throw InvalidInputException(
+            "TQEX native VARCHAR dictionary belongs to another backend device");
+    }
+    if (domain_fn(program.state, &domain, error.data(), error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown dictionary domain failure";
+        throw ExecutorException(
+            "TQEX native VARCHAR dictionary domain inspection failed: " +
+            detail);
+    }
+    if (domain.id == 0 || domain.cardinality < 0 ||
+        domain.semantics !=
+            TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1) {
+        throw ExecutorException(
+            "TQEX native VARCHAR dictionary returned invalid domain metadata");
+    }
+    result.id = domain.id;
+    result.cardinality = domain.cardinality;
+    result.semantics = domain.semantics;
+    return result;
+}
+
+NativeStringDictionaryAttachResult
+NativeAggregateBackend::AttachStringDictionaryToBatch(
+    const NativeStringDictionaryProgram &program, tqex_batch_state *batch,
+    int32_t row_id_slot, int32_t string_slot,
+    int64_t max_call_live_payload_bytes) const {
+    auto attach_fn = RequireFeature(
+        string_dictionary_attach_batch, "VARCHAR dictionary", "batch attach");
+    auto row_count_fn = RequireFeature(
+        batch_row_count, "VARCHAR dictionary batch metadata", "row count");
+    (void)StringDictionaryDomainInfo(program);
+    if (!batch || !batch_device_index ||
+        batch_device_index(batch) != device_index) {
+        throw InvalidInputException(
+            "TQEX native VARCHAR dictionary attach batch belongs to another backend device");
+    }
+    if (max_call_live_payload_bytes < 0) {
+        throw InvalidInputException(
+            "TQEX native VARCHAR dictionary attach live-payload bound must be non-negative");
+    }
+    const auto row_count = row_count_fn(batch);
+    if (row_count < 0 ||
+        row_count > std::numeric_limits<int64_t>::max() /
+                        static_cast<int64_t>(sizeof(int32_t))) {
+        throw ExecutorException(
+            "TQEX native VARCHAR dictionary attach row count is invalid");
+    }
+    NativeStringDictionaryAttachResult result;
+    int64_t attached_payload_bytes = 0;
+    std::array<char, TQEX_STRING_DICTIONARY_C_API_ERROR_CAPACITY> error {};
+    if (attach_fn(
+            program.state, batch, row_id_slot, string_slot,
+            max_call_live_payload_bytes, &attached_payload_bytes,
+            error.data(), error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown dictionary attach failure";
+        throw ExecutorException(
+            "TQEX native VARCHAR dictionary attach failed: " + detail);
+    }
+    const auto expected_payload =
+        row_count * static_cast<int64_t>(sizeof(int32_t));
+    if (attached_payload_bytes != expected_payload) {
+        throw ExecutorException(
+            "TQEX native VARCHAR dictionary attach payload differs from the materialized INT32 codes");
+    }
+    result.materialized_payload_bytes = attached_payload_bytes;
+    return result;
+}
+
+int64_t NativeAggregateBackend::EstimateStringDictionaryLivePayload(
+    const NativeStringDictionaryProgram &program, int32_t operation,
+    int64_t row_count, int64_t string_bytes) const {
+    auto estimate_fn = RequireFeature(
+        string_dictionary_estimate_live_payload, "VARCHAR dictionary",
+        "live-payload estimate");
+    if (operation < TQEX_STRING_DICTIONARY_WORKSPACE_UPDATE ||
+        operation > TQEX_STRING_DICTIONARY_WORKSPACE_EXPORT ||
+        row_count < 0 || string_bytes < 0) {
+        throw InvalidInputException(
+            "TQEX native VARCHAR dictionary estimate arguments are invalid");
+    }
+    int64_t required_live_payload_bytes = -1;
+    std::array<char, TQEX_STRING_DICTIONARY_C_API_ERROR_CAPACITY> error {};
+    if (estimate_fn(
+            program.state, operation, row_count, string_bytes,
+            &required_live_payload_bytes, error.data(), error.size()) != 0 ||
+        required_live_payload_bytes < 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown dictionary live-payload estimate failure";
+        throw ExecutorException(
+            "TQEX native VARCHAR dictionary live-payload estimate failed: " +
+            detail);
+    }
+    return required_live_payload_bytes;
+}
+
+NativeStringDictionarySelectedValues
+NativeAggregateBackend::ExportSelectedStringDictionary(
+    const NativeStringDictionaryProgram &program,
+    const vector<int32_t> &category_codes,
+    const vector<uint8_t> &validity,
+    int64_t max_selected_string_bytes) const {
+    auto export_fn = RequireFeature(
+        string_dictionary_export_selected, "VARCHAR dictionary",
+        "selected export");
+    auto view_fn = RequireFeature(
+        string_dictionary_selected_view, "VARCHAR dictionary",
+        "selected export view");
+    auto destroy_fn = RequireFeature(
+        string_dictionary_selected_destroy, "VARCHAR dictionary",
+        "selected export destruction");
+    if (category_codes.size() >
+            NumericCast<size_t>(
+                TQEX_STRING_DICTIONARY_SELECTED_EXPORT_MAX_ROWS) ||
+        (!validity.empty() && validity.size() != category_codes.size()) ||
+        max_selected_string_bytes < 0 ||
+        max_selected_string_bytes > NativeSelectedVarcharByteBudget::MAX_BYTES) {
+        throw InvalidInputException(
+            "TQEX native VARCHAR dictionary selected export bounds are invalid");
+    }
+    NativeStringDictionarySelectedValues result;
+    result.domain = StringDictionaryDomainInfo(program);
+    tqex_string_dictionary_selected_export *native_result = nullptr;
+    std::array<char, TQEX_STRING_DICTIONARY_C_API_ERROR_CAPACITY> error {};
+    if (export_fn(
+            program.state,
+            category_codes.empty() ? nullptr : category_codes.data(),
+            validity.empty() ? nullptr : validity.data(),
+            NumericCast<int64_t>(category_codes.size()),
+            max_selected_string_bytes, &native_result, error.data(),
+            error.size()) != 0 || !native_result) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown selected dictionary export failure";
+        throw ExecutorException(
+            "TQEX native VARCHAR dictionary selected export failed: " + detail);
+    }
+    NativeStringDictionarySelectedExportGuard guard(native_result, destroy_fn);
+    tqex_string_dictionary_selected_view view {};
+    error.fill(0);
+    if (view_fn(guard.Get(), &view, error.data(), error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown selected dictionary view failure";
+        throw ExecutorException(
+            "TQEX native VARCHAR dictionary selected view failed: " + detail);
+    }
+    const auto row_count = NumericCast<int64_t>(category_codes.size());
+    if (view.row_count != row_count || view.byte_count < 0 ||
+        view.byte_count > max_selected_string_bytes || !view.offsets ||
+        (row_count > 0 && !view.validity) ||
+        (view.byte_count > 0 && !view.bytes) || view.offsets[0] != 0 ||
+        view.offsets[row_count] != view.byte_count) {
+        throw ExecutorException(
+            "TQEX native VARCHAR dictionary selected view is malformed");
+    }
+    result.offsets.assign(view.offsets, view.offsets + row_count + 1);
+    if (view.byte_count > 0) {
+        result.bytes.assign(view.bytes, view.bytes + view.byte_count);
+    }
+    if (row_count > 0) {
+        result.validity.assign(view.validity, view.validity + row_count);
+    }
+    for (int64_t index = 0; index < row_count; ++index) {
+        const auto begin = result.offsets[NumericCast<size_t>(index)];
+        const auto end = result.offsets[NumericCast<size_t>(index + 1)];
+        if (begin < 0 || end < begin || end > view.byte_count ||
+            (result.validity[NumericCast<size_t>(index)] == 0 && begin != end)) {
+            throw ExecutorException(
+                "TQEX native VARCHAR dictionary selected view has invalid offsets or NULL payload");
+        }
+        result.validity[NumericCast<size_t>(index)] =
+            result.validity[NumericCast<size_t>(index)] ? 1 : 0;
+    }
+    return result;
+}
+
+NativeStringDictionaryMetrics NativeAggregateBackend::StringDictionaryMetrics(
+    const NativeStringDictionaryProgram &program) const {
+    auto phase_fn = RequireFeature(
+        string_dictionary_phase, "VARCHAR dictionary", "phase metric");
+    auto device_fn = RequireFeature(
+        string_dictionary_device_index, "VARCHAR dictionary", "device metric");
+    auto row_count_fn = RequireFeature(
+        string_dictionary_row_count, "VARCHAR dictionary", "row metric");
+    auto category_count_fn = RequireFeature(
+        string_dictionary_category_count, "VARCHAR dictionary", "category metric");
+    auto string_bytes_fn = RequireFeature(
+        string_dictionary_current_string_bytes, "VARCHAR dictionary",
+        "string-byte metric");
+    auto current_payload_fn = RequireFeature(
+        string_dictionary_current_live_payload_bytes, "VARCHAR dictionary",
+        "current payload metric");
+    auto peak_payload_fn = RequireFeature(
+        string_dictionary_peak_live_payload_bytes, "VARCHAR dictionary",
+        "peak payload metric");
+    NativeStringDictionaryMetrics result;
+    result.phase = phase_fn(program.state);
+    result.device_index = device_fn(program.state);
+    result.row_count = row_count_fn(program.state);
+    result.category_count = category_count_fn(program.state);
+    result.current_string_bytes = string_bytes_fn(program.state);
+    result.current_live_payload_bytes = current_payload_fn(program.state);
+    result.peak_live_payload_bytes = peak_payload_fn(program.state);
+    if (result.device_index != device_index) {
+        throw InvalidInputException(
+            "TQEX native VARCHAR dictionary belongs to another backend device");
+    }
+    if (result.phase < TQEX_STRING_DICTIONARY_BUILDING ||
+        result.phase > TQEX_STRING_DICTIONARY_POISONED ||
+        result.row_count < 0 || result.category_count < 0 ||
+        result.current_string_bytes < 0 ||
+        result.current_live_payload_bytes < 0 ||
+        result.peak_live_payload_bytes < result.current_live_payload_bytes) {
+        throw ExecutorException(
+            "TQEX native VARCHAR dictionary returned invalid metrics");
+    }
+    return result;
 }
 
 vector<tqex_aggregate_result> NativeAggregateBackend::Finalize(tqex_aggregate_state *state,
