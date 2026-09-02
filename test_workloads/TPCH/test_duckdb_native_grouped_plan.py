@@ -192,13 +192,14 @@ class DuckdbNativeGroupedPlanTests(unittest.TestCase):
     def test_q35_projected_composite_cold_build_then_warm_hit(self):
         if not CLICKBENCH_1M_DATABASE.is_file():
             self.skipTest("ClickBench 1M database has not been prepared")
+        device = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "cpu")
         target = self._open_connection(CLICKBENCH_1M_DATABASE)
         try:
             target.execute("SET tqex_execution_mode='duckdb'")
             target.execute("SET tqex_required=false")
             expected = target.execute(clickbench_sqls[34]).fetchall()
             target.execute("SET tqex_execution_mode='tqex-hybrid'")
-            target.execute("SET tqex_device='cpu'")
+            target.execute(f"SET tqex_device='{device}'")
             target.execute("SET tqex_required=true")
             target.execute("SET tqex_string_dictionary_cache='required'")
             target.execute("PREPARE cached_q35 AS " + clickbench_sqls[34])

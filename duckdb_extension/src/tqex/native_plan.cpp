@@ -1403,8 +1403,33 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
                            "native grouped top-n requires a base-table sequential scan without sampling");
     }
 
+    vector<idx_t> direct_varchar_group_sources;
+    for (const auto &group : aggregate_op.groups) {
+        const auto *group_expression =
+            StripInternalGroupedKeyWrappers(group.get());
+        if (!group_expression ||
+            group_expression->GetExpressionClass() !=
+                ExpressionClass::BOUND_COLUMN_REF) {
+            continue;
+        }
+        idx_t scan_index = 0;
+        string ignored;
+        if (TryResolveGroupedScanBinding(
+                *aggregate_op.children[0],
+                group_expression->Cast<BoundColumnRefExpression>(), get,
+                scan_index, ignored) &&
+            NativeScanColumnType(get, scan_index).id() ==
+                LogicalTypeId::VARCHAR &&
+            std::find(direct_varchar_group_sources.begin(),
+                      direct_varchar_group_sources.end(), scan_index) ==
+                direct_varchar_group_sources.end()) {
+            direct_varchar_group_sources.push_back(scan_index);
+        }
+    }
     NativePlan grouped_expression_plan;
-    grouped_expression_plan.runtime_input_count = NativeScanColumnCount(get);
+    grouped_expression_plan.runtime_input_count =
+        NativeScanColumnCount(get) +
+        (direct_varchar_group_sources.empty() ? 0 : 1);
     vector<NativeGroupedKeySpec> grouped_keys;
     grouped_keys.reserve(aggregate_op.groups.size());
     for (idx_t group_index = 0; group_index < aggregate_op.groups.size();
@@ -1632,6 +1657,19 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     native_plan->grouped_group_key_encoder_scalar_type =
         first_group_key.encoder_scalar_type;
     native_plan->grouped_keys = std::move(grouped_keys);
+    native_plan->runtime_input_count = NativeScanColumnCount(get);
+    for (const auto source : direct_varchar_group_sources) {
+        (void)AddPrimaryScanVarcharDictionaryRequest(
+            *native_plan, get, source);
+    }
+    if (!direct_varchar_group_sources.empty() &&
+        native_plan->runtime_input_count !=
+            NativeScanColumnCount(get) + 1) {
+        return UnsupportedExpression(
+            aggregate_op,
+            "native direct VARCHAR grouping could not reserve physical ROWID provenance",
+            "AGGREGATE/groups");
+    }
     auto &scan_bind_data = get.bind_data->Cast<TableScanBindData>();
     const auto total_rows = NumericCast<int64_t>(
         scan_bind_data.table.GetStorage().GetTotalRows());
@@ -1657,7 +1695,8 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     native_plan->string_case = std::move(grouped_expression_plan.string_case);
     native_plan->string_transforms =
         std::move(grouped_expression_plan.string_transforms);
-    native_plan->runtime_input_count = grouped_expression_plan.runtime_input_count;
+    native_plan->runtime_input_count =
+        grouped_expression_plan.runtime_input_count;
     native_plan->requires_group_key_encoding = true;
     native_plan->grouped_output_sources = shape.output_sources;
     native_plan->grouped_order_sources = {order_source};
