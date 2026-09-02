@@ -869,9 +869,22 @@ public:
                 warm_dictionary_count_request &&
                 warm_dictionary_count_request->request.selected_decode_only &&
                 !warm_dictionary_count_request->request.requires_raw_varchar;
+            const auto *warm_dictionary_distinct_request =
+                plan.grouped_dictionary_distinct_once_eligible
+                    ? WarmVarcharDictionaryRequest(
+                          plan.grouped_group_key_input_index)
+                    : nullptr;
+            grouped_dictionary_distinct_once_enabled =
+                !grouped_dictionary_count_once_enabled &&
+                warm_dictionary_distinct_request &&
+                warm_dictionary_distinct_request->request
+                    .selected_decode_only &&
+                !warm_dictionary_distinct_request->request
+                     .requires_raw_varchar;
             grouped_unique_count_enabled = CanUseGroupedUniqueCount(plan);
             grouped_distinct_once_enabled = CanUseGroupedDistinctOnce(plan);
             if (!grouped_dictionary_count_once_enabled &&
+                !grouped_dictionary_distinct_once_enabled &&
                 !grouped_unique_count_enabled &&
                 !grouped_distinct_once_enabled) {
             vector<tqex_grouped_aggregate_spec> specs;
@@ -1209,7 +1222,8 @@ public:
 
     bool CanUseResidentCacheForCurrentDictionaries(
         const NativePlan &plan) const {
-        if (plan.grouped_dictionary_count_once_eligible) {
+        if (plan.grouped_dictionary_count_once_eligible ||
+            plan.grouped_dictionary_distinct_once_eligible) {
             if (!plan.aggregate_backend ||
                 plan.aggregate_backend->DeviceIndex() < 0 ||
                 !varchar_dictionary_hit_mode ||
@@ -1903,6 +1917,12 @@ public:
     NativeDictionaryGroupedCountView grouped_dictionary_count_once_rows;
     NativeStringDictionarySelectedValues grouped_dictionary_count_once_keys;
     idx_t grouped_dictionary_count_once_output_end = 0;
+    bool grouped_dictionary_distinct_once_enabled = false;
+    shared_ptr<NativeGroupedDictionaryDistinctOnceResult>
+        grouped_dictionary_distinct_once_result;
+    NativeDictionaryGroupedCountView grouped_dictionary_distinct_once_rows;
+    NativeStringDictionarySelectedValues grouped_dictionary_distinct_once_keys;
+    idx_t grouped_dictionary_distinct_once_output_end = 0;
     bool grouped_unique_count_enabled = false;
     shared_ptr<NativeGroupKeyUniqueCountProgram> grouped_unique_count_program;
     NativeGroupKeyUniqueCountView grouped_unique_count_rows;
@@ -2524,7 +2544,8 @@ bool CanUseGroupedResidentCache(const NativePlan &plan) {
         !plan.string_transforms.empty() || plan.string_case) {
         return false;
     }
-    if (plan.grouped_dictionary_count_once_eligible) {
+    if (plan.grouped_dictionary_count_once_eligible ||
+        plan.grouped_dictionary_distinct_once_eligible) {
         if (plan.varchar_dictionary_requests.size() != 1 ||
             !plan.varchar_dictionary_requests[0].selected_decode_only ||
             plan.varchar_dictionary_requests[0].requires_raw_varchar) {
@@ -4258,6 +4279,7 @@ public:
             return;
         }
         D_ASSERT(state.grouped_dictionary_count_once_enabled ||
+                 state.grouped_dictionary_distinct_once_enabled ||
                  state.grouped_unique_count_enabled ||
                  state.grouped_distinct_once_enabled || state.grouped_state);
         NativeBatchGuard resident_batch(plan.aggregate_backend, row_count);
@@ -4334,6 +4356,50 @@ public:
                 !dictionary_live_reservations.empty()) {
                 throw ExecutorException(
                     "native grouped dictionary count-once requires a zero-materialization full-range dictionary attach");
+            }
+            if (state.CanAdoptResidentBatch(
+                    dictionary_full_range_cache_backed) &&
+                state.AdoptResidentBatch(
+                    resident_batch.Get(), std::move(resident_slots),
+                    dictionary_batch_bytes, raw_column_count,
+                    NumericCast<int64_t>(row_count))) {
+                resident_batch.Release();
+            }
+            for (auto &column : columns) {
+                column.Reset();
+            }
+            row_count = 0;
+            return;
+        }
+        if (state.grouped_dictionary_distinct_once_enabled) {
+            if (state.grouped_dictionary_distinct_once_result) {
+                throw InternalException(
+                    "native grouped dictionary distinct-once scan exceeded one resident morsel");
+            }
+            if (row_count > TQEX_DICTIONARY_COUNT_ONCE_MAX_INPUT_ROWS) {
+                throw InternalException(
+                    "native grouped dictionary distinct-once morsel exceeds its admitted row cap");
+            }
+            const auto value_source = NumericCast<idx_t>(
+                plan.grouped_aggregates[0].backend_spec.input_index);
+            if (value_source >= resident_slots.size() ||
+                resident_slots[value_source] < 0) {
+                throw InternalException(
+                    "native grouped dictionary distinct-once value slot is unavailable");
+            }
+            state.grouped_dictionary_distinct_once_result =
+                plan.aggregate_backend->CreateGroupedDictionaryDistinctOnce(
+                    resident_batch.Get(), group_slot,
+                    resident_slots[value_source],
+                    NumericCast<int64_t>(
+                        TQEX_DICTIONARY_COUNT_ONCE_MAX_INPUT_ROWS),
+                    plan.grouped_order_descending[0] != 0,
+                    plan.grouped_order_nulls_first[0] != 0,
+                    plan.grouped_limit, plan.grouped_offset);
+            if (!dictionary_full_range_cache_backed ||
+                !dictionary_live_reservations.empty()) {
+                throw ExecutorException(
+                    "native grouped dictionary distinct-once requires a zero-materialization full-range dictionary attach");
             }
             if (state.CanAdoptResidentBatch(
                     dictionary_full_range_cache_backed) &&
@@ -11262,6 +11328,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     }
                     for (auto &cached : state.resident_cache_entry->batches) {
                         if (state.grouped_dictionary_count_once_consumed ||
+                            state.grouped_dictionary_distinct_once_result ||
                             state.grouped_unique_count_program ||
                             state.grouped_distinct_once_result) {
                             throw InternalException(
@@ -11275,6 +11342,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             dictionary_live_reservations;
                         if (native_plan
                                 ->grouped_dictionary_count_once_eligible ||
+                            native_plan
+                                ->grouped_dictionary_distinct_once_eligible ||
                             !native_plan->string_filters.empty()) {
                             vector<int64_t> dictionary_string_bytes(
                                 native_plan->varchar_dictionary_requests.size(),
@@ -11318,6 +11387,33 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                                         native_plan->grouped_limit,
                                         native_plan->grouped_offset);
                             state.grouped_dictionary_count_once_consumed = true;
+                        } else if (
+                            state.grouped_dictionary_distinct_once_enabled) {
+                            const auto value_source = NumericCast<idx_t>(
+                                native_plan->grouped_aggregates[0]
+                                    .backend_spec.input_index);
+                            if (value_source >=
+                                    cached.resident_slots.size() ||
+                                cached.resident_slots[value_source] < 0) {
+                                throw InternalException(
+                                    "native grouped dictionary distinct-once cached value slot is unavailable");
+                            }
+                            state.grouped_dictionary_distinct_once_result =
+                                native_plan->aggregate_backend
+                                    ->CreateGroupedDictionaryDistinctOnce(
+                                        cached.batch,
+                                        cached.resident_slots[key_source],
+                                        cached.resident_slots[value_source],
+                                        NumericCast<int64_t>(
+                                            TQEX_DICTIONARY_COUNT_ONCE_MAX_INPUT_ROWS),
+                                        native_plan
+                                                ->grouped_order_descending[0] !=
+                                            0,
+                                        native_plan
+                                                ->grouped_order_nulls_first[0] !=
+                                            0,
+                                        native_plan->grouped_limit,
+                                        native_plan->grouped_offset);
                         } else if (state.grouped_distinct_once_enabled) {
                             const auto value_source = NumericCast<idx_t>(
                                 native_plan->grouped_aggregates[0]
@@ -11507,6 +11603,66 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     }
                     state.grouped_output_offset = 0;
                     state.grouped_dictionary_count_once_output_end = row_count;
+                } else if (
+                    state.grouped_dictionary_distinct_once_enabled) {
+                    if (state.grouped_dictionary_distinct_once_result) {
+                        state.grouped_dictionary_distinct_once_rows =
+                            native_plan->aggregate_backend
+                                ->ExportGroupedDictionaryDistinctOnce(
+                                    *state
+                                         .grouped_dictionary_distinct_once_result);
+                    } else {
+                        auto &bind = native_plan->scan->bind_data
+                                         ->Cast<TableScanBindData>();
+                        if (bind.table.GetStorage().GetTotalRows() != 0) {
+                            throw InternalException(
+                                "native grouped dictionary distinct-once result is unavailable");
+                        }
+                    }
+                    const auto row_count =
+                        state.grouped_dictionary_distinct_once_rows
+                            .dictionary_codes.size();
+                    if (state.grouped_dictionary_distinct_once_rows
+                                .counts.size() != row_count ||
+                        state.grouped_dictionary_distinct_once_rows
+                                .key_validity.size() != row_count) {
+                        throw InternalException(
+                            "native grouped dictionary distinct-once export arity differs");
+                    }
+                    const auto *runtime =
+                        state.WarmVarcharDictionaryRequest(
+                            native_plan->grouped_group_key_input_index);
+                    if (!runtime || !runtime->handle.Valid() ||
+                        !runtime->request.selected_decode_only ||
+                        runtime->request.requires_raw_varchar) {
+                        throw InternalException(
+                            "native grouped dictionary distinct-once lost its warm selected-decode dictionary");
+                    }
+                    NativeSelectedVarcharByteBudget selected_varchar_budget;
+                    state.grouped_dictionary_distinct_once_keys =
+                        runtime->handle.Backend()
+                            ->ExportSelectedStringDictionary(
+                                *runtime->handle.Program(),
+                                state.grouped_dictionary_distinct_once_rows
+                                    .dictionary_codes,
+                                state.grouped_dictionary_distinct_once_rows
+                                    .key_validity,
+                                selected_varchar_budget.RemainingBytes());
+                    selected_varchar_budget.PreflightAndReserve(
+                        NumericCast<int64_t>(
+                            state.grouped_dictionary_distinct_once_keys
+                                .bytes.size()),
+                        "dictionary distinct-once keys");
+                    if (state.grouped_dictionary_distinct_once_keys
+                                .validity.size() != row_count ||
+                        state.grouped_dictionary_distinct_once_keys
+                                .offsets.size() != row_count + 1) {
+                        throw InternalException(
+                            "native grouped dictionary distinct-once decoded key arity differs");
+                    }
+                    state.grouped_output_offset = 0;
+                    state.grouped_dictionary_distinct_once_output_end =
+                        row_count;
                 } else if (state.grouped_distinct_once_enabled) {
                     if (!state.grouped_distinct_once_result) {
                         throw InternalException(
@@ -12014,6 +12170,38 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 state.grouped_output_offset += output_count;
                 if (state.grouped_output_offset >=
                     state.grouped_dictionary_count_once_output_end) {
+                    state.grouped_finished = true;
+                    return SourceResultType::FINISHED;
+                }
+                return SourceResultType::HAVE_MORE_OUTPUT;
+            }
+            if (state.grouped_dictionary_distinct_once_enabled) {
+                if (state.grouped_output_offset >=
+                    state.grouped_dictionary_distinct_once_output_end) {
+                    state.grouped_finished = true;
+                    return SourceResultType::FINISHED;
+                }
+                const auto output_count = MinValue<idx_t>(
+                    STANDARD_VECTOR_SIZE,
+                    state.grouped_dictionary_distinct_once_output_end -
+                        state.grouped_output_offset);
+                chunk.SetCardinality(output_count);
+                for (idx_t row = 0; row < output_count; ++row) {
+                    const auto index = state.grouped_output_offset + row;
+                    chunk.SetValue(
+                        0, row,
+                        SelectedDictionaryStringValue(
+                            state.grouped_dictionary_distinct_once_keys,
+                            index));
+                    chunk.SetValue(
+                        1, row,
+                        Value::BIGINT(
+                            state.grouped_dictionary_distinct_once_rows
+                                .counts[index]));
+                }
+                state.grouped_output_offset += output_count;
+                if (state.grouped_output_offset >=
+                    state.grouped_dictionary_distinct_once_output_end) {
                     state.grouped_finished = true;
                     return SourceResultType::FINISHED;
                 }

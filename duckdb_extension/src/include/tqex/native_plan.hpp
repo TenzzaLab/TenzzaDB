@@ -257,6 +257,7 @@ struct NativePlan {
     int64_t grouped_limit = -1;
     int64_t grouped_offset = 0;
     bool grouped_dictionary_count_once_eligible = false;
+    bool grouped_dictionary_distinct_once_eligible = false;
     vector<idx_t> ordered_output_sources;
     vector<NativeOrderedSortKeySpec> ordered_sort_keys;
     vector<NativeVarcharDictionaryRequest> varchar_dictionary_requests;

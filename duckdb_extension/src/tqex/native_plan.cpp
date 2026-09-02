@@ -439,12 +439,80 @@ bool CanUseGroupedDictionaryCountOncePlan(const NativePlan &plan) {
                TQEX_DICTIONARY_COUNT_ONCE_MAX_INPUT_ROWS;
 }
 
+bool CanUseGroupedDictionaryDistinctOncePlan(const NativePlan &plan) {
+    if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
+        !plan.scan->bind_data || !plan.requires_group_key_encoding ||
+        plan.grouped_keys.size() > 1 ||
+        plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
+        !plan.expression_instructions.empty() ||
+        !plan.string_transforms.empty() || plan.string_case ||
+        plan.grouped_filtered_topn || plan.grouped_unordered_limit ||
+        plan.grouped_ordered_full || plan.grouped_aggregates.size() != 1 ||
+        plan.grouped_aggregates[0].string_min ||
+        plan.grouped_aggregates[0].backend_spec.kind !=
+            TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT ||
+        plan.grouped_aggregates[0].backend_spec.input_index < 0 ||
+        (plan.grouped_aggregates[0].backend_spec.scalar_type !=
+             TQEX_GROUPED_AGGREGATE_SCALAR_INT32 &&
+         plan.grouped_aggregates[0].backend_spec.scalar_type !=
+             TQEX_GROUPED_AGGREGATE_SCALAR_INT64) ||
+        plan.grouped_output_sources.size() != 2 ||
+        plan.grouped_output_sources[0] != 0 ||
+        plan.grouped_output_sources[1] != 1 ||
+        plan.grouped_order_sources.size() != 1 ||
+        plan.grouped_order_sources[0] != 1 ||
+        plan.grouped_order_descending.size() != 1 ||
+        plan.grouped_order_nulls_first.size() != 1 ||
+        plan.grouped_limit <= 0 ||
+        plan.grouped_limit > TQEX_DICTIONARY_COUNT_ONCE_MAX_LIMIT ||
+        plan.grouped_offset < 0 ||
+        plan.grouped_offset > TQEX_DICTIONARY_COUNT_ONCE_MAX_OFFSET) {
+        return false;
+    }
+    const auto key_type =
+        plan.grouped_keys.empty() ? plan.grouped_group_key_type.id()
+                                  : plan.grouped_keys[0].logical_type.id();
+    const auto key_source =
+        plan.grouped_keys.empty()
+            ? plan.grouped_group_key_input_index
+            : plan.grouped_keys[0].runtime_source_index;
+    if (key_type != LogicalTypeId::VARCHAR ||
+        NumericCast<idx_t>(
+            plan.grouped_aggregates[0].backend_spec.input_index) >=
+            plan.scan->output_types.size()) {
+        return false;
+    }
+    for (const auto &filter : plan.string_filters) {
+        if (filter.input_index != key_source ||
+            !StringFilterSupportsDictionaryLut(filter)) {
+            return false;
+        }
+    }
+    if (plan.varchar_dictionary_requests.size() != 1) {
+        return false;
+    }
+    const auto &request = plan.varchar_dictionary_requests[0];
+    if (request.scan_kind != NativeVarcharDictionaryScanKind::PRIMARY_SCAN ||
+        request.stage_id != NATIVE_STAGE_INVALID_ID ||
+        request.output_source != key_source) {
+        return false;
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    return bind.table.IsDuckTable() &&
+           bind.table.GetStorage().GetTotalRows() <=
+               TQEX_DICTIONARY_COUNT_ONCE_MAX_INPUT_ROWS;
+}
+
 void ConfigureVarcharDictionaryRawRequirements(NativePlan &plan) {
     plan.grouped_dictionary_count_once_eligible =
         CanUseGroupedDictionaryCountOncePlan(plan);
+    plan.grouped_dictionary_distinct_once_eligible =
+        !plan.grouped_dictionary_count_once_eligible &&
+        CanUseGroupedDictionaryDistinctOncePlan(plan);
     for (auto &request : plan.varchar_dictionary_requests) {
         request.selected_decode_only =
-            plan.grouped_dictionary_count_once_eligible &&
+            (plan.grouped_dictionary_count_once_eligible ||
+             plan.grouped_dictionary_distinct_once_eligible) &&
             request.scan_kind ==
                 NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
             request.output_source == plan.grouped_group_key_input_index;
@@ -23688,6 +23756,8 @@ NativeAggregateBackendRequirements BackendRequirementsForPlan(const NativePlan &
         !plan.varchar_dictionary_requests.empty();
     requirements.dictionary_count_once =
         plan.grouped_dictionary_count_once_eligible;
+    requirements.grouped_dictionary_distinct_once =
+        plan.grouped_dictionary_distinct_once_eligible;
     requirements.standard_aggregate =
         plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN;
     requirements.grouped_aggregate =
