@@ -38,12 +38,18 @@ enum class CompositeStringInputMode : int32_t {
     DICTIONARY = 2,
 };
 
-struct PackedNumericComponent {
+enum class PackedComponentKind : uint8_t {
+    NUMERIC_RANGE,
+    AUTHORITATIVE_DICTIONARY,
+};
+
+struct PackedComponent {
     int64_t min_value = 0;
     int64_t max_value = 0;
     int64_t radix = 0;
     int64_t multiplier = 0;
     bool nullable = false;
+    PackedComponentKind kind = PackedComponentKind::NUMERIC_RANGE;
 };
 
 struct tqex_composite_group_key_state {
@@ -53,10 +59,16 @@ struct tqex_composite_group_key_state {
                                    int64_t max_string_bytes_p,
                                    int64_t max_live_payload_bytes_p,
                                    bool bounded_p,
-                                   std::vector<PackedNumericComponent>
-                                       packed_numeric_p)
+                                   std::vector<PackedComponent>
+                                       packed_components_p,
+                                   std::vector<TqexDictionaryDomain>
+                                       expected_dictionary_domains_p,
+                                   bool packed_domains_trusted_p)
         : device(std::move(device_p)), scalar_types(std::move(scalar_types_p)),
-          packed_numeric(std::move(packed_numeric_p)),
+          packed_components(std::move(packed_components_p)),
+          expected_dictionary_domains(
+              std::move(expected_dictionary_domains_p)),
+          packed_domains_trusted(packed_domains_trusted_p),
           max_groups(max_groups_p), max_string_bytes(max_string_bytes_p),
           max_live_payload_bytes(max_live_payload_bytes_p),
           bounded(bounded_p) {
@@ -88,7 +100,15 @@ struct tqex_composite_group_key_state {
 
     at::Device device;
     std::vector<int32_t> scalar_types;
-    std::vector<PackedNumericComponent> packed_numeric;
+    std::vector<PackedComponent> packed_components;
+    // Entries with exact global dictionary semantics are constructor-declared
+    // domain identities. Empty entries leave the existing first-batch binding
+    // contract unchanged. They are retained even when mixed-radix packing is
+    // disabled by an unknown domain or checked product overflow.
+    std::vector<TqexDictionaryDomain> expected_dictionary_domains;
+    // The mixed constructor consumes planner/schema proofs. Legacy packed
+    // numeric keeps its historical runtime range/nullability validation.
+    bool packed_domains_trusted = false;
 
     // Component payloads live in geometrically grown append-only arenas in
     // dense-id discovery order. Device-resident fingerprint LSM runs only
@@ -252,15 +272,25 @@ bool IsStringScalarType(int32_t scalar_type) {
     return scalar_type == TQEX_COMPOSITE_GROUP_KEY_SCALAR_STRING;
 }
 
-bool UsesPackedNumericKeys(const tqex_composite_group_key_state *state) {
-    return !state->packed_numeric.empty();
-}
-
 bool UsesDictionaryCodes(const tqex_composite_group_key_state *state,
                          size_t component) {
     return IsStringScalarType(state->scalar_types[component]) &&
            state->string_input_modes[component] ==
                CompositeStringInputMode::DICTIONARY;
+}
+
+bool UsesPackedKeys(const tqex_composite_group_key_state *state) {
+    if (state->packed_components.size() != state->scalar_types.size()) {
+        return false;
+    }
+    for (size_t component = 0; component < state->scalar_types.size();
+         ++component) {
+        if (IsStringScalarType(state->scalar_types[component]) &&
+            !UsesDictionaryCodes(state, component)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 at::Tensor SelectRows(const at::Tensor &mask) {
@@ -833,52 +863,57 @@ TupleFingerprints BuildStringFingerprints(
     return {primary.contiguous(), secondary.contiguous()};
 }
 
-at::Tensor PackExactNumericTuple(
+at::Tensor PackExactMixedTuple(
     const tqex_composite_group_key_state *state,
     const ResidentMixedTuple &tuple) {
-    if (!UsesPackedNumericKeys(state) ||
-        tuple.values.size() != state->packed_numeric.size()) {
+    if (!UsesPackedKeys(state) ||
+        tuple.values.size() != state->packed_components.size()) {
         throw std::invalid_argument(
-            "packed composite numeric state and tuple widths differ");
+            "packed composite state and tuple widths differ");
     }
     const auto row_count = tuple.RowCount();
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(state->device);
     const auto bool_options =
         at::TensorOptions().dtype(at::kBool).device(state->device);
-    auto outside_range = at::zeros({row_count}, bool_options);
-    auto unexpected_null = at::zeros({row_count}, bool_options);
-    for (size_t component = 0; component < state->packed_numeric.size();
-         ++component) {
-        const auto &range = state->packed_numeric[component];
-        const auto &values = tuple.values[component];
-        const auto &validity = tuple.validity[component];
-        outside_range |= validity.logical_and(
-            values.lt(range.min_value).logical_or(
-                values.gt(range.max_value)));
-        if (!range.nullable) {
-            unexpected_null |= validity.logical_not();
+    if (!state->packed_domains_trusted) {
+        auto outside_range = at::zeros({row_count}, bool_options);
+        auto unexpected_null = at::zeros({row_count}, bool_options);
+        for (size_t component = 0;
+             component < state->packed_components.size(); ++component) {
+            const auto &range = state->packed_components[component];
+            const auto &values = tuple.values[component];
+            const auto &validity = tuple.validity[component];
+            outside_range |= validity.logical_and(
+                values.lt(range.min_value).logical_or(
+                    values.gt(range.max_value)));
+            if (!range.nullable) {
+                unexpected_null |= validity.logical_not();
+            }
         }
-    }
-    auto violations = at::stack(
-                          {outside_range.any(), unexpected_null.any()})
-                          .to(at::kCPU)
-                          .contiguous();
-    if (violations.select(0, 0).item<bool>()) {
-        throw std::out_of_range(
-            "selected composite numeric value is outside its declared range");
-    }
-    if (violations.select(0, 1).item<bool>()) {
-        throw std::invalid_argument(
-            "selected composite numeric NULL violates declared nullability");
+        auto violations = at::stack(
+                              {outside_range.any(), unexpected_null.any()})
+                              .to(at::kCPU)
+                              .contiguous();
+        if (violations.select(0, 0).item<bool>()) {
+            throw std::out_of_range(
+                "selected composite value is outside its declared range/domain");
+        }
+        if (violations.select(0, 1).item<bool>()) {
+            throw std::invalid_argument(
+                "selected composite NULL violates declared packed nullability");
+        }
     }
 
     auto packed = at::zeros({row_count}, long_options);
-    for (size_t component = 0; component < state->packed_numeric.size();
+    for (size_t component = 0; component < state->packed_components.size();
          ++component) {
-        const auto &range = state->packed_numeric[component];
+        const auto &range = state->packed_components[component];
         const auto &validity = tuple.validity[component];
-        auto digit = tuple.values[component] - range.min_value;
+        // Authoritative VARCHAR codes arrive as INT32. Widen before applying
+        // a potentially large mixed-radix multiplier so the digit product is
+        // computed in INT64 rather than overflowing its physical carrier.
+        auto digit = tuple.values[component].to(at::kLong) - range.min_value;
         if (range.nullable) {
             digit = digit + 1;
         }
@@ -897,8 +932,8 @@ TupleFingerprints BuildTupleFingerprints(
     const auto row_count = tuple.RowCount();
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(state->device);
-    if (UsesPackedNumericKeys(state)) {
-        auto packed = PackExactNumericTuple(state, tuple);
+    if (UsesPackedKeys(state)) {
+        auto packed = PackExactMixedTuple(state, tuple);
         return {std::move(packed), at::zeros({row_count}, long_options)};
     }
     auto primary = at::full({row_count}, 1469598103934665603LL, long_options);
@@ -1117,7 +1152,7 @@ FingerprintFirstEncodeResult FingerprintFirstExactMixedTupleEncode(
     }
 
     auto order = at::arange(row_count, long_options);
-    if (!UsesPackedNumericKeys(state)) {
+    if (!UsesPackedKeys(state)) {
         order = StableArgsort(fingerprints.secondary, order);
     }
     order = StableArgsort(fingerprints.primary, order);
@@ -1140,10 +1175,10 @@ FingerprintFirstEncodeResult FingerprintFirstExactMixedTupleEncode(
     auto representative_positions = SelectRows(boundary);
     auto representatives = order.index_select(0, representative_positions);
 
-    // Packed numeric keys are injective over the declared component domains,
-    // including their reserved NULL digits. Equal packed keys are therefore
-    // exact tuple identity and never require fingerprint collision checks.
-    if (UsesPackedNumericKeys(state)) {
+    // Packed keys are injective over the declared numeric ranges and exact
+    // authoritative dictionary-code domains, including reserved NULL digits.
+    // Equal packed keys are exact tuple identity and need no collision check.
+    if (UsesPackedKeys(state)) {
         return {{std::move(codes), std::move(representatives)},
                 std::move(fingerprints)};
     }
@@ -1564,7 +1599,7 @@ at::Tensor LookupExistingDenseIds(
     const auto query_count = queries.RowCount();
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(state->device);
-    if (UsesPackedNumericKeys(state)) {
+    if (UsesPackedKeys(state)) {
         return LookupPackedNumericDenseIds(state, fingerprints.primary);
     }
     auto matched_dense_ids = at::full({query_count}, -1, long_options);
@@ -1809,6 +1844,15 @@ CompositeDictionaryBindingSnapshot BindCompositeDictionaryDomains(
             domain.semantics ==
                 TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
             domain.id != 0 && domain.cardinality >= 0;
+        const auto &expected_domain =
+            state->expected_dictionary_domains[component];
+        if (authoritative &&
+            expected_domain.semantics ==
+                TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
+            !SameDictionaryDomain(expected_domain, domain)) {
+            throw std::invalid_argument(
+                "authoritative composite dictionary domain mismatch");
+        }
         if (state->string_input_modes[component] ==
             CompositeStringInputMode::DICTIONARY) {
             if (!authoritative ||
@@ -2330,7 +2374,7 @@ void EncodeResidentTupleChunk(
             MakeLookupRun(
                 fingerprints.primary.index_select(0, ordered_new_categories),
                 fingerprints.secondary.index_select(0, ordered_new_categories),
-                ordered_dense_ids, UsesPackedNumericKeys(state)));
+                ordered_dense_ids, UsesPackedKeys(state)));
         state->current_live_payload_bytes =
             CurrentPersistentPayloadBytes(state);
     }
@@ -2391,7 +2435,7 @@ int64_t InitialPersistentPayloadBytes(
     return total;
 }
 
-std::vector<PackedNumericComponent> ValidatePackedNumericRanges(
+std::vector<PackedComponent> ValidatePackedNumericRanges(
     const int32_t *scalar_types,
     const tqex_composite_group_key_numeric_range *ranges,
     int32_t key_count) {
@@ -2406,7 +2450,7 @@ std::vector<PackedNumericComponent> ValidatePackedNumericRanges(
             "composite key count must be between one and eight");
     }
 
-    std::vector<PackedNumericComponent> result;
+    std::vector<PackedComponent> result;
     result.reserve(static_cast<size_t>(key_count));
     auto product = static_cast<unsigned __int128>(1);
     const auto max_product = static_cast<unsigned __int128>(
@@ -2452,11 +2496,133 @@ std::vector<PackedNumericComponent> ValidatePackedNumericRanges(
     return result;
 }
 
+struct PackedMixedValidation {
+    std::vector<PackedComponent> packed_components;
+    std::vector<TqexDictionaryDomain> expected_dictionary_domains;
+};
+
+PackedMixedValidation ValidatePackedMixedDomains(
+    const int32_t *scalar_types,
+    const tqex_composite_group_key_component_domain *domains,
+    int32_t key_count) {
+    if (!scalar_types || !domains) {
+        throw std::invalid_argument(
+            "packed mixed scalar types and domains must not be null");
+    }
+    if (key_count < 1 ||
+        key_count >
+            static_cast<int32_t>(TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS)) {
+        throw std::invalid_argument(
+            "composite key count must be between one and eight");
+    }
+
+    PackedMixedValidation result;
+    result.packed_components.reserve(static_cast<size_t>(key_count));
+    result.expected_dictionary_domains.resize(
+        static_cast<size_t>(key_count));
+    auto product = static_cast<unsigned __int128>(1);
+    const auto max_product = static_cast<unsigned __int128>(
+        std::numeric_limits<int64_t>::max());
+    bool packable = true;
+    for (int32_t component = 0; component < key_count; ++component) {
+        const auto scalar_type = scalar_types[component];
+        if (!IsSupportedScalarType(scalar_type)) {
+            throw std::invalid_argument(
+                "unsupported composite group key scalar type");
+        }
+        const auto &domain = domains[component];
+        if (domain.kind ==
+            TQEX_COMPOSITE_GROUP_KEY_COMPONENT_DOMAIN_UNKNOWN) {
+            packable = false;
+            result.packed_components.push_back(PackedComponent {});
+            continue;
+        }
+        if (domain.nullable != 0 && domain.nullable != 1) {
+            throw std::invalid_argument(
+                "packed mixed domain nullable must be zero or one");
+        }
+
+        unsigned __int128 width = 0;
+        PackedComponent packed;
+        packed.nullable = domain.nullable != 0;
+        if (domain.kind ==
+            TQEX_COMPOSITE_GROUP_KEY_COMPONENT_DOMAIN_NUMERIC_RANGE) {
+            if (scalar_type != TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT32 &&
+                scalar_type != TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT64) {
+                throw std::invalid_argument(
+                    "packed mixed numeric domains require INT32/INT64 components");
+            }
+            if (domain.min_value > domain.max_value) {
+                throw std::invalid_argument(
+                    "packed mixed numeric min_value exceeds max_value");
+            }
+            if (scalar_type == TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT32 &&
+                (domain.min_value < std::numeric_limits<int32_t>::min() ||
+                 domain.max_value > std::numeric_limits<int32_t>::max())) {
+                throw std::invalid_argument(
+                    "packed mixed numeric range exceeds its physical INT32 domain");
+            }
+            width = static_cast<unsigned __int128>(
+                        static_cast<__int128>(domain.max_value) -
+                        static_cast<__int128>(domain.min_value) + 1) +
+                    static_cast<unsigned __int128>(domain.nullable);
+            packed.min_value = domain.min_value;
+            packed.max_value = domain.max_value;
+            packed.kind = PackedComponentKind::NUMERIC_RANGE;
+        } else if (
+            domain.kind ==
+            TQEX_COMPOSITE_GROUP_KEY_COMPONENT_DOMAIN_AUTHORITATIVE_DICTIONARY) {
+            if (scalar_type != TQEX_COMPOSITE_GROUP_KEY_SCALAR_STRING) {
+                throw std::invalid_argument(
+                    "packed mixed dictionary domains require VARCHAR components");
+            }
+            if (domain.dictionary_domain_id == 0 ||
+                domain.dictionary_cardinality < 0 ||
+                domain.dictionary_cardinality >
+                    kMaxCompositeDictionaryCardinality) {
+                throw std::invalid_argument(
+                    "packed mixed authoritative dictionary metadata is invalid");
+            }
+            width = static_cast<unsigned __int128>(
+                        domain.dictionary_cardinality) +
+                    static_cast<unsigned __int128>(domain.nullable);
+            packed.min_value = 0;
+            packed.max_value = domain.dictionary_cardinality - 1;
+            packed.kind = PackedComponentKind::AUTHORITATIVE_DICTIONARY;
+            result.expected_dictionary_domains[
+                static_cast<size_t>(component)] = {
+                domain.dictionary_domain_id,
+                domain.dictionary_cardinality,
+                TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1};
+        } else {
+            throw std::invalid_argument(
+                "unsupported packed mixed component domain kind");
+        }
+
+        if (width == 0 || width > max_product ||
+            product > max_product / width) {
+            packable = false;
+        }
+        if (packable) {
+            packed.radix = static_cast<int64_t>(width);
+            packed.multiplier = static_cast<int64_t>(product);
+            product *= width;
+        }
+        result.packed_components.push_back(std::move(packed));
+    }
+    if (!packable) {
+        result.packed_components.clear();
+    }
+    return result;
+}
+
 void CreateCompositeState(
     const int32_t *scalar_types, int32_t key_count, int32_t device_index,
     int64_t max_groups, int64_t max_string_bytes,
     int64_t max_live_payload_bytes, bool bounded,
-    std::vector<PackedNumericComponent> packed_numeric,
+    std::vector<PackedComponent> packed_components,
+    std::vector<TqexDictionaryDomain> expected_dictionary_domains,
+    bool packed_domains_trusted,
     tqex_composite_group_key_state **state) {
     if (!state || !scalar_types) {
         throw std::invalid_argument(
@@ -2482,6 +2648,13 @@ void CreateCompositeState(
         }
         types.push_back(scalar_types[component]);
     }
+    if (expected_dictionary_domains.empty()) {
+        expected_dictionary_domains.resize(static_cast<size_t>(key_count));
+    } else if (expected_dictionary_domains.size() !=
+               static_cast<size_t>(key_count)) {
+        throw std::invalid_argument(
+            "composite expected dictionary-domain width differs from key count");
+    }
     const auto initial_payload = InitialPersistentPayloadBytes(types);
     if (initial_payload > max_live_payload_bytes) {
         throw CompositeBudgetExceeded(
@@ -2496,7 +2669,8 @@ void CreateCompositeState(
     }
     auto created = std::make_unique<tqex_composite_group_key_state>(
         device, std::move(types), max_groups, max_string_bytes,
-        max_live_payload_bytes, bounded, std::move(packed_numeric));
+        max_live_payload_bytes, bounded, std::move(packed_components),
+        std::move(expected_dictionary_domains), packed_domains_trusted);
     created->fingerprint_bits = ConfiguredFingerprintBits();
     created->current_live_payload_bytes =
         CurrentPersistentPayloadBytes(created.get());
@@ -2624,7 +2798,8 @@ extern "C" int32_t tqex_composite_group_key_state_create(
             scalar_types, key_count, device_index,
             std::numeric_limits<int64_t>::max(),
             std::numeric_limits<int64_t>::max(),
-            std::numeric_limits<int64_t>::max(), false, {}, state);
+            std::numeric_limits<int64_t>::max(), false, {}, {}, false,
+            state);
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));
@@ -2655,7 +2830,7 @@ tqex_composite_group_key_state_create_packed_numeric(
             std::numeric_limits<int64_t>::max(),
             std::numeric_limits<int64_t>::max(),
             std::numeric_limits<int64_t>::max(), false,
-            std::move(packed_numeric), state);
+            std::move(packed_numeric), {}, false, state);
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));
@@ -2663,6 +2838,38 @@ tqex_composite_group_key_state_create_packed_numeric(
     } catch (...) {
         CopyError(error, error_capacity,
                   "unknown native packed composite group key creation error");
+        return 1;
+    }
+}
+
+extern "C" int32_t
+tqex_composite_group_key_state_create_packed_mixed(
+    const int32_t *scalar_types,
+    const tqex_composite_group_key_component_domain *domains,
+    int32_t key_count, int32_t device_index,
+    tqex_composite_group_key_state **state, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (state) {
+        *state = nullptr;
+    }
+    try {
+        auto validated =
+            ValidatePackedMixedDomains(scalar_types, domains, key_count);
+        CreateCompositeState(
+            scalar_types, key_count, device_index,
+            std::numeric_limits<int64_t>::max(),
+            std::numeric_limits<int64_t>::max(),
+            std::numeric_limits<int64_t>::max(), false,
+            std::move(validated.packed_components),
+            std::move(validated.expected_dictionary_domains), true, state);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native packed mixed composite group key creation error");
         return 1;
     }
 }
@@ -2679,7 +2886,8 @@ extern "C" int32_t tqex_composite_group_key_state_create_bounded(
     try {
         CreateCompositeState(
             scalar_types, key_count, device_index, max_groups,
-            max_string_bytes, max_live_payload_bytes, true, {}, state);
+            max_string_bytes, max_live_payload_bytes, true, {}, {}, false,
+            state);
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));

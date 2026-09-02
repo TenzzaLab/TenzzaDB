@@ -51,6 +51,23 @@ class PackedNumericRange(ctypes.Structure):
     ]
 
 
+class PackedComponentDomainKind:
+    UNKNOWN = 0
+    NUMERIC_RANGE = 1
+    AUTHORITATIVE_DICTIONARY = 2
+
+
+class PackedComponentDomain(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_int32),
+        ("nullable", ctypes.c_int32),
+        ("min_value", ctypes.c_int64),
+        ("max_value", ctypes.c_int64),
+        ("dictionary_domain_id", ctypes.c_uint64),
+        ("dictionary_cardinality", ctypes.c_int64),
+    ]
+
+
 class DictionaryDomain(ctypes.Structure):
     _fields_ = [
         ("id", ctypes.c_uint64),
@@ -132,6 +149,18 @@ class CompositeGroupKeyTest(unittest.TestCase):
             ctypes.c_size_t,
         ]
         lib.tqex_composite_group_key_state_create_packed_numeric.restype = (
+            ctypes.c_int32
+        )
+        lib.tqex_composite_group_key_state_create_packed_mixed.argtypes = [
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(PackedComponentDomain),
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.POINTER(CompositeState)),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.tqex_composite_group_key_state_create_packed_mixed.restype = (
             ctypes.c_int32
         )
         lib.tqex_composite_group_key_state_create_bounded.argtypes = [
@@ -381,6 +410,23 @@ class CompositeGroupKeyTest(unittest.TestCase):
         status = self.library.tqex_composite_group_key_state_create_packed_numeric(
             types,
             range_specs,
+            len(scalar_types),
+            device_index,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error(error))
+        return state
+
+    def create_packed_mixed_state(self, scalar_types, domains, device_index=-1):
+        types = (ctypes.c_int32 * len(scalar_types))(*scalar_types)
+        domain_specs = (PackedComponentDomain * len(domains))(*domains)
+        state = ctypes.POINTER(CompositeState)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_composite_group_key_state_create_packed_mixed(
+            types,
+            domain_specs,
             len(scalar_types),
             device_index,
             ctypes.byref(state),
@@ -942,7 +988,7 @@ class CompositeGroupKeyTest(unittest.TestCase):
             self.library.tqex_composite_group_key_state_destroy(state)
 
     def test_version_and_cpu_backend_probe(self):
-        self.assertEqual(self.library.tqex_composite_group_key_c_api_version(), 6)
+        self.assertEqual(self.library.tqex_composite_group_key_c_api_version(), 7)
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         self.assertEqual(
             self.library.tqex_composite_group_key_backend_available(-1, error, len(error)),
@@ -1023,6 +1069,88 @@ class CompositeGroupKeyTest(unittest.TestCase):
                 self.library.tqex_batch_destroy(batch)
             self.library.tqex_composite_group_key_state_destroy(state)
 
+    @staticmethod
+    def _packed_mixed_domains(mode="packed"):
+        numeric = PackedComponentDomainKind.NUMERIC_RANGE
+        dictionary = PackedComponentDomainKind.AUTHORITATIVE_DICTIONARY
+        unknown = PackedComponentDomainKind.UNKNOWN
+        if mode == "overflow":
+            right = PackedComponentDomain(
+                numeric, 0, 0, 1 << 62, 0, 0
+            )
+        elif mode == "unknown":
+            right = PackedComponentDomain(unknown, 0, 0, 0, 0, 0)
+        else:
+            right = PackedComponentDomain(numeric, 0, 10, 11, 0, 0)
+        return [
+            PackedComponentDomain(numeric, 1, -1, 1, 0, 0),
+            PackedComponentDomain(dictionary, 1, 0, 0, 777, 3),
+            right,
+        ]
+
+    def _run_packed_mixed_encode_case(self, mode, device_index=-1):
+        scalar_types = [ScalarType.INT32, ScalarType.STRING, ScalarType.INT64]
+        state = (
+            self.create_state(scalar_types, device_index)
+            if mode == "generic"
+            else self.create_packed_mixed_state(
+                scalar_types, self._packed_mixed_domains(mode), device_index
+            )
+        )
+        batches = []
+        keepalive = []
+        try:
+            morsels = [
+                (
+                    [1, -1, 0, 0],
+                    [1, 1, 0, 1],
+                    [b"red", b"blue", b"ignored", b"green"],
+                    [1, 1, 0, 1],
+                    [2, 0, 0, 1],
+                    [10, 11, 10, 10],
+                ),
+                (
+                    [1, 0, -1, 0],
+                    [1, 0, 1, 1],
+                    [b"red", b"blue", b"ignored", b"green"],
+                    [1, 1, 0, 1],
+                    [2, 0, 0, 1],
+                    [10, 11, 10, 10],
+                ),
+            ]
+            for left, left_valid, strings, string_valid, codes, right in morsels:
+                batch = self.create_batch(len(left), device_index)
+                string_slot = self.add_string_column(batch, strings, string_valid)
+                keepalive.append(
+                    self.attach_dictionary_domain(
+                        batch, string_slot, codes, 777, 3
+                    )
+                )
+                slots = [
+                    self.add_column(batch, ScalarType.INT32, left, left_valid),
+                    string_slot,
+                    self.add_column(batch, ScalarType.INT64, right),
+                ]
+                batches.append((batch, self.encode(state, batch, slots)))
+
+            group_count = (
+                self.library.tqex_composite_group_key_active_group_count(state)
+            )
+            dense = list(
+                zip(
+                    self.export_component(state, 0),
+                    self.export_string_component(state, 1),
+                    self.export_component(state, 2),
+                )
+            )
+            return dense, self.count_groups(
+                batches, group_count, device_index
+            )
+        finally:
+            for batch, _ in batches:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
     def test_packed_numeric_matches_generic_stable_dense_ids_and_nulls_cpu(self):
         packed = self._run_packed_numeric_encode_case(True)
         generic = self._run_packed_numeric_encode_case(False)
@@ -1043,12 +1171,206 @@ class CompositeGroupKeyTest(unittest.TestCase):
             ),
         )
 
+    def test_packed_mixed_matches_generic_stable_dense_ids_and_null_tags_cpu(self):
+        packed = self._run_packed_mixed_encode_case("packed")
+        self.assertEqual(
+            packed, self._run_packed_mixed_encode_case("generic")
+        )
+        self.assertEqual(
+            packed,
+            (
+                [
+                    (1, b"red", 10),
+                    (-1, b"blue", 11),
+                    (None, None, 10),
+                    (0, b"green", 10),
+                    (None, b"blue", 11),
+                    (-1, None, 10),
+                ],
+                [2, 1, 1, 2, 1, 1],
+            ),
+        )
+
+    def test_packed_mixed_unknown_and_overflow_domains_fall_back_exactly(self):
+        previous = os.environ.get("TQEX_TEST_COMPOSITE_FINGERPRINT_BITS")
+        os.environ["TQEX_TEST_COMPOSITE_FINGERPRINT_BITS"] = "0"
+        try:
+            generic = self._run_packed_mixed_encode_case("generic")
+            self.assertEqual(
+                self._run_packed_mixed_encode_case("unknown"), generic
+            )
+            self.assertEqual(
+                self._run_packed_mixed_encode_case("overflow"), generic
+            )
+        finally:
+            if previous is None:
+                os.environ.pop("TQEX_TEST_COMPOSITE_FINGERPRINT_BITS", None)
+            else:
+                os.environ["TQEX_TEST_COMPOSITE_FINGERPRINT_BITS"] = previous
+
+    def test_packed_mixed_dictionary_domain_mismatch_fails_before_mutation(self):
+        scalar_types = [ScalarType.INT32, ScalarType.STRING, ScalarType.INT64]
+        state = self.create_packed_mixed_state(
+            scalar_types, self._packed_mixed_domains()
+        )
+        mismatch = self.create_batch(1)
+        retry = self.create_batch(1)
+        keepalive = []
+        try:
+            def prepare(batch, domain_id):
+                string_slot = self.add_string_column(batch, [b"red"])
+                keepalive.append(
+                    self.attach_dictionary_domain(
+                        batch, string_slot, [2], domain_id, 3
+                    )
+                )
+                return [
+                    self.add_column(batch, ScalarType.INT32, [1]),
+                    string_slot,
+                    self.add_column(batch, ScalarType.INT64, [10]),
+                ]
+
+            self.encode_failure(
+                state, mismatch, prepare(mismatch, 778), "domain mismatch"
+            )
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), 0
+            )
+            self.encode(state, retry, prepare(retry, 777))
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), 1
+            )
+        finally:
+            self.library.tqex_batch_destroy(retry)
+            self.library.tqex_batch_destroy(mismatch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_packed_mixed_widens_dictionary_codes_before_large_multiplier(self):
+        numeric = PackedComponentDomainKind.NUMERIC_RANGE
+        dictionary = PackedComponentDomainKind.AUTHORITATIVE_DICTIONARY
+        state = self.create_packed_mixed_state(
+            [ScalarType.INT64, ScalarType.STRING],
+            [
+                PackedComponentDomain(numeric, 0, 0, (1 << 31) - 1, 0, 0),
+                PackedComponentDomain(dictionary, 0, 0, 0, 4242, 3),
+            ],
+        )
+        batch = self.create_batch(2)
+        keepalive = None
+        try:
+            number_slot = self.add_column(batch, ScalarType.INT64, [0, 0])
+            string_slot = self.add_string_column(batch, [b"zero", b"two"])
+            keepalive = self.attach_dictionary_domain(
+                batch, string_slot, [0, 2], 4242, 3
+            )
+            self.encode(state, batch, [number_slot, string_slot])
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), 2
+            )
+            self.assertEqual(
+                self.export_string_component(state, 1), [b"zero", b"two"]
+            )
+        finally:
+            self.assertIsNotNone(keepalive)
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_cuda_packed_numeric_matches_cpu_and_generic(self):
         self.assertEqual(
             self._run_packed_numeric_encode_case(True, 0),
             self._run_packed_numeric_encode_case(True, -1),
         )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_packed_mixed_matches_cpu_and_generic(self):
+        self.assertEqual(
+            self._run_packed_mixed_encode_case("packed", 0),
+            self._run_packed_mixed_encode_case("packed", -1),
+        )
+
+    @unittest.skipUnless(
+        os.environ.get("TQEX_RUN_PERF_TESTS") == "1",
+        "set TQEX_RUN_PERF_TESTS=1 for the packed-mixed microbenchmark",
+    )
+    def _assert_packed_mixed_micro_is_faster(self, device_index):
+        row_count = 1 << 17
+        categories = [b"Chrome", b"Firefox", b"Safari", b"Edge"]
+        codes = [index & 3 for index in range(row_count)]
+        strings = [categories[code] for code in codes]
+        numbers = [index & 7 for index in range(row_count)]
+
+        def measure(mode):
+            samples = []
+            for _ in range(3):
+                scalar_types = [ScalarType.INT32, ScalarType.STRING]
+                if mode == "packed":
+                    domains = [
+                        PackedComponentDomain(
+                            PackedComponentDomainKind.NUMERIC_RANGE,
+                            0,
+                            0,
+                            7,
+                            0,
+                            0,
+                        ),
+                        PackedComponentDomain(
+                            PackedComponentDomainKind.AUTHORITATIVE_DICTIONARY,
+                            0,
+                            0,
+                            0,
+                            9001,
+                            4,
+                        ),
+                    ]
+                    state = self.create_packed_mixed_state(
+                        scalar_types, domains, device_index
+                    )
+                else:
+                    state = self.create_state(scalar_types, device_index)
+                batch = self.create_batch(row_count, device_index)
+                keepalive = None
+                try:
+                    number_slot = self.add_column(
+                        batch, ScalarType.INT32, numbers
+                    )
+                    string_slot = self.add_string_column(batch, strings)
+                    keepalive = self.attach_dictionary_domain(
+                        batch, string_slot, codes, 9001, 4
+                    )
+                    if device_index >= 0:
+                        torch.cuda.synchronize(device_index)
+                    started = time.perf_counter()
+                    self.encode(state, batch, [number_slot, string_slot])
+                    if device_index >= 0:
+                        torch.cuda.synchronize(device_index)
+                    samples.append(time.perf_counter() - started)
+                finally:
+                    self.assertIsNotNone(keepalive)
+                    self.library.tqex_batch_destroy(batch)
+                    self.library.tqex_composite_group_key_state_destroy(state)
+            return sorted(samples)[1]
+
+        packed_seconds = measure("packed")
+        generic_seconds = measure("generic")
+        print(
+            f"packed-mixed device={device_index} rows={row_count} "
+            f"groups=32 packed_ms={packed_seconds * 1000:.3f} "
+            f"generic_ms={generic_seconds * 1000:.3f} "
+            f"speedup={generic_seconds / packed_seconds:.3f}x"
+        )
+        self.assertLess(
+            packed_seconds,
+            generic_seconds,
+            f"packed={packed_seconds:.6f}s generic={generic_seconds:.6f}s",
+        )
+
+    def test_packed_mixed_micro_is_faster_than_generic_exact_path(self):
+        self._assert_packed_mixed_micro_is_faster(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_packed_mixed_micro_is_faster_than_generic_exact_path(self):
+        self._assert_packed_mixed_micro_is_faster(0)
 
     def test_packed_numeric_creation_preflights_ranges_and_product(self):
         def assert_fails(scalar_types, ranges, expected):
@@ -2932,7 +3254,7 @@ class CompositeGroupKeyTest(unittest.TestCase):
             if candidate_start >= 0 and candidate_end >= 0
             else ""
         )
-        packed_start = encode_source.find("at::Tensor PackExactNumericTuple")
+        packed_start = encode_source.find("at::Tensor PackExactMixedTuple")
         packed_end = encode_source.find(
             "// Fingerprints are indexing metadata", packed_start
         )
@@ -3021,7 +3343,7 @@ class CompositeGroupKeyTest(unittest.TestCase):
         self.assertNotIn("for (", local_string_match)
         string_fingerprint = encode_source[
             encode_source.index("TupleFingerprints BuildStringFingerprints") :
-            encode_source.index("at::Tensor PackExactNumericTuple")
+            encode_source.index("at::Tensor PackExactMixedTuple")
         ]
         self.assertIn("at::bucketize", string_fingerprint)
         self.assertIn("scatter_add_", string_fingerprint)
@@ -3060,9 +3382,12 @@ class CompositeGroupKeyTest(unittest.TestCase):
             / "include"
             / "tqex_composite_group_key_c_api.h"
         ).read_text(encoding="utf-8")
-        self.assertIn("TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 6u", header)
+        self.assertIn("TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 7u", header)
         self.assertIn(
             "tqex_composite_group_key_state_create_packed_numeric", header
+        )
+        self.assertIn(
+            "tqex_composite_group_key_state_create_packed_mixed", header
         )
         self.assertIn("tqex_composite_group_key_state_create_bounded", header)
         self.assertIn("tqex_composite_group_key_state_lookup_batch", header)

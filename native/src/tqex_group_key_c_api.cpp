@@ -1824,6 +1824,11 @@ int64_t ConservativeDictionaryEncodePayload(
         payload = SaturatingAdd(
             payload, SaturatingMultiply(dictionary_cardinality, 8));
     }
+    // Domain discovery keeps a BOOL observed bitmap and, when new codes are
+    // present, an INT64 first-position table. Row-scaled terms below cover
+    // the compact present-code/index tensors.
+    payload = SaturatingAdd(
+        payload, SaturatingMultiply(dictionary_cardinality, 9));
     payload = SaturatingAdd(payload, SaturatingMultiply(row_count, 192));
     payload = SaturatingAdd(payload, input_bytes);
     payload = SaturatingAdd(
@@ -1897,41 +1902,44 @@ at::Tensor EncodeStringsResidentDictionary(
     auto valid_codes = column.dictionary_codes
                            .index_select(0, valid_rows)
                            .to(at::kLong);
-    if (valid_codes.numel() > 0 &&
-        valid_codes.lt(0)
-            .logical_or(valid_codes.ge(domain.cardinality))
-            .any()
-            .item<bool>()) {
-        throw std::out_of_range(
-            "authoritative dictionary group code is outside domain cardinality");
-    }
+    // GLOBAL_EXACT_BINARY_LEX_V1 is attachment-time proof: the public attach
+    // validates every valid-row code, while the internal validated attach is
+    // fed only by the finalized dictionary producer or projections of an
+    // already validated domain. Rechecking the range here would add a host
+    // synchronization to every grouped morsel before the resident LUT read.
     auto code_to_dense = bind_domain
                              ? at::full({domain.cardinality}, -1, long_options)
                              : state->dictionary_code_to_dense;
 
-    auto unique_codes = at::empty({0}, long_options);
-    auto first_positions = at::empty({0}, long_options);
-    auto new_unique_indices = at::empty({0}, long_options);
+    auto new_codes = at::empty({0}, long_options);
     if (valid_codes.numel() > 0) {
-        auto unique_result = at::_unique2(valid_codes, true, true, false);
-        unique_codes = std::get<0>(unique_result).to(at::kLong);
-        auto inverse = std::get<1>(unique_result).to(at::kLong);
-        first_positions = at::full(
-            {unique_codes.numel()}, valid_codes.numel(), long_options);
-        first_positions.scatter_reduce_(
-            0, inverse, at::arange(valid_codes.numel(), long_options),
-            "amin", false);
-        auto existing = code_to_dense.index_select(0, unique_codes);
-        new_unique_indices = SelectRows(existing.lt(0));
+        // The authoritative query dictionary already proves exact equality
+        // and bounds every code. Mark its compact domain directly instead of
+        // sorting the full morsel through _unique2. Warm morsels only perform
+        // this bitmap probe and the final code-to-dense LUT lookup; VARCHAR
+        // bytes are touched below solely for newly observed representatives.
+        auto observed_codes = at::zeros(
+            {domain.cardinality},
+            at::TensorOptions().dtype(at::kBool).device(state->device));
+        observed_codes.index_fill_(0, valid_codes, true);
+        auto present_codes = SelectRows(observed_codes);
+        auto present_dense_ids = code_to_dense.index_select(0, present_codes);
+        auto new_present_indices = SelectRows(present_dense_ids.lt(0));
+        if (new_present_indices.numel() > 0) {
+            new_codes = present_codes.index_select(0, new_present_indices);
+        }
     }
 
-    auto new_codes = new_unique_indices.numel() == 0
-                         ? at::empty({0}, long_options)
-                         : unique_codes.index_select(0, new_unique_indices);
-    auto new_valid_positions = new_unique_indices.numel() == 0
-                                   ? at::empty({0}, long_options)
-                                   : first_positions.index_select(
-                                         0, new_unique_indices);
+    auto new_valid_positions = at::empty({0}, long_options);
+    if (new_codes.numel() > 0) {
+        auto first_position_by_code = at::full(
+            {domain.cardinality}, valid_codes.numel(), long_options);
+        first_position_by_code.scatter_reduce_(
+            0, valid_codes, at::arange(valid_codes.numel(), long_options),
+            "amin", false);
+        new_valid_positions =
+            first_position_by_code.index_select(0, new_codes);
+    }
     auto candidate_tokens = new_codes;
     auto candidate_positions = new_valid_positions.numel() == 0
                                    ? at::empty({0}, long_options)

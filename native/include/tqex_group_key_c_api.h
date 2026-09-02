@@ -74,6 +74,10 @@ TQEX_GROUP_KEY_C_API int32_t tqex_group_key_state_create_bounded(
 
 // Encodes a selected resident batch key slot into dense INT64 ids, appends the
 // encoded column to the batch, and returns its slot through output_slot.
+// Authoritative query-dictionary VARCHAR columns are grouped directly through
+// their resident domain codes; raw bytes are retained only as exact export
+// representatives for newly observed codes. Authoritative code ranges are
+// proved by dictionary attachment and are not re-synchronized during encode.
 TQEX_GROUP_KEY_C_API int32_t tqex_group_key_state_encode_batch(
     tqex_group_key_state *state, tqex_batch_state *batch, int32_t key_slot,
     int32_t *output_slot, char *error, size_t error_capacity);

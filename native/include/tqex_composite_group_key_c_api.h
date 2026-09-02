@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 6u
+#define TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 7u
 #define TQEX_COMPOSITE_GROUP_KEY_C_API_ERROR_CAPACITY 256u
 #define TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS 8u
 
@@ -32,6 +32,29 @@ typedef struct tqex_composite_group_key_numeric_range {
     int64_t max_value;
     int32_t nullable;
 } tqex_composite_group_key_numeric_range;
+
+typedef enum tqex_composite_group_key_component_domain_kind {
+    // The component has no trusted finite domain. A mixed constructor that
+    // contains this kind keeps the existing fingerprint-plus-exact path.
+    TQEX_COMPOSITE_GROUP_KEY_COMPONENT_DOMAIN_UNKNOWN = 0,
+    TQEX_COMPOSITE_GROUP_KEY_COMPONENT_DOMAIN_NUMERIC_RANGE = 1,
+    TQEX_COMPOSITE_GROUP_KEY_COMPONENT_DOMAIN_AUTHORITATIVE_DICTIONARY = 2,
+} tqex_composite_group_key_component_domain_kind;
+
+// Planner-proven domain for one component of a mixed numeric/VARCHAR tuple.
+// NUMERIC_RANGE consumes inclusive min_value/max_value. An authoritative
+// dictionary consumes dictionary_domain_id/cardinality and uses its exact
+// zero-based INT32 code as the valid digit. nullable reserves digit zero for
+// SQL NULL and shifts every valid digit by one. UNKNOWN explicitly requests
+// the generic exact fallback; its remaining fields are ignored.
+typedef struct tqex_composite_group_key_component_domain {
+    int32_t kind;
+    int32_t nullable;
+    int64_t min_value;
+    int64_t max_value;
+    uint64_t dictionary_domain_id;
+    int64_t dictionary_cardinality;
+} tqex_composite_group_key_component_domain;
 
 typedef struct tqex_composite_group_key_state tqex_composite_group_key_state;
 typedef struct tqex_batch_state tqex_batch_state;
@@ -59,6 +82,24 @@ TQEX_COMPOSITE_GROUP_KEY_C_API int32_t
 tqex_composite_group_key_state_create_packed_numeric(
     const int32_t *scalar_types,
     const tqex_composite_group_key_numeric_range *ranges,
+    int32_t key_count, int32_t device_index,
+    tqex_composite_group_key_state **state, char *error,
+    size_t error_capacity);
+
+// Creates an unbounded mixed numeric/VARCHAR encoder. When every component
+// has a trusted finite domain and the checked product of the null-tagged radix
+// widths fits in INT64_MAX, tuple identity uses one collision-free resident
+// INT64 key. VARCHAR digits are accepted only from the exact authoritative
+// dictionary declared in the matching component domain. Unknown domains or a
+// product overflow are not errors: the state keeps the existing resident
+// fingerprint-plus-exact comparison path. Numeric ranges/nullability are
+// planner/schema proofs and are trusted without a per-batch host-synchronizing
+// recheck. Authoritative VARCHAR metadata and dictionary codes are still
+// validated for every batch before persistent mutation.
+TQEX_COMPOSITE_GROUP_KEY_C_API int32_t
+tqex_composite_group_key_state_create_packed_mixed(
+    const int32_t *scalar_types,
+    const tqex_composite_group_key_component_domain *domains,
     int32_t key_count, int32_t device_index,
     tqex_composite_group_key_state **state, char *error,
     size_t error_capacity);

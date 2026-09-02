@@ -2436,6 +2436,60 @@ class _GroupKeyTestCase(unittest.TestCase):
         self.assertEqual(result["null_group"], 2)
         self.assertEqual(result["count"], 5)
 
+    def test_authoritative_dictionary_warm_1m_uses_domain_lut_exactly(self):
+        row_count = 1_000_000
+        cardinality = 16
+        state = self.create_bounded_state(
+            BatchScalarType.STRING,
+            max_groups=cardinality,
+            max_string_bytes=1024,
+            max_live_payload_bytes=1 << 40,
+        )
+        batch = self.create_batch(row_count)
+        try:
+            values = [
+                f"k{index % cardinality:02d}".encode()
+                for index in range(row_count)
+            ]
+            codes = [index % cardinality for index in range(row_count)]
+            slot = self.add_string_column(batch, values)
+            status, error = self.attach_dictionary_domain(
+                batch, slot, codes, 992, cardinality
+            )
+            self.assertEqual(status, 0, error)
+
+            self.encode(state, batch, slot)
+            encoded_slot = self.encode(state, batch, slot)
+            count_state = self.create_count_state(cardinality)
+            try:
+                self.update_count_state(count_state, batch, encoded_slot)
+                self.assertEqual(
+                    self.finalize_count_state(count_state, cardinality),
+                    [row_count // cardinality] * cardinality,
+                )
+            finally:
+                self.library.tqex_grouped_aggregate_state_destroy(count_state)
+            self.assertEqual(
+                self.export_dense_strings(
+                    state, offsets_capacity=cardinality + 1, bytes_capacity=64
+                )[0],
+                [f"k{index:02d}".encode() for index in range(cardinality)],
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_group_key_state_destroy(state)
+
+        source = (
+            PROJECT_ROOT / "native" / "src" / "tqex_group_key_c_api.cpp"
+        ).read_text(encoding="utf-8")
+        start = source.index("at::Tensor EncodeStringsResidentDictionary")
+        end = source.index("at::Tensor EncodeStringsResident(", start)
+        implementation = source[start:end]
+        self.assertNotIn("at::_unique2", implementation)
+        self.assertIn("observed_codes.index_fill_", implementation)
+        self.assertIn("SelectRows(observed_codes)", implementation)
+        self.assertIn("code_to_dense.index_select", implementation)
+
     def test_authoritative_dictionary_large_representatives_have_exact_live_budget(self):
         self.assert_authoritative_dictionary_large_representative_budget(-1)
 
@@ -2530,11 +2584,21 @@ class _GroupKeyTestCase(unittest.TestCase):
         start = source.index("at::Tensor EncodeStringsResidentDictionary")
         end = source.index("at::Tensor EncodeStringsResident(", start)
         implementation = source[start:end]
-        range_check = implementation.index("valid_codes.lt(0)")
-        first_lut_read = implementation.index(
-            "code_to_dense.index_select", range_check
+        self.assertNotIn("valid_codes.lt(0)", implementation)
+        self.assertNotIn(".any().item<bool>()", implementation)
+
+        batch_source = (
+            PROJECT_ROOT / "native" / "src" / "tqex_batch_c_api.cpp"
+        ).read_text(encoding="utf-8")
+        attach_start = batch_source.index("void TqexAttachDictionaryDomain(")
+        attach_end = batch_source.index(
+            "void TqexAttachValidatedDictionaryDomain(", attach_start
         )
-        self.assertLess(range_check, first_lut_read)
+        checked_attach = batch_source[attach_start:attach_end]
+        self.assertIn("dictionary_codes.lt(0)", checked_attach)
+        self.assertIn("dictionary_codes.ge(domain.cardinality)", checked_attach)
+        self.assertIn("valid_out_of_range.any().item<bool>()", checked_attach)
+        self.assertIn("TqexAttachValidatedDictionaryDomain", checked_attach)
 
     def test_raw_first_morsel_keeps_existing_exact_path_when_codes_arrive_later(self):
         state = self.create_bounded_state(
