@@ -91,8 +91,7 @@ void ApplyGroupedUpdateInputs(
 
     const bool select_many =
         policy == TqexFusionPolicy::REQUIRED ||
-        (policy == TqexFusionPolicy::AUTO && backend.DeviceIndex() < 0 &&
-         compatible.size() >= 3 &&
+        (policy == TqexFusionPolicy::AUTO && compatible.size() >= 3 &&
          backend.AllocatedGroupedAggregateCapacity(program) <=
              NATIVE_GROUPED_UPDATE_MANY_AUTO_MAX_CAPACITY);
     if (policy == TqexFusionPolicy::REQUIRED && compatible.empty()) {

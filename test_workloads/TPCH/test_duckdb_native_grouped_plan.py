@@ -201,7 +201,7 @@ class DuckdbNativeGroupedPlanTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_grouped_update_many_auto_is_cpu_and_capacity_qualified(self):
+    def test_grouped_update_many_auto_is_shape_and_capacity_qualified(self):
         source = (
             PROJECT_ROOT
             / "duckdb_extension"
@@ -213,7 +213,7 @@ class DuckdbNativeGroupedPlanTests(unittest.TestCase):
             "bool IsExpectedVarcharDictionaryBudgetRejection", 1
         )[0]
 
-        self.assertIn("backend.DeviceIndex() < 0", helper)
+        self.assertNotIn("backend.DeviceIndex() < 0", helper)
         self.assertIn("compatible.size() >= 3", helper)
         self.assertIn("AllocatedGroupedAggregateCapacity(program)", helper)
         self.assertIn("NATIVE_GROUPED_UPDATE_MANY_AUTO_MAX_CAPACITY", helper)

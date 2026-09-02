@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import duckdb
+import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
@@ -45,6 +46,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--warmups", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=20)
     parser.add_argument("--cpu-threads", type=int, default=8)
+    parser.add_argument(
+        "--mode", choices=("tqex-gpu", "tqex-hybrid"), default="tqex-hybrid"
+    )
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument(
+        "--candidate-policy", choices=("auto", "required"), default="auto"
+    )
     parser.add_argument("--extension", type=Path, default=DEFAULT_EXTENSION)
     parser.add_argument(
         "--native-library", type=Path, default=DEFAULT_NATIVE_LIBRARY
@@ -90,33 +98,39 @@ def run_benchmark(arguments: argparse.Namespace) -> dict[str, object]:
     try:
         extension = str(arguments.extension.resolve()).replace("'", "''")
         connection.execute(f"LOAD '{extension}'")
-        connection.execute("SET tqex_execution_mode='tqex-hybrid'")
-        connection.execute("SET tqex_device='cpu'")
+        connection.execute(f"SET tqex_execution_mode='{arguments.mode}'")
+        connection.execute(f"SET tqex_device='{arguments.device}'")
         connection.execute("SET tqex_required=true")
         query = sqls[arguments.query_id - 1].rstrip().rstrip(";")
-        for policy in ("off", "auto"):
+        policies = ("off", arguments.candidate_policy)
+        for policy in policies:
             connection.execute(f"SET tqex_grouped_update_many='{policy}'")
             connection.execute(f"PREPARE grouped_{policy} AS {query}")
             for _ in range(arguments.warmups):
                 connection.execute(f"EXECUTE grouped_{policy}").fetchall()
 
-        samples: dict[str, list[float]] = {"off": [], "auto": []}
+        samples: dict[str, list[float]] = {policy: [] for policy in policies}
         results: dict[str, list[tuple[object, ...]]] = {}
         for iteration in range(arguments.repeats):
-            order = ("off", "auto") if iteration % 2 == 0 else ("auto", "off")
+            order = policies if iteration % 2 == 0 else tuple(reversed(policies))
             for policy in order:
+                if arguments.device.startswith("cuda:"):
+                    torch.cuda.synchronize(arguments.device)
                 started = time.perf_counter()
                 results[policy] = connection.execute(
                     f"EXECUTE grouped_{policy}"
                 ).fetchall()
+                if arguments.device.startswith("cuda:"):
+                    torch.cuda.synchronize(arguments.device)
                 samples[policy].append(time.perf_counter() - started)
 
-        if results["off"] != results["auto"]:
+        candidate = arguments.candidate_policy
+        if results["off"] != results[candidate]:
             raise AssertionError(
                 f"grouped-update result mismatch for ClickBench Q{arguments.query_id}"
             )
         off_median = statistics.median(samples["off"])
-        auto_median = statistics.median(samples["auto"])
+        candidate_median = statistics.median(samples[candidate])
         return {
             "schema_version": 1,
             "workload": "ClickBench",
@@ -124,20 +138,23 @@ def run_benchmark(arguments: argparse.Namespace) -> dict[str, object]:
             "database": str(arguments.database.resolve()),
             "cpu_threads": arguments.cpu_threads,
             "memory_limit": "6GB",
+            "mode": arguments.mode,
+            "device": arguments.device,
+            "candidate_policy": candidate,
             "warmups": arguments.warmups,
             "repeats": arguments.repeats,
             "execution_order": "alternating off/auto then auto/off",
-            "result_rows": len(results["auto"]),
+            "result_rows": len(results[candidate]),
             "exact_equal": True,
             "off": {
                 "seconds": samples["off"],
                 "median_seconds": off_median,
             },
-            "auto": {
-                "seconds": samples["auto"],
-                "median_seconds": auto_median,
+            "candidate": {
+                "seconds": samples[candidate],
+                "median_seconds": candidate_median,
             },
-            "speedup_vs_off": off_median / auto_median,
+            "speedup_vs_off": off_median / candidate_median,
         }
     finally:
         connection.close()
