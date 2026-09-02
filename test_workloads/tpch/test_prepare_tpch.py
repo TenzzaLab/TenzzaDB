@@ -5,9 +5,43 @@ from pathlib import Path
 import duckdb
 
 from test_workloads.tpch.prepare_tpch import TPCH_EXTENSION_PATH, prepare_tpch
+from test_workloads.tpch.schema_constraints import (
+    TPCH_PRIMARY_KEYS,
+    install_tpch_primary_keys,
+    read_tpch_primary_keys,
+)
 
 
 class PrepareTpchTests(unittest.TestCase):
+    def test_prepare_tpch_installs_all_primary_keys(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database_path = Path(temporary_directory) / "tpch.duckdb"
+            prepare_tpch(database_path, scale_factor=0.01)
+            connection = duckdb.connect(str(database_path), read_only=True)
+            try:
+                install_tpch_primary_keys(connection)
+                self.assertEqual(read_tpch_primary_keys(connection), TPCH_PRIMARY_KEYS)
+            finally:
+                connection.close()
+
+    def test_install_tpch_primary_keys_rejects_conflicting_key_before_mutation(self):
+        connection = duckdb.connect()
+        try:
+            connection.execute("CREATE TABLE region (r_regionkey INTEGER, r_name VARCHAR)")
+            connection.execute(
+                "CREATE TABLE nation (n_nationkey INTEGER, n_name VARCHAR PRIMARY KEY)"
+            )
+
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "nation.*n_name.*n_nationkey",
+            ):
+                install_tpch_primary_keys(connection)
+
+            self.assertEqual(read_tpch_primary_keys(connection), {"nation": ("n_name",)})
+        finally:
+            connection.close()
+
     def test_prepare_rejects_scale_factors_above_ten(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             database_path = Path(temporary_directory) / "tpch-sf30.duckdb"

@@ -11,6 +11,8 @@ from typing import Sequence
 
 import duckdb
 
+from test_workloads.tpch.schema_constraints import install_tpch_primary_keys
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 MAX_TPCH_SCALE_FACTOR = 10.0
@@ -79,6 +81,7 @@ def prepare_tpch(
         quoted_extension = str(extension).replace("'", "''")
         connection.execute(f"LOAD '{quoted_extension}'")
         connection.execute(f"CALL dbgen(sf={scale_factor_sql}, overwrite=true)")
+        install_tpch_primary_keys(connection)
         connection.execute("CHECKPOINT")
         connection.close()
         connection = None
