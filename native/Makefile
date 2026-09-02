@@ -34,6 +34,7 @@ test: build
 		test_workloads.TPCH.test_libtorch_expression_c_api \
 		test_workloads.TPCH.test_libtorch_fused_expression_c_api \
 		test_workloads.TPCH.test_libtorch_grouped_aggregate_c_api \
+		test_workloads.TPCH.test_libtorch_grouped_topn_pipeline_c_api \
 		test_workloads.TPCH.test_libtorch_dense_dictionary_grouped_distinct_c_api \
 		test_workloads.TPCH.test_libtorch_hash_join_c_api \
 		test_workloads.TPCH.test_libtorch_sort_c_api \

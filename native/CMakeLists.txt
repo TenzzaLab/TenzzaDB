@@ -22,6 +22,7 @@ add_library(tqex_libtorch SHARED
     src/tqex_fused_expression_c_api.cpp
     src/tqex_group_key_c_api.cpp
     src/tqex_grouped_aggregate_c_api.cpp
+    src/tqex_grouped_topn_pipeline_c_api.cpp
     src/tqex_grouped_string_min_c_api.cpp
     src/tqex_hash_join_c_api.cpp
     src/tqex_sort_c_api.cpp
