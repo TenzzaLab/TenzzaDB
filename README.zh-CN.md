@@ -2,42 +2,98 @@
 
 [English source / authoritative README](README.md) | 简体中文译文
 
-本文档是英文 README 的中文译文；如有冲突，以 [README.md](README.md) 为准。
+本文档是英文 README 的稳定中文摘要；如有冲突，以 [README.md](README.md) 为准。动态的逐查询性能数据只维护在 [benchmark 文档](docs/benchmarks.md) 中。
 
-这个仓库发布的是源码包。wheel 不打包 DuckDB 扩展或 LibTorch 原生库，需要本地构建后再通过 `TQEX_DUCKDB_EXTENSION` 指向已生成的 `tqex_planner.duckdb_extension` 文件。
+**TQEX 是一个 SQL-first 查询引擎：DuckDB 负责 SQL 前端，C++20 LibTorch/ATen 负责 CPU/GPU 后端执行。**
 
-TQEX 是一个 SQL-first 的 CPU/GPU 张量查询执行引擎。用户输入标准 SQL；DuckDB 负责解析、绑定和逻辑优化；整条查询随后选择 DuckDB CPU、TQEX 纯 GPU 或 TQEX-owned hybrid 模式。当前 hybrid 会把整条 childless 计划放到一个 LibTorch CPU 或 CUDA backend；真正的 CPU-GPU 分片与显式 exchange 仍是下一阶段目标。
+用户输入标准 SQL。DuckDB 负责解析、绑定、catalog 和逻辑优化；随后整条查询只属于 DuckDB 或 TQEX 中的一个引擎。原生查询使用一个无 DuckDB 物理子节点的 `PhysicalTqexExecution`，不会把 DuckDB 与 TQEX 算子拼接成一棵执行树。
 
-当前已验证：
+## 快速开始
 
-- ClickBench 1M 的 43 条 SQL 全部通过 DuckDB oracle（旧的 Python 迁移路径证据）；
-- SQL CLI/API、whole-query 执行模式与 required-native 错误契约；
-- 无 DuckDB 子节点的 `PhysicalTqexExecution`，已覆盖常量、空结果与 hybrid LibTorch 非分组聚合；
-- canonical TPC-H dbgen 和 22 SQL 的 DuckDB 基线；
-- RTX 4090 上的 LibTorch/CUDA 原生测试。
-- canonical TPC-H Q6 的 exact DECIMAL 路径已在 SF10 的 pure GPU/hybrid 两种模式下通过。
-- canonical TPC-H Q1–Q22 已在 RTX 4090 上通过完整 single-connection SF1 childless required-native pure-GPU 和 hybrid CUDA 两种运行，匹配 DuckDB oracle 且零 fallback；当前双模式正确性覆盖为 22/22，没有剩余查询。
-- Q6 的安全 resident 大 morsel 配置为 2.377 ms，对比 DuckDB CPU 4.496 ms，即 1.891 倍，未通过 2 倍门禁。filter CUDA Graph 因 Q5→Q6 状态污染已经禁用，不能作为性能证据；回归的 DECIMAL Graph 实验也已经撤销。
-- Q14 已迁移到 persistent ATen hash join，并在只读连接 warm-up 后复用 resident joined result。SF1 pure-GPU 五次样本中位数为 4.970 ms，独立 DuckDB CPU 为 10.592 ms，即 2.131 倍；kernel launch 从旧路径约 214 万降到 cold persistent 的 744，再降到 cache-hit 的 269。旧 Python Q14 不支持 `prefix`，因此这只是 DuckDB 门禁通过，不是双基线或 22 查询验收通过。
-- 历史的 TPC-H SF10 Q6 报告曾记录 `tqex-gpu` 为旧 Python 的 12.99 倍、`tqex-hybrid` 为 15.09 倍；它没有独立的计时 DuckDB 基线，只是历史 Q6 切片，不能满足当前验收。
+当前仓库发布源码包，需要 Linux、Python 3.11+、CMake、Ninja、C++20 编译器；`tqex-gpu` 还需要 CUDA：
 
-当前验收数据集是 ClickBench 1M 与 TPC-H SF1。两种 TQEX 模式要分别运行完整的 43/22 条 SQL；每一条查询都必须零 fallback、匹配独立 DuckDB oracle，并且相对 master-era Python TQEX adapter 和独立计时的 DuckDB CPU 都至少快 2 倍。所有运行最多使用 8 个 CPU cores，每个 DuckDB 连接限制为 6 GB。当前 ClickBench 1M required-native 正确性为 pure GPU 43/43、hybrid 43/43，TPC-H SF1 双模式正确性为 22/22；两者都还没有发布完整的双基线性能报告，因此最终性能门禁仍未完成。
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip install cmake ninja pytest
+git clone --depth 1 --branch v1.3.0 https://github.com/duckdb/duckdb.git third_party/duckdb
+git clone --depth 1 --branch v1.3.0 https://github.com/duckdb/extension-ci-tools.git third_party/extension-ci-tools
+make -C native
+env PATH="$PWD/.venv/bin:$PATH" make -C duckdb_extension
+```
 
-10M/SF10 仅作为后续可选的规模实验，不是当前发布要求，也不禁止未来在资源护栏下分批运行。不要再次直接启动已知不安全的 ClickBench 100M 全查询 verifier。进度和当前支持范围以英文 [README](README.md)、[architecture](docs/architecture.md)、[benchmarks](docs/benchmarks.md) 和 [roadmap](docs/roadmap.md) 为准。
-
-## 快速执行 SQL
+执行一条 DuckDB CPU SQL：
 
 ```bash
 .venv/bin/python -m tqex sql \
   --mode duckdb \
+  --cpu-threads 8 \
   --query "SELECT 42 AS answer"
 ```
 
-执行模式：
+要求整条查询通过 TQEX CUDA 后端，并显示 native 状态：
 
-- `duckdb`：整条查询由 DuckDB CPU 执行；
-- `tqex-gpu`：整条查询由 TQEX LibTorch CUDA 执行；
-- `tqex-hybrid`：整条查询由 TQEX 完整持有，当前放到一个 LibTorch CPU 或 CUDA backend；CPU-GPU fragment/exchange 尚未宣称完成；
-- `auto`：prepare 阶段整查询二选一，不做跨引擎拼接。
+```bash
+.venv/bin/python -m tqex sql \
+  --mode tqex-gpu \
+  --device cuda:0 \
+  --read-only \
+  --require-native \
+  --show-status \
+  --query "SELECT 42 AS answer"
+```
 
-项目使用 [Apache License 2.0](LICENSE)。
+wheel 不打包 DuckDB 扩展和 LibTorch 原生库。`tqex.connect()` 会发现仓库中的构建产物，也可以通过 `TQEX_DUCKDB_EXTENSION` 指定 `tqex_planner.duckdb_extension`。更多参数见 [SQL interface](docs/sql-interface.md)。
+
+## 执行模式
+
+| 模式 | 整查询所有者 | 当前行为 |
+|---|---|---|
+| `duckdb` | DuckDB | 完整 DuckDB CPU 计划，也是独立性能基线。 |
+| `tqex-gpu` | TQEX | 支持的关系计算全部通过 LibTorch CUDA；不会自动降级到 CPU。 |
+| `tqex-hybrid` | TQEX | TQEX 持有一个 childless 计划，当前整计划放到 LibTorch CPU 或 CUDA backend；基于 fragment 的 CPU-GPU placement/exchange 尚未宣称完成。 |
+| `auto` | DuckDB 或 TQEX | prepare 阶段选择一个完整引擎，不做跨引擎算子拼接。 |
+
+## 当前验证状态
+
+- ClickBench 1M：43/43 SQL 在 required-native pure GPU 和 hybrid 两种模式中匹配 DuckDB oracle，零 fallback。
+- TPC-H SF1：22/22 SQL 在两种 required-native 模式中匹配 DuckDB oracle，零 fallback。
+- 完整性能门禁仍未完成：每条查询都要相对旧 master/Python TQEX 和独立 DuckDB CPU 基线达到至少 2 倍。
+- 最多使用 8 个 CPU cores，每个 DuckDB 连接限制为 6 GB；pure-GPU 性能口径假定计时前数据已经驻留在所选 GPU。
+
+[benchmark 文档](docs/benchmarks.md) 区分当前 43/22 条全量验收与 Q6/Q10/Q14 等 dated development slice，也保留旧的 Python 迁移路径证据。ClickBench 10M 和 TPC-H SF10 是后续规模实验；不要直接运行已知不安全的 ClickBench 100M 全查询 verifier。
+
+## 项目结构
+
+```text
+TQEX/
+├── tqex/                    # 对外 Python SQL API 和 CLI
+├── duckdb_extension/        # DuckDB hook、native lowering、childless root
+├── native/                  # C++20 LibTorch/ATen tensor 算子和 C ABI
+├── src/                     # 迁移期保留的旧 Python 引擎/基线
+├── test_workloads/TPCH/     # 历史路径：ClickBench 工具与 native tests
+├── test_workloads/tpch/     # canonical TPC-H 数据、SQL、oracle 与测试
+├── test/                    # 公共契约测试与历史 profiling experiments
+└── docs/                    # 架构、SQL、benchmark、roadmap、排障
+```
+
+关键入口：
+
+- `tqex/connection.py`、`tqex/cli.py`：SQL API/CLI；
+- `duckdb_extension/src/tqex_optimizer_hook.cpp`：整查询选择；
+- `duckdb_extension/src/tqex/native_plan.cpp`：DuckDB 计划 lowering；
+- `duckdb_extension/src/tqex/native_stage_graph.cpp`：typed stage graph；
+- `duckdb_extension/src/tqex/physical_tqex_execution.cpp`：childless 执行根；
+- `native/include/`、`native/src/`：C ABI 与 LibTorch/ATen 算子。
+
+## 文档
+
+- [文档索引](docs/README.md)
+- [架构](docs/architecture.md)
+- [SQL interface](docs/sql-interface.md)
+- [Benchmark 方法与结果](docs/benchmarks.md)
+- [贡献指南](CONTRIBUTING.md)
+- [故障排查](docs/troubleshooting.md)
+- [Roadmap](docs/roadmap.md)
+
+TQEX 由 TenzzaLab 维护，采用 [Apache License 2.0](LICENSE)。

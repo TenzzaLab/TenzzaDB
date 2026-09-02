@@ -132,8 +132,8 @@ def test_recorded_small_scale_speedups_are_labeled_development_only():
     assert artifact["benchmark_role"] == "development_regression_only"
     assert artifact["final_acceptance"] is False
     assert artifact["final_acceptance_scales"] == {
-        "clickbench_rows": [10_000_000],
-        "tpch_scale_factors": [10],
+        "clickbench_rows": [1_000_000],
+        "tpch_scale_factors": [1],
         "max_cpu_cores": 8,
     }
     assert artifact["development_target_met"] is True
