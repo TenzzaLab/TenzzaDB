@@ -45,12 +45,16 @@ torch.set_num_threads(MAX_CPU_CORES)
 if torch.get_num_interop_threads() > MAX_CPU_CORES:
     torch.set_num_interop_threads(MAX_CPU_CORES)
 
-from test_workloads.TPCH import main as tpch_main
 from test_workloads.TPCH import tpch_config
 from test_workloads.TPCH import verify_clickbench as clickbench_verifier
 from test_workloads.TPCH.info.ddl import table_info
 from test_workloads.TPCH.info.sqls import sqls as clickbench_sqls
-from test_workloads.tpch.prepare_legacy_tpch import TpchLegacyPythonExecutor
+from test_workloads.TPCH.origin_main_baseline import (
+    ORIGIN_MAIN_TIMING_SCOPE,
+    PINNED_ORIGIN_MAIN_SHA,
+    OriginMainBaselineExecutor,
+    OriginMainBaselineUnsupported,
+)
 from test_workloads.tpch.prepare_tpch import prepare_tpch
 
 
@@ -62,10 +66,10 @@ DEFAULT_THRESHOLD = 2.0
 DEFAULT_WARMUPS = 2
 DEFAULT_RUNS = 3
 DEFAULT_NATIVE_MODE = "tqex-gpu"
-DEFAULT_BASELINE_MODE = "auto"
+DEFAULT_BASELINE_MODE = "origin-main"
 TIMING_SCOPE = (
-    "sql_to_python_tuple_rows_with_query_prepare_warm_residency_reuse_execute_and_"
-    "materialization_excluding_storage_connection_warmup_and_validation_status"
+    "sql_to_python_tuple_rows_with_warm_residency_reuse_and_materialization_"
+    "excluding_one_time_setup_and_validation_status"
 )
 DUCKDB_TEMP_ROOT = _REPO_ROOT / ".duckdb-tmp" / "benchmark"
 
@@ -194,6 +198,13 @@ class BenchmarkReport:
     legacy_database_name: str
     legacy_source_sha256: str
     legacy_storage_path: str
+    legacy_requested_sha: str
+    legacy_commit_sha: str
+    legacy_protocol_version: int | None
+    legacy_sql_digest: str
+    legacy_setup_seconds: float
+    legacy_runtime: dict[str, str]
+    legacy_cudf_backend: str
     duckdb_baseline: str
     warmups: int
     runs: int
@@ -205,11 +216,11 @@ class BenchmarkReport:
     max_cpu_cores: int
     duckdb_memory_limit: str
     observed_native_duckdb_threads: int
-    observed_legacy_duckdb_threads: int
+    observed_legacy_duckdb_threads: int | None
     observed_duckdb_baseline_threads: int
     observed_oracle_duckdb_threads: int
     observed_native_duckdb_memory_limit: str
-    observed_legacy_duckdb_memory_limit: str
+    observed_legacy_duckdb_memory_limit: str | None
     observed_duckdb_baseline_memory_limit: str
     observed_oracle_duckdb_memory_limit: str
     observed_torch_intraop_threads: int
@@ -301,25 +312,6 @@ def _source_file_sha256(source_path: str | os.PathLike[str]) -> str:
         while block := input_file.read(8 * 1024 * 1024):
             digest.update(block)
     return digest.hexdigest()
-
-
-def _legacy_database_name(
-    workload: str,
-    rows: int | None,
-    explicit: str | None,
-    source_sha256: str | None = None,
-) -> str:
-    if explicit:
-        return explicit
-    if workload == "clickbench":
-        if rows is None:
-            raise ValueError("clickbench legacy database name requires --rows or --legacy-database-name")
-        if not source_sha256 or not re.fullmatch(r"[0-9a-f]{64}", source_sha256):
-            raise ValueError("clickbench legacy database name requires a valid source digest")
-        return f"CLICKBENCH_{rows}_{source_sha256[:24].upper()}"
-    if workload == "tpch":
-        return tpch_config.database_name
-    raise ValueError(f"unsupported workload: {workload}")
 
 
 def _normalize_result_value(value: Any) -> Any:
@@ -513,101 +505,6 @@ def _prepare_tpch_database(
     if destination.exists() and not rebuild:
         return destination
     return prepare_tpch(destination, scale_factor=scale_factor, force=rebuild)
-
-
-class ClickbenchLegacyPythonExecutor:
-    def __init__(
-        self,
-        *,
-        hits_csv_path: str | os.PathLike[str],
-        device: str,
-        rows: int | None,
-        rebuild: bool,
-        legacy_database_name: str | None = None,
-    ):
-        self.device = device
-        self.rows = rows
-        self.hits_csv_path = os.fspath(hits_csv_path)
-        self.source_sha256 = _source_file_sha256(self.hits_csv_path)
-        self.legacy_database_name = _legacy_database_name(
-            "clickbench", rows, legacy_database_name, self.source_sha256
-        )
-        self.rebuild = rebuild
-        self._closed = False
-
-        tpch_main._load_tqex_database(self.legacy_database_name, self.hits_csv_path, rebuild=rebuild)
-        metadata = tpch_main.MetadataManager()
-        tables = {str(table).upper() for table in metadata.list_tables(self.legacy_database_name)}
-        self.legacy_storage_path = str(
-            metadata.get_database_storage_path(self.legacy_database_name) or ""
-        )
-        hits_storage = Path(self.legacy_storage_path) / "HITS.tt"
-        if tables != {"HITS"} or not hits_storage.is_file() or hits_storage.stat().st_size <= 0:
-            raise RuntimeError(
-                "ClickBench legacy cache is incomplete; rerun with --rebuild: "
-                f"{self.legacy_database_name}"
-            )
-        self.table_buffer = tpch_main.Table_Manager(self.legacy_database_name)
-        self.schema_context = tpch_main._build_cpu_schema_context(self.table_buffer)
-        self.planner_session = tpch_main._new_planner_session(self.schema_context)
-        self.planner_session.con.execute(f"SET threads={MAX_CPU_CORES}")
-        self.planner_session.con.execute("SET memory_limit='6GB'")
-
-    def measure(
-        self, qid: int, sql: str
-    ) -> tuple[float, list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
-        if self._closed:
-            raise RuntimeError("legacy clickbench executor is already closed")
-        with contextlib.redirect_stdout(sys.stderr):
-            _synchronize_cuda(self.device)
-            started = time.perf_counter()
-            residency = tpch_main._prepare_query_residency(
-                qid,
-                self.table_buffer,
-                self.planner_session,
-                self.device,
-                sql=sql,
-                verbose=False,
-            )
-            cloned_context = residency.context.clone()
-            try:
-                result_table = tpch_main.execute_tqex_plan(cloned_context, residency.plan)
-                column_names, rows = _materialize_result_rows(result_table)
-                _synchronize_cuda(self.device)
-                elapsed = time.perf_counter() - started
-                status = {
-                    "timing_scope": TIMING_SCOPE,
-                    "selected_engine": "tqex",
-                    "support_code": "SUPPORTED",
-                    "native_physical_children": 0,
-                    "cpu_fallback_executions": 0,
-                }
-            finally:
-                tpch_main._release_query_context(cloned_context)
-                with contextlib.suppress(Exception):
-                    tpch_main._release_query_context(residency.context)
-        return elapsed, column_names, rows, status
-
-    def execute(self, qid: int, sql: str) -> tuple[list[str], tuple[tuple[Any, ...], ...], dict[str, Any]]:
-        _, column_names, rows, status = self.measure(qid, sql)
-        return column_names, rows, status
-
-    def duckdb_threads(self) -> int:
-        return int(self.planner_session.con.execute("SELECT current_setting('threads')").fetchone()[0])
-
-    def duckdb_memory_limit(self) -> str:
-        return str(
-            self.planner_session.con.execute(
-                "SELECT current_setting('memory_limit')"
-            ).fetchone()[0]
-        )
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        with contextlib.suppress(Exception):
-            self.planner_session.close()
-        self._closed = True
 
 
 def _value_equal(left: Any, right: Any) -> bool:
@@ -939,6 +836,12 @@ def _build_executor(
     require_native: bool,
     rows: int | None = None,
     legacy_database_name: str | None = None,
+    origin_main_worktree: str | os.PathLike[str] | None = None,
+    origin_main_sha: str = PINNED_ORIGIN_MAIN_SHA,
+    origin_main_python: str | os.PathLike[str] | None = None,
+    origin_main_extension: str | os.PathLike[str] | None = None,
+    origin_main_state_root: str | os.PathLike[str] | None = None,
+    origin_main_timeout_seconds: float = 600.0,
 ) -> _BaseExecutor:
     if role == "native":
         return _TqexSqlExecutor(
@@ -949,27 +852,24 @@ def _build_executor(
         )
     if role == "duckdb":
         return _DuckDBExecutor(database_path)
-    if role == "legacy" and baseline_mode == "python":
-        if workload == "clickbench":
-            if hits_csv_path is None:
-                raise ValueError("clickbench legacy python baseline requires --hits-csv")
-            return ClickbenchLegacyPythonExecutor(
-                hits_csv_path=hits_csv_path,
-                device=device,
-                rows=rows,
-                rebuild=rebuild,
-                legacy_database_name=legacy_database_name,
+    if role == "legacy" and baseline_mode == "origin-main":
+        if origin_main_worktree is None:
+            raise ValueError(
+                "origin/main legacy baseline requires --origin-main-worktree"
             )
-        if workload == "tpch":
-            return TpchLegacyPythonExecutor(
-                canonical_database_path=database_path,
-                device=device,
-                rebuild=rebuild,
-                legacy_database_name=legacy_database_name,
-                max_cpu_cores=MAX_CPU_CORES,
-            )
-        raise ValueError(
-            f"unsupported workload: {workload}"
+        return OriginMainBaselineExecutor(
+            workload=workload,
+            worktree=origin_main_worktree,
+            expected_sha=origin_main_sha,
+            device=device,
+            hits_csv_path=hits_csv_path,
+            rows=rows,
+            rebuild=rebuild,
+            legacy_database_name=legacy_database_name,
+            python_executable=origin_main_python,
+            planner_extension=origin_main_extension,
+            state_root=origin_main_state_root,
+            timeout_seconds=origin_main_timeout_seconds,
         )
     if role == "legacy":
         raise ValueError(f"unsupported baseline mode: {baseline_mode}")
@@ -1064,6 +964,29 @@ def _run_samples(
         raise ValueError("warmups must be >= 0")
     if runs < 1:
         raise ValueError("runs must be >= 1")
+    bulk_runner = getattr(executor, "run_samples", None)
+    if callable(bulk_runner):
+        try:
+            return bulk_runner(
+                qid=qid,
+                sql=sql,
+                warmups=warmups,
+                runs=runs,
+            )
+        except OriginMainBaselineUnsupported as exception:
+            return (
+                [],
+                [],
+                tuple(),
+                {
+                    "timing_scope": ORIGIN_MAIN_TIMING_SCOPE,
+                    "selected_engine": "none",
+                    "support_code": exception.support_code,
+                    "native_physical_children": 0,
+                    "cpu_fallback_executions": 0,
+                },
+                f"{exception.support_code}: {exception.detail}",
+            )
     sampled: list[float] = []
     last_columns: list[str] = []
     last_rows: tuple[tuple[Any, ...], ...] = tuple()
@@ -1193,6 +1116,14 @@ def _select_queries(queries: list[QuerySpec], selector: str) -> list[QuerySpec]:
     return [query for query in queries if query.qid in wanted]
 
 
+def _validate_origin_main_commit(requested_sha: str, observed_sha: str) -> None:
+    if str(observed_sha).lower() != str(requested_sha).lower():
+        raise RuntimeError(
+            "origin/main baseline SHA mismatch: "
+            f"requested={requested_sha}, observed={observed_sha or '<missing>'}"
+        )
+
+
 def run_benchmark(
     *,
     workload: str,
@@ -1211,6 +1142,12 @@ def run_benchmark(
     acceptance: bool,
     rebuild: bool,
     require_native: bool,
+    origin_main_worktree: str | os.PathLike[str] | None = None,
+    origin_main_sha: str = PINNED_ORIGIN_MAIN_SHA,
+    origin_main_python: str | os.PathLike[str] | None = None,
+    origin_main_extension: str | os.PathLike[str] | None = None,
+    origin_main_state_root: str | os.PathLike[str] | None = None,
+    origin_main_timeout_seconds: float = 600.0,
 ) -> BenchmarkReport:
     if warmups < 0:
         raise ValueError("warmups must be >= 0")
@@ -1230,8 +1167,10 @@ def run_benchmark(
             "acceptance requires the source-bound legacy cache; "
             "omit --legacy-database-name"
         )
-    _validate_cuda_health(device)
     baseline_mode = _resolve_baseline_mode(workload, baseline_mode)
+    if acceptance and baseline_mode != "origin-main":
+        raise ValueError("acceptance requires the pinned origin/main baseline")
+    _validate_cuda_health(device)
     if workload == "tpch" and scale_factor is None:
         scale_factor = 1.0
     if acceptance and (workload != "clickbench" or rows is not None):
@@ -1251,6 +1190,8 @@ def run_benchmark(
             total_query_count=len(queries_all),
             selected_query_count=len(selected_queries),
         )
+        if origin_main_worktree is None:
+            raise ValueError("acceptance requires --origin-main-worktree")
     database_path = Path(database).expanduser().resolve() if database is not None else _default_database_path(workload)
 
     if workload == "clickbench":
@@ -1291,6 +1232,12 @@ def run_benchmark(
             require_native=require_native,
             rows=rows,
             legacy_database_name=legacy_database_name,
+            origin_main_worktree=origin_main_worktree,
+            origin_main_sha=origin_main_sha,
+            origin_main_python=origin_main_python,
+            origin_main_extension=origin_main_extension,
+            origin_main_state_root=origin_main_state_root,
+            origin_main_timeout_seconds=origin_main_timeout_seconds,
         )
         startup_cleanup.callback(legacy_executor.close)
         duckdb_executor = _build_executor(
@@ -1305,6 +1252,12 @@ def run_benchmark(
             require_native=require_native,
             rows=rows,
             legacy_database_name=legacy_database_name,
+            origin_main_worktree=origin_main_worktree,
+            origin_main_sha=origin_main_sha,
+            origin_main_python=origin_main_python,
+            origin_main_extension=origin_main_extension,
+            origin_main_state_root=origin_main_state_root,
+            origin_main_timeout_seconds=origin_main_timeout_seconds,
         )
         startup_cleanup.callback(duckdb_executor.close)
         oracle = duckdb.connect(
@@ -1330,6 +1283,12 @@ def run_benchmark(
             require_native=require_native,
             rows=rows,
             legacy_database_name=legacy_database_name,
+            origin_main_worktree=origin_main_worktree,
+            origin_main_sha=origin_main_sha,
+            origin_main_python=origin_main_python,
+            origin_main_extension=origin_main_extension,
+            origin_main_state_root=origin_main_state_root,
+            origin_main_timeout_seconds=origin_main_timeout_seconds,
         )
         startup_cleanup.callback(native_executor.close)
         observed_legacy_duckdb_threads = legacy_executor.duckdb_threads()
@@ -1355,6 +1314,8 @@ def run_benchmark(
             "PyTorch inter-op": observed_torch_interop_threads,
         }
         for owner, observed in observed_thread_counts.items():
+            if observed is None and owner == "legacy planner DuckDB" and workload == "tpch":
+                continue
             if observed is None or not 1 <= observed <= MAX_CPU_CORES:
                 raise RuntimeError(
                     f"{owner} reports {observed!r} CPU threads; expected 1..{MAX_CPU_CORES}"
@@ -1367,6 +1328,8 @@ def run_benchmark(
         }
         configured_memory_limit_bytes = _memory_limit_bytes(DUCKDB_MEMORY_LIMIT)
         for owner, observed in observed_memory_limits.items():
+            if observed is None and owner == "legacy planner DuckDB" and workload == "tpch":
+                continue
             if not observed:
                 raise RuntimeError(f"{owner} memory-limit observation is missing")
             try:
@@ -1380,27 +1343,26 @@ def run_benchmark(
                     f"{owner} reports memory_limit={observed}; expected <= "
                     f"{DUCKDB_MEMORY_LIMIT}"
                 )
-        legacy_preparation = getattr(legacy_executor, "preparation", None)
         actual_legacy_database_name = str(
-            getattr(
-                legacy_preparation,
-                "legacy_database_name",
-                getattr(legacy_executor, "legacy_database_name", ""),
-            )
+            getattr(legacy_executor, "legacy_database_name", "")
         )
-        legacy_source_sha256 = str(
-            getattr(
-                legacy_preparation,
-                "source_sha256",
-                getattr(legacy_executor, "source_sha256", ""),
-            )
-        )
+        legacy_source_sha256 = str(getattr(legacy_executor, "source_sha256", ""))
         legacy_storage_path = str(
-            getattr(
-                legacy_preparation,
-                "storage_path",
-                getattr(legacy_executor, "legacy_storage_path", ""),
-            )
+            getattr(legacy_executor, "legacy_storage_path", "")
+        )
+        legacy_commit_sha = str(
+            getattr(legacy_executor, "commit_sha", origin_main_sha)
+        )
+        _validate_origin_main_commit(origin_main_sha, legacy_commit_sha)
+        legacy_protocol_version = getattr(legacy_executor, "protocol_version", None)
+        legacy_sql_digest = str(getattr(legacy_executor, "sql_digest", ""))
+        legacy_setup_seconds = float(getattr(legacy_executor, "setup_seconds", 0.0))
+        legacy_runtime = {
+            str(key): str(value)
+            for key, value in dict(getattr(legacy_executor, "runtime", {})).items()
+        }
+        legacy_cudf_backend = str(
+            getattr(legacy_executor, "cudf_backend", "")
         )
         startup_cleanup.pop_all()
     except Exception:
@@ -1469,6 +1431,9 @@ def run_benchmark(
                 len(native_rows),
                 native_status,
             )
+            legacy_unsupported = (
+                legacy_summary.support_code == "BASELINE_UNSUPPORTED"
+            )
 
             comparisons: dict[str, tuple[bool, str]] = {}
             runner_results = {
@@ -1521,7 +1486,9 @@ def run_benchmark(
             detail_parts: list[str] = []
             if oracle_error:
                 detail_parts.append(f"oracle failed: {oracle_error}")
-            if legacy_error:
+            if legacy_error and legacy_unsupported:
+                detail_parts.append(f"legacy baseline unsupported: {legacy_error}")
+            elif legacy_error:
                 detail_parts.append(f"legacy failed: {legacy_error}")
             if duckdb_error:
                 detail_parts.append(f"DuckDB failed: {duckdb_error}")
@@ -1575,7 +1542,10 @@ def run_benchmark(
                             f"DuckDB speedup={speedup_vs_duckdb:.3f} {relation} threshold={threshold:.3f}"
                         )
 
-            status = "PASS" if passes_legacy_gate and passes_duckdb_gate else "FAIL"
+            if legacy_unsupported:
+                status = "BASELINE_UNSUPPORTED"
+            else:
+                status = "PASS" if passes_legacy_gate and passes_duckdb_gate else "FAIL"
             oracle_ok = legacy_ok and duckdb_ok and native_ok
 
             results.append(
@@ -1613,17 +1583,24 @@ def run_benchmark(
         oracle.close()
 
     return BenchmarkReport(
-        schema_version=4,
+        schema_version=5,
         workload=workload,
         database=str(database_path),
         device=device,
         timing_scope=TIMING_SCOPE,
         native_mode=native_mode,
         baseline_mode=baseline_mode,
-        legacy_baseline="master-era-python-tqex-adapter",
+        legacy_baseline=f"origin-main-python-tqex@{legacy_commit_sha}",
         legacy_database_name=actual_legacy_database_name,
         legacy_source_sha256=legacy_source_sha256,
         legacy_storage_path=legacy_storage_path,
+        legacy_requested_sha=origin_main_sha,
+        legacy_commit_sha=legacy_commit_sha,
+        legacy_protocol_version=legacy_protocol_version,
+        legacy_sql_digest=legacy_sql_digest,
+        legacy_setup_seconds=legacy_setup_seconds,
+        legacy_runtime=legacy_runtime,
+        legacy_cudf_backend=legacy_cudf_backend,
         duckdb_baseline=f"duckdb-{duckdb.__version__}-cpu",
         warmups=warmups,
         runs=runs,
@@ -1645,7 +1622,7 @@ def run_benchmark(
         observed_torch_intraop_threads=observed_torch_intraop_threads,
         observed_torch_interop_threads=observed_torch_interop_threads,
         database_access="read_only",
-        residency_policy="warm_read_only_query_residency",
+        residency_policy="origin_main_workload_resident_before_timing",
         results=results,
     )
 
@@ -1670,7 +1647,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--device", default="auto", help="Execution device for the native backend")
     parser.add_argument("--native-mode", default=DEFAULT_NATIVE_MODE, choices=("auto", "tqex-gpu", "tqex-hybrid"))
-    parser.add_argument("--baseline-mode", default=DEFAULT_BASELINE_MODE, choices=("auto", "python"))
+    parser.add_argument(
+        "--baseline-mode",
+        default=DEFAULT_BASELINE_MODE,
+        choices=("auto", "origin-main", "python"),
+        help="Pinned origin/main baseline; 'python' is a deprecated alias",
+    )
+    parser.add_argument(
+        "--origin-main-worktree",
+        help="Detached worktree containing the exact historical source commit",
+    )
+    parser.add_argument(
+        "--origin-main-sha",
+        default=PINNED_ORIGIN_MAIN_SHA,
+        help="Required full commit SHA for the detached historical worktree",
+    )
+    parser.add_argument("--origin-main-python", help="Python executable for the isolated worker")
+    parser.add_argument(
+        "--origin-main-extension",
+        help="Planner extension built from the same pinned historical commit",
+    )
+    parser.add_argument("--origin-main-state-root")
+    parser.add_argument("--origin-main-timeout-seconds", type=float, default=600.0)
     parser.add_argument("--warmups", type=int, default=DEFAULT_WARMUPS)
     parser.add_argument("--runs", type=int, default=DEFAULT_RUNS)
     parser.add_argument(
@@ -1687,9 +1685,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _resolve_baseline_mode(workload: str, requested: str) -> str:
-    if requested != "auto":
-        return requested
-    return "python"
+    if requested in ("auto", "python"):
+        return "origin-main"
+    return requested
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1718,6 +1716,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         acceptance=arguments.acceptance,
         rebuild=arguments.rebuild,
         require_native=arguments.require_native,
+        origin_main_worktree=arguments.origin_main_worktree,
+        origin_main_sha=arguments.origin_main_sha,
+        origin_main_python=arguments.origin_main_python,
+        origin_main_extension=arguments.origin_main_extension,
+        origin_main_state_root=arguments.origin_main_state_root,
+        origin_main_timeout_seconds=arguments.origin_main_timeout_seconds,
     )
 
     print(
@@ -1743,7 +1747,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         legacy_speedup = "-" if result.speedup_vs_legacy is None else f"{result.speedup_vs_legacy:.3f}"
         duckdb_speedup = "-" if result.speedup_vs_duckdb is None else f"{result.speedup_vs_duckdb:.3f}"
         print(
-            f"Q{result.qid:02} {result.status:<4} "
+            f"Q{result.qid:02} {result.status:<20} "
             f"speedup_vs_legacy={legacy_speedup} speedup_vs_duckdb={duckdb_speedup} "
             f"legacy=[{legacy_times}] duckdb=[{duckdb_times}] native=[{native_times}] "
             f"engine={result.native.selected_engine} support={result.native.support_code} "

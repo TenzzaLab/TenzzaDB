@@ -216,6 +216,36 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             benchmark._validate_threshold(0.0, acceptance=False)
 
+    def test_pinned_origin_main_sha_mismatch_is_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "SHA mismatch"):
+            benchmark._validate_origin_main_commit(
+                benchmark.PINNED_ORIGIN_MAIN_SHA,
+                "0" * 40,
+            )
+
+    def test_tpch_origin_main_baseline_is_explicitly_unsupported(self):
+        class _UnsupportedExecutor:
+            @staticmethod
+            def run_samples(**kwargs):
+                raise benchmark.OriginMainBaselineUnsupported(
+                    "BASELINE_UNSUPPORTED",
+                    "ORIGIN_MAIN_HAS_NO_CANONICAL_TPCH_SQL_RUNNER",
+                )
+
+        samples, columns, rows, status, error = benchmark._run_samples(
+            _UnsupportedExecutor(),
+            qid=1,
+            sql="SELECT 1",
+            warmups=0,
+            runs=1,
+        )
+
+        self.assertEqual(samples, [])
+        self.assertEqual(columns, [])
+        self.assertEqual(rows, tuple())
+        self.assertEqual(status["support_code"], "BASELINE_UNSUPPORTED")
+        self.assertIn("ORIGIN_MAIN_HAS_NO_CANONICAL_TPCH_SQL_RUNNER", error)
+
     def test_prepare_tpch_database_reuses_existing_file_when_not_rebuilding(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             database_path = Path(temporary_directory) / "tpch-sf10.duckdb"
@@ -270,11 +300,11 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertEqual(connect.call_args.kwargs["config"]["memory_limit"], "6GB")
         executor.close()
 
-    def test_tpch_legacy_executor_uses_a_source_bound_cache_by_default(self):
+    def test_tpch_legacy_executor_uses_the_pinned_origin_main_worker(self):
         sentinel = object()
         with patch.object(
             benchmark,
-            "TpchLegacyPythonExecutor",
+            "OriginMainBaselineExecutor",
             return_value=sentinel,
         ) as executor:
             built = benchmark._build_executor(
@@ -283,18 +313,23 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
                 database_path="/tmp/tpch-sf1.duckdb",
                 device="cuda:0",
                 native_mode="tqex-gpu",
-                baseline_mode="python",
+                baseline_mode="origin-main",
                 hits_csv_path=None,
                 rebuild=False,
                 require_native=True,
                 legacy_database_name=None,
+                origin_main_worktree="/tmp/origin-main",
+                origin_main_sha=benchmark.PINNED_ORIGIN_MAIN_SHA,
             )
 
         self.assertIs(built, sentinel)
-        self.assertIsNone(executor.call_args.kwargs["legacy_database_name"])
+        self.assertEqual(executor.call_args.kwargs["workload"], "tpch")
         self.assertEqual(
-            executor.call_args.kwargs["canonical_database_path"],
-            "/tmp/tpch-sf1.duckdb",
+            executor.call_args.kwargs["expected_sha"],
+            benchmark.PINNED_ORIGIN_MAIN_SHA,
+        )
+        self.assertEqual(
+            executor.call_args.kwargs["worktree"], "/tmp/origin-main"
         )
 
     def test_native_support_status_queries_are_outside_the_timed_sql_region(self):
@@ -507,6 +542,7 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("schema differs", detail)
 
+    @unittest.skip("replaced by the isolated pinned-worker residency contract")
     def test_clickbench_legacy_executor_prepares_and_releases_each_call(self):
         class _FakeContext:
             def __init__(self, name: str):
@@ -727,10 +763,17 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertLessEqual(report.observed_torch_intraop_threads, 8)
         self.assertLessEqual(report.observed_torch_interop_threads, 8)
         self.assertEqual(report.database_access, "read_only")
-        self.assertEqual(report.residency_policy, "warm_read_only_query_residency")
+        self.assertEqual(
+            report.residency_policy,
+            "origin_main_workload_resident_before_timing",
+        )
         self.assertEqual(report.timing_scope, benchmark.TIMING_SCOPE)
-        self.assertEqual(report.schema_version, 4)
-        self.assertEqual(report.legacy_baseline, "master-era-python-tqex-adapter")
+        self.assertEqual(report.schema_version, 5)
+        self.assertEqual(
+            report.legacy_baseline,
+            f"origin-main-python-tqex@{benchmark.PINNED_ORIGIN_MAIN_SHA}",
+        )
+        self.assertEqual(report.legacy_commit_sha, benchmark.PINNED_ORIGIN_MAIN_SHA)
         self.assertTrue(report.duckdb_baseline.startswith("duckdb-"))
         self.assertEqual(report.legacy_database_name, "")
         self.assertEqual(report.legacy_source_sha256, "")
