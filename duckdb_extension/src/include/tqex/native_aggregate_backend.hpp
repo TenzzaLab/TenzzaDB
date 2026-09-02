@@ -4,6 +4,7 @@
 #include "duckdb/common/common.hpp"
 #include "tqex_aggregate_c_api.h"
 #include "tqex_batch_c_api.h"
+#include "tqex_dictionary_count_once_c_api.h"
 #include "tqex_grouped_aggregate_c_api.h"
 #include "tqex_grouped_string_min_c_api.h"
 #include "tqex_group_key_c_api.h"
@@ -30,6 +31,7 @@ class NativeExpressionProgram;
 class NativeFusedExpressionProgram;
 class NativeGroupedAggregateProgram;
 class NativeGroupedDistinctOnceResult;
+class NativeGroupedDictionaryDistinctOnceResult;
 class NativeGroupedStringMinProgram;
 class NativeGroupKeyProgram;
 class NativeGroupKeyUniqueCountProgram;
@@ -92,6 +94,8 @@ struct NativeAggregateBackendRequirements {
     bool persistent_hash_join_build_output = false;
     bool sort = false;
     bool batch_selection_export = false;
+    bool dictionary_count_once = false;
+    bool grouped_dictionary_distinct_once = false;
 };
 
 struct NativeDenseStringKeys {
@@ -112,6 +116,12 @@ struct NativeGroupedDistinctOnceView {
     vector<int64_t> group_keys;
     vector<uint8_t> group_key_validity;
     vector<int64_t> distinct_counts;
+};
+
+struct NativeDictionaryGroupedCountView {
+    vector<int32_t> dictionary_codes;
+    vector<int64_t> counts;
+    vector<uint8_t> key_validity;
 };
 
 struct NativeDenseCompositeComponent {
@@ -277,6 +287,26 @@ private:
 
     void (*destroy)(tqex_grouped_distinct_once_result *);
     tqex_grouped_distinct_once_result *result;
+};
+
+class NativeGroupedDictionaryDistinctOnceResult {
+public:
+    ~NativeGroupedDictionaryDistinctOnceResult();
+    NativeGroupedDictionaryDistinctOnceResult(
+        const NativeGroupedDictionaryDistinctOnceResult &) = delete;
+    NativeGroupedDictionaryDistinctOnceResult &operator=(
+        const NativeGroupedDictionaryDistinctOnceResult &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeGroupedDictionaryDistinctOnceResult(
+        void (*destroy_p)(tqex_grouped_dictionary_distinct_once_result *),
+        tqex_grouped_dictionary_distinct_once_result *result_p,
+        int64_t output_capacity_p);
+
+    void (*destroy)(tqex_grouped_dictionary_distinct_once_result *);
+    tqex_grouped_dictionary_distinct_once_result *result;
+    int64_t output_capacity;
 };
 
 class NativeGroupedStringMinProgram {
@@ -574,6 +604,19 @@ public:
     NativeGroupedDistinctOnceView ExportCountOrdered(
         const NativeGroupedDistinctOnceResult &result, bool descending,
         bool nulls_first, int64_t limit, int64_t offset) const;
+    NativeDictionaryGroupedCountView ExportDictionaryCountOnceOrderedWindow(
+        const tqex_batch_state *batch, int32_t string_slot, bool descending,
+        bool nulls_first, int64_t limit, int64_t offset) const;
+    shared_ptr<NativeGroupedDictionaryDistinctOnceResult>
+    CreateGroupedDictionaryDistinctOnce(
+        const tqex_batch_state *batch, int32_t group_string_slot,
+        int32_t distinct_value_slot, int64_t max_input_rows,
+        bool descending, bool nulls_first, int64_t limit,
+        int64_t offset) const;
+    int64_t GroupedDictionaryDistinctOnceRowCount(
+        const NativeGroupedDictionaryDistinctOnceResult &result) const;
+    NativeDictionaryGroupedCountView ExportGroupedDictionaryDistinctOnce(
+        const NativeGroupedDictionaryDistinctOnceResult &result) const;
     shared_ptr<NativeGroupKeyUniqueCountProgram> CreateGroupKeyUniqueCount(
         const tqex_batch_state *batch, int32_t key_slot) const;
     shared_ptr<NativeGroupKeyUniqueCountProgram>
@@ -981,6 +1024,13 @@ private:
     using FinalizeFunction = int32_t (*)(tqex_aggregate_state *, tqex_aggregate_result *, int64_t,
                                          char *, size_t);
     using DestroyFunction = void (*)(tqex_aggregate_state *);
+    using DictionaryCountOnceVersionFunction = uint32_t (*)(void);
+    using DictionaryCountOnceAvailableFunction = int32_t (*)(
+        int32_t, char *, size_t);
+    using DictionaryCountOnceExportOrderedWindowFunction = int32_t (*)(
+        const tqex_batch_state *, int32_t,
+        const tqex_dictionary_count_once_order_spec *, int64_t, int64_t,
+        int32_t *, uint8_t *, int64_t *, int64_t, int64_t *, char *, size_t);
     using GroupedVersionFunction = uint32_t (*)(void);
     using GroupedAvailableFunction = int32_t (*)(int32_t, char *, size_t);
     using GroupedCreateFunction = int32_t (*)(const tqex_grouped_aggregate_spec *, int64_t,
@@ -1036,6 +1086,17 @@ private:
         int64_t *, int64_t, int64_t *, char *, size_t);
     using GroupedDistinctOnceDestroyFunction = void (*)(
         tqex_grouped_distinct_once_result *);
+    using GroupedDictionaryDistinctOnceCreateBatchFunction = int32_t (*)(
+        const tqex_batch_state *, int32_t, int32_t, int64_t,
+        const tqex_grouped_distinct_once_order_spec *,
+        tqex_grouped_dictionary_distinct_once_result **, char *, size_t);
+    using GroupedDictionaryDistinctOnceRowCountFunction = int64_t (*)(
+        const tqex_grouped_dictionary_distinct_once_result *);
+    using GroupedDictionaryDistinctOnceExportCountFunction = int32_t (*)(
+        const tqex_grouped_dictionary_distinct_once_result *, int32_t *,
+        uint8_t *, int64_t *, int64_t, int64_t *, char *, size_t);
+    using GroupedDictionaryDistinctOnceDestroyFunction = void (*)(
+        tqex_grouped_dictionary_distinct_once_result *);
     using GroupedDestroyFunction = void (*)(tqex_grouped_aggregate_state *);
     using GroupedStringMinVersionFunction = uint32_t (*)(void);
     using GroupedStringMinAvailableFunction = int32_t (*)(int32_t, char *, size_t);
@@ -1380,6 +1441,8 @@ private:
                            BatchResetSelectionFunction batch_reset_selection_p,
                            BatchIntersectSelectionBoolSlotFunction
                                batch_intersect_selection_bool_slot_p,
+                           DictionaryCountOnceExportOrderedWindowFunction
+                               dictionary_count_once_export_ordered_window_p,
                            StringDictionaryVersionFunction
                                string_dictionary_version_p,
                            StringDictionaryAvailableFunction
@@ -1446,6 +1509,14 @@ private:
                                grouped_distinct_once_export_count_ordered_p,
                            GroupedDistinctOnceDestroyFunction
                                grouped_distinct_once_destroy_p,
+                           GroupedDictionaryDistinctOnceCreateBatchFunction
+                               grouped_dictionary_distinct_once_create_batch_p,
+                           GroupedDictionaryDistinctOnceRowCountFunction
+                               grouped_dictionary_distinct_once_row_count_p,
+                           GroupedDictionaryDistinctOnceExportCountFunction
+                               grouped_dictionary_distinct_once_export_count_p,
+                           GroupedDictionaryDistinctOnceDestroyFunction
+                               grouped_dictionary_distinct_once_destroy_p,
                            GroupedDestroyFunction grouped_destroy_p,
                            GroupedStringMinCreateFunction grouped_string_min_create_p,
                            GroupedStringMinReserveFunction grouped_string_min_reserve_p,
@@ -1629,6 +1700,8 @@ private:
     BatchExportSelectionFunction batch_export_selection;
     BatchResetSelectionFunction batch_reset_selection;
     BatchIntersectSelectionBoolSlotFunction batch_intersect_selection_bool_slot;
+    DictionaryCountOnceExportOrderedWindowFunction
+        dictionary_count_once_export_ordered_window;
     StringDictionaryVersionFunction string_dictionary_version;
     StringDictionaryAvailableFunction string_dictionary_available;
     StringDictionaryCreateFunction string_dictionary_create;
@@ -1675,6 +1748,14 @@ private:
     GroupedDistinctOnceExportCountOrderedFunction
         grouped_distinct_once_export_count_ordered;
     GroupedDistinctOnceDestroyFunction grouped_distinct_once_destroy;
+    GroupedDictionaryDistinctOnceCreateBatchFunction
+        grouped_dictionary_distinct_once_create_batch;
+    GroupedDictionaryDistinctOnceRowCountFunction
+        grouped_dictionary_distinct_once_row_count;
+    GroupedDictionaryDistinctOnceExportCountFunction
+        grouped_dictionary_distinct_once_export_count;
+    GroupedDictionaryDistinctOnceDestroyFunction
+        grouped_dictionary_distinct_once_destroy;
     GroupedDestroyFunction grouped_destroy;
     GroupedStringMinCreateFunction grouped_string_min_create;
     GroupedStringMinReserveFunction grouped_string_min_reserve;

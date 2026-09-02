@@ -63,6 +63,8 @@ uint64_t BackendRequirementsMask(
     add(requirements.persistent_hash_join_build_output);
     add(requirements.sort);
     add(requirements.batch_selection_export);
+    add(requirements.dictionary_count_once);
+    add(requirements.grouped_dictionary_distinct_once);
     return mask;
 }
 
@@ -280,6 +282,22 @@ NativeGroupedDistinctOnceResult::NativeGroupedDistinctOnceResult(
 }
 
 NativeGroupedDistinctOnceResult::~NativeGroupedDistinctOnceResult() {
+    if (destroy && result) {
+        destroy(result);
+    }
+}
+
+NativeGroupedDictionaryDistinctOnceResult::
+    NativeGroupedDictionaryDistinctOnceResult(
+        void (*destroy_p)(tqex_grouped_dictionary_distinct_once_result *),
+        tqex_grouped_dictionary_distinct_once_result *result_p,
+        int64_t output_capacity_p)
+    : destroy(destroy_p), result(result_p),
+      output_capacity(output_capacity_p) {
+}
+
+NativeGroupedDictionaryDistinctOnceResult::
+    ~NativeGroupedDictionaryDistinctOnceResult() {
     if (destroy && result) {
         destroy(result);
     }
@@ -514,6 +532,8 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                BatchResetSelectionFunction batch_reset_selection_p,
                                                BatchIntersectSelectionBoolSlotFunction
                                                    batch_intersect_selection_bool_slot_p,
+                                               DictionaryCountOnceExportOrderedWindowFunction
+                                                   dictionary_count_once_export_ordered_window_p,
                                                StringDictionaryVersionFunction
                                                    string_dictionary_version_p,
                                                StringDictionaryAvailableFunction
@@ -583,6 +603,14 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                    grouped_distinct_once_export_count_ordered_p,
                                                GroupedDistinctOnceDestroyFunction
                                                    grouped_distinct_once_destroy_p,
+                                               GroupedDictionaryDistinctOnceCreateBatchFunction
+                                                   grouped_dictionary_distinct_once_create_batch_p,
+                                               GroupedDictionaryDistinctOnceRowCountFunction
+                                                   grouped_dictionary_distinct_once_row_count_p,
+                                               GroupedDictionaryDistinctOnceExportCountFunction
+                                                   grouped_dictionary_distinct_once_export_count_p,
+                                               GroupedDictionaryDistinctOnceDestroyFunction
+                                                   grouped_dictionary_distinct_once_destroy_p,
                                                GroupedDestroyFunction grouped_destroy_p,
                                                GroupedStringMinCreateFunction
                                                    grouped_string_min_create_p,
@@ -785,6 +813,8 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       batch_export_selection(batch_export_selection_p),
       batch_reset_selection(batch_reset_selection_p),
       batch_intersect_selection_bool_slot(batch_intersect_selection_bool_slot_p),
+      dictionary_count_once_export_ordered_window(
+          dictionary_count_once_export_ordered_window_p),
       string_dictionary_version(string_dictionary_version_p),
       string_dictionary_available(string_dictionary_available_p),
       string_dictionary_create(string_dictionary_create_p),
@@ -832,6 +862,14 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       grouped_distinct_once_export_count_ordered(
           grouped_distinct_once_export_count_ordered_p),
       grouped_distinct_once_destroy(grouped_distinct_once_destroy_p),
+      grouped_dictionary_distinct_once_create_batch(
+          grouped_dictionary_distinct_once_create_batch_p),
+      grouped_dictionary_distinct_once_row_count(
+          grouped_dictionary_distinct_once_row_count_p),
+      grouped_dictionary_distinct_once_export_count(
+          grouped_dictionary_distinct_once_export_count_p),
+      grouped_dictionary_distinct_once_destroy(
+          grouped_dictionary_distinct_once_destroy_p),
       grouped_destroy(grouped_destroy_p),
       grouped_string_min_create(grouped_string_min_create_p),
       grouped_string_min_reserve(grouped_string_min_reserve_p),
@@ -1083,6 +1121,9 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             requirements.persistent_hash_join_build_output;
         const bool bounded_group_key = persistent_hash_join_features &&
                                        requirements.group_key;
+        const bool any_grouped_aggregate =
+            requirements.grouped_aggregate ||
+            requirements.grouped_dictionary_distinct_once;
         const bool any_composite_group_key =
             requirements.composite_group_key ||
             requirements.bounded_composite_group_key;
@@ -1176,6 +1217,19 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
         auto hash_join_state_destroy = LoadOptionalSymbol<HashJoinStateDestroyFunction>(
             handle, persistent_hash_join_features,
             "tqex_hash_join_state_destroy");
+        auto dictionary_count_once_version =
+            LoadOptionalSymbol<DictionaryCountOnceVersionFunction>(
+                handle, requirements.dictionary_count_once,
+                "tqex_dictionary_count_once_c_api_version");
+        auto dictionary_count_once_available =
+            LoadOptionalSymbol<DictionaryCountOnceAvailableFunction>(
+                handle, requirements.dictionary_count_once,
+                "tqex_dictionary_count_once_backend_available");
+        auto dictionary_count_once_export_ordered_window =
+            LoadOptionalSymbol<
+                DictionaryCountOnceExportOrderedWindowFunction>(
+                handle, requirements.dictionary_count_once,
+                "tqex_dictionary_count_once_export_ordered_window");
         auto string_dictionary_version =
             LoadOptionalSymbol<StringDictionaryVersionFunction>(
                 handle, requirements.string_dictionary,
@@ -1253,9 +1307,11 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
                 handle, requirements.string_dictionary,
                 "tqex_string_dictionary_state_destroy");
         auto grouped_version = LoadOptionalSymbol<GroupedVersionFunction>(
-            handle, requirements.grouped_aggregate, "tqex_grouped_aggregate_c_api_version");
+            handle, any_grouped_aggregate,
+            "tqex_grouped_aggregate_c_api_version");
         auto grouped_available = LoadOptionalSymbol<GroupedAvailableFunction>(
-            handle, requirements.grouped_aggregate, "tqex_grouped_aggregate_backend_available");
+            handle, any_grouped_aggregate,
+            "tqex_grouped_aggregate_backend_available");
         auto grouped_create = LoadOptionalSymbol<GroupedCreateFunction>(
             handle, requirements.grouped_aggregate, "tqex_grouped_aggregate_state_create");
         auto grouped_create_bounded = LoadOptionalSymbol<GroupedCreateBoundedFunction>(
@@ -1325,6 +1381,26 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             LoadOptionalSymbol<GroupedDistinctOnceDestroyFunction>(
                 handle, requirements.grouped_aggregate,
                 "tqex_grouped_distinct_once_destroy");
+        auto grouped_dictionary_distinct_once_create_batch =
+            LoadOptionalSymbol<
+                GroupedDictionaryDistinctOnceCreateBatchFunction>(
+                handle, requirements.grouped_dictionary_distinct_once,
+                "tqex_grouped_dictionary_distinct_once_create_batch");
+        auto grouped_dictionary_distinct_once_row_count =
+            LoadOptionalSymbol<
+                GroupedDictionaryDistinctOnceRowCountFunction>(
+                handle, requirements.grouped_dictionary_distinct_once,
+                "tqex_grouped_dictionary_distinct_once_row_count");
+        auto grouped_dictionary_distinct_once_export_count =
+            LoadOptionalSymbol<
+                GroupedDictionaryDistinctOnceExportCountFunction>(
+                handle, requirements.grouped_dictionary_distinct_once,
+                "tqex_grouped_dictionary_distinct_once_export_count");
+        auto grouped_dictionary_distinct_once_destroy =
+            LoadOptionalSymbol<
+                GroupedDictionaryDistinctOnceDestroyFunction>(
+                handle, requirements.grouped_dictionary_distinct_once,
+                "tqex_grouped_dictionary_distinct_once_destroy");
         auto grouped_destroy = LoadOptionalSymbol<GroupedDestroyFunction>(
             handle, requirements.grouped_aggregate, "tqex_grouped_aggregate_state_destroy");
         auto grouped_string_min_version =
@@ -1751,6 +1827,28 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
         if (candidate_ok && batch_version() != TQEX_BATCH_C_API_VERSION) {
             reject("unsupported TQEX batch C API version " + std::to_string(batch_version()));
         }
+        if (candidate_ok && requirements.dictionary_count_once &&
+            (!dictionary_count_once_version ||
+             !dictionary_count_once_available ||
+             !dictionary_count_once_export_ordered_window)) {
+            missing_required("dictionary count-once");
+        }
+        if (candidate_ok && requirements.dictionary_count_once &&
+            dictionary_count_once_version() !=
+                TQEX_DICTIONARY_COUNT_ONCE_C_API_VERSION) {
+            reject("unsupported TQEX dictionary count-once C API version " +
+                   std::to_string(dictionary_count_once_version()));
+        }
+        if (candidate_ok && requirements.dictionary_count_once) {
+            std::array<char,
+                       TQEX_DICTIONARY_COUNT_ONCE_C_API_ERROR_CAPACITY>
+                dictionary_count_health_error {};
+            if (!dictionary_count_once_available(
+                    device_index, dictionary_count_health_error.data(),
+                    dictionary_count_health_error.size())) {
+                reject(dictionary_count_health_error.data());
+            }
+        }
         if (candidate_ok && requirements.string_dictionary &&
             (!string_dictionary_version || !string_dictionary_available ||
              !string_dictionary_create || !string_dictionary_update_batch ||
@@ -1801,17 +1899,26 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
              !grouped_distinct_once_destroy || !grouped_destroy)) {
             missing_required("grouped aggregate");
         }
+        if (candidate_ok &&
+            requirements.grouped_dictionary_distinct_once &&
+            (!grouped_version || !grouped_available ||
+             !grouped_dictionary_distinct_once_create_batch ||
+             !grouped_dictionary_distinct_once_row_count ||
+             !grouped_dictionary_distinct_once_export_count ||
+             !grouped_dictionary_distinct_once_destroy)) {
+            missing_required("grouped dictionary distinct-once");
+        }
         if (candidate_ok && requirements.grouped_ordered_topn &&
             (!grouped_estimate_ordered_topn_workspace ||
              !grouped_select_ordered_topn)) {
             missing_required("grouped ordered Top-N");
         }
-        if (candidate_ok && requirements.grouped_aggregate &&
+        if (candidate_ok && any_grouped_aggregate &&
             grouped_version() != TQEX_GROUPED_AGGREGATE_C_API_VERSION) {
             reject("unsupported TQEX grouped aggregate C API version " +
                    std::to_string(grouped_version()));
         }
-        if (candidate_ok && requirements.grouped_aggregate) {
+        if (candidate_ok && any_grouped_aggregate) {
             std::array<char, TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY> grouped_health_error {};
             if (!grouped_available(device_index, grouped_health_error.data(),
                                   grouped_health_error.size())) {
@@ -2185,6 +2292,7 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             batch_column_count, batch_device_index,
             batch_export_selection, batch_reset_selection,
             batch_intersect_selection_bool_slot,
+            dictionary_count_once_export_ordered_window,
             string_dictionary_version, string_dictionary_available,
             string_dictionary_create, string_dictionary_update_batch,
             string_dictionary_finalize, string_dictionary_attach_batch,
@@ -2211,7 +2319,11 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             grouped_distinct_once_create_batch,
             grouped_distinct_once_group_count,
             grouped_distinct_once_export_count_ordered,
-            grouped_distinct_once_destroy, grouped_destroy,
+            grouped_distinct_once_destroy,
+            grouped_dictionary_distinct_once_create_batch,
+            grouped_dictionary_distinct_once_row_count,
+            grouped_dictionary_distinct_once_export_count,
+            grouped_dictionary_distinct_once_destroy, grouped_destroy,
             grouped_string_min_create, grouped_string_min_reserve,
             grouped_string_min_update_batch,
             grouped_string_min_finalize_selected,
@@ -2512,6 +2624,137 @@ NativeGroupedDistinctOnceView NativeAggregateBackend::ExportCountOrdered(
                      : "grouped distinct-once export row count differs";
         throw ExecutorException(
             "TQEX grouped distinct-once export failed: " + detail);
+    }
+    return view;
+}
+
+NativeDictionaryGroupedCountView
+NativeAggregateBackend::ExportDictionaryCountOnceOrderedWindow(
+    const tqex_batch_state *batch, int32_t string_slot, bool descending,
+    bool nulls_first, int64_t limit, int64_t offset) const {
+    if (!batch || string_slot < 0) {
+        throw InvalidInputException(
+            "TQEX dictionary count-once batch and string slot are invalid");
+    }
+    if (limit < 0 || limit > TQEX_DICTIONARY_COUNT_ONCE_MAX_LIMIT ||
+        offset < 0 || offset > TQEX_DICTIONARY_COUNT_ONCE_MAX_OFFSET) {
+        throw InvalidInputException(
+            "TQEX dictionary count-once LIMIT/OFFSET is outside its bounded range");
+    }
+    auto export_fn = RequireFeature(
+        dictionary_count_once_export_ordered_window,
+        "dictionary count-once", "ordered-window export");
+    NativeDictionaryGroupedCountView view;
+    view.dictionary_codes.resize(NumericCast<idx_t>(limit));
+    view.counts.resize(NumericCast<idx_t>(limit));
+    view.key_validity.resize(NumericCast<idx_t>(limit));
+    tqex_dictionary_count_once_order_spec spec {};
+    spec.descending = descending ? 1 : 0;
+    spec.nulls_first = nulls_first ? 1 : 0;
+    int64_t rows_written = 0;
+    std::array<char, TQEX_DICTIONARY_COUNT_ONCE_C_API_ERROR_CAPACITY> error {};
+    if (export_fn(batch, string_slot, &spec, limit, offset,
+                  view.dictionary_codes.data(), view.key_validity.data(),
+                  view.counts.data(), limit, &rows_written, error.data(),
+                  error.size()) != 0 || rows_written < 0 ||
+        rows_written > limit) {
+        const string detail =
+            error[0] ? string(error.data())
+                     : "dictionary count-once export row count is invalid";
+        throw ExecutorException(
+            "TQEX dictionary count-once export failed: " + detail);
+    }
+    view.dictionary_codes.resize(NumericCast<idx_t>(rows_written));
+    view.counts.resize(NumericCast<idx_t>(rows_written));
+    view.key_validity.resize(NumericCast<idx_t>(rows_written));
+    return view;
+}
+
+shared_ptr<NativeGroupedDictionaryDistinctOnceResult>
+NativeAggregateBackend::CreateGroupedDictionaryDistinctOnce(
+    const tqex_batch_state *batch, int32_t group_string_slot,
+    int32_t distinct_value_slot, int64_t max_input_rows, bool descending,
+    bool nulls_first, int64_t limit, int64_t offset) const {
+    if (!batch || group_string_slot < 0 || distinct_value_slot < 0 ||
+        max_input_rows < 0) {
+        throw InvalidInputException(
+            "TQEX grouped dictionary distinct-once creation arguments are invalid");
+    }
+    if (limit < 0 || limit > TQEX_DICTIONARY_COUNT_ONCE_MAX_LIMIT ||
+        offset < 0 || offset > TQEX_DICTIONARY_COUNT_ONCE_MAX_OFFSET) {
+        throw InvalidInputException(
+            "TQEX grouped dictionary distinct-once LIMIT/OFFSET is outside its bounded range");
+    }
+    auto create_fn = RequireFeature(
+        grouped_dictionary_distinct_once_create_batch,
+        "grouped dictionary distinct-once", "creation");
+    auto destroy_fn = RequireFeature(
+        grouped_dictionary_distinct_once_destroy,
+        "grouped dictionary distinct-once", "destruction");
+    tqex_grouped_distinct_once_order_spec spec {};
+    spec.descending = descending ? 1 : 0;
+    spec.nulls_first = nulls_first ? 1 : 0;
+    spec.limit = limit;
+    spec.offset = offset;
+    tqex_grouped_dictionary_distinct_once_result *result = nullptr;
+    std::array<char, TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY> error {};
+    if (create_fn(batch, group_string_slot, distinct_value_slot,
+                  max_input_rows, &spec, &result, error.data(),
+                  error.size()) != 0 || !result) {
+        if (result) {
+            destroy_fn(result);
+        }
+        const string detail =
+            error[0] ? string(error.data())
+                     : "unknown grouped dictionary distinct-once creation failure";
+        throw ExecutorException(
+            "TQEX grouped dictionary distinct-once creation failed: " +
+            detail);
+    }
+    return shared_ptr<NativeGroupedDictionaryDistinctOnceResult>(
+        new NativeGroupedDictionaryDistinctOnceResult(
+            destroy_fn, result, limit));
+}
+
+int64_t NativeAggregateBackend::GroupedDictionaryDistinctOnceRowCount(
+    const NativeGroupedDictionaryDistinctOnceResult &result) const {
+    auto row_count_fn = RequireFeature(
+        grouped_dictionary_distinct_once_row_count,
+        "grouped dictionary distinct-once", "row-count inspection");
+    const auto row_count = row_count_fn(result.result);
+    if (row_count < 0 || row_count > result.output_capacity) {
+        throw ExecutorException(
+            "TQEX grouped dictionary distinct-once row count is invalid");
+    }
+    return row_count;
+}
+
+NativeDictionaryGroupedCountView
+NativeAggregateBackend::ExportGroupedDictionaryDistinctOnce(
+    const NativeGroupedDictionaryDistinctOnceResult &result) const {
+    const auto row_count = GroupedDictionaryDistinctOnceRowCount(result);
+    NativeDictionaryGroupedCountView view;
+    view.dictionary_codes.resize(NumericCast<idx_t>(row_count));
+    view.counts.resize(NumericCast<idx_t>(row_count));
+    view.key_validity.resize(NumericCast<idx_t>(row_count));
+    if (row_count == 0) {
+        return view;
+    }
+    auto export_fn = RequireFeature(
+        grouped_dictionary_distinct_once_export_count,
+        "grouped dictionary distinct-once", "count export");
+    int64_t rows_written = 0;
+    std::array<char, TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY> error {};
+    if (export_fn(result.result, view.dictionary_codes.data(),
+                  view.key_validity.data(), view.counts.data(), row_count,
+                  &rows_written, error.data(), error.size()) != 0 ||
+        rows_written != row_count) {
+        const string detail =
+            error[0] ? string(error.data())
+                     : "grouped dictionary distinct-once export row count differs";
+        throw ExecutorException(
+            "TQEX grouped dictionary distinct-once export failed: " +
+            detail);
     }
     return view;
 }
