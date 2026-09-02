@@ -177,14 +177,32 @@ struct NativeHashProbeStageSpec {
     const NativeHashProbeOutputMode output_mode;
 };
 
+enum class NativeRepresentativePayloadMode : uint8_t {
+    NONE,
+    PROVEN_DETERMINANT,
+    RUNTIME_EXACT,
+};
+
 struct NativeGroupEncodeStageSpec {
     NativeGroupEncodeStageSpec(NativeStateId state_id_p,
                                std::vector<NativeSlotId> key_slots_p,
                                NativeSlotId group_id_slot_p,
                                uint64_t max_groups_p);
+    NativeGroupEncodeStageSpec(
+        NativeStateId state_id_p,
+        std::vector<NativeSlotId> identity_key_slots_p,
+        std::vector<NativeSlotId> representative_payload_slots_p,
+        NativeRepresentativePayloadMode representative_mode_p,
+        NativeSlotId group_id_slot_p, uint64_t max_groups_p);
 
     const NativeStateId state_id;
+    // Compatibility alias for identity_key_slots. Existing full-key plans and
+    // runtime code continue to consume key_slots while representative-aware
+    // paths use the explicit role names below.
     const std::vector<NativeSlotId> key_slots;
+    const std::vector<NativeSlotId> identity_key_slots;
+    const std::vector<NativeSlotId> representative_payload_slots;
+    const NativeRepresentativePayloadMode representative_mode;
     const NativeSlotId group_id_slot;
     const uint64_t max_groups;
 };

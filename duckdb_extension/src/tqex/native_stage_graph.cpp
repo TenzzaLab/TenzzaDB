@@ -82,7 +82,23 @@ NativeHashProbeStageSpec::NativeHashProbeStageSpec(
 NativeGroupEncodeStageSpec::NativeGroupEncodeStageSpec(
     NativeStateId state_id_p, std::vector<NativeSlotId> key_slots_p,
     NativeSlotId group_id_slot_p, uint64_t max_groups_p)
-    : state_id(state_id_p), key_slots(std::move(key_slots_p)),
+    : NativeGroupEncodeStageSpec(
+          state_id_p, std::move(key_slots_p), {},
+          NativeRepresentativePayloadMode::NONE, group_id_slot_p,
+          max_groups_p) {
+}
+
+NativeGroupEncodeStageSpec::NativeGroupEncodeStageSpec(
+    NativeStateId state_id_p,
+    std::vector<NativeSlotId> identity_key_slots_p,
+    std::vector<NativeSlotId> representative_payload_slots_p,
+    NativeRepresentativePayloadMode representative_mode_p,
+    NativeSlotId group_id_slot_p, uint64_t max_groups_p)
+    : state_id(state_id_p), key_slots(identity_key_slots_p),
+      identity_key_slots(std::move(identity_key_slots_p)),
+      representative_payload_slots(
+          std::move(representative_payload_slots_p)),
+      representative_mode(representative_mode_p),
       group_id_slot(group_id_slot_p), max_groups(max_groups_p) {
 }
 
@@ -979,16 +995,32 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
         }
         case NativeStageKind::GROUP_ENCODE: {
             const auto &spec = graph.GroupEncodes()[node.spec_index];
+            std::vector<NativeSlotId> expected_inputs =
+                spec.identity_key_slots;
+            expected_inputs.insert(
+                expected_inputs.end(),
+                spec.representative_payload_slots.begin(),
+                spec.representative_payload_slots.end());
+            const bool representative_enabled =
+                !spec.representative_payload_slots.empty();
             if (node.data_dependencies.size() != 1 || !node.state_dependencies.empty() ||
-                spec.key_slots.empty() || spec.key_slots.size() > 8 || spec.max_groups == 0 ||
+                spec.identity_key_slots.empty() ||
+                expected_inputs.size() > 8 || spec.max_groups == 0 ||
                 spec.max_groups > budget.max_groups || node.outputs.size() != 1 ||
                 node.outputs[0] != spec.group_id_slot ||
+                spec.key_slots != spec.identity_key_slots ||
+                !Unique(spec.identity_key_slots) ||
+                !Unique(spec.representative_payload_slots) ||
+                !Unique(expected_inputs) || node.inputs != expected_inputs ||
+                (representative_enabled ==
+                 (spec.representative_mode ==
+                  NativeRepresentativePayloadMode::NONE)) ||
                 slots.at(spec.group_id_slot)->type.logical_type != NativeStageLogicalType::BIGINT ||
                 slots.at(spec.group_id_slot)->type.physical_type != NativeStagePhysicalType::INT64 ||
                 slots.at(spec.group_id_slot)->type.nullable) {
                 return Invalid("GROUP_ENCODE stage violates its key or dense-id contract", node.id);
             }
-            for (auto key : spec.key_slots) {
+            for (auto key : spec.identity_key_slots) {
                 if (!Contains(node.inputs, key)) {
                     return Invalid("GROUP_ENCODE key is not an input", node.id);
                 }
@@ -998,6 +1030,24 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                     type.physical_type != NativeStagePhysicalType::STRING) {
                     return Invalid(
                         "GROUP_ENCODE keys must use INT32, INT64, DECIMAL INT64, or VARCHAR carriers",
+                        node.id);
+                }
+                if (representative_enabled &&
+                    type.physical_type != NativeStagePhysicalType::INT32 &&
+                    type.physical_type != NativeStagePhysicalType::INT64) {
+                    return Invalid(
+                        "representative GROUP_ENCODE identity keys must use INT32 or INT64 carriers",
+                        node.id);
+                }
+            }
+            for (auto payload : spec.representative_payload_slots) {
+                const auto &type = slots.at(payload)->type;
+                if (type.physical_type != NativeStagePhysicalType::INT32 &&
+                    type.physical_type != NativeStagePhysicalType::INT64 &&
+                    type.physical_type != NativeStagePhysicalType::BOOL &&
+                    type.physical_type != NativeStagePhysicalType::STRING) {
+                    return Invalid(
+                        "representative GROUP_ENCODE payload type is unsupported",
                         node.id);
                 }
             }
@@ -1673,7 +1723,10 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
             expected_order_inputs.reserve(spec.keys.size());
             for (const auto &key : spec.keys) {
                 expected_order_inputs.push_back(key.slot);
-                const bool group_key = Contains(group_spec.key_slots, key.slot);
+                const bool group_key =
+                    Contains(group_spec.identity_key_slots, key.slot) ||
+                    Contains(group_spec.representative_payload_slots,
+                             key.slot);
                 const bool aggregate_result = std::find_if(
                     update_spec->aggregates.begin(),
                     update_spec->aggregates.end(),

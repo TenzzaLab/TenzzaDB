@@ -88,6 +88,10 @@ struct GraphFaults {
     bool final_rows_over_vector = false;
     bool count_distinct = false;
     bool missing_distinct_cap = false;
+    bool representative_payload = false;
+    bool representative_mode_none = false;
+    bool representative_empty_identity = false;
+    bool representative_bad_type = false;
 };
 
 NativeStageGraph MakeGraph(const GraphFaults &faults = GraphFaults()) {
@@ -112,6 +116,9 @@ NativeStageGraph MakeGraph(const GraphFaults &faults = GraphFaults()) {
                               : Hugeint());
     slots.emplace_back(10, Bigint());
     slots.emplace_back(11, Varchar(faults.semi_build_output));
+    if (faults.representative_bad_type) {
+        slots.emplace_back(12, Double());
+    }
     // Sparse but live: runtime maps are budget-indexed, not sized from the
     // declared slot count or largest observed id.
     slots.emplace_back(31, faults.count_distinct || faults.bad_sum_output
@@ -159,11 +166,22 @@ NativeStageGraph MakeGraph(const GraphFaults &faults = GraphFaults()) {
                            faults.missing_data_dominance
                                ? 2U
                                : grouped_payload_slot},
-                       std::vector<NativeSlotId> {7}, 0);
+                       faults.representative_bad_type
+                           ? std::vector<NativeSlotId> {7, 12}
+                           : std::vector<NativeSlotId> {7},
+                       0);
     nodes.emplace_back(5, NativeStageKind::GROUP_ENCODE,
                        std::vector<NativeStageId> {4},
                        std::vector<NativeStateId> {},
-                       std::vector<NativeSlotId> {grouped_payload_slot},
+                       faults.representative_payload ||
+                               faults.representative_bad_type
+                           ? std::vector<NativeSlotId> {
+                                 7,
+                                 faults.representative_bad_type
+                                     ? 12U
+                                     : grouped_payload_slot}
+                           : std::vector<NativeSlotId> {
+                                 grouped_payload_slot},
                        std::vector<NativeSlotId> {8}, 0);
     nodes.emplace_back(6, NativeStageKind::GROUP_UPDATE,
                        std::vector<NativeStageId> {5},
@@ -219,7 +237,9 @@ NativeStageGraph MakeGraph(const GraphFaults &faults = GraphFaults()) {
                                  faults.missing_data_dominance
                                      ? 2U
                                      : grouped_payload_slot},
-                             std::vector<NativeSlotId> {7},
+                             faults.representative_bad_type
+                                 ? std::vector<NativeSlotId> {7, 12}
+                                 : std::vector<NativeSlotId> {7},
                              NATIVE_STAGE_INVALID_ID, false, 4);
     std::vector<NativeHashBuildStageSpec> builds;
     builds.emplace_back(faults.sentinel_state_id ? NATIVE_STAGE_INVALID_ID : 100,
@@ -264,9 +284,24 @@ NativeStageGraph MakeGraph(const GraphFaults &faults = GraphFaults()) {
                             ? NativeHashProbeOutputMode::MATCHED_BUILD_ROWS
                             : NativeHashProbeOutputMode::JOINED_ROWS);
     std::vector<NativeGroupEncodeStageSpec> encodes;
-    encodes.emplace_back(200,
-                         std::vector<NativeSlotId> {grouped_payload_slot}, 8,
-                         100);
+    if (faults.representative_payload ||
+        faults.representative_bad_type) {
+        encodes.emplace_back(
+            200,
+            faults.representative_empty_identity
+                ? std::vector<NativeSlotId> {}
+                : std::vector<NativeSlotId> {7},
+            std::vector<NativeSlotId> {
+                faults.representative_bad_type ? 12U
+                                               : grouped_payload_slot},
+            faults.representative_mode_none
+                ? NativeRepresentativePayloadMode::NONE
+                : NativeRepresentativePayloadMode::PROVEN_DETERMINANT,
+            8, 100);
+    } else {
+        encodes.emplace_back(
+            200, std::vector<NativeSlotId> {grouped_payload_slot}, 8, 100);
+    }
     std::vector<NativeGroupUpdateStageSpec> updates;
     updates.emplace_back(
         201, 200, 8,
@@ -1024,6 +1059,25 @@ int main() {
 
     auto valid = ValidateNativeStageGraph(MakeGraph());
     Require(valid.valid, "valid stage graph rejected: " + valid.error);
+    GraphFaults representative;
+    representative.representative_payload = true;
+    auto valid_representative =
+        ValidateNativeStageGraph(MakeGraph(representative));
+    Require(valid_representative.valid,
+            "valid representative GROUP_ENCODE rejected: " +
+                valid_representative.error);
+    representative.representative_mode_none = true;
+    RequireInvalid(MakeGraph(representative),
+                   "GROUP_ENCODE stage violates its key or dense-id contract");
+    representative = GraphFaults();
+    representative.representative_payload = true;
+    representative.representative_empty_identity = true;
+    RequireInvalid(MakeGraph(representative),
+                   "GROUP_ENCODE stage violates its key or dense-id contract");
+    representative = GraphFaults();
+    representative.representative_bad_type = true;
+    RequireInvalid(MakeGraph(representative),
+                   "representative GROUP_ENCODE payload type is unsupported");
     GraphFaults distinct_fault;
     distinct_fault.count_distinct = true;
     auto valid_distinct = ValidateNativeStageGraph(MakeGraph(distinct_fault));
