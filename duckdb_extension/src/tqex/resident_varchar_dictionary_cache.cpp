@@ -124,6 +124,55 @@ const char *ResidentVarcharDictionaryReasonName(
     return "BUILD_FAILED";
 }
 
+ResidentVarcharDictionaryPolicy ParseResidentVarcharDictionaryPolicy(
+    const std::string &value) {
+    const auto normalized = StringUtil::Lower(value);
+    if (normalized == "off") {
+        return ResidentVarcharDictionaryPolicy::OFF;
+    }
+    if (normalized == "auto") {
+        return ResidentVarcharDictionaryPolicy::AUTO;
+    }
+    if (normalized == "required") {
+        return ResidentVarcharDictionaryPolicy::REQUIRED;
+    }
+    throw InvalidInputException(
+        "invalid tqex_string_dictionary_cache '%s'; expected off, auto, or required",
+        value);
+}
+
+const char *ResidentVarcharDictionaryPolicyName(
+    ResidentVarcharDictionaryPolicy policy) {
+    switch (policy) {
+    case ResidentVarcharDictionaryPolicy::OFF:
+        return "off";
+    case ResidentVarcharDictionaryPolicy::AUTO:
+        return "auto";
+    case ResidentVarcharDictionaryPolicy::REQUIRED:
+        return "required";
+    }
+    throw InternalException(
+        "unknown resident VARCHAR dictionary cache policy");
+}
+
+ResidentVarcharDictionaryPolicy GetResidentVarcharDictionaryPolicy(
+    ClientContext &context) {
+    Value value;
+    if (!context.TryGetCurrentSetting("tqex_string_dictionary_cache", value) ||
+        value.IsNull()) {
+        return ResidentVarcharDictionaryPolicy::OFF;
+    }
+    return ParseResidentVarcharDictionaryPolicy(value.ToString());
+}
+
+void ThrowResidentVarcharDictionaryAdmissionUnavailable(
+    ResidentVarcharDictionaryReason reason, const std::string &detail) {
+    throw InvalidInputException(
+        "LEX_CACHE_ADMISSION_UNAVAILABLE: %s%s%s",
+        ResidentVarcharDictionaryReasonName(reason),
+        detail.empty() ? "" : ": ", detail);
+}
+
 bool ResidentVarcharDictionarySnapshot::operator==(
     const ResidentVarcharDictionarySnapshot &other) const {
     return catalog_oid == other.catalog_oid &&
@@ -1142,6 +1191,26 @@ ResidentVarcharDictionaryPublication TestPublication(idx_t bytes,
 } // namespace
 
 int main() {
+    Require(ParseResidentVarcharDictionaryPolicy("OFF") ==
+                ResidentVarcharDictionaryPolicy::OFF &&
+                ParseResidentVarcharDictionaryPolicy("auto") ==
+                    ResidentVarcharDictionaryPolicy::AUTO &&
+                ParseResidentVarcharDictionaryPolicy("required") ==
+                    ResidentVarcharDictionaryPolicy::REQUIRED,
+            "resident dictionary policy parsing differs");
+    bool required_error_stable = false;
+    try {
+        ThrowResidentVarcharDictionaryAdmissionUnavailable(
+            ResidentVarcharDictionaryReason::BUDGET_REJECTED,
+            "test admission");
+    } catch (const InvalidInputException &error) {
+        required_error_stable =
+            std::string(error.what()).find(
+                "LEX_CACHE_ADMISSION_UNAVAILABLE") != std::string::npos;
+    }
+    Require(required_error_stable,
+            "required cache admission error is not stable");
+
     auto key = TestKey(1);
     Require(key == TestKey(1), "equal typed keys differ");
     Require(key != TestKey(2), "snapshot change did not change key");

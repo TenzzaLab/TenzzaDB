@@ -54,6 +54,21 @@ enum class ResidentVarcharDictionaryReason : uint8_t {
     BUILD_FAILED,
 };
 
+enum class ResidentVarcharDictionaryPolicy : uint8_t {
+    OFF,
+    AUTO,
+    REQUIRED,
+};
+
+ResidentVarcharDictionaryPolicy ParseResidentVarcharDictionaryPolicy(
+    const std::string &value);
+const char *ResidentVarcharDictionaryPolicyName(
+    ResidentVarcharDictionaryPolicy policy);
+ResidentVarcharDictionaryPolicy GetResidentVarcharDictionaryPolicy(
+    ClientContext &context);
+void ThrowResidentVarcharDictionaryAdmissionUnavailable(
+    ResidentVarcharDictionaryReason reason, const std::string &detail);
+
 const char *ResidentVarcharDictionaryReasonName(
     ResidentVarcharDictionaryReason reason);
 

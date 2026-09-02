@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex_execution_mode.hpp"
+#include "tqex/resident_varchar_dictionary_cache.hpp"
 #include "tqex_optimizer_hook.hpp"
 
 #include "duckdb/common/string_util.hpp"
@@ -29,6 +30,16 @@ void ValidateDevice(ClientContext &context, SetScope scope, Value &parameter) {
 void ValidateFusionPolicy(ClientContext &context, SetScope scope, Value &parameter) {
     ParseTqexFusionPolicy(parameter.ToString());
     GetOrCreateTqexState(context)->MarkHookOptIn();
+}
+
+void ValidateStringDictionaryCachePolicy(ClientContext &context,
+                                         SetScope scope,
+                                         Value &parameter) {
+    const auto policy =
+        ParseResidentVarcharDictionaryPolicy(parameter.ToString());
+    auto state = GetOrCreateTqexState(context);
+    state->MarkHookOptIn();
+    state->RecordResidentVarcharDictionaryPolicy(policy);
 }
 
 } // namespace
@@ -157,6 +168,11 @@ void RegisterTqexExecutionOptions(DatabaseInstance &database) {
         "tqex_expression_fusion",
         "Fixed-width WHERE/SELECT fusion policy: off, auto, or required",
         LogicalType::VARCHAR, Value("auto"), ValidateFusionPolicy);
+    config.AddExtensionOption(
+        "tqex_string_dictionary_cache",
+        "Resident exact-binary VARCHAR dictionary cache policy: off, auto, or required",
+        LogicalType::VARCHAR, Value("off"),
+        ValidateStringDictionaryCachePolicy);
 }
 
 } // namespace tqex

@@ -14,6 +14,7 @@ namespace tqex {
 
 class ResidentCacheLedger;
 class ResidentVarcharDictionaryRegistry;
+enum class ResidentVarcharDictionaryPolicy : uint8_t;
 
 struct TqexHookSnapshot {
     idx_t captured_plans = 0;
@@ -57,6 +58,7 @@ struct TqexHookSnapshot {
     idx_t lex_dictionary_cache_reserved_headroom_bytes = 0;
     idx_t lex_dictionary_cache_columns_requested = 0;
     idx_t lex_dictionary_cache_columns_hit = 0;
+    string lex_dictionary_cache_policy = "off";
 };
 
 struct TqexSemanticFilterSignature {
@@ -123,6 +125,8 @@ public:
     void RecordFusionDecision(TqexFusionPolicy policy, bool selected);
     void RecordStageScanCache(bool hit, idx_t byte_size);
     void RecordJoinedResultCache(bool hit, idx_t byte_size);
+    void RecordResidentVarcharDictionaryPolicy(
+        ResidentVarcharDictionaryPolicy policy);
     void RecordSupportDecision(TqexExecutionMode requested_mode, string selected_engine,
                                const TqexSupportDecision &decision, idx_t native_physical_children);
     TqexOptimizerEpoch BeginOptimizerPlanning();

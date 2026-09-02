@@ -1,6 +1,7 @@
 import subprocess
 from pathlib import Path
 
+import duckdb
 import pytest
 
 
@@ -148,8 +149,25 @@ def test_resident_dictionary_status_defaults_are_stable():
 
     connection = _connect()
     try:
-        row = connection.execute("SELECT * FROM tqex_hook_status()").fetchone()
-        status = dict(zip([item[0] for item in connection.description], row))
+        def cache_status():
+            row = connection.execute(
+                "SELECT * FROM tqex_hook_status()"
+            ).fetchone()
+            return dict(zip([item[0] for item in connection.description], row))
+
+        assert connection.execute(
+            "SELECT current_setting('tqex_string_dictionary_cache')"
+        ).fetchone()[0] == "off"
+        status = cache_status()
+        connection.execute("SET tqex_string_dictionary_cache='auto'")
+        auto_status = cache_status()
+        connection.execute("SET tqex_string_dictionary_cache='required'")
+        required_status = cache_status()
+        with pytest.raises(
+            duckdb.InvalidInputException,
+            match="expected off, auto, or required",
+        ):
+            connection.execute("SET tqex_string_dictionary_cache='always'")
     finally:
         connection.close()
     assert status["lex_dictionary_cache_hit"] is False
@@ -159,3 +177,21 @@ def test_resident_dictionary_status_defaults_are_stable():
     assert status["lex_dictionary_cache_resident_bytes"] == 0
     assert status["lex_dictionary_cache_available_bytes"] == 4 * 1024**3
     assert status["lex_dictionary_cache_reserved_headroom_bytes"] == 2 * 1024**3
+    assert status["lex_dictionary_cache_policy"] == "off"
+    assert auto_status["lex_dictionary_cache_policy"] == "auto"
+    assert required_status["lex_dictionary_cache_policy"] == "required"
+
+
+def test_resident_dictionary_policy_is_benchmark_gated_and_fail_closed():
+    header = CACHE_HEADER.read_text(encoding="utf-8")
+    source = CACHE_SOURCE.read_text(encoding="utf-8")
+    execution_mode = (
+        PROJECT_ROOT / "duckdb_extension" / "src" / "tqex_execution_mode.cpp"
+    ).read_text(encoding="utf-8")
+    assert "ResidentVarcharDictionaryPolicy::OFF" in source
+    assert "ResidentVarcharDictionaryPolicy::AUTO" in source
+    assert "ResidentVarcharDictionaryPolicy::REQUIRED" in source
+    assert "ThrowResidentVarcharDictionaryAdmissionUnavailable" in header
+    assert "LEX_CACHE_ADMISSION_UNAVAILABLE" in source
+    assert '"tqex_string_dictionary_cache"' in execution_mode
+    assert 'LogicalType::VARCHAR, Value("off")' in execution_mode

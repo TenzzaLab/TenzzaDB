@@ -1205,6 +1205,7 @@ unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctio
         LogicalType::UBIGINT,
         LogicalType::UBIGINT,
         LogicalType::UBIGINT,
+        LogicalType::VARCHAR,
     };
     names = {
         "captured_plans",
@@ -1249,6 +1250,7 @@ unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctio
         "lex_dictionary_cache_reserved_headroom_bytes",
         "lex_dictionary_cache_columns_requested",
         "lex_dictionary_cache_columns_hit",
+        "lex_dictionary_cache_policy",
     };
     auto state = GetOrCreateTqexState(context);
     state->MarkHookOptIn();
@@ -1332,6 +1334,7 @@ void TqexHookStatusFunction(ClientContext &context, TableFunctionInput &input, D
         Value::UBIGINT(snapshot.lex_dictionary_cache_columns_requested));
     output.SetValue(41, 0,
                     Value::UBIGINT(snapshot.lex_dictionary_cache_columns_hit));
+    output.SetValue(42, 0, snapshot.lex_dictionary_cache_policy);
     data.finished = true;
 }
 
@@ -1604,6 +1607,13 @@ void TqexClientContextState::RecordJoinedResultCache(bool hit,
     lock_guard<mutex> guard(state_lock);
     state.joined_result_cache_hit = hit;
     state.joined_result_cache_bytes = byte_size;
+}
+
+void TqexClientContextState::RecordResidentVarcharDictionaryPolicy(
+    ResidentVarcharDictionaryPolicy policy) {
+    lock_guard<mutex> guard(state_lock);
+    state.lex_dictionary_cache_policy =
+        ResidentVarcharDictionaryPolicyName(policy);
 }
 
 void TqexClientContextState::RecordSupportDecision(TqexExecutionMode requested_mode_p,
