@@ -16,6 +16,7 @@ SOURCE_FILE = PROJECT_ROOT / "native" / "src" / "tqex_grouped_aggregate_c_api.cp
 SOURCE_DEPENDENCIES = (
     SOURCE_FILE,
     PROJECT_ROOT / "native" / "src" / "tqex_batch_internal.hpp",
+    PROJECT_ROOT / "native" / "src" / "tqex_thread_config_internal.hpp",
     PROJECT_ROOT / "native" / "include" / "tqex_batch_c_api.h",
     PROJECT_ROOT / "native" / "include" / "tqex_grouped_aggregate_c_api.h",
 )
