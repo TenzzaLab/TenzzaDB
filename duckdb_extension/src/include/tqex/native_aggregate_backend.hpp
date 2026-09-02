@@ -6,6 +6,7 @@
 #include "tqex_batch_c_api.h"
 #include "tqex_dictionary_count_once_c_api.h"
 #include "tqex_grouped_aggregate_c_api.h"
+#include "tqex_grouped_topn_pipeline_c_api.h"
 #include "tqex_grouped_string_min_c_api.h"
 #include "tqex_group_key_c_api.h"
 #include "tqex_composite_group_key_c_api.h"
@@ -30,6 +31,7 @@ class NativeAggregateBackend;
 class NativeExpressionProgram;
 class NativeFusedExpressionProgram;
 class NativeGroupedAggregateProgram;
+class NativeGroupedTopNPipelineProgram;
 class NativeGroupedDistinctOnceResult;
 class NativeGroupedDictionaryDistinctOnceResult;
 class NativeGroupedStringMinProgram;
@@ -111,6 +113,7 @@ struct NativeAggregateBackendRequirements {
     bool batch_selection_export = false;
     bool dictionary_count_once = false;
     bool grouped_dictionary_distinct_once = false;
+    bool grouped_topn_pipeline = false;
 };
 
 struct NativeDenseStringKeys {
@@ -285,6 +288,30 @@ private:
     int64_t max_group_count;
     int64_t active_group_count;
     int64_t allocated_group_capacity;
+};
+
+// Owns the opaque native pipeline state and pins its originating backend so
+// the destroy function and dlopen handle outlive CUDA Graph/tensor teardown.
+// Resident batches and dictionaries are deliberately not owned here; the
+// future physical cache owner must release this program before those inputs.
+class NativeGroupedTopNPipelineProgram {
+public:
+    ~NativeGroupedTopNPipelineProgram();
+    NativeGroupedTopNPipelineProgram(
+        const NativeGroupedTopNPipelineProgram &) = delete;
+    NativeGroupedTopNPipelineProgram &operator=(
+        const NativeGroupedTopNPipelineProgram &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeGroupedTopNPipelineProgram(
+        void (*destroy_p)(tqex_grouped_topn_pipeline_state *),
+        tqex_grouped_topn_pipeline_state *state_p,
+        shared_ptr<const NativeAggregateBackend> backend_anchor_p);
+
+    void (*destroy)(tqex_grouped_topn_pipeline_state *);
+    tqex_grouped_topn_pipeline_state *state;
+    shared_ptr<const NativeAggregateBackend> backend_anchor;
 };
 
 class NativeGroupedDistinctOnceResult {
@@ -589,7 +616,8 @@ private:
     bool build_matches_finalized = false;
 };
 
-class NativeAggregateBackend {
+class NativeAggregateBackend
+    : public enable_shared_from_this<NativeAggregateBackend> {
 public:
     ~NativeAggregateBackend();
 
@@ -803,6 +831,19 @@ public:
     vector<tqex_grouped_aggregate_result> FinalizeGroupedSelected(
         const NativeGroupedAggregateProgram &program,
         const vector<int64_t> &group_ids) const;
+    shared_ptr<NativeGroupedTopNPipelineProgram> CreateGroupedTopNPipeline(
+        const tqex_grouped_topn_pipeline_spec &spec) const;
+    void PrepareGroupedTopNPipeline(
+        const NativeGroupedTopNPipelineProgram &program,
+        const tqex_batch_state *batch) const;
+    void CaptureGroupedTopNPipeline(
+        const NativeGroupedTopNPipelineProgram &program) const;
+    void ReplayGroupedTopNPipeline(
+        const NativeGroupedTopNPipelineProgram &program) const;
+    vector<tqex_grouped_topn_pipeline_row> ExportGroupedTopNPipeline(
+        const NativeGroupedTopNPipelineProgram &program) const;
+    tqex_grouped_topn_pipeline_metrics GroupedTopNPipelineMetrics(
+        const NativeGroupedTopNPipelineProgram &program) const;
     shared_ptr<NativeGroupedStringMinProgram> CreateGroupedStringMin(
         int64_t max_group_count, int64_t initial_active_group_count = 0) const;
     void ReserveGroupedStringMin(NativeGroupedStringMinProgram &program,
@@ -1117,6 +1158,25 @@ private:
     using GroupedDictionaryDistinctOnceDestroyFunction = void (*)(
         tqex_grouped_dictionary_distinct_once_result *);
     using GroupedDestroyFunction = void (*)(tqex_grouped_aggregate_state *);
+    using GroupedTopNPipelineVersionFunction = uint32_t (*)(void);
+    using GroupedTopNPipelineAvailableFunction = int32_t (*)(
+        int32_t, char *, size_t);
+    using GroupedTopNPipelineCreateFunction = int32_t (*)(
+        const tqex_grouped_topn_pipeline_spec *, int32_t,
+        tqex_grouped_topn_pipeline_state **, char *, size_t);
+    using GroupedTopNPipelinePrepareFunction = int32_t (*)(
+        tqex_grouped_topn_pipeline_state *, const tqex_batch_state *, char *,
+        size_t);
+    using GroupedTopNPipelineStateFunction = int32_t (*)(
+        tqex_grouped_topn_pipeline_state *, char *, size_t);
+    using GroupedTopNPipelineExportFunction = int32_t (*)(
+        tqex_grouped_topn_pipeline_state *,
+        tqex_grouped_topn_pipeline_row *, int64_t, int64_t *, char *, size_t);
+    using GroupedTopNPipelineMetricsFunction = int32_t (*)(
+        const tqex_grouped_topn_pipeline_state *,
+        tqex_grouped_topn_pipeline_metrics *, char *, size_t);
+    using GroupedTopNPipelineDestroyFunction = void (*)(
+        tqex_grouped_topn_pipeline_state *);
     using GroupedStringMinVersionFunction = uint32_t (*)(void);
     using GroupedStringMinAvailableFunction = int32_t (*)(int32_t, char *, size_t);
     using GroupedStringMinCreateFunction = int32_t (*)(
@@ -1540,6 +1600,20 @@ private:
                            GroupedDictionaryDistinctOnceDestroyFunction
                                grouped_dictionary_distinct_once_destroy_p,
                            GroupedDestroyFunction grouped_destroy_p,
+                           GroupedTopNPipelineCreateFunction
+                               grouped_topn_pipeline_create_p,
+                           GroupedTopNPipelinePrepareFunction
+                               grouped_topn_pipeline_prepare_p,
+                           GroupedTopNPipelineStateFunction
+                               grouped_topn_pipeline_capture_p,
+                           GroupedTopNPipelineStateFunction
+                               grouped_topn_pipeline_replay_p,
+                           GroupedTopNPipelineExportFunction
+                               grouped_topn_pipeline_export_p,
+                           GroupedTopNPipelineMetricsFunction
+                               grouped_topn_pipeline_metrics_p,
+                           GroupedTopNPipelineDestroyFunction
+                               grouped_topn_pipeline_destroy_p,
                            GroupedStringMinCreateFunction grouped_string_min_create_p,
                            GroupedStringMinReserveFunction grouped_string_min_reserve_p,
                            GroupedStringMinUpdateBatchFunction grouped_string_min_update_batch_p,
@@ -1781,6 +1855,13 @@ private:
     GroupedDictionaryDistinctOnceDestroyFunction
         grouped_dictionary_distinct_once_destroy;
     GroupedDestroyFunction grouped_destroy;
+    GroupedTopNPipelineCreateFunction grouped_topn_pipeline_create;
+    GroupedTopNPipelinePrepareFunction grouped_topn_pipeline_prepare;
+    GroupedTopNPipelineStateFunction grouped_topn_pipeline_capture;
+    GroupedTopNPipelineStateFunction grouped_topn_pipeline_replay;
+    GroupedTopNPipelineExportFunction grouped_topn_pipeline_export;
+    GroupedTopNPipelineMetricsFunction grouped_topn_pipeline_metrics;
+    GroupedTopNPipelineDestroyFunction grouped_topn_pipeline_destroy;
     GroupedStringMinCreateFunction grouped_string_min_create;
     GroupedStringMinReserveFunction grouped_string_min_reserve;
     GroupedStringMinUpdateBatchFunction grouped_string_min_update_batch;

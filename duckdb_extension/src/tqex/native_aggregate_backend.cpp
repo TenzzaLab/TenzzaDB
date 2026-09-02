@@ -65,6 +65,7 @@ uint64_t BackendRequirementsMask(
     add(requirements.batch_selection_export);
     add(requirements.dictionary_count_once);
     add(requirements.grouped_dictionary_distinct_once);
+    add(requirements.grouped_topn_pipeline);
     return mask;
 }
 
@@ -272,6 +273,23 @@ NativeGroupedAggregateProgram::NativeGroupedAggregateProgram(
 NativeGroupedAggregateProgram::~NativeGroupedAggregateProgram() {
     if (destroy && state) {
         destroy(state);
+    }
+}
+
+NativeGroupedTopNPipelineProgram::NativeGroupedTopNPipelineProgram(
+    void (*destroy_p)(tqex_grouped_topn_pipeline_state *),
+    tqex_grouped_topn_pipeline_state *state_p,
+    shared_ptr<const NativeAggregateBackend> backend_anchor_p)
+    : destroy(destroy_p), state(state_p),
+      backend_anchor(std::move(backend_anchor_p)) {
+}
+
+NativeGroupedTopNPipelineProgram::~NativeGroupedTopNPipelineProgram() {
+    // Keep backend_anchor alive through this destructor body: destroy may
+    // release CUDA Graphs/tensors and must run before the module is dlclosed.
+    if (destroy && state) {
+        destroy(state);
+        state = nullptr;
     }
 }
 
@@ -612,6 +630,20 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                GroupedDictionaryDistinctOnceDestroyFunction
                                                    grouped_dictionary_distinct_once_destroy_p,
                                                GroupedDestroyFunction grouped_destroy_p,
+                                               GroupedTopNPipelineCreateFunction
+                                                   grouped_topn_pipeline_create_p,
+                                               GroupedTopNPipelinePrepareFunction
+                                                   grouped_topn_pipeline_prepare_p,
+                                               GroupedTopNPipelineStateFunction
+                                                   grouped_topn_pipeline_capture_p,
+                                               GroupedTopNPipelineStateFunction
+                                                   grouped_topn_pipeline_replay_p,
+                                               GroupedTopNPipelineExportFunction
+                                                   grouped_topn_pipeline_export_p,
+                                               GroupedTopNPipelineMetricsFunction
+                                                   grouped_topn_pipeline_metrics_p,
+                                               GroupedTopNPipelineDestroyFunction
+                                                   grouped_topn_pipeline_destroy_p,
                                                GroupedStringMinCreateFunction
                                                    grouped_string_min_create_p,
                                                GroupedStringMinReserveFunction
@@ -873,6 +905,13 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       grouped_dictionary_distinct_once_destroy(
           grouped_dictionary_distinct_once_destroy_p),
       grouped_destroy(grouped_destroy_p),
+      grouped_topn_pipeline_create(grouped_topn_pipeline_create_p),
+      grouped_topn_pipeline_prepare(grouped_topn_pipeline_prepare_p),
+      grouped_topn_pipeline_capture(grouped_topn_pipeline_capture_p),
+      grouped_topn_pipeline_replay(grouped_topn_pipeline_replay_p),
+      grouped_topn_pipeline_export(grouped_topn_pipeline_export_p),
+      grouped_topn_pipeline_metrics(grouped_topn_pipeline_metrics_p),
+      grouped_topn_pipeline_destroy(grouped_topn_pipeline_destroy_p),
       grouped_string_min_create(grouped_string_min_create_p),
       grouped_string_min_reserve(grouped_string_min_reserve_p),
       grouped_string_min_update_batch(grouped_string_min_update_batch_p),
@@ -1046,6 +1085,7 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(int32_t device_i
     requirements.persistent_hash_join_build_output = true;
     requirements.sort = true;
     requirements.batch_selection_export = true;
+    requirements.grouped_topn_pipeline = true;
     return Open(device_index, requirements, error);
 }
 
@@ -1406,6 +1446,42 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
                 "tqex_grouped_dictionary_distinct_once_destroy");
         auto grouped_destroy = LoadOptionalSymbol<GroupedDestroyFunction>(
             handle, requirements.grouped_aggregate, "tqex_grouped_aggregate_state_destroy");
+        auto grouped_topn_pipeline_version =
+            LoadOptionalSymbol<GroupedTopNPipelineVersionFunction>(
+                handle, requirements.grouped_topn_pipeline,
+                "tqex_grouped_topn_pipeline_c_api_version");
+        auto grouped_topn_pipeline_available =
+            LoadOptionalSymbol<GroupedTopNPipelineAvailableFunction>(
+                handle, requirements.grouped_topn_pipeline,
+                "tqex_grouped_topn_pipeline_backend_available");
+        auto grouped_topn_pipeline_create =
+            LoadOptionalSymbol<GroupedTopNPipelineCreateFunction>(
+                handle, requirements.grouped_topn_pipeline,
+                "tqex_grouped_topn_pipeline_state_create");
+        auto grouped_topn_pipeline_prepare =
+            LoadOptionalSymbol<GroupedTopNPipelinePrepareFunction>(
+                handle, requirements.grouped_topn_pipeline,
+                "tqex_grouped_topn_pipeline_state_prepare_batch");
+        auto grouped_topn_pipeline_capture =
+            LoadOptionalSymbol<GroupedTopNPipelineStateFunction>(
+                handle, requirements.grouped_topn_pipeline,
+                "tqex_grouped_topn_pipeline_state_capture");
+        auto grouped_topn_pipeline_replay =
+            LoadOptionalSymbol<GroupedTopNPipelineStateFunction>(
+                handle, requirements.grouped_topn_pipeline,
+                "tqex_grouped_topn_pipeline_state_replay");
+        auto grouped_topn_pipeline_export =
+            LoadOptionalSymbol<GroupedTopNPipelineExportFunction>(
+                handle, requirements.grouped_topn_pipeline,
+                "tqex_grouped_topn_pipeline_state_export");
+        auto grouped_topn_pipeline_metrics =
+            LoadOptionalSymbol<GroupedTopNPipelineMetricsFunction>(
+                handle, requirements.grouped_topn_pipeline,
+                "tqex_grouped_topn_pipeline_state_metrics");
+        auto grouped_topn_pipeline_destroy =
+            LoadOptionalSymbol<GroupedTopNPipelineDestroyFunction>(
+                handle, requirements.grouped_topn_pipeline,
+                "tqex_grouped_topn_pipeline_state_destroy");
         auto grouped_string_min_version =
             LoadOptionalSymbol<GroupedStringMinVersionFunction>(
                 handle, requirements.grouped_string_min,
@@ -1932,6 +2008,38 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
                 reject(grouped_health_error.data());
             }
         }
+        if (candidate_ok && requirements.grouped_topn_pipeline &&
+            (!grouped_topn_pipeline_version ||
+             !grouped_topn_pipeline_available ||
+             !grouped_topn_pipeline_create ||
+             !grouped_topn_pipeline_prepare ||
+             !grouped_topn_pipeline_capture ||
+             !grouped_topn_pipeline_replay ||
+             !grouped_topn_pipeline_export ||
+             !grouped_topn_pipeline_metrics ||
+             !grouped_topn_pipeline_destroy)) {
+            missing_required("grouped Top-N pipeline");
+        }
+        if (candidate_ok && requirements.grouped_topn_pipeline &&
+            grouped_topn_pipeline_version() !=
+                TQEX_GROUPED_TOPN_PIPELINE_C_API_VERSION) {
+            reject("unsupported TQEX grouped Top-N pipeline C API version " +
+                   std::to_string(grouped_topn_pipeline_version()));
+        }
+        if (candidate_ok && requirements.grouped_topn_pipeline) {
+            std::array<char,
+                       TQEX_GROUPED_TOPN_PIPELINE_C_API_ERROR_CAPACITY>
+                pipeline_health_error {};
+            if (!grouped_topn_pipeline_available(
+                    device_index, pipeline_health_error.data(),
+                    pipeline_health_error.size())) {
+                const string detail = pipeline_health_error[0]
+                                          ? string(pipeline_health_error.data())
+                                          : "requested device is unavailable";
+                reject("TQEX grouped Top-N pipeline backend health check failed: " +
+                       detail);
+            }
+        }
         if (candidate_ok && requirements.grouped_string_min &&
             (!grouped_string_min_version || !grouped_string_min_available ||
              !grouped_string_min_create || !grouped_string_min_reserve ||
@@ -2331,6 +2439,10 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             grouped_dictionary_distinct_once_row_count,
             grouped_dictionary_distinct_once_export_count,
             grouped_dictionary_distinct_once_destroy, grouped_destroy,
+            grouped_topn_pipeline_create, grouped_topn_pipeline_prepare,
+            grouped_topn_pipeline_capture, grouped_topn_pipeline_replay,
+            grouped_topn_pipeline_export, grouped_topn_pipeline_metrics,
+            grouped_topn_pipeline_destroy,
             grouped_string_min_create, grouped_string_min_reserve,
             grouped_string_min_update_batch,
             grouped_string_min_finalize_selected,
@@ -5104,6 +5216,144 @@ vector<tqex_grouped_aggregate_result> NativeAggregateBackend::FinalizeGroupedSel
         }
     }
     return results;
+}
+
+shared_ptr<NativeGroupedTopNPipelineProgram>
+NativeAggregateBackend::CreateGroupedTopNPipeline(
+    const tqex_grouped_topn_pipeline_spec &spec) const {
+    auto create_fn = RequireFeature(grouped_topn_pipeline_create,
+                                    "grouped Top-N pipeline", "creation");
+    auto destroy_fn = RequireFeature(grouped_topn_pipeline_destroy,
+                                     "grouped Top-N pipeline", "destruction");
+    tqex_grouped_topn_pipeline_state *state = nullptr;
+    std::array<char, TQEX_GROUPED_TOPN_PIPELINE_C_API_ERROR_CAPACITY> error {};
+    if (create_fn(&spec, device_index, &state, error.data(),
+                  error.size()) != 0 || !state) {
+        if (state) {
+            destroy_fn(state);
+        }
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown grouped Top-N pipeline creation failure";
+        throw ExecutorException(
+            "TQEX grouped Top-N pipeline creation failed: " + detail);
+    }
+    return shared_ptr<NativeGroupedTopNPipelineProgram>(
+        new NativeGroupedTopNPipelineProgram(
+            destroy_fn, state, shared_from_this()));
+}
+
+void NativeAggregateBackend::PrepareGroupedTopNPipeline(
+    const NativeGroupedTopNPipelineProgram &program,
+    const tqex_batch_state *batch) const {
+    if (!batch || program.backend_anchor.get() != this || !program.state) {
+        throw InvalidInputException(
+            "TQEX grouped Top-N pipeline prepare received a foreign or null state/batch");
+    }
+    auto prepare_fn = RequireFeature(grouped_topn_pipeline_prepare,
+                                     "grouped Top-N pipeline", "prepare");
+    std::array<char, TQEX_GROUPED_TOPN_PIPELINE_C_API_ERROR_CAPACITY> error {};
+    if (prepare_fn(program.state, batch, error.data(), error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown grouped Top-N pipeline prepare failure";
+        throw ExecutorException(
+            "TQEX grouped Top-N pipeline prepare failed: " + detail);
+    }
+}
+
+void NativeAggregateBackend::CaptureGroupedTopNPipeline(
+    const NativeGroupedTopNPipelineProgram &program) const {
+    if (program.backend_anchor.get() != this || !program.state) {
+        throw InvalidInputException(
+            "TQEX grouped Top-N pipeline capture received a foreign or null state");
+    }
+    auto capture_fn = RequireFeature(grouped_topn_pipeline_capture,
+                                     "grouped Top-N pipeline", "capture");
+    std::array<char, TQEX_GROUPED_TOPN_PIPELINE_C_API_ERROR_CAPACITY> error {};
+    // captured=false is an intentional eager fallback encoded in metrics.
+    // Only a non-zero C status is a wrapper-level failure.
+    if (capture_fn(program.state, error.data(), error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown grouped Top-N pipeline capture failure";
+        throw ExecutorException(
+            "TQEX grouped Top-N pipeline capture failed: " + detail);
+    }
+}
+
+void NativeAggregateBackend::ReplayGroupedTopNPipeline(
+    const NativeGroupedTopNPipelineProgram &program) const {
+    if (program.backend_anchor.get() != this || !program.state) {
+        throw InvalidInputException(
+            "TQEX grouped Top-N pipeline replay received a foreign or null state");
+    }
+    auto replay_fn = RequireFeature(grouped_topn_pipeline_replay,
+                                    "grouped Top-N pipeline", "replay");
+    std::array<char, TQEX_GROUPED_TOPN_PIPELINE_C_API_ERROR_CAPACITY> error {};
+    if (replay_fn(program.state, error.data(), error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown grouped Top-N pipeline replay failure";
+        throw ExecutorException(
+            "TQEX grouped Top-N pipeline replay failed: " + detail);
+    }
+}
+
+tqex_grouped_topn_pipeline_metrics
+NativeAggregateBackend::GroupedTopNPipelineMetrics(
+    const NativeGroupedTopNPipelineProgram &program) const {
+    if (program.backend_anchor.get() != this || !program.state) {
+        throw InvalidInputException(
+            "TQEX grouped Top-N pipeline metrics received a foreign or null state");
+    }
+    auto metrics_fn = RequireFeature(grouped_topn_pipeline_metrics,
+                                     "grouped Top-N pipeline", "metrics");
+    tqex_grouped_topn_pipeline_metrics metrics {};
+    std::array<char, TQEX_GROUPED_TOPN_PIPELINE_C_API_ERROR_CAPACITY> error {};
+    if (metrics_fn(program.state, &metrics, error.data(), error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown grouped Top-N pipeline metrics failure";
+        throw ExecutorException(
+            "TQEX grouped Top-N pipeline metrics failed: " + detail);
+    }
+    return metrics;
+}
+
+vector<tqex_grouped_topn_pipeline_row>
+NativeAggregateBackend::ExportGroupedTopNPipeline(
+    const NativeGroupedTopNPipelineProgram &program) const {
+    if (program.backend_anchor.get() != this || !program.state) {
+        throw InvalidInputException(
+            "TQEX grouped Top-N pipeline export received a foreign or null state");
+    }
+    auto export_fn = RequireFeature(grouped_topn_pipeline_export,
+                                    "grouped Top-N pipeline", "export");
+    const auto metrics = GroupedTopNPipelineMetrics(program);
+    if (metrics.output_row_count < 0 ||
+        metrics.output_row_count > TQEX_GROUPED_TOPN_PIPELINE_MAX_LIMIT) {
+        throw ExecutorException(
+            "TQEX grouped Top-N pipeline export has an invalid bounded row count");
+    }
+    vector<tqex_grouped_topn_pipeline_row> rows(
+        NumericCast<size_t>(metrics.output_row_count));
+    int64_t written = -1;
+    std::array<char, TQEX_GROUPED_TOPN_PIPELINE_C_API_ERROR_CAPACITY> error {};
+    if (export_fn(program.state, rows.empty() ? nullptr : rows.data(),
+                  metrics.output_row_count, &written, error.data(),
+                  error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown grouped Top-N pipeline export failure";
+        throw ExecutorException(
+            "TQEX grouped Top-N pipeline export failed: " + detail);
+    }
+    if (written != metrics.output_row_count) {
+        throw ExecutorException(
+            "TQEX grouped Top-N pipeline export returned an incomplete fixed window");
+    }
+    return rows;
 }
 
 shared_ptr<NativeGroupedStringMinProgram>
