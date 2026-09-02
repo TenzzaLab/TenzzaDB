@@ -44,10 +44,13 @@ constexpr idx_t NATIVE_VARCHAR_DICTIONARY_RESIDENT_CAP_BYTES =
     512ULL * 1024ULL * 1024ULL;
 constexpr int64_t NATIVE_VARCHAR_PREDICATE_LUT_CACHE_BYTES =
     64LL * 1024LL * 1024LL;
+constexpr int64_t NATIVE_VARCHAR_TRANSFORM_LUT_CACHE_BYTES =
+    64LL * 1024LL * 1024LL;
 constexpr int64_t NATIVE_GROUPED_UPDATE_MANY_AUTO_MAX_CAPACITY = 4096;
 
 bool CanUseGroupedUniqueCount(const NativePlan &plan);
 bool CanUseGroupedDistinctOnce(const NativePlan &plan);
+bool HasLengthOnlyCategoryTransforms(const NativePlan &plan);
 bool CanUseGroupedResidentCache(const NativePlan &plan);
 
 bool IsGroupedUpdateManyKind(int32_t kind) {
@@ -482,6 +485,8 @@ void AppendResidentDictionaryDomains(
         key += ":raw=" + std::to_string(request.requires_raw_varchar ? 1 : 0);
         key += ":selected_decode=" +
                std::to_string(request.selected_decode_only ? 1 : 0);
+        key += ":category_transform=" +
+               std::to_string(request.category_transform_only ? 1 : 0);
         for (auto component : cache_key.physical_column_path) {
             key += ":physical=" + std::to_string(component);
         }
@@ -700,6 +705,13 @@ string UngroupedResidentCacheKey(
             key += "|active=" + std::to_string(index) + ":" +
                    std::to_string(active_scalar_types[index]);
         }
+    }
+    for (const auto &transform : plan.string_transforms) {
+        key += "|string_transform=" +
+               std::to_string(transform.input_index) + ":" +
+               std::to_string(transform.output_index) + ":" +
+               std::to_string(transform.kind) + ":" +
+               std::to_string(transform.output_scalar_type);
     }
     AppendResidentDictionaryDomains(key, dictionary_requests);
     if (pipeline.eligible) {
@@ -1428,6 +1440,35 @@ public:
                        TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
                    runtime->handle.DeviceIndex() ==
                        plan.aggregate_backend->DeviceIndex();
+        }
+        if (HasLengthOnlyCategoryTransforms(plan)) {
+            if (!plan.aggregate_backend ||
+                plan.aggregate_backend->DeviceIndex() < 0 ||
+                !varchar_dictionary_hit_mode ||
+                varchar_dictionary_requests.empty()) {
+                return false;
+            }
+            for (const auto &transform : plan.string_transforms) {
+                const auto covered = std::find_if(
+                    varchar_dictionary_requests.begin(),
+                    varchar_dictionary_requests.end(),
+                    [&](const unique_ptr<
+                        NativeVarcharDictionaryExecutionRequest> &runtime) {
+                        return runtime && runtime->eligible &&
+                               runtime->handle.Valid() &&
+                               runtime->request.output_source ==
+                                   transform.input_index &&
+                               runtime->request.category_transform_only &&
+                               !runtime->request.requires_raw_varchar &&
+                               runtime->handle.Semantics() ==
+                                   TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
+                               runtime->handle.DeviceIndex() ==
+                                   plan.aggregate_backend->DeviceIndex();
+                    });
+                if (covered == varchar_dictionary_requests.end()) {
+                    return false;
+                }
+            }
         }
         if (plan.string_filters.empty()) {
             return true;
@@ -2668,6 +2709,7 @@ void ApplyPreparedScalarPrograms(const NativePlan &plan,
 }
 
 void ApplyPreparedStringTransforms(const NativePlan &plan,
+                                   TqexExecutionSourceState &state,
                                    tqex_batch_state *batch,
                                    vector<int32_t> &resident_slots) {
     if (plan.string_transforms.size() !=
@@ -2698,9 +2740,33 @@ void ApplyPreparedStringTransforms(const NativePlan &plan,
             throw InternalException(
                 "native resident string transform output slot is already occupied");
         }
-        resident_slots[transform.output_index] =
-            plan.aggregate_backend->EvaluateStringTransformBatch(
-                *program, batch, resident_slots[transform.input_index]);
+        const auto *warm_dictionary =
+            state.WarmVarcharDictionaryRequest(transform.input_index);
+        const auto category_length =
+            transform.kind ==
+                TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH &&
+            warm_dictionary &&
+            warm_dictionary->request.category_transform_only &&
+            !warm_dictionary->request.requires_raw_varchar;
+        if (category_length) {
+            auto evaluated =
+                plan.aggregate_backend
+                    ->EvaluateStringTransformDictionaryBatch(
+                        *program, *warm_dictionary->handle.Program(), batch,
+                        resident_slots[transform.input_index],
+                        NATIVE_VARCHAR_TRANSFORM_LUT_CACHE_BYTES);
+            if (!evaluated.used_dictionary_lut) {
+                throw ExecutorException(
+                    "warm authoritative UTF8 length transform did not use its category LUT");
+            }
+            resident_slots[transform.output_index] =
+                evaluated.output_slot;
+        } else {
+            resident_slots[transform.output_index] =
+                plan.aggregate_backend->EvaluateStringTransformBatch(
+                    *program, batch,
+                    resident_slots[transform.input_index]);
+        }
     }
 }
 
@@ -2823,11 +2889,38 @@ bool CanUseGroupedDistinctOnce(const NativePlan &plan) {
                NATIVE_SCAN_MORSEL_ROWS;
 }
 
+bool HasLengthOnlyCategoryTransforms(const NativePlan &plan) {
+    if (plan.string_transforms.empty()) {
+        return false;
+    }
+    for (const auto &transform : plan.string_transforms) {
+        if (transform.kind !=
+            TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH) {
+            return false;
+        }
+        const auto request = std::find_if(
+            plan.varchar_dictionary_requests.begin(),
+            plan.varchar_dictionary_requests.end(),
+            [&](const NativeVarcharDictionaryRequest &candidate) {
+                return candidate.scan_kind ==
+                           NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
+                       candidate.output_source == transform.input_index &&
+                       candidate.category_transform_only &&
+                       !candidate.requires_raw_varchar;
+            });
+        if (request == plan.varchar_dictionary_requests.end()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool CanUseGroupedResidentCache(const NativePlan &plan) {
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
         !plan.scan->bind_data || !plan.aggregate_backend ||
-        !plan.expression_instructions.empty() ||
-        !plan.string_transforms.empty() || plan.string_case) {
+        !plan.expression_instructions.empty() || plan.string_case ||
+        (!plan.string_transforms.empty() &&
+         !HasLengthOnlyCategoryTransforms(plan))) {
         return false;
     }
     if (plan.grouped_dictionary_count_once_eligible ||
@@ -4657,7 +4750,7 @@ public:
             plan, state, resident_batch.Get(), resident_slots);
         ApplyPreparedStringCase(plan, resident_batch.Get(), resident_slots);
         ApplyPreparedStringTransforms(
-            plan, resident_batch.Get(), resident_slots);
+            plan, state, resident_batch.Get(), resident_slots);
         state.MaybePrepareGroupedTopNPipeline(
             plan, resident_batch.Get(), resident_slots,
             NumericCast<int64_t>(row_count),
@@ -11774,6 +11867,15 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             cached.batch, cached.raw_column_count);
                         native_plan->aggregate_backend->ResetBatchSelection(
                             cached.batch);
+                        for (const auto &transform :
+                             native_plan->string_transforms) {
+                            if (transform.output_index >=
+                                cached.resident_slots.size()) {
+                                throw InternalException(
+                                    "native grouped cached string transform output is out of range");
+                            }
+                            cached.resident_slots[transform.output_index] = -1;
+                        }
                         vector<ResidentQueryLiveReservation>
                             dictionary_live_reservations;
                         bool dictionary_full_range_cache_backed = false;
@@ -11781,7 +11883,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                                 ->grouped_dictionary_count_once_eligible ||
                             native_plan
                                 ->grouped_dictionary_distinct_once_eligible ||
-                            !native_plan->string_filters.empty()) {
+                            !native_plan->string_filters.empty() ||
+                            HasLengthOnlyCategoryTransforms(*native_plan)) {
                             vector<int64_t> dictionary_string_bytes(
                                 native_plan->varchar_dictionary_requests.size(),
                                 0);
@@ -11799,6 +11902,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             }
                         }
                         ApplyPreparedScalarPrograms(
+                            *native_plan, state, cached.batch,
+                            cached.resident_slots);
+                        ApplyPreparedStringTransforms(
                             *native_plan, state, cached.batch,
                             cached.resident_slots);
                         state.MaybePrepareGroupedTopNPipeline(

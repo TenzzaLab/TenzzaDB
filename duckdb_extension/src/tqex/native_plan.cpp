@@ -329,6 +329,28 @@ bool ContainsSource(const vector<idx_t> &sources, idx_t source) {
     return std::find(sources.begin(), sources.end(), source) != sources.end();
 }
 
+bool StringTransformSupportsDictionaryCategories(
+    const NativeStringTransformSpec &transform) {
+    // Q28-first boundary: referer-domain grouping also needs selected derived
+    // key decode and an exact code-based MIN(Referer) path before raw bytes can
+    // be omitted. Keep it on the old exact path until that whole contract is
+    // available.
+    return transform.kind ==
+           TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH;
+}
+
+bool VarcharSourceHasCategoryTransform(const NativePlan &plan,
+                                       idx_t source) {
+    return std::find_if(
+               plan.string_transforms.begin(),
+               plan.string_transforms.end(),
+               [&](const NativeStringTransformSpec &transform) {
+                   return transform.input_index == source &&
+                          StringTransformSupportsDictionaryCategories(
+                              transform);
+               }) != plan.string_transforms.end();
+}
+
 bool GroupedKeyRequiresRawVarchar(const NativePlan &plan, idx_t source) {
     optional_idx key_index;
     if (plan.grouped_keys.empty()) {
@@ -365,7 +387,8 @@ bool VarcharSourceRequiresRawBytes(const NativePlan &plan, idx_t source) {
         }
     }
     for (const auto &transform : plan.string_transforms) {
-        if (transform.input_index == source) {
+        if (transform.input_index == source &&
+            !StringTransformSupportsDictionaryCategories(transform)) {
             return true;
         }
     }
@@ -615,6 +638,11 @@ void ConfigureVarcharDictionaryRawRequirements(NativePlan &plan) {
                  NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
              (ordered_key != plan.ordered_sort_keys.end() ||
               ordered_payload));
+        request.category_transform_only =
+            VarcharSourceHasCategoryTransform(
+                plan, request.output_source) &&
+            !VarcharSourceRequiresRawBytes(
+                plan, request.output_source);
         request.requires_raw_varchar = !request.selected_decode_only &&
                                        VarcharSourceRequiresRawBytes(
                                            plan, request.output_source);
@@ -2401,6 +2429,14 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
         if (aggregate.string_min) {
             (void)AddPrimaryScanVarcharDictionaryRequest(
                 *native_plan, get, aggregate.runtime_input_index);
+        }
+    }
+    for (const auto &transform : native_plan->string_transforms) {
+        if (transform.input_index <
+                native_plan->scan->output_types.size() &&
+            StringTransformSupportsDictionaryCategories(transform)) {
+            (void)AddPrimaryScanVarcharDictionaryRequest(
+                *native_plan, get, transform.input_index);
         }
     }
 

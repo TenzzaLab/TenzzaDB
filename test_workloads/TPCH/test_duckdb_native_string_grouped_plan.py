@@ -40,11 +40,65 @@ CLICKBENCH_1M_PATH = (
 PHYSICAL_EXECUTION_SOURCE = (
     PROJECT_ROOT / "duckdb_extension" / "src" / "tqex" / "physical_tqex_execution.cpp"
 )
+NATIVE_PLAN_HEADER = (
+    PROJECT_ROOT / "duckdb_extension" / "src" / "include" / "tqex" / "native_plan.hpp"
+)
+NATIVE_PLAN_SOURCE = (
+    PROJECT_ROOT / "duckdb_extension" / "src" / "tqex" / "native_plan.cpp"
+)
 STRING_GROUPED_QUERY_IDS = (11, 13, 14, 22, 23, 34, 37, 38, 39)
 STRING_TRANSFORM_QUERY_IDS = (28, 29)
 
 
 class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
+    def test_q28_category_length_fast_path_is_shape_based_and_q29_stays_raw(self):
+        header = NATIVE_PLAN_HEADER.read_text(encoding="utf-8")
+        plan_source = NATIVE_PLAN_SOURCE.read_text(encoding="utf-8")
+        physical = PHYSICAL_EXECUTION_SOURCE.read_text(encoding="utf-8")
+
+        self.assertIn("bool category_transform_only = false;", header)
+        category_support = plan_source.split(
+            "bool StringTransformSupportsDictionaryCategories", 1
+        )[1].split("bool VarcharSourceHasCategoryTransform", 1)[0]
+        self.assertIn("TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH", category_support)
+        self.assertNotIn(
+            "TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN ||",
+            category_support,
+        )
+        self.assertIn("MIN(Referer)", category_support)
+
+        configure = plan_source.split(
+            "void ConfigureVarcharDictionaryRawRequirements", 1
+        )[1].split("bool TryMapLinearAggregateScalarType", 1)[0]
+        self.assertIn("request.category_transform_only", configure)
+        self.assertIn("VarcharSourceHasCategoryTransform", configure)
+        self.assertIn("VarcharSourceRequiresRawBytes", configure)
+        self.assertIn(
+            "for (const auto &transform : native_plan->string_transforms)",
+            plan_source,
+        )
+
+        dispatcher = physical.split(
+            "void ApplyPreparedStringTransforms", 1
+        )[1].split("void ApplyPreparedStringCase", 1)[0]
+        self.assertIn("WarmVarcharDictionaryRequest", dispatcher)
+        self.assertIn("category_transform_only", dispatcher)
+        self.assertIn("EvaluateStringTransformDictionaryBatch", dispatcher)
+        self.assertIn("used_dictionary_lut", dispatcher)
+        self.assertIn("NATIVE_VARCHAR_TRANSFORM_LUT_CACHE_BYTES", dispatcher)
+
+        cache_gate = physical.split("bool CanUseGroupedResidentCache", 2)[2].split(
+            "bool PlanRequiresStringColumns", 1
+        )[0]
+        self.assertIn("HasLengthOnlyCategoryTransforms", cache_gate)
+        replay = physical.split(
+            '"native grouped resident replay shape is invalid"', 1
+        )[1].split("} else {", 1)[0]
+        self.assertLess(
+            replay.index("PrepareVarcharDictionaryBatch"),
+            replay.index("ApplyPreparedStringTransforms"),
+        )
+
     def test_varchar_grouped_morsels_use_row_and_byte_bounds(self):
         source = PHYSICAL_EXECUTION_SOURCE.read_text(encoding="utf-8")
 
@@ -430,6 +484,94 @@ class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
             self._assert_native_status(status, "tqex-hybrid", before)
         finally:
             connection.close()
+
+    def test_q28_prepared_cold_build_then_warm_category_length_hit(self):
+        if not CLICKBENCH_1M_PATH.is_file():
+            self.skipTest("ClickBench 1M database has not been prepared")
+        connection = self._open_connection(CLICKBENCH_1M_PATH, read_only=True)
+        try:
+            query = sqls[27]
+            connection.execute("SET tqex_execution_mode='duckdb'")
+            expected = connection.execute(query).fetchall()
+            self._configure_native(connection, "tqex-hybrid", "cpu")
+            connection.execute("SET tqex_string_dictionary_cache='required'")
+            connection.execute("PREPARE cached_q28 AS " + query)
+
+            cold = connection.execute("EXECUTE cached_q28").fetchall()
+            cold_status = self._status(connection)
+            warm = connection.execute("EXECUTE cached_q28").fetchall()
+            warm_status = self._status(connection)
+
+            connection.execute("SET tqex_execution_mode='duckdb'")
+            connection.execute("SET tqex_required=false")
+            self.assertEqual(cold, expected)
+            self.assertEqual(warm, expected)
+            self.assertFalse(cold_status["lex_dictionary_cache_hit"])
+            self.assertEqual(cold_status["lex_dictionary_cache_reason"], "BUILT")
+            self.assertEqual(
+                cold_status["lex_dictionary_cache_columns_requested"], 1
+            )
+            self.assertEqual(cold_status["lex_dictionary_cache_columns_hit"], 0)
+            self.assertTrue(warm_status["lex_dictionary_cache_hit"])
+            self.assertEqual(warm_status["lex_dictionary_cache_reason"], "HIT")
+            self.assertEqual(
+                warm_status["lex_dictionary_cache_columns_requested"], 1
+            )
+            self.assertEqual(warm_status["lex_dictionary_cache_columns_hit"], 1)
+            self.assertEqual(warm_status["native_physical_children"], 0)
+            self.assertEqual(warm_status["cpu_fallback_executions"], 0)
+        finally:
+            connection.close()
+
+    @unittest.skipUnless(
+        os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "").startswith("cuda:"),
+        "set TQEX_TEST_DUCKDB_NATIVE_DEVICE=cuda:N for Q28 replay coverage",
+    )
+    def test_q28_cuda_warm_category_length_build_then_resident_replay(self):
+        if not CLICKBENCH_1M_PATH.is_file():
+            self.skipTest("ClickBench 1M database has not been prepared")
+        device = os.environ["TQEX_TEST_DUCKDB_NATIVE_DEVICE"]
+        for mode in ("tqex-gpu", "tqex-hybrid"):
+            with self.subTest(mode=mode):
+                connection = self._open_connection(
+                    CLICKBENCH_1M_PATH, read_only=True
+                )
+                try:
+                    query = sqls[27]
+                    connection.execute("SET tqex_execution_mode='duckdb'")
+                    expected = connection.execute(query).fetchall()
+                    self._configure_native(connection, mode, device)
+                    connection.execute(
+                        "SET tqex_string_dictionary_cache='required'"
+                    )
+                    connection.execute("PREPARE cached_q28 AS " + query)
+                    results = []
+                    statuses = []
+                    for _ in range(3):
+                        results.append(
+                            connection.execute("EXECUTE cached_q28").fetchall()
+                        )
+                        statuses.append(self._status(connection))
+                    for result in results:
+                        self.assertEqual(result, expected)
+                    self.assertEqual(
+                        statuses[0]["lex_dictionary_cache_reason"], "BUILT"
+                    )
+                    self.assertTrue(statuses[1]["lex_dictionary_cache_hit"])
+                    self.assertGreater(
+                        statuses[1]["aggregate_batch_cache_bytes"], 0
+                    )
+                    self.assertFalse(statuses[1]["aggregate_batch_cache_hit"])
+                    self.assertTrue(statuses[2]["lex_dictionary_cache_hit"])
+                    self.assertTrue(statuses[2]["aggregate_batch_cache_hit"])
+                    self.assertEqual(
+                        statuses[2]["aggregate_batch_cache_bytes"],
+                        statuses[1]["aggregate_batch_cache_bytes"],
+                    )
+                    self.assertEqual(statuses[2]["native_physical_children"], 0)
+                    self.assertEqual(statuses[2]["cpu_fallback_executions"], 0)
+                finally:
+                    connection.close()
 
     def test_referer_domain_length_avg_and_string_min_match_duckdb_edges(self):
         connection = self._open_connection()

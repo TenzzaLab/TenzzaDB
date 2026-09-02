@@ -137,6 +137,10 @@ struct NativeVarcharDictionaryRequest {
     // The row-aligned key is consumed only as authoritative dictionary codes;
     // final VARCHAR materialization decodes the selected output window.
     bool selected_decode_only = false;
+    // Every remaining consumer derives fixed-width values from authoritative
+    // categories. Warm hits may therefore attach a code-only source column;
+    // unlike selected_decode_only no VARCHAR result needs final decoding.
+    bool category_transform_only = false;
 };
 
 struct NativeScanSpec {
