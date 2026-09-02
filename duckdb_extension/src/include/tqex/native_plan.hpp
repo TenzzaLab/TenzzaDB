@@ -119,6 +119,10 @@ struct NativeVarcharDictionaryRequest {
     idx_t rowid_source = DConstants::INVALID_INDEX;
     ColumnIndex physical_column;
     string bound_collation;
+    // True when any structural consumer still inspects row-aligned bytes.
+    // Warm hits may omit the raw column only when every consumer is
+    // authoritative-code-only.
+    bool requires_raw_varchar = true;
 };
 
 struct NativeScanSpec {

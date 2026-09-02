@@ -938,7 +938,8 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
                         requirements.string_dictionary,
             "tqex_batch_row_count");
         auto batch_column_count = LoadOptionalSymbol<BatchColumnCountFunction>(
-            handle, string_derived_features || persistent_hash_join_features,
+            handle, string_derived_features || persistent_hash_join_features ||
+                        requirements.string_dictionary,
             "tqex_batch_column_count");
         auto batch_device_index = LoadSymbol<BatchDeviceIndexFunction>(
             handle, "tqex_batch_device_index");
@@ -1496,7 +1497,8 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             missing_required("persistent hash join batch metadata");
         }
         if (candidate_ok && requirements.string_dictionary &&
-            (!batch_row_count || !batch_device_index)) {
+            (!batch_row_count || !batch_column_count ||
+             !batch_device_index)) {
             missing_required("VARCHAR dictionary batch metadata");
         }
         if (candidate_ok && requirements.standard_aggregate &&
@@ -6006,6 +6008,8 @@ NativeAggregateBackend::AttachStringDictionaryToBatch(
         string_dictionary_attach_batch, "VARCHAR dictionary", "batch attach");
     auto row_count_fn = RequireFeature(
         batch_row_count, "VARCHAR dictionary batch metadata", "row count");
+    auto column_count_fn = RequireFeature(
+        batch_column_count, "VARCHAR dictionary batch metadata", "column count");
     (void)StringDictionaryDomainInfo(program);
     if (!batch || !batch_device_index ||
         batch_device_index(batch) != device_index) {
@@ -6023,6 +6027,12 @@ NativeAggregateBackend::AttachStringDictionaryToBatch(
         throw ExecutorException(
             "TQEX native VARCHAR dictionary attach row count is invalid");
     }
+    const auto column_count_before = column_count_fn(batch);
+    if (column_count_before < 0 || string_slot < -1 ||
+        (string_slot >= 0 && string_slot >= column_count_before)) {
+        throw InvalidInputException(
+            "TQEX native VARCHAR dictionary attach string slot is invalid");
+    }
     NativeStringDictionaryAttachResult result;
     int64_t attached_payload_bytes = 0;
     std::array<char, TQEX_STRING_DICTIONARY_C_API_ERROR_CAPACITY> error {};
@@ -6036,13 +6046,28 @@ NativeAggregateBackend::AttachStringDictionaryToBatch(
         throw ExecutorException(
             "TQEX native VARCHAR dictionary attach failed: " + detail);
     }
-    const auto expected_payload =
-        row_count * static_cast<int64_t>(sizeof(int32_t));
-    if (attached_payload_bytes != expected_payload) {
+    const auto column_count_after = column_count_fn(batch);
+    const auto expected_column_count =
+        column_count_before + (string_slot < 0 ? 1 : 0);
+    if (column_count_after != expected_column_count) {
         throw ExecutorException(
-            "TQEX native VARCHAR dictionary attach payload differs from the materialized INT32 codes");
+            "TQEX native VARCHAR dictionary attach column count is inconsistent");
+    }
+    const auto maximum_payload =
+        row_count *
+        static_cast<int64_t>(sizeof(int32_t) +
+                             (string_slot < 0 ? sizeof(uint8_t) : 0));
+    if (attached_payload_bytes < 0 ||
+        attached_payload_bytes > maximum_payload ||
+        (attached_payload_bytes != 0 &&
+         attached_payload_bytes != maximum_payload)) {
+        throw ExecutorException(
+            "TQEX native VARCHAR dictionary attach payload differs from its gathered tensors");
     }
     result.materialized_payload_bytes = attached_payload_bytes;
+    result.string_slot =
+        string_slot < 0 ? column_count_before : string_slot;
+    result.cache_backed_views = attached_payload_bytes == 0;
     return result;
 }
 

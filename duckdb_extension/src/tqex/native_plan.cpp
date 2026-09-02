@@ -293,6 +293,69 @@ bool AddPrimaryScanVarcharDictionaryRequest(NativePlan &plan,
     return true;
 }
 
+bool ContainsSource(const vector<idx_t> &sources, idx_t source) {
+    return std::find(sources.begin(), sources.end(), source) != sources.end();
+}
+
+bool GroupedKeyRequiresRawVarchar(const NativePlan &plan, idx_t source) {
+    optional_idx key_index;
+    if (plan.grouped_keys.empty()) {
+        if (plan.grouped_group_key_input_index == source &&
+            plan.grouped_group_key_type.id() == LogicalTypeId::VARCHAR) {
+            key_index = 0;
+        }
+    } else {
+        for (idx_t index = 0; index < plan.grouped_keys.size(); ++index) {
+            if (plan.grouped_keys[index].runtime_source_index == source &&
+                plan.grouped_keys[index].logical_type.id() ==
+                    LogicalTypeId::VARCHAR) {
+                key_index = index;
+                break;
+            }
+        }
+    }
+    if (!key_index.IsValid()) {
+        return false;
+    }
+    return ContainsSource(plan.grouped_output_sources, key_index.GetIndex()) ||
+           ContainsSource(plan.grouped_order_sources, key_index.GetIndex());
+}
+
+bool VarcharSourceRequiresRawBytes(const NativePlan &plan, idx_t source) {
+    if (ContainsSource(plan.filtered_output_sources, source) ||
+        ContainsSource(plan.ordered_output_sources, source)) {
+        return true;
+    }
+    for (const auto &filter : plan.string_filters) {
+        if (filter.input_index == source) {
+            return true;
+        }
+    }
+    for (const auto &transform : plan.string_transforms) {
+        if (transform.input_index == source) {
+            return true;
+        }
+    }
+    if (plan.string_case && plan.string_case->referer_input_index == source) {
+        return true;
+    }
+    for (const auto &aggregate : plan.grouped_aggregates) {
+        // The current dictionary MIN state keeps the winning representative
+        // bytes so its final output stays self-contained.
+        if (aggregate.string_min && aggregate.runtime_input_index == source) {
+            return true;
+        }
+    }
+    return GroupedKeyRequiresRawVarchar(plan, source);
+}
+
+void ConfigureVarcharDictionaryRawRequirements(NativePlan &plan) {
+    for (auto &request : plan.varchar_dictionary_requests) {
+        request.requires_raw_varchar =
+            VarcharSourceRequiresRawBytes(plan, request.output_source);
+    }
+}
+
 bool TryMapLinearAggregateScalarType(const LogicalType &type, int32_t &scalar_type) {
     switch (type.id()) {
     case LogicalTypeId::TINYINT:
@@ -23340,6 +23403,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                                     const string &device,
                                     TqexFusionPolicy fusion_policy) {
     plan.fusion_policy = fusion_policy;
+    ConfigureVarcharDictionaryRawRequirements(plan);
     if (plan.kind != NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
         plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN &&
         plan.kind != NativePlanKind::LINEAR_AGGREGATE_SCAN &&

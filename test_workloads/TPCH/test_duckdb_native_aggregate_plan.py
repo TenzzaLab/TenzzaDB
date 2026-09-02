@@ -376,6 +376,46 @@ class DuckdbNativeAggregatePlanTests(unittest.TestCase):
         for forbidden in ('"Q6"', '"hits"', '"SearchPhrase"'):
             self.assertNotIn(forbidden, lowering)
 
+    def test_dictionary_raw_omission_is_consumer_driven(self):
+        header = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "include"
+            / "tqex"
+            / "native_plan.hpp"
+        ).read_text(encoding="utf-8")
+        source = (
+            PROJECT_ROOT / "duckdb_extension" / "src" / "tqex" / "native_plan.cpp"
+        ).read_text(encoding="utf-8")
+        execution = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "tqex"
+            / "physical_tqex_execution.cpp"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("bool requires_raw_varchar", header)
+        self.assertIn("ConfigureVarcharDictionaryRawRequirements", source)
+        requirements = source.split(
+            "bool GroupedKeyRequiresRawVarchar", 1
+        )[1].split("bool TryMapLinearAggregateScalarType", 1)[0]
+        for structural_consumer in (
+            "string_filters",
+            "string_transforms",
+            "string_case",
+            "ordered_output_sources",
+            "grouped_output_sources",
+            "grouped_order_sources",
+            "string_min",
+        ):
+            self.assertIn(structural_consumer, requirements)
+        for forbidden in ('"Q6"', '"Q26"', '"Q34"', '"Q35"', '"hits"'):
+            self.assertNotIn(forbidden, requirements)
+        self.assertIn("CanOmitVarcharRaw", execution)
+        self.assertIn("string_slot < 0", execution)
+
     def test_sum_rewriter_affine_outputs_execute_in_one_resident_pass(self):
         self.connection.execute("CREATE TABLE linear_values(value INTEGER)")
         self.connection.execute("INSERT INTO linear_values VALUES (1), (2), (NULL)")

@@ -986,9 +986,15 @@ public:
         varchar_dictionary_hit_mode = all_ready;
     }
 
+    bool CanOmitVarcharRaw(
+        const NativeVarcharDictionaryRequest &request) const {
+        return varchar_dictionary_hit_mode &&
+               !request.requires_raw_varchar;
+    }
+
     vector<ResidentQueryLiveReservation> PrepareVarcharDictionaryBatch(
         const NativePlan &plan, tqex_batch_state *batch,
-        const vector<int32_t> &resident_slots, int64_t row_count,
+        vector<int32_t> &resident_slots, int64_t row_count,
         const vector<int64_t> &request_string_bytes,
         idx_t current_unreserved_query_live_bytes) {
         vector<ResidentQueryLiveReservation> reservations;
@@ -1061,9 +1067,13 @@ public:
              index < varchar_dictionary_requests.size(); ++index) {
             auto &runtime = *varchar_dictionary_requests[index];
             const auto rowid_slot = resident_slots[runtime.request.rowid_source];
-            const auto string_slot = resident_slots[runtime.request.output_source];
+            const auto code_only = CanOmitVarcharRaw(runtime.request);
+            const auto string_slot =
+                code_only
+                    ? -1
+                    : resident_slots[runtime.request.output_source];
             if (!runtime.handle.Valid() || rowid_slot < 0 ||
-                string_slot < 0) {
+                (!code_only && string_slot < 0)) {
                 if (varchar_dictionary_policy ==
                     ResidentVarcharDictionaryPolicy::REQUIRED) {
                     ThrowResidentVarcharDictionaryAdmissionUnavailable(
@@ -1133,11 +1143,16 @@ public:
                                       ->AttachStringDictionaryToBatch(
                                           *runtime.handle.Program(), batch,
                                           rowid_slot, string_slot, required);
+            if (attached.string_slot < 0 ||
+                runtime.request.output_source >= resident_slots.size()) {
+                throw ExecutorException(
+                    "resident VARCHAR dictionary attach returned an invalid string slot");
+            }
+            resident_slots[runtime.request.output_source] =
+                attached.string_slot;
             if (attached.materialized_payload_bytes < 0 ||
                 NumericCast<idx_t>(attached.materialized_payload_bytes) >
-                    reservation.Bytes() ||
-                !reservation.Shrink(NumericCast<idx_t>(
-                    attached.materialized_payload_bytes))) {
+                    reservation.Bytes()) {
                 if (varchar_dictionary_policy ==
                     ResidentVarcharDictionaryPolicy::REQUIRED) {
                     ThrowResidentVarcharDictionaryAdmissionUnavailable(
@@ -1147,7 +1162,22 @@ public:
                 throw ExecutorException(
                     "resident VARCHAR dictionary attach payload differs from its ledger reservation");
             }
-            reservations.push_back(std::move(reservation));
+            if (attached.materialized_payload_bytes == 0) {
+                reservation.Reset();
+            } else {
+                if (!reservation.Shrink(NumericCast<idx_t>(
+                        attached.materialized_payload_bytes))) {
+                    if (varchar_dictionary_policy ==
+                        ResidentVarcharDictionaryPolicy::REQUIRED) {
+                        ThrowResidentVarcharDictionaryAdmissionUnavailable(
+                            ResidentVarcharDictionaryReason::BUILD_FAILED,
+                            "attach payload differs from its query-live reservation");
+                    }
+                    throw ExecutorException(
+                        "resident VARCHAR dictionary attach payload differs from its ledger reservation");
+                }
+                reservations.push_back(std::move(reservation));
+            }
         }
         return reservations;
     }
@@ -2989,10 +3019,12 @@ void FetchLateMaterializedRows(ExecutionContext &context, DataChunk &output,
 
 class NativeScanMorsel {
 public:
-    explicit NativeScanMorsel(const NativePlan &plan_p)
+    NativeScanMorsel(const NativePlan &plan_p,
+                     const TqexExecutionSourceState &state)
         : plan(plan_p), row_count(0),
           target_rows(ResidentDecimalScanTargetRows(plan)),
-          columns(plan.scan->output_types.size()) {
+          columns(plan.scan->output_types.size()),
+          omit_raw_varchar(plan.scan->output_types.size(), false) {
         for (auto &aggregate : plan.aggregates) {
             if (aggregate.backend_spec.input_index >= 0 &&
                 NumericCast<idx_t>(aggregate.backend_spec.input_index) < columns.size()) {
@@ -3076,11 +3108,16 @@ public:
             columns[string_filter.input_index].Initialize(LogicalTypeId::VARCHAR,
                                                           TQEX_BATCH_SCALAR_STRING);
         }
+        for (const auto &request : plan.varchar_dictionary_requests) {
+            if (state.CanOmitVarcharRaw(request)) {
+                omit_raw_varchar[request.output_source] = true;
+            }
+        }
     }
 
     void Append(DataChunk &chunk) {
         for (idx_t column = 0; column < columns.size(); column++) {
-            if (columns[column].Active()) {
+            if (columns[column].Active() && !omit_raw_varchar[column]) {
                 columns[column].Append(chunk.data[column], chunk.size());
             }
         }
@@ -3097,6 +3134,7 @@ public:
         idx_t incoming_bytes = 0;
         for (idx_t column = 0; column < columns.size(); column++) {
             if (!columns[column].Active() ||
+                omit_raw_varchar[column] ||
                 columns[column].ScalarType() != TQEX_BATCH_SCALAR_STRING) {
                 continue;
             }
@@ -3134,7 +3172,7 @@ public:
         NativeBatchGuard resident_batch(plan.aggregate_backend, row_count);
         vector<int32_t> resident_slots(plan.runtime_input_count, -1);
         for (idx_t column = 0; column < columns.size(); column++) {
-            if (columns[column].Active()) {
+            if (columns[column].Active() && !omit_raw_varchar[column]) {
                 if (columns[column].ScalarType() == TQEX_BATCH_SCALAR_STRING) {
                     resident_slots[column] = plan.aggregate_backend->AddBatchStringColumn(
                         resident_batch.Get(), columns[column].StringOffsets(),
@@ -3152,12 +3190,14 @@ public:
             plan.varchar_dictionary_requests.size());
         for (const auto &request : plan.varchar_dictionary_requests) {
             dictionary_string_bytes.push_back(NumericCast<int64_t>(
-                columns[request.output_source].StringByteSize()));
+                omit_raw_varchar[request.output_source]
+                    ? 0
+                    : columns[request.output_source].StringByteSize()));
         }
         idx_t dictionary_batch_bytes = row_count;
-        for (const auto &column : columns) {
-            if (column.Active()) {
-                dictionary_batch_bytes += column.ResidentByteSize();
+        for (idx_t column = 0; column < columns.size(); ++column) {
+            if (columns[column].Active() && !omit_raw_varchar[column]) {
+                dictionary_batch_bytes += columns[column].ResidentByteSize();
             }
         }
         auto dictionary_live_reservations =
@@ -3255,9 +3295,9 @@ public:
                                                     resident_batch.Get(), -1);
         }
         idx_t resident_byte_size = row_count;
-        for (auto &column : columns) {
-            if (column.Active()) {
-                resident_byte_size += column.ResidentByteSize();
+        for (idx_t column = 0; column < columns.size(); ++column) {
+            if (columns[column].Active() && !omit_raw_varchar[column]) {
+                resident_byte_size += columns[column].ResidentByteSize();
             }
         }
         if (state.AdoptResidentBatch(resident_batch.Get(), std::move(resident_slots),
@@ -3278,7 +3318,7 @@ public:
         NativeBatchGuard resident_batch(plan.aggregate_backend, row_count);
         vector<int32_t> resident_slots(plan.runtime_input_count, -1);
         for (idx_t column = 0; column < columns.size(); column++) {
-            if (columns[column].Active()) {
+            if (columns[column].Active() && !omit_raw_varchar[column]) {
                 if (columns[column].ScalarType() == TQEX_BATCH_SCALAR_STRING) {
                     resident_slots[column] = plan.aggregate_backend->AddBatchStringColumn(
                         resident_batch.Get(), columns[column].StringOffsets(),
@@ -3296,12 +3336,14 @@ public:
             plan.varchar_dictionary_requests.size());
         for (const auto &request : plan.varchar_dictionary_requests) {
             dictionary_string_bytes.push_back(NumericCast<int64_t>(
-                columns[request.output_source].StringByteSize()));
+                omit_raw_varchar[request.output_source]
+                    ? 0
+                    : columns[request.output_source].StringByteSize()));
         }
         idx_t dictionary_batch_bytes = row_count;
-        for (const auto &column : columns) {
-            if (column.Active()) {
-                dictionary_batch_bytes += column.ResidentByteSize();
+        for (idx_t column = 0; column < columns.size(); ++column) {
+            if (columns[column].Active() && !omit_raw_varchar[column]) {
+                dictionary_batch_bytes += columns[column].ResidentByteSize();
             }
         }
         auto dictionary_live_reservations =
@@ -3377,14 +3419,17 @@ private:
     idx_t row_count;
     idx_t target_rows;
     vector<NativeHostColumnBuffer> columns;
+    vector<bool> omit_raw_varchar;
 };
 
 class NativeGroupedScanMorsel {
 public:
-    explicit NativeGroupedScanMorsel(const NativePlan &plan_p)
+    NativeGroupedScanMorsel(const NativePlan &plan_p,
+                            const TqexExecutionSourceState &state)
         : plan(plan_p), row_count(0),
           target_rows(GroupedScanTargetRows(plan)),
-          columns(plan.scan->output_types.size()) {
+          columns(plan.scan->output_types.size()),
+          omit_raw_varchar(plan.scan->output_types.size(), false) {
         if (plan.requires_group_key_encoding && !plan.grouped_keys.empty()) {
             for (auto &key : plan.grouped_keys) {
                 D_ASSERT(key.runtime_source_index < plan.runtime_input_count);
@@ -3482,12 +3527,15 @@ public:
                 LogicalTypeId::VARCHAR, TQEX_BATCH_SCALAR_STRING);
             columns[request.rowid_source].Initialize(
                 LogicalTypeId::BIGINT, TQEX_BATCH_SCALAR_INT64);
+            if (state.CanOmitVarcharRaw(request)) {
+                omit_raw_varchar[request.output_source] = true;
+            }
         }
     }
 
     void Append(DataChunk &chunk) {
         for (idx_t column = 0; column < columns.size(); column++) {
-            if (columns[column].Active()) {
+            if (columns[column].Active() && !omit_raw_varchar[column]) {
                 columns[column].Append(chunk.data[column], chunk.size());
             }
         }
@@ -3499,6 +3547,7 @@ public:
         idx_t incoming_bytes = 0;
         for (idx_t column = 0; column < columns.size(); column++) {
             if (!columns[column].Active() ||
+                omit_raw_varchar[column] ||
                 columns[column].ScalarType() != TQEX_BATCH_SCALAR_STRING) {
                 continue;
             }
@@ -3537,7 +3586,7 @@ public:
         NativeBatchGuard resident_batch(plan.aggregate_backend, row_count);
         vector<int32_t> resident_slots(plan.runtime_input_count, -1);
         for (idx_t column = 0; column < columns.size(); column++) {
-            if (columns[column].Active()) {
+            if (columns[column].Active() && !omit_raw_varchar[column]) {
                 if (columns[column].ScalarType() == TQEX_BATCH_SCALAR_STRING) {
                     resident_slots[column] = plan.aggregate_backend->AddBatchStringColumn(
                         resident_batch.Get(), columns[column].StringOffsets(),
@@ -3555,12 +3604,14 @@ public:
             plan.varchar_dictionary_requests.size());
         for (const auto &request : plan.varchar_dictionary_requests) {
             dictionary_string_bytes.push_back(NumericCast<int64_t>(
-                columns[request.output_source].StringByteSize()));
+                omit_raw_varchar[request.output_source]
+                    ? 0
+                    : columns[request.output_source].StringByteSize()));
         }
         idx_t dictionary_batch_bytes = row_count;
-        for (const auto &column : columns) {
-            if (column.Active()) {
-                dictionary_batch_bytes += column.ResidentByteSize();
+        for (idx_t column = 0; column < columns.size(); ++column) {
+            if (columns[column].Active() && !omit_raw_varchar[column]) {
+                dictionary_batch_bytes += columns[column].ResidentByteSize();
             }
         }
         auto dictionary_live_reservations =
@@ -3692,6 +3743,7 @@ private:
     idx_t row_count;
     idx_t target_rows;
     vector<NativeHostColumnBuffer> columns;
+    vector<bool> omit_raw_varchar;
 };
 
 idx_t GroupedKeyCount(const NativePlan &plan) {
@@ -9416,7 +9468,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 auto &scan = *native_plan->scan;
                 DataChunk scan_chunk;
                 scan_chunk.Initialize(context.client, scan.output_types);
-                NativeScanMorsel morsel(*native_plan);
+                NativeScanMorsel morsel(*native_plan, state);
                 while (!morsel.Full()) {
                     scan_chunk.Reset();
                     TableFunctionInput function_input(
@@ -9490,7 +9542,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 auto &scan = *native_plan->scan;
                 DataChunk scan_chunk;
                 scan_chunk.Initialize(context.client, scan.output_types);
-                NativeScanMorsel morsel(*native_plan);
+                NativeScanMorsel morsel(*native_plan, state);
                 while (true) {
                     scan_chunk.Reset();
                     TableFunctionInput function_input(
@@ -9594,7 +9646,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
             auto &scan = *native_plan->scan;
             DataChunk scan_chunk;
             scan_chunk.Initialize(context.client, scan.output_types);
-            NativeScanMorsel morsel(*native_plan);
+            NativeScanMorsel morsel(*native_plan, state);
             while (true) {
                 scan_chunk.Reset();
                 TableFunctionInput function_input(scan.bind_data.get(),
@@ -10176,7 +10228,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 auto &scan = *native_plan->scan;
                 DataChunk scan_chunk;
                 scan_chunk.Initialize(context.client, scan.output_types);
-                NativeScanMorsel morsel(*native_plan);
+                NativeScanMorsel morsel(*native_plan, state);
                 while (true) {
                     scan_chunk.Reset();
                     TableFunctionInput function_input(scan.bind_data.get(),
@@ -10367,7 +10419,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 auto &scan = *native_plan->scan;
                 DataChunk scan_chunk;
                 scan_chunk.Initialize(context.client, scan.output_types);
-                NativeGroupedScanMorsel morsel(*native_plan);
+                NativeGroupedScanMorsel morsel(*native_plan, state);
                 while (true) {
                     scan_chunk.Reset();
                     TableFunctionInput function_input(scan.bind_data.get(),

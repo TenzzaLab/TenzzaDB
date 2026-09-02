@@ -141,6 +141,8 @@ struct NativeStringDictionaryAttachResult {
     // Query/batch-owned materialized INT32 codes. Cache-owned persistent
     // dictionary bytes are reported only through NativeStringDictionaryMetrics.
     int64_t materialized_payload_bytes = 0;
+    int32_t string_slot = -1;
+    bool cache_backed_views = false;
 };
 
 struct NativeStringDictionarySelectedValues {
