@@ -29,6 +29,14 @@ class StringMinState(ctypes.Structure):
     pass
 
 
+class DictionaryDomain(ctypes.Structure):
+    _fields_ = [
+        ("id", ctypes.c_uint64),
+        ("cardinality", ctypes.c_int64),
+        ("semantics", ctypes.c_int32),
+    ]
+
+
 class FilterClause(ctypes.Structure):
     _fields_ = [
         ("kind", ctypes.c_int32),
@@ -49,6 +57,10 @@ def _u8_array(values):
 
 def _i64_array(values):
     return (ctypes.c_int64 * len(values))(*values)
+
+
+def _i32_array(values):
+    return (ctypes.c_int32 * len(values))(*values)
 
 
 class GroupedStringMinCApiTests(unittest.TestCase):
@@ -142,6 +154,16 @@ class GroupedStringMinCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_batch_add_string_column.restype = ctypes.c_int32
+        cls.library.tqex_batch_attach_dictionary_domain.argtypes = [
+            ctypes.POINTER(BatchState),
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.POINTER(DictionaryDomain),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_attach_dictionary_domain.restype = ctypes.c_int32
         cls.library.tqex_batch_destroy.argtypes = [ctypes.POINTER(BatchState)]
         cls.library.tqex_filter_state_create.argtypes = [
             ctypes.POINTER(FilterClause),
@@ -221,6 +243,9 @@ class GroupedStringMinCApiTests(unittest.TestCase):
         device_index=-1,
         expect_success=True,
         selection_group=None,
+        dictionary_codes=None,
+        domain_id=1,
+        domain_cardinality=None,
     ):
         self.assertEqual(len(groups), len(strings))
         batch = self._create_batch(len(groups), device_index)
@@ -260,6 +285,27 @@ class GroupedStringMinCApiTests(unittest.TestCase):
                 len(error),
             )
             self.assertEqual(status, 0, error.value.decode("utf-8", errors="replace"))
+            if dictionary_codes is not None:
+                self.assertEqual(len(dictionary_codes), len(strings))
+                code_buffer = _i32_array(dictionary_codes)
+                cardinality = (
+                    domain_cardinality
+                    if domain_cardinality is not None
+                    else max(dictionary_codes, default=-1) + 1
+                )
+                domain = DictionaryDomain(domain_id, cardinality, 2)
+                status = self.library.tqex_batch_attach_dictionary_domain(
+                    batch,
+                    string_slot.value,
+                    code_buffer,
+                    len(dictionary_codes),
+                    ctypes.byref(domain),
+                    error,
+                    len(error),
+                )
+                self.assertEqual(
+                    status, 0, error.value.decode("utf-8", errors="replace")
+                )
             if selection_group is not None:
                 scalar = ctypes.c_int64(selection_group)
                 clause = FilterClause(
@@ -433,10 +479,51 @@ class GroupedStringMinCApiTests(unittest.TestCase):
         finally:
             self.library.tqex_grouped_string_min_state_destroy(state)
 
+    def _run_dictionary_sidecar_case(self, device_index):
+        state = self._create_state(8, device_index)
+        try:
+            self._reserve(state, 3)
+            self._update(
+                state,
+                [0, 0, 1, 1, 2, 2],
+                [b"zeta", b"beta", b"a\x00z", b"a\x00a", b"null", b""],
+                validity=[1, 1, 1, 1, 0, 1],
+                dictionary_codes=[5, 4, 2, 1, 0, 0],
+                domain_id=9001,
+                domain_cardinality=7,
+                device_index=device_index,
+            )
+            self._update(
+                state,
+                [0, 1, 2],
+                [b"alpha", b"a\x00z", "雪".encode("utf-8")],
+                dictionary_codes=[3, 2, 6],
+                domain_id=9001,
+                domain_cardinality=7,
+                device_index=device_index,
+            )
+            return self._finalize(state, [2, 0, 1])
+        finally:
+            self.library.tqex_grouped_string_min_state_destroy(state)
+
     def test_version_and_cpu_backend(self):
         self.assertEqual(self.library.tqex_grouped_string_min_c_api_version(), 1)
         available, error = self._backend_available(-1)
         self.assertTrue(available, error)
+
+        state = ctypes.POINTER(StringMinState)()
+        error_buffer = ctypes.create_string_buffer(ERROR_CAPACITY)
+        overflow_groups = (2**63 - 1) // 4 + 1
+        status = self.library.tqex_grouped_string_min_state_create(
+            overflow_groups,
+            -1,
+            ctypes.byref(state),
+            error_buffer,
+            len(error_buffer),
+        )
+        self.assertNotEqual(status, 0)
+        self.assertFalse(bool(state))
+        self.assertIn("candidate code payload", error_buffer.value.decode())
 
     def test_cpu_exact_selected_min_semantics(self):
         values, validity = self._run_semantics_case(-1)
@@ -476,6 +563,72 @@ class GroupedStringMinCApiTests(unittest.TestCase):
             self._run_long_repeated_representative_case(0),
             self._run_long_repeated_representative_case(-1),
         )
+
+    def test_cpu_authoritative_dictionary_sidecar_grouped_min(self):
+        self.assertEqual(
+            self._run_dictionary_sidecar_case(-1),
+            ([b"", b"alpha", b"a\x00a"], [1, 1, 1]),
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_authoritative_dictionary_sidecar_matches_cpu(self):
+        available, error = self._backend_available(0)
+        if not available:
+            self.skipTest(error)
+        self.assertEqual(
+            self._run_dictionary_sidecar_case(0),
+            self._run_dictionary_sidecar_case(-1),
+        )
+
+    def test_dictionary_state_rejects_domain_change_but_raw_lock_ignores_sidecar(self):
+        state = self._create_state(2)
+        raw_state = self._create_state(2)
+        try:
+            self._reserve(state, 1)
+            self._update(
+                state,
+                [0],
+                [b"beta"],
+                dictionary_codes=[1],
+                domain_id=41,
+                domain_cardinality=2,
+            )
+            status, detail = self._update(
+                state,
+                [0],
+                [b"alpha"],
+                dictionary_codes=[0],
+                domain_id=42,
+                domain_cardinality=2,
+                expect_success=False,
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("domain changed", detail)
+            status, detail = self._update(
+                state, [0], [b"alpha"], expect_success=False
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("cannot consume raw", detail)
+            self.assertEqual(self._finalize(state, [0]), ([b"beta"], [1]))
+
+            self._reserve(raw_state, 1)
+            self._update(raw_state, [0], [b"beta"])
+            status, detail = self._update(
+                raw_state,
+                [0],
+                [b"alpha"],
+                dictionary_codes=[0],
+                domain_id=41,
+                domain_cardinality=2,
+            )
+            self.assertEqual(status, 0, detail)
+            self.assertEqual(
+                self._finalize(raw_state, [0]), ([b"alpha"], [1])
+            )
+
+        finally:
+            self.library.tqex_grouped_string_min_state_destroy(raw_state)
+            self.library.tqex_grouped_string_min_state_destroy(state)
 
     def test_null_only_group_exports_null_not_empty(self):
         state = self._create_state(3)
@@ -728,6 +881,27 @@ class GroupedStringMinSourceGuardTests(unittest.TestCase):
         self.assertIn("EnsureArenaCapacity", source)
         self.assertIn("CopyPackedBytesChunked", source)
         self.assertIn("kPackByteChunk = 1LL << 20", source)
+        self.assertIn("UpdateDictionaryResidentState", source)
+        self.assertIn("TqexQueryDictionaryDomain", source)
+        self.assertIn("TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1", source)
+        dictionary_region = source.split(
+            "void UpdateDictionaryResidentState", 1
+        )[1].split("void UpdateResidentState", 1)[0]
+        self.assertIn("scatter_reduce_", dictionary_region)
+        self.assertIn("candidate_codes", dictionary_region)
+        self.assertNotIn("SelectGroupedMinimumRows", dictionary_region)
+        self.assertNotIn("for (", dictionary_region)
+        mode_region = source.split("void UpdateResidentState", 1)[1].split(
+            "at::Tensor ValidateSelectedGroups", 1
+        )[0]
+        self.assertLess(
+            mode_region.index("ValidateAuthoritativeCodeRange"),
+            mode_region.index("state->input_mode = desired_mode"),
+        )
+        self.assertIn("candidate_codes = at::empty", source)
+        self.assertIn("codes = at::full", source)
+        self.assertIn("CandidateCodesPayloadBytes", source)
+        self.assertIn("exactly 4*next bytes", source)
         self.assertNotIn("repeat_interleave", source)
         self.assertIn("Empty VARCHAR is valid payload", source)
         radix_region = source.split("at::Tensor BuildRadixWords", 1)[1].split(

@@ -15,6 +15,12 @@
 #include <utility>
 #include <vector>
 
+enum class StringMinInputMode : int32_t {
+    UNSET = 0,
+    RAW = 1,
+    GLOBAL_DICTIONARY = 2,
+};
+
 struct tqex_grouped_string_min_state {
     tqex_grouped_string_min_state(at::Device device_p, int64_t max_group_count_p)
         : device(std::move(device_p)), max_group_count(max_group_count_p) {
@@ -25,6 +31,8 @@ struct tqex_grouped_string_min_state {
         candidate_starts = at::empty({0}, long_options);
         candidate_lengths = at::empty({0}, long_options);
         has_value = at::empty({0}, bool_options);
+        candidate_codes = at::empty(
+            {0}, at::TensorOptions().dtype(at::kInt).device(device));
         radix_weights = at::tensor(
             std::vector<int64_t> {288136807515649LL, 1121154893057LL,
                                   4362470401LL, 16974593LL, 66049LL,
@@ -41,7 +49,10 @@ struct tqex_grouped_string_min_state {
     at::Tensor candidate_starts;
     at::Tensor candidate_lengths;
     at::Tensor has_value;
+    at::Tensor candidate_codes;
     at::Tensor radix_weights;
+    StringMinInputMode input_mode = StringMinInputMode::UNSET;
+    TqexDictionaryDomain dictionary_domain;
 
     // Append-only candidate TCR arena. Replaced candidates become stale and
     // are compacted once stale storage materially exceeds the live payload.
@@ -112,6 +123,17 @@ int64_t GrowCapacity(int64_t current, int64_t required, int64_t maximum,
         }
     }
     return next;
+}
+
+int64_t CandidateCodesPayloadBytes(int64_t group_capacity) {
+    if (group_capacity < 0 ||
+        group_capacity >
+            std::numeric_limits<int64_t>::max() /
+                static_cast<int64_t>(sizeof(int32_t))) {
+        throw std::overflow_error(
+            "grouped string MIN candidate code payload exceeds signed 64-bit range");
+    }
+    return group_capacity * static_cast<int64_t>(sizeof(int32_t));
 }
 
 at::Tensor SelectRows(const at::Tensor &mask) {
@@ -444,6 +466,8 @@ void EnsureMetadataCapacity(tqex_grouped_string_min_state *state,
     }
     const auto next = GrowCapacity(state->group_capacity, required,
                                    state->max_group_count, 16);
+    // candidate_codes is a persistent INT32 tensor: exactly 4*next bytes.
+    (void)CandidateCodesPayloadBytes(next);
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(state->device);
     const auto bool_options =
@@ -451,6 +475,9 @@ void EnsureMetadataCapacity(tqex_grouped_string_min_state *state,
     auto starts = at::zeros({next}, long_options);
     auto lengths = at::zeros({next}, long_options);
     auto has_value = at::zeros({next}, bool_options);
+    auto codes = at::full(
+        {next}, std::numeric_limits<int32_t>::max(),
+        at::TensorOptions().dtype(at::kInt).device(state->device));
     if (state->group_capacity > 0) {
         starts.narrow(0, 0, state->group_capacity)
             .copy_(state->candidate_starts);
@@ -458,10 +485,13 @@ void EnsureMetadataCapacity(tqex_grouped_string_min_state *state,
             .copy_(state->candidate_lengths);
         has_value.narrow(0, 0, state->group_capacity)
             .copy_(state->has_value);
+        codes.narrow(0, 0, state->group_capacity)
+            .copy_(state->candidate_codes);
     }
     state->candidate_starts = std::move(starts);
     state->candidate_lengths = std::move(lengths);
     state->has_value = std::move(has_value);
+    state->candidate_codes = std::move(codes);
     state->group_capacity = next;
 }
 
@@ -603,6 +633,147 @@ void ValidateStringColumn(const TqexBatchColumn &column,
     }
 }
 
+bool IsAuthoritativeDictionaryDomain(const TqexDictionaryDomain &domain) {
+    return domain.semantics ==
+           TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1;
+}
+
+bool SameDictionaryDomain(const TqexDictionaryDomain &left,
+                          const TqexDictionaryDomain &right) {
+    return left.id == right.id &&
+           left.cardinality == right.cardinality &&
+           left.semantics == right.semantics;
+}
+
+StringMinInputMode ValidateInputMode(
+    const tqex_grouped_string_min_state *state,
+    const TqexBatchColumn &string_column,
+    const TqexDictionaryDomain &domain, int64_t row_count) {
+    const bool authoritative = IsAuthoritativeDictionaryDomain(domain);
+    const auto desired = authoritative
+                             ? StringMinInputMode::GLOBAL_DICTIONARY
+                             : StringMinInputMode::RAW;
+    if (state->input_mode == StringMinInputMode::RAW) {
+        // Once RAW is selected, later sidecars are ignored completely and the
+        // authoritative raw-byte implementation remains the semantic owner.
+        return StringMinInputMode::RAW;
+    }
+    if (authoritative) {
+        if (domain.id == 0 || domain.cardinality < 0 ||
+            !string_column.dictionary_codes.defined() ||
+            string_column.dictionary_codes.scalar_type() != at::kInt ||
+            string_column.dictionary_codes.device() != state->device ||
+            string_column.dictionary_codes.numel() != row_count) {
+            throw std::invalid_argument(
+                "authoritative grouped string MIN dictionary sidecar is invalid");
+        }
+    }
+    if (state->input_mode == StringMinInputMode::UNSET) {
+        return desired;
+    }
+    if (desired != StringMinInputMode::GLOBAL_DICTIONARY) {
+        throw std::invalid_argument(
+            "grouped string MIN authoritative state cannot consume raw input");
+    }
+    if (desired == StringMinInputMode::GLOBAL_DICTIONARY &&
+        !SameDictionaryDomain(state->dictionary_domain, domain)) {
+        throw std::invalid_argument(
+            "grouped string MIN authoritative dictionary domain changed");
+    }
+    return desired;
+}
+
+void ValidateAuthoritativeCodeRange(
+    const TqexBatchColumn &string_column,
+    const TqexDictionaryDomain &domain) {
+    auto valid_codes = string_column.dictionary_codes.masked_select(
+        string_column.validity);
+    if (valid_codes.numel() == 0) {
+        return;
+    }
+    if (valid_codes.min().item<int32_t>() < 0 ||
+        valid_codes.max().item<int32_t>() >= domain.cardinality) {
+        throw std::out_of_range(
+            "grouped string MIN dictionary code is outside its domain");
+    }
+}
+
+void UpdateDictionaryResidentState(
+    tqex_grouped_string_min_state *state, const tqex_batch_state *batch,
+    const TqexBatchColumn &string_column,
+    const at::Tensor &selected_rows, const at::Tensor &groups) {
+    const auto device = state->device;
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(device);
+    const auto int_options =
+        at::TensorOptions().dtype(at::kInt).device(device);
+    auto codes = string_column.dictionary_codes
+                     .index_select(0, selected_rows)
+                     .contiguous();
+
+    auto local_min_codes = at::full(
+        {state->group_capacity}, std::numeric_limits<int32_t>::max(),
+        int_options);
+    local_min_codes.scatter_reduce_(0, groups, codes, "amin", false);
+    auto candidate_groups = SelectRows(
+        local_min_codes.ne(std::numeric_limits<int32_t>::max()));
+    if (candidate_groups.numel() == 0) {
+        return;
+    }
+    auto candidate_codes =
+        local_min_codes.index_select(0, candidate_groups);
+
+    auto wins_local = codes.eq(
+        local_min_codes.index_select(0, groups));
+    auto winning_positions = SelectRows(wins_local);
+    auto winning_groups = groups.index_select(0, winning_positions);
+    auto winning_rows = selected_rows.index_select(0, winning_positions);
+    auto first_rows = at::full(
+        {state->group_capacity}, batch->row_count, long_options);
+    first_rows.scatter_reduce_(
+        0, winning_groups, winning_rows, "amin", false);
+    auto candidate_rows = first_rows.index_select(0, candidate_groups);
+
+    auto previous_codes =
+        state->candidate_codes.index_select(0, candidate_groups);
+    auto publish_mask = candidate_codes.lt(previous_codes);
+    auto publish_positions = SelectRows(publish_mask);
+    if (publish_positions.numel() == 0) {
+        return;
+    }
+    auto publish_groups =
+        candidate_groups.index_select(0, publish_positions);
+    auto publish_codes =
+        candidate_codes.index_select(0, publish_positions);
+    auto publish_rows = candidate_rows.index_select(0, publish_positions);
+
+    // The sidecar deliberately carries no dictionary handle/category TCR.
+    // Capture raw bytes only for each group's new code winner so final output
+    // remains self-contained without comparing or copying non-winning rows.
+    auto all_starts =
+        string_column.offsets.narrow(0, 0, batch->row_count);
+    auto all_lengths =
+        string_column.offsets.narrow(0, 1, batch->row_count) - all_starts;
+    auto packed = PackStrings(
+        all_starts.index_select(0, publish_rows),
+        all_lengths.index_select(0, publish_rows),
+        string_column.bytes);
+    auto replacing = state->has_value.index_select(0, publish_groups);
+    int64_t replaced_live_bytes = 0;
+    auto replaced_groups = publish_groups.index_select(
+        0, SelectRows(replacing));
+    if (replaced_groups.numel() > 0) {
+        replaced_live_bytes = state->candidate_lengths
+                                  .index_select(0, replaced_groups)
+                                  .sum()
+                                  .item<int64_t>();
+    }
+    AppendCandidates(
+        state, publish_groups, packed, replaced_live_bytes);
+    state->candidate_codes.index_copy_(
+        0, publish_groups, publish_codes);
+}
+
 void UpdateResidentState(tqex_grouped_string_min_state *state,
                          const tqex_batch_state *batch,
                          int32_t group_id_slot, int32_t string_slot) {
@@ -631,6 +802,12 @@ void UpdateResidentState(tqex_grouped_string_min_state *state,
         throw std::invalid_argument("resident grouped string MIN group ids are invalid");
     }
     ValidateStringColumn(string_column, state->device, batch->row_count);
+    const auto domain = TqexQueryDictionaryDomain(string_column);
+    const auto desired_mode = ValidateInputMode(
+        state, string_column, domain, batch->row_count);
+    if (desired_mode == StringMinInputMode::GLOBAL_DICTIONARY) {
+        ValidateAuthoritativeCodeRange(string_column, domain);
+    }
     if (!batch->selection.defined() ||
         batch->selection.scalar_type() != at::kBool ||
         batch->selection.device() != state->device ||
@@ -642,6 +819,12 @@ void UpdateResidentState(tqex_grouped_string_min_state *state,
                              .logical_and(string_column.validity);
     auto selected_rows = SelectRows(selected_mask);
     if (selected_rows.numel() == 0) {
+        if (state->input_mode == StringMinInputMode::UNSET) {
+            state->input_mode = desired_mode;
+            if (desired_mode == StringMinInputMode::GLOBAL_DICTIONARY) {
+                state->dictionary_domain = domain;
+            }
+        }
         return;
     }
     auto groups = group_column.values.to(at::kLong).index_select(0, selected_rows);
@@ -650,6 +833,18 @@ void UpdateResidentState(tqex_grouped_string_min_state *state,
     if (min_group < 0 || max_group >= state->active_group_count) {
         throw std::out_of_range(
             "grouped string MIN group id is outside the active group range");
+    }
+    if (state->input_mode == StringMinInputMode::UNSET) {
+        state->input_mode = desired_mode;
+        if (desired_mode == StringMinInputMode::GLOBAL_DICTIONARY) {
+            state->dictionary_domain = domain;
+        }
+    }
+
+    if (state->input_mode == StringMinInputMode::GLOBAL_DICTIONARY) {
+        UpdateDictionaryResidentState(
+            state, batch, string_column, selected_rows, groups);
+        return;
     }
 
     auto all_starts = string_column.offsets.narrow(0, 0, batch->row_count);
@@ -796,6 +991,9 @@ extern "C" int32_t tqex_grouped_string_min_state_create(
             throw std::invalid_argument(
                 "string MIN max_group_count must be non-negative");
         }
+        // Validate the exact persistent INT32 sidecar capacity contract before
+        // allocating any state-owned tensor.
+        (void)CandidateCodesPayloadBytes(max_group_count);
         auto created = std::make_unique<tqex_grouped_string_min_state>(
             ResolveDevice(device_index), max_group_count);
         *state = created.release();
