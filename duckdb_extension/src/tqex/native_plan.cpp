@@ -1480,6 +1480,48 @@ bool TryParseGroupedCountHaving(const GroupedTopNScanShape &shape,
     return true;
 }
 
+bool IsEliminableGroupedConstant(const Expression *expression) {
+    expression = StripInternalGroupedKeyWrappers(expression);
+    if (!expression || expression->GetExpressionClass() !=
+                           ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    const auto &constant =
+        expression->Cast<BoundConstantExpression>();
+    const auto logical_type = expression->return_type.id();
+    return !constant.value.IsNull() &&
+           constant.value.type().id() == logical_type &&
+           (logical_type == LogicalTypeId::TINYINT ||
+            logical_type == LogicalTypeId::SMALLINT ||
+            logical_type == LogicalTypeId::INTEGER ||
+            logical_type == LogicalTypeId::BIGINT);
+}
+
+bool TryBuildGroupedConstantOutput(
+    const Expression &expression, const LogicalOperator &scan_source,
+    const LogicalGet &get, NativePlan &expression_plan,
+    NativeGroupedAggregateSpec &aggregate, string &error) {
+    NativeGroupedKeySpec lowered;
+    if (!TryLowerGroupedExpressionKey(
+            expression, scan_source, get, expression_plan, lowered, error)) {
+        return false;
+    }
+    int32_t scalar_type = 0;
+    if (!TryMapAggregateScalarType(lowered.logical_type, scalar_type)) {
+        error = "native grouped constant output type is not implemented: " +
+                lowered.logical_type.ToString();
+        return false;
+    }
+    aggregate.runtime_input_index = lowered.runtime_source_index;
+    aggregate.input_type = lowered.logical_type;
+    aggregate.result_type = lowered.logical_type;
+    aggregate.backend_spec.kind = TQEX_GROUPED_AGGREGATE_KIND_MIN;
+    aggregate.backend_spec.scalar_type = scalar_type;
+    aggregate.backend_spec.input_index =
+        NumericCast<int32_t>(lowered.runtime_source_index);
+    return true;
+}
+
 NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     NativePlanCandidate result;
     GroupedTopNScanShape shape;
@@ -1613,14 +1655,45 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     grouped_expression_plan.runtime_input_count =
         NativeScanColumnCount(get) +
         (requires_dictionary_rowid ? 1 : 0);
+    const auto sql_group_key_count = aggregate_op.groups.size();
+    const auto eliminable_constant_count = NumericCast<idx_t>(std::count_if(
+        aggregate_op.groups.begin(), aggregate_op.groups.end(),
+        [](const unique_ptr<Expression> &group) {
+            return IsEliminableGroupedConstant(group.get());
+        }));
+    const bool eliminate_constant_keys =
+        eliminable_constant_count > 0 &&
+        eliminable_constant_count < sql_group_key_count;
+    vector<optional_idx> sql_group_source_remap(sql_group_key_count);
+    vector<idx_t> eliminated_constant_groups;
+    vector<NativeGroupedAggregateSpec> constant_output_aggregates;
+    eliminated_constant_groups.reserve(eliminable_constant_count);
+    constant_output_aggregates.reserve(eliminable_constant_count);
     vector<NativeGroupedKeySpec> grouped_keys;
-    grouped_keys.reserve(aggregate_op.groups.size());
-    for (idx_t group_index = 0; group_index < aggregate_op.groups.size();
+    grouped_keys.reserve(sql_group_key_count -
+                         (eliminate_constant_keys
+                              ? eliminable_constant_count
+                              : 0));
+    for (idx_t group_index = 0; group_index < sql_group_key_count;
          group_index++) {
         const auto *group_expression = StripInternalGroupedKeyWrappers(
             aggregate_op.groups[group_index].get());
         const auto group_path =
             "AGGREGATE/groups[" + std::to_string(group_index) + "]";
+        if (eliminate_constant_keys &&
+            IsEliminableGroupedConstant(group_expression)) {
+            NativeGroupedAggregateSpec constant_output;
+            if (!TryBuildGroupedConstantOutput(
+                    *group_expression, *aggregate_op.children[0], get,
+                    grouped_expression_plan, constant_output, error)) {
+                return UnsupportedExpression(
+                    aggregate_op, error, group_path);
+            }
+            eliminated_constant_groups.push_back(group_index);
+            constant_output_aggregates.push_back(
+                std::move(constant_output));
+            continue;
+        }
         NativeGroupedKeySpec key_spec;
         if (group_expression &&
             group_expression->GetExpressionClass() ==
@@ -1679,9 +1752,41 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
                     key_spec.logical_type.ToString(),
                 group_path);
         }
+        sql_group_source_remap[group_index] = grouped_keys.size();
         grouped_keys.push_back(std::move(key_spec));
     }
     const auto group_key_count = grouped_keys.size();
+    if (group_key_count == 0) {
+        return UnsupportedExpression(
+            aggregate_op,
+            "native grouped top-n constant-key elimination requires at least one non-constant group key",
+            "AGGREGATE/groups");
+    }
+    for (idx_t constant_index = 0;
+         constant_index < eliminated_constant_groups.size();
+         ++constant_index) {
+        sql_group_source_remap[eliminated_constant_groups[constant_index]] =
+            group_key_count + constant_index;
+    }
+    const auto hidden_aggregate_count = constant_output_aggregates.size();
+    auto remap_sql_grouped_source =
+        [&](idx_t sql_source, idx_t &native_source) -> bool {
+        if (sql_source < sql_group_key_count) {
+            if (!sql_group_source_remap[sql_source].IsValid()) {
+                return false;
+            }
+            native_source = sql_group_source_remap[sql_source].GetIndex();
+            return true;
+        }
+        const auto sql_aggregate_index =
+            sql_source - sql_group_key_count;
+        if (sql_aggregate_index >= aggregate_op.expressions.size()) {
+            return false;
+        }
+        native_source = group_key_count + hidden_aggregate_count +
+                        sql_aggregate_index;
+        return true;
+    };
     const auto &first_group_key = grouped_keys[0];
 
     const auto &order_spec = top_n.orders[0];
@@ -1706,8 +1811,15 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
                                      "native grouped top-n ORDER BY key is outside the projection",
                                      "TOP_N/ordering[0]");
     }
-    const auto order_source =
+    const auto sql_order_source =
         shape.output_sources[order_ref.binding.column_index];
+    idx_t order_source = 0;
+    if (!remap_sql_grouped_source(sql_order_source, order_source)) {
+        return UnsupportedExpression(
+            aggregate_op,
+            "native grouped top-n ORDER BY source cannot be remapped after constant-key elimination",
+            "TOP_N/ordering[0]");
+    }
     if (group_key_count > 1) {
         if (order_source < group_key_count) {
             if (grouped_keys[order_source]
@@ -1742,7 +1854,8 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
                 "TOP_N/limit");
         }
     }
-    if (root.types.size() != group_key_count + aggregate_op.expressions.size()) {
+    if (root.types.size() !=
+        sql_group_key_count + aggregate_op.expressions.size()) {
         return UnsupportedExpression(
             aggregate_op,
             "native grouped top-n output arity does not match its keys and aggregates",
@@ -1813,7 +1926,18 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     native_plan->runtime_input_count =
         grouped_expression_plan.runtime_input_count;
     native_plan->requires_group_key_encoding = true;
-    native_plan->grouped_output_sources = shape.output_sources;
+    native_plan->grouped_output_sources.reserve(
+        shape.output_sources.size());
+    for (const auto sql_source : shape.output_sources) {
+        idx_t native_source = 0;
+        if (!remap_sql_grouped_source(sql_source, native_source)) {
+            return UnsupportedExpression(
+                aggregate_op,
+                "native grouped output source cannot be remapped after constant-key elimination",
+                "TOP_N/PROJECTION");
+        }
+        native_plan->grouped_output_sources.push_back(native_source);
+    }
     native_plan->grouped_order_sources = {order_source};
     native_plan->grouped_order_descending = {order_spec.type == OrderType::DESCENDING ? 1 : 0};
     native_plan->grouped_order_nulls_first = {
@@ -1828,7 +1952,15 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     // family allowed to share tensor results. String transforms and their
     // runtime slots stay on their existing dedicated path.
     native_plan->expression_cse_enabled = true;
-    native_plan->grouped_aggregates.reserve(aggregate_op.expressions.size());
+    native_plan->grouped_aggregates =
+        std::move(constant_output_aggregates);
+    native_plan->grouped_aggregates.reserve(
+        hidden_aggregate_count + aggregate_op.expressions.size());
+    for (idx_t aggregate_index = 0;
+         aggregate_index < hidden_aggregate_count; ++aggregate_index) {
+        native_plan->grouped_numeric_aggregate_output_indices.push_back(
+            aggregate_index);
+    }
     for (idx_t aggregate_index = 0; aggregate_index < aggregate_op.expressions.size();
          aggregate_index++) {
         auto &expression = *aggregate_op.expressions[aggregate_index];
@@ -1858,7 +1990,7 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
         }
         if (!grouped_spec.string_min) {
             native_plan->grouped_numeric_aggregate_output_indices.push_back(
-                aggregate_index);
+                native_plan->grouped_aggregates.size());
         }
         native_plan->grouped_aggregates.push_back(std::move(grouped_spec));
     }
@@ -1944,16 +2076,22 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
                 "AGGREGATE");
         }
         int64_t having_threshold = -1;
-        idx_t having_sql_aggregate_index = count_star_aggregate.GetIndex();
-        if (shape.having_filter &&
-            !TryParseGroupedCountHaving(
-                shape, having_sql_aggregate_index, having_threshold, error)) {
-            return UnsupportedExpression(*shape.having_filter, error,
-                                         "TOP_N/PROJECTION/FILTER");
+        idx_t having_native_aggregate_index =
+            count_star_aggregate.GetIndex();
+        if (shape.having_filter) {
+            idx_t having_sql_aggregate_index = 0;
+            if (!TryParseGroupedCountHaving(
+                    shape, having_sql_aggregate_index, having_threshold,
+                    error)) {
+                return UnsupportedExpression(*shape.having_filter, error,
+                                             "TOP_N/PROJECTION/FILTER");
+            }
+            having_native_aggregate_index =
+                hidden_aggregate_count + having_sql_aggregate_index;
         }
-        if (having_sql_aggregate_index >=
+        if (having_native_aggregate_index >=
                 native_plan->grouped_aggregates.size() ||
-            native_plan->grouped_aggregates[having_sql_aggregate_index]
+            native_plan->grouped_aggregates[having_native_aggregate_index]
                     .backend_spec.kind !=
                 TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR) {
             return UnsupportedExpression(
@@ -1963,7 +2101,7 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
         }
         native_plan->grouped_filtered_topn = true;
         native_plan->grouped_having_count_aggregate_index =
-            having_sql_aggregate_index;
+            having_native_aggregate_index;
         native_plan->grouped_order_avg_aggregate_index =
             order_sql_aggregate_index;
         native_plan->grouped_having_count_greater_than = having_threshold;
@@ -2041,7 +2179,11 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     result.decision = TqexSupportDecision(
         true, TqexSupportCode::SUPPORTED,
         "complete grouped TOP_N aggregate scan lowered for native ATen execution" +
-            NativeExpressionCseSummary(*result.plan),
+            NativeExpressionCseSummary(*result.plan) +
+            (hidden_aggregate_count == 0
+                 ? string()
+                 : "; constant-group-keys-eliminated=" +
+                       std::to_string(hidden_aggregate_count)),
         shape.residual_filter ? "TOP_N/PROJECTION/AGGREGATE/FILTER/GET"
                               : "TOP_N/PROJECTION/AGGREGATE/GET");
     return result;

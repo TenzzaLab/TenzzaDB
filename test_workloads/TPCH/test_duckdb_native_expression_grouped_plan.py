@@ -294,6 +294,50 @@ class DuckdbNativeExpressionGroupedPlanTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_constant_group_key_elimination_preserves_empty_null_and_ties(self):
+        connection = self._open_connection()
+        try:
+            connection.execute("CREATE TABLE constant_fold_urls(url VARCHAR)")
+            query = (
+                "SELECT CAST(-7 AS SMALLINT) AS k, url, COUNT(*) AS c "
+                "FROM constant_fold_urls GROUP BY 1, url "
+                "ORDER BY c DESC NULLS LAST LIMIT 10"
+            )
+
+            self._configure_native(connection, "tqex-hybrid", "cpu")
+            before = self._status(connection)["cpu_fallback_executions"]
+            self.assertEqual(connection.execute(query).fetchall(), [])
+            empty_status = self._status(connection)
+            self._assert_native_status(empty_status, "tqex-hybrid", before)
+            self.assertIn(
+                "constant-group-keys-eliminated=1",
+                empty_status["support_message"],
+            )
+
+            connection.executemany(
+                "INSERT INTO constant_fold_urls VALUES (?)",
+                [("alpha",)] * 2 + [("beta",)] * 2 + [(None,)] * 3,
+            )
+            connection.execute("SET tqex_execution_mode='duckdb'")
+            expected = connection.execute(query).fetchall()
+            self._configure_native(connection, "tqex-hybrid", "cpu")
+            before = self._status(connection)["cpu_fallback_executions"]
+            actual = connection.execute(query).fetchall()
+            status = self._status(connection)
+
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual[0], (-7, None, 3))
+            self.assertEqual(
+                Counter(actual[1:]),
+                Counter(((-7, "alpha", 2), (-7, "beta", 2))),
+            )
+            self._assert_native_status(status, "tqex-hybrid", before)
+            self.assertIn(
+                "constant-group-keys-eliminated=1", status["support_message"]
+            )
+        finally:
+            connection.close()
+
     def test_signed_integral_constant_key_types_and_extremes_are_exact(self):
         connection = self._open_connection()
         try:
