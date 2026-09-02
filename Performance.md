@@ -65,7 +65,8 @@ modes; the other 20 queries remain below that partial gate.
 The table uses refreshed pure-GPU and hybrid runs against the pinned master-era
 Python adapter and DuckDB CPU. Native correctness is PASS for all 43 queries
 in both modes. Q6 clears both 2x baselines in both modes; Q1 and Q30 clear the
-master ratio only. The other queries remain below the strict gate, with
+master ratio only, while Q16 clears the DuckDB ratio only. The other queries
+remain below the strict gate, with
 resident misses or mismatched legacy results kept explicit.
 
 | Query | TQEX GPU | TQEX hybrid | DuckDB CPU | Master Python | GPU speedups (master / DuckDB) | Hybrid speedups (master / DuckDB) | Native correctness | Status |
@@ -80,12 +81,12 @@ resident misses or mismatched legacy results kept explicit.
 | Q8 | 1.547 ms | 1.456 ms | 0.618 ms | 1.557 ms | 1.007x / 0.400x | 1.031x / 0.431x | PASS; childless; 0 fallback | Faster than master; below 2x gate |
 | Q9 | 2.225 ms | 2.659 ms | 4.854 ms | 2.045 ms | 0.919x / 2.182x | 0.703x / 1.731x | PASS; childless; 0 fallback | One-shot distinct; GPU DuckDB gate met; master gate below 2x |
 | Q10 | 7.185 ms | 6.920 ms | 7.195 ms | 2.818 ms | 0.392x / 1.001x | 0.483x / 1.066x | PASS; childless; 0 fallback | Grouped resident replay; faster than DuckDB, master gate below 2x |
-| Q11 | 20.664 ms | 22.527 ms | 1.532 ms | 2.322 ms | 0.112x / 0.074x | 0.113x / 0.068x | PASS; childless; 0 fallback | Below 2x gate |
+| Q11 | 17.166 ms | 17.889 ms | 2.126 ms | 2.626 ms | 0.153x / 0.124x | 0.216x / 0.118x | PASS; childless; 0 fallback | Dictionary-code grouping; below 2x gate |
 | Q12 | 18.637 ms | 19.057 ms | 2.287 ms | 2.747 ms | 0.147x / 0.123x | 0.131x / 0.096x | PASS; childless; 0 fallback | Below 2x gate |
 | Q13 | 22.463 ms | 20.069 ms | 2.261 ms | 2.017 ms | 0.090x / 0.101x | 0.097x / 0.114x | PASS; childless; 0 fallback | Below 2x gate |
 | Q14 | 23.785 ms | 24.099 ms | 3.079 ms | 2.290 ms | 0.096x / 0.129x | 0.098x / 0.147x | PASS; childless; 0 fallback | Below 2x gate |
 | Q15 | 21.497 ms | 26.768 ms | 2.480 ms | 2.172 ms | 0.101x / 0.115x | 0.084x / 0.101x | PASS; childless; 0 fallback | Below 2x gate |
-| Q16 | 6.693 ms | 6.533 ms | 3.815 ms | 1.420 ms | 0.212x / 0.570x | 0.230x / 0.762x | PASS; childless; 0 fallback | Below 2x gate |
+| Q16 | 1.579 ms | 1.617 ms | 3.902 ms | 1.621 ms | 1.027x / 2.471x | 0.983x / 2.356x | PASS; childless; 0 fallback | DuckDB 2x gate met in both modes; master gate below 2x |
 | Q17 | 21.569 ms | 23.081 ms | 5.368 ms | 2.316 ms | 0.107x / 0.249x | 0.099x / 0.210x | PASS; childless; 0 fallback | Below 2x gate |
 | Q18 | 22.887 ms | 24.857 ms | 5.204 ms | 2.314 ms | 0.101x / 0.227x | 0.080x / 0.256x | PASS; childless; 0 fallback | Below 2x gate |
 | Q19 | 25.128 ms | 28.320 ms | 9.083 ms | 3.239 ms | 0.129x / 0.361x | 0.113x / 0.355x | PASS; childless; 0 fallback | Below 2x gate |
@@ -93,18 +94,18 @@ resident misses or mismatched legacy results kept explicit.
 | Q21 | 88.671 ms† | 89.903 ms | 7.490 ms | 30.635 ms | — / — | 0.345x / 0.078x | PASS; childless; 0 fallback | GPU resident miss; below gate |
 | Q22 | 125.024 ms | 134.554 ms | 5.278 ms | 33.572 ms | 0.269x / 0.042x | 0.251x / 0.038x | PASS; childless; 0 fallback | Below 2x gate |
 | Q23 | 299.178 ms | 279.216 ms | 6.022 ms | 44.942 ms | 0.150x / 0.020x | 0.161x / 0.024x | PASS; childless; 0 fallback | Below 2x gate |
-| Q24 | 111.750 ms | 111.322 ms | 13.684 ms | 51.416 ms‡ | — / 0.122x | — / 0.129x | PASS; childless; 0 fallback | Master mismatch; below gate |
-| Q25 | 15.775 ms | 14.378 ms | 2.294 ms | 1.593 ms | 0.101x / 0.145x | 0.114x / 0.188x | PASS; childless; 0 fallback | Below 2x gate |
+| Q24 | 98.476 ms | 111.322 ms | 13.684 ms | 51.416 ms‡ | — / 0.139x | — / 0.129x | PASS; childless; 0 fallback | Bounded numeric Top-N; master mismatch; below gate |
+| Q25 | 14.802 ms | 14.378 ms | 2.294 ms | 1.593 ms | 0.108x / 0.155x | 0.114x / 0.188x | PASS; childless; 0 fallback | Bounded numeric Top-N; below gate |
 | Q26 | 24.537 ms | 21.679 ms | 1.425 ms | 1.459 ms | 0.059x / 0.058x | 0.103x / 0.054x | PASS; childless; 0 fallback | Below 2x gate |
 | Q27 | 79.941 ms | 82.218 ms | 1.331 ms | 2.116 ms | 0.026x / 0.017x | 0.024x / 0.015x | PASS; childless; 0 fallback | Below 2x gate |
 | Q28 | 93.986 ms | 102.254 ms | 8.008 ms | 10.121 ms | 0.108x / 0.085x | 0.090x / 0.080x | PASS; childless; 0 fallback | Below 2x gate |
 | Q29 | 350.323 ms | 351.062 ms | 87.065 ms | 270.003 ms | 0.771x / 0.249x | 0.762x / 0.283x | PASS; childless; 0 fallback | Below 2x gate |
 | Q30 | 5.680 ms | 5.360 ms | 3.734 ms | 12.313 ms | 2.168x / 0.657x | 2.368x / 0.733x | PASS; childless; 0 fallback | Below 2x gate |
-| Q31 | 194.249 ms | 189.324 ms | 2.679 ms | 2.793 ms | 0.014x / 0.014x | 0.014x / 0.016x | PASS; childless; 0 fallback | Below 2x gate |
-| Q32 | 180.929 ms | 182.053 ms | 3.475 ms | 3.418 ms | 0.019x / 0.019x | 0.019x / 0.018x | PASS; childless; 0 fallback | Below 2x gate |
+| Q31 | 6.257 ms | 6.571 ms | 2.882 ms | 2.578 ms | 0.412x / 0.461x | 0.516x / 0.411x | PASS; childless; 0 fallback | Grouped resident replay; below gate |
+| Q32 | 9.749 ms | 6.850 ms | 3.838 ms | 4.185 ms | 0.429x / 0.394x | 0.563x / 0.618x | PASS; childless; 0 fallback | Grouped resident replay; below gate |
 | Q33 | 14.604 ms | 13.514 ms | 18.286 ms | 3.049 ms | 0.209x / 1.252x | 0.192x / 1.455x | PASS; childless; 0 fallback | Below 2x gate |
 | Q34 | 335.666 ms | 336.067 ms | 16.125 ms | 1.730 ms | 0.005x / 0.048x | 0.005x / 0.044x | PASS; childless; 0 fallback | Below 2x gate |
-| Q35 | 210.778 ms | 216.262 ms | 15.117 ms | 2.129 ms | 0.010x / 0.072x | 0.010x / 0.069x | PASS; childless; 0 fallback | Below 2x gate |
+| Q35 | 77.768 ms | 77.440 ms | 14.024 ms | 1.906 ms | 0.025x / 0.180x | 0.028x / 0.218x | PASS; childless; 0 fallback | Constant group key eliminated; below gate |
 | Q36 | 7.773 ms | 8.210 ms | 4.544 ms | 3.273 ms | 0.421x / 0.585x | 0.432x / 0.710x | PASS; childless; 0 fallback | Below 2x gate |
 | Q37 | 319.083 ms | 317.991 ms | 12.919 ms | 2.215 ms | 0.007x / 0.040x | 0.007x / 0.041x | PASS; childless; 0 fallback | Below 2x gate |
 | Q38 | 135.983 ms | 138.980 ms | 3.035 ms | 2.207 ms | 0.016x / 0.022x | 0.017x / 0.023x | PASS; childless; 0 fallback | Below 2x gate |
@@ -142,6 +143,15 @@ pass.
 | ClickBench 1M | Q8 | Resident replay + proven 0..255 histogram + ordered export | 1.547 ms | 1.456 ms | 0.618 / 1.557 ms GPU DuckDB/master | 1.007x / 0.400x GPU; 1.031x / 0.431x hybrid | Exact; faster than master; 2x gate `NOT_MET` |
 | ClickBench 1M | Q9 | Resident one-shot grouped distinct + count-order Top-N | 2.225 ms | 2.659 ms | 4.854 / 2.045 ms GPU DuckDB/master | 3.54x / 3.30x vs prior native | Exact; GPU DuckDB 2x met; master gate `NOT_MET` |
 | ClickBench 1M | Q10 | General grouped resident replay | 7.185 ms | 6.920 ms | 7.195 / 2.818 ms GPU DuckDB/master | 2.24x / 2.35x vs prior native | Exact; faster than DuckDB; master gate `NOT_MET` |
+| ClickBench 1M | Q11 | Authoritative dictionary bitmap + code-to-dense LUT | 17.166 ms | 17.889 ms | 2.126 / 2.626 ms GPU DuckDB/master | 1.20x / 1.26x vs prior native GPU/hybrid | Exact; childless; 0 fallback; gate `NOT_MET` |
+| ClickBench 1M | Q16 | Device-side bounded unique-count export | 1.579 ms | 1.617 ms | 3.902 / 1.621 ms GPU DuckDB/master | 4.239x / 4.040x vs prior native; 2.471x / 2.356x vs DuckDB | Exact; childless; 0 fallback; DuckDB gate `MET`, master gate `NOT_MET` |
+| Native micro | Q12-like mixed key, 131,072 rows | Injective mixed numeric/dictionary packing | 2.650 ms CUDA | — | 3.820 ms generic CUDA | 1.441x CUDA; 1.286x CPU | Exact; physical auto-enable deferred |
+| Native micro | Q13-like dictionary COUNT, 1M rows | Dense bincount + bounded packed-score Top-K | 1.018 ms CUDA | — | 2.528 ms persistent CUDA | 2.48x CUDA; 10.34x CPU | Exact; physical auto-enable deferred |
+| Native micro | Q14-like dictionary COUNT DISTINCT, 1M rows | Dense-domain pair unique + bounded window | 1.598 ms CUDA | — | 1.706 ms generic CUDA | 1.067x CUDA; 1.289x CPU | Exact; physical auto-enable deferred |
+| ClickBench 1M | Q24/Q25 | Bounded numeric Top-N physical path | 98.476 / 14.802 ms | — | prior 111.750 / 15.775 ms | 1.135x / 1.066x GPU | Exact; childless; 0 fallback; gates `NOT_MET` |
+| ClickBench 1M | Q31/Q32 | Warm dictionary code-only 2M morsel | 21.997 / 21.736 ms | 19.383 / 21.621 ms | prior warm path 219.329 / 196.722 ms GPU | 9.971x / 9.050x GPU; 10.684x / 9.498x hybrid | Exact; childless; 0 fallback; gates `NOT_MET` |
+| ClickBench 1M | Q31/Q32 | Snapshot-safe grouped resident replay | 6.257 / 9.749 ms | 6.571 / 6.850 ms | prior code-only path 21.997 / 21.736 ms GPU | 3.516x / 2.229x GPU; 2.950x / 3.157x hybrid | Exact; childless; 0 fallback; gates `NOT_MET` |
+| ClickBench 1M | Q35 | Eliminate redundant constant composite key | 77.768 ms | 77.440 ms | prior 235.484 / 216.262 ms | 3.028x / 2.793x GPU/hybrid | Exact; childless; 0 fallback; gate `NOT_MET` |
 | ClickBench 1M | Q6 | VARCHAR distinct cache off -> warm | 105.547 -> 27.127 ms | 109.623 -> 25.906 ms | — | 3.891x / 4.232x cache A/B | Exact; feature gate `MET`, not workload gate |
 | ClickBench 1M | Q10 | Grouped aggregate off -> required | 28.080 -> 20.775 ms | 21.513 -> 15.899 ms | — | 1.352x / 1.353x cache A/B | `exact_equal=true`; diagnostic A/B only |
 | ClickBench 1M | Q11 | VARCHAR grouping cache off -> warm | 25.952 -> 15.561 ms | 28.683 -> 25.192 ms | — | 1.668x / 1.139x cache A/B | Exact native support; A/B only |
@@ -152,6 +162,13 @@ pass.
 | ClickBench 1M | Q35 | Composite VARCHAR grouping cache off -> warm | 220.837 -> 118.265 ms | 244.335 -> 122.901 ms | — | 1.867x / 1.988x cache A/B | Exact; feature gate `NOT_MET` |
 
 The cache A/B source is [resident VARCHAR dictionary cache](docs/benchmarks/2026-09-02-resident-varchar-dictionary-cache.json). The TPC-H focused sources are [Q10 representative grouping](docs/benchmarks/2026-09-02-tpch-q10-representative-grouping.json), [Q14 resident performance](docs/benchmarks/2026-09-02-tpch-q14-resident-performance.json), and [Q16 selected export](docs/benchmarks/2026-09-02-tpch-q16-selected-composite-export.json). The shared Q4/Q23/Q26 launch reduction is [launch-sync optimization wave](docs/benchmarks/2026-09-02-launch-sync-optimization-wave.json).
+
+The 2026-09-03 warm Q31 Nsight baseline records 410 kernel launches, 56 stream
+synchronizations, and nine H2D copies totaling 25 MB. Grouped resident replay
+reduces H2D to 240 bytes in three copies, while 406 launches and 50 stream
+synchronizations remain. Data movement is no longer the main Q31 bottleneck;
+fusion or CUDA Graph capture is next. The ignored local reports are
+`.duckdb-tmp/2026-09-03-clickbench-q31-{warm-profile,resident-replay}.nsys-rep`.
 
 An earlier Q1 Nsight profile's additional counters were 168.514 ms CUDA synchronization API,
 115.381 ms H2D API, and 1,008.205 MB H2D. The native profile is the local
