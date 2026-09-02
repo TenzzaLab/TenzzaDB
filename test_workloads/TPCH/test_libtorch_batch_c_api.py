@@ -1265,6 +1265,7 @@ torch.cuda.synchronize()
                 "tqex_hash_join_c_api.cpp",
                 "tqex_string_c_api.cpp",
                 "tqex_string_case_c_api.cpp",
+                "tqex_string_case_dictionary_c_api.cpp",
                 "tqex_string_dictionary_c_api.cpp",
                 "tqex_string_transform_c_api.cpp",
             },

@@ -512,6 +512,25 @@ ResolvedDictionaryRows ResolveDictionaryRows(
 
 } // namespace
 
+bool TqexStringDictionarySnapshotCategories(
+    const tqex_string_dictionary_state *state,
+    const TqexDictionaryDomain &expected_domain,
+    const at::Device &expected_device,
+    TqexStringDictionaryCategorySnapshot *snapshot) {
+    if (snapshot) {
+        *snapshot = {};
+    }
+    if (!state || !snapshot ||
+        state->phase != TQEX_STRING_DICTIONARY_FINALIZED ||
+        state->device != expected_device ||
+        !SameDictionaryDomain(expected_domain, DomainFor(state))) {
+        return false;
+    }
+    snapshot->offsets = state->category_offsets;
+    snapshot->bytes = state->category_bytes;
+    return true;
+}
+
 TqexStringDictionaryPredicateLutResult
 TqexStringDictionaryAcquirePredicateLut(
     tqex_string_dictionary_state *state,

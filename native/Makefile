@@ -29,6 +29,7 @@ test: build
 	cd $(REPO_ROOT) && TQEX_TEST_LIBTORCH_REQUIRED=1 $(PYTHON) -m unittest -v \
 		test_workloads.TPCH.test_libtorch_backend \
 		test_workloads.TPCH.test_libtorch_decimal_c_api \
+		test_workloads.TPCH.test_libtorch_dense_dictionary_grouped_window_c_api \
 		test_workloads.TPCH.test_libtorch_dictionary_count_once_c_api \
 		test_workloads.TPCH.test_libtorch_filter_c_api \
 		test_workloads.TPCH.test_libtorch_expression_c_api \
@@ -39,6 +40,8 @@ test: build
 		test_workloads.TPCH.test_libtorch_hash_join_c_api \
 		test_workloads.TPCH.test_libtorch_sort_c_api \
 		test_workloads.TPCH.test_libtorch_string_c_api \
+		test_workloads.TPCH.test_libtorch_string_case_c_api \
+		test_workloads.TPCH.test_libtorch_string_case_dictionary_c_api \
 		test_workloads.TPCH.test_libtorch_string_distinct_c_api \
 		test_workloads.TPCH.test_libtorch_c_api \
 		test_workloads.TPCH.test_libtorch_batch_c_api \

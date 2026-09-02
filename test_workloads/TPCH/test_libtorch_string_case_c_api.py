@@ -555,7 +555,7 @@ class StringCaseCApiTests(unittest.TestCase):
             self.base.tqex_batch_destroy(batch)
 
     def test_version_backend_and_abi_boundaries_are_strict(self):
-        self.assertEqual(self.case.tqex_string_case_c_api_version(), 1)
+        self.assertEqual(self.case.tqex_string_case_c_api_version(), 2)
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         self.assertEqual(
             self.case.tqex_string_case_backend_available(-1, error, len(error)),
@@ -907,7 +907,7 @@ class StringCaseCApiTests(unittest.TestCase):
         self.assertNotIn("at::arange(referer.bytes.numel()", compact_source)
         self.assertIn("SPDX-License-Identifier: Apache-2.0", source)
         self.assertIn("SPDX-License-Identifier: Apache-2.0", header)
-        self.assertIn("TQEX_STRING_CASE_C_API_VERSION 1u", header)
+        self.assertIn("TQEX_STRING_CASE_C_API_VERSION 2u", header)
         self.assertIn("SearchEngineID = 0 AND AdvEngineID = 0", header)
 
 

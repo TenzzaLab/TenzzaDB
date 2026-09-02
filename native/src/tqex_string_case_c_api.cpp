@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex_string_case_c_api.h"
 #include "tqex_batch_internal.hpp"
+#include "tqex_string_case_internal.hpp"
 
 #include <ATen/ATen.h>
 
@@ -20,6 +21,14 @@ struct tqex_string_case_state {
 
     at::Device device;
 };
+
+const at::Device &TqexStringCaseStateDevice(
+    const tqex_string_case_state *state) {
+    if (!state) {
+        throw std::invalid_argument("string CASE state must not be null");
+    }
+    return state->device;
+}
 
 namespace {
 

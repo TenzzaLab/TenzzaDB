@@ -21,6 +21,11 @@ struct TqexStringDictionaryTransformLutResult {
     bool cache_hit = false;
 };
 
+struct TqexStringDictionaryCategorySnapshot {
+    at::Tensor offsets;
+    at::Tensor bytes;
+};
+
 using TqexStringDictionaryPredicateLutBuilder =
     std::function<at::Tensor(const at::Tensor &, const at::Tensor &)>;
 
@@ -51,3 +56,13 @@ TqexStringDictionaryAcquireTransformLut(
     at::ScalarType expected_scalar_type, int64_t value_width_bytes,
     int64_t max_cache_payload_bytes,
     const TqexStringDictionaryTransformLutBuilder &builder);
+
+// Returns shallow aliases of a finalized dictionary's immutable exact-lex
+// category TCR. This is a native-only preparation boundary: callers must keep
+// the dictionary alive until every result retaining the aliases is destroyed.
+// False means state/device/domain mismatch; no tensor payload is copied.
+bool TqexStringDictionarySnapshotCategories(
+    const tqex_string_dictionary_state *state,
+    const TqexDictionaryDomain &expected_domain,
+    const at::Device &expected_device,
+    TqexStringDictionaryCategorySnapshot *snapshot);
