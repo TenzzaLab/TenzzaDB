@@ -86,6 +86,31 @@ class DuckdbNativeAggregatePlanTests(unittest.TestCase):
         self.assertTrue(math.isclose(result[5], 8.0 / 3.0, rel_tol=1e-12))
         self.assert_childless_tqex()
 
+    def test_clickbench_q30_keeps_one_numeric_producer_for_90_outputs(self):
+        if not CLICKBENCH_1M_PATH.is_file():
+            self.skipTest("ClickBench 1M database has not been prepared")
+        attached_path = str(CLICKBENCH_1M_PATH).replace("'", "''")
+        self.connection.execute(
+            f"ATTACH '{attached_path}' AS clickbench (READ_ONLY)"
+        )
+        query = sqls[29].replace("FROM hits", "FROM clickbench.hits")
+        self.connection.execute("SET tqex_execution_mode='duckdb'")
+        self.connection.execute("SET tqex_required=false")
+        expected = self.connection.execute(query).fetchone()
+
+        self.connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+        self.connection.execute("SET tqex_device='cpu'")
+        self.connection.execute("SET tqex_required=true")
+        actual = self.connection.execute(query).fetchone()
+        status = self.status()
+
+        self.assertEqual(len(actual), 90)
+        self.assertEqual(actual, expected)
+        self.assertIn(
+            "shared_numeric_producer_outputs=90", status["support_message"]
+        )
+        self.assert_childless_tqex()
+
     def test_empty_and_all_null_inputs_follow_duckdb_semantics(self):
         self.connection.execute("CREATE TABLE empty_values(a INTEGER)")
         empty = self.connection.execute(
@@ -328,9 +353,18 @@ class DuckdbNativeAggregatePlanTests(unittest.TestCase):
             warm_status = dict(
                 zip([item[0] for item in target.description], warm_row)
             )
+            target.execute("DEALLOCATE cached_q6")
+            replanned = target.execute(sqls[5]).fetchall()
+            replanned_row = target.execute(
+                "SELECT * FROM tqex_hook_status()"
+            ).fetchone()
+            replanned_status = dict(
+                zip([item[0] for item in target.description], replanned_row)
+            )
 
             self.assertEqual(cold, expected)
             self.assertEqual(warm, expected)
+            self.assertEqual(replanned, expected)
             self.assertFalse(cold_status["lex_dictionary_cache_hit"])
             self.assertEqual(cold_status["lex_dictionary_cache_reason"], "BUILT")
             self.assertEqual(
@@ -352,6 +386,14 @@ class DuckdbNativeAggregatePlanTests(unittest.TestCase):
             )
             self.assertEqual(warm_status["native_physical_children"], 0)
             self.assertEqual(warm_status["cpu_fallback_executions"], 0)
+            self.assertEqual(warm_status["native_scan_time_ns"], 0)
+            self.assertEqual(warm_status["native_append_time_ns"], 0)
+            self.assertTrue(replanned_status["lex_dictionary_cache_hit"])
+            self.assertEqual(replanned_status["lex_dictionary_cache_reason"], "HIT")
+            self.assertEqual(replanned_status["native_scan_time_ns"], 0)
+            self.assertEqual(replanned_status["native_append_time_ns"], 0)
+            self.assertEqual(replanned_status["native_physical_children"], 0)
+            self.assertEqual(replanned_status["cpu_fallback_executions"], 0)
         finally:
             target.close()
 

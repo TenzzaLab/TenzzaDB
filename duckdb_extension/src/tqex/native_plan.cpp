@@ -136,6 +136,7 @@ idx_t FindOrAddExpressionInput(NativePlan &plan, idx_t scan_index,
 bool AppendExpressionInstructions(const Expression &expression, const LogicalGet &get,
                                   NativePlan &plan, string &error,
                                   const LogicalOperator *input_source = nullptr);
+string NativeExpressionCseSummary(const NativePlan &plan);
 bool TryMapAggregateKind(const BoundAggregateExpression &aggregate, int32_t &kind);
 
 bool TryMapAggregateScalarType(const LogicalType &type, int32_t &scalar_type) {
@@ -1521,10 +1522,97 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
             direct_varchar_group_sources.push_back(scan_index);
         }
     }
+
+    NativePlan grouped_filter_plan;
+    int32_t filter_root = -1;
+    for (auto &entry : get.table_filters.filters) {
+        auto scan_index = FindScanColumn(get, entry.first);
+        if (!scan_index.IsValid() ||
+            scan_index.GetIndex() >= NativeScanColumnCount(get)) {
+            result.decision = TqexSupportDecision(
+                false, TqexSupportCode::NATIVE_PLAN_UNAVAILABLE,
+                "pushed filter column cannot be mapped to the native scan output",
+                "TOP_N/PROJECTION/AGGREGATE/GET/table_filter");
+            return result;
+        }
+        string filter_error;
+        if (NativeScanColumnType(get, scan_index.GetIndex()).id() ==
+            LogicalTypeId::VARCHAR) {
+            if (!AppendNativeStringFilter(
+                    *entry.second, scan_index.GetIndex(), grouped_filter_plan,
+                    filter_error)) {
+                result.decision = TqexSupportDecision(
+                    false, TqexSupportCode::NATIVE_OPERATOR_UNAVAILABLE,
+                    filter_error,
+                    "TOP_N/PROJECTION/AGGREGATE/GET/string_filter");
+                return result;
+            }
+            continue;
+        }
+        const auto next = AppendNativeFilter(
+            *entry.second, scan_index.GetIndex(),
+            NativeScanColumnType(get, scan_index.GetIndex()),
+            grouped_filter_plan, filter_error);
+        if (next == NATIVE_FILTER_ERROR) {
+            result.decision = TqexSupportDecision(
+                false, TqexSupportCode::NATIVE_OPERATOR_UNAVAILABLE,
+                filter_error,
+                "TOP_N/PROJECTION/AGGREGATE/GET/table_filter");
+            return result;
+        }
+        if (next == NATIVE_FILTER_IGNORED) {
+            continue;
+        }
+        if (grouped_filter_plan.filter_clauses.size() >
+            NATIVE_GROUPED_FILTER_MAX_CLAUSES) {
+            return UnsupportedExpression(
+                get,
+                "native grouped residual filter exceeds the 64-clause safety cap",
+                "TOP_N/PROJECTION/AGGREGATE/GET/table_filter");
+        }
+        if (!ConjoinNativeFilterRoot(grouped_filter_plan, next, filter_root,
+                                     filter_error)) {
+            return UnsupportedExpression(
+                get, filter_error,
+                "TOP_N/PROJECTION/AGGREGATE/GET/table_filter");
+        }
+    }
+    if (shape.residual_filter) {
+        for (idx_t expression_index = 0;
+             expression_index < shape.residual_filter->expressions.size();
+             expression_index++) {
+            string filter_error;
+            const auto next = AppendNativeResidualFilter(
+                *shape.residual_filter->expressions[expression_index], get,
+                grouped_filter_plan, filter_error);
+            const auto filter_path =
+                "TOP_N/PROJECTION/AGGREGATE/FILTER/expression[" +
+                std::to_string(expression_index) + "]";
+            if (next == NATIVE_FILTER_ERROR) {
+                return UnsupportedExpression(*shape.residual_filter,
+                                             filter_error, filter_path);
+            }
+            if (!ConjoinNativeFilterRoot(grouped_filter_plan, next,
+                                         filter_root, filter_error)) {
+                return UnsupportedExpression(*shape.residual_filter,
+                                             filter_error, filter_path);
+            }
+        }
+    }
+    grouped_filter_plan.filter_root_index = filter_root;
+    const auto requires_dictionary_rowid =
+        !direct_varchar_group_sources.empty() ||
+        std::any_of(
+            grouped_filter_plan.string_filters.begin(),
+            grouped_filter_plan.string_filters.end(),
+            [](const NativeStringFilterSpec &filter) {
+                return StringFilterSupportsDictionaryLut(filter);
+            });
+
     NativePlan grouped_expression_plan;
     grouped_expression_plan.runtime_input_count =
         NativeScanColumnCount(get) +
-        (direct_varchar_group_sources.empty() ? 0 : 1);
+        (requires_dictionary_rowid ? 1 : 0);
     vector<NativeGroupedKeySpec> grouped_keys;
     grouped_keys.reserve(aggregate_op.groups.size());
     for (idx_t group_index = 0; group_index < aggregate_op.groups.size();
@@ -1661,78 +1749,6 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
             "TOP_N/PROJECTION/AGGREGATE");
     }
 
-    NativePlan grouped_filter_plan;
-    int32_t filter_root = -1;
-    for (auto &entry : get.table_filters.filters) {
-        auto scan_index = FindScanColumn(get, entry.first);
-        if (!scan_index.IsValid() || scan_index.GetIndex() >= NativeScanColumnCount(get)) {
-            result.decision = TqexSupportDecision(
-                false, TqexSupportCode::NATIVE_PLAN_UNAVAILABLE,
-                "pushed filter column cannot be mapped to the native scan output",
-                "TOP_N/PROJECTION/AGGREGATE/GET/table_filter");
-            return result;
-        }
-        string filter_error;
-        if (NativeScanColumnType(get, scan_index.GetIndex()).id() == LogicalTypeId::VARCHAR) {
-            if (!AppendNativeStringFilter(*entry.second, scan_index.GetIndex(), grouped_filter_plan,
-                                          filter_error)) {
-                result.decision = TqexSupportDecision(
-                    false, TqexSupportCode::NATIVE_OPERATOR_UNAVAILABLE, filter_error,
-                    "TOP_N/PROJECTION/AGGREGATE/GET/string_filter");
-                return result;
-            }
-            continue;
-        }
-        const auto next = AppendNativeFilter(
-            *entry.second, scan_index.GetIndex(),
-            NativeScanColumnType(get, scan_index.GetIndex()), grouped_filter_plan, filter_error);
-        if (next == NATIVE_FILTER_ERROR) {
-            result.decision = TqexSupportDecision(
-                false, TqexSupportCode::NATIVE_OPERATOR_UNAVAILABLE, filter_error,
-                "TOP_N/PROJECTION/AGGREGATE/GET/table_filter");
-            return result;
-        }
-        if (next == NATIVE_FILTER_IGNORED) {
-            continue;
-        }
-        if (grouped_filter_plan.filter_clauses.size() >
-            NATIVE_GROUPED_FILTER_MAX_CLAUSES) {
-            return UnsupportedExpression(
-                get,
-                "native grouped residual filter exceeds the 64-clause safety cap",
-                "TOP_N/PROJECTION/AGGREGATE/GET/table_filter");
-        }
-        if (!ConjoinNativeFilterRoot(grouped_filter_plan, next, filter_root,
-                                     filter_error)) {
-            return UnsupportedExpression(
-                get, filter_error,
-                "TOP_N/PROJECTION/AGGREGATE/GET/table_filter");
-        }
-    }
-    if (shape.residual_filter) {
-        for (idx_t expression_index = 0;
-             expression_index < shape.residual_filter->expressions.size();
-             expression_index++) {
-            string filter_error;
-            const auto next = AppendNativeResidualFilter(
-                *shape.residual_filter->expressions[expression_index], get,
-                grouped_filter_plan, filter_error);
-            const auto filter_path =
-                "TOP_N/PROJECTION/AGGREGATE/FILTER/expression[" +
-                std::to_string(expression_index) + "]";
-            if (next == NATIVE_FILTER_ERROR) {
-                return UnsupportedExpression(*shape.residual_filter,
-                                             filter_error, filter_path);
-            }
-            if (!ConjoinNativeFilterRoot(grouped_filter_plan, next,
-                                         filter_root, filter_error)) {
-                return UnsupportedExpression(*shape.residual_filter,
-                                             filter_error, filter_path);
-            }
-        }
-    }
-    grouped_filter_plan.filter_root_index = filter_root;
-
     auto scan = make_uniq<NativeScanSpec>();
     scan->function = get.function;
     scan->bind_data = get.bind_data->Copy();
@@ -1808,6 +1824,10 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
         std::move(grouped_filter_plan.filter_input_scalar_types);
     native_plan->filter_root_index = grouped_filter_plan.filter_root_index;
 
+    // Numeric derived aggregate producers are the only grouped expression
+    // family allowed to share tensor results. String transforms and their
+    // runtime slots stay on their existing dedicated path.
+    native_plan->expression_cse_enabled = true;
     native_plan->grouped_aggregates.reserve(aggregate_op.expressions.size());
     for (idx_t aggregate_index = 0; aggregate_index < aggregate_op.expressions.size();
          aggregate_index++) {
@@ -2020,7 +2040,8 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     result.plan = std::move(native_plan);
     result.decision = TqexSupportDecision(
         true, TqexSupportCode::SUPPORTED,
-        "complete grouped TOP_N aggregate scan lowered for native ATen execution",
+        "complete grouped TOP_N aggregate scan lowered for native ATen execution" +
+            NativeExpressionCseSummary(*result.plan),
         shape.residual_filter ? "TOP_N/PROJECTION/AGGREGATE/FILTER/GET"
                               : "TOP_N/PROJECTION/AGGREGATE/GET");
     return result;
@@ -3380,9 +3401,151 @@ idx_t FindOrAddExpressionInput(NativePlan &plan, idx_t scan_index, int32_t batch
     return plan.expression_input_indices.size() - 1;
 }
 
+void AppendExpressionKeyPart(string &key, const string &part) {
+    key += std::to_string(part.size());
+    key.push_back(':');
+    key += part;
+}
+
+bool IsNativeCseNumericType(const LogicalType &type) {
+    switch (type.id()) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::FLOAT:
+    case LogicalTypeId::DOUBLE:
+        return true;
+    case LogicalTypeId::DECIMAL:
+        return type.InternalType() == PhysicalType::INT64;
+    default:
+        return false;
+    }
+}
+
+bool TryBuildNativeExpressionKey(const Expression &expression, string &key) {
+    key.clear();
+    if (!IsNativeCseNumericType(expression.return_type)) {
+        return false;
+    }
+    switch (expression.GetExpressionClass()) {
+    case ExpressionClass::BOUND_COLUMN_REF: {
+        const auto &column = expression.Cast<BoundColumnRefExpression>();
+        AppendExpressionKeyPart(key, "column");
+        AppendExpressionKeyPart(key, std::to_string(column.depth));
+        AppendExpressionKeyPart(key, std::to_string(column.binding.table_index));
+        AppendExpressionKeyPart(key, std::to_string(column.binding.column_index));
+        AppendExpressionKeyPart(key, expression.return_type.ToString());
+        return true;
+    }
+    case ExpressionClass::BOUND_CONSTANT: {
+        const auto &constant = expression.Cast<BoundConstantExpression>().value;
+        AppendExpressionKeyPart(key, "constant");
+        AppendExpressionKeyPart(key, expression.return_type.ToString());
+        AppendExpressionKeyPart(key, constant.type().ToString());
+        AppendExpressionKeyPart(key, constant.ToString());
+        return true;
+    }
+    case ExpressionClass::BOUND_FUNCTION: {
+        const auto &function = expression.Cast<BoundFunctionExpression>();
+        AppendExpressionKeyPart(key, "function");
+        AppendExpressionKeyPart(key, StringUtil::Lower(function.function.name));
+        AppendExpressionKeyPart(key, expression.return_type.ToString());
+        AppendExpressionKeyPart(key, std::to_string(function.children.size()));
+        for (const auto &child : function.children) {
+            string child_key;
+            if (!TryBuildNativeExpressionKey(*child, child_key)) {
+                return false;
+            }
+            AppendExpressionKeyPart(key, child_key);
+        }
+        return true;
+    }
+    case ExpressionClass::BOUND_CAST: {
+        const auto &cast = expression.Cast<BoundCastExpression>();
+        string child_key;
+        if (!TryBuildNativeExpressionKey(*cast.child, child_key)) {
+            return false;
+        }
+        AppendExpressionKeyPart(key, "cast");
+        AppendExpressionKeyPart(key, cast.try_cast ? "try" : "plain");
+        AppendExpressionKeyPart(key, expression.return_type.ToString());
+        AppendExpressionKeyPart(key, child_key);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+string NativeExpressionCseSummary(const NativePlan &plan) {
+    idx_t reference_count = 0;
+    for (const auto &instruction : plan.expression_instructions) {
+        if (instruction.opcode == TQEX_EXPRESSION_OPCODE_REFERENCE) {
+            reference_count++;
+        }
+    }
+    return "; expression_cse_refs=" + std::to_string(reference_count);
+}
+
+bool AppendExpressionInstructionsUncached(const Expression &expression,
+                                          const LogicalGet &get,
+                                          NativePlan &plan, string &error,
+                                          const LogicalOperator *input_source);
+
 bool AppendExpressionInstructions(const Expression &expression, const LogicalGet &get,
                                   NativePlan &plan, string &error,
                                   const LogicalOperator *input_source) {
+    if (!plan.expression_cse_enabled) {
+        return AppendExpressionInstructionsUncached(expression, get, plan, error,
+                                                    input_source);
+    }
+
+    string key;
+    if (!TryBuildNativeExpressionKey(expression, key)) {
+        return AppendExpressionInstructionsUncached(expression, get, plan, error,
+                                                    input_source);
+    }
+    for (const auto &entry : plan.expression_cse_entries) {
+        if (entry.key != key) {
+            continue;
+        }
+        if (entry.instruction_index >
+            NumericCast<idx_t>(std::numeric_limits<int32_t>::max())) {
+            break;
+        }
+        tqex_expression_instruction reference {};
+        reference.opcode = TQEX_EXPRESSION_OPCODE_REFERENCE;
+        reference.result_type = entry.result_type;
+        reference.input_index = NumericCast<int32_t>(entry.instruction_index);
+        plan.expression_instructions.push_back(reference);
+        return true;
+    }
+
+    const auto instruction_count_before = plan.expression_instructions.size();
+    if (!AppendExpressionInstructionsUncached(expression, get, plan, error,
+                                              input_source)) {
+        return false;
+    }
+    if (plan.expression_instructions.size() == instruction_count_before) {
+        return true;
+    }
+    const auto instruction_index = plan.expression_instructions.size() - 1;
+    if (instruction_index <=
+        NumericCast<idx_t>(std::numeric_limits<int32_t>::max())) {
+        NativeExpressionCseEntry entry;
+        entry.key = std::move(key);
+        entry.instruction_index = instruction_index;
+        entry.result_type = plan.expression_instructions.back().result_type;
+        plan.expression_cse_entries.push_back(std::move(entry));
+    }
+    return true;
+}
+
+bool AppendExpressionInstructionsUncached(const Expression &expression,
+                                          const LogicalGet &get,
+                                          NativePlan &plan, string &error,
+                                          const LogicalOperator *input_source) {
     int32_t expression_type;
     int32_t batch_type;
     if (!TryMapExpressionScalarType(expression.return_type, expression_type, batch_type)) {
@@ -4087,7 +4250,9 @@ NativePlanCandidate LowerLinearAggregateScan(const LogicalOperator &root) {
     result.plan = std::move(native_plan);
     result.decision = TqexSupportDecision(
         true, TqexSupportCode::SUPPORTED,
-        "complete affine SUM rewrite lowered for one-pass native ATen execution",
+        "complete affine SUM rewrite lowered for one-pass native ATen execution; "
+        "shared_numeric_producer_outputs=" +
+            std::to_string(result.plan->linear_aggregate_specs.size()),
         "PROJECTION/PROJECTION/AGGREGATE/GET");
     return result;
 }
@@ -13290,6 +13455,7 @@ NativePlanCandidate LowerGroupedFullOrderScan(const LogicalOperator &root) {
     AddPrimaryScanVarcharDictionaryRequestsForStringFilters(
         *native_plan, get);
 
+    native_plan->expression_cse_enabled = true;
     native_plan->grouped_aggregates.reserve(aggregate_op.expressions.size());
     for (idx_t aggregate_index = 0;
          aggregate_index < aggregate_op.expressions.size();
@@ -13361,7 +13527,8 @@ NativePlanCandidate LowerGroupedFullOrderScan(const LogicalOperator &root) {
     result.plan = std::move(native_plan);
     result.decision = TqexSupportDecision(
         true, TqexSupportCode::SUPPORTED,
-        "complete full ordered grouped scan lowered for native ATen execution",
+        "complete full ordered grouped scan lowered for native ATen execution" +
+            NativeExpressionCseSummary(*result.plan),
         shape.input_projection
             ? "ORDER_BY/PROJECTION/AGGREGATE/PROJECTION/GET"
             : "ORDER_BY/PROJECTION/AGGREGATE/GET");
@@ -15047,6 +15214,10 @@ NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
     native_plan->scan = std::move(scan);
     native_plan->aggregate_output_indices = std::move(output_indices);
     native_plan->runtime_input_count = native_plan->scan->output_types.size();
+    // Share only numeric projection/aggregate producers. VARCHAR and
+    // dedicated string-transform paths never enter this expression cache,
+    // so their runtime slot numbering remains unchanged.
+    native_plan->expression_cse_enabled = true;
     for (auto &entry : get.table_filters.filters) {
         auto scan_index = FindScanColumn(get, entry.first);
         if (!scan_index.IsValid() ||
@@ -15277,7 +15448,8 @@ NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
     native_plan->supports_hybrid = true;
     result.plan = std::move(native_plan);
     result.decision = TqexSupportDecision(true, TqexSupportCode::SUPPORTED,
-                                          "complete ungrouped aggregate scan lowered for native ATen execution",
+                                          "complete ungrouped aggregate scan lowered for native ATen execution" +
+                                              NativeExpressionCseSummary(*result.plan),
                                           "PROJECTION/AGGREGATE/GET");
     return result;
 }
@@ -23318,7 +23490,8 @@ NativeAggregateBackendRequirements BackendRequirementsForPlan(const NativePlan &
     const bool composite_group_key =
         plan.requires_group_key_encoding && plan.grouped_keys.size() > 1;
     requirements.group_key =
-        plan.requires_group_key_encoding && !composite_group_key;
+        plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+        !composite_group_key;
     requirements.string_group_key =
         requirements.group_key &&
         plan.grouped_group_key_type.id() == LogicalTypeId::VARCHAR;

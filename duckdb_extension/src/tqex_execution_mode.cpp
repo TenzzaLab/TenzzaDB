@@ -217,7 +217,7 @@ void RegisterTqexExecutionOptions(DatabaseInstance &database) {
     config.AddExtensionOption(
         "tqex_string_dictionary_cache",
         "Resident exact-binary VARCHAR dictionary cache policy: off, auto, or required",
-        LogicalType::VARCHAR, Value("off"),
+        LogicalType::VARCHAR, Value("auto"),
         ValidateStringDictionaryCachePolicy);
     config.AddExtensionOption(
         "tqex_resident_column_cache",

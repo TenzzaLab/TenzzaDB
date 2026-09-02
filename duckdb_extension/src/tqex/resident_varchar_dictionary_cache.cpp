@@ -160,7 +160,7 @@ ResidentVarcharDictionaryPolicy GetResidentVarcharDictionaryPolicy(
     Value value;
     if (!context.TryGetCurrentSetting("tqex_string_dictionary_cache", value) ||
         value.IsNull()) {
-        return ResidentVarcharDictionaryPolicy::OFF;
+        return ResidentVarcharDictionaryPolicy::AUTO;
     }
     return ParseResidentVarcharDictionaryPolicy(value.ToString());
 }

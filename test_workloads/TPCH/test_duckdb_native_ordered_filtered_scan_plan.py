@@ -658,7 +658,7 @@ class DuckdbNativeOrderedFilteredSourceContractTests(unittest.TestCase):
 
         self.assertIn("resident_byte_size += column.ResidentByteSize()", q6_accounting)
         self.assertIn("state.AdoptResidentBatch", q6_accounting)
-        self.assertIn("ResidentCacheClass::Q6_SCAN", source)
+        self.assertIn("ResidentCacheClass::COLUMN_PAGE", source)
 
     def test_dictionary_and_legacy_resident_caches_share_one_ledger(self):
         source = (
@@ -678,7 +678,7 @@ class DuckdbNativeOrderedFilteredSourceContractTests(unittest.TestCase):
         self.assertIn(
             "ThrowResidentVarcharDictionaryAdmissionUnavailable", source
         )
-        self.assertIn("ResidentCacheClass::Q6_SCAN", source)
+        self.assertIn("ResidentCacheClass::COLUMN_PAGE", source)
         self.assertIn("ResidentCacheClass::STAGE_SCAN", source)
         self.assertIn("ResidentCacheClass::JOINED_RESULT", source)
         self.assertGreaterEqual(source.count("reservation.Commit()"), 3)

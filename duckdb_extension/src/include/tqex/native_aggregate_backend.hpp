@@ -29,8 +29,10 @@ class NativeAggregateBackend;
 class NativeExpressionProgram;
 class NativeFusedExpressionProgram;
 class NativeGroupedAggregateProgram;
+class NativeGroupedDistinctOnceResult;
 class NativeGroupedStringMinProgram;
 class NativeGroupKeyProgram;
+class NativeGroupKeyUniqueCountProgram;
 class NativeCompositeGroupKeyProgram;
 class NativeRepresentativePayloadProgram;
 class NativeDecimalAffineProductSumProgram;
@@ -100,6 +102,18 @@ struct NativeDenseStringKeys {
     int64_t null_group_id = -1;
 };
 
+struct NativeGroupKeyUniqueCountView {
+    vector<int64_t> keys;
+    vector<int64_t> counts;
+    vector<uint8_t> key_validity;
+};
+
+struct NativeGroupedDistinctOnceView {
+    vector<int64_t> group_keys;
+    vector<uint8_t> group_key_validity;
+    vector<int64_t> distinct_counts;
+};
+
 struct NativeDenseCompositeComponent {
     int32_t scalar_type = 0;
     // Selected exports preserve the caller's dense-id order here.
@@ -150,6 +164,11 @@ struct NativeStringDictionarySelectedValues {
     vector<int64_t> offsets {0};
     vector<uint8_t> bytes;
     vector<uint8_t> validity;
+};
+
+struct NativeStringTransformEvaluationResult {
+    int32_t output_slot = -1;
+    bool used_dictionary_lut = false;
 };
 
 // One instance is shared by every VARCHAR payload materialized for a selected
@@ -243,6 +262,23 @@ private:
     int64_t allocated_group_capacity;
 };
 
+class NativeGroupedDistinctOnceResult {
+public:
+    ~NativeGroupedDistinctOnceResult();
+    NativeGroupedDistinctOnceResult(const NativeGroupedDistinctOnceResult &) = delete;
+    NativeGroupedDistinctOnceResult &operator=(
+        const NativeGroupedDistinctOnceResult &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeGroupedDistinctOnceResult(
+        void (*destroy_p)(tqex_grouped_distinct_once_result *),
+        tqex_grouped_distinct_once_result *result_p);
+
+    void (*destroy)(tqex_grouped_distinct_once_result *);
+    tqex_grouped_distinct_once_result *result;
+};
+
 class NativeGroupedStringMinProgram {
 public:
     ~NativeGroupedStringMinProgram();
@@ -274,6 +310,24 @@ private:
 
     void (*destroy)(tqex_group_key_state *);
     tqex_group_key_state *state;
+};
+
+class NativeGroupKeyUniqueCountProgram {
+public:
+    ~NativeGroupKeyUniqueCountProgram();
+    NativeGroupKeyUniqueCountProgram(
+        const NativeGroupKeyUniqueCountProgram &) = delete;
+    NativeGroupKeyUniqueCountProgram &operator=(
+        const NativeGroupKeyUniqueCountProgram &) = delete;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeGroupKeyUniqueCountProgram(
+        void (*destroy_p)(tqex_group_key_unique_count_result *),
+        tqex_group_key_unique_count_result *result_p);
+
+    void (*destroy)(tqex_group_key_unique_count_result *);
+    tqex_group_key_unique_count_result *result;
 };
 
 class NativeCompositeGroupKeyProgram {
@@ -505,11 +559,39 @@ public:
     tqex_aggregate_state *Create(const vector<tqex_aggregate_spec> &specs) const;
     void Update(tqex_aggregate_state *state, int32_t input_index, const void *data,
                 idx_t count, const uint8_t *validity) const;
+    void UpdateManyFromBatch(
+        tqex_aggregate_state *state, const tqex_batch_state *batch,
+        const vector<tqex_aggregate_batch_input> &bindings) const;
     tqex_batch_state *CreateBatch(idx_t row_count) const;
     int32_t AddBatchColumn(tqex_batch_state *batch, const void *data, int32_t scalar_type,
                            const uint8_t *validity) const;
     int32_t AppendBatchScalar(tqex_batch_state *batch,
                               const tqex_batch_scalar_value &value) const;
+    shared_ptr<NativeGroupedDistinctOnceResult> CreateGroupedDistinctOnce(
+        const tqex_batch_state *batch, int32_t group_key_slot,
+        int32_t distinct_value_slot, int64_t max_input_rows) const;
+    int64_t GroupCount(const NativeGroupedDistinctOnceResult &result) const;
+    NativeGroupedDistinctOnceView ExportCountOrdered(
+        const NativeGroupedDistinctOnceResult &result, bool descending,
+        bool nulls_first, int64_t limit, int64_t offset) const;
+    shared_ptr<NativeGroupKeyUniqueCountProgram> CreateGroupKeyUniqueCount(
+        const tqex_batch_state *batch, int32_t key_slot) const;
+    shared_ptr<NativeGroupKeyUniqueCountProgram>
+    CreateGroupKeyUniqueCountProvenZeroBasedDomain(
+        const tqex_batch_state *batch, int32_t key_slot,
+        int64_t maximum_value) const;
+    int64_t GroupKeyUniqueCountValidGroupCount(
+        const NativeGroupKeyUniqueCountProgram &program) const;
+    bool GroupKeyUniqueCountHasNull(
+        const NativeGroupKeyUniqueCountProgram &program) const;
+    int64_t GroupKeyUniqueCountNullCount(
+        const NativeGroupKeyUniqueCountProgram &program) const;
+    NativeGroupKeyUniqueCountView ExportGroupKeyUniqueCount(
+        const NativeGroupKeyUniqueCountProgram &program, int64_t start_index,
+        int64_t output_capacity) const;
+    NativeGroupKeyUniqueCountView ExportOrderedGroupKeyUniqueCount(
+        const NativeGroupKeyUniqueCountProgram &program, bool descending,
+        bool nulls_first) const;
     shared_ptr<NativeGroupKeyProgram> CreateGroupKey(int32_t scalar_type) const;
     shared_ptr<NativeGroupKeyProgram> CreateGroupKeyBounded(
         int32_t scalar_type, int64_t max_groups, int64_t max_string_bytes,
@@ -715,6 +797,10 @@ public:
     vector<int64_t> SortRowIndicesBatch(const tqex_batch_state *batch,
                                        const vector<tqex_sort_batch_key_spec> &keys,
                                        int64_t limit, int64_t offset) const;
+    vector<int64_t> BoundedSortRowIndicesBatch(
+        const tqex_batch_state *batch,
+        const vector<tqex_sort_batch_key_spec> &keys,
+        int64_t limit, int64_t offset) const;
     shared_ptr<NativeRowTopNProgram> CreateRowTopN(
         const vector<tqex_sort_batch_key_spec> &keys,
         const vector<tqex_row_topn_column_spec> &payloads,
@@ -769,6 +855,11 @@ public:
     int32_t EvaluateStringTransformBatch(
         const NativeStringTransformProgram &program, tqex_batch_state *batch,
         int32_t input_slot) const;
+    NativeStringTransformEvaluationResult EvaluateStringTransformDictionaryBatch(
+        const NativeStringTransformProgram &program,
+        const NativeStringDictionaryProgram &dictionary,
+        tqex_batch_state *batch, int32_t input_slot,
+        int64_t max_transform_lut_cache_bytes) const;
     shared_ptr<NativeStringCaseProgram> CreateStringCase() const;
     int32_t EvaluateStringCaseBatch(
         const NativeStringCaseProgram &program, tqex_batch_state *batch,
@@ -872,6 +963,7 @@ public:
     void Destroy(tqex_aggregate_state *state) const;
 
     int32_t DeviceIndex() const;
+    uintptr_t ModuleIdentity() const;
     const string &Path() const;
 
 private:
@@ -883,6 +975,9 @@ private:
                                        const uint8_t *, char *, size_t);
     using UpdateBatchFunction = int32_t (*)(tqex_aggregate_state *, int32_t,
                                             const tqex_batch_state *, int32_t, char *, size_t);
+    using UpdateManyBatchFunction = int32_t (*)(
+        tqex_aggregate_state *, const tqex_batch_state *,
+        const tqex_aggregate_batch_input *, int64_t, char *, size_t);
     using FinalizeFunction = int32_t (*)(tqex_aggregate_state *, tqex_aggregate_result *, int64_t,
                                          char *, size_t);
     using DestroyFunction = void (*)(tqex_aggregate_state *);
@@ -930,6 +1025,17 @@ private:
     using GroupedFinalizeSelectedFunction = int32_t (*)(
         tqex_grouped_aggregate_state *, const int64_t *, int64_t,
         tqex_grouped_aggregate_result *, int64_t, char *, size_t);
+    using GroupedDistinctOnceCreateBatchFunction = int32_t (*)(
+        const tqex_batch_state *, int32_t, int32_t, int64_t,
+        tqex_grouped_distinct_once_result **, char *, size_t);
+    using GroupedDistinctOnceGroupCountFunction = int64_t (*)(
+        const tqex_grouped_distinct_once_result *);
+    using GroupedDistinctOnceExportCountOrderedFunction = int32_t (*)(
+        const tqex_grouped_distinct_once_result *,
+        const tqex_grouped_distinct_once_order_spec *, int64_t *, uint8_t *,
+        int64_t *, int64_t, int64_t *, char *, size_t);
+    using GroupedDistinctOnceDestroyFunction = void (*)(
+        tqex_grouped_distinct_once_result *);
     using GroupedDestroyFunction = void (*)(tqex_grouped_aggregate_state *);
     using GroupedStringMinVersionFunction = uint32_t (*)(void);
     using GroupedStringMinAvailableFunction = int32_t (*)(int32_t, char *, size_t);
@@ -947,6 +1053,27 @@ private:
     using GroupedStringMinDestroyFunction = void (*)(tqex_grouped_string_min_state *);
     using GroupKeyVersionFunction = uint32_t (*)(void);
     using GroupKeyAvailableFunction = int32_t (*)(int32_t, char *, size_t);
+    using GroupKeyUniqueCountCreateBatchFunction = int32_t (*)(
+        const tqex_batch_state *, int32_t,
+        tqex_group_key_unique_count_result **, char *, size_t);
+    using GroupKeyUniqueCountCreateProvenZeroBasedDomainFunction = int32_t (*)(
+        const tqex_batch_state *, int32_t, int64_t,
+        tqex_group_key_unique_count_result **, char *, size_t);
+    using GroupKeyUniqueCountValidGroupCountFunction = int64_t (*)(
+        const tqex_group_key_unique_count_result *);
+    using GroupKeyUniqueCountHasNullFunction = int32_t (*)(
+        const tqex_group_key_unique_count_result *);
+    using GroupKeyUniqueCountNullCountFunction = int64_t (*)(
+        const tqex_group_key_unique_count_result *);
+    using GroupKeyUniqueCountExportFunction = int32_t (*)(
+        const tqex_group_key_unique_count_result *, int64_t, int64_t *,
+        int64_t *, int64_t, int64_t *, char *, size_t);
+    using GroupKeyUniqueCountExportOrderedFunction = int32_t (*)(
+        const tqex_group_key_unique_count_result *,
+        const tqex_group_key_unique_count_order_spec *, int64_t *, uint8_t *,
+        int64_t *, int64_t, int64_t *, char *, size_t);
+    using GroupKeyUniqueCountDestroyFunction = void (*)(
+        tqex_group_key_unique_count_result *);
     using GroupKeyCreateFunction = int32_t (*)(int32_t, int32_t, tqex_group_key_state **,
                                                 char *, size_t);
     using GroupKeyCreateBoundedFunction = int32_t (*)(
@@ -1169,6 +1296,10 @@ private:
     using StringTransformEvaluateBatchFunction = int32_t (*)(
         const tqex_string_transform_state *, tqex_batch_state *, int32_t,
         int32_t *, char *, size_t);
+    using StringTransformEvaluateDictionaryBatchFunction = int32_t (*)(
+        const tqex_string_transform_state *, tqex_string_dictionary_state *,
+        tqex_batch_state *, int32_t, int64_t, int32_t *, int32_t *, char *,
+        size_t);
     using StringTransformDestroyFunction = void (*)(tqex_string_transform_state *);
     using StringCaseVersionFunction = uint32_t (*)(void);
     using StringCaseAvailableFunction = int32_t (*)(int32_t, char *, size_t);
@@ -1226,9 +1357,14 @@ private:
                                                     const tqex_sort_batch_key_spec *, int64_t,
                                                     int64_t, int64_t, int64_t *, int64_t, int64_t *,
                                                     char *, size_t);
+    using BoundedSortRowIndicesBatchFunction = int32_t (*)(
+        const tqex_batch_state *, const tqex_sort_batch_key_spec *, int64_t,
+        int64_t, int64_t, int64_t *, int64_t, int64_t *, char *, size_t);
 
     NativeAggregateBackend(void *handle_p, CreateFunction create_p, UpdateFunction update_p,
-                           UpdateBatchFunction update_batch_p, FinalizeFunction finalize_p,
+                           UpdateBatchFunction update_batch_p,
+                           UpdateManyBatchFunction update_many_batch_p,
+                           FinalizeFunction finalize_p,
                            DestroyFunction destroy_p, BatchCreateFunction batch_create_p,
                            BatchAddColumnFunction batch_add_column_p,
                            BatchAppendScalarFunction batch_append_scalar_p,
@@ -1298,6 +1434,14 @@ private:
                            GroupedSelectOrderedTopNFunction
                                grouped_select_ordered_topn_p,
                            GroupedFinalizeSelectedFunction grouped_finalize_selected_p,
+                           GroupedDistinctOnceCreateBatchFunction
+                               grouped_distinct_once_create_batch_p,
+                           GroupedDistinctOnceGroupCountFunction
+                               grouped_distinct_once_group_count_p,
+                           GroupedDistinctOnceExportCountOrderedFunction
+                               grouped_distinct_once_export_count_ordered_p,
+                           GroupedDistinctOnceDestroyFunction
+                               grouped_distinct_once_destroy_p,
                            GroupedDestroyFunction grouped_destroy_p,
                            GroupedStringMinCreateFunction grouped_string_min_create_p,
                            GroupedStringMinReserveFunction grouped_string_min_reserve_p,
@@ -1307,6 +1451,22 @@ private:
                            GroupedStringMinDestroyFunction grouped_string_min_destroy_p,
                            GroupKeyVersionFunction group_key_version_p,
                            GroupKeyAvailableFunction group_key_available_p,
+                           GroupKeyUniqueCountCreateBatchFunction
+                               group_key_unique_count_create_batch_p,
+                           GroupKeyUniqueCountCreateProvenZeroBasedDomainFunction
+                               group_key_unique_count_create_batch_proven_zero_based_domain_p,
+                           GroupKeyUniqueCountValidGroupCountFunction
+                               group_key_unique_count_valid_group_count_p,
+                           GroupKeyUniqueCountHasNullFunction
+                               group_key_unique_count_has_null_p,
+                           GroupKeyUniqueCountNullCountFunction
+                               group_key_unique_count_null_count_p,
+                           GroupKeyUniqueCountExportFunction
+                               group_key_unique_count_export_p,
+                           GroupKeyUniqueCountExportOrderedFunction
+                               group_key_unique_count_export_ordered_p,
+                           GroupKeyUniqueCountDestroyFunction
+                               group_key_unique_count_destroy_p,
                            GroupKeyCreateFunction group_key_create_p,
                            GroupKeyCreateBoundedFunction group_key_create_bounded_p,
                            GroupKeyEncodeBatchFunction group_key_encode_batch_p,
@@ -1402,6 +1562,8 @@ private:
                            StringTransformCreateFunction string_transform_create_p,
                            StringTransformEvaluateBatchFunction
                                string_transform_evaluate_batch_p,
+                           StringTransformEvaluateDictionaryBatchFunction
+                               string_transform_evaluate_dictionary_batch_p,
                            StringTransformDestroyFunction string_transform_destroy_p,
                            StringCaseCreateFunction string_case_create_p,
                            StringCaseEvaluateBatchFunction
@@ -1439,12 +1601,15 @@ private:
                            HashJoinStateDestroyFunction hash_join_state_destroy_p,
                            SortRowIndicesFunction sort_row_indices_p,
                            SortRowIndicesBatchFunction sort_row_indices_batch_p,
+                           BoundedSortRowIndicesBatchFunction
+                               bounded_sort_row_indices_batch_p,
                            int32_t device_index_p, string path_p);
 
     void *handle;
     CreateFunction create;
     UpdateFunction update;
     UpdateBatchFunction update_batch;
+    UpdateManyBatchFunction update_many_batch;
     FinalizeFunction finalize;
     DestroyFunction destroy;
     BatchCreateFunction batch_create;
@@ -1499,6 +1664,11 @@ private:
         grouped_estimate_ordered_topn_workspace;
     GroupedSelectOrderedTopNFunction grouped_select_ordered_topn;
     GroupedFinalizeSelectedFunction grouped_finalize_selected;
+    GroupedDistinctOnceCreateBatchFunction grouped_distinct_once_create_batch;
+    GroupedDistinctOnceGroupCountFunction grouped_distinct_once_group_count;
+    GroupedDistinctOnceExportCountOrderedFunction
+        grouped_distinct_once_export_count_ordered;
+    GroupedDistinctOnceDestroyFunction grouped_distinct_once_destroy;
     GroupedDestroyFunction grouped_destroy;
     GroupedStringMinCreateFunction grouped_string_min_create;
     GroupedStringMinReserveFunction grouped_string_min_reserve;
@@ -1507,6 +1677,17 @@ private:
     GroupedStringMinDestroyFunction grouped_string_min_destroy;
     GroupKeyVersionFunction group_key_version;
     GroupKeyAvailableFunction group_key_available;
+    GroupKeyUniqueCountCreateBatchFunction group_key_unique_count_create_batch;
+    GroupKeyUniqueCountCreateProvenZeroBasedDomainFunction
+        group_key_unique_count_create_batch_proven_zero_based_domain;
+    GroupKeyUniqueCountValidGroupCountFunction
+        group_key_unique_count_valid_group_count;
+    GroupKeyUniqueCountHasNullFunction group_key_unique_count_has_null;
+    GroupKeyUniqueCountNullCountFunction group_key_unique_count_null_count;
+    GroupKeyUniqueCountExportFunction group_key_unique_count_export;
+    GroupKeyUniqueCountExportOrderedFunction
+        group_key_unique_count_export_ordered;
+    GroupKeyUniqueCountDestroyFunction group_key_unique_count_destroy;
     GroupKeyCreateFunction group_key_create;
     GroupKeyCreateBoundedFunction group_key_create_bounded;
     GroupKeyEncodeBatchFunction group_key_encode_batch;
@@ -1591,6 +1772,8 @@ private:
     StringDestroyFunction string_destroy;
     StringTransformCreateFunction string_transform_create;
     StringTransformEvaluateBatchFunction string_transform_evaluate_batch;
+    StringTransformEvaluateDictionaryBatchFunction
+        string_transform_evaluate_dictionary_batch;
     StringTransformDestroyFunction string_transform_destroy;
     StringCaseCreateFunction string_case_create;
     StringCaseEvaluateBatchFunction string_case_evaluate_batch;
@@ -1621,6 +1804,7 @@ private:
     HashJoinStateDestroyFunction hash_join_state_destroy;
     SortRowIndicesFunction sort_row_indices;
     SortRowIndicesBatchFunction sort_row_indices_batch;
+    BoundedSortRowIndicesBatchFunction bounded_sort_row_indices_batch;
     int32_t device_index;
     string path;
 };

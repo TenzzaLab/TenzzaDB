@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <stdexcept>
 
@@ -26,6 +27,54 @@ constexpr int64_t COMPOSITE_STRING_INITIAL_BYTES = 64 * 1024;
 constexpr int64_t COMPOSITE_STRING_MAX_BYTES = 64 * 1024 * 1024;
 constexpr int64_t GROUPED_STRING_MIN_SELECTED_EXPORT_LIMIT = 4096;
 constexpr int64_t GROUPED_STRING_MIN_SELECTED_MAX_BYTES = 64 * 1024 * 1024;
+
+uint64_t BackendRequirementsMask(
+    const NativeAggregateBackendRequirements &requirements) {
+    uint64_t mask = 0;
+    uint64_t bit = 1;
+    auto add = [&](bool enabled) {
+        if (enabled) {
+            mask |= bit;
+        }
+        bit <<= 1U;
+    };
+    add(requirements.standard_aggregate);
+    add(requirements.grouped_aggregate);
+    add(requirements.grouped_ordered_topn);
+    add(requirements.grouped_string_min);
+    add(requirements.group_key);
+    add(requirements.string_group_key);
+    add(requirements.composite_group_key);
+    add(requirements.bounded_composite_group_key);
+    add(requirements.representative_payload);
+    add(requirements.linear_aggregate);
+    add(requirements.decimal_product_sum);
+    add(requirements.decimal_affine_product_sum);
+    add(requirements.filter);
+    add(requirements.expression);
+    add(requirements.string_filter);
+    add(requirements.string_append_bool);
+    add(requirements.string_distinct);
+    add(requirements.string_dictionary);
+    add(requirements.string_case);
+    add(requirements.string_transform);
+    add(requirements.hash_join_batch_project);
+    add(requirements.persistent_hash_join);
+    add(requirements.persistent_hash_join_build_output);
+    add(requirements.sort);
+    add(requirements.batch_selection_export);
+    return mask;
+}
+
+struct CachedNativeBackend {
+    int32_t device_index = -1;
+    uint64_t requirements_mask = 0;
+    string path;
+    weak_ptr<NativeAggregateBackend> backend;
+};
+
+std::mutex native_backend_cache_lock;
+vector<CachedNativeBackend> native_backend_cache;
 
 string ModuleDirectory() {
 #ifdef _WIN32
@@ -224,6 +273,18 @@ NativeGroupedAggregateProgram::~NativeGroupedAggregateProgram() {
     }
 }
 
+NativeGroupedDistinctOnceResult::NativeGroupedDistinctOnceResult(
+    void (*destroy_p)(tqex_grouped_distinct_once_result *),
+    tqex_grouped_distinct_once_result *result_p)
+    : destroy(destroy_p), result(result_p) {
+}
+
+NativeGroupedDistinctOnceResult::~NativeGroupedDistinctOnceResult() {
+    if (destroy && result) {
+        destroy(result);
+    }
+}
+
 NativeGroupedStringMinProgram::NativeGroupedStringMinProgram(
     void (*destroy_p)(tqex_grouped_string_min_state *),
     tqex_grouped_string_min_state *state_p, int64_t max_group_count_p)
@@ -244,6 +305,18 @@ NativeGroupKeyProgram::NativeGroupKeyProgram(void (*destroy_p)(tqex_group_key_st
 NativeGroupKeyProgram::~NativeGroupKeyProgram() {
     if (destroy && state) {
         destroy(state);
+    }
+}
+
+NativeGroupKeyUniqueCountProgram::NativeGroupKeyUniqueCountProgram(
+    void (*destroy_p)(tqex_group_key_unique_count_result *),
+    tqex_group_key_unique_count_result *result_p)
+    : destroy(destroy_p), result(result_p) {
+}
+
+NativeGroupKeyUniqueCountProgram::~NativeGroupKeyUniqueCountProgram() {
+    if (destroy && result) {
+        destroy(result);
     }
 }
 
@@ -426,6 +499,7 @@ bool NativePersistentHashJoinProgram::IncludeRowIds() const {
 NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction create_p,
                                                UpdateFunction update_p,
                                                UpdateBatchFunction update_batch_p,
+                                               UpdateManyBatchFunction update_many_batch_p,
                                                FinalizeFunction finalize_p,
                                                DestroyFunction destroy_p,
                                                BatchCreateFunction batch_create_p,
@@ -501,6 +575,14 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                    grouped_select_ordered_topn_p,
                                                GroupedFinalizeSelectedFunction
                                                    grouped_finalize_selected_p,
+                                               GroupedDistinctOnceCreateBatchFunction
+                                                   grouped_distinct_once_create_batch_p,
+                                               GroupedDistinctOnceGroupCountFunction
+                                                   grouped_distinct_once_group_count_p,
+                                               GroupedDistinctOnceExportCountOrderedFunction
+                                                   grouped_distinct_once_export_count_ordered_p,
+                                               GroupedDistinctOnceDestroyFunction
+                                                   grouped_distinct_once_destroy_p,
                                                GroupedDestroyFunction grouped_destroy_p,
                                                GroupedStringMinCreateFunction
                                                    grouped_string_min_create_p,
@@ -514,6 +596,22 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                    grouped_string_min_destroy_p,
                                                GroupKeyVersionFunction group_key_version_p,
                                                GroupKeyAvailableFunction group_key_available_p,
+                                               GroupKeyUniqueCountCreateBatchFunction
+                                                   group_key_unique_count_create_batch_p,
+                                               GroupKeyUniqueCountCreateProvenZeroBasedDomainFunction
+                                                   group_key_unique_count_create_batch_proven_zero_based_domain_p,
+                                               GroupKeyUniqueCountValidGroupCountFunction
+                                                   group_key_unique_count_valid_group_count_p,
+                                               GroupKeyUniqueCountHasNullFunction
+                                                   group_key_unique_count_has_null_p,
+                                               GroupKeyUniqueCountNullCountFunction
+                                                   group_key_unique_count_null_count_p,
+                                               GroupKeyUniqueCountExportFunction
+                                                   group_key_unique_count_export_p,
+                                               GroupKeyUniqueCountExportOrderedFunction
+                                                   group_key_unique_count_export_ordered_p,
+                                               GroupKeyUniqueCountDestroyFunction
+                                                   group_key_unique_count_destroy_p,
                                                GroupKeyCreateFunction group_key_create_p,
                                                GroupKeyCreateBoundedFunction
                                                    group_key_create_bounded_p,
@@ -628,6 +726,8 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                    string_transform_create_p,
                                                StringTransformEvaluateBatchFunction
                                                    string_transform_evaluate_batch_p,
+                                               StringTransformEvaluateDictionaryBatchFunction
+                                                   string_transform_evaluate_dictionary_batch_p,
                                                StringTransformDestroyFunction
                                                    string_transform_destroy_p,
                                                StringCaseCreateFunction string_case_create_p,
@@ -670,8 +770,11 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                    hash_join_state_destroy_p,
                                                SortRowIndicesFunction sort_row_indices_p,
                                                SortRowIndicesBatchFunction sort_row_indices_batch_p,
+                                               BoundedSortRowIndicesBatchFunction
+                                                   bounded_sort_row_indices_batch_p,
                                                int32_t device_index_p, string path_p)
     : handle(handle_p), create(create_p), update(update_p), update_batch(update_batch_p),
+      update_many_batch(update_many_batch_p),
       finalize(finalize_p), destroy(destroy_p), batch_create(batch_create_p),
       batch_add_column(batch_add_column_p), batch_append_scalar(batch_append_scalar_p),
       batch_add_string_column(batch_add_string_column_p),
@@ -722,6 +825,11 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
           grouped_estimate_ordered_topn_workspace_p),
       grouped_select_ordered_topn(grouped_select_ordered_topn_p),
       grouped_finalize_selected(grouped_finalize_selected_p),
+      grouped_distinct_once_create_batch(grouped_distinct_once_create_batch_p),
+      grouped_distinct_once_group_count(grouped_distinct_once_group_count_p),
+      grouped_distinct_once_export_count_ordered(
+          grouped_distinct_once_export_count_ordered_p),
+      grouped_distinct_once_destroy(grouped_distinct_once_destroy_p),
       grouped_destroy(grouped_destroy_p),
       grouped_string_min_create(grouped_string_min_create_p),
       grouped_string_min_reserve(grouped_string_min_reserve_p),
@@ -729,6 +837,17 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       grouped_string_min_finalize_selected(grouped_string_min_finalize_selected_p),
       grouped_string_min_destroy(grouped_string_min_destroy_p),
       group_key_version(group_key_version_p), group_key_available(group_key_available_p),
+      group_key_unique_count_create_batch(group_key_unique_count_create_batch_p),
+      group_key_unique_count_create_batch_proven_zero_based_domain(
+          group_key_unique_count_create_batch_proven_zero_based_domain_p),
+      group_key_unique_count_valid_group_count(
+          group_key_unique_count_valid_group_count_p),
+      group_key_unique_count_has_null(group_key_unique_count_has_null_p),
+      group_key_unique_count_null_count(group_key_unique_count_null_count_p),
+      group_key_unique_count_export(group_key_unique_count_export_p),
+      group_key_unique_count_export_ordered(
+          group_key_unique_count_export_ordered_p),
+      group_key_unique_count_destroy(group_key_unique_count_destroy_p),
       group_key_create(group_key_create_p),
       group_key_create_bounded(group_key_create_bounded_p),
       group_key_encode_batch(group_key_encode_batch_p),
@@ -811,6 +930,8 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       string_append_bool(string_append_bool_p), string_destroy(string_destroy_p),
       string_transform_create(string_transform_create_p),
       string_transform_evaluate_batch(string_transform_evaluate_batch_p),
+      string_transform_evaluate_dictionary_batch(
+          string_transform_evaluate_dictionary_batch_p),
       string_transform_destroy(string_transform_destroy_p),
       string_case_create(string_case_create_p),
       string_case_evaluate_batch(string_case_evaluate_batch_p),
@@ -842,6 +963,7 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       hash_join_state_destroy(hash_join_state_destroy_p),
       sort_row_indices(sort_row_indices_p),
       sort_row_indices_batch(sort_row_indices_batch_p),
+      bounded_sort_row_indices_batch(bounded_sort_row_indices_batch_p),
       device_index(device_index_p), path(std::move(path_p)) {
 }
 
@@ -888,7 +1010,28 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
     effective_requirements.decimal_affine_product_sum =
         effective_requirements.decimal_affine_product_sum ||
         effective_requirements.decimal_product_sum;
-    for (auto &candidate : BackendCandidates()) {
+    const auto candidates = BackendCandidates();
+    const auto requirements_mask =
+        BackendRequirementsMask(effective_requirements);
+    {
+        std::lock_guard<std::mutex> guard(native_backend_cache_lock);
+        for (auto entry = native_backend_cache.begin();
+             entry != native_backend_cache.end();) {
+            if (entry->device_index == device_index &&
+                entry->requirements_mask == requirements_mask &&
+                std::find(candidates.begin(), candidates.end(), entry->path) !=
+                    candidates.end()) {
+                auto cached = entry->backend.lock();
+                if (cached) {
+                    return cached;
+                }
+                entry = native_backend_cache.erase(entry);
+                continue;
+            }
+            ++entry;
+        }
+    }
+    for (const auto &candidate : candidates) {
         auto handle = dlopen(candidate.c_str(), RTLD_NOW | RTLD_LOCAL);
         if (!handle) {
             error = "unable to load " + candidate + ": " + GetDLError();
@@ -905,6 +1048,9 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             handle, requirements.standard_aggregate, "tqex_aggregate_state_update");
         auto update_batch = LoadOptionalSymbol<UpdateBatchFunction>(
             handle, requirements.standard_aggregate, "tqex_aggregate_state_update_batch");
+        auto update_many_batch = LoadOptionalSymbol<UpdateManyBatchFunction>(
+            handle, requirements.standard_aggregate,
+            "tqex_aggregate_state_update_many_batch");
         auto finalize = LoadOptionalSymbol<FinalizeFunction>(
             handle, requirements.standard_aggregate, "tqex_aggregate_state_finalize");
         auto destroy = LoadOptionalSymbol<DestroyFunction>(
@@ -1159,6 +1305,22 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             LoadOptionalSymbol<GroupedFinalizeSelectedFunction>(
                 handle, requirements.grouped_aggregate,
                 "tqex_grouped_aggregate_state_finalize_selected");
+        auto grouped_distinct_once_create_batch =
+            LoadOptionalSymbol<GroupedDistinctOnceCreateBatchFunction>(
+                handle, requirements.grouped_aggregate,
+                "tqex_grouped_distinct_once_create_batch");
+        auto grouped_distinct_once_group_count =
+            LoadOptionalSymbol<GroupedDistinctOnceGroupCountFunction>(
+                handle, requirements.grouped_aggregate,
+                "tqex_grouped_distinct_once_group_count");
+        auto grouped_distinct_once_export_count_ordered =
+            LoadOptionalSymbol<GroupedDistinctOnceExportCountOrderedFunction>(
+                handle, requirements.grouped_aggregate,
+                "tqex_grouped_distinct_once_export_count_ordered");
+        auto grouped_distinct_once_destroy =
+            LoadOptionalSymbol<GroupedDistinctOnceDestroyFunction>(
+                handle, requirements.grouped_aggregate,
+                "tqex_grouped_distinct_once_destroy");
         auto grouped_destroy = LoadOptionalSymbol<GroupedDestroyFunction>(
             handle, requirements.grouped_aggregate, "tqex_grouped_aggregate_state_destroy");
         auto grouped_string_min_version =
@@ -1193,6 +1355,39 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             handle, requirements.group_key, "tqex_group_key_c_api_version");
         auto group_key_available = LoadOptionalSymbol<GroupKeyAvailableFunction>(
             handle, requirements.group_key, "tqex_group_key_backend_available");
+        auto group_key_unique_count_create_batch =
+            LoadOptionalSymbol<GroupKeyUniqueCountCreateBatchFunction>(
+                handle, requirements.group_key,
+                "tqex_group_key_unique_count_create_batch");
+        auto group_key_unique_count_create_batch_proven_zero_based_domain =
+            LoadOptionalSymbol<
+                GroupKeyUniqueCountCreateProvenZeroBasedDomainFunction>(
+                handle, requirements.group_key,
+                "tqex_group_key_unique_count_create_batch_proven_zero_based_domain");
+        auto group_key_unique_count_valid_group_count =
+            LoadOptionalSymbol<GroupKeyUniqueCountValidGroupCountFunction>(
+                handle, requirements.group_key,
+                "tqex_group_key_unique_count_valid_group_count");
+        auto group_key_unique_count_has_null =
+            LoadOptionalSymbol<GroupKeyUniqueCountHasNullFunction>(
+                handle, requirements.group_key,
+                "tqex_group_key_unique_count_has_null");
+        auto group_key_unique_count_null_count =
+            LoadOptionalSymbol<GroupKeyUniqueCountNullCountFunction>(
+                handle, requirements.group_key,
+                "tqex_group_key_unique_count_null_count");
+        auto group_key_unique_count_export =
+            LoadOptionalSymbol<GroupKeyUniqueCountExportFunction>(
+                handle, requirements.group_key,
+                "tqex_group_key_unique_count_export");
+        auto group_key_unique_count_export_ordered =
+            LoadOptionalSymbol<GroupKeyUniqueCountExportOrderedFunction>(
+                handle, requirements.group_key,
+                "tqex_group_key_unique_count_export_ordered");
+        auto group_key_unique_count_destroy =
+            LoadOptionalSymbol<GroupKeyUniqueCountDestroyFunction>(
+                handle, requirements.group_key,
+                "tqex_group_key_unique_count_destroy");
         auto group_key_create = LoadOptionalSymbol<GroupKeyCreateFunction>(
             handle, requirements.group_key, "tqex_group_key_state_create");
         auto group_key_create_bounded =
@@ -1461,6 +1656,12 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             LoadOptionalSymbol<StringTransformEvaluateBatchFunction>(
                 handle, requirements.string_transform,
                 "tqex_string_transform_state_evaluate_batch");
+        auto string_transform_evaluate_dictionary_batch =
+            LoadOptionalSymbol<StringTransformEvaluateDictionaryBatchFunction>(
+                handle,
+                requirements.string_transform &&
+                    requirements.string_dictionary,
+                "tqex_string_transform_state_evaluate_dictionary_batch");
         auto string_transform_destroy =
             LoadOptionalSymbol<StringTransformDestroyFunction>(
                 handle, requirements.string_transform,
@@ -1486,6 +1687,10 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             handle, requirements.sort, "tqex_sort_row_indices");
         auto sort_row_indices_batch = LoadOptionalSymbol<SortRowIndicesBatchFunction>(
             handle, requirements.sort, "tqex_sort_row_indices_batch");
+        auto bounded_sort_row_indices_batch =
+            LoadOptionalSymbol<BoundedSortRowIndicesBatchFunction>(
+                handle, requirements.sort,
+                "tqex_sort_bounded_row_indices_batch");
 
         bool candidate_ok = true;
         auto reject = [&](const string &message) {
@@ -1517,8 +1722,8 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             missing_required("VARCHAR dictionary batch metadata");
         }
         if (candidate_ok && requirements.standard_aggregate &&
-            (!version || !available || !create || !update || !update_batch || !finalize ||
-             !destroy)) {
+            (!version || !available || !create || !update || !update_batch ||
+             !update_many_batch || !finalize || !destroy)) {
             missing_required("aggregate");
         }
         if (candidate_ok && requirements.standard_aggregate &&
@@ -1581,7 +1786,11 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
              !grouped_gather_sum_greater_than_batch ||
              !grouped_finalize || !grouped_select_topn ||
              !grouped_select_filtered_topn ||
-             !grouped_finalize_selected || !grouped_destroy)) {
+             !grouped_finalize_selected ||
+             !grouped_distinct_once_create_batch ||
+             !grouped_distinct_once_group_count ||
+             !grouped_distinct_once_export_count_ordered ||
+             !grouped_distinct_once_destroy || !grouped_destroy)) {
             missing_required("grouped aggregate");
         }
         if (candidate_ok && requirements.grouped_ordered_topn &&
@@ -1626,7 +1835,15 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             }
         }
         if (candidate_ok && requirements.group_key &&
-            (!group_key_version || !group_key_available || !group_key_create ||
+            (!group_key_version || !group_key_available ||
+             !group_key_unique_count_create_batch ||
+             !group_key_unique_count_create_batch_proven_zero_based_domain ||
+             !group_key_unique_count_valid_group_count ||
+             !group_key_unique_count_has_null ||
+             !group_key_unique_count_null_count ||
+             !group_key_unique_count_export ||
+             !group_key_unique_count_export_ordered ||
+             !group_key_unique_count_destroy || !group_key_create ||
              !group_key_encode_batch || !group_key_active_group_count ||
              !group_key_lookup_batch ||
              !group_key_null_group_id || !group_key_select_topn ||
@@ -1886,6 +2103,11 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             reject("unsupported TQEX string transform C API version " +
                    std::to_string(string_transform_version()));
         }
+        if (candidate_ok && requirements.string_transform &&
+            requirements.string_dictionary &&
+            !string_transform_evaluate_dictionary_batch) {
+            missing_required("string dictionary transform LUT");
+        }
         if (candidate_ok && requirements.string_transform) {
             std::array<char, TQEX_STRING_TRANSFORM_C_API_ERROR_CAPACITY>
                 string_transform_health_error {};
@@ -1923,7 +2145,8 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             }
         }
         if (candidate_ok && requirements.sort &&
-            (!sort_version || !sort_available || !sort_row_indices || !sort_row_indices_batch ||
+            (!sort_version || !sort_available || !sort_row_indices ||
+             !sort_row_indices_batch || !bounded_sort_row_indices_batch ||
              !batch_row_count)) {
             missing_required("sort");
         }
@@ -1945,8 +2168,9 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
         if (!candidate_ok) {
             continue;
         }
-        return shared_ptr<NativeAggregateBackend>(new NativeAggregateBackend(
-            handle, create, update, update_batch, finalize, destroy, batch_create,
+        auto opened = shared_ptr<NativeAggregateBackend>(new NativeAggregateBackend(
+            handle, create, update, update_batch, update_many_batch, finalize,
+            destroy, batch_create,
             batch_add_column, batch_append_scalar, batch_add_string_column,
             batch_destroy, batch_row_count,
             batch_column_count, batch_device_index,
@@ -1974,12 +2198,23 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             grouped_select_filtered_topn,
             grouped_estimate_ordered_topn_workspace,
             grouped_select_ordered_topn,
-            grouped_finalize_selected, grouped_destroy,
+            grouped_finalize_selected,
+            grouped_distinct_once_create_batch,
+            grouped_distinct_once_group_count,
+            grouped_distinct_once_export_count_ordered,
+            grouped_distinct_once_destroy, grouped_destroy,
             grouped_string_min_create, grouped_string_min_reserve,
             grouped_string_min_update_batch,
             grouped_string_min_finalize_selected,
             grouped_string_min_destroy, group_key_version,
-            group_key_available, group_key_create,
+            group_key_available, group_key_unique_count_create_batch,
+            group_key_unique_count_create_batch_proven_zero_based_domain,
+            group_key_unique_count_valid_group_count,
+            group_key_unique_count_has_null,
+            group_key_unique_count_null_count,
+            group_key_unique_count_export,
+            group_key_unique_count_export_ordered,
+            group_key_unique_count_destroy, group_key_create,
             group_key_create_bounded, group_key_encode_batch,
             group_key_lookup_batch,
             group_key_active_group_count, group_key_null_group_id,
@@ -2024,7 +2259,9 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             string_distinct_destroy, string_create, string_evaluate_batch,
             string_evaluate_dictionary_batch, string_append_bool,
             string_destroy, string_transform_create,
-            string_transform_evaluate_batch, string_transform_destroy,
+            string_transform_evaluate_batch,
+            string_transform_evaluate_dictionary_batch,
+            string_transform_destroy,
             string_case_create, string_case_evaluate_batch,
             string_case_destroy,
             hash_join_version, hash_join_available,
@@ -2042,7 +2279,30 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             hash_join_state_index_run_count,
             hash_join_state_current_payload_bytes,
             hash_join_state_peak_payload_bytes, hash_join_state_destroy,
-            sort_row_indices, sort_row_indices_batch, device_index, candidate));
+            sort_row_indices, sort_row_indices_batch,
+            bounded_sort_row_indices_batch, device_index, candidate));
+        std::lock_guard<std::mutex> guard(native_backend_cache_lock);
+        for (auto entry = native_backend_cache.begin();
+             entry != native_backend_cache.end();) {
+            if (entry->device_index == device_index &&
+                entry->requirements_mask == requirements_mask &&
+                entry->path == candidate) {
+                auto cached = entry->backend.lock();
+                if (cached) {
+                    return cached;
+                }
+                entry = native_backend_cache.erase(entry);
+                continue;
+            }
+            ++entry;
+        }
+        CachedNativeBackend cache_entry;
+        cache_entry.device_index = device_index;
+        cache_entry.requirements_mask = requirements_mask;
+        cache_entry.path = candidate;
+        cache_entry.backend = opened;
+        native_backend_cache.push_back(std::move(cache_entry));
+        return opened;
     }
     return nullptr;
 }
@@ -2069,6 +2329,56 @@ void NativeAggregateBackend::Update(tqex_aggregate_state *state, int32_t input_i
                   error.size()) != 0) {
         const string detail = error[0] ? string(error.data()) : "unknown update failure";
         throw ExecutorException("TQEX native aggregate update failed: " + detail);
+    }
+}
+
+void NativeAggregateBackend::UpdateManyFromBatch(
+    tqex_aggregate_state *state, const tqex_batch_state *batch,
+    const vector<tqex_aggregate_batch_input> &bindings) const {
+    if (!state) {
+        throw InvalidInputException(
+            "TQEX native aggregate multi-update state must not be null");
+    }
+    if (!batch) {
+        throw InvalidInputException(
+            "TQEX native aggregate multi-update batch must not be null");
+    }
+    if (bindings.empty()) {
+        throw InvalidInputException(
+            "TQEX native aggregate multi-update requires at least one binding");
+    }
+
+    vector<int32_t> seen_input_indices;
+    seen_input_indices.reserve(bindings.size());
+    for (const auto &binding : bindings) {
+        if (binding.input_index < -1) {
+            throw InvalidInputException(
+                "TQEX native aggregate multi-update input index must be -1 or non-negative");
+        }
+        if ((binding.input_index == -1 && binding.data_slot != -1) ||
+            (binding.input_index >= 0 && binding.data_slot < 0)) {
+            throw InvalidInputException(
+                "TQEX native aggregate multi-update binding has an invalid data slot");
+        }
+        if (std::find(seen_input_indices.begin(), seen_input_indices.end(),
+                      binding.input_index) != seen_input_indices.end()) {
+            throw InvalidInputException(
+                "TQEX native aggregate multi-update contains a duplicate input index");
+        }
+        seen_input_indices.push_back(binding.input_index);
+    }
+
+    auto update_many_fn = RequireFeature(
+        update_many_batch, "aggregate", "resident multi-update");
+    std::array<char, TQEX_AGGREGATE_C_API_ERROR_CAPACITY> error {};
+    if (update_many_fn(state, batch, bindings.data(),
+                       NumericCast<int64_t>(bindings.size()), error.data(),
+                       error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown resident multi-update failure";
+        throw ExecutorException(
+            "TQEX native aggregate multi-update failed: " + detail);
     }
 }
 
@@ -2107,6 +2417,273 @@ int32_t NativeAggregateBackend::AppendBatchScalar(
         throw ExecutorException("TQEX resident batch scalar append failed: " + detail);
     }
     return slot;
+}
+
+shared_ptr<NativeGroupedDistinctOnceResult>
+NativeAggregateBackend::CreateGroupedDistinctOnce(
+    const tqex_batch_state *batch, int32_t group_key_slot,
+    int32_t distinct_value_slot, int64_t max_input_rows) const {
+    if (!batch || group_key_slot < 0 || distinct_value_slot < 0 ||
+        max_input_rows <= 0) {
+        throw InvalidInputException(
+            "TQEX grouped distinct-once creation arguments are invalid");
+    }
+    auto create_fn = RequireFeature(
+        grouped_distinct_once_create_batch, "grouped distinct-once",
+        "creation");
+    auto destroy_fn = RequireFeature(
+        grouped_distinct_once_destroy, "grouped distinct-once",
+        "destruction");
+    tqex_grouped_distinct_once_result *result = nullptr;
+    std::array<char, TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY> error {};
+    if (create_fn(batch, group_key_slot, distinct_value_slot, max_input_rows,
+                  &result, error.data(), error.size()) != 0 ||
+        !result) {
+        if (result) {
+            destroy_fn(result);
+        }
+        const string detail =
+            error[0] ? string(error.data())
+                     : "unknown grouped distinct-once creation failure";
+        throw ExecutorException(
+            "TQEX grouped distinct-once creation failed: " + detail);
+    }
+    return shared_ptr<NativeGroupedDistinctOnceResult>(
+        new NativeGroupedDistinctOnceResult(destroy_fn, result));
+}
+
+int64_t NativeAggregateBackend::GroupCount(
+    const NativeGroupedDistinctOnceResult &result) const {
+    auto count_fn = RequireFeature(
+        grouped_distinct_once_group_count, "grouped distinct-once",
+        "group-count inspection");
+    const auto count = count_fn(result.result);
+    if (count < 0) {
+        throw ExecutorException(
+            "TQEX grouped distinct-once group count is invalid");
+    }
+    return count;
+}
+
+NativeGroupedDistinctOnceView NativeAggregateBackend::ExportCountOrdered(
+    const NativeGroupedDistinctOnceResult &result, bool descending,
+    bool nulls_first, int64_t limit, int64_t offset) const {
+    if (limit < 0 || offset < 0) {
+        throw InvalidInputException(
+            "TQEX grouped distinct-once LIMIT/OFFSET must be non-negative");
+    }
+    const auto group_count = GroupCount(result);
+    const auto selected =
+        std::min<int64_t>(limit, std::max<int64_t>(0, group_count - offset));
+    NativeGroupedDistinctOnceView view;
+    view.group_keys.resize(NumericCast<idx_t>(selected));
+    view.group_key_validity.resize(NumericCast<idx_t>(selected));
+    view.distinct_counts.resize(NumericCast<idx_t>(selected));
+    if (selected == 0) {
+        return view;
+    }
+    tqex_grouped_distinct_once_order_spec spec {};
+    spec.descending = descending ? 1 : 0;
+    spec.nulls_first = nulls_first ? 1 : 0;
+    spec.limit = limit;
+    spec.offset = offset;
+    int64_t rows_written = 0;
+    std::array<char, TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY> error {};
+    auto export_fn = RequireFeature(
+        grouped_distinct_once_export_count_ordered,
+        "grouped distinct-once", "count-ordered export");
+    if (export_fn(result.result, &spec, view.group_keys.data(),
+                  view.group_key_validity.data(),
+                  view.distinct_counts.data(), selected, &rows_written,
+                  error.data(), error.size()) != 0 ||
+        rows_written != selected) {
+        const string detail =
+            error[0] ? string(error.data())
+                     : "grouped distinct-once export row count differs";
+        throw ExecutorException(
+            "TQEX grouped distinct-once export failed: " + detail);
+    }
+    return view;
+}
+
+shared_ptr<NativeGroupKeyUniqueCountProgram>
+NativeAggregateBackend::CreateGroupKeyUniqueCount(
+    const tqex_batch_state *batch, int32_t key_slot) const {
+    auto create_fn = RequireFeature(
+        group_key_unique_count_create_batch, "group key unique-count",
+        "creation");
+    auto destroy_fn = RequireFeature(
+        group_key_unique_count_destroy, "group key unique-count",
+        "destruction");
+    tqex_group_key_unique_count_result *result = nullptr;
+    std::array<char, TQEX_GROUP_KEY_C_API_ERROR_CAPACITY> error {};
+    if (create_fn(batch, key_slot, &result, error.data(), error.size()) != 0 ||
+        !result) {
+        if (result) {
+            destroy_fn(result);
+        }
+        const string detail =
+            error[0] ? string(error.data())
+                     : "unknown group key unique-count creation failure";
+        throw ExecutorException(
+            "TQEX native group key unique-count creation failed: " + detail);
+    }
+    return shared_ptr<NativeGroupKeyUniqueCountProgram>(
+        new NativeGroupKeyUniqueCountProgram(destroy_fn, result));
+}
+
+shared_ptr<NativeGroupKeyUniqueCountProgram>
+NativeAggregateBackend::CreateGroupKeyUniqueCountProvenZeroBasedDomain(
+    const tqex_batch_state *batch, int32_t key_slot,
+    int64_t maximum_value) const {
+    auto create_fn = RequireFeature(
+        group_key_unique_count_create_batch_proven_zero_based_domain,
+        "group key unique-count proven zero-based domain", "creation");
+    auto destroy_fn = RequireFeature(
+        group_key_unique_count_destroy,
+        "group key unique-count proven zero-based domain", "destruction");
+    tqex_group_key_unique_count_result *result = nullptr;
+    std::array<char, TQEX_GROUP_KEY_C_API_ERROR_CAPACITY> error {};
+    if (create_fn(batch, key_slot, maximum_value, &result, error.data(),
+                  error.size()) != 0 ||
+        !result) {
+        if (result) {
+            destroy_fn(result);
+        }
+        const string detail =
+            error[0]
+                ? string(error.data())
+                : "unknown group key unique-count proven zero-based domain creation failure";
+        throw ExecutorException(
+            "TQEX native group key unique-count proven zero-based domain creation failed: " +
+            detail);
+    }
+    return shared_ptr<NativeGroupKeyUniqueCountProgram>(
+        new NativeGroupKeyUniqueCountProgram(destroy_fn, result));
+}
+
+int64_t NativeAggregateBackend::GroupKeyUniqueCountValidGroupCount(
+    const NativeGroupKeyUniqueCountProgram &program) const {
+    auto count_fn = RequireFeature(
+        group_key_unique_count_valid_group_count, "group key unique-count",
+        "valid group count");
+    const auto group_count = count_fn(program.result);
+    if (group_count < 0) {
+        throw ExecutorException(
+            "TQEX native group key unique-count returned an invalid valid group count");
+    }
+    return group_count;
+}
+
+bool NativeAggregateBackend::GroupKeyUniqueCountHasNull(
+    const NativeGroupKeyUniqueCountProgram &program) const {
+    auto has_null_fn = RequireFeature(
+        group_key_unique_count_has_null, "group key unique-count",
+        "NULL group presence");
+    const auto has_null = has_null_fn(program.result);
+    if (has_null != 0 && has_null != 1) {
+        throw ExecutorException(
+            "TQEX native group key unique-count returned invalid NULL group metadata");
+    }
+    return has_null != 0;
+}
+
+int64_t NativeAggregateBackend::GroupKeyUniqueCountNullCount(
+    const NativeGroupKeyUniqueCountProgram &program) const {
+    auto null_count_fn = RequireFeature(
+        group_key_unique_count_null_count, "group key unique-count",
+        "NULL group count");
+    const auto null_count = null_count_fn(program.result);
+    if (null_count < 0) {
+        throw ExecutorException(
+            "TQEX native group key unique-count returned an invalid NULL count");
+    }
+    return null_count;
+}
+
+NativeGroupKeyUniqueCountView
+NativeAggregateBackend::ExportGroupKeyUniqueCount(
+    const NativeGroupKeyUniqueCountProgram &program, int64_t start_index,
+    int64_t output_capacity) const {
+    auto export_fn = RequireFeature(
+        group_key_unique_count_export, "group key unique-count", "export");
+    if (start_index < 0) {
+        throw ExecutorException(
+            "TQEX native group key unique-count export failed: start_index must be non-negative");
+    }
+    if (output_capacity < 0) {
+        throw ExecutorException(
+            "TQEX native group key unique-count export failed: output_capacity must be non-negative");
+    }
+    const auto group_count = GroupKeyUniqueCountValidGroupCount(program);
+    if (start_index > group_count) {
+        throw ExecutorException(
+            "TQEX native group key unique-count export failed: start_index is past the valid-key range");
+    }
+    const auto expected_count =
+        std::min<int64_t>(group_count - start_index, output_capacity);
+    NativeGroupKeyUniqueCountView view;
+    view.keys.resize(NumericCast<size_t>(expected_count));
+    view.counts.resize(NumericCast<size_t>(expected_count));
+    view.key_validity.assign(NumericCast<size_t>(expected_count), 1);
+    int64_t rows_written = -1;
+    std::array<char, TQEX_GROUP_KEY_C_API_ERROR_CAPACITY> error {};
+    if (export_fn(program.result, start_index,
+                  view.keys.empty() ? nullptr : view.keys.data(),
+                  view.counts.empty() ? nullptr : view.counts.data(),
+                  expected_count, &rows_written, error.data(), error.size()) !=
+        0) {
+        const string detail =
+            error[0] ? string(error.data())
+                     : "unknown group key unique-count export failure";
+        throw ExecutorException(
+            "TQEX native group key unique-count export failed: " + detail);
+    }
+    if (rows_written != expected_count) {
+        throw ExecutorException(
+            "TQEX native group key unique-count export failed: backend returned an incomplete result");
+    }
+    return view;
+}
+
+NativeGroupKeyUniqueCountView
+NativeAggregateBackend::ExportOrderedGroupKeyUniqueCount(
+    const NativeGroupKeyUniqueCountProgram &program, bool descending,
+    bool nulls_first) const {
+    auto export_fn = RequireFeature(
+        group_key_unique_count_export_ordered, "group key unique-count",
+        "ordered export");
+    const auto valid_group_count =
+        GroupKeyUniqueCountValidGroupCount(program);
+    const auto total_group_count =
+        valid_group_count + (GroupKeyUniqueCountHasNull(program) ? 1 : 0);
+    NativeGroupKeyUniqueCountView view;
+    view.keys.resize(NumericCast<size_t>(total_group_count));
+    view.counts.resize(NumericCast<size_t>(total_group_count));
+    view.key_validity.resize(NumericCast<size_t>(total_group_count));
+    tqex_group_key_unique_count_order_spec spec {};
+    spec.descending = descending ? 1 : 0;
+    spec.nulls_first = nulls_first ? 1 : 0;
+    int64_t rows_written = -1;
+    std::array<char, TQEX_GROUP_KEY_C_API_ERROR_CAPACITY> error {};
+    if (export_fn(program.result, &spec,
+                  view.keys.empty() ? nullptr : view.keys.data(),
+                  view.key_validity.empty() ? nullptr : view.key_validity.data(),
+                  view.counts.empty() ? nullptr : view.counts.data(),
+                  total_group_count, &rows_written, error.data(), error.size()) !=
+        0) {
+        const string detail =
+            error[0] ? string(error.data())
+                     : "unknown ordered group key unique-count export failure";
+        throw ExecutorException(
+            "TQEX native ordered group key unique-count export failed: " +
+            detail);
+    }
+    if (rows_written != total_group_count) {
+        throw ExecutorException(
+            "TQEX native ordered group key unique-count export failed: backend returned an incomplete result");
+    }
+    return view;
 }
 
 shared_ptr<NativeGroupKeyProgram> NativeAggregateBackend::CreateGroupKey(int32_t scalar_type) const {
@@ -4673,6 +5250,37 @@ vector<int64_t> NativeAggregateBackend::SortRowIndicesBatch(
     return row_indices;
 }
 
+vector<int64_t> NativeAggregateBackend::BoundedSortRowIndicesBatch(
+    const tqex_batch_state *batch,
+    const vector<tqex_sort_batch_key_spec> &keys, int64_t limit,
+    int64_t offset) const {
+    auto bounded_sort_row_indices_batch_fn = RequireFeature(
+        bounded_sort_row_indices_batch, "sort", "bounded resident row ordering");
+    const auto output_capacity =
+        limit > 0 && limit <= static_cast<int64_t>(TQEX_BOUNDED_TOPN_MAX_WINDOW)
+            ? limit
+            : 0;
+    vector<int64_t> row_indices(NumericCast<size_t>(output_capacity));
+    std::array<char, TQEX_SORT_C_API_ERROR_CAPACITY> error {};
+    int64_t row_indices_count = 0;
+    if (bounded_sort_row_indices_batch_fn(
+            batch, keys.empty() ? nullptr : keys.data(),
+            NumericCast<int64_t>(keys.size()), limit, offset,
+            row_indices.data(), NumericCast<int64_t>(row_indices.size()),
+            &row_indices_count, error.data(), error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown bounded resident sort failure";
+        throw ExecutorException("TQEX native bounded resident sort failed: " + detail);
+    }
+    if (row_indices_count < 0 || row_indices_count > output_capacity) {
+        throw ExecutorException(
+            "TQEX native bounded resident sort returned an invalid row count");
+    }
+    row_indices.resize(NumericCast<size_t>(row_indices_count));
+    return row_indices;
+}
+
 shared_ptr<NativeRowTopNProgram> NativeAggregateBackend::CreateRowTopN(
     const vector<tqex_sort_batch_key_spec> &keys,
     const vector<tqex_row_topn_column_spec> &payloads, int64_t limit,
@@ -5112,6 +5720,92 @@ int32_t NativeAggregateBackend::EvaluateStringTransformBatch(
             "TQEX native string transform returned an invalid appended output slot");
     }
     return output_slot;
+}
+
+NativeStringTransformEvaluationResult
+NativeAggregateBackend::EvaluateStringTransformDictionaryBatch(
+    const NativeStringTransformProgram &program,
+    const NativeStringDictionaryProgram &dictionary,
+    tqex_batch_state *batch, int32_t input_slot,
+    int64_t max_transform_lut_cache_bytes) const {
+    auto evaluate_fn = RequireFeature(
+        string_transform_evaluate_dictionary_batch,
+        "string dictionary transform LUT", "evaluation");
+    auto column_count_fn = RequireFeature(
+        batch_column_count, "string dictionary transform LUT",
+        "batch column validation");
+    auto batch_device_index_fn = RequireFeature(
+        batch_device_index, "string dictionary transform LUT",
+        "batch device validation");
+    if (!program.state) {
+        throw InvalidInputException(
+            "TQEX string transform program state must not be null");
+    }
+    const auto expected_output_type = StringTransformOutputScalarType(program.kind);
+    if (program.output_scalar_type != expected_output_type) {
+        throw ExecutorException(
+            "TQEX string transform output type contract is inconsistent");
+    }
+    if (program.device_index != device_index) {
+        throw InvalidInputException(
+            "TQEX string transform program belongs to a different backend device");
+    }
+    if (!dictionary.state) {
+        throw InvalidInputException(
+            "TQEX string dictionary program state must not be null");
+    }
+    (void)StringDictionaryDomainInfo(dictionary);
+    if (!batch) {
+        throw InvalidInputException(
+            "TQEX string dictionary transform batch must not be null");
+    }
+    const auto resident_device_index = batch_device_index_fn(batch);
+    if (resident_device_index != device_index ||
+        resident_device_index != program.device_index) {
+        throw InvalidInputException(
+            "TQEX string dictionary transform batch, program, dictionary, and backend devices differ");
+    }
+    if (max_transform_lut_cache_bytes < 0) {
+        throw InvalidInputException(
+            "TQEX native string transform LUT bound must be non-negative");
+    }
+    const auto column_count_before = column_count_fn(batch);
+    if (column_count_before < 0 || input_slot < 0 ||
+        input_slot >= column_count_before) {
+        throw InvalidInputException(
+            "TQEX string dictionary transform input slot is outside the resident batch");
+    }
+
+    int32_t output_slot = -1;
+    int32_t used_dictionary_lut = 0;
+    std::array<char, TQEX_STRING_TRANSFORM_C_API_ERROR_CAPACITY> error {};
+    if (evaluate_fn(
+            program.state, dictionary.state, batch, input_slot,
+            max_transform_lut_cache_bytes, &output_slot,
+            &used_dictionary_lut, error.data(), error.size()) != 0) {
+        const string detail =
+            error[0]
+                ? string(error.data())
+                : "unknown string dictionary transform evaluation failure";
+        throw ExecutorException(
+            "TQEX native string dictionary transform evaluation failed: " +
+            detail);
+    }
+    if (used_dictionary_lut != 0 && used_dictionary_lut != 1) {
+        throw ExecutorException(
+            "TQEX native string dictionary transform returned invalid LUT usage metadata");
+    }
+    const auto column_count_after = column_count_fn(batch);
+    if (output_slot != column_count_before ||
+        column_count_after != column_count_before + 1 || output_slot < 0 ||
+        output_slot >= column_count_after) {
+        throw ExecutorException(
+            "TQEX native string dictionary transform returned an invalid appended output slot");
+    }
+    NativeStringTransformEvaluationResult result;
+    result.output_slot = output_slot;
+    result.used_dictionary_lut = used_dictionary_lut != 0;
+    return result;
 }
 
 shared_ptr<NativeStringCaseProgram>
@@ -6344,6 +7038,10 @@ void NativeAggregateBackend::Destroy(tqex_aggregate_state *state) const {
 
 int32_t NativeAggregateBackend::DeviceIndex() const {
     return device_index;
+}
+
+uintptr_t NativeAggregateBackend::ModuleIdentity() const {
+    return reinterpret_cast<uintptr_t>(handle);
 }
 
 const string &NativeAggregateBackend::Path() const {

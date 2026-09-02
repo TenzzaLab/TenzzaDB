@@ -117,6 +117,16 @@ class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
         self.assertEqual(status["cpu_fallback_executions"], fallback_count)
         self.assertGreaterEqual(status["native_query_executions"], 1)
 
+    @staticmethod
+    def _assert_no_expression_cse_references(status):
+        marker = "expression_cse_refs="
+        message = status["support_message"]
+        if marker not in message:
+            raise AssertionError(message)
+        actual = int(message.split(marker, 1)[1].split(";", 1)[0])
+        if actual != 0:
+            raise AssertionError(message)
+
     def _assert_clickbench_queries(
         self, mode, device, query_ids=STRING_GROUPED_QUERY_IDS
     ):
@@ -147,6 +157,8 @@ class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
                         )
                         self.assertTrue(valid, detail)
                     self._assert_native_status(status, mode, before)
+                    if query_id in (28, 29):
+                        self._assert_no_expression_cse_references(status)
         finally:
             oracle.close()
             target.close()

@@ -74,16 +74,12 @@ class DuckdbNativeCompositeGroupedPlanTests(unittest.TestCase):
         grouped_source = physical_source[
             physical_source.index("class NativeGroupedScanMorsel") :
         ]
-        scalar_stage = grouped_source.index(
-            "ApplyPreparedScalarPrograms(plan, resident_batch.Get(), resident_slots);"
-        )
+        scalar_stage = grouped_source.index("ApplyPreparedScalarPrograms(")
         case_stage = grouped_source.index(
-            "ApplyPreparedStringCase(plan, resident_batch.Get(), resident_slots);",
-            scalar_stage,
+            "ApplyPreparedStringCase(", scalar_stage
         )
         transform_stage = grouped_source.index(
-            "ApplyPreparedStringTransforms(plan, resident_batch.Get(), resident_slots);",
-            case_stage,
+            "ApplyPreparedStringTransforms(", case_stage
         )
         self.assertLess(scalar_stage, case_stage)
         self.assertLess(case_stage, transform_stage)
@@ -222,6 +218,14 @@ class DuckdbNativeCompositeGroupedPlanTests(unittest.TestCase):
                         )
                         self.assertTrue(valid, detail)
                     self._assert_native_status(status, mode, before)
+                    if query_id == 31:
+                        marker = "expression_cse_refs="
+                        message = status["support_message"]
+                        self.assertIn(marker, message)
+                        self.assertEqual(
+                            int(message.split(marker, 1)[1].split(";", 1)[0]),
+                            0,
+                        )
         finally:
             oracle.close()
             target.close()

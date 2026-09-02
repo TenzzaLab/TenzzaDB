@@ -157,7 +157,7 @@ def test_resident_dictionary_status_defaults_are_stable():
 
         assert connection.execute(
             "SELECT current_setting('tqex_string_dictionary_cache')"
-        ).fetchone()[0] == "off"
+        ).fetchone()[0] == "auto"
         status = cache_status()
         connection.execute("SET tqex_string_dictionary_cache='auto'")
         auto_status = cache_status()

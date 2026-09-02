@@ -216,6 +216,12 @@ struct NativePostAggregateRatioSpec {
     LogicalType result_type;
 };
 
+struct NativeExpressionCseEntry {
+    string key;
+    idx_t instruction_index = 0;
+    int32_t result_type = 0;
+};
+
 struct NativePlan {
     NativePlanKind kind;
     TqexFusionPolicy fusion_policy = TqexFusionPolicy::AUTO;
@@ -293,6 +299,11 @@ struct NativePlan {
     vector<idx_t> expression_input_indices;
     vector<int32_t> expression_input_scalar_types;
     vector<idx_t> expression_output_indices;
+    // Only numeric grouped aggregate lowering enables this bounded structural
+    // cache. The entries are construction-time state; the prepared backend
+    // needs only the resulting REFERENCE instructions.
+    bool expression_cse_enabled = false;
+    vector<NativeExpressionCseEntry> expression_cse_entries;
     idx_t runtime_input_count = 0;
     shared_ptr<NativeAggregateBackend> aggregate_backend;
     // Program destroy callbacks live in aggregate_backend's dynamic library.

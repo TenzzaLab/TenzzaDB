@@ -100,6 +100,13 @@ def _assert_native_status(status, mode):
     assert status["native_query_executions"] >= 1
 
 
+def _cse_reference_count(status):
+    marker = "expression_cse_refs="
+    message = status["support_message"]
+    assert marker in message, message
+    return int(message.split(marker, 1)[1].split(";", 1)[0])
+
+
 def _oracle_and_native(connection, sql, mode, device):
     connection.execute("SET tqex_execution_mode='duckdb'")
     connection.execute("SET tqex_required=false")
@@ -151,6 +158,7 @@ def _assert_q1_result(connection, sql, mode, device, *, expected_rows=None):
         assert len(native) == expected_rows
     assert native == sorted(native, key=lambda row: (row[0], row[1]))
     _assert_native_status(status, mode)
+    assert _cse_reference_count(status) > 0
     return native
 
 

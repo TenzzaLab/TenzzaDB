@@ -45,6 +45,10 @@ constexpr int64_t NATIVE_VARCHAR_PREDICATE_LUT_CACHE_BYTES =
     64LL * 1024LL * 1024LL;
 constexpr int64_t NATIVE_GROUPED_UPDATE_MANY_AUTO_MAX_CAPACITY = 4096;
 
+bool CanUseGroupedUniqueCount(const NativePlan &plan);
+bool CanUseGroupedDistinctOnce(const NativePlan &plan);
+bool CanUseGroupedResidentCache(const NativePlan &plan);
+
 bool IsGroupedUpdateManyKind(int32_t kind) {
     return kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
            kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_VALUE ||
@@ -158,14 +162,15 @@ struct CachedResidentBatch {
     ResidentCacheReservation reservation;
 };
 
-struct ResidentQ6CacheEntry {
-    ResidentQ6CacheEntry(string key_p, shared_ptr<NativeAggregateBackend> backend_p,
-                         weak_ptr<TqexClientContextState> owner_p)
+struct ResidentUngroupedCacheEntry {
+    ResidentUngroupedCacheEntry(
+        string key_p, shared_ptr<NativeAggregateBackend> backend_p,
+        weak_ptr<TqexClientContextState> owner_p)
         : key(std::move(key_p)), backend(std::move(backend_p)),
           owner(std::move(owner_p)) {
     }
 
-    ~ResidentQ6CacheEntry() {
+    ~ResidentUngroupedCacheEntry() {
         Clear();
     }
 
@@ -313,11 +318,11 @@ int32_t SortScalarTypeForLogical(const LogicalType &type) {
     }
 }
 
-mutex resident_q6_cache_lock;
+mutex resident_ungrouped_cache_lock;
 // Deliberately raw: CUDA tensors must be released while their owning
 // connection/backend is alive. A process-static smart pointer can run after
 // the CUDA caching allocator has shut down and crash on program exit.
-ResidentQ6CacheEntry *resident_q6_cache = nullptr;
+ResidentUngroupedCacheEntry *resident_ungrouped_cache = nullptr;
 
 mutex resident_joined_aggregate_cache_lock;
 ResidentJoinedAggregateCacheEntry *resident_joined_aggregate_cache = nullptr;
@@ -383,9 +388,9 @@ void DestroyResidentStageGraphCache() {
     resident_stage_graph_cache = nullptr;
 }
 
-void DestroyResidentQ6Cache() {
-    delete resident_q6_cache;
-    resident_q6_cache = nullptr;
+void DestroyResidentUngroupedCache() {
+    delete resident_ungrouped_cache;
+    resident_ungrouped_cache = nullptr;
 }
 
 void DestroyResidentJoinedAggregateCache() {
@@ -393,27 +398,47 @@ void DestroyResidentJoinedAggregateCache() {
     resident_joined_aggregate_cache = nullptr;
 }
 
-bool IsQ6ResidentCacheShape(const NativePlan &plan) {
-    return plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
-           plan.scan && plan.aggregate_backend && plan.aggregates.size() == 1 &&
-           plan.aggregates[0].decimal_product_sum && !plan.filter_clauses.empty() &&
-           plan.filter_program && plan.expression_instructions.empty() &&
-           plan.string_filters.empty();
+bool IsUngroupedResidentCacheShape(const NativePlan &plan) {
+    const auto ungrouped =
+        plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN && plan.scan &&
+        plan.aggregate_backend && !plan.aggregates.empty() &&
+        plan.expression_instructions.empty();
+    return ungrouped || CanUseGroupedResidentCache(plan);
 }
 
-bool CanUseQ6ResidentCache(ClientContext &context, const NativePlan &plan) {
-    if (!IsQ6ResidentCacheShape(plan) || !context.transaction.IsAutoCommit() ||
+bool CanUseUngroupedResidentCache(ClientContext &context,
+                                  const NativePlan &plan) {
+    if (!IsUngroupedResidentCacheShape(plan) ||
+        !context.transaction.IsAutoCommit() ||
         plan.scan->function.name != "seq_scan" || !plan.scan->bind_data) {
         return false;
     }
     auto &bind_data = plan.scan->bind_data->Cast<TableScanBindData>();
-    return bind_data.table.ParentCatalog().GetAttached().IsReadOnly();
+    if (!bind_data.table.IsDuckTable() || bind_data.table.deleted ||
+        !bind_data.table.ParentCatalog().GetAttached().IsReadOnly() ||
+        !bind_data.table.ParentCatalog().GetCatalogVersion(context).IsValid()) {
+        return false;
+    }
+    return bind_data.table.Cast<DuckTableEntry>().GetStorage().IsRoot();
 }
 
-string Q6ResidentCacheKey(const NativePlan &plan) {
+string UngroupedResidentCacheKey(ClientContext &context,
+                                 const NativePlan &plan) {
     auto &bind_data = plan.scan->bind_data->Cast<TableScanBindData>();
-    string key = std::to_string(reinterpret_cast<uintptr_t>(&bind_data.table));
+    auto &table = bind_data.table;
+    auto &storage = table.Cast<DuckTableEntry>().GetStorage();
+    const auto catalog_version =
+        table.ParentCatalog().GetCatalogVersion(context);
+    string key = "catalog=" +
+                 std::to_string(table.ParentCatalog().GetOid());
+    key += ":version=" + std::to_string(catalog_version.GetIndex());
+    key += ":table=" + std::to_string(table.oid);
+    key += ":timestamp=" + std::to_string(table.timestamp.load());
+    key += ":storage=" +
+           std::to_string(reinterpret_cast<uintptr_t>(&storage));
     key += "|device=" + std::to_string(plan.aggregate_backend->DeviceIndex());
+    key += "|module=" +
+           std::to_string(plan.aggregate_backend->ModuleIdentity());
     key += "|library=" + plan.aggregate_backend->Path();
     for (idx_t index = 0; index < plan.scan->column_ids.size(); index++) {
         key += "|column=" +
@@ -423,18 +448,31 @@ string Q6ResidentCacheKey(const NativePlan &plan) {
         }
     }
     vector<int32_t> active_scalar_types(plan.scan->output_types.size(), -1);
-    const auto &aggregate = plan.aggregates[0];
-    if (aggregate.backend_spec.input_index >= 0) {
-        active_scalar_types[NumericCast<idx_t>(aggregate.backend_spec.input_index)] =
-            aggregate.backend_spec.scalar_type;
-    }
-    if (aggregate.decimal_rhs_input_index >= 0) {
-        active_scalar_types[NumericCast<idx_t>(aggregate.decimal_rhs_input_index)] =
-            TQEX_BATCH_SCALAR_INT64;
+    for (const auto &aggregate : plan.aggregates) {
+        if (aggregate.backend_spec.input_index >= 0) {
+            active_scalar_types[NumericCast<idx_t>(
+                aggregate.backend_spec.input_index)] =
+                aggregate.string_distinct
+                    ? TQEX_BATCH_SCALAR_STRING
+                    : aggregate.backend_spec.scalar_type;
+        }
+        if (aggregate.decimal_rhs_input_index >= 0) {
+            active_scalar_types[NumericCast<idx_t>(
+                aggregate.decimal_rhs_input_index)] =
+                TQEX_BATCH_SCALAR_INT64;
+        }
     }
     for (idx_t index = 0; index < plan.filter_input_indices.size(); index++) {
         active_scalar_types[plan.filter_input_indices[index]] =
             plan.filter_input_scalar_types[index];
+    }
+    for (idx_t index = 0; index < plan.expression_input_indices.size();
+         index++) {
+        active_scalar_types[plan.expression_input_indices[index]] =
+            plan.expression_input_scalar_types[index];
+    }
+    for (const auto &filter : plan.string_filters) {
+        active_scalar_types[filter.input_index] = TQEX_BATCH_SCALAR_STRING;
     }
     for (idx_t index = 0; index < active_scalar_types.size(); index++) {
         if (active_scalar_types[index] >= 0) {
@@ -623,22 +661,30 @@ public:
             static_cast<bool>(plan.fused_expression_program) ||
                 plan.linear_filter_fusion_selected);
         InitializeVarcharDictionaryRequests(context, plan);
-        if (CanUseQ6ResidentCache(context, plan)) {
-            resident_cache_guard = unique_lock<mutex>(resident_q6_cache_lock);
-            const auto cache_key = Q6ResidentCacheKey(plan);
-            auto cache_owner = resident_q6_cache ? resident_q6_cache->owner.lock() : nullptr;
+        if (CanUseUngroupedResidentCache(context, plan)) {
+            resident_cache_guard =
+                unique_lock<mutex>(resident_ungrouped_cache_lock);
+            const auto cache_key = UngroupedResidentCacheKey(context, plan);
+            auto cache_owner = resident_ungrouped_cache
+                                   ? resident_ungrouped_cache->owner.lock()
+                                   : nullptr;
+            const bool dictionary_ready =
+                plan.varchar_dictionary_requests.empty() ||
+                varchar_dictionary_hit_mode;
             const bool cache_matches =
-                resident_q6_cache && resident_q6_cache->complete && cache_owner &&
+                resident_ungrouped_cache &&
+                resident_ungrouped_cache->complete && cache_owner &&
                 cache_owner.get() == hook_state.get() &&
-                resident_q6_cache->key == cache_key;
+                resident_ungrouped_cache->key == cache_key &&
+                dictionary_ready;
             if (cache_matches) {
-                resident_cache_entry = resident_q6_cache;
+                resident_cache_entry = resident_ungrouped_cache;
                 resident_cache_hit = true;
             } else {
-                DestroyResidentQ6Cache();
-                resident_q6_cache = new ResidentQ6CacheEntry(
+                DestroyResidentUngroupedCache();
+                resident_ungrouped_cache = new ResidentUngroupedCacheEntry(
                     cache_key, plan.aggregate_backend, hook_state);
-                resident_cache_entry = resident_q6_cache;
+                resident_cache_entry = resident_ungrouped_cache;
                 resident_cache_build = true;
             }
         }
@@ -732,6 +778,10 @@ public:
             aggregate_state = plan.aggregate_backend->Create(specs);
         } else if (plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN) {
             D_ASSERT(plan.aggregate_backend);
+            grouped_unique_count_enabled = CanUseGroupedUniqueCount(plan);
+            grouped_distinct_once_enabled = CanUseGroupedDistinctOnce(plan);
+            if (!grouped_unique_count_enabled &&
+                !grouped_distinct_once_enabled) {
             vector<tqex_grouped_aggregate_spec> specs;
             specs.reserve(plan.grouped_numeric_aggregate_output_indices.size());
             for (auto output_index : plan.grouped_numeric_aggregate_output_indices) {
@@ -777,6 +827,7 @@ public:
                     grouped_group_key_program = plan.aggregate_backend->CreateGroupKey(
                         plan.grouped_group_key_encoder_scalar_type);
                 }
+            }
             }
             grouped_filter_program = plan.filter_program;
             grouped_string_filter_programs = plan.string_filter_programs;
@@ -893,8 +944,10 @@ public:
                 const auto domain =
                     handle.Backend()->StringDictionaryDomainInfo(
                         *handle.Program());
-                return handle.Backend().get() ==
-                           plan.aggregate_backend.get() &&
+                return handle.Backend()->ModuleIdentity() ==
+                           plan.aggregate_backend->ModuleIdentity() &&
+                       handle.Backend()->Path() ==
+                           plan.aggregate_backend->Path() &&
                        domain.id == handle.DictionaryId() &&
                        domain.cardinality == handle.Cardinality() &&
                        domain.semantics == handle.Semantics() &&
@@ -941,7 +994,7 @@ public:
                 request.bound_collation,
                 plan.scan->function.name == "seq_scan", false,
                 plan.aggregate_backend->DeviceIndex(),
-                reinterpret_cast<uintptr_t>(plan.aggregate_backend.get()),
+                plan.aggregate_backend->ModuleIdentity(),
                 plan.aggregate_backend->Path());
             if (!key.eligible) {
                 varchar_dictionary_registry->RecordAdmissionUnavailable(
@@ -1060,6 +1113,117 @@ public:
         const NativeVarcharDictionaryRequest &request) const {
         return varchar_dictionary_hit_mode &&
                !request.requires_raw_varchar;
+    }
+
+    bool CanAdoptResidentBatch() const {
+        // Dictionary sidecars alias a separately ledger-owned domain. Until
+        // the resident batch cache can pin that handle and its query-live
+        // attachment reservation, cache only self-contained raw batches.
+        return !varchar_dictionary_hit_mode;
+    }
+
+    void UpdateUngroupedAggregates(
+        const NativePlan &plan, const tqex_batch_state *batch,
+        const vector<int32_t> &resident_slots,
+        const vector<int64_t> *exact_string_distinct_cardinality = nullptr) {
+        vector<tqex_aggregate_batch_input> inputs;
+        unordered_set<int32_t> incompatible_inputs;
+        for (const auto &aggregate : plan.aggregates) {
+            const auto input_index = aggregate.backend_spec.input_index;
+            const auto data_slot =
+                input_index < 0
+                    ? -1
+                    : resident_slots[NumericCast<idx_t>(input_index)];
+            const auto existing = std::find_if(
+                inputs.begin(), inputs.end(),
+                [&](const tqex_aggregate_batch_input &input) {
+                    return input.input_index == input_index;
+                });
+            if (existing == inputs.end()) {
+                inputs.push_back({input_index, data_slot});
+            } else if (existing->data_slot != data_slot) {
+                throw InternalException(
+                    "native aggregate input maps to inconsistent resident slots");
+            }
+            const auto kind = aggregate.backend_spec.kind;
+            const auto additive =
+                kind == TQEX_AGGREGATE_KIND_COUNT_STAR ||
+                kind == TQEX_AGGREGATE_KIND_COUNT_VALUE ||
+                kind == TQEX_AGGREGATE_KIND_SUM ||
+                kind == TQEX_AGGREGATE_KIND_AVG;
+            if (!additive || aggregate.string_distinct ||
+                aggregate.decimal_product_sum) {
+                incompatible_inputs.insert(input_index);
+            }
+        }
+
+        vector<tqex_aggregate_batch_input> compatible;
+        vector<tqex_aggregate_batch_input> legacy;
+        for (const auto &input : inputs) {
+            if (incompatible_inputs.find(input.input_index) ==
+                incompatible_inputs.end()) {
+                compatible.push_back(input);
+            } else {
+                legacy.push_back(input);
+            }
+        }
+        if (plan.aggregate_backend->DeviceIndex() >= 0 &&
+            compatible.size() >= 2) {
+            plan.aggregate_backend->UpdateManyFromBatch(
+                aggregate_state, batch, compatible);
+        } else {
+            legacy.insert(legacy.end(), compatible.begin(),
+                          compatible.end());
+        }
+
+        unordered_set<int32_t> updated_legacy_inputs;
+        for (idx_t aggregate_index = 0;
+             aggregate_index < plan.aggregates.size(); aggregate_index++) {
+            const auto &aggregate = plan.aggregates[aggregate_index];
+            const auto input_index = aggregate.backend_spec.input_index;
+            if (incompatible_inputs.find(input_index) ==
+                incompatible_inputs.end()) {
+                continue;
+            }
+            if (aggregate.decimal_product_sum) {
+                const auto lhs = NumericCast<idx_t>(input_index);
+                const auto rhs = NumericCast<idx_t>(
+                    aggregate.decimal_rhs_input_index);
+                plan.aggregate_backend->UpdateDecimalProductSumFromBatch(
+                    *decimal_product_sum_programs[aggregate_index], batch,
+                    resident_slots[lhs], resident_slots[rhs]);
+                continue;
+            }
+            if (aggregate.string_distinct) {
+                if (exact_string_distinct_cardinality &&
+                    aggregate_index <
+                        exact_string_distinct_cardinality->size() &&
+                    (*exact_string_distinct_cardinality)[aggregate_index] >=
+                        0) {
+                    continue;
+                }
+                const auto source = NumericCast<idx_t>(input_index);
+                plan.aggregate_backend->UpdateStringDistinct(
+                    *string_distinct_programs[aggregate_index], batch,
+                    resident_slots[source]);
+                continue;
+            }
+            if (updated_legacy_inputs.insert(input_index).second) {
+                plan.aggregate_backend->UpdateFromBatch(
+                    aggregate_state, input_index, batch,
+                    input_index < 0
+                        ? -1
+                        : resident_slots[NumericCast<idx_t>(input_index)]);
+            }
+        }
+        for (const auto &input : legacy) {
+            if (incompatible_inputs.find(input.input_index) !=
+                incompatible_inputs.end()) {
+                continue;
+            }
+            plan.aggregate_backend->UpdateFromBatch(
+                aggregate_state, input.input_index, batch, input.data_slot);
+        }
     }
 
     const NativeVarcharDictionaryExecutionRequest *
@@ -1355,8 +1519,8 @@ public:
         }
         if (resident_cache_build && resident_cache_entry &&
             !resident_cache_entry->complete &&
-            resident_q6_cache == resident_cache_entry) {
-            DestroyResidentQ6Cache();
+            resident_ungrouped_cache == resident_cache_entry) {
+            DestroyResidentUngroupedCache();
             resident_cache_entry = nullptr;
         }
         if (stage_cache_build && stage_cache_entry &&
@@ -1386,7 +1550,7 @@ public:
             return false;
         }
         auto reservation = varchar_dictionary_ledger->TryReserve(
-            ResidentCacheClass::Q6_SCAN, byte_size);
+            ResidentCacheClass::COLUMN_PAGE, byte_size);
         if (!reservation.Valid() || !reservation.Commit()) {
             resident_cache_disabled = true;
             resident_cache_entry->Clear();
@@ -1405,8 +1569,8 @@ public:
         }
         if (resident_cache_disabled || !resident_cache_entry ||
             resident_cache_entry->batches.empty()) {
-            if (resident_q6_cache == resident_cache_entry) {
-                DestroyResidentQ6Cache();
+            if (resident_ungrouped_cache == resident_cache_entry) {
+                DestroyResidentUngroupedCache();
             }
             resident_cache_entry = nullptr;
         } else {
@@ -1543,6 +1707,14 @@ public:
     shared_ptr<TqexClientContextState> hook_state_ref;
     tqex_aggregate_state *aggregate_state;
     shared_ptr<NativeGroupedAggregateProgram> grouped_state;
+    bool grouped_unique_count_enabled = false;
+    shared_ptr<NativeGroupKeyUniqueCountProgram> grouped_unique_count_program;
+    NativeGroupKeyUniqueCountView grouped_unique_count_rows;
+    idx_t grouped_unique_count_output_end = 0;
+    bool grouped_distinct_once_enabled = false;
+    shared_ptr<NativeGroupedDistinctOnceResult> grouped_distinct_once_result;
+    NativeGroupedDistinctOnceView grouped_distinct_once_rows;
+    idx_t grouped_distinct_once_output_end = 0;
     vector<shared_ptr<NativeGroupedStringMinProgram>> grouped_string_min_programs;
     vector<NativeSelectedGroupedStrings> grouped_string_min_results;
     shared_ptr<NativeGroupKeyProgram> grouped_group_key_program;
@@ -1594,7 +1766,7 @@ public:
     vector<shared_ptr<NativeDecimalAffineProductSumProgram>> joined_decimal_programs;
     vector<tqex_decimal_affine_product_sum_result> joined_decimal_results;
     unique_lock<mutex> resident_cache_guard;
-    ResidentQ6CacheEntry *resident_cache_entry = nullptr;
+    ResidentUngroupedCacheEntry *resident_cache_entry = nullptr;
     bool resident_cache_hit = false;
     bool resident_cache_build = false;
     bool resident_cache_disabled = false;
@@ -1625,7 +1797,8 @@ public:
                                   const NativePlan &plan) {
         if ((plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
              !global_state.resident_cache_hit) ||
-            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN ||
+            (plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+             !global_state.resident_cache_hit) ||
             plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN ||
             plan.kind == NativePlanKind::FILTERED_SCAN ||
             plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN) {
@@ -2076,6 +2249,105 @@ constexpr idx_t NATIVE_JOIN_BUILD_MAX_ROWS = 4ULL * 1024ULL * 1024ULL;
 constexpr idx_t NATIVE_GROUPED_STRING_OUTPUT_MAX_ROWS = 4096;
 constexpr idx_t NATIVE_GROUPED_COMPOSITE_OUTPUT_MAX_ROWS = 4096;
 
+bool CanUseGroupedUniqueCount(const NativePlan &plan) {
+    if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
+        !plan.scan->bind_data || plan.grouped_keys.size() > 1 ||
+        plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
+        plan.grouped_aggregates.size() != 1 ||
+        plan.grouped_aggregates[0].backend_spec.kind !=
+            TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
+        plan.grouped_aggregates[0].string_min ||
+        plan.grouped_output_sources.size() != 2 ||
+        plan.grouped_output_sources[0] != 0 ||
+        plan.grouped_output_sources[1] != 1 ||
+        plan.grouped_order_sources.size() != 1 ||
+        plan.grouped_order_sources[0] != 1 ||
+        plan.grouped_order_descending.size() != 1 ||
+        plan.grouped_order_nulls_first.size() != 1) {
+        return false;
+    }
+    const auto key_type =
+        plan.grouped_keys.empty() ? plan.grouped_group_key_type.id()
+                                  : plan.grouped_keys[0].logical_type.id();
+    if (key_type != LogicalTypeId::TINYINT &&
+        key_type != LogicalTypeId::SMALLINT &&
+        key_type != LogicalTypeId::INTEGER &&
+        key_type != LogicalTypeId::BIGINT && key_type != LogicalTypeId::DATE &&
+        key_type != LogicalTypeId::TIMESTAMP) {
+        return false;
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    return bind.table.IsDuckTable() &&
+           bind.table.GetStorage().GetTotalRows() <=
+               NATIVE_SCAN_MORSEL_ROWS;
+}
+
+bool CanUseGroupedDistinctOnce(const NativePlan &plan) {
+    if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
+        !plan.scan->bind_data || plan.grouped_keys.size() > 1 ||
+        plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
+        plan.grouped_aggregates.size() != 1 ||
+        plan.grouped_aggregates[0].backend_spec.kind !=
+            TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT ||
+        plan.grouped_aggregates[0].string_min ||
+        plan.grouped_aggregates[0].backend_spec.input_index < 0 ||
+        (plan.grouped_aggregates[0].backend_spec.scalar_type !=
+             TQEX_GROUPED_AGGREGATE_SCALAR_INT32 &&
+         plan.grouped_aggregates[0].backend_spec.scalar_type !=
+             TQEX_GROUPED_AGGREGATE_SCALAR_INT64) ||
+        plan.grouped_output_sources.size() != 2 ||
+        plan.grouped_output_sources[0] != 0 ||
+        plan.grouped_output_sources[1] != 1 ||
+        plan.grouped_order_sources.size() != 1 ||
+        plan.grouped_order_sources[0] != 1 ||
+        plan.grouped_order_descending.size() != 1 ||
+        plan.grouped_order_nulls_first.size() != 1 ||
+        plan.grouped_limit <= 0 || plan.grouped_offset < 0) {
+        return false;
+    }
+    const auto key_type =
+        plan.grouped_keys.empty() ? plan.grouped_group_key_type.id()
+                                  : plan.grouped_keys[0].logical_type.id();
+    if (key_type != LogicalTypeId::TINYINT &&
+        key_type != LogicalTypeId::SMALLINT &&
+        key_type != LogicalTypeId::INTEGER &&
+        key_type != LogicalTypeId::BIGINT && key_type != LogicalTypeId::DATE &&
+        key_type != LogicalTypeId::TIMESTAMP) {
+        return false;
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    return bind.table.IsDuckTable() &&
+           bind.table.GetStorage().GetTotalRows() <=
+               NATIVE_SCAN_MORSEL_ROWS;
+}
+
+bool CanUseGroupedResidentCache(const NativePlan &plan) {
+    if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
+        !plan.scan->bind_data || !plan.aggregate_backend ||
+        !plan.expression_instructions.empty() || !plan.string_filters.empty() ||
+        !plan.string_transforms.empty() || plan.string_case) {
+        return false;
+    }
+    for (const auto &key : plan.grouped_keys) {
+        if (key.logical_type.id() == LogicalTypeId::VARCHAR) {
+            return false;
+        }
+    }
+    if (plan.grouped_keys.empty() &&
+        plan.grouped_group_key_type.id() == LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    for (const auto &aggregate : plan.grouped_aggregates) {
+        if (aggregate.string_min) {
+            return false;
+        }
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    return bind.table.IsDuckTable() &&
+           bind.table.GetStorage().GetTotalRows() <=
+               NATIVE_SCAN_MORSEL_ROWS;
+}
+
 bool PlanRequiresStringColumns(const NativePlan &plan) {
     if (plan.string_case) {
         return true;
@@ -2142,7 +2414,7 @@ idx_t GroupedScanTargetRows(const NativePlan &plan) {
                                            : NATIVE_SCAN_MORSEL_ROWS;
 }
 
-idx_t ResidentDecimalScanTargetRows(const NativePlan &plan) {
+idx_t ResidentUngroupedScanTargetRows(const NativePlan &plan) {
     if (plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN &&
         PlanRequiresStringColumns(plan)) {
         // Ordered VARCHAR plans retain only a bounded result window. Let the
@@ -2150,7 +2422,7 @@ idx_t ResidentDecimalScanTargetRows(const NativePlan &plan) {
         // admissible instead of forcing sixteen 64K sorts for ClickBench 1M.
         return NATIVE_ORDERED_STRING_MORSEL_ROWS;
     }
-    if (!IsQ6ResidentCacheShape(plan) ||
+    if (!IsUngroupedResidentCacheShape(plan) ||
         plan.aggregate_backend->DeviceIndex() < 0 ||
         PlanRequiresStringColumns(plan)) {
         return PlanRequiresStringColumns(plan) ? 64ULL * 1024ULL
@@ -2158,11 +2430,20 @@ idx_t ResidentDecimalScanTargetRows(const NativePlan &plan) {
     }
 
     vector<int32_t> scalar_types(plan.scan->output_types.size(), -1);
-    const auto &aggregate = plan.aggregates[0];
-    scalar_types[NumericCast<idx_t>(aggregate.backend_spec.input_index)] =
-        aggregate.backend_spec.scalar_type;
-    scalar_types[NumericCast<idx_t>(aggregate.decimal_rhs_input_index)] =
-        TQEX_BATCH_SCALAR_INT64;
+    for (const auto &aggregate : plan.aggregates) {
+        if (aggregate.backend_spec.input_index >= 0) {
+            scalar_types[NumericCast<idx_t>(
+                aggregate.backend_spec.input_index)] =
+                aggregate.string_distinct
+                    ? TQEX_BATCH_SCALAR_STRING
+                    : aggregate.backend_spec.scalar_type;
+        }
+        if (aggregate.decimal_rhs_input_index >= 0) {
+            scalar_types[NumericCast<idx_t>(
+                aggregate.decimal_rhs_input_index)] =
+                TQEX_BATCH_SCALAR_INT64;
+        }
+    }
     for (idx_t input = 0; input < plan.filter_input_indices.size(); input++) {
         scalar_types[plan.filter_input_indices[input]] =
             plan.filter_input_scalar_types[input];
@@ -3144,7 +3425,7 @@ public:
     NativeScanMorsel(const NativePlan &plan_p,
                      const TqexExecutionSourceState &state)
         : plan(plan_p), row_count(0),
-          target_rows(ResidentDecimalScanTargetRows(plan)),
+          target_rows(ResidentUngroupedScanTargetRows(plan)),
           columns(plan.scan->output_types.size()),
           omit_raw_varchar(plan.scan->output_types.size(), false) {
         for (auto &aggregate : plan.aggregates) {
@@ -3373,57 +3654,17 @@ public:
             row_count = 0;
             return;
         }
-        vector<bool> updated(plan.runtime_input_count, false);
-        bool count_star = false;
-        for (idx_t aggregate_index = 0; aggregate_index < plan.aggregates.size();
-             aggregate_index++) {
-            auto &aggregate = plan.aggregates[aggregate_index];
-            const auto input_index = aggregate.backend_spec.input_index;
-            if (aggregate.decimal_product_sum) {
-                D_ASSERT(input_index >= 0 && aggregate.decimal_rhs_input_index >= 0);
-                D_ASSERT(aggregate_index < state.decimal_product_sum_programs.size());
-                D_ASSERT(state.decimal_product_sum_programs[aggregate_index]);
-                const auto lhs_index = NumericCast<idx_t>(input_index);
-                const auto rhs_index =
-                    NumericCast<idx_t>(aggregate.decimal_rhs_input_index);
-                plan.aggregate_backend->UpdateDecimalProductSumFromBatch(
-                    *state.decimal_product_sum_programs[aggregate_index],
-                    resident_batch.Get(), resident_slots[lhs_index],
-                    resident_slots[rhs_index]);
-                continue;
-            }
-            if (aggregate.string_distinct) {
-                D_ASSERT(input_index >= 0);
-                D_ASSERT(aggregate_index < state.string_distinct_programs.size());
-                D_ASSERT(state.string_distinct_programs[aggregate_index]);
-                const auto index = NumericCast<idx_t>(input_index);
-                plan.aggregate_backend->UpdateStringDistinct(
-                    *state.string_distinct_programs[aggregate_index], resident_batch.Get(),
-                    resident_slots[index]);
-                continue;
-            }
-            if (input_index < 0) {
-                count_star = true;
-                continue;
-            }
-            const auto index = NumericCast<idx_t>(input_index);
-            if (!updated[index]) {
-                plan.aggregate_backend->UpdateFromBatch(
-                    state.aggregate_state, input_index, resident_batch.Get(), resident_slots[index]);
-                updated[index] = true;
-            }
-        }
-        if (count_star) {
-            plan.aggregate_backend->UpdateFromBatch(state.aggregate_state, -1,
-                                                    resident_batch.Get(), -1);
-        }
+        state.UpdateUngroupedAggregates(
+            plan, resident_batch.Get(), resident_slots);
         idx_t resident_byte_size = row_count;
         for (idx_t column = 0; column < columns.size(); ++column) {
             if (columns[column].Active() && !omit_raw_varchar[column]) {
                 resident_byte_size += columns[column].ResidentByteSize();
             }
         }
-        if (state.AdoptResidentBatch(resident_batch.Get(), std::move(resident_slots),
+        if (state.CanAdoptResidentBatch() &&
+            state.AdoptResidentBatch(resident_batch.Get(),
+                                     std::move(resident_slots),
                                      resident_byte_size)) {
             resident_batch.Release();
         }
@@ -3706,7 +3947,8 @@ public:
         if (Empty()) {
             return;
         }
-        D_ASSERT(state.grouped_state);
+        D_ASSERT(state.grouped_unique_count_enabled ||
+                 state.grouped_distinct_once_enabled || state.grouped_state);
         NativeBatchGuard resident_batch(plan.aggregate_backend, row_count);
         vector<int32_t> resident_slots(plan.runtime_input_count, -1);
         for (idx_t column = 0; column < columns.size(); column++) {
@@ -3747,13 +3989,80 @@ public:
         ApplyPreparedScalarPrograms(
             plan, state, resident_batch.Get(), resident_slots);
         ApplyPreparedStringCase(plan, resident_batch.Get(), resident_slots);
-        ApplyPreparedStringTransforms(plan, resident_batch.Get(), resident_slots);
+        ApplyPreparedStringTransforms(
+            plan, resident_batch.Get(), resident_slots);
         if (plan.grouped_group_key_input_index >= resident_slots.size() ||
             resident_slots[plan.grouped_group_key_input_index] < 0) {
             throw InternalException(
                 "native grouped resident group-key slot is unavailable");
         }
         int32_t group_slot = resident_slots[plan.grouped_group_key_input_index];
+        if (state.grouped_distinct_once_enabled) {
+            if (state.grouped_distinct_once_result) {
+                throw InternalException(
+                    "native grouped distinct-once scan exceeded one resident morsel");
+            }
+            const auto value_source = NumericCast<idx_t>(
+                plan.grouped_aggregates[0].backend_spec.input_index);
+            if (value_source >= resident_slots.size() ||
+                resident_slots[value_source] < 0) {
+                throw InternalException(
+                    "native grouped distinct-once value slot is unavailable");
+            }
+            state.grouped_distinct_once_result =
+                plan.aggregate_backend->CreateGroupedDistinctOnce(
+                    resident_batch.Get(), group_slot,
+                    resident_slots[value_source],
+                    NumericCast<int64_t>(NATIVE_SCAN_MORSEL_ROWS));
+            idx_t resident_byte_size = row_count;
+            for (idx_t column = 0; column < columns.size(); ++column) {
+                if (columns[column].Active() && !omit_raw_varchar[column]) {
+                    resident_byte_size += columns[column].ResidentByteSize();
+                }
+            }
+            if (state.CanAdoptResidentBatch() &&
+                state.AdoptResidentBatch(
+                    resident_batch.Get(), std::move(resident_slots),
+                    resident_byte_size)) {
+                resident_batch.Release();
+            }
+            for (auto &column : columns) {
+                column.Reset();
+            }
+            row_count = 0;
+            return;
+        }
+        if (state.grouped_unique_count_enabled) {
+            if (state.grouped_unique_count_program) {
+                throw InternalException(
+                    "native unique-count grouped scan exceeded one resident morsel");
+            }
+            state.grouped_unique_count_program =
+                plan.grouped_keys.empty() &&
+                        plan.grouped_group_count == 256
+                    ? plan.aggregate_backend
+                          ->CreateGroupKeyUniqueCountProvenZeroBasedDomain(
+                              resident_batch.Get(), group_slot, 255)
+                    : plan.aggregate_backend->CreateGroupKeyUniqueCount(
+                          resident_batch.Get(), group_slot);
+            idx_t resident_byte_size = row_count;
+            for (idx_t column = 0; column < columns.size(); ++column) {
+                if (columns[column].Active() && !omit_raw_varchar[column]) {
+                    resident_byte_size += columns[column].ResidentByteSize();
+                }
+            }
+            if (state.CanAdoptResidentBatch() &&
+                state.AdoptResidentBatch(
+                    resident_batch.Get(), std::move(resident_slots),
+                    resident_byte_size)) {
+                resident_batch.Release();
+            }
+            for (auto &column : columns) {
+                column.Reset();
+            }
+            row_count = 0;
+            return;
+        }
         int64_t active_group_count = -1;
         if (plan.requires_group_key_encoding) {
             if (plan.grouped_keys.size() > 1) {
@@ -3856,6 +4165,20 @@ public:
             *plan.aggregate_backend, *state.grouped_state,
             resident_batch.Get(), group_slot, grouped_update_inputs,
             incompatible_grouped_inputs, plan.grouped_update_many_policy);
+        if (CanUseGroupedResidentCache(plan)) {
+            idx_t resident_byte_size = row_count;
+            for (idx_t column = 0; column < columns.size(); ++column) {
+                if (columns[column].Active() && !omit_raw_varchar[column]) {
+                    resident_byte_size += columns[column].ResidentByteSize();
+                }
+            }
+            if (state.CanAdoptResidentBatch() &&
+                state.AdoptResidentBatch(
+                    resident_batch.Get(), std::move(resident_slots),
+                    resident_byte_size)) {
+                resident_batch.Release();
+            }
+        }
         for (auto &column : columns) {
             column.Reset();
         }
@@ -9461,11 +9784,11 @@ SourceResultType ExecuteNativeStageGraph(ExecutionContext &context,
 
 void ClearTqexResidentCache(const TqexClientContextState *owner) {
     {
-        lock_guard<mutex> guard(resident_q6_cache_lock);
-        if (resident_q6_cache) {
-            auto cache_owner = resident_q6_cache->owner.lock();
+        lock_guard<mutex> guard(resident_ungrouped_cache_lock);
+        if (resident_ungrouped_cache) {
+            auto cache_owner = resident_ungrouped_cache->owner.lock();
             if (!cache_owner || cache_owner.get() == owner) {
-                DestroyResidentQ6Cache();
+                DestroyResidentUngroupedCache();
             }
         }
     }
@@ -9644,22 +9967,51 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
             idx_t scan_time_ns = 0;
             idx_t append_time_ns = 0;
             idx_t compute_time_ns = 0;
+            vector<int64_t> exact_string_distinct_cardinality(
+                native_plan->aggregates.size(), -1);
             if (state.resident_cache_hit) {
                 D_ASSERT(state.resident_cache_entry);
-                D_ASSERT(IsQ6ResidentCacheShape(*native_plan));
+                D_ASSERT(IsUngroupedResidentCacheShape(*native_plan));
                 auto phase_start = std::chrono::steady_clock::now();
-                auto &aggregate = native_plan->aggregates[0];
-                const auto lhs_index = NumericCast<idx_t>(aggregate.backend_spec.input_index);
-                const auto rhs_index =
-                    NumericCast<idx_t>(aggregate.decimal_rhs_input_index);
+                bool resident_replay_required = false;
+                const auto full_unfiltered_scan =
+                    native_plan->filter_root_index < 0 &&
+                    native_plan->filter_clauses.empty() &&
+                    native_plan->string_filters.empty();
+                for (idx_t aggregate_index = 0;
+                     aggregate_index < native_plan->aggregates.size();
+                     aggregate_index++) {
+                    const auto &aggregate =
+                        native_plan->aggregates[aggregate_index];
+                    if (full_unfiltered_scan && aggregate.string_distinct &&
+                        aggregate.backend_spec.input_index >= 0) {
+                        const auto request =
+                            state.WarmVarcharDictionaryRequest(
+                                NumericCast<idx_t>(
+                                    aggregate.backend_spec.input_index));
+                        if (request &&
+                            request->handle.Semantics() ==
+                                TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
+                            request->handle.Cardinality() >= 0) {
+                            exact_string_distinct_cardinality
+                                [aggregate_index] =
+                                    request->handle.Cardinality();
+                            continue;
+                        }
+                    }
+                    resident_replay_required = true;
+                }
                 for (auto &cached : state.resident_cache_entry->batches) {
+                    if (!resident_replay_required) {
+                        break;
+                    }
                     native_plan->aggregate_backend->ResetBatchSelection(cached.batch);
                     ApplyPreparedScalarPrograms(
                         *native_plan, state, cached.batch,
                         cached.resident_slots);
-                    native_plan->aggregate_backend->UpdateDecimalProductSumFromBatch(
-                        *state.decimal_product_sum_programs[0], cached.batch,
-                        cached.resident_slots[lhs_index], cached.resident_slots[rhs_index]);
+                    state.UpdateUngroupedAggregates(
+                        *native_plan, cached.batch, cached.resident_slots,
+                        &exact_string_distinct_cardinality);
                 }
                 compute_time_ns = NumericCast<idx_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -9739,8 +10091,13 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     result.status = 0;
                     result.is_null = 0;
                     result.value_kind = TQEX_AGGREGATE_VALUE_KIND_INT64;
-                    result.int64_value = native_plan->aggregate_backend->FinalizeStringDistinct(
-                        *state.string_distinct_programs[aggregate_index]);
+                    result.int64_value =
+                        exact_string_distinct_cardinality[aggregate_index] >= 0
+                            ? exact_string_distinct_cardinality[aggregate_index]
+                            : native_plan->aggregate_backend
+                                  ->FinalizeStringDistinct(
+                                      *state.string_distinct_programs
+                                           [aggregate_index]);
                 } else if (native_plan->aggregates[aggregate_index].decimal_product_sum) {
                     D_ASSERT(aggregate_index < state.decimal_product_sum_programs.size());
                     const auto decimal_result =
@@ -10544,6 +10901,140 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 return SourceResultType::FINISHED;
             }
             if (!state.grouped_prepared) {
+                if (state.resident_cache_hit) {
+                    if (!CanUseGroupedResidentCache(*native_plan) ||
+                        !state.resident_cache_entry) {
+                        throw InternalException(
+                            "native grouped resident replay shape is invalid");
+                    }
+                    for (auto &cached : state.resident_cache_entry->batches) {
+                        if (state.grouped_unique_count_program ||
+                            state.grouped_distinct_once_result) {
+                            throw InternalException(
+                                "native grouped unique-count cache has more than one morsel");
+                        }
+                        native_plan->aggregate_backend->ResetBatchSelection(
+                            cached.batch);
+                        ApplyPreparedScalarPrograms(
+                            *native_plan, state, cached.batch,
+                            cached.resident_slots);
+                        const auto key_source =
+                            native_plan->grouped_group_key_input_index;
+                        if (key_source >= cached.resident_slots.size() ||
+                            cached.resident_slots[key_source] < 0) {
+                            throw InternalException(
+                                "native grouped unique-count cached key slot is unavailable");
+                        }
+                        if (state.grouped_distinct_once_enabled) {
+                            const auto value_source = NumericCast<idx_t>(
+                                native_plan->grouped_aggregates[0]
+                                    .backend_spec.input_index);
+                            if (value_source >=
+                                    cached.resident_slots.size() ||
+                                cached.resident_slots[value_source] < 0) {
+                                throw InternalException(
+                                    "native grouped distinct-once cached value slot is unavailable");
+                            }
+                            state.grouped_distinct_once_result =
+                                native_plan->aggregate_backend
+                                    ->CreateGroupedDistinctOnce(
+                                        cached.batch,
+                                        cached.resident_slots[key_source],
+                                        cached.resident_slots[value_source],
+                                        NumericCast<int64_t>(
+                                            NATIVE_SCAN_MORSEL_ROWS));
+                        } else if (state.grouped_unique_count_enabled) {
+                            state.grouped_unique_count_program =
+                                native_plan->grouped_keys.empty() &&
+                                        native_plan->grouped_group_count == 256
+                                    ? native_plan->aggregate_backend
+                                          ->CreateGroupKeyUniqueCountProvenZeroBasedDomain(
+                                              cached.batch,
+                                              cached.resident_slots[key_source],
+                                              255)
+                                    : native_plan->aggregate_backend
+                                          ->CreateGroupKeyUniqueCount(
+                                              cached.batch,
+                                              cached.resident_slots[key_source]);
+                        } else {
+                            int32_t group_slot =
+                                cached.resident_slots[key_source];
+                            int64_t active_group_count = -1;
+                            if (native_plan->requires_group_key_encoding) {
+                                if (native_plan->grouped_keys.size() > 1) {
+                                    vector<int32_t> key_slots;
+                                    for (const auto &key :
+                                         native_plan->grouped_keys) {
+                                        const auto slot = cached.resident_slots
+                                            [key.runtime_source_index];
+                                        if (slot < 0) {
+                                            throw InternalException(
+                                                "native grouped cached composite key slot is unavailable");
+                                        }
+                                        key_slots.push_back(slot);
+                                    }
+                                    group_slot = native_plan->aggregate_backend
+                                                     ->EncodeCompositeGroupKeyBatch(
+                                                         *state.grouped_composite_group_key_program,
+                                                         cached.batch, key_slots);
+                                    active_group_count =
+                                        native_plan->aggregate_backend
+                                            ->ActiveGroupCount(
+                                                *state.grouped_composite_group_key_program);
+                                } else {
+                                    group_slot = native_plan->aggregate_backend
+                                                     ->EncodeGroupKeyBatch(
+                                                         *state.grouped_group_key_program,
+                                                         cached.batch,
+                                                         group_slot);
+                                    active_group_count =
+                                        native_plan->aggregate_backend
+                                            ->ActiveGroupCount(
+                                                *state.grouped_group_key_program);
+                                }
+                                if (active_group_count < 0 ||
+                                    active_group_count >
+                                        native_plan->grouped_group_count) {
+                                    throw InternalException(
+                                        "native grouped cached active group count is invalid");
+                                }
+                                native_plan->aggregate_backend
+                                    ->ReserveGroupedAggregate(
+                                        *state.grouped_state,
+                                        active_group_count);
+                            }
+                            vector<tqex_grouped_aggregate_batch_input>
+                                grouped_update_inputs;
+                            unordered_set<int32_t>
+                                incompatible_grouped_inputs;
+                            for (auto output_index :
+                                 native_plan
+                                     ->grouped_numeric_aggregate_output_indices) {
+                                const auto &aggregate =
+                                    native_plan->grouped_aggregates
+                                        [output_index];
+                                const auto input_index =
+                                    aggregate.backend_spec.input_index;
+                                const auto data_slot =
+                                    input_index < 0
+                                        ? -1
+                                        : cached.resident_slots
+                                              [NumericCast<idx_t>(input_index)];
+                                RecordGroupedUpdateInput(
+                                    grouped_update_inputs,
+                                    incompatible_grouped_inputs,
+                                    input_index, data_slot,
+                                    aggregate.backend_spec.kind);
+                            }
+                            ApplyGroupedUpdateInputs(
+                                *native_plan->aggregate_backend,
+                                *state.grouped_state, cached.batch, group_slot,
+                                grouped_update_inputs,
+                                incompatible_grouped_inputs,
+                                native_plan->grouped_update_many_policy);
+                        }
+                    }
+                } else {
                 auto &local_state = input.local_state.Cast<TqexExecutionLocalSourceState>();
                 auto &scan = *native_plan->scan;
                 DataChunk scan_chunk;
@@ -10567,8 +11058,68 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     }
                 }
                 morsel.Flush(state);
+                }
                 state.CompleteVarcharDictionaryBuilds(*native_plan);
 
+                if (state.grouped_distinct_once_enabled) {
+                    if (!state.grouped_distinct_once_result) {
+                        throw InternalException(
+                            "native grouped distinct-once result is unavailable");
+                    }
+                    state.grouped_distinct_once_rows =
+                        native_plan->aggregate_backend->ExportCountOrdered(
+                            *state.grouped_distinct_once_result,
+                            native_plan->grouped_order_descending[0] != 0,
+                            native_plan->grouped_order_nulls_first[0] != 0,
+                            native_plan->grouped_limit,
+                            native_plan->grouped_offset);
+                    const auto row_count =
+                        state.grouped_distinct_once_rows.group_keys.size();
+                    if (state.grouped_distinct_once_rows
+                                .group_key_validity.size() != row_count ||
+                        state.grouped_distinct_once_rows
+                                .distinct_counts.size() != row_count) {
+                        throw InternalException(
+                            "native grouped distinct-once export arity differs");
+                    }
+                    state.grouped_output_offset = 0;
+                    state.grouped_distinct_once_output_end = row_count;
+                } else if (state.grouped_unique_count_enabled) {
+                    if (!state.grouped_unique_count_program) {
+                        throw InternalException(
+                            "native grouped unique-count result is unavailable");
+                    }
+                    state.grouped_unique_count_rows =
+                        native_plan->aggregate_backend
+                            ->ExportOrderedGroupKeyUniqueCount(
+                                *state.grouped_unique_count_program,
+                                native_plan->grouped_order_descending[0] != 0,
+                                native_plan->grouped_order_nulls_first[0] != 0);
+                    const auto row_count =
+                        state.grouped_unique_count_rows.keys.size();
+                    if (state.grouped_unique_count_rows.counts.size() !=
+                            row_count ||
+                        state.grouped_unique_count_rows.key_validity.size() !=
+                            row_count) {
+                        throw InternalException(
+                            "native grouped unique-count export arity differs");
+                    }
+                    state.grouped_output_offset = NumericCast<idx_t>(
+                        std::min<int64_t>(
+                            std::max<int64_t>(native_plan->grouped_offset, 0),
+                            NumericCast<int64_t>(row_count)));
+                    const auto available =
+                        row_count - state.grouped_output_offset;
+                    const auto selected =
+                        native_plan->grouped_limit < 0
+                            ? available
+                            : std::min<idx_t>(
+                                  available,
+                                  NumericCast<idx_t>(
+                                      native_plan->grouped_limit));
+                    state.grouped_unique_count_output_end =
+                        state.grouped_output_offset + selected;
+                } else {
                 const auto aggregate_count = native_plan->grouped_aggregates.size();
                 const auto numeric_aggregate_count =
                     native_plan->grouped_numeric_aggregate_output_indices.size();
@@ -10997,7 +11548,80 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     state.grouped_string_min_results =
                         std::move(staged_selected_string_min_results);
                 }
+                }
                 state.grouped_prepared = true;
+                state.CompleteResidentCacheBuild();
+            }
+            if (state.grouped_distinct_once_enabled) {
+                if (state.grouped_output_offset >=
+                    state.grouped_distinct_once_output_end) {
+                    state.grouped_finished = true;
+                    return SourceResultType::FINISHED;
+                }
+                const auto output_count = MinValue<idx_t>(
+                    STANDARD_VECTOR_SIZE,
+                    state.grouped_distinct_once_output_end -
+                        state.grouped_output_offset);
+                chunk.SetCardinality(output_count);
+                for (idx_t row = 0; row < output_count; ++row) {
+                    const auto index = state.grouped_output_offset + row;
+                    const auto &key_type = GroupedKeyType(*native_plan, 0);
+                    chunk.SetValue(
+                        0, row,
+                        state.grouped_distinct_once_rows
+                                .group_key_validity[index]
+                            ? GroupedKeyValue(
+                                  key_type,
+                                  state.grouped_distinct_once_rows
+                                      .group_keys[index])
+                            : Value(key_type));
+                    chunk.SetValue(
+                        1, row,
+                        Value::BIGINT(
+                            state.grouped_distinct_once_rows
+                                .distinct_counts[index]));
+                }
+                state.grouped_output_offset += output_count;
+                if (state.grouped_output_offset >=
+                    state.grouped_distinct_once_output_end) {
+                    state.grouped_finished = true;
+                    return SourceResultType::FINISHED;
+                }
+                return SourceResultType::HAVE_MORE_OUTPUT;
+            }
+            if (state.grouped_unique_count_enabled) {
+                if (state.grouped_output_offset >=
+                    state.grouped_unique_count_output_end) {
+                    state.grouped_finished = true;
+                    return SourceResultType::FINISHED;
+                }
+                const auto output_count = MinValue<idx_t>(
+                    STANDARD_VECTOR_SIZE,
+                    state.grouped_unique_count_output_end -
+                        state.grouped_output_offset);
+                chunk.SetCardinality(output_count);
+                for (idx_t row = 0; row < output_count; ++row) {
+                    const auto index = state.grouped_output_offset + row;
+                    const auto &key_type = GroupedKeyType(*native_plan, 0);
+                    chunk.SetValue(
+                        0, row,
+                        state.grouped_unique_count_rows.key_validity[index]
+                            ? GroupedKeyValue(
+                                  key_type,
+                                  state.grouped_unique_count_rows.keys[index])
+                            : Value(key_type));
+                    chunk.SetValue(
+                        1, row,
+                        Value::BIGINT(
+                            state.grouped_unique_count_rows.counts[index]));
+                }
+                state.grouped_output_offset += output_count;
+                if (state.grouped_output_offset >=
+                    state.grouped_unique_count_output_end) {
+                    state.grouped_finished = true;
+                    return SourceResultType::FINISHED;
+                }
+                return SourceResultType::HAVE_MORE_OUTPUT;
             }
             if (state.grouped_output_offset >= state.grouped_sort_indices.size()) {
                 state.grouped_finished = true;
