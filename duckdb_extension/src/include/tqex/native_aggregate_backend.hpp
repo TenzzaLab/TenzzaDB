@@ -621,6 +621,10 @@ public:
     void UpdateGroupedFromBatch(NativeGroupedAggregateProgram &program,
                                 int32_t input_index, const tqex_batch_state *batch,
                                 int32_t group_id_slot, int32_t data_slot) const;
+    void UpdateGroupedManyFromBatch(
+        NativeGroupedAggregateProgram &program, const tqex_batch_state *batch,
+        int32_t group_id_slot,
+        const vector<tqex_grouped_aggregate_batch_input> &inputs) const;
     int32_t GatherGroupedFromBatch(
         const NativeGroupedAggregateProgram &program,
         int32_t aggregate_index, tqex_batch_state *batch,
@@ -893,6 +897,9 @@ private:
     using GroupedUpdateBatchFunction = int32_t (*)(tqex_grouped_aggregate_state *, int32_t,
                                                   const tqex_batch_state *, int32_t, int32_t,
                                                   char *, size_t);
+    using GroupedUpdateManyBatchFunction = int32_t (*)(
+        tqex_grouped_aggregate_state *, const tqex_batch_state *, int32_t,
+        const tqex_grouped_aggregate_batch_input *, int64_t, char *, size_t);
     using GroupedGatherBatchFunction = int32_t (*)(
         const tqex_grouped_aggregate_state *, int32_t, tqex_batch_state *,
         int32_t, int32_t *, char *, size_t);
@@ -1271,6 +1278,7 @@ private:
                            GroupedCountFunction grouped_max_group_count_p,
                            GroupedUpdateFunction grouped_update_p,
                            GroupedUpdateBatchFunction grouped_update_batch_p,
+                           GroupedUpdateManyBatchFunction grouped_update_many_batch_p,
                            GroupedGatherBatchFunction grouped_gather_batch_p,
                            GroupedGatherSumGreaterThanBatchFunction
                                grouped_gather_sum_greater_than_batch_p,
@@ -1470,6 +1478,7 @@ private:
     GroupedCountFunction grouped_max_group_count;
     GroupedUpdateFunction grouped_update;
     GroupedUpdateBatchFunction grouped_update_batch;
+    GroupedUpdateManyBatchFunction grouped_update_many_batch;
     GroupedGatherBatchFunction grouped_gather_batch;
     GroupedGatherSumGreaterThanBatchFunction
         grouped_gather_sum_greater_than_batch;

@@ -2,6 +2,7 @@
 
 #include "tqex_execution_mode.hpp"
 #include "tqex/physical_tqex_execution.hpp"
+#include "tqex/resident_column_page_cache.hpp"
 #include "tqex/resident_varchar_dictionary_cache.hpp"
 #include "tqex_plan_generator.hpp"
 
@@ -1206,6 +1207,25 @@ unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctio
         LogicalType::UBIGINT,
         LogicalType::UBIGINT,
         LogicalType::VARCHAR,
+        LogicalType::BOOLEAN,
+        LogicalType::VARCHAR,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::VARCHAR,
     };
     names = {
         "captured_plans",
@@ -1251,6 +1271,25 @@ unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctio
         "lex_dictionary_cache_columns_requested",
         "lex_dictionary_cache_columns_hit",
         "lex_dictionary_cache_policy",
+        "column_page_cache_hit",
+        "column_page_cache_reason",
+        "column_page_cache_hits",
+        "column_page_cache_misses",
+        "column_page_cache_builds",
+        "column_page_cache_admission_rejections",
+        "column_page_cache_evictions",
+        "column_page_cache_resident_bytes",
+        "column_page_cache_query_bytes",
+        "column_page_cache_peak_bytes",
+        "column_page_cache_requested_peak_bytes",
+        "column_page_cache_available_bytes",
+        "column_page_cache_reserved_headroom_bytes",
+        "column_page_cache_pages_requested",
+        "column_page_cache_pages_hit",
+        "column_page_cache_pages_built",
+        "column_page_cache_columns_requested",
+        "column_page_cache_columns_hit",
+        "column_page_cache_policy",
     };
     auto state = GetOrCreateTqexState(context);
     state->MarkHookOptIn();
@@ -1335,16 +1374,64 @@ void TqexHookStatusFunction(ClientContext &context, TableFunctionInput &input, D
     output.SetValue(41, 0,
                     Value::UBIGINT(snapshot.lex_dictionary_cache_columns_hit));
     output.SetValue(42, 0, snapshot.lex_dictionary_cache_policy);
+    output.SetValue(43, 0,
+                    Value::BOOLEAN(snapshot.column_page_cache_hit));
+    output.SetValue(44, 0, snapshot.column_page_cache_reason);
+    output.SetValue(45, 0,
+                    Value::UBIGINT(snapshot.column_page_cache_hits));
+    output.SetValue(46, 0,
+                    Value::UBIGINT(snapshot.column_page_cache_misses));
+    output.SetValue(47, 0,
+                    Value::UBIGINT(snapshot.column_page_cache_builds));
+    output.SetValue(
+        48, 0,
+        Value::UBIGINT(snapshot.column_page_cache_admission_rejections));
+    output.SetValue(49, 0,
+                    Value::UBIGINT(snapshot.column_page_cache_evictions));
+    output.SetValue(
+        50, 0,
+        Value::UBIGINT(snapshot.column_page_cache_resident_bytes));
+    output.SetValue(51, 0,
+                    Value::UBIGINT(snapshot.column_page_cache_query_bytes));
+    output.SetValue(52, 0,
+                    Value::UBIGINT(snapshot.column_page_cache_peak_bytes));
+    output.SetValue(
+        53, 0,
+        Value::UBIGINT(snapshot.column_page_cache_requested_peak_bytes));
+    output.SetValue(
+        54, 0,
+        Value::UBIGINT(snapshot.column_page_cache_available_bytes));
+    output.SetValue(
+        55, 0,
+        Value::UBIGINT(snapshot.column_page_cache_reserved_headroom_bytes));
+    output.SetValue(
+        56, 0,
+        Value::UBIGINT(snapshot.column_page_cache_pages_requested));
+    output.SetValue(57, 0,
+                    Value::UBIGINT(snapshot.column_page_cache_pages_hit));
+    output.SetValue(58, 0,
+                    Value::UBIGINT(snapshot.column_page_cache_pages_built));
+    output.SetValue(
+        59, 0,
+        Value::UBIGINT(snapshot.column_page_cache_columns_requested));
+    output.SetValue(
+        60, 0,
+        Value::UBIGINT(snapshot.column_page_cache_columns_hit));
+    output.SetValue(61, 0, snapshot.column_page_cache_policy);
     data.finished = true;
 }
 
 } // namespace
 
 TqexClientContextState::~TqexClientContextState() {
+    if (resident_column_page_registry) {
+        resident_column_page_registry->Clear();
+    }
     if (resident_varchar_dictionary_registry) {
         resident_varchar_dictionary_registry->Clear();
     }
     ClearTqexResidentCache(this);
+    resident_column_page_registry.reset();
     resident_varchar_dictionary_registry.reset();
     resident_cache_ledger.reset();
 }
@@ -1405,6 +1492,7 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
     }
     const auto execution_mode = GetTqexExecutionMode(context);
     const auto fusion_policy = GetTqexFusionPolicy(context);
+    const auto grouped_update_policy = GetTqexGroupedUpdatePolicy(context);
     if (execution_mode == TqexExecutionMode::DUCKDB) {
         InvalidateOptimizerPlanning();
         RecordFusionDecision(fusion_policy, false);
@@ -1457,6 +1545,7 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
             candidate.decision.plan_path);
     }
     if (candidate.plan) {
+        candidate.plan->grouped_update_many_policy = grouped_update_policy;
         auto prepared = PrepareTqexPlan(*candidate.plan, execution_mode, GetTqexDevice(context),
                                         fusion_policy);
         if (!prepared.supported) {
@@ -1567,7 +1656,9 @@ void TqexClientContextState::RecordNativeQueryPlan() {
 
 void TqexClientContextState::RecordNativeQueryExecution() {
     auto registry = GetOrCreateResidentVarcharDictionaryRegistry();
+    auto column_registry = GetOrCreateResidentColumnPageRegistry();
     registry->BeginQuery();
+    column_registry->BeginQuery();
     lock_guard<mutex> guard(state_lock);
     state.native_query_executions++;
     state.last_native_error.clear();
@@ -1614,6 +1705,12 @@ void TqexClientContextState::RecordResidentVarcharDictionaryPolicy(
     lock_guard<mutex> guard(state_lock);
     state.lex_dictionary_cache_policy =
         ResidentVarcharDictionaryPolicyName(policy);
+}
+
+void TqexClientContextState::RecordResidentColumnPagePolicy(
+    ResidentColumnPagePolicy policy) {
+    lock_guard<mutex> guard(state_lock);
+    state.column_page_cache_policy = ResidentColumnPagePolicyName(policy);
 }
 
 void TqexClientContextState::RecordSupportDecision(TqexExecutionMode requested_mode_p,
@@ -1778,6 +1875,7 @@ TqexInternalPlanningGuard::~TqexInternalPlanningGuard() {
 TqexHookSnapshot TqexClientContextState::Snapshot() {
     TqexHookSnapshot result;
     auto registry = GetOrCreateResidentVarcharDictionaryRegistry();
+    auto column_registry = GetOrCreateResidentColumnPageRegistry();
     {
         lock_guard<mutex> guard(state_lock);
         result = state;
@@ -1803,6 +1901,33 @@ TqexHookSnapshot TqexClientContextState::Snapshot() {
     result.lex_dictionary_cache_columns_requested =
         metrics.columns_requested;
     result.lex_dictionary_cache_columns_hit = metrics.columns_hit;
+    const auto column_metrics = column_registry->Metrics();
+    result.column_page_cache_hit = column_metrics.last_query_hit;
+    result.column_page_cache_reason =
+        ResidentColumnPageReasonName(column_metrics.last_reason);
+    result.column_page_cache_hits = column_metrics.hits;
+    result.column_page_cache_misses = column_metrics.misses;
+    result.column_page_cache_builds = column_metrics.builds;
+    result.column_page_cache_admission_rejections =
+        column_metrics.admission_rejections;
+    result.column_page_cache_evictions = column_metrics.evictions;
+    result.column_page_cache_resident_bytes =
+        column_metrics.resident_bytes;
+    result.column_page_cache_query_bytes = column_metrics.query_bytes;
+    result.column_page_cache_peak_bytes = column_metrics.peak_bytes;
+    result.column_page_cache_requested_peak_bytes =
+        column_metrics.requested_peak_bytes;
+    result.column_page_cache_available_bytes =
+        column_metrics.available_bytes;
+    result.column_page_cache_reserved_headroom_bytes =
+        column_metrics.reserved_headroom_bytes;
+    result.column_page_cache_pages_requested =
+        column_metrics.pages_requested;
+    result.column_page_cache_pages_hit = column_metrics.pages_hit;
+    result.column_page_cache_pages_built = column_metrics.pages_built;
+    result.column_page_cache_columns_requested =
+        column_metrics.columns_requested;
+    result.column_page_cache_columns_hit = column_metrics.columns_hit;
     return result;
 }
 
@@ -1830,6 +1955,21 @@ TqexClientContextState::GetOrCreateResidentVarcharDictionaryRegistry() {
                     resident_cache_ledger));
     }
     return resident_varchar_dictionary_registry;
+}
+
+shared_ptr<ResidentColumnPageRegistry>
+TqexClientContextState::GetOrCreateResidentColumnPageRegistry() {
+    lock_guard<mutex> guard(state_lock);
+    if (!resident_cache_ledger) {
+        resident_cache_ledger =
+            shared_ptr<ResidentCacheLedger>(new ResidentCacheLedger());
+    }
+    if (!resident_column_page_registry) {
+        resident_column_page_registry =
+            shared_ptr<ResidentColumnPageRegistry>(
+                new ResidentColumnPageRegistry(resident_cache_ledger));
+    }
+    return resident_column_page_registry;
 }
 
 shared_ptr<TqexClientContextState> GetOrCreateTqexState(ClientContext &context) {

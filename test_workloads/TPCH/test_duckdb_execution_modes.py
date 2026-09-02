@@ -49,9 +49,11 @@ class DuckdbExecutionModeTests(unittest.TestCase):
             self.connection.execute("SET tqex_execution_mode='duckdb'")
             self.connection.execute("SET tqex_device='cpu'")
             self.connection.execute("SET tqex_expression_fusion='off'")
+            self.connection.execute("SET tqex_grouped_update_many='off'")
             other.execute("SET tqex_execution_mode='auto'")
             other.execute("SET tqex_device='cuda:1'")
             other.execute("SET tqex_expression_fusion='required'")
+            other.execute("SET tqex_grouped_update_many='required'")
             self.assertEqual(
                 self.connection.execute("SELECT current_setting('tqex_execution_mode')").fetchone()[0],
                 "duckdb",
@@ -80,6 +82,18 @@ class DuckdbExecutionModeTests(unittest.TestCase):
                 ).fetchone()[0],
                 "required",
             )
+            self.assertEqual(
+                self.connection.execute(
+                    "SELECT current_setting('tqex_grouped_update_many')"
+                ).fetchone()[0],
+                "off",
+            )
+            self.assertEqual(
+                other.execute(
+                    "SELECT current_setting('tqex_grouped_update_many')"
+                ).fetchone()[0],
+                "required",
+            )
         finally:
             other.close()
 
@@ -94,6 +108,10 @@ class DuckdbExecutionModeTests(unittest.TestCase):
     def test_invalid_expression_fusion_policy_is_rejected_when_set(self):
         with self.assertRaisesRegex(Exception, "off, auto, or required"):
             self.connection.execute("SET tqex_expression_fusion='cuda-only'")
+
+    def test_invalid_grouped_update_many_policy_is_rejected_when_set(self):
+        with self.assertRaisesRegex(Exception, "off, auto, or required"):
+            self.connection.execute("SET tqex_grouped_update_many='cuda-only'")
 
     def test_duckdb_mode_does_not_capture_or_wrap_queries(self):
         self.connection.execute("CREATE TABLE t(a INTEGER)")

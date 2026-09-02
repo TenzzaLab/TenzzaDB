@@ -13,7 +13,9 @@ namespace duckdb {
 namespace tqex {
 
 class ResidentCacheLedger;
+class ResidentColumnPageRegistry;
 class ResidentVarcharDictionaryRegistry;
+enum class ResidentColumnPagePolicy : uint8_t;
 enum class ResidentVarcharDictionaryPolicy : uint8_t;
 
 struct TqexHookSnapshot {
@@ -59,6 +61,25 @@ struct TqexHookSnapshot {
     idx_t lex_dictionary_cache_columns_requested = 0;
     idx_t lex_dictionary_cache_columns_hit = 0;
     string lex_dictionary_cache_policy = "off";
+    bool column_page_cache_hit = false;
+    string column_page_cache_reason = "DISABLED";
+    idx_t column_page_cache_hits = 0;
+    idx_t column_page_cache_misses = 0;
+    idx_t column_page_cache_builds = 0;
+    idx_t column_page_cache_admission_rejections = 0;
+    idx_t column_page_cache_evictions = 0;
+    idx_t column_page_cache_resident_bytes = 0;
+    idx_t column_page_cache_query_bytes = 0;
+    idx_t column_page_cache_peak_bytes = 0;
+    idx_t column_page_cache_requested_peak_bytes = 0;
+    idx_t column_page_cache_available_bytes = 0;
+    idx_t column_page_cache_reserved_headroom_bytes = 0;
+    idx_t column_page_cache_pages_requested = 0;
+    idx_t column_page_cache_pages_hit = 0;
+    idx_t column_page_cache_pages_built = 0;
+    idx_t column_page_cache_columns_requested = 0;
+    idx_t column_page_cache_columns_hit = 0;
+    string column_page_cache_policy = "gpu";
 };
 
 struct TqexSemanticFilterSignature {
@@ -127,6 +148,7 @@ public:
     void RecordJoinedResultCache(bool hit, idx_t byte_size);
     void RecordResidentVarcharDictionaryPolicy(
         ResidentVarcharDictionaryPolicy policy);
+    void RecordResidentColumnPagePolicy(ResidentColumnPagePolicy policy);
     void RecordSupportDecision(TqexExecutionMode requested_mode, string selected_engine,
                                const TqexSupportDecision &decision, idx_t native_physical_children);
     TqexOptimizerEpoch BeginOptimizerPlanning();
@@ -149,6 +171,8 @@ public:
     shared_ptr<ResidentCacheLedger> GetOrCreateResidentCacheLedger();
     shared_ptr<ResidentVarcharDictionaryRegistry>
     GetOrCreateResidentVarcharDictionaryRegistry();
+    shared_ptr<ResidentColumnPageRegistry>
+    GetOrCreateResidentColumnPageRegistry();
     TqexHookSnapshot Snapshot();
 
 private:
@@ -173,6 +197,7 @@ private:
     shared_ptr<ResidentCacheLedger> resident_cache_ledger;
     shared_ptr<ResidentVarcharDictionaryRegistry>
         resident_varchar_dictionary_registry;
+    shared_ptr<ResidentColumnPageRegistry> resident_column_page_registry;
 };
 
 class TqexInternalPlanningGuard {

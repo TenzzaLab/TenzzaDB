@@ -41,6 +41,75 @@ constexpr idx_t NATIVE_VARCHAR_DICTIONARY_RESERVATION_BYTES =
     512ULL * 1024ULL * 1024ULL;
 constexpr idx_t NATIVE_VARCHAR_DICTIONARY_RESIDENT_CAP_BYTES =
     512ULL * 1024ULL * 1024ULL;
+constexpr int64_t NATIVE_GROUPED_UPDATE_MANY_AUTO_MAX_CAPACITY = 4096;
+
+bool IsGroupedUpdateManyKind(int32_t kind) {
+    return kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
+           kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_VALUE ||
+           kind == TQEX_GROUPED_AGGREGATE_KIND_SUM ||
+           kind == TQEX_GROUPED_AGGREGATE_KIND_AVG;
+}
+
+void RecordGroupedUpdateInput(
+    vector<tqex_grouped_aggregate_batch_input> &inputs,
+    unordered_set<int32_t> &incompatible_inputs, int32_t input_index,
+    int32_t data_slot, int32_t aggregate_kind) {
+    const auto existing = std::find_if(
+        inputs.begin(), inputs.end(),
+        [&](const tqex_grouped_aggregate_batch_input &input) {
+            return input.input_index == input_index;
+        });
+    if (existing == inputs.end()) {
+        inputs.push_back({input_index, data_slot});
+    } else if (existing->data_slot != data_slot) {
+        throw InternalException(
+            "native grouped aggregate input maps to inconsistent resident slots");
+    }
+    if (!IsGroupedUpdateManyKind(aggregate_kind)) {
+        incompatible_inputs.insert(input_index);
+    }
+}
+
+void ApplyGroupedUpdateInputs(
+    NativeAggregateBackend &backend, NativeGroupedAggregateProgram &program,
+    const tqex_batch_state *batch, int32_t group_id_slot,
+    const vector<tqex_grouped_aggregate_batch_input> &inputs,
+    const unordered_set<int32_t> &incompatible_inputs,
+    TqexFusionPolicy policy) {
+    vector<tqex_grouped_aggregate_batch_input> compatible;
+    vector<tqex_grouped_aggregate_batch_input> legacy;
+    compatible.reserve(inputs.size());
+    legacy.reserve(inputs.size());
+    for (const auto &input : inputs) {
+        if (incompatible_inputs.find(input.input_index) ==
+            incompatible_inputs.end()) {
+            compatible.push_back(input);
+        } else {
+            legacy.push_back(input);
+        }
+    }
+
+    const bool select_many =
+        policy == TqexFusionPolicy::REQUIRED ||
+        (policy == TqexFusionPolicy::AUTO && backend.DeviceIndex() < 0 &&
+         compatible.size() >= 3 &&
+         backend.AllocatedGroupedAggregateCapacity(program) <=
+             NATIVE_GROUPED_UPDATE_MANY_AUTO_MAX_CAPACITY);
+    if (policy == TqexFusionPolicy::REQUIRED && compatible.empty()) {
+        throw InvalidInputException(
+            "required grouped multi-update has no compatible COUNT/SUM/AVG inputs");
+    }
+    if (select_many && !compatible.empty()) {
+        backend.UpdateGroupedManyFromBatch(program, batch, group_id_slot,
+                                           compatible);
+    } else {
+        legacy.insert(legacy.end(), compatible.begin(), compatible.end());
+    }
+    for (const auto &input : legacy) {
+        backend.UpdateGroupedFromBatch(program, input.input_index, batch,
+                                       group_id_slot, input.data_slot);
+    }
+}
 
 bool IsExpectedVarcharDictionaryBudgetRejection(const string &message) {
     const auto contains = [&](const char *needle) {
@@ -3623,8 +3692,6 @@ public:
         ApplyPreparedScalarPrograms(plan, resident_batch.Get(), resident_slots);
         ApplyPreparedStringCase(plan, resident_batch.Get(), resident_slots);
         ApplyPreparedStringTransforms(plan, resident_batch.Get(), resident_slots);
-        vector<bool> updated(plan.runtime_input_count, false);
-        bool count_star = false;
         if (plan.grouped_group_key_input_index >= resident_slots.size() ||
             resident_slots[plan.grouped_group_key_input_index] < 0) {
             throw InternalException(
@@ -3703,6 +3770,8 @@ public:
                 resident_batch.Get(), group_slot,
                 resident_slots[aggregate.runtime_input_index]);
         }
+        vector<tqex_grouped_aggregate_batch_input> grouped_update_inputs;
+        unordered_set<int32_t> incompatible_grouped_inputs;
         for (auto output_index :
              plan.grouped_numeric_aggregate_output_indices) {
             if (output_index >= plan.grouped_aggregates.size()) {
@@ -3712,26 +3781,25 @@ public:
             const auto &aggregate = plan.grouped_aggregates[output_index];
             const auto input_index = aggregate.backend_spec.input_index;
             if (input_index < 0) {
-                count_star = true;
+                RecordGroupedUpdateInput(
+                    grouped_update_inputs, incompatible_grouped_inputs, -1,
+                    -1, aggregate.backend_spec.kind);
                 continue;
             }
             const auto index = NumericCast<idx_t>(input_index);
-            if (index >= updated.size() || index >= resident_slots.size() ||
+            if (index >= resident_slots.size() ||
                 resident_slots[index] < 0) {
                 throw InternalException(
                     "native grouped numeric aggregate resident input is unavailable");
             }
-            if (!updated[index]) {
-                plan.aggregate_backend->UpdateGroupedFromBatch(
-                    *state.grouped_state, input_index, resident_batch.Get(),
-                    group_slot, resident_slots[index]);
-                updated[index] = true;
-            }
+            RecordGroupedUpdateInput(
+                grouped_update_inputs, incompatible_grouped_inputs,
+                input_index, resident_slots[index], aggregate.backend_spec.kind);
         }
-        if (count_star) {
-            plan.aggregate_backend->UpdateGroupedFromBatch(
-                *state.grouped_state, -1, resident_batch.Get(), group_slot, -1);
-        }
+        ApplyGroupedUpdateInputs(
+            *plan.aggregate_backend, *state.grouped_state,
+            resident_batch.Get(), group_slot, grouped_update_inputs,
+            incompatible_grouped_inputs, plan.grouped_update_many_policy);
         for (auto &column : columns) {
             column.Reset();
         }
@@ -5670,24 +5738,25 @@ SourceResultType ExecuteNativeStageGraphSingleHash(ExecutionContext &context,
                                          update_payload),
             live_payload_budget, "grouped update workspace");
 
-        vector<int32_t> updated_inputs;
+        vector<tqex_grouped_aggregate_batch_input> grouped_inputs;
+        unordered_set<int32_t> incompatible_inputs;
         for (auto &aggregate : update_spec.aggregates) {
             const auto input_index =
                 aggregate.kind == NativeStageAggregateKind::COUNT_STAR
                     ? -1
                     : NumericCast<int32_t>(aggregate.input_slot);
-            if (std::find(updated_inputs.begin(), updated_inputs.end(),
-                          input_index) != updated_inputs.end()) {
-                continue;
-            }
-            plan.aggregate_backend->UpdateGroupedFromBatch(
-                *grouped_program, input_index, batch, group_id_slot,
+            RecordGroupedUpdateInput(
+                grouped_inputs, incompatible_inputs, input_index,
                 input_index < 0
                     ? -1
                     : resident_slots.Require(aggregate.input_slot,
-                                             "grouped aggregate input"));
-            updated_inputs.push_back(input_index);
+                                             "grouped aggregate input"),
+                NativeStageGroupedKind(aggregate.kind));
         }
+        ApplyGroupedUpdateInputs(
+            *plan.aggregate_backend, *grouped_program, batch, group_id_slot,
+            grouped_inputs, incompatible_inputs,
+            plan.grouped_update_many_policy);
     };
 
     uint64_t scanned_probe_rows = 0;
@@ -8041,23 +8110,24 @@ private:
                         next_distinct_payload -
                             grouped_distinct_payload_upper),
                     "chained grouped update workspace");
-        vector<int32_t> updated_inputs;
+        vector<tqex_grouped_aggregate_batch_input> grouped_inputs;
+        unordered_set<int32_t> incompatible_inputs;
         for (const auto &aggregate : update_spec.aggregates) {
             const auto input =
                 aggregate.kind == NativeStageAggregateKind::COUNT_STAR
                     ? -1
                     : NumericCast<int32_t>(aggregate.input_slot);
-            if (std::find(updated_inputs.begin(), updated_inputs.end(), input) !=
-                updated_inputs.end()) {
-                continue;
-            }
-            plan.aggregate_backend->UpdateGroupedFromBatch(
-                *grouped_program, input, batch, group_id_slot,
+            RecordGroupedUpdateInput(
+                grouped_inputs, incompatible_inputs, input,
                 input < 0 ? -1
                           : slots.Require(aggregate.input_slot,
-                                          "chained aggregate input"));
-            updated_inputs.push_back(input);
+                                          "chained aggregate input"),
+                NativeStageGroupedKind(aggregate.kind));
         }
+        ApplyGroupedUpdateInputs(
+            *plan.aggregate_backend, *grouped_program, batch, group_id_slot,
+            grouped_inputs, incompatible_inputs,
+            plan.grouped_update_many_policy);
         grouped_distinct_pairs = next_distinct_pairs;
         grouped_distinct_payload_upper = next_distinct_payload;
     }
@@ -8318,25 +8388,26 @@ private:
             RequireNativeStageLivePayload(
                 update_requested, live_budget,
                 "nested outer grouped update");
-            vector<int32_t> updated_inputs;
+            vector<tqex_grouped_aggregate_batch_input> grouped_inputs;
+            unordered_set<int32_t> incompatible_inputs;
             for (const auto &aggregate : outer_update_spec.aggregates) {
                 const auto input =
                     aggregate.kind == NativeStageAggregateKind::COUNT_STAR
                         ? -1
                         : NumericCast<int32_t>(aggregate.input_slot);
-                if (std::find(updated_inputs.begin(), updated_inputs.end(),
-                              input) != updated_inputs.end()) {
-                    continue;
-                }
-                plan.aggregate_backend->UpdateGroupedFromBatch(
-                    *outer_grouped, input, batch.Get(), outer_group_id_slot,
+                RecordGroupedUpdateInput(
+                    grouped_inputs, incompatible_inputs, input,
                     input < 0
                         ? -1
                         : resident_slots.Require(
                               aggregate.input_slot,
-                              "nested outer aggregate input"));
-                updated_inputs.push_back(input);
+                              "nested outer aggregate input"),
+                    NativeStageGroupedKind(aggregate.kind));
             }
+            ApplyGroupedUpdateInputs(
+                *plan.aggregate_backend, *outer_grouped, batch.Get(),
+                outer_group_id_slot, grouped_inputs, incompatible_inputs,
+                plan.grouped_update_many_policy);
         }
 
         const auto outer_active =

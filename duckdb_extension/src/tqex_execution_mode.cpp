@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex_execution_mode.hpp"
+#include "tqex/resident_column_page_cache.hpp"
 #include "tqex/resident_varchar_dictionary_cache.hpp"
 #include "tqex_optimizer_hook.hpp"
 
@@ -32,6 +33,12 @@ void ValidateFusionPolicy(ClientContext &context, SetScope scope, Value &paramet
     GetOrCreateTqexState(context)->MarkHookOptIn();
 }
 
+void ValidateGroupedUpdatePolicy(ClientContext &context, SetScope scope,
+                                 Value &parameter) {
+    ParseTqexGroupedUpdatePolicy(parameter.ToString());
+    GetOrCreateTqexState(context)->MarkHookOptIn();
+}
+
 void ValidateStringDictionaryCachePolicy(ClientContext &context,
                                          SetScope scope,
                                          Value &parameter) {
@@ -40,6 +47,16 @@ void ValidateStringDictionaryCachePolicy(ClientContext &context,
     auto state = GetOrCreateTqexState(context);
     state->MarkHookOptIn();
     state->RecordResidentVarcharDictionaryPolicy(policy);
+}
+
+void ValidateResidentColumnPagePolicy(ClientContext &context,
+                                      SetScope scope,
+                                      Value &parameter) {
+    const auto policy =
+        ParseResidentColumnPagePolicy(parameter.ToString());
+    auto state = GetOrCreateTqexState(context);
+    state->MarkHookOptIn();
+    state->RecordResidentColumnPagePolicy(policy);
 }
 
 } // namespace
@@ -153,6 +170,31 @@ TqexFusionPolicy GetTqexFusionPolicy(ClientContext &context) {
     return ParseTqexFusionPolicy(value.ToString());
 }
 
+TqexFusionPolicy ParseTqexGroupedUpdatePolicy(const string &value) {
+    const auto normalized = StringUtil::Lower(value);
+    if (normalized == "off") {
+        return TqexFusionPolicy::OFF;
+    }
+    if (normalized == "auto") {
+        return TqexFusionPolicy::AUTO;
+    }
+    if (normalized == "required") {
+        return TqexFusionPolicy::REQUIRED;
+    }
+    throw InvalidInputException(
+        "invalid tqex_grouped_update_many '%s'; expected off, auto, or required",
+        value);
+}
+
+TqexFusionPolicy GetTqexGroupedUpdatePolicy(ClientContext &context) {
+    Value value;
+    if (!context.TryGetCurrentSetting("tqex_grouped_update_many", value) ||
+        value.IsNull()) {
+        return TqexFusionPolicy::AUTO;
+    }
+    return ParseTqexGroupedUpdatePolicy(value.ToString());
+}
+
 void RegisterTqexExecutionOptions(DatabaseInstance &database) {
     auto &config = DBConfig::GetConfig(database);
     config.AddExtensionOption("tqex_execution_mode",
@@ -169,10 +211,19 @@ void RegisterTqexExecutionOptions(DatabaseInstance &database) {
         "Fixed-width WHERE/SELECT fusion policy: off, auto, or required",
         LogicalType::VARCHAR, Value("auto"), ValidateFusionPolicy);
     config.AddExtensionOption(
+        "tqex_grouped_update_many",
+        "Compatible grouped COUNT/SUM/AVG batch-update policy: off, auto, or required",
+        LogicalType::VARCHAR, Value("auto"), ValidateGroupedUpdatePolicy);
+    config.AddExtensionOption(
         "tqex_string_dictionary_cache",
         "Resident exact-binary VARCHAR dictionary cache policy: off, auto, or required",
         LogicalType::VARCHAR, Value("off"),
         ValidateStringDictionaryCachePolicy);
+    config.AddExtensionOption(
+        "tqex_resident_column_cache",
+        "Resident immutable column page cache policy: off, gpu, or all",
+        LogicalType::VARCHAR, Value("gpu"),
+        ValidateResidentColumnPagePolicy);
 }
 
 } // namespace tqex

@@ -486,6 +486,8 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                GroupedCountFunction grouped_max_group_count_p,
                                                GroupedUpdateFunction grouped_update_p,
                                                GroupedUpdateBatchFunction grouped_update_batch_p,
+                                               GroupedUpdateManyBatchFunction
+                                                   grouped_update_many_batch_p,
                                                GroupedGatherBatchFunction grouped_gather_batch_p,
                                                GroupedGatherSumGreaterThanBatchFunction
                                                    grouped_gather_sum_greater_than_batch_p,
@@ -707,6 +709,7 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       grouped_max_group_count(grouped_max_group_count_p),
       grouped_update(grouped_update_p),
       grouped_update_batch(grouped_update_batch_p),
+      grouped_update_many_batch(grouped_update_many_batch_p),
       grouped_gather_batch(grouped_gather_batch_p),
       grouped_gather_sum_greater_than_batch(
           grouped_gather_sum_greater_than_batch_p),
@@ -1121,6 +1124,10 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             handle, requirements.grouped_aggregate, "tqex_grouped_aggregate_state_update");
         auto grouped_update_batch = LoadOptionalSymbol<GroupedUpdateBatchFunction>(
             handle, requirements.grouped_aggregate, "tqex_grouped_aggregate_state_update_batch");
+        auto grouped_update_many_batch =
+            LoadOptionalSymbol<GroupedUpdateManyBatchFunction>(
+                handle, requirements.grouped_aggregate,
+                "tqex_grouped_aggregate_state_update_many_batch");
         auto grouped_gather_batch = LoadOptionalSymbol<GroupedGatherBatchFunction>(
             handle, requirements.grouped_aggregate,
             "tqex_grouped_aggregate_state_gather_batch");
@@ -1561,7 +1568,8 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
              !grouped_create_bounded || !grouped_reserve ||
              !grouped_active_group_count || !grouped_allocated_group_capacity ||
              !grouped_max_group_count || !grouped_update ||
-             !grouped_update_batch || !grouped_gather_batch ||
+             !grouped_update_batch || !grouped_update_many_batch ||
+             !grouped_gather_batch ||
              !grouped_gather_sum_greater_than_batch ||
              !grouped_finalize || !grouped_select_topn ||
              !grouped_select_filtered_topn ||
@@ -1947,7 +1955,7 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             string_dictionary_destroy, grouped_create,
             grouped_create_bounded, grouped_reserve, grouped_active_group_count,
             grouped_allocated_group_capacity, grouped_max_group_count, grouped_update,
-            grouped_update_batch, grouped_gather_batch,
+            grouped_update_batch, grouped_update_many_batch, grouped_gather_batch,
             grouped_gather_sum_greater_than_batch, grouped_finalize,
             grouped_select_topn,
             grouped_select_filtered_topn,
@@ -3764,6 +3772,49 @@ void NativeAggregateBackend::UpdateGroupedFromBatch(NativeGroupedAggregateProgra
         actual_maximum != program.max_group_count) {
         throw ExecutorException(
             "TQEX native grouped aggregate update failed: backend returned inconsistent capacities");
+    }
+    program.active_group_count = actual_active;
+    program.allocated_group_capacity = actual_allocated;
+}
+
+void NativeAggregateBackend::UpdateGroupedManyFromBatch(
+    NativeGroupedAggregateProgram &program, const tqex_batch_state *batch,
+    int32_t group_id_slot,
+    const vector<tqex_grouped_aggregate_batch_input> &inputs) const {
+    if (inputs.empty()) {
+        throw InternalException(
+            "TQEX grouped multi-update requires at least one input");
+    }
+    auto update_many_fn = RequireFeature(
+        grouped_update_many_batch, "grouped aggregate", "resident multi-update");
+    std::array<char, TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY> error {};
+    if (update_many_fn(program.state, batch, group_id_slot, inputs.data(),
+                       NumericCast<int64_t>(inputs.size()), error.data(),
+                       error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown grouped resident multi-update failure";
+        throw ExecutorException(
+            "TQEX native grouped aggregate multi-update failed: " + detail);
+    }
+    auto active_fn = RequireFeature(grouped_active_group_count,
+                                    "grouped aggregate", "active group count");
+    auto allocated_fn = RequireFeature(grouped_allocated_group_capacity,
+                                       "grouped aggregate",
+                                       "allocated group capacity");
+    auto max_fn = RequireFeature(grouped_max_group_count, "grouped aggregate",
+                                 "maximum group count");
+    const auto actual_active = active_fn(program.state);
+    const auto actual_allocated = allocated_fn(program.state);
+    const auto actual_maximum = max_fn(program.state);
+    if (actual_active < program.active_group_count ||
+        actual_active > program.max_group_count ||
+        actual_allocated < program.allocated_group_capacity ||
+        actual_allocated < actual_active ||
+        actual_allocated > program.max_group_count ||
+        actual_maximum != program.max_group_count) {
+        throw ExecutorException(
+            "TQEX grouped multi-update returned inconsistent capacities");
     }
     program.active_group_count = actual_active;
     program.allocated_group_capacity = actual_allocated;

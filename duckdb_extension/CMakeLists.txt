@@ -14,6 +14,7 @@ set(EXTENSION_SOURCES
     src/tqex/native_aggregate_backend.cpp
     src/tqex/native_stage_graph.cpp
     src/tqex/native_plan.cpp
+    src/tqex/resident_column_page_cache.cpp
     src/tqex/resident_varchar_dictionary_cache.cpp
     src/tqex/physical_tqex_execution.cpp
     src/tqex_plan_generator.cpp
@@ -57,6 +58,44 @@ set_target_properties(
 add_test(
   NAME tqex_resident_varchar_dictionary_cache
   COMMAND tqex_resident_varchar_dictionary_cache_test)
+
+add_executable(
+  tqex_resident_column_page_cache_test
+  src/tqex/resident_column_page_cache.cpp
+  src/tqex/resident_varchar_dictionary_cache.cpp)
+target_include_directories(
+  tqex_resident_column_page_cache_test PRIVATE src/include)
+target_compile_definitions(
+  tqex_resident_column_page_cache_test
+  PRIVATE TQEX_RESIDENT_COLUMN_PAGE_CACHE_TEST_MAIN=1
+          TQEX_RESIDENT_CACHE_LEDGER_STANDALONE=1)
+target_link_libraries(
+  tqex_resident_column_page_cache_test PRIVATE duckdb)
+set_target_properties(
+  tqex_resident_column_page_cache_test
+  PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+add_test(
+  NAME tqex_resident_column_page_cache
+  COMMAND tqex_resident_column_page_cache_test)
+
+add_executable(
+  tqex_resident_column_page_cache_cxx23_test
+  src/tqex/resident_column_page_cache.cpp
+  src/tqex/resident_varchar_dictionary_cache.cpp)
+target_include_directories(
+  tqex_resident_column_page_cache_cxx23_test PRIVATE src/include)
+target_compile_definitions(
+  tqex_resident_column_page_cache_cxx23_test
+  PRIVATE TQEX_RESIDENT_COLUMN_PAGE_CACHE_TEST_MAIN=1
+          TQEX_RESIDENT_CACHE_LEDGER_STANDALONE=1)
+target_link_libraries(
+  tqex_resident_column_page_cache_cxx23_test PRIVATE duckdb)
+set_target_properties(
+  tqex_resident_column_page_cache_cxx23_test
+  PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+add_test(
+  NAME tqex_resident_column_page_cache_cxx23
+  COMMAND tqex_resident_column_page_cache_cxx23_test)
 
 set(PARAMETERS "-warnings")
 build_loadable_extension(${TARGET_NAME} ${PARAMETERS} ${EXTENSION_SOURCES})

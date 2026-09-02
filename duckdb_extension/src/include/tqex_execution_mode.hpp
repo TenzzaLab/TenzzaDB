@@ -32,6 +32,8 @@ bool IsTqexRequired(ClientContext &context);
 TqexFusionPolicy ParseTqexFusionPolicy(const string &value);
 const char *TqexFusionPolicyName(TqexFusionPolicy policy);
 TqexFusionPolicy GetTqexFusionPolicy(ClientContext &context);
+TqexFusionPolicy ParseTqexGroupedUpdatePolicy(const string &value);
+TqexFusionPolicy GetTqexGroupedUpdatePolicy(ClientContext &context);
 void RegisterTqexExecutionOptions(DatabaseInstance &database);
 
 } // namespace tqex

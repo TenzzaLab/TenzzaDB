@@ -140,6 +140,84 @@ class DuckdbNativeGroupedPlanTests(unittest.TestCase):
             oracle.close()
             target.close()
 
+    def test_grouped_update_many_required_matches_off_and_duckdb(self):
+        if not CLICKBENCH_1M_DATABASE.is_file():
+            self.skipTest("ClickBench 1M database has not been prepared")
+        connection = self._open_connection(CLICKBENCH_1M_DATABASE)
+        oracle = duckdb.connect(
+            str(CLICKBENCH_1M_DATABASE),
+            read_only=True,
+            config={
+                "allow_unsigned_extensions": "true",
+                "threads": "8",
+                "memory_limit": "6GB",
+                "temp_directory": str(PROJECT_ROOT / ".duckdb-tmp"),
+            },
+        )
+        try:
+            query = clickbench_sqls[9]
+            expected = oracle.execute(query).fetchall()
+            actual_by_policy = {}
+            for policy in ("off", "auto", "required"):
+                with self.subTest(policy=policy):
+                    connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+                    connection.execute("SET tqex_device='cpu'")
+                    connection.execute("SET tqex_required=true")
+                    connection.execute(
+                        f"SET tqex_grouped_update_many='{policy}'"
+                    )
+                    actual_by_policy[policy] = connection.execute(query).fetchall()
+                    self.assertEqual(actual_by_policy[policy], expected)
+                    row = connection.execute(
+                        "SELECT * FROM tqex_hook_status()"
+                    ).fetchone()
+                    status = dict(
+                        zip([item[0] for item in connection.description], row)
+                    )
+                    self.assertEqual(status["selected_engine"], "tqex")
+                    self.assertEqual(status["support_code"], "SUPPORTED")
+                    self.assertEqual(status["native_physical_children"], 0)
+                    self.assertEqual(status["cpu_fallback_executions"], 0)
+            self.assertEqual(actual_by_policy["required"], actual_by_policy["off"])
+            self.assertEqual(actual_by_policy["auto"], actual_by_policy["off"])
+        finally:
+            oracle.close()
+            connection.close()
+
+    def test_grouped_update_many_required_rejects_incompatible_only_shape(self):
+        if not CLICKBENCH_1M_DATABASE.is_file():
+            self.skipTest("ClickBench 1M database has not been prepared")
+        connection = self._open_connection(CLICKBENCH_1M_DATABASE)
+        try:
+            connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+            connection.execute("SET tqex_device='cpu'")
+            connection.execute("SET tqex_required=true")
+            connection.execute("SET tqex_grouped_update_many='required'")
+            with self.assertRaisesRegex(
+                duckdb.InvalidInputException,
+                "required grouped multi-update has no compatible",
+            ):
+                connection.execute(clickbench_sqls[8]).fetchall()
+        finally:
+            connection.close()
+
+    def test_grouped_update_many_auto_is_cpu_and_capacity_qualified(self):
+        source = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "tqex"
+            / "physical_tqex_execution.cpp"
+        ).read_text(encoding="utf-8")
+        helper = source.split("void ApplyGroupedUpdateInputs(", 1)[1].split(
+            "bool IsExpectedVarcharDictionaryBudgetRejection", 1
+        )[0]
+
+        self.assertIn("backend.DeviceIndex() < 0", helper)
+        self.assertIn("compatible.size() >= 3", helper)
+        self.assertIn("AllocatedGroupedAggregateCapacity(program)", helper)
+        self.assertIn("NATIVE_GROUPED_UPDATE_MANY_AUTO_MAX_CAPACITY", helper)
+
     def test_q34_read_only_prepared_cold_build_then_warm_hit(self):
         if not CLICKBENCH_1M_DATABASE.is_file():
             self.skipTest("ClickBench 1M database has not been prepared")

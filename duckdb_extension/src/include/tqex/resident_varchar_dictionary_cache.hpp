@@ -39,7 +39,8 @@ constexpr uint32_t TQEX_RESIDENT_VARCHAR_EXACT_BINARY_LEX_V1 = 1;
 enum class ResidentCacheClass : uint8_t {
     STAGE_SCAN,
     VARCHAR_DICTIONARY,
-    Q6_SCAN,
+    COLUMN_PAGE,
+    Q6_SCAN = COLUMN_PAGE,
     JOINED_RESULT,
 };
 

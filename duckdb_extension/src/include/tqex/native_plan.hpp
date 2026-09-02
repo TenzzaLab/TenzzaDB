@@ -219,6 +219,7 @@ struct NativePostAggregateRatioSpec {
 struct NativePlan {
     NativePlanKind kind;
     TqexFusionPolicy fusion_policy = TqexFusionPolicy::AUTO;
+    TqexFusionPolicy grouped_update_many_policy = TqexFusionPolicy::AUTO;
     vector<LogicalType> types;
     vector<Value> values;
     unique_ptr<NativeScanSpec> scan;

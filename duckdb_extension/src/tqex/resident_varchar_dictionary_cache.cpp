@@ -976,7 +976,8 @@ bool ResidentVarcharDictionaryRegistry::Publish(
         return false;
     }
     try {
-#ifdef TQEX_RESIDENT_VARCHAR_DICTIONARY_CACHE_TEST_MAIN
+#if defined(TQEX_RESIDENT_VARCHAR_DICTIONARY_CACHE_TEST_MAIN) || \
+    defined(TQEX_RESIDENT_CACHE_LEDGER_STANDALONE)
         NativeStringDictionaryDomain domain;
         domain.id = publication.dictionary_id;
         domain.cardinality = publication.cardinality;
