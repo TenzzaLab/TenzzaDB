@@ -15055,6 +15055,19 @@ NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
         }
         native_plan->aggregates.push_back(std::move(spec));
     }
+    for (const auto &spec : native_plan->aggregates) {
+        if (!spec.string_distinct || spec.backend_spec.input_index < 0) {
+            continue;
+        }
+        const auto input_index =
+            NumericCast<idx_t>(spec.backend_spec.input_index);
+        if (input_index < NativeScanColumnCount(get) &&
+            NativeScanColumnType(get, input_index).id() ==
+                LogicalTypeId::VARCHAR) {
+            (void)AddPrimaryScanVarcharDictionaryRequest(
+                *native_plan, get, input_index);
+        }
+    }
     int32_t filter_root = -1;
     for (auto &entry : get.table_filters.filters) {
         auto scan_index = FindScanColumn(get, entry.first);

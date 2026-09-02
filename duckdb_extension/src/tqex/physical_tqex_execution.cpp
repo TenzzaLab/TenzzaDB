@@ -3147,6 +3147,25 @@ public:
                 }
             }
         }
+        vector<int64_t> dictionary_string_bytes;
+        dictionary_string_bytes.reserve(
+            plan.varchar_dictionary_requests.size());
+        for (const auto &request : plan.varchar_dictionary_requests) {
+            dictionary_string_bytes.push_back(NumericCast<int64_t>(
+                columns[request.output_source].StringByteSize()));
+        }
+        idx_t dictionary_batch_bytes = row_count;
+        for (const auto &column : columns) {
+            if (column.Active()) {
+                dictionary_batch_bytes += column.ResidentByteSize();
+            }
+        }
+        auto dictionary_live_reservations =
+            state.PrepareVarcharDictionaryBatch(
+                plan, resident_batch.Get(), resident_slots,
+                NumericCast<int64_t>(row_count), dictionary_string_bytes,
+                dictionary_batch_bytes);
+        (void)dictionary_live_reservations;
         if (plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN &&
             plan.linear_filter_fusion_selected) {
             D_ASSERT(state.linear_aggregate_program);
@@ -9521,6 +9540,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         std::chrono::steady_clock::now() - phase_start)
                         .count());
             }
+            state.CompleteVarcharDictionaryBuilds(*native_plan);
             auto phase_start = std::chrono::steady_clock::now();
             state.aggregate_results = native_plan->aggregate_backend->Finalize(
                 state.aggregate_state, native_plan->aggregates.size());

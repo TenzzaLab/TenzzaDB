@@ -12,6 +12,8 @@ from unittest.mock import patch
 import duckdb
 import tqex
 
+from test_workloads.TPCH.info.sqls import sqls
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 EXTENSION_PATH = (
@@ -24,6 +26,13 @@ EXTENSION_PATH = (
     / "tqex_planner.duckdb_extension"
 )
 LIBTORCH_PATH = PROJECT_ROOT / "native" / "build" / "libtqex_libtorch.so"
+CLICKBENCH_1M_PATH = (
+    PROJECT_ROOT
+    / "test_workloads"
+    / "TPCH"
+    / "generate_data"
+    / "clickbench-small-1000000.duckdb"
+)
 
 
 class DuckdbNativeAggregatePlanTests(unittest.TestCase):
@@ -278,6 +287,94 @@ class DuckdbNativeAggregatePlanTests(unittest.TestCase):
             (4,),
         )
         self.assert_childless_tqex()
+
+    def test_clickbench_q6_required_cache_cold_build_then_warm_hit(self):
+        if not CLICKBENCH_1M_PATH.is_file():
+            self.skipTest("ClickBench 1M database has not been prepared")
+        device = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "cpu")
+        target = duckdb.connect(
+            str(CLICKBENCH_1M_PATH),
+            read_only=True,
+            config={
+                "allow_unsigned_extensions": "true",
+                "threads": "4",
+                "memory_limit": "6GB",
+                "temp_directory": str(PROJECT_ROOT / ".duckdb-tmp"),
+            },
+        )
+        extension = str(EXTENSION_PATH).replace("'", "''")
+        target.execute(f"LOAD '{extension}'")
+        try:
+            target.execute("SET tqex_execution_mode='duckdb'")
+            target.execute("SET tqex_required=false")
+            expected = target.execute(sqls[5]).fetchall()
+            target.execute("SET tqex_execution_mode='tqex-hybrid'")
+            target.execute(f"SET tqex_device='{device}'")
+            target.execute("SET tqex_required=true")
+            target.execute("SET tqex_string_dictionary_cache='required'")
+            target.execute("PREPARE cached_q6 AS " + sqls[5])
+
+            cold = target.execute("EXECUTE cached_q6").fetchall()
+            cold_row = target.execute(
+                "SELECT * FROM tqex_hook_status()"
+            ).fetchone()
+            cold_status = dict(
+                zip([item[0] for item in target.description], cold_row)
+            )
+            warm = target.execute("EXECUTE cached_q6").fetchall()
+            warm_row = target.execute(
+                "SELECT * FROM tqex_hook_status()"
+            ).fetchone()
+            warm_status = dict(
+                zip([item[0] for item in target.description], warm_row)
+            )
+
+            self.assertEqual(cold, expected)
+            self.assertEqual(warm, expected)
+            self.assertFalse(cold_status["lex_dictionary_cache_hit"])
+            self.assertEqual(cold_status["lex_dictionary_cache_reason"], "BUILT")
+            self.assertEqual(
+                cold_status["lex_dictionary_cache_columns_requested"], 1
+            )
+            self.assertEqual(cold_status["lex_dictionary_cache_columns_hit"], 0)
+            self.assertGreater(
+                cold_status["lex_dictionary_cache_resident_bytes"], 0
+            )
+            self.assertTrue(warm_status["lex_dictionary_cache_hit"])
+            self.assertEqual(warm_status["lex_dictionary_cache_reason"], "HIT")
+            self.assertEqual(
+                warm_status["lex_dictionary_cache_columns_requested"], 1
+            )
+            self.assertEqual(warm_status["lex_dictionary_cache_columns_hit"], 1)
+            self.assertEqual(
+                warm_status["lex_dictionary_cache_resident_bytes"],
+                cold_status["lex_dictionary_cache_resident_bytes"],
+            )
+            self.assertEqual(warm_status["native_physical_children"], 0)
+            self.assertEqual(warm_status["cpu_fallback_executions"], 0)
+        finally:
+            target.close()
+
+    def test_ungrouped_string_distinct_dictionary_lowering_is_shape_driven(self):
+        source = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "tqex"
+            / "native_plan.cpp"
+        ).read_text(encoding="utf-8")
+        lowering = source.split("LowerUngroupedAggregateScan", 1)[1].split(
+            "NativePlanCandidate Lower", 1
+        )[0]
+        self.assertEqual(
+            lowering.count("AddPrimaryScanVarcharDictionaryRequest"), 1
+        )
+        self.assertIn("spec.string_distinct", lowering)
+        self.assertIn("spec.backend_spec.input_index", lowering)
+        self.assertIn("NativeScanColumnCount(get)", lowering)
+        self.assertIn("LogicalTypeId::VARCHAR", lowering)
+        for forbidden in ('"Q6"', '"hits"', '"SearchPhrase"'):
+            self.assertNotIn(forbidden, lowering)
 
     def test_sum_rewriter_affine_outputs_execute_in_one_resident_pass(self):
         self.connection.execute("CREATE TABLE linear_values(value INTEGER)")
