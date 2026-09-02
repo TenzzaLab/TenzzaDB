@@ -406,6 +406,65 @@ tqex_dictionary_domain DomainFor(
     return domain;
 }
 
+struct ResolvedDictionaryRows {
+    at::Tensor codes;
+    at::Tensor validity;
+    bool cache_backed_view = false;
+};
+
+ResolvedDictionaryRows ResolveDictionaryRows(
+    const tqex_string_dictionary_state *state,
+    const at::Tensor &requested_row_ids) {
+    const auto row_count = requested_row_ids.numel();
+    if (row_count == 0) {
+        return {
+            state->row_codes.narrow(0, 0, 0),
+            state->row_validity.narrow(0, 0, 0),
+            true,
+        };
+    }
+
+    // The common immutable full-scan case is one ordered ROWID range. Verify
+    // the range against the authoritative snapshot, then retain narrow views
+    // of the cache tensors without materializing row-aligned sidecars.
+    auto first_position = at::searchsorted(
+        state->sorted_row_ids, requested_row_ids.narrow(0, 0, 1));
+    const auto range_begin = first_position.item<int64_t>();
+    if (range_begin >= 0 &&
+        range_begin <= state->sorted_row_ids.numel() - row_count) {
+        auto cached_row_ids =
+            state->sorted_row_ids.narrow(0, range_begin, row_count);
+        if (cached_row_ids.eq(requested_row_ids).all().item<bool>()) {
+            return {
+                state->row_codes.narrow(0, range_begin, row_count),
+                state->row_validity.narrow(0, range_begin, row_count),
+                true,
+            };
+        }
+    }
+
+    // Reordered and subset ROWIDs retain the general tensor gather path.
+    auto positions = at::searchsorted(
+        state->sorted_row_ids, requested_row_ids);
+    auto bounded = positions.clamp_max(
+        std::max<int64_t>(state->sorted_row_ids.numel() - 1, 0));
+    auto found = positions.lt(state->sorted_row_ids.numel());
+    if (state->sorted_row_ids.numel() > 0) {
+        found = found.logical_and(
+            state->sorted_row_ids.index_select(0, bounded)
+                .eq(requested_row_ids));
+    }
+    if (!found.all().item<bool>()) {
+        throw std::out_of_range(
+            "dictionary attach ROWID is absent from the finalized snapshot");
+    }
+    return {
+        state->row_codes.index_select(0, bounded).contiguous(),
+        state->row_validity.index_select(0, bounded).contiguous(),
+        false,
+    };
+}
+
 } // namespace
 
 extern "C" uint32_t tqex_string_dictionary_c_api_version(void) {
@@ -722,8 +781,15 @@ extern "C" int32_t tqex_string_dictionary_state_attach_batch(
         EnsureCpuThreadCap();
         const auto &row_ids =
             RequireRowIdColumn(batch, row_id_slot, state->device);
-        const auto &strings =
-            RequireStringColumn(batch, string_slot, state->device);
+        if (string_slot < -1) {
+            throw std::out_of_range(
+                "dictionary VARCHAR slot must be -1 or a valid batch slot");
+        }
+        const auto code_only = string_slot == -1;
+        const TqexBatchColumn *strings =
+            code_only
+                ? nullptr
+                : &RequireStringColumn(batch, string_slot, state->device);
         const auto row_count = batch->row_count;
         const auto attach_peak = EstimateLivePayload(
             state, TQEX_STRING_DICTIONARY_WORKSPACE_ATTACH,
@@ -733,45 +799,48 @@ extern "C" int32_t tqex_string_dictionary_state_attach_batch(
                 "dictionary attach live payload exceeds max_call_live_payload_bytes");
         }
         RecordAdmittedPeak(state, attach_peak);
-        if (row_count == 0) {
-            auto codes = at::empty(
-                {0}, at::TensorOptions().dtype(at::kInt).device(state->device));
-            TqexAttachValidatedDictionaryDomain(
-                batch->columns[static_cast<size_t>(string_slot)], codes,
-                TqexDictionaryDomain {
-                    state->domain_id,
-                    state->category_offsets.numel() - 1,
-                    TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1});
-            return 0;
-        }
-        auto positions = at::searchsorted(
-            state->sorted_row_ids, row_ids.values);
-        auto bounded = positions.clamp_max(
-            std::max<int64_t>(state->sorted_row_ids.numel() - 1, 0));
-        auto found = positions.lt(state->sorted_row_ids.numel());
-        if (state->sorted_row_ids.numel() > 0) {
-            found = found.logical_and(
-                state->sorted_row_ids.index_select(0, bounded)
-                    .eq(row_ids.values));
-        }
-        if (!found.all().item<bool>()) {
-            throw std::out_of_range(
-                "dictionary attach ROWID is absent from the finalized snapshot");
-        }
-        auto cached_validity =
-            state->row_validity.index_select(0, bounded);
-        if (!cached_validity.eq(strings.validity).all().item<bool>()) {
+        auto resolved = ResolveDictionaryRows(state, row_ids.values);
+        if (strings &&
+            !resolved.validity.eq(strings->validity).all().item<bool>()) {
             throw std::invalid_argument(
                 "dictionary attach VARCHAR validity differs from the finalized snapshot");
         }
-        auto codes = state->row_codes.index_select(0, bounded).contiguous();
-        TqexAttachValidatedDictionaryDomain(
-            batch->columns[static_cast<size_t>(string_slot)], codes,
-            TqexDictionaryDomain {
-                state->domain_id,
-                state->category_offsets.numel() - 1,
-                TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1});
-        *attached_payload_bytes = TensorPayloadBytes(codes);
+        const auto domain = TqexDictionaryDomain {
+            state->domain_id,
+            state->category_offsets.numel() - 1,
+            TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1};
+        if (code_only) {
+            if (batch->columns.size() >=
+                static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+                throw std::overflow_error(
+                    "dictionary code-only batch column count exceeds int32 range");
+            }
+            TqexBatchColumn column;
+            column.scalar_type = TQEX_BATCH_SCALAR_STRING;
+            column.validity = resolved.validity;
+            // These are immutable cache-backed aliases, not row payload. The
+            // expanded zero offset is sufficient for code-aware consumers and
+            // prevents a host or device allocation proportional to row count.
+            column.offsets = state->category_offsets
+                                 .narrow(0, 0, 1)
+                                 .expand({row_count + 1});
+            column.bytes = state->category_bytes.narrow(0, 0, 0);
+            TqexAttachValidatedDictionaryDomain(
+                column, resolved.codes, domain);
+            batch->columns.push_back(std::move(column));
+        } else {
+            TqexAttachValidatedDictionaryDomain(
+                batch->columns[static_cast<size_t>(string_slot)],
+                resolved.codes, domain);
+        }
+        if (!resolved.cache_backed_view) {
+            *attached_payload_bytes = TensorPayloadBytes(resolved.codes);
+            if (code_only) {
+                *attached_payload_bytes = SaturatingAdd(
+                    *attached_payload_bytes,
+                    TensorPayloadBytes(resolved.validity));
+            }
+        }
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));

@@ -222,6 +222,10 @@ class StringDictionaryCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_batch_query_dictionary_domain.restype = ctypes.c_int32
+        cls.library.tqex_batch_column_count.argtypes = [
+            ctypes.POINTER(BatchState)
+        ]
+        cls.library.tqex_batch_column_count.restype = ctypes.c_int32
         cls.library.tqex_batch_destroy.argtypes = [ctypes.POINTER(BatchState)]
 
     def _create_state(
@@ -353,6 +357,27 @@ class StringDictionaryCApiTests(unittest.TestCase):
         )
         self.assertEqual(status, 0, error.value.decode())
         return batch, row_slot.value, string_slot.value
+
+    def _create_rowid_batch(self, row_ids, device=-1):
+        batch = ctypes.POINTER(BatchState)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_create(
+            len(row_ids), device, ctypes.byref(batch), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        row_buffer = _i64(row_ids)
+        row_slot = ctypes.c_int32(-1)
+        status = self.library.tqex_batch_add_column(
+            batch,
+            ctypes.cast(row_buffer, ctypes.c_void_p),
+            2,
+            None,
+            ctypes.byref(row_slot),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        return batch, row_slot.value
 
     def _update(self, state, batch, row_slot, string_slot, expect_success=True):
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
@@ -577,6 +602,97 @@ class StringDictionaryCApiTests(unittest.TestCase):
             for batch in batches:
                 self.library.tqex_batch_destroy(batch)
             self.library.tqex_string_dictionary_state_destroy(state)
+
+    def _assert_contiguous_attach_uses_views_and_code_only_attach(self, device):
+        _, state, _ = self._create_state(device=device)
+        build, build_row_slot, build_string_slot = self._create_batch(
+            [2, 0, 3, 1], [b"c", b"a", b"d", b"b"], device=device
+        )
+        raw_query = None
+        code_only_query = None
+        arbitrary_query = None
+        try:
+            self._update(state, build, build_row_slot, build_string_slot)
+            self._finalize(state, expected_rows=4)
+            required = self._estimate(state, 3, rows=4)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+
+            raw_query, row_slot, string_slot = self._create_batch(
+                [0, 1, 2, 3], [b"a", b"b", b"c", b"d"], device=device
+            )
+            attached = ctypes.c_int64(-1)
+            status = self.library.tqex_string_dictionary_state_attach_batch(
+                state,
+                raw_query,
+                row_slot,
+                string_slot,
+                required,
+                ctypes.byref(attached),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            self.assertEqual(attached.value, 0)
+
+            code_only_query, row_slot = self._create_rowid_batch(
+                [0, 1, 2, 3], device=device
+            )
+            self.assertEqual(self.library.tqex_batch_column_count(code_only_query), 1)
+            status = self.library.tqex_string_dictionary_state_attach_batch(
+                state,
+                code_only_query,
+                row_slot,
+                -1,
+                required,
+                ctypes.byref(attached),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            self.assertEqual(attached.value, 0)
+            self.assertEqual(self.library.tqex_batch_column_count(code_only_query), 2)
+            domain = DictionaryDomain()
+            self.assertEqual(
+                self.library.tqex_batch_query_dictionary_domain(
+                    code_only_query,
+                    1,
+                    ctypes.byref(domain),
+                    error,
+                    len(error),
+                ),
+                0,
+                error.value.decode(),
+            )
+            self.assertEqual(domain.semantics, 2)
+
+            arbitrary_query, row_slot = self._create_rowid_batch(
+                [3, 0, 2], device=device
+            )
+            arbitrary_required = self._estimate(state, 3, rows=3)
+            status = self.library.tqex_string_dictionary_state_attach_batch(
+                state,
+                arbitrary_query,
+                row_slot,
+                -1,
+                arbitrary_required,
+                ctypes.byref(attached),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            self.assertEqual(attached.value, 3 * (4 + 1))
+        finally:
+            for batch in (raw_query, code_only_query, arbitrary_query, build):
+                if batch:
+                    self.library.tqex_batch_destroy(batch)
+            self.library.tqex_string_dictionary_state_destroy(state)
+
+    def test_contiguous_attach_uses_views_and_code_only_attach_appends_column(self):
+        self._assert_contiguous_attach_uses_views_and_code_only_attach(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_contiguous_attach_uses_views_and_code_only_attach(self):
+        self._assert_contiguous_attach_uses_views_and_code_only_attach(0)
 
     def test_missing_or_duplicate_rowid_fails_closed(self):
         _, state, _ = self._create_state()

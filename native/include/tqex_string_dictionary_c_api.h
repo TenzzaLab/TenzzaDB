@@ -87,11 +87,15 @@ tqex_string_dictionary_state_finalize(
     size_t error_capacity);
 
 // Resolves batch ROWIDs against a FINALIZED dictionary and attaches one
-// authoritative GLOBAL_EXACT_BINARY_LEX_V1 domain to the existing VARCHAR
-// column. No new column is appended. attached_payload_bytes reports the exact
-// batch-owned INT32 code payload materialized by this call; cache-owned bytes
-// are reported separately by state metrics. Missing ROWIDs or validity drift
-// fail without modifying the VARCHAR column.
+// authoritative GLOBAL_EXACT_BINARY_LEX_V1 domain. A non-negative string_slot
+// attaches to an existing raw VARCHAR column. string_slot=-1 appends a
+// code-only VARCHAR column whose codes/validity are authoritative and whose
+// raw TCR is a canonical empty placeholder; callers may use that mode only
+// when every downstream consumer is dictionary-code-only. Contiguous ROWID
+// ranges alias immutable cache tensors through narrow views; arbitrary ROWIDs
+// use index_select. attached_payload_bytes reports only batch-owned gathered
+// codes/validity (zero for cache-backed views). Missing ROWIDs or raw-column
+// validity drift fail without modifying the batch.
 TQEX_STRING_DICTIONARY_C_API int32_t
 tqex_string_dictionary_state_attach_batch(
     const tqex_string_dictionary_state *state, tqex_batch_state *batch,

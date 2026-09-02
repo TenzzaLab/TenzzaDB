@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_BATCH_C_API_VERSION 6u
+#define TQEX_BATCH_C_API_VERSION 7u
 #define TQEX_BATCH_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_batch_scalar_type {
@@ -44,7 +44,22 @@ typedef struct tqex_batch_scalar_value {
     double double_value;
 } tqex_batch_scalar_value;
 
+typedef enum tqex_batch_gather_mode {
+    TQEX_BATCH_GATHER_SELECTION = 1,
+    TQEX_BATCH_GATHER_ROW_INDICES = 2,
+} tqex_batch_gather_mode;
+
+typedef struct tqex_batch_column_export {
+    int32_t scalar_type;
+    int64_t row_count;
+    int64_t values_bytes;
+    int64_t validity_bytes;
+    int64_t offsets_count;
+    int64_t string_bytes;
+} tqex_batch_column_export;
+
 typedef struct tqex_batch_state tqex_batch_state;
+typedef struct tqex_column_page tqex_column_page;
 
 TQEX_BATCH_C_API uint32_t tqex_batch_c_api_version(void);
 
@@ -77,6 +92,29 @@ TQEX_BATCH_C_API int32_t tqex_batch_add_string_column(
     int64_t byte_length, const uint8_t *validity, const int32_t *dictionary_codes,
     int32_t *slot, char *error, size_t error_capacity);
 
+// Captures one resident column as an immutable opaque page without copying its
+// tensor storage. Dictionary codes and provenance are deliberately excluded.
+// The caller owns the returned page and must destroy it.
+TQEX_BATCH_C_API int32_t tqex_batch_capture_column_page(
+    const tqex_batch_state *state, int32_t column_slot,
+    tqex_column_page **page, char *error, size_t error_capacity);
+
+// Shallow-attaches an immutable page to a query-owned batch. The batch gets a
+// local column descriptor, so selection and dictionary metadata remain local.
+TQEX_BATCH_C_API int32_t tqex_batch_attach_column_page(
+    tqex_batch_state *state, const tqex_column_page *page, int32_t *slot,
+    char *error, size_t error_capacity);
+
+TQEX_BATCH_C_API int64_t tqex_column_page_row_count(
+    const tqex_column_page *page);
+TQEX_BATCH_C_API int32_t tqex_column_page_device_index(
+    const tqex_column_page *page);
+TQEX_BATCH_C_API int32_t tqex_column_page_scalar_type(
+    const tqex_column_page *page);
+TQEX_BATCH_C_API int64_t tqex_column_page_resident_bytes(
+    const tqex_column_page *page);
+TQEX_BATCH_C_API void tqex_column_page_destroy(tqex_column_page *page);
+
 // Attaches authoritative INT32 codes to an existing resident VARCHAR column.
 // The code buffer contains exactly one entry per batch row. Valid rows use
 // [0, cardinality); NULL rows use canonical zero. Legacy dictionary_codes
@@ -97,6 +135,25 @@ TQEX_BATCH_C_API int32_t tqex_batch_query_dictionary_domain(
 TQEX_BATCH_C_API int32_t tqex_batch_clear_dictionary_domain(
     tqex_batch_state *state, int32_t string_slot, char *error,
     size_t error_capacity);
+
+// Preflights a dense host gather for either the current batch selection or an
+// explicit host INT64 row-index array. Selection mode requires row_indices=NULL
+// and row_indices_count=0. Explicit indices preserve caller order.
+TQEX_BATCH_C_API int32_t tqex_batch_export_column_metadata(
+    const tqex_batch_state *state, int32_t column_slot, int32_t gather_mode,
+    const int64_t *row_indices, int64_t row_indices_count,
+    tqex_batch_column_export *result, char *error, size_t error_capacity);
+
+// Gathers one column using the same selection contract as metadata preflight.
+// Fixed-width output uses values+validity. VARCHAR output uses
+// offsets+string_bytes+validity. Capacities are bytes except offsets_capacity,
+// which is an INT64 element count. All capacities are validated before writes.
+TQEX_BATCH_C_API int32_t tqex_batch_gather_column(
+    const tqex_batch_state *state, int32_t column_slot, int32_t gather_mode,
+    const int64_t *row_indices, int64_t row_indices_count, void *values,
+    int64_t values_capacity, uint8_t *validity, int64_t validity_capacity,
+    int64_t *offsets, int64_t offsets_capacity, uint8_t *string_bytes,
+    int64_t string_bytes_capacity, char *error, size_t error_capacity);
 
 TQEX_BATCH_C_API int64_t tqex_batch_row_count(const tqex_batch_state *state);
 TQEX_BATCH_C_API int32_t tqex_batch_column_count(const tqex_batch_state *state);

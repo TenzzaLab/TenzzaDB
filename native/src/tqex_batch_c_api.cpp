@@ -83,6 +83,264 @@ std::string ExceptionMessage(const std::exception &exception) {
     return exception.what() ? std::string(exception.what()) : std::string("unknown native exception");
 }
 
+int64_t CheckedAddBytes(int64_t left, int64_t right) {
+    if (left < 0 || right < 0 ||
+        right > std::numeric_limits<int64_t>::max() - left) {
+        throw std::overflow_error("resident column page byte size exceeds int64 range");
+    }
+    return left + right;
+}
+
+int64_t CheckedMultiplyBytes(int64_t count, int64_t width) {
+    if (count < 0 || width < 0 ||
+        (count != 0 && width > std::numeric_limits<int64_t>::max() / count)) {
+        throw std::overflow_error("resident column page byte size exceeds int64 range");
+    }
+    return count * width;
+}
+
+int64_t ScalarTypeByteWidth(int32_t scalar_type) {
+    switch (scalar_type) {
+    case TQEX_BATCH_SCALAR_INT32:
+    case TQEX_BATCH_SCALAR_FLOAT32:
+        return 4;
+    case TQEX_BATCH_SCALAR_INT64:
+    case TQEX_BATCH_SCALAR_FLOAT64:
+        return 8;
+    case TQEX_BATCH_SCALAR_BOOL:
+        return 1;
+    case TQEX_BATCH_SCALAR_STRING:
+        return 0;
+    default:
+        throw std::invalid_argument("unsupported batch scalar type");
+    }
+}
+
+void ValidateResidentColumnLayout(const TqexBatchColumn &column,
+                                  int64_t row_count,
+                                  const at::Device &device) {
+    if (!column.validity.defined() ||
+        column.validity.scalar_type() != at::kBool ||
+        column.validity.device() != device ||
+        column.validity.dim() != 1 ||
+        column.validity.numel() != row_count ||
+        !column.validity.is_contiguous()) {
+        throw std::invalid_argument(
+            "resident column validity layout is invalid");
+    }
+    if (column.scalar_type == TQEX_BATCH_SCALAR_STRING) {
+        if (!column.offsets.defined() ||
+            column.offsets.scalar_type() != at::kLong ||
+            column.offsets.device() != device || column.offsets.dim() != 1 ||
+            column.offsets.numel() != row_count + 1 ||
+            !column.offsets.is_contiguous() || !column.bytes.defined() ||
+            column.bytes.scalar_type() != at::kByte ||
+            column.bytes.device() != device || column.bytes.dim() != 1 ||
+            !column.bytes.is_contiguous()) {
+            throw std::invalid_argument(
+                "resident VARCHAR column page layout is invalid");
+        }
+        if (column.offsets[0].item<int64_t>() != 0 ||
+            column.offsets[row_count].item<int64_t>() !=
+                column.bytes.numel() ||
+            (row_count > 0 &&
+             !column.offsets.narrow(0, 0, row_count)
+                  .le(column.offsets.narrow(0, 1, row_count))
+                  .all()
+                  .item<bool>())) {
+            throw std::invalid_argument(
+                "resident VARCHAR column page offsets are invalid");
+        }
+        return;
+    }
+    if (!column.values.defined() ||
+        column.values.scalar_type() != ResolveScalarType(column.scalar_type) ||
+        column.values.device() != device || column.values.dim() != 1 ||
+        column.values.numel() != row_count ||
+        !column.values.is_contiguous()) {
+        throw std::invalid_argument(
+            "resident fixed-width column page layout is invalid");
+    }
+}
+
+int64_t ResidentColumnBytes(const TqexBatchColumn &column,
+                            int64_t row_count) {
+    auto bytes = row_count;
+    if (column.scalar_type == TQEX_BATCH_SCALAR_STRING) {
+        bytes = CheckedAddBytes(
+            bytes, CheckedMultiplyBytes(row_count + 1, sizeof(int64_t)));
+        return CheckedAddBytes(bytes, column.bytes.numel());
+    }
+    return CheckedAddBytes(
+        bytes,
+        CheckedMultiplyBytes(row_count,
+                             ScalarTypeByteWidth(column.scalar_type)));
+}
+
+TqexBatchColumn RawColumnAlias(const TqexBatchColumn &source) {
+    TqexBatchColumn result;
+    result.scalar_type = source.scalar_type;
+    result.values = source.values;
+    result.validity = source.validity;
+    result.offsets = source.offsets;
+    result.bytes = source.bytes;
+    return result;
+}
+
+at::Tensor ResolveGatherRows(const tqex_batch_state *state,
+                             int32_t gather_mode,
+                             const int64_t *row_indices,
+                             int64_t row_indices_count) {
+    const auto options =
+        at::TensorOptions().dtype(at::kLong).device(state->device);
+    if (gather_mode == TQEX_BATCH_GATHER_SELECTION) {
+        if (row_indices || row_indices_count != 0) {
+            throw std::invalid_argument(
+                "selection mode requires no explicit row indices");
+        }
+        if (!state->selection.defined() ||
+            state->selection.scalar_type() != at::kBool ||
+            state->selection.device() != state->device ||
+            state->selection.numel() != state->row_count) {
+            throw std::invalid_argument(
+                "resident batch selection layout is invalid");
+        }
+        return state->selection.nonzero().reshape({-1}).to(at::kLong);
+    }
+    if (gather_mode != TQEX_BATCH_GATHER_ROW_INDICES) {
+        throw std::invalid_argument("batch column gather mode is invalid");
+    }
+    if (row_indices_count < 0 ||
+        (row_indices_count > 0 && !row_indices)) {
+        throw std::invalid_argument(
+            "explicit row-index gather arguments are invalid");
+    }
+    if (row_indices_count == 0) {
+        return at::empty({0}, options);
+    }
+    auto cpu_rows = at::from_blob(
+        const_cast<int64_t *>(row_indices), {row_indices_count},
+        at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+    auto rows = state->device.is_cpu() ? cpu_rows.clone()
+                                        : cpu_rows.to(state->device);
+    if (rows.lt(0).logical_or(rows.ge(state->row_count)).any().item<bool>()) {
+        throw std::out_of_range(
+            "explicit batch column gather row index is out of range");
+    }
+    return rows;
+}
+
+struct PreparedColumnGather {
+    tqex_batch_column_export metadata {};
+    at::Tensor values;
+    at::Tensor validity;
+    at::Tensor offsets;
+    at::Tensor bytes;
+};
+
+PreparedColumnGather PrepareColumnGather(
+    const tqex_batch_state *state, int32_t column_slot, int32_t gather_mode,
+    const int64_t *row_indices, int64_t row_indices_count,
+    bool materialize_output) {
+    if (!state || column_slot < 0 ||
+        static_cast<size_t>(column_slot) >= state->columns.size()) {
+        throw std::out_of_range(
+            "batch column gather slot is out of range");
+    }
+    const auto &column = state->columns[static_cast<size_t>(column_slot)];
+    ValidateResidentColumnLayout(column, state->row_count, state->device);
+    auto rows = ResolveGatherRows(state, gather_mode, row_indices,
+                                  row_indices_count);
+
+    PreparedColumnGather result;
+    result.metadata.scalar_type = column.scalar_type;
+    result.metadata.row_count = rows.numel();
+    result.metadata.validity_bytes = rows.numel();
+    if (column.scalar_type != TQEX_BATCH_SCALAR_STRING) {
+        result.metadata.values_bytes = CheckedMultiplyBytes(
+            rows.numel(), ScalarTypeByteWidth(column.scalar_type));
+        if (materialize_output) {
+            result.validity = column.validity.index_select(0, rows);
+            result.values = column.values.index_select(0, rows);
+        }
+        return result;
+    }
+
+    result.validity = column.validity.index_select(0, rows);
+    auto starts = column.offsets.index_select(0, rows);
+    auto lengths = column.offsets.index_select(0, rows + 1) - starts;
+    lengths = at::where(result.validity, lengths, at::zeros_like(lengths));
+    result.offsets = at::cat(
+        {at::zeros({1}, at::TensorOptions().dtype(at::kLong).device(state->device)),
+         at::cumsum(lengths, 0)},
+        0);
+    result.metadata.offsets_count = CheckedAddBytes(rows.numel(), 1);
+    result.metadata.string_bytes =
+        result.offsets[-1].item<int64_t>();
+    if (result.metadata.string_bytes == 0) {
+        if (materialize_output) {
+            result.bytes = at::empty(
+                {0}, at::TensorOptions().dtype(at::kByte).device(state->device));
+        }
+        return result;
+    }
+    if (!materialize_output) {
+        return result;
+    }
+
+    auto owners = at::repeat_interleave(
+        at::arange(rows.numel(),
+                   at::TensorOptions().dtype(at::kLong).device(state->device)),
+        lengths);
+    auto prefix = at::cumsum(lengths, 0) - lengths;
+    auto ordinals =
+        at::arange(result.metadata.string_bytes,
+                   at::TensorOptions().dtype(at::kLong).device(state->device)) -
+        at::repeat_interleave(prefix, lengths);
+    auto positions = starts.index_select(0, owners) + ordinals;
+    result.bytes = column.bytes.index_select(0, positions);
+    return result;
+}
+
+void ValidateGatherCapacities(const PreparedColumnGather &gather,
+                              const void *values,
+                              int64_t values_capacity,
+                              const uint8_t *validity,
+                              int64_t validity_capacity,
+                              const int64_t *offsets,
+                              int64_t offsets_capacity,
+                              const uint8_t *string_bytes,
+                              int64_t string_bytes_capacity) {
+    if (values_capacity < 0 || validity_capacity < 0 ||
+        offsets_capacity < 0 || string_bytes_capacity < 0) {
+        throw std::invalid_argument(
+            "batch column gather capacity must be non-negative");
+    }
+    if (gather.metadata.validity_bytes > validity_capacity ||
+        (gather.metadata.validity_bytes > 0 && !validity)) {
+        throw std::invalid_argument(
+            "batch column gather validity capacity is too small");
+    }
+    if (gather.metadata.scalar_type != TQEX_BATCH_SCALAR_STRING) {
+        if (gather.metadata.values_bytes > values_capacity ||
+            (gather.metadata.values_bytes > 0 && !values)) {
+            throw std::invalid_argument(
+                "batch column gather values capacity is too small");
+        }
+        return;
+    }
+    if (gather.metadata.offsets_count > offsets_capacity ||
+        (gather.metadata.offsets_count > 0 && !offsets)) {
+        throw std::invalid_argument(
+            "batch column gather offsets capacity is too small");
+    }
+    if (gather.metadata.string_bytes > string_bytes_capacity ||
+        (gather.metadata.string_bytes > 0 && !string_bytes)) {
+        throw std::invalid_argument(
+            "batch column gather string capacity is too small");
+    }
+}
+
 } // namespace
 
 void TqexAttachDictionaryDomain(TqexBatchColumn &column,
@@ -441,6 +699,110 @@ extern "C" int32_t tqex_batch_add_string_column(
     }
 }
 
+extern "C" int32_t tqex_batch_capture_column_page(
+    const tqex_batch_state *state, int32_t column_slot,
+    tqex_column_page **page, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (page) {
+        *page = nullptr;
+    }
+    try {
+        EnsureCpuThreadCap();
+        if (!state || !page) {
+            throw std::invalid_argument(
+                "batch state and column page output must not be null");
+        }
+        if (column_slot < 0 ||
+            static_cast<size_t>(column_slot) >= state->columns.size()) {
+            throw std::out_of_range(
+                "column page capture slot is out of range");
+        }
+        const auto &source =
+            state->columns[static_cast<size_t>(column_slot)];
+        ValidateResidentColumnLayout(source, state->row_count, state->device);
+        auto column = RawColumnAlias(source);
+        const auto resident_bytes =
+            ResidentColumnBytes(column, state->row_count);
+        auto captured = std::make_unique<tqex_column_page>(
+            state->row_count, state->device_index, std::move(column),
+            resident_bytes);
+        *page = captured.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown column page capture error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_batch_attach_column_page(
+    tqex_batch_state *state, const tqex_column_page *page, int32_t *slot,
+    char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (slot) {
+        *slot = -1;
+    }
+    try {
+        if (!state || !page || !slot) {
+            throw std::invalid_argument(
+                "batch state, column page, and slot output must not be null");
+        }
+        if (state->row_count != page->row_count) {
+            throw std::invalid_argument(
+                "column page row count differs from batch row count");
+        }
+        if (state->device_index != page->device_index) {
+            throw std::invalid_argument(
+                "column page device differs from batch device");
+        }
+        ValidateResidentColumnLayout(page->column, page->row_count,
+                                     state->device);
+        if (state->columns.size() >=
+            static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            throw std::overflow_error(
+                "batch column count exceeds int32 range");
+        }
+        auto column = RawColumnAlias(page->column);
+        *slot = static_cast<int32_t>(state->columns.size());
+        state->columns.push_back(std::move(column));
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown column page attachment error");
+        return 1;
+    }
+}
+
+extern "C" int64_t tqex_column_page_row_count(
+    const tqex_column_page *page) {
+    return page ? page->row_count : -1;
+}
+
+extern "C" int32_t tqex_column_page_device_index(
+    const tqex_column_page *page) {
+    return page ? page->device_index : -2;
+}
+
+extern "C" int32_t tqex_column_page_scalar_type(
+    const tqex_column_page *page) {
+    return page ? page->column.scalar_type : 0;
+}
+
+extern "C" int64_t tqex_column_page_resident_bytes(
+    const tqex_column_page *page) {
+    return page ? page->resident_bytes : -1;
+}
+
+extern "C" void tqex_column_page_destroy(tqex_column_page *page) {
+    delete page;
+}
+
 extern "C" int32_t tqex_batch_attach_dictionary_domain(
     tqex_batch_state *state, int32_t string_slot, const int32_t *codes,
     int64_t code_count, const tqex_dictionary_domain *domain, char *error,
@@ -548,6 +910,89 @@ extern "C" int32_t tqex_batch_clear_dictionary_domain(
     } catch (...) {
         CopyError(error, error_capacity,
                   "unknown batch dictionary clear error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_batch_export_column_metadata(
+    const tqex_batch_state *state, int32_t column_slot, int32_t gather_mode,
+    const int64_t *row_indices, int64_t row_indices_count,
+    tqex_batch_column_export *result, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (result) {
+        *result = tqex_batch_column_export {};
+    }
+    try {
+        EnsureCpuThreadCap();
+        if (!result) {
+            throw std::invalid_argument(
+                "batch column export metadata output must not be null");
+        }
+        auto gather = PrepareColumnGather(
+            state, column_slot, gather_mode, row_indices,
+            row_indices_count, false);
+        *result = gather.metadata;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown batch column metadata export error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_batch_gather_column(
+    const tqex_batch_state *state, int32_t column_slot, int32_t gather_mode,
+    const int64_t *row_indices, int64_t row_indices_count, void *values,
+    int64_t values_capacity, uint8_t *validity, int64_t validity_capacity,
+    int64_t *offsets, int64_t offsets_capacity, uint8_t *string_bytes,
+    int64_t string_bytes_capacity, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    try {
+        EnsureCpuThreadCap();
+        auto gather = PrepareColumnGather(
+            state, column_slot, gather_mode, row_indices,
+            row_indices_count, true);
+        ValidateGatherCapacities(
+            gather, values, values_capacity, validity, validity_capacity,
+            offsets, offsets_capacity, string_bytes, string_bytes_capacity);
+
+        if (gather.metadata.validity_bytes > 0) {
+            auto cpu_validity =
+                gather.validity.to(at::kByte).to(at::kCPU).contiguous();
+            std::memcpy(validity, cpu_validity.data_ptr(),
+                        static_cast<size_t>(
+                            gather.metadata.validity_bytes));
+        }
+        if (gather.metadata.scalar_type != TQEX_BATCH_SCALAR_STRING) {
+            if (gather.metadata.values_bytes > 0) {
+                auto cpu_values = gather.values.to(at::kCPU).contiguous();
+                std::memcpy(values, cpu_values.data_ptr(),
+                            static_cast<size_t>(
+                                gather.metadata.values_bytes));
+            }
+            return 0;
+        }
+
+        auto cpu_offsets = gather.offsets.to(at::kCPU).contiguous();
+        std::memcpy(offsets, cpu_offsets.data_ptr(),
+                    static_cast<size_t>(gather.metadata.offsets_count) *
+                        sizeof(int64_t));
+        if (gather.metadata.string_bytes > 0) {
+            auto cpu_bytes = gather.bytes.to(at::kCPU).contiguous();
+            std::memcpy(string_bytes, cpu_bytes.data_ptr(),
+                        static_cast<size_t>(
+                            gather.metadata.string_bytes));
+        }
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown batch column gather error");
         return 1;
     }
 }

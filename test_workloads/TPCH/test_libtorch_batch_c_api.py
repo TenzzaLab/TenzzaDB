@@ -1,6 +1,8 @@
 import ctypes
 import os
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -14,6 +16,8 @@ ERROR_CAPACITY = 256
 DICTIONARY_NONE = 0
 DICTIONARY_BATCH_LOCAL_HINT = 1
 DICTIONARY_GLOBAL_EXACT_BINARY_LEX_V1 = 2
+GATHER_SELECTION = 1
+GATHER_ROW_INDICES = 2
 
 
 class DictionaryDomain(ctypes.Structure):
@@ -65,6 +69,17 @@ class BatchScalarValue(ctypes.Structure):
         ("is_null", ctypes.c_int32),
         ("int64_value", ctypes.c_int64),
         ("double_value", ctypes.c_double),
+    ]
+
+
+class BatchColumnExport(ctypes.Structure):
+    _fields_ = [
+        ("scalar_type", ctypes.c_int32),
+        ("row_count", ctypes.c_int64),
+        ("values_bytes", ctypes.c_int64),
+        ("validity_bytes", ctypes.c_int64),
+        ("offsets_count", ctypes.c_int64),
+        ("string_bytes", ctypes.c_int64),
     ]
 
 
@@ -133,6 +148,60 @@ class ResidentBatchCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_batch_clear_dictionary_domain.restype = ctypes.c_int32
+        cls.library.tqex_batch_capture_column_page.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_capture_column_page.restype = ctypes.c_int32
+        cls.library.tqex_batch_attach_column_page.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_attach_column_page.restype = ctypes.c_int32
+        cls.library.tqex_column_page_row_count.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_column_page_row_count.restype = ctypes.c_int64
+        cls.library.tqex_column_page_device_index.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_column_page_device_index.restype = ctypes.c_int32
+        cls.library.tqex_column_page_scalar_type.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_column_page_scalar_type.restype = ctypes.c_int32
+        cls.library.tqex_column_page_resident_bytes.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_column_page_resident_bytes.restype = ctypes.c_int64
+        cls.library.tqex_column_page_destroy.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_batch_export_column_metadata.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(BatchColumnExport),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_export_column_metadata.restype = ctypes.c_int32
+        cls.library.tqex_batch_gather_column.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.c_void_p,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_gather_column.restype = ctypes.c_int32
         cls.library.tqex_batch_append_scalar.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(BatchScalarValue),
@@ -244,6 +313,8 @@ class ResidentBatchCApiTests(unittest.TestCase):
         ctype = {
             1: ctypes.c_int32,
             2: ctypes.c_int64,
+            3: ctypes.c_float,
+            4: ctypes.c_double,
             5: ctypes.c_uint8,
         }[scalar_type]
         value_buffer = None if not values else (ctype * len(values))(*values)
@@ -343,6 +414,116 @@ class ResidentBatchCApiTests(unittest.TestCase):
         self.assertEqual(status, 0, error.value.decode())
         return slot.value
 
+    def capture_page(self, batch, slot):
+        page = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_capture_column_page(
+            batch, slot, ctypes.byref(page), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        self.assertTrue(page.value)
+        return page
+
+    def attach_page(self, batch, page):
+        slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_attach_column_page(
+            batch, page, ctypes.byref(slot), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        return slot.value
+
+    def gather_column(self, batch, slot, *, row_indices=None):
+        mode = GATHER_SELECTION if row_indices is None else GATHER_ROW_INDICES
+        index_buffer = (
+            None
+            if row_indices is None or not row_indices
+            else (ctypes.c_int64 * len(row_indices))(*row_indices)
+        )
+        index_count = 0 if row_indices is None else len(row_indices)
+        metadata = BatchColumnExport()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_export_column_metadata(
+            batch,
+            slot,
+            mode,
+            index_buffer,
+            index_count,
+            ctypes.byref(metadata),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, error.value.decode())
+
+        value_buffer = (
+            None
+            if metadata.values_bytes == 0
+            else (ctypes.c_uint8 * metadata.values_bytes)()
+        )
+        validity_buffer = (
+            None
+            if metadata.validity_bytes == 0
+            else (ctypes.c_uint8 * metadata.validity_bytes)()
+        )
+        offset_buffer = (
+            None
+            if metadata.offsets_count == 0
+            else (ctypes.c_int64 * metadata.offsets_count)()
+        )
+        byte_buffer = (
+            None
+            if metadata.string_bytes == 0
+            else (ctypes.c_uint8 * metadata.string_bytes)()
+        )
+        status = self.library.tqex_batch_gather_column(
+            batch,
+            slot,
+            mode,
+            index_buffer,
+            index_count,
+            None
+            if value_buffer is None
+            else ctypes.cast(value_buffer, ctypes.c_void_p),
+            metadata.values_bytes,
+            validity_buffer,
+            metadata.validity_bytes,
+            offset_buffer,
+            metadata.offsets_count,
+            byte_buffer,
+            metadata.string_bytes,
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        validity = (
+            []
+            if validity_buffer is None
+            else list(validity_buffer[: metadata.row_count])
+        )
+        if metadata.scalar_type == 6:
+            offsets = list(offset_buffer) if offset_buffer is not None else []
+            payload = bytes(byte_buffer) if byte_buffer is not None else b""
+            values = [
+                None
+                if not validity[row]
+                else payload[offsets[row] : offsets[row + 1]]
+                for row in range(metadata.row_count)
+            ]
+            return metadata, values, validity
+
+        ctype = {
+            1: ctypes.c_int32,
+            2: ctypes.c_int64,
+            3: ctypes.c_float,
+            4: ctypes.c_double,
+            5: ctypes.c_uint8,
+        }[metadata.scalar_type]
+        values = []
+        if value_buffer is not None:
+            typed = ctypes.cast(value_buffer, ctypes.POINTER(ctype))
+            values = [typed[row] for row in range(metadata.row_count)]
+        return metadata, values, validity
+
     def aggregate_one(self, batch, slot, kind, scalar_type, device_index):
         state = ctypes.c_void_p()
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
@@ -373,6 +554,430 @@ class ResidentBatchCApiTests(unittest.TestCase):
             return result
         finally:
             self.library.tqex_aggregate_state_destroy(state)
+
+    def test_column_page_numeric_alias_lifetime_selection_and_metadata_cpu(self):
+        source = self.create_batch(4)
+        page = None
+        first = None
+        second = None
+        try:
+            source_slot = self.add_column(
+                source, 2, [10, 20, 30, 40], [1, 0, 1, 1]
+            )
+            page = self.capture_page(source, source_slot)
+            self.assertEqual(self.library.tqex_column_page_row_count(page), 4)
+            self.assertEqual(self.library.tqex_column_page_device_index(page), -1)
+            self.assertEqual(self.library.tqex_column_page_scalar_type(page), 2)
+            self.assertEqual(
+                self.library.tqex_column_page_resident_bytes(page),
+                4 * ctypes.sizeof(ctypes.c_int64) + 4,
+            )
+
+            self.library.tqex_batch_destroy(source)
+            source = None
+            first = self.create_batch(4)
+            second = self.create_batch(4)
+            first_slot = self.attach_page(first, page)
+            second_slot = self.attach_page(second, page)
+            self.library.tqex_column_page_destroy(page)
+            page = None
+
+            selector = self.add_column(first, 5, [1, 1, 0, 1])
+            status, error = self.intersect_bool_selection(first, selector)
+            self.assertEqual(status, 0, error)
+            metadata, values, validity = self.gather_column(first, first_slot)
+            self.assertEqual(
+                (
+                    metadata.scalar_type,
+                    metadata.row_count,
+                    metadata.values_bytes,
+                    metadata.validity_bytes,
+                    metadata.offsets_count,
+                    metadata.string_bytes,
+                ),
+                (2, 3, 24, 3, 0, 0),
+            )
+            self.assertEqual(values, [10, 20, 40])
+            self.assertEqual(validity, [1, 0, 1])
+
+            _, values, validity = self.gather_column(
+                second, second_slot, row_indices=[3, 0, 2]
+            )
+            self.assertEqual(values, [40, 10, 30])
+            self.assertEqual(validity, [1, 1, 1])
+            self.assertEqual(self.export_selection(second), [0, 1, 2, 3])
+        finally:
+            if page:
+                self.library.tqex_column_page_destroy(page)
+            if source:
+                self.library.tqex_batch_destroy(source)
+            if first:
+                self.library.tqex_batch_destroy(first)
+            if second:
+                self.library.tqex_batch_destroy(second)
+
+    def test_column_page_varchar_alias_strips_dictionary_metadata_cpu(self):
+        source = self.create_batch(4)
+        page = None
+        first = None
+        second = None
+        try:
+            source_slot = self.add_string_column(
+                source, [b"beta", b"", None, b"alpha"]
+            )
+            source_codes = (ctypes.c_int32 * 4)(2, 0, 0, 1)
+            source_domain = DictionaryDomain(
+                0x1234, 3, DICTIONARY_GLOBAL_EXACT_BINARY_LEX_V1
+            )
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            self.assertEqual(
+                self.library.tqex_batch_attach_dictionary_domain(
+                    source,
+                    source_slot,
+                    source_codes,
+                    4,
+                    ctypes.byref(source_domain),
+                    error,
+                    len(error),
+                ),
+                0,
+                error.value.decode(),
+            )
+            page = self.capture_page(source, source_slot)
+            self.assertEqual(self.library.tqex_column_page_scalar_type(page), 6)
+            self.assertEqual(
+                self.library.tqex_column_page_resident_bytes(page),
+                5 * ctypes.sizeof(ctypes.c_int64) + len(b"betaalpha") + 4,
+            )
+
+            self.library.tqex_batch_destroy(source)
+            source = None
+            first = self.create_batch(4)
+            second = self.create_batch(4)
+            first_slot = self.attach_page(first, page)
+            second_slot = self.attach_page(second, page)
+
+            self.assertEqual(
+                self.query_dictionary_domain(first, first_slot)[1].semantics,
+                DICTIONARY_NONE,
+            )
+            first_codes = (ctypes.c_int32 * 4)(1, 0, 0, 2)
+            first_domain = DictionaryDomain(
+                0x5678, 3, DICTIONARY_GLOBAL_EXACT_BINARY_LEX_V1
+            )
+            self.assertEqual(
+                self.library.tqex_batch_attach_dictionary_domain(
+                    first,
+                    first_slot,
+                    first_codes,
+                    4,
+                    ctypes.byref(first_domain),
+                    error,
+                    len(error),
+                ),
+                0,
+                error.value.decode(),
+            )
+            self.assertEqual(
+                self.query_dictionary_domain(second, second_slot)[1].semantics,
+                DICTIONARY_NONE,
+            )
+
+            self.library.tqex_column_page_destroy(page)
+            page = None
+            metadata, values, validity = self.gather_column(
+                second, second_slot, row_indices=[3, 2, 0, 1]
+            )
+            self.assertEqual(
+                (
+                    metadata.row_count,
+                    metadata.values_bytes,
+                    metadata.validity_bytes,
+                    metadata.offsets_count,
+                    metadata.string_bytes,
+                ),
+                (4, 0, 4, 5, len(b"alphabeta")),
+            )
+            self.assertEqual(values, [b"alpha", None, b"beta", b""])
+            self.assertEqual(validity, [1, 0, 1, 1])
+        finally:
+            if page:
+                self.library.tqex_column_page_destroy(page)
+            if source:
+                self.library.tqex_batch_destroy(source)
+            if first:
+                self.library.tqex_batch_destroy(first)
+            if second:
+                self.library.tqex_batch_destroy(second)
+
+    def test_column_page_rejects_invalid_capture_and_row_count_without_publish(self):
+        source = self.create_batch(3)
+        target = self.create_batch(2)
+        page = None
+        try:
+            slot = self.add_column(source, 1, [1, 2, 3])
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            invalid_page = ctypes.c_void_p(99)
+            self.assertNotEqual(
+                self.library.tqex_batch_capture_column_page(
+                    source, 99, ctypes.byref(invalid_page), error, len(error)
+                ),
+                0,
+            )
+            self.assertFalse(invalid_page.value)
+            self.assertIn("slot", error.value.decode())
+
+            page = self.capture_page(source, slot)
+            attached_slot = ctypes.c_int32(99)
+            self.assertNotEqual(
+                self.library.tqex_batch_attach_column_page(
+                    target,
+                    page,
+                    ctypes.byref(attached_slot),
+                    error,
+                    len(error),
+                ),
+                0,
+            )
+            self.assertEqual(attached_slot.value, -1)
+            self.assertIn("row count", error.value.decode())
+            self.assertEqual(self.library.tqex_batch_column_count(target), 0)
+        finally:
+            if page:
+                self.library.tqex_column_page_destroy(page)
+            self.library.tqex_batch_destroy(source)
+            self.library.tqex_batch_destroy(target)
+
+    def test_selected_export_rejects_bad_indices_modes_and_capacities_cpu(self):
+        batch = self.create_batch(3)
+        try:
+            slot = self.add_column(batch, 2, [11, 22, 33])
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            metadata = BatchColumnExport()
+            bad_indices = (ctypes.c_int64 * 1)(3)
+            self.assertNotEqual(
+                self.library.tqex_batch_export_column_metadata(
+                    batch,
+                    slot,
+                    GATHER_ROW_INDICES,
+                    bad_indices,
+                    1,
+                    ctypes.byref(metadata),
+                    error,
+                    len(error),
+                ),
+                0,
+            )
+            self.assertIn("range", error.value.decode())
+
+            self.assertNotEqual(
+                self.library.tqex_batch_export_column_metadata(
+                    batch,
+                    slot,
+                    GATHER_SELECTION,
+                    bad_indices,
+                    1,
+                    ctypes.byref(metadata),
+                    error,
+                    len(error),
+                ),
+                0,
+            )
+            self.assertIn("selection mode", error.value.decode())
+
+            self.assertEqual(
+                self.library.tqex_batch_export_column_metadata(
+                    batch,
+                    slot,
+                    GATHER_SELECTION,
+                    None,
+                    0,
+                    ctypes.byref(metadata),
+                    error,
+                    len(error),
+                ),
+                0,
+                error.value.decode(),
+            )
+            values = (ctypes.c_uint8 * metadata.values_bytes)(
+                *([0xA5] * metadata.values_bytes)
+            )
+            validity = (ctypes.c_uint8 * metadata.validity_bytes)(
+                *([0xA5] * metadata.validity_bytes)
+            )
+            self.assertNotEqual(
+                self.library.tqex_batch_gather_column(
+                    batch,
+                    slot,
+                    GATHER_SELECTION,
+                    None,
+                    0,
+                    ctypes.cast(values, ctypes.c_void_p),
+                    metadata.values_bytes - 1,
+                    validity,
+                    metadata.validity_bytes,
+                    None,
+                    0,
+                    None,
+                    0,
+                    error,
+                    len(error),
+                ),
+                0,
+            )
+            self.assertIn("capacity", error.value.decode())
+            self.assertEqual(bytes(values), b"\xa5" * metadata.values_bytes)
+            self.assertEqual(bytes(validity), b"\xa5" * metadata.validity_bytes)
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    def test_selected_export_all_fixed_width_carriers_cpu(self):
+        cases = (
+            (1, [1, -2, 3], [3, 1]),
+            (2, [2**40, -7, 9], [9, 2**40]),
+            (3, [1.5, -2.25, 3.75], [3.75, 1.5]),
+            (4, [1.25, -9.5, 7.75], [7.75, 1.25]),
+            (5, [1, 0, 1], [1, 1]),
+        )
+        for scalar_type, source_values, expected in cases:
+            with self.subTest(scalar_type=scalar_type):
+                batch = self.create_batch(3)
+                try:
+                    slot = self.add_column(
+                        batch, scalar_type, source_values, [1, 0, 1]
+                    )
+                    metadata, values, validity = self.gather_column(
+                        batch, slot, row_indices=[2, 0]
+                    )
+                    self.assertEqual(metadata.scalar_type, scalar_type)
+                    self.assertEqual(values, expected)
+                    self.assertEqual(validity, [1, 1])
+                finally:
+                    self.library.tqex_batch_destroy(batch)
+
+    def test_column_page_capture_attach_and_gather_are_vectorized_aliases(self):
+        source = BATCH_SOURCE.read_text(encoding="utf-8")
+        capture_start = source.index(
+            'extern "C" int32_t tqex_batch_capture_column_page'
+        )
+        capture_end = source.index(
+            'extern "C" int32_t tqex_batch_attach_column_page', capture_start
+        )
+        capture = source[capture_start:capture_end]
+        attach_end = source.index(
+            'extern "C" int64_t tqex_column_page_row_count', capture_end
+        )
+        attach = source[capture_end:attach_end]
+        for implementation in (capture, attach):
+            self.assertNotIn(".clone()", implementation)
+            self.assertNotIn(".to(", implementation)
+            self.assertNotIn("copy_", implementation)
+
+        gather_start = source.index(
+            'extern "C" int32_t tqex_batch_gather_column'
+        )
+        gather_end = source.index('extern "C" void tqex_batch_destroy', gather_start)
+        gather = source[gather_start:gather_end]
+        self.assertNotIn("for (", gather)
+        self.assertIn("index_select", source)
+        self.assertIn("repeat_interleave", source)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_column_page_wrong_device_and_teardown_subprocess(self):
+        source = self.create_batch(2)
+        cuda_batch = self.create_batch(2, device_index=0)
+        page = None
+        try:
+            slot = self.add_column(source, 3, [1.5, 2.5])
+            page = self.capture_page(source, slot)
+            attached_slot = ctypes.c_int32(99)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            self.assertNotEqual(
+                self.library.tqex_batch_attach_column_page(
+                    cuda_batch,
+                    page,
+                    ctypes.byref(attached_slot),
+                    error,
+                    len(error),
+                ),
+                0,
+            )
+            self.assertEqual(attached_slot.value, -1)
+            self.assertIn("device", error.value.decode())
+        finally:
+            if page:
+                self.library.tqex_column_page_destroy(page)
+            self.library.tqex_batch_destroy(source)
+            self.library.tqex_batch_destroy(cuda_batch)
+
+        cuda_source = self.create_batch(3, device_index=0)
+        cuda_page = None
+        cuda_target = None
+        try:
+            cuda_slot = self.add_column(cuda_source, 3, [1.5, 2.5, 3.5])
+            cuda_page = self.capture_page(cuda_source, cuda_slot)
+            self.library.tqex_batch_destroy(cuda_source)
+            cuda_source = None
+            cuda_target = self.create_batch(3, device_index=0)
+            target_slot = self.attach_page(cuda_target, cuda_page)
+            self.library.tqex_column_page_destroy(cuda_page)
+            cuda_page = None
+            _, values, validity = self.gather_column(
+                cuda_target, target_slot, row_indices=[2, 0]
+            )
+            self.assertEqual(values, [3.5, 1.5])
+            self.assertEqual(validity, [1, 1])
+        finally:
+            if cuda_page:
+                self.library.tqex_column_page_destroy(cuda_page)
+            if cuda_source:
+                self.library.tqex_batch_destroy(cuda_source)
+            if cuda_target:
+                self.library.tqex_batch_destroy(cuda_target)
+
+        program = r"""
+import ctypes
+import sys
+import torch
+
+library = ctypes.CDLL(sys.argv[1])
+library.tqex_batch_create.argtypes = [ctypes.c_int64, ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_size_t]
+library.tqex_batch_create.restype = ctypes.c_int32
+library.tqex_batch_add_column.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_int32), ctypes.c_char_p, ctypes.c_size_t]
+library.tqex_batch_add_column.restype = ctypes.c_int32
+library.tqex_batch_capture_column_page.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_size_t]
+library.tqex_batch_capture_column_page.restype = ctypes.c_int32
+library.tqex_batch_attach_column_page.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_char_p, ctypes.c_size_t]
+library.tqex_batch_attach_column_page.restype = ctypes.c_int32
+library.tqex_column_page_destroy.argtypes = [ctypes.c_void_p]
+library.tqex_batch_destroy.argtypes = [ctypes.c_void_p]
+error = ctypes.create_string_buffer(256)
+source = ctypes.c_void_p()
+assert library.tqex_batch_create(3, 0, ctypes.byref(source), error, len(error)) == 0, error.value
+values = (ctypes.c_float * 3)(1.0, 2.0, 3.0)
+slot = ctypes.c_int32(-1)
+assert library.tqex_batch_add_column(source, ctypes.cast(values, ctypes.c_void_p), 3, None, ctypes.byref(slot), error, len(error)) == 0, error.value
+page = ctypes.c_void_p()
+assert library.tqex_batch_capture_column_page(source, slot, ctypes.byref(page), error, len(error)) == 0, error.value
+library.tqex_batch_destroy(source)
+target = ctypes.c_void_p()
+assert library.tqex_batch_create(3, 0, ctypes.byref(target), error, len(error)) == 0, error.value
+attached = ctypes.c_int32(-1)
+assert library.tqex_batch_attach_column_page(target, page, ctypes.byref(attached), error, len(error)) == 0, error.value
+library.tqex_column_page_destroy(page)
+torch.cuda.synchronize()
+library.tqex_batch_destroy(target)
+torch.cuda.synchronize()
+"""
+        completed = subprocess.run(
+            [sys.executable, "-c", program, str(Path(self.library._name))],
+            cwd=PROJECT_ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
 
     def test_cpu_scalar_broadcast_float64_int64_null_and_selection(self):
         batch = self.create_batch(5)
@@ -470,7 +1075,7 @@ class ResidentBatchCApiTests(unittest.TestCase):
                 os.environ["TQEX_MAX_CPU_THREADS"] = previous
 
     def test_dictionary_domain_legacy_codes_are_batch_local_only(self):
-        self.assertEqual(self.library.tqex_batch_c_api_version(), 6)
+        self.assertEqual(self.library.tqex_batch_c_api_version(), 7)
         batch = self.create_batch(4)
         try:
             slot = self.add_string_column(
@@ -661,6 +1266,7 @@ class ResidentBatchCApiTests(unittest.TestCase):
                 "tqex_sort_c_api.cpp",
                 "tqex_string_c_api.cpp",
                 "tqex_string_case_c_api.cpp",
+                "tqex_string_dictionary_c_api.cpp",
                 "tqex_string_transform_c_api.cpp",
             },
         )
@@ -703,7 +1309,7 @@ class ResidentBatchCApiTests(unittest.TestCase):
         )
 
     def test_cpu_batch_metadata_and_resident_aggregate(self):
-        self.assertEqual(self.library.tqex_batch_c_api_version(), 6)
+        self.assertEqual(self.library.tqex_batch_c_api_version(), 7)
         batch = self.create_batch(4)
         aggregate = ctypes.c_void_p()
         filter_state = ctypes.c_void_p()

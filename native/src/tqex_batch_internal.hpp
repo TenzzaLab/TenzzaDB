@@ -56,3 +56,19 @@ struct tqex_batch_state {
     bool selection_pristine = true;
     std::shared_ptr<TqexBatchFilterGraphCache> filter_graph_cache;
 };
+
+// Opaque C-ABI handle. All payload tensors are shallow aliases of the captured
+// raw batch column and have no mutating API. Batch attachment copies only these
+// tensor descriptors into a query-local TqexBatchColumn.
+struct tqex_column_page {
+    tqex_column_page(int64_t row_count_p, int32_t device_index_p,
+                     TqexBatchColumn column_p, int64_t resident_bytes_p)
+        : row_count(row_count_p), device_index(device_index_p),
+          column(std::move(column_p)), resident_bytes(resident_bytes_p) {
+    }
+
+    const int64_t row_count;
+    const int32_t device_index;
+    const TqexBatchColumn column;
+    const int64_t resident_bytes;
+};
