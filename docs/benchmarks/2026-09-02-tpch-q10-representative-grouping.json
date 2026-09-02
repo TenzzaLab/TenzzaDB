@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "date": "2026-09-02",
+  "workload": "TPC-H",
+  "scale_factor": 1,
+  "query_ids": [10],
+  "device": {
+    "name": "NVIDIA GeForce RTX 4090",
+    "memory_mib": 24564,
+    "driver": "610.47",
+    "pytorch": "2.11.0+cu130"
+  },
+  "limits": {
+    "cpu_cores": 8,
+    "duckdb_memory_limit": "6GB",
+    "database_access": "read_only",
+    "residency": "warm stage-scan cache",
+    "stage_scan_cache_bytes": 292631101,
+    "morsel_rows": 262144
+  },
+  "implementation": {
+    "scope": "schema-proven representative grouping",
+    "identity": "entity primary key or non-null unique key",
+    "payload": "six functionally dependent group columns retained in resident representative state",
+    "proof": "entity key uniqueness plus joined dimension key uniqueness",
+    "fallback": "full exact seven-key composite grouping when the proof is unavailable",
+    "runtime": "C++20 LibTorch/ATen"
+  },
+  "timing": {
+    "runs": 7,
+    "duckdb_seconds": [
+      0.050210,
+      0.030117,
+      0.033682,
+      0.031963,
+      0.030415,
+      0.031596,
+      0.031546
+    ],
+    "tqex_gpu_seconds": [
+      1.414826,
+      0.315207,
+      0.320543,
+      0.320976,
+      0.304133,
+      0.319455,
+      0.310633
+    ],
+    "tqex_hybrid_seconds": [
+      1.261530,
+      0.326196,
+      0.325411,
+      0.320969,
+      0.320379,
+      0.316470,
+      0.314297
+    ],
+    "duckdb_median_ms": 31.596,
+    "tqex_gpu_median_ms": 319.455,
+    "tqex_hybrid_median_ms": 320.969,
+    "speedup_vs_previous_native": 5.913,
+    "tqex_gpu_speedup_vs_duckdb": 0.09891,
+    "tqex_hybrid_speedup_vs_duckdb": 0.09844,
+    "duckdb_gate": "NOT_MET"
+  },
+  "legacy_baseline": {
+    "isolated_main_commit": "2fffdf55aca706b506e179a08e465dca895da50d",
+    "algorithm": "filter first, unique/sorted joins, group only by c_custkey, representative select_id payload",
+    "limit_inclusive_median_ms": 4.713,
+    "current_tqex_gpu_speedup_vs_main": 0.01475,
+    "main_gate": "NOT_MET"
+  },
+  "nsight": {
+    "tool": "NVIDIA Nsight Systems 2025.5.2",
+    "capture": "one post-warmup pure-GPU execution; profiler overhead included only in profiled wall time",
+    "profiled_wall_ms": 425.017,
+    "cuda_launch_kernel_calls": 22449,
+    "cuda_stream_synchronize_calls": 2892,
+    "cuda_memcpy_async_calls": 3656,
+    "gpu_kernel_time_ms": 51.34,
+    "device_to_host": {
+      "count": 2890,
+      "total_mb": 0.018
+    },
+    "device_to_device": {
+      "count": 764,
+      "total_mb": 58.568
+    },
+    "diagnosis": "latency is dominated by thousands of tiny eager ATen launches and scalar synchronizations, not bulk host transfer"
+  },
+  "correctness": {
+    "cpu_and_sf1": "37 passed, 2 CUDA-only deselected",
+    "cuda": "2 passed for tqex-gpu and tqex-hybrid",
+    "oracle": "DuckDB exact, zero fallback, childless required-native execution",
+    "nonleading_identity_regression": "covered"
+  },
+  "acceptance_status": "NOT_MET",
+  "next_optimization": "Preserve the 262144-row large morsel and remove per-morsel scalar synchronization; then qualify CUDA Graph replay or AOTInductor fusion on a fixed-shape numeric stage before auto-enabling it."
+}

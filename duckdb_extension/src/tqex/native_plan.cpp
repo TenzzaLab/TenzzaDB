@@ -45,6 +45,7 @@
 #include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
+#include "duckdb/parser/constraints/unique_constraint.hpp"
 
 namespace duckdb {
 namespace tqex {
@@ -6691,6 +6692,7 @@ struct StageSevenKeyRevenueTopNRoles {
     vector<idx_t> entity_group_positions;
     idx_t dimension_group_position = 0;
     idx_t entity_key_group_position = 0;
+    bool representative_grouping = false;
     vector<idx_t> public_output_sources;
     vector<LogicalType> public_output_types;
     bool revenue_nulls_first = false;
@@ -7160,6 +7162,76 @@ bool TryParseStageSevenKeyGroups(
         }
     }
     return true;
+}
+
+bool StageSevenKeyColumnIsNotNull(const TableCatalogEntry &table,
+                                  LogicalIndex column) {
+    for (const auto &constraint : table.GetConstraints()) {
+        if (constraint->type == ConstraintType::NOT_NULL &&
+            constraint->Cast<NotNullConstraint>().index == column) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool StageSevenKeyScanHasUniqueKey(const LogicalGet &get,
+                                   const vector<idx_t> &scan_indices) {
+    if (!get.bind_data || scan_indices.empty()) {
+        return false;
+    }
+    const auto &column_ids = get.GetColumnIds();
+    vector<LogicalIndex> target_columns;
+    target_columns.reserve(scan_indices.size());
+    for (const auto scan_index : scan_indices) {
+        if (scan_index >= column_ids.size() ||
+            column_ids[scan_index].IsVirtualColumn()) {
+            return false;
+        }
+        target_columns.push_back(column_ids[scan_index].ToLogical());
+    }
+    std::sort(target_columns.begin(), target_columns.end());
+    if (std::adjacent_find(target_columns.begin(), target_columns.end()) !=
+        target_columns.end()) {
+        return false;
+    }
+
+    const auto &table = get.bind_data->Cast<TableScanBindData>().table;
+    for (const auto &constraint : table.GetConstraints()) {
+        if (constraint->type != ConstraintType::UNIQUE) {
+            continue;
+        }
+        const auto &unique = constraint->Cast<UniqueConstraint>();
+        auto unique_columns = unique.GetLogicalIndexes(table.GetColumns());
+        std::sort(unique_columns.begin(), unique_columns.end());
+        if (unique_columns != target_columns) {
+            continue;
+        }
+        if (unique.IsPrimaryKey() ||
+            std::all_of(
+                unique_columns.begin(), unique_columns.end(),
+                [&](LogicalIndex column) {
+                    return StageSevenKeyColumnIsNotNull(table, column);
+                })) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TryDeriveRepresentativeGrouping(
+    const StageSevenKeyRevenueTopNShape &shape,
+    const StageSevenKeyRevenueTopNRoles &roles) {
+    // The entity key determines every value from its own row.  The joined
+    // dimension value is also single-valued only when the dimension join key
+    // is unique.  INNER equality joins then preserve this determinant through
+    // the remaining duplicate-producing fact joins.
+    return StageSevenKeyScanHasUniqueKey(
+               *shape.leaves[roles.entity_leaf].get,
+               vector<idx_t> {roles.entity_key}) &&
+           StageSevenKeyScanHasUniqueKey(
+               *shape.leaves[roles.dimension_leaf].get,
+               vector<idx_t> {roles.dimension_key});
 }
 
 bool TryParseStageSevenKeyJoin(
@@ -7703,8 +7775,31 @@ unique_ptr<NativePlan> BuildStageSevenKeyRevenuePlan(
         vector<NativeSlotId> {SEVEN_FACT_VALUE}, dated_join_groups,
         final_outputs);
     vector<NativeGroupEncodeStageSpec> group_specs;
-    group_specs.emplace_back(SEVEN_GROUP_STATE, final_group_slots,
-                             SEVEN_GROUP_ID, 1024ULL * 1024ULL);
+    vector<NativeSlotId> group_encode_inputs = final_group_slots;
+    if (roles.representative_grouping) {
+        const vector<NativeSlotId> identity_slots {
+            final_group_slots[roles.entity_key_group_position]};
+        vector<NativeSlotId> payload_slots;
+        payload_slots.reserve(final_group_slots.size() - 1);
+        for (idx_t position = 0; position < final_group_slots.size();
+             ++position) {
+            if (position != roles.entity_key_group_position) {
+                payload_slots.push_back(final_group_slots[position]);
+            }
+        }
+        group_encode_inputs.clear();
+        group_encode_inputs.push_back(identity_slots[0]);
+        group_encode_inputs.insert(group_encode_inputs.end(),
+                                   payload_slots.begin(),
+                                   payload_slots.end());
+        group_specs.emplace_back(
+            SEVEN_GROUP_STATE, identity_slots, std::move(payload_slots),
+            NativeRepresentativePayloadMode::PROVEN_DETERMINANT,
+            SEVEN_GROUP_ID, 1024ULL * 1024ULL);
+    } else {
+        group_specs.emplace_back(SEVEN_GROUP_STATE, final_group_slots,
+                                 SEVEN_GROUP_ID, 1024ULL * 1024ULL);
+    }
     vector<NativeGroupUpdateStageSpec> update_specs;
     update_specs.emplace_back(
         SEVEN_AGGREGATE_STATE, SEVEN_GROUP_STATE, SEVEN_GROUP_ID,
@@ -7791,7 +7886,7 @@ unique_ptr<NativePlan> BuildStageSevenKeyRevenuePlan(
     nodes.emplace_back(
         SEVEN_GROUP_ENCODE, NativeStageKind::GROUP_ENCODE,
         vector<NativeStageId> {SEVEN_FACT_HASH_PROBE},
-        vector<NativeStateId> {}, final_group_slots,
+        vector<NativeStateId> {}, group_encode_inputs,
         vector<NativeSlotId> {SEVEN_GROUP_ID}, 0);
     nodes.emplace_back(
         SEVEN_GROUP_UPDATE, NativeStageKind::GROUP_UPDATE,
@@ -7905,6 +8000,8 @@ NativePlanCandidate LowerStageSevenKeyRevenueTopN(
             root, error,
             "TOP_N/PROJECTION/AGGREGATE/JOIN/stage_graph");
     }
+    roles.representative_grouping =
+        TryDeriveRepresentativeGrouping(shape, roles);
     auto plan = BuildStageSevenKeyRevenuePlan(shape, roles, error);
     if (!plan) {
         return UnsupportedExpression(
@@ -7915,7 +8012,9 @@ NativePlanCandidate LowerStageSevenKeyRevenueTopN(
     result.plan = std::move(plan);
     result.decision = TqexSupportDecision(
         true, TqexSupportCode::SUPPORTED,
-        "complete childless three-join seven-key revenue TOP_N lowered to a validated native stage graph",
+        roles.representative_grouping
+            ? "complete childless three-join seven-key revenue TOP_N lowered to a validated native stage graph with schema-proven representative grouping"
+            : "complete childless three-join seven-key revenue TOP_N lowered to a validated native stage graph",
         "TOP_N/PROJECTION/AGGREGATE/JOIN/stage_graph");
     return result;
 }
@@ -22878,6 +22977,9 @@ NativeAggregateBackendRequirements BackendRequirementsForPlan(const NativePlan &
                         }) != update.aggregates.end();
             }
             for (auto &group : plan.stage_graph->GroupEncodes()) {
+                requirements.representative_payload =
+                    requirements.representative_payload ||
+                    !group.representative_payload_slots.empty();
                 if (group.key_slots.size() > 1) {
                     requirements.composite_group_key = true;
                     requirements.bounded_composite_group_key = true;

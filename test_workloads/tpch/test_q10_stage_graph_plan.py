@@ -71,12 +71,27 @@ def _canonical_q10():
     return load_tpch_queries(TPCH_EXTENSION_PATH)[9].sql
 
 
-def _create_synthetic_tables(connection):
+def _create_synthetic_tables(
+    connection, *, primary_keys=False, unique_keys=False, nullable_unique_keys=False
+):
+    if sum((primary_keys, unique_keys, nullable_unique_keys)) > 1:
+        raise ValueError("synthetic keys require exactly one constraint mode")
+    if primary_keys:
+        key_constraint = " PRIMARY KEY"
+    elif unique_keys:
+        key_constraint = " NOT NULL UNIQUE"
+    elif nullable_unique_keys:
+        key_constraint = " UNIQUE"
+    else:
+        key_constraint = ""
     connection.execute(
-        """
-        CREATE TABLE regions (region_key INTEGER, region_label VARCHAR);
+        f"""
+        CREATE TABLE regions (
+            region_key INTEGER{key_constraint},
+            region_label VARCHAR
+        );
         CREATE TABLE accounts (
-            account_key BIGINT,
+            account_key BIGINT{key_constraint},
             region_ref INTEGER,
             account_name VARCHAR,
             account_balance DECIMAL(15,2),
@@ -125,6 +140,10 @@ def _synthetic_query(
         "account_balance, region_label, account_address, "
         "account_phone, account_note"
     ),
+    group_by=(
+        "account_key, account_name, account_balance, account_phone, "
+        "region_label, account_address, account_note"
+    ),
     limit=20,
 ):
     return f"""
@@ -136,8 +155,7 @@ def _synthetic_query(
           AND purchase_date < DATE '{upper}'
           AND adjustment_kind = '{flag}'
           AND region_ref = region_key
-        GROUP BY account_key, account_name, account_balance,
-                 account_phone, region_label, account_address, account_note
+        GROUP BY {group_by}
         ORDER BY sum(amount * (1.00 - rebate)) DESC
         LIMIT {limit}
     """
@@ -151,6 +169,11 @@ def _assert_supported(status):
     assert "stage graph" in status["support_message"].lower()
 
 
+def _assert_representative_supported(status):
+    _assert_supported(status)
+    assert "schema-proven representative grouping" in status["support_message"].lower()
+
+
 def test_canonical_q10_prepares_as_childless_stage_graph_on_sf1():
     if not SF1_DATABASE.is_file():
         pytest.skip(f"required Q10 SF1 fixture is missing: {SF1_DATABASE}")
@@ -159,7 +182,7 @@ def test_canonical_q10_prepares_as_childless_stage_graph_on_sf1():
         status = _prepare_required(connection, "canonical_q10", _canonical_q10())
     finally:
         connection.close()
-    _assert_supported(status)
+    _assert_representative_supported(status)
 
 
 @pytest.mark.parametrize(
@@ -172,7 +195,7 @@ def test_canonical_q10_prepares_as_childless_stage_graph_on_sf1():
 def test_q10_accepts_arbitrary_schema_and_bound_literals(lower, upper, flag):
     connection = _connect()
     try:
-        _create_synthetic_tables(connection)
+        _create_synthetic_tables(connection, primary_keys=True)
         status = _prepare_required(
             connection,
             "synthetic_q10",
@@ -180,13 +203,69 @@ def test_q10_accepts_arbitrary_schema_and_bound_literals(lower, upper, flag):
         )
     finally:
         connection.close()
+    _assert_representative_supported(status)
+
+
+def test_q10_without_schema_proof_preserves_full_composite_grouping():
+    connection = _connect()
+    try:
+        _create_synthetic_tables(connection)
+        status = _prepare_required(
+            connection, "synthetic_q10_full_key", _synthetic_query()
+        )
+    finally:
+        connection.close()
     _assert_supported(status)
+    assert "representative grouping" not in status["support_message"].lower()
+
+
+def test_q10_accepts_non_null_unique_schema_proof():
+    connection = _connect()
+    try:
+        _create_synthetic_tables(connection, unique_keys=True)
+        status = _prepare_required(
+            connection, "synthetic_q10_unique", _synthetic_query()
+        )
+    finally:
+        connection.close()
+    _assert_representative_supported(status)
+
+
+def test_q10_nullable_unique_does_not_prove_representative_grouping():
+    connection = _connect()
+    try:
+        _create_synthetic_tables(connection, nullable_unique_keys=True)
+        status = _prepare_required(
+            connection, "synthetic_q10_nullable_unique", _synthetic_query()
+        )
+    finally:
+        connection.close()
+    _assert_supported(status)
+    assert "representative grouping" not in status["support_message"].lower()
+
+
+@pytest.mark.parametrize("missing_key", ["entity", "dimension"])
+def test_q10_requires_complete_schema_proof_for_representative_grouping(missing_key):
+    connection = _connect()
+    try:
+        _create_synthetic_tables(connection)
+        if missing_key != "entity":
+            connection.execute("ALTER TABLE accounts ADD PRIMARY KEY (account_key)")
+        if missing_key != "dimension":
+            connection.execute("ALTER TABLE regions ADD PRIMARY KEY (region_key)")
+        status = _prepare_required(
+            connection, f"synthetic_q10_missing_{missing_key}", _synthetic_query()
+        )
+    finally:
+        connection.close()
+    _assert_supported(status)
+    assert "representative grouping" not in status["support_message"].lower()
 
 
 def test_q10_accepts_exact_public_output_permutation():
     connection = _connect()
     try:
-        _create_synthetic_tables(connection)
+        _create_synthetic_tables(connection, primary_keys=True)
         query = _synthetic_query(
             public_outputs=(
                 "account_note, region_label, account_key, "
@@ -199,7 +278,7 @@ def test_q10_accepts_exact_public_output_permutation():
         status = _prepare_required(connection, "permuted_q10", query)
     finally:
         connection.close()
-    _assert_supported(status)
+    _assert_representative_supported(status)
     assert [row[1] for row in described] == [
         "VARCHAR",
         "VARCHAR",
@@ -398,6 +477,10 @@ def test_q10_lowering_source_is_shape_driven_and_bounded():
     assert "join_range_hint_columns" not in marker
     assert "SEVEN_ENTITY_EVALUATE" not in marker
     assert "SEVEN_ENTITY_PREDICATE" not in marker
+    assert "GetConstraints()" in marker
+    assert "UniqueConstraint" in marker
+    assert "entity_key_group_position" in marker
+    assert "NativeRepresentativePayloadMode::PROVEN_DETERMINANT" in marker
 
 
 def test_stage_graph_composite_requirements_select_bounded_v3_surface():
@@ -410,3 +493,5 @@ def test_stage_graph_composite_requirements_select_bounded_v3_surface():
     assert "group.key_slots.size() > 1" in requirements
     assert "requirements.composite_group_key = true" in requirements
     assert "requirements.bounded_composite_group_key = true" in requirements
+    assert "requirements.representative_payload" in requirements
+    assert "!group.representative_payload_slots.empty()" in requirements

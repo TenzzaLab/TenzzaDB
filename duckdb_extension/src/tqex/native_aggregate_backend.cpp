@@ -3257,6 +3257,7 @@ NativeAggregateBackend::ExportSelectedRepresentativePayloadComponent(
         }
     }
     if (is_string) {
+        result.offsets.clear();
         result.offsets.reserve(selected_dense_ids.size() + 1);
         result.offsets.push_back(0);
         result.bytes.reserve(NumericCast<size_t>(selected_string_byte_count));

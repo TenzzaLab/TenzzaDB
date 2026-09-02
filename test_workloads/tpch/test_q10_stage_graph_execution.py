@@ -4,6 +4,7 @@ import torch
 from test_workloads.tpch.test_q10_stage_graph_plan import (
     SF1_DATABASE,
     _assert_supported,
+    _assert_representative_supported,
     _canonical_q10,
     _connect,
     _create_synthetic_tables,
@@ -56,10 +57,48 @@ def test_q10_three_hash_mixed_composite_matches_duckdb():
     assert len(result) == 2
 
 
+def test_q10_schema_proven_representative_grouping_matches_duckdb():
+    connection = _connect()
+    try:
+        _create_synthetic_tables(connection, primary_keys=True)
+        query = _synthetic_query()
+        expected = connection.execute(query).fetchall()
+        prepare_status = _prepare_required(
+            connection, "q10_representative_grouping", query
+        )
+        actual = connection.execute(
+            "EXECUTE q10_representative_grouping"
+        ).fetchall()
+        final_status = _status(connection)
+    finally:
+        connection.close()
+    _assert_representative_supported(prepare_status)
+    assert final_status["cpu_fallback_executions"] == 0
+    assert actual == expected
+
+
+def test_q10_representative_identity_can_follow_payload_in_group_order():
+    connection = _connect()
+    try:
+        _create_synthetic_tables(connection, primary_keys=True)
+        query = _synthetic_query(
+            group_by=(
+                "account_name, account_key, account_balance, account_phone, "
+                "region_label, account_address, account_note"
+            )
+        )
+        result = _execute_with_oracle(
+            connection, query, "q10_representative_nonleading_identity"
+        )
+    finally:
+        connection.close()
+    assert len(result) == 2
+
+
 def test_q10_prepared_plan_preserves_null_and_new_key_semantics():
     connection = _connect()
     try:
-        _create_synthetic_tables(connection)
+        _create_synthetic_tables(connection, primary_keys=True)
 
         def add_null_and_new_keys(current):
             current.execute(
