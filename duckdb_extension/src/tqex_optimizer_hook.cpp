@@ -1226,6 +1226,8 @@ unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctio
         LogicalType::UBIGINT,
         LogicalType::UBIGINT,
         LogicalType::VARCHAR,
+        LogicalType::UBIGINT,
+        LogicalType::BOOLEAN,
     };
     names = {
         "captured_plans",
@@ -1290,6 +1292,8 @@ unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctio
         "column_page_cache_columns_requested",
         "column_page_cache_columns_hit",
         "column_page_cache_policy",
+        "aggregate_batch_cache_bytes",
+        "aggregate_batch_cache_hit",
     };
     auto state = GetOrCreateTqexState(context);
     state->MarkHookOptIn();
@@ -1418,6 +1422,10 @@ void TqexHookStatusFunction(ClientContext &context, TableFunctionInput &input, D
         60, 0,
         Value::UBIGINT(snapshot.column_page_cache_columns_hit));
     output.SetValue(61, 0, snapshot.column_page_cache_policy);
+    output.SetValue(
+        62, 0, Value::UBIGINT(snapshot.aggregate_batch_cache_bytes));
+    output.SetValue(
+        63, 0, Value::BOOLEAN(snapshot.aggregate_batch_cache_hit));
     data.finished = true;
 }
 
@@ -1669,6 +1677,8 @@ void TqexClientContextState::RecordNativeQueryExecution() {
     state.stage_scan_cache_bytes = 0;
     state.joined_result_cache_hit = false;
     state.joined_result_cache_bytes = 0;
+    state.aggregate_batch_cache_hit = false;
+    state.aggregate_batch_cache_bytes = 0;
 }
 
 void TqexClientContextState::RecordNativeProfile(idx_t scan_time_ns,
@@ -1698,6 +1708,13 @@ void TqexClientContextState::RecordJoinedResultCache(bool hit,
     lock_guard<mutex> guard(state_lock);
     state.joined_result_cache_hit = hit;
     state.joined_result_cache_bytes = byte_size;
+}
+
+void TqexClientContextState::RecordAggregateBatchCache(bool hit,
+                                                       idx_t byte_size) {
+    lock_guard<mutex> guard(state_lock);
+    state.aggregate_batch_cache_hit = hit;
+    state.aggregate_batch_cache_bytes = byte_size;
 }
 
 void TqexClientContextState::RecordResidentVarcharDictionaryPolicy(

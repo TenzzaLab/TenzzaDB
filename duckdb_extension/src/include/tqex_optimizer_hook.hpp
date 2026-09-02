@@ -45,6 +45,8 @@ struct TqexHookSnapshot {
     bool stage_scan_cache_hit = false;
     idx_t joined_result_cache_bytes = 0;
     bool joined_result_cache_hit = false;
+    idx_t aggregate_batch_cache_bytes = 0;
+    bool aggregate_batch_cache_hit = false;
     bool lex_dictionary_cache_hit = false;
     string lex_dictionary_cache_reason = "DISABLED";
     idx_t lex_dictionary_cache_hits = 0;
@@ -146,6 +148,7 @@ public:
     void RecordFusionDecision(TqexFusionPolicy policy, bool selected);
     void RecordStageScanCache(bool hit, idx_t byte_size);
     void RecordJoinedResultCache(bool hit, idx_t byte_size);
+    void RecordAggregateBatchCache(bool hit, idx_t byte_size);
     void RecordResidentVarcharDictionaryPolicy(
         ResidentVarcharDictionaryPolicy policy);
     void RecordResidentColumnPagePolicy(ResidentColumnPagePolicy policy);

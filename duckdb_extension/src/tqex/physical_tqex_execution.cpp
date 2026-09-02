@@ -150,24 +150,30 @@ constexpr idx_t NATIVE_RESIDENT_CACHE_BYTES = 4ULL * 1024ULL * 1024ULL * 1024ULL
 
 struct CachedResidentBatch {
     CachedResidentBatch(tqex_batch_state *batch_p, vector<int32_t> resident_slots_p,
-                        idx_t byte_size_p,
+                        idx_t byte_size_p, int32_t raw_column_count_p,
+                        int64_t row_count_p,
                         ResidentCacheReservation reservation_p)
         : batch(batch_p), resident_slots(std::move(resident_slots_p)),
-          byte_size(byte_size_p), reservation(std::move(reservation_p)) {
+          byte_size(byte_size_p), raw_column_count(raw_column_count_p),
+          row_count(row_count_p), reservation(std::move(reservation_p)) {
     }
 
     tqex_batch_state *batch = nullptr;
     vector<int32_t> resident_slots;
     idx_t byte_size = 0;
+    int32_t raw_column_count = 0;
+    int64_t row_count = 0;
     ResidentCacheReservation reservation;
 };
 
 struct ResidentUngroupedCacheEntry {
     ResidentUngroupedCacheEntry(
         string key_p, shared_ptr<NativeAggregateBackend> backend_p,
-        weak_ptr<TqexClientContextState> owner_p)
+        weak_ptr<TqexClientContextState> owner_p,
+        vector<ResidentVarcharDictionaryHandle> pinned_dictionaries_p)
         : key(std::move(key_p)), backend(std::move(backend_p)),
-          owner(std::move(owner_p)) {
+          owner(std::move(owner_p)),
+          pinned_dictionaries(std::move(pinned_dictionaries_p)) {
     }
 
     ~ResidentUngroupedCacheEntry() {
@@ -189,6 +195,10 @@ struct ResidentUngroupedCacheEntry {
     string key;
     shared_ptr<NativeAggregateBackend> backend;
     weak_ptr<TqexClientContextState> owner;
+    // Dictionary payload is charged by its registry reservation.  Holding the
+    // publication handle here only pins the immutable domain for cached
+    // code-only sidecars; it must not be counted again in byte_size.
+    vector<ResidentVarcharDictionaryHandle> pinned_dictionaries;
     vector<CachedResidentBatch> batches;
     idx_t byte_size = 0;
     bool complete = false;
@@ -422,8 +432,47 @@ bool CanUseUngroupedResidentCache(ClientContext &context,
     return bind_data.table.Cast<DuckTableEntry>().GetStorage().IsRoot();
 }
 
-string UngroupedResidentCacheKey(ClientContext &context,
-                                 const NativePlan &plan) {
+void AppendResidentDictionaryDomains(
+    string &key,
+    const vector<unique_ptr<NativeVarcharDictionaryExecutionRequest>>
+        &requests) {
+    for (const auto &runtime : requests) {
+        if (!runtime || !runtime->eligible || !runtime->handle.Valid()) {
+            key += "|dictionary=unavailable";
+            continue;
+        }
+        const auto &request = runtime->request;
+        const auto &cache_key = runtime->key;
+        key += "|dictionary_request=" +
+               std::to_string(static_cast<uint32_t>(request.scan_kind));
+        key += ":stage=" + std::to_string(request.stage_id);
+        key += ":output=" + std::to_string(request.output_source);
+        key += ":rowid=" + std::to_string(request.rowid_source);
+        key += ":raw=" + std::to_string(request.requires_raw_varchar ? 1 : 0);
+        for (auto component : cache_key.physical_column_path) {
+            key += ":physical=" + std::to_string(component);
+        }
+        key += ":type=" + cache_key.logical_type;
+        key += ":collation=" + cache_key.collation;
+        key += ":dictionary_abi=" +
+               std::to_string(cache_key.dictionary_abi_version);
+        key += ":code_semantics=" +
+               std::to_string(cache_key.code_semantics_version);
+        key += ":domain_id=" +
+               std::to_string(runtime->handle.DictionaryId());
+        key += ":cardinality=" +
+               std::to_string(runtime->handle.Cardinality());
+        key += ":semantics=" +
+               std::to_string(runtime->handle.Semantics());
+        key += ":domain_device=" +
+               std::to_string(runtime->handle.DeviceIndex());
+    }
+}
+
+string UngroupedResidentCacheKey(
+    ClientContext &context, const NativePlan &plan,
+    const vector<unique_ptr<NativeVarcharDictionaryExecutionRequest>>
+        &dictionary_requests) {
     auto &bind_data = plan.scan->bind_data->Cast<TableScanBindData>();
     auto &table = bind_data.table;
     auto &storage = table.Cast<DuckTableEntry>().GetStorage();
@@ -480,6 +529,7 @@ string UngroupedResidentCacheKey(ClientContext &context,
                    std::to_string(active_scalar_types[index]);
         }
     }
+    AppendResidentDictionaryDomains(key, dictionary_requests);
     return key;
 }
 
@@ -661,10 +711,12 @@ public:
             static_cast<bool>(plan.fused_expression_program) ||
                 plan.linear_filter_fusion_selected);
         InitializeVarcharDictionaryRequests(context, plan);
-        if (CanUseUngroupedResidentCache(context, plan)) {
+        if (CanUseUngroupedResidentCache(context, plan) &&
+            CanUseResidentCacheForCurrentDictionaries(plan)) {
             resident_cache_guard =
                 unique_lock<mutex>(resident_ungrouped_cache_lock);
-            const auto cache_key = UngroupedResidentCacheKey(context, plan);
+            const auto cache_key = UngroupedResidentCacheKey(
+                context, plan, varchar_dictionary_requests);
             auto cache_owner = resident_ungrouped_cache
                                    ? resident_ungrouped_cache->owner.lock()
                                    : nullptr;
@@ -680,10 +732,13 @@ public:
             if (cache_matches) {
                 resident_cache_entry = resident_ungrouped_cache;
                 resident_cache_hit = true;
+                hook_state_ref->RecordAggregateBatchCache(
+                    true, resident_cache_entry->byte_size);
             } else {
                 DestroyResidentUngroupedCache();
                 resident_ungrouped_cache = new ResidentUngroupedCacheEntry(
-                    cache_key, plan.aggregate_backend, hook_state);
+                    cache_key, plan.aggregate_backend, hook_state,
+                    PinnedVarcharDictionaries());
                 resident_cache_entry = resident_ungrouped_cache;
                 resident_cache_build = true;
             }
@@ -1115,11 +1170,72 @@ public:
                !request.requires_raw_varchar;
     }
 
-    bool CanAdoptResidentBatch() const {
-        // Dictionary sidecars alias a separately ledger-owned domain. Until
-        // the resident batch cache can pin that handle and its query-live
-        // attachment reservation, cache only self-contained raw batches.
-        return !varchar_dictionary_hit_mode;
+    bool CanUseResidentCacheForCurrentDictionaries(
+        const NativePlan &plan) const {
+        if (plan.string_filters.empty()) {
+            return true;
+        }
+        if (!plan.aggregate_backend ||
+            plan.aggregate_backend->DeviceIndex() < 0 ||
+            !varchar_dictionary_hit_mode ||
+            varchar_dictionary_requests.empty() ||
+            varchar_dictionary_requests.size() !=
+                plan.varchar_dictionary_requests.size()) {
+            return false;
+        }
+        for (const auto &runtime : varchar_dictionary_requests) {
+            if (!runtime || !runtime->eligible || !runtime->handle.Valid() ||
+                runtime->request.requires_raw_varchar ||
+                runtime->handle.Semantics() !=
+                    TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
+                runtime->handle.DeviceIndex() !=
+                    plan.aggregate_backend->DeviceIndex()) {
+                return false;
+            }
+            const auto covered = std::find_if(
+                plan.string_filters.begin(), plan.string_filters.end(),
+                [&](const NativeStringFilterSpec &filter) {
+                    return filter.input_index ==
+                           runtime->request.output_source;
+                });
+            if (covered == plan.string_filters.end()) {
+                return false;
+            }
+        }
+        for (const auto &filter : plan.string_filters) {
+            const auto covered = std::find_if(
+                varchar_dictionary_requests.begin(),
+                varchar_dictionary_requests.end(),
+                [&](const unique_ptr<
+                    NativeVarcharDictionaryExecutionRequest> &runtime) {
+                    return runtime && runtime->handle.Valid() &&
+                           runtime->request.output_source ==
+                               filter.input_index &&
+                           !runtime->request.requires_raw_varchar;
+                });
+            if (covered == varchar_dictionary_requests.end()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    vector<ResidentVarcharDictionaryHandle>
+    PinnedVarcharDictionaries() const {
+        vector<ResidentVarcharDictionaryHandle> result;
+        result.reserve(varchar_dictionary_requests.size());
+        for (const auto &runtime : varchar_dictionary_requests) {
+            if (runtime && runtime->handle.Valid()) {
+                result.push_back(runtime->handle);
+            }
+        }
+        return result;
+    }
+
+    bool CanAdoptResidentBatch(
+        bool cache_backed_dictionary_sidecars = false) const {
+        return !varchar_dictionary_hit_mode ||
+               cache_backed_dictionary_sidecars;
     }
 
     void UpdateUngroupedAggregates(
@@ -1246,8 +1362,14 @@ public:
         const NativePlan &plan, tqex_batch_state *batch,
         vector<int32_t> &resident_slots, int64_t row_count,
         const vector<int64_t> &request_string_bytes,
-        idx_t current_unreserved_query_live_bytes) {
+        idx_t current_unreserved_query_live_bytes,
+        bool *all_full_range_cache_backed = nullptr) {
         vector<ResidentQueryLiveReservation> reservations;
+        if (all_full_range_cache_backed) {
+            *all_full_range_cache_backed =
+                varchar_dictionary_hit_mode &&
+                !varchar_dictionary_requests.empty();
+        }
         if (varchar_dictionary_requests.empty()) {
             return reservations;
         }
@@ -1257,6 +1379,9 @@ public:
                 "resident VARCHAR dictionary string-byte metadata arity differs");
         }
         if (!varchar_dictionary_hit_mode) {
+            if (all_full_range_cache_backed) {
+                *all_full_range_cache_backed = false;
+            }
             for (idx_t index = 0;
                  index < varchar_dictionary_requests.size(); ++index) {
                 auto &runtime = *varchar_dictionary_requests[index];
@@ -1393,6 +1518,12 @@ public:
                                       ->AttachStringDictionaryToBatch(
                                           *runtime.handle.Program(), batch,
                                           rowid_slot, string_slot, required);
+            if (all_full_range_cache_backed &&
+                (metrics.row_count != row_count ||
+                 attached.materialized_payload_bytes != 0 ||
+                 !attached.cache_backed_views)) {
+                *all_full_range_cache_backed = false;
+            }
             if (attached.string_slot < 0 ||
                 runtime.request.output_source >= resident_slots.size()) {
                 throw ExecutorException(
@@ -1538,9 +1669,10 @@ public:
     }
 
     bool AdoptResidentBatch(tqex_batch_state *batch, vector<int32_t> resident_slots,
-                            idx_t byte_size) {
+                            idx_t byte_size, int32_t raw_column_count,
+                            int64_t row_count) {
         if (!resident_cache_build || resident_cache_disabled || !resident_cache_entry ||
-            !batch) {
+            !batch || raw_column_count <= 0 || row_count <= 0) {
             return false;
         }
         if (resident_cache_entry->byte_size > NATIVE_RESIDENT_CACHE_BYTES ||
@@ -1559,6 +1691,7 @@ public:
         resident_cache_entry->byte_size += byte_size;
         resident_cache_entry->batches.emplace_back(batch, std::move(resident_slots),
                                                    byte_size,
+                                                   raw_column_count, row_count,
                                                    std::move(reservation));
         return true;
     }
@@ -1575,6 +1708,10 @@ public:
             resident_cache_entry = nullptr;
         } else {
             resident_cache_entry->complete = true;
+            if (hook_state_ref) {
+                hook_state_ref->RecordAggregateBatchCache(
+                    false, resident_cache_entry->byte_size);
+            }
         }
         resident_cache_build = false;
     }
@@ -2324,7 +2461,7 @@ bool CanUseGroupedDistinctOnce(const NativePlan &plan) {
 bool CanUseGroupedResidentCache(const NativePlan &plan) {
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
         !plan.scan->bind_data || !plan.aggregate_backend ||
-        !plan.expression_instructions.empty() || !plan.string_filters.empty() ||
+        !plan.expression_instructions.empty() ||
         !plan.string_transforms.empty() || plan.string_case) {
         return false;
     }
@@ -2338,8 +2475,41 @@ bool CanUseGroupedResidentCache(const NativePlan &plan) {
         return false;
     }
     for (const auto &aggregate : plan.grouped_aggregates) {
-        if (aggregate.string_min) {
+        if (aggregate.string_min ||
+            (aggregate.backend_spec.input_index >= 0 &&
+             NumericCast<idx_t>(aggregate.backend_spec.input_index) <
+                 plan.scan->output_types.size() &&
+             plan.scan->output_types[NumericCast<idx_t>(
+                 aggregate.backend_spec.input_index)].id() ==
+                 LogicalTypeId::VARCHAR)) {
             return false;
+        }
+    }
+    if (!plan.string_filters.empty()) {
+        if (plan.varchar_dictionary_requests.empty()) {
+            return false;
+        }
+        for (const auto &filter : plan.string_filters) {
+            if (!CanApplyStringPredicateLut(filter)) {
+                return false;
+            }
+            const auto request = std::find_if(
+                plan.varchar_dictionary_requests.begin(),
+                plan.varchar_dictionary_requests.end(),
+                [&](const NativeVarcharDictionaryRequest &candidate) {
+                    return candidate.scan_kind ==
+                               NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
+                           candidate.output_source == filter.input_index &&
+                           !candidate.requires_raw_varchar;
+                });
+            if (request == plan.varchar_dictionary_requests.end()) {
+                return false;
+            }
+        }
+        for (const auto &request : plan.varchar_dictionary_requests) {
+            if (request.requires_raw_varchar) {
+                return false;
+            }
         }
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
@@ -3614,6 +3784,7 @@ public:
         }
         NativeBatchGuard resident_batch(plan.aggregate_backend, row_count);
         vector<int32_t> resident_slots(plan.runtime_input_count, -1);
+        int32_t raw_column_count = 0;
         for (idx_t column = 0; column < columns.size(); column++) {
             if (columns[column].Active() && !omit_raw_varchar[column]) {
                 if (columns[column].ScalarType() == TQEX_BATCH_SCALAR_STRING) {
@@ -3626,6 +3797,8 @@ public:
                         resident_batch.Get(), columns[column].Data(), columns[column].ScalarType(),
                         columns[column].Validity());
                 }
+                raw_column_count = std::max<int32_t>(
+                    raw_column_count, resident_slots[column] + 1);
             }
         }
         vector<int64_t> dictionary_string_bytes;
@@ -3705,7 +3878,8 @@ public:
         if (state.CanAdoptResidentBatch() &&
             state.AdoptResidentBatch(resident_batch.Get(),
                                      std::move(resident_slots),
-                                     resident_byte_size)) {
+                                     resident_byte_size, raw_column_count,
+                                     NumericCast<int64_t>(row_count))) {
             resident_batch.Release();
         }
         for (auto &column : columns) {
@@ -4010,6 +4184,7 @@ public:
                  state.grouped_distinct_once_enabled || state.grouped_state);
         NativeBatchGuard resident_batch(plan.aggregate_backend, row_count);
         vector<int32_t> resident_slots(plan.runtime_input_count, -1);
+        int32_t raw_column_count = 0;
         for (idx_t column = 0; column < columns.size(); column++) {
             if (columns[column].Active() && !omit_raw_varchar[column]) {
                 if (columns[column].ScalarType() == TQEX_BATCH_SCALAR_STRING) {
@@ -4022,6 +4197,8 @@ public:
                         resident_batch.Get(), columns[column].Data(), columns[column].ScalarType(),
                         columns[column].Validity());
                 }
+                raw_column_count = std::max<int32_t>(
+                    raw_column_count, resident_slots[column] + 1);
             }
         }
         vector<int64_t> dictionary_string_bytes;
@@ -4039,11 +4216,13 @@ public:
                 dictionary_batch_bytes += columns[column].ResidentByteSize();
             }
         }
+        bool dictionary_full_range_cache_backed = false;
         auto dictionary_live_reservations =
             state.PrepareVarcharDictionaryBatch(
                 plan, resident_batch.Get(), resident_slots,
                 NumericCast<int64_t>(row_count), dictionary_string_bytes,
-                dictionary_batch_bytes);
+                dictionary_batch_bytes,
+                &dictionary_full_range_cache_backed);
         (void)dictionary_live_reservations;
         ApplyPreparedScalarPrograms(
             plan, state, resident_batch.Get(), resident_slots);
@@ -4079,10 +4258,12 @@ public:
                     resident_byte_size += columns[column].ResidentByteSize();
                 }
             }
-            if (state.CanAdoptResidentBatch() &&
+            if (state.CanAdoptResidentBatch(
+                    dictionary_full_range_cache_backed) &&
                 state.AdoptResidentBatch(
                     resident_batch.Get(), std::move(resident_slots),
-                    resident_byte_size)) {
+                    resident_byte_size, raw_column_count,
+                    NumericCast<int64_t>(row_count))) {
                 resident_batch.Release();
             }
             for (auto &column : columns) {
@@ -4110,10 +4291,12 @@ public:
                     resident_byte_size += columns[column].ResidentByteSize();
                 }
             }
-            if (state.CanAdoptResidentBatch() &&
+            if (state.CanAdoptResidentBatch(
+                    dictionary_full_range_cache_backed) &&
                 state.AdoptResidentBatch(
                     resident_batch.Get(), std::move(resident_slots),
-                    resident_byte_size)) {
+                    resident_byte_size, raw_column_count,
+                    NumericCast<int64_t>(row_count))) {
                 resident_batch.Release();
             }
             for (auto &column : columns) {
@@ -4231,10 +4414,12 @@ public:
                     resident_byte_size += columns[column].ResidentByteSize();
                 }
             }
-            if (state.CanAdoptResidentBatch() &&
+            if (state.CanAdoptResidentBatch(
+                    dictionary_full_range_cache_backed) &&
                 state.AdoptResidentBatch(
                     resident_batch.Get(), std::move(resident_slots),
-                    resident_byte_size)) {
+                    resident_byte_size, raw_column_count,
+                    NumericCast<int64_t>(row_count))) {
                 resident_batch.Release();
             }
         }
@@ -10967,8 +11152,30 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             throw InternalException(
                                 "native grouped unique-count cache has more than one morsel");
                         }
+                        native_plan->aggregate_backend->TruncateBatchColumns(
+                            cached.batch, cached.raw_column_count);
                         native_plan->aggregate_backend->ResetBatchSelection(
                             cached.batch);
+                        vector<ResidentQueryLiveReservation>
+                            dictionary_live_reservations;
+                        if (!native_plan->string_filters.empty()) {
+                            vector<int64_t> dictionary_string_bytes(
+                                native_plan->varchar_dictionary_requests.size(),
+                                0);
+                            bool dictionary_full_range_cache_backed = false;
+                            dictionary_live_reservations =
+                                state.PrepareVarcharDictionaryBatch(
+                                    *native_plan, cached.batch,
+                                    cached.resident_slots, cached.row_count,
+                                    dictionary_string_bytes,
+                                    cached.byte_size,
+                                    &dictionary_full_range_cache_backed);
+                            if (!dictionary_full_range_cache_backed ||
+                                !dictionary_live_reservations.empty()) {
+                                throw ExecutorException(
+                                    "native grouped resident dictionary replay lost its full-range cache-backed view");
+                            }
+                        }
                         ApplyPreparedScalarPrograms(
                             *native_plan, state, cached.batch,
                             cached.resident_slots);

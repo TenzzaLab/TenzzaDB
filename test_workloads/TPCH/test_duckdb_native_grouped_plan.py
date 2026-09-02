@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -218,6 +219,123 @@ class DuckdbNativeGroupedPlanTests(unittest.TestCase):
         self.assertIn("AllocatedGroupedAggregateCapacity(program)", helper)
         self.assertIn("NATIVE_GROUPED_UPDATE_MANY_AUTO_MAX_CAPACITY", helper)
 
+    def test_grouped_dictionary_resident_replay_contract_is_snapshot_safe(self):
+        source = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "tqex"
+            / "physical_tqex_execution.cpp"
+        ).read_text(encoding="utf-8")
+
+        cache_entry = source.split("struct ResidentUngroupedCacheEntry", 1)[1].split(
+            "struct CachedJoinedAggregateBatch", 1
+        )[0]
+        self.assertIn("pinned_dictionaries", cache_entry)
+        self.assertIn("raw_column_count", source.split("struct CachedResidentBatch", 1)[1])
+        self.assertIn("row_count", source.split("struct CachedResidentBatch", 1)[1])
+
+        key_builder = source.split("void AppendResidentDictionaryDomains", 1)[1].split(
+            "bool IsJoinedAggregateResidentCacheShape", 1
+        )[0]
+        for field in (
+            "physical_column_path",
+            "dictionary_abi_version",
+            "code_semantics_version",
+            "DictionaryId()",
+            "Cardinality()",
+            "Semantics()",
+            "DeviceIndex()",
+        ):
+            self.assertIn(field, key_builder)
+
+        replay = source.split(
+            '"native grouped resident replay shape is invalid"', 1
+        )[1].split("} else {", 1)[0]
+        truncate = replay.index("TruncateBatchColumns")
+        reset = replay.index("ResetBatchSelection")
+        attach = replay.index("PrepareVarcharDictionaryBatch")
+        apply_filter = replay.index("ApplyPreparedScalarPrograms")
+        self.assertLess(truncate, reset)
+        self.assertLess(reset, attach)
+        self.assertLess(attach, apply_filter)
+        self.assertIn("dictionary_full_range_cache_backed", replay)
+        self.assertIn("dictionary_live_reservations.empty()", replay)
+
+    @unittest.skipUnless(
+        os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "").startswith("cuda:"),
+        "set TQEX_TEST_DUCKDB_NATIVE_DEVICE=cuda:N for CUDA replay coverage",
+    )
+    def test_q31_q32_cuda_three_stage_resident_replay_and_teardown(self):
+        if not CLICKBENCH_1M_DATABASE.is_file():
+            self.skipTest("ClickBench 1M database has not been prepared")
+        program = r'''
+import os
+import sys
+import duckdb
+import tqex
+from test_workloads.TPCH.info.sqls import sqls
+from test_workloads.TPCH.verify_clickbench import validate_nondeterministic_result
+
+database, extension, temp_directory = sys.argv[1:4]
+for mode in ("tqex-gpu", "tqex-hybrid"):
+    for qid in (31, 32):
+        oracle = duckdb.connect(database, read_only=True, config={
+            "threads": "8", "memory_limit": "6GB", "temp_directory": temp_directory,
+        })
+        expected = oracle.execute(sqls[qid - 1]).fetchall()
+        oracle.close()
+        connection = tqex.connect(
+            database, mode=mode,
+            device=os.environ["TQEX_TEST_DUCKDB_NATIVE_DEVICE"],
+            require_native=True, cpu_threads=8, read_only=True,
+            memory_limit="6GB", temp_directory=temp_directory,
+            extension_path=extension,
+        )
+        connection.execute("SET tqex_string_dictionary_cache='required'")
+        connection.execute("PREPARE replay_query AS " + sqls[qid - 1])
+        results = []
+        statuses = []
+        for _ in range(3):
+            results.append(connection.execute("EXECUTE replay_query").fetchall())
+            statuses.append(connection.status())
+        connection.execute("SET tqex_execution_mode='duckdb'")
+        connection.execute("SET tqex_required=false")
+        for result in results:
+            valid, detail = validate_nondeterministic_result(
+                qid, result, connection._connection, oracle_rows=expected
+            )
+            assert valid, (mode, qid, detail)
+        assert statuses[0]["lex_dictionary_cache_reason"] == "BUILT", statuses
+        assert statuses[1]["lex_dictionary_cache_hit"], statuses
+        assert statuses[1]["aggregate_batch_cache_bytes"] > 0, statuses
+        assert not statuses[1]["aggregate_batch_cache_hit"], statuses
+        assert statuses[2]["lex_dictionary_cache_hit"], statuses
+        assert statuses[2]["aggregate_batch_cache_hit"], statuses
+        assert statuses[2]["aggregate_batch_cache_bytes"] == statuses[1]["aggregate_batch_cache_bytes"], statuses
+        assert statuses[2]["native_physical_children"] == 0, statuses
+        assert statuses[2]["cpu_fallback_executions"] == 0, statuses
+        connection.close()
+'''
+        environment = os.environ.copy()
+        environment["TQEX_LIBTORCH_LIBRARY"] = str(LIBTORCH_PATH)
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                program,
+                str(CLICKBENCH_1M_DATABASE),
+                str(EXTENSION_PATH),
+                str(PROJECT_ROOT / ".duckdb-tmp"),
+            ],
+            cwd=PROJECT_ROOT,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+
     def test_q34_read_only_prepared_cold_build_then_warm_hit(self):
         if not CLICKBENCH_1M_DATABASE.is_file():
             self.skipTest("ClickBench 1M database has not been prepared")
@@ -396,7 +514,15 @@ class DuckdbNativeGroupedPlanTests(unittest.TestCase):
         self.assertIn("StringEncodingMode::AUTHORITATIVE_DICTIONARY", source)
         self.assertIn("SameDictionaryDomain", source)
         self.assertIn("dictionary_code_to_dense", source)
-        self.assertIn("valid_codes.lt(0)", source)
+        dictionary_start = source.index(
+            "at::Tensor EncodeStringsResidentDictionary"
+        )
+        dictionary_end = source.index(
+            "at::Tensor EncodeStringsResident(", dictionary_start
+        )
+        dictionary_path = source[dictionary_start:dictionary_end]
+        self.assertIn("attachment-time proof", dictionary_path)
+        self.assertNotIn("valid_codes.lt(0)", dictionary_path)
         self.assertIn("EncodeStringsResidentRaw", source)
 
     def test_q23_cold_builds_all_requested_columns_then_warm_hits_all(self):
