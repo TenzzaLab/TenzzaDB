@@ -3053,6 +3053,8 @@ Value GroupedKeyValue(const LogicalType &type, int64_t group_id) {
         return Value::TIMESTAMP(timestamp_t(group_id));
     case LogicalTypeId::TIMESTAMP_TZ:
         return Value::TIMESTAMPTZ(timestamp_tz_t(group_id));
+    case LogicalTypeId::BOOLEAN:
+        return Value::BOOLEAN(group_id != 0);
     case LogicalTypeId::DECIMAL:
         if (type.InternalType() != PhysicalType::INT64) {
             throw InternalException(
@@ -3961,6 +3963,22 @@ int32_t NativeStageGroupKeyScalar(const NativeStageSlotType &type) {
     default:
         throw InternalException(
             "native stage group key carrier is unsupported");
+    }
+}
+
+int32_t NativeStageRepresentativeScalar(const NativeStageSlotType &type) {
+    switch (type.physical_type) {
+    case NativeStagePhysicalType::BOOL:
+        return TQEX_REPRESENTATIVE_SCALAR_BOOL;
+    case NativeStagePhysicalType::INT32:
+        return TQEX_REPRESENTATIVE_SCALAR_INT32;
+    case NativeStagePhysicalType::INT64:
+        return TQEX_REPRESENTATIVE_SCALAR_INT64;
+    case NativeStagePhysicalType::STRING:
+        return TQEX_REPRESENTATIVE_SCALAR_STRING;
+    default:
+        throw InternalException(
+            "native representative payload carrier is unsupported");
     }
 }
 
@@ -6047,6 +6065,19 @@ private:
         return payload;
     }
 
+    int64_t RepresentativePayload(bool peak = false) const {
+        if (!representative_payload) {
+            return 0;
+        }
+        return peak
+                   ? plan.aggregate_backend
+                         ->RepresentativePayloadPeakLivePayloadBytes(
+                             *representative_payload)
+                   : plan.aggregate_backend
+                         ->RepresentativePayloadCurrentLivePayloadBytes(
+                             *representative_payload);
+    }
+
     int64_t GroupPayload(bool peak = false) const {
         int64_t payload = 0;
         if (single_group) {
@@ -6083,6 +6114,8 @@ private:
                                    *entry.second.composite_group));
             }
         }
+        payload = CheckedNativeStagePayloadAdd(
+            payload, RepresentativePayload(peak));
         return payload;
     }
 
@@ -6887,6 +6920,65 @@ private:
                 PipelineLivePayloadUpper(group_input);
         }
 
+        if (!group_spec.representative_payload_slots.empty()) {
+            representative_payload_scalars.clear();
+            representative_payload_scalars.reserve(
+                group_spec.representative_payload_slots.size());
+            for (auto slot : group_spec.representative_payload_slots) {
+                representative_payload_scalars.push_back(
+                    NativeStageRepresentativeScalar(
+                        RequireNativeStageSlotType(plan, slot)));
+            }
+            const auto grouped_max = NativeStageGroupedOwnedPayloadUpper(
+                grouped_shape,
+                NumericCast<int64_t>(group_spec.max_groups));
+            auto external = CheckedNativeStagePayloadAdd(
+                HashPayload(), GroupPayload());
+            external = CheckedNativeStagePayloadAdd(external, grouped_max);
+            external = CheckedNativeStagePayloadAdd(
+                external, prepared_literals);
+            external = CheckedNativeStagePayloadAdd(
+                external, PipelineLivePayloadUpper(group_input));
+            if (source_state) {
+                external = CheckedNativeStagePayloadAdd(
+                    external,
+                    NumericCast<int64_t>(
+                        source_state->StageCachePayloadBytes()));
+            }
+            if (external >= live_budget) {
+                RequireNativeStageLivePayload(
+                    CheckedNativeStagePayloadAdd(external, 1),
+                    live_budget,
+                    "representative payload state admission");
+            }
+            const auto validation_mode =
+                group_spec.representative_mode ==
+                        NativeRepresentativePayloadMode::PROVEN_DETERMINANT
+                    ? TQEX_REPRESENTATIVE_PAYLOAD_PROVEN
+                    : TQEX_REPRESENTATIVE_PAYLOAD_RUNTIME_EXACT;
+            representative_payload =
+                plan.aggregate_backend->CreateRepresentativePayload(
+                    representative_payload_scalars, validation_mode,
+                    NumericCast<int64_t>(group_spec.max_groups),
+                    NumericCast<int64_t>(
+                        graph.Budget().max_string_bytes),
+                    live_budget - external);
+            const auto current = RepresentativePayload();
+            const auto peak = RepresentativePayload(true);
+            if (peak < current ||
+                plan.aggregate_backend
+                        ->RepresentativePayloadActiveGroupCount(
+                            *representative_payload) != 0 ||
+                NumericCast<uint64_t>(
+                    plan.aggregate_backend
+                        ->RepresentativePayloadCurrentStringBytes(
+                            *representative_payload)) >
+                    graph.Budget().max_string_bytes) {
+                throw InternalException(
+                    "representative payload initial metrics violate graph bounds");
+            }
+        }
+
         vector<tqex_grouped_aggregate_spec> specs;
         for (const auto &aggregate : update_spec.aggregates) {
             tqex_grouped_aggregate_spec spec {};
@@ -6999,6 +7091,57 @@ private:
             throw InternalException(
                 "native chained active groups exceed graph bounds");
         }
+        const auto batch_with_group_id = CheckedNativeStagePayloadAdd(
+            live_batches, NativeStageAppendedPayloadBytes(
+                              plan, {group_spec.group_id_slot}, row_count));
+        if (representative_payload) {
+            const auto representative_current = RepresentativePayload();
+            const auto all_group_current = GroupPayload();
+            if (all_group_current < representative_current) {
+                throw InternalException(
+                    "representative payload exceeds total group payload");
+            }
+            auto external = CheckedNativeStagePayloadAdd(
+                HashPayload(), all_group_current - representative_current);
+            external = CheckedNativeStagePayloadAdd(
+                external, GroupedPayload());
+            external = CheckedNativeStagePayloadAdd(
+                external, prepared_literals);
+            external = CheckedNativeStagePayloadAdd(
+                external, batch_with_group_id);
+            if (source_state) {
+                external = CheckedNativeStagePayloadAdd(
+                    external,
+                    NumericCast<int64_t>(
+                        source_state->StageCachePayloadBytes()));
+            }
+            if (external >= live_budget) {
+                RequireNativeStageLivePayload(
+                    CheckedNativeStagePayloadAdd(external, 1),
+                    live_budget, "representative payload capture admission");
+            }
+            plan.aggregate_backend->CaptureRepresentativePayload(
+                *representative_payload, batch, group_id_slot,
+                slots.RequireAll(
+                    group_spec.representative_payload_slots,
+                    "representative payload input"),
+                active, live_budget - external);
+            const auto representative_active =
+                plan.aggregate_backend->RepresentativePayloadActiveGroupCount(
+                    *representative_payload);
+            const auto representative_strings =
+                plan.aggregate_backend
+                    ->RepresentativePayloadCurrentStringBytes(
+                        *representative_payload);
+            if (representative_active != active ||
+                representative_strings < 0 ||
+                NumericCast<uint64_t>(representative_strings) >
+                    graph.Budget().max_string_bytes ||
+                RepresentativePayload(true) < RepresentativePayload()) {
+                throw InternalException(
+                    "representative payload metrics violate group bounds");
+            }
+        }
         if (GroupPayload(true) < old_group_payload) {
             throw InternalException(
                 "native chained group-key peak is below its prior payload");
@@ -7010,9 +7153,6 @@ private:
             throw InternalException(
                 "native chained composite VARCHAR bytes exceed graph bounds");
         }
-        const auto batch_with_group_id = CheckedNativeStagePayloadAdd(
-            live_batches, NativeStageAppendedPayloadBytes(
-                              plan, {group_spec.group_id_slot}, row_count));
         RequireLive(composite_group ? live_batches : batch_with_group_id, 0,
                     "chained composite/group encode", true);
 
@@ -7855,6 +7995,13 @@ private:
                         const NativeFinalOrderStageSpec &order_spec,
                         const NativeFinalProjectStageSpec &project_spec,
                         const hugeint_t *having_threshold = nullptr) {
+        if (representative_payload &&
+            !representative_validation_finalized) {
+            plan.aggregate_backend
+                ->FinalizeRepresentativePayloadValidation(
+                    *representative_payload);
+            representative_validation_finalized = true;
+        }
         const auto active = ActiveGroups();
         const auto limit = order_spec.limit < 0 ? active : order_spec.limit;
         vector<int64_t> selected;
@@ -7993,6 +8140,7 @@ private:
         }
 
         vector<NativeDenseCompositeComponent> composite_values;
+        vector<NativeDenseCompositeComponent> representative_values;
         NativeDenseStringKeys string_values;
         vector<int64_t> numeric_values;
         int64_t null_group_id = -1;
@@ -8020,6 +8168,34 @@ private:
                 numeric_values = ExportSelectedDenseNumericKeys(
                     *plan.aggregate_backend, *single_group, selected,
                     NumericCast<idx_t>(active));
+            }
+        }
+        if (representative_payload) {
+            representative_values.reserve(
+                group_spec.representative_payload_slots.size());
+            for (idx_t component = 0;
+                 component <
+                     group_spec.representative_payload_slots.size();
+                 ++component) {
+                if (representative_payload_scalars[component] ==
+                    TQEX_REPRESENTATIVE_SCALAR_STRING) {
+                    representative_values.push_back(
+                        plan.aggregate_backend
+                            ->ExportSelectedRepresentativePayloadComponent(
+                                *representative_payload,
+                                NumericCast<int32_t>(component), selected,
+                                varchar_budget));
+                } else {
+                    representative_values.push_back(
+                        plan.aggregate_backend
+                            ->ExportSelectedRepresentativePayloadComponent(
+                                *representative_payload,
+                                NumericCast<int32_t>(component), selected));
+                }
+                if (representative_values.back().dense_ids != selected) {
+                    throw InternalException(
+                        "representative payload selected export order differs");
+                }
             }
         }
 
@@ -8054,11 +8230,20 @@ private:
                 }
             }
             optional_idx key_index;
+            optional_idx representative_index;
             optional_idx aggregate_index;
             optional_idx denominator_aggregate_index;
             for (idx_t index = 0; index < group_spec.key_slots.size(); ++index) {
                 if (group_spec.key_slots[index] == slot) {
                     key_index = index;
+                    break;
+                }
+            }
+            for (idx_t index = 0;
+                 index < group_spec.representative_payload_slots.size();
+                 ++index) {
+                if (group_spec.representative_payload_slots[index] == slot) {
+                    representative_index = index;
                     break;
                 }
             }
@@ -8118,6 +8303,19 @@ private:
                                 : GroupedKeyValue(plan.types[output],
                                                   numeric_values[row]));
                     }
+                } else if (representative_index.IsValid()) {
+                    NativeGroupedKeySpec key;
+                    key.logical_type = plan.types[output];
+                    key.encoder_scalar_type =
+                        representative_payload_scalars[
+                            representative_index.GetIndex()];
+                    emit(
+                        output, row,
+                        GroupedCompositeKeyValue(
+                            key,
+                            representative_values[
+                                representative_index.GetIndex()],
+                            row, selected.size()));
                 } else if (aggregate_index.IsValid()) {
                     const auto &result =
                         results[aggregate_index.GetIndex() * selected.size() +
@@ -8152,6 +8350,9 @@ private:
     shared_ptr<NativeGroupKeyProgram> single_group;
     shared_ptr<NativeCompositeGroupKeyProgram> composite_group;
     vector<int32_t> composite_key_scalars;
+    shared_ptr<NativeRepresentativePayloadProgram> representative_payload;
+    vector<int32_t> representative_payload_scalars;
+    bool representative_validation_finalized = false;
     shared_ptr<NativeGroupedAggregateProgram> grouped_program;
     NativeStageGroupedFirstSliceShape grouped_shape;
     std::unordered_map<NativeStateId, LookupRuntime> lookup_states;
