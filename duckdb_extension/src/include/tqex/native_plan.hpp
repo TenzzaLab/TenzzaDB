@@ -123,6 +123,9 @@ struct NativeVarcharDictionaryRequest {
     // Warm hits may omit the raw column only when every consumer is
     // authoritative-code-only.
     bool requires_raw_varchar = true;
+    // The row-aligned key is consumed only as authoritative dictionary codes;
+    // final VARCHAR materialization decodes the selected output window.
+    bool selected_decode_only = false;
 };
 
 struct NativeScanSpec {
@@ -253,6 +256,7 @@ struct NativePlan {
     int64_t grouped_having_count_greater_than = -1;
     int64_t grouped_limit = -1;
     int64_t grouped_offset = 0;
+    bool grouped_dictionary_count_once_eligible = false;
     vector<idx_t> ordered_output_sources;
     vector<NativeOrderedSortKeySpec> ordered_sort_keys;
     vector<NativeVarcharDictionaryRequest> varchar_dictionary_requests;
