@@ -56,6 +56,17 @@ struct NativeRowTopNOutputColumn {
     vector<uint8_t> validity;
 };
 
+struct NativeRowTopNDictionaryBinding {
+    NativeRowTopNDictionaryBinding(
+        int32_t slot_p,
+        shared_ptr<NativeStringDictionaryProgram> dictionary_p)
+        : slot(slot_p), dictionary(std::move(dictionary_p)) {
+    }
+
+    int32_t slot = -1;
+    shared_ptr<NativeStringDictionaryProgram> dictionary;
+};
+
 class NativeRowTopNProgram {
 public:
     NativeRowTopNProgram(void (*destroy_p)(tqex_row_topn_state *),
@@ -66,6 +77,10 @@ public:
     void (*destroy)(tqex_row_topn_state *);
     tqex_row_topn_state *state;
     vector<tqex_row_topn_column_spec> payloads;
+    // The destructor body releases state first. These non-owning native
+    // dictionary handles therefore remain valid until row_topn destroy has
+    // completed, then their shared owners are released with the other members.
+    vector<NativeRowTopNDictionaryBinding> dictionary_bindings;
 };
 
 struct NativeAggregateBackendRequirements {
@@ -849,6 +864,10 @@ public:
         const vector<tqex_row_topn_column_spec> &payloads,
         int64_t limit, int64_t offset, int64_t max_input_rows,
         int64_t max_live_payload_bytes) const;
+    bool SupportsRowTopNDictionaryBinding() const;
+    void BindRowTopNDictionary(
+        NativeRowTopNProgram &program, int32_t slot,
+        const shared_ptr<NativeStringDictionaryProgram> &dictionary) const;
     void UpdateRowTopN(const NativeRowTopNProgram &program,
                        const tqex_batch_state *batch) const;
     vector<NativeRowTopNOutputColumn> FinalizeRowTopN(
@@ -1425,6 +1444,9 @@ private:
     using BoundedSortRowIndicesBatchFunction = int32_t (*)(
         const tqex_batch_state *, const tqex_sort_batch_key_spec *, int64_t,
         int64_t, int64_t, int64_t *, int64_t, int64_t *, char *, size_t);
+    using RowTopNBindDictionaryFunction = int32_t (*)(
+        tqex_row_topn_state *, int32_t,
+        const tqex_string_dictionary_state *, char *, size_t);
 
     NativeAggregateBackend(void *handle_p, CreateFunction create_p, UpdateFunction update_p,
                            UpdateBatchFunction update_batch_p,
@@ -1680,6 +1702,8 @@ private:
                            SortRowIndicesBatchFunction sort_row_indices_batch_p,
                            BoundedSortRowIndicesBatchFunction
                                bounded_sort_row_indices_batch_p,
+                           RowTopNBindDictionaryFunction
+                               row_topn_bind_dictionary_p,
                            int32_t device_index_p, string path_p);
 
     void *handle;
@@ -1894,6 +1918,7 @@ private:
     SortRowIndicesFunction sort_row_indices;
     SortRowIndicesBatchFunction sort_row_indices_batch;
     BoundedSortRowIndicesBatchFunction bounded_sort_row_indices_batch;
+    RowTopNBindDictionaryFunction row_topn_bind_dictionary;
     int32_t device_index;
     string path;
 };

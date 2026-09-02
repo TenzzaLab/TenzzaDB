@@ -802,6 +802,8 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                SortRowIndicesBatchFunction sort_row_indices_batch_p,
                                                BoundedSortRowIndicesBatchFunction
                                                    bounded_sort_row_indices_batch_p,
+                                               RowTopNBindDictionaryFunction
+                                                   row_topn_bind_dictionary_p,
                                                int32_t device_index_p, string path_p)
     : handle(handle_p), create(create_p), update(update_p), update_batch(update_batch_p),
       update_many_batch(update_many_batch_p),
@@ -1006,6 +1008,7 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       sort_row_indices(sort_row_indices_p),
       sort_row_indices_batch(sort_row_indices_batch_p),
       bounded_sort_row_indices_batch(bounded_sort_row_indices_batch_p),
+      row_topn_bind_dictionary(row_topn_bind_dictionary_p),
       device_index(device_index_p), path(std::move(path_p)) {
 }
 
@@ -1775,6 +1778,10 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             LoadOptionalSymbol<BoundedSortRowIndicesBatchFunction>(
                 handle, requirements.sort,
                 "tqex_sort_bounded_row_indices_batch");
+        auto row_topn_bind_dictionary =
+            LoadOptionalSymbol<RowTopNBindDictionaryFunction>(
+                handle, requirements.sort,
+                "tqex_row_topn_state_bind_dictionary");
 
         bool candidate_ok = true;
         auto reject = [&](const string &message) {
@@ -2402,7 +2409,8 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             hash_join_state_current_payload_bytes,
             hash_join_state_peak_payload_bytes, hash_join_state_destroy,
             sort_row_indices, sort_row_indices_batch,
-            bounded_sort_row_indices_batch, device_index, candidate));
+            bounded_sort_row_indices_batch, row_topn_bind_dictionary,
+            device_index, candidate));
         std::lock_guard<std::mutex> guard(native_backend_cache_lock);
         for (auto entry = native_backend_cache.begin();
              entry != native_backend_cache.end();) {
@@ -5608,6 +5616,44 @@ shared_ptr<NativeRowTopNProgram> NativeAggregateBackend::CreateRowTopN(
     }
     return shared_ptr<NativeRowTopNProgram>(
         new NativeRowTopNProgram(destroy, state, payloads));
+}
+
+bool NativeAggregateBackend::SupportsRowTopNDictionaryBinding() const {
+    return row_topn_bind_dictionary != nullptr;
+}
+
+void NativeAggregateBackend::BindRowTopNDictionary(
+    NativeRowTopNProgram &program, int32_t slot,
+    const shared_ptr<NativeStringDictionaryProgram> &dictionary) const {
+    auto bind = RequireFeature(
+        row_topn_bind_dictionary, "row Top-N dictionary binding", "binding");
+    if (!program.state || !dictionary || !dictionary->state) {
+        throw InvalidInputException(
+            "TQEX row Top-N dictionary binding received an invalid program");
+    }
+    for (const auto &existing : program.dictionary_bindings) {
+        if (existing.slot != slot) {
+            continue;
+        }
+        if (existing.dictionary.get() == dictionary.get()) {
+            return;
+        }
+        throw InvalidInputException(
+            "TQEX row Top-N dictionary slot is already bound to another dictionary");
+    }
+
+    program.dictionary_bindings.push_back(
+        NativeRowTopNDictionaryBinding {slot, dictionary});
+    std::array<char, TQEX_SORT_C_API_ERROR_CAPACITY> error {};
+    if (bind(program.state, slot, dictionary->state, error.data(),
+             error.size()) != 0) {
+        program.dictionary_bindings.pop_back();
+        const string detail =
+            error[0] ? string(error.data())
+                     : "unknown row Top-N dictionary binding failure";
+        throw ExecutorException(
+            "TQEX row Top-N dictionary binding failed: " + detail);
+    }
 }
 
 void NativeAggregateBackend::UpdateRowTopN(

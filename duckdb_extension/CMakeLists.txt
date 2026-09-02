@@ -43,6 +43,18 @@ add_test(
   COMMAND tqex_stage_graph_validator_test)
 
 add_executable(
+  tqex_native_row_topn_backend_test EXCLUDE_FROM_ALL
+  test/native_aggregate_backend_row_topn_test.cpp
+  src/tqex/native_aggregate_backend.cpp)
+target_include_directories(
+  tqex_native_row_topn_backend_test PRIVATE src/include)
+target_link_libraries(
+  tqex_native_row_topn_backend_test PRIVATE duckdb ${CMAKE_DL_LIBS})
+set_target_properties(
+  tqex_native_row_topn_backend_test
+  PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+
+add_executable(
   tqex_resident_varchar_dictionary_cache_test
   src/tqex/resident_varchar_dictionary_cache.cpp)
 target_include_directories(
