@@ -278,7 +278,7 @@ class GroupedDistinctOnceCApiTests(unittest.TestCase):
         expected = [(None, 1), (1, 1), (2, 1), (3, 0)]
         self.assertEqual(self._run_case(-1, 1), expected)
         self.assertEqual(self._run_case(-1, 2), expected)
-        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 12)
+        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 13)
 
     def test_cpu_limit_offset_and_morsel_cap(self):
         groups = (ctypes.c_int32 * 4)(3, 1, 2, 1)

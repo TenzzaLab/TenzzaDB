@@ -16,6 +16,7 @@ add_library(tqex_libtorch SHARED
     src/tqex_batch_c_api.cpp
     src/tqex_composite_group_key_c_api.cpp
     src/tqex_decimal_c_api.cpp
+    src/tqex_dictionary_count_once_c_api.cpp
     src/tqex_expression_c_api.cpp
     src/tqex_filter_c_api.cpp
     src/tqex_fused_expression_c_api.cpp

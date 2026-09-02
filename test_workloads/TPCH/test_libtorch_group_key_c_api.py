@@ -1591,9 +1591,9 @@ class _GroupKeyTestCase(unittest.TestCase):
         return dense_strings, dense_counts, selection_history, -1 if null_group_id is None else null_group_id
 
     def test_backend_version_and_cpu_probe(self):
-        self.assertEqual(self.library.tqex_group_key_c_api_version(), 9)
+        self.assertEqual(self.library.tqex_group_key_c_api_version(), 10)
         self.assertEqual(self.library.tqex_filter_c_api_version(), 2)
-        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 12)
+        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 13)
         self.assertEqual(self.library.tqex_group_key_null_group_id(None), -1)
 
         available, error = self._backend_available(self.library.tqex_group_key_backend_available, -1)

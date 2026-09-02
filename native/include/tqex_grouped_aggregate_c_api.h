@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_GROUPED_AGGREGATE_C_API_VERSION 12u
+#define TQEX_GROUPED_AGGREGATE_C_API_VERSION 13u
 #define TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_grouped_aggregate_scalar_type {
@@ -109,6 +109,8 @@ typedef struct tqex_grouped_aggregate_result {
 
 typedef struct tqex_grouped_aggregate_state tqex_grouped_aggregate_state;
 typedef struct tqex_grouped_distinct_once_result tqex_grouped_distinct_once_result;
+typedef struct tqex_grouped_dictionary_distinct_once_result
+    tqex_grouped_dictionary_distinct_once_result;
 typedef struct tqex_batch_state tqex_batch_state;
 
 TQEX_GROUPED_AGGREGATE_C_API uint32_t tqex_grouped_aggregate_c_api_version(void);
@@ -192,6 +194,40 @@ tqex_grouped_distinct_once_export_count_ordered(
 TQEX_GROUPED_AGGREGATE_C_API void
 tqex_grouped_distinct_once_destroy(
     tqex_grouped_distinct_once_result *result);
+
+// Executes GROUP BY one authoritative exact-lex VARCHAR dictionary with
+// COUNT(DISTINCT fixed-width INT32/INT64 value) directly over one resident
+// morsel. Dictionary codes address a dense domain, avoiding generic group-key
+// discovery and searchsorted. Group activity is independent of value validity,
+// so a selected group containing only NULL values is retained with count zero.
+// Ordering and the LIMIT/OFFSET slice remain on the batch device; limit and
+// offset are each bounded to 10000 rows. The result owns only the selected
+// dictionary codes, key validity, and counts.
+TQEX_GROUPED_AGGREGATE_C_API int32_t
+tqex_grouped_dictionary_distinct_once_create_batch(
+    const tqex_batch_state *batch, int32_t group_string_slot,
+    int32_t distinct_value_slot, int64_t max_input_rows,
+    const tqex_grouped_distinct_once_order_spec *spec,
+    tqex_grouped_dictionary_distinct_once_result **result, char *error,
+    size_t error_capacity);
+
+TQEX_GROUPED_AGGREGATE_C_API int64_t
+tqex_grouped_dictionary_distinct_once_row_count(
+    const tqex_grouped_dictionary_distinct_once_result *result);
+
+// Copies the already ordered and sliced resident result to host buffers.
+// Dictionary codes use INT32 and NULL keys have validity zero with canonical
+// code payload zero. output_capacity must hold the complete selected result.
+TQEX_GROUPED_AGGREGATE_C_API int32_t
+tqex_grouped_dictionary_distinct_once_export_count(
+    const tqex_grouped_dictionary_distinct_once_result *result,
+    int32_t *group_codes_out, uint8_t *group_key_validity_out,
+    int64_t *distinct_counts_out, int64_t output_capacity,
+    int64_t *rows_written, char *error, size_t error_capacity);
+
+TQEX_GROUPED_AGGREGATE_C_API void
+tqex_grouped_dictionary_distinct_once_destroy(
+    tqex_grouped_dictionary_distinct_once_result *result);
 
 // Gathers one resident MIN(INT64), MAX(INT64), or AVG(INT64) result by a batch
 // group-id column and appends it to that batch. MIN/MAX produce INT64; AVG

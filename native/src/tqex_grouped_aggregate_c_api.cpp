@@ -13,6 +13,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -86,6 +87,22 @@ struct tqex_grouped_distinct_once_result {
     at::Tensor null_distinct_count;
 };
 
+struct tqex_grouped_dictionary_distinct_once_result {
+    tqex_grouped_dictionary_distinct_once_result(
+        at::Tensor group_codes_p, at::Tensor group_key_validity_p,
+        at::Tensor distinct_counts_p)
+        : group_codes(std::move(group_codes_p)),
+          group_key_validity(std::move(group_key_validity_p)),
+          distinct_counts(std::move(distinct_counts_p)) {
+    }
+
+    // These tensors are already ordered and LIMIT/OFFSET sliced on the batch
+    // device. Host export therefore transfers only the final bounded result.
+    at::Tensor group_codes;
+    at::Tensor group_key_validity;
+    at::Tensor distinct_counts;
+};
+
 namespace {
 
 constexpr int64_t kChunkRows = 1LL << 20;
@@ -93,6 +110,7 @@ constexpr int64_t kVirtualGroupMinRowsPerGroup = 128;
 constexpr int64_t kVirtualGroupTargetRows = 20;
 constexpr int64_t kVirtualGroupMaxFactor = 256;
 constexpr int64_t kVirtualGroupMaxSlots = 4LL << 20;
+constexpr int64_t kDictionaryDistinctMaxOutputRows = 10000;
 constexpr int32_t kGroupedAggregateMaxCpuThreads = 8;
 constexpr int64_t kInt128Base = 1LL << 32;
 constexpr uint64_t kInt128Mask32 = 0xFFFFFFFFULL;
@@ -2072,6 +2090,154 @@ CreateGroupedDistinctOnceResult(
         std::move(has_null_group), std::move(null_distinct_count));
 }
 
+const TqexBatchColumn &ValidateDictionaryGroupedDistinctColumn(
+    const tqex_batch_state *batch, int32_t slot) {
+    if (slot < 0 || static_cast<size_t>(slot) >= batch->columns.size()) {
+        throw std::out_of_range(
+            "dictionary grouped distinct group key slot is out of range");
+    }
+    const auto &column = batch->columns[static_cast<size_t>(slot)];
+    const auto &domain = column.dictionary_domain;
+    if (column.scalar_type != TQEX_BATCH_SCALAR_STRING ||
+        !column.validity.defined() ||
+        column.validity.device() != batch->device ||
+        column.validity.scalar_type() != at::kBool ||
+        column.validity.numel() != batch->row_count ||
+        !column.dictionary_codes.defined() ||
+        column.dictionary_codes.device() != batch->device ||
+        column.dictionary_codes.scalar_type() != at::kInt ||
+        column.dictionary_codes.numel() != batch->row_count ||
+        domain.semantics !=
+            TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
+        domain.id == 0 || domain.cardinality < 0 ||
+        domain.cardinality > std::numeric_limits<int32_t>::max()) {
+        throw std::invalid_argument(
+            "dictionary grouped distinct requires an authoritative exact-lex VARCHAR dictionary");
+    }
+    return column;
+}
+
+void ValidateDictionaryGroupedDistinctOrder(
+    const tqex_grouped_distinct_once_order_spec &spec) {
+    if ((spec.descending != 0 && spec.descending != 1) ||
+        (spec.nulls_first != 0 && spec.nulls_first != 1)) {
+        throw std::invalid_argument(
+            "dictionary grouped distinct order flags must be boolean");
+    }
+    if (spec.limit < 0 || spec.offset < 0) {
+        throw std::invalid_argument(
+            "dictionary grouped distinct limit and offset must be non-negative");
+    }
+    if (spec.limit > kDictionaryDistinctMaxOutputRows ||
+        spec.offset > kDictionaryDistinctMaxOutputRows) {
+        throw std::invalid_argument(
+            "dictionary grouped distinct limit and offset must not exceed 10000");
+    }
+}
+
+std::unique_ptr<tqex_grouped_dictionary_distinct_once_result>
+CreateDictionaryGroupedDistinctOnceResult(
+    const tqex_batch_state *batch, int32_t group_string_slot,
+    int32_t distinct_value_slot, int64_t max_input_rows,
+    const tqex_grouped_distinct_once_order_spec &spec) {
+    if (!batch) {
+        throw std::invalid_argument("resident batch must not be null");
+    }
+    if (max_input_rows < 0) {
+        throw std::invalid_argument(
+            "dictionary grouped distinct max_input_rows must be non-negative");
+    }
+    if (batch->row_count < 0 || batch->row_count > max_input_rows) {
+        throw std::out_of_range(
+            "resident batch row count exceeds dictionary grouped distinct morsel cap");
+    }
+    if (!batch->selection.defined() ||
+        batch->selection.device() != batch->device ||
+        batch->selection.scalar_type() != at::kBool ||
+        batch->selection.numel() != batch->row_count) {
+        throw std::invalid_argument(
+            "dictionary grouped distinct selection has an invalid resident layout");
+    }
+    ValidateDictionaryGroupedDistinctOrder(spec);
+    const auto &group_column =
+        ValidateDictionaryGroupedDistinctColumn(batch, group_string_slot);
+    const auto &value_column = ValidateGroupedDistinctOnceColumn(
+        batch, distinct_value_slot, "dictionary distinct value");
+
+    const auto domain_cardinality =
+        group_column.dictionary_domain.cardinality;
+    const auto dense_size = domain_cardinality + 1;
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(batch->device);
+    const auto bool_options =
+        at::TensorOptions().dtype(at::kBool).device(batch->device);
+    const auto int_options =
+        at::TensorOptions().dtype(at::kInt).device(batch->device);
+
+    // Activity must not depend on value validity: SQL retains groups whose
+    // selected rows all have NULL distinct values and reports count zero.
+    auto all_group_ids = at::where(
+        group_column.validity, group_column.dictionary_codes.to(at::kLong),
+        at::full({batch->row_count}, domain_cardinality, long_options));
+    auto selected_group_ids = all_group_ids.masked_select(batch->selection);
+    auto activity_counts = at::bincount(
+        selected_group_ids, std::nullopt, dense_size);
+
+    auto pair_mask = batch->selection.logical_and(value_column.validity);
+    auto pair_group_ids = all_group_ids.masked_select(pair_mask);
+    auto pair_values = value_column.values.masked_select(pair_mask).to(at::kLong);
+    auto exact_pairs = SortUniqueDistinctPairs(pair_group_ids, pair_values);
+    auto distinct_counts = at::bincount(
+        exact_pairs.groups, std::nullopt, dense_size);
+
+    auto group_codes = at::cat(
+        {at::arange(domain_cardinality, int_options),
+         at::zeros({1}, int_options)},
+        0);
+    auto group_key_validity = at::cat(
+        {at::ones({domain_cardinality}, bool_options),
+         at::zeros({1}, bool_options)},
+        0);
+    auto active_rows = activity_counts.gt(0)
+                           .nonzero()
+                           .reshape({-1})
+                           .to(at::kLong);
+    group_codes = group_codes.index_select(0, active_rows);
+    group_key_validity = group_key_validity.index_select(0, active_rows);
+    distinct_counts = distinct_counts.index_select(0, active_rows);
+
+    // Active rows begin in dictionary-code order with NULL last. A stable
+    // validity sort sets the requested NULL tie placement, then the stable
+    // count sort preserves that deterministic secondary ordering.
+    auto order = at::argsort(
+        group_key_validity.to(at::kLong), true, -1,
+        spec.nulls_first == 0);
+    group_codes = group_codes.index_select(0, order);
+    group_key_validity = group_key_validity.index_select(0, order);
+    distinct_counts = distinct_counts.index_select(0, order);
+    order = at::argsort(
+        distinct_counts, true, -1, spec.descending != 0);
+    group_codes = group_codes.index_select(0, order);
+    group_key_validity = group_key_validity.index_select(0, order);
+    distinct_counts = distinct_counts.index_select(0, order);
+
+    const auto active_count = group_codes.numel();
+    const auto selected_count =
+        (spec.limit == 0 || spec.offset >= active_count)
+            ? 0
+            : std::min(spec.limit, active_count - spec.offset);
+    if (selected_count == 0) {
+        return std::make_unique<
+            tqex_grouped_dictionary_distinct_once_result>(
+            at::empty({0}, int_options), at::empty({0}, bool_options),
+            at::empty({0}, long_options));
+    }
+    return std::make_unique<tqex_grouped_dictionary_distinct_once_result>(
+        group_codes.narrow(0, spec.offset, selected_count).contiguous(),
+        group_key_validity.narrow(0, spec.offset, selected_count).contiguous(),
+        distinct_counts.narrow(0, spec.offset, selected_count).contiguous());
+}
+
 struct OrderedGroupedDistinctOnceResult {
     at::Tensor group_keys;
     at::Tensor group_key_validity;
@@ -2669,6 +2835,110 @@ extern "C" int32_t tqex_grouped_distinct_once_export_count_ordered(
 
 extern "C" void tqex_grouped_distinct_once_destroy(
     tqex_grouped_distinct_once_result *result) {
+    delete result;
+}
+
+extern "C" int32_t tqex_grouped_dictionary_distinct_once_create_batch(
+    const tqex_batch_state *batch, int32_t group_string_slot,
+    int32_t distinct_value_slot, int64_t max_input_rows,
+    const tqex_grouped_distinct_once_order_spec *spec,
+    tqex_grouped_dictionary_distinct_once_result **result, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (result) {
+        *result = nullptr;
+    }
+    try {
+        if (!spec || !result) {
+            throw std::invalid_argument(
+                "dictionary grouped distinct order spec and result output must not be null");
+        }
+        EnsureGroupedAggregateCpuThreadCap();
+        auto created = CreateDictionaryGroupedDistinctOnceResult(
+            batch, group_string_slot, distinct_value_slot, max_input_rows,
+            *spec);
+        *result = created.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown dense dictionary grouped distinct error");
+        return 1;
+    }
+}
+
+extern "C" int64_t tqex_grouped_dictionary_distinct_once_row_count(
+    const tqex_grouped_dictionary_distinct_once_result *result) {
+    if (!result) {
+        return -1;
+    }
+    try {
+        return result->group_codes.numel();
+    } catch (...) {
+        return -1;
+    }
+}
+
+extern "C" int32_t tqex_grouped_dictionary_distinct_once_export_count(
+    const tqex_grouped_dictionary_distinct_once_result *result,
+    int32_t *group_codes_out, uint8_t *group_key_validity_out,
+    int64_t *distinct_counts_out, int64_t output_capacity,
+    int64_t *rows_written, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (rows_written) {
+        *rows_written = 0;
+    }
+    try {
+        if (!result || !rows_written) {
+            throw std::invalid_argument(
+                "dictionary grouped distinct result and rows_written must not be null");
+        }
+        if (output_capacity < 0) {
+            throw std::invalid_argument(
+                "dictionary grouped distinct output capacity must be non-negative");
+        }
+        const auto row_count = result->group_codes.numel();
+        if (row_count > output_capacity) {
+            throw std::invalid_argument(
+                "dictionary grouped distinct output capacity is below the selected row count");
+        }
+        if (row_count == 0) {
+            return 0;
+        }
+        if (!group_codes_out || !group_key_validity_out ||
+            !distinct_counts_out) {
+            throw std::invalid_argument(
+                "dictionary grouped distinct output buffers must not be null");
+        }
+        auto host_codes = result->group_codes.to(at::kCPU).contiguous();
+        auto host_validity = result->group_key_validity
+                                 .to(at::kByte)
+                                 .to(at::kCPU)
+                                 .contiguous();
+        auto host_counts = result->distinct_counts.to(at::kCPU).contiguous();
+        std::memcpy(group_codes_out, host_codes.data_ptr<int32_t>(),
+                    static_cast<size_t>(row_count) * sizeof(int32_t));
+        std::memcpy(group_key_validity_out,
+                    host_validity.data_ptr<uint8_t>(),
+                    static_cast<size_t>(row_count) * sizeof(uint8_t));
+        std::memcpy(distinct_counts_out, host_counts.data_ptr<int64_t>(),
+                    static_cast<size_t>(row_count) * sizeof(int64_t));
+        *rows_written = row_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown dense dictionary grouped distinct export error");
+        return 1;
+    }
+}
+
+extern "C" void tqex_grouped_dictionary_distinct_once_destroy(
+    tqex_grouped_dictionary_distinct_once_result *result) {
     delete result;
 }
 
