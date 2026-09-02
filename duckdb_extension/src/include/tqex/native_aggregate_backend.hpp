@@ -46,6 +46,7 @@ class NativeStringProgram;
 class NativeStringDistinctProgram;
 class NativeStringDictionaryProgram;
 class NativeStringCaseProgram;
+class NativeStringCaseDictionaryResult;
 class NativeStringTransformProgram;
 class NativeStringTransformDictionaryResult;
 class NativePersistentHashJoinProgram;
@@ -106,6 +107,7 @@ struct NativeAggregateBackendRequirements {
     bool string_distinct = false;
     bool string_dictionary = false;
     bool string_case = false;
+    bool string_case_dictionary_result = false;
     bool string_transform = false;
     bool string_transform_dictionary_result = false;
     bool hash_join_batch_project = false;
@@ -213,6 +215,25 @@ struct NativeStringTransformDictionaryInfo {
 };
 
 struct NativeStringTransformSelectedValues {
+    vector<int32_t> category_codes;
+    vector<int64_t> offsets {0};
+    vector<uint8_t> bytes;
+    vector<uint8_t> validity;
+};
+
+struct NativeStringCaseDictionaryInfo {
+    NativeStringDictionaryDomain source_domain;
+    uint64_t derived_domain_id = 0;
+    int64_t derived_cardinality = 0;
+    int64_t derived_string_bytes = 0;
+    int64_t resident_payload_bytes = 0;
+    int32_t derived_semantics = TQEX_DICTIONARY_SEMANTICS_NONE;
+    int32_t constant_dictionary_code = -1;
+    bool reused_source_domain = false;
+    uint32_t lineage_version = 0;
+};
+
+struct NativeStringCaseSelectedValues {
     vector<int32_t> category_codes;
     vector<int64_t> offsets {0};
     vector<uint8_t> bytes;
@@ -569,6 +590,35 @@ private:
     // Declaration order is intentional: after the destructor body releases
     // result, reverse member destruction releases the dictionary before the
     // backend module anchor that owns its destroy function.
+    shared_ptr<const NativeAggregateBackend> backend_anchor;
+    shared_ptr<NativeStringDictionaryProgram> source_dictionary;
+};
+
+class NativeStringCaseDictionaryResult {
+public:
+    ~NativeStringCaseDictionaryResult();
+    NativeStringCaseDictionaryResult(
+        const NativeStringCaseDictionaryResult &) = delete;
+    NativeStringCaseDictionaryResult &operator=(
+        const NativeStringCaseDictionaryResult &) = delete;
+
+    const NativeStringCaseDictionaryInfo &Info() const;
+
+private:
+    friend class NativeAggregateBackend;
+    NativeStringCaseDictionaryResult(
+        void (*destroy_p)(tqex_string_case_dictionary_result *),
+        tqex_string_case_dictionary_result *result_p,
+        NativeStringCaseDictionaryInfo info_p,
+        shared_ptr<const NativeAggregateBackend> backend_anchor_p,
+        shared_ptr<NativeStringDictionaryProgram> source_dictionary_p);
+
+    void (*destroy)(tqex_string_case_dictionary_result *);
+    tqex_string_case_dictionary_result *result;
+    NativeStringCaseDictionaryInfo info;
+    // The destructor body destroys result first. Reverse member destruction
+    // then releases its source dictionary before the module anchor owning both
+    // native destroy callbacks.
     shared_ptr<const NativeAggregateBackend> backend_anchor;
     shared_ptr<NativeStringDictionaryProgram> source_dictionary;
 };
@@ -1028,6 +1078,23 @@ public:
     NativeStringTransformSelectedValues
     ExportStringTransformDictionarySelected(
         const NativeStringTransformDictionaryResult &result,
+        const vector<int32_t> &category_codes,
+        const vector<uint8_t> &validity,
+        int64_t max_selected_string_bytes) const;
+    bool SupportsStringCaseDictionaryResult() const;
+    shared_ptr<NativeStringCaseDictionaryResult>
+    PrepareStringCaseDictionaryResult(
+        const NativeStringCaseProgram &program,
+        shared_ptr<NativeStringDictionaryProgram> source_dictionary,
+        const tqex_batch_state *source_batch, int32_t source_slot,
+        const string &constant, int64_t max_resident_payload_bytes) const;
+    int32_t ApplyStringCaseDictionaryCodes(
+        const NativeStringCaseDictionaryResult &result,
+        tqex_batch_state *batch, int32_t condition_slot,
+        int32_t source_slot) const;
+    NativeStringCaseSelectedValues
+    ExportStringCaseDictionarySelected(
+        const NativeStringCaseDictionaryResult &result,
         const vector<int32_t> &category_codes,
         const vector<uint8_t> &validity,
         int64_t max_selected_string_bytes) const;
@@ -1541,6 +1608,28 @@ private:
     using StringCaseEvaluateBatchFunction = int32_t (*)(
         const tqex_string_case_state *, tqex_batch_state *, int32_t, int32_t,
         int32_t, int32_t *, char *, size_t);
+    using StringCasePrepareDictionaryResultFunction = int32_t (*)(
+        const tqex_string_case_state *, tqex_string_dictionary_state *,
+        const tqex_batch_state *, int32_t,
+        const tqex_string_case_literal *, int64_t,
+        tqex_string_case_dictionary_result **, char *, size_t);
+    using StringCaseDictionaryApplyBatchFunction = int32_t (*)(
+        const tqex_string_case_dictionary_result *, tqex_batch_state *,
+        int32_t, int32_t, int32_t *, char *, size_t);
+    using StringCaseDictionaryInfoFunction = int32_t (*)(
+        const tqex_string_case_dictionary_result *,
+        tqex_string_case_dictionary_info *, char *, size_t);
+    using StringCaseDictionaryExportSelectedFunction = int32_t (*)(
+        const tqex_string_case_dictionary_result *, const int32_t *,
+        const uint8_t *, int64_t, int64_t,
+        tqex_string_case_dictionary_selected_export **, char *, size_t);
+    using StringCaseDictionarySelectedViewFunction = int32_t (*)(
+        const tqex_string_case_dictionary_selected_export *,
+        tqex_string_case_dictionary_selected_view *, char *, size_t);
+    using StringCaseDictionarySelectedDestroyFunction = void (*)(
+        tqex_string_case_dictionary_selected_export *);
+    using StringCaseDictionaryResultDestroyFunction = void (*)(
+        tqex_string_case_dictionary_result *);
     using StringCaseDestroyFunction = void (*)(tqex_string_case_state *);
     using HashJoinVersionFunction = uint32_t (*)(void);
     using HashJoinAvailableFunction = int32_t (*)(int32_t, char *, size_t);
@@ -2076,6 +2165,20 @@ private:
     StringTransformDestroyFunction string_transform_destroy;
     StringCaseCreateFunction string_case_create;
     StringCaseEvaluateBatchFunction string_case_evaluate_batch;
+    StringCasePrepareDictionaryResultFunction
+        string_case_prepare_dictionary_result = nullptr;
+    StringCaseDictionaryApplyBatchFunction
+        string_case_dictionary_apply_codes_batch = nullptr;
+    StringCaseDictionaryInfoFunction
+        string_case_dictionary_result_info = nullptr;
+    StringCaseDictionaryExportSelectedFunction
+        string_case_dictionary_export_selected = nullptr;
+    StringCaseDictionarySelectedViewFunction
+        string_case_dictionary_selected_view = nullptr;
+    StringCaseDictionarySelectedDestroyFunction
+        string_case_dictionary_selected_destroy = nullptr;
+    StringCaseDictionaryResultDestroyFunction
+        string_case_dictionary_result_destroy = nullptr;
     StringCaseDestroyFunction string_case_destroy;
     HashJoinVersionFunction hash_join_version;
     HashJoinAvailableFunction hash_join_available;
