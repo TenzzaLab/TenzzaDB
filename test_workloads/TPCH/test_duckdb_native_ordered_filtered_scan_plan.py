@@ -311,6 +311,165 @@ class DuckdbNativeOrderedFilteredScanPlanTests(unittest.TestCase):
         self.assertEqual(status["native_physical_children"], 0)
         self.assertEqual(status["cpu_fallback_executions"], 0)
 
+    def test_clickbench_q27_matches_duckdb_oracle_in_required_native_mode(self):
+        oracle, native, status = self._oracle_and_native_results(27)
+
+        self._assert_query_result(27, oracle, native)
+        self.assertEqual(status["requested_mode"], "tqex-hybrid")
+        self.assertEqual(status["selected_engine"], "tqex")
+        self.assertEqual(status["support_code"], "SUPPORTED")
+        self.assertEqual(status["native_physical_children"], 0)
+        self.assertEqual(status["cpu_fallback_executions"], 0)
+
+    def test_q25_q26_q27_cold_raw_then_warm_dictionary_bound_are_exact(self):
+        self._require_clickbench()
+        self.connection.close()
+        self.connection = None
+        device = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "cpu")
+        mode = os.environ.get(
+            "TQEX_TEST_DUCKDB_NATIVE_MODE", "tqex-hybrid"
+        )
+        extension = str(EXTENSION_PATH).replace("'", "''")
+        for qid in (25, 26, 27):
+            with self.subTest(qid=qid):
+                connection = duckdb.connect(
+                    str(self.database_path),
+                    read_only=True,
+                    config={
+                        "allow_unsigned_extensions": "true",
+                        "threads": "4",
+                        "memory_limit": "6GB",
+                        "temp_directory": str(PROJECT_ROOT / ".duckdb-tmp"),
+                    },
+                )
+                self.connection = connection
+                connection.execute(f"LOAD '{extension}'")
+                try:
+                    connection.execute("SET tqex_execution_mode='duckdb'")
+                    expected = connection.execute(sqls[qid - 1]).fetchall()
+                    connection.execute(f"SET tqex_execution_mode='{mode}'")
+                    connection.execute(f"SET tqex_device='{device}'")
+                    connection.execute("SET tqex_required=true")
+                    connection.execute(
+                        "SET tqex_string_dictionary_cache='required'"
+                    )
+                    connection.execute(
+                        f"PREPARE cached_ordered_{qid} AS " + sqls[qid - 1]
+                    )
+                    cold = connection.execute(
+                        f"EXECUTE cached_ordered_{qid}"
+                    ).fetchall()
+                    cold_status = self._status()
+                    warm = connection.execute(
+                        f"EXECUTE cached_ordered_{qid}"
+                    ).fetchall()
+                    warm_status = self._status()
+
+                    self._assert_query_result(qid, expected, cold)
+                    self._assert_query_result(qid, expected, warm)
+                    self.assertFalse(cold_status["lex_dictionary_cache_hit"])
+                    self.assertEqual(
+                        cold_status["lex_dictionary_cache_reason"], "BUILT"
+                    )
+                    self.assertTrue(warm_status["lex_dictionary_cache_hit"])
+                    self.assertEqual(
+                        warm_status["lex_dictionary_cache_reason"], "HIT"
+                    )
+                    self.assertEqual(warm_status["native_physical_children"], 0)
+                    self.assertEqual(warm_status["cpu_fallback_executions"], 0)
+                finally:
+                    connection.close()
+                    self.connection = None
+
+    def test_query_agnostic_ordered_ties_are_exact_after_dictionary_warmup(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database_path = Path(temporary_directory) / "ordered-ties.duckdb"
+            writer = duckdb.connect(str(database_path))
+            try:
+                writer.execute(
+                    "CREATE TABLE ordered_hits("
+                    "EventTime TIMESTAMP, SearchPhrase VARCHAR, Dummy INTEGER)"
+                )
+                writer.executemany(
+                    "INSERT INTO ordered_hits VALUES (?, ?, ?)",
+                    [
+                        (datetime(2024, 1, 1, 0, 0, 0), "beta", 0),
+                        (datetime(2024, 1, 1, 0, 0, 0), "alpha", 0),
+                        (datetime(2024, 1, 1, 0, 0, 0), "gamma", 0),
+                        (datetime(2024, 1, 1, 0, 0, 1), "alpha", 0),
+                        (datetime(2024, 1, 1, 0, 0, 1), "beta", 0),
+                        (datetime(2024, 1, 1, 0, 0, 1), "alpha", 0),
+                        (datetime(2024, 1, 1, 0, 0, 2), "delta", 0),
+                        (datetime(2024, 1, 1, 0, 0, 2), "", 0),
+                    ],
+                )
+            finally:
+                writer.close()
+
+            connection = duckdb.connect(
+                str(database_path),
+                read_only=True,
+                config={
+                    "allow_unsigned_extensions": "true",
+                    "threads": "4",
+                    "memory_limit": "6GB",
+                    "temp_directory": str(PROJECT_ROOT / ".duckdb-tmp"),
+                },
+            )
+            extension = str(EXTENSION_PATH).replace("'", "''")
+            connection.execute(f"LOAD '{extension}'")
+            mode = os.environ.get(
+                "TQEX_TEST_DUCKDB_NATIVE_MODE", "tqex-hybrid"
+            )
+            device = os.environ.get(
+                "TQEX_TEST_DUCKDB_NATIVE_DEVICE", "cpu"
+            )
+            queries = (
+                "SELECT SearchPhrase FROM ordered_hits "
+                "WHERE SearchPhrase <> '' ORDER BY SearchPhrase LIMIT 4 OFFSET 1",
+                "SELECT SearchPhrase FROM ordered_hits "
+                "WHERE SearchPhrase <> '' "
+                "ORDER BY EventTime, SearchPhrase LIMIT 4 OFFSET 1",
+            )
+            try:
+                for index, query in enumerate(queries):
+                    with self.subTest(shape=index):
+                        connection.execute("SET tqex_execution_mode='duckdb'")
+                        expected = connection.execute(query).fetchall()
+                        connection.execute(
+                            f"SET tqex_execution_mode='{mode}'"
+                        )
+                        connection.execute(f"SET tqex_device='{device}'")
+                        connection.execute("SET tqex_required=true")
+                        connection.execute(
+                            "SET tqex_string_dictionary_cache='required'"
+                        )
+                        connection.execute(
+                            f"PREPARE ordered_tie_{index} AS " + query
+                        )
+                        connection.execute(
+                            f"EXECUTE ordered_tie_{index}"
+                        ).fetchall()
+                        actual = connection.execute(
+                            f"EXECUTE ordered_tie_{index}"
+                        ).fetchall()
+                        status_row = connection.execute(
+                            "SELECT * FROM tqex_hook_status()"
+                        ).fetchone()
+                        status = dict(
+                            zip(
+                                [item[0] for item in connection.description],
+                                status_row,
+                            )
+                        )
+                        self.assertEqual(actual, expected)
+                        self.assertTrue(status["lex_dictionary_cache_hit"])
+                        self.assertEqual(status["selected_engine"], "tqex")
+                        self.assertEqual(status["native_physical_children"], 0)
+                        self.assertEqual(status["cpu_fallback_executions"], 0)
+            finally:
+                connection.close()
+
     def test_plain_order_by_without_limit_stays_fail_closed(self):
         self._require_clickbench()
         self.connection.execute("SET tqex_execution_mode='tqex-hybrid'")
@@ -625,6 +784,56 @@ class DuckdbNativeOrderedFilteredScanPlanTests(unittest.TestCase):
 
 
 class DuckdbNativeOrderedFilteredSourceContractTests(unittest.TestCase):
+    def test_ordered_persistent_topn_is_query_agnostic_and_dictionary_bound(self):
+        header = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "include"
+            / "tqex"
+            / "native_plan.hpp"
+        ).read_text(encoding="utf-8")
+        planner = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "tqex"
+            / "native_plan.cpp"
+        ).read_text(encoding="utf-8")
+        physical = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "tqex"
+            / "physical_tqex_execution.cpp"
+        ).read_text(encoding="utf-8")
+
+        assert "ordered_persistent_topn_eligible" in header
+        assert "CanUseOrderedPersistentTopNPlan" in planner
+        planner_rule = planner.split(
+            "bool CanUseOrderedPersistentTopNPlan", 1
+        )[1].split("void ConfigureVarcharDictionaryRawRequirements", 1)[0]
+        assert "TQEX_ROW_TOPN_MAX_WINDOW" in planner_rule
+        assert "ordered_sort_keys" in planner_rule
+        assert "ordered_output_sources" in planner_rule
+        assert '"Q25"' not in planner_rule
+        assert '"Q26"' not in planner_rule
+        assert '"Q27"' not in planner_rule
+
+        lower = planner.split("NativePlanCandidate LowerOrderedFilteredScan", 1)[1]
+        lower = lower.split("const Expression *StripLateMaterializationWrapper", 1)[0]
+        assert "ordered_output_sources" in lower
+        assert "AddPrimaryScanVarcharDictionaryRequest" in lower
+
+        assert "CanUseOrderedPersistentTopN" in physical
+        flush = physical.split("void FlushOrdered", 1)[1].split(
+            "private:", 1
+        )[0]
+        assert "persistent_keys.reserve" in flush
+        assert "BindRowTopNDictionary" in flush
+        assert "WarmVarcharDictionaryRequest" in flush
+        assert "bound_dictionary_sources" in flush
+
     def test_numeric_single_key_ordered_scan_uses_bounded_resident_topn(self):
         source = (
             PROJECT_ROOT

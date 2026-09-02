@@ -503,19 +503,118 @@ bool CanUseGroupedDictionaryDistinctOncePlan(const NativePlan &plan) {
                TQEX_DICTIONARY_COUNT_ONCE_MAX_INPUT_ROWS;
 }
 
+bool OrderedPersistentTopNSortTypeSupported(const LogicalType &type) {
+    switch (type.id()) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::DATE:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::UBIGINT:
+    case LogicalTypeId::TIMESTAMP:
+    case LogicalTypeId::TIMESTAMP_TZ:
+    case LogicalTypeId::DECIMAL:
+    case LogicalTypeId::FLOAT:
+    case LogicalTypeId::DOUBLE:
+    case LogicalTypeId::VARCHAR:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool CanUseOrderedPersistentTopNPlan(const NativePlan &plan) {
+    if (plan.kind != NativePlanKind::ORDERED_FILTERED_SCAN || !plan.scan ||
+        plan.ordered_late_materialized || plan.ordered_sort_keys.empty() ||
+        plan.ordered_sort_keys.size() > 2 ||
+        !plan.string_transforms.empty() || plan.string_case ||
+        plan.ordered_output_sources.size() != 1 || plan.types.size() != 1 ||
+        plan.types[0].id() != LogicalTypeId::VARCHAR ||
+        plan.ordered_limit <= 0 || plan.ordered_offset < 0 ||
+        plan.ordered_offset >
+            static_cast<int64_t>(TQEX_ROW_TOPN_MAX_WINDOW) ||
+        plan.ordered_limit >
+            static_cast<int64_t>(TQEX_ROW_TOPN_MAX_WINDOW) -
+                plan.ordered_offset) {
+        return false;
+    }
+    vector<idx_t> dictionary_sources;
+    for (const auto &key : plan.ordered_sort_keys) {
+        if (key.source_index >= plan.scan->output_types.size() ||
+            !OrderedPersistentTopNSortTypeSupported(key.type)) {
+            return false;
+        }
+        if (key.type.id() == LogicalTypeId::VARCHAR &&
+            !ContainsSource(dictionary_sources, key.source_index)) {
+            dictionary_sources.push_back(key.source_index);
+        }
+    }
+    const auto output_source = plan.ordered_output_sources[0];
+    if (output_source >= plan.scan->output_types.size() ||
+        plan.scan->output_types[output_source].id() !=
+            LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    if (!ContainsSource(dictionary_sources, output_source)) {
+        dictionary_sources.push_back(output_source);
+    }
+    for (const auto &filter : plan.string_filters) {
+        if (ContainsSource(dictionary_sources, filter.input_index) &&
+            !StringFilterSupportsDictionaryLut(filter)) {
+            return false;
+        }
+    }
+    for (const auto source : dictionary_sources) {
+        const auto request = std::find_if(
+            plan.varchar_dictionary_requests.begin(),
+            plan.varchar_dictionary_requests.end(),
+            [&](const NativeVarcharDictionaryRequest &candidate) {
+                return candidate.scan_kind ==
+                           NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
+                       candidate.stage_id == NATIVE_STAGE_INVALID_ID &&
+                       candidate.output_source == source;
+            });
+        if (request == plan.varchar_dictionary_requests.end()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void ConfigureVarcharDictionaryRawRequirements(NativePlan &plan) {
     plan.grouped_dictionary_count_once_eligible =
         CanUseGroupedDictionaryCountOncePlan(plan);
     plan.grouped_dictionary_distinct_once_eligible =
         !plan.grouped_dictionary_count_once_eligible &&
         CanUseGroupedDictionaryDistinctOncePlan(plan);
+    plan.ordered_persistent_topn_eligible =
+        CanUseOrderedPersistentTopNPlan(plan);
     for (auto &request : plan.varchar_dictionary_requests) {
+        const auto ordered_key = std::find_if(
+            plan.ordered_sort_keys.begin(), plan.ordered_sort_keys.end(),
+            [&](const NativeOrderedSortKeySpec &key) {
+                return key.type.id() == LogicalTypeId::VARCHAR &&
+                       key.source_index == request.output_source;
+            });
+        const auto ordered_payload =
+            plan.ordered_output_sources.size() == 1 &&
+            plan.types.size() == 1 &&
+            plan.types[0].id() == LogicalTypeId::VARCHAR &&
+            plan.ordered_output_sources[0] == request.output_source;
         request.selected_decode_only =
-            (plan.grouped_dictionary_count_once_eligible ||
-             plan.grouped_dictionary_distinct_once_eligible) &&
-            request.scan_kind ==
-                NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
-            request.output_source == plan.grouped_group_key_input_index;
+            ((plan.grouped_dictionary_count_once_eligible ||
+              plan.grouped_dictionary_distinct_once_eligible) &&
+             request.scan_kind ==
+                 NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
+             request.output_source == plan.grouped_group_key_input_index) ||
+            (plan.ordered_persistent_topn_eligible &&
+             request.scan_kind ==
+                 NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
+             (ordered_key != plan.ordered_sort_keys.end() ||
+              ordered_payload));
         request.requires_raw_varchar = !request.selected_decode_only &&
                                        VarcharSourceRequiresRawBytes(
                                            plan, request.output_source);
@@ -16158,6 +16257,23 @@ NativePlanCandidate LowerOrderedFilteredScan(const LogicalOperator &root) {
             (void)AddPrimaryScanVarcharDictionaryRequest(
                 *native_plan, *shape.get, key.source_index);
         }
+    }
+    const auto persistent_output_candidate =
+        native_plan->ordered_output_sources.size() == 1 &&
+        native_plan->types.size() == 1 &&
+        native_plan->types[0].id() == LogicalTypeId::VARCHAR &&
+        native_plan->ordered_sort_keys.size() >= 1 &&
+        native_plan->ordered_sort_keys.size() <= 2 &&
+        native_plan->ordered_limit > 0 && native_plan->ordered_offset >= 0 &&
+        native_plan->ordered_offset <=
+            static_cast<int64_t>(TQEX_ROW_TOPN_MAX_WINDOW) &&
+        native_plan->ordered_limit <=
+            static_cast<int64_t>(TQEX_ROW_TOPN_MAX_WINDOW) -
+                native_plan->ordered_offset;
+    if (persistent_output_candidate) {
+        (void)AddPrimaryScanVarcharDictionaryRequest(
+            *native_plan, *shape.get,
+            native_plan->ordered_output_sources[0]);
     }
     native_plan->supports_gpu = true;
     native_plan->supports_hybrid = true;

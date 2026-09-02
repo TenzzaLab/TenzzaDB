@@ -260,6 +260,7 @@ struct NativePlan {
     bool grouped_dictionary_distinct_once_eligible = false;
     vector<idx_t> ordered_output_sources;
     vector<NativeOrderedSortKeySpec> ordered_sort_keys;
+    bool ordered_persistent_topn_eligible = false;
     vector<NativeVarcharDictionaryRequest> varchar_dictionary_requests;
     unique_ptr<NativeScanSpec> ordered_fetch_scan;
     vector<idx_t> ordered_fetch_output_sources;

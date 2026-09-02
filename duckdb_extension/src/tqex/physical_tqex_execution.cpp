@@ -262,16 +262,8 @@ idx_t OrderedWindowLimit(const NativePlan &plan) {
     return limit + offset;
 }
 
-bool CanUseOrderedPersistentStringTopN(const NativePlan &plan) {
-    return plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN &&
-           !plan.ordered_late_materialized &&
-           plan.ordered_sort_keys.size() == 1 &&
-           plan.ordered_sort_keys[0].type.id() == LogicalTypeId::VARCHAR &&
-           plan.ordered_output_sources.size() == 1 &&
-           plan.types.size() == 1 &&
-           plan.types[0].id() == LogicalTypeId::VARCHAR &&
-           plan.ordered_limit > 0 && plan.ordered_offset >= 0 &&
-           OrderedWindowLimit(plan) <= 100;
+bool CanUseOrderedPersistentTopN(const NativePlan &plan) {
+    return plan.ordered_persistent_topn_eligible;
 }
 
 Value OrderedRowTopNStringValue(const NativeRowTopNOutputColumn &column,
@@ -1215,9 +1207,19 @@ public:
     }
 
     bool CanOmitVarcharRaw(
+        const NativePlan &plan,
         const NativeVarcharDictionaryRequest &request) const {
-        return varchar_dictionary_hit_mode &&
-               !request.requires_raw_varchar;
+        if (!varchar_dictionary_hit_mode || request.requires_raw_varchar) {
+            return false;
+        }
+        if (plan.ordered_persistent_topn_eligible &&
+            request.selected_decode_only &&
+            (!plan.aggregate_backend ||
+             !plan.aggregate_backend
+                  ->SupportsRowTopNDictionaryBinding())) {
+            return false;
+        }
+        return true;
     }
 
     bool CanUseResidentCacheForCurrentDictionaries(
@@ -1510,7 +1512,7 @@ public:
              index < varchar_dictionary_requests.size(); ++index) {
             auto &runtime = *varchar_dictionary_requests[index];
             const auto rowid_slot = resident_slots[runtime.request.rowid_source];
-            const auto code_only = CanOmitVarcharRaw(runtime.request);
+            const auto code_only = CanOmitVarcharRaw(plan, runtime.request);
             const auto string_slot =
                 code_only
                     ? -1
@@ -3820,7 +3822,7 @@ public:
                                                           TQEX_BATCH_SCALAR_STRING);
         }
         for (const auto &request : plan.varchar_dictionary_requests) {
-            if (state.CanOmitVarcharRaw(request)) {
+            if (state.CanOmitVarcharRaw(plan, request)) {
                 omit_raw_varchar[request.output_source] = true;
             }
         }
@@ -4031,15 +4033,28 @@ public:
         ApplyPreparedScalarPrograms(
             plan, state, resident_batch.Get(), resident_slots);
 
-        if (CanUseOrderedPersistentStringTopN(plan)) {
+        if (CanUseOrderedPersistentTopN(plan)) {
             if (!state.ordered_row_topn_program) {
-                const auto &key = plan.ordered_sort_keys[0];
-                vector<tqex_sort_batch_key_spec> persistent_keys {
-                    {resident_slots[key.source_index],
-                     SortScalarTypeForLogical(key.type),
-                     key.order_type != 0 ? 1 : 0,
-                     key.null_order != 0 ? 1 : 0}};
+                vector<tqex_sort_batch_key_spec> persistent_keys;
+                persistent_keys.reserve(plan.ordered_sort_keys.size());
+                for (const auto &key : plan.ordered_sort_keys) {
+                    if (key.source_index >= resident_slots.size() ||
+                        resident_slots[key.source_index] < 0) {
+                        throw InternalException(
+                            "persistent ordered Top-N sort key is unavailable");
+                    }
+                    persistent_keys.push_back(
+                        {resident_slots[key.source_index],
+                         SortScalarTypeForLogical(key.type),
+                         key.order_type != 0 ? 1 : 0,
+                         key.null_order != 0 ? 1 : 0});
+                }
                 const auto output_source = plan.ordered_output_sources[0];
+                if (output_source >= resident_slots.size() ||
+                    resident_slots[output_source] < 0) {
+                    throw InternalException(
+                        "persistent ordered Top-N payload is unavailable");
+                }
                 vector<tqex_row_topn_column_spec> persistent_payloads {
                     {resident_slots[output_source],
                      SortScalarTypeForLogical(plan.types[0])}};
@@ -4049,6 +4064,36 @@ public:
                         plan.ordered_limit, plan.ordered_offset,
                         NATIVE_ORDERED_STRING_MORSEL_ROWS,
                         256ULL * 1024ULL * 1024ULL);
+                unordered_set<idx_t> bound_dictionary_sources;
+                const auto bind_dictionary = [&](idx_t source) {
+                    if (!bound_dictionary_sources.insert(source).second ||
+                        source >= plan.scan->output_types.size() ||
+                        plan.scan->output_types[source].id() !=
+                            LogicalTypeId::VARCHAR) {
+                        return;
+                    }
+                    const auto *runtime =
+                        state.WarmVarcharDictionaryRequest(source);
+                    if (!runtime ||
+                        !runtime->request.selected_decode_only ||
+                        !state.CanOmitVarcharRaw(
+                            plan, runtime->request)) {
+                        return;
+                    }
+                    if (source >= resident_slots.size() ||
+                        resident_slots[source] < 0) {
+                        throw InternalException(
+                            "persistent ordered Top-N dictionary slot is unavailable");
+                    }
+                    plan.aggregate_backend->BindRowTopNDictionary(
+                        *state.ordered_row_topn_program,
+                        resident_slots[source],
+                        runtime->handle.Program());
+                };
+                for (const auto &key : plan.ordered_sort_keys) {
+                    bind_dictionary(key.source_index);
+                }
+                bind_dictionary(output_source);
             }
             plan.aggregate_backend->UpdateRowTopN(
                 *state.ordered_row_topn_program, resident_batch.Get());
@@ -4203,7 +4248,7 @@ public:
                 LogicalTypeId::VARCHAR, TQEX_BATCH_SCALAR_STRING);
             columns[request.rowid_source].Initialize(
                 LogicalTypeId::BIGINT, TQEX_BATCH_SCALAR_INT64);
-            if (state.CanOmitVarcharRaw(request)) {
+            if (state.CanOmitVarcharRaw(plan, request)) {
                 omit_raw_varchar[request.output_source] = true;
             }
         }
@@ -11130,7 +11175,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
             if (state.ordered_scan_exhausted) {
                 return SourceResultType::FINISHED;
             }
-            if (!CanUseOrderedPersistentStringTopN(*native_plan)) {
+            if (!CanUseOrderedPersistentTopN(*native_plan)) {
                 InitializeOrderedCandidateColumns(state, *native_plan);
             }
             if (!state.ordered_scan_prepared) {
@@ -11167,7 +11212,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             state.ordered_row_topn_count);
                     if (state.ordered_row_topn_outputs.size() != 1 ||
                         state.ordered_row_topn_count < 0 ||
-                        state.ordered_row_topn_count > 100) {
+                        state.ordered_row_topn_count >
+                            static_cast<int64_t>(
+                                TQEX_ROW_TOPN_MAX_WINDOW)) {
                         throw InternalException(
                             "persistent ordered VARCHAR Top-N finalize contract differs");
                     }
