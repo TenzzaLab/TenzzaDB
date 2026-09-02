@@ -101,6 +101,12 @@ struct NativeGroupedTopNPipelineShape {
     idx_t filter_source = DConstants::INVALID_INDEX;
 };
 
+struct NativeNumericPairCountWindowShape {
+    idx_t key_sources[2] {0, 0};
+    int32_t key_scalar_types[2] {0, 0};
+    idx_t count_aggregate_index = DConstants::INVALID_INDEX;
+};
+
 struct NativeFilterClauseSpec {
     int32_t kind = 0;
     int32_t column_index = -1;
@@ -312,6 +318,7 @@ struct NativePlan {
     int64_t grouped_offset = 0;
     bool grouped_dictionary_count_once_eligible = false;
     bool grouped_dictionary_distinct_once_eligible = false;
+    bool numeric_pair_count_window_capable = false;
     vector<idx_t> ordered_output_sources;
     vector<NativeOrderedSortKeySpec> ordered_sort_keys;
     bool ordered_persistent_topn_eligible = false;
@@ -394,6 +401,9 @@ struct NativePlanCandidate {
 NativePlanCandidate LowerTqexPlan(const LogicalOperator &plan);
 bool TryGetNativeGroupedTopNPipelineShape(
     const NativePlan &plan, NativeGroupedTopNPipelineShape &shape,
+    string &reason);
+bool TryGetNativeNumericPairCountWindowShape(
+    const NativePlan &plan, NativeNumericPairCountWindowShape &shape,
     string &reason);
 TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                                     const string &device,

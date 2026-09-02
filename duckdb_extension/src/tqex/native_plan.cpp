@@ -24385,6 +24385,90 @@ bool TryGetNativeGroupedTopNPipelineShape(
     return true;
 }
 
+bool TryGetNativeNumericPairCountWindowShape(
+    const NativePlan &plan, NativeNumericPairCountWindowShape &shape,
+    string &reason) {
+    shape = NativeNumericPairCountWindowShape {};
+    auto reject = [&](const char *detail) {
+        reason = detail;
+        return false;
+    };
+    if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
+        !plan.scan->bind_data || !plan.requires_group_key_encoding) {
+        return reject("SHAPE_NOT_GROUPED_SCAN");
+    }
+    if (plan.grouped_keys.size() != 2 ||
+        !plan.grouped_affine_outputs.empty() ||
+        !plan.grouped_literal_outputs.empty() ||
+        plan.grouped_aggregates.size() != 1 ||
+        plan.grouped_numeric_aggregate_output_indices != vector<idx_t>({0}) ||
+        plan.grouped_output_sources != vector<idx_t>({0, 1, 2}) ||
+        plan.types.size() != 3) {
+        return reject("SHAPE_ARITY");
+    }
+    if (!plan.expression_instructions.empty() ||
+        !plan.string_filters.empty() || !plan.string_transforms.empty() ||
+        plan.string_case || !plan.varchar_dictionary_requests.empty()) {
+        return reject("SHAPE_NOT_DIRECT_NUMERIC");
+    }
+    if (plan.grouped_order_sources.size() != 1 ||
+        plan.grouped_order_descending.size() != 1 ||
+        plan.grouped_order_nulls_first.size() != 1 ||
+        plan.grouped_limit < 0 ||
+        plan.grouped_limit > TQEX_NUMERIC_PAIR_COUNT_WINDOW_MAX_LIMIT ||
+        plan.grouped_offset < 0 ||
+        plan.grouped_offset > TQEX_NUMERIC_PAIR_COUNT_WINDOW_MAX_OFFSET ||
+        plan.grouped_unordered_limit || plan.grouped_ordered_full ||
+        plan.grouped_filtered_topn) {
+        return reject("ORDER_NOT_BOUNDED_COUNT");
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    if (!bind.table.IsDuckTable() ||
+        bind.table.GetStorage().GetTotalRows() == 0 ||
+        bind.table.GetStorage().GetTotalRows() >
+            TQEX_NUMERIC_PAIR_COUNT_WINDOW_MAX_ROWS) {
+        return reject("ROW_COUNT_OUT_OF_RANGE");
+    }
+    for (idx_t key = 0; key < 2; ++key) {
+        const auto &candidate = plan.grouped_keys[key];
+        if (candidate.runtime_source_index >= plan.scan->output_types.size() ||
+            candidate.runtime_source_index >= plan.scan->column_ids.size() ||
+            candidate.dictionary_kind !=
+                NativeGroupedKeySpec::DictionaryKind::NONE ||
+            candidate.logical_type !=
+                plan.scan->output_types[candidate.runtime_source_index] ||
+            plan.scan->column_ids[candidate.runtime_source_index]
+                .IsRowIdColumn() ||
+            plan.scan->column_ids[candidate.runtime_source_index]
+                .IsEmptyColumn()) {
+            return reject("GROUP_KEY_NOT_DIRECT_SCAN_COLUMN");
+        }
+        if (candidate.logical_type.InternalType() == PhysicalType::INT32) {
+            shape.key_scalar_types[key] =
+                TQEX_NUMERIC_PAIR_COUNT_WINDOW_SCALAR_INT32;
+        } else if (
+            candidate.logical_type.InternalType() == PhysicalType::INT64) {
+            shape.key_scalar_types[key] =
+                TQEX_NUMERIC_PAIR_COUNT_WINDOW_SCALAR_INT64;
+        } else {
+            return reject("GROUP_KEY_NOT_INT32_INT64");
+        }
+        shape.key_sources[key] = candidate.runtime_source_index;
+    }
+    const auto &aggregate = plan.grouped_aggregates[0];
+    if (aggregate.string_min ||
+        aggregate.backend_spec.kind !=
+            TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
+        aggregate.backend_spec.input_index != -1 ||
+        plan.grouped_order_sources[0] !=
+            GroupedPlanAggregateSourceOffset(plan)) {
+        return reject("AGGREGATE_NOT_COUNT_STAR");
+    }
+    shape.count_aggregate_index = 0;
+    reason = "ELIGIBLE";
+    return true;
+}
+
 NativeAggregateBackendRequirements BackendRequirementsForPlan(const NativePlan &plan) {
     NativeAggregateBackendRequirements requirements;
     requirements.string_dictionary =
@@ -24594,10 +24678,30 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
     string error;
     string selected_device;
     const auto backend_requirements = BackendRequirementsForPlan(plan);
+    NativeNumericPairCountWindowShape numeric_pair_shape;
+    string numeric_pair_reason;
+    const auto numeric_pair_candidate =
+        TryGetNativeNumericPairCountWindowShape(
+            plan, numeric_pair_shape, numeric_pair_reason);
+    plan.numeric_pair_count_window_capable = false;
     for (auto device_index : device_candidates) {
-        auto backend = NativeAggregateBackend::Open(device_index, backend_requirements, error);
+        auto device_requirements = backend_requirements;
+        device_requirements.numeric_pair_count_window =
+            numeric_pair_candidate && device_index >= 0;
+        auto backend = NativeAggregateBackend::Open(
+            device_index, device_requirements, error);
+        auto numeric_pair_capable =
+            static_cast<bool>(backend) &&
+            device_requirements.numeric_pair_count_window;
+        if (!backend && device_requirements.numeric_pair_count_window) {
+            device_requirements.numeric_pair_count_window = false;
+            backend = NativeAggregateBackend::Open(
+                device_index, device_requirements, error);
+            numeric_pair_capable = false;
+        }
         if (backend) {
             plan.aggregate_backend = std::move(backend);
+            plan.numeric_pair_count_window_capable = numeric_pair_capable;
             selected_device = device_index < 0 ? "cpu" : "cuda:" + std::to_string(device_index);
             break;
         }

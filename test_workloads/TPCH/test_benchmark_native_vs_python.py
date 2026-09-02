@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -549,6 +550,34 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertIn("legacy schema labels ignored", detail)
         self.assertIn("tie validation failed", detail)
         self.assertIn("INTEGER -> DATE", detail)
+
+    def test_q41_legacy_date_is_normalized_before_tie_membership(self):
+        captured = {}
+
+        def validate(qid, rows, oracle_connection):
+            captured["qid"] = qid
+            captured["rows"] = rows
+            return True, "valid bounded window"
+
+        with patch.object(
+            benchmark.clickbench_verifier,
+            "validate_nondeterministic_result",
+            side_effect=validate,
+        ):
+            ok, detail = benchmark._compare_with_oracle(
+                "clickbench",
+                41,
+                ["URLHASH", "EVENTDATE", "PAGEVIEWS"],
+                [(7, 20130715, 3)],
+                [("URLHash", None), ("EventDate", None), ("PageViews", None)],
+                [(8, date(2013, 7, 15), 3)],
+                oracle_connection=object(),
+                compare_schema_labels=False,
+            )
+
+        self.assertTrue(ok, detail)
+        self.assertEqual(captured["qid"], 41)
+        self.assertEqual(captured["rows"], [(7, date(2013, 7, 15), 3)])
 
     def test_default_oracle_comparison_keeps_public_schema_strict(self):
         ok, detail = benchmark._compare_with_oracle(

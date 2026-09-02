@@ -225,6 +225,13 @@ struct GroupedTopNPipelineQualification {
     string cache_suffix;
 };
 
+struct NumericPairCountWindowQualification {
+    bool eligible = false;
+    string reason = "DISABLED";
+    NativeNumericPairCountWindowShape shape;
+    tqex_numeric_pair_count_window_spec spec {};
+};
+
 struct CachedJoinedAggregateBatch {
     CachedJoinedAggregateBatch(tqex_batch_state *batch_p,
                                int32_t raw_column_count_p,
@@ -511,10 +518,10 @@ void AppendResidentDictionaryDomains(
     }
 }
 
-bool ExactIntegralColumnRange(
+bool ExactIntegralColumnDomain(
     ClientContext &context, const NativePlan &plan, idx_t source,
     int32_t expected_scalar_type, int64_t &minimum, int64_t &maximum,
-    string &reason) {
+    int32_t &nullable, string &reason) {
     if (!plan.scan || source >= plan.scan->output_types.size() ||
         source >= plan.scan->column_ids.size()) {
         reason = "STATS_SOURCE_OUT_OF_RANGE";
@@ -538,10 +545,11 @@ bool ExactIntegralColumnRange(
     auto stats = table.GetStatistics(
         context, NumericCast<column_t>(column_id.GetPrimaryIndex()));
     if (!stats || !NumericStats::HasMinMax(*stats) ||
-        stats->CanHaveNull() || !stats->CanHaveNoNull()) {
-        reason = "STATS_NOT_EXACT_NONNULL";
+        !stats->CanHaveNoNull()) {
+        reason = "STATS_NOT_EXACT_NUMERIC_DOMAIN";
         return false;
     }
+    nullable = stats->CanHaveNull() ? 1 : 0;
     const auto min_value = NumericStats::Min(*stats);
     const auto max_value = NumericStats::Max(*stats);
     try {
@@ -559,6 +567,23 @@ bool ExactIntegralColumnRange(
     }
     if (minimum > maximum) {
         reason = "STATS_RANGE_INVALID";
+        return false;
+    }
+    return true;
+}
+
+bool ExactIntegralColumnRange(
+    ClientContext &context, const NativePlan &plan, idx_t source,
+    int32_t expected_scalar_type, int64_t &minimum, int64_t &maximum,
+    string &reason) {
+    int32_t nullable = 0;
+    if (!ExactIntegralColumnDomain(
+            context, plan, source, expected_scalar_type, minimum, maximum,
+            nullable, reason)) {
+        return false;
+    }
+    if (nullable != 0) {
+        reason = "STATS_NOT_EXACT_NONNULL";
         return false;
     }
     return true;
@@ -819,6 +844,62 @@ GroupedTopNPipelineQualification QualifyGroupedTopNPipeline(
     return result;
 }
 
+NumericPairCountWindowQualification QualifyNumericPairCountWindow(
+    ClientContext &context, const NativePlan &plan) {
+    NumericPairCountWindowQualification result;
+    if (!plan.numeric_pair_count_window_capable ||
+        !plan.aggregate_backend ||
+        plan.aggregate_backend->DeviceIndex() < 0) {
+        result.reason = "CAPABILITY_OR_DEVICE_UNAVAILABLE";
+        return result;
+    }
+    if (!TryGetNativeNumericPairCountWindowShape(
+            plan, result.shape, result.reason)) {
+        return result;
+    }
+    if (!context.transaction.IsAutoCommit()) {
+        result.reason = "SNAPSHOT_NOT_AUTOCOMMIT";
+        return result;
+    }
+    if (plan.scan->function.name != "seq_scan") {
+        result.reason = "SCAN_NOT_BASE_SEQ_SCAN";
+        return result;
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    if (!bind.table.ParentCatalog().GetAttached().IsReadOnly() ||
+        !bind.table.IsDuckTable() || bind.table.deleted ||
+        !bind.table.Cast<DuckTableEntry>().GetStorage().IsRoot() ||
+        !bind.table.ParentCatalog().GetCatalogVersion(context).IsValid()) {
+        result.reason = "SNAPSHOT_NOT_IMMUTABLE_ROOT";
+        return result;
+    }
+    const auto row_count = bind.table.GetStorage().GetTotalRows();
+    if (row_count <= 0 ||
+        row_count > TQEX_NUMERIC_PAIR_COUNT_WINDOW_MAX_ROWS) {
+        result.reason = "ROW_COUNT_OUT_OF_RANGE";
+        return result;
+    }
+    for (idx_t key = 0; key < 2; ++key) {
+        result.spec.key_scalar_types[key] =
+            result.shape.key_scalar_types[key];
+        if (!ExactIntegralColumnDomain(
+                context, plan, result.shape.key_sources[key],
+                result.spec.key_scalar_types[key],
+                result.spec.key_min_values[key],
+                result.spec.key_max_values[key],
+                result.spec.key_nullable[key], result.reason)) {
+            return result;
+        }
+    }
+    result.spec.descending = plan.grouped_order_descending[0];
+    result.spec.nulls_first = plan.grouped_order_nulls_first[0];
+    result.spec.limit = plan.grouped_limit;
+    result.spec.offset = plan.grouped_offset;
+    result.eligible = true;
+    result.reason = "ELIGIBLE";
+    return result;
+}
+
 string UngroupedResidentCacheKey(
     ClientContext &context, const NativePlan &plan,
     const vector<unique_ptr<NativeVarcharDictionaryExecutionRequest>>
@@ -1067,6 +1148,8 @@ public:
         ValidateGroupedAffineOutputRanges(context, plan);
         grouped_topn_pipeline_qualification =
             QualifyGroupedTopNPipeline(context, plan);
+        numeric_pair_count_window_qualification =
+            QualifyNumericPairCountWindow(context, plan);
         if (plan.cuda_graph_policy == TqexFusionPolicy::REQUIRED &&
             !grouped_topn_pipeline_qualification.eligible) {
             throw InvalidInputException(
@@ -1246,6 +1329,9 @@ public:
                     .selected_decode_only &&
                 !warm_dictionary_distinct_request->request
                      .requires_raw_varchar;
+            grouped_numeric_pair_count_window_enabled =
+                resident_cache_hit &&
+                numeric_pair_count_window_qualification.eligible;
             grouped_unique_count_enabled = CanUseGroupedUniqueCount(plan);
             grouped_distinct_once_enabled = CanUseGroupedDistinctOnce(plan);
             grouped_string_case_dictionary_enabled =
@@ -1254,6 +1340,7 @@ public:
                 CanUseDirectGroupedDictionaryKeys(plan);
             if (!grouped_dictionary_count_once_enabled &&
                 !grouped_dictionary_distinct_once_enabled &&
+                !grouped_numeric_pair_count_window_enabled &&
                 !grouped_unique_count_enabled &&
                 !grouped_distinct_once_enabled) {
             vector<tqex_grouped_aggregate_spec> specs;
@@ -2478,6 +2565,10 @@ public:
     NativeDictionaryGroupedCountView grouped_dictionary_count_once_rows;
     NativeStringDictionarySelectedValues grouped_dictionary_count_once_keys;
     idx_t grouped_dictionary_count_once_output_end = 0;
+    bool grouped_numeric_pair_count_window_enabled = false;
+    bool grouped_numeric_pair_count_window_consumed = false;
+    NativeNumericPairCountWindowView grouped_numeric_pair_count_window_rows;
+    idx_t grouped_numeric_pair_count_window_output_end = 0;
     bool grouped_dictionary_distinct_once_enabled = false;
     shared_ptr<NativeGroupedDictionaryDistinctOnceResult>
         grouped_dictionary_distinct_once_result;
@@ -2516,6 +2607,8 @@ public:
     vector<int64_t> grouped_sort_indices;
     idx_t grouped_output_offset = 0;
     GroupedTopNPipelineQualification grouped_topn_pipeline_qualification;
+    NumericPairCountWindowQualification
+        numeric_pair_count_window_qualification;
     bool grouped_topn_pipeline_hit = false;
     vector<tqex_grouped_topn_pipeline_row> grouped_topn_pipeline_rows;
     vector<NativeHostColumnBuffer> grouped_order_candidate_columns;
@@ -6273,6 +6366,32 @@ Value GroupedDictionaryCountOnceOutputValue(
         row_index >= rows.counts.size()) {
         throw InternalException(
             "native dictionary count-once aggregate mapping is invalid");
+    }
+    return Value::BIGINT(rows.counts[row_index]);
+}
+
+Value GroupedNumericPairCountWindowOutputValue(
+    const NativePlan &plan, idx_t source, idx_t row_index,
+    const NativeNumericPairCountWindowView &rows) {
+    if (row_index >= rows.counts.size() ||
+        rows.key0.size() != rows.counts.size() ||
+        rows.key1.size() != rows.counts.size() ||
+        rows.key0_validity.size() != rows.counts.size() ||
+        rows.key1_validity.size() != rows.counts.size()) {
+        throw InternalException(
+            "native numeric pair count window output row is invalid");
+    }
+    if (source < 2) {
+        const auto valid = source == 0 ? rows.key0_validity[row_index]
+                                       : rows.key1_validity[row_index];
+        const auto value = source == 0 ? rows.key0[row_index]
+                                       : rows.key1[row_index];
+        const auto &type = GroupedKeyType(plan, source);
+        return valid ? GroupedKeyValue(type, value) : Value(type);
+    }
+    if (source != GroupedAggregateSourceOffset(plan)) {
+        throw InternalException(
+            "native numeric pair count window output mapping is invalid");
     }
     return Value::BIGINT(rows.counts[row_index]);
 }
@@ -12395,6 +12514,48 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         throw InternalException(
                             "native grouped resident replay shape is invalid");
                     }
+                    if (state.grouped_numeric_pair_count_window_enabled) {
+                        if (state.resident_cache_entry->batches.size() != 1) {
+                            throw InternalException(
+                                "native numeric pair count window requires one cached morsel");
+                        }
+                        auto &cached =
+                            state.resident_cache_entry->batches[0];
+                        if (cached.row_count <= 0 ||
+                            cached.row_count >
+                                TQEX_NUMERIC_PAIR_COUNT_WINDOW_MAX_ROWS) {
+                            throw InternalException(
+                                "native numeric pair count window cached row count is invalid");
+                        }
+                        native_plan->aggregate_backend->TruncateBatchColumns(
+                            cached.batch, cached.raw_column_count);
+                        native_plan->aggregate_backend->ResetBatchSelection(
+                            cached.batch);
+                        ApplyPreparedScalarPrograms(
+                            *native_plan, state, cached.batch,
+                            cached.resident_slots);
+                        auto spec = state
+                                        .numeric_pair_count_window_qualification
+                                        .spec;
+                        for (idx_t key = 0; key < 2; ++key) {
+                            const auto source = state
+                                                    .numeric_pair_count_window_qualification
+                                                    .shape.key_sources[key];
+                            if (source >= cached.resident_slots.size() ||
+                                cached.resident_slots[source] < 0) {
+                                throw InternalException(
+                                    "native numeric pair count window cached key slot is unavailable");
+                            }
+                            spec.key_slots[key] =
+                                cached.resident_slots[source];
+                        }
+                        state.grouped_numeric_pair_count_window_rows =
+                            native_plan->aggregate_backend
+                                ->ExportNumericPairCountWindow(
+                                    cached.batch, spec);
+                        state.grouped_numeric_pair_count_window_consumed =
+                            true;
+                    } else {
                     for (auto &cached : state.resident_cache_entry->batches) {
                         if (state.grouped_dictionary_count_once_consumed ||
                             state.grouped_dictionary_distinct_once_result ||
@@ -12609,6 +12770,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                                 native_plan->grouped_update_many_policy);
                         }
                     }
+                    }
                 } else {
                 auto &local_state = input.local_state.Cast<TqexExecutionLocalSourceState>();
                 auto &scan = *native_plan->scan;
@@ -12636,7 +12798,29 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 }
                 state.CompleteVarcharDictionaryBuilds(*native_plan);
 
-                if (state.grouped_dictionary_count_once_enabled) {
+                if (state.grouped_numeric_pair_count_window_enabled) {
+                    if (!state.grouped_numeric_pair_count_window_consumed) {
+                        throw InternalException(
+                            "native numeric pair count window result is unavailable");
+                    }
+                    const auto row_count =
+                        state.grouped_numeric_pair_count_window_rows
+                            .counts.size();
+                    if (state.grouped_numeric_pair_count_window_rows
+                                .key0.size() != row_count ||
+                        state.grouped_numeric_pair_count_window_rows
+                                .key1.size() != row_count ||
+                        state.grouped_numeric_pair_count_window_rows
+                                .key0_validity.size() != row_count ||
+                        state.grouped_numeric_pair_count_window_rows
+                                .key1_validity.size() != row_count) {
+                        throw InternalException(
+                            "native numeric pair count window export arity differs");
+                    }
+                    state.grouped_output_offset = 0;
+                    state.grouped_numeric_pair_count_window_output_end =
+                        row_count;
+                } else if (state.grouped_dictionary_count_once_enabled) {
                     if (!state.grouped_dictionary_count_once_consumed) {
                         auto &bind = native_plan->scan->bind_data
                                          ->Cast<TableScanBindData>();
@@ -13240,6 +13424,42 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 }
                 state.grouped_prepared = true;
                 state.CompleteResidentCacheBuild();
+            }
+            if (state.grouped_numeric_pair_count_window_enabled) {
+                if (state.grouped_output_offset >=
+                    state.grouped_numeric_pair_count_window_output_end) {
+                    state.grouped_finished = true;
+                    return SourceResultType::FINISHED;
+                }
+                const auto output_count = MinValue<idx_t>(
+                    STANDARD_VECTOR_SIZE,
+                    state.grouped_numeric_pair_count_window_output_end -
+                        state.grouped_output_offset);
+                chunk.SetCardinality(output_count);
+                for (idx_t row = 0; row < output_count; ++row) {
+                    const auto index = state.grouped_output_offset + row;
+                    for (idx_t output_index = 0;
+                         output_index <
+                             native_plan->grouped_output_sources.size();
+                         ++output_index) {
+                        chunk.SetValue(
+                            output_index, row,
+                            GroupedNumericPairCountWindowOutputValue(
+                                *native_plan,
+                                native_plan->grouped_output_sources
+                                    [output_index],
+                                index,
+                                state
+                                    .grouped_numeric_pair_count_window_rows));
+                    }
+                }
+                state.grouped_output_offset += output_count;
+                if (state.grouped_output_offset >=
+                    state.grouped_numeric_pair_count_window_output_end) {
+                    state.grouped_finished = true;
+                    return SourceResultType::FINISHED;
+                }
+                return SourceResultType::HAVE_MORE_OUTPUT;
             }
             if (state.grouped_dictionary_count_once_enabled) {
                 if (state.grouped_output_offset >=

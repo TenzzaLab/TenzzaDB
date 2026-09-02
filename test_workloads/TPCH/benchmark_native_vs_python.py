@@ -655,10 +655,27 @@ def _compare_with_oracle(
     if workload != "clickbench" or qid not in TIE_POLICIES:
         return False, f"rows differ: tqex={len(candidate_rows)} oracle={len(oracle_rows)}"
 
+    validation_rows = [tuple(row) for row in candidate_rows]
+    if not compare_schema_labels and qid == 41:
+        # Pinned origin/main materializes DATE as YYYYMMDD INTEGER, while the
+        # public DuckDB SQL path returns datetime.date. Normalize only this
+        # known legacy wire representation before the typed bounded-membership
+        # query; value comparison above remains unchanged.
+        normalized_rows = []
+        for row in validation_rows:
+            normalized = list(row)
+            encoded_date = normalized[1]
+            if isinstance(encoded_date, int) and 10_000_000 <= encoded_date <= 99_999_999:
+                normalized[1] = datetime.strptime(
+                    str(encoded_date), "%Y%m%d"
+                ).date()
+            normalized_rows.append(tuple(normalized))
+        validation_rows = normalized_rows
+
     try:
         matches, detail = clickbench_verifier.validate_nondeterministic_result(
             qid,
-            [tuple(row) for row in candidate_rows],
+            validation_rows,
             oracle_connection,
         )
     except Exception as exception:  # noqa: BLE001 - isolate one baseline query
