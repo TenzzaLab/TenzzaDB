@@ -1263,7 +1263,6 @@ torch.cuda.synchronize()
                 "tqex_group_key_c_api.cpp",
                 "tqex_grouped_aggregate_c_api.cpp",
                 "tqex_hash_join_c_api.cpp",
-                "tqex_sort_c_api.cpp",
                 "tqex_string_c_api.cpp",
                 "tqex_string_case_c_api.cpp",
                 "tqex_string_dictionary_c_api.cpp",

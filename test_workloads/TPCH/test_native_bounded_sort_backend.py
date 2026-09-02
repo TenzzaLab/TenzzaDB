@@ -35,12 +35,12 @@ NATIVE_LIBRARY = (
 )
 
 
-def test_native_sort_abi_v6_exports_bounded_batch_sort_when_built():
+def test_native_sort_abi_v7_exports_bounded_batch_sort_when_built():
     if not NATIVE_LIBRARY.is_file():
         pytest.skip("LibTorch native library has not been built")
     library = ctypes.CDLL(str(NATIVE_LIBRARY))
     library.tqex_sort_c_api_version.restype = ctypes.c_uint32
-    assert library.tqex_sort_c_api_version() == 6
+    assert library.tqex_sort_c_api_version() == 7
     assert hasattr(library, "tqex_sort_bounded_row_indices_batch")
 
 

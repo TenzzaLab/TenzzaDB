@@ -648,16 +648,22 @@ class DuckdbNativeOrderedFilteredSourceContractTests(unittest.TestCase):
             "tqex_row_topn_state_finalize", 1
         )[0]
 
-        self.assertIn("PersistentTopNStringKeyMode", source)
+        finalize = source.split("tqex_row_topn_state_finalize", 1)[1]
+
+        self.assertIn("PersistentTopNStorageMode", source)
         self.assertIn("AUTHORITATIVE_DICTIONARY", update)
         self.assertIn("dictionary_codes", source)
-        self.assertIn("SameDictionaryDomain", update)
-        self.assertIn("StableDictionaryWindow", update)
+        self.assertIn("SameDictionaryDomain", source)
+        self.assertIn("StableDictionaryWindow", source)
         self.assertIn("at::topk", source)
-        self.assertIn("GatherDictionaryTopNKey", update)
+        self.assertIn("GatherDictionaryTopNColumn", update)
+        self.assertIn("SortPersistentWindow", update)
+        self.assertIn("tqex_row_topn_state_bind_dictionary", source)
+        self.assertIn("payload_column_indices", source)
+        self.assertIn("tqex_string_dictionary_state_export_selected", finalize)
         self.assertIn("authoritative dictionary sidecar is malformed", source)
         self.assertIn("invalid_codes.any().item<bool>()", source)
-        self.assertIn("PersistentTopNStringKeyMode::RAW", update)
+        self.assertIn("PersistentTopNStorageMode::RAW_STRING", source)
         self.assertNotIn("SearchPhrase", source)
 
     def test_q6_resident_cache_ledger_counts_selection_bytes_exactly(self):

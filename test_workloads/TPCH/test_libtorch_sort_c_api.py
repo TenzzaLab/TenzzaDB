@@ -13,6 +13,11 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SORT_SOURCE = PROJECT_ROOT / "native" / "src" / "tqex_sort_c_api.cpp"
 FILTER_SOURCE = PROJECT_ROOT / "native" / "src" / "tqex_filter_c_api.cpp"
 BATCH_SOURCE = PROJECT_ROOT / "native" / "src" / "tqex_batch_c_api.cpp"
+STRING_SOURCE = PROJECT_ROOT / "native" / "src" / "tqex_string_c_api.cpp"
+STRING_DICTIONARY_SOURCE = (
+    PROJECT_ROOT / "native" / "src" / "tqex_string_dictionary_c_api.cpp"
+)
+STRING_TCR_SOURCE = PROJECT_ROOT / "native" / "src" / "tqex_string_tcr_internal.cpp"
 DEFAULT_LIBRARY = PROJECT_ROOT / "native" / "build" / "libtqex_libtorch.so"
 ERROR_CAPACITY = 256
 
@@ -78,9 +83,17 @@ class FilterClause(ctypes.Structure):
 
 
 def _build_temp_library() -> Path:
-    output = Path(tempfile.gettempdir()) / "libtqex_sort_c_api.so"
+    output = Path(tempfile.gettempdir()) / "libtqex_sort_c_api_v7.so"
+    sources = [
+        BATCH_SOURCE,
+        FILTER_SOURCE,
+        SORT_SOURCE,
+        STRING_SOURCE,
+        STRING_DICTIONARY_SOURCE,
+        STRING_TCR_SOURCE,
+    ]
     if output.is_file() and output.stat().st_mtime >= max(
-        SORT_SOURCE.stat().st_mtime, FILTER_SOURCE.stat().st_mtime, BATCH_SOURCE.stat().st_mtime
+        source.stat().st_mtime for source in sources
     ):
         return output
 
@@ -98,9 +111,7 @@ def _build_temp_library() -> Path:
         f"-D_GLIBCXX_USE_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}",
         "-o",
         str(output),
-        str(BATCH_SOURCE),
-        str(FILTER_SOURCE),
-        str(SORT_SOURCE),
+        *map(str, sources),
     ]
     for include_dir in include_dirs:
         cmd.extend(["-I", str(include_dir)])
@@ -133,7 +144,7 @@ class SortCApiTests(unittest.TestCase):
         try:
             library = ctypes.CDLL(str(path))
             library.tqex_sort_c_api_version.restype = ctypes.c_uint32
-            if library.tqex_sort_c_api_version() != 6:
+            if library.tqex_sort_c_api_version() != 7:
                 raise AttributeError("sort ABI version mismatch")
             getattr(library, "tqex_sort_row_indices_batch")
             getattr(library, "tqex_sort_bounded_row_indices_batch")
@@ -205,6 +216,28 @@ class SortCApiTests(unittest.TestCase):
         ]
         cls.library.tqex_batch_attach_dictionary_domain.restype = ctypes.c_int32
         cls.library.tqex_batch_destroy.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_string_dictionary_state_create_bounded.argtypes = [
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_string_dictionary_state_create_bounded.restype = ctypes.c_int32
+        cls.library.tqex_string_dictionary_state_update_batch.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_char_p, ctypes.c_size_t,
+        ]
+        cls.library.tqex_string_dictionary_state_update_batch.restype = ctypes.c_int32
+        cls.library.tqex_string_dictionary_state_finalize.argtypes = [
+            ctypes.c_void_p, ctypes.c_int64, ctypes.c_char_p, ctypes.c_size_t,
+        ]
+        cls.library.tqex_string_dictionary_state_finalize.restype = ctypes.c_int32
+        cls.library.tqex_string_dictionary_state_attach_batch.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_string_dictionary_state_attach_batch.restype = ctypes.c_int32
+        cls.library.tqex_string_dictionary_state_destroy.argtypes = [ctypes.c_void_p]
         cls.library.tqex_filter_state_create.argtypes = [
             ctypes.POINTER(FilterClause),
             ctypes.c_int64,
@@ -259,6 +292,11 @@ class SortCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_row_topn_state_create.restype = ctypes.c_int32
+        cls.library.tqex_row_topn_state_bind_dictionary.argtypes = [
+            ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p,
+            ctypes.c_char_p, ctypes.c_size_t,
+        ]
+        cls.library.tqex_row_topn_state_bind_dictionary.restype = ctypes.c_int32
         cls.library.tqex_row_topn_state_update.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t
         ]
@@ -416,6 +454,57 @@ class SortCApiTests(unittest.TestCase):
             len(error),
         )
         return status, error.value.decode("utf-8", errors="replace")
+
+    def build_string_dictionary(self, values, device_index=-1):
+        dictionary = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        byte_count = sum(
+            len(value.encode("utf-8") if isinstance(value, str) else bytes(value))
+            for value in values if value is not None
+        )
+        status = self.library.tqex_string_dictionary_state_create_bounded(
+            len(values), len(values), max(1, byte_count),
+            max(1 << 27, len(values) * 8192),
+            device_index, ctypes.byref(dictionary), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        batch = self.create_batch(len(values), device_index)
+        try:
+            row_ids = (ctypes.c_int64 * len(values))(*range(len(values)))
+            row_id_slot = self.add_column(batch, row_ids, 2)
+            string_slot = self.add_string_column(batch, values)
+            status = self.library.tqex_string_dictionary_state_update_batch(
+                dictionary, batch, row_id_slot, string_slot, error, len(error)
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            status = self.library.tqex_string_dictionary_state_finalize(
+                dictionary, len(values), error, len(error)
+            )
+            self.assertEqual(status, 0, error.value.decode())
+        except Exception:
+            self.library.tqex_string_dictionary_state_destroy(dictionary)
+            raise
+        finally:
+            self.library.tqex_batch_destroy(batch)
+        return dictionary
+
+    def attach_string_dictionary(
+        self, dictionary, batch, row_id_slot, string_slot
+    ):
+        attached_bytes = ctypes.c_int64(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_string_dictionary_state_attach_batch(
+            dictionary, batch, row_id_slot, string_slot, 1 << 30,
+            ctypes.byref(attached_bytes), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+
+    def bind_row_topn_dictionary(self, state, slot, dictionary):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_row_topn_state_bind_dictionary(
+            state, slot, dictionary, error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
 
     def create_filter_state(self, clauses, root_index=0, device_index=-1):
         state = ctypes.c_void_p()
@@ -886,10 +975,281 @@ class SortCApiTests(unittest.TestCase):
         finally:
             self.library.tqex_row_topn_state_destroy(state)
 
+    def exercise_bound_dictionary_q26_q27_topn(
+        self, device_index, q27, descending=False, nulls_first=False,
+        apply_selection=True,
+    ):
+        phrases = [
+            b"z", b"alpha", b"beta", None, b"alpha", b"",
+            b"gamma", b"a\x00b", b"beta", b"delta", None, b"alpha",
+        ]
+        event_times = [4, 1, 1, 0, 2, 3, 1, 1, 1, 0, 0, 1]
+        selected = (
+            [
+                index for index, phrase in enumerate(phrases)
+                if phrase is not None and phrase != b""
+            ]
+            if apply_selection else list(range(len(phrases)))
+        )
+        def string_order(indices):
+            valid = [index for index in indices if phrases[index] is not None]
+            nulls = [index for index in indices if phrases[index] is None]
+            valid.sort(
+                key=lambda index: phrases[index], reverse=descending
+            )
+            return (nulls + valid) if nulls_first else (valid + nulls)
+        if q27:
+            ordered = []
+            for event_time in sorted({event_times[index] for index in selected}):
+                ordered.extend(string_order([
+                    index for index in selected
+                    if event_times[index] == event_time
+                ]))
+        else:
+            ordered = string_order(selected)
+        expected = [phrases[index] for index in ordered[1:4]]
+
+        dictionary = self.build_string_dictionary(phrases, device_index)
+        keys = (
+            (ResidentSortKeySpec * 2)(
+                self.make_resident_key(0, 2),
+                self.make_resident_key(
+                    1, 5, descending=descending, nulls_first=nulls_first
+                ),
+            )
+            if q27
+            else (ResidentSortKeySpec * 1)(
+                self.make_resident_key(
+                    1, 5, descending=descending, nulls_first=nulls_first
+                )
+            )
+        )
+        payload = RowTopNColumnSpec(1, 5)
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_row_topn_state_create(
+            keys, len(keys), ctypes.byref(payload), 1,
+            3, 1, 6, 128 if q27 else 64, device_index,
+            ctypes.byref(state), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        filter_state = None
+        try:
+            self.bind_row_topn_dictionary(state, 1, dictionary)
+            threshold = ctypes.c_int64(0)
+            filter_state = self.create_filter_state(
+                [
+                    FilterClause(
+                        1, 0, 5, 2,
+                        ctypes.cast(ctypes.pointer(threshold), ctypes.c_void_p),
+                        None, 0, -1, -1,
+                    )
+                ],
+                device_index=device_index,
+            )
+            for start in (0, 6):
+                batch = self.create_batch(6, device_index)
+                try:
+                    times = (ctypes.c_int64 * 6)(
+                        *event_times[start : start + 6]
+                    )
+                    row_ids = (ctypes.c_int64 * 6)(*range(start, start + 6))
+                    flags = (ctypes.c_int64 * 6)(
+                        *[
+                            int(phrases[index] is not None and phrases[index] != b"")
+                            for index in range(start, start + 6)
+                        ]
+                    )
+                    self.assertEqual(self.add_column(batch, times, 2), 0)
+                    self.assertEqual(
+                        self.add_string_column(batch, phrases[start : start + 6]),
+                        1,
+                    )
+                    self.assertEqual(self.add_column(batch, row_ids, 2), 2)
+                    flag_slot = self.add_column(batch, flags, 2)
+                    self.attach_string_dictionary(
+                        dictionary, batch, 2, 1
+                    )
+                    if apply_selection:
+                        self.apply_filter(filter_state, batch, [flag_slot])
+                    status = self.library.tqex_row_topn_state_update(
+                        state, batch, error, len(error)
+                    )
+                    self.assertEqual(status, 0, error.value.decode())
+                finally:
+                    self.library.tqex_batch_destroy(batch)
+
+            sizing = RowTopNOutputColumn(
+                5, None, 0, None, 0, None, 0, None, 0, 0
+            )
+            row_count = ctypes.c_int64(-1)
+            status = self.library.tqex_row_topn_state_finalize(
+                state, ctypes.byref(sizing), 1, ctypes.byref(row_count),
+                error, len(error)
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            self.assertEqual(row_count.value, 3)
+            offsets = (ctypes.c_int64 * 4)()
+            packed = (ctypes.c_uint8 * sizing.required_string_bytes)()
+            validity = (ctypes.c_uint8 * 3)()
+            output = RowTopNOutputColumn(
+                5, None, 0, offsets, 4, packed, len(packed), validity, 3, 0
+            )
+            status = self.library.tqex_row_topn_state_finalize(
+                state, ctypes.byref(output), 1, ctypes.byref(row_count),
+                error, len(error)
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            data = bytes(packed)
+            actual = [
+                data[offsets[index] : offsets[index + 1]]
+                if validity[index] else None
+                for index in range(row_count.value)
+            ]
+            self.assertEqual(actual, expected)
+            return actual
+        finally:
+            if filter_state:
+                self.library.tqex_filter_state_destroy(filter_state)
+            self.library.tqex_row_topn_state_destroy(state)
+            self.library.tqex_string_dictionary_state_destroy(dictionary)
+
     def test_version_and_cpu_backend(self):
-        self.assertEqual(self.library.tqex_sort_c_api_version(), 6)
+        self.assertEqual(self.library.tqex_sort_c_api_version(), 7)
         available, error = self.backend_available(-1)
         self.assertTrue(available, error)
+
+    def test_persistent_dictionary_binding_rejects_null_handle(self):
+        key = ResidentSortKeySpec(0, 5, 0, 0)
+        payload = RowTopNColumnSpec(0, 5)
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_row_topn_state_create(
+            ctypes.byref(key), 1, ctypes.byref(payload), 1,
+            10, 0, 32, 1 << 20, -1, ctypes.byref(state), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        try:
+            status = self.library.tqex_row_topn_state_bind_dictionary(
+                state, 0, None, error, len(error)
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("dictionary", error.value.decode())
+        finally:
+            self.library.tqex_row_topn_state_destroy(state)
+
+    def test_cpu_bound_dictionary_q26_alias_is_code_only_and_decodes_selected(self):
+        self.exercise_bound_dictionary_q26_q27_topn(-1, q27=False)
+
+    def test_cpu_bound_dictionary_q27_mixed_keys_are_exact(self):
+        self.exercise_bound_dictionary_q26_q27_topn(-1, q27=True)
+
+    def test_cpu_bound_dictionary_null_descending_offset_is_exact(self):
+        self.exercise_bound_dictionary_q26_q27_topn(
+            -1, q27=False, descending=True, nulls_first=True,
+            apply_selection=False,
+        )
+
+    def test_bound_dictionary_lineage_mismatch_and_late_bind_fail_closed(self):
+        values = [b"a", b"b", b"c"]
+        dictionary = self.build_string_dictionary(values)
+        other_dictionary = self.build_string_dictionary(values)
+        key = ResidentSortKeySpec(0, 5, 0, 0)
+        payload = RowTopNColumnSpec(0, 5)
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_row_topn_state_create(
+            ctypes.byref(key), 1, ctypes.byref(payload), 1,
+            2, 0, 3, 1 << 20, -1, ctypes.byref(state), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        try:
+            self.bind_row_topn_dictionary(state, 0, dictionary)
+            batch = self.create_batch(3)
+            try:
+                string_slot = self.add_string_column(batch, values)
+                row_ids = (ctypes.c_int64 * 3)(0, 1, 2)
+                row_id_slot = self.add_column(batch, row_ids, 2)
+                self.attach_string_dictionary(
+                    other_dictionary, batch, row_id_slot, string_slot
+                )
+                status = self.library.tqex_row_topn_state_update(
+                    state, batch, error, len(error)
+                )
+                self.assertNotEqual(status, 0)
+                self.assertIn("domain", error.value.decode())
+            finally:
+                self.library.tqex_batch_destroy(batch)
+
+            status = self.library.tqex_row_topn_state_bind_dictionary(
+                state, 0, dictionary, error, len(error)
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("before the first update", error.value.decode())
+        finally:
+            self.library.tqex_row_topn_state_destroy(state)
+            self.library.tqex_string_dictionary_state_destroy(other_dictionary)
+            self.library.tqex_string_dictionary_state_destroy(dictionary)
+
+    def test_bound_dictionary_decodes_full_10000_row_window_in_chunks(self):
+        row_count = 10000
+        values = [b"d", b"a", b"c", b"b"] * (row_count // 4)
+        dictionary = self.build_string_dictionary(values)
+        key = ResidentSortKeySpec(0, 5, 0, 0)
+        payload = RowTopNColumnSpec(0, 5)
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_row_topn_state_create(
+            ctypes.byref(key), 1, ctypes.byref(payload), 1,
+            row_count, 0, row_count, 1 << 20, -1,
+            ctypes.byref(state), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        try:
+            self.bind_row_topn_dictionary(state, 0, dictionary)
+            batch = self.create_batch(row_count)
+            try:
+                string_slot = self.add_string_column(batch, values)
+                row_ids = (ctypes.c_int64 * row_count)(*range(row_count))
+                row_id_slot = self.add_column(batch, row_ids, 2)
+                self.attach_string_dictionary(
+                    dictionary, batch, row_id_slot, string_slot
+                )
+                status = self.library.tqex_row_topn_state_update(
+                    state, batch, error, len(error)
+                )
+                self.assertEqual(status, 0, error.value.decode())
+            finally:
+                self.library.tqex_batch_destroy(batch)
+            sizing = RowTopNOutputColumn(
+                5, None, 0, None, 0, None, 0, None, 0, 0
+            )
+            result_count = ctypes.c_int64(-1)
+            status = self.library.tqex_row_topn_state_finalize(
+                state, ctypes.byref(sizing), 1,
+                ctypes.byref(result_count), error, len(error)
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            self.assertEqual(result_count.value, row_count)
+            self.assertEqual(sizing.required_string_bytes, row_count)
+            offsets = (ctypes.c_int64 * (row_count + 1))()
+            packed = (ctypes.c_uint8 * row_count)()
+            validity = (ctypes.c_uint8 * row_count)()
+            output = RowTopNOutputColumn(
+                5, None, 0, offsets, row_count + 1, packed, row_count,
+                validity, row_count, 0
+            )
+            status = self.library.tqex_row_topn_state_finalize(
+                state, ctypes.byref(output), 1,
+                ctypes.byref(result_count), error, len(error)
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            self.assertEqual(bytes(packed[:2500]), b"a" * 2500)
+            self.assertEqual(offsets[row_count], row_count)
+            self.assertEqual(sum(validity), row_count)
+        finally:
+            self.library.tqex_row_topn_state_destroy(state)
+            self.library.tqex_string_dictionary_state_destroy(dictionary)
 
     def test_cpu_bounded_numeric_topn_matches_full_sort_null_policy(self):
         values = [5, 1, 5, 0, 3, 5, 2, 4, 1]
@@ -1159,6 +1519,24 @@ class SortCApiTests(unittest.TestCase):
             self.exercise_persistent_dictionary_raw_hint_fallback(-1),
         )
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_cuda_bound_dictionary_q26_matches_cpu(self):
+        available, error = self.backend_available(0)
+        self.assertTrue(available, error)
+        self.assertEqual(
+            self.exercise_bound_dictionary_q26_q27_topn(0, q27=False),
+            self.exercise_bound_dictionary_q26_q27_topn(-1, q27=False),
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_cuda_bound_dictionary_q27_matches_cpu(self):
+        available, error = self.backend_available(0)
+        self.assertTrue(available, error)
+        self.assertEqual(
+            self.exercise_bound_dictionary_q26_q27_topn(0, q27=True),
+            self.exercise_bound_dictionary_q26_q27_topn(-1, q27=True),
+        )
+
     def test_persistent_row_topn_rejects_malformed_and_budget_without_publish(self):
         key = ResidentSortKeySpec(0, 2, 0, 0)
         payload = RowTopNColumnSpec(1, 5)
@@ -1166,7 +1544,7 @@ class SortCApiTests(unittest.TestCase):
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         status = self.library.tqex_row_topn_state_create(
             ctypes.byref(key), 1, ctypes.byref(payload), 1,
-            2048, 1, 10, 64, -1, ctypes.byref(state), error, len(error)
+            10000, 1, 10, 64, -1, ctypes.byref(state), error, len(error)
         )
         self.assertNotEqual(status, 0)
         self.assertIn("limit+offset", error.value.decode())

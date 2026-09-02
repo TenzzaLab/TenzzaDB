@@ -13,12 +13,13 @@
 extern "C" {
 #endif
 
-#define TQEX_SORT_C_API_VERSION 6u
+#define TQEX_SORT_C_API_VERSION 7u
 #define TQEX_SORT_C_API_ERROR_CAPACITY 256u
-#define TQEX_ROW_TOPN_MAX_WINDOW 2048u
+#define TQEX_ROW_TOPN_MAX_WINDOW 10000u
 #define TQEX_BOUNDED_TOPN_MAX_WINDOW 10000u
 
 typedef struct tqex_batch_state tqex_batch_state;
+typedef struct tqex_string_dictionary_state tqex_string_dictionary_state;
 
 typedef enum tqex_sort_scalar_type {
     TQEX_SORT_SCALAR_INT32 = 1,
@@ -117,6 +118,19 @@ TQEX_SORT_C_API int32_t tqex_row_topn_state_create(
     int64_t limit, int64_t offset, int64_t max_input_rows,
     int64_t max_live_payload_bytes, int32_t device_index,
     tqex_row_topn_state **state, char *error, size_t error_capacity);
+
+// Binds one finalized authoritative exact-binary-lex dictionary to every
+// VARCHAR key/payload that references slot. Binding is optional: without it,
+// a VARCHAR payload retains the exact raw fallback needed for final export.
+// A bound VARCHAR is code-only in the persistent candidate state and decodes
+// only the selected final window. The dictionary is non-owning and the caller
+// must keep it alive until after tqex_row_topn_state_destroy. Binding is only
+// valid before the first update and a later domain/device mismatch fails
+// closed.
+TQEX_SORT_C_API int32_t tqex_row_topn_state_bind_dictionary(
+    tqex_row_topn_state *state, int32_t slot,
+    const tqex_string_dictionary_state *dictionary, char *error,
+    size_t error_capacity);
 
 TQEX_SORT_C_API int32_t tqex_row_topn_state_update(
     tqex_row_topn_state *state, const tqex_batch_state *batch,
