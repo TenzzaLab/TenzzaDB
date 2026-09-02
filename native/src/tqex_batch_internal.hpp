@@ -28,6 +28,10 @@ struct TqexBatchColumn {
     at::Tensor bytes;
     at::Tensor dictionary_codes;
     TqexDictionaryDomain dictionary_domain;
+    // False only for dictionary code-only VARCHAR sidecars. An empty raw TCR
+    // is otherwise a valid complete column (for example, all empty strings),
+    // so payload availability cannot be inferred from byte_count alone.
+    bool string_raw_payload_complete = true;
 };
 
 void TqexAttachDictionaryDomain(TqexBatchColumn &column,

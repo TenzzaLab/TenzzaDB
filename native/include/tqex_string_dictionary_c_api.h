@@ -20,6 +20,7 @@ extern "C" {
 #define TQEX_STRING_DICTIONARY_C_API_VERSION 1u
 #define TQEX_STRING_DICTIONARY_C_API_ERROR_CAPACITY 256u
 #define TQEX_STRING_DICTIONARY_SELECTED_EXPORT_MAX_ROWS 4096u
+#define TQEX_STRING_DICTIONARY_PREDICATE_LUT_MAX_ENTRIES 64u
 
 typedef enum tqex_string_dictionary_phase {
     TQEX_STRING_DICTIONARY_BUILDING = 1,
@@ -166,6 +167,25 @@ tqex_string_dictionary_state_current_live_payload_bytes(
     const tqex_string_dictionary_state *state);
 TQEX_STRING_DICTIONARY_C_API int64_t
 tqex_string_dictionary_state_peak_live_payload_bytes(
+    const tqex_string_dictionary_state *state);
+
+// Dictionary-owned predicate LUT metrics. Payload includes the bounded binary
+// predicate keys and resident BOOL category tensors. Counts return -1 for a
+// null/poisoned state and remain zero before FINALIZED predicate evaluation.
+TQEX_STRING_DICTIONARY_C_API int64_t
+tqex_string_dictionary_state_predicate_lut_entry_count(
+    const tqex_string_dictionary_state *state);
+TQEX_STRING_DICTIONARY_C_API int64_t
+tqex_string_dictionary_state_predicate_lut_payload_bytes(
+    const tqex_string_dictionary_state *state);
+TQEX_STRING_DICTIONARY_C_API int64_t
+tqex_string_dictionary_state_predicate_lut_build_count(
+    const tqex_string_dictionary_state *state);
+TQEX_STRING_DICTIONARY_C_API int64_t
+tqex_string_dictionary_state_predicate_lut_hit_count(
+    const tqex_string_dictionary_state *state);
+TQEX_STRING_DICTIONARY_C_API int64_t
+tqex_string_dictionary_state_predicate_lut_rejection_count(
     const tqex_string_dictionary_state *state);
 
 TQEX_STRING_DICTIONARY_C_API void

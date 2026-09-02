@@ -1,8 +1,11 @@
 import ctypes
+import concurrent.futures
 import os
+import statistics
 import subprocess
 import sys
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -31,6 +34,10 @@ class DictionaryState(ctypes.Structure):
     pass
 
 
+class StringState(ctypes.Structure):
+    pass
+
+
 class SelectedExport(ctypes.Structure):
     pass
 
@@ -40,6 +47,25 @@ class DictionaryDomain(ctypes.Structure):
         ("id", ctypes.c_uint64),
         ("cardinality", ctypes.c_int64),
         ("semantics", ctypes.c_int32),
+    ]
+
+
+class StringLiteral(ctypes.Structure):
+    _fields_ = [
+        ("bytes", ctypes.POINTER(ctypes.c_uint8)),
+        ("byte_length", ctypes.c_int64),
+    ]
+
+
+class StringPredicate(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_int32),
+        ("like_kind", ctypes.c_int32),
+        ("dictionary_code_valid", ctypes.c_int32),
+        ("negate", ctypes.c_int32),
+        ("dictionary_code", ctypes.c_int32),
+        ("reserved2", ctypes.c_int32),
+        ("literal", StringLiteral),
     ]
 
 
@@ -166,6 +192,36 @@ class StringDictionaryCApiTests(unittest.TestCase):
         cls.library.tqex_string_dictionary_state_destroy.argtypes = [
             ctypes.POINTER(DictionaryState)
         ]
+        cls.library.tqex_string_state_create.argtypes = [
+            ctypes.POINTER(StringPredicate),
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.POINTER(StringState)),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_string_state_create.restype = ctypes.c_int32
+        cls.library.tqex_string_state_evaluate_batch.argtypes = [
+            ctypes.POINTER(StringState),
+            ctypes.POINTER(BatchState),
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_string_state_evaluate_batch.restype = ctypes.c_int32
+        cls.library.tqex_string_state_evaluate_dictionary_batch.argtypes = [
+            ctypes.POINTER(StringState),
+            ctypes.POINTER(DictionaryState),
+            ctypes.POINTER(BatchState),
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_string_state_evaluate_dictionary_batch.restype = ctypes.c_int32
+        cls.library.tqex_string_state_destroy.argtypes = [
+            ctypes.POINTER(StringState)
+        ]
 
         for name in (
             "phase",
@@ -183,6 +239,19 @@ class StringDictionaryCApiTests(unittest.TestCase):
                 if name in ("phase", "device_index")
                 else ctypes.c_int64
             )
+
+        for name in (
+            "predicate_lut_entry_count",
+            "predicate_lut_payload_bytes",
+            "predicate_lut_build_count",
+            "predicate_lut_hit_count",
+            "predicate_lut_rejection_count",
+        ):
+            function = getattr(
+                cls.library, f"tqex_string_dictionary_state_{name}"
+            )
+            function.argtypes = [ctypes.POINTER(DictionaryState)]
+            function.restype = ctypes.c_int64
 
         cls.library.tqex_batch_create.argtypes = [
             ctypes.c_int64,
@@ -226,6 +295,25 @@ class StringDictionaryCApiTests(unittest.TestCase):
             ctypes.POINTER(BatchState)
         ]
         cls.library.tqex_batch_column_count.restype = ctypes.c_int32
+        cls.library.tqex_batch_row_count.argtypes = [
+            ctypes.POINTER(BatchState)
+        ]
+        cls.library.tqex_batch_row_count.restype = ctypes.c_int64
+        cls.library.tqex_batch_export_selection.argtypes = [
+            ctypes.POINTER(BatchState),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_export_selection.restype = ctypes.c_int32
+        cls.library.tqex_batch_reset_selection.argtypes = [
+            ctypes.POINTER(BatchState),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_reset_selection.restype = ctypes.c_int32
         cls.library.tqex_batch_destroy.argtypes = [ctypes.POINTER(BatchState)]
 
     def _create_state(
@@ -400,6 +488,100 @@ class StringDictionaryCApiTests(unittest.TestCase):
         if expect_success:
             self.assertEqual(status, 0, error.value.decode())
         return status, error.value.decode()
+
+    def _attach(self, state, batch, row_slot, string_slot):
+        attached = ctypes.c_int64(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        required = self._estimate(
+            state,
+            3,
+            rows=self.library.tqex_string_dictionary_state_row_count(state),
+        )
+        status = self.library.tqex_string_dictionary_state_attach_batch(
+            state,
+            batch,
+            row_slot,
+            string_slot,
+            required,
+            ctypes.byref(attached),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        return attached.value
+
+    def _make_string_state(
+        self,
+        kind,
+        like_kind,
+        literal,
+        *,
+        negate=0,
+        dictionary_code_valid=0,
+        dictionary_code=0,
+        device=-1,
+    ):
+        literal_buffer = _u8(literal) if literal else None
+        predicate = StringPredicate(
+            kind=kind,
+            like_kind=like_kind,
+            dictionary_code_valid=dictionary_code_valid,
+            negate=negate,
+            dictionary_code=dictionary_code,
+            reserved2=0,
+            literal=StringLiteral(
+                ctypes.cast(literal_buffer, ctypes.POINTER(ctypes.c_uint8))
+                if literal_buffer is not None
+                else None,
+                len(literal),
+            ),
+        )
+        state = ctypes.POINTER(StringState)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_string_state_create(
+            ctypes.byref(predicate),
+            device,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        return state, literal_buffer
+
+    def _evaluate_dictionary_predicate(
+        self, string_state, dictionary, batch, string_slot, max_cache_bytes
+    ):
+        used_lut = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_string_state_evaluate_dictionary_batch(
+            string_state,
+            dictionary,
+            batch,
+            string_slot,
+            max_cache_bytes,
+            ctypes.byref(used_lut),
+            error,
+            len(error),
+        )
+        return status, used_lut.value, error.value.decode()
+
+    def _selection(self, batch):
+        row_count = self.library.tqex_batch_row_count(batch)
+        rows = (ctypes.c_int64 * max(1, row_count))()
+        count = ctypes.c_int64(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_export_selection(
+            batch, rows, len(rows), ctypes.byref(count), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        return list(rows[: count.value])
+
+    def _reset_selection(self, batch):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_reset_selection(
+            batch, error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
 
     def _estimate(self, state, operation, rows=0, string_bytes=0):
         required = ctypes.c_int64(-1)
@@ -602,6 +784,485 @@ class StringDictionaryCApiTests(unittest.TestCase):
             for batch in batches:
                 self.library.tqex_batch_destroy(batch)
             self.library.tqex_string_dictionary_state_destroy(state)
+
+    def test_predicate_lut_evaluates_each_category_once_for_all_shapes_cpu(self):
+        values = [
+            b"",
+            b"alpha",
+            b"alphabet",
+            b"betalpha",
+            b"omega-alpha",
+            b"alpha-mid-omega",
+            b"alpha\x00omega",
+            "雪-alpha-omega-人".encode("utf-8"),
+            b"alpha",
+            b"ignored-null",
+        ]
+        validity = [1] * 9 + [0]
+        row_ids = list(range(len(values)))
+        _, dictionary, _ = self._create_state(
+            max_rows=len(values), max_unique=len(values), max_live=1 << 30
+        )
+        build, row_slot, string_slot = self._create_batch(
+            row_ids, values, validity
+        )
+        try:
+            self._update(dictionary, build, row_slot, string_slot)
+            self._finalize(dictionary, expected_rows=len(values))
+            self._attach(dictionary, build, row_slot, string_slot)
+            cases = [
+                (1, 0, b"alpha", 0, [1, 8]),
+                (2, 0, b"alpha", 0, [0, 2, 3, 4, 5, 6, 7]),
+                (3, 1, b"alpha", 0, [1, 8]),
+                (3, 2, b"alpha", 0, [1, 2, 5, 6, 8]),
+                (3, 3, b"alpha", 0, [1, 3, 4, 8]),
+                (3, 4, b"pha", 0, [1, 2, 3, 4, 5, 6, 7, 8]),
+                (3, 5, b"%alpha%omega%", 0, [5, 6, 7]),
+                (3, 4, b"pha", 1, [0]),
+            ]
+            for expected_builds, (kind, like_kind, literal, negate, expected) in enumerate(
+                cases, start=1
+            ):
+                with self.subTest(
+                    kind=kind, like_kind=like_kind, literal=literal, negate=negate
+                ):
+                    state, literal_buffer = self._make_string_state(
+                        kind, like_kind, literal, negate=negate
+                    )
+                    try:
+                        self._reset_selection(build)
+                        status, used_lut, detail = self._evaluate_dictionary_predicate(
+                            state,
+                            dictionary,
+                            build,
+                            string_slot,
+                            1 << 20,
+                        )
+                        self.assertEqual(status, 0, detail)
+                        self.assertEqual(used_lut, 1)
+                        self.assertEqual(self._selection(build), expected)
+                    finally:
+                        self.library.tqex_string_state_destroy(state)
+                        _ = literal_buffer
+
+                    # A separately compiled predicate state with the same key
+                    # must reuse the dictionary-owned LUT.
+                    hit_state, hit_buffer = self._make_string_state(
+                        kind, like_kind, literal, negate=negate
+                    )
+                    try:
+                        self._reset_selection(build)
+                        status, used_lut, detail = self._evaluate_dictionary_predicate(
+                            hit_state,
+                            dictionary,
+                            build,
+                            string_slot,
+                            1 << 20,
+                        )
+                        self.assertEqual(status, 0, detail)
+                        self.assertEqual(used_lut, 1)
+                        self.assertEqual(self._selection(build), expected)
+                    finally:
+                        self.library.tqex_string_state_destroy(hit_state)
+                        _ = hit_buffer
+
+                    self.assertEqual(
+                        self.library.tqex_string_dictionary_state_predicate_lut_build_count(
+                            dictionary
+                        ),
+                        expected_builds,
+                    )
+            self.assertEqual(
+                self.library.tqex_string_dictionary_state_predicate_lut_entry_count(
+                    dictionary
+                ),
+                len(cases),
+            )
+            self.assertEqual(
+                self.library.tqex_string_dictionary_state_predicate_lut_hit_count(
+                    dictionary
+                ),
+                len(cases),
+            )
+            self.assertGreater(
+                self.library.tqex_string_dictionary_state_predicate_lut_payload_bytes(
+                    dictionary
+                ),
+                0,
+            )
+        finally:
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_string_dictionary_state_destroy(dictionary)
+
+    def test_predicate_lut_budget_rejection_raw_fallback_and_code_only_failure_cpu(self):
+        values = [b"alpha", b"beta", b"alphabet", b"ignored-null"]
+        validity = [1, 1, 1, 0]
+        row_ids = list(range(len(values)))
+        _, dictionary, _ = self._create_state(
+            max_rows=len(values), max_unique=len(values), max_live=1 << 30
+        )
+        build, row_slot, string_slot = self._create_batch(
+            row_ids, values, validity
+        )
+        raw_query = code_only = None
+        state = wrong_code_state = None
+        try:
+            self._update(dictionary, build, row_slot, string_slot)
+            self._finalize(dictionary, expected_rows=len(values))
+            before = self.library.tqex_string_dictionary_state_current_live_payload_bytes(
+                dictionary
+            )
+            state, literal_buffer = self._make_string_state(3, 2, b"alpha")
+
+            raw_query, raw_row_slot, raw_slot = self._create_batch(
+                row_ids, values, validity
+            )
+            status, used_lut, detail = self._evaluate_dictionary_predicate(
+                state, dictionary, raw_query, raw_slot, 0
+            )
+            self.assertEqual(status, 0, detail)
+            self.assertEqual(used_lut, 0)
+            self.assertEqual(self._selection(raw_query), [0, 2])
+            self.assertEqual(
+                self.library.tqex_string_dictionary_state_predicate_lut_entry_count(
+                    dictionary
+                ),
+                0,
+            )
+            self.assertEqual(
+                self.library.tqex_string_dictionary_state_current_live_payload_bytes(
+                    dictionary
+                ),
+                before,
+            )
+
+            # Even an attached legacy exact-code hint must be ignored when
+            # admission falls back: its integer is not domain-bound in the
+            # predicate ABI and therefore cannot replace raw exact bytes.
+            self._attach(
+                dictionary, raw_query, raw_row_slot, raw_slot
+            )
+            self._reset_selection(raw_query)
+            wrong_code_state, wrong_code_buffer = self._make_string_state(
+                1,
+                0,
+                b"alpha",
+                dictionary_code_valid=1,
+                dictionary_code=1,
+            )
+            status, used_lut, detail = self._evaluate_dictionary_predicate(
+                wrong_code_state, dictionary, raw_query, raw_slot, 0
+            )
+            self.assertEqual(status, 0, detail)
+            self.assertEqual(used_lut, 0)
+            self.assertEqual(self._selection(raw_query), [0])
+            _ = wrong_code_buffer
+
+            code_only, code_row_slot = self._create_rowid_batch(row_ids)
+            self._attach(dictionary, code_only, code_row_slot, -1)
+            status, used_lut, detail = self._evaluate_dictionary_predicate(
+                state, dictionary, code_only, 1, 0
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(used_lut, 0)
+            self.assertIn("raw VARCHAR payload is unavailable", detail)
+            self.assertEqual(
+                self.library.tqex_string_dictionary_state_predicate_lut_entry_count(
+                    dictionary
+                ),
+                0,
+            )
+            _ = literal_buffer
+        finally:
+            if wrong_code_state:
+                self.library.tqex_string_state_destroy(wrong_code_state)
+            if state:
+                self.library.tqex_string_state_destroy(state)
+            for batch in (raw_query, code_only, build):
+                if batch:
+                    self.library.tqex_batch_destroy(batch)
+            self.library.tqex_string_dictionary_state_destroy(dictionary)
+
+    def test_predicate_lut_cache_has_fixed_entry_bound_and_atomic_rejection_cpu(self):
+        values = [b"value-0", b"value-1", b"value-2", b"value-3"]
+        row_ids = list(range(len(values)))
+        _, dictionary, _ = self._create_state(
+            max_rows=len(values), max_unique=len(values), max_live=1 << 30
+        )
+        batch, row_slot, string_slot = self._create_batch(row_ids, values)
+        try:
+            self._update(dictionary, batch, row_slot, string_slot)
+            self._finalize(dictionary, expected_rows=len(values))
+            self._attach(dictionary, batch, row_slot, string_slot)
+            for index in range(65):
+                state, literal_buffer = self._make_string_state(
+                    1, 0, f"value-{index}".encode()
+                )
+                try:
+                    self._reset_selection(batch)
+                    before_entries = self.library.tqex_string_dictionary_state_predicate_lut_entry_count(
+                        dictionary
+                    )
+                    before_bytes = self.library.tqex_string_dictionary_state_predicate_lut_payload_bytes(
+                        dictionary
+                    )
+                    status, used_lut, detail = self._evaluate_dictionary_predicate(
+                        state,
+                        dictionary,
+                        batch,
+                        string_slot,
+                        1 << 20,
+                    )
+                    self.assertEqual(status, 0, detail)
+                    self.assertEqual(used_lut, 1 if index < 64 else 0)
+                    if index == 64:
+                        self.assertEqual(
+                            self.library.tqex_string_dictionary_state_predicate_lut_entry_count(
+                                dictionary
+                            ),
+                            before_entries,
+                        )
+                        self.assertEqual(
+                            self.library.tqex_string_dictionary_state_predicate_lut_payload_bytes(
+                                dictionary
+                            ),
+                            before_bytes,
+                        )
+                finally:
+                    self.library.tqex_string_state_destroy(state)
+                    _ = literal_buffer
+            self.assertEqual(
+                self.library.tqex_string_dictionary_state_predicate_lut_entry_count(
+                    dictionary
+                ),
+                64,
+            )
+            self.assertEqual(
+                self.library.tqex_string_dictionary_state_predicate_lut_build_count(
+                    dictionary
+                ),
+                64,
+            )
+            self.assertEqual(
+                self.library.tqex_string_dictionary_state_predicate_lut_rejection_count(
+                    dictionary
+                ),
+                1,
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_string_dictionary_state_destroy(dictionary)
+
+    def test_predicate_lut_single_publication_under_concurrency_cpu(self):
+        values = [b"alpha", b"beta", b"alphabet", b"omega"]
+        row_ids = list(range(len(values)))
+        _, dictionary, _ = self._create_state(
+            max_rows=len(values), max_unique=len(values), max_live=1 << 30
+        )
+        build, row_slot, string_slot = self._create_batch(row_ids, values)
+        state = None
+        queries = []
+        try:
+            self._update(dictionary, build, row_slot, string_slot)
+            self._finalize(dictionary, expected_rows=len(values))
+            state, literal_buffer = self._make_string_state(3, 2, b"alpha")
+            for _ in range(8):
+                query, query_row_slot, query_string_slot = self._create_batch(
+                    row_ids, values
+                )
+                self._attach(
+                    dictionary, query, query_row_slot, query_string_slot
+                )
+                queries.append((query, query_string_slot))
+
+            def evaluate(item):
+                query, query_string_slot = item
+                status, used_lut, detail = self._evaluate_dictionary_predicate(
+                    state,
+                    dictionary,
+                    query,
+                    query_string_slot,
+                    1 << 20,
+                )
+                return status, used_lut, detail, self._selection(query)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(evaluate, queries))
+            for status, used_lut, detail, selected in results:
+                self.assertEqual(status, 0, detail)
+                self.assertEqual(used_lut, 1)
+                self.assertEqual(selected, [0, 2])
+            self.assertEqual(
+                self.library.tqex_string_dictionary_state_predicate_lut_build_count(
+                    dictionary
+                ),
+                1,
+            )
+            self.assertEqual(
+                self.library.tqex_string_dictionary_state_predicate_lut_hit_count(
+                    dictionary
+                ),
+                7,
+            )
+            _ = literal_buffer
+        finally:
+            if state:
+                self.library.tqex_string_state_destroy(state)
+            for query, _ in queries:
+                self.library.tqex_batch_destroy(query)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_string_dictionary_state_destroy(dictionary)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_predicate_lut_cuda_parity_all_shapes(self):
+        values = [
+            b"",
+            b"alpha",
+            b"alphabet",
+            b"betalpha",
+            b"omega-alpha",
+            b"alpha-mid-omega",
+            b"alpha\x00omega",
+            "雪-alpha-omega-人".encode("utf-8"),
+            b"ignored-null",
+        ]
+        validity = [1] * 8 + [0]
+        row_ids = list(range(len(values)))
+        cases = [
+            (1, 0, b"alpha"),
+            (3, 2, b"alpha"),
+            (3, 3, b"alpha"),
+            (3, 4, b"pha"),
+            (3, 5, b"%alpha%omega%"),
+        ]
+
+        def run(device):
+            _, dictionary, _ = self._create_state(
+                max_rows=len(values),
+                max_unique=len(values),
+                max_live=1 << 30,
+                device=device,
+            )
+            batch, row_slot, string_slot = self._create_batch(
+                row_ids, values, validity, device=device
+            )
+            try:
+                self._update(dictionary, batch, row_slot, string_slot)
+                self._finalize(dictionary, expected_rows=len(values))
+                self._attach(dictionary, batch, row_slot, string_slot)
+                selections = []
+                for kind, like_kind, literal in cases:
+                    state, literal_buffer = self._make_string_state(
+                        kind, like_kind, literal, device=device
+                    )
+                    try:
+                        self._reset_selection(batch)
+                        status, used_lut, detail = self._evaluate_dictionary_predicate(
+                            state,
+                            dictionary,
+                            batch,
+                            string_slot,
+                            1 << 20,
+                        )
+                        self.assertEqual(status, 0, detail)
+                        self.assertEqual(used_lut, 1)
+                        selections.append(self._selection(batch))
+                    finally:
+                        self.library.tqex_string_state_destroy(state)
+                        _ = literal_buffer
+                return selections
+            finally:
+                self.library.tqex_batch_destroy(batch)
+                self.library.tqex_string_dictionary_state_destroy(dictionary)
+
+        self.assertEqual(run(0), run(-1))
+
+    @unittest.skipUnless(
+        os.environ.get("TQEX_RUN_STRING_LUT_AB") == "1",
+        "set TQEX_RUN_STRING_LUT_AB=1 for the focused A/B",
+    )
+    def test_predicate_lut_warm_ab(self):
+        device = int(os.environ.get("TQEX_STRING_LUT_AB_DEVICE", "-1"))
+        if device >= 0 and not torch.cuda.is_available():
+            self.skipTest("CUDA is not available")
+        category_count = 128
+        row_count = 100_000
+        categories = [
+            f"category-{index:03d}-".encode() + b"x" * 48
+            for index in range(category_count)
+        ]
+        values = [categories[index % category_count] for index in range(row_count)]
+        row_ids = list(range(row_count))
+        _, dictionary, _ = self._create_state(
+            max_rows=row_count,
+            max_unique=category_count,
+            max_bytes=sum(map(len, values)),
+            max_live=1 << 30,
+            device=device,
+        )
+        batch, row_slot, string_slot = self._create_batch(
+            row_ids, values, device=device
+        )
+        state = None
+        try:
+            self._update(dictionary, batch, row_slot, string_slot)
+            self._finalize(dictionary, expected_rows=row_count)
+            self._attach(dictionary, batch, row_slot, string_slot)
+            state, literal_buffer = self._make_string_state(
+                3, 4, b"ory-017", device=device
+            )
+            status, used_lut, detail = self._evaluate_dictionary_predicate(
+                state, dictionary, batch, string_slot, 1 << 20
+            )
+            self.assertEqual(status, 0, detail)
+            self.assertEqual(used_lut, 1)
+            expected = self._selection(batch)
+            raw_samples = []
+            lut_samples = []
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            for _ in range(7):
+                self._reset_selection(batch)
+                if device >= 0:
+                    torch.cuda.synchronize(device)
+                started = time.perf_counter()
+                status = self.library.tqex_string_state_evaluate_batch(
+                    state, batch, string_slot, error, len(error)
+                )
+                if device >= 0:
+                    torch.cuda.synchronize(device)
+                raw_samples.append(time.perf_counter() - started)
+                self.assertEqual(status, 0, error.value.decode())
+                self.assertEqual(self._selection(batch), expected)
+
+                self._reset_selection(batch)
+                if device >= 0:
+                    torch.cuda.synchronize(device)
+                started = time.perf_counter()
+                status, used_lut, detail = self._evaluate_dictionary_predicate(
+                    state, dictionary, batch, string_slot, 1 << 20
+                )
+                if device >= 0:
+                    torch.cuda.synchronize(device)
+                lut_samples.append(time.perf_counter() - started)
+                self.assertEqual(status, 0, detail)
+                self.assertEqual(used_lut, 1)
+                self.assertEqual(self._selection(batch), expected)
+            raw_median = statistics.median(raw_samples)
+            lut_median = statistics.median(lut_samples)
+            print(
+                "string_predicate_lut_ab "
+                f"device={device} "
+                f"rows={row_count} categories={category_count} "
+                f"raw_ms={raw_median * 1000:.3f} "
+                f"warm_lut_ms={lut_median * 1000:.3f} "
+                f"speedup={raw_median / lut_median:.3f}x"
+            )
+            _ = literal_buffer
+        finally:
+            if state:
+                self.library.tqex_string_state_destroy(state)
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_string_dictionary_state_destroy(dictionary)
 
     def _assert_contiguous_attach_uses_views_and_code_only_attach(self, device):
         _, state, _ = self._create_state(device=device)

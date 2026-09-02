@@ -2,6 +2,9 @@
 #include "tqex_string_dictionary_c_api.h"
 
 #include "tqex_batch_internal.hpp"
+#include "tqex_string_dictionary_internal.hpp"
+#include "tqex_string_c_api.h"
+#include "tqex_string_internal.hpp"
 #include "tqex_string_tcr_internal.hpp"
 #include "tqex_thread_config_internal.hpp"
 
@@ -29,6 +32,11 @@ using tqex::string_tcr::ResidentStringBuffer;
 using tqex::string_tcr::SaturatingAdd;
 using tqex::string_tcr::SaturatingMultiply;
 using tqex::string_tcr::TensorPayloadBytes;
+
+struct TqexStringDictionaryPredicateLutEntry {
+    std::string key;
+    at::Tensor values;
+};
 
 struct tqex_string_dictionary_state {
     tqex_string_dictionary_state(
@@ -75,6 +83,18 @@ struct tqex_string_dictionary_state {
     at::Tensor row_validity;
     at::Tensor category_offsets;
     at::Tensor category_bytes;
+
+    // FINALIZED-only, dictionary-owned predicate results. A fixed entry cap,
+    // caller admission bound, and the state's original live-payload bound
+    // make keys and BOOL LUT tensors bounded. The mutex is also the
+    // single-flight gate: category evaluation completes before one atomic
+    // vector publication, so readers never observe a partial LUT.
+    mutable std::mutex predicate_lut_mutex;
+    std::vector<TqexStringDictionaryPredicateLutEntry> predicate_luts;
+    std::atomic<int64_t> predicate_lut_payload_bytes {0};
+    std::atomic<int64_t> predicate_lut_build_count {0};
+    std::atomic<int64_t> predicate_lut_hit_count {0};
+    std::atomic<int64_t> predicate_lut_rejection_count {0};
 };
 
 struct tqex_string_dictionary_selected_export {
@@ -165,6 +185,9 @@ int64_t StatePayloadBytes(const tqex_string_dictionary_state *state) {
     add(state->row_validity);
     add(state->category_offsets);
     add(state->category_bytes);
+    payload = SaturatingAdd(
+        payload,
+        state->predicate_lut_payload_bytes.load(std::memory_order_relaxed));
     return payload;
 }
 
@@ -406,6 +429,14 @@ tqex_dictionary_domain DomainFor(
     return domain;
 }
 
+bool SameDictionaryDomain(
+    const TqexDictionaryDomain &expected,
+    const tqex_dictionary_domain &actual) {
+    return expected.id == actual.id &&
+           expected.cardinality == actual.cardinality &&
+           expected.semantics == actual.semantics;
+}
+
 struct ResolvedDictionaryRows {
     at::Tensor codes;
     at::Tensor validity;
@@ -466,6 +497,200 @@ ResolvedDictionaryRows ResolveDictionaryRows(
 }
 
 } // namespace
+
+TqexStringDictionaryPredicateLutResult
+TqexStringDictionaryAcquirePredicateLut(
+    tqex_string_dictionary_state *state,
+    const TqexDictionaryDomain &expected_domain,
+    const at::Device &expected_device, const std::string &cache_key,
+    int64_t max_cache_payload_bytes,
+    const TqexStringDictionaryPredicateLutBuilder &builder) {
+    TqexStringDictionaryPredicateLutResult result;
+    if (!state || state->phase != TQEX_STRING_DICTIONARY_FINALIZED ||
+        state->device != expected_device || max_cache_payload_bytes < 0 ||
+        !SameDictionaryDomain(expected_domain, DomainFor(state))) {
+        return result;
+    }
+
+    std::lock_guard<std::mutex> guard(state->predicate_lut_mutex);
+    for (const auto &entry : state->predicate_luts) {
+        if (entry.key == cache_key) {
+            state->predicate_lut_hit_count.fetch_add(
+                1, std::memory_order_relaxed);
+            result.values = entry.values;
+            result.cache_hit = true;
+            return result;
+        }
+    }
+
+    const auto category_count = state->category_offsets.numel() - 1;
+    const auto candidate_payload = SaturatingAdd(
+        static_cast<int64_t>(cache_key.size()), category_count);
+    const auto current_cache_payload =
+        state->predicate_lut_payload_bytes.load(std::memory_order_relaxed);
+    const auto projected_cache_payload = SaturatingAdd(
+        current_cache_payload, candidate_payload);
+    const auto projected_state_payload = SaturatingAdd(
+        StatePayloadBytes(state), candidate_payload);
+    if (cache_key.size() > kTqexStringPredicateLutMaxKeyBytes ||
+        state->predicate_luts.size() >=
+            TQEX_STRING_DICTIONARY_PREDICATE_LUT_MAX_ENTRIES ||
+        projected_cache_payload > max_cache_payload_bytes ||
+        projected_state_payload > state->max_live_payload_bytes) {
+        state->predicate_lut_rejection_count.fetch_add(
+            1, std::memory_order_relaxed);
+        return result;
+    }
+
+    try {
+        RecordAdmittedPeak(state, projected_state_payload);
+        auto candidate = builder(
+            state->category_offsets, state->category_bytes);
+        if (!candidate.defined() || candidate.scalar_type() != at::kBool ||
+            candidate.device() != state->device ||
+            candidate.numel() != category_count ||
+            !candidate.is_contiguous()) {
+            throw std::runtime_error(
+                "string dictionary predicate LUT builder returned an invalid tensor");
+        }
+        TqexStringDictionaryPredicateLutEntry entry {
+            cache_key, std::move(candidate)};
+        result.values = entry.values;
+        state->predicate_luts.push_back(std::move(entry));
+        state->predicate_lut_payload_bytes.store(
+            projected_cache_payload, std::memory_order_relaxed);
+        state->predicate_lut_build_count.fetch_add(
+            1, std::memory_order_relaxed);
+        state->current_live_payload_bytes = StatePayloadBytes(state);
+        return result;
+    } catch (...) {
+        // The staged tensor/key were never published. A caller with a complete
+        // raw TCR may therefore continue through the exact raw evaluator.
+        state->predicate_lut_rejection_count.fetch_add(
+            1, std::memory_order_relaxed);
+        return {};
+    }
+}
+
+extern "C" int32_t tqex_string_state_evaluate_dictionary_batch(
+    const tqex_string_state *string_state,
+    tqex_string_dictionary_state *dictionary,
+    tqex_batch_state *batch, int32_t column_slot,
+    int64_t max_predicate_lut_cache_bytes,
+    int32_t *used_predicate_lut, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (used_predicate_lut) {
+        *used_predicate_lut = 0;
+    }
+    try {
+        if (!string_state || !batch || !used_predicate_lut) {
+            throw std::invalid_argument(
+                "string state, resident batch, and LUT usage output must not be null");
+        }
+        if (max_predicate_lut_cache_bytes < 0) {
+            throw std::invalid_argument(
+                "max_predicate_lut_cache_bytes must be non-negative");
+        }
+        if (column_slot < 0 ||
+            static_cast<size_t>(column_slot) >= batch->columns.size()) {
+            throw std::out_of_range(
+                "resident string column slot is out of range");
+        }
+        auto &column = batch->columns[static_cast<size_t>(column_slot)];
+        if (column.scalar_type != TQEX_BATCH_SCALAR_STRING) {
+            throw std::invalid_argument(
+                "resident column is not a string column");
+        }
+        const auto &string_device =
+            TqexStringStateDevice(string_state);
+        if (column.bytes.device() != string_device ||
+            batch->device != string_device) {
+            throw std::invalid_argument(
+                "resident string batch and predicate devices differ");
+        }
+
+        const auto domain = TqexQueryDictionaryDomain(column);
+        const auto authoritative =
+            domain.semantics ==
+                TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
+            domain.id != 0 && domain.cardinality >= 0 &&
+            column.dictionary_codes.defined() &&
+            column.dictionary_codes.scalar_type() == at::kInt &&
+            column.dictionary_codes.device() == string_device &&
+            column.dictionary_codes.numel() == batch->row_count &&
+            column.validity.defined() &&
+            column.validity.scalar_type() == at::kBool &&
+            column.validity.device() == string_device &&
+            column.validity.numel() == batch->row_count;
+        bool codes_in_range = authoritative;
+        if (codes_in_range && batch->row_count > 0) {
+            auto invalid_codes = column.validity.logical_and(
+                column.dictionary_codes.lt(0).logical_or(
+                    column.dictionary_codes.ge(domain.cardinality)));
+            codes_in_range = !invalid_codes.any().item<bool>();
+        }
+
+        at::Tensor predicate_lut;
+        if (codes_in_range) {
+            auto acquired = TqexStringDictionaryAcquirePredicateLut(
+                dictionary, domain, string_device,
+                TqexStringStatePredicateLutCacheKey(string_state),
+                max_predicate_lut_cache_bytes,
+                [&](const at::Tensor &category_offsets,
+                    const at::Tensor &category_bytes) {
+                    return TqexEvaluateResidentStringPredicateValues(
+                               string_state, category_offsets,
+                               category_bytes, at::Tensor())
+                        .contiguous();
+                });
+            predicate_lut = std::move(acquired.values);
+        }
+
+        if (predicate_lut.defined()) {
+            at::Tensor predicate_values;
+            if (predicate_lut.numel() == 0) {
+                predicate_values = at::zeros(
+                    {batch->row_count},
+                    at::TensorOptions()
+                        .dtype(at::kBool)
+                        .device(string_device));
+            } else {
+                auto safe_codes = at::where(
+                    column.validity, column.dictionary_codes,
+                    at::zeros_like(column.dictionary_codes));
+                predicate_values = predicate_lut.index_select(
+                    0, safe_codes.to(at::kLong));
+            }
+            batch->selection = batch->selection
+                                   .logical_and(column.validity)
+                                   .logical_and(predicate_values);
+            batch->selection_pristine = false;
+            *used_predicate_lut = 1;
+            return 0;
+        }
+
+        if (!column.string_raw_payload_complete) {
+            throw std::runtime_error(
+                "dictionary predicate LUT is unavailable and raw VARCHAR payload is unavailable");
+        }
+        auto active_mask = batch->selection.logical_and(column.validity);
+        auto predicate = TqexEvaluateResidentStringPredicateValues(
+                             string_state, column.offsets, column.bytes,
+                             at::Tensor(), active_mask)
+                             .logical_and(column.validity);
+        batch->selection = batch->selection.logical_and(predicate);
+        batch->selection_pristine = false;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(
+            error, error_capacity,
+            "unknown resident dictionary string evaluation error");
+        return 1;
+    }
+}
 
 extern "C" uint32_t tqex_string_dictionary_c_api_version(void) {
     return TQEX_STRING_DICTIONARY_C_API_VERSION;
@@ -825,6 +1050,7 @@ extern "C" int32_t tqex_string_dictionary_state_attach_batch(
                                  .narrow(0, 0, 1)
                                  .expand({row_count + 1});
             column.bytes = state->category_bytes.narrow(0, 0, 0);
+            column.string_raw_payload_complete = false;
             TqexAttachValidatedDictionaryDomain(
                 column, resolved.codes, domain);
             batch->columns.push_back(std::move(column));
@@ -1109,6 +1335,56 @@ tqex_string_dictionary_state_peak_live_payload_bytes(
         return -1;
     }
     return state->peak_live_payload_bytes;
+}
+
+extern "C" int64_t
+tqex_string_dictionary_state_predicate_lut_entry_count(
+    const tqex_string_dictionary_state *state) {
+    if (!state || state->phase == TQEX_STRING_DICTIONARY_POISONED) {
+        return -1;
+    }
+    std::lock_guard<std::mutex> guard(state->predicate_lut_mutex);
+    return static_cast<int64_t>(state->predicate_luts.size());
+}
+
+extern "C" int64_t
+tqex_string_dictionary_state_predicate_lut_payload_bytes(
+    const tqex_string_dictionary_state *state) {
+    if (!state || state->phase == TQEX_STRING_DICTIONARY_POISONED) {
+        return -1;
+    }
+    return state->predicate_lut_payload_bytes.load(
+        std::memory_order_relaxed);
+}
+
+extern "C" int64_t
+tqex_string_dictionary_state_predicate_lut_build_count(
+    const tqex_string_dictionary_state *state) {
+    if (!state || state->phase == TQEX_STRING_DICTIONARY_POISONED) {
+        return -1;
+    }
+    return state->predicate_lut_build_count.load(
+        std::memory_order_relaxed);
+}
+
+extern "C" int64_t
+tqex_string_dictionary_state_predicate_lut_hit_count(
+    const tqex_string_dictionary_state *state) {
+    if (!state || state->phase == TQEX_STRING_DICTIONARY_POISONED) {
+        return -1;
+    }
+    return state->predicate_lut_hit_count.load(
+        std::memory_order_relaxed);
+}
+
+extern "C" int64_t
+tqex_string_dictionary_state_predicate_lut_rejection_count(
+    const tqex_string_dictionary_state *state) {
+    if (!state || state->phase == TQEX_STRING_DICTIONARY_POISONED) {
+        return -1;
+    }
+    return state->predicate_lut_rejection_count.load(
+        std::memory_order_relaxed);
 }
 
 extern "C" void tqex_string_dictionary_state_destroy(

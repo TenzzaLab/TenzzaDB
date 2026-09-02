@@ -60,6 +60,7 @@ typedef struct tqex_string_column {
 
 typedef struct tqex_string_state tqex_string_state;
 typedef struct tqex_batch_state tqex_batch_state;
+typedef struct tqex_string_dictionary_state tqex_string_dictionary_state;
 
 TQEX_STRING_C_API uint32_t tqex_string_c_api_version(void);
 
@@ -86,6 +87,20 @@ TQEX_STRING_C_API int32_t tqex_string_state_evaluate(const tqex_string_state *st
 TQEX_STRING_C_API int32_t tqex_string_state_evaluate_batch(
     const tqex_string_state *state, tqex_batch_state *batch, int32_t column_slot,
     char *error, size_t error_capacity);
+
+// Evaluates each category of a matching finalized exact-lex dictionary once,
+// atomically caches a bounded BOOL LUT on that dictionary, and applies it to
+// rows with index_select(dictionary_codes) plus SQL validity/selection. The
+// total cache payload may not exceed max_predicate_lut_cache_bytes or the
+// dictionary's state budget. Rejected/inapplicable LUTs use the exact raw path
+// when the batch owns a complete raw VARCHAR TCR; code-only columns fail
+// closed. used_predicate_lut is reset to zero and becomes one on a LUT path.
+TQEX_STRING_C_API int32_t tqex_string_state_evaluate_dictionary_batch(
+    const tqex_string_state *state,
+    tqex_string_dictionary_state *dictionary,
+    tqex_batch_state *batch, int32_t column_slot,
+    int64_t max_predicate_lut_cache_bytes,
+    int32_t *used_predicate_lut, char *error, size_t error_capacity);
 
 // Evaluates the predicate over a resident string column and appends a BOOL
 // column. The appended column preserves SQL validity and batch selection is

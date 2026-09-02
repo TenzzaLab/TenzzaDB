@@ -1,5 +1,6 @@
 #include "tqex_string_c_api.h"
 #include "tqex_batch_internal.hpp"
+#include "tqex_string_internal.hpp"
 
 #include <ATen/ATen.h>
 
@@ -16,13 +17,15 @@ struct tqex_string_state {
     tqex_string_state(at::Device device_p, tqex_string_predicate predicate_p,
                       at::Tensor literal_bytes_p, std::vector<at::Tensor> like_segments_p,
                       bool like_has_percent_p, bool like_starts_with_percent_p,
-                      bool like_ends_with_percent_p)
+                      bool like_ends_with_percent_p,
+                      std::string predicate_lut_cache_key_p)
         : device(std::move(device_p)), predicate(predicate_p),
           literal_bytes(std::move(literal_bytes_p)),
           like_segments(std::move(like_segments_p)),
           like_has_percent(like_has_percent_p),
           like_starts_with_percent(like_starts_with_percent_p),
-          like_ends_with_percent(like_ends_with_percent_p) {
+          like_ends_with_percent(like_ends_with_percent_p),
+          predicate_lut_cache_key(std::move(predicate_lut_cache_key_p)) {
     }
 
     at::Device device;
@@ -32,6 +35,7 @@ struct tqex_string_state {
     bool like_has_percent = false;
     bool like_starts_with_percent = false;
     bool like_ends_with_percent = false;
+    std::string predicate_lut_cache_key;
 };
 
 namespace {
@@ -68,6 +72,46 @@ bool IsSupportedLikeKind(int32_t like_kind) {
     return like_kind == TQEX_STRING_LIKE_EXACT || like_kind == TQEX_STRING_LIKE_PREFIX ||
            like_kind == TQEX_STRING_LIKE_SUFFIX || like_kind == TQEX_STRING_LIKE_CONTAINS ||
            like_kind == TQEX_STRING_LIKE_ORDERED_SEGMENTS;
+}
+
+void AppendCacheKeyInt32(std::string &key, int32_t value) {
+    const auto *bytes = reinterpret_cast<const char *>(&value);
+    key.append(bytes, sizeof(value));
+}
+
+void AppendCacheKeyInt64(std::string &key, int64_t value) {
+    const auto *bytes = reinterpret_cast<const char *>(&value);
+    key.append(bytes, sizeof(value));
+}
+
+std::string BuildPredicateLutCacheKey(
+    const tqex_string_predicate &predicate) {
+    static constexpr char kKeyVersion[] = "TQEX_STRING_PREDICATE_LUT_V1";
+    const auto metadata_bytes =
+        sizeof(kKeyVersion) - 1 + 3 * sizeof(int32_t) + sizeof(int64_t);
+    if (predicate.literal.byte_length >
+        static_cast<int64_t>(
+            kTqexStringPredicateLutMaxKeyBytes - metadata_bytes)) {
+        // One byte over the dictionary admission limit is a bounded sentinel.
+        // The raw literal tensor remains authoritative and the LUT call will
+        // safely take the raw path without copying an unbounded cache key.
+        return std::string(
+            kTqexStringPredicateLutMaxKeyBytes + 1, '\0');
+    }
+    std::string key(kKeyVersion, sizeof(kKeyVersion) - 1);
+    key.reserve(
+        key.size() + 3 * sizeof(int32_t) + sizeof(int64_t) +
+        static_cast<size_t>(predicate.literal.byte_length));
+    AppendCacheKeyInt32(key, predicate.kind);
+    AppendCacheKeyInt32(key, predicate.like_kind);
+    AppendCacheKeyInt32(key, predicate.negate);
+    AppendCacheKeyInt64(key, predicate.literal.byte_length);
+    if (predicate.literal.byte_length > 0) {
+        key.append(
+            reinterpret_cast<const char *>(predicate.literal.bytes),
+            static_cast<size_t>(predicate.literal.byte_length));
+    }
+    return key;
 }
 
 template <typename T>
@@ -539,6 +583,33 @@ void WriteMaskToOutput(const at::Tensor &mask, uint8_t *output_mask, int64_t row
 
 } // namespace
 
+const at::Device &TqexStringStateDevice(
+    const tqex_string_state *state) {
+    if (!state) {
+        throw std::invalid_argument("string state must not be null");
+    }
+    return state->device;
+}
+
+const std::string &TqexStringStatePredicateLutCacheKey(
+    const tqex_string_state *state) {
+    if (!state) {
+        throw std::invalid_argument("string state must not be null");
+    }
+    return state->predicate_lut_cache_key;
+}
+
+at::Tensor TqexEvaluateResidentStringPredicateValues(
+    const tqex_string_state *state, const at::Tensor &offsets,
+    const at::Tensor &bytes, const at::Tensor &dictionary_codes,
+    const at::Tensor &active_mask) {
+    if (!state) {
+        throw std::invalid_argument("string state must not be null");
+    }
+    return EvaluateResidentStringPredicateValues(
+        *state, offsets, bytes, dictionary_codes, active_mask);
+}
+
 extern "C" uint32_t tqex_string_c_api_version(void) {
     return TQEX_STRING_C_API_VERSION;
 }
@@ -602,10 +673,13 @@ extern "C" int32_t tqex_string_state_create(const tqex_string_predicate *predica
         const auto device = ResolveDevice(device_index);
         auto literal = BuildLiteralTensor(*predicate, device);
         auto ordered_like = ParseOrderedLikePattern(*predicate, literal);
+        auto predicate_lut_cache_key =
+            BuildPredicateLutCacheKey(*predicate);
         *state = new tqex_string_state(
             device, *predicate, std::move(literal), std::move(ordered_like.segments),
             ordered_like.has_percent, ordered_like.starts_with_percent,
-            ordered_like.ends_with_percent);
+            ordered_like.ends_with_percent,
+            std::move(predicate_lut_cache_key));
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));
