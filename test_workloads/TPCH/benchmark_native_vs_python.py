@@ -144,6 +144,23 @@ class QuerySpec:
     sql: str
 
 
+RunnerSamples = tuple[
+    list[float],
+    list[str],
+    tuple[tuple[Any, ...], ...],
+    dict[str, Any],
+    str,
+]
+
+
+@dataclass(frozen=True)
+class _StoredBaselineQuery:
+    oracle_description: tuple[tuple[Any, ...], ...]
+    oracle_rows: tuple[tuple[Any, ...], ...]
+    oracle_error: str
+    legacy_output: RunnerSamples
+
+
 @dataclass
 class RunnerOutcome:
     samples: list[float]
@@ -638,11 +655,18 @@ def _compare_with_oracle(
     if workload != "clickbench" or qid not in TIE_POLICIES:
         return False, f"rows differ: tqex={len(candidate_rows)} oracle={len(oracle_rows)}"
 
-    matches, detail = clickbench_verifier.validate_nondeterministic_result(
-        qid,
-        [tuple(row) for row in candidate_rows],
-        oracle_connection,
-    )
+    try:
+        matches, detail = clickbench_verifier.validate_nondeterministic_result(
+            qid,
+            [tuple(row) for row in candidate_rows],
+            oracle_connection,
+        )
+    except Exception as exception:  # noqa: BLE001 - isolate one baseline query
+        matches = False
+        detail = (
+            "tie validation failed: "
+            f"{type(exception).__name__}: {exception}"
+        )
     if not compare_schema_labels:
         detail = f"legacy schema labels ignored; {detail}"
     return matches, detail
@@ -987,6 +1011,20 @@ def _run_samples(
                 },
                 f"{exception.support_code}: {exception.detail}",
             )
+        except Exception as exception:  # noqa: BLE001 - isolate one worker query
+            return (
+                [],
+                [],
+                tuple(),
+                {
+                    "timing_scope": ORIGIN_MAIN_TIMING_SCOPE,
+                    "selected_engine": "none",
+                    "support_code": "ORIGIN_MAIN_QUERY_ERROR",
+                    "native_physical_children": 0,
+                    "cpu_fallback_executions": 0,
+                },
+                f"{type(exception).__name__}: {exception}",
+            )
     sampled: list[float] = []
     last_columns: list[str] = []
     last_rows: tuple[tuple[Any, ...], ...] = tuple()
@@ -1025,6 +1063,16 @@ def _run_samples(
         ):
             accumulated_status[field] = timed_status.get(field, 0)
     return sampled, last_columns, last_rows, accumulated_status, error
+
+
+def _close_legacy_phase(executor: _BaseExecutor) -> None:
+    """Close the isolated worker and prove it cannot overlap native residency."""
+
+    executor.close()
+    worker = getattr(executor, "worker", None)
+    process = getattr(worker, "process", None)
+    if process is not None and process.poll() is None:
+        raise RuntimeError("origin/main worker is still running after close")
 
 
 def _summarize_samples(
@@ -1218,7 +1266,7 @@ def run_benchmark(
         acceptance=acceptance,
     )
 
-    startup_cleanup = contextlib.ExitStack()
+    oracle: duckdb.DuckDBPyConnection | None = None
     try:
         legacy_executor = _build_executor(
             workload=workload,
@@ -1239,7 +1287,89 @@ def run_benchmark(
             origin_main_state_root=origin_main_state_root,
             origin_main_timeout_seconds=origin_main_timeout_seconds,
         )
-        startup_cleanup.callback(legacy_executor.close)
+        try:
+            oracle = duckdb.connect(
+                str(database_path),
+                read_only=True,
+                config={
+                    "allow_unsigned_extensions": "true",
+                    "threads": str(MAX_CPU_CORES),
+                    "memory_limit": DUCKDB_MEMORY_LIMIT,
+                    "temp_directory": _duckdb_temp_directory("shared"),
+                },
+            )
+            observed_legacy_duckdb_threads = legacy_executor.duckdb_threads()
+            observed_legacy_duckdb_memory_limit = legacy_executor.duckdb_memory_limit()
+            observed_oracle_duckdb_threads = int(
+                oracle.execute("SELECT current_setting('threads')").fetchone()[0]
+            )
+            observed_oracle_duckdb_memory_limit = str(
+                oracle.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+            )
+            actual_legacy_database_name = str(
+                getattr(legacy_executor, "legacy_database_name", "")
+            )
+            legacy_source_sha256 = str(
+                getattr(legacy_executor, "source_sha256", "")
+            )
+            legacy_storage_path = str(
+                getattr(legacy_executor, "legacy_storage_path", "")
+            )
+            legacy_commit_sha = str(
+                getattr(legacy_executor, "commit_sha", origin_main_sha)
+            )
+            _validate_origin_main_commit(origin_main_sha, legacy_commit_sha)
+            legacy_protocol_version = getattr(
+                legacy_executor, "protocol_version", None
+            )
+            legacy_sql_digest = str(getattr(legacy_executor, "sql_digest", ""))
+            legacy_setup_seconds = float(
+                getattr(legacy_executor, "setup_seconds", 0.0)
+            )
+            legacy_runtime = {
+                str(key): str(value)
+                for key, value in dict(
+                    getattr(legacy_executor, "runtime", {})
+                ).items()
+            }
+            legacy_cudf_backend = str(
+                getattr(legacy_executor, "cudf_backend", "")
+            )
+
+            stored_baseline_queries: dict[int, _StoredBaselineQuery] = {}
+            for query in selected_queries:
+                oracle_description: tuple[tuple[Any, ...], ...] = tuple()
+                oracle_rows: tuple[tuple[Any, ...], ...] = tuple()
+                oracle_error = ""
+                try:
+                    oracle_cursor = oracle.execute(query.sql)
+                    oracle_description = tuple(oracle_cursor.description)
+                    oracle_rows = tuple(oracle_cursor.fetchall())
+                except Exception as exception:  # noqa: BLE001 - isolate one query
+                    oracle_error = f"{type(exception).__name__}: {exception}"
+                stored_baseline_queries[query.qid] = _StoredBaselineQuery(
+                    oracle_description=oracle_description,
+                    oracle_rows=oracle_rows,
+                    oracle_error=oracle_error,
+                    legacy_output=_run_samples(
+                        legacy_executor,
+                        qid=query.qid,
+                        sql=query.sql,
+                        warmups=warmups,
+                        runs=runs,
+                    ),
+                )
+        finally:
+            _close_legacy_phase(legacy_executor)
+    except Exception:
+        if oracle is not None:
+            oracle.close()
+        raise
+
+    assert oracle is not None
+    startup_cleanup = contextlib.ExitStack()
+    startup_cleanup.callback(oracle.close)
+    try:
         duckdb_executor = _build_executor(
             workload=workload,
             role="duckdb",
@@ -1260,17 +1390,6 @@ def run_benchmark(
             origin_main_timeout_seconds=origin_main_timeout_seconds,
         )
         startup_cleanup.callback(duckdb_executor.close)
-        oracle = duckdb.connect(
-            str(database_path),
-            read_only=True,
-            config={
-                "allow_unsigned_extensions": "true",
-                "threads": str(MAX_CPU_CORES),
-                "memory_limit": DUCKDB_MEMORY_LIMIT,
-                "temp_directory": _duckdb_temp_directory("shared"),
-            },
-        )
-        startup_cleanup.callback(oracle.close)
         native_executor = _build_executor(
             workload=workload,
             role="native",
@@ -1291,18 +1410,10 @@ def run_benchmark(
             origin_main_timeout_seconds=origin_main_timeout_seconds,
         )
         startup_cleanup.callback(native_executor.close)
-        observed_legacy_duckdb_threads = legacy_executor.duckdb_threads()
-        observed_legacy_duckdb_memory_limit = legacy_executor.duckdb_memory_limit()
         observed_native_duckdb_threads = native_executor.duckdb_threads()
         observed_native_duckdb_memory_limit = native_executor.duckdb_memory_limit()
         observed_duckdb_baseline_threads = duckdb_executor.duckdb_threads()
         observed_duckdb_baseline_memory_limit = duckdb_executor.duckdb_memory_limit()
-        observed_oracle_duckdb_threads = int(
-            oracle.execute("SELECT current_setting('threads')").fetchone()[0]
-        )
-        observed_oracle_duckdb_memory_limit = str(
-            oracle.execute("SELECT current_setting('memory_limit')").fetchone()[0]
-        )
         observed_torch_intraop_threads = int(torch.get_num_threads())
         observed_torch_interop_threads = int(torch.get_num_interop_threads())
         observed_thread_counts = {
@@ -1343,28 +1454,7 @@ def run_benchmark(
                     f"{owner} reports memory_limit={observed}; expected <= "
                     f"{DUCKDB_MEMORY_LIMIT}"
                 )
-        actual_legacy_database_name = str(
-            getattr(legacy_executor, "legacy_database_name", "")
-        )
-        legacy_source_sha256 = str(getattr(legacy_executor, "source_sha256", ""))
-        legacy_storage_path = str(
-            getattr(legacy_executor, "legacy_storage_path", "")
-        )
-        legacy_commit_sha = str(
-            getattr(legacy_executor, "commit_sha", origin_main_sha)
-        )
-        _validate_origin_main_commit(origin_main_sha, legacy_commit_sha)
-        legacy_protocol_version = getattr(legacy_executor, "protocol_version", None)
-        legacy_sql_digest = str(getattr(legacy_executor, "sql_digest", ""))
-        legacy_setup_seconds = float(getattr(legacy_executor, "setup_seconds", 0.0))
-        legacy_runtime = {
-            str(key): str(value)
-            for key, value in dict(getattr(legacy_executor, "runtime", {})).items()
-        }
-        legacy_cudf_backend = str(
-            getattr(legacy_executor, "cudf_backend", "")
-        )
-        startup_cleanup.pop_all()
+        execution_cleanup = startup_cleanup.pop_all()
     except Exception:
         startup_cleanup.close()
         raise
@@ -1372,37 +1462,23 @@ def run_benchmark(
     results: list[QueryOutcome] = []
     try:
         for query in selected_queries:
-            oracle_description: Sequence[tuple[Any, ...]] = []
-            oracle_rows: tuple[tuple[Any, ...], ...] = tuple()
-            oracle_error = ""
-            try:
-                oracle_cursor = oracle.execute(query.sql)
-                oracle_description = oracle_cursor.description
-                oracle_rows = tuple(oracle_cursor.fetchall())
-            except Exception as exception:  # noqa: BLE001 - record per-query oracle failures
-                oracle_error = f"{type(exception).__name__}: {exception}"
+            stored_baseline = stored_baseline_queries[query.qid]
+            oracle_description = stored_baseline.oracle_description
+            oracle_rows = stored_baseline.oracle_rows
+            oracle_error = stored_baseline.oracle_error
 
-            runner_orders = (
-                ("legacy", "duckdb", "native"),
-                ("duckdb", "native", "legacy"),
-                ("native", "legacy", "duckdb"),
+            runner_order = (
+                ("duckdb", "native")
+                if query.qid % 2
+                else ("native", "duckdb")
             )
-            runner_order = runner_orders[(query.qid - 1) % len(runner_orders)]
             executors = {
-                "legacy": legacy_executor,
                 "duckdb": duckdb_executor,
                 "native": native_executor,
             }
-            runner_outputs: dict[
-                str,
-                tuple[
-                    list[float],
-                    list[str],
-                    tuple[tuple[Any, ...], ...],
-                    dict[str, Any],
-                    str,
-                ],
-            ] = {}
+            runner_outputs: dict[str, RunnerSamples] = {
+                "legacy": stored_baseline.legacy_output
+            }
             for runner_name in runner_order:
                 runner_outputs[runner_name] = _run_samples(
                     executors[runner_name],
@@ -1577,10 +1653,7 @@ def run_benchmark(
                 )
             )
     finally:
-        legacy_executor.close()
-        duckdb_executor.close()
-        native_executor.close()
-        oracle.close()
+        execution_cleanup.close()
 
     return BenchmarkReport(
         schema_version=5,

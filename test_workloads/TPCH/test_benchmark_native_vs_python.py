@@ -528,6 +528,28 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("rows differ", detail)
 
+    def test_tie_validator_exception_is_recorded_as_query_mismatch(self):
+        with patch.object(
+            benchmark.clickbench_verifier,
+            "validate_nondeterministic_result",
+            side_effect=RuntimeError("INTEGER -> DATE"),
+        ):
+            ok, detail = benchmark._compare_with_oracle(
+                "clickbench",
+                24,
+                ["payload", "event_time"],
+                [(1, "2013-07-01")],
+                [("payload", None), ("event_time", None)],
+                [(2, "2013-07-01")],
+                oracle_connection=object(),
+                compare_schema_labels=False,
+            )
+
+        self.assertFalse(ok)
+        self.assertIn("legacy schema labels ignored", detail)
+        self.assertIn("tie validation failed", detail)
+        self.assertIn("INTEGER -> DATE", detail)
+
     def test_default_oracle_comparison_keeps_public_schema_strict(self):
         ok, detail = benchmark._compare_with_oracle(
             "tpch",
@@ -793,6 +815,241 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertTrue(legacy.closed)
         self.assertTrue(duckdb_baseline.closed)
         self.assertTrue(native.closed)
+
+    def test_native_phase_is_constructed_only_after_legacy_phase_closes(self):
+        query = benchmark.QuerySpec(1, "SELECT 1")
+        status = {
+            "selected_engine": "tqex",
+            "support_code": "SUPPORTED",
+            "native_physical_children": 0,
+            "cpu_fallback_executions": 0,
+        }
+        events: list[str] = []
+
+        class _OrderedLegacyExecutor(_FakeExecutor):
+            def close(self):
+                events.append("close-legacy")
+                super().close()
+
+        legacy = _OrderedLegacyExecutor(
+            {
+                1: [
+                    {
+                        "elapsed": 0.4,
+                        "columns": ["generated_column_0"],
+                        "rows": [(1,)],
+                        "status": status,
+                    }
+                ]
+            }
+        )
+        duckdb_baseline = _FakeExecutor(
+            {
+                1: [
+                    {
+                        "elapsed": 0.3,
+                        "columns": ["answer"],
+                        "rows": [(1,)],
+                        "status": {
+                            **status,
+                            "selected_engine": "duckdb",
+                            "support_code": "MODE_DUCKDB",
+                        },
+                    }
+                ]
+            }
+        )
+        native = _FakeExecutor(
+            {
+                1: [
+                    {
+                        "elapsed": 0.1,
+                        "columns": ["answer"],
+                        "rows": [(1,)],
+                        "status": status,
+                    }
+                ]
+            }
+        )
+        oracle = _FakeOracleConnection(
+            {"SELECT 1": ([("answer", None)], [(1,)])}
+        )
+
+        def build_executor(**kwargs):
+            role = kwargs["role"]
+            events.append(f"build-{role}")
+            return {
+                "legacy": legacy,
+                "duckdb": duckdb_baseline,
+                "native": native,
+            }[role]
+
+        with (
+            patch.object(benchmark, "_load_queries", return_value=[query]),
+            patch.object(benchmark, "_prepare_clickbench_database"),
+            patch.object(benchmark, "_clickbench_row_count", return_value=1_000_000),
+            patch.object(benchmark, "_build_executor", side_effect=build_executor),
+            patch.object(
+                benchmark,
+                "_measure_executor",
+                side_effect=lambda executor, *, qid, sql: executor.measure(qid, sql),
+            ),
+            patch.object(benchmark.duckdb, "connect", return_value=oracle),
+        ):
+            benchmark.run_benchmark(
+                workload="clickbench",
+                database="/tmp/clickbench.duckdb",
+                device="cpu",
+                native_mode="tqex-gpu",
+                baseline_mode="origin-main",
+                hits_csv="/tmp/hits.csv",
+                legacy_database_name="CLICKBENCH_1000000",
+                rows=1_000_000,
+                scale_factor=None,
+                queries="1",
+                warmups=0,
+                runs=1,
+                threshold=2.0,
+                acceptance=False,
+                rebuild=False,
+                require_native=True,
+            )
+
+        self.assertLess(events.index("close-legacy"), events.index("build-duckdb"))
+        self.assertLess(events.index("close-legacy"), events.index("build-native"))
+
+    def test_legacy_phase_close_rejects_a_worker_that_is_still_running(self):
+        class _RunningProcess:
+            @staticmethod
+            def poll():
+                return None
+
+        class _LegacyExecutor:
+            worker = type("Worker", (), {"process": _RunningProcess()})()
+
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        executor = _LegacyExecutor()
+        with self.assertRaisesRegex(RuntimeError, "still running after close"):
+            benchmark._close_legacy_phase(executor)
+
+        self.assertTrue(executor.closed)
+
+    def test_one_origin_main_query_failure_does_not_abort_later_queries(self):
+        queries = [
+            benchmark.QuerySpec(1, "SELECT 1"),
+            benchmark.QuerySpec(2, "SELECT 2"),
+        ]
+        native_status = {
+            "selected_engine": "tqex",
+            "support_code": "SUPPORTED",
+            "native_physical_children": 0,
+            "cpu_fallback_executions": 0,
+        }
+
+        class _BulkLegacyExecutor(_FakeExecutor):
+            def __init__(self):
+                super().__init__({})
+
+            def run_samples(self, *, qid, sql, warmups, runs):
+                self.calls.append((qid, sql))
+                if qid == 1:
+                    raise RuntimeError("legacy Q1 failed")
+                return (
+                    [0.4],
+                    ["generated_column_0"],
+                    ((2,),),
+                    {**native_status, "timing_scope": benchmark.ORIGIN_MAIN_TIMING_SCOPE},
+                    "",
+                )
+
+        legacy = _BulkLegacyExecutor()
+        duckdb_baseline = _FakeExecutor(
+            {
+                qid: [
+                    {
+                        "elapsed": 0.3,
+                        "columns": ["answer"],
+                        "rows": [(qid,)],
+                        "status": {
+                            **native_status,
+                            "selected_engine": "duckdb",
+                            "support_code": "MODE_DUCKDB",
+                        },
+                    }
+                ]
+                for qid in (1, 2)
+            }
+        )
+        native = _FakeExecutor(
+            {
+                qid: [
+                    {
+                        "elapsed": 0.1,
+                        "columns": ["answer"],
+                        "rows": [(qid,)],
+                        "status": native_status,
+                    }
+                ]
+                for qid in (1, 2)
+            }
+        )
+        oracle = _FakeOracleConnection(
+            {
+                "SELECT 1": ([("answer", None)], [(1,)]),
+                "SELECT 2": ([("answer", None)], [(2,)]),
+            }
+        )
+
+        with (
+            patch.object(benchmark, "_load_queries", return_value=queries),
+            patch.object(benchmark, "_prepare_clickbench_database"),
+            patch.object(benchmark, "_clickbench_row_count", return_value=1_000_000),
+            patch.object(
+                benchmark,
+                "_build_executor",
+                side_effect=lambda **kwargs: {
+                    "legacy": legacy,
+                    "duckdb": duckdb_baseline,
+                    "native": native,
+                }[kwargs["role"]],
+            ),
+            patch.object(
+                benchmark,
+                "_measure_executor",
+                side_effect=lambda executor, *, qid, sql: executor.measure(qid, sql),
+            ),
+            patch.object(benchmark.duckdb, "connect", return_value=oracle),
+        ):
+            report = benchmark.run_benchmark(
+                workload="clickbench",
+                database="/tmp/clickbench.duckdb",
+                device="cpu",
+                native_mode="tqex-gpu",
+                baseline_mode="origin-main",
+                hits_csv="/tmp/hits.csv",
+                legacy_database_name="CLICKBENCH_1000000",
+                rows=1_000_000,
+                scale_factor=None,
+                queries="1,2",
+                warmups=0,
+                runs=1,
+                threshold=2.0,
+                acceptance=False,
+                rebuild=False,
+                require_native=True,
+            )
+
+        self.assertEqual(legacy.calls, [(1, "SELECT 1"), (2, "SELECT 2")])
+        self.assertEqual(len(report.results), 2)
+        self.assertIn("legacy failed: RuntimeError: legacy Q1 failed", report.results[0].detail)
+        self.assertEqual(report.results[1].status, "PASS")
+        self.assertEqual([qid for qid, _ in native.calls], [1, 2])
+        self.assertEqual([qid for qid, _ in duckdb_baseline.calls], [1, 2])
 
     def test_each_query_must_clear_both_speedup_gates(self):
         query = benchmark.QuerySpec(1, "SELECT 1")
