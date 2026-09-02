@@ -236,6 +236,25 @@ NativeCompositeGroupKeyProgram::~NativeCompositeGroupKeyProgram() {
     }
 }
 
+NativeRepresentativePayloadProgram::NativeRepresentativePayloadProgram(
+    void (*destroy_p)(tqex_representative_payload_state *),
+    tqex_representative_payload_state *state_p,
+    vector<int32_t> scalar_types_p)
+    : destroy(destroy_p), state(state_p),
+      scalar_types(std::move(scalar_types_p)) {
+}
+
+NativeRepresentativePayloadProgram::~NativeRepresentativePayloadProgram() {
+    if (destroy && state) {
+        destroy(state);
+    }
+}
+
+tqex_representative_payload_state *
+NativeRepresentativePayloadProgram::State() const {
+    return state;
+}
+
 NativeDecimalProductSumProgram::NativeDecimalProductSumProgram(
     void (*destroy_p)(tqex_decimal_product_sum_state *),
     tqex_decimal_product_sum_state *state_p)
@@ -464,6 +483,26 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                    composite_group_key_export_dense_string_component_p,
                                                CompositeGroupKeyDestroyFunction
                                                    composite_group_key_destroy_p,
+                                               RepresentativePayloadCreateFunction
+                                                   representative_payload_create_p,
+                                               RepresentativePayloadCaptureFunction
+                                                   representative_payload_capture_p,
+                                               RepresentativePayloadFinalizeValidationFunction
+                                                   representative_payload_finalize_validation_p,
+                                               RepresentativePayloadCountFunction
+                                                   representative_payload_active_group_count_p,
+                                               RepresentativePayloadCountFunction
+                                                   representative_payload_current_string_bytes_p,
+                                               RepresentativePayloadCountFunction
+                                                   representative_payload_current_live_payload_bytes_p,
+                                               RepresentativePayloadCountFunction
+                                                   representative_payload_peak_live_payload_bytes_p,
+                                               RepresentativePayloadExportDenseComponentFunction
+                                                   representative_payload_export_dense_component_p,
+                                               RepresentativePayloadExportDenseStringComponentFunction
+                                                   representative_payload_export_dense_string_component_p,
+                                               RepresentativePayloadDestroyFunction
+                                                   representative_payload_destroy_p,
                                                LinearCreateFunction linear_create_p,
                                                LinearCreateFilteredFunction
                                                    linear_create_filtered_p,
@@ -607,6 +646,23 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       composite_group_key_export_dense_string_component(
           composite_group_key_export_dense_string_component_p),
       composite_group_key_destroy(composite_group_key_destroy_p),
+      representative_payload_create(representative_payload_create_p),
+      representative_payload_capture(representative_payload_capture_p),
+      representative_payload_finalize_validation(
+          representative_payload_finalize_validation_p),
+      representative_payload_active_group_count(
+          representative_payload_active_group_count_p),
+      representative_payload_current_string_bytes(
+          representative_payload_current_string_bytes_p),
+      representative_payload_current_live_payload_bytes(
+          representative_payload_current_live_payload_bytes_p),
+      representative_payload_peak_live_payload_bytes(
+          representative_payload_peak_live_payload_bytes_p),
+      representative_payload_export_dense_component(
+          representative_payload_export_dense_component_p),
+      representative_payload_export_dense_string_component(
+          representative_payload_export_dense_string_component_p),
+      representative_payload_destroy(representative_payload_destroy_p),
       linear_create(linear_create_p), linear_create_filtered(linear_create_filtered_p),
       linear_update(linear_update_p), linear_update_batch(linear_update_batch_p),
       linear_update_batch_filtered(linear_update_batch_filtered_p),
@@ -684,6 +740,7 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(int32_t device_i
     requirements.string_group_key = true;
     requirements.composite_group_key = true;
     requirements.bounded_composite_group_key = true;
+    requirements.representative_payload = true;
     requirements.linear_aggregate = true;
     requirements.decimal_product_sum = true;
     requirements.decimal_affine_product_sum = true;
@@ -742,7 +799,8 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
                                      requirements.grouped_string_min;
         const bool string_derived_features =
             requirements.string_transform || requirements.string_case;
-        const bool string_batch_features = string_features || string_derived_features;
+        const bool string_batch_features = string_features || string_derived_features ||
+                                           requirements.representative_payload;
         const bool any_hash_join = requirements.hash_join_batch_project ||
                                    requirements.persistent_hash_join ||
                                    requirements.persistent_hash_join_build_output;
@@ -1012,6 +1070,54 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             LoadOptionalSymbol<CompositeGroupKeyDestroyFunction>(
                 handle, any_composite_group_key,
                 "tqex_composite_group_key_state_destroy");
+        auto representative_payload_version =
+            LoadOptionalSymbol<RepresentativePayloadVersionFunction>(
+                handle, requirements.representative_payload,
+                "tqex_representative_payload_c_api_version");
+        auto representative_payload_available =
+            LoadOptionalSymbol<RepresentativePayloadAvailableFunction>(
+                handle, requirements.representative_payload,
+                "tqex_representative_payload_backend_available");
+        auto representative_payload_create =
+            LoadOptionalSymbol<RepresentativePayloadCreateFunction>(
+                handle, requirements.representative_payload,
+                "tqex_representative_payload_state_create_bounded");
+        auto representative_payload_capture =
+            LoadOptionalSymbol<RepresentativePayloadCaptureFunction>(
+                handle, requirements.representative_payload,
+                "tqex_representative_payload_state_capture_batch");
+        auto representative_payload_finalize_validation =
+            LoadOptionalSymbol<RepresentativePayloadFinalizeValidationFunction>(
+                handle, requirements.representative_payload,
+                "tqex_representative_payload_state_finalize_validation");
+        auto representative_payload_active_group_count =
+            LoadOptionalSymbol<RepresentativePayloadCountFunction>(
+                handle, requirements.representative_payload,
+                "tqex_representative_payload_active_group_count");
+        auto representative_payload_current_string_bytes =
+            LoadOptionalSymbol<RepresentativePayloadCountFunction>(
+                handle, requirements.representative_payload,
+                "tqex_representative_payload_current_string_bytes");
+        auto representative_payload_current_live_payload_bytes =
+            LoadOptionalSymbol<RepresentativePayloadCountFunction>(
+                handle, requirements.representative_payload,
+                "tqex_representative_payload_current_live_payload_bytes");
+        auto representative_payload_peak_live_payload_bytes =
+            LoadOptionalSymbol<RepresentativePayloadCountFunction>(
+                handle, requirements.representative_payload,
+                "tqex_representative_payload_peak_live_payload_bytes");
+        auto representative_payload_export_dense_component =
+            LoadOptionalSymbol<RepresentativePayloadExportDenseComponentFunction>(
+                handle, requirements.representative_payload,
+                "tqex_representative_payload_state_export_dense_component");
+        auto representative_payload_export_dense_string_component =
+            LoadOptionalSymbol<RepresentativePayloadExportDenseStringComponentFunction>(
+                handle, requirements.representative_payload,
+                "tqex_representative_payload_state_export_dense_string_component");
+        auto representative_payload_destroy =
+            LoadOptionalSymbol<RepresentativePayloadDestroyFunction>(
+                handle, requirements.representative_payload,
+                "tqex_representative_payload_state_destroy");
         auto linear_version = LoadOptionalSymbol<LinearVersionFunction>(
             handle, requirements.linear_aggregate, "tqex_linear_aggregate_c_api_version");
         auto linear_available = LoadOptionalSymbol<LinearAvailableFunction>(
@@ -1317,6 +1423,43 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
                 reject(composite_group_key_health_error.data());
             }
         }
+        if (candidate_ok && requirements.representative_payload &&
+            (!representative_payload_version ||
+             !representative_payload_available ||
+             !representative_payload_create ||
+             !representative_payload_capture ||
+             !representative_payload_finalize_validation ||
+             !representative_payload_active_group_count ||
+             !representative_payload_current_string_bytes ||
+             !representative_payload_current_live_payload_bytes ||
+             !representative_payload_peak_live_payload_bytes ||
+             !representative_payload_export_dense_component ||
+             !representative_payload_export_dense_string_component ||
+             !representative_payload_destroy)) {
+            reject("LibTorch backend " + candidate +
+                   " is missing required representative payload TQEX C API symbols");
+        }
+        if (candidate_ok && requirements.representative_payload &&
+            representative_payload_version() !=
+                TQEX_REPRESENTATIVE_PAYLOAD_C_API_VERSION) {
+            reject("LibTorch backend " + candidate +
+                   " has unsupported representative payload TQEX C API version " +
+                   std::to_string(representative_payload_version()));
+        }
+        if (candidate_ok && requirements.representative_payload) {
+            std::array<char,
+                       TQEX_REPRESENTATIVE_PAYLOAD_C_API_ERROR_CAPACITY>
+                representative_payload_health_error {};
+            if (!representative_payload_available(
+                    device_index, representative_payload_health_error.data(),
+                    representative_payload_health_error.size())) {
+                const string detail = representative_payload_health_error[0]
+                                          ? string(representative_payload_health_error.data())
+                                          : "requested device is unavailable";
+                reject("LibTorch backend " + candidate +
+                       " representative payload health check failed: " + detail);
+            }
+        }
         if (candidate_ok && requirements.linear_aggregate &&
             (!linear_version || !linear_available || !linear_create ||
              !linear_create_filtered || !linear_update || !linear_update_batch ||
@@ -1558,6 +1701,16 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             composite_group_key_export_dense_component,
             composite_group_key_export_dense_string_component,
             composite_group_key_destroy,
+            representative_payload_create,
+            representative_payload_capture,
+            representative_payload_finalize_validation,
+            representative_payload_active_group_count,
+            representative_payload_current_string_bytes,
+            representative_payload_current_live_payload_bytes,
+            representative_payload_peak_live_payload_bytes,
+            representative_payload_export_dense_component,
+            representative_payload_export_dense_string_component,
+            representative_payload_destroy,
             linear_create, linear_create_filtered, linear_update, linear_update_batch,
             linear_update_batch_filtered, linear_finalize, linear_destroy,
             decimal_affine_create,
@@ -2606,6 +2759,514 @@ void NativeAggregateBackend::UpdateFromBatch(tqex_aggregate_state *state,
         const string detail = error[0] ? string(error.data()) : "unknown resident update failure";
         throw ExecutorException("TQEX resident aggregate update failed: " + detail);
     }
+}
+
+shared_ptr<NativeRepresentativePayloadProgram>
+NativeAggregateBackend::CreateRepresentativePayload(
+    const vector<int32_t> &scalar_types, int32_t validation_mode,
+    int64_t max_groups, int64_t max_string_bytes,
+    int64_t max_live_payload_bytes) const {
+    auto create_fn = RequireFeature(
+        representative_payload_create, "representative payload", "creation");
+    auto destroy_fn = RequireFeature(
+        representative_payload_destroy, "representative payload", "destruction");
+    if (scalar_types.empty() ||
+        scalar_types.size() > TQEX_REPRESENTATIVE_PAYLOAD_MAX_COMPONENTS ||
+        (validation_mode != TQEX_REPRESENTATIVE_PAYLOAD_PROVEN &&
+         validation_mode != TQEX_REPRESENTATIVE_PAYLOAD_RUNTIME_EXACT) ||
+        max_groups < 0 || max_string_bytes < 0 ||
+        max_live_payload_bytes < 0) {
+        throw ExecutorException(
+            "TQEX representative payload creation contract is invalid");
+    }
+    for (const auto scalar_type : scalar_types) {
+        if (scalar_type != TQEX_REPRESENTATIVE_SCALAR_INT32 &&
+            scalar_type != TQEX_REPRESENTATIVE_SCALAR_INT64 &&
+            scalar_type != TQEX_REPRESENTATIVE_SCALAR_BOOL &&
+            scalar_type != TQEX_REPRESENTATIVE_SCALAR_STRING) {
+            throw ExecutorException(
+                "TQEX representative payload creation has an unsupported component type");
+        }
+    }
+
+    tqex_representative_payload_state *state = nullptr;
+    std::array<char, TQEX_REPRESENTATIVE_PAYLOAD_C_API_ERROR_CAPACITY> error {};
+    if (create_fn(scalar_types.data(),
+                  NumericCast<int32_t>(scalar_types.size()), validation_mode,
+                  device_index, max_groups, max_string_bytes,
+                  max_live_payload_bytes, &state, error.data(),
+                  error.size()) != 0 ||
+        !state) {
+        if (state) {
+            destroy_fn(state);
+        }
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown representative payload creation failure";
+        throw ExecutorException(
+            "TQEX representative payload creation failed: " + detail);
+    }
+    return shared_ptr<NativeRepresentativePayloadProgram>(
+        new NativeRepresentativePayloadProgram(destroy_fn, state,
+                                               scalar_types));
+}
+
+void NativeAggregateBackend::CaptureRepresentativePayload(
+    const NativeRepresentativePayloadProgram &program,
+    const tqex_batch_state *batch, int32_t group_id_slot,
+    const vector<int32_t> &payload_slots, int64_t active_group_count,
+    int64_t max_call_live_payload_bytes) const {
+    auto capture_fn = RequireFeature(
+        representative_payload_capture, "representative payload", "capture");
+    if (!batch || group_id_slot < 0 ||
+        payload_slots.size() != program.scalar_types.size() ||
+        active_group_count < 0 || max_call_live_payload_bytes < 0) {
+        throw ExecutorException(
+            "TQEX representative payload capture contract is invalid");
+    }
+    for (const auto payload_slot : payload_slots) {
+        if (payload_slot < 0) {
+            throw ExecutorException(
+                "TQEX representative payload capture slots must be non-negative");
+        }
+    }
+    std::array<char, TQEX_REPRESENTATIVE_PAYLOAD_C_API_ERROR_CAPACITY> error {};
+    if (capture_fn(program.state, batch, group_id_slot,
+                   payload_slots.data(),
+                   NumericCast<int32_t>(payload_slots.size()),
+                   active_group_count, max_call_live_payload_bytes,
+                   error.data(), error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown representative payload capture failure";
+        throw ExecutorException(
+            "TQEX representative payload capture failed: " + detail);
+    }
+}
+
+void NativeAggregateBackend::FinalizeRepresentativePayloadValidation(
+    const NativeRepresentativePayloadProgram &program) const {
+    auto finalize_fn = RequireFeature(
+        representative_payload_finalize_validation, "representative payload",
+        "validation finalization");
+    std::array<char, TQEX_REPRESENTATIVE_PAYLOAD_C_API_ERROR_CAPACITY> error {};
+    if (finalize_fn(program.state, error.data(), error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown representative payload validation failure";
+        throw ExecutorException(
+            "TQEX representative payload validation failed: " + detail);
+    }
+}
+
+int64_t NativeAggregateBackend::RepresentativePayloadActiveGroupCount(
+    const NativeRepresentativePayloadProgram &program) const {
+    auto count_fn = RequireFeature(
+        representative_payload_active_group_count, "representative payload",
+        "active group count");
+    const auto count = count_fn(program.state);
+    if (count < 0) {
+        throw ExecutorException(
+            "TQEX representative payload returned an invalid active group count");
+    }
+    return count;
+}
+
+int64_t NativeAggregateBackend::RepresentativePayloadCurrentStringBytes(
+    const NativeRepresentativePayloadProgram &program) const {
+    auto count_fn = RequireFeature(
+        representative_payload_current_string_bytes, "representative payload",
+        "current retained VARCHAR bytes");
+    const auto count = count_fn(program.state);
+    if (count < 0) {
+        throw ExecutorException(
+            "TQEX representative payload returned invalid current VARCHAR bytes");
+    }
+    return count;
+}
+
+int64_t
+NativeAggregateBackend::RepresentativePayloadCurrentLivePayloadBytes(
+    const NativeRepresentativePayloadProgram &program) const {
+    auto count_fn = RequireFeature(
+        representative_payload_current_live_payload_bytes,
+        "representative payload", "current live payload bytes");
+    const auto count = count_fn(program.state);
+    if (count < 0) {
+        throw ExecutorException(
+            "TQEX representative payload returned invalid current live payload bytes");
+    }
+    return count;
+}
+
+int64_t NativeAggregateBackend::RepresentativePayloadPeakLivePayloadBytes(
+    const NativeRepresentativePayloadProgram &program) const {
+    auto count_fn = RequireFeature(
+        representative_payload_peak_live_payload_bytes,
+        "representative payload", "peak live payload bytes");
+    const auto count = count_fn(program.state);
+    if (count < 0) {
+        throw ExecutorException(
+            "TQEX representative payload returned invalid peak live payload bytes");
+    }
+    return count;
+}
+
+NativeDenseCompositeComponent
+NativeAggregateBackend::ExportDenseRepresentativePayloadComponent(
+    const NativeRepresentativePayloadProgram &program,
+    int32_t component_index, int64_t start_index,
+    int64_t group_count) const {
+    auto export_fn = RequireFeature(
+        representative_payload_export_dense_component,
+        "representative payload", "dense component export");
+    if (component_index < 0 ||
+        NumericCast<size_t>(component_index) >= program.scalar_types.size()) {
+        throw ExecutorException(
+            "TQEX representative payload export component is out of range");
+    }
+    const auto scalar_type =
+        program.scalar_types[NumericCast<size_t>(component_index)];
+    if (scalar_type == TQEX_REPRESENTATIVE_SCALAR_STRING) {
+        throw ExecutorException(
+            "TQEX representative payload numeric export does not accept VARCHAR");
+    }
+    if (start_index < 0 || group_count < 0) {
+        throw ExecutorException(
+            "TQEX representative payload export range must be non-negative");
+    }
+    const auto active_group_count =
+        RepresentativePayloadActiveGroupCount(program);
+    if (start_index > active_group_count ||
+        group_count > active_group_count - start_index) {
+        throw ExecutorException(
+            "TQEX representative payload export exceeds the dense group range");
+    }
+
+    NativeDenseCompositeComponent result;
+    result.scalar_type = scalar_type;
+    result.offsets.clear();
+    result.values.resize(NumericCast<size_t>(group_count));
+    result.validity.resize(NumericCast<size_t>(group_count));
+    result.dense_ids.reserve(NumericCast<size_t>(group_count));
+    for (int64_t index = 0; index < group_count; ++index) {
+        result.dense_ids.push_back(start_index + index);
+    }
+    if (group_count == 0) {
+        return result;
+    }
+    int64_t written = -1;
+    std::array<char, TQEX_REPRESENTATIVE_PAYLOAD_C_API_ERROR_CAPACITY> error {};
+    if (export_fn(program.state, component_index, start_index,
+                  result.values.data(), result.validity.data(), group_count,
+                  &written, error.data(), error.size()) != 0) {
+        const string detail = error[0]
+                                  ? string(error.data())
+                                  : "unknown representative payload numeric export failure";
+        throw ExecutorException(
+            "TQEX representative payload numeric export failed: " + detail);
+    }
+    if (written != group_count) {
+        throw ExecutorException(
+            "TQEX representative payload numeric export was incomplete");
+    }
+    for (int64_t index = 0; index < group_count; ++index) {
+        const auto output_index = NumericCast<size_t>(index);
+        const auto is_valid = result.validity[output_index] != 0;
+        if (!is_valid && result.values[output_index] != 0) {
+            throw ExecutorException(
+                "TQEX representative payload NULL value was not canonicalized");
+        }
+        result.validity[output_index] = is_valid ? 1 : 0;
+    }
+    return result;
+}
+
+NativeDenseCompositeComponent
+NativeAggregateBackend::ExportDenseRepresentativePayloadStringComponent(
+    const NativeRepresentativePayloadProgram &program,
+    int32_t component_index, int64_t start_index,
+    int64_t group_count) const {
+    auto export_fn = RequireFeature(
+        representative_payload_export_dense_string_component,
+        "representative payload", "dense VARCHAR component export");
+    if (component_index < 0 ||
+        NumericCast<size_t>(component_index) >= program.scalar_types.size()) {
+        throw ExecutorException(
+            "TQEX representative payload VARCHAR export component is out of range");
+    }
+    const auto scalar_type =
+        program.scalar_types[NumericCast<size_t>(component_index)];
+    if (scalar_type != TQEX_REPRESENTATIVE_SCALAR_STRING) {
+        throw ExecutorException(
+            "TQEX representative payload VARCHAR export requires a VARCHAR component");
+    }
+    if (start_index < 0 || group_count < 0) {
+        throw ExecutorException(
+            "TQEX representative payload VARCHAR export range must be non-negative");
+    }
+    const auto active_group_count =
+        RepresentativePayloadActiveGroupCount(program);
+    if (start_index > active_group_count ||
+        group_count > active_group_count - start_index) {
+        throw ExecutorException(
+            "TQEX representative payload VARCHAR export exceeds the dense group range");
+    }
+
+    NativeDenseCompositeComponent result;
+    result.scalar_type = scalar_type;
+    result.values.clear();
+    result.dense_ids.reserve(NumericCast<size_t>(group_count));
+    for (int64_t index = 0; index < group_count; ++index) {
+        result.dense_ids.push_back(start_index + index);
+    }
+    if (group_count == 0) {
+        return result;
+    }
+    if (NumericCast<uint64_t>(group_count) >=
+        NumericCast<uint64_t>(result.offsets.max_size())) {
+        throw ExecutorException(
+            "TQEX representative payload VARCHAR export exceeds host capacity");
+    }
+    result.offsets.reserve(NumericCast<size_t>(group_count + 1));
+    result.validity.reserve(NumericCast<size_t>(group_count));
+
+    int64_t current_index = start_index;
+    const auto end_index = start_index + group_count;
+    while (current_index < end_index) {
+        const auto string_capacity = std::min<int64_t>(
+            end_index - current_index, COMPOSITE_STRING_OFFSET_CHUNK);
+        vector<int64_t> offsets(NumericCast<size_t>(string_capacity + 1));
+        vector<uint8_t> validity(NumericCast<size_t>(string_capacity));
+        int64_t byte_capacity = COMPOSITE_STRING_INITIAL_BYTES;
+        while (true) {
+            vector<uint8_t> bytes(NumericCast<size_t>(byte_capacity));
+            int64_t offsets_written = 0;
+            int64_t bytes_written = 0;
+            std::array<char, TQEX_REPRESENTATIVE_PAYLOAD_C_API_ERROR_CAPACITY>
+                error {};
+            if (export_fn(
+                    program.state, component_index, current_index,
+                    offsets.data(), NumericCast<int64_t>(offsets.size()),
+                    bytes.data(), byte_capacity, validity.data(),
+                    NumericCast<int64_t>(validity.size()), &offsets_written,
+                    &bytes_written, error.data(), error.size()) != 0) {
+                const string detail = error[0]
+                                          ? string(error.data())
+                                          : "unknown representative payload VARCHAR export failure";
+                throw ExecutorException(
+                    "TQEX representative payload VARCHAR export failed: " +
+                    detail);
+            }
+            if (offsets_written < 1 ||
+                offsets_written > NumericCast<int64_t>(offsets.size()) ||
+                bytes_written < 0 || bytes_written > byte_capacity ||
+                offsets[0] != 0 ||
+                offsets[NumericCast<size_t>(offsets_written - 1)] !=
+                    bytes_written) {
+                throw ExecutorException(
+                    "TQEX representative payload VARCHAR export returned an invalid packed span");
+            }
+            for (int64_t offset_index = 1;
+                 offset_index < offsets_written; ++offset_index) {
+                if (offsets[NumericCast<size_t>(offset_index)] <
+                        offsets[NumericCast<size_t>(offset_index - 1)] ||
+                    offsets[NumericCast<size_t>(offset_index)] >
+                        bytes_written) {
+                    throw ExecutorException(
+                        "TQEX representative payload VARCHAR export returned invalid offsets");
+                }
+            }
+            const auto strings_written = offsets_written - 1;
+            if (strings_written == 0) {
+                if (byte_capacity >= COMPOSITE_STRING_MAX_BYTES) {
+                    throw ExecutorException(
+                        "TQEX representative payload VARCHAR export has one value exceeding 64 MiB");
+                }
+                byte_capacity = std::min<int64_t>(
+                    byte_capacity * 2, COMPOSITE_STRING_MAX_BYTES);
+                continue;
+            }
+            const auto byte_base = NumericCast<int64_t>(result.bytes.size());
+            if (bytes_written > COMPOSITE_STRING_MAX_BYTES - byte_base) {
+                throw ExecutorException(
+                    "TQEX representative payload VARCHAR export exceeds 64 MiB");
+            }
+            result.bytes.insert(
+                result.bytes.end(), bytes.begin(),
+                bytes.begin() + NumericCast<size_t>(bytes_written));
+            for (int64_t string_index = 0;
+                 string_index < strings_written; ++string_index) {
+                const auto is_valid =
+                    validity[NumericCast<size_t>(string_index)] != 0;
+                const auto begin =
+                    offsets[NumericCast<size_t>(string_index)];
+                const auto end =
+                    offsets[NumericCast<size_t>(string_index + 1)];
+                if (!is_valid && begin != end) {
+                    throw ExecutorException(
+                        "TQEX representative payload NULL VARCHAR was not canonicalized");
+                }
+                result.validity.push_back(is_valid ? 1 : 0);
+            }
+            for (int64_t offset_index = 1;
+                 offset_index < offsets_written; ++offset_index) {
+                const auto offset =
+                    offsets[NumericCast<size_t>(offset_index)];
+                if (offset > std::numeric_limits<int64_t>::max() - byte_base) {
+                    throw ExecutorException(
+                        "TQEX representative payload VARCHAR offset overflow");
+                }
+                result.offsets.push_back(byte_base + offset);
+            }
+            current_index += strings_written;
+            break;
+        }
+    }
+    if (result.offsets.size() != NumericCast<size_t>(group_count + 1) ||
+        result.validity.size() != NumericCast<size_t>(group_count) ||
+        result.offsets.back() != NumericCast<int64_t>(result.bytes.size())) {
+        throw ExecutorException(
+            "TQEX representative payload VARCHAR export was incomplete");
+    }
+    return result;
+}
+
+NativeDenseCompositeComponent
+NativeAggregateBackend::ExportSelectedRepresentativePayloadComponent(
+    const NativeRepresentativePayloadProgram &program,
+    int32_t component_index,
+    const vector<int64_t> &selected_dense_ids) const {
+    NativeSelectedVarcharByteBudget varchar_budget;
+    return ExportSelectedRepresentativePayloadComponent(
+        program, component_index, selected_dense_ids, varchar_budget);
+}
+
+NativeDenseCompositeComponent
+NativeAggregateBackend::ExportSelectedRepresentativePayloadComponent(
+    const NativeRepresentativePayloadProgram &program,
+    int32_t component_index, const vector<int64_t> &selected_dense_ids,
+    NativeSelectedVarcharByteBudget &varchar_budget) const {
+    if (component_index < 0 ||
+        NumericCast<size_t>(component_index) >= program.scalar_types.size()) {
+        throw ExecutorException(
+            "TQEX selected representative payload component is out of range");
+    }
+    if (selected_dense_ids.size() >
+        NumericCast<size_t>(COMPOSITE_SELECTED_EXPORT_LIMIT)) {
+        throw ExecutorException(
+            "TQEX selected representative payload window exceeds 4096 groups");
+    }
+    const auto active_group_count =
+        RepresentativePayloadActiveGroupCount(program);
+    vector<pair<int64_t, size_t>> requests;
+    requests.reserve(selected_dense_ids.size());
+    for (size_t output_index = 0;
+         output_index < selected_dense_ids.size(); ++output_index) {
+        const auto dense_id = selected_dense_ids[output_index];
+        if (dense_id < 0 || dense_id >= active_group_count) {
+            throw ExecutorException(
+                "TQEX selected representative payload dense id is out of range");
+        }
+        requests.emplace_back(dense_id, output_index);
+    }
+    std::sort(requests.begin(), requests.end());
+    for (size_t index = 1; index < requests.size(); ++index) {
+        if (requests[index - 1].first == requests[index].first) {
+            throw ExecutorException(
+                "TQEX selected representative payload has a duplicate dense id");
+        }
+    }
+
+    NativeDenseCompositeComponent result;
+    result.scalar_type =
+        program.scalar_types[NumericCast<size_t>(component_index)];
+    result.dense_ids = selected_dense_ids;
+    result.validity.resize(selected_dense_ids.size());
+    const auto is_string =
+        result.scalar_type == TQEX_REPRESENTATIVE_SCALAR_STRING;
+    vector<vector<uint8_t>> selected_bytes;
+    int64_t selected_string_byte_count = 0;
+    if (is_string) {
+        selected_bytes.resize(selected_dense_ids.size());
+    } else {
+        result.offsets.clear();
+        result.values.resize(selected_dense_ids.size());
+    }
+    if (requests.empty()) {
+        return result;
+    }
+
+    size_t request_index = 0;
+    while (request_index < requests.size()) {
+        const auto range_begin = request_index++;
+        while (request_index < requests.size() &&
+               requests[request_index].first ==
+                   requests[request_index - 1].first + 1) {
+            ++request_index;
+        }
+        const auto range_start = requests[range_begin].first;
+        const auto range_count = request_index - range_begin;
+        auto exported =
+            is_string
+                ? ExportDenseRepresentativePayloadStringComponent(
+                      program, component_index, range_start,
+                      NumericCast<int64_t>(range_count))
+                : ExportDenseRepresentativePayloadComponent(
+                      program, component_index, range_start,
+                      NumericCast<int64_t>(range_count));
+        if (exported.validity.size() != range_count ||
+            exported.dense_ids.size() != range_count ||
+            (!is_string && exported.values.size() != range_count) ||
+            (is_string &&
+             (exported.offsets.size() != range_count + 1 ||
+              exported.offsets.back() !=
+                  NumericCast<int64_t>(exported.bytes.size())))) {
+            throw ExecutorException(
+                "TQEX selected representative payload range export was incomplete");
+        }
+        if (is_string) {
+            const auto range_bytes =
+                NumericCast<int64_t>(exported.bytes.size());
+            if (range_bytes >
+                COMPOSITE_STRING_MAX_BYTES - selected_string_byte_count) {
+                throw ExecutorException(
+                    "TQEX selected representative payload VARCHAR window exceeds 64 MiB");
+            }
+            varchar_budget.PreflightAndReserve(
+                range_bytes, "representative payload VARCHAR component " +
+                                 std::to_string(component_index));
+            selected_string_byte_count += range_bytes;
+        }
+        for (size_t index = range_begin; index < request_index; ++index) {
+            const auto key_index = NumericCast<size_t>(
+                requests[index].first - range_start);
+            const auto output_index = requests[index].second;
+            result.validity[output_index] = exported.validity[key_index];
+            if (is_string) {
+                const auto begin =
+                    NumericCast<size_t>(exported.offsets[key_index]);
+                const auto end =
+                    NumericCast<size_t>(exported.offsets[key_index + 1]);
+                selected_bytes[output_index].assign(
+                    exported.bytes.begin() + begin,
+                    exported.bytes.begin() + end);
+            } else {
+                result.values[output_index] = exported.values[key_index];
+            }
+        }
+    }
+    if (is_string) {
+        result.offsets.reserve(selected_dense_ids.size() + 1);
+        result.offsets.push_back(0);
+        result.bytes.reserve(NumericCast<size_t>(selected_string_byte_count));
+        for (auto &bytes : selected_bytes) {
+            result.bytes.insert(result.bytes.end(), bytes.begin(), bytes.end());
+            result.offsets.push_back(
+                NumericCast<int64_t>(result.bytes.size()));
+        }
+    }
+    return result;
 }
 
 shared_ptr<NativeGroupedAggregateProgram> NativeAggregateBackend::CreateGroupedAggregate(
