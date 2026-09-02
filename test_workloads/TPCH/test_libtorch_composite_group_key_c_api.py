@@ -43,6 +43,14 @@ class CompositeState(ctypes.Structure):
     pass
 
 
+class PackedNumericRange(ctypes.Structure):
+    _fields_ = [
+        ("min_value", ctypes.c_int64),
+        ("max_value", ctypes.c_int64),
+        ("nullable", ctypes.c_int32),
+    ]
+
+
 class DictionaryDomain(ctypes.Structure):
     _fields_ = [
         ("id", ctypes.c_uint64),
@@ -114,6 +122,18 @@ class CompositeGroupKeyTest(unittest.TestCase):
             ctypes.c_size_t,
         ]
         lib.tqex_composite_group_key_state_create.restype = ctypes.c_int32
+        lib.tqex_composite_group_key_state_create_packed_numeric.argtypes = [
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(PackedNumericRange),
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.POINTER(CompositeState)),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.tqex_composite_group_key_state_create_packed_numeric.restype = (
+            ctypes.c_int32
+        )
         lib.tqex_composite_group_key_state_create_bounded.argtypes = [
             ctypes.POINTER(ctypes.c_int32),
             ctypes.c_int32,
@@ -353,6 +373,23 @@ class CompositeGroupKeyTest(unittest.TestCase):
         self.assertEqual(status, 0, self._error(error))
         return state
 
+    def create_packed_state(self, scalar_types, ranges, device_index=-1):
+        types = (ctypes.c_int32 * len(scalar_types))(*scalar_types)
+        range_specs = (PackedNumericRange * len(ranges))(*ranges)
+        state = ctypes.POINTER(CompositeState)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_composite_group_key_state_create_packed_numeric(
+            types,
+            range_specs,
+            len(scalar_types),
+            device_index,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error(error))
+        return state
+
     def create_bounded_state(
         self,
         scalar_types,
@@ -547,9 +584,17 @@ class CompositeGroupKeyTest(unittest.TestCase):
         self.assertEqual(status, 0, self._error(error))
         return output_slot.value
 
-    def run_numeric_lookup_case(self, device_index=-1):
-        state = self.create_state(
-            [ScalarType.INT32, ScalarType.INT64], device_index
+    def run_numeric_lookup_case(self, device_index=-1, packed=False):
+        state = (
+            self.create_packed_state(
+                [ScalarType.INT32, ScalarType.INT64],
+                [PackedNumericRange(0, 9, 0), PackedNumericRange(0, 90, 0)],
+                device_index,
+            )
+            if packed
+            else self.create_state(
+                [ScalarType.INT32, ScalarType.INT64], device_index
+            )
         )
         build = self.create_batch(2, device_index)
         probe = self.create_batch(6, device_index)
@@ -897,7 +942,7 @@ class CompositeGroupKeyTest(unittest.TestCase):
             self.library.tqex_composite_group_key_state_destroy(state)
 
     def test_version_and_cpu_backend_probe(self):
-        self.assertEqual(self.library.tqex_composite_group_key_c_api_version(), 5)
+        self.assertEqual(self.library.tqex_composite_group_key_c_api_version(), 6)
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         self.assertEqual(
             self.library.tqex_composite_group_key_backend_available(-1, error, len(error)),
@@ -913,8 +958,228 @@ class CompositeGroupKeyTest(unittest.TestCase):
             self.library.tqex_composite_group_key_peak_live_payload_bytes(None), -1
         )
 
+    def _run_packed_numeric_encode_case(self, packed, device_index=-1):
+        scalar_types = [ScalarType.INT32, ScalarType.INT64]
+        state = (
+            self.create_packed_state(
+                scalar_types,
+                [
+                    PackedNumericRange(-2, 2, 1),
+                    PackedNumericRange(-10, 10, 1),
+                ],
+                device_index,
+            )
+            if packed
+            else self.create_state(scalar_types, device_index)
+        )
+        batches = []
+        try:
+            morsels = [
+                (
+                    [2, -2, 0, 1, 99],
+                    [1, 1, 0, 1, 1],
+                    [-10, 10, 0, -1, 99],
+                    [1, 1, 0, 1, 1],
+                    [1, 1, 1, 1, 0],
+                ),
+                (
+                    [2, 0, -2, 1, 0],
+                    [1, 0, 1, 1, 1],
+                    [-10, 5, 0, -1, 0],
+                    [1, 1, 0, 1, 1],
+                    [1, 1, 1, 1, 1],
+                ),
+            ]
+            for left, left_valid, right, right_valid, selection in morsels:
+                batch = self.create_batch(len(left), device_index)
+                slots = [
+                    self.add_column(
+                        batch, ScalarType.INT32, left, left_valid
+                    ),
+                    self.add_column(
+                        batch, ScalarType.INT64, right, right_valid
+                    ),
+                ]
+                selector = self.add_column(
+                    batch, ScalarType.INT32, selection
+                )
+                self.apply_selection(batch, selector)
+                batches.append((batch, self.encode(state, batch, slots)))
+
+            group_count = (
+                self.library.tqex_composite_group_key_active_group_count(state)
+            )
+            return (
+                list(
+                    zip(
+                        self.export_component(state, 0),
+                        self.export_component(state, 1),
+                    )
+                ),
+                self.count_groups(batches, group_count, device_index),
+            )
+        finally:
+            for batch, _ in batches:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_packed_numeric_matches_generic_stable_dense_ids_and_nulls_cpu(self):
+        packed = self._run_packed_numeric_encode_case(True)
+        generic = self._run_packed_numeric_encode_case(False)
+        self.assertEqual(packed, generic)
+        self.assertEqual(
+            packed,
+            (
+                [
+                    (2, -10),
+                    (-2, 10),
+                    (None, None),
+                    (1, -1),
+                    (None, 5),
+                    (-2, None),
+                    (0, 0),
+                ],
+                [2, 1, 1, 2, 1, 1, 1],
+            ),
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_packed_numeric_matches_cpu_and_generic(self):
+        self.assertEqual(
+            self._run_packed_numeric_encode_case(True, 0),
+            self._run_packed_numeric_encode_case(True, -1),
+        )
+
+    def test_packed_numeric_creation_preflights_ranges_and_product(self):
+        def assert_fails(scalar_types, ranges, expected):
+            types = (ctypes.c_int32 * len(scalar_types))(*scalar_types)
+            range_specs = (PackedNumericRange * len(ranges))(*ranges)
+            state = ctypes.POINTER(CompositeState)()
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_composite_group_key_state_create_packed_numeric(
+                types,
+                range_specs,
+                len(scalar_types),
+                -1,
+                ctypes.byref(state),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertFalse(state)
+            self.assertIn(expected, self._error(error))
+
+        assert_fails(
+            [ScalarType.STRING], [PackedNumericRange(0, 1, 0)], "INT32/INT64"
+        )
+        assert_fails(
+            [ScalarType.INT32], [PackedNumericRange(2, 1, 0)], "min_value"
+        )
+        assert_fails(
+            [ScalarType.INT32], [PackedNumericRange(0, 1, 2)], "nullable"
+        )
+        assert_fails(
+            [ScalarType.INT32],
+            [PackedNumericRange(-(1 << 31) - 1, 0, 0)],
+            "physical INT32",
+        )
+        assert_fails(
+            [ScalarType.INT64],
+            [PackedNumericRange(0, (1 << 63) - 1, 0)],
+            "product",
+        )
+        assert_fails(
+            [ScalarType.INT64, ScalarType.INT64],
+            [
+                PackedNumericRange(0, 3_037_000_499, 0),
+                PackedNumericRange(0, 3_037_000_499, 0),
+            ],
+            "product",
+        )
+
+        state = self.create_packed_state(
+            [ScalarType.INT64],
+            [PackedNumericRange(0, (1 << 63) - 2, 0)],
+        )
+        self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_packed_numeric_runtime_violation_fails_before_mutation_and_retries(self):
+        state = self.create_packed_state(
+            [ScalarType.INT32, ScalarType.INT64],
+            [PackedNumericRange(0, 5, 0), PackedNumericRange(-1, 1, 1)],
+        )
+        outside = self.create_batch(2)
+        unexpected_null = self.create_batch(1)
+        retry = self.create_batch(2)
+        try:
+            outside_slots = [
+                self.add_column(outside, ScalarType.INT32, [1, 6]),
+                self.add_column(outside, ScalarType.INT64, [0, 0]),
+            ]
+            self.encode_failure(state, outside, outside_slots, "declared range")
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), 0
+            )
+
+            null_slots = [
+                self.add_column(
+                    unexpected_null, ScalarType.INT32, [0], [0]
+                ),
+                self.add_column(
+                    unexpected_null, ScalarType.INT64, [0], [1]
+                ),
+            ]
+            self.encode_failure(
+                state, unexpected_null, null_slots, "nullability"
+            )
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), 0
+            )
+
+            retry_slots = [
+                self.add_column(retry, ScalarType.INT32, [1, 5]),
+                self.add_column(
+                    retry, ScalarType.INT64, [0, 0], [1, 0]
+                ),
+            ]
+            self.encode(state, retry, retry_slots)
+            self.assertEqual(
+                list(
+                    zip(
+                        self.export_component(state, 0),
+                        self.export_component(state, 1),
+                    )
+                ),
+                [(1, 0), (5, None)],
+            )
+        finally:
+            self.library.tqex_batch_destroy(retry)
+            self.library.tqex_batch_destroy(unexpected_null)
+            self.library.tqex_batch_destroy(outside)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_packed_numeric_identity_ignores_forced_fingerprint_collisions(self):
+        previous = os.environ.get("TQEX_TEST_COMPOSITE_FINGERPRINT_BITS")
+        os.environ["TQEX_TEST_COMPOSITE_FINGERPRINT_BITS"] = "0"
+        try:
+            self.assertEqual(
+                self._run_packed_numeric_encode_case(True),
+                self._run_packed_numeric_encode_case(False),
+            )
+        finally:
+            if previous is None:
+                os.environ.pop("TQEX_TEST_COMPOSITE_FINGERPRINT_BITS", None)
+            else:
+                os.environ["TQEX_TEST_COMPOSITE_FINGERPRINT_BITS"] = previous
+
     def test_numeric_lookup_is_read_only_and_invalidates_absent_null_and_unselected(self):
         self.assertEqual(self.run_numeric_lookup_case(), [2, 1])
+
+    def test_packed_numeric_lookup_matches_generic_read_only_semantics(self):
+        self.assertEqual(
+            self.run_numeric_lookup_case(packed=True),
+            self.run_numeric_lookup_case(packed=False),
+        )
 
     def test_numeric_lookup_rejects_malformed_key_count(self):
         state = self.create_state([ScalarType.INT32, ScalarType.INT64])
@@ -2667,7 +2932,19 @@ class CompositeGroupKeyTest(unittest.TestCase):
             if candidate_start >= 0 and candidate_end >= 0
             else ""
         )
-        device_only_encode_source = encode_source.replace(candidate_analysis, "")
+        packed_start = encode_source.find("at::Tensor PackExactNumericTuple")
+        packed_end = encode_source.find(
+            "// Fingerprints are indexing metadata", packed_start
+        )
+        packed_preflight = (
+            encode_source[packed_start:packed_end]
+            if packed_start >= 0 and packed_end >= 0
+            else ""
+        )
+        device_only_encode_source = (
+            encode_source.replace(candidate_analysis, "")
+            .replace(packed_preflight, "")
+        )
         for forbidden in (
             "unordered_map",
             "std::map",
@@ -2705,6 +2982,12 @@ class CompositeGroupKeyTest(unittest.TestCase):
         self.assertIn("at::stack", candidate_analysis)
         self.assertEqual(candidate_analysis.count(".to(at::kCPU)"), 1)
         self.assertNotIn("data_ptr<", candidate_analysis)
+        self.assertTrue(packed_preflight)
+        self.assertEqual(packed_preflight.count(".to(at::kCPU)"), 1)
+        self.assertIn("outside_range.any()", packed_preflight)
+        self.assertIn("unexpected_null.any()", packed_preflight)
+        self.assertIn("range.multiplier", packed_preflight)
+        self.assertNotIn("data_ptr<", packed_preflight)
         self.assertNotIn("at::zeros_like(*matched_dense_ids)", encode_source)
         self.assertIn("InsertLookupRun", encode_source)
         self.assertIn("lookup_levels", encode_source)
@@ -2738,7 +3021,7 @@ class CompositeGroupKeyTest(unittest.TestCase):
         self.assertNotIn("for (", local_string_match)
         string_fingerprint = encode_source[
             encode_source.index("TupleFingerprints BuildStringFingerprints") :
-            encode_source.index("TupleFingerprints BuildTupleFingerprints")
+            encode_source.index("at::Tensor PackExactNumericTuple")
         ]
         self.assertIn("at::bucketize", string_fingerprint)
         self.assertIn("scatter_add_", string_fingerprint)
@@ -2777,7 +3060,10 @@ class CompositeGroupKeyTest(unittest.TestCase):
             / "include"
             / "tqex_composite_group_key_c_api.h"
         ).read_text(encoding="utf-8")
-        self.assertIn("TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 5u", header)
+        self.assertIn("TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 6u", header)
+        self.assertIn(
+            "tqex_composite_group_key_state_create_packed_numeric", header
+        )
         self.assertIn("tqex_composite_group_key_state_create_bounded", header)
         self.assertIn("tqex_composite_group_key_state_lookup_batch", header)
         self.assertIn(

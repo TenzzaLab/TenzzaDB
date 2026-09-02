@@ -23,6 +23,7 @@ struct CompositeLookupRun {
     at::Tensor secondary;
     at::Tensor dense_ids;
     int64_t row_count = 0;
+    bool packed_numeric = false;
 };
 
 struct CompositeStringArena {
@@ -37,14 +38,25 @@ enum class CompositeStringInputMode : int32_t {
     DICTIONARY = 2,
 };
 
+struct PackedNumericComponent {
+    int64_t min_value = 0;
+    int64_t max_value = 0;
+    int64_t radix = 0;
+    int64_t multiplier = 0;
+    bool nullable = false;
+};
+
 struct tqex_composite_group_key_state {
     tqex_composite_group_key_state(at::Device device_p,
                                    std::vector<int32_t> scalar_types_p,
                                    int64_t max_groups_p,
                                    int64_t max_string_bytes_p,
                                    int64_t max_live_payload_bytes_p,
-                                   bool bounded_p)
+                                   bool bounded_p,
+                                   std::vector<PackedNumericComponent>
+                                       packed_numeric_p)
         : device(std::move(device_p)), scalar_types(std::move(scalar_types_p)),
+          packed_numeric(std::move(packed_numeric_p)),
           max_groups(max_groups_p), max_string_bytes(max_string_bytes_p),
           max_live_payload_bytes(max_live_payload_bytes_p),
           bounded(bounded_p) {
@@ -76,6 +88,7 @@ struct tqex_composite_group_key_state {
 
     at::Device device;
     std::vector<int32_t> scalar_types;
+    std::vector<PackedNumericComponent> packed_numeric;
 
     // Component payloads live in geometrically grown append-only arenas in
     // dense-id discovery order. Device-resident fingerprint LSM runs only
@@ -237,6 +250,10 @@ bool IsSupportedScalarType(int32_t scalar_type) {
 
 bool IsStringScalarType(int32_t scalar_type) {
     return scalar_type == TQEX_COMPOSITE_GROUP_KEY_SCALAR_STRING;
+}
+
+bool UsesPackedNumericKeys(const tqex_composite_group_key_state *state) {
+    return !state->packed_numeric.empty();
 }
 
 bool UsesDictionaryCodes(const tqex_composite_group_key_state *state,
@@ -816,6 +833,61 @@ TupleFingerprints BuildStringFingerprints(
     return {primary.contiguous(), secondary.contiguous()};
 }
 
+at::Tensor PackExactNumericTuple(
+    const tqex_composite_group_key_state *state,
+    const ResidentMixedTuple &tuple) {
+    if (!UsesPackedNumericKeys(state) ||
+        tuple.values.size() != state->packed_numeric.size()) {
+        throw std::invalid_argument(
+            "packed composite numeric state and tuple widths differ");
+    }
+    const auto row_count = tuple.RowCount();
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(state->device);
+    const auto bool_options =
+        at::TensorOptions().dtype(at::kBool).device(state->device);
+    auto outside_range = at::zeros({row_count}, bool_options);
+    auto unexpected_null = at::zeros({row_count}, bool_options);
+    for (size_t component = 0; component < state->packed_numeric.size();
+         ++component) {
+        const auto &range = state->packed_numeric[component];
+        const auto &values = tuple.values[component];
+        const auto &validity = tuple.validity[component];
+        outside_range |= validity.logical_and(
+            values.lt(range.min_value).logical_or(
+                values.gt(range.max_value)));
+        if (!range.nullable) {
+            unexpected_null |= validity.logical_not();
+        }
+    }
+    auto violations = at::stack(
+                          {outside_range.any(), unexpected_null.any()})
+                          .to(at::kCPU)
+                          .contiguous();
+    if (violations.select(0, 0).item<bool>()) {
+        throw std::out_of_range(
+            "selected composite numeric value is outside its declared range");
+    }
+    if (violations.select(0, 1).item<bool>()) {
+        throw std::invalid_argument(
+            "selected composite numeric NULL violates declared nullability");
+    }
+
+    auto packed = at::zeros({row_count}, long_options);
+    for (size_t component = 0; component < state->packed_numeric.size();
+         ++component) {
+        const auto &range = state->packed_numeric[component];
+        const auto &validity = tuple.validity[component];
+        auto digit = tuple.values[component] - range.min_value;
+        if (range.nullable) {
+            digit = digit + 1;
+        }
+        digit = at::where(validity, digit, at::zeros_like(digit));
+        packed = packed + digit * range.multiplier;
+    }
+    return packed.contiguous();
+}
+
 // Fingerprints are indexing metadata, never tuple identity. Values are already
 // canonical zero for NULL, while the validity contribution keeps distinct NULL
 // patterns apart in the normal fast path. Exact comparison remains mandatory.
@@ -825,6 +897,10 @@ TupleFingerprints BuildTupleFingerprints(
     const auto row_count = tuple.RowCount();
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(state->device);
+    if (UsesPackedNumericKeys(state)) {
+        auto packed = PackExactNumericTuple(state, tuple);
+        return {std::move(packed), at::zeros({row_count}, long_options)};
+    }
     auto primary = at::full({row_count}, 1469598103934665603LL, long_options);
     auto secondary = at::full({row_count}, 1099511628211LL, long_options);
     for (size_t component = 0; component < tuple.values.size(); ++component) {
@@ -1041,7 +1117,9 @@ FingerprintFirstEncodeResult FingerprintFirstExactMixedTupleEncode(
     }
 
     auto order = at::arange(row_count, long_options);
-    order = StableArgsort(fingerprints.secondary, order);
+    if (!UsesPackedNumericKeys(state)) {
+        order = StableArgsort(fingerprints.secondary, order);
+    }
     order = StableArgsort(fingerprints.primary, order);
     auto ordered_primary = fingerprints.primary.index_select(0, order);
     auto ordered_secondary = fingerprints.secondary.index_select(0, order);
@@ -1061,6 +1139,14 @@ FingerprintFirstEncodeResult FingerprintFirstExactMixedTupleEncode(
     codes.index_copy_(0, order, ordered_codes);
     auto representative_positions = SelectRows(boundary);
     auto representatives = order.index_select(0, representative_positions);
+
+    // Packed numeric keys are injective over the declared component domains,
+    // including their reserved NULL digits. Equal packed keys are therefore
+    // exact tuple identity and never require fingerprint collision checks.
+    if (UsesPackedNumericKeys(state)) {
+        return {{std::move(codes), std::move(representatives)},
+                std::move(fingerprints)};
+    }
 
     // Only adjacent rows inside a dual-fingerprint run need exact validation:
     // equality is transitive, so all adjacent matches prove the whole run is
@@ -1083,7 +1169,8 @@ FingerprintFirstEncodeResult FingerprintFirstExactMixedTupleEncode(
 }
 
 CompositeLookupRun MakeLookupRun(at::Tensor primary, at::Tensor secondary,
-                                 at::Tensor dense_ids) {
+                                 at::Tensor dense_ids,
+                                 bool packed_numeric = false) {
     const auto row_count = dense_ids.numel();
     if (primary.numel() != row_count || secondary.numel() != row_count) {
         throw std::invalid_argument(
@@ -1092,10 +1179,12 @@ CompositeLookupRun MakeLookupRun(at::Tensor primary, at::Tensor secondary,
     auto order = at::arange(
         row_count,
         at::TensorOptions().dtype(at::kLong).device(dense_ids.device()));
-    order = StableArgsort(secondary, order);
+    if (!packed_numeric) {
+        order = StableArgsort(secondary, order);
+    }
     order = StableArgsort(primary, order);
     return {primary.index_select(0, order), secondary.index_select(0, order),
-            dense_ids.index_select(0, order), row_count};
+            dense_ids.index_select(0, order), row_count, packed_numeric};
 }
 
 CompositeLookupRun MergeLookupRuns(const CompositeLookupRun &left,
@@ -1108,7 +1197,8 @@ CompositeLookupRun MergeLookupRuns(const CompositeLookupRun &left,
     }
     return MakeLookupRun(at::cat({left.primary, right.primary}, 0),
                          at::cat({left.secondary, right.secondary}, 0),
-                         at::cat({left.dense_ids, right.dense_ids}, 0));
+                         at::cat({left.dense_ids, right.dense_ids}, 0),
+                         left.packed_numeric);
 }
 
 void InsertLookupRun(tqex_composite_group_key_state *state,
@@ -1441,6 +1531,30 @@ void ResolveBoundedCandidatePairs(
     }
 }
 
+at::Tensor LookupPackedNumericDenseIds(
+    const tqex_composite_group_key_state *state,
+    const at::Tensor &packed_keys) {
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(state->device);
+    auto matched_dense_ids =
+        at::full({packed_keys.numel()}, -1, long_options);
+    for (const auto &run : state->lookup_levels) {
+        if (run.row_count == 0) {
+            continue;
+        }
+        auto positions = at::searchsorted(run.primary, packed_keys);
+        auto in_range = positions.lt(run.row_count);
+        auto safe_positions = positions.clamp_max(run.row_count - 1);
+        auto exact = in_range.logical_and(
+            run.primary.index_select(0, safe_positions).eq(packed_keys));
+        auto publish = matched_dense_ids.lt(0).logical_and(exact);
+        matched_dense_ids = at::where(
+            publish, run.dense_ids.index_select(0, safe_positions),
+            matched_dense_ids);
+    }
+    return matched_dense_ids;
+}
+
 at::Tensor LookupExistingDenseIds(
     const tqex_composite_group_key_state *state,
     const ResidentMixedTuple &queries,
@@ -1450,6 +1564,9 @@ at::Tensor LookupExistingDenseIds(
     const auto query_count = queries.RowCount();
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(state->device);
+    if (UsesPackedNumericKeys(state)) {
+        return LookupPackedNumericDenseIds(state, fingerprints.primary);
+    }
     auto matched_dense_ids = at::full({query_count}, -1, long_options);
     auto query_ids = at::arange(query_count, long_options);
     for (const auto &run : state->lookup_levels) {
@@ -2213,7 +2330,7 @@ void EncodeResidentTupleChunk(
             MakeLookupRun(
                 fingerprints.primary.index_select(0, ordered_new_categories),
                 fingerprints.secondary.index_select(0, ordered_new_categories),
-                ordered_dense_ids));
+                ordered_dense_ids, UsesPackedNumericKeys(state)));
         state->current_live_payload_bytes =
             CurrentPersistentPayloadBytes(state);
     }
@@ -2274,10 +2391,72 @@ int64_t InitialPersistentPayloadBytes(
     return total;
 }
 
+std::vector<PackedNumericComponent> ValidatePackedNumericRanges(
+    const int32_t *scalar_types,
+    const tqex_composite_group_key_numeric_range *ranges,
+    int32_t key_count) {
+    if (!scalar_types || !ranges) {
+        throw std::invalid_argument(
+            "packed composite scalar types and ranges must not be null");
+    }
+    if (key_count < 1 ||
+        key_count >
+            static_cast<int32_t>(TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS)) {
+        throw std::invalid_argument(
+            "composite key count must be between one and eight");
+    }
+
+    std::vector<PackedNumericComponent> result;
+    result.reserve(static_cast<size_t>(key_count));
+    auto product = static_cast<unsigned __int128>(1);
+    const auto max_product = static_cast<unsigned __int128>(
+        std::numeric_limits<int64_t>::max());
+    for (int32_t component = 0; component < key_count; ++component) {
+        const auto scalar_type = scalar_types[component];
+        if (scalar_type != TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT32 &&
+            scalar_type != TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT64) {
+            throw std::invalid_argument(
+                "packed composite keys support INT32/INT64 components only");
+        }
+        const auto &range = ranges[component];
+        if (range.nullable != 0 && range.nullable != 1) {
+            throw std::invalid_argument(
+                "packed composite range nullable must be zero or one");
+        }
+        if (range.min_value > range.max_value) {
+            throw std::invalid_argument(
+                "packed composite range min_value exceeds max_value");
+        }
+        if (scalar_type == TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT32 &&
+            (range.min_value < std::numeric_limits<int32_t>::min() ||
+             range.max_value > std::numeric_limits<int32_t>::max())) {
+            throw std::invalid_argument(
+                "packed composite range exceeds its physical INT32 domain");
+        }
+        const auto width =
+            static_cast<unsigned __int128>(
+                static_cast<__int128>(range.max_value) -
+                static_cast<__int128>(range.min_value) + 1) +
+            static_cast<unsigned __int128>(range.nullable);
+        if (width == 0 || width > max_product ||
+            product > max_product / width) {
+            throw std::overflow_error(
+                "packed composite mixed-radix product exceeds INT64_MAX");
+        }
+        result.push_back(
+            {range.min_value, range.max_value,
+             static_cast<int64_t>(width), static_cast<int64_t>(product),
+             range.nullable != 0});
+        product *= width;
+    }
+    return result;
+}
+
 void CreateCompositeState(
     const int32_t *scalar_types, int32_t key_count, int32_t device_index,
     int64_t max_groups, int64_t max_string_bytes,
     int64_t max_live_payload_bytes, bool bounded,
+    std::vector<PackedNumericComponent> packed_numeric,
     tqex_composite_group_key_state **state) {
     if (!state || !scalar_types) {
         throw std::invalid_argument(
@@ -2317,7 +2496,7 @@ void CreateCompositeState(
     }
     auto created = std::make_unique<tqex_composite_group_key_state>(
         device, std::move(types), max_groups, max_string_bytes,
-        max_live_payload_bytes, bounded);
+        max_live_payload_bytes, bounded, std::move(packed_numeric));
     created->fingerprint_bits = ConfiguredFingerprintBits();
     created->current_live_payload_bytes =
         CurrentPersistentPayloadBytes(created.get());
@@ -2445,7 +2624,7 @@ extern "C" int32_t tqex_composite_group_key_state_create(
             scalar_types, key_count, device_index,
             std::numeric_limits<int64_t>::max(),
             std::numeric_limits<int64_t>::max(),
-            std::numeric_limits<int64_t>::max(), false, state);
+            std::numeric_limits<int64_t>::max(), false, {}, state);
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));
@@ -2453,6 +2632,37 @@ extern "C" int32_t tqex_composite_group_key_state_create(
     } catch (...) {
         CopyError(error, error_capacity,
                   "unknown native composite group key creation error");
+        return 1;
+    }
+}
+
+extern "C" int32_t
+tqex_composite_group_key_state_create_packed_numeric(
+    const int32_t *scalar_types,
+    const tqex_composite_group_key_numeric_range *ranges,
+    int32_t key_count, int32_t device_index,
+    tqex_composite_group_key_state **state, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (state) {
+        *state = nullptr;
+    }
+    try {
+        auto packed_numeric =
+            ValidatePackedNumericRanges(scalar_types, ranges, key_count);
+        CreateCompositeState(
+            scalar_types, key_count, device_index,
+            std::numeric_limits<int64_t>::max(),
+            std::numeric_limits<int64_t>::max(),
+            std::numeric_limits<int64_t>::max(), false,
+            std::move(packed_numeric), state);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native packed composite group key creation error");
         return 1;
     }
 }
@@ -2469,7 +2679,7 @@ extern "C" int32_t tqex_composite_group_key_state_create_bounded(
     try {
         CreateCompositeState(
             scalar_types, key_count, device_index, max_groups,
-            max_string_bytes, max_live_payload_bytes, true, state);
+            max_string_bytes, max_live_payload_bytes, true, {}, state);
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));

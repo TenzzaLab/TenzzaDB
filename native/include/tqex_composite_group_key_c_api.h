@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 5u
+#define TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 6u
 #define TQEX_COMPOSITE_GROUP_KEY_C_API_ERROR_CAPACITY 256u
 #define TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS 8u
 
@@ -22,6 +22,16 @@ typedef enum tqex_composite_group_key_scalar_type {
     TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT64 = 2,
     TQEX_COMPOSITE_GROUP_KEY_SCALAR_STRING = 6,
 } tqex_composite_group_key_scalar_type;
+
+// Inclusive logical domain for one packed numeric component. nullable must be
+// 0 or 1. A nullable domain reserves digit zero for SQL NULL and shifts valid
+// values by one. The checked product of all resulting radix widths must be no
+// greater than INT64_MAX.
+typedef struct tqex_composite_group_key_numeric_range {
+    int64_t min_value;
+    int64_t max_value;
+    int32_t nullable;
+} tqex_composite_group_key_numeric_range;
 
 typedef struct tqex_composite_group_key_state tqex_composite_group_key_state;
 typedef struct tqex_batch_state tqex_batch_state;
@@ -39,6 +49,19 @@ TQEX_COMPOSITE_GROUP_KEY_C_API int32_t tqex_composite_group_key_backend_availabl
 TQEX_COMPOSITE_GROUP_KEY_C_API int32_t tqex_composite_group_key_state_create(
     const int32_t *scalar_types, int32_t key_count, int32_t device_index,
     tqex_composite_group_key_state **state, char *error, size_t error_capacity);
+
+// Creates an unbounded numeric-only encoder whose declared component domains
+// admit exact collision-free mixed-radix packing into nonnegative INT64. Calls
+// fail before mutation if a selected valid value is outside its declared range
+// or a selected NULL appears in a component declared non-nullable. The generic
+// constructor remains available for all other numeric and VARCHAR shapes.
+TQEX_COMPOSITE_GROUP_KEY_C_API int32_t
+tqex_composite_group_key_state_create_packed_numeric(
+    const int32_t *scalar_types,
+    const tqex_composite_group_key_numeric_range *ranges,
+    int32_t key_count, int32_t device_index,
+    tqex_composite_group_key_state **state, char *error,
+    size_t error_capacity);
 
 // Creates the same append-only encoder with hard logical and resident-payload
 // bounds. max_groups counts exact tuple identities. max_string_bytes counts
