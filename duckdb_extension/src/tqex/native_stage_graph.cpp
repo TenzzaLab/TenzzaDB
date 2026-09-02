@@ -60,11 +60,16 @@ NativeHashBuildStageSpec::NativeHashBuildStageSpec(
     NativeStateId state_id_p, NativeStageJoinKind join_kind_p,
     bool probe_is_left_p, std::vector<NativeSlotId> key_slots_p,
     std::vector<NativeSlotId> payload_slots_p, uint64_t initial_capacity_p,
-    uint64_t max_build_rows_p)
+    uint64_t max_build_rows_p, NativeJoinKeyLayout key_layout_p,
+    int64_t dense_min_key_p, int64_t dense_max_key_p,
+    int64_t max_dense_key_range_p)
     : state_id(state_id_p), join_kind(join_kind_p),
       probe_is_left(probe_is_left_p), key_slots(std::move(key_slots_p)),
       payload_slots(std::move(payload_slots_p)),
-      initial_capacity(initial_capacity_p), max_build_rows(max_build_rows_p) {
+      initial_capacity(initial_capacity_p), max_build_rows(max_build_rows_p),
+      key_layout(key_layout_p), dense_min_key(dense_min_key_p),
+      dense_max_key(dense_max_key_p),
+      max_dense_key_range(max_dense_key_range_p) {
 }
 
 NativeHashProbeStageSpec::NativeHashProbeStageSpec(
@@ -338,6 +343,19 @@ constexpr uint64_t ABSOLUTE_MAX_LIVE_BYTES = 6ULL * 1024ULL * 1024ULL * 1024ULL;
 NativeStageGraphValidationResult Invalid(const std::string &message,
                                          NativeStageId stage_id = NATIVE_STAGE_INVALID_ID) {
     return NativeStageGraphValidationResult(false, message, stage_id);
+}
+
+bool DenseInclusiveRangeFitsCap(int64_t minimum, int64_t maximum,
+                                int64_t cap) {
+    if (maximum < minimum || cap <= 0) {
+        return false;
+    }
+    const auto distance = static_cast<uint64_t>(maximum) -
+                          static_cast<uint64_t>(minimum);
+    if (distance == std::numeric_limits<uint64_t>::max()) {
+        return false;
+    }
+    return distance + 1 <= static_cast<uint64_t>(cap);
 }
 
 bool SameType(const NativeStageSlotType &left, const NativeStageSlotType &right) {
@@ -922,6 +940,34 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                 spec.max_build_rows > ABSOLUTE_MAX_BUILD_ROWS) {
                 return Invalid("HASH_BUILD stage violates its supported probe-left INNER/LEFT/ANTI or build-output SEMI contract", node.id);
             }
+            switch (spec.key_layout) {
+            case NativeJoinKeyLayout::GENERIC_HASH:
+            case NativeJoinKeyLayout::UNIQUE_SORTED:
+                if (spec.dense_min_key != 0 || spec.dense_max_key != -1 ||
+                    spec.max_dense_key_range != 0) {
+                    return Invalid(
+                        "non-dense HASH_BUILD key layouts require sentinel dense metadata",
+                        node.id);
+                }
+                break;
+            case NativeJoinKeyLayout::DENSE_UNIQUE:
+                if (!DenseInclusiveRangeFitsCap(
+                        spec.dense_min_key, spec.dense_max_key,
+                        spec.max_dense_key_range)) {
+                    return Invalid(
+                        "DENSE_UNIQUE inclusive key range must fit max_dense_key_range",
+                        node.id);
+                }
+                break;
+            default:
+                return Invalid("HASH_BUILD key layout is invalid", node.id);
+            }
+            if (spec.key_layout != NativeJoinKeyLayout::GENERIC_HASH &&
+                spec.key_slots.size() != 1) {
+                return Invalid(
+                    "unique HASH_BUILD key layouts require exactly one build key",
+                    node.id);
+            }
             if (spec.max_build_rows > budget.max_build_rows) {
                 return Invalid("HASH_BUILD max rows exceeds the stage graph resource budget",
                                node.id);
@@ -939,6 +985,14 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
         case NativeStageKind::HASH_PROBE: {
             const auto &spec = graph.HashProbes()[node.spec_index];
             auto build = join_states.find(spec.state_id);
+            if (build != join_states.end() &&
+                build->second->key_layout !=
+                    NativeJoinKeyLayout::GENERIC_HASH &&
+                spec.key_slots.size() != 1) {
+                return Invalid(
+                    "unique HASH_PROBE key layouts require exactly one probe key",
+                    node.id);
+            }
             const bool joined_rows =
                 build != join_states.end() &&
                 (build->second->join_kind == NativeStageJoinKind::INNER ||

@@ -3,6 +3,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -92,6 +93,13 @@ struct GraphFaults {
     bool representative_mode_none = false;
     bool representative_empty_identity = false;
     bool representative_bad_type = false;
+    NativeJoinKeyLayout join_key_layout =
+        NativeJoinKeyLayout::GENERIC_HASH;
+    int64_t dense_min_key = 0;
+    int64_t dense_max_key = -1;
+    int64_t max_dense_key_range = 0;
+    bool multiple_build_keys = false;
+    bool multiple_probe_keys = false;
 };
 
 NativeStageGraph MakeGraph(const GraphFaults &faults = GraphFaults()) {
@@ -256,13 +264,20 @@ NativeStageGraph MakeGraph(const GraphFaults &faults = GraphFaults()) {
                                   : true,
                         faults.empty_join_keys
                             ? std::vector<NativeSlotId> {}
+                            : faults.multiple_build_keys
+                                  ? std::vector<NativeSlotId> {1, 1}
                             : std::vector<NativeSlotId> {1},
                         std::vector<NativeSlotId> {2}, 16,
-                        faults.build_over_budget ? 2000 : 1000);
+                        faults.build_over_budget ? 2000 : 1000,
+                        faults.join_key_layout, faults.dense_min_key,
+                        faults.dense_max_key,
+                        faults.max_dense_key_range);
     std::vector<NativeHashProbeStageSpec> probes;
     probes.emplace_back(100,
                         faults.empty_join_keys
                             ? std::vector<NativeSlotId> {}
+                            : faults.multiple_probe_keys
+                                  ? std::vector<NativeSlotId> {3, 3}
                             : std::vector<NativeSlotId> {3},
                         faults.semi_build_output && !faults.semi_probe_payload
                             ? std::vector<NativeSlotId> {}
@@ -1386,6 +1401,70 @@ int main() {
             "valid probe-left LEFT graph rejected: " + valid_left.error);
     left.nullable_join_output_mismatch = true;
     RequireInvalid(MakeGraph(left), "nullable build payload");
+    GraphFaults unique_sorted;
+    unique_sorted.join_key_layout = NativeJoinKeyLayout::UNIQUE_SORTED;
+    auto valid_unique_sorted =
+        ValidateNativeStageGraph(MakeGraph(unique_sorted));
+    Require(valid_unique_sorted.valid,
+            "valid UNIQUE_SORTED graph rejected: " +
+                valid_unique_sorted.error);
+    GraphFaults dense_unique;
+    dense_unique.join_key_layout = NativeJoinKeyLayout::DENSE_UNIQUE;
+    dense_unique.dense_min_key = -4;
+    dense_unique.dense_max_key = 3;
+    dense_unique.max_dense_key_range = 8;
+    auto valid_dense_unique =
+        ValidateNativeStageGraph(MakeGraph(dense_unique));
+    Require(valid_dense_unique.valid,
+            "valid DENSE_UNIQUE graph at the exact range cap rejected: " +
+                valid_dense_unique.error);
+    dense_unique.dense_min_key = std::numeric_limits<int64_t>::max();
+    dense_unique.dense_max_key = std::numeric_limits<int64_t>::max();
+    dense_unique.max_dense_key_range = 1;
+    auto valid_extreme_dense_unique =
+        ValidateNativeStageGraph(MakeGraph(dense_unique));
+    Require(valid_extreme_dense_unique.valid,
+            "valid singleton DENSE_UNIQUE graph at INT64_MAX rejected: " +
+                valid_extreme_dense_unique.error);
+    dense_unique.dense_min_key = -4;
+    dense_unique.dense_max_key = 3;
+    dense_unique.max_dense_key_range = 7;
+    RequireInvalid(MakeGraph(dense_unique),
+                   "DENSE_UNIQUE inclusive key range");
+    dense_unique.max_dense_key_range = 8;
+    dense_unique.dense_min_key = 4;
+    dense_unique.dense_max_key = 3;
+    RequireInvalid(MakeGraph(dense_unique),
+                   "DENSE_UNIQUE inclusive key range");
+    dense_unique.dense_min_key = std::numeric_limits<int64_t>::min();
+    dense_unique.dense_max_key = std::numeric_limits<int64_t>::max();
+    dense_unique.max_dense_key_range =
+        std::numeric_limits<int64_t>::max();
+    RequireInvalid(MakeGraph(dense_unique),
+                   "DENSE_UNIQUE inclusive key range");
+    dense_unique.dense_min_key = 0;
+    dense_unique.dense_max_key = 0;
+    dense_unique.max_dense_key_range = 0;
+    RequireInvalid(MakeGraph(dense_unique),
+                   "DENSE_UNIQUE inclusive key range");
+    GraphFaults generic_dense_metadata;
+    generic_dense_metadata.dense_min_key = 1;
+    generic_dense_metadata.dense_max_key = 1;
+    generic_dense_metadata.max_dense_key_range = 1;
+    RequireInvalid(MakeGraph(generic_dense_metadata),
+                   "sentinel dense metadata");
+    unique_sorted.dense_min_key = 1;
+    RequireInvalid(MakeGraph(unique_sorted), "sentinel dense metadata");
+    unique_sorted.dense_min_key = 0;
+    unique_sorted.multiple_build_keys = true;
+    RequireInvalid(MakeGraph(unique_sorted), "exactly one build key");
+    unique_sorted.multiple_build_keys = false;
+    unique_sorted.multiple_probe_keys = true;
+    RequireInvalid(MakeGraph(unique_sorted), "exactly one probe key");
+    GraphFaults invalid_layout;
+    invalid_layout.join_key_layout =
+        static_cast<NativeJoinKeyLayout>(std::numeric_limits<uint8_t>::max());
+    RequireInvalid(MakeGraph(invalid_layout), "key layout is invalid");
     GraphFaults fault;
     fault.mismatched_probe_key = true;
     RequireInvalid(MakeGraph(fault), "key type differs");

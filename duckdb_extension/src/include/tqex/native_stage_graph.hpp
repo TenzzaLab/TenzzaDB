@@ -61,6 +61,12 @@ enum class NativeStageJoinKind : uint8_t {
     ANTI,
 };
 
+enum class NativeJoinKeyLayout : uint8_t {
+    GENERIC_HASH,
+    UNIQUE_SORTED,
+    DENSE_UNIQUE,
+};
+
 // Describes when and from which side HASH_PROBE materializes its output.
 // MATCHED_BUILD_ROWS is a deferred SEMI result: probes only mark resident
 // build rows, then the stage emits every matched build row at most once after
@@ -149,7 +155,12 @@ struct NativeHashBuildStageSpec {
                              std::vector<NativeSlotId> key_slots_p,
                              std::vector<NativeSlotId> payload_slots_p,
                              uint64_t initial_capacity_p,
-                             uint64_t max_build_rows_p);
+                             uint64_t max_build_rows_p,
+                             NativeJoinKeyLayout key_layout_p =
+                                 NativeJoinKeyLayout::GENERIC_HASH,
+                             int64_t dense_min_key_p = 0,
+                             int64_t dense_max_key_p = -1,
+                             int64_t max_dense_key_range_p = 0);
 
     const NativeStateId state_id;
     const NativeStageJoinKind join_kind;
@@ -158,6 +169,10 @@ struct NativeHashBuildStageSpec {
     const std::vector<NativeSlotId> payload_slots;
     const uint64_t initial_capacity;
     const uint64_t max_build_rows;
+    const NativeJoinKeyLayout key_layout;
+    const int64_t dense_min_key;
+    const int64_t dense_max_key;
+    const int64_t max_dense_key_range;
 };
 
 struct NativeHashProbeStageSpec {
