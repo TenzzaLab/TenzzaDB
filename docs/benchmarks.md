@@ -17,6 +17,7 @@ This repository keeps benchmark numbers in dated reports rather than in the READ
 - `docs/benchmarks/2026-09-02-tpch-q10-tensor-composite-optimization.json` records the generic tensorized composite-group optimization driven by Q10: full-byte fingerprint construction, ragged exact comparison, cross-query correctness, and the remaining gap to DuckDB. It is optimization evidence, not an acceptance pass.
 - `docs/benchmarks/2026-09-02-tpch-q16-selected-composite-export.json` records the ABI-v5 arbitrary selected dense-id export used by Q16, including exact dual-mode SF1 results and the Nsight reduction in fragmented D2H copies and synchronizations. It remains non-accepting because Q16 is slower than DuckDB and unsupported by the legacy adapter.
 - `docs/benchmarks/2026-09-02-launch-sync-optimization-wave.json` records the shared launch/synchronization reductions for TPC-H Q4 and ClickBench Q23/Q26. The focused paths improve by 2.51x to 21.91x while retaining full dual-mode correctness, but none yet clears the per-query 2x DuckDB gate.
+- `docs/benchmarks/2026-09-02-resident-varchar-dictionary-cache.json` records the ClickBench 1M resident exact-lex dictionary cache A/B for Q6, Q23, Q26, Q34, and Q35 in pure-GPU and hybrid modes. Q6, Q26, and Q34 meet their feature gates; Q23 and Q35 do not, so automatic selection remains off.
 - `docs/benchmarks/2026-09-02-tpch-q10-representative-grouping.json` records schema-proven early identity grouping, dense-id-only join propagation, batched representative export, and large-morsel Q10 execution. It cuts the prior checkpoint by more than 11x and reaches DuckDB parity, but not the required 2x speedup; a slower CUDA Graph experiment was reverted.
 - `docs/benchmarks/2026-09-01-tpch-sf1-dual-mode-native-support.json` is the current SF1 dual-mode correctness matrix: Q1–Q22 pass childless required-native pure-GPU and hybrid CUDA execution with zero fallback on an RTX 4090. The checkpoint includes one full single-connection all-22 run per mode; no correctness queries remain.
 - `docs/benchmarks/tpch-q12-sf1-native-support.json` records the first validated typed stage-graph slice: exact childless CPU, pure-GPU, and hybrid correctness at SF1.
@@ -42,6 +43,28 @@ joined-result cache reports nonzero resident bytes, every timed sample must
 also report a hit for that cache. CUDA is synchronized
 immediately before and after each native and legacy-GPU timed region. DuckDB is
 measured with its CPU buffer state warmed under the same warm-up count.
+
+### Resident VARCHAR dictionary cache
+
+The focused ClickBench 1M prepared-query A/B below compares a warm `required`
+dictionary hit with the same native path under cache `off`; it is not a
+comparison with DuckDB or legacy Python. All rows match the DuckDB oracle
+(including permitted TOP-N ties), remain childless, and report zero fallback.
+
+| Query | Consumer | Pure GPU off -> warm | Hybrid off -> warm | Gate |
+| --- | --- | ---: | ---: | --- |
+| Q6 | VARCHAR `COUNT DISTINCT` | 105.547 -> 27.127 ms (3.89x) | 109.623 -> 25.906 ms (4.23x) | `MET` |
+| Q23 | grouped VARCHAR `MIN` | 280.247 -> 215.589 ms (1.30x) | 277.215 -> 204.627 ms (1.35x) | `NOT_MET` |
+| Q26 | lexicographic Top-N | 38.137 -> 15.489 ms (2.46x) | 22.291 -> 13.399 ms (1.66x) | `MET` |
+| Q34 | VARCHAR group key | 352.215 -> 75.844 ms (4.64x) | 338.256 -> 76.714 ms (4.41x) | `MET` |
+| Q35 | composite VARCHAR group key | 220.837 -> 118.265 ms (1.87x) | 244.335 -> 122.901 ms (1.99x) | `NOT_MET` |
+
+Nsight shows kernel-launch reductions of 89.6% for Q6, 58.4% for Q23, 80.2%
+for Q26, 98.7% for Q34, and 82.3% for Q35. Q23 misses its mandatory 2.0x
+promotion threshold, and Q35 also misses the strict 2.0x target. Consequently
+`tqex_string_dictionary_cache` stays `off` by default; `required` remains the
+explicit experimental path. The workload-wide strict 2x gate is still
+`NOT_MET`.
 
 Each JSON query record includes `native_ms`, `legacy_ms`, `duckdb_ms`,
 `speedup_vs_legacy`, `speedup_vs_duckdb`, `passes_legacy_gate`, and
