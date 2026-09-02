@@ -221,7 +221,7 @@ TqexFusionPolicy GetTqexCudaGraphPolicy(ClientContext &context) {
     Value value;
     if (!context.TryGetCurrentSetting("tqex_cuda_graph", value) ||
         value.IsNull()) {
-        return TqexFusionPolicy::OFF;
+        return TqexFusionPolicy::AUTO;
     }
     return ParseTqexCudaGraphPolicy(value.ToString());
 }
@@ -248,7 +248,7 @@ void RegisterTqexExecutionOptions(DatabaseInstance &database) {
     config.AddExtensionOption(
         "tqex_cuda_graph",
         "Resident grouped Top-N CUDA Graph policy: off, auto, or required",
-        LogicalType::VARCHAR, Value("off"), ValidateCudaGraphPolicy);
+        LogicalType::VARCHAR, Value("auto"), ValidateCudaGraphPolicy);
     config.AddExtensionOption(
         "tqex_string_dictionary_cache",
         "Resident exact-binary VARCHAR dictionary cache policy: off, auto, or required",

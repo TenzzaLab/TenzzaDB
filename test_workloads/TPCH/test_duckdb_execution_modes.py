@@ -113,6 +113,31 @@ class DuckdbExecutionModeTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "off, auto, or required"):
             self.connection.execute("SET tqex_grouped_update_many='cuda-only'")
 
+    def test_cuda_graph_defaults_to_auto_and_explicit_policies_remain_valid(self):
+        self.assertEqual(
+            self.connection.execute(
+                "SELECT current_setting('tqex_cuda_graph')"
+            ).fetchone()[0],
+            "auto",
+        )
+        self.assertEqual(self.status()["cuda_graph_policy"], "auto")
+        for policy in ("off", "auto"):
+            self.connection.execute(f"SET tqex_cuda_graph='{policy}'")
+            self.assertEqual(
+                self.connection.execute(
+                    "SELECT current_setting('tqex_cuda_graph')"
+                ).fetchone()[0],
+                policy,
+            )
+        # REQUIRED is accepted, but an unrelated CPU query is deliberately
+        # ineligible and would fail closed before current_setting can run.
+        self.connection.execute("SET tqex_cuda_graph='required'")
+        self.connection.execute("SET tqex_cuda_graph='auto'")
+
+    def test_invalid_cuda_graph_policy_is_rejected_when_set(self):
+        with self.assertRaisesRegex(Exception, "off, auto, or required"):
+            self.connection.execute("SET tqex_cuda_graph='cuda-only'")
+
     def test_duckdb_mode_does_not_capture_or_wrap_queries(self):
         self.connection.execute("CREATE TABLE t(a INTEGER)")
         self.connection.execute("INSERT INTO t VALUES (1), (2), (3)")

@@ -47,7 +47,7 @@ struct TqexHookSnapshot {
     bool joined_result_cache_hit = false;
     idx_t aggregate_batch_cache_bytes = 0;
     bool aggregate_batch_cache_hit = false;
-    string cuda_graph_policy = "off";
+    string cuda_graph_policy = "auto";
     bool cuda_graph_eligible = false;
     bool cuda_graph_captured = false;
     bool cuda_graph_hit = false;
