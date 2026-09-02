@@ -367,7 +367,13 @@ class DuckdbNativeAggregatePlanTests(unittest.TestCase):
             "NativePlanCandidate Lower", 1
         )[0]
         self.assertEqual(
-            lowering.count("AddPrimaryScanVarcharDictionaryRequest"), 1
+            lowering.count("(void)AddPrimaryScanVarcharDictionaryRequest("), 1
+        )
+        self.assertEqual(
+            lowering.count(
+                "AddPrimaryScanVarcharDictionaryRequestsForStringFilters("
+            ),
+            1,
         )
         self.assertIn("spec.string_distinct", lowering)
         self.assertIn("spec.backend_spec.input_index", lowering)
@@ -415,6 +421,121 @@ class DuckdbNativeAggregatePlanTests(unittest.TestCase):
             self.assertNotIn(forbidden, requirements)
         self.assertIn("CanOmitVarcharRaw", execution)
         self.assertIn("string_slot < 0", execution)
+
+    def test_string_predicate_lut_integration_is_shape_driven(self):
+        header = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "include"
+            / "tqex"
+            / "native_aggregate_backend.hpp"
+        ).read_text(encoding="utf-8")
+        lowering = (
+            PROJECT_ROOT / "duckdb_extension" / "src" / "tqex" / "native_plan.cpp"
+        ).read_text(encoding="utf-8")
+        backend = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "tqex"
+            / "native_aggregate_backend.cpp"
+        ).read_text(encoding="utf-8")
+        execution = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "tqex"
+            / "physical_tqex_execution.cpp"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("StringEvaluateDictionaryBatchFunction", header)
+        self.assertIn("ApplyStringFilterWithDictionary", header)
+        self.assertIn(
+            '"tqex_string_state_evaluate_dictionary_batch"', backend
+        )
+        self.assertIn("StringFilterSupportsDictionaryLut", lowering)
+        self.assertIn(
+            "AddPrimaryScanVarcharDictionaryRequestsForStringFilters", lowering
+        )
+        self.assertIn("WarmVarcharDictionaryRequest", execution)
+        self.assertIn("ApplyStringFilterWithDictionary", execution)
+
+        support_helper = lowering.split(
+            "bool StringFilterSupportsDictionaryLut", 1
+        )[1].split("bool VarcharSourceRequiresRawBytes", 1)[0]
+        for supported_shape in (
+            "TQEX_STRING_PREDICATE_EQ",
+            "TQEX_STRING_PREDICATE_NE",
+            "TQEX_STRING_LIKE_EXACT",
+            "TQEX_STRING_LIKE_PREFIX",
+            "TQEX_STRING_LIKE_SUFFIX",
+            "TQEX_STRING_LIKE_CONTAINS",
+            "TQEX_STRING_LIKE_ORDERED_SEGMENTS",
+        ):
+            self.assertIn(supported_shape, support_helper)
+        for forbidden in ('"Q11"', '"Q21"', '"hits"', '"URL"'):
+            self.assertNotIn(forbidden, support_helper)
+
+    def test_required_cache_warm_string_predicates_use_code_only_lut_cpu(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database_path = Path(temporary_directory) / "predicate_lut.duckdb"
+            setup = duckdb.connect(str(database_path))
+            try:
+                setup.execute("CREATE TABLE predicate_values(s VARCHAR)")
+                setup.executemany(
+                    "INSERT INTO predicate_values VALUES (?)",
+                    [("alpha",), ("alphabet",), ("beta",),
+                     ("omega-alpha",), (None,), ("",)],
+                )
+            finally:
+                setup.close()
+
+            self.connection.close()
+            extension = str(EXTENSION_PATH).replace("'", "''")
+            self.connection = duckdb.connect(
+                str(database_path),
+                read_only=True,
+                config={
+                    "allow_unsigned_extensions": "true",
+                    "threads": "4",
+                    "memory_limit": "1GB",
+                    "temp_directory": str(Path(temporary_directory) / "tmp"),
+                },
+            )
+            self.connection.execute(f"LOAD '{extension}'")
+            self.connection.execute("SET tqex_device='cpu'")
+            self.connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+            self.connection.execute("SET tqex_required=true")
+            self.connection.execute(
+                "SET tqex_string_dictionary_cache='required'"
+            )
+            statements = {
+                "exact": ("s <> 'alpha'", 4),
+                "contains": ("s LIKE '%alpha%'", 3),
+            }
+            for name, (predicate, expected) in statements.items():
+                self.connection.execute(
+                    f"PREPARE predicate_lut_{name} AS "
+                    f"SELECT COUNT(*) FROM predicate_values WHERE {predicate}"
+                )
+                self.assertEqual(
+                    self.connection.execute(
+                        f"EXECUTE predicate_lut_{name}"
+                    ).fetchone(),
+                    (expected,),
+                )
+                self.assertEqual(
+                    self.connection.execute(
+                        f"EXECUTE predicate_lut_{name}"
+                    ).fetchone(),
+                    (expected,),
+                )
+                status = self.status()
+                self.assertTrue(status["lex_dictionary_cache_hit"])
+                self.assertEqual(status["lex_dictionary_cache_reason"], "HIT")
+                self.assertEqual(status["native_physical_children"], 0)
+                self.assertEqual(status["cpu_fallback_executions"], 0)
 
     def test_sum_rewriter_affine_outputs_execute_in_one_resident_pass(self):
         self.connection.execute("CREATE TABLE linear_values(value INTEGER)")

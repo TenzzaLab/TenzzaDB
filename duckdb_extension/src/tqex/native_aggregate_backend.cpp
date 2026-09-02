@@ -620,6 +620,8 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
                                                StringDistinctDestroyFunction string_distinct_destroy_p,
                                                StringCreateFunction string_create_p,
                                                StringEvaluateBatchFunction string_evaluate_batch_p,
+                                               StringEvaluateDictionaryBatchFunction
+                                                   string_evaluate_dictionary_batch_p,
                                                StringAppendBoolFunction string_append_bool_p,
                                                StringDestroyFunction string_destroy_p,
                                                StringTransformCreateFunction
@@ -805,6 +807,7 @@ NativeAggregateBackend::NativeAggregateBackend(void *handle_p, CreateFunction cr
       string_distinct_finalize(string_distinct_finalize_p),
       string_distinct_destroy(string_distinct_destroy_p),
       string_create(string_create_p), string_evaluate_batch(string_evaluate_batch_p),
+      string_evaluate_dictionary_batch(string_evaluate_dictionary_batch_p),
       string_append_bool(string_append_bool_p), string_destroy(string_destroy_p),
       string_transform_create(string_transform_create_p),
       string_transform_evaluate_batch(string_transform_evaluate_batch_p),
@@ -1432,6 +1435,11 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             handle, string_features, "tqex_string_state_create");
         auto string_evaluate_batch = LoadOptionalSymbol<StringEvaluateBatchFunction>(
             handle, string_features, "tqex_string_state_evaluate_batch");
+        auto string_evaluate_dictionary_batch =
+            LoadOptionalSymbol<StringEvaluateDictionaryBatchFunction>(
+                handle,
+                requirements.string_filter && requirements.string_dictionary,
+                "tqex_string_state_evaluate_dictionary_batch");
         auto string_append_bool = LoadOptionalSymbol<StringAppendBoolFunction>(
             handle, requirements.string_append_bool,
             "tqex_string_state_evaluate_batch_append_bool_column");
@@ -1854,6 +1862,11 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             (!string_version || !string_create || !string_evaluate_batch || !string_destroy)) {
             missing_required("string");
         }
+        if (candidate_ok && requirements.string_filter &&
+            requirements.string_dictionary &&
+            !string_evaluate_dictionary_batch) {
+            missing_required("string dictionary predicate LUT");
+        }
         if (candidate_ok && requirements.string_append_bool && !string_append_bool) {
             missing_required("string append bool");
         }
@@ -2008,7 +2021,8 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             fused_expression_version, fused_expression_create,
             fused_expression_evaluate_batch, fused_expression_destroy,
             string_distinct_create, string_distinct_update_batch, string_distinct_finalize,
-            string_distinct_destroy, string_create, string_evaluate_batch, string_append_bool,
+            string_distinct_destroy, string_create, string_evaluate_batch,
+            string_evaluate_dictionary_batch, string_append_bool,
             string_destroy, string_transform_create,
             string_transform_evaluate_batch, string_transform_destroy,
             string_case_create, string_case_evaluate_batch,
@@ -4974,6 +4988,35 @@ void NativeAggregateBackend::ApplyStringFilter(const NativeStringProgram &progra
         const string detail = error[0] ? string(error.data()) : "unknown string filter evaluation failure";
         throw ExecutorException("TQEX native string filter evaluation failed: " + detail);
     }
+}
+
+bool NativeAggregateBackend::ApplyStringFilterWithDictionary(
+    const NativeStringProgram &program,
+    const NativeStringDictionaryProgram &dictionary,
+    tqex_batch_state *batch, int32_t column_slot,
+    int64_t max_predicate_lut_cache_bytes) const {
+    auto evaluate_fn = RequireFeature(
+        string_evaluate_dictionary_batch, "string dictionary predicate LUT",
+        "evaluation");
+    if (max_predicate_lut_cache_bytes < 0) {
+        throw InvalidInputException(
+            "TQEX native string predicate LUT bound must be non-negative");
+    }
+    int32_t used_predicate_lut = 0;
+    std::array<char, TQEX_STRING_C_API_ERROR_CAPACITY> error {};
+    if (evaluate_fn(
+            program.state, dictionary.state, batch, column_slot,
+            max_predicate_lut_cache_bytes, &used_predicate_lut,
+            error.data(), error.size()) != 0 ||
+        (used_predicate_lut != 0 && used_predicate_lut != 1)) {
+        const string detail =
+            error[0] ? string(error.data())
+                     : "unknown string dictionary predicate evaluation failure";
+        throw ExecutorException(
+            "TQEX native string dictionary predicate evaluation failed: " +
+            detail);
+    }
+    return used_predicate_lut != 0;
 }
 
 int32_t NativeAggregateBackend::ApplyStringFilterAppendBool(const NativeStringProgram &program,

@@ -293,6 +293,37 @@ bool AddPrimaryScanVarcharDictionaryRequest(NativePlan &plan,
     return true;
 }
 
+bool StringFilterSupportsDictionaryLut(
+    const NativeStringFilterSpec &filter) {
+    if (filter.kind == TQEX_STRING_PREDICATE_EQ ||
+        filter.kind == TQEX_STRING_PREDICATE_NE) {
+        return true;
+    }
+    if (filter.kind != TQEX_STRING_PREDICATE_LIKE) {
+        return false;
+    }
+    switch (filter.like_kind) {
+    case TQEX_STRING_LIKE_EXACT:
+    case TQEX_STRING_LIKE_PREFIX:
+    case TQEX_STRING_LIKE_SUFFIX:
+    case TQEX_STRING_LIKE_CONTAINS:
+    case TQEX_STRING_LIKE_ORDERED_SEGMENTS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void AddPrimaryScanVarcharDictionaryRequestsForStringFilters(
+    NativePlan &plan, const LogicalGet &get) {
+    for (const auto &filter : plan.string_filters) {
+        if (StringFilterSupportsDictionaryLut(filter)) {
+            (void)AddPrimaryScanVarcharDictionaryRequest(
+                plan, get, filter.input_index);
+        }
+    }
+}
+
 bool ContainsSource(const vector<idx_t> &sources, idx_t source) {
     return std::find(sources.begin(), sources.end(), source) != sources.end();
 }
@@ -327,7 +358,8 @@ bool VarcharSourceRequiresRawBytes(const NativePlan &plan, idx_t source) {
         return true;
     }
     for (const auto &filter : plan.string_filters) {
-        if (filter.input_index == source) {
+        if (filter.input_index == source &&
+            !StringFilterSupportsDictionaryLut(filter)) {
             return true;
         }
     }
@@ -1721,6 +1753,10 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
         first_group_key.encoder_scalar_type;
     native_plan->grouped_keys = std::move(grouped_keys);
     native_plan->runtime_input_count = NativeScanColumnCount(get);
+    native_plan->string_filters =
+        std::move(grouped_filter_plan.string_filters);
+    AddPrimaryScanVarcharDictionaryRequestsForStringFilters(
+        *native_plan, get);
     for (const auto source : direct_varchar_group_sources) {
         (void)AddPrimaryScanVarcharDictionaryRequest(
             *native_plan, get, source);
@@ -1771,7 +1807,6 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     native_plan->filter_input_scalar_types =
         std::move(grouped_filter_plan.filter_input_scalar_types);
     native_plan->filter_root_index = grouped_filter_plan.filter_root_index;
-    native_plan->string_filters = std::move(grouped_filter_plan.string_filters);
 
     native_plan->grouped_aggregates.reserve(aggregate_op.expressions.size());
     for (idx_t aggregate_index = 0; aggregate_index < aggregate_op.expressions.size();
@@ -3998,6 +4033,8 @@ NativePlanCandidate LowerLinearAggregateScan(const LogicalOperator &root) {
         }
     }
     native_plan->filter_root_index = filter_root;
+    AddPrimaryScanVarcharDictionaryRequestsForStringFilters(
+        *native_plan, get);
     if (native_plan->filter_clauses.size() == 1 &&
         native_plan->filter_clauses[0].kind == TQEX_FILTER_CLAUSE_COMPARE &&
         native_plan->filter_input_indices.size() == 1 &&
@@ -13086,6 +13123,14 @@ NativePlanCandidate LowerGroupedFullOrderScan(const LogicalOperator &root) {
     auto native_plan = make_uniq<NativePlan>();
     native_plan->kind = NativePlanKind::GROUPED_AGGREGATE_SCAN;
     native_plan->runtime_input_count = NativeScanColumnCount(get);
+    auto scan = make_uniq<NativeScanSpec>();
+    scan->function = get.function;
+    scan->bind_data = get.bind_data->Copy();
+    scan->output_types = NativeScanOutputTypes(get);
+    scan->column_ids = get.GetColumnIds();
+    scan->projection_ids.clear();
+    scan->table_filters = make_uniq<TableFilterSet>();
+    native_plan->scan = std::move(scan);
 
     native_plan->grouped_keys.reserve(aggregate_op.groups.size());
     for (idx_t group_index = 0; group_index < aggregate_op.groups.size();
@@ -13242,6 +13287,8 @@ NativePlanCandidate LowerGroupedFullOrderScan(const LogicalOperator &root) {
         }
     }
     native_plan->filter_root_index = filter_root;
+    AddPrimaryScanVarcharDictionaryRequestsForStringFilters(
+        *native_plan, get);
 
     native_plan->grouped_aggregates.reserve(aggregate_op.expressions.size());
     for (idx_t aggregate_index = 0;
@@ -13301,14 +13348,6 @@ NativePlanCandidate LowerGroupedFullOrderScan(const LogicalOperator &root) {
         native_plan->types.push_back(std::move(source_type));
     }
 
-    auto scan = make_uniq<NativeScanSpec>();
-    scan->function = get.function;
-    scan->bind_data = get.bind_data->Copy();
-    scan->output_types = NativeScanOutputTypes(get);
-    scan->column_ids = get.GetColumnIds();
-    scan->projection_ids.clear();
-    scan->table_filters = make_uniq<TableFilterSet>();
-    native_plan->scan = std::move(scan);
     native_plan->grouped_output_sources = shape.output_sources;
     native_plan->grouped_group_count =
         NATIVE_GROUPED_COMPOSITE_OUTPUT_MAX_ROWS;
@@ -13597,6 +13636,8 @@ NativePlanCandidate LowerGroupedAggregateScan(const LogicalOperator &root) {
         std::move(grouped_filter_plan.filter_input_scalar_types);
     native_plan->filter_root_index = grouped_filter_plan.filter_root_index;
     native_plan->string_filters = std::move(grouped_filter_plan.string_filters);
+    AddPrimaryScanVarcharDictionaryRequestsForStringFilters(
+        *native_plan, get);
 
     NativeGroupedAggregateSpec grouped_spec;
     grouped_spec.backend_spec.kind = TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR;
@@ -15006,6 +15047,27 @@ NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
     native_plan->scan = std::move(scan);
     native_plan->aggregate_output_indices = std::move(output_indices);
     native_plan->runtime_input_count = native_plan->scan->output_types.size();
+    for (auto &entry : get.table_filters.filters) {
+        auto scan_index = FindScanColumn(get, entry.first);
+        if (!scan_index.IsValid() ||
+            scan_index.GetIndex() >= native_plan->scan->output_types.size() ||
+            native_plan->scan->output_types[scan_index.GetIndex()].id() !=
+                LogicalTypeId::VARCHAR) {
+            continue;
+        }
+        string filter_error;
+        if (!AppendNativeStringFilter(
+                *entry.second, scan_index.GetIndex(), *native_plan,
+                filter_error)) {
+            result.decision = TqexSupportDecision(
+                false, TqexSupportCode::NATIVE_OPERATOR_UNAVAILABLE,
+                filter_error,
+                "PROJECTION/AGGREGATE/GET/string_filter");
+            return result;
+        }
+    }
+    AddPrimaryScanVarcharDictionaryRequestsForStringFilters(
+        *native_plan, get);
     if (input_projection) {
         native_plan->expression_outputs.reserve(input_projection->expressions.size());
         native_plan->expression_output_indices.reserve(input_projection->expressions.size());
@@ -15184,13 +15246,6 @@ NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
         string filter_error;
         if (native_plan->scan->output_types[scan_index.GetIndex()].id() ==
             LogicalTypeId::VARCHAR) {
-            if (!AppendNativeStringFilter(*entry.second, scan_index.GetIndex(),
-                                          *native_plan, filter_error)) {
-                result.decision = TqexSupportDecision(
-                    false, TqexSupportCode::NATIVE_OPERATOR_UNAVAILABLE, filter_error,
-                    "PROJECTION/AGGREGATE/GET/string_filter");
-                return result;
-            }
             continue;
         }
         const auto next = AppendNativeFilter(
@@ -15374,6 +15429,8 @@ NativePlanCandidate LowerFilteredScan(const LogicalOperator &root) {
         std::move(filtered_filter_plan.filter_input_scalar_types);
     native_plan->filter_root_index = filtered_filter_plan.filter_root_index;
     native_plan->string_filters = std::move(filtered_filter_plan.string_filters);
+    AddPrimaryScanVarcharDictionaryRequestsForStringFilters(
+        *native_plan, get);
     native_plan->supports_gpu = true;
     native_plan->supports_hybrid = true;
 
@@ -15647,6 +15704,8 @@ NativePlanCandidate LowerOrderedFilteredScan(const LogicalOperator &root) {
     scan->projection_ids.clear();
     scan->table_filters = make_uniq<TableFilterSet>();
     native_plan->scan = std::move(scan);
+    AddPrimaryScanVarcharDictionaryRequestsForStringFilters(
+        *native_plan, *shape.get);
     for (const auto &key : native_plan->ordered_sort_keys) {
         if (key.type.id() == LogicalTypeId::VARCHAR) {
             (void)AddPrimaryScanVarcharDictionaryRequest(
@@ -16027,6 +16086,8 @@ NativePlanCandidate LowerLateMaterializedOrderedScan(const LogicalOperator &root
     scan->projection_ids.clear();
     scan->table_filters = make_uniq<TableFilterSet>();
     native_plan->scan = std::move(scan);
+    AddPrimaryScanVarcharDictionaryRequestsForStringFilters(
+        *native_plan, right_get);
 
     auto fetch_scan = make_uniq<NativeScanSpec>();
     fetch_scan->function = left_get.function;

@@ -756,6 +756,11 @@ public:
     shared_ptr<NativeStringProgram> CreateStringFilter(const tqex_string_predicate &predicate);
     void ApplyStringFilter(const NativeStringProgram &program, tqex_batch_state *batch,
                            int32_t column_slot) const;
+    bool ApplyStringFilterWithDictionary(
+        const NativeStringProgram &program,
+        const NativeStringDictionaryProgram &dictionary,
+        tqex_batch_state *batch, int32_t column_slot,
+        int64_t max_predicate_lut_cache_bytes) const;
     int32_t ApplyStringFilterAppendBool(const NativeStringProgram &program,
                                         tqex_batch_state *batch, int32_t column_slot) const;
     shared_ptr<NativeStringTransformProgram> CreateStringTransform(int32_t kind) const;
@@ -1150,6 +1155,9 @@ private:
                                              tqex_string_state **, char *, size_t);
     using StringEvaluateBatchFunction = int32_t (*)(const tqex_string_state *, tqex_batch_state *,
                                                      int32_t, char *, size_t);
+    using StringEvaluateDictionaryBatchFunction = int32_t (*)(
+        const tqex_string_state *, tqex_string_dictionary_state *,
+        tqex_batch_state *, int32_t, int64_t, int32_t *, char *, size_t);
     using StringAppendBoolFunction = int32_t (*)(const tqex_string_state *, tqex_batch_state *,
                                                  int32_t, int32_t *, char *, size_t);
     using StringDestroyFunction = void (*)(tqex_string_state *);
@@ -1387,6 +1395,8 @@ private:
                            StringDistinctDestroyFunction string_distinct_destroy_p,
                            StringCreateFunction string_create_p,
                            StringEvaluateBatchFunction string_evaluate_batch_p,
+                           StringEvaluateDictionaryBatchFunction
+                               string_evaluate_dictionary_batch_p,
                            StringAppendBoolFunction string_append_bool_p,
                            StringDestroyFunction string_destroy_p,
                            StringTransformCreateFunction string_transform_create_p,
@@ -1576,6 +1586,7 @@ private:
     StringDistinctDestroyFunction string_distinct_destroy;
     StringCreateFunction string_create;
     StringEvaluateBatchFunction string_evaluate_batch;
+    StringEvaluateDictionaryBatchFunction string_evaluate_dictionary_batch;
     StringAppendBoolFunction string_append_bool;
     StringDestroyFunction string_destroy;
     StringTransformCreateFunction string_transform_create;

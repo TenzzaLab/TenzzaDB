@@ -41,6 +41,8 @@ constexpr idx_t NATIVE_VARCHAR_DICTIONARY_RESERVATION_BYTES =
     512ULL * 1024ULL * 1024ULL;
 constexpr idx_t NATIVE_VARCHAR_DICTIONARY_RESIDENT_CAP_BYTES =
     512ULL * 1024ULL * 1024ULL;
+constexpr int64_t NATIVE_VARCHAR_PREDICATE_LUT_CACHE_BYTES =
+    64LL * 1024LL * 1024LL;
 constexpr int64_t NATIVE_GROUPED_UPDATE_MANY_AUTO_MAX_CAPACITY = 4096;
 
 bool IsGroupedUpdateManyKind(int32_t kind) {
@@ -1060,6 +1062,22 @@ public:
                !request.requires_raw_varchar;
     }
 
+    const NativeVarcharDictionaryExecutionRequest *
+    WarmVarcharDictionaryRequest(idx_t output_source) const {
+        if (!varchar_dictionary_hit_mode) {
+            return nullptr;
+        }
+        for (const auto &runtime : varchar_dictionary_requests) {
+            if (runtime && runtime->handle.Valid() &&
+                runtime->request.scan_kind ==
+                    NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
+                runtime->request.output_source == output_source) {
+                return runtime.get();
+            }
+        }
+        return nullptr;
+    }
+
     vector<ResidentQueryLiveReservation> PrepareVarcharDictionaryBatch(
         const NativePlan &plan, tqex_batch_state *batch,
         vector<int32_t> &resident_slots, int64_t row_count,
@@ -1890,7 +1908,29 @@ void ExecuteNativeEvaluateStage(const NativePlan &plan,
     }
 }
 
-void ApplyPreparedScalarPrograms(const NativePlan &plan, tqex_batch_state *batch,
+bool CanApplyStringPredicateLut(const NativeStringFilterSpec &filter) {
+    if (filter.kind == TQEX_STRING_PREDICATE_EQ ||
+        filter.kind == TQEX_STRING_PREDICATE_NE) {
+        return true;
+    }
+    if (filter.kind != TQEX_STRING_PREDICATE_LIKE) {
+        return false;
+    }
+    switch (filter.like_kind) {
+    case TQEX_STRING_LIKE_EXACT:
+    case TQEX_STRING_LIKE_PREFIX:
+    case TQEX_STRING_LIKE_SUFFIX:
+    case TQEX_STRING_LIKE_CONTAINS:
+    case TQEX_STRING_LIKE_ORDERED_SEGMENTS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void ApplyPreparedScalarPrograms(const NativePlan &plan,
+                                 TqexExecutionSourceState &state,
+                                 tqex_batch_state *batch,
                                  vector<int32_t> &resident_slots) {
     vector<int32_t> filter_slots;
     filter_slots.reserve(plan.filter_input_indices.size());
@@ -1924,9 +1964,23 @@ void ApplyPreparedScalarPrograms(const NativePlan &plan, tqex_batch_state *batch
         plan.aggregate_backend->ApplyFilter(*plan.filter_program, batch, filter_slots);
     }
     for (idx_t filter = 0; filter < plan.string_filter_programs.size(); ++filter) {
-        const auto input_index = plan.string_filters[filter].input_index;
-        plan.aggregate_backend->ApplyStringFilter(
-            *plan.string_filter_programs[filter], batch, resident_slots[input_index]);
+        const auto &filter_spec = plan.string_filters[filter];
+        const auto input_index = filter_spec.input_index;
+        const auto *dictionary =
+            CanApplyStringPredicateLut(filter_spec)
+                ? state.WarmVarcharDictionaryRequest(input_index)
+                : nullptr;
+        if (dictionary) {
+            (void)plan.aggregate_backend->ApplyStringFilterWithDictionary(
+                *plan.string_filter_programs[filter],
+                *dictionary->handle.Program(), batch,
+                resident_slots[input_index],
+                NATIVE_VARCHAR_PREDICATE_LUT_CACHE_BYTES);
+        } else {
+            plan.aggregate_backend->ApplyStringFilter(
+                *plan.string_filter_programs[filter], batch,
+                resident_slots[input_index]);
+        }
     }
     if (plan.expression_program) {
         auto output_slots = plan.aggregate_backend->ApplyExpression(
@@ -3286,7 +3340,8 @@ public:
             row_count = 0;
             return;
         }
-        ApplyPreparedScalarPrograms(plan, resident_batch.Get(), resident_slots);
+        ApplyPreparedScalarPrograms(
+            plan, state, resident_batch.Get(), resident_slots);
         if (plan.kind == NativePlanKind::FILTERED_SCAN) {
             auto selected_rows =
                 plan.aggregate_backend->ExportBatchSelection(resident_batch.Get());
@@ -3420,7 +3475,8 @@ public:
                 NumericCast<int64_t>(row_count), dictionary_string_bytes,
                 dictionary_batch_bytes);
         (void)dictionary_live_reservations;
-        ApplyPreparedScalarPrograms(plan, resident_batch.Get(), resident_slots);
+        ApplyPreparedScalarPrograms(
+            plan, state, resident_batch.Get(), resident_slots);
 
         if (CanUseOrderedPersistentStringTopN(plan)) {
             if (!state.ordered_row_topn_program) {
@@ -3688,7 +3744,8 @@ public:
                 NumericCast<int64_t>(row_count), dictionary_string_bytes,
                 dictionary_batch_bytes);
         (void)dictionary_live_reservations;
-        ApplyPreparedScalarPrograms(plan, resident_batch.Get(), resident_slots);
+        ApplyPreparedScalarPrograms(
+            plan, state, resident_batch.Get(), resident_slots);
         ApplyPreparedStringCase(plan, resident_batch.Get(), resident_slots);
         ApplyPreparedStringTransforms(plan, resident_batch.Get(), resident_slots);
         if (plan.grouped_group_key_input_index >= resident_slots.size() ||
@@ -9597,8 +9654,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     NumericCast<idx_t>(aggregate.decimal_rhs_input_index);
                 for (auto &cached : state.resident_cache_entry->batches) {
                     native_plan->aggregate_backend->ResetBatchSelection(cached.batch);
-                    ApplyPreparedScalarPrograms(*native_plan, cached.batch,
-                                                cached.resident_slots);
+                    ApplyPreparedScalarPrograms(
+                        *native_plan, state, cached.batch,
+                        cached.resident_slots);
                     native_plan->aggregate_backend->UpdateDecimalProductSumFromBatch(
                         *state.decimal_product_sum_programs[0], cached.batch,
                         cached.resident_slots[lhs_index], cached.resident_slots[rhs_index]);
@@ -9981,9 +10039,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                                                  morsel.RowCount());
                     auto probe_slots = morsel.PopulateBatch(
                         probe_batch.Get(), native_plan->aggregate_backend);
-                    ApplyPreparedScalarPrograms(*native_plan,
-                                                probe_batch.Get(),
-                                                probe_slots);
+                    ApplyPreparedScalarPrograms(
+                        *native_plan, state, probe_batch.Get(),
+                        probe_slots);
                     const auto key_slots = slots_for_sources(
                         probe_slots, native_plan->join->probe_key_sources,
                         "probe key");
@@ -10184,8 +10242,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                                              probe_morsel.RowCount());
                 auto probe_resident_slots = probe_morsel.PopulateBatch(
                     probe_batch.Get(), native_plan->aggregate_backend);
-                ApplyPreparedScalarPrograms(*native_plan, probe_batch.Get(),
-                                            probe_resident_slots);
+                ApplyPreparedScalarPrograms(
+                    *native_plan, state, probe_batch.Get(),
+                    probe_resident_slots);
                 const auto build_key_slots = slots_for_sources(
                     state.joined_build_slots, native_plan->join->build_key_sources,
                     "build key");
