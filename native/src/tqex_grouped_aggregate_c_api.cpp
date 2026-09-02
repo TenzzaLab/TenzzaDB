@@ -1,5 +1,6 @@
 #include "tqex_grouped_aggregate_c_api.h"
 #include "tqex_batch_internal.hpp"
+#include "tqex_thread_config_internal.hpp"
 
 #include <ATen/ATen.h>
 #include <ATen/Parallel.h>
@@ -97,13 +98,7 @@ void EnsureGroupedAggregateCpuThreadCap() {
     if (current > target) {
         at::set_num_threads(target);
     }
-    static std::once_flag interop_cap_once;
-    std::call_once(interop_cap_once, []() {
-        if (at::get_num_interop_threads() >
-            kGroupedAggregateMaxCpuThreads) {
-            at::set_num_interop_threads(kGroupedAggregateMaxCpuThreads);
-        }
-    });
+    TqexInitializeInteropThreadCapOnce();
     if (at::get_num_interop_threads() > kGroupedAggregateMaxCpuThreads) {
         throw std::runtime_error(
             "ATen inter-op thread pool exceeds the 8-thread TQEX grouped aggregate cap");

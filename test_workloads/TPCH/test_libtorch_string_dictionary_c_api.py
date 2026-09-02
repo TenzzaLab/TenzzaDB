@@ -1,6 +1,8 @@
 import ctypes
 import os
+import subprocess
 import sys
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -248,6 +250,66 @@ class StringDictionaryCApiTests(unittest.TestCase):
             self.assertEqual(status, 0, error.value.decode())
             self.assertTrue(bool(state))
         return status, state, error.value.decode()
+
+    def test_four_thread_cap_reuses_initialized_interop_pool(self):
+        script = textwrap.dedent(
+            f"""
+            import ctypes
+            import os
+            import torch
+
+            torch.set_num_interop_threads(8)
+            os.environ["TQEX_MAX_CPU_THREADS"] = "4"
+            library = ctypes.CDLL({str(self.library_path)!r})
+            create = library.tqex_string_dictionary_state_create_bounded
+            create.argtypes = [
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+            ]
+            create.restype = ctypes.c_int32
+            library.tqex_string_dictionary_state_destroy.argtypes = [
+                ctypes.c_void_p
+            ]
+            state = ctypes.c_void_p()
+            error = ctypes.create_string_buffer({ERROR_CAPACITY})
+            status = create(
+                64,
+                64,
+                1 << 20,
+                1 << 30,
+                -1,
+                ctypes.byref(state),
+                error,
+                len(error),
+            )
+            if status != 0:
+                raise SystemExit(error.value.decode())
+            try:
+                if torch.get_num_threads() != 4:
+                    raise SystemExit("intra-op thread cap was not applied")
+                if torch.get_num_interop_threads() != 8:
+                    raise SystemExit("initialized inter-op pool was reconfigured")
+            finally:
+                library.tqex_string_dictionary_state_destroy(state)
+            """
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            f"stdout={completed.stdout}\nstderr={completed.stderr}",
+        )
 
     def _create_batch(self, row_ids, strings, validity=None, device=-1):
         self.assertEqual(len(row_ids), len(strings))
