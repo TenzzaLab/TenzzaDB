@@ -48,6 +48,8 @@ constexpr int64_t NATIVE_VARCHAR_PREDICATE_LUT_CACHE_BYTES =
     64LL * 1024LL * 1024LL;
 constexpr int64_t NATIVE_VARCHAR_TRANSFORM_LUT_CACHE_BYTES =
     64LL * 1024LL * 1024LL;
+constexpr int64_t NATIVE_STRING_CASE_DICTIONARY_RESULT_BYTES =
+    64LL * 1024LL * 1024LL;
 constexpr int64_t NATIVE_GROUPED_UPDATE_MANY_AUTO_MAX_CAPACITY = 4096;
 
 bool CanUseGroupedUniqueCount(const NativePlan &plan);
@@ -1246,6 +1248,10 @@ public:
                      .requires_raw_varchar;
             grouped_unique_count_enabled = CanUseGroupedUniqueCount(plan);
             grouped_distinct_once_enabled = CanUseGroupedDistinctOnce(plan);
+            grouped_string_case_dictionary_enabled =
+                CanUseStringCaseDictionary(plan);
+            grouped_direct_dictionary_keys_enabled =
+                CanUseDirectGroupedDictionaryKeys(plan);
             if (!grouped_dictionary_count_once_enabled &&
                 !grouped_dictionary_distinct_once_enabled &&
                 !grouped_unique_count_enabled &&
@@ -1287,13 +1293,23 @@ public:
                     vector<int32_t> scalar_types;
                     scalar_types.reserve(plan.grouped_keys.size());
                     for (auto &key : plan.grouped_keys) {
-                        scalar_types.push_back(key.encoder_scalar_type);
+                        scalar_types.push_back(
+                            grouped_string_case_dictionary_enabled &&
+                                    key.dictionary_kind ==
+                                        NativeGroupedKeySpec::DictionaryKind::STRING_CASE
+                                ? TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT32
+                                : key.encoder_scalar_type);
                     }
                     grouped_composite_group_key_program =
                         plan.aggregate_backend->CreateCompositeGroupKey(scalar_types);
                 } else {
                     grouped_group_key_program = plan.aggregate_backend->CreateGroupKey(
-                        plan.grouped_group_key_encoder_scalar_type);
+                        grouped_string_case_dictionary_enabled &&
+                                !plan.grouped_keys.empty() &&
+                                plan.grouped_keys[0].dictionary_kind ==
+                                    NativeGroupedKeySpec::DictionaryKind::STRING_CASE
+                            ? TQEX_GROUP_KEY_SCALAR_INT32
+                            : plan.grouped_group_key_encoder_scalar_type);
                 }
             }
             }
@@ -1584,6 +1600,18 @@ public:
         if (!varchar_dictionary_hit_mode || request.requires_raw_varchar) {
             return false;
         }
+        if (request.category_case_only &&
+            (!plan.aggregate_backend ||
+             !plan.aggregate_backend
+                  ->SupportsStringCaseDictionaryResult())) {
+            return false;
+        }
+        if (request.grouped_dictionary_key &&
+            (!plan.aggregate_backend ||
+             !plan.aggregate_backend
+                  ->SupportsCompositeDictionaryCodeExport())) {
+            return false;
+        }
         if (plan.ordered_persistent_topn_eligible &&
             request.selected_decode_only &&
             (!plan.aggregate_backend ||
@@ -1592,6 +1620,42 @@ public:
             return false;
         }
         return true;
+    }
+
+    bool CanUseStringCaseDictionary(const NativePlan &plan) const {
+        if (!plan.string_case || !plan.string_case_program ||
+            !plan.aggregate_backend ||
+            !plan.aggregate_backend
+                 ->SupportsStringCaseDictionaryResult()) {
+            return false;
+        }
+        const auto *runtime = WarmVarcharDictionaryRequest(
+            plan.string_case->referer_input_index);
+        return runtime && runtime->request.category_case_only &&
+               CanOmitVarcharRaw(plan, runtime->request);
+    }
+
+    bool CanUseDirectGroupedDictionaryKeys(const NativePlan &plan) const {
+        if (!plan.aggregate_backend ||
+            !plan.aggregate_backend
+                 ->SupportsCompositeDictionaryCodeExport()) {
+            return false;
+        }
+        bool found = false;
+        for (const auto &key : plan.grouped_keys) {
+            if (key.dictionary_kind !=
+                NativeGroupedKeySpec::DictionaryKind::DIRECT) {
+                continue;
+            }
+            found = true;
+            const auto *runtime = WarmVarcharDictionaryRequest(
+                key.dictionary_source_index);
+            if (!runtime || !runtime->request.grouped_dictionary_key ||
+                !CanOmitVarcharRaw(plan, runtime->request)) {
+                return false;
+            }
+        }
+        return found;
     }
 
     bool CanUseResidentCacheForCurrentDictionaries(
@@ -2432,6 +2496,10 @@ public:
     vector<NativeSelectedGroupedStrings> grouped_string_min_results;
     shared_ptr<NativeGroupKeyProgram> grouped_group_key_program;
     shared_ptr<NativeCompositeGroupKeyProgram> grouped_composite_group_key_program;
+    bool grouped_string_case_dictionary_enabled = false;
+    bool grouped_direct_dictionary_keys_enabled = false;
+    shared_ptr<NativeStringCaseDictionaryResult>
+        grouped_string_case_dictionary_result;
     shared_ptr<NativeFilterProgram> grouped_filter_program;
     vector<shared_ptr<NativeStringProgram>> grouped_string_filter_programs;
     bool grouped_prepared = false;
@@ -2944,6 +3012,7 @@ void ApplyPreparedStringTransforms(const NativePlan &plan,
 }
 
 void ApplyPreparedStringCase(const NativePlan &plan,
+                             TqexExecutionSourceState &state,
                              tqex_batch_state *batch,
                              vector<int32_t> &resident_slots) {
     if (static_cast<bool>(plan.string_case) !=
@@ -2957,7 +3026,8 @@ void ApplyPreparedStringCase(const NativePlan &plan,
     const auto &spec = *plan.string_case;
     const idx_t inputs[] = {spec.search_engine_input_index,
                             spec.adv_engine_input_index,
-                            spec.referer_input_index};
+                            spec.referer_input_index,
+                            spec.condition_output_index};
     for (auto input : inputs) {
         if (input >= resident_slots.size() || resident_slots[input] < 0) {
             throw InternalException(
@@ -2970,9 +3040,31 @@ void ApplyPreparedStringCase(const NativePlan &plan,
         throw InternalException(
             "native string CASE logical output slot is invalid or occupied");
     }
-    // The C ABI appends a physical resident column. Preserve the logical to
-    // physical mapping instead of assuming the appended slot equals the
-    // planner's runtime index.
+    if (state.grouped_string_case_dictionary_enabled) {
+        const auto *runtime = state.WarmVarcharDictionaryRequest(
+            spec.referer_input_index);
+        if (!runtime || !runtime->handle.Valid() ||
+            !runtime->request.category_case_only ||
+            !state.CanOmitVarcharRaw(plan, runtime->request)) {
+            throw InternalException(
+                "warm dictionary CASE lost its authoritative source");
+        }
+        if (!state.grouped_string_case_dictionary_result) {
+            state.grouped_string_case_dictionary_result =
+                plan.aggregate_backend->PrepareStringCaseDictionaryResult(
+                    *plan.string_case_program, runtime->handle.Program(),
+                    batch, resident_slots[spec.referer_input_index], "",
+                    NATIVE_STRING_CASE_DICTIONARY_RESULT_BYTES);
+        }
+        resident_slots[spec.output_index] =
+            plan.aggregate_backend->ApplyStringCaseDictionaryCodes(
+                *state.grouped_string_case_dictionary_result, batch,
+                resident_slots[spec.condition_output_index],
+                resident_slots[spec.referer_input_index]);
+        return;
+    }
+    // Cold and older-library execution retains the established exact raw
+    // VARCHAR CASE. Preserve the logical-to-physical appended-slot mapping.
     resident_slots[spec.output_index] =
         plan.aggregate_backend->EvaluateStringCaseBatch(
             *plan.string_case_program, batch,
@@ -4798,6 +4890,9 @@ public:
             if (string_case.search_engine_input_index >= columns.size() ||
                 string_case.adv_engine_input_index >= columns.size() ||
                 string_case.referer_input_index >= columns.size() ||
+                string_case.condition_output_index < columns.size() ||
+                string_case.condition_output_index >=
+                    plan.runtime_input_count ||
                 string_case.output_index < columns.size() ||
                 string_case.output_index >= plan.runtime_input_count ||
                 plan.scan->output_types[string_case.search_engine_input_index]
@@ -4951,7 +5046,8 @@ public:
         (void)dictionary_live_reservations;
         ApplyPreparedScalarPrograms(
             plan, state, resident_batch.Get(), resident_slots);
-        ApplyPreparedStringCase(plan, resident_batch.Get(), resident_slots);
+        ApplyPreparedStringCase(
+            plan, state, resident_batch.Get(), resident_slots);
         ApplyPreparedStringTransforms(
             plan, state, resident_batch.Get(), resident_slots);
         state.MaybePrepareGroupedTopNPipeline(
@@ -5631,7 +5727,8 @@ vector<NativeDenseCompositeComponent> ExportSelectedDenseCompositeKeys(
     const NativeCompositeGroupKeyProgram &program,
     const vector<NativeGroupedKeySpec> &grouped_keys,
     const vector<int64_t> &selected_dense_ids, idx_t active_group_count,
-    NativeSelectedVarcharByteBudget &varchar_budget) {
+    NativeSelectedVarcharByteBudget &varchar_budget,
+    const TqexExecutionSourceState *execution_state = nullptr) {
     if (selected_dense_ids.size() >
         NATIVE_GROUPED_COMPOSITE_OUTPUT_MAX_ROWS) {
         throw InternalException(
@@ -5649,17 +5746,94 @@ vector<NativeDenseCompositeComponent> ExportSelectedDenseCompositeKeys(
     result.reserve(grouped_keys.size());
     for (idx_t component_index = 0; component_index < grouped_keys.size();
          ++component_index) {
-        auto component = backend.ExportSelectedDenseCompositeComponent(
-            program, NumericCast<int32_t>(component_index), selected_dense_ids,
-            varchar_budget);
+        const auto &key = grouped_keys[component_index];
+        NativeDenseCompositeComponent component;
+        if (execution_state &&
+            execution_state->grouped_string_case_dictionary_enabled &&
+            key.dictionary_kind ==
+                NativeGroupedKeySpec::DictionaryKind::STRING_CASE &&
+            execution_state->grouped_string_case_dictionary_result) {
+            auto codes = backend.ExportSelectedDenseCompositeComponent(
+                program, NumericCast<int32_t>(component_index),
+                selected_dense_ids, varchar_budget);
+            if (codes.values.size() != selected_dense_ids.size() ||
+                codes.validity.size() != selected_dense_ids.size()) {
+                throw InternalException(
+                    "native dictionary CASE composite codes are incomplete");
+            }
+            vector<int32_t> category_codes(codes.values.size());
+            for (idx_t index = 0; index < codes.values.size(); ++index) {
+                category_codes[index] = codes.validity[index]
+                                            ? NumericCast<int32_t>(
+                                                  codes.values[index])
+                                            : 0;
+            }
+            auto decoded = backend.ExportStringCaseDictionarySelected(
+                *execution_state->grouped_string_case_dictionary_result,
+                category_codes, codes.validity,
+                varchar_budget.RemainingBytes());
+            varchar_budget.PreflightAndReserve(
+                NumericCast<int64_t>(decoded.bytes.size()),
+                "derived dictionary CASE group-key component " +
+                    std::to_string(component_index));
+            component.scalar_type = key.encoder_scalar_type;
+            component.dense_ids = selected_dense_ids;
+            component.offsets = std::move(decoded.offsets);
+            component.bytes = std::move(decoded.bytes);
+            component.validity = std::move(decoded.validity);
+        } else if (
+            execution_state &&
+            execution_state->grouped_direct_dictionary_keys_enabled &&
+            key.dictionary_kind ==
+                NativeGroupedKeySpec::DictionaryKind::DIRECT) {
+            const auto *runtime =
+                execution_state->WarmVarcharDictionaryRequest(
+                    key.dictionary_source_index);
+            if (runtime && runtime->handle.Valid() &&
+                runtime->request.grouped_dictionary_key) {
+                auto codes =
+                    backend.ExportSelectedDenseCompositeDictionaryCodes(
+                        program, NumericCast<int32_t>(component_index),
+                        selected_dense_ids);
+                if (codes.domain.id != runtime->handle.DictionaryId() ||
+                    codes.domain.cardinality !=
+                        runtime->handle.Cardinality() ||
+                    codes.domain.semantics != runtime->handle.Semantics()) {
+                    throw InternalException(
+                        "native direct grouped dictionary lineage changed before selected decode");
+                }
+                auto decoded = runtime->handle.Backend()
+                                   ->ExportSelectedStringDictionary(
+                                       *runtime->handle.Program(),
+                                       codes.codes, codes.validity,
+                                       varchar_budget.RemainingBytes());
+                varchar_budget.PreflightAndReserve(
+                    NumericCast<int64_t>(decoded.bytes.size()),
+                    "direct dictionary group-key component " +
+                        std::to_string(component_index));
+                component.scalar_type = key.encoder_scalar_type;
+                component.dense_ids = selected_dense_ids;
+                component.offsets = std::move(decoded.offsets);
+                component.bytes = std::move(decoded.bytes);
+                component.validity = std::move(decoded.validity);
+            } else {
+                component = backend.ExportSelectedDenseCompositeComponent(
+                    program, NumericCast<int32_t>(component_index),
+                    selected_dense_ids, varchar_budget);
+            }
+        } else {
+            component = backend.ExportSelectedDenseCompositeComponent(
+                program, NumericCast<int32_t>(component_index),
+                selected_dense_ids, varchar_budget);
+        }
         if (component.scalar_type !=
-                grouped_keys[component_index].encoder_scalar_type ||
+                key.encoder_scalar_type ||
             component.dense_ids != selected_dense_ids ||
             component.validity.size() != selected_dense_ids.size()) {
             throw InternalException(
                 "native grouped composite selected export is inconsistent");
         }
-        if (grouped_keys[component_index].logical_type.id() ==
+        if (key.logical_type.id() ==
             LogicalTypeId::VARCHAR) {
             if (!component.values.empty() ||
                 component.offsets.size() != selected_dense_ids.size() + 1 ||
@@ -13005,7 +13179,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             native_plan->grouped_keys,
                             state.grouped_sort_indices,
                             state.grouped_finalized_group_count,
-                            selected_varchar_budget);
+                            selected_varchar_budget, &state);
                     state.grouped_composite_output_count =
                         state.grouped_sort_indices.size();
                     state.grouped_encoded_output_count =

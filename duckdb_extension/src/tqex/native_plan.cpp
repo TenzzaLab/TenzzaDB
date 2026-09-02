@@ -392,9 +392,9 @@ bool VarcharSourceRequiresRawBytes(const NativePlan &plan, idx_t source) {
             return true;
         }
     }
-    if (plan.string_case && plan.string_case->referer_input_index == source) {
-        return true;
-    }
+    // A dictionary-prepared CASE inspects the source categories once and
+    // applies only codes per row. Other consumers below may still require raw
+    // bytes and therefore keep this source conservative.
     for (const auto &aggregate : plan.grouped_aggregates) {
         // The current dictionary MIN state keeps the winning representative
         // bytes so its final output stays self-contained.
@@ -403,6 +403,16 @@ bool VarcharSourceRequiresRawBytes(const NativePlan &plan, idx_t source) {
         }
     }
     return GroupedKeyRequiresRawVarchar(plan, source);
+}
+
+bool IsDirectGroupedDictionaryKey(const NativePlan &plan, idx_t source) {
+    return std::find_if(
+               plan.grouped_keys.begin(), plan.grouped_keys.end(),
+               [&](const NativeGroupedKeySpec &key) {
+                   return key.dictionary_kind ==
+                              NativeGroupedKeySpec::DictionaryKind::DIRECT &&
+                          key.dictionary_source_index == source;
+               }) != plan.grouped_keys.end();
 }
 
 idx_t GroupedPlanKeyCount(const NativePlan &plan) {
@@ -664,13 +674,25 @@ void ConfigureVarcharDictionaryRawRequirements(NativePlan &plan) {
              request.scan_kind ==
                  NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
              (ordered_key != plan.ordered_sort_keys.end() ||
-              ordered_payload));
+              ordered_payload)) ||
+            IsDirectGroupedDictionaryKey(plan,
+                                         request.output_source);
+        request.category_case_only =
+            plan.string_case &&
+            plan.string_case->referer_input_index ==
+                request.output_source &&
+            !VarcharSourceRequiresRawBytes(
+                plan, request.output_source);
+        request.grouped_dictionary_key =
+            IsDirectGroupedDictionaryKey(plan,
+                                         request.output_source);
         request.category_transform_only =
             VarcharSourceHasCategoryTransform(
                 plan, request.output_source) &&
             !VarcharSourceRequiresRawBytes(
                 plan, request.output_source);
         request.requires_raw_varchar = !request.selected_decode_only &&
+                                       !request.category_case_only &&
                                        VarcharSourceRequiresRawBytes(
                                            plan, request.output_source);
     }
@@ -982,8 +1004,7 @@ bool TryLowerStringCaseKey(
         error = "native grouped plan supports exactly one string CASE key";
         return false;
     }
-    if (!expression_plan.expression_instructions.empty() ||
-        !expression_plan.string_transforms.empty()) {
+    if (!expression_plan.string_transforms.empty()) {
         error = "native string CASE cannot be combined with another derived grouped-key family";
         return false;
     }
@@ -1049,9 +1070,64 @@ bool TryLowerStringCaseKey(
     case_spec->search_engine_input_index = first_condition_index;
     case_spec->adv_engine_input_index = second_condition_index;
     case_spec->referer_input_index = referer_index;
+    const auto instruction_offset =
+        expression_plan.expression_instructions.size();
+    const auto find_or_add_input = [&](idx_t scan_index) {
+        for (idx_t index = 0;
+             index < expression_plan.expression_input_indices.size();
+             ++index) {
+            if (expression_plan.expression_input_indices[index] ==
+                scan_index) {
+                return index;
+            }
+        }
+        expression_plan.expression_input_indices.push_back(scan_index);
+        expression_plan.expression_input_scalar_types.push_back(
+            TQEX_BATCH_SCALAR_INT32);
+        return expression_plan.expression_input_indices.size() - 1;
+    };
+    const auto append_zero_comparison = [&](idx_t scan_index) {
+        tqex_expression_instruction column {};
+        column.opcode = TQEX_EXPRESSION_OPCODE_COLUMN;
+        column.result_type = TQEX_EXPRESSION_SCALAR_INT32;
+        column.input_index = NumericCast<int32_t>(
+            find_or_add_input(scan_index));
+        expression_plan.expression_instructions.push_back(column);
+        tqex_expression_instruction zero {};
+        zero.opcode = TQEX_EXPRESSION_OPCODE_CONSTANT;
+        zero.result_type = TQEX_EXPRESSION_SCALAR_INT32;
+        zero.int64_value = 0;
+        expression_plan.expression_instructions.push_back(zero);
+        tqex_expression_instruction equals {};
+        equals.opcode = TQEX_EXPRESSION_OPCODE_EQUAL;
+        equals.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
+        expression_plan.expression_instructions.push_back(equals);
+    };
+    append_zero_comparison(first_condition_index);
+    append_zero_comparison(second_condition_index);
+    tqex_expression_instruction conjunction_instruction {};
+    conjunction_instruction.opcode = TQEX_EXPRESSION_OPCODE_AND;
+    conjunction_instruction.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
+    expression_plan.expression_instructions.push_back(
+        conjunction_instruction);
+    tqex_expression_output_spec condition_output {};
+    condition_output.instruction_offset =
+        NumericCast<int64_t>(instruction_offset);
+    condition_output.instruction_count = NumericCast<int64_t>(
+        expression_plan.expression_instructions.size() -
+        instruction_offset);
+    condition_output.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
+    expression_plan.expression_outputs.push_back(condition_output);
+    case_spec->condition_output_index =
+        expression_plan.runtime_input_count++;
+    expression_plan.expression_output_indices.push_back(
+        case_spec->condition_output_index);
     case_spec->output_index = expression_plan.runtime_input_count++;
     key_spec.runtime_source_index = case_spec->output_index;
     key_spec.logical_type = LogicalType::VARCHAR;
+    key_spec.dictionary_kind =
+        NativeGroupedKeySpec::DictionaryKind::STRING_CASE;
+    key_spec.dictionary_source_index = referer_index;
     expression_plan.string_case = std::move(case_spec);
     return true;
 }
@@ -2001,8 +2077,17 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
         }
     }
     grouped_filter_plan.filter_root_index = filter_root;
+    const auto has_string_case_group = std::any_of(
+        aggregate_op.groups.begin(), aggregate_op.groups.end(),
+        [](const unique_ptr<Expression> &group) {
+            const auto *expression =
+                StripInternalGroupedKeyWrappers(group.get());
+            return expression && expression->GetExpressionClass() ==
+                                     ExpressionClass::BOUND_CASE;
+        });
     const auto requires_dictionary_rowid =
         !direct_varchar_group_sources.empty() ||
+        has_string_case_group ||
         std::any_of(
             grouped_filter_plan.string_filters.begin(),
             grouped_filter_plan.string_filters.end(),
@@ -2139,6 +2224,11 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
             }
             key_spec.runtime_source_index = scan_index;
             key_spec.logical_type = NativeScanColumnType(get, scan_index);
+            if (key_spec.logical_type.id() == LogicalTypeId::VARCHAR) {
+                key_spec.dictionary_kind =
+                    NativeGroupedKeySpec::DictionaryKind::DIRECT;
+                key_spec.dictionary_source_index = scan_index;
+            }
             if (IsSignedFixedWidthInteger(key_spec.logical_type)) {
                 direct_integral_scan_index = scan_index;
             }
@@ -2350,12 +2440,18 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
         (void)AddPrimaryScanVarcharDictionaryRequest(
             *native_plan, get, source);
     }
-    if (!direct_varchar_group_sources.empty() &&
+    if (grouped_expression_plan.string_case) {
+        (void)AddPrimaryScanVarcharDictionaryRequest(
+            *native_plan, get,
+            grouped_expression_plan.string_case->referer_input_index);
+    }
+    if ((!direct_varchar_group_sources.empty() ||
+         grouped_expression_plan.string_case) &&
         native_plan->runtime_input_count !=
             NativeScanColumnCount(get) + 1) {
         return UnsupportedExpression(
             aggregate_op,
-            "native direct VARCHAR grouping could not reserve physical ROWID provenance",
+            "native grouped VARCHAR dictionary could not reserve physical ROWID provenance",
             "AGGREGATE/groups");
     }
     auto &scan_bind_data = get.bind_data->Cast<TableScanBindData>();

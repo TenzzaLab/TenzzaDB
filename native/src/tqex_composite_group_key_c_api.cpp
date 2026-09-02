@@ -3443,6 +3443,104 @@ tqex_composite_group_key_state_export_selected_dense_string_component(
     }
 }
 
+extern "C" int32_t
+tqex_composite_group_key_state_export_selected_dense_dictionary_codes(
+    const tqex_composite_group_key_state *state, int32_t component_index,
+    const int64_t *dense_ids, int64_t dense_id_count, int32_t *codes_out,
+    uint8_t *validity_out, int64_t output_capacity,
+    uint64_t *domain_id_out, int64_t *domain_cardinality_out,
+    int32_t *domain_semantics_out, int64_t *written,
+    char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (domain_id_out) {
+        *domain_id_out = 0;
+    }
+    if (domain_cardinality_out) {
+        *domain_cardinality_out = 0;
+    }
+    if (domain_semantics_out) {
+        *domain_semantics_out = TQEX_DICTIONARY_SEMANTICS_NONE;
+    }
+    if (written) {
+        *written = 0;
+    }
+    try {
+        if (!state || !domain_id_out || !domain_cardinality_out ||
+            !domain_semantics_out || !written) {
+            throw std::invalid_argument(
+                "composite selected dictionary state, domain, and written outputs must not be null");
+        }
+        EnsureStateUsable(state);
+        if (component_index < 0 ||
+            static_cast<size_t>(component_index) >=
+                state->scalar_types.size()) {
+            throw std::out_of_range(
+                "composite selected dictionary component is out of range");
+        }
+        const auto component = static_cast<size_t>(component_index);
+        if (!IsStringScalarType(state->scalar_types[component]) ||
+            !UsesDictionaryCodes(state, component)) {
+            throw std::invalid_argument(
+                "composite selected dictionary export requires an authoritative VARCHAR component");
+        }
+        const auto &domain = state->string_dictionary_domains[component];
+        if (domain.id == 0 || domain.cardinality < 0 ||
+            domain.semantics !=
+                TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1) {
+            throw std::runtime_error(
+                "composite selected dictionary domain is invalid");
+        }
+        if (dense_id_count < 0 || output_capacity < dense_id_count) {
+            throw std::invalid_argument(
+                "composite selected dictionary output capacity is too small");
+        }
+        if (dense_id_count > 0 && (!codes_out || !validity_out)) {
+            throw std::invalid_argument(
+                "composite selected dictionary output buffers must not be null");
+        }
+        EnforceSelectedExportRowBudget(state, dense_id_count, false);
+        auto selected_ids =
+            LoadSelectedDenseIds(state, dense_ids, dense_id_count);
+        auto selected_validity = state->dense_validity[component]
+                                     .index_select(0, selected_ids);
+        auto selected_codes = at::where(
+                                  selected_validity,
+                                  state->dense_values[component]
+                                      .index_select(0, selected_ids),
+                                  at::zeros(
+                                      {dense_id_count},
+                                      at::TensorOptions()
+                                          .dtype(at::kInt)
+                                          .device(state->device)))
+                                  .to(at::kCPU)
+                                  .contiguous();
+        auto host_validity = selected_validity
+                                 .to(at::kByte)
+                                 .to(at::kCPU)
+                                 .contiguous();
+        if (dense_id_count > 0) {
+            std::memcpy(codes_out, selected_codes.data_ptr<int32_t>(),
+                        static_cast<size_t>(dense_id_count) *
+                            sizeof(int32_t));
+            std::memcpy(validity_out,
+                        host_validity.data_ptr<uint8_t>(),
+                        static_cast<size_t>(dense_id_count));
+        }
+        *domain_id_out = domain.id;
+        *domain_cardinality_out = domain.cardinality;
+        *domain_semantics_out = domain.semantics;
+        *written = dense_id_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native selected composite dictionary export error");
+        return 1;
+    }
+}
+
 extern "C" void tqex_composite_group_key_state_destroy(
     tqex_composite_group_key_state *state) {
     delete state;

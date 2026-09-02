@@ -62,7 +62,9 @@ class DuckdbNativeCompositeGroupedPlanTests(unittest.TestCase):
         )
         constructor = physical_source[constructor_start:constructor_end]
 
-        omit_raw = constructor.index("state.CanOmitVarcharRaw(request)")
+        omit_raw = constructor.index(
+            "state.CanOmitVarcharRaw(plan, request)"
+        )
         promote = constructor.index(
             "target_rows = NATIVE_SCAN_MORSEL_ROWS", omit_raw
         )
@@ -1148,7 +1150,6 @@ class DuckdbNativeCompositeGroupedPlanTests(unittest.TestCase):
                     "CASE WHEN search_id = 0 AND adv_id = 0 "
                     "THEN referer || '' ELSE '' END"
                 ),
-                grouped(canonical, "search_id - 1"),
                 (
                     "SELECT traffic, " + canonical + " AS src1, " +
                     canonical.replace("referer", "dst") +

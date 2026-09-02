@@ -173,6 +173,12 @@ struct NativeStringDictionaryDomain {
     int32_t device_index = -2;
 };
 
+struct NativeSelectedCompositeDictionaryCodes {
+    NativeStringDictionaryDomain domain;
+    vector<int32_t> codes;
+    vector<uint8_t> validity;
+};
+
 struct NativeStringDictionaryMetrics {
     int32_t phase = 0;
     int32_t device_index = -2;
@@ -831,6 +837,12 @@ public:
         const NativeCompositeGroupKeyProgram &program, int32_t component_index,
         const vector<int64_t> &selected_dense_ids,
         NativeSelectedVarcharByteBudget &varchar_budget) const;
+    bool SupportsCompositeDictionaryCodeExport() const;
+    NativeSelectedCompositeDictionaryCodes
+    ExportSelectedDenseCompositeDictionaryCodes(
+        const NativeCompositeGroupKeyProgram &program,
+        int32_t component_index,
+        const vector<int64_t> &selected_dense_ids) const;
     shared_ptr<NativeRepresentativePayloadProgram> CreateRepresentativePayload(
         const vector<int32_t> &scalar_types, int32_t validation_mode,
         int64_t max_groups, int64_t max_string_bytes,
@@ -1403,6 +1415,10 @@ private:
         const tqex_composite_group_key_state *, int32_t, const int64_t *, int64_t,
         int64_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t,
         int64_t *, int64_t *, char *, size_t);
+    using CompositeGroupKeyExportSelectedDenseDictionaryCodesFunction = int32_t (*)(
+        const tqex_composite_group_key_state *, int32_t, const int64_t *,
+        int64_t, int32_t *, uint8_t *, int64_t, uint64_t *, int64_t *,
+        int32_t *, int64_t *, char *, size_t);
     using CompositeGroupKeyDestroyFunction = void (*)(tqex_composite_group_key_state *);
     using RepresentativePayloadVersionFunction = uint32_t (*)(void);
     using RepresentativePayloadAvailableFunction = int32_t (*)(int32_t, char *, size_t);
@@ -2088,6 +2104,8 @@ private:
         composite_group_key_export_selected_dense_component;
     CompositeGroupKeyExportSelectedDenseStringComponentFunction
         composite_group_key_export_selected_dense_string_component;
+    CompositeGroupKeyExportSelectedDenseDictionaryCodesFunction
+        composite_group_key_export_selected_dense_dictionary_codes = nullptr;
     CompositeGroupKeyDestroyFunction composite_group_key_destroy;
     RepresentativePayloadCreateFunction representative_payload_create;
     RepresentativePayloadCaptureFunction representative_payload_capture;

@@ -63,6 +63,15 @@ struct NativeGroupedKeySpec {
     idx_t runtime_source_index = 0;
     LogicalType logical_type;
     int32_t encoder_scalar_type = 0;
+    // Warm authoritative dictionaries may replace row-aligned VARCHAR bytes
+    // with stable codes. DIRECT decodes through dictionary_source_index;
+    // STRING_CASE decodes through the prepared derived CASE result.
+    enum class DictionaryKind : uint8_t {
+        NONE,
+        DIRECT,
+        STRING_CASE,
+    } dictionary_kind = DictionaryKind::NONE;
+    idx_t dictionary_source_index = DConstants::INVALID_INDEX;
 };
 
 struct NativeGroupedAffineOutputSpec {
@@ -123,6 +132,7 @@ struct NativeStringCaseSpec {
     idx_t search_engine_input_index = 0;
     idx_t adv_engine_input_index = 0;
     idx_t referer_input_index = 0;
+    idx_t condition_output_index = 0;
     idx_t output_index = 0;
 };
 
@@ -157,6 +167,12 @@ struct NativeVarcharDictionaryRequest {
     // categories. Warm hits may therefore attach a code-only source column;
     // unlike selected_decode_only no VARCHAR result needs final decoding.
     bool category_transform_only = false;
+    // The source is inspected only at category level to construct a derived
+    // CASE dictionary. Warm hits may attach codes without row string bytes.
+    bool category_case_only = false;
+    // The source is a direct grouped VARCHAR key whose selected codes are
+    // decoded only after the final result window is known.
+    bool grouped_dictionary_key = false;
 };
 
 struct NativeScanSpec {

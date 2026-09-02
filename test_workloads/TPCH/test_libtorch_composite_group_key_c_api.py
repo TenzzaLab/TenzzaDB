@@ -269,6 +269,22 @@ class CompositeGroupKeyTest(unittest.TestCase):
             ctypes.c_size_t,
         ]
         lib.tqex_composite_group_key_state_export_selected_dense_string_component.restype = ctypes.c_int32
+        lib.tqex_composite_group_key_state_export_selected_dense_dictionary_codes.argtypes = [
+            ctypes.POINTER(CompositeState),
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.tqex_composite_group_key_state_export_selected_dense_dictionary_codes.restype = ctypes.c_int32
         lib.tqex_composite_group_key_state_destroy.argtypes = [
             ctypes.POINTER(CompositeState)
         ]
@@ -808,6 +824,39 @@ class CompositeGroupKeyTest(unittest.TestCase):
             for index in range(count)
         ]
 
+    def export_selected_dictionary_codes(self, state, component, dense_ids):
+        count = len(dense_ids)
+        ids = (ctypes.c_int64 * max(1, count))(*dense_ids)
+        codes = (ctypes.c_int32 * max(1, count))()
+        validity = (ctypes.c_uint8 * max(1, count))()
+        domain_id = ctypes.c_uint64(0)
+        cardinality = ctypes.c_int64(-1)
+        semantics = ctypes.c_int32(0)
+        written = ctypes.c_int64(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_composite_group_key_state_export_selected_dense_dictionary_codes(
+            state,
+            component,
+            ids if count else None,
+            count,
+            codes,
+            validity,
+            count,
+            ctypes.byref(domain_id),
+            ctypes.byref(cardinality),
+            ctypes.byref(semantics),
+            ctypes.byref(written),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error(error))
+        self.assertEqual(written.value, count)
+        return (
+            list(codes[:count]),
+            list(validity[:count]),
+            (domain_id.value, cardinality.value, semantics.value),
+        )
+
     def run_selected_export_case(self, device_index):
         state = self.create_state(
             [ScalarType.STRING, ScalarType.INT64], device_index
@@ -988,7 +1037,7 @@ class CompositeGroupKeyTest(unittest.TestCase):
             self.library.tqex_composite_group_key_state_destroy(state)
 
     def test_version_and_cpu_backend_probe(self):
-        self.assertEqual(self.library.tqex_composite_group_key_c_api_version(), 7)
+        self.assertEqual(self.library.tqex_composite_group_key_c_api_version(), 8)
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         self.assertEqual(
             self.library.tqex_composite_group_key_backend_available(-1, error, len(error)),
@@ -1589,6 +1638,34 @@ class CompositeGroupKeyTest(unittest.TestCase):
                 [2, 2, 1, 1, 1],
             ),
         )
+
+    def test_selected_authoritative_dictionary_codes_preserve_domain_and_null(self):
+        state = self.create_state([ScalarType.STRING, ScalarType.INT64])
+        batch = self.create_batch(5)
+        keepalive = None
+        try:
+            string_slot = self.add_string_column(
+                batch,
+                [b"\xff", b"", b"\x00", b"ignored-null", b"tail"],
+                [1, 1, 1, 0, 1],
+            )
+            number_slot = self.add_column(
+                batch, ScalarType.INT64, [7, 7, 7, 7, 7]
+            )
+            keepalive = self.attach_dictionary_domain(
+                batch, string_slot, [2, 0, 1, 0, 3], 31337, 4
+            )
+            self.encode(state, batch, [string_slot, number_slot])
+            self.assertEqual(
+                self.export_selected_dictionary_codes(
+                    state, 0, [4, 0, 3, 1, 2]
+                ),
+                ([3, 2, 0, 0, 1], [1, 1, 0, 1, 1], (31337, 4, 2)),
+            )
+        finally:
+            self.assertIsNotNone(keepalive)
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
 
     def test_authoritative_composite_domain_mismatch_fails_closed_and_retries(self):
         state = self.create_state([ScalarType.STRING, ScalarType.INT64])
@@ -3382,7 +3459,7 @@ class CompositeGroupKeyTest(unittest.TestCase):
             / "include"
             / "tqex_composite_group_key_c_api.h"
         ).read_text(encoding="utf-8")
-        self.assertIn("TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 7u", header)
+        self.assertIn("TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 8u", header)
         self.assertIn(
             "tqex_composite_group_key_state_create_packed_numeric", header
         )
@@ -3397,6 +3474,10 @@ class CompositeGroupKeyTest(unittest.TestCase):
         )
         self.assertIn(
             "tqex_composite_group_key_state_export_selected_dense_string_component",
+            header,
+        )
+        self.assertIn(
+            "tqex_composite_group_key_state_export_selected_dense_dictionary_codes",
             header,
         )
         self.assertIn("tqex_composite_group_key_current_live_payload_bytes", header)

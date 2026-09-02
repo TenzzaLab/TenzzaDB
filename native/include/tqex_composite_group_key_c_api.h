@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 7u
+#define TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 8u
 #define TQEX_COMPOSITE_GROUP_KEY_C_API_ERROR_CAPACITY 256u
 #define TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS 8u
 
@@ -204,6 +204,20 @@ tqex_composite_group_key_state_export_selected_dense_string_component(
     int64_t bytes_out_capacity, uint8_t *validity_out,
     int64_t validity_out_capacity, int64_t *offsets_written,
     int64_t *bytes_written, char *error, size_t error_capacity);
+
+// Exports authoritative exact-lex dictionary codes for one VARCHAR component
+// at arbitrary dense ids in caller order. The component must have entered
+// dictionary mode during encode; raw VARCHAR components fail closed. Codes
+// remain INT32 and domain_out identifies the immutable source dictionary used
+// by every morsel. NULL outputs have canonical code zero and validity zero.
+TQEX_COMPOSITE_GROUP_KEY_C_API int32_t
+tqex_composite_group_key_state_export_selected_dense_dictionary_codes(
+    const tqex_composite_group_key_state *state, int32_t component_index,
+    const int64_t *dense_ids, int64_t dense_id_count, int32_t *codes_out,
+    uint8_t *validity_out, int64_t output_capacity,
+    uint64_t *domain_id_out, int64_t *domain_cardinality_out,
+    int32_t *domain_semantics_out, int64_t *written,
+    char *error, size_t error_capacity);
 
 TQEX_COMPOSITE_GROUP_KEY_C_API void
 tqex_composite_group_key_state_destroy(tqex_composite_group_key_state *state);

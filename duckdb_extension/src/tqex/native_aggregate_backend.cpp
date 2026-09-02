@@ -1713,6 +1713,10 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             LoadOptionalSymbol<CompositeGroupKeyExportSelectedDenseStringComponentFunction>(
                 handle, any_composite_group_key,
                 "tqex_composite_group_key_state_export_selected_dense_string_component");
+        auto composite_group_key_export_selected_dense_dictionary_codes =
+            LoadOptionalSymbol<CompositeGroupKeyExportSelectedDenseDictionaryCodesFunction>(
+                handle, any_composite_group_key,
+                "tqex_composite_group_key_state_export_selected_dense_dictionary_codes");
         auto composite_group_key_destroy =
             LoadOptionalSymbol<CompositeGroupKeyDestroyFunction>(
                 handle, any_composite_group_key,
@@ -1953,31 +1957,31 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
                 "tqex_string_case_state_evaluate_batch");
         auto string_case_prepare_dictionary_result =
             LoadOptionalSymbol<StringCasePrepareDictionaryResultFunction>(
-                handle, string_case_dictionary_result_features,
+                handle, string_case_features,
                 "tqex_string_case_state_prepare_dictionary_result");
         auto string_case_dictionary_apply_codes_batch =
             LoadOptionalSymbol<StringCaseDictionaryApplyBatchFunction>(
-                handle, string_case_dictionary_result_features,
+                handle, string_case_features,
                 "tqex_string_case_dictionary_result_apply_codes_batch");
         auto string_case_dictionary_result_info =
             LoadOptionalSymbol<StringCaseDictionaryInfoFunction>(
-                handle, string_case_dictionary_result_features,
+                handle, string_case_features,
                 "tqex_string_case_dictionary_result_info");
         auto string_case_dictionary_export_selected =
             LoadOptionalSymbol<StringCaseDictionaryExportSelectedFunction>(
-                handle, string_case_dictionary_result_features,
+                handle, string_case_features,
                 "tqex_string_case_dictionary_result_export_selected");
         auto string_case_dictionary_selected_view =
             LoadOptionalSymbol<StringCaseDictionarySelectedViewFunction>(
-                handle, string_case_dictionary_result_features,
+                handle, string_case_features,
                 "tqex_string_case_dictionary_selected_export_view");
         auto string_case_dictionary_selected_destroy =
             LoadOptionalSymbol<StringCaseDictionarySelectedDestroyFunction>(
-                handle, string_case_dictionary_result_features,
+                handle, string_case_features,
                 "tqex_string_case_dictionary_selected_export_destroy");
         auto string_case_dictionary_result_destroy =
             LoadOptionalSymbol<StringCaseDictionaryResultDestroyFunction>(
-                handle, string_case_dictionary_result_features,
+                handle, string_case_features,
                 "tqex_string_case_dictionary_result_destroy");
         auto string_case_destroy = LoadOptionalSymbol<StringCaseDestroyFunction>(
             handle, string_case_features, "tqex_string_case_state_destroy");
@@ -2718,6 +2722,8 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             string_case_dictionary_selected_destroy;
         opened->string_case_dictionary_result_destroy =
             string_case_dictionary_result_destroy;
+        opened->composite_group_key_export_selected_dense_dictionary_codes =
+            composite_group_key_export_selected_dense_dictionary_codes;
         std::lock_guard<std::mutex> guard(native_backend_cache_lock);
         for (auto entry = native_backend_cache.begin();
              entry != native_backend_cache.end();) {
@@ -4169,6 +4175,67 @@ NativeAggregateBackend::ExportSelectedDenseCompositeComponent(
         }
     }
     return result;
+}
+
+bool NativeAggregateBackend::SupportsCompositeDictionaryCodeExport() const {
+    return composite_group_key_export_selected_dense_dictionary_codes !=
+           nullptr;
+}
+
+NativeSelectedCompositeDictionaryCodes
+NativeAggregateBackend::ExportSelectedDenseCompositeDictionaryCodes(
+    const NativeCompositeGroupKeyProgram &program,
+    int32_t component_index,
+    const vector<int64_t> &selected_dense_ids) const {
+    auto export_fn = RequireFeature(
+        composite_group_key_export_selected_dense_dictionary_codes,
+        "composite group key", "selected dictionary-code export");
+    if (component_index < 0 ||
+        NumericCast<size_t>(component_index) >=
+            program.scalar_types.size() ||
+        program.scalar_types[NumericCast<size_t>(component_index)] !=
+            TQEX_COMPOSITE_GROUP_KEY_SCALAR_STRING) {
+        throw InvalidInputException(
+            "TQEX selected composite dictionary export requires a VARCHAR component");
+    }
+    if (selected_dense_ids.size() >
+        NumericCast<size_t>(COMPOSITE_SELECTED_EXPORT_LIMIT)) {
+        throw InvalidInputException(
+            "TQEX selected composite dictionary export exceeds 4096 keys");
+    }
+    NativeSelectedCompositeDictionaryCodes output;
+    output.codes.resize(selected_dense_ids.size());
+    output.validity.resize(selected_dense_ids.size());
+    int64_t written = 0;
+    std::array<char, TQEX_COMPOSITE_GROUP_KEY_C_API_ERROR_CAPACITY> error {};
+    if (export_fn(
+            program.state, component_index,
+            selected_dense_ids.empty() ? nullptr
+                                       : selected_dense_ids.data(),
+            NumericCast<int64_t>(selected_dense_ids.size()),
+            output.codes.empty() ? nullptr : output.codes.data(),
+            output.validity.empty() ? nullptr : output.validity.data(),
+            NumericCast<int64_t>(output.codes.size()),
+            &output.domain.id, &output.domain.cardinality,
+            &output.domain.semantics, &written, error.data(),
+            error.size()) != 0) {
+        const string detail =
+            error[0] ? string(error.data())
+                     : "unknown composite dictionary-code export failure";
+        throw ExecutorException(
+            "TQEX native selected composite dictionary-code export failed: " +
+            detail);
+    }
+    output.domain.device_index = device_index;
+    if (written !=
+            NumericCast<int64_t>(selected_dense_ids.size()) ||
+        output.domain.id == 0 || output.domain.cardinality < 0 ||
+        output.domain.semantics !=
+            TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1) {
+        throw ExecutorException(
+            "TQEX native selected composite dictionary-code export returned invalid metadata");
+    }
+    return output;
 }
 
 int32_t NativeAggregateBackend::AddBatchStringColumn(
