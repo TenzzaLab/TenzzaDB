@@ -12,6 +12,9 @@
 namespace duckdb {
 namespace tqex {
 
+class ResidentCacheLedger;
+class ResidentVarcharDictionaryRegistry;
+
 struct TqexHookSnapshot {
     idx_t captured_plans = 0;
     idx_t finalized_plans = 0;
@@ -39,6 +42,21 @@ struct TqexHookSnapshot {
     bool stage_scan_cache_hit = false;
     idx_t joined_result_cache_bytes = 0;
     bool joined_result_cache_hit = false;
+    bool lex_dictionary_cache_hit = false;
+    string lex_dictionary_cache_reason = "DISABLED";
+    idx_t lex_dictionary_cache_hits = 0;
+    idx_t lex_dictionary_cache_misses = 0;
+    idx_t lex_dictionary_cache_builds = 0;
+    idx_t lex_dictionary_cache_admission_rejections = 0;
+    idx_t lex_dictionary_cache_evictions = 0;
+    idx_t lex_dictionary_cache_resident_bytes = 0;
+    idx_t lex_dictionary_cache_query_bytes = 0;
+    idx_t lex_dictionary_cache_peak_bytes = 0;
+    idx_t lex_dictionary_cache_requested_peak_bytes = 0;
+    idx_t lex_dictionary_cache_available_bytes = 0;
+    idx_t lex_dictionary_cache_reserved_headroom_bytes = 0;
+    idx_t lex_dictionary_cache_columns_requested = 0;
+    idx_t lex_dictionary_cache_columns_hit = 0;
 };
 
 struct TqexSemanticFilterSignature {
@@ -124,6 +142,9 @@ public:
     void BeginInternalPlanning();
     void EndInternalPlanning();
     bool IsInternalPlanningActive();
+    shared_ptr<ResidentCacheLedger> GetOrCreateResidentCacheLedger();
+    shared_ptr<ResidentVarcharDictionaryRegistry>
+    GetOrCreateResidentVarcharDictionaryRegistry();
     TqexHookSnapshot Snapshot();
 
 private:
@@ -145,6 +166,9 @@ private:
     bool pending_reject_duckdb_fallback = false;
     TqexSemanticFilterCapture pending_semantic_filters;
     idx_t internal_planning_depth = 0;
+    shared_ptr<ResidentCacheLedger> resident_cache_ledger;
+    shared_ptr<ResidentVarcharDictionaryRegistry>
+        resident_varchar_dictionary_registry;
 };
 
 class TqexInternalPlanningGuard {

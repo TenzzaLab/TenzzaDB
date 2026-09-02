@@ -2,6 +2,7 @@
 
 #include "tqex_execution_mode.hpp"
 #include "tqex/physical_tqex_execution.hpp"
+#include "tqex/resident_varchar_dictionary_cache.hpp"
 #include "tqex_plan_generator.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -1189,6 +1190,21 @@ unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctio
         LogicalType::BOOLEAN,
         LogicalType::UBIGINT,
         LogicalType::BOOLEAN,
+        LogicalType::BOOLEAN,
+        LogicalType::VARCHAR,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
+        LogicalType::UBIGINT,
     };
     names = {
         "captured_plans",
@@ -1218,6 +1234,21 @@ unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctio
         "stage_scan_cache_hit",
         "joined_result_cache_bytes",
         "joined_result_cache_hit",
+        "lex_dictionary_cache_hit",
+        "lex_dictionary_cache_reason",
+        "lex_dictionary_cache_hits",
+        "lex_dictionary_cache_misses",
+        "lex_dictionary_cache_builds",
+        "lex_dictionary_cache_admission_rejections",
+        "lex_dictionary_cache_evictions",
+        "lex_dictionary_cache_resident_bytes",
+        "lex_dictionary_cache_query_bytes",
+        "lex_dictionary_cache_peak_bytes",
+        "lex_dictionary_cache_requested_peak_bytes",
+        "lex_dictionary_cache_available_bytes",
+        "lex_dictionary_cache_reserved_headroom_bytes",
+        "lex_dictionary_cache_columns_requested",
+        "lex_dictionary_cache_columns_hit",
     };
     auto state = GetOrCreateTqexState(context);
     state->MarkHookOptIn();
@@ -1263,13 +1294,56 @@ void TqexHookStatusFunction(ClientContext &context, TableFunctionInput &input, D
     output.SetValue(24, 0, Value::BOOLEAN(snapshot.stage_scan_cache_hit));
     output.SetValue(25, 0, Value::UBIGINT(snapshot.joined_result_cache_bytes));
     output.SetValue(26, 0, Value::BOOLEAN(snapshot.joined_result_cache_hit));
+    output.SetValue(27, 0,
+                    Value::BOOLEAN(snapshot.lex_dictionary_cache_hit));
+    output.SetValue(28, 0, snapshot.lex_dictionary_cache_reason);
+    output.SetValue(29, 0,
+                    Value::UBIGINT(snapshot.lex_dictionary_cache_hits));
+    output.SetValue(30, 0,
+                    Value::UBIGINT(snapshot.lex_dictionary_cache_misses));
+    output.SetValue(31, 0,
+                    Value::UBIGINT(snapshot.lex_dictionary_cache_builds));
+    output.SetValue(
+        32, 0,
+        Value::UBIGINT(
+            snapshot.lex_dictionary_cache_admission_rejections));
+    output.SetValue(33, 0,
+                    Value::UBIGINT(snapshot.lex_dictionary_cache_evictions));
+    output.SetValue(
+        34, 0,
+        Value::UBIGINT(snapshot.lex_dictionary_cache_resident_bytes));
+    output.SetValue(35, 0,
+                    Value::UBIGINT(snapshot.lex_dictionary_cache_query_bytes));
+    output.SetValue(36, 0,
+                    Value::UBIGINT(snapshot.lex_dictionary_cache_peak_bytes));
+    output.SetValue(
+        37, 0,
+        Value::UBIGINT(
+            snapshot.lex_dictionary_cache_requested_peak_bytes));
+    output.SetValue(
+        38, 0,
+        Value::UBIGINT(snapshot.lex_dictionary_cache_available_bytes));
+    output.SetValue(
+        39, 0,
+        Value::UBIGINT(
+            snapshot.lex_dictionary_cache_reserved_headroom_bytes));
+    output.SetValue(
+        40, 0,
+        Value::UBIGINT(snapshot.lex_dictionary_cache_columns_requested));
+    output.SetValue(41, 0,
+                    Value::UBIGINT(snapshot.lex_dictionary_cache_columns_hit));
     data.finished = true;
 }
 
 } // namespace
 
 TqexClientContextState::~TqexClientContextState() {
+    if (resident_varchar_dictionary_registry) {
+        resident_varchar_dictionary_registry->Clear();
+    }
     ClearTqexResidentCache(this);
+    resident_varchar_dictionary_registry.reset();
+    resident_cache_ledger.reset();
 }
 
 void TqexClientContextState::QueryBegin(ClientContext &) {
@@ -1489,6 +1563,8 @@ void TqexClientContextState::RecordNativeQueryPlan() {
 }
 
 void TqexClientContextState::RecordNativeQueryExecution() {
+    auto registry = GetOrCreateResidentVarcharDictionaryRegistry();
+    registry->BeginQuery();
     lock_guard<mutex> guard(state_lock);
     state.native_query_executions++;
     state.last_native_error.clear();
@@ -1690,8 +1766,60 @@ TqexInternalPlanningGuard::~TqexInternalPlanningGuard() {
 }
 
 TqexHookSnapshot TqexClientContextState::Snapshot() {
+    TqexHookSnapshot result;
+    auto registry = GetOrCreateResidentVarcharDictionaryRegistry();
+    {
+        lock_guard<mutex> guard(state_lock);
+        result = state;
+    }
+    const auto metrics = registry->Metrics();
+    result.lex_dictionary_cache_hit = metrics.last_query_hit;
+    result.lex_dictionary_cache_reason =
+        ResidentVarcharDictionaryReasonName(metrics.last_reason);
+    result.lex_dictionary_cache_hits = metrics.hits;
+    result.lex_dictionary_cache_misses = metrics.misses;
+    result.lex_dictionary_cache_builds = metrics.builds;
+    result.lex_dictionary_cache_admission_rejections =
+        metrics.admission_rejections;
+    result.lex_dictionary_cache_evictions = metrics.evictions;
+    result.lex_dictionary_cache_resident_bytes = metrics.resident_bytes;
+    result.lex_dictionary_cache_query_bytes = metrics.query_bytes;
+    result.lex_dictionary_cache_peak_bytes = metrics.peak_bytes;
+    result.lex_dictionary_cache_requested_peak_bytes =
+        metrics.requested_peak_bytes;
+    result.lex_dictionary_cache_available_bytes = metrics.available_bytes;
+    result.lex_dictionary_cache_reserved_headroom_bytes =
+        metrics.reserved_headroom_bytes;
+    result.lex_dictionary_cache_columns_requested =
+        metrics.columns_requested;
+    result.lex_dictionary_cache_columns_hit = metrics.columns_hit;
+    return result;
+}
+
+shared_ptr<ResidentCacheLedger>
+TqexClientContextState::GetOrCreateResidentCacheLedger() {
     lock_guard<mutex> guard(state_lock);
-    return state;
+    if (!resident_cache_ledger) {
+        resident_cache_ledger =
+            shared_ptr<ResidentCacheLedger>(new ResidentCacheLedger());
+    }
+    return resident_cache_ledger;
+}
+
+shared_ptr<ResidentVarcharDictionaryRegistry>
+TqexClientContextState::GetOrCreateResidentVarcharDictionaryRegistry() {
+    lock_guard<mutex> guard(state_lock);
+    if (!resident_cache_ledger) {
+        resident_cache_ledger =
+            shared_ptr<ResidentCacheLedger>(new ResidentCacheLedger());
+    }
+    if (!resident_varchar_dictionary_registry) {
+        resident_varchar_dictionary_registry =
+            shared_ptr<ResidentVarcharDictionaryRegistry>(
+                new ResidentVarcharDictionaryRegistry(
+                    resident_cache_ledger));
+    }
+    return resident_varchar_dictionary_registry;
 }
 
 shared_ptr<TqexClientContextState> GetOrCreateTqexState(ClientContext &context) {
