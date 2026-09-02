@@ -1228,6 +1228,12 @@ unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctio
         LogicalType::VARCHAR,
         LogicalType::UBIGINT,
         LogicalType::BOOLEAN,
+        LogicalType::VARCHAR,
+        LogicalType::BOOLEAN,
+        LogicalType::BOOLEAN,
+        LogicalType::BOOLEAN,
+        LogicalType::UBIGINT,
+        LogicalType::VARCHAR,
     };
     names = {
         "captured_plans",
@@ -1294,6 +1300,12 @@ unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctio
         "column_page_cache_policy",
         "aggregate_batch_cache_bytes",
         "aggregate_batch_cache_hit",
+        "cuda_graph_policy",
+        "cuda_graph_eligible",
+        "cuda_graph_captured",
+        "cuda_graph_hit",
+        "cuda_graph_replay_count",
+        "cuda_graph_reason",
     };
     auto state = GetOrCreateTqexState(context);
     state->MarkHookOptIn();
@@ -1426,6 +1438,13 @@ void TqexHookStatusFunction(ClientContext &context, TableFunctionInput &input, D
         62, 0, Value::UBIGINT(snapshot.aggregate_batch_cache_bytes));
     output.SetValue(
         63, 0, Value::BOOLEAN(snapshot.aggregate_batch_cache_hit));
+    output.SetValue(64, 0, snapshot.cuda_graph_policy);
+    output.SetValue(65, 0, Value::BOOLEAN(snapshot.cuda_graph_eligible));
+    output.SetValue(66, 0, Value::BOOLEAN(snapshot.cuda_graph_captured));
+    output.SetValue(67, 0, Value::BOOLEAN(snapshot.cuda_graph_hit));
+    output.SetValue(
+        68, 0, Value::UBIGINT(snapshot.cuda_graph_replay_count));
+    output.SetValue(69, 0, snapshot.cuda_graph_reason);
     data.finished = true;
 }
 
@@ -1501,6 +1520,7 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
     const auto execution_mode = GetTqexExecutionMode(context);
     const auto fusion_policy = GetTqexFusionPolicy(context);
     const auto grouped_update_policy = GetTqexGroupedUpdatePolicy(context);
+    const auto cuda_graph_policy = GetTqexCudaGraphPolicy(context);
     if (execution_mode == TqexExecutionMode::DUCKDB) {
         InvalidateOptimizerPlanning();
         RecordFusionDecision(fusion_policy, false);
@@ -1554,6 +1574,7 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
     }
     if (candidate.plan) {
         candidate.plan->grouped_update_many_policy = grouped_update_policy;
+        candidate.plan->cuda_graph_policy = cuda_graph_policy;
         auto prepared = PrepareTqexPlan(*candidate.plan, execution_mode, GetTqexDevice(context),
                                         fusion_policy);
         if (!prepared.supported) {
@@ -1679,6 +1700,7 @@ void TqexClientContextState::RecordNativeQueryExecution() {
     state.joined_result_cache_bytes = 0;
     state.aggregate_batch_cache_hit = false;
     state.aggregate_batch_cache_bytes = 0;
+    state.cuda_graph_hit = false;
 }
 
 void TqexClientContextState::RecordNativeProfile(idx_t scan_time_ns,
@@ -1715,6 +1737,18 @@ void TqexClientContextState::RecordAggregateBatchCache(bool hit,
     lock_guard<mutex> guard(state_lock);
     state.aggregate_batch_cache_hit = hit;
     state.aggregate_batch_cache_bytes = byte_size;
+}
+
+void TqexClientContextState::RecordCudaGraph(
+    TqexFusionPolicy policy, bool eligible, bool captured, bool hit,
+    idx_t replay_count, string reason) {
+    lock_guard<mutex> guard(state_lock);
+    state.cuda_graph_policy = TqexFusionPolicyName(policy);
+    state.cuda_graph_eligible = eligible;
+    state.cuda_graph_captured = captured;
+    state.cuda_graph_hit = hit;
+    state.cuda_graph_replay_count = replay_count;
+    state.cuda_graph_reason = std::move(reason);
 }
 
 void TqexClientContextState::RecordResidentVarcharDictionaryPolicy(

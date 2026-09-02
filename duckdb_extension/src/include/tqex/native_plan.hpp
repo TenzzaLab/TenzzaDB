@@ -65,6 +65,17 @@ struct NativeGroupedKeySpec {
     int32_t encoder_scalar_type = 0;
 };
 
+struct NativeGroupedTopNPipelineShape {
+    idx_t key_sources[2] {0, 0};
+    int32_t key_scalar_types[2] {0, 0};
+    idx_t count_aggregate_index = DConstants::INVALID_INDEX;
+    idx_t sum_aggregate_index = DConstants::INVALID_INDEX;
+    idx_t avg_aggregate_index = DConstants::INVALID_INDEX;
+    idx_t sum_source = DConstants::INVALID_INDEX;
+    idx_t avg_source = DConstants::INVALID_INDEX;
+    idx_t filter_source = DConstants::INVALID_INDEX;
+};
+
 struct NativeFilterClauseSpec {
     int32_t kind = 0;
     int32_t column_index = -1;
@@ -229,6 +240,7 @@ struct NativePlan {
     NativePlanKind kind;
     TqexFusionPolicy fusion_policy = TqexFusionPolicy::AUTO;
     TqexFusionPolicy grouped_update_many_policy = TqexFusionPolicy::AUTO;
+    TqexFusionPolicy cuda_graph_policy = TqexFusionPolicy::OFF;
     vector<LogicalType> types;
     vector<Value> values;
     unique_ptr<NativeScanSpec> scan;
@@ -338,6 +350,9 @@ struct NativePlanCandidate {
 };
 
 NativePlanCandidate LowerTqexPlan(const LogicalOperator &plan);
+bool TryGetNativeGroupedTopNPipelineShape(
+    const NativePlan &plan, NativeGroupedTopNPipelineShape &shape,
+    string &reason);
 TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                                     const string &device,
                                     TqexFusionPolicy fusion_policy);

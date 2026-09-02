@@ -39,6 +39,12 @@ void ValidateGroupedUpdatePolicy(ClientContext &context, SetScope scope,
     GetOrCreateTqexState(context)->MarkHookOptIn();
 }
 
+void ValidateCudaGraphPolicy(ClientContext &context, SetScope scope,
+                             Value &parameter) {
+    ParseTqexCudaGraphPolicy(parameter.ToString());
+    GetOrCreateTqexState(context)->MarkHookOptIn();
+}
+
 void ValidateStringDictionaryCachePolicy(ClientContext &context,
                                          SetScope scope,
                                          Value &parameter) {
@@ -195,6 +201,31 @@ TqexFusionPolicy GetTqexGroupedUpdatePolicy(ClientContext &context) {
     return ParseTqexGroupedUpdatePolicy(value.ToString());
 }
 
+TqexFusionPolicy ParseTqexCudaGraphPolicy(const string &value) {
+    const auto normalized = StringUtil::Lower(value);
+    if (normalized == "off") {
+        return TqexFusionPolicy::OFF;
+    }
+    if (normalized == "auto") {
+        return TqexFusionPolicy::AUTO;
+    }
+    if (normalized == "required") {
+        return TqexFusionPolicy::REQUIRED;
+    }
+    throw InvalidInputException(
+        "invalid tqex_cuda_graph '%s'; expected off, auto, or required",
+        value);
+}
+
+TqexFusionPolicy GetTqexCudaGraphPolicy(ClientContext &context) {
+    Value value;
+    if (!context.TryGetCurrentSetting("tqex_cuda_graph", value) ||
+        value.IsNull()) {
+        return TqexFusionPolicy::OFF;
+    }
+    return ParseTqexCudaGraphPolicy(value.ToString());
+}
+
 void RegisterTqexExecutionOptions(DatabaseInstance &database) {
     auto &config = DBConfig::GetConfig(database);
     config.AddExtensionOption("tqex_execution_mode",
@@ -214,6 +245,10 @@ void RegisterTqexExecutionOptions(DatabaseInstance &database) {
         "tqex_grouped_update_many",
         "Compatible grouped COUNT/SUM/AVG batch-update policy: off, auto, or required",
         LogicalType::VARCHAR, Value("auto"), ValidateGroupedUpdatePolicy);
+    config.AddExtensionOption(
+        "tqex_cuda_graph",
+        "Resident grouped Top-N CUDA Graph policy: off, auto, or required",
+        LogicalType::VARCHAR, Value("off"), ValidateCudaGraphPolicy);
     config.AddExtensionOption(
         "tqex_string_dictionary_cache",
         "Resident exact-binary VARCHAR dictionary cache policy: off, auto, or required",

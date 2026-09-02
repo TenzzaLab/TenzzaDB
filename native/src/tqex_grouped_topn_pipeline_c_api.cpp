@@ -267,17 +267,26 @@ void ValidateSpec(const tqex_grouped_topn_pipeline_spec &spec) {
         spec.avg_min_value, spec.avg_max_value, spec.max_input_rows,
         "AVG input");
 
+}
+
+bool MixedRadixProductFits(const tqex_grouped_topn_pipeline_spec &spec) {
     const auto width0 = RangeWidth(spec.key_min_values[0],
                                    spec.key_max_values[0]);
     const auto width1 = RangeWidth(spec.key_min_values[1],
                                    spec.key_max_values[1]);
     const auto maximum = static_cast<unsigned __int128>(
         std::numeric_limits<int64_t>::max());
-    if (width0 == 0 || width1 == 0 || width0 > maximum ||
-        width1 > maximum || width0 > maximum / width1) {
-        throw std::overflow_error(
-            "grouped Top-N mixed-radix key product exceeds INT64_MAX");
+    return width0 > 0 && width1 > 0 && width0 <= maximum &&
+           width1 <= maximum && width0 <= maximum / width1;
+}
+
+at::Tensor StableArgsort(const at::Tensor &values,
+                         const at::Tensor &order) {
+    if (order.numel() <= 1) {
+        return order;
     }
+    return order.index_select(
+        0, at::argsort(values.index_select(0, order), true, -1, false));
 }
 
 const TqexBatchColumn &RequireColumn(
@@ -488,28 +497,49 @@ void PrepareState(tqex_grouped_topn_pipeline_state *state,
 
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(state->device);
-    const auto width0 = static_cast<int64_t>(RangeWidth(
-        state->spec.key_min_values[0], state->spec.key_max_values[0]));
-    auto packed =
-        (selected_keys[0] - state->spec.key_min_values[0]) +
-        (selected_keys[1] - state->spec.key_min_values[1]) * width0;
-
     if (state->selected_row_count == 0) {
         state->dense_group_ids = at::empty({0}, long_options);
         state->dense_keys[0] = at::empty({0}, long_options);
         state->dense_keys[1] = at::empty({0}, long_options);
         state->active_group_count = 0;
     } else {
-        auto order = at::argsort(packed, true, -1, false);
-        auto sorted = packed.index_select(0, order);
+        auto order = at::arange(state->selected_row_count, long_options);
+        at::Tensor first_ordered_key;
+        at::Tensor second_ordered_key;
+        if (MixedRadixProductFits(state->spec)) {
+            const auto width0 = static_cast<int64_t>(RangeWidth(
+                state->spec.key_min_values[0],
+                state->spec.key_max_values[0]));
+            auto packed =
+                (selected_keys[0] - state->spec.key_min_values[0]) +
+                (selected_keys[1] - state->spec.key_min_values[1]) *
+                    width0;
+            order = at::argsort(packed, true, -1, false);
+            first_ordered_key = packed.index_select(0, order);
+        } else {
+            order = StableArgsort(selected_keys[1], order);
+            order = StableArgsort(selected_keys[0], order);
+            first_ordered_key = selected_keys[0].index_select(0, order);
+            second_ordered_key = selected_keys[1].index_select(0, order);
+        }
         auto boundary = at::ones(
             {state->selected_row_count},
             at::TensorOptions().dtype(at::kBool).device(state->device));
         if (state->selected_row_count > 1) {
+            auto adjacent_differ =
+                first_ordered_key
+                    .narrow(0, 1, state->selected_row_count - 1)
+                    .ne(first_ordered_key.narrow(
+                        0, 0, state->selected_row_count - 1));
+            if (second_ordered_key.defined()) {
+                adjacent_differ |=
+                    second_ordered_key
+                        .narrow(0, 1, state->selected_row_count - 1)
+                        .ne(second_ordered_key.narrow(
+                            0, 0, state->selected_row_count - 1));
+            }
             boundary.narrow(0, 1, state->selected_row_count - 1)
-                .copy_(sorted.narrow(0, 1, state->selected_row_count - 1)
-                           .ne(sorted.narrow(
-                               0, 0, state->selected_row_count - 1)));
+                .copy_(adjacent_differ);
         }
         auto sorted_group_ids =
             at::cumsum(boundary.to(at::kLong), 0) - 1;

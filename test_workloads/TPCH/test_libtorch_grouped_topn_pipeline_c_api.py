@@ -452,6 +452,66 @@ class LibtorchGroupedTopNPipelineCApiTests(unittest.TestCase):
             self.library.tqex_batch_destroy(batch)
             del buffers
 
+    def test_cpu_exact_lexicographic_fallback_handles_q32_width_product(self):
+        batch, buffers, slots = self._create_batch()
+        spec = self._spec(slots)
+        spec.key_min_values[:] = [-(1 << 63), -(1 << 63)]
+        spec.key_max_values[:] = [(1 << 63) - 1, (1 << 63) - 1]
+        spec.key_scalar_types[:] = [2, 2]
+        # The fixture's first key is physically INT32, so widen it in a fresh
+        # batch while preserving the exact Q31-like tuple/result shape.
+        self.library.tqex_batch_destroy(batch)
+        key0 = _i64([1, 1, 1, 2, 2, 3, 3, 4])
+        key1 = _i64([10, 10, 10, 20, 20, 30, 30, 40])
+        sums = _i32([1, 2, 3, 4, 5, 6, 7, 8])
+        avgs = _i32([100, 200, 300, 400, 500, 600, 800, 900])
+        selection = _u8([1, 1, 1, 1, 1, 1, 0, 0])
+        buffers = [key0, key1, sums, avgs, selection]
+        batch = ctypes.POINTER(BatchState)()
+        status, error = self._call(
+            self.library.tqex_batch_create, 8, -1, ctypes.byref(batch)
+        )
+        self.assertEqual(status, 0, error)
+        slots = []
+        for data, scalar_type in zip(buffers, [2, 2, 1, 1, 5]):
+            slot = ctypes.c_int32(-1)
+            status, error = self._call(
+                self.library.tqex_batch_add_column,
+                batch,
+                ctypes.cast(data, ctypes.c_void_p),
+                scalar_type,
+                None,
+                ctypes.byref(slot),
+            )
+            self.assertEqual(status, 0, error)
+            slots.append(slot.value)
+        status, error = self._call(
+            self.library.tqex_batch_intersect_selection_bool_slot,
+            batch,
+            slots[4],
+        )
+        self.assertEqual(status, 0, error)
+        spec.key_slots[:] = slots[:2]
+        spec.sum_slot = slots[2]
+        spec.avg_slot = slots[3]
+        state = self._create_state(spec, -1)
+        try:
+            status, error = self._prepare(state, batch)
+            self.assertEqual(status, 0, error)
+            status, error = self._replay(state)
+            self.assertEqual(status, 0, error)
+            status, rows, error = self._export(state)
+            self.assertEqual(status, 0, error)
+            self.assertEqual([row.count for row in rows], [3, 2, 1])
+            self.assertEqual(
+                [(row.key0, row.key1) for row in rows],
+                [(1, 10), (2, 20), (3, 30)],
+            )
+        finally:
+            self.library.tqex_grouped_topn_pipeline_state_destroy(state)
+            self.library.tqex_batch_destroy(batch)
+            del buffers
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_cuda_capture_replays_twice_and_tears_down(self):
         available, error = self._backend_available(0)

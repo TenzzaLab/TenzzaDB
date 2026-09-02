@@ -15,6 +15,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/storage_index.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
@@ -181,6 +182,8 @@ struct ResidentUngroupedCacheEntry {
     }
 
     void Clear() {
+        grouped_topn_pipeline.reset();
+        grouped_topn_pipeline_reservation.Reset();
         if (backend) {
             for (auto &item : batches) {
                 backend->DestroyBatch(item.batch);
@@ -199,9 +202,20 @@ struct ResidentUngroupedCacheEntry {
     // publication handle here only pins the immutable domain for cached
     // code-only sidecars; it must not be counted again in byte_size.
     vector<ResidentVarcharDictionaryHandle> pinned_dictionaries;
+    shared_ptr<NativeGroupedTopNPipelineProgram> grouped_topn_pipeline;
+    tqex_grouped_topn_pipeline_metrics grouped_topn_pipeline_metrics {};
+    ResidentCacheReservation grouped_topn_pipeline_reservation;
     vector<CachedResidentBatch> batches;
     idx_t byte_size = 0;
     bool complete = false;
+};
+
+struct GroupedTopNPipelineQualification {
+    bool eligible = false;
+    string reason = "DISABLED";
+    NativeGroupedTopNPipelineShape shape;
+    tqex_grouped_topn_pipeline_spec spec {};
+    string cache_suffix;
 };
 
 struct CachedJoinedAggregateBatch {
@@ -488,10 +502,149 @@ void AppendResidentDictionaryDomains(
     }
 }
 
+bool ExactIntegralColumnRange(
+    ClientContext &context, const NativePlan &plan, idx_t source,
+    int32_t expected_scalar_type, int64_t &minimum, int64_t &maximum,
+    string &reason) {
+    if (!plan.scan || source >= plan.scan->output_types.size() ||
+        source >= plan.scan->column_ids.size()) {
+        reason = "STATS_SOURCE_OUT_OF_RANGE";
+        return false;
+    }
+    const auto &column_id = plan.scan->column_ids[source];
+    if (column_id.IsRowIdColumn() || column_id.IsEmptyColumn()) {
+        reason = "STATS_SOURCE_NOT_BASE_COLUMN";
+        return false;
+    }
+    const auto &type = plan.scan->output_types[source];
+    if ((expected_scalar_type == TQEX_GROUPED_TOPN_PIPELINE_SCALAR_INT32 &&
+         type.InternalType() != PhysicalType::INT32) ||
+        (expected_scalar_type == TQEX_GROUPED_TOPN_PIPELINE_SCALAR_INT64 &&
+         type.InternalType() != PhysicalType::INT64)) {
+        reason = "STATS_PHYSICAL_TYPE_MISMATCH";
+        return false;
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    auto &table = bind.table.Cast<DuckTableEntry>();
+    auto stats = table.GetStatistics(
+        context, NumericCast<column_t>(column_id.GetPrimaryIndex()));
+    if (!stats || !NumericStats::HasMinMax(*stats) ||
+        stats->CanHaveNull() || !stats->CanHaveNoNull()) {
+        reason = "STATS_NOT_EXACT_NONNULL";
+        return false;
+    }
+    const auto min_value = NumericStats::Min(*stats);
+    const auto max_value = NumericStats::Max(*stats);
+    try {
+        if (expected_scalar_type ==
+            TQEX_GROUPED_TOPN_PIPELINE_SCALAR_INT32) {
+            minimum = min_value.GetValue<int32_t>();
+            maximum = max_value.GetValue<int32_t>();
+        } else {
+            minimum = min_value.GetValue<int64_t>();
+            maximum = max_value.GetValue<int64_t>();
+        }
+    } catch (...) {
+        reason = "STATS_VALUE_CONVERSION";
+        return false;
+    }
+    if (minimum > maximum) {
+        reason = "STATS_RANGE_INVALID";
+        return false;
+    }
+    return true;
+}
+
+GroupedTopNPipelineQualification QualifyGroupedTopNPipeline(
+    ClientContext &context, const NativePlan &plan) {
+    GroupedTopNPipelineQualification result;
+    if (!plan.aggregate_backend || plan.aggregate_backend->DeviceIndex() < 0) {
+        result.reason = "DEVICE_NOT_CUDA";
+        return result;
+    }
+    if (!TryGetNativeGroupedTopNPipelineShape(
+            plan, result.shape, result.reason)) {
+        return result;
+    }
+    if (!context.transaction.IsAutoCommit()) {
+        result.reason = "SNAPSHOT_NOT_AUTOCOMMIT";
+        return result;
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    if (!bind.table.ParentCatalog().GetAttached().IsReadOnly() ||
+        !bind.table.IsDuckTable() || bind.table.deleted ||
+        !bind.table.Cast<DuckTableEntry>().GetStorage().IsRoot() ||
+        !bind.table.ParentCatalog().GetCatalogVersion(context).IsValid()) {
+        result.reason = "SNAPSHOT_NOT_IMMUTABLE_ROOT";
+        return result;
+    }
+
+    auto &spec = result.spec;
+    for (idx_t key = 0; key < 2; ++key) {
+        spec.key_scalar_types[key] = result.shape.key_scalar_types[key];
+        if (!ExactIntegralColumnRange(
+                context, plan, result.shape.key_sources[key],
+                spec.key_scalar_types[key], spec.key_min_values[key],
+                spec.key_max_values[key], result.reason)) {
+            return result;
+        }
+    }
+    const auto &sum_aggregate =
+        plan.grouped_aggregates[result.shape.sum_aggregate_index];
+    const auto &avg_aggregate =
+        plan.grouped_aggregates[result.shape.avg_aggregate_index];
+    spec.sum_scalar_type = sum_aggregate.backend_spec.scalar_type;
+    spec.avg_scalar_type = avg_aggregate.backend_spec.scalar_type;
+    if (!ExactIntegralColumnRange(
+            context, plan, result.shape.sum_source, spec.sum_scalar_type,
+            spec.sum_min_value, spec.sum_max_value, result.reason) ||
+        !ExactIntegralColumnRange(
+            context, plan, result.shape.avg_source, spec.avg_scalar_type,
+            spec.avg_min_value, spec.avg_max_value, result.reason)) {
+        return result;
+    }
+    spec.max_input_rows = NumericCast<int64_t>(
+        bind.table.GetStorage().GetTotalRows());
+    spec.limit = plan.grouped_limit;
+    spec.offset = plan.grouped_offset;
+    spec.order_descending = 1;
+
+    result.cache_suffix = "|grouped_topn_pipeline=v1";
+    for (idx_t key = 0; key < 2; ++key) {
+        result.cache_suffix +=
+            ":key=" + std::to_string(result.shape.key_sources[key]) +
+            ":scalar=" + std::to_string(spec.key_scalar_types[key]) +
+            ":min=" + std::to_string(spec.key_min_values[key]) +
+            ":max=" + std::to_string(spec.key_max_values[key]);
+    }
+    result.cache_suffix +=
+        ":filter=" + std::to_string(result.shape.filter_source) +
+        ":count=" + std::to_string(result.shape.count_aggregate_index) +
+        ":sum=" + std::to_string(result.shape.sum_source) +
+        ":sum_scalar=" + std::to_string(spec.sum_scalar_type) +
+        ":sum_min=" + std::to_string(spec.sum_min_value) +
+        ":sum_max=" + std::to_string(spec.sum_max_value) +
+        ":avg=" + std::to_string(result.shape.avg_source) +
+        ":avg_scalar=" + std::to_string(spec.avg_scalar_type) +
+        ":avg_min=" + std::to_string(spec.avg_min_value) +
+        ":avg_max=" + std::to_string(spec.avg_max_value) +
+        ":limit=" + std::to_string(spec.limit) +
+        ":offset=" + std::to_string(spec.offset);
+    for (const auto source : plan.grouped_output_sources) {
+        result.cache_suffix += ":output=" + std::to_string(source);
+    }
+    result.eligible = true;
+    result.reason = plan.cuda_graph_policy == TqexFusionPolicy::OFF
+                        ? "DISABLED"
+                        : "BUILDING";
+    return result;
+}
+
 string UngroupedResidentCacheKey(
     ClientContext &context, const NativePlan &plan,
     const vector<unique_ptr<NativeVarcharDictionaryExecutionRequest>>
-        &dictionary_requests) {
+        &dictionary_requests,
+    const GroupedTopNPipelineQualification &pipeline) {
     auto &bind_data = plan.scan->bind_data->Cast<TableScanBindData>();
     auto &table = bind_data.table;
     auto &storage = table.Cast<DuckTableEntry>().GetStorage();
@@ -549,6 +702,9 @@ string UngroupedResidentCacheKey(
         }
     }
     AppendResidentDictionaryDomains(key, dictionary_requests);
+    if (pipeline.eligible) {
+        key += pipeline.cache_suffix;
+    }
     return key;
 }
 
@@ -722,9 +878,23 @@ public:
                              const shared_ptr<TqexClientContextState> &hook_state)
         : emitted(false), aggregate_backend(plan.aggregate_backend), aggregate_state(nullptr) {
         hook_state_ref = hook_state;
+        grouped_topn_pipeline_qualification =
+            QualifyGroupedTopNPipeline(context, plan);
+        if (plan.cuda_graph_policy == TqexFusionPolicy::REQUIRED &&
+            !grouped_topn_pipeline_qualification.eligible) {
+            throw InvalidInputException(
+                "required grouped Top-N CUDA Graph is unavailable: " +
+                grouped_topn_pipeline_qualification.reason);
+        }
         varchar_dictionary_ledger =
             hook_state_ref->GetOrCreateResidentCacheLedger();
         hook_state->RecordNativeQueryExecution();
+        hook_state->RecordCudaGraph(
+            plan.cuda_graph_policy,
+            plan.cuda_graph_policy != TqexFusionPolicy::OFF &&
+                grouped_topn_pipeline_qualification.eligible,
+            false, false, 0,
+            grouped_topn_pipeline_qualification.reason);
         hook_state->RecordFusionDecision(
             plan.fusion_policy,
             static_cast<bool>(plan.fused_expression_program) ||
@@ -735,7 +905,8 @@ public:
             resident_cache_guard =
                 unique_lock<mutex>(resident_ungrouped_cache_lock);
             const auto cache_key = UngroupedResidentCacheKey(
-                context, plan, varchar_dictionary_requests);
+                context, plan, varchar_dictionary_requests,
+                grouped_topn_pipeline_qualification);
             auto cache_owner = resident_ungrouped_cache
                                    ? resident_ungrouped_cache->owner.lock()
                                    : nullptr;
@@ -751,8 +922,22 @@ public:
             if (cache_matches) {
                 resident_cache_entry = resident_ungrouped_cache;
                 resident_cache_hit = true;
+                grouped_topn_pipeline_hit =
+                    plan.cuda_graph_policy != TqexFusionPolicy::OFF &&
+                    grouped_topn_pipeline_qualification.eligible &&
+                    static_cast<bool>(
+                        resident_cache_entry->grouped_topn_pipeline);
                 hook_state_ref->RecordAggregateBatchCache(
                     true, resident_cache_entry->byte_size);
+                if (grouped_topn_pipeline_hit) {
+                    const auto &metrics = resident_cache_entry
+                                              ->grouped_topn_pipeline_metrics;
+                    hook_state_ref->RecordCudaGraph(
+                        plan.cuda_graph_policy, true, metrics.captured != 0,
+                        false,
+                        NumericCast<idx_t>(metrics.graph_replay_count),
+                        "READY");
+                }
             } else {
                 DestroyResidentUngroupedCache();
                 resident_ungrouped_cache = new ResidentUngroupedCacheEntry(
@@ -852,6 +1037,7 @@ public:
             aggregate_state = plan.aggregate_backend->Create(specs);
         } else if (plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN) {
             D_ASSERT(plan.aggregate_backend);
+            if (!grouped_topn_pipeline_hit) {
             const auto *warm_dictionary_count_request =
                 plan.grouped_dictionary_count_once_eligible
                     ? WarmVarcharDictionaryRequest(
@@ -928,6 +1114,7 @@ public:
             }
             grouped_filter_program = plan.filter_program;
             grouped_string_filter_programs = plan.string_filter_programs;
+            }
         } else if (plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN) {
             D_ASSERT(plan.aggregate_backend);
             if (plan.linear_filter_fusion_selected) {
@@ -1766,6 +1953,100 @@ public:
         return true;
     }
 
+    void MaybePrepareGroupedTopNPipeline(
+        const NativePlan &plan, tqex_batch_state *batch,
+        const vector<int32_t> &resident_slots, int64_t row_count,
+        bool dictionary_full_range_cache_backed) {
+        if (plan.cuda_graph_policy == TqexFusionPolicy::OFF ||
+            !grouped_topn_pipeline_qualification.eligible ||
+            resident_cache_disabled || !resident_cache_entry ||
+            resident_cache_entry->grouped_topn_pipeline ||
+            (!resident_cache_build && !resident_cache_hit) ||
+            (resident_cache_build &&
+             !resident_cache_entry->batches.empty()) ||
+            (resident_cache_hit &&
+             (resident_cache_entry->batches.size() != 1 ||
+              resident_cache_entry->batches[0].batch != batch))) {
+            return;
+        }
+        auto fail = [&](const string &reason) {
+            grouped_topn_pipeline_qualification.reason = reason;
+            if (plan.cuda_graph_policy == TqexFusionPolicy::REQUIRED) {
+                throw ExecutorException(
+                    "required grouped Top-N CUDA Graph failed: " + reason);
+            }
+        };
+        if (!dictionary_full_range_cache_backed ||
+            !varchar_dictionary_hit_mode || row_count <= 0 ||
+            row_count != grouped_topn_pipeline_qualification.spec.max_input_rows) {
+            fail("BUILDING_PREREQUISITES");
+            return;
+        }
+        auto spec = grouped_topn_pipeline_qualification.spec;
+        const auto &shape = grouped_topn_pipeline_qualification.shape;
+        const idx_t sources[] = {
+            shape.key_sources[0], shape.key_sources[1], shape.sum_source,
+            shape.avg_source};
+        for (auto source : sources) {
+            if (source >= resident_slots.size() ||
+                resident_slots[source] < 0) {
+                fail("RESIDENT_SLOT_UNAVAILABLE");
+                return;
+            }
+        }
+        spec.key_slots[0] = resident_slots[shape.key_sources[0]];
+        spec.key_slots[1] = resident_slots[shape.key_sources[1]];
+        spec.sum_slot = resident_slots[shape.sum_source];
+        spec.avg_slot = resident_slots[shape.avg_source];
+        try {
+            auto program =
+                plan.aggregate_backend->CreateGroupedTopNPipeline(spec);
+            plan.aggregate_backend->PrepareGroupedTopNPipeline(
+                *program, batch);
+            plan.aggregate_backend->CaptureGroupedTopNPipeline(*program);
+            const auto metrics =
+                plan.aggregate_backend->GroupedTopNPipelineMetrics(*program);
+            if (!metrics.captured || metrics.capture_fallback ||
+                metrics.row_count != row_count ||
+                metrics.output_row_count < 0 ||
+                metrics.output_row_count > spec.limit) {
+                fail("CAPTURE_FALLBACK");
+                return;
+            }
+            const auto payload =
+                NumericCast<idx_t>(metrics.resident_payload_bytes);
+            if (resident_cache_entry->byte_size >
+                    NATIVE_RESIDENT_CACHE_BYTES ||
+                payload > NATIVE_RESIDENT_CACHE_BYTES -
+                              resident_cache_entry->byte_size) {
+                fail("CACHE_BUDGET_REJECTED");
+                return;
+            }
+            auto reservation = varchar_dictionary_ledger->TryReserve(
+                ResidentCacheClass::GROUPED_TOPN_PIPELINE, payload);
+            if (!reservation.Valid() || !reservation.Commit()) {
+                fail("SHARED_LEDGER_REJECTED");
+                return;
+            }
+            resident_cache_entry->grouped_topn_pipeline =
+                std::move(program);
+            resident_cache_entry->grouped_topn_pipeline_metrics = metrics;
+            resident_cache_entry->grouped_topn_pipeline_reservation =
+                std::move(reservation);
+            resident_cache_entry->byte_size += payload;
+            grouped_topn_pipeline_qualification.reason = "CAPTURED";
+            hook_state_ref->RecordCudaGraph(
+                plan.cuda_graph_policy, true, true, false,
+                NumericCast<idx_t>(metrics.graph_replay_count),
+                "CAPTURED");
+        } catch (const std::exception &exception) {
+            fail("CAPTURE_FAILED: " + string(exception.what()));
+            hook_state_ref->RecordCudaGraph(
+                plan.cuda_graph_policy, true, false, false, 0,
+                grouped_topn_pipeline_qualification.reason);
+        }
+    }
+
     void CompleteResidentCacheBuild() {
         if (!resident_cache_build) {
             return;
@@ -1952,6 +2233,9 @@ public:
     vector<tqex_grouped_aggregate_result> grouped_results;
     vector<int64_t> grouped_sort_indices;
     idx_t grouped_output_offset = 0;
+    GroupedTopNPipelineQualification grouped_topn_pipeline_qualification;
+    bool grouped_topn_pipeline_hit = false;
+    vector<tqex_grouped_topn_pipeline_row> grouped_topn_pipeline_rows;
     vector<NativeHostColumnBuffer> grouped_order_candidate_columns;
     bool stage_materialized = false;
     idx_t stage_output_offset = 0;
@@ -4374,6 +4658,10 @@ public:
         ApplyPreparedStringCase(plan, resident_batch.Get(), resident_slots);
         ApplyPreparedStringTransforms(
             plan, resident_batch.Get(), resident_slots);
+        state.MaybePrepareGroupedTopNPipeline(
+            plan, resident_batch.Get(), resident_slots,
+            NumericCast<int64_t>(row_count),
+            dictionary_full_range_cache_backed);
         if (plan.grouped_group_key_input_index >= resident_slots.size() ||
             resident_slots[plan.grouped_group_key_input_index] < 0) {
             throw InternalException(
@@ -4714,6 +5002,28 @@ Value GroupedKeyValue(const LogicalType &type, int64_t group_id) {
                               DecimalType::GetScale(type));
     default:
         throw InternalException("unsupported grouped key output type");
+    }
+}
+
+Value GroupedPipelineIntegerValue(const LogicalType &type, int64_t value) {
+    switch (type.id()) {
+    case LogicalTypeId::TINYINT:
+        return Value::TINYINT(NumericCast<int8_t>(value));
+    case LogicalTypeId::SMALLINT:
+        return Value::SMALLINT(NumericCast<int16_t>(value));
+    case LogicalTypeId::INTEGER:
+        return Value::INTEGER(NumericCast<int32_t>(value));
+    case LogicalTypeId::BIGINT:
+        return Value::BIGINT(value);
+    case LogicalTypeId::HUGEINT:
+        return Value::HUGEINT(hugeint_t(value));
+    case LogicalTypeId::DECIMAL:
+        return Value::DECIMAL(
+            hugeint_t(value), DecimalType::GetWidth(type),
+            DecimalType::GetScale(type));
+    default:
+        throw InternalException(
+            "grouped Top-N pipeline integer output type is unsupported");
     }
 }
 
@@ -11366,6 +11676,85 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
             if (state.grouped_finished) {
                 return SourceResultType::FINISHED;
             }
+            if (state.grouped_topn_pipeline_hit) {
+                if (!state.grouped_prepared) {
+                    if (!state.resident_cache_entry ||
+                        !state.resident_cache_entry
+                             ->grouped_topn_pipeline) {
+                        throw InternalException(
+                            "grouped Top-N CUDA Graph cache hit lost its program");
+                    }
+                    native_plan->aggregate_backend
+                        ->ReplayGroupedTopNPipeline(
+                            *state.resident_cache_entry
+                                 ->grouped_topn_pipeline);
+                    state.grouped_topn_pipeline_rows =
+                        native_plan->aggregate_backend
+                            ->ExportGroupedTopNPipeline(
+                                *state.resident_cache_entry
+                                     ->grouped_topn_pipeline);
+                    const auto metrics =
+                        native_plan->aggregate_backend
+                            ->GroupedTopNPipelineMetrics(
+                                *state.resident_cache_entry
+                                     ->grouped_topn_pipeline);
+                    if (!metrics.captured ||
+                        !metrics.last_replay_used_graph ||
+                        metrics.output_row_count != NumericCast<int64_t>(
+                            state.grouped_topn_pipeline_rows.size())) {
+                        throw InternalException(
+                            "grouped Top-N CUDA Graph replay metrics are invalid");
+                    }
+                    state.resident_cache_entry
+                        ->grouped_topn_pipeline_metrics = metrics;
+                    state.hook_state_ref->RecordCudaGraph(
+                        native_plan->cuda_graph_policy, true, true, true,
+                        NumericCast<idx_t>(metrics.graph_replay_count),
+                        "HIT");
+                    state.grouped_output_offset = 0;
+                    state.grouped_prepared = true;
+                }
+                if (state.grouped_output_offset >=
+                    state.grouped_topn_pipeline_rows.size()) {
+                    state.grouped_finished = true;
+                    return SourceResultType::FINISHED;
+                }
+                const auto output_count = MinValue<idx_t>(
+                    STANDARD_VECTOR_SIZE,
+                    state.grouped_topn_pipeline_rows.size() -
+                        state.grouped_output_offset);
+                chunk.SetCardinality(output_count);
+                for (idx_t row = 0; row < output_count; ++row) {
+                    const auto &result =
+                        state.grouped_topn_pipeline_rows[
+                            state.grouped_output_offset + row];
+                    chunk.SetValue(
+                        0, row,
+                        GroupedKeyValue(
+                            GroupedKeyType(*native_plan, 0), result.key0));
+                    chunk.SetValue(
+                        1, row,
+                        GroupedKeyValue(
+                            GroupedKeyType(*native_plan, 1), result.key1));
+                    chunk.SetValue(
+                        2, row,
+                        GroupedPipelineIntegerValue(
+                            native_plan->types[2], result.count));
+                    chunk.SetValue(
+                        3, row,
+                        GroupedPipelineIntegerValue(
+                            native_plan->types[3], result.sum));
+                    chunk.SetValue(
+                        4, row, Value::DOUBLE(result.avg_value));
+                }
+                state.grouped_output_offset += output_count;
+                if (state.grouped_output_offset >=
+                    state.grouped_topn_pipeline_rows.size()) {
+                    state.grouped_finished = true;
+                    return SourceResultType::FINISHED;
+                }
+                return SourceResultType::HAVE_MORE_OUTPUT;
+            }
             if (!state.grouped_prepared) {
                 if (state.resident_cache_hit) {
                     if (!CanUseGroupedResidentCache(*native_plan) ||
@@ -11387,6 +11776,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             cached.batch);
                         vector<ResidentQueryLiveReservation>
                             dictionary_live_reservations;
+                        bool dictionary_full_range_cache_backed = false;
                         if (native_plan
                                 ->grouped_dictionary_count_once_eligible ||
                             native_plan
@@ -11395,7 +11785,6 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             vector<int64_t> dictionary_string_bytes(
                                 native_plan->varchar_dictionary_requests.size(),
                                 0);
-                            bool dictionary_full_range_cache_backed = false;
                             dictionary_live_reservations =
                                 state.PrepareVarcharDictionaryBatch(
                                     *native_plan, cached.batch,
@@ -11412,6 +11801,10 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         ApplyPreparedScalarPrograms(
                             *native_plan, state, cached.batch,
                             cached.resident_slots);
+                        state.MaybePrepareGroupedTopNPipeline(
+                            *native_plan, cached.batch,
+                            cached.resident_slots, cached.row_count,
+                            dictionary_full_range_cache_backed);
                         const auto key_source =
                             native_plan->grouped_group_key_input_index;
                         if (key_source >= cached.resident_slots.size() ||

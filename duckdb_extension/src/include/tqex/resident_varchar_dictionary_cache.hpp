@@ -42,6 +42,7 @@ enum class ResidentCacheClass : uint8_t {
     COLUMN_PAGE,
     Q6_SCAN = COLUMN_PAGE,
     JOINED_RESULT,
+    GROUPED_TOPN_PIPELINE,
 };
 
 enum class ResidentVarcharDictionaryReason : uint8_t {

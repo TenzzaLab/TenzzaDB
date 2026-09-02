@@ -47,6 +47,12 @@ struct TqexHookSnapshot {
     bool joined_result_cache_hit = false;
     idx_t aggregate_batch_cache_bytes = 0;
     bool aggregate_batch_cache_hit = false;
+    string cuda_graph_policy = "off";
+    bool cuda_graph_eligible = false;
+    bool cuda_graph_captured = false;
+    bool cuda_graph_hit = false;
+    idx_t cuda_graph_replay_count = 0;
+    string cuda_graph_reason = "DISABLED";
     bool lex_dictionary_cache_hit = false;
     string lex_dictionary_cache_reason = "DISABLED";
     idx_t lex_dictionary_cache_hits = 0;
@@ -149,6 +155,9 @@ public:
     void RecordStageScanCache(bool hit, idx_t byte_size);
     void RecordJoinedResultCache(bool hit, idx_t byte_size);
     void RecordAggregateBatchCache(bool hit, idx_t byte_size);
+    void RecordCudaGraph(TqexFusionPolicy policy, bool eligible,
+                         bool captured, bool hit, idx_t replay_count,
+                         string reason);
     void RecordResidentVarcharDictionaryPolicy(
         ResidentVarcharDictionaryPolicy policy);
     void RecordResidentColumnPagePolicy(ResidentColumnPagePolicy policy);

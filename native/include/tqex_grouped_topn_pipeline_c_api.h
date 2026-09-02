@@ -30,7 +30,11 @@ typedef enum tqex_grouped_topn_pipeline_scalar_type {
 // Native-only MVP for the ClickBench Q31 physical shape. The current resident
 // batch selection is consumed by prepare and then frozen into the state. Every
 // referenced key/SUM/AVG column must be non-NULL. Inclusive planner-proven
-// ranges make mixed-radix packing and signed INT64 SUM/AVG accumulation exact.
+// ranges validate every selected value and make signed INT64 SUM/AVG
+// accumulation exact. Group discovery uses collision-free mixed-radix packing
+// when the range product fits INT64, otherwise an exact stable two-key
+// lexicographic prepare path. Replay consumes only the resulting fixed dense
+// ids, so both prepare strategies share one capture contract.
 // ORDER BY is fixed to COUNT(*) DESC, OFFSET 0.
 typedef struct tqex_grouped_topn_pipeline_spec {
     int32_t key_slots[TQEX_GROUPED_TOPN_PIPELINE_KEY_COUNT];

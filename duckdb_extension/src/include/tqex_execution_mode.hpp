@@ -34,6 +34,8 @@ const char *TqexFusionPolicyName(TqexFusionPolicy policy);
 TqexFusionPolicy GetTqexFusionPolicy(ClientContext &context);
 TqexFusionPolicy ParseTqexGroupedUpdatePolicy(const string &value);
 TqexFusionPolicy GetTqexGroupedUpdatePolicy(ClientContext &context);
+TqexFusionPolicy ParseTqexCudaGraphPolicy(const string &value);
+TqexFusionPolicy GetTqexCudaGraphPolicy(ClientContext &context);
 void RegisterTqexExecutionOptions(DatabaseInstance &database);
 
 } // namespace tqex

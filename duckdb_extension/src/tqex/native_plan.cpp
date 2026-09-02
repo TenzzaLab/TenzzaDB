@@ -23866,6 +23866,140 @@ NativePlanCandidate LowerTqexPlan(const LogicalOperator &plan) {
     return result;
 }
 
+bool TryGetNativeGroupedTopNPipelineShape(
+    const NativePlan &plan, NativeGroupedTopNPipelineShape &shape,
+    string &reason) {
+    shape = NativeGroupedTopNPipelineShape {};
+    auto reject = [&](const char *detail) {
+        reason = detail;
+        return false;
+    };
+    if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
+        !plan.scan->bind_data || !plan.requires_group_key_encoding) {
+        return reject("SHAPE_NOT_GROUPED_TOPN");
+    }
+    if (plan.grouped_keys.size() != 2 ||
+        plan.grouped_aggregates.size() != 3 ||
+        plan.grouped_numeric_aggregate_output_indices.size() != 3 ||
+        plan.grouped_output_sources.size() != 5 || plan.types.size() != 5) {
+        return reject("SHAPE_ARITY");
+    }
+    if (!plan.filter_clauses.empty() ||
+        !plan.expression_instructions.empty() ||
+        !plan.string_transforms.empty() || plan.string_case ||
+        plan.string_filters.size() != 1 ||
+        plan.string_filters[0].kind != TQEX_STRING_PREDICATE_NE ||
+        plan.string_filters[0].negate != 0 ||
+        !plan.string_filters[0].literal.empty()) {
+        return reject("FILTER_NOT_CODE_ONLY_EMPTY_NE");
+    }
+    if (plan.grouped_order_sources.size() != 1 ||
+        plan.grouped_order_descending.size() != 1 ||
+        plan.grouped_order_descending[0] != 1 ||
+        plan.grouped_order_nulls_first.size() != 1 ||
+        plan.grouped_limit <= 0 ||
+        plan.grouped_limit > TQEX_GROUPED_TOPN_PIPELINE_MAX_LIMIT ||
+        plan.grouped_offset != 0 || plan.grouped_unordered_limit ||
+        plan.grouped_ordered_full || plan.grouped_filtered_topn) {
+        return reject("ORDER_NOT_COUNT_DESC_LIMIT");
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    if (!bind.table.IsDuckTable() ||
+        bind.table.GetStorage().GetTotalRows() == 0 ||
+        bind.table.GetStorage().GetTotalRows() >
+            TQEX_GROUPED_TOPN_PIPELINE_MAX_ROWS) {
+        return reject("ROW_COUNT_OUT_OF_RANGE");
+    }
+    for (idx_t key = 0; key < 2; ++key) {
+        const auto &candidate = plan.grouped_keys[key];
+        if (candidate.runtime_source_index >= plan.scan->output_types.size() ||
+            candidate.runtime_source_index >= plan.scan->column_ids.size() ||
+            (candidate.encoder_scalar_type !=
+                 TQEX_GROUPED_TOPN_PIPELINE_SCALAR_INT32 &&
+             candidate.encoder_scalar_type !=
+                 TQEX_GROUPED_TOPN_PIPELINE_SCALAR_INT64) ||
+            (candidate.logical_type.InternalType() != PhysicalType::INT32 &&
+             candidate.logical_type.InternalType() != PhysicalType::INT64)) {
+            return reject("GROUP_KEY_NOT_DIRECT_INTEGER");
+        }
+        shape.key_sources[key] = candidate.runtime_source_index;
+        shape.key_scalar_types[key] = candidate.encoder_scalar_type;
+    }
+    for (idx_t aggregate_index = 0;
+         aggregate_index < plan.grouped_aggregates.size();
+         ++aggregate_index) {
+        const auto &aggregate = plan.grouped_aggregates[aggregate_index];
+        if (aggregate.string_min) {
+            return reject("AGGREGATE_NOT_NUMERIC");
+        }
+        switch (aggregate.backend_spec.kind) {
+        case TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR:
+            if (shape.count_aggregate_index != DConstants::INVALID_INDEX ||
+                aggregate.backend_spec.input_index != -1) {
+                return reject("COUNT_STAR_SHAPE");
+            }
+            shape.count_aggregate_index = aggregate_index;
+            break;
+        case TQEX_GROUPED_AGGREGATE_KIND_SUM:
+            if (shape.sum_aggregate_index != DConstants::INVALID_INDEX ||
+                aggregate.backend_spec.input_index < 0 ||
+                (aggregate.backend_spec.scalar_type !=
+                     TQEX_GROUPED_TOPN_PIPELINE_SCALAR_INT32 &&
+                 aggregate.backend_spec.scalar_type !=
+                     TQEX_GROUPED_TOPN_PIPELINE_SCALAR_INT64)) {
+                return reject("SUM_SHAPE");
+            }
+            shape.sum_aggregate_index = aggregate_index;
+            shape.sum_source = NumericCast<idx_t>(
+                aggregate.backend_spec.input_index);
+            break;
+        case TQEX_GROUPED_AGGREGATE_KIND_AVG:
+            if (shape.avg_aggregate_index != DConstants::INVALID_INDEX ||
+                aggregate.backend_spec.input_index < 0 ||
+                (aggregate.backend_spec.scalar_type !=
+                     TQEX_GROUPED_TOPN_PIPELINE_SCALAR_INT32 &&
+                 aggregate.backend_spec.scalar_type !=
+                     TQEX_GROUPED_TOPN_PIPELINE_SCALAR_INT64)) {
+                return reject("AVG_SHAPE");
+            }
+            shape.avg_aggregate_index = aggregate_index;
+            shape.avg_source = NumericCast<idx_t>(
+                aggregate.backend_spec.input_index);
+            break;
+        default:
+            return reject("AGGREGATE_KIND");
+        }
+    }
+    if (shape.count_aggregate_index == DConstants::INVALID_INDEX ||
+        shape.sum_aggregate_index == DConstants::INVALID_INDEX ||
+        shape.avg_aggregate_index == DConstants::INVALID_INDEX ||
+        shape.sum_source >= plan.scan->output_types.size() ||
+        shape.avg_source >= plan.scan->output_types.size() ||
+        plan.grouped_order_sources[0] !=
+            2 + shape.count_aggregate_index ||
+        plan.grouped_output_sources != vector<idx_t>({
+            0, 1, 2 + shape.count_aggregate_index,
+            2 + shape.sum_aggregate_index,
+            2 + shape.avg_aggregate_index})) {
+        return reject("OUTPUT_MAPPING");
+    }
+    shape.filter_source = plan.string_filters[0].input_index;
+    const auto request = std::find_if(
+        plan.varchar_dictionary_requests.begin(),
+        plan.varchar_dictionary_requests.end(),
+        [&](const NativeVarcharDictionaryRequest &candidate) {
+            return candidate.scan_kind ==
+                       NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
+                   candidate.output_source == shape.filter_source &&
+                   !candidate.requires_raw_varchar;
+        });
+    if (request == plan.varchar_dictionary_requests.end()) {
+        return reject("DICTIONARY_NOT_CODE_ONLY");
+    }
+    reason = "ELIGIBLE";
+    return true;
+}
+
 NativeAggregateBackendRequirements BackendRequirementsForPlan(const NativePlan &plan) {
     NativeAggregateBackendRequirements requirements;
     requirements.string_dictionary =
@@ -23874,6 +24008,13 @@ NativeAggregateBackendRequirements BackendRequirementsForPlan(const NativePlan &
         plan.grouped_dictionary_count_once_eligible;
     requirements.grouped_dictionary_distinct_once =
         plan.grouped_dictionary_distinct_once_eligible;
+    NativeGroupedTopNPipelineShape grouped_topn_pipeline_shape;
+    string grouped_topn_pipeline_reason;
+    requirements.grouped_topn_pipeline =
+        plan.cuda_graph_policy != TqexFusionPolicy::OFF &&
+        TryGetNativeGroupedTopNPipelineShape(
+            plan, grouped_topn_pipeline_shape,
+            grouped_topn_pipeline_reason);
     requirements.standard_aggregate =
         plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN;
     requirements.grouped_aggregate =
