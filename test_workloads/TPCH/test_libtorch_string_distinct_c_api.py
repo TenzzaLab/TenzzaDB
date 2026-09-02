@@ -49,6 +49,14 @@ class DistinctState(ctypes.Structure):
     pass
 
 
+class DictionaryDomain(ctypes.Structure):
+    _fields_ = [
+        ("id", ctypes.c_uint64),
+        ("cardinality", ctypes.c_int64),
+        ("semantics", ctypes.c_int32),
+    ]
+
+
 def _u8_array(values):
     return (ctypes.c_uint8 * len(values))(*values)
 
@@ -161,6 +169,16 @@ class LibtorchStringDistinctCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_batch_add_string_column.restype = ctypes.c_int32
+        cls.library.tqex_batch_attach_dictionary_domain.argtypes = [
+            ctypes.POINTER(BatchState),
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.POINTER(DictionaryDomain),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_attach_dictionary_domain.restype = ctypes.c_int32
         cls.library.tqex_batch_destroy.argtypes = [ctypes.POINTER(BatchState)]
         cls.library.tqex_filter_state_create.argtypes = [
             ctypes.POINTER(FilterClause),
@@ -257,6 +275,24 @@ class LibtorchStringDistinctCApiTests(unittest.TestCase):
         self.assertEqual(status, 0, error.value.decode("utf-8", errors="replace"))
         return filter_state
 
+    def attach_dictionary_domain(
+        self, batch, string_slot, codes, domain_id, cardinality
+    ):
+        codes_arr = _i32_array(codes)
+        domain = DictionaryDomain(domain_id, cardinality, 2)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_attach_dictionary_domain(
+            batch,
+            string_slot,
+            codes_arr,
+            len(codes),
+            ctypes.byref(domain),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, error.value.decode("utf-8", errors="replace"))
+        return codes_arr
+
     def apply_filter(self, filter_state, batch, column_slots):
         slot_array = (ctypes.c_int32 * len(column_slots))(*column_slots)
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
@@ -347,6 +383,151 @@ class LibtorchStringDistinctCApiTests(unittest.TestCase):
                 self.library.tqex_batch_destroy(batch2)
         finally:
             self.library.tqex_batch_destroy(batch1)
+
+    def test_authoritative_codes_are_exact_across_morsels(self):
+        state = self.create_state()
+        batches = []
+        keepalive = []
+        try:
+            cases = (
+                ([b"", b"alpha", b"alpha", b"null"], [1, 1, 1, 0], [0, 1, 1, 0]),
+                ([b"beta", b"", b"gamma", b"beta"], [1, 1, 1, 1], [2, 0, 3, 2]),
+            )
+            for strings, validity, codes in cases:
+                batch = self.create_batch(len(strings))
+                batches.append(batch)
+                slot, *_ = self.add_string_column(batch, strings, validity=validity)
+                keepalive.append(
+                    self.attach_dictionary_domain(batch, slot, codes, 77, 4)
+                )
+                status, error = self.update_state(state, batch, slot)
+                self.assertEqual(status, 0, error)
+            status, count, error = self.finalize_state(state)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(count, 4)
+        finally:
+            self.library.tqex_string_distinct_state_destroy(state)
+            for batch in batches:
+                self.library.tqex_batch_destroy(batch)
+
+    def test_authoritative_domain_mismatch_fails_closed(self):
+        state = self.create_state()
+        batches = []
+        keepalive = []
+        try:
+            for domain_id in (91, 92):
+                batch = self.create_batch(2)
+                batches.append(batch)
+                slot, *_ = self.add_string_column(batch, [b"a", b"b"])
+                keepalive.append(
+                    self.attach_dictionary_domain(batch, slot, [0, 1], domain_id, 2)
+                )
+                status, error = self.update_state(state, batch, slot)
+                if domain_id == 91:
+                    self.assertEqual(status, 0, error)
+                else:
+                    self.assertNotEqual(status, 0)
+                    self.assertIn("domain mismatch", error)
+            status, count, error = self.finalize_state(state)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(count, 2)
+        finally:
+            self.library.tqex_string_distinct_state_destroy(state)
+            for batch in batches:
+                self.library.tqex_batch_destroy(batch)
+
+    def test_raw_mode_ignores_later_authoritative_sidecar(self):
+        state = self.create_state()
+        raw = self.create_batch(1)
+        coded = self.create_batch(1)
+        try:
+            raw_slot, *_ = self.add_string_column(raw, [b"raw"])
+            status, error = self.update_state(state, raw, raw_slot)
+            self.assertEqual(status, 0, error)
+            coded_slot, *_ = self.add_string_column(coded, [b"coded"])
+            codes = self.attach_dictionary_domain(coded, coded_slot, [0], 101, 1)
+            self.assertIsNotNone(codes)
+            status, error = self.update_state(state, coded, coded_slot)
+            self.assertEqual(status, 0, error)
+            status, count, error = self.finalize_state(state)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(count, 2)
+        finally:
+            self.library.tqex_batch_destroy(coded)
+            self.library.tqex_batch_destroy(raw)
+            self.library.tqex_string_distinct_state_destroy(state)
+
+    def test_malformed_first_authoritative_batch_leaves_state_unbound(self):
+        state = self.create_state()
+        malformed = self.create_batch(1)
+        retry = self.create_batch(1)
+        try:
+            malformed_slot, *_ = self.add_string_column(malformed, [b"bad"])
+            malformed_codes = self.attach_dictionary_domain(
+                malformed, malformed_slot, [0], 201, 16 * 1024 * 1024 + 1
+            )
+            self.assertIsNotNone(malformed_codes)
+            status, error = self.update_state(state, malformed, malformed_slot)
+            self.assertNotEqual(status, 0)
+            self.assertIn("cardinality", error)
+
+            retry_slot, *_ = self.add_string_column(retry, [b"good"])
+            retry_codes = self.attach_dictionary_domain(
+                retry, retry_slot, [0], 202, 1
+            )
+            self.assertIsNotNone(retry_codes)
+            status, error = self.update_state(state, retry, retry_slot)
+            self.assertEqual(status, 0, error)
+            status, count, error = self.finalize_state(state)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(count, 1)
+        finally:
+            self.library.tqex_batch_destroy(retry)
+            self.library.tqex_batch_destroy(malformed)
+            self.library.tqex_string_distinct_state_destroy(state)
+
+    def test_authoritative_cardinality_cap_and_cap_plus_one(self):
+        cap = 16 * 1024 * 1024
+        for cardinality, succeeds in ((cap, True), (cap + 1, False)):
+            with self.subTest(cardinality=cardinality):
+                state = self.create_state()
+                batch = self.create_batch(1)
+                try:
+                    slot, *_ = self.add_string_column(batch, [b"value"])
+                    codes = self.attach_dictionary_domain(
+                        batch, slot, [0], 909, cardinality
+                    )
+                    self.assertIsNotNone(codes)
+                    status, error = self.update_state(state, batch, slot)
+                    if succeeds:
+                        self.assertEqual(status, 0, error)
+                        status, count, error = self.finalize_state(state)
+                        self.assertEqual(status, 0, error)
+                        self.assertEqual(count, 1)
+                    else:
+                        self.assertNotEqual(status, 0)
+                        self.assertIn("cardinality", error)
+                finally:
+                    self.library.tqex_batch_destroy(batch)
+                    self.library.tqex_string_distinct_state_destroy(state)
+
+    def test_authoritative_source_contract_uses_codes_without_raw_tcr(self):
+        source = DISTINCT_SOURCE.read_text(encoding="utf-8")
+        self.assertIn("TqexQueryDictionaryDomain", source)
+        self.assertIn("dictionary_seen", source)
+        self.assertIn("BindDictionaryMode", source)
+        self.assertIn("kMaxAuthoritativeDictionaryCardinality", source)
+        self.assertIn("kMaxDictionaryLivePayloadBytes", source)
+        self.assertIn("at::count_nonzero(state->dictionary_seen)", source)
+        self.assertIn("authoritative string DISTINCT dictionary metadata is invalid", source)
+        update = source[
+            source.index(
+                'extern "C" int32_t tqex_string_distinct_state_update_batch'
+            ) : source.index(
+                'extern "C" int32_t tqex_string_distinct_state_finalize'
+            )
+        ]
+        self.assertLess(update.index("BindDictionaryMode"), update.index("BuildRunFromSelection"))
 
     def test_invalid_slot_is_rejected(self):
         batch = self.create_batch(2)
@@ -540,6 +721,33 @@ class LibtorchStringDistinctCApiTests(unittest.TestCase):
                 self.library.tqex_string_distinct_state_destroy(state)
         finally:
             self.library.tqex_batch_destroy(batch)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_authoritative_dictionary_matches_cpu(self):
+        def run(device_index):
+            state = self.create_state(device_index=device_index)
+            batches = []
+            keepalive = []
+            try:
+                for strings, codes in (
+                    ([b"", b"alpha", b"alpha"], [0, 1, 1]),
+                    ([b"beta", b"", b"gamma"], [2, 0, 3]),
+                ):
+                    batch = self.create_batch(len(strings), device_index=device_index)
+                    batches.append(batch)
+                    slot, *_ = self.add_string_column(batch, strings)
+                    keepalive.append(
+                        self.attach_dictionary_domain(batch, slot, codes, 707, 4)
+                    )
+                    status, error = self.update_state(state, batch, slot)
+                    self.assertEqual(status, 0, error)
+                return self.finalize_state(state)
+            finally:
+                self.library.tqex_string_distinct_state_destroy(state)
+                for batch in batches:
+                    self.library.tqex_batch_destroy(batch)
+
+        self.assertEqual(run(0), run(-1))
 
 
 if __name__ == "__main__":

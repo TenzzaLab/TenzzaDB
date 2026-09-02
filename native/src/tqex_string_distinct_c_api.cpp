@@ -22,6 +22,12 @@ struct StringRun {
     int64_t row_count = 0;
 };
 
+enum class StringDistinctInputMode : int32_t {
+    UNBOUND = 0,
+    RAW = 1,
+    DICTIONARY = 2,
+};
+
 struct tqex_string_distinct_state {
     explicit tqex_string_distinct_state(at::Device device_p)
         : device(std::move(device_p)) {
@@ -30,6 +36,9 @@ struct tqex_string_distinct_state {
     at::Device device;
     std::vector<StringRun> levels;
     int64_t distinct_count = 0;
+    StringDistinctInputMode input_mode = StringDistinctInputMode::UNBOUND;
+    TqexDictionaryDomain dictionary_domain;
+    at::Tensor dictionary_seen;
 };
 
 namespace {
@@ -38,6 +47,9 @@ constexpr int64_t kChunkWidth = 7;
 constexpr int64_t kDistinctChunkRows = 1LL << 18;
 constexpr int64_t kHashBase1 = 1315423911LL;
 constexpr int64_t kHashBase2 = 2654435761LL;
+constexpr int64_t kMaxAuthoritativeDictionaryCardinality = 16LL * 1024LL * 1024LL;
+constexpr int64_t kMaxDictionaryUpdateRows = 2LL * 1024LL * 1024LL;
+constexpr int64_t kMaxDictionaryLivePayloadBytes = 128LL * 1024LL * 1024LL;
 
 at::Tensor BuildChunkKey(const at::Tensor &starts, const at::Tensor &lengths, const at::Tensor &bytes,
                          int64_t base);
@@ -112,6 +124,96 @@ at::Tensor SelectRowsByMask(const at::Tensor &mask) {
         return at::empty({0}, at::TensorOptions().dtype(at::kLong).device(mask.device()));
     }
     return mask.nonzero().reshape({-1}).to(at::kLong);
+}
+
+bool IsAuthoritativeDictionaryDomain(const TqexDictionaryDomain &domain) {
+    return domain.semantics ==
+               TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
+           domain.id != 0 && domain.cardinality >= 0;
+}
+
+bool SameDictionaryDomain(const TqexDictionaryDomain &left,
+                          const TqexDictionaryDomain &right) {
+    return left.id == right.id && left.cardinality == right.cardinality &&
+           left.semantics == right.semantics;
+}
+
+bool BindDictionaryMode(tqex_string_distinct_state &state,
+                        const TqexBatchColumn &column,
+                        int64_t row_count,
+                        TqexDictionaryDomain *requested_domain) {
+    if (state.input_mode == StringDistinctInputMode::RAW) {
+        return false;
+    }
+    const auto domain = TqexQueryDictionaryDomain(column);
+    if (domain.semantics ==
+            TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
+        (domain.id == 0 || domain.cardinality < 0)) {
+        throw std::invalid_argument(
+            "authoritative string DISTINCT dictionary metadata is invalid");
+    }
+    const auto authoritative = IsAuthoritativeDictionaryDomain(domain);
+    if (authoritative &&
+        (!column.dictionary_codes.defined() ||
+         column.dictionary_codes.scalar_type() != at::kInt ||
+         column.dictionary_codes.device() != state.device ||
+         column.dictionary_codes.numel() != row_count)) {
+        throw std::invalid_argument(
+            "authoritative string DISTINCT dictionary codes are invalid");
+    }
+    if (state.input_mode == StringDistinctInputMode::UNBOUND) {
+        if (!authoritative) {
+            return false;
+        }
+        if (domain.cardinality >
+            kMaxAuthoritativeDictionaryCardinality) {
+            throw std::out_of_range(
+                "string DISTINCT authoritative dictionary cardinality exceeds its bounded cap");
+        }
+        if (requested_domain) {
+            *requested_domain = domain;
+        }
+        return true;
+    }
+    if (!authoritative ||
+               !SameDictionaryDomain(state.dictionary_domain, domain)) {
+        throw std::invalid_argument(
+            "string DISTINCT authoritative dictionary domain mismatch");
+    }
+    if (requested_domain) {
+        *requested_domain = domain;
+    }
+    return true;
+}
+
+void UpdateDictionaryDistinct(at::Tensor &dictionary_seen,
+                              const TqexDictionaryDomain &dictionary_domain,
+                              const TqexBatchColumn &column,
+                              const at::Tensor &active) {
+    const auto row_count = active.numel();
+    if (row_count > kMaxDictionaryUpdateRows) {
+        throw std::out_of_range(
+            "string DISTINCT authoritative update exceeds its bounded row cap");
+    }
+    const auto persistent_bytes = dictionary_seen.numel();
+    if (row_count >
+        (kMaxDictionaryLivePayloadBytes - persistent_bytes) / 32) {
+        throw std::runtime_error(
+            "string DISTINCT authoritative update exceeds its bounded live-payload cap");
+    }
+    auto selected_codes = column.dictionary_codes.masked_select(active);
+    if (selected_codes.numel() == 0) {
+        return;
+    }
+    auto invalid = selected_codes.lt(0) |
+                   selected_codes.ge(dictionary_domain.cardinality);
+    if (invalid.any().item<bool>()) {
+        throw std::out_of_range(
+            "string DISTINCT authoritative dictionary code is out of range");
+    }
+    auto unique_codes = std::get<0>(
+        at::_unique2(selected_codes, true, false, false));
+    dictionary_seen.index_fill_(0, unique_codes.to(at::kLong), true);
 }
 
 bool HasRows(const StringRun &run) {
@@ -640,9 +742,32 @@ extern "C" int32_t tqex_string_distinct_state_update_batch(
             throw std::invalid_argument("resident string slot is missing offsets or bytes");
         }
 
+        TqexDictionaryDomain requested_domain;
+        const auto dictionary_mode = BindDictionaryMode(
+            *state, column, batch->row_count, &requested_domain);
         auto active = LoadBatchSelection(batch);
         if (column.validity.defined()) {
             active = active.logical_and(column.validity);
+        }
+        if (dictionary_mode) {
+            if (state->input_mode == StringDistinctInputMode::UNBOUND) {
+                auto candidate_seen = at::zeros(
+                    {requested_domain.cardinality},
+                    at::TensorOptions().dtype(at::kBool).device(state->device));
+                UpdateDictionaryDistinct(
+                    candidate_seen, requested_domain, column, active);
+                state->dictionary_domain = requested_domain;
+                state->dictionary_seen = std::move(candidate_seen);
+                state->input_mode = StringDistinctInputMode::DICTIONARY;
+            } else {
+                UpdateDictionaryDistinct(
+                    state->dictionary_seen, state->dictionary_domain,
+                    column, active);
+            }
+            return 0;
+        }
+        if (state->input_mode == StringDistinctInputMode::UNBOUND) {
+            state->input_mode = StringDistinctInputMode::RAW;
         }
         if (!active.any().item<bool>()) {
             return 0;
@@ -678,6 +803,11 @@ extern "C" int32_t tqex_string_distinct_state_finalize(const tqex_string_distinc
         }
         if (!distinct_count) {
             throw std::invalid_argument("distinct count output must not be null");
+        }
+        if (state->input_mode == StringDistinctInputMode::DICTIONARY) {
+            *distinct_count = at::count_nonzero(state->dictionary_seen)
+                                  .item<int64_t>();
+            return 0;
         }
         auto merged = EmptyRun(state->device);
         for (const auto &level : state->levels) {
