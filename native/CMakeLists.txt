@@ -29,6 +29,7 @@ add_library(tqex_libtorch SHARED
     src/tqex_string_distinct_c_api.cpp
     src/tqex_string_transform_c_api.cpp
     src/tqex_linear_aggregate_c_api.cpp
+    src/tqex_representative_payload_c_api.cpp
     src/tqex_c_api.cpp
     src/tqex_aggregate_c_api.cpp)
 target_include_directories(tqex_libtorch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
