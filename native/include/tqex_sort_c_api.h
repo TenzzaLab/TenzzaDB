@@ -13,9 +13,10 @@
 extern "C" {
 #endif
 
-#define TQEX_SORT_C_API_VERSION 5u
+#define TQEX_SORT_C_API_VERSION 6u
 #define TQEX_SORT_C_API_ERROR_CAPACITY 256u
 #define TQEX_ROW_TOPN_MAX_WINDOW 2048u
+#define TQEX_BOUNDED_TOPN_MAX_WINDOW 10000u
 
 typedef struct tqex_batch_state tqex_batch_state;
 
@@ -92,6 +93,18 @@ TQEX_SORT_C_API int32_t tqex_sort_row_indices_batch(const tqex_batch_state *batc
                                                     int64_t row_indices_capacity,
                                                     int64_t *row_indices_count, char *error,
                                                     size_t error_capacity);
+
+// Selects a stable bounded numeric row window from the currently selected
+// rows of a resident batch. The MVP accepts exactly one fixed-width numeric
+// key (INT32, INT64, FLOAT32, or FLOAT64), applies its ascending/descending
+// and NULLS FIRST/LAST policy, and returns only the selected row ids after the
+// offset. limit+offset must be no greater than
+// TQEX_BOUNDED_TOPN_MAX_WINDOW; key/payload columns never leave the device.
+TQEX_SORT_C_API int32_t tqex_sort_bounded_row_indices_batch(
+    const tqex_batch_state *batch, const tqex_sort_batch_key_spec *keys,
+    int64_t key_count, int64_t limit, int64_t offset, int64_t *row_indices,
+    int64_t row_indices_capacity, int64_t *row_indices_count, char *error,
+    size_t error_capacity);
 
 // Maintains a bounded stable ROW_TOP_N window across resident batches. The
 // state retains limit+offset rows (at most TQEX_ROW_TOPN_MAX_WINDOW) and all

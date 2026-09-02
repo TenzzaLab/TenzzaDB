@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_GROUPED_AGGREGATE_C_API_VERSION 11u
+#define TQEX_GROUPED_AGGREGATE_C_API_VERSION 12u
 #define TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_grouped_aggregate_scalar_type {
@@ -84,6 +84,16 @@ typedef struct tqex_grouped_order_key_spec {
     int32_t nulls_first;
 } tqex_grouped_order_key_spec;
 
+// COUNT(DISTINCT value) order used by the one-morsel grouped pipeline. Equal
+// counts retain ascending numeric group-key order. nulls_first controls the
+// SQL NULL group only within an equal-count tie.
+typedef struct tqex_grouped_distinct_once_order_spec {
+    int32_t descending;
+    int32_t nulls_first;
+    int64_t limit;
+    int64_t offset;
+} tqex_grouped_distinct_once_order_spec;
+
 typedef struct tqex_grouped_aggregate_result {
     int32_t status;
     int32_t is_null;
@@ -98,6 +108,7 @@ typedef struct tqex_grouped_aggregate_result {
 } tqex_grouped_aggregate_result;
 
 typedef struct tqex_grouped_aggregate_state tqex_grouped_aggregate_state;
+typedef struct tqex_grouped_distinct_once_result tqex_grouped_distinct_once_result;
 typedef struct tqex_batch_state tqex_batch_state;
 
 TQEX_GROUPED_AGGREGATE_C_API uint32_t tqex_grouped_aggregate_c_api_version(void);
@@ -146,6 +157,41 @@ tqex_grouped_aggregate_state_update_many_batch(
     tqex_grouped_aggregate_state *state, const tqex_batch_state *batch,
     int32_t group_id_slot, const tqex_grouped_aggregate_batch_input *inputs,
     int64_t input_count, char *error, size_t error_capacity);
+
+// Executes GROUP BY one fixed-width INT32/INT64 key with
+// COUNT(DISTINCT fixed-width INT32/INT64 value) directly over one resident
+// morsel. The current selection is honored, NULL values do not contribute,
+// and a NULL key is retained as a separate SQL group. All grouping, pair
+// ordering, duplicate removal, and counting stay in ATen on the batch device.
+// max_input_rows is a caller-owned hard cap checked before allocating work.
+TQEX_GROUPED_AGGREGATE_C_API int32_t
+tqex_grouped_distinct_once_create_batch(
+    const tqex_batch_state *batch, int32_t group_key_slot,
+    int32_t distinct_value_slot, int64_t max_input_rows,
+    tqex_grouped_distinct_once_result **result, char *error,
+    size_t error_capacity);
+
+// Returns the complete SQL group count, including the optional NULL-key
+// group. This accessor is an explicit device synchronization boundary.
+TQEX_GROUPED_AGGREGATE_C_API int64_t
+tqex_grouped_distinct_once_group_count(
+    const tqex_grouped_distinct_once_result *result);
+
+// Orders resident groups by distinct count and exports only the requested
+// LIMIT/OFFSET slice. Group keys are widened to INT64 at this host boundary;
+// group_key_validity_out is zero only for SQL NULL. output_capacity is a hard
+// cap and must hold the selected slice.
+TQEX_GROUPED_AGGREGATE_C_API int32_t
+tqex_grouped_distinct_once_export_count_ordered(
+    const tqex_grouped_distinct_once_result *result,
+    const tqex_grouped_distinct_once_order_spec *spec,
+    int64_t *group_keys_out, uint8_t *group_key_validity_out,
+    int64_t *distinct_counts_out, int64_t output_capacity,
+    int64_t *rows_written, char *error, size_t error_capacity);
+
+TQEX_GROUPED_AGGREGATE_C_API void
+tqex_grouped_distinct_once_destroy(
+    tqex_grouped_distinct_once_result *result);
 
 // Gathers one resident MIN(INT64), MAX(INT64), or AVG(INT64) result by a batch
 // group-id column and appends it to that batch. MIN/MAX produce INT64; AVG

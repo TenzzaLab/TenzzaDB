@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_GROUP_KEY_C_API_VERSION 6u
+#define TQEX_GROUP_KEY_C_API_VERSION 9u
 #define TQEX_GROUP_KEY_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_group_key_scalar_type {
@@ -29,7 +29,13 @@ typedef struct tqex_group_key_topn_spec {
     int64_t offset;
 } tqex_group_key_topn_spec;
 
+typedef struct tqex_group_key_unique_count_order_spec {
+    int32_t descending;
+    int32_t nulls_first;
+} tqex_group_key_unique_count_order_spec;
+
 typedef struct tqex_group_key_state tqex_group_key_state;
+typedef struct tqex_group_key_unique_count_result tqex_group_key_unique_count_result;
 typedef struct tqex_batch_state tqex_batch_state;
 
 TQEX_GROUP_KEY_C_API uint32_t tqex_group_key_c_api_version(void);
@@ -81,6 +87,60 @@ TQEX_GROUP_KEY_C_API int32_t tqex_group_key_state_lookup_batch(
     const tqex_group_key_state *state, tqex_batch_state *batch,
     int32_t key_slot, int32_t *output_slot, char *error,
     size_t error_capacity);
+
+// Computes GROUP BY one fixed-width INT32/INT64 key with COUNT(*) directly
+// from the current resident batch selection. Valid keys and their counts stay
+// resident in ascending SQL value order. SQL NULL is a separate group exposed
+// through has_null/null_count so the caller can choose its final sort position.
+TQEX_GROUP_KEY_C_API int32_t tqex_group_key_unique_count_create_batch(
+    const tqex_batch_state *batch, int32_t key_slot,
+    tqex_group_key_unique_count_result **result, char *error,
+    size_t error_capacity);
+
+// Variant for a planner-proven zero-based domain [0, maximum_value]. The
+// proof is trusted: this entry avoids runtime min/max synchronization and
+// directly uses a bounded dense histogram when the selected row count makes
+// that profitable. maximum_value must be below 65536. Call the generic entry
+// when the physical plan cannot prove the domain.
+TQEX_GROUP_KEY_C_API int32_t
+tqex_group_key_unique_count_create_batch_proven_zero_based_domain(
+    const tqex_batch_state *batch, int32_t key_slot, int64_t maximum_value,
+    tqex_group_key_unique_count_result **result, char *error,
+    size_t error_capacity);
+
+// Returns the number of resident valid-key groups. The optional NULL group is
+// not included in this count.
+TQEX_GROUP_KEY_C_API int64_t tqex_group_key_unique_count_valid_group_count(
+    const tqex_group_key_unique_count_result *result);
+
+TQEX_GROUP_KEY_C_API int32_t tqex_group_key_unique_count_has_null(
+    const tqex_group_key_unique_count_result *result);
+
+TQEX_GROUP_KEY_C_API int64_t tqex_group_key_unique_count_null_count(
+    const tqex_group_key_unique_count_result *result);
+
+// Exports a bounded slice of ascending valid keys and matching COUNT(*)
+// values. INT32 keys are widened to INT64 only at this explicit host boundary.
+TQEX_GROUP_KEY_C_API int32_t tqex_group_key_unique_count_export(
+    const tqex_group_key_unique_count_result *result, int64_t start_index,
+    int64_t *keys_out, int64_t *counts_out, int64_t output_capacity,
+    int64_t *rows_written, char *error, size_t error_capacity);
+
+// Orders every group by COUNT(*) using resident ATen stable sorts. COUNT is
+// the primary key in the requested direction. Equal-count valid keys are
+// always ordered by ascending numeric value; nulls_first controls the NULL
+// group's position within an equal-count tie. key_validity_out is 0 only for
+// the NULL group and its corresponding key payload is 0. output_capacity is a
+// hard safety cap and must accommodate the complete result; partial ordered
+// output is deliberately rejected.
+TQEX_GROUP_KEY_C_API int32_t tqex_group_key_unique_count_export_ordered(
+    const tqex_group_key_unique_count_result *result,
+    const tqex_group_key_unique_count_order_spec *spec, int64_t *keys_out,
+    uint8_t *key_validity_out, int64_t *counts_out, int64_t output_capacity,
+    int64_t *rows_written, char *error, size_t error_capacity);
+
+TQEX_GROUP_KEY_C_API void tqex_group_key_unique_count_destroy(
+    tqex_group_key_unique_count_result *result);
 
 // Returns the number of active dense keys currently owned by the state, or -1
 // when a failed encode poisoned a partially published persistent state.

@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-#define TQEX_STRING_TRANSFORM_C_API_VERSION 2u
+#define TQEX_STRING_TRANSFORM_C_API_VERSION 3u
 #define TQEX_STRING_TRANSFORM_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_string_transform_kind {
@@ -50,6 +50,7 @@ typedef struct tqex_string_transform_spec {
 
 typedef struct tqex_string_transform_state tqex_string_transform_state;
 typedef struct tqex_batch_state tqex_batch_state;
+typedef struct tqex_string_dictionary_state tqex_string_dictionary_state;
 
 TQEX_STRING_TRANSFORM_C_API uint32_t
 tqex_string_transform_c_api_version(void);
@@ -77,6 +78,20 @@ TQEX_STRING_TRANSFORM_C_API int32_t
 tqex_string_transform_state_evaluate_batch(
     const tqex_string_transform_state *state, tqex_batch_state *batch,
     int32_t input_slot, int32_t *output_slot, char *error,
+    size_t error_capacity);
+
+// Evaluates against an authoritative dictionary domain when one is attached
+// to input_slot. UTF8_CODEPOINT_LENGTH computes one INT64 value per category,
+// caches that resident LUT on dictionary, and expands rows only through the
+// authoritative INT32 codes. Other transforms, mismatched domains, or rejected
+// cache admission use the ordinary raw VARCHAR path. Code-only VARCHAR input
+// requires the category LUT. used_transform_lut is reset to zero on failure.
+TQEX_STRING_TRANSFORM_C_API int32_t
+tqex_string_transform_state_evaluate_dictionary_batch(
+    const tqex_string_transform_state *state,
+    tqex_string_dictionary_state *dictionary, tqex_batch_state *batch,
+    int32_t input_slot, int64_t max_transform_lut_cache_bytes,
+    int32_t *output_slot, int32_t *used_transform_lut, char *error,
     size_t error_capacity);
 
 TQEX_STRING_TRANSFORM_C_API void

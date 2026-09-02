@@ -133,9 +133,10 @@ class SortCApiTests(unittest.TestCase):
         try:
             library = ctypes.CDLL(str(path))
             library.tqex_sort_c_api_version.restype = ctypes.c_uint32
-            if library.tqex_sort_c_api_version() != 5:
+            if library.tqex_sort_c_api_version() != 6:
                 raise AttributeError("sort ABI version mismatch")
             getattr(library, "tqex_sort_row_indices_batch")
+            getattr(library, "tqex_sort_bounded_row_indices_batch")
         except (OSError, AttributeError):
             if os.environ.get("TQEX_TEST_LIBTORCH_REQUIRED") == "1" and not SORT_SOURCE.is_file():
                 raise AssertionError(f"Sort source is missing: {SORT_SOURCE}")
@@ -237,6 +238,19 @@ class SortCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_sort_row_indices_batch.restype = ctypes.c_int32
+        cls.library.tqex_sort_bounded_row_indices_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ResidentSortKeySpec),
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_sort_bounded_row_indices_batch.restype = ctypes.c_int32
         cls.library.tqex_row_topn_state_create.argtypes = [
             ctypes.POINTER(ResidentSortKeySpec), ctypes.c_int64,
             ctypes.POINTER(RowTopNColumnSpec), ctypes.c_int64,
@@ -444,6 +458,40 @@ class SortCApiTests(unittest.TestCase):
         row_indices_count = ctypes.c_int64()
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         status = self.library.tqex_sort_row_indices_batch(
+            batch,
+            key_array,
+            len(resident_specs),
+            limit,
+            offset,
+            row_indices,
+            max(0, capacity),
+            ctypes.byref(row_indices_count),
+            error,
+            len(error),
+        )
+        return status, list(row_indices)[: row_indices_count.value], row_indices_count.value, error.value.decode(
+            "utf-8", errors="replace"
+        )
+
+    def bounded_sort_batch_rows(
+        self,
+        batch,
+        resident_specs,
+        limit,
+        offset=0,
+        capacity=None,
+    ):
+        if capacity is None:
+            capacity = max(0, limit)
+        key_array = (
+            (ResidentSortKeySpec * len(resident_specs))(*resident_specs)
+            if resident_specs
+            else None
+        )
+        row_indices = (ctypes.c_int64 * max(0, capacity))()
+        row_indices_count = ctypes.c_int64()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_sort_bounded_row_indices_batch(
             batch,
             key_array,
             len(resident_specs),
@@ -839,9 +887,163 @@ class SortCApiTests(unittest.TestCase):
             self.library.tqex_row_topn_state_destroy(state)
 
     def test_version_and_cpu_backend(self):
-        self.assertEqual(self.library.tqex_sort_c_api_version(), 5)
+        self.assertEqual(self.library.tqex_sort_c_api_version(), 6)
         available, error = self.backend_available(-1)
         self.assertTrue(available, error)
+
+    def test_cpu_bounded_numeric_topn_matches_full_sort_null_policy(self):
+        values = [5, 1, 5, 0, 3, 5, 2, 4, 1]
+        validity = [1, 1, 0, 1, 1, 1, 1, 0, 1]
+        values_array = (ctypes.c_int64 * len(values))(*values)
+        validity_array = (ctypes.c_uint8 * len(validity))(*validity)
+        batch = self.create_batch(len(values))
+        try:
+            slot = self.add_column(batch, values_array, 2, validity_array)
+            for descending, nulls_first, limit, offset in (
+                (False, False, 4, 1),
+                (False, True, 4, 1),
+                (True, False, 5, 0),
+                (True, True, 5, 2),
+            ):
+                with self.subTest(
+                    descending=descending,
+                    nulls_first=nulls_first,
+                    limit=limit,
+                    offset=offset,
+                ):
+                    valid_rows = [
+                        index for index, is_valid in enumerate(validity) if is_valid
+                    ]
+                    null_rows = [
+                        index for index, is_valid in enumerate(validity) if not is_valid
+                    ]
+                    valid_rows.sort(
+                        key=lambda index: values[index], reverse=descending
+                    )
+                    ordered = (
+                        null_rows + valid_rows
+                        if nulls_first
+                        else valid_rows + null_rows
+                    )
+                    expected = ordered[offset : offset + limit]
+                    key = self.make_resident_key(
+                        slot,
+                        2,
+                        descending=descending,
+                        nulls_first=nulls_first,
+                    )
+                    status, rows, count, error = self.bounded_sort_batch_rows(
+                        batch, [key], limit, offset
+                    )
+                    self.assertEqual(status, 0, error)
+                    self.assertEqual(count, len(expected))
+                    self.assertEqual(rows, expected)
+
+                    if not nulls_first:
+                        status, full_rows, full_count, error = self.sort_batch_rows(
+                            batch, [key], capacity=len(values)
+                        )
+                        self.assertEqual(status, 0, error)
+                        self.assertEqual(full_count, len(values))
+                        self.assertEqual(full_rows[offset : offset + limit], expected)
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    def test_cpu_bounded_numeric_topn_supports_10000_row_window(self):
+        row_count = 12000
+        values = [((index * 7919) % 1009) - 504 for index in range(row_count)]
+        values_array = (ctypes.c_int64 * row_count)(*values)
+        batch = self.create_batch(row_count)
+        try:
+            slot = self.add_column(batch, values_array, 2)
+            key = self.make_resident_key(slot, 2)
+            status, rows, count, error = self.bounded_sort_batch_rows(
+                batch, [key], 10000, capacity=10000
+            )
+            self.assertEqual(status, 0, error)
+            expected = sorted(range(row_count), key=lambda index: (values[index], index))[:10000]
+            self.assertEqual(count, 10000)
+            self.assertEqual(rows, expected)
+
+            status, _, _, error = self.bounded_sort_batch_rows(
+                batch, [key], 10000, offset=1, capacity=10000
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("10000", error)
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    def test_cpu_bounded_numeric_topn_float_nan_order_matches_torch(self):
+        values = [float("nan"), 1.0, 2.0, float("nan"), 0.0]
+        values_array = (ctypes.c_float * len(values))(*values)
+        batch = self.create_batch(len(values))
+        try:
+            slot = self.add_column(batch, values_array, 3)
+            for descending, expected in (
+                (False, [4, 1, 2, 0, 3]),
+                (True, [0, 3, 2, 1, 4]),
+            ):
+                with self.subTest(descending=descending):
+                    key = self.make_resident_key(
+                        slot, 3, descending=descending, nulls_first=False
+                    )
+                    status, rows, count, error = self.bounded_sort_batch_rows(
+                        batch, [key], len(values)
+                    )
+                    self.assertEqual(status, 0, error)
+                    self.assertEqual(count, len(values))
+                    self.assertEqual(rows, expected)
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_cuda_bounded_numeric_topn_matches_cpu(self):
+        values = [5, 1, 5, 0, 3, 5, 2, 4, 1]
+        validity = [1, 1, 0, 1, 1, 1, 1, 0, 1]
+        cpu_values = (ctypes.c_int64 * len(values))(*values)
+        cpu_validity = (ctypes.c_uint8 * len(validity))(*validity)
+        cpu_batch = self.create_batch(len(values), -1)
+        cuda_batch = self.create_batch(len(values), 0)
+        try:
+            cpu_slot = self.add_column(cpu_batch, cpu_values, 2, cpu_validity)
+            cuda_slot = self.add_column(cuda_batch, cpu_values, 2, cpu_validity)
+            for descending, nulls_first, limit, offset in (
+                (False, False, 4, 1),
+                (False, True, 4, 1),
+                (True, False, 5, 0),
+                (True, True, 5, 2),
+            ):
+                with self.subTest(
+                    descending=descending,
+                    nulls_first=nulls_first,
+                    limit=limit,
+                    offset=offset,
+                ):
+                    cpu_key = self.make_resident_key(
+                        cpu_slot,
+                        2,
+                        descending=descending,
+                        nulls_first=nulls_first,
+                    )
+                    cuda_key = self.make_resident_key(
+                        cuda_slot,
+                        2,
+                        descending=descending,
+                        nulls_first=nulls_first,
+                    )
+                    cpu_status, cpu_rows, cpu_count, error = self.bounded_sort_batch_rows(
+                        cpu_batch, [cpu_key], limit, offset
+                    )
+                    self.assertEqual(cpu_status, 0, error)
+                    cuda_status, cuda_rows, cuda_count, error = self.bounded_sort_batch_rows(
+                        cuda_batch, [cuda_key], limit, offset
+                    )
+                    self.assertEqual(cuda_status, 0, error)
+                    self.assertEqual(cuda_count, cpu_count)
+                    self.assertEqual(cuda_rows, cpu_rows)
+        finally:
+            self.library.tqex_batch_destroy(cuda_batch)
+            self.library.tqex_batch_destroy(cpu_batch)
 
     def test_cpu_persistent_row_topn_two_morsels_mixed_keys_and_payloads(self):
         self.exercise_persistent_row_topn(-1)
@@ -1141,6 +1343,27 @@ class SortCApiTests(unittest.TestCase):
             )
             self.assertNotEqual(status, 0)
             self.assertIn("scalar type", error.value.decode("utf-8", errors="replace"))
+
+            string_slot = self.add_string_column(batch, [b"a", b"b"])
+            status, _, _, error = self.bounded_sort_batch_rows(
+                batch, [self.make_resident_key(string_slot, 5)], 1
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("numeric", error)
+
+            status, _, _, error = self.bounded_sort_batch_rows(
+                batch,
+                [self.make_resident_key(slot, 1), self.make_resident_key(slot, 1)],
+                1,
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("exactly one", error)
+
+            status, _, _, error = self.bounded_sort_batch_rows(
+                batch, [self.make_resident_key(slot, 1)], -1
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("non-negative", error)
         finally:
             self.library.tqex_batch_destroy(batch)
 

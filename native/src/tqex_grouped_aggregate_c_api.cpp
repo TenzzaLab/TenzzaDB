@@ -68,9 +68,31 @@ struct tqex_grouped_aggregate_state {
     std::unordered_map<int32_t, std::vector<size_t>> specs_by_input_index;
 };
 
+struct tqex_grouped_distinct_once_result {
+    tqex_grouped_distinct_once_result(
+        at::Tensor sorted_group_keys_p, at::Tensor distinct_counts_p,
+        at::Tensor has_null_group_p, at::Tensor null_distinct_count_p)
+        : sorted_group_keys(std::move(sorted_group_keys_p)),
+          distinct_counts(std::move(distinct_counts_p)),
+          has_null_group(std::move(has_null_group_p)),
+          null_distinct_count(std::move(null_distinct_count_p)) {
+    }
+
+    // Valid group keys are persistently ascending. The NULL group is kept as
+    // separate resident metadata so numeric zero never aliases SQL NULL.
+    at::Tensor sorted_group_keys;
+    at::Tensor distinct_counts;
+    at::Tensor has_null_group;
+    at::Tensor null_distinct_count;
+};
+
 namespace {
 
 constexpr int64_t kChunkRows = 1LL << 20;
+constexpr int64_t kVirtualGroupMinRowsPerGroup = 128;
+constexpr int64_t kVirtualGroupTargetRows = 20;
+constexpr int64_t kVirtualGroupMaxFactor = 256;
+constexpr int64_t kVirtualGroupMaxSlots = 4LL << 20;
 constexpr int32_t kGroupedAggregateMaxCpuThreads = 8;
 constexpr int64_t kInt128Base = 1LL << 32;
 constexpr uint64_t kInt128Mask32 = 0xFFFFFFFFULL;
@@ -816,6 +838,40 @@ at::Tensor ScatterDoubleLanes(const at::Tensor &values,
     return batch;
 }
 
+int64_t VirtualGroupFactor(const tqex_grouped_aggregate_state &state,
+                           int64_t row_count) {
+    if (!state.device.is_cuda() || state.active_group_count <= 0 ||
+        row_count < state.active_group_count * kVirtualGroupMinRowsPerGroup) {
+        return 1;
+    }
+    const auto rows_per_group = row_count / state.active_group_count;
+    const auto factor = std::min<int64_t>(
+        kVirtualGroupMaxFactor,
+        std::max<int64_t>(2, rows_per_group / kVirtualGroupTargetRows));
+    if (state.active_group_count > kVirtualGroupMaxSlots / factor) {
+        return 1;
+    }
+    return factor;
+}
+
+at::Tensor ReduceVirtualLanes(const at::Tensor &values,
+                              int64_t active_group_count,
+                              int64_t physical_group_count,
+                              int64_t factor) {
+    if (factor == 1) {
+        return values;
+    }
+    auto reduced = values.view(
+        {values.size(0), active_group_count, factor}).sum(2);
+    if (active_group_count == physical_group_count) {
+        return reduced;
+    }
+    auto physical = at::zeros(
+        {values.size(0), physical_group_count}, values.options());
+    physical.narrow(1, 0, active_group_count).copy_(reduced);
+    return physical;
+}
+
 void ApplyResidentManyUpdate(
     tqex_grouped_aggregate_state *state,
     const AdditiveResidentInput *count_star_input,
@@ -828,6 +884,18 @@ void ApplyResidentManyUpdate(
         auto chunk_group_mask = group_mask.slice(0, offset, end);
         auto safe_groups = at::where(
             chunk_group_mask, chunk_groups, at::zeros_like(chunk_groups));
+        const auto virtual_factor =
+            VirtualGroupFactor(*state, end - offset);
+        auto scatter_groups = safe_groups;
+        auto scatter_group_count = state->group_count;
+        if (virtual_factor > 1) {
+            auto virtual_lanes = at::remainder(
+                at::arange(end - offset, safe_groups.options()),
+                virtual_factor);
+            scatter_groups = safe_groups * virtual_factor + virtual_lanes;
+            scatter_group_count =
+                state->active_group_count * virtual_factor;
+        }
 
         std::vector<at::Tensor> count_masks;
         count_masks.reserve(data_inputs.size() + (count_star_input ? 1 : 0));
@@ -862,7 +930,11 @@ void ApplyResidentManyUpdate(
         }
 
         auto count_matrix = ScatterLaneCounts(
-            at::stack(count_masks, 0), safe_groups, state->group_count);
+            at::stack(count_masks, 0), scatter_groups,
+            scatter_group_count);
+        count_matrix = ReduceVirtualLanes(
+            count_matrix, state->active_group_count, state->group_count,
+            virtual_factor);
         int64_t count_row = 0;
         if (count_star_input) {
             auto &first = FirstCountState(state, *count_star_input);
@@ -896,7 +968,12 @@ void ApplyResidentManyUpdate(
             auto values = at::stack(integer_values, 0);
             auto masks = at::stack(integer_masks, 0);
             auto batch_limbs = ScatterInt128Lanes(
-                values, masks, safe_groups, state->group_count);
+                values, masks, scatter_groups, scatter_group_count);
+            for (auto &limb : batch_limbs) {
+                limb = ReduceVirtualLanes(
+                    limb, state->active_group_count, state->group_count,
+                    virtual_factor);
+            }
             std::array<at::Tensor, 4> candidate_limbs;
             for (size_t limb = 0; limb < candidate_limbs.size(); ++limb) {
                 std::vector<at::Tensor> current;
@@ -962,7 +1039,10 @@ void ApplyResidentManyUpdate(
             auto values = at::stack(floating_values, 0);
             auto masks = at::stack(floating_masks, 0);
             auto batch_values = ScatterDoubleLanes(
-                values, masks, safe_groups, state->group_count);
+                values, masks, scatter_groups, scatter_group_count);
+            batch_values = ReduceVirtualLanes(
+                batch_values, state->active_group_count,
+                state->group_count, virtual_factor);
             std::vector<at::Tensor> current;
             current.reserve(floating_lanes.size());
             for (const auto lane : floating_lanes) {
@@ -1897,6 +1977,173 @@ std::unique_ptr<tqex_grouped_aggregate_state> MakeGroupedAggregateState(
         std::move(specs_by_input_index));
 }
 
+const TqexBatchColumn &ValidateGroupedDistinctOnceColumn(
+    const tqex_batch_state *batch, int32_t slot, const char *role) {
+    if (slot < 0 || static_cast<size_t>(slot) >= batch->columns.size()) {
+        throw std::out_of_range(
+            std::string("grouped distinct ") + role + " slot is out of range");
+    }
+    const auto &column = batch->columns[static_cast<size_t>(slot)];
+    if ((column.scalar_type != TQEX_BATCH_SCALAR_INT32 &&
+         column.scalar_type != TQEX_BATCH_SCALAR_INT64) ||
+        !column.values.defined() ||
+        column.values.device() != batch->device ||
+        column.values.scalar_type() != ToAtenScalarType(column.scalar_type) ||
+        column.values.numel() != batch->row_count ||
+        !column.validity.defined() ||
+        column.validity.device() != batch->device ||
+        column.validity.scalar_type() != at::kBool ||
+        column.validity.numel() != batch->row_count) {
+        throw std::invalid_argument(
+            std::string("grouped distinct ") + role +
+            " must be a resident INT32/INT64 column");
+    }
+    return column;
+}
+
+std::unique_ptr<tqex_grouped_distinct_once_result>
+CreateGroupedDistinctOnceResult(
+    const tqex_batch_state *batch, int32_t group_key_slot,
+    int32_t distinct_value_slot, int64_t max_input_rows) {
+    if (!batch) {
+        throw std::invalid_argument("resident batch must not be null");
+    }
+    if (max_input_rows < 0) {
+        throw std::invalid_argument(
+            "grouped distinct max_input_rows must be non-negative");
+    }
+    if (batch->row_count < 0 || batch->row_count > max_input_rows) {
+        throw std::out_of_range(
+            "resident batch row count exceeds grouped distinct morsel cap");
+    }
+    if (!batch->selection.defined() ||
+        batch->selection.device() != batch->device ||
+        batch->selection.scalar_type() != at::kBool ||
+        batch->selection.numel() != batch->row_count) {
+        throw std::invalid_argument(
+            "grouped distinct selection has an invalid resident layout");
+    }
+    const auto &group_column = ValidateGroupedDistinctOnceColumn(
+        batch, group_key_slot, "group key");
+    const auto &value_column = ValidateGroupedDistinctOnceColumn(
+        batch, distinct_value_slot, "value");
+
+    auto selected_group_values = group_column.values.masked_select(
+        batch->selection);
+    auto selected_group_validity = group_column.validity.masked_select(
+        batch->selection);
+    auto valid_group_values = selected_group_values.masked_select(
+        selected_group_validity);
+    auto unique_group_result = at::_unique2(
+        valid_group_values, true, false, false);
+    auto sorted_group_keys =
+        std::get<0>(unique_group_result).contiguous();
+    const auto valid_group_count = sorted_group_keys.numel();
+    auto has_null_group = selected_group_validity.logical_not()
+                              .any()
+                              .reshape({1});
+
+    auto pair_mask = batch->selection.logical_and(value_column.validity);
+    auto pair_group_values = group_column.values.masked_select(pair_mask);
+    auto pair_group_validity = group_column.validity.masked_select(pair_mask);
+    auto pair_values = value_column.values.masked_select(pair_mask).to(at::kLong);
+    auto valid_group_ids = at::searchsorted(
+        sorted_group_keys.to(at::kLong), pair_group_values.to(at::kLong));
+    auto pair_group_ids = at::where(
+        pair_group_validity, valid_group_ids,
+        at::full_like(valid_group_ids, valid_group_count));
+    auto exact_pairs = SortUniqueDistinctPairs(pair_group_ids, pair_values);
+
+    auto all_counts = at::zeros(
+        {valid_group_count + 1},
+        at::TensorOptions().dtype(at::kLong).device(batch->device));
+    if (exact_pairs.groups.numel() > 0) {
+        all_counts.scatter_add_(
+            0, exact_pairs.groups,
+            at::ones_like(exact_pairs.groups,
+                          all_counts.options().dtype(at::kLong)));
+    }
+    auto distinct_counts =
+        all_counts.narrow(0, 0, valid_group_count).contiguous();
+    auto null_distinct_count =
+        all_counts.narrow(0, valid_group_count, 1).contiguous();
+    return std::make_unique<tqex_grouped_distinct_once_result>(
+        std::move(sorted_group_keys), std::move(distinct_counts),
+        std::move(has_null_group), std::move(null_distinct_count));
+}
+
+struct OrderedGroupedDistinctOnceResult {
+    at::Tensor group_keys;
+    at::Tensor group_key_validity;
+    at::Tensor distinct_counts;
+};
+
+OrderedGroupedDistinctOnceResult OrderGroupedDistinctOnce(
+    const tqex_grouped_distinct_once_result *result,
+    const tqex_grouped_distinct_once_order_spec &spec) {
+    if ((spec.descending != 0 && spec.descending != 1) ||
+        (spec.nulls_first != 0 && spec.nulls_first != 1)) {
+        throw std::invalid_argument(
+            "grouped distinct order flags must be boolean");
+    }
+    if (spec.limit < 0 || spec.offset < 0) {
+        throw std::invalid_argument(
+            "grouped distinct limit and offset must be non-negative");
+    }
+    const auto device = result->distinct_counts.device();
+    const auto valid_group_count = result->sorted_group_keys.numel();
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(device);
+    const auto bool_options =
+        at::TensorOptions().dtype(at::kBool).device(device);
+    auto group_keys = at::cat(
+        {result->sorted_group_keys.to(at::kLong),
+         at::zeros({1}, long_options)},
+        0);
+    auto group_key_validity = at::cat(
+        {at::ones({valid_group_count}, bool_options),
+         at::zeros({1}, bool_options)},
+        0);
+    auto distinct_counts = at::cat(
+        {result->distinct_counts, result->null_distinct_count}, 0);
+    auto active = at::cat(
+        {at::ones({valid_group_count}, bool_options),
+         result->has_null_group.to(at::kBool)},
+        0);
+    auto active_rows = active.nonzero().reshape({-1}).to(at::kLong);
+    group_keys = group_keys.index_select(0, active_rows);
+    group_key_validity = group_key_validity.index_select(0, active_rows);
+    distinct_counts = distinct_counts.index_select(0, active_rows);
+
+    // Valid keys started ascending. Stable secondary ordering fixes NULL tie
+    // placement; stable primary ordering then produces COUNT order while
+    // preserving ascending valid-key ties.
+    auto order = at::argsort(
+        group_key_validity.to(at::kLong), true, -1,
+        spec.nulls_first == 0);
+    group_keys = group_keys.index_select(0, order);
+    group_key_validity = group_key_validity.index_select(0, order);
+    distinct_counts = distinct_counts.index_select(0, order);
+    order = at::argsort(
+        distinct_counts, true, -1, spec.descending != 0);
+    group_keys = group_keys.index_select(0, order);
+    group_key_validity = group_key_validity.index_select(0, order);
+    distinct_counts = distinct_counts.index_select(0, order);
+
+    const auto row_count = group_keys.numel();
+    if (spec.offset >= row_count || spec.limit == 0) {
+        return {at::empty({0}, long_options),
+                at::empty({0}, bool_options),
+                at::empty({0}, long_options)};
+    }
+    const auto selected_count =
+        std::min(spec.limit, row_count - spec.offset);
+    return {
+        group_keys.narrow(0, spec.offset, selected_count).contiguous(),
+        group_key_validity.narrow(0, spec.offset, selected_count).contiguous(),
+        distinct_counts.narrow(0, spec.offset, selected_count).contiguous()};
+}
+
 } // namespace
 
 extern "C" uint32_t tqex_grouped_aggregate_c_api_version(void) {
@@ -2316,6 +2563,113 @@ extern "C" int32_t tqex_grouped_aggregate_state_update_many_batch(
         CopyError(error, error_capacity, ExceptionMessage(exception));
         return 1;
     }
+}
+
+extern "C" int32_t tqex_grouped_distinct_once_create_batch(
+    const tqex_batch_state *batch, int32_t group_key_slot,
+    int32_t distinct_value_slot, int64_t max_input_rows,
+    tqex_grouped_distinct_once_result **result, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (result) {
+        *result = nullptr;
+    }
+    try {
+        if (!result) {
+            throw std::invalid_argument(
+                "grouped distinct result output must not be null");
+        }
+        EnsureGroupedAggregateCpuThreadCap();
+        auto created = CreateGroupedDistinctOnceResult(
+            batch, group_key_slot, distinct_value_slot, max_input_rows);
+        *result = created.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown one-shot grouped distinct error");
+        return 1;
+    }
+}
+
+extern "C" int64_t tqex_grouped_distinct_once_group_count(
+    const tqex_grouped_distinct_once_result *result) {
+    if (!result) {
+        return -1;
+    }
+    try {
+        return result->sorted_group_keys.numel() +
+               (result->has_null_group.item<bool>() ? 1 : 0);
+    } catch (...) {
+        return -1;
+    }
+}
+
+extern "C" int32_t tqex_grouped_distinct_once_export_count_ordered(
+    const tqex_grouped_distinct_once_result *result,
+    const tqex_grouped_distinct_once_order_spec *spec,
+    int64_t *group_keys_out, uint8_t *group_key_validity_out,
+    int64_t *distinct_counts_out, int64_t output_capacity,
+    int64_t *rows_written, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (rows_written) {
+        *rows_written = 0;
+    }
+    try {
+        if (!result || !spec || !rows_written) {
+            throw std::invalid_argument(
+                "grouped distinct result, order spec, and rows_written must not be null");
+        }
+        if (output_capacity < 0) {
+            throw std::invalid_argument(
+                "grouped distinct output capacity must be non-negative");
+        }
+        auto ordered = OrderGroupedDistinctOnce(result, *spec);
+        const auto row_count = ordered.group_keys.numel();
+        if (row_count > output_capacity) {
+            throw std::invalid_argument(
+                "grouped distinct output capacity is below the selected row count");
+        }
+        if (row_count == 0) {
+            return 0;
+        }
+        if (!group_keys_out || !group_key_validity_out ||
+            !distinct_counts_out) {
+            throw std::invalid_argument(
+                "grouped distinct output buffers must not be null");
+        }
+        auto host_keys = ordered.group_keys.to(at::kCPU).contiguous();
+        auto host_validity = ordered.group_key_validity
+                                 .to(at::kByte)
+                                 .to(at::kCPU)
+                                 .contiguous();
+        auto host_counts = ordered.distinct_counts.to(at::kCPU).contiguous();
+        std::memcpy(
+            group_keys_out, host_keys.data_ptr<int64_t>(),
+            static_cast<size_t>(row_count) * sizeof(int64_t));
+        std::memcpy(
+            group_key_validity_out, host_validity.data_ptr<uint8_t>(),
+            static_cast<size_t>(row_count) * sizeof(uint8_t));
+        std::memcpy(
+            distinct_counts_out, host_counts.data_ptr<int64_t>(),
+            static_cast<size_t>(row_count) * sizeof(int64_t));
+        *rows_written = row_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown ordered one-shot grouped distinct export error");
+        return 1;
+    }
+}
+
+extern "C" void tqex_grouped_distinct_once_destroy(
+    tqex_grouped_distinct_once_result *result) {
+    delete result;
 }
 
 extern "C" int32_t tqex_grouped_aggregate_state_gather_batch(

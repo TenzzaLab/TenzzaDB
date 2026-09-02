@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex_string_transform_c_api.h"
 #include "tqex_batch_internal.hpp"
+#include "tqex_string_dictionary_internal.hpp"
 
 #include <ATen/ATen.h>
 
@@ -578,6 +579,27 @@ void AppendLengthColumn(tqex_batch_state *batch,
     batch->columns.push_back(std::move(output));
 }
 
+void AppendDictionaryLengthColumn(
+    tqex_batch_state *batch, const TqexBatchColumn &input,
+    const at::Tensor &category_lengths, int32_t *output_slot) {
+    TqexBatchColumn output;
+    output.scalar_type = TQEX_BATCH_SCALAR_INT64;
+    if (category_lengths.numel() == 0) {
+        output.values = at::zeros(
+            {batch->row_count},
+            at::TensorOptions().dtype(at::kLong).device(batch->device));
+    } else {
+        auto safe_codes = at::where(
+            input.validity, input.dictionary_codes,
+            at::zeros_like(input.dictionary_codes));
+        output.values = category_lengths.index_select(
+            0, safe_codes.to(at::kLong));
+    }
+    output.validity = input.validity.clone();
+    *output_slot = static_cast<int32_t>(batch->columns.size());
+    batch->columns.push_back(std::move(output));
+}
+
 void AppendDomainColumn(tqex_batch_state *batch,
                         const TqexBatchColumn &input, int32_t *output_slot) {
     auto slices = ClickBenchRefererDomain(input);
@@ -747,6 +769,99 @@ extern "C" int32_t tqex_string_transform_state_evaluate_batch(
     } catch (...) {
         CopyError(error, error_capacity,
                   "unknown resident string transform error");
+        return 1;
+    }
+}
+
+extern "C" int32_t
+tqex_string_transform_state_evaluate_dictionary_batch(
+    const tqex_string_transform_state *state,
+    tqex_string_dictionary_state *dictionary, tqex_batch_state *batch,
+    int32_t input_slot, int64_t max_transform_lut_cache_bytes,
+    int32_t *output_slot, int32_t *used_transform_lut, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (output_slot) {
+        *output_slot = -1;
+    }
+    if (used_transform_lut) {
+        *used_transform_lut = 0;
+    }
+    try {
+        if (!used_transform_lut) {
+            throw std::invalid_argument(
+                "string transform LUT usage output must not be null");
+        }
+        if (max_transform_lut_cache_bytes < 0) {
+            throw std::invalid_argument(
+                "max_transform_lut_cache_bytes must be non-negative");
+        }
+        const auto &input = ValidateInput(state, batch, input_slot);
+        ReserveOutputSlot(batch, output_slot);
+
+        at::Tensor transform_lut;
+        if (state->kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH) {
+            const auto domain = TqexQueryDictionaryDomain(input);
+            const auto authoritative =
+                domain.semantics ==
+                    TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
+                domain.id != 0 && domain.cardinality >= 0 &&
+                input.dictionary_codes.defined() &&
+                input.dictionary_codes.scalar_type() == at::kInt &&
+                input.dictionary_codes.device() == state->device &&
+                input.dictionary_codes.numel() == batch->row_count;
+            bool codes_in_range = authoritative;
+            if (codes_in_range && batch->row_count > 0) {
+                auto invalid_codes = input.validity.logical_and(
+                    input.dictionary_codes.lt(0).logical_or(
+                        input.dictionary_codes.ge(domain.cardinality)));
+                codes_in_range = !invalid_codes.any().item<bool>();
+            }
+            if (codes_in_range) {
+                auto acquired = TqexStringDictionaryAcquireTransformLut(
+                    dictionary, domain, state->device,
+                    "transform:utf8-codepoint-length:v1", at::kLong,
+                    static_cast<int64_t>(sizeof(int64_t)),
+                    max_transform_lut_cache_bytes,
+                    [&](const at::Tensor &category_offsets,
+                        const at::Tensor &category_bytes) {
+                        TqexBatchColumn categories;
+                        categories.scalar_type = TQEX_BATCH_SCALAR_STRING;
+                        categories.offsets = category_offsets;
+                        categories.bytes = category_bytes;
+                        return Utf8CodepointLength(categories).contiguous();
+                    });
+                transform_lut = std::move(acquired.values);
+            }
+        }
+
+        if (transform_lut.defined()) {
+            AppendDictionaryLengthColumn(
+                batch, input, transform_lut, output_slot);
+            *used_transform_lut = 1;
+            return 0;
+        }
+        if (!input.string_raw_payload_complete) {
+            throw std::runtime_error(
+                "dictionary transform LUT is unavailable and raw VARCHAR payload is unavailable");
+        }
+        if (state->kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH) {
+            AppendLengthColumn(batch, input, output_slot);
+        } else if (state->kind ==
+                   TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN) {
+            AppendDomainColumn(batch, input, output_slot);
+        } else if (state->kind == TQEX_STRING_TRANSFORM_UTF8_SUBSTRING) {
+            AppendSubstringColumn(*state, batch, input, output_slot);
+        } else {
+            throw std::invalid_argument("unsupported string transform kind");
+        }
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown resident dictionary string transform error");
         return 1;
     }
 }

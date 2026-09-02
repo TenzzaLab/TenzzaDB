@@ -51,6 +51,7 @@ constexpr int32_t OP_EXTRACT_MINUTE = TQEX_EXPRESSION_OPCODE_EXTRACT_MINUTE;
 constexpr int32_t OP_DECIMAL_ADD = TQEX_EXPRESSION_OPCODE_DECIMAL_ADD;
 constexpr int32_t OP_DECIMAL_SUBTRACT = TQEX_EXPRESSION_OPCODE_DECIMAL_SUBTRACT;
 constexpr int32_t OP_DECIMAL_MULTIPLY = TQEX_EXPRESSION_OPCODE_DECIMAL_MULTIPLY;
+constexpr int32_t OP_REFERENCE = TQEX_EXPRESSION_OPCODE_REFERENCE;
 
 constexpr int64_t MICROSECONDS_PER_SECOND = 1'000'000LL;
 constexpr int64_t MICROSECONDS_PER_MINUTE = 60LL * MICROSECONDS_PER_SECOND;
@@ -189,6 +190,8 @@ const char *OpcodeName(int32_t opcode) {
         return "DECIMAL_SUBTRACT";
     case OP_DECIMAL_MULTIPLY:
         return "DECIMAL_MULTIPLY";
+    case OP_REFERENCE:
+        return "REFERENCE";
     case OP_CASE_WHEN:
         return "CASE_WHEN";
     default:
@@ -636,7 +639,10 @@ void WriteValueToBuffer(const ExpressionValue &value, tqex_expression_output_vie
 ExpressionValue EvaluateInstruction(const tqex_expression_instruction &instruction,
                                     vector<ExpressionValue> &stack,
                                     const unordered_map<int32_t, ExpressionValue> &inputs,
-                                    int64_t row_count, const at::Device &device) {
+                                    int64_t row_count, const at::Device &device,
+                                    int64_t instruction_index,
+                                    vector<ExpressionValue> &memo,
+                                    vector<uint8_t> &memo_valid) {
     auto pop = [&stack](const char *message) {
         if (stack.empty()) {
             throw std::invalid_argument(message);
@@ -656,6 +662,21 @@ ExpressionValue EvaluateInstruction(const tqex_expression_instruction &instructi
     }
     case OP_CONSTANT:
         return MakeConstantValue(instruction, row_count, device);
+    case OP_REFERENCE: {
+        if (instruction.input_index < 0 ||
+            static_cast<size_t>(instruction.input_index) >= memo.size() ||
+            !memo_valid[static_cast<size_t>(instruction.input_index)]) {
+            throw std::invalid_argument("expression reference target has not been evaluated");
+        }
+        if (instruction.input_index >= instruction_index) {
+            throw std::invalid_argument("expression reference target must precede the reference");
+        }
+        const auto &target = memo[static_cast<size_t>(instruction.input_index)];
+        if (target.scalar_type != instruction.result_type) {
+            throw std::invalid_argument("expression reference target type does not match the reference");
+        }
+        return target;
+    }
     case OP_ADD: {
         auto right = pop("ADD requires two inputs");
         auto left = pop("ADD requires two inputs");
@@ -781,13 +802,19 @@ ExpressionValue EvaluateInstruction(const tqex_expression_instruction &instructi
 
 ExpressionValue EvaluateSlice(const tqex_expression_program &program, const int64_t offset, const int64_t count,
                               const unordered_map<int32_t, ExpressionValue> &inputs, int64_t row_count,
-                              const at::Device &device) {
+                              const at::Device &device,
+                              vector<ExpressionValue> &memo,
+                              vector<uint8_t> &memo_valid) {
     vector<ExpressionValue> stack;
     stack.reserve(static_cast<size_t>(count));
     for (int64_t index = 0; index < count; index++) {
         const auto &instruction = program.instructions[static_cast<size_t>(offset + index)];
-        auto value = EvaluateInstruction(instruction, stack, inputs, row_count, device);
+        const auto absolute_index = offset + index;
+        auto value = EvaluateInstruction(instruction, stack, inputs, row_count, device,
+                                         absolute_index, memo, memo_valid);
         stack.push_back(std::move(value));
+        memo[static_cast<size_t>(absolute_index)] = stack.back();
+        memo_valid[static_cast<size_t>(absolute_index)] = 1;
     }
     if (stack.size() != 1) {
         throw std::invalid_argument("malformed expression program leaves an invalid stack depth");
@@ -991,7 +1018,9 @@ extern "C" int32_t tqex_expression_program_create(
             }
         }
 
-        for (const auto &instruction : created->instructions) {
+        for (size_t instruction_index = 0;
+             instruction_index < created->instructions.size(); ++instruction_index) {
+            const auto &instruction = created->instructions[instruction_index];
             if (!IsSupportedScalarType(instruction.result_type)) {
                 throw std::invalid_argument(string("unsupported result type in instruction ") +
                                             OpcodeName(instruction.opcode));
@@ -1006,13 +1035,34 @@ extern "C" int32_t tqex_expression_program_create(
                 }
                 (void)DecodeDecimalResultMetadata(instruction.int64_value);
             }
+            if (instruction.opcode == OP_REFERENCE) {
+                if (instruction.input_index < 0 ||
+                    static_cast<size_t>(instruction.input_index) >=
+                        created->instructions.size()) {
+                    throw std::invalid_argument(
+                        "expression reference target is out of range");
+                }
+                if (static_cast<size_t>(instruction.input_index) >=
+                    instruction_index) {
+                    throw std::invalid_argument(
+                        "expression reference target must precede the reference");
+                }
+                if (created->instructions[static_cast<size_t>(instruction.input_index)]
+                        .result_type != instruction.result_type) {
+                    throw std::invalid_argument(
+                        "expression reference target type does not match the reference");
+                }
+            }
         }
 
-        for (const auto &output : created->outputs) {
+        for (size_t output_index = 0; output_index < created->outputs.size();
+             ++output_index) {
+            const auto &output = created->outputs[output_index];
             vector<int32_t> stack;
             stack.reserve(static_cast<size_t>(output.instruction_count));
             for (int64_t index = 0; index < output.instruction_count; index++) {
-                const auto &instruction = created->instructions[static_cast<size_t>(output.instruction_offset + index)];
+                const auto absolute_index = output.instruction_offset + index;
+                const auto &instruction = created->instructions[static_cast<size_t>(absolute_index)];
                 switch (instruction.opcode) {
                 case OP_COLUMN:
                     if (instruction.input_index < 0) {
@@ -1038,6 +1088,31 @@ extern "C" int32_t tqex_expression_program_create(
                     if (instruction.result_type == TQEX_EXPRESSION_SCALAR_BOOL) {
                         if (instruction.int64_value != 0 && instruction.int64_value != 1) {
                             throw std::invalid_argument("boolean constants must use int64_value 0 or 1");
+                        }
+                    }
+                    stack.push_back(instruction.result_type);
+                    break;
+                case OP_REFERENCE:
+                    if (instruction.input_index < output.instruction_offset ||
+                        instruction.input_index >= absolute_index) {
+                        bool target_is_in_prior_output = false;
+                        for (size_t prior_output_index = 0;
+                             prior_output_index < output_index;
+                             ++prior_output_index) {
+                            const auto &prior_output =
+                                created->outputs[prior_output_index];
+                            if (instruction.input_index >=
+                                    prior_output.instruction_offset &&
+                                instruction.input_index <
+                                    prior_output.instruction_offset +
+                                        prior_output.instruction_count) {
+                                target_is_in_prior_output = true;
+                                break;
+                            }
+                        }
+                        if (!target_is_in_prior_output) {
+                            throw std::invalid_argument(
+                                "expression reference target is not available before this output");
                         }
                     }
                     stack.push_back(instruction.result_type);
@@ -1265,11 +1340,13 @@ extern "C" int32_t tqex_expression_program_evaluate(
 
         const auto device = ResolveDevice(device_index);
         auto input_values = BuildInputValues(*program, inputs, input_count, row_count, device);
+        vector<ExpressionValue> memo(program->instructions.size());
+        vector<uint8_t> memo_valid(program->instructions.size(), 0);
 
         for (int64_t output_index = 0; output_index < output_count; output_index++) {
             const auto &program_output = program->outputs[static_cast<size_t>(output_index)];
             auto result = EvaluateSlice(*program, program_output.instruction_offset, program_output.instruction_count,
-                                        input_values, row_count, device);
+                                        input_values, row_count, device, memo, memo_valid);
             if (result.scalar_type != program_output.result_type) {
                 throw std::invalid_argument("evaluated output type does not match its declared type");
             }
@@ -1303,11 +1380,14 @@ extern "C" int32_t tqex_expression_program_evaluate_batch(
             throw std::invalid_argument("resident expression output slot buffer is too small");
         }
         auto inputs = BuildResidentInputValues(*program, *batch, input_slots, input_count);
+        vector<ExpressionValue> memo(program->instructions.size());
+        vector<uint8_t> memo_valid(program->instructions.size(), 0);
         for (int64_t output_index = 0; output_index < output_count; output_index++) {
             const auto &program_output = program->outputs[static_cast<size_t>(output_index)];
             auto result = EvaluateSlice(*program, program_output.instruction_offset,
                                         program_output.instruction_count, inputs,
-                                        batch->row_count, batch->device);
+                                        batch->row_count, batch->device, memo,
+                                        memo_valid);
             if (result.scalar_type != program_output.result_type) {
                 throw std::invalid_argument("resident expression output type mismatch");
             }

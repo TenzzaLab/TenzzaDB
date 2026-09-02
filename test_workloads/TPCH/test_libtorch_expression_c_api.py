@@ -66,6 +66,7 @@ OP_EXTRACT_MINUTE = 20
 OP_DECIMAL_ADD = 21
 OP_DECIMAL_SUBTRACT = 22
 OP_DECIMAL_MULTIPLY = 23
+OP_REFERENCE = 24
 
 AGGREGATE_KIND_MIN = 4
 AGGREGATE_KIND_COUNT_VALUE = 2
@@ -1289,13 +1290,160 @@ class ExpressionCApiTests(unittest.TestCase):
             self.destroy_program(program)
 
     def test_version_and_cpu_backend(self):
-        self.assertEqual(self.library.tqex_expression_c_api_version(), 5)
+        self.assertEqual(self.library.tqex_expression_c_api_version(), 6)
         status, error = self.backend_available(-1)
         self.assertEqual(status, 1, error)
         self.assertEqual(error, "")
 
     def test_cpu_exact_decimal_q1_projection_chain(self):
         self.assert_decimal_q1_chain(-1)
+
+    def test_cpu_reference_reuses_exact_decimal_q1_intermediate(self):
+        discounted = [
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=0),
+            _make_instruction(OP_CONSTANT, SCALAR_INT64, int64_value=100),
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=1),
+            _make_instruction(
+                OP_DECIMAL_SUBTRACT,
+                SCALAR_INT64,
+                int64_value=_decimal_metadata(16, 2),
+            ),
+            _make_instruction(
+                OP_DECIMAL_MULTIPLY,
+                SCALAR_INT64,
+                int64_value=_decimal_metadata(18, 4),
+            ),
+        ]
+        charge = [
+            _make_instruction(OP_REFERENCE, SCALAR_INT64, input_index=4),
+            _make_instruction(OP_CONSTANT, SCALAR_INT64, int64_value=100),
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=2),
+            _make_instruction(
+                OP_DECIMAL_ADD,
+                SCALAR_INT64,
+                int64_value=_decimal_metadata(16, 2),
+            ),
+            _make_instruction(
+                OP_DECIMAL_MULTIPLY,
+                SCALAR_INT64,
+                int64_value=_decimal_metadata(18, 6),
+            ),
+        ]
+        instructions = discounted + charge
+        outputs = [
+            _make_output_spec(0, len(discounted), SCALAR_INT64),
+            _make_output_spec(len(discounted), len(charge), SCALAR_INT64),
+        ]
+        status, program, error = self.create_program(instructions, outputs)
+        self.assertEqual(status, 0, error)
+        self.addCleanup(self.destroy_program, program)
+
+        price, _, _ = self.make_input_view(
+            SCALAR_INT64, [10_000, 25_050, -10_000, 50_000]
+        )
+        discount, _, _ = self.make_input_view(
+            SCALAR_INT64, [5, 7, 10, 5], [1, 1, 1, 0]
+        )
+        tax, _, _ = self.make_input_view(SCALAR_INT64, [8, 2, 5, 1])
+        discounted_output = self.make_output_view(SCALAR_INT64, 4)
+        charge_output = self.make_output_view(SCALAR_INT64, 4)
+        status, error = self.evaluate_program(
+            program,
+            [price, discount, tax],
+            [discounted_output[0], charge_output[0]],
+            4,
+        )
+        self.assertEqual(status, 0, error)
+        self.assertEqual(
+            _read_values(discounted_output[1], SCALAR_INT64),
+            [950_000, 2_329_650, -900_000, 0],
+        )
+        self.assertEqual(
+            _read_values(charge_output[1], SCALAR_INT64),
+            [102_600_000, 237_624_300, -94_500_000, 0],
+        )
+        self.assertEqual(_read_validity(discounted_output[2]), [1, 1, 1, 0])
+        self.assertEqual(_read_validity(charge_output[2]), [1, 1, 1, 0])
+
+    def test_cpu_reference_resident_batch_reuses_prior_tensor(self):
+        instructions = [
+            _make_instruction(OP_COLUMN, SCALAR_INT64, input_index=0),
+            _make_instruction(OP_CONSTANT, SCALAR_INT64, int64_value=10),
+            _make_instruction(OP_ADD, SCALAR_INT64),
+            _make_instruction(OP_REFERENCE, SCALAR_INT64, input_index=2),
+            _make_instruction(OP_CONSTANT, SCALAR_INT64, int64_value=2),
+            _make_instruction(OP_MULTIPLY, SCALAR_INT64),
+        ]
+        outputs = [
+            _make_output_spec(0, 3, SCALAR_INT64),
+            _make_output_spec(3, 3, SCALAR_INT64),
+        ]
+        status, program, error = self.create_program(instructions, outputs)
+        self.assertEqual(status, 0, error)
+        self.addCleanup(self.destroy_program, program)
+        status, batch, error = self.create_batch(3)
+        self.assertEqual(status, 0, error)
+        self.addCleanup(self.destroy_batch, batch)
+        status, input_slot, error = self.add_batch_column(
+            batch, BATCH_SCALAR_INT64, [5, 8, 11], [1, 0, 1]
+        )
+        self.assertEqual(status, 0, error)
+        input_slots = (ctypes.c_int32 * 1)(input_slot)
+        output_slots = (ctypes.c_int32 * 2)(-1, -1)
+        error_buffer = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_expression_program_evaluate_batch(
+            program,
+            batch,
+            input_slots,
+            1,
+            output_slots,
+            2,
+            error_buffer,
+            len(error_buffer),
+        )
+        self.assertEqual(status, 0, _error_message(error_buffer))
+        specs = [
+            AggregateSpec(AGGREGATE_KIND_MIN, AGGREGATE_SCALAR_INT64, 0),
+            AggregateSpec(AGGREGATE_KIND_MIN, AGGREGATE_SCALAR_INT64, 1),
+        ]
+        status, aggregate, error = self.create_aggregate(specs)
+        self.assertEqual(status, 0, error)
+        self.addCleanup(self.destroy_aggregate, aggregate)
+        for index, slot in enumerate(output_slots):
+            status, error = self.update_aggregate_batch(
+                aggregate, index, batch, slot
+            )
+            self.assertEqual(status, 0, error)
+        status, results, error = self.finalize_aggregate(aggregate, 2)
+        self.assertEqual(status, 0, error)
+        self.assertEqual(results[0].int64_value, 15)
+        self.assertEqual(results[1].int64_value, 30)
+
+    def test_reference_program_rejects_forward_and_mismatched_targets(self):
+        self.assert_program_error(
+            [
+                _make_instruction(OP_REFERENCE, SCALAR_INT64, input_index=1),
+                _make_instruction(OP_CONSTANT, SCALAR_INT64, int64_value=1),
+            ],
+            [_make_output_spec(0, 1, SCALAR_INT64)],
+            "precede",
+        )
+        self.assert_program_error(
+            [
+                _make_instruction(OP_CONSTANT, SCALAR_INT32, int64_value=1),
+                _make_instruction(OP_REFERENCE, SCALAR_INT64, input_index=0),
+            ],
+            [_make_output_spec(1, 1, SCALAR_INT64)],
+            "type",
+        )
+        self.assert_program_error(
+            [
+                _make_instruction(OP_CONSTANT, SCALAR_INT64, int64_value=1),
+                _make_instruction(OP_REFERENCE, SCALAR_INT64, input_index=0),
+            ],
+            [_make_output_spec(1, 1, SCALAR_INT64)],
+            "not available",
+        )
 
     def test_cpu_decimal_boundaries_nulls_and_resident_selection(self):
         self.assert_decimal_boundaries_and_selection(-1)

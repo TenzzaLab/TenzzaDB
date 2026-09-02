@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_EXPRESSION_C_API_VERSION 5u
+#define TQEX_EXPRESSION_C_API_VERSION 6u
 #define TQEX_EXPRESSION_C_API_ERROR_CAPACITY 256u
 #define TQEX_EXPRESSION_DECIMAL_WIDTH_SHIFT 32u
 #define TQEX_EXPRESSION_DECIMAL_METADATA(width, scale)                                      \
@@ -62,6 +62,11 @@ typedef enum tqex_expression_opcode {
     TQEX_EXPRESSION_OPCODE_DECIMAL_ADD = 21,
     TQEX_EXPRESSION_OPCODE_DECIMAL_SUBTRACT = 22,
     TQEX_EXPRESSION_OPCODE_DECIMAL_MULTIPLY = 23,
+    // Push the already evaluated value of an earlier instruction. The
+    // input_index stores the absolute instruction index being reused. This
+    // is intentionally a reference, not a copy: the evaluator keeps the
+    // underlying value and validity tensors shared in its invocation memo.
+    TQEX_EXPRESSION_OPCODE_REFERENCE = 24,
 } tqex_expression_opcode;
 
 typedef struct tqex_expression_instruction {

@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <iostream>
@@ -86,9 +87,28 @@ struct tqex_group_key_state {
     at::Tensor dictionary_dense_codes;
 };
 
+struct tqex_group_key_unique_count_result {
+    tqex_group_key_unique_count_result(at::Tensor sorted_keys_p,
+                                       at::Tensor counts_p,
+                                       at::Tensor null_count_p)
+        : sorted_keys(std::move(sorted_keys_p)), counts(std::move(counts_p)),
+          null_count(std::move(null_count_p)) {
+    }
+
+    // _unique2(sort=true, return_counts=true) establishes the persistent
+    // ascending-key contract without materializing dense row ids.
+    at::Tensor sorted_keys;
+    at::Tensor counts;
+    // Keep the scalar resident too; accessors are the explicit synchronization
+    // boundary for NULL metadata.
+    at::Tensor null_count;
+};
+
 namespace {
 
 constexpr int32_t kMaxCpuThreads = 8;
+constexpr int64_t kUniqueCountDenseMinimumRows = 4096;
+constexpr int64_t kUniqueCountDenseMaximumSpan = 65536;
 constexpr int64_t kStringRadix = 257;
 constexpr int64_t kStringRadixBytes = 7;
 constexpr int64_t kFingerprintBase1 = 1315423911LL;
@@ -2095,6 +2115,141 @@ std::unique_ptr<tqex_group_key_state> CreateGroupKeyState(
     return created;
 }
 
+std::unique_ptr<tqex_group_key_unique_count_result> CreateUniqueCountResult(
+    const tqex_batch_state *batch, int32_t key_slot,
+    std::optional<int64_t> proven_zero_based_maximum = std::nullopt) {
+    if (!batch) {
+        throw std::invalid_argument("resident batch must not be null");
+    }
+    if (batch->row_count < 0 || !batch->selection.defined() ||
+        batch->selection.scalar_type() != at::kBool ||
+        batch->selection.device() != batch->device ||
+        batch->selection.numel() != batch->row_count) {
+        throw std::invalid_argument(
+            "resident unique-count selection has an invalid layout");
+    }
+    if (key_slot < 0 ||
+        static_cast<size_t>(key_slot) >= batch->columns.size()) {
+        throw std::out_of_range(
+            "resident unique-count key slot is out of range");
+    }
+    const auto &column = batch->columns[static_cast<size_t>(key_slot)];
+    if (column.scalar_type != TQEX_BATCH_SCALAR_INT32 &&
+        column.scalar_type != TQEX_BATCH_SCALAR_INT64) {
+        throw std::invalid_argument(
+            "resident unique-count supports INT32/INT64 keys only");
+    }
+    if (proven_zero_based_maximum.has_value() &&
+        (*proven_zero_based_maximum < 0 ||
+         *proven_zero_based_maximum >= kUniqueCountDenseMaximumSpan)) {
+        throw std::invalid_argument(
+            "proven zero-based unique-count maximum must be between 0 and 65535");
+    }
+
+    auto values = LoadResidentValues(
+        column, column.scalar_type, batch->device, batch->row_count);
+    auto validity =
+        LoadResidentValidity(column, batch->device, batch->row_count)
+            .to(at::kBool);
+    auto selected_valid = batch->selection.logical_and(validity);
+    auto selected_values = values.masked_select(selected_valid);
+    auto sorted_keys = at::empty(
+        {0}, at::TensorOptions().dtype(values.scalar_type()).device(batch->device));
+    auto counts = at::empty(
+        {0}, at::TensorOptions().dtype(at::kLong).device(batch->device));
+    bool use_dense_histogram = false;
+    int64_t dense_minimum = 0;
+    int64_t dense_span = 0;
+    if (selected_values.numel() >= kUniqueCountDenseMinimumRows) {
+        if (proven_zero_based_maximum.has_value()) {
+            dense_span = *proven_zero_based_maximum + 1;
+            use_dense_histogram = dense_span <= selected_values.numel();
+        } else {
+            auto bounds = selected_values.aminmax();
+            dense_minimum = std::get<0>(bounds).item<int64_t>();
+            const auto dense_maximum = std::get<1>(bounds).item<int64_t>();
+            if (dense_minimum >= 0 && dense_maximum >= dense_minimum &&
+                dense_maximum - dense_minimum <
+                    kUniqueCountDenseMaximumSpan) {
+                dense_span = dense_maximum - dense_minimum + 1;
+                use_dense_histogram = dense_span <= selected_values.numel();
+            }
+        }
+    }
+    if (use_dense_histogram) {
+        auto histogram = at::bincount(
+            selected_values.to(at::kLong) - dense_minimum,
+            std::nullopt, dense_span);
+        auto active_bins = SelectRows(histogram.gt(0));
+        sorted_keys =
+            (active_bins + dense_minimum).to(values.scalar_type()).contiguous();
+        counts = histogram.index_select(0, active_bins).to(at::kLong).contiguous();
+    } else {
+        auto unique = at::_unique2(selected_values, true, false, true);
+        sorted_keys = std::get<0>(unique).contiguous();
+        counts = std::get<2>(unique).to(at::kLong).contiguous();
+    }
+    auto null_count = batch->selection
+                          .logical_and(validity.logical_not())
+                          .to(at::kLong)
+                          .sum()
+                          .reshape({1});
+    return std::make_unique<tqex_group_key_unique_count_result>(
+        std::move(sorted_keys), std::move(counts), std::move(null_count));
+}
+
+struct OrderedUniqueCountResult {
+    at::Tensor keys;
+    at::Tensor validity;
+    at::Tensor counts;
+};
+
+OrderedUniqueCountResult OrderUniqueCountResident(
+    const tqex_group_key_unique_count_result *result,
+    const tqex_group_key_unique_count_order_spec &spec) {
+    if ((spec.descending != 0 && spec.descending != 1) ||
+        (spec.nulls_first != 0 && spec.nulls_first != 1)) {
+        throw std::invalid_argument(
+            "unique-count order flags must be boolean");
+    }
+    const auto device = result->counts.device();
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(device);
+    const auto bool_options =
+        at::TensorOptions().dtype(at::kBool).device(device);
+    const auto valid_group_count = result->sorted_keys.numel();
+
+    auto candidate_keys = at::cat(
+        {result->sorted_keys.to(at::kLong), at::zeros({1}, long_options)}, 0);
+    auto candidate_counts = at::cat({result->counts, result->null_count}, 0);
+    auto candidate_validity = at::cat(
+        {at::ones({valid_group_count}, bool_options),
+         at::zeros({1}, bool_options)},
+        0);
+    auto active = at::cat(
+        {at::ones({valid_group_count}, bool_options),
+         result->null_count.gt(0).to(at::kBool)},
+        0);
+    auto active_rows = SelectRows(active);
+    auto keys = candidate_keys.index_select(0, active_rows);
+    auto validity = candidate_validity.index_select(0, active_rows);
+    auto counts = candidate_counts.index_select(0, active_rows);
+
+    // _unique2 already left valid keys ascending. Stable-sort from the
+    // remaining secondary key to the primary key: NULL placement, then COUNT.
+    // Each validity partition preserves the ascending valid-key tie order.
+    auto order = at::argsort(
+        validity.to(at::kLong), true, -1, spec.nulls_first == 0);
+    keys = keys.index_select(0, order);
+    validity = validity.index_select(0, order);
+    counts = counts.index_select(0, order);
+
+    order = at::argsort(counts, true, -1, spec.descending != 0);
+    return {keys.index_select(0, order).contiguous(),
+            validity.index_select(0, order).contiguous(),
+            counts.index_select(0, order).contiguous()};
+}
+
 } // namespace
 
 extern "C" uint32_t tqex_group_key_c_api_version(void) {
@@ -2296,6 +2451,212 @@ extern "C" int32_t tqex_group_key_state_lookup_batch(
                   "unknown native group key lookup error");
         return 1;
     }
+}
+
+extern "C" int32_t tqex_group_key_unique_count_create_batch(
+    const tqex_batch_state *batch, int32_t key_slot,
+    tqex_group_key_unique_count_result **result, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (result) {
+        *result = nullptr;
+    }
+    try {
+        if (!result) {
+            throw std::invalid_argument(
+                "unique-count result output must not be null");
+        }
+        EnsureCpuThreadCap();
+        auto created = CreateUniqueCountResult(batch, key_slot);
+        *result = created.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native group key unique-count error");
+        return 1;
+    }
+}
+
+extern "C" int32_t
+tqex_group_key_unique_count_create_batch_proven_zero_based_domain(
+    const tqex_batch_state *batch, int32_t key_slot, int64_t maximum_value,
+    tqex_group_key_unique_count_result **result, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (result) {
+        *result = nullptr;
+    }
+    try {
+        if (!result) {
+            throw std::invalid_argument(
+                "unique-count result output must not be null");
+        }
+        EnsureCpuThreadCap();
+        auto created =
+            CreateUniqueCountResult(batch, key_slot, maximum_value);
+        *result = created.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(
+            error, error_capacity,
+            "unknown proven-domain native group key unique-count error");
+        return 1;
+    }
+}
+
+extern "C" int64_t tqex_group_key_unique_count_valid_group_count(
+    const tqex_group_key_unique_count_result *result) {
+    return result ? result->sorted_keys.numel() : 0;
+}
+
+extern "C" int32_t tqex_group_key_unique_count_has_null(
+    const tqex_group_key_unique_count_result *result) {
+    if (!result) {
+        return 0;
+    }
+    try {
+        return result->null_count.item<int64_t>() > 0 ? 1 : 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+extern "C" int64_t tqex_group_key_unique_count_null_count(
+    const tqex_group_key_unique_count_result *result) {
+    if (!result) {
+        return -1;
+    }
+    try {
+        return result->null_count.item<int64_t>();
+    } catch (...) {
+        return -1;
+    }
+}
+
+extern "C" int32_t tqex_group_key_unique_count_export(
+    const tqex_group_key_unique_count_result *result, int64_t start_index,
+    int64_t *keys_out, int64_t *counts_out, int64_t output_capacity,
+    int64_t *rows_written, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (rows_written) {
+        *rows_written = 0;
+    }
+    try {
+        if (!result || !rows_written) {
+            throw std::invalid_argument(
+                "unique-count result and rows_written must not be null");
+        }
+        if (start_index < 0 || output_capacity < 0) {
+            throw std::invalid_argument(
+                "unique-count export index and capacity must be non-negative");
+        }
+        const auto group_count = result->sorted_keys.numel();
+        if (start_index > group_count) {
+            throw std::out_of_range(
+                "unique-count start_index is past the valid-key range");
+        }
+        const auto write_count = std::min<int64_t>(
+            group_count - start_index, output_capacity);
+        if (write_count == 0) {
+            return 0;
+        }
+        if (!keys_out || !counts_out) {
+            throw std::invalid_argument(
+                "unique-count output buffers must not be null when rows are exported");
+        }
+        auto host_keys = result->sorted_keys
+                             .narrow(0, start_index, write_count)
+                             .to(at::kLong)
+                             .to(at::kCPU)
+                             .contiguous();
+        auto host_counts = result->counts
+                               .narrow(0, start_index, write_count)
+                               .to(at::kCPU)
+                               .contiguous();
+        std::memcpy(keys_out, host_keys.data_ptr<int64_t>(),
+                    static_cast<size_t>(write_count) * sizeof(int64_t));
+        std::memcpy(counts_out, host_counts.data_ptr<int64_t>(),
+                    static_cast<size_t>(write_count) * sizeof(int64_t));
+        *rows_written = write_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native group key unique-count export error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_group_key_unique_count_export_ordered(
+    const tqex_group_key_unique_count_result *result,
+    const tqex_group_key_unique_count_order_spec *spec, int64_t *keys_out,
+    uint8_t *key_validity_out, int64_t *counts_out, int64_t output_capacity,
+    int64_t *rows_written, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (rows_written) {
+        *rows_written = 0;
+    }
+    try {
+        if (!result || !spec || !rows_written) {
+            throw std::invalid_argument(
+                "ordered unique-count result, spec, and rows_written must not be null");
+        }
+        if (output_capacity < 0) {
+            throw std::invalid_argument(
+                "ordered unique-count capacity must be non-negative");
+        }
+        const auto required_rows = result->sorted_keys.numel() +
+                                   (result->null_count.item<int64_t>() > 0 ? 1 : 0);
+        if (required_rows > output_capacity) {
+            throw std::invalid_argument(
+                "ordered unique-count output capacity is below the complete group count");
+        }
+        auto ordered = OrderUniqueCountResident(result, *spec);
+        const auto row_count = ordered.keys.numel();
+        if (row_count != required_rows) {
+            throw std::runtime_error(
+                "ordered unique-count resident result has an inconsistent group count");
+        }
+        if (row_count == 0) {
+            return 0;
+        }
+        if (!keys_out || !key_validity_out || !counts_out) {
+            throw std::invalid_argument(
+                "ordered unique-count output buffers must not be null");
+        }
+        auto host_keys = ordered.keys.to(at::kCPU).contiguous();
+        auto host_validity =
+            ordered.validity.to(at::kByte).to(at::kCPU).contiguous();
+        auto host_counts = ordered.counts.to(at::kCPU).contiguous();
+        std::memcpy(keys_out, host_keys.data_ptr<int64_t>(),
+                    static_cast<size_t>(row_count) * sizeof(int64_t));
+        std::memcpy(key_validity_out, host_validity.data_ptr<uint8_t>(),
+                    static_cast<size_t>(row_count) * sizeof(uint8_t));
+        std::memcpy(counts_out, host_counts.data_ptr<int64_t>(),
+                    static_cast<size_t>(row_count) * sizeof(int64_t));
+        *rows_written = row_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown ordered native group key unique-count export error");
+        return 1;
+    }
+}
+
+extern "C" void tqex_group_key_unique_count_destroy(
+    tqex_group_key_unique_count_result *result) {
+    delete result;
 }
 
 extern "C" int64_t tqex_group_key_active_group_count(const tqex_group_key_state *state) {

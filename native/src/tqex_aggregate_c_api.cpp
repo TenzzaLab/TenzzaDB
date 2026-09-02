@@ -14,6 +14,7 @@
 #include <string>
 #include <utility>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct tqex_wide_integer {
@@ -671,6 +672,147 @@ void ApplyStatistics(tqex_aggregate_state &state, const std::vector<size_t> &mat
     }
 }
 
+struct AdditiveResidentInput {
+    int32_t input_index = -1;
+    int32_t scalar_type = TQEX_AGGREGATE_SCALAR_INT64;
+    const TqexBatchColumn *data_column = nullptr;
+    std::vector<size_t> matching_specs;
+    StatisticsRequirements requirements;
+};
+
+bool IsManyUpdateKind(int32_t kind) {
+    return kind == TQEX_AGGREGATE_KIND_COUNT_STAR ||
+           kind == TQEX_AGGREGATE_KIND_COUNT_VALUE ||
+           kind == TQEX_AGGREGATE_KIND_SUM ||
+           kind == TQEX_AGGREGATE_KIND_AVG;
+}
+
+void ValidateResidentMask(const at::Tensor &mask, int64_t row_count,
+                          const at::Device &device, const char *name) {
+    if (!mask.defined() || mask.scalar_type() != at::kBool ||
+        mask.device() != device || mask.numel() != row_count) {
+        throw std::invalid_argument(std::string("resident batch ") + name +
+                                    " layout is invalid");
+    }
+}
+
+struct ResidentManyStatistics {
+    int64_t selected_count = 0;
+    std::vector<BatchStatistics> inputs;
+};
+
+at::Tensor StackLanes(const std::vector<at::Tensor> &lanes) {
+    if (lanes.empty()) {
+        throw std::invalid_argument("tensor lane list must not be empty");
+    }
+    return lanes.size() == 1 ? lanes.front().unsqueeze(0)
+                             : at::stack(lanes, 0);
+}
+
+ResidentManyStatistics BuildResidentManyStatistics(
+    const tqex_aggregate_state &state, const tqex_batch_state &batch,
+    bool has_count_star, const std::vector<AdditiveResidentInput> &inputs) {
+    ResidentManyStatistics result;
+    result.inputs.resize(inputs.size());
+
+    std::vector<at::Tensor> count_masks;
+    count_masks.reserve(inputs.size() + (has_count_star && !batch.selection_pristine ? 1 : 0));
+    const bool count_star_uses_mask = has_count_star && !batch.selection_pristine;
+    if (count_star_uses_mask) {
+        count_masks.push_back(batch.selection);
+    } else if (has_count_star) {
+        result.selected_count = batch.row_count;
+    }
+    for (const auto &input : inputs) {
+        count_masks.push_back(input.data_column->validity);
+    }
+
+    at::Tensor data_masks;
+    if (!count_masks.empty()) {
+        auto masks = StackLanes(count_masks);
+        if (!batch.selection_pristine) {
+            masks = masks.logical_and(batch.selection.unsqueeze(0));
+        }
+        auto counts = masks.to(at::kLong).sum(1).to(at::kCPU).contiguous();
+        const auto *count_values = counts.data_ptr<int64_t>();
+        int64_t count_lane = 0;
+        if (count_star_uses_mask) {
+            result.selected_count = count_values[count_lane++];
+        }
+        for (size_t lane = 0; lane < inputs.size(); ++lane) {
+            auto &statistics = result.inputs[lane];
+            statistics.valid_count = count_values[count_lane++];
+            statistics.has_valid_values = statistics.valid_count > 0;
+        }
+        data_masks = inputs.empty()
+                         ? at::Tensor()
+                         : masks.narrow(0, count_star_uses_mask ? 1 : 0,
+                                        static_cast<int64_t>(inputs.size()));
+    }
+
+    std::vector<size_t> wide_lanes;
+    std::vector<at::Tensor> wide_values;
+    std::vector<at::Tensor> wide_masks;
+    std::vector<size_t> double_lanes;
+    std::vector<at::Tensor> double_values;
+    std::vector<at::Tensor> double_masks;
+    for (size_t lane = 0; lane < inputs.size(); ++lane) {
+        const auto &input = inputs[lane];
+        if (input.requirements.wide_sum) {
+            wide_lanes.push_back(lane);
+            wide_values.push_back(input.data_column->values.to(at::kLong));
+            wide_masks.push_back(data_masks.select(0, static_cast<int64_t>(lane)));
+        }
+        if (input.requirements.double_sum) {
+            double_lanes.push_back(lane);
+            double_values.push_back(input.data_column->values.to(at::kDouble));
+            double_masks.push_back(data_masks.select(0, static_cast<int64_t>(lane)));
+        }
+    }
+
+    if (!wide_lanes.empty() && batch.row_count > 0) {
+        auto values = StackLanes(wide_values);
+        auto masks = StackLanes(wide_masks);
+        for (int64_t offset = 0; offset < batch.row_count;
+             offset += WIDE_SUM_BATCH_ROWS) {
+            const auto end = std::min(offset + WIDE_SUM_BATCH_ROWS,
+                                      batch.row_count);
+            auto chunk_values = values.slice(1, offset, end);
+            auto chunk_masks = masks.slice(1, offset, end);
+            auto selected = at::where(chunk_masks, chunk_values,
+                                      at::zeros_like(chunk_values));
+            auto high = at::bitwise_right_shift(
+                            selected, at::Scalar(int64_t(32)))
+                            .sum(1);
+            auto low = at::bitwise_and(
+                           selected,
+                           at::Scalar(int64_t(0xFFFFFFFFULL)))
+                           .sum(1);
+            auto limbs = at::stack({high, low}, 1).to(at::kCPU).contiguous();
+            const auto *limb_values = limbs.data_ptr<int64_t>();
+            for (size_t row = 0; row < wide_lanes.size(); ++row) {
+                AddWide(result.inputs[wide_lanes[row]].wide_int_sum,
+                        WideFromHighLowSums(limb_values[row * 2],
+                                            limb_values[row * 2 + 1]));
+            }
+        }
+    }
+
+    if (!double_lanes.empty() && batch.row_count > 0) {
+        auto values = StackLanes(double_values);
+        auto masks = StackLanes(double_masks);
+        auto sums = at::where(masks, values, at::zeros_like(values))
+                        .sum(1)
+                        .to(at::kCPU)
+                        .contiguous();
+        const auto *sum_values = sums.data_ptr<double>();
+        for (size_t row = 0; row < double_lanes.size(); ++row) {
+            result.inputs[double_lanes[row]].double_sum = sum_values[row];
+        }
+    }
+    return result;
+}
+
 constexpr int64_t RESIDENT_AGGREGATE_MORSEL_ROWS = 1LL << 20;
 
 void FlushResidentInput(tqex_aggregate_state &state, int32_t input_index) {
@@ -891,6 +1033,129 @@ extern "C" int32_t tqex_aggregate_state_update_batch(
         return 1;
     } catch (...) {
         CopyError(error, error_capacity, "unknown resident aggregate update error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_aggregate_state_update_many_batch(
+    tqex_aggregate_state *state, const tqex_batch_state *batch,
+    const tqex_aggregate_batch_input *inputs, int64_t input_count,
+    char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    try {
+        if (!state || !batch) {
+            throw std::invalid_argument(
+                "aggregate state and resident batch must not be null");
+        }
+        if (batch->device != state->device) {
+            throw std::invalid_argument(
+                "resident batch device differs from aggregate state device");
+        }
+        if (batch->row_count < 0) {
+            throw std::invalid_argument(
+                "resident batch row count must be non-negative");
+        }
+        if (input_count <= 0) {
+            throw std::invalid_argument(
+                "multi-input aggregate update requires at least one input");
+        }
+        if (!inputs) {
+            throw std::invalid_argument(
+                "multi-input aggregate descriptors must not be null");
+        }
+        ValidateResidentMask(batch->selection, batch->row_count,
+                             state->device, "selection");
+
+        bool has_count_star = false;
+        std::vector<size_t> count_star_specs;
+        std::vector<AdditiveResidentInput> data_inputs;
+        data_inputs.reserve(static_cast<size_t>(input_count));
+        std::unordered_set<int32_t> seen_input_indices;
+        for (int64_t input_position = 0; input_position < input_count;
+             ++input_position) {
+            const auto &descriptor = inputs[input_position];
+            if (!seen_input_indices.insert(descriptor.input_index).second) {
+                throw std::invalid_argument(
+                    "multi-input aggregate update contains a duplicate input_index");
+            }
+            auto matching = MatchingSpecs(*state, descriptor.input_index);
+            if (matching.empty()) {
+                throw std::invalid_argument(
+                    "no aggregate spec matches a requested multi-input slot");
+            }
+            for (const auto spec_index : matching) {
+                if (!IsManyUpdateKind(state->specs[spec_index].spec.kind)) {
+                    throw std::invalid_argument(
+                        "multi-input aggregate update supports only COUNT/SUM/AVG aggregate kinds");
+                }
+            }
+
+            if (descriptor.input_index < 0) {
+                if (descriptor.data_slot != -1) {
+                    throw std::invalid_argument(
+                        "COUNT_STAR multi-input update expects data_slot=-1");
+                }
+                has_count_star = true;
+                count_star_specs = std::move(matching);
+                continue;
+            }
+            if (descriptor.data_slot < 0 ||
+                static_cast<size_t>(descriptor.data_slot) >=
+                    batch->columns.size()) {
+                throw std::out_of_range(
+                    "resident batch data slot is out of range");
+            }
+
+            const auto scalar_type =
+                state->specs[matching.front()].spec.scalar_type;
+            for (const auto spec_index : matching) {
+                if (state->specs[spec_index].spec.scalar_type != scalar_type) {
+                    throw std::invalid_argument(
+                        "aggregate specs sharing one input use different scalar types");
+                }
+            }
+            const auto &column =
+                batch->columns[static_cast<size_t>(descriptor.data_slot)];
+            if (column.scalar_type != ToBatchScalarType(scalar_type) ||
+                !column.values.defined() ||
+                column.values.scalar_type() != ToAtenScalarType(scalar_type) ||
+                column.values.device() != state->device ||
+                column.values.numel() != batch->row_count) {
+                throw std::invalid_argument(
+                    "resident batch data slot scalar type or physical layout differs from aggregate spec");
+            }
+            ValidateResidentMask(column.validity, batch->row_count,
+                                 state->device, "column validity");
+
+            AdditiveResidentInput input;
+            input.input_index = descriptor.input_index;
+            input.scalar_type = scalar_type;
+            input.data_column = &column;
+            input.matching_specs = std::move(matching);
+            input.requirements =
+                RequiredStatistics(*state, input.matching_specs);
+            data_inputs.push_back(std::move(input));
+        }
+
+        auto statistics = BuildResidentManyStatistics(
+            *state, *batch, has_count_star, data_inputs);
+        if (has_count_star) {
+            for (const auto spec_index : count_star_specs) {
+                ApplyCountStar(state->specs[spec_index],
+                               statistics.selected_count);
+            }
+        }
+        for (size_t lane = 0; lane < data_inputs.size(); ++lane) {
+            ApplyStatistics(*state, data_inputs[lane].matching_specs,
+                            statistics.inputs[lane]);
+        }
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown multi-input resident aggregate update error");
         return 1;
     }
 }

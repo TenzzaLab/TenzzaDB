@@ -38,6 +38,11 @@ struct TqexStringDictionaryPredicateLutEntry {
     at::Tensor values;
 };
 
+struct TqexStringDictionaryTransformLutEntry {
+    std::string key;
+    at::Tensor values;
+};
+
 struct tqex_string_dictionary_state {
     tqex_string_dictionary_state(
         at::Device device_p, int32_t device_index_p,
@@ -95,6 +100,12 @@ struct tqex_string_dictionary_state {
     std::atomic<int64_t> predicate_lut_build_count {0};
     std::atomic<int64_t> predicate_lut_hit_count {0};
     std::atomic<int64_t> predicate_lut_rejection_count {0};
+
+    // FINALIZED-only category transforms. Unlike predicate LUTs these tensors
+    // may use fixed-width result types such as INT64. The same admission and
+    // single-flight rules ensure category work is never repeated per morsel.
+    std::vector<TqexStringDictionaryTransformLutEntry> transform_luts;
+    std::atomic<int64_t> transform_lut_payload_bytes {0};
 };
 
 struct tqex_string_dictionary_selected_export {
@@ -188,6 +199,9 @@ int64_t StatePayloadBytes(const tqex_string_dictionary_state *state) {
     payload = SaturatingAdd(
         payload,
         state->predicate_lut_payload_bytes.load(std::memory_order_relaxed));
+    payload = SaturatingAdd(
+        payload,
+        state->transform_lut_payload_bytes.load(std::memory_order_relaxed));
     return payload;
 }
 
@@ -568,6 +582,78 @@ TqexStringDictionaryAcquirePredicateLut(
         // raw TCR may therefore continue through the exact raw evaluator.
         state->predicate_lut_rejection_count.fetch_add(
             1, std::memory_order_relaxed);
+        return {};
+    }
+}
+
+TqexStringDictionaryTransformLutResult
+TqexStringDictionaryAcquireTransformLut(
+    tqex_string_dictionary_state *state,
+    const TqexDictionaryDomain &expected_domain,
+    const at::Device &expected_device, const std::string &cache_key,
+    at::ScalarType expected_scalar_type, int64_t value_width_bytes,
+    int64_t max_cache_payload_bytes,
+    const TqexStringDictionaryTransformLutBuilder &builder) {
+    TqexStringDictionaryTransformLutResult result;
+    if (!state || state->phase != TQEX_STRING_DICTIONARY_FINALIZED ||
+        state->device != expected_device || value_width_bytes <= 0 ||
+        max_cache_payload_bytes < 0 ||
+        !SameDictionaryDomain(expected_domain, DomainFor(state))) {
+        return result;
+    }
+
+    // Predicate and transform LUTs share one admission gate so their combined
+    // payload cannot race past the dictionary's live-memory bound.
+    std::lock_guard<std::mutex> guard(state->predicate_lut_mutex);
+    for (const auto &entry : state->transform_luts) {
+        if (entry.key == cache_key) {
+            result.values = entry.values;
+            result.cache_hit = true;
+            return result;
+        }
+    }
+
+    const auto category_count = state->category_offsets.numel() - 1;
+    const auto values_payload =
+        SaturatingMultiply(category_count, value_width_bytes);
+    const auto candidate_payload = SaturatingAdd(
+        static_cast<int64_t>(cache_key.size()), values_payload);
+    const auto current_cache_payload =
+        state->transform_lut_payload_bytes.load(std::memory_order_relaxed);
+    const auto projected_cache_payload = SaturatingAdd(
+        current_cache_payload, candidate_payload);
+    const auto projected_state_payload = SaturatingAdd(
+        StatePayloadBytes(state), candidate_payload);
+    if (cache_key.size() > kTqexStringPredicateLutMaxKeyBytes ||
+        state->transform_luts.size() >=
+            TQEX_STRING_DICTIONARY_TRANSFORM_LUT_MAX_ENTRIES ||
+        projected_cache_payload > max_cache_payload_bytes ||
+        projected_state_payload > state->max_live_payload_bytes) {
+        return result;
+    }
+
+    try {
+        RecordAdmittedPeak(state, projected_state_payload);
+        auto candidate = builder(
+            state->category_offsets, state->category_bytes);
+        if (!candidate.defined() ||
+            candidate.scalar_type() != expected_scalar_type ||
+            candidate.device() != state->device || candidate.dim() != 1 ||
+            candidate.numel() != category_count ||
+            !candidate.is_contiguous() ||
+            TensorPayloadBytes(candidate) != values_payload) {
+            throw std::runtime_error(
+                "string dictionary transform LUT builder returned an invalid tensor");
+        }
+        TqexStringDictionaryTransformLutEntry entry {
+            cache_key, std::move(candidate)};
+        result.values = entry.values;
+        state->transform_luts.push_back(std::move(entry));
+        state->transform_lut_payload_bytes.store(
+            projected_cache_payload, std::memory_order_relaxed);
+        state->current_live_payload_bytes = StatePayloadBytes(state);
+        return result;
+    } catch (...) {
         return {};
     }
 }

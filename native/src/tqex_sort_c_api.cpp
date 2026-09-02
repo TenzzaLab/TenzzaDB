@@ -784,6 +784,174 @@ at::Tensor SortResidentWindow(const tqex_batch_state *batch,
     return order.narrow(0, offset, output_count);
 }
 
+bool IsFloatingSortScalarType(int32_t scalar_type) {
+    return scalar_type == TQEX_SORT_SCALAR_FLOAT32 ||
+           scalar_type == TQEX_SORT_SCALAR_FLOAT64;
+}
+
+at::Tensor StableBoundedFiniteNumericRows(const at::Tensor &rows,
+                                          const at::Tensor &values,
+                                          bool descending, int64_t take) {
+    if (take <= 0 || rows.numel() == 0) {
+        return rows.narrow(0, 0, 0);
+    }
+    if (rows.numel() != values.numel()) {
+        throw std::invalid_argument(
+            "bounded numeric Top-N rows and values have different lengths");
+    }
+
+    if (take >= rows.numel()) {
+        auto order = at::argsort(values, true, -1, descending);
+        return rows.index_select(0, order);
+    }
+
+    // topk finds the value boundary in O(N log K). The boundary equality
+    // pass selects the earliest input rows at that boundary, which preserves
+    // the stable sort contract even when many values tie at the cutoff.
+    auto top = at::topk(values, take, 0, descending, true);
+    auto cutoff = std::get<0>(top).narrow(0, take - 1, 1);
+    auto better = descending ? values.gt(cutoff) : values.lt(cutoff);
+    auto equal = values.eq(cutoff);
+    auto better_rows = rows.masked_select(better);
+    auto equal_rows = rows.masked_select(equal);
+    const auto better_count = better_rows.numel();
+    if (better_count >= take) {
+        throw std::runtime_error(
+            "bounded numeric Top-N cutoff selected too many better rows");
+    }
+    const auto equal_take = take - better_count;
+    if (equal_take > equal_rows.numel()) {
+        throw std::runtime_error(
+            "bounded numeric Top-N cutoff has too few equal rows");
+    }
+
+    auto selected_equal = equal_rows.narrow(0, 0, equal_take);
+    auto candidates = better_count == 0
+                          ? selected_equal
+                          : at::cat({better_rows, selected_equal}, 0);
+    auto candidate_values = values.masked_select(better);
+    if (better_count > 0) {
+        auto equal_values = values.masked_select(equal).narrow(0, 0, equal_take);
+        candidate_values = at::cat({candidate_values, equal_values}, 0);
+    } else {
+        candidate_values = values.masked_select(equal).narrow(0, 0, equal_take);
+    }
+    auto order = at::argsort(candidate_values, true, -1, descending);
+    return candidates.index_select(0, order);
+}
+
+at::Tensor StableBoundedNumericRows(const at::Tensor &rows,
+                                    const at::Tensor &values,
+                                    int32_t scalar_type, bool descending,
+                                    int64_t take) {
+    if (!IsFloatingSortScalarType(scalar_type)) {
+        return StableBoundedFiniteNumericRows(rows, values, descending, take);
+    }
+
+    // PyTorch orders NaNs after ordinary values in ascending order and before
+    // ordinary values in descending order. Keep that behavior explicit while
+    // applying the bounded cutoff only to non-NaN values, because NaN != NaN
+    // cannot be used as a cutoff equality predicate.
+    auto nan = at::isnan(values);
+    auto nan_rows = rows.masked_select(nan);
+    auto finite = nan.logical_not();
+    auto finite_rows = rows.masked_select(finite);
+    auto finite_values = values.masked_select(finite);
+    if (descending) {
+        const auto take_nan = std::min<int64_t>(take, nan_rows.numel());
+        const auto remaining = take - take_nan;
+        auto finite_result = StableBoundedFiniteNumericRows(
+            finite_rows, finite_values, true, remaining);
+        if (take_nan == 0) {
+            return finite_result;
+        }
+        if (remaining == 0) {
+            return nan_rows.narrow(0, 0, take_nan);
+        }
+        return at::cat(
+            {nan_rows.narrow(0, 0, take_nan), finite_result}, 0);
+    }
+
+    const auto take_finite = std::min<int64_t>(take, finite_rows.numel());
+    const auto remaining = take - take_finite;
+    auto finite_result = StableBoundedFiniteNumericRows(
+        finite_rows, finite_values, false, take_finite);
+    if (remaining == 0) {
+        return finite_result;
+    }
+    if (take_finite == 0) {
+        return nan_rows.narrow(0, 0, remaining);
+    }
+    return at::cat(
+        {finite_result, nan_rows.narrow(0, 0, remaining)}, 0);
+}
+
+at::Tensor LoadValidatedSelectionRows(const tqex_batch_state *batch) {
+    if (!batch || !batch->selection.defined() ||
+        batch->selection.scalar_type() != at::kBool ||
+        batch->selection.device() != batch->device ||
+        batch->selection.dim() != 1 ||
+        batch->selection.numel() != batch->row_count) {
+        throw std::invalid_argument("resident batch selection layout is invalid");
+    }
+    return batch->selection.nonzero().reshape({-1}).to(at::kLong);
+}
+
+at::Tensor SelectBoundedNumericWindow(const tqex_batch_state *batch,
+                                     const tqex_sort_batch_key_spec &key,
+                                     int64_t window_rows) {
+    auto rows = LoadValidatedSelectionRows(batch);
+    const auto loaded = LoadResidentSortKey(batch, key);
+    if (!IsFloatingSortScalarType(loaded.scalar_type) &&
+        loaded.scalar_type != TQEX_SORT_SCALAR_INT32 &&
+        loaded.scalar_type != TQEX_SORT_SCALAR_INT64) {
+        throw std::invalid_argument(
+            "bounded numeric Top-N supports only fixed-width numeric keys");
+    }
+    if (window_rows <= 0 || rows.numel() == 0) {
+        return rows.narrow(0, 0, 0);
+    }
+
+    auto selected_validity = loaded.validity.index_select(0, rows);
+    auto valid_rows = rows.masked_select(selected_validity);
+    auto null_rows = rows.masked_select(selected_validity.logical_not());
+    const auto bounded_window =
+        std::min<int64_t>(window_rows, rows.numel());
+    const auto valid_values = loaded.values.index_select(0, valid_rows);
+
+    if (key.nulls_first != 0) {
+        const auto take_null = std::min<int64_t>(bounded_window,
+                                                 null_rows.numel());
+        const auto take_valid = bounded_window - take_null;
+        auto valid_result = StableBoundedNumericRows(
+            valid_rows, valid_values, loaded.scalar_type,
+            key.descending != 0, take_valid);
+        if (take_null == 0) {
+            return valid_result;
+        }
+        if (take_valid == 0) {
+            return null_rows.narrow(0, 0, take_null);
+        }
+        return at::cat(
+            {null_rows.narrow(0, 0, take_null), valid_result}, 0);
+    }
+
+    const auto take_valid = std::min<int64_t>(bounded_window,
+                                              valid_rows.numel());
+    const auto take_null = bounded_window - take_valid;
+    auto valid_result = StableBoundedNumericRows(
+        valid_rows, valid_values, loaded.scalar_type,
+        key.descending != 0, take_valid);
+    if (take_null == 0) {
+        return valid_result;
+    }
+    if (take_valid == 0) {
+        return null_rows.narrow(0, 0, take_null);
+    }
+    return at::cat(
+        {valid_result, null_rows.narrow(0, 0, take_null)}, 0);
+}
+
 } // namespace
 
 extern "C" uint32_t tqex_sort_c_api_version(void) {
@@ -940,6 +1108,83 @@ extern "C" int32_t tqex_sort_row_indices_batch(const tqex_batch_state *batch,
         return 1;
     } catch (...) {
         CopyError(error, error_capacity, "unknown resident sort error");
+        if (row_indices_count) {
+            *row_indices_count = 0;
+        }
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_sort_bounded_row_indices_batch(
+    const tqex_batch_state *batch, const tqex_sort_batch_key_spec *keys,
+    int64_t key_count, int64_t limit, int64_t offset, int64_t *row_indices,
+    int64_t row_indices_capacity, int64_t *row_indices_count, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (row_indices_count) {
+        *row_indices_count = 0;
+    }
+    try {
+        if (!batch) {
+            throw std::invalid_argument("resident batch must not be null");
+        }
+        if (key_count != 1 || !keys) {
+            throw std::invalid_argument(
+                "bounded numeric Top-N requires exactly one sort key");
+        }
+        if (limit < 0) {
+            throw std::invalid_argument(
+                "bounded numeric Top-N limit must be non-negative");
+        }
+        if (offset < 0) {
+            throw std::invalid_argument(
+                "bounded numeric Top-N offset must be non-negative");
+        }
+        constexpr int64_t max_window =
+            static_cast<int64_t>(TQEX_BOUNDED_TOPN_MAX_WINDOW);
+        if (offset > max_window || limit > max_window - offset) {
+            throw std::invalid_argument(
+                "bounded numeric Top-N limit+offset exceeds 10000");
+        }
+        if (row_indices_capacity < 0) {
+            throw std::invalid_argument(
+                "bounded numeric Top-N output capacity must be non-negative");
+        }
+
+        const auto window_rows =
+            std::min<int64_t>(limit + offset, batch->row_count);
+        auto window = SelectBoundedNumericWindow(batch, keys[0], window_rows);
+        const auto output_count = ComputeOutputCount(
+            window.numel(), limit, offset);
+        if (output_count > row_indices_capacity) {
+            throw std::invalid_argument(
+                "bounded numeric Top-N output capacity is too small");
+        }
+        if (output_count > 0 && !row_indices) {
+            throw std::invalid_argument(
+                "bounded numeric Top-N output buffer must not be null");
+        }
+        if (output_count == 0) {
+            return 0;
+        }
+
+        auto output = window.narrow(0, offset, output_count);
+        auto cpu_output = output.to(at::kCPU).contiguous();
+        std::memcpy(row_indices, cpu_output.data_ptr<int64_t>(),
+                    static_cast<size_t>(output_count) * sizeof(int64_t));
+        if (row_indices_count) {
+            *row_indices_count = output_count;
+        }
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        if (row_indices_count) {
+            *row_indices_count = 0;
+        }
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown bounded numeric Top-N error");
         if (row_indices_count) {
             *row_indices_count = 0;
         }

@@ -839,7 +839,7 @@ class GroupedAggregateCApiTests(unittest.TestCase):
         )
 
     def test_version_and_cpu_backend(self):
-        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 11)
+        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 12)
         available, error = self.backend_available(-1)
         self.assertTrue(available, error)
 

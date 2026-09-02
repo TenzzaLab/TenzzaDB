@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_AGGREGATE_C_API_VERSION 4u
+#define TQEX_AGGREGATE_C_API_VERSION 5u
 #define TQEX_AGGREGATE_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_aggregate_scalar_type {
@@ -46,6 +46,14 @@ typedef struct tqex_aggregate_spec {
     int32_t scalar_type;
     int32_t input_index;
 } tqex_aggregate_spec;
+
+// One logical input consumed by a resident multi-input update. COUNT_STAR uses
+// input_index=-1 and data_slot=-1. Other inputs name the same input_index used
+// by their creation specs and a fixed-width resident batch column.
+typedef struct tqex_aggregate_batch_input {
+    int32_t input_index;
+    int32_t data_slot;
+} tqex_aggregate_batch_input;
 
 typedef struct tqex_aggregate_result {
     int32_t status;
@@ -91,6 +99,15 @@ TQEX_AGGREGATE_C_API int32_t tqex_aggregate_state_update(tqex_aggregate_state *s
 TQEX_AGGREGATE_C_API int32_t tqex_aggregate_state_update_batch(
     tqex_aggregate_state *state, int32_t input_index, const tqex_batch_state *batch,
     int32_t column_slot, char *error, size_t error_capacity);
+
+// Updates multiple COUNT_STAR/COUNT_VALUE/SUM/AVG inputs from one resident
+// batch. Selection and column validity are combined as tensor lanes, allowing
+// compatible reductions to share dispatch and synchronization. MIN, MAX, and
+// COUNT_DISTINCT remain available through the single-input entry point.
+TQEX_AGGREGATE_C_API int32_t tqex_aggregate_state_update_many_batch(
+    tqex_aggregate_state *state, const tqex_batch_state *batch,
+    const tqex_aggregate_batch_input *inputs, int64_t input_count,
+    char *error, size_t error_capacity);
 
 // Finalizes all specs in the same order they were created. result_count must match spec_count.
 TQEX_AGGREGATE_C_API int32_t tqex_aggregate_state_finalize(tqex_aggregate_state *state,

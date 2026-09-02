@@ -1,7 +1,10 @@
 import ctypes
 import math
 import os
+import statistics
+import time
 import unittest
+from array import array
 from pathlib import Path
 
 import torch
@@ -30,6 +33,13 @@ class AggregateResult(ctypes.Structure):
         ("int128_lower", ctypes.c_uint64),
         ("int128_upper", ctypes.c_int64),
         ("error", ctypes.c_char * ERROR_CAPACITY),
+    ]
+
+
+class AggregateBatchInput(ctypes.Structure):
+    _fields_ = [
+        ("input_index", ctypes.c_int32),
+        ("data_slot", ctypes.c_int32),
     ]
 
 
@@ -68,6 +78,24 @@ class AggregateCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_aggregate_state_update.restype = ctypes.c_int32
+        cls.library.tqex_aggregate_state_update_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_aggregate_state_update_batch.restype = ctypes.c_int32
+        cls.library.tqex_aggregate_state_update_many_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(AggregateBatchInput),
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_aggregate_state_update_many_batch.restype = ctypes.c_int32
         cls.library.tqex_aggregate_state_finalize.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(AggregateResult),
@@ -77,6 +105,32 @@ class AggregateCApiTests(unittest.TestCase):
         ]
         cls.library.tqex_aggregate_state_finalize.restype = ctypes.c_int32
         cls.library.tqex_aggregate_state_destroy.argtypes = [ctypes.c_void_p]
+        cls.library.tqex_batch_create.argtypes = [
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_create.restype = ctypes.c_int32
+        cls.library.tqex_batch_add_column.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_add_column.restype = ctypes.c_int32
+        cls.library.tqex_batch_intersect_selection_bool_slot.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_intersect_selection_bool_slot.restype = ctypes.c_int32
+        cls.library.tqex_batch_destroy.argtypes = [ctypes.c_void_p]
 
     def backend_available(self, device_index):
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
@@ -104,6 +158,57 @@ class AggregateCApiTests(unittest.TestCase):
             state, input_index, pointer, row_count, validity_ptr, error, len(error)
         ), error.value.decode("utf-8", errors="replace")
 
+    def create_batch(self, row_count, device_index=-1):
+        batch = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_create(
+            row_count, device_index, ctypes.byref(batch), error, len(error)
+        )
+        return status, batch, error.value.decode("utf-8", errors="replace")
+
+    def add_batch_column(self, batch, values, scalar_type, validity=None):
+        slot = ctypes.c_int32(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        validity_ptr = (
+            ctypes.cast(validity, ctypes.POINTER(ctypes.c_uint8))
+            if validity is not None
+            else None
+        )
+        status = self.library.tqex_batch_add_column(
+            batch,
+            ctypes.cast(values, ctypes.c_void_p),
+            scalar_type,
+            validity_ptr,
+            ctypes.byref(slot),
+            error,
+            len(error),
+        )
+        return status, slot.value, error.value.decode("utf-8", errors="replace")
+
+    def intersect_batch_selection(self, batch, bool_slot):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_intersect_selection_bool_slot(
+            batch, bool_slot, error, len(error)
+        )
+        return status, error.value.decode("utf-8", errors="replace")
+
+    def update_batch(self, state, batch, input_index, column_slot):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_aggregate_state_update_batch(
+            state, input_index, batch, column_slot, error, len(error)
+        )
+        return status, error.value.decode("utf-8", errors="replace")
+
+    def update_many_batch(self, state, batch, inputs):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        descriptors = (
+            (AggregateBatchInput * len(inputs))(*inputs) if inputs else None
+        )
+        status = self.library.tqex_aggregate_state_update_many_batch(
+            state, batch, descriptors, len(inputs), error, len(error)
+        )
+        return status, error.value.decode("utf-8", errors="replace")
+
     def finalize_state(self, state, spec_count):
         results = (AggregateResult * spec_count)()
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
@@ -111,7 +216,7 @@ class AggregateCApiTests(unittest.TestCase):
         return status, list(results), error.value.decode("utf-8", errors="replace")
 
     def test_version_and_cpu_health(self):
-        self.assertEqual(self.library.tqex_aggregate_c_api_version(), 4)
+        self.assertEqual(self.library.tqex_aggregate_c_api_version(), 5)
         available, error = self.backend_available(-1)
         self.assertTrue(available, error)
 
@@ -277,6 +382,230 @@ class AggregateCApiTests(unittest.TestCase):
             self.assertEqual(results[0].int64_value, 3)
         finally:
             self.library.tqex_aggregate_state_destroy(state)
+
+    def _run_update_many_batch_parity(self, device_index):
+        specs = [
+            AggregateSpec(1, 2, -1),
+            AggregateSpec(2, 2, 0),
+            AggregateSpec(3, 2, 0),
+            AggregateSpec(2, 1, 1),
+            AggregateSpec(3, 1, 1),
+            AggregateSpec(6, 1, 1),
+            AggregateSpec(2, 4, 2),
+            AggregateSpec(3, 4, 2),
+            AggregateSpec(6, 4, 2),
+        ]
+        status, repeated_state, error = self.create_state(
+            specs, device_index=device_index
+        )
+        self.assertEqual(status, 0, error)
+        status, many_state, error = self.create_state(
+            specs, device_index=device_index
+        )
+        self.assertEqual(status, 0, error)
+        batch = ctypes.c_void_p()
+        try:
+            status, batch, error = self.create_batch(10, device_index=device_index)
+            self.assertEqual(status, 0, error)
+            int64_values = (ctypes.c_int64 * 10)(
+                (1 << 63) - 1,
+                1,
+                -(1 << 63),
+                -1,
+                5,
+                10,
+                100,
+                200,
+                -((1 << 63) - 1),
+                (1 << 63) - 1,
+            )
+            int64_validity = (ctypes.c_uint8 * 10)(1, 0, 1, 1, 1, 1, 1, 1, 1, 1)
+            int32_values = (ctypes.c_int32 * 10)(
+                (1 << 31) - 1,
+                1,
+                -(1 << 31),
+                -1,
+                5,
+                -5,
+                7,
+                8,
+                -((1 << 31) - 1),
+                (1 << 31) - 1,
+            )
+            int32_validity = (ctypes.c_uint8 * 10)(1, 1, 1, 0, 1, 1, 1, 1, 1, 1)
+            float64_values = (ctypes.c_double * 10)(
+                1.5, 2.5, 3.0, 4.0, -1.0, 2.0, 8.0, 9.0, 0.5, 5.0
+            )
+            float64_validity = (ctypes.c_uint8 * 10)(1, 1, 1, 1, 0, 1, 1, 1, 1, 1)
+            selection = (ctypes.c_uint8 * 10)(1, 1, 1, 1, 1, 1, 0, 1, 1, 1)
+
+            status, int64_slot, error = self.add_batch_column(
+                batch, int64_values, 2, validity=int64_validity
+            )
+            self.assertEqual(status, 0, error)
+            status, int32_slot, error = self.add_batch_column(
+                batch, int32_values, 1, validity=int32_validity
+            )
+            self.assertEqual(status, 0, error)
+            status, float64_slot, error = self.add_batch_column(
+                batch, float64_values, 4, validity=float64_validity
+            )
+            self.assertEqual(status, 0, error)
+            status, selection_slot, error = self.add_batch_column(
+                batch, selection, 5
+            )
+            self.assertEqual(status, 0, error)
+            status, error = self.intersect_batch_selection(batch, selection_slot)
+            self.assertEqual(status, 0, error)
+
+            inputs = [
+                AggregateBatchInput(-1, -1),
+                AggregateBatchInput(0, int64_slot),
+                AggregateBatchInput(1, int32_slot),
+                AggregateBatchInput(2, float64_slot),
+            ]
+            for _ in range(2):
+                for descriptor in inputs:
+                    status, error = self.update_batch(
+                        repeated_state,
+                        batch,
+                        descriptor.input_index,
+                        descriptor.data_slot,
+                    )
+                    self.assertEqual(status, 0, error)
+                status, error = self.update_many_batch(many_state, batch, inputs)
+                self.assertEqual(status, 0, error)
+
+            status, repeated, error = self.finalize_state(
+                repeated_state, len(specs)
+            )
+            self.assertEqual(status, 0, error)
+            status, many, error = self.finalize_state(many_state, len(specs))
+            self.assertEqual(status, 0, error)
+
+            def packed(results):
+                return [
+                    (
+                        item.is_null,
+                        item.value_kind,
+                        item.int64_value,
+                        item.double_value,
+                        item.int128_lower,
+                        item.int128_upper,
+                    )
+                    for item in results
+                ]
+
+            self.assertEqual(packed(many), packed(repeated))
+            self.assertEqual(many[0].int64_value, 18)
+            self.assertEqual(many[1].int64_value, 16)
+            self.assertEqual(many[2].int128_upper, 0)
+            self.assertEqual(many[2].int128_lower, 426)
+            self.assertAlmostEqual(many[5].double_value, 1.0)
+            return packed(many)
+        finally:
+            if batch:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_aggregate_state_destroy(many_state)
+            self.library.tqex_aggregate_state_destroy(repeated_state)
+
+    def test_update_many_batch_matches_repeated_exact_int128_nulls_cpu(self):
+        self._run_update_many_batch_parity(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_update_many_batch_matches_repeated_and_cpu(self):
+        self.assertEqual(
+            self._run_update_many_batch_parity(0),
+            self._run_update_many_batch_parity(-1),
+        )
+
+    @unittest.skipUnless(
+        os.environ.get("TQEX_RUN_AGGREGATE_MICROBENCHMARK") == "1",
+        "set TQEX_RUN_AGGREGATE_MICROBENCHMARK=1 to run",
+    )
+    def test_q3_update_many_batch_microbenchmark(self):
+        device_index = (
+            0
+            if os.environ.get("TQEX_AGGREGATE_MICROBENCH_DEVICE", "cuda") == "cuda"
+            and torch.cuda.is_available()
+            else -1
+        )
+        row_count = int(
+            os.environ.get("TQEX_AGGREGATE_MICROBENCH_ROWS", str(1 << 18))
+        )
+        adv_buffer = array("i", (index % 16 for index in range(row_count)))
+        width_buffer = array("i", (1024 + index % 2048 for index in range(row_count)))
+        adv_values = (ctypes.c_int32 * row_count).from_buffer(adv_buffer)
+        width_values = (ctypes.c_int32 * row_count).from_buffer(width_buffer)
+        specs = [
+            AggregateSpec(3, 1, 0),
+            AggregateSpec(1, 1, -1),
+            AggregateSpec(6, 1, 1),
+        ]
+        batch = ctypes.c_void_p()
+        try:
+            status, batch, error = self.create_batch(
+                row_count, device_index=device_index
+            )
+            self.assertEqual(status, 0, error)
+            status, adv_slot, error = self.add_batch_column(batch, adv_values, 1)
+            self.assertEqual(status, 0, error)
+            status, width_slot, error = self.add_batch_column(batch, width_values, 1)
+            self.assertEqual(status, 0, error)
+            inputs = [
+                AggregateBatchInput(0, adv_slot),
+                AggregateBatchInput(-1, -1),
+                AggregateBatchInput(1, width_slot),
+            ]
+
+            def run(use_many):
+                status, state, error = self.create_state(
+                    specs, device_index=device_index
+                )
+                self.assertEqual(status, 0, error)
+                try:
+                    if device_index >= 0:
+                        torch.cuda.synchronize(device_index)
+                    started = time.perf_counter()
+                    if use_many:
+                        status, error = self.update_many_batch(state, batch, inputs)
+                        self.assertEqual(status, 0, error)
+                    else:
+                        for descriptor in inputs:
+                            status, error = self.update_batch(
+                                state,
+                                batch,
+                                descriptor.input_index,
+                                descriptor.data_slot,
+                            )
+                            self.assertEqual(status, 0, error)
+                    status, _, error = self.finalize_state(state, len(specs))
+                    self.assertEqual(status, 0, error)
+                    if device_index >= 0:
+                        torch.cuda.synchronize(device_index)
+                    return time.perf_counter() - started
+                finally:
+                    self.library.tqex_aggregate_state_destroy(state)
+
+            run(False)
+            run(True)
+            repeated_samples = [run(False) for _ in range(5)]
+            many_samples = [run(True) for _ in range(5)]
+            repeated_median = statistics.median(repeated_samples)
+            many_median = statistics.median(many_samples)
+            self.assertGreater(repeated_median, 0.0)
+            self.assertGreater(many_median, 0.0)
+            print(
+                "aggregate_update_many_batch_ab "
+                f"device={'cuda:0' if device_index >= 0 else 'cpu'} "
+                f"rows={row_count} "
+                f"repeated_ms={repeated_median * 1000:.3f} "
+                f"many_ms={many_median * 1000:.3f} "
+                f"speedup={repeated_median / many_median:.3f}x"
+            )
+        finally:
+            if batch:
+                self.library.tqex_batch_destroy(batch)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_cuda_smoke(self):

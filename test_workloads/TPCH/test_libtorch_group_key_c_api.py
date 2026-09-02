@@ -1,6 +1,7 @@
 import ctypes
 import os
 import random
+import statistics
 import sys
 import time
 import unittest
@@ -72,6 +73,13 @@ class GroupKeyTopNSpec(ctypes.Structure):
     ]
 
 
+class GroupKeyUniqueCountOrderSpec(ctypes.Structure):
+    _fields_ = [
+        ("descending", ctypes.c_int32),
+        ("nulls_first", ctypes.c_int32),
+    ]
+
+
 class ExpressionInstruction(ctypes.Structure):
     _fields_ = [
         ("opcode", ctypes.c_int32),
@@ -133,6 +141,10 @@ class GroupKeyState(ctypes.Structure):
     pass
 
 
+class GroupKeyUniqueCountResult(ctypes.Structure):
+    pass
+
+
 class FilterState(ctypes.Structure):
     pass
 
@@ -187,6 +199,61 @@ class _GroupKeyTestCase(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_group_key_state_lookup_batch.restype = ctypes.c_int32
+        cls.library.tqex_group_key_unique_count_create_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.POINTER(GroupKeyUniqueCountResult)),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_group_key_unique_count_create_batch.restype = ctypes.c_int32
+        cls.library.tqex_group_key_unique_count_create_batch_proven_zero_based_domain.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.POINTER(GroupKeyUniqueCountResult)),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_group_key_unique_count_create_batch_proven_zero_based_domain.restype = ctypes.c_int32
+        cls.library.tqex_group_key_unique_count_valid_group_count.argtypes = [
+            ctypes.POINTER(GroupKeyUniqueCountResult)
+        ]
+        cls.library.tqex_group_key_unique_count_valid_group_count.restype = ctypes.c_int64
+        cls.library.tqex_group_key_unique_count_has_null.argtypes = [
+            ctypes.POINTER(GroupKeyUniqueCountResult)
+        ]
+        cls.library.tqex_group_key_unique_count_has_null.restype = ctypes.c_int32
+        cls.library.tqex_group_key_unique_count_null_count.argtypes = [
+            ctypes.POINTER(GroupKeyUniqueCountResult)
+        ]
+        cls.library.tqex_group_key_unique_count_null_count.restype = ctypes.c_int64
+        cls.library.tqex_group_key_unique_count_export.argtypes = [
+            ctypes.POINTER(GroupKeyUniqueCountResult),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_group_key_unique_count_export.restype = ctypes.c_int32
+        cls.library.tqex_group_key_unique_count_export_ordered.argtypes = [
+            ctypes.POINTER(GroupKeyUniqueCountResult),
+            ctypes.POINTER(GroupKeyUniqueCountOrderSpec),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_group_key_unique_count_export_ordered.restype = ctypes.c_int32
+        cls.library.tqex_group_key_unique_count_destroy.argtypes = [
+            ctypes.POINTER(GroupKeyUniqueCountResult)
+        ]
         cls.library.tqex_group_key_active_group_count.argtypes = [ctypes.POINTER(GroupKeyState)]
         cls.library.tqex_group_key_active_group_count.restype = ctypes.c_int64
         cls.library.tqex_group_key_null_group_id.argtypes = [ctypes.POINTER(GroupKeyState)]
@@ -648,6 +715,83 @@ class _GroupKeyTestCase(unittest.TestCase):
             state, batch, key_slot, ctypes.byref(output_slot), error, len(error)
         )
         return status, output_slot.value, self._error_text(error)
+
+    def create_unique_count(self, batch, key_slot, proven_zero_based_maximum=None):
+        result = ctypes.POINTER(GroupKeyUniqueCountResult)()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        if proven_zero_based_maximum is None:
+            status = self.library.tqex_group_key_unique_count_create_batch(
+                batch, key_slot, ctypes.byref(result), error, len(error)
+            )
+        else:
+            status = self.library.tqex_group_key_unique_count_create_batch_proven_zero_based_domain(
+                batch,
+                key_slot,
+                proven_zero_based_maximum,
+                ctypes.byref(result),
+                error,
+                len(error),
+            )
+        self.assertEqual(status, 0, self._error_text(error))
+        return result
+
+    def export_unique_count(self, result, start_index=0, capacity=None):
+        group_count = self.library.tqex_group_key_unique_count_valid_group_count(
+            result
+        )
+        if capacity is None:
+            capacity = group_count - start_index
+        keys = (ctypes.c_int64 * max(capacity, 0))()
+        counts = (ctypes.c_int64 * max(capacity, 0))()
+        written = ctypes.c_int64(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_group_key_unique_count_export(
+            result,
+            start_index,
+            keys if capacity > 0 else None,
+            counts if capacity > 0 else None,
+            capacity,
+            ctypes.byref(written),
+            error,
+            len(error),
+        )
+        rows = [
+            (keys[index], counts[index]) for index in range(max(written.value, 0))
+        ]
+        return status, rows, written.value, self._error_text(error)
+
+    def export_unique_count_ordered(
+        self, result, *, descending, nulls_first, capacity=None
+    ):
+        valid_group_count = (
+            self.library.tqex_group_key_unique_count_valid_group_count(result)
+        )
+        if capacity is None:
+            capacity = valid_group_count + 1
+        keys = (ctypes.c_int64 * max(capacity, 0))()
+        validity = (ctypes.c_uint8 * max(capacity, 0))()
+        counts = (ctypes.c_int64 * max(capacity, 0))()
+        written = ctypes.c_int64(-1)
+        spec = GroupKeyUniqueCountOrderSpec(
+            int(bool(descending)), int(bool(nulls_first))
+        )
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_group_key_unique_count_export_ordered(
+            result,
+            ctypes.byref(spec),
+            keys if capacity > 0 else None,
+            validity if capacity > 0 else None,
+            counts if capacity > 0 else None,
+            capacity,
+            ctypes.byref(written),
+            error,
+            len(error),
+        )
+        rows = [
+            (keys[index] if validity[index] else None, counts[index])
+            for index in range(max(written.value, 0))
+        ]
+        return status, rows, written.value, self._error_text(error)
 
     def rows_equal(self, batch, slot, scalar_type, value):
         self.reset_selection(batch)
@@ -1392,15 +1536,251 @@ class _GroupKeyTestCase(unittest.TestCase):
         return dense_strings, dense_counts, selection_history, -1 if null_group_id is None else null_group_id
 
     def test_backend_version_and_cpu_probe(self):
-        self.assertEqual(self.library.tqex_group_key_c_api_version(), 6)
+        self.assertEqual(self.library.tqex_group_key_c_api_version(), 9)
         self.assertEqual(self.library.tqex_filter_c_api_version(), 2)
-        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 11)
+        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 12)
         self.assertEqual(self.library.tqex_group_key_null_group_id(None), -1)
 
         available, error = self._backend_available(self.library.tqex_group_key_backend_available, -1)
         self.assertTrue(available, error)
         available, error = self._backend_available(self.library.tqex_grouped_aggregate_backend_available, -1)
         self.assertTrue(available, error)
+
+    def test_unique_count_cpu_keeps_sorted_valid_groups_and_separate_null_count(self):
+        batch = self.create_batch(7)
+        result = None
+        try:
+            key_slot = self.add_int64_column(
+                batch,
+                [7, 3, 7, 9, -2, 3, 100],
+                [1, 1, 0, 1, 1, 1, 0],
+            )
+            selector_slot = self.add_int32_column(batch, [1, 1, 1, 0, 1, 1, 1])
+            self.apply_selection_from_helper_column(batch, selector_slot)
+
+            result = self.create_unique_count(batch, key_slot)
+            self.assertEqual(
+                self.library.tqex_group_key_unique_count_valid_group_count(result), 3
+            )
+            self.assertEqual(
+                self.library.tqex_group_key_unique_count_has_null(result), 1
+            )
+            self.assertEqual(
+                self.library.tqex_group_key_unique_count_null_count(result), 2
+            )
+
+            status, first, written, error = self.export_unique_count(
+                result, start_index=0, capacity=2
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(written, 2)
+            self.assertEqual(first, [(-2, 1), (3, 2)])
+            status, second, written, error = self.export_unique_count(
+                result, start_index=2, capacity=2
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(written, 1)
+            self.assertEqual(second, [(7, 1)])
+        finally:
+            self.library.tqex_group_key_unique_count_destroy(result)
+            self.library.tqex_batch_destroy(batch)
+
+    def test_unique_count_cpu_int32_preserves_signed_extremes(self):
+        batch = self.create_batch(7)
+        result = None
+        try:
+            key_slot = self.add_int32_column(
+                batch,
+                [-(2**31), 5, 2**31 - 1, 5, -(2**31), 0, 99],
+                [1, 1, 1, 1, 1, 1, 0],
+            )
+            result = self.create_unique_count(batch, key_slot)
+            status, rows, written, error = self.export_unique_count(result)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(written, 4)
+            self.assertEqual(
+                rows,
+                [(-(2**31), 2), (0, 1), (5, 2), (2**31 - 1, 1)],
+            )
+            self.assertEqual(
+                self.library.tqex_group_key_unique_count_has_null(result), 1
+            )
+            self.assertEqual(
+                self.library.tqex_group_key_unique_count_null_count(result), 1
+            )
+        finally:
+            self.library.tqex_group_key_unique_count_destroy(result)
+            self.library.tqex_batch_destroy(batch)
+
+    def test_unique_count_cpu_proven_zero_based_domain_matches_generic_dense_path(self):
+        batch = self.create_batch(5000)
+        generic = None
+        proven = None
+        try:
+            key_slot = self.add_int32_column(
+                batch, [index % 5 for index in range(5000)]
+            )
+            generic = self.create_unique_count(batch, key_slot)
+            proven = self.create_unique_count(
+                batch, key_slot, proven_zero_based_maximum=255
+            )
+            expected = [(0, 1000), (1, 1000), (2, 1000), (3, 1000), (4, 1000)]
+            for result in (generic, proven):
+                status, rows, written, error = self.export_unique_count(result)
+                self.assertEqual(status, 0, error)
+                self.assertEqual(written, 5)
+                self.assertEqual(rows, expected)
+                self.assertEqual(
+                    self.library.tqex_group_key_unique_count_has_null(result), 0
+                )
+        finally:
+            self.library.tqex_group_key_unique_count_destroy(generic)
+            self.library.tqex_group_key_unique_count_destroy(proven)
+            self.library.tqex_batch_destroy(batch)
+
+    def test_unique_count_ordered_cpu_supports_count_direction_ties_and_null(self):
+        batch = self.create_batch(12)
+        result = None
+        try:
+            key_slot = self.add_int32_column(
+                batch,
+                [5, 5, 5, 1, 1, 9, 9, 4, 0, 0, 77, 88],
+                [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1],
+            )
+            selector_slot = self.add_int32_column(
+                batch, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0]
+            )
+            self.apply_selection_from_helper_column(batch, selector_slot)
+            result = self.create_unique_count(batch, key_slot)
+
+            status, rows, written, error = self.export_unique_count_ordered(
+                result, descending=True, nulls_first=False
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(written, 5)
+            self.assertEqual(rows, [(5, 3), (1, 2), (9, 2), (None, 2), (4, 1)])
+
+            status, rows, written, error = self.export_unique_count_ordered(
+                result, descending=False, nulls_first=True
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(written, 5)
+            self.assertEqual(rows, [(4, 1), (None, 2), (1, 2), (9, 2), (5, 3)])
+
+            status, rows, written, error = self.export_unique_count_ordered(
+                result, descending=True, nulls_first=False, capacity=4
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(written, 0)
+            self.assertEqual(rows, [])
+            self.assertIn("capacity", error)
+        finally:
+            self.library.tqex_group_key_unique_count_destroy(result)
+            self.library.tqex_batch_destroy(batch)
+
+    @unittest.skipUnless(
+        os.environ.get("TQEX_RUN_MICROBENCHMARKS") == "1",
+        "set TQEX_RUN_MICROBENCHMARKS=1 to run the 1M resident microbenchmark",
+    )
+    def test_unique_count_ordered_1m_microbenchmark_beats_encoder_plus_count_pipeline(self):
+        device_index = int(
+            os.environ.get("TQEX_TEST_GROUP_KEY_UNIQUE_COUNT_DEVICE", "-1")
+        )
+        if device_index >= 0 and not torch.cuda.is_available():
+            self.skipTest("CUDA is not available in this environment")
+        row_count = 1_000_000
+        batch = self.create_batch(row_count, device_index=device_index)
+        try:
+            key_slot = self.add_int32_column(
+                batch, [index % 256 for index in range(row_count)]
+            )
+            ordered_keys = (ctypes.c_int64 * 256)()
+            ordered_validity = (ctypes.c_uint8 * 256)()
+            ordered_counts = (ctypes.c_int64 * 256)()
+            ordered_written = ctypes.c_int64(-1)
+            ordered_spec = GroupKeyUniqueCountOrderSpec(1, 0)
+
+            def synchronize():
+                if device_index >= 0:
+                    torch.cuda.synchronize(device_index)
+
+            def run_unique_count(proven_zero_based_maximum):
+                synchronize()
+                started = time.perf_counter()
+                result = self.create_unique_count(
+                    batch,
+                    key_slot,
+                    proven_zero_based_maximum=proven_zero_based_maximum,
+                )
+                error = ctypes.create_string_buffer(ERROR_CAPACITY)
+                status = self.library.tqex_group_key_unique_count_export_ordered(
+                    result,
+                    ctypes.byref(ordered_spec),
+                    ordered_keys,
+                    ordered_validity,
+                    ordered_counts,
+                    len(ordered_keys),
+                    ctypes.byref(ordered_written),
+                    error,
+                    len(error),
+                )
+                self.assertEqual(status, 0, self._error_text(error))
+                self.assertEqual(ordered_written.value, 256)
+                synchronize()
+                elapsed = time.perf_counter() - started
+                self.library.tqex_group_key_unique_count_destroy(result)
+                return elapsed
+
+            def run_legacy_pipeline():
+                synchronize()
+                started = time.perf_counter()
+                state = self.create_state(
+                    BatchScalarType.INT32, device_index=device_index
+                )
+                count_state = None
+                try:
+                    encoded_slot = self.encode(state, batch, key_slot)
+                    group_count = self.library.tqex_group_key_active_group_count(state)
+                    count_state = self.create_count_state(
+                        group_count, device_index=device_index
+                    )
+                    self.update_count_state(count_state, batch, encoded_slot)
+                    synchronize()
+                    return time.perf_counter() - started
+                finally:
+                    if count_state:
+                        self.library.tqex_grouped_aggregate_state_destroy(count_state)
+                    self.library.tqex_group_key_state_destroy(state)
+
+            run_unique_count(None)
+            run_unique_count(255)
+            run_legacy_pipeline()
+            generic_seconds = []
+            hinted_seconds = []
+            legacy_seconds = []
+            for iteration in range(5):
+                if iteration % 2 == 0:
+                    hinted_seconds.append(run_unique_count(255))
+                    generic_seconds.append(run_unique_count(None))
+                    legacy_seconds.append(run_legacy_pipeline())
+                else:
+                    legacy_seconds.append(run_legacy_pipeline())
+                    generic_seconds.append(run_unique_count(None))
+                    hinted_seconds.append(run_unique_count(255))
+            generic_median = statistics.median(generic_seconds)
+            hinted_median = statistics.median(hinted_seconds)
+            legacy_median = statistics.median(legacy_seconds)
+            print(
+                "unique-count-1m "
+                f"device={device_index} hinted_ms={hinted_median * 1000:.3f} "
+                f"generic_ms={generic_median * 1000:.3f} "
+                f"legacy_ms={legacy_median * 1000:.3f} "
+                f"hint_vs_generic={generic_median / hinted_median:.3f}x "
+                f"speedup={legacy_median / hinted_median:.3f}x"
+            )
+            self.assertLess(hinted_median, legacy_median)
+        finally:
+            self.library.tqex_batch_destroy(batch)
 
     def test_numeric_lookup_cpu_present_absent_and_null(self):
         for scalar_type in (BatchScalarType.INT32, BatchScalarType.INT64):
@@ -2770,7 +3150,7 @@ class _GroupKeyTestCase(unittest.TestCase):
             encoding="utf-8"
         )
         export_boundary = source.index(
-            'extern "C" int32_t tqex_group_key_state_export_dense_keys'
+            'extern "C" int32_t tqex_group_key_unique_count_export'
         )
         resident_encode_source = source[:export_boundary]
         for forbidden in (
@@ -2915,6 +3295,67 @@ class _GroupKeyTestCase(unittest.TestCase):
         finally:
             self.library.tqex_batch_destroy(batch)
             self.library.tqex_group_key_state_destroy(state)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_unique_count_matches_cpu_sorted_keys_counts_and_null_group(self):
+        def run(device_index, scalar_type):
+            values = [9, 4, 9, 2, 7, 4, 2, 11, 99] * 600
+            validity = [1, 1, 1, 0, 1, 1, 1, 0, 1] * 600
+            selector = [1, 1, 1, 1, 0, 1, 1, 1, 0] * 600
+            batch = self.create_batch(len(values), device_index=device_index)
+            result = None
+            try:
+                add_column = (
+                    self.add_int32_column
+                    if scalar_type == BatchScalarType.INT32
+                    else self.add_int64_column
+                )
+                key_slot = add_column(
+                    batch, values, validity
+                )
+                selector_slot = self.add_int32_column(batch, selector)
+                self.apply_selection_from_helper_column(batch, selector_slot)
+                result = self.create_unique_count(
+                    batch, key_slot, proven_zero_based_maximum=255
+                )
+                status, rows, written, error = self.export_unique_count(result)
+                self.assertEqual(status, 0, error)
+                status, ordered_desc, _, error = self.export_unique_count_ordered(
+                    result, descending=True, nulls_first=False
+                )
+                self.assertEqual(status, 0, error)
+                status, ordered_asc, _, error = self.export_unique_count_ordered(
+                    result, descending=False, nulls_first=True
+                )
+                self.assertEqual(status, 0, error)
+                return {
+                    "rows": rows,
+                    "written": written,
+                    "has_null": self.library.tqex_group_key_unique_count_has_null(
+                        result
+                    ),
+                    "null_count": self.library.tqex_group_key_unique_count_null_count(
+                        result
+                    ),
+                    "ordered_desc": ordered_desc,
+                    "ordered_asc": ordered_asc,
+                }
+            finally:
+                self.library.tqex_group_key_unique_count_destroy(result)
+                self.library.tqex_batch_destroy(batch)
+
+        expected = {
+            "rows": [(2, 600), (4, 1200), (9, 1200)],
+            "written": 3,
+            "has_null": 1,
+            "null_count": 1200,
+            "ordered_desc": [(4, 1200), (9, 1200), (None, 1200), (2, 600)],
+            "ordered_asc": [(2, 600), (None, 1200), (4, 1200), (9, 1200)],
+        }
+        for scalar_type in (BatchScalarType.INT32, BatchScalarType.INT64):
+            with self.subTest(scalar_type=scalar_type):
+                self.assertEqual(run(-1, scalar_type), expected)
+                self.assertEqual(run(0, scalar_type), expected)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_null_two_morsel_encode_export_parity_matches_cpu_expectation(self):

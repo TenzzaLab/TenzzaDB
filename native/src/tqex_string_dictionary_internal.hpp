@@ -16,7 +16,15 @@ struct TqexStringDictionaryPredicateLutResult {
     bool cache_hit = false;
 };
 
+struct TqexStringDictionaryTransformLutResult {
+    at::Tensor values;
+    bool cache_hit = false;
+};
+
 using TqexStringDictionaryPredicateLutBuilder =
+    std::function<at::Tensor(const at::Tensor &, const at::Tensor &)>;
+
+using TqexStringDictionaryTransformLutBuilder =
     std::function<at::Tensor(const at::Tensor &, const at::Tensor &)>;
 
 // Returns an undefined tensor when the finalized dictionary/domain is not
@@ -30,3 +38,16 @@ TqexStringDictionaryAcquirePredicateLut(
     const at::Device &expected_device, const std::string &cache_key,
     int64_t max_cache_payload_bytes,
     const TqexStringDictionaryPredicateLutBuilder &builder);
+
+// Acquires one immutable category-level transform tensor. The cache is owned
+// by the authoritative dictionary so all morsels sharing its domain reuse the
+// same category work. The builder must return a contiguous one-dimensional
+// tensor with one value per category and the requested scalar type.
+TqexStringDictionaryTransformLutResult
+TqexStringDictionaryAcquireTransformLut(
+    tqex_string_dictionary_state *state,
+    const TqexDictionaryDomain &expected_domain,
+    const at::Device &expected_device, const std::string &cache_key,
+    at::ScalarType expected_scalar_type, int64_t value_width_bytes,
+    int64_t max_cache_payload_bytes,
+    const TqexStringDictionaryTransformLutBuilder &builder);
