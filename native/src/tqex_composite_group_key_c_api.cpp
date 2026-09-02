@@ -30,6 +30,12 @@ struct CompositeStringArena {
     int64_t byte_size = 0;
 };
 
+enum class CompositeStringInputMode : int32_t {
+    UNBOUND = 0,
+    RAW = 1,
+    DICTIONARY = 2,
+};
+
 struct tqex_composite_group_key_state {
     tqex_composite_group_key_state(at::Device device_p,
                                    std::vector<int32_t> scalar_types_p,
@@ -46,6 +52,8 @@ struct tqex_composite_group_key_state {
         dense_values.reserve(scalar_types.size());
         dense_validity.reserve(scalar_types.size());
         dense_strings.reserve(scalar_types.size());
+        string_input_modes.reserve(scalar_types.size());
+        string_dictionary_domains.reserve(scalar_types.size());
         for (size_t component = 0; component < scalar_types.size(); ++component) {
             dense_validity.push_back(at::empty({16}, bool_options));
             CompositeStringArena strings;
@@ -60,6 +68,8 @@ struct tqex_composite_group_key_state {
                 dense_values.push_back(at::empty({16}, long_options));
             }
             dense_strings.push_back(std::move(strings));
+            string_input_modes.push_back(CompositeStringInputMode::UNBOUND);
+            string_dictionary_domains.push_back(TqexDictionaryDomain {});
         }
     }
 
@@ -72,6 +82,8 @@ struct tqex_composite_group_key_state {
     std::vector<at::Tensor> dense_values;
     std::vector<at::Tensor> dense_validity;
     std::vector<CompositeStringArena> dense_strings;
+    std::vector<CompositeStringInputMode> string_input_modes;
+    std::vector<TqexDictionaryDomain> string_dictionary_domains;
     int64_t dense_count = 0;
     int64_t dense_capacity = 16;
     int32_t fingerprint_bits = 64;
@@ -99,6 +111,8 @@ constexpr int64_t kStringRadix = 257;
 constexpr int64_t kStringRadixBytes = 7;
 constexpr int64_t kBoundedEncodeChunkRows = 64LL * 1024LL;
 constexpr int64_t kBoundedChunkStringBytes = 8LL << 20;
+constexpr int64_t kMaxCompositeDictionaryCardinality =
+    static_cast<int64_t>(std::numeric_limits<int32_t>::max());
 
 class CompositeBudgetExceeded : public std::runtime_error {
 public:
@@ -227,6 +241,13 @@ bool IsSupportedScalarType(int32_t scalar_type) {
 
 bool IsStringScalarType(int32_t scalar_type) {
     return scalar_type == TQEX_COMPOSITE_GROUP_KEY_SCALAR_STRING;
+}
+
+bool UsesDictionaryCodes(const tqex_composite_group_key_state *state,
+                         size_t component) {
+    return IsStringScalarType(state->scalar_types[component]) &&
+           state->string_input_modes[component] ==
+               CompositeStringInputMode::DICTIONARY;
 }
 
 at::Tensor SelectRows(const at::Tensor &mask) {
@@ -612,7 +633,10 @@ ResidentMixedTuple GatherMixedTuple(
         result.validity.push_back(
             source.validity[component].index_select(0, rows));
         if (IsStringScalarType(state->scalar_types[component])) {
-            result.values.push_back(at::Tensor());
+            result.values.push_back(
+                UsesDictionaryCodes(state, component)
+                    ? source.values[component].index_select(0, rows)
+                    : at::Tensor());
             result.strings.push_back(GatherStrings(
                 source.strings[component].offsets,
                 source.strings[component].bytes, rows));
@@ -638,7 +662,10 @@ ResidentMixedTuple ConcatenateMixedTuples(
         result.validity.push_back(at::cat(
             {left.validity[component], right.validity[component]}, 0));
         if (IsStringScalarType(state->scalar_types[component])) {
-            result.values.push_back(at::Tensor());
+            result.values.push_back(
+                UsesDictionaryCodes(state, component)
+                    ? at::cat({left.values[component], right.values[component]}, 0)
+                    : at::Tensor());
             result.strings.push_back(ConcatenateStrings(
                 left.strings[component], right.strings[component]));
         } else {
@@ -712,10 +739,14 @@ ResidentTuple BuildSortableTuple(
     for (size_t component = 0; component < state->scalar_types.size();
          ++component) {
         if (IsStringScalarType(state->scalar_types[component])) {
-            auto encoded = ExactLexEncode(tuple.strings[component]);
-            sortable.values.push_back(at::where(
-                tuple.validity[component], encoded.codes,
-                at::zeros_like(encoded.codes)));
+            if (UsesDictionaryCodes(state, component)) {
+                sortable.values.push_back(tuple.values[component]);
+            } else {
+                auto encoded = ExactLexEncode(tuple.strings[component]);
+                sortable.values.push_back(at::where(
+                    tuple.validity[component], encoded.codes,
+                    at::zeros_like(encoded.codes)));
+            }
         } else {
             sortable.values.push_back(tuple.values[component]);
         }
@@ -806,14 +837,19 @@ TupleFingerprints BuildTupleFingerprints(
         at::Tensor primary_value;
         at::Tensor secondary_value;
         if (IsStringScalarType(state->scalar_types[component])) {
-            auto string_fingerprints =
-                BuildStringFingerprints(tuple.strings[component]);
-            primary_value = at::where(
-                tuple.validity[component], string_fingerprints.primary,
-                at::zeros_like(string_fingerprints.primary));
-            secondary_value = at::where(
-                tuple.validity[component], string_fingerprints.secondary,
-                at::zeros_like(string_fingerprints.secondary));
+            if (UsesDictionaryCodes(state, component)) {
+                primary_value = tuple.values[component];
+                secondary_value = tuple.values[component];
+            } else {
+                auto string_fingerprints =
+                    BuildStringFingerprints(tuple.strings[component]);
+                primary_value = at::where(
+                    tuple.validity[component], string_fingerprints.primary,
+                    at::zeros_like(string_fingerprints.primary));
+                secondary_value = at::where(
+                    tuple.validity[component], string_fingerprints.secondary,
+                    at::zeros_like(string_fingerprints.secondary));
+            }
         } else {
             primary_value = tuple.values[component];
             secondary_value = tuple.values[component];
@@ -861,7 +897,14 @@ ResidentMixedTuple LoadSelectedMixedTuple(
         if (IsStringScalarType(state->scalar_types[component])) {
             ValidateResidentStringColumn(
                 column, state->device, batch->row_count);
-            result.values.push_back(at::Tensor());
+            if (UsesDictionaryCodes(state, component)) {
+                auto codes =
+                    column.dictionary_codes.index_select(0, selected_rows);
+                result.values.push_back(
+                    at::where(validity, codes, at::zeros_like(codes)));
+            } else {
+                result.values.push_back(at::Tensor());
+            }
             result.strings.push_back(GatherStrings(
                 column.offsets, column.bytes, selected_rows, validity));
         } else {
@@ -958,8 +1001,15 @@ at::Tensor ExactLocalTupleMatches(
                        .eq(tuple.validity[component].index_select(
                            0, representative_ids));
         if (IsStringScalarType(state->scalar_types[component])) {
-            matches &= ExactLocalStringMatches(
-                tuple.strings[component], row_ids, representative_ids);
+            if (UsesDictionaryCodes(state, component)) {
+                matches &= tuple.values[component]
+                               .index_select(0, row_ids)
+                               .eq(tuple.values[component].index_select(
+                                   0, representative_ids));
+            } else {
+                matches &= ExactLocalStringMatches(
+                    tuple.strings[component], row_ids, representative_ids);
+            }
         } else {
             matches &= tuple.values[component]
                            .index_select(0, row_ids)
@@ -1146,9 +1196,16 @@ at::Tensor ExactCandidateMatches(
             state->dense_validity[component].index_select(0, dense_ids);
         matches &= query_validity.eq(dense_validity);
         if (IsStringScalarType(state->scalar_types[component])) {
-            matches &= ExactStringCandidateMatches(
-                state, component, queries.strings[component], query_ids,
-                dense_ids);
+            if (UsesDictionaryCodes(state, component)) {
+                matches &= queries.values[component]
+                               .index_select(0, query_ids)
+                               .eq(state->dense_values[component].index_select(
+                                   0, dense_ids));
+            } else {
+                matches &= ExactStringCandidateMatches(
+                    state, component, queries.strings[component], query_ids,
+                    dense_ids);
+            }
         } else {
             matches &= queries.values[component]
                            .index_select(0, query_ids)
@@ -1260,7 +1317,11 @@ void ExactLookupRunFallback(
                 0, run.dense_ids));
         if (IsStringScalarType(state->scalar_types[component])) {
             const auto &arena = state->dense_strings[component];
-            run_categories.values.push_back(at::Tensor());
+            run_categories.values.push_back(
+                UsesDictionaryCodes(state, component)
+                    ? state->dense_values[component].index_select(
+                          0, run.dense_ids)
+                    : at::Tensor());
             run_categories.strings.push_back(GatherStrings(
                 arena.offsets, arena.bytes, run.dense_ids));
         } else {
@@ -1500,6 +1561,15 @@ int64_t ProjectedPersistentPayloadBytes(
             total, dense_capacity,
             "composite projected validity payload exceeds signed 64-bit range");
         if (IsStringScalarType(state->scalar_types[component])) {
+            if (UsesDictionaryCodes(state, component)) {
+                total = CheckedAdd(
+                    total,
+                    CheckedMultiply(
+                        dense_capacity,
+                        static_cast<int64_t>(sizeof(int32_t)),
+                        "composite projected dictionary-code payload exceeds signed 64-bit range"),
+                    "composite projected payload exceeds signed 64-bit range");
+            }
             const auto required_offsets = CheckedAdd(
                 required_groups, 1,
                 "composite projected string offsets exceed signed 64-bit range");
@@ -1571,6 +1641,134 @@ void ValidateEncodeColumns(
                 "resident composite numeric component type, device, or row count differs from state");
         }
     }
+}
+
+bool SameDictionaryDomain(const TqexDictionaryDomain &left,
+                          const TqexDictionaryDomain &right) {
+    return left.id == right.id && left.cardinality == right.cardinality &&
+           left.semantics == right.semantics;
+}
+
+struct CompositeDictionaryBindingSnapshot {
+    std::vector<CompositeStringInputMode> modes;
+    std::vector<TqexDictionaryDomain> domains;
+    std::vector<at::Tensor> dense_values;
+    int64_t current_live_payload_bytes = 0;
+};
+
+void RestoreCompositeDictionaryBindings(
+    tqex_composite_group_key_state *state,
+    CompositeDictionaryBindingSnapshot snapshot) {
+    state->string_input_modes = std::move(snapshot.modes);
+    state->string_dictionary_domains = std::move(snapshot.domains);
+    state->dense_values = std::move(snapshot.dense_values);
+    state->current_live_payload_bytes = snapshot.current_live_payload_bytes;
+}
+
+CompositeDictionaryBindingSnapshot BindCompositeDictionaryDomains(
+    tqex_composite_group_key_state *state,
+    const tqex_batch_state *batch, const int32_t *key_slots) {
+    CompositeDictionaryBindingSnapshot snapshot {
+        state->string_input_modes, state->string_dictionary_domains,
+        state->dense_values, state->current_live_payload_bytes};
+    auto proposed_modes = state->string_input_modes;
+    auto proposed_domains = state->string_dictionary_domains;
+    int64_t new_dictionary_components = 0;
+    for (size_t component = 0; component < state->scalar_types.size();
+         ++component) {
+        if (!IsStringScalarType(state->scalar_types[component])) {
+            continue;
+        }
+        if (state->string_input_modes[component] ==
+            CompositeStringInputMode::RAW) {
+            continue;
+        }
+        const auto &column = batch->columns[static_cast<size_t>(key_slots[component])];
+        const auto domain = TqexQueryDictionaryDomain(column);
+        if (domain.semantics ==
+                TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
+            (domain.id == 0 || domain.cardinality < 0 ||
+             domain.cardinality > kMaxCompositeDictionaryCardinality)) {
+            throw std::invalid_argument(
+                "authoritative composite dictionary metadata is invalid or exceeds its bounded cardinality");
+        }
+        const auto authoritative =
+            domain.semantics ==
+                TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
+            domain.id != 0 && domain.cardinality >= 0;
+        if (state->string_input_modes[component] ==
+            CompositeStringInputMode::DICTIONARY) {
+            if (!authoritative ||
+                !SameDictionaryDomain(
+                    state->string_dictionary_domains[component], domain)) {
+                throw std::invalid_argument(
+                    "authoritative composite dictionary domain mismatch");
+            }
+        } else if (authoritative) {
+            proposed_modes[component] = CompositeStringInputMode::DICTIONARY;
+            proposed_domains[component] = domain;
+            ++new_dictionary_components;
+        } else {
+            proposed_modes[component] = CompositeStringInputMode::RAW;
+        }
+        if (proposed_modes[component] ==
+            CompositeStringInputMode::DICTIONARY) {
+            if (!column.dictionary_codes.defined() ||
+                column.dictionary_codes.scalar_type() != at::kInt ||
+                column.dictionary_codes.device() != state->device ||
+                column.dictionary_codes.numel() != batch->row_count) {
+                throw std::invalid_argument(
+                    "authoritative composite dictionary codes are invalid");
+            }
+            if (column.validity.defined()) {
+                auto invalid = column.validity.logical_and(
+                    column.dictionary_codes.lt(0) |
+                    column.dictionary_codes.ge(domain.cardinality));
+                if (invalid.any().item<bool>()) {
+                    throw std::out_of_range(
+                        "authoritative composite dictionary code is out of range");
+                }
+            } else if ((column.dictionary_codes.lt(0) |
+                        column.dictionary_codes.ge(domain.cardinality))
+                           .any()
+                           .item<bool>()) {
+                throw std::out_of_range(
+                    "authoritative composite dictionary code is out of range");
+            }
+        }
+    }
+
+    auto projected = state->current_live_payload_bytes;
+    projected = CheckedAdd(
+        projected,
+        CheckedMultiply(
+            new_dictionary_components,
+            CheckedMultiply(
+                state->dense_capacity,
+                static_cast<int64_t>(sizeof(int32_t)),
+                "composite dictionary initial payload exceeds signed 64-bit range"),
+            "composite dictionary initial payload exceeds signed 64-bit range"),
+        "composite dictionary binding payload exceeds signed 64-bit range");
+    EnforceLivePayloadBudget(state, projected);
+    try {
+        state->string_input_modes = std::move(proposed_modes);
+        state->string_dictionary_domains = std::move(proposed_domains);
+        const auto code_options =
+            at::TensorOptions().dtype(at::kInt).device(state->device);
+        for (size_t component = 0; component < state->scalar_types.size();
+             ++component) {
+            if (UsesDictionaryCodes(state, component) &&
+                !state->dense_values[component].defined()) {
+                state->dense_values[component] =
+                    at::empty({state->dense_capacity}, code_options);
+            }
+        }
+        state->current_live_payload_bytes = CurrentPersistentPayloadBytes(state);
+    } catch (...) {
+        RestoreCompositeDictionaryBindings(state, snapshot);
+        throw;
+    }
+    return snapshot;
 }
 
 std::vector<int64_t> SelectedStringBytesByComponent(
@@ -1718,8 +1916,12 @@ void EnsureDenseCapacity(tqex_composite_group_key_state *state,
                 .copy_(state->dense_validity[component].narrow(
                     0, 0, state->dense_count));
         }
-        if (!IsStringScalarType(state->scalar_types[component])) {
-            auto grown_values = at::empty({new_capacity}, long_options);
+        if (!IsStringScalarType(state->scalar_types[component]) ||
+            UsesDictionaryCodes(state, component)) {
+            const auto value_options = UsesDictionaryCodes(state, component)
+                                           ? state->dense_values[component].options()
+                                           : long_options;
+            auto grown_values = at::empty({new_capacity}, value_options);
             if (state->dense_count > 0) {
                 grown_values.narrow(0, 0, state->dense_count)
                     .copy_(state->dense_values[component].narrow(
@@ -1814,6 +2016,11 @@ void AppendDenseCategories(tqex_composite_group_key_state *state,
                 state, component, categories.strings[component],
                 categories.validity[component], append_count,
                 required_count);
+            if (UsesDictionaryCodes(state, component)) {
+                state->dense_values[component]
+                    .narrow(0, state->dense_count, append_count)
+                    .copy_(categories.values[component]);
+            }
         } else {
             state->dense_values[component]
                 .narrow(0, state->dense_count, append_count)
@@ -2287,6 +2494,8 @@ extern "C" int32_t tqex_composite_group_key_state_encode_batch(
         *output_slot = -1;
     }
     bool mutation_started = false;
+    bool bindings_prepared = false;
+    CompositeDictionaryBindingSnapshot binding_snapshot;
     try {
         if (!state || !batch || !key_slots || !output_slot) {
             throw std::invalid_argument(
@@ -2307,6 +2516,9 @@ extern "C" int32_t tqex_composite_group_key_state_encode_batch(
                 "resident batch device, row count, or selection is invalid");
         }
         ValidateEncodeColumns(state, batch, key_slots);
+        binding_snapshot =
+            BindCompositeDictionaryDomains(state, batch, key_slots);
+        bindings_prepared = true;
         const auto call_owned_payload_bytes =
             CallOwnedPayloadBytes(batch->row_count);
         auto call_peak = CheckedAdd(
@@ -2326,18 +2538,30 @@ extern "C" int32_t tqex_composite_group_key_state_encode_batch(
             std::max(state->peak_live_payload_bytes, call_peak);
         return 0;
     } catch (const CompositeBudgetExceeded &exception) {
+        if (state && bindings_prepared && !mutation_started) {
+            RestoreCompositeDictionaryBindings(
+                state, std::move(binding_snapshot));
+        }
         if (state && mutation_started) {
             state->poisoned = true;
         }
         CopyError(error, error_capacity, ExceptionMessage(exception));
         return 1;
     } catch (const std::exception &exception) {
+        if (state && bindings_prepared && !mutation_started) {
+            RestoreCompositeDictionaryBindings(
+                state, std::move(binding_snapshot));
+        }
         if (state && mutation_started) {
             state->poisoned = true;
         }
         CopyError(error, error_capacity, ExceptionMessage(exception));
         return 1;
     } catch (...) {
+        if (state && bindings_prepared && !mutation_started) {
+            RestoreCompositeDictionaryBindings(
+                state, std::move(binding_snapshot));
+        }
         if (state && mutation_started) {
             state->poisoned = true;
         }

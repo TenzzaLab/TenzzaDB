@@ -43,6 +43,14 @@ class CompositeState(ctypes.Structure):
     pass
 
 
+class DictionaryDomain(ctypes.Structure):
+    _fields_ = [
+        ("id", ctypes.c_uint64),
+        ("cardinality", ctypes.c_int64),
+        ("semantics", ctypes.c_int32),
+    ]
+
+
 class FilterState(ctypes.Structure):
     pass
 
@@ -246,6 +254,16 @@ class CompositeGroupKeyTest(unittest.TestCase):
             ctypes.c_size_t,
         ]
         lib.tqex_batch_add_string_column.restype = ctypes.c_int32
+        lib.tqex_batch_attach_dictionary_domain.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int64,
+            ctypes.POINTER(DictionaryDomain),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.tqex_batch_attach_dictionary_domain.restype = ctypes.c_int32
         lib.tqex_batch_device_index.argtypes = [ctypes.c_void_p]
         lib.tqex_batch_device_index.restype = ctypes.c_int32
         lib.tqex_batch_reset_selection.argtypes = [
@@ -461,6 +479,24 @@ class CompositeGroupKeyTest(unittest.TestCase):
             self.assertEqual(status, 0, self._error(error))
         finally:
             self.library.tqex_filter_state_destroy(state)
+
+    def attach_dictionary_domain(
+        self, batch, string_slot, codes, domain_id, cardinality
+    ):
+        codes_array = (ctypes.c_int32 * len(codes))(*codes)
+        domain = DictionaryDomain(domain_id, cardinality, 2)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_attach_dictionary_domain(
+            batch,
+            string_slot,
+            codes_array,
+            len(codes),
+            ctypes.byref(domain),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error(error))
+        return codes_array
 
     def encode(self, state, batch, key_slots):
         slots = (ctypes.c_int32 * len(key_slots))(*key_slots)
@@ -814,6 +850,52 @@ class CompositeGroupKeyTest(unittest.TestCase):
                 self.library.tqex_batch_destroy(batch)
             self.library.tqex_composite_group_key_state_destroy(state)
 
+    def run_authoritative_composite_case(self, device_index=-1):
+        state = self.create_bounded_state(
+            [ScalarType.STRING, ScalarType.INT64],
+            max_groups=16,
+            max_string_bytes=1024,
+            max_live_payload_bytes=64 * 1024 * 1024,
+            device_index=device_index,
+        )
+        batches = []
+        keepalive = []
+        try:
+            cases = (
+                (
+                    [b"\xff", b"", b"\x00", b"ignored-null"],
+                    [1, 1, 1, 0],
+                    [2, 0, 1, 0],
+                ),
+                ([b"", b"tail", b"\xff"], [1, 1, 1], [0, 3, 2]),
+            )
+            for strings, validity, codes in cases:
+                batch = self.create_batch(len(strings), device_index)
+                string_slot = self.add_string_column(batch, strings, validity)
+                number_slot = self.add_column(
+                    batch, ScalarType.INT64, [7] * len(strings)
+                )
+                keepalive.append(
+                    self.attach_dictionary_domain(
+                        batch, string_slot, codes, 31337, 4
+                    )
+                )
+                encoded_slot = self.encode(
+                    state, batch, [string_slot, number_slot]
+                )
+                batches.append((batch, encoded_slot))
+            group_count = self.library.tqex_composite_group_key_active_group_count(
+                state
+            )
+            strings = self.export_string_component(state, 0)
+            numbers = self.export_component(state, 1)
+            counts = self.count_groups(batches, group_count, device_index)
+            return list(zip(strings, numbers)), counts
+        finally:
+            for batch, _ in batches:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
     def test_version_and_cpu_backend_probe(self):
         self.assertEqual(self.library.tqex_composite_group_key_c_api_version(), 5)
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
@@ -911,6 +993,93 @@ class CompositeGroupKeyTest(unittest.TestCase):
             0,
         )
         self.assertIn("device index", self._error(error))
+
+    def test_authoritative_varchar_component_preserves_raw_representatives(self):
+        self.assertEqual(
+            self.run_authoritative_composite_case(),
+            (
+                [(b"\xff", 7), (b"", 7), (b"\x00", 7), (None, 7), (b"tail", 7)],
+                [2, 2, 1, 1, 1],
+            ),
+        )
+
+    def test_authoritative_composite_domain_mismatch_fails_closed_and_retries(self):
+        state = self.create_state([ScalarType.STRING, ScalarType.INT64])
+        first = self.create_batch(1)
+        mismatch = self.create_batch(1)
+        retry = self.create_batch(1)
+        keepalive = []
+        try:
+            def prepare(batch, value, domain_id):
+                string_slot = self.add_string_column(batch, [value])
+                number_slot = self.add_column(batch, ScalarType.INT64, [1])
+                keepalive.append(
+                    self.attach_dictionary_domain(
+                        batch, string_slot, [0], domain_id, 1
+                    )
+                )
+                return [string_slot, number_slot]
+
+            self.encode(state, first, prepare(first, b"a", 500))
+            mismatch_slots = prepare(mismatch, b"b", 501)
+            self.encode_failure(state, mismatch, mismatch_slots, "domain mismatch")
+            self.encode(state, retry, prepare(retry, b"a", 500))
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), 1
+            )
+        finally:
+            self.library.tqex_batch_destroy(retry)
+            self.library.tqex_batch_destroy(mismatch)
+            self.library.tqex_batch_destroy(first)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_raw_composite_mode_ignores_later_authoritative_sidecar(self):
+        state = self.create_state([ScalarType.STRING, ScalarType.INT64])
+        raw = self.create_batch(1)
+        coded = self.create_batch(1)
+        try:
+            raw_slots = [
+                self.add_string_column(raw, [b"same"]),
+                self.add_column(raw, ScalarType.INT64, [4]),
+            ]
+            self.encode(state, raw, raw_slots)
+            coded_string = self.add_string_column(coded, [b"same"])
+            codes = self.attach_dictionary_domain(coded, coded_string, [0], 600, 1)
+            self.assertIsNotNone(codes)
+            coded_slots = [
+                coded_string,
+                self.add_column(coded, ScalarType.INT64, [4]),
+            ]
+            self.encode(state, coded, coded_slots)
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), 1
+            )
+        finally:
+            self.library.tqex_batch_destroy(coded)
+            self.library.tqex_batch_destroy(raw)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_authoritative_composite_max_cardinality_is_admitted(self):
+        state = self.create_state([ScalarType.STRING, ScalarType.INT64])
+        batch = self.create_batch(1)
+        try:
+            string_slot = self.add_string_column(batch, [b"value"])
+            number_slot = self.add_column(batch, ScalarType.INT64, [1])
+            codes = self.attach_dictionary_domain(
+                batch,
+                string_slot,
+                [0],
+                700,
+                2**31 - 1,
+            )
+            self.assertIsNotNone(codes)
+            self.encode(state, batch, [string_slot, number_slot])
+            self.assertEqual(
+                self.library.tqex_composite_group_key_active_group_count(state), 1
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
 
         state = self.create_state([ScalarType.INT32, ScalarType.INT64])
         batch = self.create_batch(1)
@@ -2553,6 +2722,11 @@ class CompositeGroupKeyTest(unittest.TestCase):
         self.assertIn("ExactStringCandidateMatches", encode_source)
         self.assertIn("FingerprintFirstExactMixedTupleEncode", encode_source)
         self.assertIn("ExactLocalTupleMatches", encode_source)
+        self.assertIn("BindCompositeDictionaryDomains", encode_source)
+        self.assertIn("UsesDictionaryCodes", encode_source)
+        self.assertIn("kMaxCompositeDictionaryCardinality", encode_source)
+        self.assertIn("authoritative composite dictionary domain mismatch", encode_source)
+        self.assertIn("AppendDenseStringComponent", encode_source)
         local_string_match = encode_source[
             encode_source.index("at::Tensor ExactLocalStringMatches") :
             encode_source.index("at::Tensor ExactLocalTupleMatches")
@@ -2695,6 +2869,13 @@ class CompositeGroupKeyTest(unittest.TestCase):
         self.assertEqual(
             self.run_selected_export_case(0),
             self.run_selected_export_case(-1),
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_authoritative_composite_matches_cpu(self):
+        self.assertEqual(
+            self.run_authoritative_composite_case(0),
+            self.run_authoritative_composite_case(-1),
         )
 
 
