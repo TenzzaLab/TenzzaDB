@@ -410,7 +410,8 @@ idx_t GroupedPlanKeyCount(const NativePlan &plan) {
 }
 
 idx_t GroupedPlanAggregateSourceOffset(const NativePlan &plan) {
-    return GroupedPlanKeyCount(plan) + plan.grouped_literal_outputs.size();
+    return GroupedPlanKeyCount(plan) + plan.grouped_affine_outputs.size() +
+           plan.grouped_literal_outputs.size();
 }
 
 bool HasCanonicalGroupedKeyLiteralAggregateOutputs(const NativePlan &plan) {
@@ -492,6 +493,7 @@ bool CanUseGroupedDictionaryDistinctOncePlan(const NativePlan &plan) {
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
         !plan.scan->bind_data || !plan.requires_group_key_encoding ||
         plan.grouped_keys.size() > 1 ||
+        !plan.grouped_affine_outputs.empty() ||
         !plan.grouped_literal_outputs.empty() ||
         plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         !plan.expression_instructions.empty() ||
@@ -1795,6 +1797,90 @@ bool TryBuildGroupedLiteralOutput(
     return true;
 }
 
+bool IsSignedFixedWidthInteger(const LogicalType &type) {
+    return type.id() == LogicalTypeId::TINYINT ||
+           type.id() == LogicalTypeId::SMALLINT ||
+           type.id() == LogicalTypeId::INTEGER ||
+           type.id() == LogicalTypeId::BIGINT;
+}
+
+bool TryGetExactSignedIntegerConstant(const BoundConstantExpression &constant,
+                                      int64_t &value) {
+    if (constant.value.IsNull() ||
+        constant.value.type() != constant.return_type ||
+        !IsSignedFixedWidthInteger(constant.return_type)) {
+        return false;
+    }
+    switch (constant.return_type.id()) {
+    case LogicalTypeId::TINYINT:
+        value = constant.value.GetValue<int8_t>();
+        return true;
+    case LogicalTypeId::SMALLINT:
+        value = constant.value.GetValue<int16_t>();
+        return true;
+    case LogicalTypeId::INTEGER:
+        value = constant.value.GetValue<int32_t>();
+        return true;
+    case LogicalTypeId::BIGINT:
+        value = constant.value.GetValue<int64_t>();
+        return true;
+    default:
+        return false;
+    }
+}
+
+struct GroupedAffineDeterminantCandidate {
+    idx_t base_scan_index = 0;
+    LogicalType result_type;
+    int64_t constant = 0;
+    bool subtract = false;
+};
+
+bool TryParseGroupedAffineDeterminant(
+    const Expression &expression, const LogicalOperator &scan_source,
+    const LogicalGet &get, const vector<idx_t> &direct_integral_sources,
+    GroupedAffineDeterminantCandidate &candidate) {
+    if (expression.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+        !IsSignedFixedWidthInteger(expression.return_type)) {
+        return false;
+    }
+    auto &function = expression.Cast<BoundFunctionExpression>();
+    const bool subtract = function.function.name == "-";
+    const bool add = function.function.name == "+";
+    if ((!subtract && !add) || function.children.size() != 2 ||
+        function.children[0]->GetExpressionClass() !=
+            ExpressionClass::BOUND_COLUMN_REF ||
+        function.children[1]->GetExpressionClass() !=
+            ExpressionClass::BOUND_CONSTANT ||
+        function.children[0]->return_type != expression.return_type ||
+        function.children[1]->return_type != expression.return_type) {
+        return false;
+    }
+    auto &source =
+        function.children[0]->Cast<BoundColumnRefExpression>();
+    idx_t scan_index = 0;
+    string ignored;
+    if (!TryResolveGroupedScanBinding(scan_source, source, get, scan_index,
+                                     ignored) ||
+        NativeScanColumnType(get, scan_index) != expression.return_type ||
+        std::find(direct_integral_sources.begin(),
+                  direct_integral_sources.end(), scan_index) ==
+            direct_integral_sources.end()) {
+        return false;
+    }
+    int64_t constant = 0;
+    if (!TryGetExactSignedIntegerConstant(
+            function.children[1]->Cast<BoundConstantExpression>(),
+            constant)) {
+        return false;
+    }
+    candidate.base_scan_index = scan_index;
+    candidate.result_type = expression.return_type;
+    candidate.constant = constant;
+    candidate.subtract = subtract;
+    return true;
+}
+
 NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     NativePlanCandidate result;
     GroupedTopNScanShape shape;
@@ -1929,6 +2015,48 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
         NativeScanColumnCount(get) +
         (requires_dictionary_rowid ? 1 : 0);
     const auto sql_group_key_count = aggregate_op.groups.size();
+    vector<idx_t> direct_integral_sources;
+    for (const auto &group : aggregate_op.groups) {
+        const auto *group_expression =
+            StripInternalGroupedKeyWrappers(group.get());
+        if (!group_expression ||
+            group_expression->GetExpressionClass() !=
+                ExpressionClass::BOUND_COLUMN_REF ||
+            !IsSignedFixedWidthInteger(group_expression->return_type)) {
+            continue;
+        }
+        idx_t scan_index = 0;
+        string ignored;
+        if (!TryResolveGroupedScanBinding(
+                *aggregate_op.children[0],
+                group_expression->Cast<BoundColumnRefExpression>(), get,
+                scan_index, ignored) ||
+            NativeScanColumnType(get, scan_index) !=
+                group_expression->return_type ||
+            std::find(direct_integral_sources.begin(),
+                      direct_integral_sources.end(), scan_index) !=
+                direct_integral_sources.end()) {
+            continue;
+        }
+        direct_integral_sources.push_back(scan_index);
+    }
+    vector<optional_idx> affine_candidate_indices(sql_group_key_count);
+    vector<GroupedAffineDeterminantCandidate> affine_candidates;
+    affine_candidates.reserve(sql_group_key_count);
+    for (idx_t group_index = 0; group_index < sql_group_key_count;
+         group_index++) {
+        const auto *group_expression = StripInternalGroupedKeyWrappers(
+            aggregate_op.groups[group_index].get());
+        GroupedAffineDeterminantCandidate candidate;
+        if (group_expression && TryParseGroupedAffineDeterminant(
+                                    *group_expression,
+                                    *aggregate_op.children[0], get,
+                                    direct_integral_sources, candidate)) {
+            affine_candidate_indices[group_index] =
+                affine_candidates.size();
+            affine_candidates.push_back(std::move(candidate));
+        }
+    }
     const auto eliminable_constant_count = NumericCast<idx_t>(std::count_if(
         aggregate_op.groups.begin(), aggregate_op.groups.end(),
         [](const unique_ptr<Expression> &group) {
@@ -1940,13 +2068,19 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     vector<optional_idx> sql_group_source_remap(sql_group_key_count);
     vector<idx_t> eliminated_constant_groups;
     vector<NativeGroupedLiteralOutputSpec> constant_literal_outputs;
+    vector<idx_t> eliminated_affine_groups;
+    vector<NativeGroupedAffineOutputSpec> affine_outputs;
+    vector<pair<idx_t, idx_t>> direct_integral_key_indices;
     eliminated_constant_groups.reserve(eliminable_constant_count);
     constant_literal_outputs.reserve(eliminable_constant_count);
+    eliminated_affine_groups.reserve(affine_candidates.size());
+    affine_outputs.reserve(affine_candidates.size());
     vector<NativeGroupedKeySpec> grouped_keys;
     grouped_keys.reserve(sql_group_key_count -
                          (eliminate_constant_keys
                               ? eliminable_constant_count
-                              : 0));
+                              : 0) -
+                         affine_candidates.size());
     for (idx_t group_index = 0; group_index < sql_group_key_count;
          group_index++) {
         const auto *group_expression = StripInternalGroupedKeyWrappers(
@@ -1966,7 +2100,29 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
                 std::move(constant_output));
             continue;
         }
+        if (affine_candidate_indices[group_index].IsValid()) {
+            const auto candidate_index =
+                affine_candidate_indices[group_index].GetIndex();
+            if (candidate_index >= affine_candidates.size()) {
+                return UnsupportedExpression(
+                    aggregate_op,
+                    "native grouped affine determinant index is out of range",
+                    group_path);
+            }
+            const auto &candidate = affine_candidates[candidate_index];
+            NativeGroupedAffineOutputSpec output;
+            // Resolve the scan source to a retained real-key index after all
+            // SQL group expressions have been visited.
+            output.base_key_index = candidate.base_scan_index;
+            output.result_type = candidate.result_type;
+            output.constant = candidate.constant;
+            output.subtract = candidate.subtract;
+            eliminated_affine_groups.push_back(group_index);
+            affine_outputs.push_back(std::move(output));
+            continue;
+        }
         NativeGroupedKeySpec key_spec;
+        optional_idx direct_integral_scan_index;
         if (group_expression &&
             group_expression->GetExpressionClass() ==
                 ExpressionClass::BOUND_COLUMN_REF) {
@@ -1983,6 +2139,9 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
             }
             key_spec.runtime_source_index = scan_index;
             key_spec.logical_type = NativeScanColumnType(get, scan_index);
+            if (IsSignedFixedWidthInteger(key_spec.logical_type)) {
+                direct_integral_scan_index = scan_index;
+            }
         } else if (group_expression &&
                    group_expression->GetExpressionClass() ==
                        ExpressionClass::BOUND_CASE) {
@@ -2025,6 +2184,10 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
                 group_path);
         }
         sql_group_source_remap[group_index] = grouped_keys.size();
+        if (direct_integral_scan_index.IsValid()) {
+            direct_integral_key_indices.emplace_back(
+                direct_integral_scan_index.GetIndex(), grouped_keys.size());
+        }
         grouped_keys.push_back(std::move(key_spec));
     }
     const auto group_key_count = grouped_keys.size();
@@ -2034,11 +2197,35 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
             "native grouped top-n constant-key elimination requires at least one non-constant group key",
             "AGGREGATE/groups");
     }
+    for (idx_t affine_index = 0; affine_index < affine_outputs.size();
+         affine_index++) {
+        auto &output = affine_outputs[affine_index];
+        const auto resolved = std::find_if(
+            direct_integral_key_indices.begin(),
+            direct_integral_key_indices.end(),
+            [&](const pair<idx_t, idx_t> &entry) {
+                return entry.first == output.base_key_index;
+            });
+        if (resolved == direct_integral_key_indices.end() ||
+            resolved->second >= grouped_keys.size() ||
+            grouped_keys[resolved->second].logical_type != output.result_type) {
+            return UnsupportedExpression(
+                aggregate_op,
+                "native grouped affine determinant lost its retained base key",
+                "AGGREGATE/groups[" +
+                    std::to_string(eliminated_affine_groups[affine_index]) +
+                    "]");
+        }
+        output.base_key_index = resolved->second;
+        sql_group_source_remap[eliminated_affine_groups[affine_index]] =
+            group_key_count + affine_index;
+    }
+    const auto affine_output_count = affine_outputs.size();
     for (idx_t constant_index = 0;
          constant_index < eliminated_constant_groups.size();
          ++constant_index) {
         sql_group_source_remap[eliminated_constant_groups[constant_index]] =
-            group_key_count + constant_index;
+            group_key_count + affine_output_count + constant_index;
     }
     const auto literal_output_count = constant_literal_outputs.size();
     auto remap_sql_grouped_source =
@@ -2055,8 +2242,8 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
         if (sql_aggregate_index >= aggregate_op.expressions.size()) {
             return false;
         }
-        native_source = group_key_count + literal_output_count +
-                        sql_aggregate_index;
+        native_source = group_key_count + affine_output_count +
+                        literal_output_count + sql_aggregate_index;
         return true;
     };
     const auto &first_group_key = grouped_keys[0];
@@ -2153,6 +2340,7 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     native_plan->grouped_group_key_encoder_scalar_type =
         first_group_key.encoder_scalar_type;
     native_plan->grouped_keys = std::move(grouped_keys);
+    native_plan->grouped_affine_outputs = std::move(affine_outputs);
     native_plan->runtime_input_count = NativeScanColumnCount(get);
     native_plan->string_filters =
         std::move(grouped_filter_plan.string_filters);
@@ -2273,12 +2461,22 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
         const auto source = native_plan->grouped_output_sources[output_index];
         LogicalType source_type;
         const auto aggregate_source_offset =
-            group_key_count + native_plan->grouped_literal_outputs.size();
+            group_key_count + native_plan->grouped_affine_outputs.size() +
+            native_plan->grouped_literal_outputs.size();
         if (source < group_key_count) {
             source_type = native_plan->grouped_keys[source].logical_type;
+        } else if (source <
+                   group_key_count +
+                       native_plan->grouped_affine_outputs.size()) {
+            source_type =
+                native_plan
+                    ->grouped_affine_outputs[source - group_key_count]
+                    .result_type;
         } else if (source < aggregate_source_offset) {
             source_type = native_plan
-                              ->grouped_literal_outputs[source - group_key_count]
+                              ->grouped_literal_outputs[
+                                  source - group_key_count -
+                                  native_plan->grouped_affine_outputs.size()]
                               .value.type();
         } else {
             const auto aggregate_index = source - aggregate_source_offset;
@@ -2312,7 +2510,8 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
                 "TOP_N/limit");
         }
         const auto aggregate_source_offset =
-            group_key_count + native_plan->grouped_literal_outputs.size();
+            group_key_count + native_plan->grouped_affine_outputs.size() +
+            native_plan->grouped_literal_outputs.size();
         if (order_source < aggregate_source_offset) {
             return UnsupportedExpression(
                 top_n,
@@ -2399,7 +2598,8 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
             "TOP_N/ordering");
     }
     const auto aggregate_source_offset =
-        group_key_count + native_plan->grouped_literal_outputs.size();
+        group_key_count + native_plan->grouped_affine_outputs.size() +
+        native_plan->grouped_literal_outputs.size();
     if (order_source < group_key_count) {
         if (group_key_count != 1 ||
             first_group_key.logical_type.id() == LogicalTypeId::VARCHAR) {
@@ -2408,6 +2608,13 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
                 "native encoded grouped top-n ORDER BY supports only one fixed-width group key",
                 "TOP_N/ordering[0]");
         }
+    } else if (order_source <
+               group_key_count +
+                   native_plan->grouped_affine_outputs.size()) {
+        return UnsupportedExpression(
+            top_n,
+            "native encoded grouped top-n cannot ORDER BY an affine determinant output without a proven base-key order mapping",
+            "TOP_N/ordering[0]");
     } else if (order_source < aggregate_source_offset) {
         return UnsupportedExpression(
             top_n,
@@ -2471,6 +2678,10 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
         true, TqexSupportCode::SUPPORTED,
         "complete grouped TOP_N aggregate scan lowered for native ATen execution" +
             NativeExpressionCseSummary(*result.plan) +
+            (affine_output_count == 0
+                 ? string()
+                 : "; affine-group-keys-eliminated=" +
+                       std::to_string(affine_output_count)) +
             (literal_output_count == 0
                  ? string()
                  : "; constant-group-keys-eliminated=" +
@@ -13936,9 +14147,18 @@ NativePlanCandidate LowerGroupedFullOrderScan(const LogicalOperator &root) {
             GroupedPlanAggregateSourceOffset(*native_plan);
         if (source < key_count) {
             source_type = native_plan->grouped_keys[source].logical_type;
+        } else if (source <
+                   key_count +
+                       native_plan->grouped_affine_outputs.size()) {
+            source_type =
+                native_plan
+                    ->grouped_affine_outputs[source - key_count]
+                    .result_type;
         } else if (source < aggregate_source_offset) {
             source_type = native_plan
-                              ->grouped_literal_outputs[source - key_count]
+                              ->grouped_literal_outputs[
+                                  source - key_count -
+                                  native_plan->grouped_affine_outputs.size()]
                               .value.type();
         } else {
             const auto aggregate_index = source - aggregate_source_offset;
@@ -23944,6 +24164,7 @@ bool TryGetNativeGroupedTopNPipelineShape(
         return reject("SHAPE_NOT_GROUPED_TOPN");
     }
     if (plan.grouped_keys.size() != 2 ||
+        !plan.grouped_affine_outputs.empty() ||
         !plan.grouped_literal_outputs.empty() ||
         plan.grouped_aggregates.size() != 3 ||
         plan.grouped_numeric_aggregate_output_indices.size() != 3 ||

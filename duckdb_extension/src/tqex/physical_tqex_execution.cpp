@@ -11,6 +11,8 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/constants.hpp"
+#include "duckdb/common/operator/add.hpp"
+#include "duckdb/common/operator/subtract.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -560,6 +562,176 @@ bool ExactIntegralColumnRange(
     return true;
 }
 
+template <class T>
+int64_t CheckedGroupedAffineInteger(
+    const NativeGroupedAffineOutputSpec &spec, int64_t base_value) {
+    const auto base = NumericCast<T>(base_value);
+    const auto constant = NumericCast<T>(spec.constant);
+    T result = 0;
+    const auto valid = spec.subtract
+                           ? TrySubtractOperator::Operation(base, constant,
+                                                            result)
+                           : TryAddOperator::Operation(base, constant, result);
+    if (!valid) {
+        throw OutOfRangeException(
+            "Overflow in grouped affine determinant %s (%s %s %s)!",
+            spec.result_type.ToString(), NumericHelper::ToString(base),
+            spec.subtract ? "-" : "+",
+            NumericHelper::ToString(constant));
+    }
+    return NumericCast<int64_t>(result);
+}
+
+int64_t CheckedGroupedAffineInteger(
+    const NativeGroupedAffineOutputSpec &spec, int64_t base_value) {
+    switch (spec.result_type.id()) {
+    case LogicalTypeId::TINYINT:
+        return CheckedGroupedAffineInteger<int8_t>(spec, base_value);
+    case LogicalTypeId::SMALLINT:
+        return CheckedGroupedAffineInteger<int16_t>(spec, base_value);
+    case LogicalTypeId::INTEGER:
+        return CheckedGroupedAffineInteger<int32_t>(spec, base_value);
+    case LogicalTypeId::BIGINT:
+        return CheckedGroupedAffineInteger<int64_t>(spec, base_value);
+    default:
+        throw InternalException(
+            "native grouped affine output is not a signed fixed-width integer");
+    }
+}
+
+void ValidateGroupedAffineOutputRanges(ClientContext &context,
+                                       const NativePlan &plan) {
+    if (plan.grouped_affine_outputs.empty()) {
+        return;
+    }
+    if (!plan.scan || !plan.scan->bind_data) {
+        throw InternalException(
+            "native grouped affine outputs require a bound base scan");
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    if (!bind.table.IsDuckTable()) {
+        throw InvalidInputException(
+            "native grouped affine determinant range cannot be proven for a non-DuckDB table");
+    }
+    auto &table = bind.table.Cast<DuckTableEntry>();
+    const auto total_rows = table.GetStorage().GetTotalRows();
+    if (total_rows == 0) {
+        return;
+    }
+    const auto key_count =
+        plan.grouped_keys.empty() ? idx_t(1) : plan.grouped_keys.size();
+    for (const auto &spec : plan.grouped_affine_outputs) {
+        if (spec.base_key_index >= key_count) {
+            throw InternalException(
+                "native grouped affine determinant base key is out of range");
+        }
+        const auto base_source =
+            plan.grouped_keys.empty()
+                ? plan.grouped_group_key_input_index
+                : plan.grouped_keys[spec.base_key_index]
+                      .runtime_source_index;
+        const auto &base_type =
+            plan.grouped_keys.empty()
+                ? plan.grouped_group_key_type
+                : plan.grouped_keys[spec.base_key_index].logical_type;
+        if (base_type != spec.result_type ||
+            base_source >= plan.scan->column_ids.size()) {
+            throw InternalException(
+                "native grouped affine determinant base key contract is inconsistent");
+        }
+        const auto &column_id =
+            plan.scan->column_ids[base_source];
+        if (column_id.IsRowIdColumn() || column_id.IsEmptyColumn()) {
+            throw InvalidInputException(
+                "native grouped affine determinant range cannot be proven for a synthetic column");
+        }
+        auto stats = table.GetStatistics(
+            context, NumericCast<column_t>(column_id.GetPrimaryIndex()));
+        if (!stats || !NumericStats::HasMinMax(*stats)) {
+            if (stats && !stats->CanHaveNoNull()) {
+                continue;
+            }
+            throw InvalidInputException(
+                "native grouped affine determinant range is unavailable; refusing unchecked key elimination");
+        }
+        const auto minimum = NumericStats::Min(*stats);
+        const auto maximum = NumericStats::Max(*stats);
+        int64_t minimum_value = 0;
+        int64_t maximum_value = 0;
+        switch (spec.result_type.id()) {
+        case LogicalTypeId::TINYINT:
+            minimum_value = minimum.GetValue<int8_t>();
+            maximum_value = maximum.GetValue<int8_t>();
+            break;
+        case LogicalTypeId::SMALLINT:
+            minimum_value = minimum.GetValue<int16_t>();
+            maximum_value = maximum.GetValue<int16_t>();
+            break;
+        case LogicalTypeId::INTEGER:
+            minimum_value = minimum.GetValue<int32_t>();
+            maximum_value = maximum.GetValue<int32_t>();
+            break;
+        case LogicalTypeId::BIGINT:
+            minimum_value = minimum.GetValue<int64_t>();
+            maximum_value = maximum.GetValue<int64_t>();
+            break;
+        default:
+            throw InternalException(
+                "native grouped affine determinant type is unsupported");
+        }
+        bool selected_range_empty = false;
+        if (plan.filter_clauses.size() == 1 &&
+            plan.filter_root_index == 0) {
+            const auto &clause = plan.filter_clauses[0];
+            if (clause.kind == TQEX_FILTER_CLAUSE_COMPARE &&
+                clause.compare_kind == TQEX_FILTER_COMPARE_NE &&
+                clause.column_index >= 0 &&
+                NumericCast<idx_t>(clause.column_index) <
+                    plan.filter_input_indices.size() &&
+                plan.filter_input_indices[NumericCast<idx_t>(
+                    clause.column_index)] == base_source &&
+                clause.scalar_value.type() == spec.result_type &&
+                !clause.scalar_value.IsNull()) {
+                int64_t excluded = 0;
+                switch (spec.result_type.id()) {
+                case LogicalTypeId::TINYINT:
+                    excluded = clause.scalar_value.GetValue<int8_t>();
+                    break;
+                case LogicalTypeId::SMALLINT:
+                    excluded = clause.scalar_value.GetValue<int16_t>();
+                    break;
+                case LogicalTypeId::INTEGER:
+                    excluded = clause.scalar_value.GetValue<int32_t>();
+                    break;
+                case LogicalTypeId::BIGINT:
+                    excluded = clause.scalar_value.GetValue<int64_t>();
+                    break;
+                default:
+                    throw InternalException(
+                        "native grouped affine determinant filter type is unsupported");
+                }
+                if (minimum_value == maximum_value &&
+                    excluded == minimum_value) {
+                    selected_range_empty = true;
+                } else {
+                    if (excluded == minimum_value) {
+                        minimum_value++;
+                    }
+                    if (excluded == maximum_value) {
+                        maximum_value--;
+                    }
+                }
+            }
+        }
+        // Same-type add/subtract by a constant is monotonic. Checking exact
+        // storage endpoints proves every row, including groups outside Top-N.
+        if (!selected_range_empty) {
+            (void)CheckedGroupedAffineInteger(spec, minimum_value);
+            (void)CheckedGroupedAffineInteger(spec, maximum_value);
+        }
+    }
+}
+
 GroupedTopNPipelineQualification QualifyGroupedTopNPipeline(
     ClientContext &context, const NativePlan &plan) {
     GroupedTopNPipelineQualification result;
@@ -890,6 +1062,7 @@ public:
                              const shared_ptr<TqexClientContextState> &hook_state)
         : emitted(false), aggregate_backend(plan.aggregate_backend), aggregate_state(nullptr) {
         hook_state_ref = hook_state;
+        ValidateGroupedAffineOutputRanges(context, plan);
         grouped_topn_pipeline_qualification =
             QualifyGroupedTopNPipeline(context, plan);
         if (plan.cuda_graph_policy == TqexFusionPolicy::REQUIRED &&
@@ -2818,9 +2991,11 @@ constexpr idx_t NATIVE_GROUPED_STRING_OUTPUT_MAX_ROWS = 4096;
 constexpr idx_t NATIVE_GROUPED_COMPOSITE_OUTPUT_MAX_ROWS = 4096;
 
 bool CanUseGroupedUniqueCount(const NativePlan &plan) {
-    const auto aggregate_source =
-        (plan.grouped_keys.empty() ? 1 : plan.grouped_keys.size()) +
-        plan.grouped_literal_outputs.size();
+    const auto key_count =
+        plan.grouped_keys.empty() ? idx_t(1) : plan.grouped_keys.size();
+    const auto aggregate_source = key_count +
+                                  plan.grouped_affine_outputs.size() +
+                                  plan.grouped_literal_outputs.size();
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
         !plan.scan->bind_data || plan.grouped_keys.size() > 1 ||
         !plan.grouped_literal_outputs.empty() ||
@@ -2829,14 +3004,33 @@ bool CanUseGroupedUniqueCount(const NativePlan &plan) {
         plan.grouped_aggregates[0].backend_spec.kind !=
             TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
         plan.grouped_aggregates[0].string_min ||
-        plan.grouped_output_sources.size() != 2 ||
-        plan.grouped_output_sources[0] != 0 ||
-        plan.grouped_output_sources[1] != aggregate_source ||
+        plan.grouped_output_sources.size() != aggregate_source + 1 ||
         plan.grouped_order_sources.size() != 1 ||
         plan.grouped_order_sources[0] != aggregate_source ||
         plan.grouped_order_descending.size() != 1 ||
         plan.grouped_order_nulls_first.size() != 1) {
         return false;
+    }
+    vector<bool> seen(aggregate_source + 1, false);
+    for (const auto source : plan.grouped_output_sources) {
+        if (source > aggregate_source || seen[source]) {
+            return false;
+        }
+        seen[source] = true;
+    }
+    if (std::any_of(seen.begin(), seen.end(), [](bool value) {
+            return !value;
+        })) {
+        return false;
+    }
+    for (const auto &output : plan.grouped_affine_outputs) {
+        if (output.base_key_index != 0 ||
+            output.result_type !=
+                (plan.grouped_keys.empty()
+                     ? plan.grouped_group_key_type
+                     : plan.grouped_keys[0].logical_type)) {
+            return false;
+        }
     }
     const auto key_type =
         plan.grouped_keys.empty() ? plan.grouped_group_key_type.id()
@@ -2860,6 +3054,7 @@ bool CanUseGroupedDistinctOnce(const NativePlan &plan) {
         plan.grouped_literal_outputs.size();
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
         !plan.scan->bind_data || plan.grouped_keys.size() > 1 ||
+        !plan.grouped_affine_outputs.empty() ||
         !plan.grouped_literal_outputs.empty() ||
         plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         plan.grouped_aggregates.size() != 1 ||
@@ -5056,7 +5251,8 @@ idx_t GroupedKeyCount(const NativePlan &plan) {
 }
 
 idx_t GroupedAggregateSourceOffset(const NativePlan &plan) {
-    return GroupedKeyCount(plan) + plan.grouped_literal_outputs.size();
+    return GroupedKeyCount(plan) + plan.grouped_affine_outputs.size() +
+           plan.grouped_literal_outputs.size();
 }
 
 Value GroupedLiteralOutputValue(const NativePlan &plan,
@@ -5676,9 +5872,18 @@ LogicalType GroupedOutputSourceType(const NativePlan &plan, idx_t source) {
     if (source < key_count) {
         return GroupedKeyType(plan, source);
     }
+    const auto affine_source_offset = key_count;
+    const auto literal_source_offset =
+        affine_source_offset + plan.grouped_affine_outputs.size();
+    if (source < literal_source_offset) {
+        return plan.grouped_affine_outputs[source - affine_source_offset]
+            .result_type;
+    }
     const auto aggregate_source_offset = GroupedAggregateSourceOffset(plan);
     if (source < aggregate_source_offset) {
-        return GroupedLiteralOutputValue(plan, source - key_count).type();
+        return GroupedLiteralOutputValue(
+                   plan, source - literal_source_offset)
+            .type();
     }
     const auto aggregate_index = source - aggregate_source_offset;
     if (aggregate_index >= plan.grouped_aggregates.size()) {
@@ -5736,6 +5941,75 @@ Value GroupedStringAggregateValue(
     return Value(std::move(value));
 }
 
+Value GroupedRealKeyOutputValue(
+    const NativePlan &plan, idx_t key_index, idx_t row_index,
+    const vector<int64_t> &group_values,
+    const NativeDenseStringKeys &string_group_values,
+    const vector<NativeDenseCompositeComponent> &composite_group_values,
+    idx_t group_count, idx_t key_output_row_index,
+    idx_t key_output_row_count, int64_t null_group_id) {
+    const auto key_count = GroupedKeyCount(plan);
+    if (key_index >= key_count || row_index >= group_count) {
+        throw InternalException(
+            "native grouped real-key output index is out of range");
+    }
+    if (key_count > 1) {
+        if (key_index >= composite_group_values.size()) {
+            throw InternalException(
+                "native grouped composite output component is unavailable");
+        }
+        return GroupedCompositeKeyValue(
+            plan.grouped_keys[key_index], composite_group_values[key_index],
+            key_output_row_index, key_output_row_count);
+    }
+    const auto &key_type = GroupedKeyType(plan, 0);
+    if (key_type.id() == LogicalTypeId::VARCHAR) {
+        if (key_output_row_index >= key_output_row_count) {
+            throw InternalException(
+                "native grouped string output row is out of range");
+        }
+        if (null_group_id >= 0 &&
+            NumericCast<int64_t>(row_index) == null_group_id) {
+            return Value(key_type);
+        }
+        return GroupedStringKeyValue(string_group_values,
+                                     key_output_row_index,
+                                     key_output_row_count);
+    }
+    if (null_group_id >= 0 &&
+        NumericCast<int64_t>(row_index) == null_group_id) {
+        return Value(key_type);
+    }
+    const auto group_value_index =
+        plan.requires_group_key_encoding ? key_output_row_index : row_index;
+    if (group_value_index >= group_values.size()) {
+        throw InternalException(
+            "native numeric grouped output row is out of range");
+    }
+    return GroupedKeyValue(key_type, group_values[group_value_index]);
+}
+
+int64_t GroupedSignedIntegerValue(const Value &value,
+                                  const LogicalType &type) {
+    if (value.IsNull() || value.type() != type) {
+        throw InternalException(
+            "native grouped affine determinant base value has an invalid type");
+    }
+    switch (type.id()) {
+    case LogicalTypeId::TINYINT:
+        return value.GetValue<int8_t>();
+    case LogicalTypeId::SMALLINT:
+        return value.GetValue<int16_t>();
+    case LogicalTypeId::INTEGER:
+        return value.GetValue<int32_t>();
+    case LogicalTypeId::BIGINT:
+        return value.GetValue<int64_t>();
+    default:
+        throw InternalException(
+            "native grouped affine determinant base is not signed integral");
+    }
+}
+
 Value GroupedOutputSourceValue(const NativePlan &plan, idx_t source, idx_t row_index,
                                const vector<int64_t> &group_values,
                                const NativeDenseStringKeys &string_group_values,
@@ -5750,43 +6024,32 @@ Value GroupedOutputSourceValue(const NativePlan &plan, idx_t source, idx_t row_i
     }
     const auto key_count = GroupedKeyCount(plan);
     if (source < key_count) {
-        if (key_count > 1) {
-            if (source >= composite_group_values.size()) {
-                throw InternalException(
-                    "native grouped composite output component is unavailable");
-            }
-            return GroupedCompositeKeyValue(
-                plan.grouped_keys[source], composite_group_values[source],
-                key_output_row_index, key_output_row_count);
+        return GroupedRealKeyOutputValue(
+            plan, source, row_index, group_values, string_group_values,
+            composite_group_values, group_count, key_output_row_index,
+            key_output_row_count, null_group_id);
+    }
+    const auto literal_source_offset =
+        key_count + plan.grouped_affine_outputs.size();
+    if (source < literal_source_offset) {
+        const auto &spec =
+            plan.grouped_affine_outputs[source - key_count];
+        auto base = GroupedRealKeyOutputValue(
+            plan, spec.base_key_index, row_index, group_values,
+            string_group_values, composite_group_values, group_count,
+            key_output_row_index, key_output_row_count, null_group_id);
+        if (base.IsNull()) {
+            return Value(spec.result_type);
         }
-        const auto &key_type = GroupedKeyType(plan, 0);
-        if (key_type.id() == LogicalTypeId::VARCHAR) {
-            if (key_output_row_index >= key_output_row_count) {
-                throw InternalException(
-                    "native grouped string output row is out of range");
-            }
-            if (null_group_id >= 0 &&
-                NumericCast<int64_t>(row_index) == null_group_id) {
-                return Value(key_type);
-            }
-            return GroupedStringKeyValue(string_group_values,
-                                         key_output_row_index,
-                                         key_output_row_count);
-        }
-        if (null_group_id >= 0 && NumericCast<int64_t>(row_index) == null_group_id) {
-            return Value(key_type);
-        }
-        const auto group_value_index = plan.requires_group_key_encoding
-                                           ? key_output_row_index
-                                           : row_index;
-        if (group_value_index >= group_values.size()) {
-            throw InternalException("native numeric grouped output row is out of range");
-        }
-        return GroupedKeyValue(key_type, group_values[group_value_index]);
+        return GroupedKeyValue(
+            spec.result_type,
+            CheckedGroupedAffineInteger(
+                spec, GroupedSignedIntegerValue(base, spec.result_type)));
     }
     const auto aggregate_source_offset = GroupedAggregateSourceOffset(plan);
     if (source < aggregate_source_offset) {
-        return GroupedLiteralOutputValue(plan, source - key_count);
+        return GroupedLiteralOutputValue(
+            plan, source - literal_source_offset);
     }
     const auto aggregate_index = source - aggregate_source_offset;
     if (aggregate_index >= plan.grouped_aggregates.size()) {
@@ -5836,6 +6099,55 @@ Value GroupedDictionaryCountOnceOutputValue(
         row_index >= rows.counts.size()) {
         throw InternalException(
             "native dictionary count-once aggregate mapping is invalid");
+    }
+    return Value::BIGINT(rows.counts[row_index]);
+}
+
+Value GroupedUniqueCountOutputValue(
+    const NativePlan &plan, idx_t source, idx_t row_index,
+    const NativeGroupKeyUniqueCountView &rows) {
+    if (row_index >= rows.keys.size() ||
+        rows.key_validity.size() != rows.keys.size() ||
+        rows.counts.size() != rows.keys.size()) {
+        throw InternalException(
+            "native grouped unique-count output row is out of range");
+    }
+    const auto key_count = GroupedKeyCount(plan);
+    if (key_count != 1) {
+        throw InternalException(
+            "native grouped unique-count requires exactly one real key");
+    }
+    const auto &key_type = GroupedKeyType(plan, 0);
+    const auto key_valid = rows.key_validity[row_index] != 0;
+    if (source < key_count) {
+        return key_valid ? GroupedKeyValue(key_type, rows.keys[row_index])
+                         : Value(key_type);
+    }
+    const auto literal_source_offset =
+        key_count + plan.grouped_affine_outputs.size();
+    if (source < literal_source_offset) {
+        const auto &spec =
+            plan.grouped_affine_outputs[source - key_count];
+        if (spec.base_key_index != 0 || spec.result_type != key_type) {
+            throw InternalException(
+                "native grouped unique-count affine output contract is inconsistent");
+        }
+        if (!key_valid) {
+            return Value(spec.result_type);
+        }
+        return GroupedKeyValue(
+            spec.result_type,
+            CheckedGroupedAffineInteger(spec, rows.keys[row_index]));
+    }
+    const auto aggregate_source_offset = GroupedAggregateSourceOffset(plan);
+    if (source < aggregate_source_offset) {
+        return GroupedLiteralOutputValue(
+            plan, source - literal_source_offset);
+    }
+    if (source != aggregate_source_offset ||
+        plan.grouped_aggregates.size() != 1) {
+        throw InternalException(
+            "native grouped unique-count aggregate mapping is invalid");
     }
     return Value::BIGINT(rows.counts[row_index]);
 }
@@ -12287,18 +12599,25 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     state.grouped_output_offset = 0;
                     state.grouped_distinct_once_output_end = row_count;
                 } else if (state.grouped_unique_count_enabled) {
-                    if (!state.grouped_unique_count_program) {
-                        throw InternalException(
-                            "native grouped unique-count result is unavailable");
+                    if (state.grouped_unique_count_program) {
+                        state.grouped_unique_count_rows =
+                            native_plan->aggregate_backend
+                                ->ExportOrderedGroupKeyUniqueCount(
+                                    *state.grouped_unique_count_program,
+                                    native_plan
+                                            ->grouped_order_descending[0] != 0,
+                                    native_plan
+                                            ->grouped_order_nulls_first[0] != 0,
+                                    native_plan->grouped_limit,
+                                    native_plan->grouped_offset);
+                    } else {
+                        auto &bind = native_plan->scan->bind_data
+                                         ->Cast<TableScanBindData>();
+                        if (bind.table.GetStorage().GetTotalRows() != 0) {
+                            throw InternalException(
+                                "native grouped unique-count result is unavailable");
+                        }
                     }
-                    state.grouped_unique_count_rows =
-                        native_plan->aggregate_backend
-                            ->ExportOrderedGroupKeyUniqueCount(
-                                *state.grouped_unique_count_program,
-                                native_plan->grouped_order_descending[0] != 0,
-                                native_plan->grouped_order_nulls_first[0] != 0,
-                                native_plan->grouped_limit,
-                                native_plan->grouped_offset);
                     const auto row_count =
                         state.grouped_unique_count_rows.keys.size();
                     if (state.grouped_unique_count_rows.counts.size() !=
@@ -12866,18 +13185,19 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 chunk.SetCardinality(output_count);
                 for (idx_t row = 0; row < output_count; ++row) {
                     const auto index = state.grouped_output_offset + row;
-                    const auto &key_type = GroupedKeyType(*native_plan, 0);
-                    chunk.SetValue(
-                        0, row,
-                        state.grouped_unique_count_rows.key_validity[index]
-                            ? GroupedKeyValue(
-                                  key_type,
-                                  state.grouped_unique_count_rows.keys[index])
-                            : Value(key_type));
-                    chunk.SetValue(
-                        1, row,
-                        Value::BIGINT(
-                            state.grouped_unique_count_rows.counts[index]));
+                    for (idx_t output_index = 0;
+                         output_index <
+                             native_plan->grouped_output_sources.size();
+                         ++output_index) {
+                        chunk.SetValue(
+                            output_index, row,
+                            GroupedUniqueCountOutputValue(
+                                *native_plan,
+                                native_plan
+                                    ->grouped_output_sources[output_index],
+                                index,
+                                state.grouped_unique_count_rows));
+                    }
                 }
                 state.grouped_output_offset += output_count;
                 if (state.grouped_output_offset >=

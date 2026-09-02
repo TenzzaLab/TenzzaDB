@@ -65,6 +65,16 @@ struct NativeGroupedKeySpec {
     int32_t encoder_scalar_type = 0;
 };
 
+struct NativeGroupedAffineOutputSpec {
+    // The determinant is one retained real grouped key. The typed constant and
+    // operation are kept separately so BIGINT subtraction of INT64_MIN never
+    // relies on an unrepresentable negated offset.
+    idx_t base_key_index = 0;
+    LogicalType result_type;
+    int64_t constant = 0;
+    bool subtract = false;
+};
+
 struct NativeGroupedLiteralOutputSpec {
     // DuckDB Value preserves the exact signed integral logical type and payload.
     // Literal outputs never occupy a resident slot or grouped aggregate state.
@@ -262,9 +272,11 @@ struct NativePlan {
     int32_t grouped_group_key_scalar_type = 0;
     int32_t grouped_group_key_encoder_scalar_type = 0;
     vector<NativeGroupedKeySpec> grouped_keys;
-    // Grouped source ids are laid out as real keys, typed literal outputs, then
-    // real SQL aggregates. Keep this namespace stable for output and order
-    // mappings so constant group keys do not become backend aggregate states.
+    // Grouped source ids are laid out as real keys, affine determinant
+    // outputs, typed literal outputs, then real SQL aggregates. Keep this
+    // namespace stable for output and order mappings so derived keys do not
+    // become encoder components or backend aggregate states.
+    vector<NativeGroupedAffineOutputSpec> grouped_affine_outputs;
     vector<NativeGroupedLiteralOutputSpec> grouped_literal_outputs;
     int64_t grouped_group_count = 0;
     vector<NativeGroupedAggregateSpec> grouped_aggregates;

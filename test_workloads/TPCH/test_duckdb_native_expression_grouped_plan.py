@@ -125,7 +125,7 @@ class DuckdbNativeExpressionGroupedPlanTests(unittest.TestCase):
                     if fusion == "required":
                         self.assertEqual(
                             status["expression_fusion_selected"],
-                            query_id != 35,
+                            query_id not in (35, 36),
                         )
         finally:
             oracle.close()
@@ -416,6 +416,120 @@ class DuckdbNativeExpressionGroupedPlanTests(unittest.TestCase):
         )[1]
         self.assertIn("grouped_output_sources", dictionary_output)
 
+    def test_affine_determinant_group_keys_preserve_empty_null_and_ties(self):
+        connection = self._open_connection()
+        try:
+            connection.execute("CREATE TABLE affine_groups(x INTEGER)")
+            query = (
+                "SELECT x, x - 1 AS xm1, x + 2 AS xp2, COUNT(*) AS c "
+                "FROM affine_groups GROUP BY x, xm1, xp2 "
+                "ORDER BY c DESC NULLS LAST LIMIT 10"
+            )
+
+            self._configure_native(connection, "tqex-hybrid", "cpu")
+            before = self._status(connection)["cpu_fallback_executions"]
+            self.assertEqual(connection.execute(query).fetchall(), [])
+            empty_status = self._status(connection)
+            self._assert_native_status(empty_status, "tqex-hybrid", before)
+            self.assertIn(
+                "affine-group-keys-eliminated=2",
+                empty_status["support_message"],
+            )
+
+            connection.executemany(
+                "INSERT INTO affine_groups VALUES (?)",
+                [(7,)] * 4 + [(11,)] * 3 + [(None,)] * 3 + [(20,)] * 2,
+            )
+            connection.execute("SET tqex_execution_mode='duckdb'")
+            expected = connection.execute(query).fetchall()
+            self._configure_native(connection, "tqex-hybrid", "cpu")
+            before = self._status(connection)["cpu_fallback_executions"]
+            actual = connection.execute(query).fetchall()
+            status = self._status(connection)
+
+            self.assertEqual(Counter(actual), Counter(expected))
+            self.assertIn((7, 6, 9, 4), actual)
+            self.assertIn((None, None, None, 3), actual)
+            self._assert_native_status(status, "tqex-hybrid", before)
+            self.assertIn(
+                "affine-group-keys-eliminated=2", status["support_message"]
+            )
+        finally:
+            connection.close()
+
+    def test_affine_determinant_group_keys_keep_exact_signed_types(self):
+        connection = self._open_connection()
+        try:
+            cases = (
+                ("TINYINT", (-127, 0, 126)),
+                ("SMALLINT", (-32767, 0, 32766)),
+                ("INTEGER", (-2147483647, 0, 2147483646)),
+                (
+                    "BIGINT",
+                    (-9223372036854775807, 0, 9223372036854775806),
+                ),
+            )
+            for sql_type, values in cases:
+                with self.subTest(sql_type=sql_type):
+                    table = f"affine_{sql_type.lower()}"
+                    connection.execute(f"CREATE TABLE {table}(x {sql_type})")
+                    connection.executemany(
+                        f"INSERT INTO {table} VALUES (?)",
+                        [(values[0],)] * 3
+                        + [(values[1],)] * 2
+                        + [(values[2],)],
+                    )
+                    query = (
+                        "SELECT x, "
+                        f"x - CAST(1 AS {sql_type}) AS xm1, "
+                        f"x + CAST(1 AS {sql_type}) AS xp1, COUNT(*) AS c "
+                        f"FROM {table} GROUP BY x, xm1, xp1 "
+                        "ORDER BY c DESC LIMIT 10"
+                    )
+                    connection.execute("SET tqex_execution_mode='duckdb'")
+                    expected = connection.execute(query).fetchall()
+                    self._configure_native(connection, "tqex-hybrid", "cpu")
+                    before = self._status(connection)["cpu_fallback_executions"]
+                    actual = connection.execute(query).fetchall()
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(
+                        [str(value) for value in connection.sql(query).types[:3]],
+                        [sql_type, sql_type, sql_type],
+                    )
+                    self._assert_native_status(
+                        self._status(connection), "tqex-hybrid", before
+                    )
+        finally:
+            connection.close()
+
+    def test_affine_determinant_group_key_overflow_fails_closed(self):
+        connection = self._open_connection()
+        try:
+            connection.execute("CREATE TABLE affine_overflow(x BIGINT)")
+            connection.executemany(
+                "INSERT INTO affine_overflow VALUES (?)",
+                [(-9223372036854775808,)]
+                + [
+                    (value,)
+                    for value in range(20)
+                    for _ in range(2)
+                ],
+            )
+            query = (
+                "SELECT x, x - CAST(1 AS BIGINT) AS xm1, COUNT(*) AS c "
+                "FROM affine_overflow GROUP BY x, xm1 "
+                "ORDER BY c DESC LIMIT 10"
+            )
+            connection.execute("SET tqex_execution_mode='duckdb'")
+            with self.assertRaises(duckdb.OutOfRangeException):
+                connection.execute(query).fetchall()
+
+            self._configure_native(connection, "tqex-hybrid", "cpu")
+            with self.assertRaises(duckdb.OutOfRangeException):
+                connection.execute(query).fetchall()
+        finally:
+            connection.close()
+
     def test_minute_and_constant_mixed_keys_are_exact_across_native_morsels(self):
         connection = self._open_connection()
         try:
@@ -537,7 +651,9 @@ class DuckdbNativeExpressionGroupedPlanTests(unittest.TestCase):
             expected_filtered = connection.execute(filtered_query).fetchall()
             self._configure_native(connection, "tqex-hybrid", "cpu")
             before = self._status(connection)["cpu_fallback_executions"]
-            with self.assertRaisesRegex(Exception, "INT32 arithmetic overflow"):
+            with self.assertRaisesRegex(
+                Exception, "Overflow in grouped affine determinant INTEGER"
+            ):
                 connection.execute(query).fetchall()
             self.assertEqual(
                 connection.execute(filtered_query).fetchall(), expected_filtered
