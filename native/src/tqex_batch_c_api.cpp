@@ -133,6 +133,7 @@ void TqexAttachDictionaryDomain(TqexBatchColumn &column,
 void TqexAttachValidatedDictionaryDomain(TqexBatchColumn &column,
                                          at::Tensor dictionary_codes,
                                          TqexDictionaryDomain domain) {
+    EnsureCpuThreadCap();
     if (column.scalar_type != TQEX_BATCH_SCALAR_STRING ||
         !column.validity.defined() || !dictionary_codes.defined() ||
         dictionary_codes.scalar_type() != at::kInt ||
@@ -172,7 +173,7 @@ void TqexPropagateDictionaryDomain(const TqexBatchColumn &source,
             "batch-local dictionary propagation layout is invalid");
     }
     target.dictionary_codes = std::move(projected_codes);
-    target.dictionary_domain = {};
+    target.dictionary_domain = source.dictionary_domain;
 }
 
 void TqexClearDictionaryDomain(TqexBatchColumn &column) {

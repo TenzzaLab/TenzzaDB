@@ -539,6 +539,35 @@ class ResidentBatchCApiTests(unittest.TestCase):
                 domain.id,
             )
 
+            self.assertNotEqual(
+                self.library.tqex_batch_attach_dictionary_domain(
+                    batch,
+                    slot,
+                    codes,
+                    3,
+                    ctypes.byref(domain),
+                    error,
+                    len(error),
+                ),
+                0,
+            )
+            self.assertIn("row cardinality", error.value.decode())
+
+            noncanonical_null = (ctypes.c_int32 * 4)(2, 0, 1, 1)
+            self.assertNotEqual(
+                self.library.tqex_batch_attach_dictionary_domain(
+                    batch,
+                    slot,
+                    noncanonical_null,
+                    4,
+                    ctypes.byref(domain),
+                    error,
+                    len(error),
+                ),
+                0,
+            )
+            self.assertIn("canonical zero", error.value.decode())
+
             self.assertEqual(
                 self.library.tqex_batch_clear_dictionary_domain(
                     batch, slot, error, len(error)
@@ -567,6 +596,18 @@ class ResidentBatchCApiTests(unittest.TestCase):
             "TqexQueryDictionaryDomain",
         ):
             self.assertIn(name, source)
+        implementation = (
+            PROJECT_ROOT / "native" / "src" / "tqex_batch_c_api.cpp"
+        ).read_text(encoding="utf-8")
+        start = implementation.index(
+            "void TqexAttachValidatedDictionaryDomain"
+        )
+        end = implementation.index(
+            "void TqexPropagateDictionaryDomain", start
+        )
+        validated_attach = implementation[start:end]
+        self.assertNotIn(".item<", validated_attach)
+        self.assertNotIn(".to(at::kCPU)", validated_attach)
 
     def test_dictionary_domain_attach_caps_cpu_threads_at_eight(self):
         previous = os.environ.get("TQEX_MAX_CPU_THREADS")
