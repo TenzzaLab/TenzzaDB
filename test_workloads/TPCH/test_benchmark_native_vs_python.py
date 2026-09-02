@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
@@ -462,6 +463,50 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertTrue(benchmark._schema_equal(["REVENUE"], [("revenue", None)]))
         self.assertFalse(benchmark._schema_equal(["revenue"], [("profit", None)]))
 
+    def test_legacy_oracle_comparison_ignores_generated_schema_labels(self):
+        ok, detail = benchmark._compare_with_oracle(
+            "tpch",
+            1,
+            ["sum((l_extendedprice * (1 - l_discount)))"],
+            [(Decimal("123.45"),)],
+            [("revenue", None)],
+            [(Decimal("123.45"),)],
+            oracle_connection=object(),
+            compare_schema_labels=False,
+        )
+
+        self.assertTrue(ok)
+        self.assertIn("legacy schema labels ignored", detail)
+
+    def test_legacy_oracle_comparison_still_rejects_value_mismatch(self):
+        ok, detail = benchmark._compare_with_oracle(
+            "tpch",
+            1,
+            ["sum((l_extendedprice * (1 - l_discount)))"],
+            [(Decimal("123.46"),)],
+            [("revenue", None)],
+            [(Decimal("123.45"),)],
+            oracle_connection=object(),
+            compare_schema_labels=False,
+        )
+
+        self.assertFalse(ok)
+        self.assertIn("rows differ", detail)
+
+    def test_default_oracle_comparison_keeps_public_schema_strict(self):
+        ok, detail = benchmark._compare_with_oracle(
+            "tpch",
+            1,
+            ["generated_label"],
+            [(Decimal("123.45"),)],
+            [("revenue", None)],
+            [(Decimal("123.45"),)],
+            oracle_connection=object(),
+        )
+
+        self.assertFalse(ok)
+        self.assertIn("schema differs", detail)
+
     def test_clickbench_legacy_executor_prepares_and_releases_each_call(self):
         class _FakeContext:
             def __init__(self, name: str):
@@ -588,9 +633,9 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         legacy = _FakeExecutor(
             {
                 1: [
-                    {"elapsed": 0.8, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
-                    {"elapsed": 0.6, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
-                    {"elapsed": 0.6, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
+                    {"elapsed": 0.8, "columns": ["generated_column_0"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
+                    {"elapsed": 0.6, "columns": ["generated_column_0"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
+                    {"elapsed": 0.6, "columns": ["generated_column_0"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
                 ]
             }
         )
@@ -665,6 +710,7 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertAlmostEqual(result.speedup_vs_duckdb, 2.5)
         self.assertTrue(result.passes_legacy_gate)
         self.assertTrue(result.passes_duckdb_gate)
+        self.assertIn("legacy schema labels ignored", result.oracle_detail)
         self.assertEqual(result.native.selected_engine, "tqex")
         self.assertEqual(result.native.support_code, "SUPPORTED")
         self.assertEqual(result.native.native_physical_children, 0)

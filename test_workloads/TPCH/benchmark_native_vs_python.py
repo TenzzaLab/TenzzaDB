@@ -723,21 +723,32 @@ def _compare_with_oracle(
     oracle_rows: Sequence[Sequence[Any]],
     *,
     oracle_connection: duckdb.DuckDBPyConnection,
+    compare_schema_labels: bool = True,
 ) -> tuple[bool, str]:
-    if not _schema_equal(candidate_names, oracle_description):
-        oracle_names = [str(column[0]) for column in oracle_description]
+    oracle_names = [str(column[0]) for column in oracle_description]
+    if len(candidate_names) != len(oracle_names):
         return False, f"schema differs: target={list(candidate_names)}, oracle={oracle_names}"
+    if compare_schema_labels and not _schema_equal(candidate_names, oracle_description):
+        return False, f"schema differs: target={list(candidate_names)}, oracle={oracle_names}"
+    expected_width = len(oracle_names)
+    if any(len(row) != expected_width for row in candidate_rows):
+        return False, f"row width differs from oracle schema width={expected_width}"
+
+    schema_detail = "exact schema" if compare_schema_labels else "legacy schema labels ignored"
     if _compare_exact(candidate_rows, oracle_rows):
-        return True, f"exact schema and {len(candidate_rows)} rows"
+        return True, f"{schema_detail} and exact {len(candidate_rows)} rows"
 
     if workload != "clickbench" or qid not in TIE_POLICIES:
         return False, f"rows differ: tqex={len(candidate_rows)} oracle={len(oracle_rows)}"
 
-    return clickbench_verifier.validate_nondeterministic_result(
+    matches, detail = clickbench_verifier.validate_nondeterministic_result(
         qid,
         [tuple(row) for row in candidate_rows],
         oracle_connection,
     )
+    if not compare_schema_labels:
+        detail = f"legacy schema labels ignored; {detail}"
+    return matches, detail
 
 
 def _runner_requirement_error(
@@ -1479,6 +1490,7 @@ def run_benchmark(
                         oracle_description,
                         oracle_rows,
                         oracle_connection=oracle,
+                        compare_schema_labels=runner_name != "legacy",
                     )
 
             legacy_ok, legacy_detail = comparisons["legacy"]
