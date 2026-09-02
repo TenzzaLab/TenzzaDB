@@ -1,5 +1,6 @@
 import json
 import os
+import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -39,6 +40,7 @@ class DuckdbNativeOrderedFilteredScanPlanTests(unittest.TestCase):
         if self.database_path.is_file():
             self.connection = duckdb.connect(
                 str(self.database_path),
+                read_only=True,
                 config={
                     "allow_unsigned_extensions": "true",
                     "threads": "8",
@@ -99,6 +101,205 @@ class DuckdbNativeOrderedFilteredScanPlanTests(unittest.TestCase):
         self.assertEqual(status["cpu_fallback_executions"], 0)
         self.assertGreaterEqual(status["native_query_executions"], 1)
 
+    def test_q26_read_only_prepared_cold_build_then_warm_hit(self):
+        self._require_clickbench()
+        device = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "cpu")
+        self.connection.close()
+        self.connection = None
+        connection = duckdb.connect(
+            str(self.database_path),
+            read_only=True,
+            config={
+                "allow_unsigned_extensions": "true",
+                "threads": "4",
+                "memory_limit": "6GB",
+                "temp_directory": str(PROJECT_ROOT / ".duckdb-tmp"),
+            },
+        )
+        extension = str(EXTENSION_PATH).replace("'", "''")
+        connection.execute(f"LOAD '{extension}'")
+        try:
+            connection.execute("SET tqex_execution_mode='duckdb'")
+            expected = connection.execute(sqls[25]).fetchall()
+            connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+            connection.execute(f"SET tqex_device='{device}'")
+            connection.execute("SET tqex_required=true")
+            off = connection.execute(sqls[25]).fetchall()
+            off_status_row = connection.execute(
+                "SELECT * FROM tqex_hook_status()"
+            ).fetchone()
+            off_status = dict(
+                zip(
+                    [item[0] for item in connection.description],
+                    off_status_row,
+                )
+            )
+            self.assertEqual(off, expected)
+            self.assertEqual(off_status["lex_dictionary_cache_policy"], "off")
+            self.assertEqual(
+                off_status["lex_dictionary_cache_columns_requested"], 0
+            )
+            self.assertEqual(off_status["lex_dictionary_cache_resident_bytes"], 0)
+            connection.execute(
+                "SET tqex_string_dictionary_cache='required'"
+            )
+            connection.execute("PREPARE cached_q26 AS " + sqls[25])
+
+            cold = connection.execute("EXECUTE cached_q26").fetchall()
+            cold_status_row = connection.execute(
+                "SELECT * FROM tqex_hook_status()"
+            ).fetchone()
+            cold_status = dict(
+                zip(
+                    [item[0] for item in connection.description],
+                    cold_status_row,
+                )
+            )
+            warm = connection.execute("EXECUTE cached_q26").fetchall()
+            warm_status_row = connection.execute(
+                "SELECT * FROM tqex_hook_status()"
+            ).fetchone()
+            warm_status = dict(
+                zip(
+                    [item[0] for item in connection.description],
+                    warm_status_row,
+                )
+            )
+
+            self.assertEqual(cold, expected)
+            self.assertEqual(warm, expected)
+            self.assertFalse(cold_status["lex_dictionary_cache_hit"])
+            self.assertEqual(cold_status["lex_dictionary_cache_reason"], "BUILT")
+            self.assertEqual(cold_status["lex_dictionary_cache_columns_requested"], 1)
+            self.assertEqual(cold_status["lex_dictionary_cache_columns_hit"], 0)
+            self.assertGreater(cold_status["lex_dictionary_cache_resident_bytes"], 0)
+            self.assertTrue(warm_status["lex_dictionary_cache_hit"])
+            self.assertEqual(warm_status["lex_dictionary_cache_reason"], "HIT")
+            self.assertEqual(warm_status["lex_dictionary_cache_columns_requested"], 1)
+            self.assertEqual(warm_status["lex_dictionary_cache_columns_hit"], 1)
+            self.assertEqual(
+                warm_status["lex_dictionary_cache_resident_bytes"],
+                cold_status["lex_dictionary_cache_resident_bytes"],
+            )
+            self.assertEqual(
+                warm_status["lex_dictionary_cache_query_bytes"],
+                warm_status["lex_dictionary_cache_resident_bytes"],
+            )
+            self.assertEqual(warm_status["native_physical_children"], 0)
+            self.assertEqual(warm_status["cpu_fallback_executions"], 0)
+        finally:
+            connection.close()
+
+    def test_auto_unexpected_dictionary_failure_fails_closed(self):
+        self._require_clickbench()
+        self.connection.close()
+        self.connection = None
+        connection = duckdb.connect(
+            str(self.database_path),
+            read_only=True,
+            config={
+                "allow_unsigned_extensions": "true",
+                "threads": "4",
+                "memory_limit": "6GB",
+                "temp_directory": str(PROJECT_ROOT / ".duckdb-tmp"),
+            },
+        )
+        extension = str(EXTENSION_PATH).replace("'", "''")
+        connection.execute(f"LOAD '{extension}'")
+        previous = os.environ.get(
+            "TQEX_TEST_STRING_DICTIONARY_FAIL_AFTER_PUBLISH"
+        )
+        try:
+            connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+            connection.execute("SET tqex_device='cpu'")
+            connection.execute("SET tqex_required=true")
+            connection.execute("SET tqex_string_dictionary_cache='auto'")
+            os.environ["TQEX_TEST_STRING_DICTIONARY_FAIL_AFTER_PUBLISH"] = "1"
+            with self.assertRaisesRegex(
+                duckdb.InvalidInputException,
+                "LEX_CACHE_ADMISSION_UNAVAILABLE: BUILD_FAILED.*injected",
+            ):
+                connection.execute(sqls[25]).fetchall()
+            status_row = connection.execute(
+                "SELECT * FROM tqex_hook_status()"
+            ).fetchone()
+            status = dict(
+                zip([item[0] for item in connection.description], status_row)
+            )
+            self.assertEqual(
+                status["lex_dictionary_cache_reason"], "BUILD_FAILED"
+            )
+            self.assertEqual(status["lex_dictionary_cache_resident_bytes"], 0)
+        finally:
+            if previous is None:
+                os.environ.pop(
+                    "TQEX_TEST_STRING_DICTIONARY_FAIL_AFTER_PUBLISH", None
+                )
+            else:
+                os.environ[
+                    "TQEX_TEST_STRING_DICTIONARY_FAIL_AFTER_PUBLISH"
+                ] = previous
+            connection.close()
+
+    def test_auto_expected_dictionary_budget_rejection_runs_raw(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            database_path = Path(temporary_directory) / "budget-auto.duckdb"
+            writer = duckdb.connect(str(database_path))
+            try:
+                writer.execute(
+                    "CREATE TABLE bounded_words AS "
+                    "SELECT repeat('x', 3000)::VARCHAR AS payload "
+                    "FROM range(180000)"
+                )
+            finally:
+                writer.close()
+
+            connection = duckdb.connect(
+                str(database_path),
+                read_only=True,
+                config={
+                    "allow_unsigned_extensions": "true",
+                    "threads": "4",
+                    "memory_limit": "6GB",
+                    "temp_directory": str(PROJECT_ROOT / ".duckdb-tmp"),
+                },
+            )
+            extension = str(EXTENSION_PATH).replace("'", "''")
+            connection.execute(f"LOAD '{extension}'")
+            query = (
+                "SELECT payload FROM bounded_words WHERE payload <> '' "
+                "ORDER BY payload LIMIT 10"
+            )
+            try:
+                connection.execute("SET tqex_execution_mode='duckdb'")
+                expected = connection.execute(query).fetchall()
+                connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+                connection.execute("SET tqex_device='cpu'")
+                connection.execute("SET tqex_required=true")
+                connection.execute("SET tqex_string_dictionary_cache='auto'")
+                actual = connection.execute(query).fetchall()
+                status_row = connection.execute(
+                    "SELECT * FROM tqex_hook_status()"
+                ).fetchone()
+                status = dict(
+                    zip(
+                        [item[0] for item in connection.description],
+                        status_row,
+                    )
+                )
+                self.assertEqual(actual, expected)
+                self.assertEqual(
+                    status["lex_dictionary_cache_reason"], "BUDGET_REJECTED"
+                )
+                self.assertFalse(status["lex_dictionary_cache_hit"])
+                self.assertEqual(
+                    status["lex_dictionary_cache_resident_bytes"], 0
+                )
+                self.assertEqual(status["native_physical_children"], 0)
+                self.assertEqual(status["cpu_fallback_executions"], 0)
+            finally:
+                connection.close()
+
     def test_clickbench_q25_matches_duckdb_oracle_in_required_native_mode(self):
         oracle, native, status = self._oracle_and_native_results(25)
 
@@ -131,6 +332,105 @@ class DuckdbNativeOrderedFilteredScanPlanTests(unittest.TestCase):
                 "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' "
                 "ORDER BY SearchPhrase LIMIT 10 OFFSET 100000"
             )
+
+    def test_non_binary_collation_stays_out_of_native_dictionary_ordering(self):
+        self._require_clickbench()
+        self.connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+        self.connection.execute("SET tqex_device='cpu'")
+        self.connection.execute("SET tqex_required=true")
+        with self.assertRaisesRegex(
+            duckdb.NotImplementedException, "NATIVE_PLAN_UNAVAILABLE"
+        ):
+            self.connection.execute(
+                "PREPARE tqex_nocase_order AS "
+                "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' "
+                "ORDER BY SearchPhrase COLLATE NOCASE LIMIT 10"
+            )
+
+    def test_schema_level_non_binary_collation_fails_closed(self):
+        connection = duckdb.connect(
+            ":memory:",
+            config={
+                "allow_unsigned_extensions": "true",
+                "threads": "4",
+                "memory_limit": "6GB",
+            },
+        )
+        extension = str(EXTENSION_PATH).replace("'", "''")
+        connection.execute(f"LOAD '{extension}'")
+        try:
+            connection.execute(
+                "CREATE TABLE collated_values(v VARCHAR COLLATE NOCASE)"
+            )
+            connection.execute("INSERT INTO collated_values VALUES ('a'), ('B')")
+            connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+            connection.execute("SET tqex_device='cpu'")
+            connection.execute("SET tqex_required=true")
+            with self.assertRaisesRegex(
+                duckdb.NotImplementedException,
+                "NATIVE_PLAN_UNAVAILABLE",
+            ):
+                connection.execute(
+                    "PREPARE collated_order AS SELECT v FROM collated_values "
+                    "WHERE v <> '' ORDER BY v LIMIT 10"
+                )
+        finally:
+            connection.close()
+
+    def test_renamed_direct_varchar_order_executes_with_hidden_rowid(self):
+        connection = duckdb.connect(
+            ":memory:",
+            config={
+                "allow_unsigned_extensions": "true",
+                "threads": "4",
+                "memory_limit": "6GB",
+            },
+        )
+        extension = str(EXTENSION_PATH).replace("'", "''")
+        connection.execute(f"LOAD '{extension}'")
+        try:
+            connection.execute("CREATE TABLE arbitrary_words(payload VARCHAR)")
+            connection.execute(
+                "INSERT INTO arbitrary_words VALUES "
+                "('z'), ('a' || chr(0) || 'b'), ('a'), (''), ('雪')"
+            )
+            sql = (
+                "SELECT payload FROM arbitrary_words WHERE payload <> '' "
+                "ORDER BY payload LIMIT 3"
+            )
+            connection.execute("SET tqex_execution_mode='duckdb'")
+            expected = connection.execute(sql).fetchall()
+            connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+            connection.execute("SET tqex_device='cpu'")
+            connection.execute("SET tqex_required=true")
+            connection.execute("SET tqex_string_dictionary_cache='auto'")
+            self.assertEqual(connection.execute(sql).fetchall(), expected)
+            status = dict(
+                zip(
+                    [item[0] for item in connection.execute(
+                        "SELECT * FROM tqex_hook_status()"
+                    ).description],
+                    connection.fetchone(),
+                )
+            )
+            self.assertEqual(status["selected_engine"], "tqex")
+            self.assertEqual(status["native_physical_children"], 0)
+            self.assertEqual(status["cpu_fallback_executions"], 0)
+            self.assertFalse(status["lex_dictionary_cache_hit"])
+            self.assertEqual(
+                status["lex_dictionary_cache_reason"],
+                "INELIGIBLE_SNAPSHOT",
+            )
+            connection.execute(
+                "SET tqex_string_dictionary_cache='required'"
+            )
+            with self.assertRaisesRegex(
+                duckdb.InvalidInputException,
+                "LEX_CACHE_ADMISSION_UNAVAILABLE: INELIGIBLE_SNAPSHOT",
+            ):
+                connection.execute(sql)
+        finally:
+            connection.close()
 
     def test_clickbench_q24_wide_late_materialization_matches_duckdb_oracle(self):
         oracle, native, status = self._oracle_and_native_results(24)
@@ -324,6 +624,101 @@ class DuckdbNativeOrderedFilteredScanPlanTests(unittest.TestCase):
 
 
 class DuckdbNativeOrderedFilteredSourceContractTests(unittest.TestCase):
+    def test_q6_resident_cache_ledger_counts_selection_bytes_exactly(self):
+        source = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "tqex"
+            / "physical_tqex_execution.cpp"
+        ).read_text(encoding="utf-8")
+        q6_accounting = source.split(
+            "idx_t resident_byte_size = row_count;", 1
+        )[1].split("void FlushOrdered", 1)[0]
+
+        self.assertIn("resident_byte_size += column.ResidentByteSize()", q6_accounting)
+        self.assertIn("state.AdoptResidentBatch", q6_accounting)
+        self.assertIn("ResidentCacheClass::Q6_SCAN", source)
+
+    def test_dictionary_and_legacy_resident_caches_share_one_ledger(self):
+        source = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "tqex"
+            / "physical_tqex_execution.cpp"
+        ).read_text(encoding="utf-8")
+
+        self.assertNotIn("owns_private_build", source)
+        self.assertIn(
+            "required - metrics.current_live_payload_bytes", source
+        )
+        self.assertIn("GetResidentVarcharDictionaryPolicy", source)
+        self.assertIn("ResidentVarcharDictionaryPolicy::OFF", source)
+        self.assertIn(
+            "ThrowResidentVarcharDictionaryAdmissionUnavailable", source
+        )
+        self.assertIn("ResidentCacheClass::Q6_SCAN", source)
+        self.assertIn("ResidentCacheClass::STAGE_SCAN", source)
+        self.assertIn("ResidentCacheClass::JOINED_RESULT", source)
+        self.assertGreaterEqual(source.count("reservation.Commit()"), 3)
+
+    def test_required_dictionary_policy_waits_for_singleflight(self):
+        source = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "tqex"
+            / "physical_tqex_execution.cpp"
+        ).read_text(encoding="utf-8")
+        initialize = source.split(
+            "void InitializeVarcharDictionaryRequests", 1
+        )[1].split("vector<ResidentQueryLiveReservation>", 1)[0]
+
+        self.assertIn("ResidentVarcharDictionaryPolicy::REQUIRED", initialize)
+        self.assertIn("runtime->build_lease.Wait()", initialize)
+        self.assertIn("single-flight dictionary build", initialize)
+        self.assertIn("varchar_dictionary_hit_mode = all_ready", initialize)
+
+    def test_direct_varchar_dictionary_request_uses_hidden_physical_rowid(self):
+        header = (
+            PROJECT_ROOT
+            / "duckdb_extension"
+            / "src"
+            / "include"
+            / "tqex"
+            / "native_plan.hpp"
+        ).read_text(encoding="utf-8")
+        source = (
+            PROJECT_ROOT / "duckdb_extension" / "src" / "tqex" / "native_plan.cpp"
+        ).read_text(encoding="utf-8")
+        helper = source.split(
+            "bool IsEligibleDirectBaseVarcharDictionarySource", 1
+        )[1].split("bool TryMapLinearAggregateScalarType", 1)[0]
+
+        self.assertIn("struct NativeVarcharDictionaryRequest", header)
+        self.assertIn("idx_t output_source", header)
+        self.assertIn("idx_t rowid_source", header)
+        self.assertIn("ColumnIndex physical_column", header)
+        self.assertIn("NativeVarcharDictionaryScanKind::PRIMARY_SCAN", helper)
+        self.assertIn("COLUMN_IDENTIFIER_ROW_ID", helper)
+        self.assertIn("LogicalType::ROW_TYPE", helper)
+        self.assertIn("column.ChildIndexCount() != 0", helper)
+        self.assertIn("column.IsVirtualColumn()", helper)
+        self.assertIn(".Generated()", helper)
+        self.assertIn("StringType::GetCollation", source)
+        self.assertIn("collation.empty() || collation == \"binary\"", source)
+        self.assertIn("request.bound_collation = std::move(collation)", helper)
+        self.assertIn("plan.scan->column_ids.emplace_back", helper)
+        self.assertIn("plan.scan->output_types.push_back", helper)
+        self.assertIn("bind_columns.push_back", helper)
+        self.assertIn("plan.runtime_input_count++", helper)
+        self.assertIn(
+            "!plan.varchar_dictionary_requests.empty()", source
+        )
+        self.assertNotIn("SearchPhrase", helper)
+        self.assertNotIn("hits", helper.lower())
+
     def test_late_materialized_rhs_rejects_unused_or_duplicate_scan_columns(self):
         source = (
             PROJECT_ROOT / "duckdb_extension" / "src" / "tqex" / "native_plan.cpp"

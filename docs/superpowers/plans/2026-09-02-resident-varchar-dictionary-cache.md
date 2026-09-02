@@ -53,7 +53,7 @@
 - Create: `test_workloads/TPCH/test_libtorch_string_dictionary_c_api.py`
 
 **Interfaces:**
-- Produces: ABI v1 opaque state with `create_bounded`, `build_update_batch`, `finalize`, `attach_batch`, `export_selected`, phase/metric getters, and destroy.
+- Produces: ABI v1 opaque state with `create_bounded`, `build_update_batch`, `finalize`, sidecar `attach_batch`, `export_selected`, phase/metric getters, and destroy.
 - Consumes: Task 1 authoritative-domain attachment helpers and explicit INT64 ROWID/VARCHAR batch slots.
 
 - [ ] **Step 1: Write red state-machine and exactness tests.** Cover out-of-order multi-morsel ROWIDs, duplicate/missing/negative ROWID rejection, expected-row mismatch, NULL versus valid empty, NUL, `0xff`, UTF-8, 6/7/8/14-byte prefixes, long duplicates, arbitrary attach order, selected duplicate codes, and decode round-trip.
@@ -62,7 +62,7 @@
 - [ ] **Step 4: Implement reusable TCR primitives.** Provide checked geometric arenas, vectorized base-257 seven-byte words, bounded 64-byte exact-equality tiles, packed-offset construction, and selected byte gather. Permit only morsel/radix/tile/chunk loops.
 - [ ] **Step 5: Implement private BUILDING state.** Append full/pristine VARCHAR and non-NULL ROWID tensors after old/new-overlap preflight; retain exact raw TCR and validity with linear payload accounting.
 - [ ] **Step 6: Implement atomic finalize.** Stage sorted unique categories, exact lex ranks, sorted ROWIDs, row codes/validity, fingerprints, and lookup metadata; validate expected coverage and duplicate ROWIDs; publish all final tensors in one swap.
-- [ ] **Step 7: Implement immutable attach/export.** `attach_batch` validates ROWID hits and appends INT32 codes with Task 1 domain metadata; selected export owns compact host TCR until destroy and enforces 4096-row/64-MiB limits.
+- [ ] **Step 7: Implement immutable attach/export.** `attach_batch` validates ROWID hits and writes authoritative resident INT32 codes/domain onto the existing VARCHAR column sidecar; it reports `4 * rows` materialized bytes for the live ledger. Selected export owns compact host TCR until destroy and enforces 4096-row/64-MiB limits.
 - [ ] **Step 8: Run CPU, real-CUDA, C++20, and C++23 tests.** Run the new pytest file, `make -C native`, and `make -C native canary-cxx23`.
 - [ ] **Step 9: Commit.** Commit subject: `Add exact-lex VARCHAR dictionary state`.
 
@@ -116,13 +116,13 @@
 - Modify: `test_workloads/TPCH/test_duckdb_native_grouped_plan.py`
 
 **Interfaces:**
-- Produces: `NativeVarcharDictionaryRequest {scan/stage, output source, ROWID source, physical column, binary collation}` and first-query raw build / later-query authoritative attach flow.
+- Produces: `NativeVarcharDictionaryRequest {scan/stage, output source, ROWID source, physical column, binary collation}` and first-query raw build / later-query authoritative VARCHAR-sidecar attach flow.
 - Consumes: Tasks 3-4 registry/program interfaces.
 
 - [ ] **Step 1: Write renamed-schema structural plan tests.** Require hidden physical ROWID only for direct eligible base VARCHAR columns and reject expressions, casts, non-binary collation, writable attachments, and missing ROWID provenance without QID/name matching.
 - [ ] **Step 2: Write cold-build/warm-hit execution tests.** First execution must use raw exact output and publish at full EOF; second prepared execution must report hit and attach codes; cancellation and partial scan must publish nothing.
 - [ ] **Step 3: Implement lowering requests.** Resolve DuckDB logical to physical column IDs, add hidden ROWID to scan projection, and set backend/cache requirements while preserving public output schema.
-- [ ] **Step 4: Implement physical build and attach.** On miss, feed private builders while existing raw operators execute; commit only after every requested full scan reaches EOF. On hit, attach codes via explicit ROWID before any consumer; domain failure restarts the query on raw path only if selected before execution begins.
+- [ ] **Step 4: Implement physical build and attach.** On miss, feed private builders while existing raw operators execute; commit only after every requested full scan reaches EOF. On hit, validate every handle/domain before the first morsel, then attach codes to each VARCHAR sidecar via explicit ROWID. The materialized sidecar costs four bytes per row in the active-batch ledger; an attach failure after execution starts is a stable query error, never a raw-path switch.
 - [ ] **Step 5: Include cache in the 6-GiB live ledger.** Count registry-owned tensors once and aliases zero times; enforce shared headroom before every active batch/operator allocation.
 - [ ] **Step 6: Run plan/execution/boundary tests.** Run the two focused files plus SQL CLI/bridge and whole-query ownership suites.
 - [ ] **Step 7: Commit.** Commit subject: `Attach cached VARCHAR codes by ROWID`.
@@ -136,7 +136,7 @@
 - Modify: `test_workloads/TPCH/test_duckdb_native_grouped_plan.py`
 
 **Interfaces:**
-- Produces: authoritative-code group encode with query-dense IDs and `dense_to_dictionary_code` final decode.
+- Produces: authoritative-code group encode reading the VARCHAR sidecar, with query-dense IDs and `dense_to_dictionary_code` final decode.
 - Consumes: Task 1 domain metadata, Task 2 selected dictionary export, Task 5 attached code slots.
 
 - [ ] **Step 1: Write domain-bound group tests.** Cover filtered sparse categories, multiple morsels, domain mismatch, NULL/empty, output decode, and exact raw fallback.
@@ -154,7 +154,7 @@
 - Modify: `test_workloads/TPCH/test_duckdb_native_ordered_filtered_scan_plan.py`
 
 **Interfaces:**
-- Produces: domain-bound INT32 stable Top-N and selected raw decode.
+- Produces: domain-bound stable Top-N over the VARCHAR sidecar INT32 tensor and selected raw decode.
 - Consumes: Task 5 code attachment and Task 2 selected export.
 
 - [ ] **Step 1: Write code-sort parity tests.** Cover ASC/DESC, NULLS FIRST/LAST, offset, stable duplicate ties, mismatch, and raw fallback.

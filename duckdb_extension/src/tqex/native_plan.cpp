@@ -204,6 +204,95 @@ bool TryMapEncodedGroupKeyScalarType(const LogicalType &type, int32_t &scalar_ty
     }
 }
 
+bool TryNormalizeBinaryVarcharCollation(const LogicalType &type,
+                                        string &collation) {
+    if (type.id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    collation = StringUtil::Lower(StringType::GetCollation(type));
+    return collation.empty() || collation == "binary";
+}
+
+bool IsEligibleDirectBaseVarcharDictionarySource(const LogicalGet &get,
+                                                 idx_t output_source) {
+    string collation;
+    if (get.function.name != "seq_scan" || !get.function.function ||
+        !get.bind_data || get.dynamic_filters ||
+        get.extra_info.sample_options ||
+        !get.extra_info.file_filters.empty() ||
+        output_source >= NativeScanColumnCount(get) ||
+        !TryNormalizeBinaryVarcharCollation(
+            NativeScanColumnType(get, output_source), collation)) {
+        return false;
+    }
+    const auto &column = get.GetColumnIds()[output_source];
+    if (column.IsRowIdColumn() || column.IsEmptyColumn() ||
+        column.IsVirtualColumn() || column.ChildIndexCount() != 0) {
+        return false;
+    }
+    auto table = get.GetTable();
+    return table && table->IsDuckTable() &&
+           !table->GetColumn(column.ToLogical()).Generated();
+}
+
+optional_idx EnsureNativeDictionaryPhysicalRowId(NativePlan &plan) {
+    if (!plan.scan || !plan.scan->bind_data ||
+        plan.runtime_input_count != plan.scan->output_types.size()) {
+        return optional_idx();
+    }
+    for (idx_t source = 0; source < plan.scan->column_ids.size(); ++source) {
+        if (plan.scan->column_ids[source].IsRowIdColumn()) {
+            return source;
+        }
+    }
+    const auto rowid_source = plan.scan->output_types.size();
+    plan.scan->column_ids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+    plan.scan->output_types.push_back(LogicalType::ROW_TYPE);
+    auto &bind_columns =
+        plan.scan->bind_data->Cast<TableScanBindData>().column_ids;
+    bind_columns.clear();
+    bind_columns.reserve(plan.scan->column_ids.size());
+    for (const auto &column : plan.scan->column_ids) {
+        bind_columns.push_back(column.GetPrimaryIndex());
+    }
+    plan.runtime_input_count++;
+    return rowid_source;
+}
+
+bool AddPrimaryScanVarcharDictionaryRequest(NativePlan &plan,
+                                            const LogicalGet &get,
+                                            idx_t output_source) {
+    if (!plan.scan ||
+        !IsEligibleDirectBaseVarcharDictionarySource(get, output_source) ||
+        output_source >= plan.scan->column_ids.size()) {
+        return false;
+    }
+    for (const auto &request : plan.varchar_dictionary_requests) {
+        if (request.scan_kind ==
+                NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
+            request.output_source == output_source) {
+            return true;
+        }
+    }
+    const auto rowid_source = EnsureNativeDictionaryPhysicalRowId(plan);
+    if (!rowid_source.IsValid()) {
+        return false;
+    }
+    NativeVarcharDictionaryRequest request;
+    request.scan_kind = NativeVarcharDictionaryScanKind::PRIMARY_SCAN;
+    request.output_source = output_source;
+    request.rowid_source = rowid_source.GetIndex();
+    request.physical_column = plan.scan->column_ids[output_source];
+    string collation;
+    if (!TryNormalizeBinaryVarcharCollation(
+            NativeScanColumnType(get, output_source), collation)) {
+        return false;
+    }
+    request.bound_collation = std::move(collation);
+    plan.varchar_dictionary_requests.push_back(std::move(request));
+    return true;
+}
+
 bool TryMapLinearAggregateScalarType(const LogicalType &type, int32_t &scalar_type) {
     switch (type.id()) {
     case LogicalTypeId::TINYINT:
@@ -1365,6 +1454,15 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
                     : error,
                 group_path);
         }
+        string group_collation;
+        if (key_spec.logical_type.id() == LogicalTypeId::VARCHAR &&
+            !TryNormalizeBinaryVarcharCollation(
+                key_spec.logical_type, group_collation)) {
+            return UnsupportedExpression(
+                aggregate_op,
+                "native grouped top-n VARCHAR keys require binary collation",
+                group_path);
+        }
         if (!TryMapEncodedGroupKeyScalarType(
                 key_spec.logical_type, key_spec.encoder_scalar_type)) {
             return UnsupportedExpression(
@@ -1591,6 +1689,16 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
                 aggregate_op, error,
                 "AGGREGATE/expression[" + std::to_string(aggregate_index) + "]");
         }
+        string aggregate_collation;
+        if (grouped_spec.string_min &&
+            !TryNormalizeBinaryVarcharCollation(
+                grouped_spec.input_type, aggregate_collation)) {
+            return UnsupportedExpression(
+                aggregate_op,
+                "native grouped VARCHAR MIN requires binary collation",
+                "AGGREGATE/expression[" +
+                    std::to_string(aggregate_index) + "]");
+        }
         if (!grouped_spec.string_min) {
             native_plan->grouped_numeric_aggregate_output_indices.push_back(
                 aggregate_index);
@@ -1753,6 +1861,19 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
                 top_n,
                 "native encoded grouped top-n ORDER BY currently supports COUNT aggregates only",
                 "TOP_N/ordering[0]");
+        }
+    }
+
+    for (const auto &key : native_plan->grouped_keys) {
+        if (key.logical_type.id() == LogicalTypeId::VARCHAR) {
+            (void)AddPrimaryScanVarcharDictionaryRequest(
+                *native_plan, get, key.runtime_source_index);
+        }
+    }
+    for (const auto &aggregate : native_plan->grouped_aggregates) {
+        if (aggregate.string_min) {
+            (void)AddPrimaryScanVarcharDictionaryRequest(
+                *native_plan, get, aggregate.runtime_input_index);
         }
     }
 
@@ -15343,6 +15464,15 @@ NativePlanCandidate LowerOrderedFilteredScan(const LogicalOperator &root) {
         NativeOrderedSortKeySpec key_spec;
         key_spec.source_index = reference.binding.column_index;
         key_spec.type = NativeScanColumnType(*shape.get, key_spec.source_index);
+        string key_collation;
+        if (key_spec.type.id() == LogicalTypeId::VARCHAR &&
+            !TryNormalizeBinaryVarcharCollation(key_spec.type,
+                                                key_collation)) {
+            return UnsupportedExpression(
+                root,
+                "native ordered VARCHAR sort keys require binary collation",
+                "ORDER_BY/ordering[" + std::to_string(order_index) + "]");
+        }
         key_spec.order_type = order_spec.type == OrderType::DESCENDING ? 1 : 0;
         key_spec.null_order = order_spec.null_order == OrderByNullType::NULLS_FIRST ? 1 : 0;
         native_plan->ordered_sort_keys.push_back(std::move(key_spec));
@@ -15402,6 +15532,12 @@ NativePlanCandidate LowerOrderedFilteredScan(const LogicalOperator &root) {
     scan->projection_ids.clear();
     scan->table_filters = make_uniq<TableFilterSet>();
     native_plan->scan = std::move(scan);
+    for (const auto &key : native_plan->ordered_sort_keys) {
+        if (key.type.id() == LogicalTypeId::VARCHAR) {
+            (void)AddPrimaryScanVarcharDictionaryRequest(
+                *native_plan, *shape.get, key.source_index);
+        }
+    }
     native_plan->supports_gpu = true;
     native_plan->supports_hybrid = true;
 
@@ -22993,6 +23129,8 @@ NativePlanCandidate LowerTqexPlan(const LogicalOperator &plan) {
 
 NativeAggregateBackendRequirements BackendRequirementsForPlan(const NativePlan &plan) {
     NativeAggregateBackendRequirements requirements;
+    requirements.string_dictionary =
+        !plan.varchar_dictionary_requests.empty();
     requirements.standard_aggregate =
         plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN;
     requirements.grouped_aggregate =

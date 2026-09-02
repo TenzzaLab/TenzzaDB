@@ -106,6 +106,21 @@ struct NativeOrderedSortKeySpec {
     int32_t null_order = 0;
 };
 
+enum class NativeVarcharDictionaryScanKind : uint8_t {
+    PRIMARY_SCAN,
+    STAGE_SCAN,
+};
+
+struct NativeVarcharDictionaryRequest {
+    NativeVarcharDictionaryScanKind scan_kind =
+        NativeVarcharDictionaryScanKind::PRIMARY_SCAN;
+    NativeStageId stage_id = NATIVE_STAGE_INVALID_ID;
+    idx_t output_source = DConstants::INVALID_INDEX;
+    idx_t rowid_source = DConstants::INVALID_INDEX;
+    ColumnIndex physical_column;
+    string bound_collation;
+};
+
 struct NativeScanSpec {
     TableFunction function;
     unique_ptr<FunctionData> bind_data;
@@ -229,6 +244,7 @@ struct NativePlan {
     int64_t grouped_offset = 0;
     vector<idx_t> ordered_output_sources;
     vector<NativeOrderedSortKeySpec> ordered_sort_keys;
+    vector<NativeVarcharDictionaryRequest> varchar_dictionary_requests;
     unique_ptr<NativeScanSpec> ordered_fetch_scan;
     vector<idx_t> ordered_fetch_output_sources;
     int64_t ordered_limit = -1;

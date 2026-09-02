@@ -14,6 +14,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from test_workloads.tpch.queries import load_tpch_queries
 from test_workloads.tpch.prepare_tpch import TPCH_EXTENSION_PATH
 from test_workloads.TPCH.info.sqls import sqls as clickbench_sqls
+from test_workloads.TPCH.verify_clickbench import validate_nondeterministic_result
 
 
 EXTENSION_PATH = (
@@ -139,6 +140,112 @@ class DuckdbNativeGroupedPlanTests(unittest.TestCase):
             oracle.close()
             target.close()
 
+    def test_q34_read_only_prepared_cold_build_then_warm_hit(self):
+        if not CLICKBENCH_1M_DATABASE.is_file():
+            self.skipTest("ClickBench 1M database has not been prepared")
+        target = self._open_connection(CLICKBENCH_1M_DATABASE)
+        try:
+            target.execute("SET tqex_execution_mode='duckdb'")
+            target.execute("SET tqex_required=false")
+            expected = target.execute(clickbench_sqls[33]).fetchall()
+            target.execute("SET tqex_execution_mode='tqex-hybrid'")
+            target.execute("SET tqex_device='cpu'")
+            target.execute("SET tqex_required=true")
+            target.execute("SET tqex_string_dictionary_cache='required'")
+            target.execute("PREPARE cached_q34 AS " + clickbench_sqls[33])
+
+            cold = target.execute("EXECUTE cached_q34").fetchall()
+            cold_row = target.execute("SELECT * FROM tqex_hook_status()").fetchone()
+            cold_status = dict(
+                zip([item[0] for item in target.description], cold_row)
+            )
+            warm = target.execute("EXECUTE cached_q34").fetchall()
+            warm_row = target.execute("SELECT * FROM tqex_hook_status()").fetchone()
+            warm_status = dict(
+                zip([item[0] for item in target.description], warm_row)
+            )
+
+            self.assertEqual(cold, expected)
+            self.assertEqual(warm, expected)
+            self.assertFalse(cold_status["lex_dictionary_cache_hit"])
+            self.assertEqual(cold_status["lex_dictionary_cache_reason"], "BUILT")
+            self.assertEqual(cold_status["lex_dictionary_cache_columns_requested"], 1)
+            self.assertEqual(cold_status["lex_dictionary_cache_columns_hit"], 0)
+            self.assertGreater(cold_status["lex_dictionary_cache_resident_bytes"], 0)
+            self.assertTrue(warm_status["lex_dictionary_cache_hit"])
+            self.assertEqual(warm_status["lex_dictionary_cache_reason"], "HIT")
+            self.assertEqual(warm_status["lex_dictionary_cache_columns_requested"], 1)
+            self.assertEqual(warm_status["lex_dictionary_cache_columns_hit"], 1)
+            self.assertEqual(
+                warm_status["lex_dictionary_cache_resident_bytes"],
+                cold_status["lex_dictionary_cache_resident_bytes"],
+            )
+            self.assertEqual(
+                warm_status["lex_dictionary_cache_query_bytes"],
+                warm_status["lex_dictionary_cache_resident_bytes"],
+            )
+            self.assertEqual(warm_status["native_physical_children"], 0)
+            self.assertEqual(warm_status["cpu_fallback_executions"], 0)
+        finally:
+            target.close()
+
+    def test_q23_cold_builds_all_requested_columns_then_warm_hits_all(self):
+        if not CLICKBENCH_1M_DATABASE.is_file():
+            self.skipTest("ClickBench 1M database has not been prepared")
+        target = self._open_connection(CLICKBENCH_1M_DATABASE)
+        try:
+            target.execute("SET tqex_execution_mode='duckdb'")
+            target.execute("SET tqex_required=false")
+            expected = target.execute(clickbench_sqls[22]).fetchall()
+            target.execute("SET tqex_execution_mode='tqex-hybrid'")
+            target.execute("SET tqex_device='cpu'")
+            target.execute("SET tqex_required=true")
+            target.execute("SET tqex_string_dictionary_cache='required'")
+            target.execute("PREPARE cached_q23 AS " + clickbench_sqls[22])
+
+            cold = target.execute("EXECUTE cached_q23").fetchall()
+            cold_row = target.execute("SELECT * FROM tqex_hook_status()").fetchone()
+            cold_status = dict(
+                zip([item[0] for item in target.description], cold_row)
+            )
+            warm = target.execute("EXECUTE cached_q23").fetchall()
+            warm_row = target.execute("SELECT * FROM tqex_hook_status()").fetchone()
+            warm_status = dict(
+                zip([item[0] for item in target.description], warm_row)
+            )
+
+            target.execute("SET tqex_execution_mode='duckdb'")
+            target.execute("SET tqex_required=false")
+            cold_valid, cold_detail = validate_nondeterministic_result(
+                23, cold, target, oracle_rows=expected
+            )
+            warm_valid, warm_detail = validate_nondeterministic_result(
+                23, warm, target, oracle_rows=expected
+            )
+            self.assertTrue(cold_valid, cold_detail)
+            self.assertTrue(warm_valid, warm_detail)
+            self.assertFalse(cold_status["lex_dictionary_cache_hit"])
+            self.assertEqual(cold_status["lex_dictionary_cache_reason"], "BUILT")
+            self.assertEqual(cold_status["lex_dictionary_cache_columns_requested"], 3)
+            self.assertEqual(cold_status["lex_dictionary_cache_columns_hit"], 0)
+            self.assertGreater(cold_status["lex_dictionary_cache_resident_bytes"], 0)
+            self.assertTrue(warm_status["lex_dictionary_cache_hit"])
+            self.assertEqual(warm_status["lex_dictionary_cache_reason"], "HIT")
+            self.assertEqual(warm_status["lex_dictionary_cache_columns_requested"], 3)
+            self.assertEqual(warm_status["lex_dictionary_cache_columns_hit"], 3)
+            self.assertEqual(
+                warm_status["lex_dictionary_cache_resident_bytes"],
+                cold_status["lex_dictionary_cache_resident_bytes"],
+            )
+            self.assertEqual(
+                warm_status["lex_dictionary_cache_query_bytes"],
+                warm_status["lex_dictionary_cache_resident_bytes"],
+            )
+            self.assertEqual(warm_status["native_physical_children"], 0)
+            self.assertEqual(warm_status["cpu_fallback_executions"], 0)
+        finally:
+            target.close()
+
     def _assert_clickbench_grouped_queries_exact(self, qids, mode, device):
         if not CLICKBENCH_1M_DATABASE.is_file():
             self.skipTest("ClickBench 1M database has not been prepared")
@@ -239,24 +346,79 @@ class DuckdbNativeGroupedPlanTests(unittest.TestCase):
         self.assertIn("SUM", funcs)
         self.assertIn("totacctbal", json.dumps(plan))
 
-    def test_tpch_q13_and_q22_prepare_report_execution_not_wired(self):
+    def test_tpch_q13_and_q22_are_exact_childless_native_queries(self):
         for qid in (13, 22):
             with self.subTest(qid=qid):
+                query = self._tpch_sql(qid)
+                self.connection.execute("SET tqex_execution_mode='duckdb'")
+                self.connection.execute("SET tqex_required=false")
+                expected = self.connection.execute(query).fetchall()
                 self.connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+                self.connection.execute("SET tqex_device='cpu'")
                 self.connection.execute("SET tqex_required=true")
-                with self.assertRaisesRegex(Exception, "EXECUTION_NOT_WIRED"):
-                    self.connection.execute(f"PREPARE q{qid}_grouped AS " + self._tpch_sql(qid))
+                statement = f"q{qid}_grouped_exact"
+                self.connection.execute(f"PREPARE {statement} AS " + query)
+                actual = self.connection.execute(
+                    f"EXECUTE {statement}"
+                ).fetchall()
 
                 status = self._status()
+                self.assertEqual(actual, expected)
                 self.assertEqual(status["requested_mode"], "tqex-hybrid")
-                self.assertEqual(status["selected_engine"], "none")
-                self.assertEqual(status["support_code"], "EXECUTION_NOT_WIRED")
-                self.assertEqual(
-                    status["support_plan_path"],
-                    "PREPARE/ORDER_BY/PROJECTION/AGGREGATE/PROJECTION/GET",
-                )
+                self.assertEqual(status["selected_engine"], "tqex")
+                self.assertEqual(status["support_code"], "SUPPORTED")
+                self.assertEqual(status["native_physical_children"], 0)
+                self.assertEqual(status["cpu_fallback_executions"], 0)
                 self.assertGreaterEqual(status["captured_plans"], 1)
                 self.assertGreaterEqual(status["finalized_plans"], 1)
+
+    def test_direct_group_and_string_min_sources_request_one_shared_rowid(self):
+        source = (
+            PROJECT_ROOT / "duckdb_extension" / "src" / "tqex" / "native_plan.cpp"
+        ).read_text(encoding="utf-8")
+        grouped_tail = source.split(
+            "for (const auto &key : native_plan->grouped_keys)", 1
+        )[1].split("native_plan->supports_gpu = true", 1)[0]
+
+        self.assertIn("key.runtime_source_index", grouped_tail)
+        self.assertIn("aggregate.string_min", grouped_tail)
+        self.assertIn("aggregate.runtime_input_index", grouped_tail)
+        self.assertEqual(
+            grouped_tail.count("AddPrimaryScanVarcharDictionaryRequest"), 2
+        )
+        self.assertNotIn("URL", grouped_tail)
+        self.assertNotIn("SearchPhrase", grouped_tail)
+
+    def test_schema_collated_group_key_fails_closed(self):
+        connection = duckdb.connect(
+            ":memory:",
+            config={
+                "allow_unsigned_extensions": "true",
+                "threads": "4",
+                "memory_limit": "6GB",
+            },
+        )
+        extension = str(EXTENSION_PATH).replace("'", "''")
+        connection.execute(f"LOAD '{extension}'")
+        try:
+            connection.execute(
+                "CREATE TABLE collated_groups(v VARCHAR COLLATE NOCASE)"
+            )
+            connection.execute("INSERT INTO collated_groups VALUES ('a'), ('A')")
+            connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+            connection.execute("SET tqex_device='cpu'")
+            connection.execute("SET tqex_required=true")
+            with self.assertRaisesRegex(
+                duckdb.NotImplementedException,
+                "NATIVE_PLAN_UNAVAILABLE",
+            ):
+                connection.execute(
+                    "PREPARE collated_groups_plan AS "
+                    "SELECT v, count(*) AS c FROM collated_groups "
+                    "GROUP BY v ORDER BY c DESC LIMIT 10"
+                )
+        finally:
+            connection.close()
 
 
 if __name__ == "__main__":
