@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_GROUPED_AGGREGATE_C_API_VERSION 10u
+#define TQEX_GROUPED_AGGREGATE_C_API_VERSION 11u
 #define TQEX_GROUPED_AGGREGATE_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_grouped_aggregate_scalar_type {
@@ -44,6 +44,14 @@ typedef struct tqex_grouped_aggregate_spec {
     int32_t scalar_type;
     int32_t input_index;
 } tqex_grouped_aggregate_spec;
+
+// One logical input consumed by a resident multi-input update. COUNT_STAR uses
+// input_index=-1 and data_slot=-1. Other inputs name the same input_index used
+// by their creation specs and a fixed-width resident batch column.
+typedef struct tqex_grouped_aggregate_batch_input {
+    int32_t input_index;
+    int32_t data_slot;
+} tqex_grouped_aggregate_batch_input;
 
 typedef struct tqex_grouped_topn_spec {
     int32_t aggregate_index;
@@ -127,6 +135,17 @@ TQEX_GROUPED_AGGREGATE_C_API int32_t tqex_grouped_aggregate_state_update(
 TQEX_GROUPED_AGGREGATE_C_API int32_t tqex_grouped_aggregate_state_update_batch(
     tqex_grouped_aggregate_state *state, int32_t input_index, const tqex_batch_state *batch,
     int32_t group_id_slot, int32_t data_slot, char *error, size_t error_capacity);
+// Updates multiple COUNT_STAR/COUNT_VALUE/SUM/AVG inputs from one resident
+// batch. The group column, selection, input descriptors, and data columns are
+// validated before mutation. Compatible inputs are reduced as tensor lanes so
+// group validation and grouped scatter work are shared. MIN, MAX, and
+// COUNT_DISTINCT inputs are rejected by this MVP entry point; callers may use
+// the legacy single-input update for those kinds.
+TQEX_GROUPED_AGGREGATE_C_API int32_t
+tqex_grouped_aggregate_state_update_many_batch(
+    tqex_grouped_aggregate_state *state, const tqex_batch_state *batch,
+    int32_t group_id_slot, const tqex_grouped_aggregate_batch_input *inputs,
+    int64_t input_count, char *error, size_t error_capacity);
 
 // Gathers one resident MIN(INT64), MAX(INT64), or AVG(INT64) result by a batch
 // group-id column and appends it to that batch. MIN/MAX produce INT64; AVG

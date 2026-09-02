@@ -1394,7 +1394,7 @@ class _GroupKeyTestCase(unittest.TestCase):
     def test_backend_version_and_cpu_probe(self):
         self.assertEqual(self.library.tqex_group_key_c_api_version(), 6)
         self.assertEqual(self.library.tqex_filter_c_api_version(), 2)
-        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 10)
+        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 11)
         self.assertEqual(self.library.tqex_group_key_null_group_id(None), -1)
 
         available, error = self._backend_available(self.library.tqex_group_key_backend_available, -1)

@@ -36,6 +36,13 @@ class GroupedAggregateSpec(ctypes.Structure):
     ]
 
 
+class GroupedAggregateBatchInput(ctypes.Structure):
+    _fields_ = [
+        ("input_index", ctypes.c_int32),
+        ("data_slot", ctypes.c_int32),
+    ]
+
+
 class GroupedTopNSpec(ctypes.Structure):
     _fields_ = [
         ("aggregate_index", ctypes.c_int32),
@@ -176,6 +183,16 @@ class GroupedAggregateCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_grouped_aggregate_state_update_batch.restype = ctypes.c_int32
+        cls.library.tqex_grouped_aggregate_state_update_many_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(GroupedAggregateBatchInput),
+            ctypes.c_int64,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_grouped_aggregate_state_update_many_batch.restype = ctypes.c_int32
         cls.library.tqex_grouped_aggregate_state_gather_batch.argtypes = [
             ctypes.c_void_p,
             ctypes.c_int32,
@@ -622,6 +639,24 @@ class GroupedAggregateCApiTests(unittest.TestCase):
         )
         return status, error.value.decode("utf-8", errors="replace")
 
+    def update_many_batch(self, state, batch, group_id_slot, inputs):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        input_array = (
+            (GroupedAggregateBatchInput * len(inputs))(*inputs)
+            if inputs
+            else None
+        )
+        status = self.library.tqex_grouped_aggregate_state_update_many_batch(
+            state,
+            batch,
+            group_id_slot,
+            input_array,
+            len(inputs),
+            error,
+            len(error),
+        )
+        return status, error.value.decode("utf-8", errors="replace")
+
     def finalize_state(self, state, result_count):
         results = (GroupedAggregateResult * result_count)()
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
@@ -804,7 +839,7 @@ class GroupedAggregateCApiTests(unittest.TestCase):
         )
 
     def test_version_and_cpu_backend(self):
-        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 10)
+        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 11)
         available, error = self.backend_available(-1)
         self.assertTrue(available, error)
 
@@ -1792,6 +1827,240 @@ class GroupedAggregateCApiTests(unittest.TestCase):
         finally:
             if filter_state:
                 self.batch_library.tqex_filter_state_destroy(filter_state)
+            if batch:
+                self.batch_library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def _run_update_many_batch_parity(self, device_index):
+        specs = [
+            GroupedAggregateSpec(1, 2, -1),
+            GroupedAggregateSpec(2, 2, 0),
+            GroupedAggregateSpec(3, 2, 0),
+            GroupedAggregateSpec(6, 2, 0),
+            GroupedAggregateSpec(2, 1, 1),
+            GroupedAggregateSpec(3, 1, 1),
+            GroupedAggregateSpec(6, 1, 1),
+            GroupedAggregateSpec(2, 4, 2),
+            GroupedAggregateSpec(3, 4, 2),
+            GroupedAggregateSpec(6, 4, 2),
+        ]
+        status, repeated_state, error = self.create_state(
+            specs, group_count=4, device_index=device_index
+        )
+        self.assertEqual(status, 0, error)
+        status, many_state, error = self.create_state(
+            specs, group_count=4, device_index=device_index
+        )
+        self.assertEqual(status, 0, error)
+        batch = ctypes.c_void_p()
+        try:
+            status, batch, error = self.create_batch(10, device_index=device_index)
+            self.assertEqual(status, 0, error)
+            groups = (ctypes.c_int64 * 10)(0, 0, 1, 1, 2, 2, 3, 3, 0, 1)
+            group_validity = (ctypes.c_uint8 * 10)(1, 1, 1, 1, 1, 1, 1, 0, 1, 1)
+            values64 = (ctypes.c_int64 * 10)(
+                (1 << 63) - 1,
+                1,
+                -(1 << 63),
+                -1,
+                -5,
+                10,
+                100,
+                200,
+                -((1 << 63) - 1),
+                (1 << 63) - 1,
+            )
+            validity64 = (ctypes.c_uint8 * 10)(1, 0, 1, 1, 1, 1, 1, 1, 1, 1)
+            values32 = (ctypes.c_int32 * 10)(
+                (1 << 31) - 1,
+                1,
+                -(1 << 31),
+                -1,
+                5,
+                -5,
+                7,
+                8,
+                -((1 << 31) - 1),
+                (1 << 31) - 1,
+            )
+            validity32 = (ctypes.c_uint8 * 10)(1, 1, 1, 0, 1, 1, 1, 1, 1, 1)
+            values64f = (ctypes.c_double * 10)(1.5, 2.5, 3.0, 4.0, -1.0, 2.0, 8.0, 9.0, 0.5, 5.0)
+            validity64f = (ctypes.c_uint8 * 10)(1, 1, 1, 1, 0, 1, 1, 1, 1, 1)
+            selection = (ctypes.c_uint8 * 10)(1, 1, 1, 1, 1, 1, 0, 1, 1, 1)
+
+            status, group_slot, error = self.add_batch_column(
+                batch, groups, 2, validity=group_validity
+            )
+            self.assertEqual(status, 0, error)
+            status, int64_slot, error = self.add_batch_column(
+                batch, values64, 2, validity=validity64
+            )
+            self.assertEqual(status, 0, error)
+            status, int32_slot, error = self.add_batch_column(
+                batch, values32, 1, validity=validity32
+            )
+            self.assertEqual(status, 0, error)
+            status, float64_slot, error = self.add_batch_column(
+                batch, values64f, 4, validity=validity64f
+            )
+            self.assertEqual(status, 0, error)
+            status, selection_slot, error = self.add_batch_column(batch, selection, 5)
+            self.assertEqual(status, 0, error)
+            self.intersect_batch_bool(batch, selection_slot)
+
+            inputs = [
+                GroupedAggregateBatchInput(-1, -1),
+                GroupedAggregateBatchInput(0, int64_slot),
+                GroupedAggregateBatchInput(1, int32_slot),
+                GroupedAggregateBatchInput(2, float64_slot),
+            ]
+            for _ in range(2):
+                for item in inputs:
+                    err = ctypes.create_string_buffer(ERROR_CAPACITY)
+                    status = self.library.tqex_grouped_aggregate_state_update_batch(
+                        repeated_state,
+                        item.input_index,
+                        batch,
+                        group_slot,
+                        item.data_slot,
+                        err,
+                        len(err),
+                    )
+                    self.assertEqual(
+                        status, 0, err.value.decode("utf-8", errors="replace")
+                    )
+                status, error = self.update_many_batch(
+                    many_state, batch, group_slot, inputs
+                )
+                self.assertEqual(status, 0, error)
+
+            status, repeated, error = self.finalize_state(
+                repeated_state, len(specs) * 4
+            )
+            self.assertEqual(status, 0, error)
+            status, many, error = self.finalize_state(many_state, len(specs) * 4)
+            self.assertEqual(status, 0, error)
+
+            def packed(results):
+                return [
+                    (
+                        item.spec_index,
+                        item.group_index,
+                        item.is_null,
+                        item.value_kind,
+                        item.int64_value,
+                        item.double_value,
+                        item.int128_lower,
+                        item.int128_upper,
+                    )
+                    for item in results
+                ]
+
+            self.assertEqual(packed(many), packed(repeated))
+            by_key = {(item.spec_index, item.group_index): item for item in many}
+            self.assertEqual(decode_int128(by_key[(2, 0)]), 0)
+            self.assertEqual(decode_int128(by_key[(2, 1)]), -4)
+            self.assertEqual(decode_int128(by_key[(2, 2)]), 10)
+            self.assertEqual(decode_int128(by_key[(5, 0)]), 2)
+            self.assertEqual(decode_int128(by_key[(5, 1)]), -2)
+            self.assertEqual(decode_int128(by_key[(5, 2)]), 0)
+            self.assertEqual(by_key[(0, 3)].int64_value, 0)
+            return packed(many)
+        finally:
+            if batch:
+                self.batch_library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(many_state)
+            self.library.tqex_grouped_aggregate_state_destroy(repeated_state)
+
+    def test_update_many_batch_matches_repeated_exact_int128_nulls_cpu(self):
+        self._run_update_many_batch_parity(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_update_many_batch_matches_repeated_and_cpu(self):
+        self.assertEqual(
+            self._run_update_many_batch_parity(0),
+            self._run_update_many_batch_parity(-1),
+        )
+
+    def test_update_many_batch_validates_every_input_before_mutation(self):
+        specs = [
+            GroupedAggregateSpec(1, 2, -1),
+            GroupedAggregateSpec(3, 2, 0),
+        ]
+        status, state, error = self.create_state(specs, group_count=2)
+        self.assertEqual(status, 0, error)
+        batch = ctypes.c_void_p()
+        try:
+            status, batch, error = self.create_batch(2)
+            self.assertEqual(status, 0, error)
+            groups = (ctypes.c_int64 * 2)(0, 1)
+            values = (ctypes.c_int64 * 2)(10, 20)
+            status, group_slot, error = self.add_batch_column(batch, groups, 2)
+            self.assertEqual(status, 0, error)
+            status, data_slot, error = self.add_batch_column(batch, values, 2)
+            self.assertEqual(status, 0, error)
+
+            status, error = self.update_many_batch(
+                state,
+                batch,
+                group_slot,
+                [
+                    GroupedAggregateBatchInput(-1, -1),
+                    GroupedAggregateBatchInput(0, data_slot + 99),
+                ],
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("data slot", error)
+            status, results, error = self.finalize_state(state, len(specs) * 2)
+            self.assertEqual(status, 0, error)
+            by_key = {(item.spec_index, item.group_index): item for item in results}
+            self.assertEqual(by_key[(0, 0)].int64_value, 0)
+            self.assertEqual(by_key[(0, 1)].int64_value, 0)
+            self.assertEqual(by_key[(1, 0)].is_null, 1)
+            self.assertEqual(by_key[(1, 1)].is_null, 1)
+
+            status, error = self.update_many_batch(
+                state,
+                batch,
+                group_slot,
+                [
+                    GroupedAggregateBatchInput(0, data_slot),
+                    GroupedAggregateBatchInput(0, data_slot),
+                ],
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("duplicate input_index", error)
+        finally:
+            if batch:
+                self.batch_library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_update_many_batch_rejects_non_additive_aggregate_kinds(self):
+        specs = [
+            GroupedAggregateSpec(3, 2, 0),
+            GroupedAggregateSpec(4, 2, 0),
+        ]
+        status, state, error = self.create_state(specs, group_count=1)
+        self.assertEqual(status, 0, error)
+        batch = ctypes.c_void_p()
+        try:
+            status, batch, error = self.create_batch(1)
+            self.assertEqual(status, 0, error)
+            groups = (ctypes.c_int64 * 1)(0)
+            values = (ctypes.c_int64 * 1)(10)
+            status, group_slot, error = self.add_batch_column(batch, groups, 2)
+            self.assertEqual(status, 0, error)
+            status, data_slot, error = self.add_batch_column(batch, values, 2)
+            self.assertEqual(status, 0, error)
+            status, error = self.update_many_batch(
+                state,
+                batch,
+                group_slot,
+                [GroupedAggregateBatchInput(0, data_slot)],
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("COUNT/SUM/AVG", error)
+        finally:
             if batch:
                 self.batch_library.tqex_batch_destroy(batch)
             self.library.tqex_grouped_aggregate_state_destroy(state)

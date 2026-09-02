@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -686,6 +687,301 @@ void ApplyResidentUpdate(tqex_grouped_aggregate_state *state, const std::vector<
                 break;
             default:
                 throw std::invalid_argument("unsupported grouped aggregate kind");
+            }
+        }
+    }
+}
+
+struct AdditiveResidentInput {
+    int32_t input_index = -1;
+    int32_t scalar_type = TQEX_GROUPED_AGGREGATE_SCALAR_INT64;
+    const TqexBatchColumn *data_column = nullptr;
+    std::vector<size_t> matching_specs;
+};
+
+bool IsManyUpdateKind(int32_t kind) {
+    return kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
+           kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_VALUE ||
+           kind == TQEX_GROUPED_AGGREGATE_KIND_SUM ||
+           kind == TQEX_GROUPED_AGGREGATE_KIND_AVG;
+}
+
+bool LaneHasSum(const tqex_grouped_aggregate_state &state,
+                const AdditiveResidentInput &input) {
+    for (const auto spec_index : input.matching_specs) {
+        const auto kind = state.specs[spec_index].spec.kind;
+        if (kind == TQEX_GROUPED_AGGREGATE_KIND_SUM ||
+            kind == TQEX_GROUPED_AGGREGATE_KIND_AVG) {
+            return true;
+        }
+    }
+    return false;
+}
+
+GroupedAggregateSpecState &FirstCountState(
+    tqex_grouped_aggregate_state *state,
+    const AdditiveResidentInput &input) {
+    for (const auto spec_index : input.matching_specs) {
+        auto &spec_state = state->specs[spec_index];
+        if (spec_state.count.defined()) {
+            return spec_state;
+        }
+    }
+    throw std::runtime_error(
+        "multi-input grouped aggregate lane has no count state");
+}
+
+GroupedAggregateSpecState &FirstSumState(
+    tqex_grouped_aggregate_state *state,
+    const AdditiveResidentInput &input) {
+    for (const auto spec_index : input.matching_specs) {
+        auto &spec_state = state->specs[spec_index];
+        if (spec_state.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_SUM ||
+            spec_state.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_AVG) {
+            return spec_state;
+        }
+    }
+    throw std::runtime_error(
+        "multi-input grouped aggregate lane has no SUM/AVG state");
+}
+
+at::Tensor ScatterLaneCounts(const at::Tensor &masks,
+                             const at::Tensor &safe_groups,
+                             int64_t group_count) {
+    auto counts = at::zeros(
+        {masks.size(0), group_count},
+        safe_groups.options().dtype(at::kLong));
+    if (masks.size(0) == 0 || masks.size(1) == 0) {
+        return counts;
+    }
+    auto indices = safe_groups.unsqueeze(0).expand(masks.sizes());
+    counts.scatter_add_(1, indices, masks.to(at::kLong));
+    return counts;
+}
+
+std::array<at::Tensor, 4> ScatterInt128Lanes(
+    const at::Tensor &values, const at::Tensor &masks,
+    const at::Tensor &safe_groups, int64_t group_count) {
+    std::array<at::Tensor, 4> batch {
+        at::zeros({values.size(0), group_count},
+                  values.options().dtype(at::kLong)),
+        at::zeros({values.size(0), group_count},
+                  values.options().dtype(at::kLong)),
+        at::zeros({values.size(0), group_count},
+                  values.options().dtype(at::kLong)),
+        at::zeros({values.size(0), group_count},
+                  values.options().dtype(at::kLong)),
+    };
+    if (values.size(0) == 0 || values.size(1) == 0) {
+        return batch;
+    }
+
+    auto int64_values = at::where(masks, values, at::zeros_like(values));
+    auto indices = safe_groups.unsqueeze(0).expand(values.sizes());
+    auto low = at::bitwise_and(
+        int64_values,
+        at::Scalar(static_cast<int64_t>(kInt128Mask32)));
+    batch[0].scatter_add_(1, indices, low);
+
+    auto negative = int64_values.lt(0);
+    auto negative_fill = at::full(
+        int64_values.sizes(), static_cast<int64_t>(kInt128Mask32),
+        int64_values.options());
+    auto zero_fill = at::zeros_like(int64_values);
+    auto high = at::bitwise_and(
+        at::bitwise_right_shift(int64_values, at::Scalar(32)),
+        at::Scalar(static_cast<int64_t>(kInt128Mask32)));
+    auto sign_fill = at::where(negative, negative_fill, zero_fill);
+    auto signed_top = at::where(
+        negative, at::full_like(int64_values, -1), zero_fill);
+    batch[1].scatter_add_(1, indices, high);
+    batch[2].scatter_add_(1, indices, sign_fill);
+    batch[3].scatter_add_(1, indices, signed_top);
+    return batch;
+}
+
+at::Tensor ScatterDoubleLanes(const at::Tensor &values,
+                              const at::Tensor &masks,
+                              const at::Tensor &safe_groups,
+                              int64_t group_count) {
+    auto batch = at::zeros(
+        {values.size(0), group_count},
+        values.options().dtype(at::kDouble));
+    if (values.size(0) == 0 || values.size(1) == 0) {
+        return batch;
+    }
+    auto indices = safe_groups.unsqueeze(0).expand(values.sizes());
+    auto selected = at::where(masks, values, at::zeros_like(values));
+    batch.scatter_add_(1, indices, selected);
+    return batch;
+}
+
+void ApplyResidentManyUpdate(
+    tqex_grouped_aggregate_state *state,
+    const AdditiveResidentInput *count_star_input,
+    const std::vector<AdditiveResidentInput> &data_inputs,
+    const at::Tensor &groups, const at::Tensor &group_mask) {
+    const auto row_count = groups.numel();
+    for (int64_t offset = 0; offset < row_count; offset += kChunkRows) {
+        const auto end = std::min(offset + kChunkRows, row_count);
+        auto chunk_groups = groups.slice(0, offset, end);
+        auto chunk_group_mask = group_mask.slice(0, offset, end);
+        auto safe_groups = at::where(
+            chunk_group_mask, chunk_groups, at::zeros_like(chunk_groups));
+
+        std::vector<at::Tensor> count_masks;
+        count_masks.reserve(data_inputs.size() + (count_star_input ? 1 : 0));
+        if (count_star_input) {
+            count_masks.push_back(chunk_group_mask);
+        }
+
+        std::vector<size_t> integer_lanes;
+        std::vector<at::Tensor> integer_values;
+        std::vector<at::Tensor> integer_masks;
+        std::vector<size_t> floating_lanes;
+        std::vector<at::Tensor> floating_values;
+        std::vector<at::Tensor> floating_masks;
+        for (size_t lane = 0; lane < data_inputs.size(); ++lane) {
+            const auto &input = data_inputs[lane];
+            auto data_mask = chunk_group_mask.logical_and(
+                input.data_column->validity.slice(0, offset, end));
+            count_masks.push_back(data_mask);
+            if (!LaneHasSum(*state, input)) {
+                continue;
+            }
+            auto values = input.data_column->values.slice(0, offset, end);
+            if (IsIntegerScalarType(input.scalar_type)) {
+                integer_lanes.push_back(lane);
+                integer_values.push_back(values.to(at::kLong));
+                integer_masks.push_back(data_mask);
+            } else {
+                floating_lanes.push_back(lane);
+                floating_values.push_back(values.to(at::kDouble));
+                floating_masks.push_back(data_mask);
+            }
+        }
+
+        auto count_matrix = ScatterLaneCounts(
+            at::stack(count_masks, 0), safe_groups, state->group_count);
+        int64_t count_row = 0;
+        if (count_star_input) {
+            auto &first = FirstCountState(state, *count_star_input);
+            auto candidate = first.count + count_matrix.select(0, count_row++);
+            for (const auto spec_index : count_star_input->matching_specs) {
+                state->specs[spec_index].count = candidate;
+            }
+        }
+
+        if (!data_inputs.empty()) {
+            std::vector<at::Tensor> current_counts;
+            current_counts.reserve(data_inputs.size());
+            for (const auto &input : data_inputs) {
+                current_counts.push_back(FirstCountState(state, input).count);
+            }
+            auto candidate_counts =
+                at::stack(current_counts, 0) +
+                count_matrix.narrow(
+                    0, count_row,
+                    static_cast<int64_t>(data_inputs.size()));
+            for (size_t lane = 0; lane < data_inputs.size(); ++lane) {
+                auto candidate = candidate_counts.select(0, lane);
+                for (const auto spec_index :
+                     data_inputs[lane].matching_specs) {
+                    state->specs[spec_index].count = candidate;
+                }
+            }
+        }
+
+        if (!integer_lanes.empty()) {
+            auto values = at::stack(integer_values, 0);
+            auto masks = at::stack(integer_masks, 0);
+            auto batch_limbs = ScatterInt128Lanes(
+                values, masks, safe_groups, state->group_count);
+            std::array<at::Tensor, 4> candidate_limbs;
+            for (size_t limb = 0; limb < candidate_limbs.size(); ++limb) {
+                std::vector<at::Tensor> current;
+                current.reserve(integer_lanes.size());
+                for (const auto lane : integer_lanes) {
+                    current.push_back(
+                        FirstSumState(state, data_inputs[lane])
+                            .int128_limbs[limb]);
+                }
+                candidate_limbs[limb] =
+                    at::stack(current, 0) + batch_limbs[limb];
+            }
+            NormalizeInt128Limbs(candidate_limbs);
+
+            at::Tensor negative_by_lane;
+            bool needs_negative_flags = false;
+            for (const auto lane : integer_lanes) {
+                if (data_inputs[lane].scalar_type ==
+                    TQEX_GROUPED_AGGREGATE_SCALAR_INT64) {
+                    needs_negative_flags = true;
+                    break;
+                }
+            }
+            if (needs_negative_flags) {
+                negative_by_lane = values.lt(0)
+                                       .logical_and(masks)
+                                       .any(1)
+                                       .to(at::kCPU)
+                                       .contiguous();
+            }
+
+            for (size_t row = 0; row < integer_lanes.size(); ++row) {
+                const auto lane = integer_lanes[row];
+                const bool saw_negative =
+                    needs_negative_flags &&
+                    data_inputs[lane].scalar_type ==
+                        TQEX_GROUPED_AGGREGATE_SCALAR_INT64 &&
+                    negative_by_lane.data_ptr<bool>()[row];
+                for (const auto spec_index :
+                     data_inputs[lane].matching_specs) {
+                    auto &spec_state = state->specs[spec_index];
+                    if (spec_state.spec.kind !=
+                            TQEX_GROUPED_AGGREGATE_KIND_SUM &&
+                        spec_state.spec.kind !=
+                            TQEX_GROUPED_AGGREGATE_KIND_AVG) {
+                        continue;
+                    }
+                    for (size_t limb = 0;
+                         limb < spec_state.int128_limbs.size(); ++limb) {
+                        spec_state.int128_limbs[limb] =
+                            candidate_limbs[limb].select(0, row);
+                    }
+                    if (spec_state.spec.kind ==
+                            TQEX_GROUPED_AGGREGATE_KIND_AVG &&
+                        saw_negative) {
+                        spec_state.saw_negative_value = true;
+                    }
+                }
+            }
+        }
+
+        if (!floating_lanes.empty()) {
+            auto values = at::stack(floating_values, 0);
+            auto masks = at::stack(floating_masks, 0);
+            auto batch_values = ScatterDoubleLanes(
+                values, masks, safe_groups, state->group_count);
+            std::vector<at::Tensor> current;
+            current.reserve(floating_lanes.size());
+            for (const auto lane : floating_lanes) {
+                current.push_back(
+                    FirstSumState(state, data_inputs[lane]).double_value);
+            }
+            auto candidates = at::stack(current, 0) + batch_values;
+            for (size_t row = 0; row < floating_lanes.size(); ++row) {
+                const auto lane = floating_lanes[row];
+                for (const auto spec_index :
+                     data_inputs[lane].matching_specs) {
+                    auto &spec_state = state->specs[spec_index];
+                    if (spec_state.spec.kind ==
+                            TQEX_GROUPED_AGGREGATE_KIND_SUM ||
+                        spec_state.spec.kind ==
+                            TQEX_GROUPED_AGGREGATE_KIND_AVG) {
+                        spec_state.double_value = candidates.select(0, row);
+                    }
+                }
             }
         }
     }
@@ -1862,6 +2158,159 @@ extern "C" int32_t tqex_grouped_aggregate_state_update_batch(
         ApplyResidentUpdate(state, matching_specs, groups, data_column ? &data_column->values : nullptr,
                             group_mask.defined() ? &group_mask : nullptr,
                             value_mask.defined() ? &value_mask : nullptr);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_grouped_aggregate_state_update_many_batch(
+    tqex_grouped_aggregate_state *state, const tqex_batch_state *batch,
+    int32_t group_id_slot,
+    const tqex_grouped_aggregate_batch_input *inputs, int64_t input_count,
+    char *error, size_t error_capacity) {
+    try {
+        if (!state || !batch) {
+            throw std::invalid_argument(
+                "state and resident batch must not be null");
+        }
+        EnsureGroupedAggregateCpuThreadCap();
+        if (batch->device != state->device) {
+            throw std::invalid_argument(
+                "resident batch device differs from aggregate state device");
+        }
+        if (batch->row_count < 0) {
+            throw std::invalid_argument(
+                "resident batch row count must be non-negative");
+        }
+        if (input_count <= 0) {
+            throw std::invalid_argument(
+                "multi-input grouped update requires at least one input");
+        }
+        if (!inputs) {
+            throw std::invalid_argument(
+                "multi-input descriptors must not be null when input_count is positive");
+        }
+        if (group_id_slot < 0 ||
+            static_cast<size_t>(group_id_slot) >= batch->columns.size()) {
+            throw std::out_of_range(
+                "resident batch group-id slot is out of range");
+        }
+        const auto &group_column =
+            batch->columns[static_cast<size_t>(group_id_slot)];
+        if (group_column.scalar_type !=
+                TQEX_GROUPED_AGGREGATE_SCALAR_INT32 &&
+            group_column.scalar_type !=
+                TQEX_GROUPED_AGGREGATE_SCALAR_INT64) {
+            throw std::invalid_argument(
+                "resident batch group-id slot must be int32 or int64");
+        }
+        if (!group_column.values.defined() ||
+            group_column.values.scalar_type() !=
+                ToAtenScalarType(group_column.scalar_type)) {
+            throw std::invalid_argument(
+                "resident batch group-id physical carrier is invalid");
+        }
+        if (group_column.values.device() != state->device ||
+            (group_column.validity.defined() &&
+             group_column.validity.device() != state->device)) {
+            throw std::invalid_argument(
+                "resident batch group-id slot device differs from aggregate state device");
+        }
+
+        AdditiveResidentInput count_star_input;
+        bool has_count_star_input = false;
+        std::vector<AdditiveResidentInput> data_inputs;
+        data_inputs.reserve(static_cast<size_t>(input_count));
+        std::unordered_set<int32_t> seen_input_indices;
+        for (int64_t input_position = 0; input_position < input_count;
+             ++input_position) {
+            const auto &descriptor = inputs[input_position];
+            if (!seen_input_indices.insert(descriptor.input_index).second) {
+                throw std::invalid_argument(
+                    "multi-input grouped update contains a duplicate input_index");
+            }
+            auto matching_specs = MatchSpecs(*state, descriptor.input_index);
+            if (matching_specs.empty()) {
+                throw std::invalid_argument(
+                    "no aggregate spec is bound to a requested multi-input input_index");
+            }
+
+            bool requires_data = false;
+            int32_t input_scalar_type =
+                TQEX_GROUPED_AGGREGATE_SCALAR_INT64;
+            for (const auto spec_index : matching_specs) {
+                const auto &spec = state->specs[spec_index].spec;
+                if (!IsManyUpdateKind(spec.kind)) {
+                    throw std::invalid_argument(
+                        "multi-input grouped update supports only COUNT/SUM/AVG aggregate kinds");
+                }
+                if (SpecUsesData(spec.kind)) {
+                    requires_data = true;
+                    input_scalar_type = spec.scalar_type;
+                }
+            }
+
+            AdditiveResidentInput input;
+            input.input_index = descriptor.input_index;
+            input.scalar_type = input_scalar_type;
+            input.matching_specs = std::move(matching_specs);
+            if (!requires_data) {
+                if (descriptor.data_slot != -1) {
+                    throw std::invalid_argument(
+                        "COUNT_STAR multi-input update expects data_slot=-1");
+                }
+                count_star_input = std::move(input);
+                has_count_star_input = true;
+                continue;
+            }
+
+            if (descriptor.data_slot < 0 ||
+                static_cast<size_t>(descriptor.data_slot) >=
+                    batch->columns.size()) {
+                throw std::out_of_range(
+                    "resident batch data slot is out of range");
+            }
+            const auto &data_column =
+                batch->columns[static_cast<size_t>(descriptor.data_slot)];
+            if (data_column.scalar_type != input_scalar_type ||
+                !data_column.values.defined() ||
+                data_column.values.scalar_type() !=
+                    ToAtenScalarType(input_scalar_type)) {
+                throw std::invalid_argument(
+                    "resident batch data slot scalar type differs from aggregate spec");
+            }
+            if (data_column.values.device() != state->device ||
+                (data_column.validity.defined() &&
+                 data_column.validity.device() != state->device)) {
+                throw std::invalid_argument(
+                    "resident batch data slot device differs from aggregate state device");
+            }
+            input.data_column = &data_column;
+            data_inputs.push_back(std::move(input));
+        }
+
+        auto group_mask =
+            batch->selection.logical_and(group_column.validity);
+        auto groups = group_column.values.to(at::kLong);
+        auto checked_groups = groups.masked_select(group_mask);
+        if (checked_groups.numel() > 0) {
+            const auto min_group = checked_groups.min().item<int64_t>();
+            const auto max_group = checked_groups.max().item<int64_t>();
+            if (min_group < 0 || max_group >= state->max_group_count ||
+                max_group == std::numeric_limits<int64_t>::max()) {
+                throw std::out_of_range(
+                    "resident batch group id is outside the configured maximum group count");
+            }
+            ReserveActiveGroups(
+                state,
+                std::max(state->active_group_count, max_group + 1));
+        }
+
+        ApplyResidentManyUpdate(
+            state, has_count_star_input ? &count_star_input : nullptr,
+            data_inputs, groups, group_mask);
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));
