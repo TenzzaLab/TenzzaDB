@@ -57,6 +57,13 @@ def test_native_count_window_abi_v1_symbols_when_built():
         "tqex_temporal_count_once_export_minute_ordered_window",
     ):
         assert hasattr(library, symbol)
+    library.tqex_multi_key_count_once_c_api_version.restype = ctypes.c_uint32
+    assert library.tqex_multi_key_count_once_c_api_version() == 1
+    for symbol in (
+        "tqex_multi_key_count_once_backend_available",
+        "tqex_multi_key_count_once_export_ordered",
+    ):
+        assert hasattr(library, symbol)
 
 
 def test_backend_loads_count_windows_as_independent_optional_capabilities():
@@ -64,12 +71,15 @@ def test_backend_loads_count_windows_as_independent_optional_capabilities():
     source = BACKEND_SOURCE.read_text(encoding="utf-8")
 
     assert "bool numeric_pair_count_window = false;" in header
+    assert "bool multi_key_count_once = false;" in header
     assert "bool temporal_count_once = false;" in header
     assert "struct NativeNumericPairCountWindowView" in header
     assert "struct NativeTemporalCountOnceView" in header
+    assert "struct NativeMultiKeyCountOnceView" in header
     for method in (
         "ExportNumericPairCountWindow",
         "ExportTemporalCountOnceMinuteOrderedWindow",
+        "ExportMultiKeyCountOnce",
     ):
         assert method in header
         assert f"NativeAggregateBackend::{method}" in source
@@ -129,9 +139,11 @@ def test_combined_count_window_cpp_smoke_is_wired_for_cpu_and_cuda():
     cmake = EXTENSION_CMAKE.read_text(encoding="utf-8")
 
     assert "requirements.numeric_pair_count_window = true" in smoke
+    assert "requirements.multi_key_count_once = true" in smoke
     assert "requirements.temporal_count_once = true" in smoke
     assert "std::numeric_limits<int64_t>::min()" in smoke
     assert "TIMESTAMP_INFINITY" in smoke
     assert "ExportNumericPairCountWindow" in smoke
+    assert "ExportMultiKeyCountOnce" in smoke
     assert "ExportTemporalCountOnceMinuteOrderedWindow" in smoke
     assert "tqex_native_count_window_backend_test EXCLUDE_FROM_ALL" in cmake

@@ -10,6 +10,7 @@
 
 using duckdb::tqex::NativeAggregateBackend;
 using duckdb::tqex::NativeAggregateBackendRequirements;
+using duckdb::tqex::NativeStringDictionaryProgram;
 
 namespace {
 
@@ -20,6 +21,82 @@ void Require(bool condition, const std::string &message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+struct ResidentStrings {
+    duckdb::vector<int64_t> offsets {0};
+    duckdb::vector<uint8_t> bytes;
+};
+
+ResidentStrings Pack(const duckdb::vector<std::string> &values) {
+    ResidentStrings packed;
+    for (const auto &value : values) {
+        packed.bytes.insert(packed.bytes.end(), value.begin(), value.end());
+        packed.offsets.push_back(static_cast<int64_t>(packed.bytes.size()));
+    }
+    return packed;
+}
+
+duckdb::shared_ptr<NativeStringDictionaryProgram> BuildDictionary(
+    const duckdb::shared_ptr<NativeAggregateBackend> &backend,
+    const duckdb::vector<int64_t> &row_ids, const ResidentStrings &strings) {
+    auto dictionary = backend->CreateStringDictionary(
+        row_ids.size(), row_ids.size(), strings.bytes.size(), 64 * 1024 * 1024);
+    auto batch = backend->CreateBatch(row_ids.size());
+    const auto row_slot = backend->AddBatchColumn(
+        batch, row_ids.data(), TQEX_BATCH_SCALAR_INT64, nullptr);
+    const auto string_slot = backend->AddBatchStringColumn(
+        batch, strings.offsets.data(), strings.bytes.data(), strings.bytes.size(),
+        nullptr, nullptr);
+    backend->UpdateStringDictionaryFromBatch(*dictionary, batch, row_slot, string_slot);
+    backend->FinalizeStringDictionary(*dictionary, row_ids.size());
+    backend->DestroyBatch(batch);
+    return dictionary;
+}
+
+void CheckMultiKeyWindow(
+    const duckdb::shared_ptr<NativeAggregateBackend> &backend) {
+    duckdb::vector<int64_t> row_ids {0, 1, 2, 3, 4, 5};
+    duckdb::vector<std::string> urls {"a", "a", "b", "b", "b", "c"};
+    const auto packed = Pack(urls);
+    auto dictionary = BuildDictionary(backend, row_ids, packed);
+    auto batch = backend->CreateBatch(row_ids.size());
+    const auto row_slot = backend->AddBatchColumn(
+        batch, row_ids.data(), TQEX_BATCH_SCALAR_INT64, nullptr);
+    const int32_t traffic[] = {1, 1, 2, 2, 2, 3};
+    const int32_t search[] = {0, 0, 0, 0, 0, 1};
+    const int32_t adv[] = {0, 0, 1, 1, 1, 1};
+    const int32_t case_codes[] = {4, 4, 0, 0, 0, 9};
+    tqex_multi_key_count_once_spec spec {};
+    spec.key_count = 5;
+    const int32_t numeric_slots[] = {
+        backend->AddBatchColumn(batch, traffic, TQEX_BATCH_SCALAR_INT32, nullptr),
+        backend->AddBatchColumn(batch, search, TQEX_BATCH_SCALAR_INT32, nullptr),
+        backend->AddBatchColumn(batch, adv, TQEX_BATCH_SCALAR_INT32, nullptr),
+        backend->AddBatchColumn(batch, case_codes, TQEX_BATCH_SCALAR_INT32, nullptr),
+    };
+    for (int32_t key = 0; key < 4; ++key) {
+        spec.keys[key] = {numeric_slots[key], TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_INT32, 0};
+    }
+    const auto url_slot = backend->AddBatchStringColumn(
+        batch, packed.offsets.data(), packed.bytes.data(), packed.bytes.size(),
+        nullptr, nullptr);
+    backend->AttachStringDictionaryToBatch(
+        *dictionary, batch, row_slot, url_slot, 64 * 1024 * 1024);
+    spec.keys[4] = {url_slot,
+                    TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_AUTHORITATIVE_STRING, 0};
+    spec.descending = 1;
+    spec.limit = 10;
+    spec.offset = 0;
+    const auto view = backend->ExportMultiKeyCountOnce(batch, spec);
+    Require(view.key_count == 5 && view.rows.size() == 3 &&
+                view.rows[0].count == 3 && view.rows[1].count == 2 &&
+                view.rows[2].count == 1 && view.domains.size() == 5 &&
+                view.domains[4].id != 0 && view.domains[4].cardinality == 3 &&
+                view.domains[4].semantics ==
+                    TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1,
+            "multi-key count-once Q40 shape is not exact");
+    backend->DestroyBatch(batch);
 }
 
 void CheckPairWindow(const duckdb::shared_ptr<NativeAggregateBackend> &backend,
@@ -165,12 +242,15 @@ int Run(int32_t device_index) {
     NativeAggregateBackendRequirements requirements;
     requirements.numeric_pair_count_window = true;
     requirements.temporal_count_once = true;
+    requirements.multi_key_count_once = true;
+    requirements.string_dictionary = true;
     std::string error;
     auto backend = NativeAggregateBackend::Open(
         device_index, requirements, error);
     Require(backend != nullptr, "backend open failed: " + error);
     CheckPairWindow(backend, device_index);
     CheckTemporalWindow(backend);
+    CheckMultiKeyWindow(backend);
     return 0;
 }
 

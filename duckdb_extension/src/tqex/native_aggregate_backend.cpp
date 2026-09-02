@@ -69,6 +69,7 @@ uint64_t BackendRequirementsMask(
     add(requirements.grouped_dictionary_distinct_once);
     add(requirements.grouped_topn_pipeline);
     add(requirements.numeric_pair_count_window);
+    add(requirements.multi_key_count_once);
     add(requirements.temporal_count_once);
     return mask;
 }
@@ -1362,6 +1363,18 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             LoadOptionalSymbol<NumericPairCountWindowExportFunction>(
                 handle, requirements.numeric_pair_count_window,
                 "tqex_numeric_pair_count_window_export_ordered");
+        auto multi_key_count_once_version =
+            LoadOptionalSymbol<MultiKeyCountOnceVersionFunction>(
+                handle, requirements.multi_key_count_once,
+                "tqex_multi_key_count_once_c_api_version");
+        auto multi_key_count_once_available =
+            LoadOptionalSymbol<MultiKeyCountOnceAvailableFunction>(
+                handle, requirements.multi_key_count_once,
+                "tqex_multi_key_count_once_backend_available");
+        auto multi_key_count_once_export =
+            LoadOptionalSymbol<MultiKeyCountOnceExportFunction>(
+                handle, requirements.multi_key_count_once,
+                "tqex_multi_key_count_once_export_ordered");
         auto temporal_count_once_version =
             LoadOptionalSymbol<TemporalCountOnceVersionFunction>(
                 handle, requirements.temporal_count_once,
@@ -2129,6 +2142,30 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
                            : "numeric pair count window device is unavailable");
             }
         }
+        if (candidate_ok && requirements.multi_key_count_once &&
+            (!multi_key_count_once_version ||
+             !multi_key_count_once_available ||
+             !multi_key_count_once_export)) {
+            missing_required("multi-key count-once");
+        }
+        if (candidate_ok && requirements.multi_key_count_once &&
+            multi_key_count_once_version() !=
+                TQEX_MULTI_KEY_COUNT_ONCE_C_API_VERSION) {
+            reject("unsupported TQEX multi-key count-once C API version " +
+                   std::to_string(multi_key_count_once_version()));
+        }
+        if (candidate_ok && requirements.multi_key_count_once) {
+            std::array<char,
+                       TQEX_MULTI_KEY_COUNT_ONCE_C_API_ERROR_CAPACITY>
+                multi_key_health_error {};
+            if (!multi_key_count_once_available(
+                    device_index, multi_key_health_error.data(),
+                    multi_key_health_error.size())) {
+                reject(multi_key_health_error[0]
+                           ? string(multi_key_health_error.data())
+                           : "multi-key count-once device is unavailable");
+            }
+        }
         if (candidate_ok && requirements.temporal_count_once &&
             (!temporal_count_once_version ||
              !temporal_count_once_available || !temporal_count_once_export)) {
@@ -2804,6 +2841,7 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             composite_group_key_create_packed_mixed;
         opened->numeric_pair_count_window_export =
             numeric_pair_count_window_export;
+        opened->multi_key_count_once_export = multi_key_count_once_export;
         opened->temporal_count_once_export = temporal_count_once_export;
         std::lock_guard<std::mutex> guard(native_backend_cache_lock);
         for (auto entry = native_backend_cache.begin();
@@ -3120,6 +3158,104 @@ NativeAggregateBackend::ExportNumericPairCountWindow(
             NumericCast<uint8_t>(rows[row].key0_valid);
         view.key1_validity[row] =
             NumericCast<uint8_t>(rows[row].key1_valid);
+    }
+    return view;
+}
+
+bool NativeAggregateBackend::SupportsMultiKeyCountOnce() const {
+    return multi_key_count_once_export != nullptr;
+}
+
+NativeMultiKeyCountOnceView
+NativeAggregateBackend::ExportMultiKeyCountOnce(
+    const tqex_batch_state *batch,
+    const tqex_multi_key_count_once_spec &spec) const {
+    if (!batch || spec.key_count < TQEX_MULTI_KEY_COUNT_ONCE_MIN_KEYS ||
+        spec.key_count > TQEX_MULTI_KEY_COUNT_ONCE_MAX_KEYS ||
+        (spec.descending != 0 && spec.descending != 1) || spec.limit < 0 ||
+        spec.limit > TQEX_MULTI_KEY_COUNT_ONCE_MAX_LIMIT ||
+        spec.offset < 0 || spec.offset > TQEX_MULTI_KEY_COUNT_ONCE_MAX_OFFSET) {
+        throw InvalidInputException(
+            "TQEX multi-key count-once spec is outside its bounded contract");
+    }
+    for (int32_t key = 0; key < spec.key_count; ++key) {
+        const auto &descriptor = spec.keys[key];
+        if (descriptor.slot < 0 ||
+            (descriptor.scalar_type != TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_INT32 &&
+             descriptor.scalar_type != TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_INT64 &&
+             descriptor.scalar_type !=
+                 TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_AUTHORITATIVE_STRING) ||
+            (descriptor.nulls_first != 0 && descriptor.nulls_first != 1)) {
+            throw InvalidInputException(
+                "TQEX multi-key count-once descriptor is invalid");
+        }
+    }
+    auto export_fn = RequireFeature(
+        multi_key_count_once_export, "multi-key count-once",
+        "ordered export");
+    NativeMultiKeyCountOnceView view;
+    view.key_count = spec.key_count;
+    view.rows.resize(NumericCast<idx_t>(spec.limit));
+    view.domains.resize(NumericCast<idx_t>(spec.key_count));
+    int64_t rows_written = 0;
+    std::array<char, TQEX_MULTI_KEY_COUNT_ONCE_C_API_ERROR_CAPACITY> error {};
+    if (export_fn(
+            batch, &spec, view.rows.empty() ? nullptr : view.rows.data(),
+            spec.limit, view.domains.data(), spec.key_count, &rows_written,
+            error.data(), error.size()) != 0 || rows_written < 0 ||
+        rows_written > spec.limit) {
+        const string detail =
+            error[0] ? string(error.data())
+                     : "multi-key count-once row count is invalid";
+        throw ExecutorException(
+            "TQEX multi-key count-once export failed: " + detail);
+    }
+    view.rows.resize(NumericCast<idx_t>(rows_written));
+    for (int32_t key = 0; key < spec.key_count; ++key) {
+        const auto &domain = view.domains[NumericCast<idx_t>(key)];
+        const auto string_key =
+            spec.keys[key].scalar_type ==
+            TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_AUTHORITATIVE_STRING;
+        if ((string_key &&
+             (domain.id == 0 || domain.cardinality < 0 ||
+              domain.semantics !=
+                  TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1)) ||
+            (!string_key &&
+             (domain.id != 0 || domain.cardinality != 0 ||
+              domain.semantics != TQEX_DICTIONARY_SEMANTICS_NONE))) {
+            throw ExecutorException(
+                "TQEX multi-key count-once returned inconsistent domain metadata");
+        }
+    }
+    for (const auto &row : view.rows) {
+        if (row.count <= 0 || row.count > TQEX_MULTI_KEY_COUNT_ONCE_MAX_ROWS) {
+            throw ExecutorException(
+                "TQEX multi-key count-once returned an invalid COUNT");
+        }
+        for (int32_t key = 0; key < TQEX_MULTI_KEY_COUNT_ONCE_MAX_KEYS; ++key) {
+            if (row.key_validity[key] != 0 && row.key_validity[key] != 1) {
+                throw ExecutorException(
+                    "TQEX multi-key count-once returned non-boolean validity");
+            }
+            if (key >= spec.key_count &&
+                (row.key_values[key] != 0 || row.key_validity[key] != 0)) {
+                throw ExecutorException(
+                    "TQEX multi-key count-once returned non-canonical unused key columns");
+            }
+            if (key < spec.key_count && row.key_validity[key] == 0 &&
+                row.key_values[key] != 0) {
+                throw ExecutorException(
+                    "TQEX multi-key count-once returned non-canonical NULL payload");
+            }
+            if (key < spec.key_count && row.key_validity[key] != 0 &&
+                spec.keys[key].scalar_type ==
+                    TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_AUTHORITATIVE_STRING &&
+                (row.key_values[key] < 0 ||
+                 row.key_values[key] >= view.domains[key].cardinality)) {
+                throw ExecutorException(
+                    "TQEX multi-key count-once returned a dictionary code outside its domain");
+            }
+        }
     }
     return view;
 }

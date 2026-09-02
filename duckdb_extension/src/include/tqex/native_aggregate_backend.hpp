@@ -6,6 +6,7 @@
 #include "tqex_batch_c_api.h"
 #include "tqex_dictionary_count_once_c_api.h"
 #include "tqex_numeric_pair_count_window_c_api.h"
+#include "tqex_multi_key_count_once_c_api.h"
 #include "tqex_temporal_count_once_c_api.h"
 #include "tqex_grouped_aggregate_c_api.h"
 #include "tqex_grouped_topn_pipeline_c_api.h"
@@ -121,6 +122,7 @@ struct NativeAggregateBackendRequirements {
     bool grouped_dictionary_distinct_once = false;
     bool grouped_topn_pipeline = false;
     bool numeric_pair_count_window = false;
+    bool multi_key_count_once = false;
     bool temporal_count_once = false;
 };
 
@@ -156,6 +158,12 @@ struct NativeNumericPairCountWindowView {
     vector<int64_t> counts;
     vector<uint8_t> key0_validity;
     vector<uint8_t> key1_validity;
+};
+
+struct NativeMultiKeyCountOnceView {
+    int32_t key_count = 0;
+    vector<tqex_multi_key_count_once_row> rows;
+    vector<tqex_multi_key_count_once_domain> domains;
 };
 
 struct NativeTemporalCountOnceView {
@@ -776,6 +784,10 @@ public:
     NativeNumericPairCountWindowView ExportNumericPairCountWindow(
         const tqex_batch_state *batch,
         const tqex_numeric_pair_count_window_spec &spec) const;
+    bool SupportsMultiKeyCountOnce() const;
+    NativeMultiKeyCountOnceView ExportMultiKeyCountOnce(
+        const tqex_batch_state *batch,
+        const tqex_multi_key_count_once_spec &spec) const;
     NativeTemporalCountOnceView ExportTemporalCountOnceMinuteOrderedWindow(
         const tqex_batch_state *batch, int32_t timestamp_slot,
         bool descending, bool nulls_first, int64_t limit,
@@ -1269,6 +1281,14 @@ private:
         const tqex_dictionary_count_once_order_spec *, int64_t, int64_t,
         int32_t *, uint8_t *, int64_t *, int64_t, int64_t *, char *, size_t);
     using NumericPairCountWindowVersionFunction = uint32_t (*)(void);
+    using MultiKeyCountOnceVersionFunction = uint32_t (*)(void);
+    using MultiKeyCountOnceAvailableFunction = int32_t (*)(
+        int32_t, char *, size_t);
+    using MultiKeyCountOnceExportFunction = int32_t (*)(
+        const tqex_batch_state *, const tqex_multi_key_count_once_spec *,
+        tqex_multi_key_count_once_row *, int64_t,
+        tqex_multi_key_count_once_domain *, int64_t, int64_t *, char *,
+        size_t);
     using NumericPairCountWindowAvailableFunction = int32_t (*)(
         int32_t, char *, size_t);
     using NumericPairCountWindowExportFunction = int32_t (*)(
@@ -2046,6 +2066,7 @@ private:
         dictionary_count_once_export_ordered_window;
     NumericPairCountWindowExportFunction
         numeric_pair_count_window_export = nullptr;
+    MultiKeyCountOnceExportFunction multi_key_count_once_export = nullptr;
     TemporalCountOnceExportFunction temporal_count_once_export = nullptr;
     StringDictionaryVersionFunction string_dictionary_version;
     StringDictionaryAvailableFunction string_dictionary_available;
