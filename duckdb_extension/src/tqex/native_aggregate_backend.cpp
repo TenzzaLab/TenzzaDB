@@ -68,6 +68,8 @@ uint64_t BackendRequirementsMask(
     add(requirements.dictionary_count_once);
     add(requirements.grouped_dictionary_distinct_once);
     add(requirements.grouped_topn_pipeline);
+    add(requirements.numeric_pair_count_window);
+    add(requirements.temporal_count_once);
     return mask;
 }
 
@@ -1348,6 +1350,30 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
                 DictionaryCountOnceExportOrderedWindowFunction>(
                 handle, requirements.dictionary_count_once,
                 "tqex_dictionary_count_once_export_ordered_window");
+        auto numeric_pair_count_window_version =
+            LoadOptionalSymbol<NumericPairCountWindowVersionFunction>(
+                handle, requirements.numeric_pair_count_window,
+                "tqex_numeric_pair_count_window_c_api_version");
+        auto numeric_pair_count_window_available =
+            LoadOptionalSymbol<NumericPairCountWindowAvailableFunction>(
+                handle, requirements.numeric_pair_count_window,
+                "tqex_numeric_pair_count_window_backend_available");
+        auto numeric_pair_count_window_export =
+            LoadOptionalSymbol<NumericPairCountWindowExportFunction>(
+                handle, requirements.numeric_pair_count_window,
+                "tqex_numeric_pair_count_window_export_ordered");
+        auto temporal_count_once_version =
+            LoadOptionalSymbol<TemporalCountOnceVersionFunction>(
+                handle, requirements.temporal_count_once,
+                "tqex_temporal_count_once_c_api_version");
+        auto temporal_count_once_available =
+            LoadOptionalSymbol<TemporalCountOnceAvailableFunction>(
+                handle, requirements.temporal_count_once,
+                "tqex_temporal_count_once_backend_available");
+        auto temporal_count_once_export =
+            LoadOptionalSymbol<TemporalCountOnceExportFunction>(
+                handle, requirements.temporal_count_once,
+                "tqex_temporal_count_once_export_minute_ordered_window");
         auto string_dictionary_version =
             LoadOptionalSymbol<StringDictionaryVersionFunction>(
                 handle, string_dictionary_features,
@@ -1677,6 +1703,10 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             LoadOptionalSymbol<CompositeGroupKeyCreateBoundedFunction>(
                 handle, requirements.bounded_composite_group_key,
                 "tqex_composite_group_key_state_create_bounded");
+        auto composite_group_key_create_packed_mixed =
+            LoadOptionalSymbol<CompositeGroupKeyCreatePackedMixedFunction>(
+                handle, any_composite_group_key,
+                "tqex_composite_group_key_state_create_packed_mixed");
         auto composite_group_key_encode_batch =
             LoadOptionalSymbol<CompositeGroupKeyEncodeBatchFunction>(
                 handle, any_composite_group_key,
@@ -2073,6 +2103,52 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
                     device_index, dictionary_count_health_error.data(),
                     dictionary_count_health_error.size())) {
                 reject(dictionary_count_health_error.data());
+            }
+        }
+        if (candidate_ok && requirements.numeric_pair_count_window &&
+            (!numeric_pair_count_window_version ||
+             !numeric_pair_count_window_available ||
+             !numeric_pair_count_window_export)) {
+            missing_required("numeric pair count window");
+        }
+        if (candidate_ok && requirements.numeric_pair_count_window &&
+            numeric_pair_count_window_version() !=
+                TQEX_NUMERIC_PAIR_COUNT_WINDOW_C_API_VERSION) {
+            reject("unsupported TQEX numeric pair count window C API version " +
+                   std::to_string(numeric_pair_count_window_version()));
+        }
+        if (candidate_ok && requirements.numeric_pair_count_window) {
+            std::array<char,
+                       TQEX_NUMERIC_PAIR_COUNT_WINDOW_C_API_ERROR_CAPACITY>
+                numeric_pair_health_error {};
+            if (!numeric_pair_count_window_available(
+                    device_index, numeric_pair_health_error.data(),
+                    numeric_pair_health_error.size())) {
+                reject(numeric_pair_health_error[0]
+                           ? string(numeric_pair_health_error.data())
+                           : "numeric pair count window device is unavailable");
+            }
+        }
+        if (candidate_ok && requirements.temporal_count_once &&
+            (!temporal_count_once_version ||
+             !temporal_count_once_available || !temporal_count_once_export)) {
+            missing_required("temporal count-once");
+        }
+        if (candidate_ok && requirements.temporal_count_once &&
+            temporal_count_once_version() !=
+                TQEX_TEMPORAL_COUNT_ONCE_C_API_VERSION) {
+            reject("unsupported TQEX temporal count-once C API version " +
+                   std::to_string(temporal_count_once_version()));
+        }
+        if (candidate_ok && requirements.temporal_count_once) {
+            std::array<char, TQEX_TEMPORAL_COUNT_ONCE_C_API_ERROR_CAPACITY>
+                temporal_health_error {};
+            if (!temporal_count_once_available(
+                    device_index, temporal_health_error.data(),
+                    temporal_health_error.size())) {
+                reject(temporal_health_error[0]
+                           ? string(temporal_health_error.data())
+                           : "temporal count-once device is unavailable");
             }
         }
         if (candidate_ok && string_dictionary_features &&
@@ -2724,6 +2800,11 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             string_case_dictionary_result_destroy;
         opened->composite_group_key_export_selected_dense_dictionary_codes =
             composite_group_key_export_selected_dense_dictionary_codes;
+        opened->composite_group_key_create_packed_mixed =
+            composite_group_key_create_packed_mixed;
+        opened->numeric_pair_count_window_export =
+            numeric_pair_count_window_export;
+        opened->temporal_count_once_export = temporal_count_once_export;
         std::lock_guard<std::mutex> guard(native_backend_cache_lock);
         for (auto entry = native_backend_cache.begin();
              entry != native_backend_cache.end();) {
@@ -2988,6 +3069,104 @@ NativeAggregateBackend::ExportDictionaryCountOnceOrderedWindow(
     view.dictionary_codes.resize(NumericCast<idx_t>(rows_written));
     view.counts.resize(NumericCast<idx_t>(rows_written));
     view.key_validity.resize(NumericCast<idx_t>(rows_written));
+    return view;
+}
+
+NativeNumericPairCountWindowView
+NativeAggregateBackend::ExportNumericPairCountWindow(
+    const tqex_batch_state *batch,
+    const tqex_numeric_pair_count_window_spec &spec) const {
+    if (!batch) {
+        throw InvalidInputException(
+            "TQEX numeric pair count window batch must not be null");
+    }
+    if (spec.limit < 0 ||
+        spec.limit > TQEX_NUMERIC_PAIR_COUNT_WINDOW_MAX_LIMIT ||
+        spec.offset < 0 ||
+        spec.offset > TQEX_NUMERIC_PAIR_COUNT_WINDOW_MAX_OFFSET) {
+        throw InvalidInputException(
+            "TQEX numeric pair count window LIMIT/OFFSET is outside its bounded range");
+    }
+    auto export_fn = RequireFeature(
+        numeric_pair_count_window_export,
+        "numeric pair count window", "ordered export");
+    vector<tqex_numeric_pair_count_window_row> rows(
+        NumericCast<idx_t>(spec.limit));
+    int64_t rows_written = 0;
+    std::array<char,
+               TQEX_NUMERIC_PAIR_COUNT_WINDOW_C_API_ERROR_CAPACITY>
+        error {};
+    if (export_fn(batch, &spec, rows.data(), spec.limit, &rows_written,
+                  error.data(), error.size()) != 0 ||
+        rows_written < 0 || rows_written > spec.limit) {
+        const string detail =
+            error[0] ? string(error.data())
+                     : "numeric pair count window row count is invalid";
+        throw ExecutorException(
+            "TQEX numeric pair count window export failed: " + detail);
+    }
+    NativeNumericPairCountWindowView view;
+    const auto selected_count = NumericCast<idx_t>(rows_written);
+    view.key0.resize(selected_count);
+    view.key1.resize(selected_count);
+    view.counts.resize(selected_count);
+    view.key0_validity.resize(selected_count);
+    view.key1_validity.resize(selected_count);
+    for (idx_t row = 0; row < selected_count; ++row) {
+        view.key0[row] = rows[row].key0;
+        view.key1[row] = rows[row].key1;
+        view.counts[row] = rows[row].count;
+        view.key0_validity[row] =
+            NumericCast<uint8_t>(rows[row].key0_valid);
+        view.key1_validity[row] =
+            NumericCast<uint8_t>(rows[row].key1_valid);
+    }
+    return view;
+}
+
+NativeTemporalCountOnceView
+NativeAggregateBackend::ExportTemporalCountOnceMinuteOrderedWindow(
+    const tqex_batch_state *batch, int32_t timestamp_slot,
+    bool descending, bool nulls_first, int64_t limit,
+    int64_t offset) const {
+    if (!batch || timestamp_slot < 0) {
+        throw InvalidInputException(
+            "TQEX temporal count-once batch and timestamp slot are invalid");
+    }
+    if (limit < 0 || limit > TQEX_TEMPORAL_COUNT_ONCE_MAX_LIMIT ||
+        offset < 0 || offset > TQEX_TEMPORAL_COUNT_ONCE_MAX_OFFSET) {
+        throw InvalidInputException(
+            "TQEX temporal count-once LIMIT/OFFSET is outside its bounded range");
+    }
+    auto export_fn = RequireFeature(
+        temporal_count_once_export,
+        "temporal count-once", "minute ordered-window export");
+    NativeTemporalCountOnceView view;
+    const auto capacity = NumericCast<idx_t>(limit);
+    view.minute_buckets.resize(capacity);
+    view.counts.resize(capacity);
+    view.key_validity.resize(capacity);
+    tqex_temporal_count_once_order_spec spec {};
+    spec.descending = descending ? 1 : 0;
+    spec.nulls_first = nulls_first ? 1 : 0;
+    int64_t rows_written = 0;
+    std::array<char, TQEX_TEMPORAL_COUNT_ONCE_C_API_ERROR_CAPACITY>
+        error {};
+    if (export_fn(batch, timestamp_slot, &spec, limit, offset,
+                  view.minute_buckets.data(), view.key_validity.data(),
+                  view.counts.data(), limit, &rows_written,
+                  error.data(), error.size()) != 0 ||
+        rows_written < 0 || rows_written > limit) {
+        const string detail =
+            error[0] ? string(error.data())
+                     : "temporal count-once row count is invalid";
+        throw ExecutorException(
+            "TQEX temporal count-once export failed: " + detail);
+    }
+    const auto selected_count = NumericCast<idx_t>(rows_written);
+    view.minute_buckets.resize(selected_count);
+    view.counts.resize(selected_count);
+    view.key_validity.resize(selected_count);
     return view;
 }
 
@@ -3683,6 +3862,84 @@ shared_ptr<NativeCompositeGroupKeyProgram> NativeAggregateBackend::CreateComposi
     }
     return shared_ptr<NativeCompositeGroupKeyProgram>(
         new NativeCompositeGroupKeyProgram(destroy_fn, state, scalar_types));
+}
+
+bool NativeAggregateBackend::SupportsCompositeGroupKeyPackedMixed() const {
+    return composite_group_key_create_packed_mixed != nullptr;
+}
+
+shared_ptr<NativeCompositeGroupKeyProgram>
+NativeAggregateBackend::CreateCompositeGroupKeyPackedMixed(
+    const vector<int32_t> &scalar_types,
+    const vector<tqex_composite_group_key_component_domain> &domains) const {
+    auto create_fn = RequireFeature(
+        composite_group_key_create_packed_mixed,
+        "packed mixed composite group key", "creation");
+    auto destroy_fn = RequireFeature(
+        composite_group_key_destroy,
+        "packed mixed composite group key", "destruction");
+    if (scalar_types.empty() ||
+        scalar_types.size() > TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS ||
+        domains.size() != scalar_types.size()) {
+        throw InvalidInputException(
+            "TQEX packed mixed composite domains must match one to eight scalar components");
+    }
+    for (idx_t component = 0; component < scalar_types.size(); ++component) {
+        const auto scalar_type = scalar_types[component];
+        const auto &domain = domains[component];
+        if ((scalar_type != TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT32 &&
+             scalar_type != TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT64 &&
+             scalar_type != TQEX_COMPOSITE_GROUP_KEY_SCALAR_STRING) ||
+            (domain.nullable != 0 && domain.nullable != 1)) {
+            throw InvalidInputException(
+                "TQEX packed mixed composite scalar type or nullability is invalid");
+        }
+        if (domain.kind ==
+            TQEX_COMPOSITE_GROUP_KEY_COMPONENT_DOMAIN_NUMERIC_RANGE) {
+            if (scalar_type == TQEX_COMPOSITE_GROUP_KEY_SCALAR_STRING ||
+                domain.min_value > domain.max_value ||
+                domain.dictionary_domain_id != 0 ||
+                domain.dictionary_cardinality != 0) {
+                throw InvalidInputException(
+                    "TQEX packed mixed numeric component domain is invalid");
+            }
+        } else if (
+            domain.kind ==
+            TQEX_COMPOSITE_GROUP_KEY_COMPONENT_DOMAIN_AUTHORITATIVE_DICTIONARY) {
+            if (scalar_type != TQEX_COMPOSITE_GROUP_KEY_SCALAR_STRING ||
+                domain.dictionary_domain_id == 0 ||
+                domain.dictionary_cardinality < 0 ||
+                domain.min_value != 0 || domain.max_value != 0) {
+                throw InvalidInputException(
+                    "TQEX packed mixed dictionary component domain is invalid");
+            }
+        } else if (
+            domain.kind !=
+            TQEX_COMPOSITE_GROUP_KEY_COMPONENT_DOMAIN_UNKNOWN) {
+            throw InvalidInputException(
+                "TQEX packed mixed composite domain kind is invalid");
+        }
+    }
+
+    tqex_composite_group_key_state *state = nullptr;
+    std::array<char, TQEX_COMPOSITE_GROUP_KEY_C_API_ERROR_CAPACITY> error {};
+    if (create_fn(
+            scalar_types.data(), domains.data(),
+            NumericCast<int32_t>(scalar_types.size()), device_index,
+            &state, error.data(), error.size()) != 0 || !state) {
+        if (state) {
+            destroy_fn(state);
+        }
+        const string detail =
+            error[0] ? string(error.data())
+                     : "unknown packed mixed composite creation failure";
+        throw ExecutorException(
+            "TQEX packed mixed composite group key creation failed: " +
+            detail);
+    }
+    return shared_ptr<NativeCompositeGroupKeyProgram>(
+        new NativeCompositeGroupKeyProgram(destroy_fn, state,
+                                           scalar_types));
 }
 
 shared_ptr<NativeCompositeGroupKeyProgram>

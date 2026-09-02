@@ -116,7 +116,7 @@ def test_backend_conditionally_loads_the_complete_dictionary_surface():
         "auto grouped_version =", loader_start
     )
     loader = source[loader_start:loader_end]
-    assert loader.count("requirements.string_dictionary") >= len(required_symbols)
+    assert loader.count("string_dictionary_features") >= len(required_symbols)
     assert 'missing_required("VARCHAR dictionary")' in source
     assert "TQEX_STRING_DICTIONARY_C_API_VERSION" in source
     assert "string_dictionary_available(" in source

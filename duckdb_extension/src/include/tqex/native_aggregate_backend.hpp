@@ -5,6 +5,8 @@
 #include "tqex_aggregate_c_api.h"
 #include "tqex_batch_c_api.h"
 #include "tqex_dictionary_count_once_c_api.h"
+#include "tqex_numeric_pair_count_window_c_api.h"
+#include "tqex_temporal_count_once_c_api.h"
 #include "tqex_grouped_aggregate_c_api.h"
 #include "tqex_grouped_topn_pipeline_c_api.h"
 #include "tqex_grouped_string_min_c_api.h"
@@ -118,6 +120,8 @@ struct NativeAggregateBackendRequirements {
     bool dictionary_count_once = false;
     bool grouped_dictionary_distinct_once = false;
     bool grouped_topn_pipeline = false;
+    bool numeric_pair_count_window = false;
+    bool temporal_count_once = false;
 };
 
 struct NativeDenseStringKeys {
@@ -142,6 +146,20 @@ struct NativeGroupedDistinctOnceView {
 
 struct NativeDictionaryGroupedCountView {
     vector<int32_t> dictionary_codes;
+    vector<int64_t> counts;
+    vector<uint8_t> key_validity;
+};
+
+struct NativeNumericPairCountWindowView {
+    vector<int64_t> key0;
+    vector<int64_t> key1;
+    vector<int64_t> counts;
+    vector<uint8_t> key0_validity;
+    vector<uint8_t> key1_validity;
+};
+
+struct NativeTemporalCountOnceView {
+    vector<int64_t> minute_buckets;
     vector<int64_t> counts;
     vector<uint8_t> key_validity;
 };
@@ -755,6 +773,13 @@ public:
     NativeDictionaryGroupedCountView ExportDictionaryCountOnceOrderedWindow(
         const tqex_batch_state *batch, int32_t string_slot, bool descending,
         bool nulls_first, int64_t limit, int64_t offset) const;
+    NativeNumericPairCountWindowView ExportNumericPairCountWindow(
+        const tqex_batch_state *batch,
+        const tqex_numeric_pair_count_window_spec &spec) const;
+    NativeTemporalCountOnceView ExportTemporalCountOnceMinuteOrderedWindow(
+        const tqex_batch_state *batch, int32_t timestamp_slot,
+        bool descending, bool nulls_first, int64_t limit,
+        int64_t offset) const;
     shared_ptr<NativeGroupedDictionaryDistinctOnceResult>
     CreateGroupedDictionaryDistinctOnce(
         const tqex_batch_state *batch, int32_t group_string_slot,
@@ -808,6 +833,11 @@ public:
                                                  int64_t key_count) const;
     shared_ptr<NativeCompositeGroupKeyProgram> CreateCompositeGroupKey(
         const vector<int32_t> &scalar_types) const;
+    bool SupportsCompositeGroupKeyPackedMixed() const;
+    shared_ptr<NativeCompositeGroupKeyProgram>
+    CreateCompositeGroupKeyPackedMixed(
+        const vector<int32_t> &scalar_types,
+        const vector<tqex_composite_group_key_component_domain> &domains) const;
     shared_ptr<NativeCompositeGroupKeyProgram> CreateCompositeGroupKeyBounded(
         const vector<int32_t> &scalar_types, int64_t max_groups,
         int64_t max_string_bytes, int64_t max_live_payload_bytes) const;
@@ -1238,6 +1268,22 @@ private:
         const tqex_batch_state *, int32_t,
         const tqex_dictionary_count_once_order_spec *, int64_t, int64_t,
         int32_t *, uint8_t *, int64_t *, int64_t, int64_t *, char *, size_t);
+    using NumericPairCountWindowVersionFunction = uint32_t (*)(void);
+    using NumericPairCountWindowAvailableFunction = int32_t (*)(
+        int32_t, char *, size_t);
+    using NumericPairCountWindowExportFunction = int32_t (*)(
+        const tqex_batch_state *,
+        const tqex_numeric_pair_count_window_spec *,
+        tqex_numeric_pair_count_window_row *, int64_t, int64_t *,
+        char *, size_t);
+    using TemporalCountOnceVersionFunction = uint32_t (*)(void);
+    using TemporalCountOnceAvailableFunction = int32_t (*)(
+        int32_t, char *, size_t);
+    using TemporalCountOnceExportFunction = int32_t (*)(
+        const tqex_batch_state *, int32_t,
+        const tqex_temporal_count_once_order_spec *, int64_t, int64_t,
+        int64_t *, uint8_t *, int64_t *, int64_t, int64_t *,
+        char *, size_t);
     using GroupedVersionFunction = uint32_t (*)(void);
     using GroupedAvailableFunction = int32_t (*)(int32_t, char *, size_t);
     using GroupedCreateFunction = int32_t (*)(const tqex_grouped_aggregate_spec *, int64_t,
@@ -1395,6 +1441,10 @@ private:
     using CompositeGroupKeyCreateBoundedFunction = int32_t (*)(
         const int32_t *, int32_t, int32_t, int64_t, int64_t, int64_t,
         tqex_composite_group_key_state **, char *, size_t);
+    using CompositeGroupKeyCreatePackedMixedFunction = int32_t (*)(
+        const int32_t *,
+        const tqex_composite_group_key_component_domain *, int32_t,
+        int32_t, tqex_composite_group_key_state **, char *, size_t);
     using CompositeGroupKeyEncodeBatchFunction = int32_t (*)(
         tqex_composite_group_key_state *, tqex_batch_state *, const int32_t *, int32_t,
         int32_t *, char *, size_t);
@@ -1994,6 +2044,9 @@ private:
     BatchIntersectSelectionBoolSlotFunction batch_intersect_selection_bool_slot;
     DictionaryCountOnceExportOrderedWindowFunction
         dictionary_count_once_export_ordered_window;
+    NumericPairCountWindowExportFunction
+        numeric_pair_count_window_export = nullptr;
+    TemporalCountOnceExportFunction temporal_count_once_export = nullptr;
     StringDictionaryVersionFunction string_dictionary_version;
     StringDictionaryAvailableFunction string_dictionary_available;
     StringDictionaryCreateFunction string_dictionary_create;
@@ -2091,6 +2144,8 @@ private:
     CompositeGroupKeyVersionFunction composite_group_key_version;
     CompositeGroupKeyAvailableFunction composite_group_key_available;
     CompositeGroupKeyCreateFunction composite_group_key_create;
+    CompositeGroupKeyCreatePackedMixedFunction
+        composite_group_key_create_packed_mixed = nullptr;
     CompositeGroupKeyCreateBoundedFunction composite_group_key_create_bounded;
     CompositeGroupKeyEncodeBatchFunction composite_group_key_encode_batch;
     CompositeGroupKeyActiveGroupCountFunction composite_group_key_active_group_count;
