@@ -182,12 +182,13 @@ class HashJoinCApiTests(unittest.TestCase):
                     raise AttributeError("default hash join library is stale")
             library = ctypes.CDLL(str(path))
             library.tqex_hash_join_c_api_version.restype = ctypes.c_uint32
-            if library.tqex_hash_join_c_api_version() != 8:
+            if library.tqex_hash_join_c_api_version() != 9:
                 raise AttributeError("hash join ABI version mismatch")
             getattr(library, "tqex_hash_join_execute_batch")
             getattr(library, "tqex_hash_join_execute_batch_project")
             getattr(library, "tqex_hash_join_state_create")
             getattr(library, "tqex_hash_join_state_create_bounded")
+            getattr(library, "tqex_hash_join_state_create_build_unique_bounded")
             getattr(library, "tqex_hash_join_state_build_update_batch")
             getattr(library, "tqex_hash_join_state_finalize_build")
             getattr(library, "tqex_hash_join_state_probe_batch_project")
@@ -371,6 +372,22 @@ class HashJoinCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_hash_join_state_create_bounded.restype = ctypes.c_int32
+        cls.library.tqex_hash_join_state_create_build_unique_bounded.argtypes = [
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_hash_join_state_create_build_unique_bounded.restype = (
+            ctypes.c_int32
+        )
         cls.library.tqex_hash_join_state_create_build_output_bounded.argtypes = [
             ctypes.POINTER(ctypes.c_int32),
             ctypes.c_int64,
@@ -482,6 +499,12 @@ class HashJoinCApiTests(unittest.TestCase):
         cls.library.tqex_hash_join_state_allocated_build_capacity.restype = ctypes.c_int64
         cls.library.tqex_hash_join_state_index_run_count.argtypes = [ctypes.c_void_p]
         cls.library.tqex_hash_join_state_index_run_count.restype = ctypes.c_int64
+        cls.library.tqex_hash_join_state_build_unique_index_kind.argtypes = [
+            ctypes.c_void_p
+        ]
+        cls.library.tqex_hash_join_state_build_unique_index_kind.restype = (
+            ctypes.c_int32
+        )
         cls.library.tqex_hash_join_state_current_payload_bytes.argtypes = [ctypes.c_void_p]
         cls.library.tqex_hash_join_state_current_payload_bytes.restype = ctypes.c_int64
         cls.library.tqex_hash_join_state_peak_payload_bytes.argtypes = [ctypes.c_void_p]
@@ -824,6 +847,34 @@ class HashJoinCApiTests(unittest.TestCase):
             initial_build_capacity,
             max_build_rows,
             max_resident_payload_bytes,
+            device_index,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        return state, status, error.value.decode("utf-8", errors="replace")
+
+    def create_build_unique_persistent_state(
+        self,
+        key_scalar_type=2,
+        max_resident_payload_bytes=256 * 1024 * 1024,
+        max_dense_key_range=1_000_000,
+        initial_build_capacity=0,
+        max_build_rows=1_000_000,
+        device_index=-1,
+        join_kind=1,
+        probe_is_left=1,
+    ):
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_hash_join_state_create_build_unique_bounded(
+            key_scalar_type,
+            join_kind,
+            probe_is_left,
+            initial_build_capacity,
+            max_build_rows,
+            max_resident_payload_bytes,
+            max_dense_key_range,
             device_index,
             ctypes.byref(state),
             error,
@@ -1233,7 +1284,7 @@ class HashJoinCApiTests(unittest.TestCase):
         }
 
     def test_version_and_cpu_backend(self):
-        self.assertEqual(self.library.tqex_hash_join_c_api_version(), 8)
+        self.assertEqual(self.library.tqex_hash_join_c_api_version(), 9)
         available, error = self.backend_available(-1)
         self.assertTrue(available, error)
 
@@ -3050,6 +3101,333 @@ finally:
                 self.library.tqex_batch_destroy(probe_batch)
             self.library.tqex_hash_join_state_destroy(state)
 
+    def test_build_unique_dense_exact_join_kinds_and_payload_projection(self):
+        expected_probe_rows = {
+            1: [0, 2, 3],
+            2: [0, 1, 2, 3, 4, 5],
+            3: [0, 2, 3],
+            4: [1, 4, 5],
+        }
+        for join_kind in (1, 2, 3, 4):
+            with self.subTest(join_kind=join_kind):
+                state, status, error = self.create_build_unique_persistent_state(
+                    join_kind=join_kind,
+                    max_dense_key_range=32,
+                    max_build_rows=16,
+                )
+                self.assertEqual(status, 0, error)
+                build = self.create_batch(4)
+                probe = self.create_batch(6)
+                output = None
+                try:
+                    build_key = self.add_column(
+                        build,
+                        (ctypes.c_int64 * 4)(10, 12, 14, 14),
+                        2,
+                        (ctypes.c_uint8 * 4)(1, 0, 1, 0),
+                    )
+                    build_payload = self.add_column(
+                        build, (ctypes.c_int64 * 4)(100, 120, 140, 141), 2
+                    )
+                    update = self.persistent_build_update(
+                        state, build, [build_key], [build_payload]
+                    )
+                    self.assertEqual(update[0], 0, update[1])
+                    self.assertEqual(
+                        self.library.tqex_hash_join_state_index_run_count(state), 0
+                    )
+                    self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+                    self.assertEqual(
+                        self.library.tqex_hash_join_state_build_unique_index_kind(
+                            state
+                        ),
+                        1,
+                    )
+
+                    probe_key = self.add_column(
+                        probe,
+                        (ctypes.c_int64 * 6)(14, 13, 10, 10, 12, 99),
+                        2,
+                        (ctypes.c_uint8 * 6)(1, 1, 1, 1, 0, 1),
+                    )
+                    probe_payload = self.add_column(
+                        probe,
+                        (ctypes.c_int64 * 6)(1000, 1001, 1002, 1003, 1004, 1005),
+                        2,
+                    )
+                    projected = self.persistent_probe_bounded(
+                        state,
+                        probe,
+                        [probe_key],
+                        [probe_payload],
+                        include_row_ids=True,
+                    )
+                    self.assertEqual(projected["status"], 0, projected["error"])
+                    output = projected["batch"]
+                    expected = expected_probe_rows[join_kind]
+                    self.assertEqual(projected["result"].output_count, len(expected))
+                    self.assertEqual(projected["result"].matched_build_count, 2)
+                    self.assertEqual(projected["result"].unmatched_build_count, 2)
+                    for position, probe_row in enumerate(expected):
+                        self.assertEqual(
+                            self.selected_positions_equal_int64(
+                                output, 0, probe_row
+                            ),
+                            [position],
+                        )
+                    if join_kind in (1, 2):
+                        self.assertEqual(
+                            self.library.tqex_batch_column_count(output), 4
+                        )
+                        if join_kind == 1:
+                            self.assertEqual(
+                                self.selected_positions_equal_int64(output, 1, 2),
+                                [0],
+                            )
+                            self.assertEqual(
+                                self.selected_positions_equal_int64(output, 1, 0),
+                                [1, 2],
+                            )
+                            self.assertEqual(
+                                self.selected_positions_equal_int64(output, 3, 140),
+                                [0],
+                            )
+                            self.assertEqual(
+                                self.selected_positions_equal_int64(output, 3, 100),
+                                [1, 2],
+                            )
+                        else:
+                            self.assertEqual(
+                                self.selected_positions_is_null(output, 1), [1, 4, 5]
+                            )
+                            self.assertEqual(
+                                self.selected_positions_is_null(output, 3), [1, 4, 5]
+                            )
+                    else:
+                        self.assertEqual(
+                            self.library.tqex_batch_column_count(output), 3
+                        )
+                        self.assertEqual(
+                            self.selected_positions_is_null(output, 1),
+                            list(range(len(expected))),
+                        )
+                finally:
+                    if output:
+                        self.library.tqex_batch_destroy(output)
+                    self.library.tqex_batch_destroy(build)
+                    self.library.tqex_batch_destroy(probe)
+                    self.library.tqex_hash_join_state_destroy(state)
+
+    def test_build_unique_sorted_extreme_keys_duplicate_rejection_and_generic_fallback(self):
+        state, status, error = self.create_build_unique_persistent_state(
+            max_dense_key_range=4, max_build_rows=8
+        )
+        self.assertEqual(status, 0, error)
+        build = self.create_batch(3)
+        probe = self.create_batch(4)
+        output = None
+        try:
+            build_key = self.add_column(
+                build,
+                (ctypes.c_int64 * 3)(-(1 << 63), 0, (1 << 63) - 1),
+                2,
+            )
+            build_payload = self.add_column(
+                build, (ctypes.c_int64 * 3)(11, 22, 33), 2
+            )
+            self.assertEqual(
+                self.persistent_build_update(
+                    state, build, [build_key], [build_payload]
+                )[0],
+                0,
+            )
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+            self.assertEqual(
+                self.library.tqex_hash_join_state_build_unique_index_kind(state), 2
+            )
+            probe_key = self.add_column(
+                probe,
+                (ctypes.c_int64 * 4)(
+                    (1 << 63) - 1,
+                    -(1 << 63),
+                    1,
+                    0,
+                ),
+                2,
+            )
+            projected = self.persistent_probe(
+                state, probe, [probe_key], include_row_ids=True
+            )
+            self.assertEqual(projected["status"], 0, projected["error"])
+            output = projected["batch"]
+            self.assertEqual(projected["result"].output_count, 3)
+            self.assertEqual(
+                self.selected_positions_equal_int64(output, 0, 0), [0]
+            )
+            self.assertEqual(
+                self.selected_positions_equal_int64(output, 1, 2), [0]
+            )
+            self.assertEqual(
+                self.selected_positions_equal_int64(output, 0, 1), [1]
+            )
+            self.assertEqual(
+                self.selected_positions_equal_int64(output, 1, 0), [1]
+            )
+            self.assertEqual(
+                self.selected_positions_equal_int64(output, 0, 3), [2]
+            )
+            self.assertEqual(
+                self.selected_positions_equal_int64(output, 1, 1), [2]
+            )
+        finally:
+            if output:
+                self.library.tqex_batch_destroy(output)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_hash_join_state_destroy(state)
+
+        duplicate_state, status, error = self.create_build_unique_persistent_state(
+            max_dense_key_range=32, max_build_rows=8
+        )
+        self.assertEqual(status, 0, error)
+        duplicate_builds = [self.create_batch(1), self.create_batch(1)]
+        try:
+            for duplicate_build in duplicate_builds:
+                duplicate_key = self.add_column(
+                    duplicate_build, (ctypes.c_int64 * 1)(7), 2
+                )
+                self.assertEqual(
+                    self.persistent_build_update(
+                        duplicate_state, duplicate_build, [duplicate_key]
+                    )[0],
+                    0,
+                )
+            finalize_status, finalize_error = self.persistent_finalize_build(
+                duplicate_state
+            )
+            self.assertEqual(finalize_status, 1)
+            self.assertIn("duplicate valid build keys", finalize_error)
+            self.assertEqual(
+                self.library.tqex_hash_join_state_build_unique_index_kind(
+                    duplicate_state
+                ),
+                0,
+            )
+        finally:
+            for duplicate_build in duplicate_builds:
+                self.library.tqex_batch_destroy(duplicate_build)
+            self.library.tqex_hash_join_state_destroy(duplicate_state)
+
+        generic_state, status, error = self.create_bounded_persistent_state(
+            [2], max_resident_payload_bytes=64 * 1024 * 1024, max_build_rows=8
+        )
+        self.assertEqual(status, 0, error)
+        generic_build = self.create_batch(2)
+        generic_probe = self.create_batch(1)
+        generic_output = None
+        try:
+            build_key = self.add_column(
+                generic_build, (ctypes.c_int64 * 2)(7, 7), 2
+            )
+            probe_key = self.add_column(
+                generic_probe, (ctypes.c_int64 * 1)(7), 2
+            )
+            self.assertEqual(
+                self.persistent_build_update(
+                    generic_state, generic_build, [build_key]
+                )[0],
+                0,
+            )
+            self.assertEqual(self.persistent_finalize_build(generic_state)[0], 0)
+            self.assertEqual(
+                self.library.tqex_hash_join_state_build_unique_index_kind(
+                    generic_state
+                ),
+                0,
+            )
+            projected = self.persistent_probe(
+                generic_state, generic_probe, [probe_key], include_row_ids=True
+            )
+            self.assertEqual(projected["status"], 0, projected["error"])
+            generic_output = projected["batch"]
+            self.assertEqual(projected["result"].output_count, 2)
+        finally:
+            if generic_output:
+                self.library.tqex_batch_destroy(generic_output)
+            self.library.tqex_batch_destroy(generic_build)
+            self.library.tqex_batch_destroy(generic_probe)
+            self.library.tqex_hash_join_state_destroy(generic_state)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_build_unique_dense_and_sorted_cuda_match_cpu(self):
+        def run(device_index, max_dense_key_range):
+            state, status, error = self.create_build_unique_persistent_state(
+                max_dense_key_range=max_dense_key_range,
+                max_build_rows=16,
+                device_index=device_index,
+                join_kind=2,
+            )
+            self.assertEqual(status, 0, error)
+            build = self.create_batch(3, device_index=device_index)
+            probe = self.create_batch(5, device_index=device_index)
+            output = None
+            try:
+                build_key = self.add_column(
+                    build, torch.tensor([-4, 2, 9], dtype=torch.int64), 2
+                )
+                build_payload = self.add_column(
+                    build, torch.tensor([40, 20, 90], dtype=torch.int64), 2
+                )
+                self.assertEqual(
+                    self.persistent_build_update(
+                        state, build, [build_key], [build_payload]
+                    )[0],
+                    0,
+                )
+                self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+                probe_key = self.add_column(
+                    probe, torch.tensor([9, 8, -4, 2, 99], dtype=torch.int64), 2
+                )
+                projected = self.persistent_probe_bounded(
+                    state, probe, [probe_key], include_row_ids=True
+                )
+                self.assertEqual(projected["status"], 0, projected["error"])
+                output = projected["batch"]
+                return {
+                    "kind": self.library.tqex_hash_join_state_build_unique_index_kind(
+                        state
+                    ),
+                    "count": projected["result"].output_count,
+                    "probe_rows": [
+                        self.selected_positions_equal_int64(
+                            output, 0, row, device_index=device_index
+                        )
+                        for row in range(5)
+                    ],
+                    "build_rows": [
+                        self.selected_positions_equal_int64(
+                            output, 1, row, device_index=device_index
+                        )
+                        for row in range(3)
+                    ],
+                    "null_build": self.selected_positions_is_null(
+                        output, 1, device_index=device_index
+                    ),
+                }
+            finally:
+                if output:
+                    self.library.tqex_batch_destroy(output)
+                self.library.tqex_batch_destroy(build)
+                self.library.tqex_batch_destroy(probe)
+                self.library.tqex_hash_join_state_destroy(state)
+
+        for max_dense_key_range in (32, 0):
+            with self.subTest(max_dense_key_range=max_dense_key_range):
+                self.assertEqual(
+                    run(0, max_dense_key_range),
+                    run(-1, max_dense_key_range),
+                )
+
     def test_bounded_persistent_payload_caps_fail_before_mutation_and_are_reusable(self):
         state, status, error = self.create_bounded_persistent_state(
             [2], max_resident_payload_bytes=10_000, max_build_rows=1_000
@@ -4716,6 +5094,15 @@ finally:
         self.assertNotIn("at::_unique2", persistent)
         self.assertIn("std::atomic<int64_t> peak_resident_payload_bytes", persistent)
         self.assertIn("compare_exchange_weak", persistent)
+        build_unique_probe = persistent.split(
+            "PersistentMatches MatchPersistentBuildUniqueProbe", 1
+        )[1].split("PersistentMatches MatchPersistentProbePairs", 1)[0]
+        self.assertIn("build_unique_dense_rows.index_select", build_unique_probe)
+        self.assertIn("at::searchsorted", build_unique_probe)
+        self.assertNotIn("for (", build_unique_probe)
+        self.assertNotIn(".to(at::kCPU)", build_unique_probe)
+        self.assertNotIn(".cpu()", build_unique_probe)
+        self.assertNotIn("data_ptr<", build_unique_probe)
         accumulation = source.split(
             'extern "C" int32_t tqex_hash_join_state_accumulate_build_matches', 1
         )[1].split(

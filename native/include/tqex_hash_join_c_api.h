@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_HASH_JOIN_C_API_VERSION 8u
+#define TQEX_HASH_JOIN_C_API_VERSION 9u
 #define TQEX_HASH_JOIN_C_API_ERROR_CAPACITY 256u
 
 typedef struct tqex_batch_state tqex_batch_state;
@@ -32,6 +32,12 @@ typedef enum tqex_hash_join_kind {
     TQEX_HASH_JOIN_KIND_SEMI = 3,
     TQEX_HASH_JOIN_KIND_ANTI = 4,
 } tqex_hash_join_kind;
+
+typedef enum tqex_hash_join_build_unique_index_kind {
+    TQEX_HASH_JOIN_BUILD_UNIQUE_INDEX_NONE = 0,
+    TQEX_HASH_JOIN_BUILD_UNIQUE_INDEX_DENSE = 1,
+    TQEX_HASH_JOIN_BUILD_UNIQUE_INDEX_SORTED = 2,
+} tqex_hash_join_build_unique_index_kind;
 
 typedef struct tqex_hash_join_key_spec {
     int32_t scalar_type;
@@ -128,6 +134,22 @@ TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_create_bounded(
     const int32_t *key_scalar_types, int64_t key_count, int32_t join_kind,
     int32_t probe_is_left, int64_t initial_build_capacity,
     int64_t max_build_rows, int64_t max_resident_payload_bytes,
+    int32_t device_index, tqex_hash_join_state **state, char *error,
+    size_t error_capacity);
+
+// Creates an opt-in bounded persistent state for one build-unique INT32/INT64
+// key. Valid build keys must be unique across all build morsels; duplicate
+// NULL keys are allowed because NULL never matches. Finalize rejects duplicate
+// valid keys before publishing the lookup index. A dense direct row map is
+// selected when the inclusive key range is at most max_dense_key_range and its
+// conservative live payload fits the resident budget; otherwise the state
+// retains sorted unique keys and probes with searchsorted. A zero dense-range
+// cap forces the sorted representation. Existing constructors remain the
+// generic non-unique fallback.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_create_build_unique_bounded(
+    int32_t key_scalar_type, int32_t join_kind, int32_t probe_is_left,
+    int64_t initial_build_capacity, int64_t max_build_rows,
+    int64_t max_resident_payload_bytes, int64_t max_dense_key_range,
     int32_t device_index, tqex_hash_join_state **state, char *error,
     size_t error_capacity);
 
@@ -243,6 +265,10 @@ TQEX_HASH_JOIN_C_API int64_t tqex_hash_join_state_build_row_count(
 TQEX_HASH_JOIN_C_API int64_t tqex_hash_join_state_allocated_build_capacity(
     const tqex_hash_join_state *state);
 TQEX_HASH_JOIN_C_API int64_t tqex_hash_join_state_index_run_count(
+    const tqex_hash_join_state *state);
+// Returns the finalized build-unique index representation. Generic and
+// unfinalized states return NONE; a null state returns -1.
+TQEX_HASH_JOIN_C_API int32_t tqex_hash_join_state_build_unique_index_kind(
     const tqex_hash_join_state *state);
 // Exact sum of currently state-owned logical ATen tensor payloads, including
 // the v7 matched-build bitmap/cache. Aliased tensor views may be counted more

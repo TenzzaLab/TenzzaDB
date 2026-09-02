@@ -1004,8 +1004,14 @@ struct tqex_hash_join_state {
     std::vector<TqexPersistentColumnArena> build_keys;
     std::vector<TqexPersistentColumnArena> build_payloads;
     std::vector<TqexPersistentIndexRun> index_levels;
+    at::Tensor build_unique_dense_rows;
+    at::Tensor build_unique_sorted_keys;
+    at::Tensor build_unique_sorted_rows;
     at::Tensor accumulated_build_matches;
     at::Tensor matched_build_rows_cache;
+    int64_t build_unique_dense_min_key = 0;
+    int64_t build_unique_dense_max_key = 0;
+    int64_t max_dense_key_range = 0;
     int64_t build_row_count = 0;
     int64_t build_capacity = 0;
     int64_t max_build_rows = 0;
@@ -1013,12 +1019,15 @@ struct tqex_hash_join_state {
         std::numeric_limits<int64_t>::max();
     mutable std::atomic<int64_t> peak_resident_payload_bytes {0};
     bool bounded_payload = false;
+    bool build_unique = false;
     bool build_output_existence = false;
     bool payload_schema_initialized = false;
     bool build_finalized = false;
     bool build_matches_finalized = false;
     bool mutation_in_progress = false;
     bool poisoned = false;
+    int32_t build_unique_index_kind =
+        TQEX_HASH_JOIN_BUILD_UNIQUE_INDEX_NONE;
 };
 
 namespace {
@@ -1092,6 +1101,12 @@ int64_t PersistentStateLogicalPayloadBytes(
             bytes,
             TensorLogicalPayloadBytes(run.existence_group_lengths));
     }
+    bytes = CheckedPayloadAdd(
+        bytes, TensorLogicalPayloadBytes(state->build_unique_dense_rows));
+    bytes = CheckedPayloadAdd(
+        bytes, TensorLogicalPayloadBytes(state->build_unique_sorted_keys));
+    bytes = CheckedPayloadAdd(
+        bytes, TensorLogicalPayloadBytes(state->build_unique_sorted_rows));
     bytes = CheckedPayloadAdd(
         bytes, TensorLogicalPayloadBytes(state->accumulated_build_matches));
     bytes = CheckedPayloadAdd(
@@ -1370,7 +1385,9 @@ void PreflightPersistentBuildUpdate(
             PersistentArenaCapacityBytes(scalar_type, future_capacity, 0));
         projected_row_bytes = CheckedPayloadAdd(
             projected_row_bytes,
-            CheckedPayloadAdd(PersistentScalarWidth(scalar_type), 17));
+            CheckedPayloadAdd(
+                PersistentScalarWidth(scalar_type),
+                state->build_unique ? 2 : 17));
     }
     for (size_t index = 0; index < payload_columns.size(); ++index) {
         const auto *column = payload_columns[index];
@@ -1411,14 +1428,18 @@ void PreflightPersistentBuildUpdate(
     // Conservative simultaneously-live upper bound: current state plus future
     // typed arenas (covering growth overlap), projected selected columns,
     // binary-carry index creation/merge/sort workspaces, and selection tensors.
-    // The 160 bytes per future indexed row cover all retained run tensors and
-    // their cat/order/exact-key temporaries. String gather expansion is charged
+    // The 160 bytes per future generic indexed row cover all retained run
+    // tensors and their cat/order/exact-key temporaries. Build-unique states do
+    // not construct generic runs during update; their exact sort/direct-map
+    // workspace is preflighted at finalize. String gather expansion is charged
     // separately at 40 bytes per input byte. Host containers and allocator
     // metadata remain outside this logical ATen payload contract.
     requested = CheckedPayloadAdd(
         requested, CheckedPayloadMultiply(append_count, projected_row_bytes));
-    requested = CheckedPayloadAdd(
-        requested, CheckedPayloadMultiply(required_rows, 160));
+    if (!state->build_unique) {
+        requested = CheckedPayloadAdd(
+            requested, CheckedPayloadMultiply(required_rows, 160));
+    }
     requested = CheckedPayloadAdd(
         requested,
         CheckedPayloadMultiply(build_batch->row_count, 16));
@@ -1918,19 +1939,24 @@ void PersistentBuildUpdate(
 
     std::vector<TqexBatchColumn> projected_keys;
     projected_keys.reserve(key_columns.size());
-    auto valid = at::ones(
-        {append_count},
-        at::TensorOptions().dtype(at::kBool).device(state->device));
+    at::Tensor valid;
+    if (!state->build_unique) {
+        valid = at::ones(
+            {append_count},
+            at::TensorOptions().dtype(at::kBool).device(state->device));
+    }
     at::Tensor hashes;
     for (size_t index = 0; index < key_columns.size(); ++index) {
         projected_keys.push_back(
             ProjectPersistentColumn(*key_columns[index], selected_rows));
-        valid &= projected_keys.back().validity;
-        auto component_hash =
-            NormalizeForHash(projected_keys.back().values,
-                             state->key_scalar_types[index]);
-        hashes = index == 0 ? component_hash
-                            : CombineHash(hashes, component_hash);
+        if (!state->build_unique) {
+            valid &= projected_keys.back().validity;
+            auto component_hash =
+                NormalizeForHash(projected_keys.back().values,
+                                 state->key_scalar_types[index]);
+            hashes = index == 0 ? component_hash
+                                : CombineHash(hashes, component_hash);
+        }
     }
 
     std::vector<TqexBatchColumn> projected_payloads;
@@ -1967,13 +1993,104 @@ void PersistentBuildUpdate(
             "injected persistent hash join failure after arena append");
     }
 
-    auto valid_positions = valid.nonzero().reshape({-1});
-    auto run = MakePersistentIndexRun(
-        state, hashes.index_select(0, valid_positions),
-        valid_positions + old_count);
-    InsertPersistentIndexRun(state, std::move(run));
+    if (!state->build_unique) {
+        auto valid_positions = valid.nonzero().reshape({-1});
+        auto run = MakePersistentIndexRun(
+            state, hashes.index_select(0, valid_positions),
+            valid_positions + old_count);
+        InsertPersistentIndexRun(state, std::move(run));
+    }
     RecordPersistentCurrentPayload(state);
     state->mutation_in_progress = false;
+}
+
+struct PreparedPersistentBuildUniqueIndex {
+    int32_t kind = TQEX_HASH_JOIN_BUILD_UNIQUE_INDEX_NONE;
+    int64_t dense_min_key = 0;
+    int64_t dense_max_key = 0;
+    at::Tensor dense_rows;
+    at::Tensor sorted_keys;
+    at::Tensor sorted_rows;
+};
+
+PreparedPersistentBuildUniqueIndex PreparePersistentBuildUniqueIndex(
+    const tqex_hash_join_state *state) {
+    if (!state || !state->build_unique || state->build_keys.size() != 1) {
+        throw std::invalid_argument(
+            "build-unique finalize requires one build key");
+    }
+    const auto &key = state->build_keys[0];
+    auto workspace_payload = PersistentStateLogicalPayloadBytes(state);
+    workspace_payload = CheckedPayloadAdd(
+        workspace_payload,
+        CheckedPayloadMultiply(state->build_row_count, 64));
+    workspace_payload = CheckedPayloadAdd(workspace_payload, 4096);
+    PreflightPersistentPayload(
+        state, workspace_payload, "build-unique index finalize");
+
+    auto valid_rows = key.validity.narrow(0, 0, state->build_row_count)
+                          .to(at::kBool)
+                          .nonzero()
+                          .reshape({-1});
+    auto valid_values = key.values.narrow(0, 0, state->build_row_count)
+                            .index_select(0, valid_rows);
+
+    PreparedPersistentBuildUniqueIndex prepared;
+    if (valid_values.numel() == 0) {
+        prepared.kind = TQEX_HASH_JOIN_BUILD_UNIQUE_INDEX_SORTED;
+        prepared.sorted_keys = std::move(valid_values);
+        prepared.sorted_rows = std::move(valid_rows);
+        return prepared;
+    }
+
+    const auto minimum = valid_values.min().item<int64_t>();
+    const auto maximum = valid_values.max().item<int64_t>();
+    const auto wide_range = static_cast<__int128>(maximum) -
+                            static_cast<__int128>(minimum) + 1;
+    const auto dense_cap = static_cast<__int128>(state->max_dense_key_range);
+    if (wide_range > 0 && wide_range <= dense_cap) {
+        const auto dense_range = static_cast<int64_t>(wide_range);
+        auto dense_payload = CheckedPayloadAdd(
+            workspace_payload,
+            CheckedPayloadMultiply(dense_range, 16));
+        if (dense_payload <= state->max_resident_payload_bytes) {
+            auto offsets = valid_values.to(at::kLong) - minimum;
+            auto counts = at::zeros(
+                {dense_range},
+                at::TensorOptions().dtype(at::kLong).device(state->device));
+            counts.index_add_(0, offsets, at::ones_like(offsets));
+            if (counts.gt(1).any().item<bool>()) {
+                throw std::invalid_argument(
+                    "build-unique hash join received duplicate valid build keys");
+            }
+            auto dense_rows = at::full(
+                {dense_range}, -1,
+                at::TensorOptions().dtype(at::kLong).device(state->device));
+            dense_rows.index_copy_(0, offsets, valid_rows);
+            prepared.kind = TQEX_HASH_JOIN_BUILD_UNIQUE_INDEX_DENSE;
+            prepared.dense_min_key = minimum;
+            prepared.dense_max_key = maximum;
+            prepared.dense_rows = std::move(dense_rows);
+            RecordPersistentPeakPayload(state, dense_payload);
+            return prepared;
+        }
+    }
+
+    auto order = at::argsort(valid_values, true, -1, false);
+    auto sorted_keys = valid_values.index_select(0, order);
+    auto sorted_rows = valid_rows.index_select(0, order);
+    if (sorted_keys.numel() > 1 &&
+        sorted_keys.slice(0, 1)
+            .eq(sorted_keys.slice(0, 0, sorted_keys.numel() - 1))
+            .any()
+            .item<bool>()) {
+        throw std::invalid_argument(
+            "build-unique hash join received duplicate valid build keys");
+    }
+    prepared.kind = TQEX_HASH_JOIN_BUILD_UNIQUE_INDEX_SORTED;
+    prepared.sorted_keys = std::move(sorted_keys);
+    prepared.sorted_rows = std::move(sorted_rows);
+    return prepared;
 }
 
 PersistentProbeInput LoadPersistentProbeInput(
@@ -2015,11 +2132,14 @@ PersistentProbeInput LoadPersistentProbeInput(
         input.keys.push_back(
             LoadedKey {column.scalar_type, column.values, column.validity.to(at::kBool)});
         valid &= input.keys.back().validity;
-        auto component_hash = NormalizeForHash(
-            input.keys.back().values, input.keys.back().scalar_type);
-        input.row_hashes = index == 0
-                               ? component_hash
-                               : CombineHash(input.row_hashes, component_hash);
+        if (!state->build_unique) {
+            auto component_hash = NormalizeForHash(
+                input.keys.back().values, input.keys.back().scalar_type);
+            input.row_hashes = index == 0
+                                   ? component_hash
+                                   : CombineHash(input.row_hashes,
+                                                 component_hash);
+        }
     }
     input.valid_rows = valid.nonzero().reshape({-1});
     return input;
@@ -2063,6 +2183,77 @@ at::Tensor ExactPersistentCandidateMask(
                          0, candidate_probe_rows));
     }
     return exact;
+}
+
+PersistentMatches MatchPersistentBuildUniqueProbe(
+    const tqex_hash_join_state *state, const PersistentProbeInput &probe,
+    int64_t probe_row_count, PersistentProbeBudget *budget) {
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(state->device);
+    const auto bool_options =
+        at::TensorOptions().dtype(at::kBool).device(state->device);
+    if (state->build_unique_index_kind !=
+            TQEX_HASH_JOIN_BUILD_UNIQUE_INDEX_DENSE &&
+        state->build_unique_index_kind !=
+            TQEX_HASH_JOIN_BUILD_UNIQUE_INDEX_SORTED) {
+        throw std::invalid_argument(
+            "build-unique hash join index is not finalized");
+    }
+    if (budget) {
+        auto requested = budget->base_live_payload_bytes;
+        requested = CheckedPayloadAdd(
+            requested, CheckedPayloadMultiply(probe.valid_rows.numel(), 64));
+        PreflightPersistentProbePayload(
+            state, budget, requested, "build-unique probe lookup");
+    }
+
+    auto query_values = probe.keys[0].values.index_select(0, probe.valid_rows);
+    at::Tensor lookup_rows;
+    at::Tensor matched;
+    if (state->build_unique_index_kind ==
+        TQEX_HASH_JOIN_BUILD_UNIQUE_INDEX_DENSE) {
+        auto in_range = query_values.ge(state->build_unique_dense_min_key) &
+                        query_values.le(state->build_unique_dense_max_key);
+        auto long_queries = query_values.to(at::kLong);
+        auto safe_values = at::where(
+            in_range, long_queries,
+            at::full_like(long_queries,
+                          state->build_unique_dense_min_key));
+        auto offsets = safe_values - state->build_unique_dense_min_key;
+        lookup_rows = state->build_unique_dense_rows.index_select(0, offsets);
+        matched = in_range & lookup_rows.ge(0);
+    } else if (state->build_unique_sorted_keys.numel() == 0) {
+        lookup_rows = at::full(
+            {probe.valid_rows.numel()}, -1, long_options);
+        matched = at::zeros({probe.valid_rows.numel()}, bool_options);
+    } else {
+        auto positions = at::searchsorted(
+            state->build_unique_sorted_keys, query_values);
+        auto in_range = positions.lt(state->build_unique_sorted_keys.numel());
+        auto safe_positions = positions.clamp_max(
+            state->build_unique_sorted_keys.numel() - 1);
+        matched = in_range &
+                  state->build_unique_sorted_keys
+                      .index_select(0, safe_positions)
+                      .eq(query_values);
+        lookup_rows = state->build_unique_sorted_rows.index_select(
+            0, safe_positions);
+        lookup_rows = at::where(
+            matched, lookup_rows, at::full_like(lookup_rows, -1));
+    }
+
+    auto matched_positions = matched.nonzero().reshape({-1});
+    auto probe_rows = probe.valid_rows.index_select(0, matched_positions);
+    auto build_rows = lookup_rows.index_select(0, matched_positions);
+    auto probe_has_match = at::zeros({probe_row_count}, bool_options);
+    auto build_has_match = at::zeros({state->build_row_count}, bool_options);
+    if (probe_rows.numel() > 0) {
+        probe_has_match.index_fill_(0, probe_rows, true);
+        build_has_match.index_fill_(0, build_rows, true);
+    }
+    return PersistentMatches {
+        std::move(build_rows), std::move(probe_rows),
+        std::move(probe_has_match), std::move(build_has_match)};
 }
 
 PersistentMatches MatchPersistentProbePairs(
@@ -2352,6 +2543,10 @@ PersistentMatches MatchPersistentProbe(
         state->join_kind != TQEX_HASH_JOIN_KIND_ANTI) {
         throw std::invalid_argument(
             "bounded persistent probe supports INNER, LEFT, SEMI, or ANTI only");
+    }
+    if (state->build_unique) {
+        return MatchPersistentBuildUniqueProbe(
+            state, probe, probe_row_count, budget);
     }
     if (state->join_kind == TQEX_HASH_JOIN_KIND_SEMI ||
         state->join_kind == TQEX_HASH_JOIN_KIND_ANTI) {
@@ -2920,6 +3115,52 @@ extern "C" int32_t tqex_hash_join_state_create_bounded(
     }
 }
 
+extern "C" int32_t tqex_hash_join_state_create_build_unique_bounded(
+    int32_t key_scalar_type, int32_t join_kind, int32_t probe_is_left,
+    int64_t initial_build_capacity, int64_t max_build_rows,
+    int64_t max_resident_payload_bytes, int64_t max_dense_key_range,
+    int32_t device_index, tqex_hash_join_state **state, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (state) {
+        *state = nullptr;
+    }
+    try {
+        if (!state || !IsPersistentKeyType(key_scalar_type) ||
+            max_dense_key_range < 0) {
+            throw std::invalid_argument(
+                "build-unique persistent hash join requires one INT32/INT64 key and a non-negative dense range cap");
+        }
+        const int32_t key_scalar_types[] = {key_scalar_type};
+        const auto status = tqex_hash_join_state_create_bounded(
+            key_scalar_types, 1, join_kind, probe_is_left,
+            initial_build_capacity, max_build_rows,
+            max_resident_payload_bytes, device_index, state, error,
+            error_capacity);
+        if (status != 0) {
+            return status;
+        }
+        (*state)->build_unique = true;
+        (*state)->max_dense_key_range = max_dense_key_range;
+        return 0;
+    } catch (const std::exception &exception) {
+        if (state && *state) {
+            delete *state;
+            *state = nullptr;
+        }
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        if (state && *state) {
+            delete *state;
+            *state = nullptr;
+        }
+        CopyError(error, error_capacity,
+                  "unknown build-unique persistent hash join creation error");
+        return 1;
+    }
+}
+
 extern "C" int32_t tqex_hash_join_state_create_build_output_bounded(
     const int32_t *key_scalar_types, int64_t key_count, int32_t join_kind,
     int32_t probe_is_left, int64_t initial_build_capacity,
@@ -3043,6 +3284,10 @@ extern "C" int32_t tqex_hash_join_state_finalize_build(
         if (state->build_finalized) {
             return 0;
         }
+        PreparedPersistentBuildUniqueIndex build_unique_index;
+        if (state->build_unique) {
+            build_unique_index = PreparePersistentBuildUniqueIndex(state);
+        }
         at::Tensor build_matches;
         if (state->build_output_existence) {
             auto requested = PersistentStateLogicalPayloadBytes(state);
@@ -3055,6 +3300,20 @@ extern "C" int32_t tqex_hash_join_state_finalize_build(
         }
         if (state->build_output_existence) {
             state->accumulated_build_matches = std::move(build_matches);
+            RecordPersistentCurrentPayload(state);
+        }
+        if (state->build_unique) {
+            state->build_unique_index_kind = build_unique_index.kind;
+            state->build_unique_dense_min_key =
+                build_unique_index.dense_min_key;
+            state->build_unique_dense_max_key =
+                build_unique_index.dense_max_key;
+            state->build_unique_dense_rows =
+                std::move(build_unique_index.dense_rows);
+            state->build_unique_sorted_keys =
+                std::move(build_unique_index.sorted_keys);
+            state->build_unique_sorted_rows =
+                std::move(build_unique_index.sorted_rows);
             RecordPersistentCurrentPayload(state);
         }
         state->build_finalized = true;
@@ -3456,6 +3715,11 @@ extern "C" int64_t tqex_hash_join_state_index_run_count(
         count += run.row_count > 0 ? 1 : 0;
     }
     return count;
+}
+
+extern "C" int32_t tqex_hash_join_state_build_unique_index_kind(
+    const tqex_hash_join_state *state) {
+    return state ? state->build_unique_index_kind : -1;
 }
 
 extern "C" int64_t tqex_hash_join_state_current_payload_bytes(
