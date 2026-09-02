@@ -24469,6 +24469,100 @@ bool TryGetNativeNumericPairCountWindowShape(
     return true;
 }
 
+bool TryGetNativeTemporalMinuteCountShape(
+    const NativePlan &plan, NativeTemporalMinuteCountShape &shape,
+    string &reason) {
+    shape = NativeTemporalMinuteCountShape {};
+    auto reject = [&](const char *detail) {
+        reason = detail;
+        return false;
+    };
+    if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
+        !plan.scan->bind_data || !plan.requires_group_key_encoding) {
+        return reject("SHAPE_NOT_GROUPED_SCAN");
+    }
+    if (plan.grouped_keys.size() != 1 ||
+        !plan.grouped_affine_outputs.empty() ||
+        !plan.grouped_literal_outputs.empty() ||
+        plan.grouped_aggregates.size() != 1 ||
+        plan.grouped_numeric_aggregate_output_indices != vector<idx_t>({0}) ||
+        plan.grouped_output_sources != vector<idx_t>({0, 1}) ||
+        plan.types.size() != 2 ||
+        plan.types[0].id() != LogicalTypeId::TIMESTAMP ||
+        plan.types[1].id() != LogicalTypeId::BIGINT) {
+        return reject("SHAPE_ARITY");
+    }
+    if (!plan.string_filters.empty() || !plan.string_transforms.empty() ||
+        plan.string_case || !plan.varchar_dictionary_requests.empty()) {
+        return reject("SHAPE_HAS_STRING_WORK");
+    }
+    if (plan.grouped_order_sources != vector<idx_t>({0}) ||
+        plan.grouped_order_descending.size() != 1 ||
+        plan.grouped_order_nulls_first.size() != 1 ||
+        plan.grouped_limit < 0 ||
+        plan.grouped_limit > TQEX_TEMPORAL_COUNT_ONCE_MAX_LIMIT ||
+        plan.grouped_offset < 0 ||
+        plan.grouped_offset > TQEX_TEMPORAL_COUNT_ONCE_MAX_OFFSET ||
+        plan.grouped_unordered_limit || plan.grouped_ordered_full ||
+        plan.grouped_filtered_topn) {
+        return reject("ORDER_NOT_BOUNDED_TEMPORAL_KEY");
+    }
+    if (plan.expression_instructions.size() != 2 ||
+        plan.expression_outputs.size() != 1 ||
+        plan.expression_input_indices.size() != 1 ||
+        plan.expression_input_scalar_types !=
+            vector<int32_t>({TQEX_BATCH_SCALAR_INT64}) ||
+        plan.expression_output_indices.size() != 1) {
+        return reject("EXPRESSION_NOT_SINGLE_DATE_TRUNC");
+    }
+    const auto &column = plan.expression_instructions[0];
+    const auto &truncate = plan.expression_instructions[1];
+    const auto &output = plan.expression_outputs[0];
+    if (column.opcode != TQEX_EXPRESSION_OPCODE_COLUMN ||
+        column.result_type != TQEX_EXPRESSION_SCALAR_TIMESTAMP ||
+        column.input_index != 0 ||
+        truncate.opcode != TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE ||
+        truncate.result_type != TQEX_EXPRESSION_SCALAR_TIMESTAMP ||
+        output.instruction_offset != 0 || output.instruction_count != 2 ||
+        output.result_type != TQEX_EXPRESSION_SCALAR_TIMESTAMP) {
+        return reject("EXPRESSION_NOT_SINGLE_DATE_TRUNC");
+    }
+    const auto timestamp_source = plan.expression_input_indices[0];
+    const auto group_key_source = plan.expression_output_indices[0];
+    const auto &key = plan.grouped_keys[0];
+    if (timestamp_source >= plan.scan->output_types.size() ||
+        timestamp_source >= plan.scan->column_ids.size() ||
+        plan.scan->output_types[timestamp_source].id() !=
+            LogicalTypeId::TIMESTAMP ||
+        plan.scan->column_ids[timestamp_source].IsRowIdColumn() ||
+        plan.scan->column_ids[timestamp_source].IsEmptyColumn() ||
+        key.logical_type.id() != LogicalTypeId::TIMESTAMP ||
+        key.dictionary_kind != NativeGroupedKeySpec::DictionaryKind::NONE ||
+        key.runtime_source_index != group_key_source ||
+        plan.grouped_group_key_input_index != group_key_source) {
+        return reject("GROUP_KEY_NOT_DIRECT_TIMESTAMP_TRUNC");
+    }
+    const auto &aggregate = plan.grouped_aggregates[0];
+    if (aggregate.string_min ||
+        aggregate.backend_spec.kind !=
+            TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
+        aggregate.backend_spec.input_index != -1) {
+        return reject("AGGREGATE_NOT_COUNT_STAR");
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    if (!bind.table.IsDuckTable() ||
+        bind.table.GetStorage().GetTotalRows() == 0 ||
+        bind.table.GetStorage().GetTotalRows() >
+            TQEX_TEMPORAL_COUNT_ONCE_MAX_INPUT_ROWS) {
+        return reject("ROW_COUNT_OUT_OF_RANGE");
+    }
+    shape.timestamp_source = timestamp_source;
+    shape.group_key_source = group_key_source;
+    shape.count_aggregate_index = 0;
+    reason = "ELIGIBLE";
+    return true;
+}
+
 NativeAggregateBackendRequirements BackendRequirementsForPlan(const NativePlan &plan) {
     NativeAggregateBackendRequirements requirements;
     requirements.string_dictionary =
@@ -24684,24 +24778,40 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
         TryGetNativeNumericPairCountWindowShape(
             plan, numeric_pair_shape, numeric_pair_reason);
     plan.numeric_pair_count_window_capable = false;
+    NativeTemporalMinuteCountShape temporal_minute_shape;
+    string temporal_minute_reason;
+    const auto temporal_minute_candidate =
+        TryGetNativeTemporalMinuteCountShape(
+            plan, temporal_minute_shape, temporal_minute_reason);
+    plan.temporal_minute_count_capable = false;
     for (auto device_index : device_candidates) {
         auto device_requirements = backend_requirements;
         device_requirements.numeric_pair_count_window =
             numeric_pair_candidate && device_index >= 0;
+        device_requirements.temporal_count_once =
+            temporal_minute_candidate && device_index >= 0;
         auto backend = NativeAggregateBackend::Open(
             device_index, device_requirements, error);
         auto numeric_pair_capable =
             static_cast<bool>(backend) &&
             device_requirements.numeric_pair_count_window;
-        if (!backend && device_requirements.numeric_pair_count_window) {
+        auto temporal_minute_capable =
+            static_cast<bool>(backend) &&
+            device_requirements.temporal_count_once;
+        if (!backend &&
+            (device_requirements.numeric_pair_count_window ||
+             device_requirements.temporal_count_once)) {
             device_requirements.numeric_pair_count_window = false;
+            device_requirements.temporal_count_once = false;
             backend = NativeAggregateBackend::Open(
                 device_index, device_requirements, error);
             numeric_pair_capable = false;
+            temporal_minute_capable = false;
         }
         if (backend) {
             plan.aggregate_backend = std::move(backend);
             plan.numeric_pair_count_window_capable = numeric_pair_capable;
+            plan.temporal_minute_count_capable = temporal_minute_capable;
             selected_device = device_index < 0 ? "cpu" : "cuda:" + std::to_string(device_index);
             break;
         }

@@ -107,6 +107,12 @@ struct NativeNumericPairCountWindowShape {
     idx_t count_aggregate_index = DConstants::INVALID_INDEX;
 };
 
+struct NativeTemporalMinuteCountShape {
+    idx_t timestamp_source = DConstants::INVALID_INDEX;
+    idx_t group_key_source = DConstants::INVALID_INDEX;
+    idx_t count_aggregate_index = DConstants::INVALID_INDEX;
+};
+
 struct NativeFilterClauseSpec {
     int32_t kind = 0;
     int32_t column_index = -1;
@@ -319,6 +325,7 @@ struct NativePlan {
     bool grouped_dictionary_count_once_eligible = false;
     bool grouped_dictionary_distinct_once_eligible = false;
     bool numeric_pair_count_window_capable = false;
+    bool temporal_minute_count_capable = false;
     vector<idx_t> ordered_output_sources;
     vector<NativeOrderedSortKeySpec> ordered_sort_keys;
     bool ordered_persistent_topn_eligible = false;
@@ -404,6 +411,9 @@ bool TryGetNativeGroupedTopNPipelineShape(
     string &reason);
 bool TryGetNativeNumericPairCountWindowShape(
     const NativePlan &plan, NativeNumericPairCountWindowShape &shape,
+    string &reason);
+bool TryGetNativeTemporalMinuteCountShape(
+    const NativePlan &plan, NativeTemporalMinuteCountShape &shape,
     string &reason);
 TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                                     const string &device,

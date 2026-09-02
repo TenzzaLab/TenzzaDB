@@ -232,6 +232,12 @@ struct NumericPairCountWindowQualification {
     tqex_numeric_pair_count_window_spec spec {};
 };
 
+struct TemporalMinuteCountQualification {
+    bool eligible = false;
+    string reason = "DISABLED";
+    NativeTemporalMinuteCountShape shape;
+};
+
 struct CachedJoinedAggregateBatch {
     CachedJoinedAggregateBatch(tqex_batch_state *batch_p,
                                int32_t raw_column_count_p,
@@ -900,6 +906,45 @@ NumericPairCountWindowQualification QualifyNumericPairCountWindow(
     return result;
 }
 
+TemporalMinuteCountQualification QualifyTemporalMinuteCount(
+    ClientContext &context, const NativePlan &plan) {
+    TemporalMinuteCountQualification result;
+    if (!plan.temporal_minute_count_capable || !plan.aggregate_backend ||
+        plan.aggregate_backend->DeviceIndex() < 0) {
+        result.reason = "CAPABILITY_OR_DEVICE_UNAVAILABLE";
+        return result;
+    }
+    if (!TryGetNativeTemporalMinuteCountShape(
+            plan, result.shape, result.reason)) {
+        return result;
+    }
+    if (!context.transaction.IsAutoCommit()) {
+        result.reason = "SNAPSHOT_NOT_AUTOCOMMIT";
+        return result;
+    }
+    if (plan.scan->function.name != "seq_scan") {
+        result.reason = "SCAN_NOT_BASE_SEQ_SCAN";
+        return result;
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    if (!bind.table.ParentCatalog().GetAttached().IsReadOnly() ||
+        !bind.table.IsDuckTable() || bind.table.deleted ||
+        !bind.table.Cast<DuckTableEntry>().GetStorage().IsRoot() ||
+        !bind.table.ParentCatalog().GetCatalogVersion(context).IsValid()) {
+        result.reason = "SNAPSHOT_NOT_IMMUTABLE_ROOT";
+        return result;
+    }
+    const auto row_count = bind.table.GetStorage().GetTotalRows();
+    if (row_count <= 0 ||
+        row_count > TQEX_TEMPORAL_COUNT_ONCE_MAX_INPUT_ROWS) {
+        result.reason = "ROW_COUNT_OUT_OF_RANGE";
+        return result;
+    }
+    result.eligible = true;
+    result.reason = "ELIGIBLE";
+    return result;
+}
+
 string UngroupedResidentCacheKey(
     ClientContext &context, const NativePlan &plan,
     const vector<unique_ptr<NativeVarcharDictionaryExecutionRequest>>
@@ -1150,6 +1195,8 @@ public:
             QualifyGroupedTopNPipeline(context, plan);
         numeric_pair_count_window_qualification =
             QualifyNumericPairCountWindow(context, plan);
+        temporal_minute_count_qualification =
+            QualifyTemporalMinuteCount(context, plan);
         if (plan.cuda_graph_policy == TqexFusionPolicy::REQUIRED &&
             !grouped_topn_pipeline_qualification.eligible) {
             throw InvalidInputException(
@@ -1332,6 +1379,9 @@ public:
             grouped_numeric_pair_count_window_enabled =
                 resident_cache_hit &&
                 numeric_pair_count_window_qualification.eligible;
+            grouped_temporal_minute_count_enabled =
+                resident_cache_hit &&
+                temporal_minute_count_qualification.eligible;
             grouped_unique_count_enabled = CanUseGroupedUniqueCount(plan);
             grouped_distinct_once_enabled = CanUseGroupedDistinctOnce(plan);
             grouped_string_case_dictionary_enabled =
@@ -1341,6 +1391,7 @@ public:
             if (!grouped_dictionary_count_once_enabled &&
                 !grouped_dictionary_distinct_once_enabled &&
                 !grouped_numeric_pair_count_window_enabled &&
+                !grouped_temporal_minute_count_enabled &&
                 !grouped_unique_count_enabled &&
                 !grouped_distinct_once_enabled) {
             vector<tqex_grouped_aggregate_spec> specs;
@@ -2569,6 +2620,10 @@ public:
     bool grouped_numeric_pair_count_window_consumed = false;
     NativeNumericPairCountWindowView grouped_numeric_pair_count_window_rows;
     idx_t grouped_numeric_pair_count_window_output_end = 0;
+    bool grouped_temporal_minute_count_enabled = false;
+    bool grouped_temporal_minute_count_consumed = false;
+    NativeTemporalCountOnceView grouped_temporal_minute_count_rows;
+    idx_t grouped_temporal_minute_count_output_end = 0;
     bool grouped_dictionary_distinct_once_enabled = false;
     shared_ptr<NativeGroupedDictionaryDistinctOnceResult>
         grouped_dictionary_distinct_once_result;
@@ -2609,6 +2664,7 @@ public:
     GroupedTopNPipelineQualification grouped_topn_pipeline_qualification;
     NumericPairCountWindowQualification
         numeric_pair_count_window_qualification;
+    TemporalMinuteCountQualification temporal_minute_count_qualification;
     bool grouped_topn_pipeline_hit = false;
     vector<tqex_grouped_topn_pipeline_row> grouped_topn_pipeline_rows;
     vector<NativeHostColumnBuffer> grouped_order_candidate_columns;
@@ -3042,6 +3098,39 @@ void ApplyPreparedScalarPrograms(const NativePlan &plan,
     }
 }
 
+void ApplyPreparedFiltersOnly(const NativePlan &plan,
+                              TqexExecutionSourceState &state,
+                              tqex_batch_state *batch,
+                              vector<int32_t> &resident_slots) {
+    // A required fused program owns both the predicate and date_trunc output;
+    // execute it for the predicate side effect, then deliberately ignore its
+    // derived slot. AUTO/OFF keep the filter program independent and avoid
+    // materializing the minute column before the temporal one-shot.
+    if (plan.fused_expression_program) {
+        ApplyPreparedScalarPrograms(plan, state, batch, resident_slots);
+        return;
+    }
+    if (!plan.string_filters.empty() ||
+        !plan.string_filter_programs.empty()) {
+        throw InternalException(
+            "native temporal count-once predicate replay does not accept string filters");
+    }
+    vector<int32_t> filter_slots;
+    filter_slots.reserve(plan.filter_input_indices.size());
+    for (auto index : plan.filter_input_indices) {
+        if (index >= resident_slots.size() || resident_slots[index] < 0) {
+            throw InternalException(
+                "native temporal count-once is missing filter input %llu",
+                index);
+        }
+        filter_slots.push_back(resident_slots[index]);
+    }
+    if (plan.filter_program) {
+        plan.aggregate_backend->ApplyFilter(
+            *plan.filter_program, batch, filter_slots);
+    }
+}
+
 void ApplyPreparedStringTransforms(const NativePlan &plan,
                                    TqexExecutionSourceState &state,
                                    tqex_batch_state *batch,
@@ -3305,10 +3394,18 @@ bool HasLengthOnlyCategoryTransforms(const NativePlan &plan) {
 
 bool CanUseGroupedResidentCache(const NativePlan &plan) {
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
-        !plan.scan->bind_data || !plan.aggregate_backend ||
-        !plan.expression_instructions.empty() || plan.string_case ||
+        !plan.scan->bind_data || !plan.aggregate_backend || plan.string_case ||
         (!plan.string_transforms.empty() &&
          !HasLengthOnlyCategoryTransforms(plan))) {
+        return false;
+    }
+    NativeTemporalMinuteCountShape temporal_shape;
+    string temporal_reason;
+    const auto temporal_minute_cache =
+        plan.temporal_minute_count_capable &&
+        TryGetNativeTemporalMinuteCountShape(
+            plan, temporal_shape, temporal_reason);
+    if (!plan.expression_instructions.empty() && !temporal_minute_cache) {
         return false;
     }
     if (plan.grouped_dictionary_count_once_eligible ||
@@ -6392,6 +6489,28 @@ Value GroupedNumericPairCountWindowOutputValue(
     if (source != GroupedAggregateSourceOffset(plan)) {
         throw InternalException(
             "native numeric pair count window output mapping is invalid");
+    }
+    return Value::BIGINT(rows.counts[row_index]);
+}
+
+Value GroupedTemporalMinuteCountOutputValue(
+    const NativePlan &plan, idx_t source, idx_t row_index,
+    const NativeTemporalCountOnceView &rows) {
+    if (row_index >= rows.counts.size() ||
+        rows.minute_buckets.size() != rows.counts.size() ||
+        rows.key_validity.size() != rows.counts.size()) {
+        throw InternalException(
+            "native temporal minute count output row is invalid");
+    }
+    if (source == 0) {
+        return rows.key_validity[row_index]
+                   ? Value::TIMESTAMP(
+                         timestamp_t(rows.minute_buckets[row_index]))
+                   : Value(LogicalType::TIMESTAMP);
+    }
+    if (source != GroupedAggregateSourceOffset(plan)) {
+        throw InternalException(
+            "native temporal minute count output mapping is invalid");
     }
     return Value::BIGINT(rows.counts[row_index]);
 }
@@ -12555,6 +12674,48 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                                     cached.batch, spec);
                         state.grouped_numeric_pair_count_window_consumed =
                             true;
+                    } else if (
+                        state.grouped_temporal_minute_count_enabled) {
+                        if (state.resident_cache_entry->batches.size() != 1) {
+                            throw InternalException(
+                                "native temporal minute count requires one cached morsel");
+                        }
+                        auto &cached =
+                            state.resident_cache_entry->batches[0];
+                        if (cached.row_count <= 0 ||
+                            cached.row_count >
+                                TQEX_TEMPORAL_COUNT_ONCE_MAX_INPUT_ROWS) {
+                            throw InternalException(
+                                "native temporal minute count cached row count is invalid");
+                        }
+                        native_plan->aggregate_backend->TruncateBatchColumns(
+                            cached.batch, cached.raw_column_count);
+                        native_plan->aggregate_backend->ResetBatchSelection(
+                            cached.batch);
+                        ApplyPreparedFiltersOnly(
+                            *native_plan, state, cached.batch,
+                            cached.resident_slots);
+                        const auto timestamp_source =
+                            state.temporal_minute_count_qualification
+                                .shape.timestamp_source;
+                        if (timestamp_source >=
+                                cached.resident_slots.size() ||
+                            cached.resident_slots[timestamp_source] < 0) {
+                            throw InternalException(
+                                "native temporal minute count cached timestamp slot is unavailable");
+                        }
+                        state.grouped_temporal_minute_count_rows =
+                            native_plan->aggregate_backend
+                                ->ExportTemporalCountOnceMinuteOrderedWindow(
+                                    cached.batch,
+                                    cached.resident_slots[timestamp_source],
+                                    native_plan
+                                            ->grouped_order_descending[0] != 0,
+                                    native_plan
+                                            ->grouped_order_nulls_first[0] != 0,
+                                    native_plan->grouped_limit,
+                                    native_plan->grouped_offset);
+                        state.grouped_temporal_minute_count_consumed = true;
                     } else {
                     for (auto &cached : state.resident_cache_entry->batches) {
                         if (state.grouped_dictionary_count_once_consumed ||
@@ -12819,6 +12980,24 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     }
                     state.grouped_output_offset = 0;
                     state.grouped_numeric_pair_count_window_output_end =
+                        row_count;
+                } else if (state.grouped_temporal_minute_count_enabled) {
+                    if (!state.grouped_temporal_minute_count_consumed) {
+                        throw InternalException(
+                            "native temporal minute count result is unavailable");
+                    }
+                    const auto row_count =
+                        state.grouped_temporal_minute_count_rows
+                            .counts.size();
+                    if (state.grouped_temporal_minute_count_rows
+                                .minute_buckets.size() != row_count ||
+                        state.grouped_temporal_minute_count_rows
+                                .key_validity.size() != row_count) {
+                        throw InternalException(
+                            "native temporal minute count export arity differs");
+                    }
+                    state.grouped_output_offset = 0;
+                    state.grouped_temporal_minute_count_output_end =
                         row_count;
                 } else if (state.grouped_dictionary_count_once_enabled) {
                     if (!state.grouped_dictionary_count_once_consumed) {
@@ -13456,6 +13635,41 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 state.grouped_output_offset += output_count;
                 if (state.grouped_output_offset >=
                     state.grouped_numeric_pair_count_window_output_end) {
+                    state.grouped_finished = true;
+                    return SourceResultType::FINISHED;
+                }
+                return SourceResultType::HAVE_MORE_OUTPUT;
+            }
+            if (state.grouped_temporal_minute_count_enabled) {
+                if (state.grouped_output_offset >=
+                    state.grouped_temporal_minute_count_output_end) {
+                    state.grouped_finished = true;
+                    return SourceResultType::FINISHED;
+                }
+                const auto output_count = MinValue<idx_t>(
+                    STANDARD_VECTOR_SIZE,
+                    state.grouped_temporal_minute_count_output_end -
+                        state.grouped_output_offset);
+                chunk.SetCardinality(output_count);
+                for (idx_t row = 0; row < output_count; ++row) {
+                    const auto index = state.grouped_output_offset + row;
+                    for (idx_t output_index = 0;
+                         output_index <
+                             native_plan->grouped_output_sources.size();
+                         ++output_index) {
+                        chunk.SetValue(
+                            output_index, row,
+                            GroupedTemporalMinuteCountOutputValue(
+                                *native_plan,
+                                native_plan->grouped_output_sources
+                                    [output_index],
+                                index,
+                                state.grouped_temporal_minute_count_rows));
+                    }
+                }
+                state.grouped_output_offset += output_count;
+                if (state.grouped_output_offset >=
+                    state.grouped_temporal_minute_count_output_end) {
                     state.grouped_finished = true;
                     return SourceResultType::FINISHED;
                 }

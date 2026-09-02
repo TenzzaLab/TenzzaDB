@@ -2,6 +2,7 @@ from collections import Counter
 import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -736,6 +737,71 @@ class DuckdbNativeExpressionGroupedPlanTests(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_clickbench_q36_q43_are_exact_on_hybrid_cuda(self):
         self._assert_clickbench("tqex-hybrid", "cuda:0")
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and
+        os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "").startswith("cuda:"),
+        "set TQEX_TEST_DUCKDB_NATIVE_DEVICE=cuda:N for temporal replay coverage",
+    )
+    def test_temporal_minute_count_cuda_warm_replay_preserves_boundaries(self):
+        device = os.environ["TQEX_TEST_DUCKDB_NATIVE_DEVICE"]
+        query = (
+            "SELECT date_trunc('minute', ts) AS m, COUNT(*) AS c "
+            "FROM temporal_edges GROUP BY 1 "
+            "ORDER BY 1 ASC NULLS FIRST LIMIT 6 OFFSET 1"
+        )
+        with tempfile.TemporaryDirectory(prefix="tqex-temporal-count-") as root:
+            database = Path(root) / "temporal.duckdb"
+            writer = duckdb.connect(str(database))
+            try:
+                writer.execute("CREATE TABLE temporal_edges(ts TIMESTAMP)")
+                writer.execute(
+                    "INSERT INTO temporal_edges VALUES "
+                    "(TIMESTAMP '-infinity'), (TIMESTAMP 'infinity'), "
+                    "(TIMESTAMP '1969-12-31 23:59:59.999999'), "
+                    "(TIMESTAMP '1969-12-31 23:59:00'), "
+                    "(TIMESTAMP '1970-01-01 00:00:00'), "
+                    "(TIMESTAMP '1970-01-01 00:00:59.999999'), "
+                    "(TIMESTAMP '1970-01-01 00:01:00'), (NULL), (NULL)"
+                )
+            finally:
+                writer.close()
+            oracle = duckdb.connect(str(database), read_only=True)
+            try:
+                expected = oracle.execute(query).fetchall()
+            finally:
+                oracle.close()
+            for mode in ("tqex-gpu", "tqex-hybrid"):
+                with self.subTest(mode=mode):
+                    connection = self._open_connection(database, read_only=True)
+                    try:
+                        self._configure_native(connection, mode, device)
+                        results = []
+                        statuses = []
+                        for _ in range(3):
+                            results.append(connection.execute(query).fetchall())
+                            statuses.append(self._status(connection))
+                        self.assertEqual(results, [expected, expected, expected])
+                        self.assertGreater(
+                            statuses[0]["aggregate_batch_cache_bytes"], 0
+                        )
+                        self.assertFalse(
+                            statuses[0]["aggregate_batch_cache_hit"]
+                        )
+                        self.assertTrue(
+                            statuses[1]["aggregate_batch_cache_hit"]
+                        )
+                        self.assertTrue(
+                            statuses[2]["aggregate_batch_cache_hit"]
+                        )
+                        self.assertEqual(
+                            statuses[2]["native_physical_children"], 0
+                        )
+                        self.assertEqual(
+                            statuses[2]["cpu_fallback_executions"], 0
+                        )
+                    finally:
+                        connection.close()
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_clickbench_q19_q35_are_exact_on_hybrid_cuda(self):
