@@ -2219,6 +2219,82 @@ finally:
             self.library.tqex_batch_destroy(probe)
             self.library.tqex_hash_join_state_destroy(state)
 
+    def _run_build_output_existence_tile_case(
+        self, tile_rows, row_count=65_536, device_index=-1
+    ):
+        variable = "TQEX_TEST_HASH_JOIN_EXISTENCE_MAX_TILE_ROWS"
+        previous = os.environ.get(variable)
+        state = None
+        build = None
+        probe = None
+        try:
+            os.environ[variable] = str(tile_rows)
+            state, status, error = self.create_build_output_persistent_state(
+                [2],
+                max_resident_payload_bytes=1024 * 1024 * 1024,
+                max_build_rows=8,
+                device_index=device_index,
+            )
+            self.assertEqual(status, 0, error)
+            build = self.create_batch(1, device_index=device_index)
+            build_key = self.add_column(
+                build, (ctypes.c_int64 * 1)(7), 2
+            )
+            build_payload = self.add_string_column(build, [b"seven"])
+            status, error = self.persistent_build_update(
+                state, build, [build_key], [build_payload]
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(self.persistent_finalize_build(state)[0], 0)
+
+            probe = self.create_batch(row_count, device_index=device_index)
+            probe_values = (ctypes.c_int64 * row_count)(
+                *([7] * (row_count - 1) + [8])
+            )
+            probe_key = self.add_column(probe, probe_values, 2)
+            accumulated = self.persistent_accumulate_build_matches(
+                state,
+                probe,
+                [probe_key],
+                max_probe_rows=row_count,
+                max_live_payload_bytes=1024 * 1024 * 1024,
+            )
+            self.assertEqual(accumulated["status"], 0, accumulated["error"])
+            peak = self.library.tqex_hash_join_state_peak_payload_bytes(state)
+            frozen = self.persistent_finalize_build_matches(state)
+            self.assertEqual(frozen["status"], 0, frozen["error"])
+            self.assertEqual(frozen["result"].matched_build_count, 1)
+            return peak, frozen["result"].matched_build_count
+        finally:
+            if previous is None:
+                os.environ.pop(variable, None)
+            else:
+                os.environ[variable] = previous
+            if probe:
+                self.library.tqex_batch_destroy(probe)
+            if build:
+                self.library.tqex_batch_destroy(build)
+            if state:
+                self.library.tqex_hash_join_state_destroy(state)
+
+    def test_build_output_existence_tile_scales_bounded_preflight_cpu(self):
+        peak_4k, matched_4k = self._run_build_output_existence_tile_case(4096)
+        peak_16k, matched_16k = self._run_build_output_existence_tile_case(16384)
+        peak_64k, matched_64k = self._run_build_output_existence_tile_case(65536)
+        self.assertEqual((matched_4k, matched_16k, matched_64k), (1, 1, 1))
+        self.assertLess(peak_4k, peak_16k)
+        self.assertLess(peak_16k, peak_64k)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_build_output_existence_16k_tile_cuda_matches_cpu(self):
+        cuda = self._run_build_output_existence_tile_case(
+            16384, row_count=20_000, device_index=0
+        )
+        cpu = self._run_build_output_existence_tile_case(
+            16384, row_count=20_000, device_index=-1
+        )
+        self.assertEqual(cuda, cpu)
+
     def test_build_output_semi_fault_before_publish_is_unchanged_and_retriable(self):
         variable = "TQEX_TEST_HASH_JOIN_FAIL_BEFORE_BUILD_MATCH_PUBLISH"
         previous = os.environ.get(variable)
@@ -4623,9 +4699,13 @@ finally:
         self.assertIn("GeometricCapacity", persistent)
         self.assertIn("at::searchsorted", persistent)
         self.assertIn("index_levels", persistent)
-        self.assertIn("kProbeChunkRows = 4096", persistent)
-        self.assertIn("kSmallHashRange = 64", persistent)
-        self.assertIn("kCollisionBuildBlockRows = 256", persistent)
+        self.assertIn("kPersistentExistenceProbeTiles", persistent)
+        self.assertIn("SelectPersistentProbeExistenceTileRows", persistent)
+        self.assertNotIn("constexpr int64_t kProbeChunkRows = 4096", persistent)
+        self.assertIn("kPersistentExistenceSmallHashRange = 64", persistent)
+        self.assertIn(
+            "kPersistentExistenceCollisionBuildBlockRows = 256", persistent
+        )
         self.assertIn("PreflightPersistentBuildUpdate", persistent)
         self.assertIn("probe candidate expansion", persistent)
         self.assertIn("PersistentProbeOutputPayloadBytes", persistent)

@@ -549,6 +549,12 @@ public:
         int32_t component_index,
         const vector<int64_t> &selected_dense_ids,
         NativeSelectedVarcharByteBudget &varchar_budget) const;
+    vector<NativeDenseCompositeComponent>
+    ExportSelectedRepresentativePayloadComponents(
+        const NativeRepresentativePayloadProgram &program,
+        const vector<int64_t> &selected_dense_ids,
+        NativeSelectedVarcharByteBudget &varchar_budget,
+        int64_t max_call_live_payload_bytes) const;
     shared_ptr<NativeGroupedAggregateProgram> CreateGroupedAggregate(
         const vector<tqex_grouped_aggregate_spec> &specs, int64_t group_count,
         int32_t group_id_scalar_type) const;
@@ -894,6 +900,13 @@ private:
     using CompositeGroupKeyExportDenseStringComponentFunction = int32_t (*)(
         const tqex_composite_group_key_state *, int32_t, int64_t, int64_t *, int64_t,
         uint8_t *, int64_t, uint8_t *, int64_t, int64_t *, int64_t *, char *, size_t);
+    using CompositeGroupKeyExportSelectedDenseComponentFunction = int32_t (*)(
+        const tqex_composite_group_key_state *, int32_t, const int64_t *, int64_t,
+        int64_t *, uint8_t *, int64_t, int64_t *, char *, size_t);
+    using CompositeGroupKeyExportSelectedDenseStringComponentFunction = int32_t (*)(
+        const tqex_composite_group_key_state *, int32_t, const int64_t *, int64_t,
+        int64_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t,
+        int64_t *, int64_t *, char *, size_t);
     using CompositeGroupKeyDestroyFunction = void (*)(tqex_composite_group_key_state *);
     using RepresentativePayloadVersionFunction = uint32_t (*)(void);
     using RepresentativePayloadAvailableFunction = int32_t (*)(int32_t, char *, size_t);
@@ -915,6 +928,17 @@ private:
         const tqex_representative_payload_state *, int32_t, int64_t,
         int64_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t,
         int64_t *, int64_t *, char *, size_t);
+    using RepresentativePayloadExportSelectedFunction = int32_t (*)(
+        const tqex_representative_payload_state *, const int64_t *, int64_t,
+        int64_t, int64_t, tqex_representative_payload_selected_export **,
+        char *, size_t);
+    using RepresentativePayloadSelectedExportComponentViewFunction =
+        int32_t (*)(
+            const tqex_representative_payload_selected_export *, int32_t,
+            tqex_representative_payload_selected_component_view *, char *,
+            size_t);
+    using RepresentativePayloadSelectedExportDestroyFunction = void (*)(
+        tqex_representative_payload_selected_export *);
     using RepresentativePayloadDestroyFunction = void (*)(
         tqex_representative_payload_state *);
     using LinearVersionFunction = uint32_t (*)(void);
@@ -979,8 +1003,8 @@ private:
                                                   const tqex_expression_output_spec *, int64_t,
                                                   tqex_expression_program **, char *, size_t);
     using ExpressionEvaluateBatchFunction = int32_t (*)(const tqex_expression_program *,
-                                                         tqex_batch_state *, const int32_t *, int64_t,
-                                                         int32_t *, int64_t, char *, size_t);
+                                                        tqex_batch_state *, const int32_t *, int64_t,
+                                                        int32_t *, int64_t, char *, size_t);
     using ExpressionDestroyFunction = void (*)(tqex_expression_program *);
     using FusedExpressionVersionFunction = uint32_t (*)(void);
     using FusedExpressionCreateFunction = int32_t (*)(
@@ -1147,6 +1171,10 @@ private:
                                composite_group_key_export_dense_component_p,
                            CompositeGroupKeyExportDenseStringComponentFunction
                                composite_group_key_export_dense_string_component_p,
+                           CompositeGroupKeyExportSelectedDenseComponentFunction
+                               composite_group_key_export_selected_dense_component_p,
+                           CompositeGroupKeyExportSelectedDenseStringComponentFunction
+                               composite_group_key_export_selected_dense_string_component_p,
                            CompositeGroupKeyDestroyFunction composite_group_key_destroy_p,
                            RepresentativePayloadCreateFunction
                                representative_payload_create_p,
@@ -1166,6 +1194,12 @@ private:
                                representative_payload_export_dense_component_p,
                            RepresentativePayloadExportDenseStringComponentFunction
                                representative_payload_export_dense_string_component_p,
+                           RepresentativePayloadExportSelectedFunction
+                               representative_payload_export_selected_p,
+                           RepresentativePayloadSelectedExportComponentViewFunction
+                               representative_payload_selected_export_component_view_p,
+                           RepresentativePayloadSelectedExportDestroyFunction
+                               representative_payload_selected_export_destroy_p,
                            RepresentativePayloadDestroyFunction
                                representative_payload_destroy_p,
                            LinearCreateFunction linear_create_p,
@@ -1306,6 +1340,10 @@ private:
     CompositeGroupKeyExportDenseComponentFunction composite_group_key_export_dense_component;
     CompositeGroupKeyExportDenseStringComponentFunction
         composite_group_key_export_dense_string_component;
+    CompositeGroupKeyExportSelectedDenseComponentFunction
+        composite_group_key_export_selected_dense_component;
+    CompositeGroupKeyExportSelectedDenseStringComponentFunction
+        composite_group_key_export_selected_dense_string_component;
     CompositeGroupKeyDestroyFunction composite_group_key_destroy;
     RepresentativePayloadCreateFunction representative_payload_create;
     RepresentativePayloadCaptureFunction representative_payload_capture;
@@ -1323,6 +1361,12 @@ private:
         representative_payload_export_dense_component;
     RepresentativePayloadExportDenseStringComponentFunction
         representative_payload_export_dense_string_component;
+    RepresentativePayloadExportSelectedFunction
+        representative_payload_export_selected;
+    RepresentativePayloadSelectedExportComponentViewFunction
+        representative_payload_selected_export_component_view;
+    RepresentativePayloadSelectedExportDestroyFunction
+        representative_payload_selected_export_destroy;
     RepresentativePayloadDestroyFunction representative_payload_destroy;
     LinearCreateFunction linear_create;
     LinearCreateFilteredFunction linear_create_filtered;

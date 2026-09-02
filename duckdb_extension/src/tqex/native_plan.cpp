@@ -47,6 +47,8 @@
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 
+#include <cstdlib>
+
 namespace duckdb {
 namespace tqex {
 
@@ -6752,6 +6754,9 @@ enum StageSevenKeyRevenueSlot : NativeSlotId {
     SEVEN_PUBLIC_5 = 50,
     SEVEN_PUBLIC_6 = 51,
     SEVEN_PUBLIC_7 = 52,
+    SEVEN_DATED_JOIN_GROUP_ID = 53,
+    SEVEN_FINAL_GROUP_ID = 54,
+    SEVEN_MATCH_COUNT = 55,
 };
 
 enum StageSevenKeyRevenueStage : NativeStageId {
@@ -7649,6 +7654,14 @@ unique_ptr<NativePlan> BuildStageSevenKeyRevenuePlan(
         NativeStagePhysicalType::INT128_RESULT, true, 38, 4);
     add(SEVEN_SELECTED_GROUP_ID, NativeStageLogicalType::BIGINT,
         NativeStagePhysicalType::INT64, false);
+    if (roles.representative_grouping) {
+        add(SEVEN_DATED_JOIN_GROUP_ID, NativeStageLogicalType::BIGINT,
+            NativeStagePhysicalType::INT64, false);
+        add(SEVEN_FINAL_GROUP_ID, NativeStageLogicalType::BIGINT,
+            NativeStagePhysicalType::INT64, false);
+        add(SEVEN_MATCH_COUNT, NativeStageLogicalType::BIGINT,
+            NativeStagePhysicalType::INT64, false);
+    }
     const vector<NativeSlotId> public_slots {
         SEVEN_PUBLIC_0, SEVEN_PUBLIC_1, SEVEN_PUBLIC_2, SEVEN_PUBLIC_3,
         SEVEN_PUBLIC_4, SEVEN_PUBLIC_5, SEVEN_PUBLIC_6, SEVEN_PUBLIC_7};
@@ -7700,6 +7713,8 @@ unique_ptr<NativePlan> BuildStageSevenKeyRevenuePlan(
         dated_join_outputs.push_back(slot);
     }
     dated_join_outputs.push_back(SEVEN_DATED_JOIN_FACT_KEY);
+    const vector<NativeSlotId> proven_dated_join_outputs {
+        SEVEN_DATED_JOIN_GROUP_ID, SEVEN_DATED_JOIN_FACT_KEY};
     const vector<NativeSlotId> fact_scan_slots {
         SEVEN_FACT_KEY, SEVEN_FACT_PRICE, SEVEN_FACT_DISCOUNT,
         SEVEN_FACT_FLAG};
@@ -7711,16 +7726,24 @@ unique_ptr<NativePlan> BuildStageSevenKeyRevenuePlan(
         final_group_slots.push_back(slot);
         final_outputs.push_back(slot);
     }
+    const vector<NativeSlotId> proven_final_outputs {
+        SEVEN_FINAL_VALUE, SEVEN_FINAL_GROUP_ID};
 
+    const uint64_t build_morsel_rows =
+        roles.representative_grouping ? 2ULL * 1024ULL * 1024ULL
+                                      : 262144ULL;
+    const uint64_t fact_morsel_rows =
+        roles.representative_grouping ? 8ULL * 1024ULL * 1024ULL
+                                      : 262144ULL;
     vector<NativeScanStageSpec> scan_specs;
     scan_specs.emplace_back(0, dimension_scan_slots,
-                            262144ULL,
+                            build_morsel_rows,
                             64ULL * 1024ULL * 1024ULL);
-    scan_specs.emplace_back(1, dated_scan_slots, 262144ULL,
+    scan_specs.emplace_back(1, dated_scan_slots, build_morsel_rows,
                             64ULL * 1024ULL * 1024ULL);
-    scan_specs.emplace_back(2, entity_scan_slots, 262144ULL,
+    scan_specs.emplace_back(2, entity_scan_slots, build_morsel_rows,
                             64ULL * 1024ULL * 1024ULL);
-    scan_specs.emplace_back(3, fact_scan_slots, 262144ULL,
+    scan_specs.emplace_back(3, fact_scan_slots, fact_morsel_rows,
                             64ULL * 1024ULL * 1024ULL);
     vector<NativeEvaluateStageSpec> evaluate_specs;
     evaluate_specs.emplace_back(
@@ -7752,7 +7775,10 @@ unique_ptr<NativePlan> BuildStageSevenKeyRevenuePlan(
     build_specs.emplace_back(
         SEVEN_ENRICHED_JOIN_STATE, NativeStageJoinKind::INNER, true,
         vector<NativeSlotId> {SEVEN_DATED_JOIN_FACT_KEY},
-        dated_join_groups, 1048576, 10ULL * 1024ULL * 1024ULL);
+        roles.representative_grouping
+            ? vector<NativeSlotId> {SEVEN_DATED_JOIN_GROUP_ID}
+            : dated_join_groups,
+        1048576, 10ULL * 1024ULL * 1024ULL);
     vector<NativeHashProbeStageSpec> probe_specs;
     vector<NativeSlotId> entity_payload(entity_scan_slots.begin() + 1,
                                         entity_scan_slots.end());
@@ -7766,25 +7792,32 @@ unique_ptr<NativePlan> BuildStageSevenKeyRevenuePlan(
         SEVEN_DATED_JOIN_STATE,
         vector<NativeSlotId> {
             dimension_join_groups[roles.entity_key_group_position]},
-        dimension_join_groups,
+        roles.representative_grouping
+            ? vector<NativeSlotId> {SEVEN_GROUP_ID}
+            : dimension_join_groups,
         vector<NativeSlotId> {SEVEN_DATED_FACT_KEY},
-        dated_join_outputs);
+        roles.representative_grouping ? proven_dated_join_outputs
+                                      : dated_join_outputs);
     probe_specs.emplace_back(
         SEVEN_ENRICHED_JOIN_STATE,
         vector<NativeSlotId> {SEVEN_FACT_KEY},
-        vector<NativeSlotId> {SEVEN_FACT_VALUE}, dated_join_groups,
-        final_outputs);
+        vector<NativeSlotId> {SEVEN_FACT_VALUE},
+        roles.representative_grouping
+            ? vector<NativeSlotId> {SEVEN_DATED_JOIN_GROUP_ID}
+            : dated_join_groups,
+        roles.representative_grouping ? proven_final_outputs
+                                      : final_outputs);
     vector<NativeGroupEncodeStageSpec> group_specs;
     vector<NativeSlotId> group_encode_inputs = final_group_slots;
     if (roles.representative_grouping) {
         const vector<NativeSlotId> identity_slots {
-            final_group_slots[roles.entity_key_group_position]};
+            dimension_join_groups[roles.entity_key_group_position]};
         vector<NativeSlotId> payload_slots;
-        payload_slots.reserve(final_group_slots.size() - 1);
-        for (idx_t position = 0; position < final_group_slots.size();
+        payload_slots.reserve(dimension_join_groups.size() - 1);
+        for (idx_t position = 0; position < dimension_join_groups.size();
              ++position) {
             if (position != roles.entity_key_group_position) {
-                payload_slots.push_back(final_group_slots[position]);
+                payload_slots.push_back(dimension_join_groups[position]);
             }
         }
         group_encode_inputs.clear();
@@ -7800,12 +7833,21 @@ unique_ptr<NativePlan> BuildStageSevenKeyRevenuePlan(
         group_specs.emplace_back(SEVEN_GROUP_STATE, final_group_slots,
                                  SEVEN_GROUP_ID, 1024ULL * 1024ULL);
     }
+    vector<NativeStageAggregateSpec> group_aggregates;
+    group_aggregates.emplace_back(
+        NativeStageAggregateKind::SUM, SEVEN_FINAL_VALUE,
+        SEVEN_REVENUE_SUM);
+    if (roles.representative_grouping) {
+        group_aggregates.emplace_back(
+            NativeStageAggregateKind::COUNT_STAR,
+            NATIVE_STAGE_INVALID_ID, SEVEN_MATCH_COUNT);
+    }
     vector<NativeGroupUpdateStageSpec> update_specs;
     update_specs.emplace_back(
-        SEVEN_AGGREGATE_STATE, SEVEN_GROUP_STATE, SEVEN_GROUP_ID,
-        vector<NativeStageAggregateSpec> {NativeStageAggregateSpec(
-            NativeStageAggregateKind::SUM, SEVEN_FINAL_VALUE,
-            SEVEN_REVENUE_SUM)});
+        SEVEN_AGGREGATE_STATE, SEVEN_GROUP_STATE,
+        roles.representative_grouping ? SEVEN_FINAL_GROUP_ID
+                                      : SEVEN_GROUP_ID,
+        std::move(group_aggregates));
     vector<NativeFinalOrderStageSpec> order_specs;
     order_specs.emplace_back(
         vector<NativeStageOrderKeySpec> {NativeStageOrderKeySpec(
@@ -7813,9 +7855,12 @@ unique_ptr<NativePlan> BuildStageSevenKeyRevenuePlan(
         SEVEN_SELECTED_GROUP_ID, 20, 0, true);
     vector<NativeSlotId> final_inputs;
     for (auto source : roles.public_output_sources) {
-        final_inputs.push_back(source < 7
-                                   ? final_group_slots[source]
-                                   : SEVEN_REVENUE_SUM);
+        final_inputs.push_back(
+            source < 7
+                ? (roles.representative_grouping
+                       ? dimension_join_groups[source]
+                       : final_group_slots[source])
+                : SEVEN_REVENUE_SUM);
     }
     vector<NativeFinalProjectStageSpec> project_specs;
     project_specs.emplace_back(SEVEN_SELECTED_GROUP_ID, final_inputs,
@@ -7857,15 +7902,35 @@ unique_ptr<NativePlan> BuildStageSevenKeyRevenuePlan(
         vector<NativeStageId> {SEVEN_ENTITY_SCAN},
         vector<NativeStateId> {SEVEN_DIMENSION_JOIN_STATE},
         entity_scan_slots, dimension_join_outputs, 0);
+    if (roles.representative_grouping) {
+        nodes.emplace_back(
+            SEVEN_GROUP_ENCODE, NativeStageKind::GROUP_ENCODE,
+            vector<NativeStageId> {SEVEN_DIMENSION_HASH_PROBE},
+            vector<NativeStateId> {}, group_encode_inputs,
+            vector<NativeSlotId> {SEVEN_GROUP_ID}, 0);
+    }
     nodes.emplace_back(
         SEVEN_DATED_HASH_PROBE, NativeStageKind::HASH_PROBE,
-        vector<NativeStageId> {SEVEN_DIMENSION_HASH_PROBE},
+        vector<NativeStageId> {
+            roles.representative_grouping ? SEVEN_GROUP_ENCODE
+                                          : SEVEN_DIMENSION_HASH_PROBE},
         vector<NativeStateId> {SEVEN_DATED_JOIN_STATE},
-        dimension_join_outputs, dated_join_outputs, 1);
+        roles.representative_grouping
+            ? vector<NativeSlotId> {
+                  dimension_join_groups[roles.entity_key_group_position],
+                  SEVEN_GROUP_ID}
+            : dimension_join_outputs,
+        roles.representative_grouping ? proven_dated_join_outputs
+                                      : dated_join_outputs,
+        1);
     nodes.emplace_back(
         SEVEN_ENRICHED_HASH_BUILD, NativeStageKind::HASH_BUILD,
         vector<NativeStageId> {SEVEN_DATED_HASH_PROBE},
-        vector<NativeStateId> {}, dated_join_outputs,
+        vector<NativeStateId> {},
+        roles.representative_grouping
+            ? vector<NativeSlotId> {SEVEN_DATED_JOIN_FACT_KEY,
+                                    SEVEN_DATED_JOIN_GROUP_ID}
+            : dated_join_outputs,
         vector<NativeSlotId> {}, 2);
     nodes.emplace_back(SEVEN_FACT_SCAN, NativeStageKind::SCAN,
                        vector<NativeStageId> {},
@@ -7882,18 +7947,30 @@ unique_ptr<NativePlan> BuildStageSevenKeyRevenuePlan(
         vector<NativeStageId> {SEVEN_FACT_EVALUATE},
         vector<NativeStateId> {SEVEN_ENRICHED_JOIN_STATE},
         vector<NativeSlotId> {SEVEN_FACT_KEY, SEVEN_FACT_VALUE},
-        final_outputs, 2);
-    nodes.emplace_back(
-        SEVEN_GROUP_ENCODE, NativeStageKind::GROUP_ENCODE,
-        vector<NativeStageId> {SEVEN_FACT_HASH_PROBE},
-        vector<NativeStateId> {}, group_encode_inputs,
-        vector<NativeSlotId> {SEVEN_GROUP_ID}, 0);
+        roles.representative_grouping ? proven_final_outputs
+                                      : final_outputs,
+        2);
+    if (!roles.representative_grouping) {
+        nodes.emplace_back(
+            SEVEN_GROUP_ENCODE, NativeStageKind::GROUP_ENCODE,
+            vector<NativeStageId> {SEVEN_FACT_HASH_PROBE},
+            vector<NativeStateId> {}, group_encode_inputs,
+            vector<NativeSlotId> {SEVEN_GROUP_ID}, 0);
+    }
     nodes.emplace_back(
         SEVEN_GROUP_UPDATE, NativeStageKind::GROUP_UPDATE,
-        vector<NativeStageId> {SEVEN_GROUP_ENCODE},
+        vector<NativeStageId> {
+            roles.representative_grouping ? SEVEN_FACT_HASH_PROBE
+                                          : SEVEN_GROUP_ENCODE},
         vector<NativeStateId> {SEVEN_GROUP_STATE},
-        vector<NativeSlotId> {SEVEN_GROUP_ID, SEVEN_FINAL_VALUE},
-        vector<NativeSlotId> {SEVEN_REVENUE_SUM}, 0);
+        vector<NativeSlotId> {
+            roles.representative_grouping ? SEVEN_FINAL_GROUP_ID
+                                          : SEVEN_GROUP_ID,
+            SEVEN_FINAL_VALUE},
+        roles.representative_grouping
+            ? vector<NativeSlotId> {SEVEN_REVENUE_SUM, SEVEN_MATCH_COUNT}
+            : vector<NativeSlotId> {SEVEN_REVENUE_SUM},
+        0);
     nodes.emplace_back(
         SEVEN_FINAL_ORDER, NativeStageKind::FINAL_ORDER,
         vector<NativeStageId> {SEVEN_GROUP_UPDATE},
@@ -7910,7 +7987,8 @@ unique_ptr<NativePlan> BuildStageSevenKeyRevenuePlan(
         vector<NativeStateId> {}, project_inputs, public_slots, 0);
 
     NativeStageGraphBudget budget(
-        16, 53, 5, 262144ULL,
+        16, roles.representative_grouping ? 56 : 53, 5,
+        fact_morsel_rows,
         64ULL * 1024ULL * 1024ULL,
         10ULL * 1024ULL * 1024ULL, 1024ULL * 1024ULL, 20,
         6ULL * 1024ULL * 1024ULL * 1024ULL);

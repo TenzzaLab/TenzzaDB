@@ -626,30 +626,23 @@ std::pair<at::Tensor, at::Tensor> LookupNumericResident(
         {row_count}, at::TensorOptions().dtype(at::kLong).device(state->device));
     auto output_validity = at::zeros(
         {row_count}, at::TensorOptions().dtype(at::kBool).device(state->device));
-    auto eligible_rows = SelectRows(selection.logical_and(input_validity));
-    if (eligible_rows.numel() == 0 ||
-        state->numeric_sorted_values.numel() == 0) {
+    if (state->numeric_sorted_values.numel() == 0) {
         return {std::move(output), std::move(output_validity)};
     }
 
-    auto queries = values.index_select(0, eligible_rows);
-    auto positions = at::searchsorted(state->numeric_sorted_values, queries);
+    auto eligible = selection.logical_and(input_validity);
+    auto safe_queries = at::where(eligible, values, at::zeros_like(values));
+    auto positions = at::searchsorted(state->numeric_sorted_values, safe_queries);
     auto bounded = positions.clamp_max(state->numeric_sorted_values.numel() - 1);
-    auto found = positions.lt(state->numeric_sorted_values.numel())
+    auto found = eligible.logical_and(
+        positions.lt(state->numeric_sorted_values.numel()))
                      .logical_and(state->numeric_sorted_values
                                       .index_select(0, bounded)
-                                      .eq(queries));
-    auto found_positions = SelectRows(found);
-    if (found_positions.numel() == 0) {
-        return {std::move(output), std::move(output_validity)};
-    }
-    auto found_rows = eligible_rows.index_select(0, found_positions);
-    auto found_sorted_positions = bounded.index_select(0, found_positions);
-    output.index_copy_(
-        0, found_rows,
-        state->numeric_sorted_dense_ids.index_select(0,
-                                                     found_sorted_positions));
-    output_validity.index_fill_(0, found_rows, true);
+                                      .eq(safe_queries));
+    auto matched_dense_ids =
+        state->numeric_sorted_dense_ids.index_select(0, bounded);
+    output = at::where(found, matched_dense_ids, output);
+    output_validity = std::move(found);
     return {std::move(output), std::move(output_validity)};
 }
 

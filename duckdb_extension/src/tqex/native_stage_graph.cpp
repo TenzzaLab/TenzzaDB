@@ -327,7 +327,7 @@ namespace {
 constexpr uint32_t ABSOLUTE_MAX_STAGES = 64;
 constexpr uint32_t ABSOLUTE_MAX_SLOTS = 256;
 constexpr uint32_t ABSOLUTE_MAX_STATES = 32;
-constexpr uint64_t ABSOLUTE_MAX_MORSEL_ROWS = 2ULL * 1024ULL * 1024ULL;
+constexpr uint64_t ABSOLUTE_MAX_MORSEL_ROWS = 8ULL * 1024ULL * 1024ULL;
 constexpr uint64_t ABSOLUTE_MAX_STRING_BYTES = 64ULL * 1024ULL * 1024ULL;
 constexpr uint64_t ABSOLUTE_MAX_BUILD_ROWS = 10ULL * 1024ULL * 1024ULL;
 constexpr uint64_t ABSOLUTE_MAX_GROUPS = 10ULL * 1024ULL * 1024ULL;
@@ -736,6 +736,14 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
         }
         return false;
     };
+    std::function<bool(size_t, size_t)> is_ancestor =
+        [&](size_t ancestor, size_t child) {
+            if (ancestor == child) return true;
+            for (auto parent : parents[child]) {
+                if (is_ancestor(ancestor, parent)) return true;
+            }
+            return false;
+        };
     for (size_t index = 0; index < graph.Nodes().size(); ++index) {
         const auto &node = graph.Nodes()[index];
         for (auto input : node.inputs) {
@@ -745,7 +753,20 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
                 return Invalid("stage graph input has no declared typed producer", node.id);
             }
             const auto producer_index = stage_indices.at(producer->second);
-            if (producer_index == index || !is_data_ancestor(producer_index, index)) {
+            const bool grouped_final_input =
+                node.kind == NativeStageKind::FINAL_PROJECT &&
+                std::find_if(
+                    graph.GroupEncodes().begin(),
+                    graph.GroupEncodes().end(),
+                    [&](const NativeGroupEncodeStageSpec &group) {
+                        return Contains(group.identity_key_slots, input) ||
+                               Contains(group.representative_payload_slots,
+                                        input);
+                    }) != graph.GroupEncodes().end() &&
+                is_ancestor(producer_index, index);
+            if (producer_index == index ||
+                (!is_data_ancestor(producer_index, index) &&
+                 !grouped_final_input)) {
                 return Invalid("stage graph slot producer does not dominate its consumer", node.id);
             }
             if (slot->second->type.physical_type ==
@@ -783,6 +804,7 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
         }
         if (kind != NativeStageKind::EVALUATE &&
             kind != NativeStageKind::HASH_PROBE &&
+            kind != NativeStageKind::GROUP_ENCODE &&
             kind != NativeStageKind::GROUP_LOOKUP &&
             kind != NativeStageKind::SCALAR_BROADCAST) {
             streamable[index] = 0;
@@ -1058,9 +1080,17 @@ NativeStageGraphValidationResult ValidateNativeStageGraph(
             if (node.data_dependencies.size() != 1 || node.state_dependencies.size() != 1 ||
                 node.state_dependencies[0] != spec.group_state_id ||
                 group_states.find(spec.group_state_id) == group_states.end() ||
-                spec.aggregates.empty() || spec.group_id_slot != group_states.at(spec.group_state_id)->group_id_slot ||
+                spec.aggregates.empty() ||
                 !Contains(node.inputs, spec.group_id_slot) || node.outputs.size() != spec.aggregates.size()) {
                 return Invalid("GROUP_UPDATE stage violates its state or aggregate contract", node.id);
+            }
+            const auto &group_id_type = slots.at(spec.group_id_slot)->type;
+            if (group_id_type.logical_type != NativeStageLogicalType::BIGINT ||
+                group_id_type.physical_type != NativeStagePhysicalType::INT64 ||
+                group_id_type.nullable) {
+                return Invalid(
+                    "GROUP_UPDATE dense-id carrier must be non-null BIGINT",
+                    node.id);
             }
             const auto group_node_index =
                 stage_indices.at(state_producers.at(spec.group_state_id));

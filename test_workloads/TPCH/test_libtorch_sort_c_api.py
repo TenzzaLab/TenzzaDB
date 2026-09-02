@@ -550,6 +550,91 @@ class SortCApiTests(unittest.TestCase):
         finally:
             self.library.tqex_row_topn_state_destroy(state)
 
+    def exercise_persistent_string_topn_two_morsels(self, device_index):
+        batches = [
+            [b"z", b"shared-prefix-b", b"alpha", b"\xff", None],
+            [b"beta", b"shared-prefix-a", b"a\x00b", b"a\x00a", b"alpha"],
+        ]
+        key = ResidentSortKeySpec(0, 5, 0, 0)
+        payload = RowTopNColumnSpec(0, 5)
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_row_topn_state_create(
+            ctypes.byref(key),
+            1,
+            ctypes.byref(payload),
+            1,
+            4,
+            1,
+            5,
+            1 << 20,
+            device_index,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, error.value.decode())
+        try:
+            for values in batches:
+                batch = self.create_batch(len(values), device_index)
+                try:
+                    self.assertEqual(self.add_string_column(batch, values), 0)
+                    status = self.library.tqex_row_topn_state_update(
+                        state, batch, error, len(error)
+                    )
+                    self.assertEqual(status, 0, error.value.decode())
+                finally:
+                    self.library.tqex_batch_destroy(batch)
+
+            sizing = RowTopNOutputColumn(
+                5, None, 0, None, 0, None, 0, None, 0, 0
+            )
+            row_count = ctypes.c_int64(-1)
+            status = self.library.tqex_row_topn_state_finalize(
+                state,
+                ctypes.byref(sizing),
+                1,
+                ctypes.byref(row_count),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            self.assertEqual(row_count.value, 4)
+            offsets = (ctypes.c_int64 * 5)()
+            packed = (ctypes.c_uint8 * sizing.required_string_bytes)()
+            validity = (ctypes.c_uint8 * 4)()
+            output = RowTopNOutputColumn(
+                5,
+                None,
+                0,
+                offsets,
+                5,
+                packed,
+                len(packed),
+                validity,
+                4,
+                0,
+            )
+            status = self.library.tqex_row_topn_state_finalize(
+                state,
+                ctypes.byref(output),
+                1,
+                ctypes.byref(row_count),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            data = bytes(packed)
+            values = [
+                data[offsets[index] : offsets[index + 1]]
+                for index in range(row_count.value)
+            ]
+            self.assertEqual(list(validity), [1, 1, 1, 1])
+            self.assertEqual(values, [b"a\x00b", b"alpha", b"alpha", b"beta"])
+            return values
+        finally:
+            self.library.tqex_row_topn_state_destroy(state)
+
     def test_version_and_cpu_backend(self):
         self.assertEqual(self.library.tqex_sort_c_api_version(), 5)
         available, error = self.backend_available(-1)
@@ -560,6 +645,9 @@ class SortCApiTests(unittest.TestCase):
 
     def test_cpu_persistent_row_topn_retains_full_186_row_window_in_order(self):
         self.exercise_persistent_row_topn_full_window(-1)
+
+    def test_cpu_persistent_string_topn_two_morsels_keeps_candidates_resident(self):
+        self.exercise_persistent_string_topn_two_morsels(-1)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
     def test_cuda_persistent_row_topn_matches_cpu(self):
@@ -574,6 +662,15 @@ class SortCApiTests(unittest.TestCase):
         self.assertEqual(
             self.exercise_persistent_row_topn_full_window(0),
             self.exercise_persistent_row_topn_full_window(-1),
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_cuda_persistent_string_topn_two_morsels_matches_cpu(self):
+        available, error = self.backend_available(0)
+        self.assertTrue(available, error)
+        self.assertEqual(
+            self.exercise_persistent_string_topn_two_morsels(0),
+            self.exercise_persistent_string_topn_two_morsels(-1),
         )
 
     def test_persistent_row_topn_rejects_malformed_and_budget_without_publish(self):
@@ -867,6 +964,94 @@ class SortCApiTests(unittest.TestCase):
         finally:
             self.library.tqex_batch_destroy(batch)
 
+    def exercise_prefix_pruned_string_window(self, device_index):
+        prefix = b"shared-prefix-" * 3
+        values = [
+            None,
+            b"",
+            b"a\x00b",
+            b"a\x00a",
+            prefix + b"z",
+            prefix + b"a",
+            b"\xff",
+            "é",
+            "中",
+            prefix + b"a",
+            None,
+            b"alpha",
+            b"alphabet",
+            b"alpha",
+        ]
+
+        def raw(value):
+            if isinstance(value, str):
+                return value.encode("utf-8")
+            return value
+
+        def expected(descending, nulls_first, limit, offset):
+            valid = [index for index, value in enumerate(values) if value is not None]
+            nulls = [index for index, value in enumerate(values) if value is None]
+            valid.sort(key=lambda index: raw(values[index]), reverse=descending)
+            ordered = (nulls + valid) if nulls_first else (valid + nulls)
+            return ordered[offset : offset + limit]
+
+        batch = self.create_batch(len(values), device_index=device_index)
+        try:
+            slot = self.add_string_column(batch, values)
+            cases = [
+                (False, False, 7, 2),
+                (True, True, 6, 1),
+                (False, True, 10, 0),
+            ]
+            results = []
+            for descending, nulls_first, limit, offset in cases:
+                status, rows, count, error = self.sort_batch_rows(
+                    batch,
+                    [
+                        self.make_resident_key(
+                            slot,
+                            5,
+                            descending=descending,
+                            nulls_first=nulls_first,
+                        )
+                    ],
+                    limit=limit,
+                    offset=offset,
+                    capacity=limit,
+                )
+                self.assertEqual(status, 0, error)
+                self.assertEqual(count, limit)
+                self.assertEqual(
+                    rows,
+                    expected(descending, nulls_first, limit, offset),
+                )
+                results.append(rows)
+            return results
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    def test_prefix_pruned_string_window_is_exact_for_raw_bytes_cpu(self):
+        self.exercise_prefix_pruned_string_window(-1)
+
+    def test_prefix_pruned_string_window_tie_heavy_fallback_is_stable(self):
+        row_count = 5000
+        values = [b"same-long-prefix-and-value"] * row_count
+        batch = self.create_batch(row_count)
+        try:
+            slot = self.add_string_column(batch, values)
+            status, rows, count, error = self.sort_batch_rows(
+                batch,
+                [self.make_resident_key(slot, 5)],
+                limit=10,
+                offset=3,
+                capacity=10,
+            )
+            self.assertEqual(status, 0, error)
+            self.assertEqual(count, 10)
+            self.assertEqual(rows, list(range(3, 13)))
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_cuda_resident_sort_matches_cpu_parity(self):
         batch = self.create_batch(6, device_index=0)
@@ -940,6 +1125,15 @@ class SortCApiTests(unittest.TestCase):
             self.assertEqual(rows, [1, 6, 2, 4, 3, 5, 7, 0])
         finally:
             self.library.tqex_batch_destroy(batch)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_prefix_pruned_string_window_matches_cpu(self):
+        available, error = self.backend_available(0)
+        self.assertTrue(available, error)
+        self.assertEqual(
+            self.exercise_prefix_pruned_string_window(0),
+            self.exercise_prefix_pruned_string_window(-1),
+        )
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_cuda_smoke(self):

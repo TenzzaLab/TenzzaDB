@@ -77,6 +77,49 @@ def test_q10_schema_proven_representative_grouping_matches_duckdb():
     assert actual == expected
 
 
+def test_q10_early_grouping_does_not_emit_entities_without_matching_facts():
+    connection = _connect()
+    try:
+        _create_synthetic_tables(connection, primary_keys=True)
+        connection.execute(
+            "INSERT INTO accounts VALUES "
+            "(99, 1, 'unmatched', 0.00, 'x', 'x', 'x')"
+        )
+        result = _execute_with_oracle(
+            connection, _synthetic_query(), "q10_unmatched_entity"
+        )
+    finally:
+        connection.close()
+    assert len(result) == 2
+    assert all(row[0] != 99 for row in result)
+
+
+def test_q10_early_grouping_nulls_first_keeps_seen_null_group_only():
+    connection = _connect()
+    try:
+        _create_synthetic_tables(connection, primary_keys=True)
+        connection.execute(
+            """
+            INSERT INTO accounts VALUES
+                (13, 1, 'seen-null', 1.00, 'n', 'n', 'n'),
+                (99, 1, 'unmatched', 0.00, 'x', 'x', 'x');
+            INSERT INTO purchases VALUES
+                (105, 13, DATE '2021-04-01');
+            INSERT INTO adjustments VALUES
+                (105, 10.00, NULL, 'RETURNED');
+            """
+        )
+        result = _execute_with_oracle(
+            connection,
+            _synthetic_query(nulls_order="NULLS FIRST"),
+            "q10_seen_nulls_first",
+        )
+    finally:
+        connection.close()
+    assert result[0][0] == 13
+    assert all(row[0] != 99 for row in result)
+
+
 def test_q10_representative_identity_can_follow_payload_in_group_order():
     connection = _connect()
     try:

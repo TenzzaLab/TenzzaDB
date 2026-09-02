@@ -1296,40 +1296,55 @@ void ExactLookupRunFallback(
     }
 }
 
-bool RequiresExactRunFallback(const at::Tensor &counts,
-                              int64_t query_count) {
+struct CandidatePairStats {
+    int64_t total = 0;
+    bool requires_exact_fallback = false;
+};
+
+CandidatePairStats AnalyzeCandidatePairs(const at::Tensor &counts,
+                                         int64_t query_count) {
     if (query_count == 0) {
-        return false;
+        return {};
     }
-    const auto maximum = counts.max().item<int64_t>();
-    const auto total = counts.sum().item<int64_t>();
+    // One two-scalar transfer replaces separate max, total, and normal-path
+    // chunk-sum synchronizations. These are bounded shape counters, never key
+    // payload; all candidate construction and exact comparison stay resident.
+    auto host_stats = at::stack({counts.max(), counts.sum()})
+                          .to(at::kCPU)
+                          .contiguous();
+    const auto maximum = host_stats.select(0, 0).item<int64_t>();
+    const auto total = host_stats.select(0, 1).item<int64_t>();
     if (maximum > kMaxCandidatePairs) {
-        return true;
+        return {total, true};
     }
     if (total <= kMaxCandidatePairs) {
-        return false;
+        return {total, false};
     }
     if (query_count >
         std::numeric_limits<int64_t>::max() /
             kMaxAverageCandidatePairs) {
-        return true;
+        return {total, true};
     }
-    return total > query_count * kMaxAverageCandidatePairs;
+    return {total, total > query_count * kMaxAverageCandidatePairs};
 }
 
 void ResolveBoundedCandidatePairs(
     const tqex_composite_group_key_state *state,
     const ResidentMixedTuple &queries, const CompositeLookupRun &run,
     const at::Tensor &unresolved, const at::Tensor &pair_lower,
-    const at::Tensor &counts, at::Tensor *matched_dense_ids) {
+    const at::Tensor &counts, int64_t total_candidate_count,
+    at::Tensor *matched_dense_ids) {
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(state->device);
     for (int64_t query_start = 0; query_start < unresolved.numel();) {
         auto query_chunk = std::min<int64_t>(
             kCandidateQueryChunk, unresolved.numel() - query_start);
-        auto candidate_count = counts.narrow(0, query_start, query_chunk)
-                                   .sum()
-                                   .item<int64_t>();
+        auto candidate_count =
+            query_start == 0 && query_chunk == unresolved.numel()
+                ? total_candidate_count
+                : counts.narrow(0, query_start, query_chunk)
+                      .sum()
+                      .item<int64_t>();
         while (candidate_count > kMaxCandidatePairs && query_chunk > 1) {
             query_chunk = (query_chunk + 1) / 2;
             candidate_count = counts.narrow(0, query_start, query_chunk)
@@ -1379,35 +1394,35 @@ at::Tensor LookupExistingDenseIds(
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(state->device);
     auto matched_dense_ids = at::full({query_count}, -1, long_options);
+    auto query_ids = at::arange(query_count, long_options);
     for (const auto &run : state->lookup_levels) {
         if (run.row_count == 0) {
             continue;
         }
-        auto unresolved = SelectRows(matched_dense_ids.lt(0));
-        if (unresolved.numel() == 0) {
-            break;
-        }
-        auto query_primary =
-            fingerprints.primary.index_select(0, unresolved);
+        auto active = matched_dense_ids.lt(0);
+        auto query_primary = fingerprints.primary;
         auto primary_lower = at::searchsorted(run.primary, query_primary);
         auto primary_upper =
             at::searchsorted(run.primary, query_primary, false, true);
-        auto query_secondary =
-            fingerprints.secondary.index_select(0, unresolved);
+        auto query_secondary = fingerprints.secondary;
         auto pair_lower = SecondaryBoundWithinPrimaryRange(
             run, query_secondary, primary_lower, primary_upper, false);
         auto pair_upper = SecondaryBoundWithinPrimaryRange(
             run, query_secondary, primary_lower, primary_upper, true);
-        auto counts = pair_upper - pair_lower;
-        if (RequiresExactRunFallback(counts, unresolved.numel())) {
+        auto counts = at::where(
+            active, pair_upper - pair_lower,
+            at::zeros_like(pair_lower));
+        auto stats = AnalyzeCandidatePairs(counts, query_count);
+        if (stats.requires_exact_fallback) {
+            auto unresolved = SelectRows(active);
             ExactLookupRunFallback(
                 state, queries, run, unresolved, &matched_dense_ids,
                 call_owned_payload_bytes, peak_live_payload_bytes);
             continue;
         }
         ResolveBoundedCandidatePairs(
-            state, queries, run, unresolved, pair_lower, counts,
-            &matched_dense_ids);
+            state, queries, run, query_ids, pair_lower, counts,
+            stats.total, &matched_dense_ids);
     }
     return matched_dense_ids;
 }
@@ -2107,6 +2122,86 @@ void CreateCompositeState(
     *state = created.release();
 }
 
+size_t ValidateSelectedExportComponent(
+    const tqex_composite_group_key_state *state, int32_t component_index,
+    bool require_string) {
+    EnsureStateUsable(state);
+    if (component_index < 0 ||
+        static_cast<size_t>(component_index) >= state->scalar_types.size()) {
+        throw std::out_of_range(
+            "composite selected export component is out of range");
+    }
+    const auto component = static_cast<size_t>(component_index);
+    const auto is_string = IsStringScalarType(state->scalar_types[component]);
+    if (require_string != is_string) {
+        throw std::invalid_argument(
+            require_string
+                ? "selected string composite export requires a VARCHAR component"
+                : "selected numeric composite export does not accept VARCHAR components");
+    }
+    return component;
+}
+
+at::Tensor LoadSelectedDenseIds(
+    const tqex_composite_group_key_state *state, const int64_t *dense_ids,
+    int64_t dense_id_count) {
+    if (dense_id_count < 0) {
+        throw std::invalid_argument(
+            "composite selected export dense-id count must be non-negative");
+    }
+    const auto cpu_options =
+        at::TensorOptions().dtype(at::kLong).device(at::kCPU);
+    if (dense_id_count == 0) {
+        return at::empty({0}, cpu_options).to(state->device);
+    }
+    if (!dense_ids) {
+        throw std::invalid_argument(
+            "composite selected export dense ids must not be null");
+    }
+    auto host_ids = at::from_blob(
+        const_cast<int64_t *>(dense_ids), {dense_id_count}, cpu_options);
+    const auto minimum = host_ids.min().item<int64_t>();
+    const auto maximum = host_ids.max().item<int64_t>();
+    if (minimum < 0 || maximum >= ActiveGroupCount(state)) {
+        throw std::out_of_range(
+            "composite selected export dense id is out of range");
+    }
+    // Exactly one host-to-device transfer for the whole selected page.
+    return host_ids.to(state->device);
+}
+
+void EnforceSelectedExportRowBudget(
+    const tqex_composite_group_key_state *state, int64_t row_count,
+    bool string_component) {
+    const auto bytes_per_row = string_component ? 96 : 32;
+    const auto projected = CheckedAdd(
+        state->current_live_payload_bytes,
+        CheckedMultiply(
+            row_count, bytes_per_row,
+            "composite selected export row workspace exceeds signed 64-bit range"),
+        "composite selected export live payload exceeds signed 64-bit range");
+    EnforceLivePayloadBudget(state, projected);
+}
+
+void EnforceSelectedStringByteBudget(
+    const tqex_composite_group_key_state *state, int64_t row_count,
+    int64_t byte_count) {
+    auto workspace = CheckedMultiply(
+        row_count, 96,
+        "composite selected VARCHAR row workspace exceeds signed 64-bit range");
+    workspace = CheckedAdd(
+        workspace,
+        CheckedMultiply(
+            byte_count, 32,
+            "composite selected VARCHAR byte workspace exceeds signed 64-bit range"),
+        "composite selected VARCHAR workspace exceeds signed 64-bit range");
+    EnforceLivePayloadBudget(
+        state,
+        CheckedAdd(
+            state->current_live_payload_bytes, workspace,
+            "composite selected VARCHAR live payload exceeds signed 64-bit range"));
+}
+
 } // namespace
 
 extern "C" uint32_t tqex_composite_group_key_c_api_version(void) {
@@ -2540,6 +2635,172 @@ tqex_composite_group_key_state_export_dense_string_component(
     } catch (...) {
         CopyError(error, error_capacity,
                   "unknown native composite string export error");
+        return 1;
+    }
+}
+
+extern "C" int32_t
+tqex_composite_group_key_state_export_selected_dense_component(
+    const tqex_composite_group_key_state *state, int32_t component_index,
+    const int64_t *dense_ids, int64_t dense_id_count, int64_t *values_out,
+    uint8_t *validity_out, int64_t output_capacity, int64_t *written,
+    char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (written) {
+        *written = 0;
+    }
+    try {
+        if (!state || !written) {
+            throw std::invalid_argument(
+                "composite selected numeric state and written output must not be null");
+        }
+        const auto component =
+            ValidateSelectedExportComponent(state, component_index, false);
+        if (output_capacity < 0 || dense_id_count < 0) {
+            throw std::invalid_argument(
+                "composite selected numeric capacities must be non-negative");
+        }
+        if (output_capacity < dense_id_count) {
+            throw std::invalid_argument(
+                "composite selected numeric output capacity is too small");
+        }
+        if (dense_id_count == 0) {
+            return 0;
+        }
+        if (!values_out || !validity_out) {
+            throw std::invalid_argument(
+                "composite selected numeric output buffers must not be null");
+        }
+        EnforceSelectedExportRowBudget(state, dense_id_count, false);
+        auto selected_ids =
+            LoadSelectedDenseIds(state, dense_ids, dense_id_count);
+        auto selected_values = state->dense_values[component]
+                                   .index_select(0, selected_ids)
+                                   .to(at::kCPU)
+                                   .contiguous();
+        auto selected_validity = state->dense_validity[component]
+                                     .index_select(0, selected_ids)
+                                     .to(at::kByte)
+                                     .to(at::kCPU)
+                                     .contiguous();
+        std::memcpy(values_out, selected_values.data_ptr<int64_t>(),
+                    static_cast<size_t>(dense_id_count) * sizeof(int64_t));
+        std::memcpy(validity_out, selected_validity.data_ptr<uint8_t>(),
+                    static_cast<size_t>(dense_id_count));
+        *written = dense_id_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native selected composite numeric export error");
+        return 1;
+    }
+}
+
+extern "C" int32_t
+tqex_composite_group_key_state_export_selected_dense_string_component(
+    const tqex_composite_group_key_state *state, int32_t component_index,
+    const int64_t *dense_ids, int64_t dense_id_count, int64_t *offsets_out,
+    int64_t offsets_out_capacity, uint8_t *bytes_out,
+    int64_t bytes_out_capacity, uint8_t *validity_out,
+    int64_t validity_out_capacity, int64_t *offsets_written,
+    int64_t *bytes_written, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (offsets_written) {
+        *offsets_written = 0;
+    }
+    if (bytes_written) {
+        *bytes_written = 0;
+    }
+    try {
+        if (!state || !offsets_written || !bytes_written) {
+            throw std::invalid_argument(
+                "composite selected string state and output counters must not be null");
+        }
+        const auto component =
+            ValidateSelectedExportComponent(state, component_index, true);
+        if (dense_id_count < 0 || offsets_out_capacity < 0 ||
+            bytes_out_capacity < 0 || validity_out_capacity < 0) {
+            throw std::invalid_argument(
+                "composite selected string capacities must be non-negative");
+        }
+        if (dense_id_count == std::numeric_limits<int64_t>::max() ||
+            offsets_out_capacity < dense_id_count + 1 ||
+            validity_out_capacity < dense_id_count) {
+            throw std::invalid_argument(
+                "composite selected string offset or validity capacity is too small");
+        }
+        if (!offsets_out || (dense_id_count > 0 && !validity_out) ||
+            (bytes_out_capacity > 0 && !bytes_out)) {
+            throw std::invalid_argument(
+                "composite selected string output buffers must not be null");
+        }
+        if (dense_id_count == 0) {
+            offsets_out[0] = 0;
+            *offsets_written = 1;
+            return 0;
+        }
+
+        EnforceSelectedExportRowBudget(state, dense_id_count, true);
+        auto selected_ids =
+            LoadSelectedDenseIds(state, dense_ids, dense_id_count);
+        const auto &arena = state->dense_strings[component];
+        auto starts = arena.offsets.index_select(0, selected_ids);
+        auto ends = arena.offsets.index_select(0, selected_ids + 1);
+        auto selected_validity =
+            state->dense_validity[component].index_select(0, selected_ids);
+        auto lengths = at::where(
+            selected_validity, ends - starts, at::zeros_like(starts));
+        auto cumulative = at::cumsum(lengths, 0);
+        const auto byte_count =
+            cumulative.select(0, dense_id_count - 1).item<int64_t>();
+        EnforceSelectedStringByteBudget(state, dense_id_count, byte_count);
+        if (byte_count > bytes_out_capacity) {
+            throw std::invalid_argument(
+                "composite selected string byte capacity is too small");
+        }
+
+        auto destination = at::arange(
+            byte_count,
+            at::TensorOptions().dtype(at::kLong).device(state->device));
+        auto owner = at::bucketize(destination, cumulative, false, true);
+        auto destination_starts = cumulative - lengths;
+        auto source_positions = starts.index_select(0, owner) + destination -
+                                destination_starts.index_select(0, owner);
+        auto selected_bytes =
+            arena.bytes.index_select(0, source_positions).to(at::kCPU).contiguous();
+        auto packed_offsets = at::cat(
+                                  {at::zeros(
+                                       {1}, at::TensorOptions()
+                                                .dtype(at::kLong)
+                                                .device(state->device)),
+                                   cumulative},
+                                  0)
+                                  .to(at::kCPU)
+                                  .contiguous();
+        auto host_validity = selected_validity
+                                 .to(at::kByte)
+                                 .to(at::kCPU)
+                                 .contiguous();
+        std::memcpy(offsets_out, packed_offsets.data_ptr<int64_t>(),
+                    static_cast<size_t>(dense_id_count + 1) * sizeof(int64_t));
+        if (byte_count > 0) {
+            std::memcpy(bytes_out, selected_bytes.data_ptr<uint8_t>(),
+                        static_cast<size_t>(byte_count));
+        }
+        std::memcpy(validity_out, host_validity.data_ptr<uint8_t>(),
+                    static_cast<size_t>(dense_id_count));
+        *offsets_written = dense_id_count + 1;
+        *bytes_written = byte_count;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native selected composite string export error");
         return 1;
     }
 }

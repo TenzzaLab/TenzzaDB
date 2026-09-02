@@ -159,7 +159,9 @@ at::Tensor LoadDenseTensor(const tqex_sort_key_spec &spec, int64_t row_count, co
 }
 
 at::Tensor BuildStringChunkKey(const at::Tensor &starts, const at::Tensor &lengths,
-                               const at::Tensor &bytes, int64_t base) {
+                               const at::Tensor &bytes, int64_t base,
+                               const at::Tensor &lane_positions,
+                               const at::Tensor &lane_weights) {
     const auto row_count = starts.numel();
     if (row_count == 0) {
         return at::empty({0}, at::TensorOptions().dtype(at::kLong).device(starts.device()));
@@ -168,22 +170,16 @@ at::Tensor BuildStringChunkKey(const at::Tensor &starts, const at::Tensor &lengt
         return at::zeros({row_count}, at::TensorOptions().dtype(at::kLong).device(starts.device()));
     }
 
-    auto positions = at::arange(kStringChunkWidth,
-                                at::TensorOptions().dtype(at::kLong).device(starts.device()))
-                         .view({1, kStringChunkWidth});
-    positions = positions + base;
+    auto positions = lane_positions + base;
     auto valid = positions < lengths.view({-1, 1});
     auto indices = starts.view({-1, 1}) + positions;
     indices = indices.clamp(0, bytes.numel() - 1);
     auto chars = bytes.index_select(0, indices.reshape({-1})).view({row_count, kStringChunkWidth}).to(at::kLong) +
                  1;
-
-    auto key = at::zeros({row_count}, at::TensorOptions().dtype(at::kLong).device(starts.device()));
-    for (int64_t i = 0; i < kStringChunkWidth; ++i) {
-        auto col = chars.select(1, i) * valid.select(1, i).to(at::kLong);
-        key = key.bitwise_or(col.bitwise_left_shift(8 * (kStringChunkWidth - 1 - i)));
-    }
-    return key;
+    // Base 257 reserves digit zero for the end-of-string sentinel and maps
+    // every raw byte to 1..256. Seven digits fit in signed INT64, including
+    // embedded NUL and 0xFF, while preserving exact byte lexicographic order.
+    return (chars * valid.to(at::kLong) * lane_weights).sum(1);
 }
 
 at::Tensor StableLexicographicOrder(const at::Tensor &starts, const at::Tensor &lengths,
@@ -196,10 +192,23 @@ at::Tensor StableLexicographicOrder(const at::Tensor &starts, const at::Tensor &
 
     const auto max_len = lengths.max().item<int64_t>();
     const auto chunk_count = (max_len + kStringChunkWidth - 1) / kStringChunkWidth;
+    const auto tensor_options =
+        at::TensorOptions().dtype(at::kLong).device(starts.device());
+    const auto lane_positions =
+        at::arange(kStringChunkWidth, tensor_options)
+            .view({1, kStringChunkWidth});
+    const auto lane_weights =
+        at::tensor({INT64_C(288136807515649), INT64_C(1121154893057),
+                    INT64_C(4362470401), INT64_C(16974593),
+                    INT64_C(66049), INT64_C(257), INT64_C(1)},
+                   tensor_options)
+            .view({1, kStringChunkWidth});
     for (int64_t chunk = chunk_count - 1; chunk >= 0; --chunk) {
         auto ordered_starts = starts.index_select(0, order);
         auto ordered_lengths = lengths.index_select(0, order);
-        auto key = BuildStringChunkKey(ordered_starts, ordered_lengths, bytes, chunk * kStringChunkWidth);
+        auto key = BuildStringChunkKey(
+            ordered_starts, ordered_lengths, bytes,
+            chunk * kStringChunkWidth, lane_positions, lane_weights);
         auto local_order = at::argsort(key, true, -1, descending);
         order = order.index_select(0, local_order);
     }
@@ -248,6 +257,145 @@ at::Tensor StableSortByResidentString(const at::Tensor &order, const at::Tensor 
 
     auto null_order = at::index_select(order, 0, null_positions);
     return nulls_first ? at::cat({null_order, valid_order}, 0) : at::cat({valid_order, null_order}, 0);
+}
+
+bool TryPrefixPrunedStringWindow(const at::Tensor &input_order,
+                                 const ResidentSortKey &key,
+                                 int64_t window_rows,
+                                 at::Tensor &result) {
+    if (window_rows <= 0 || window_rows > 100 ||
+        key.scalar_type != TQEX_SORT_SCALAR_STRING) {
+        return false;
+    }
+    if (input_order.numel() <= 1) {
+        result = input_order;
+        return true;
+    }
+
+    auto ordered_validity = key.validity.index_select(0, input_order);
+    auto valid_positions = ordered_validity.nonzero().reshape({-1});
+    auto null_positions = ordered_validity.logical_not().nonzero().reshape({-1});
+    auto valid_rows = input_order.index_select(0, valid_positions);
+    auto null_rows = input_order.index_select(0, null_positions);
+
+    const auto sort_valid_prefix = [&](int64_t requested,
+                                       at::Tensor &sorted) {
+        if (requested <= 0 || valid_rows.numel() == 0) {
+            sorted = at::empty({0}, input_order.options());
+            return true;
+        }
+        if (valid_rows.numel() == 1) {
+            sorted = valid_rows;
+            return true;
+        }
+
+        auto candidates = valid_rows;
+        auto starts = key.offsets.index_select(0, candidates);
+        auto lengths = key.offsets.index_select(0, candidates + 1) - starts;
+        auto groups = at::zeros(
+            {candidates.numel()},
+            at::TensorOptions().dtype(at::kLong).device(candidates.device()));
+        const auto tensor_options =
+            at::TensorOptions().dtype(at::kLong).device(candidates.device());
+        const auto lane_positions =
+            at::arange(kStringChunkWidth, tensor_options)
+                .view({1, kStringChunkWidth});
+        const auto lane_weights =
+            at::tensor({INT64_C(288136807515649),
+                        INT64_C(1121154893057), INT64_C(4362470401),
+                        INT64_C(16974593), INT64_C(66049),
+                        INT64_C(257), INT64_C(1)},
+                       tensor_options)
+                .view({1, kStringChunkWidth});
+        const auto tie_heavy_limit =
+            std::max<int64_t>(4096, requested * 256);
+
+        int64_t base = 0;
+        bool first_round = true;
+        while (candidates.numel() > 1) {
+            const auto active_max_len = lengths.max().item<int64_t>();
+            if (base >= active_max_len) {
+                break;
+            }
+            auto words = BuildStringChunkKey(
+                starts, lengths, key.bytes, base, lane_positions,
+                lane_weights);
+            auto local_order =
+                at::argsort(words, true, -1, key.descending != 0);
+            candidates = candidates.index_select(0, local_order);
+            starts = starts.index_select(0, local_order);
+            lengths = lengths.index_select(0, local_order);
+            words = words.index_select(0, local_order);
+            groups = groups.index_select(0, local_order);
+
+            // Prefix groups are the most-significant key. Restore them with
+            // one stable pass after sorting this chunk within every group.
+            auto group_order = at::argsort(groups, true, -1, false);
+            candidates = candidates.index_select(0, group_order);
+            starts = starts.index_select(0, group_order);
+            lengths = lengths.index_select(0, group_order);
+            words = words.index_select(0, group_order);
+            groups = groups.index_select(0, group_order);
+
+            auto boundary = at::ones(
+                {1}, at::TensorOptions().dtype(at::kBool).device(candidates.device()));
+            if (candidates.numel() > 1) {
+                boundary = at::cat(
+                    {boundary,
+                     groups.narrow(0, 1, groups.numel() - 1)
+                             .ne(groups.narrow(0, 0, groups.numel() - 1)) |
+                         words.narrow(0, 1, words.numel() - 1)
+                             .ne(words.narrow(0, 0, words.numel() - 1))},
+                    0);
+            }
+            auto next_groups = boundary.to(at::kLong).cumsum(0) - 1;
+            if (candidates.numel() > requested) {
+                const auto cutoff =
+                    next_groups[requested - 1].item<int64_t>();
+                auto keep = next_groups.le(cutoff);
+                candidates = candidates.masked_select(keep);
+                starts = starts.masked_select(keep);
+                lengths = lengths.masked_select(keep);
+                next_groups = next_groups.masked_select(keep);
+            }
+            if (first_round && candidates.numel() > tie_heavy_limit) {
+                // A huge first-prefix tie does not benefit from pruning. Use
+                // the proven complete stable-sort path instead.
+                return false;
+            }
+            groups = std::move(next_groups);
+            base += kStringChunkWidth;
+            first_round = false;
+        }
+        sorted = candidates.narrow(
+            0, 0, std::min<int64_t>(requested, candidates.numel()));
+        return true;
+    };
+
+    const auto null_count = null_rows.numel();
+    const auto valid_count = valid_rows.numel();
+    if (key.nulls_first != 0) {
+        const auto take_null = std::min<int64_t>(window_rows, null_count);
+        const auto remaining = window_rows - take_null;
+        at::Tensor sorted_valid;
+        if (!sort_valid_prefix(std::min<int64_t>(remaining, valid_count),
+                               sorted_valid)) {
+            return false;
+        }
+        result = at::cat(
+            {null_rows.narrow(0, 0, take_null), sorted_valid}, 0);
+    } else {
+        const auto take_valid = std::min<int64_t>(window_rows, valid_count);
+        at::Tensor sorted_valid;
+        if (!sort_valid_prefix(take_valid, sorted_valid)) {
+            return false;
+        }
+        const auto take_null = std::min<int64_t>(
+            window_rows - sorted_valid.numel(), null_count);
+        result = at::cat(
+            {sorted_valid, null_rows.narrow(0, 0, take_null)}, 0);
+    }
+    return true;
 }
 
 at::Tensor StableSortByValue(const at::Tensor &order, const at::Tensor &values, bool descending) {
@@ -501,6 +649,29 @@ int64_t ComputeOutputCount(int64_t row_count, int64_t limit, int64_t offset) {
     return std::min(limit, remaining);
 }
 
+at::Tensor SortResidentWindow(const tqex_batch_state *batch,
+                              const tqex_sort_batch_key_spec *keys,
+                              int64_t key_count, int64_t limit,
+                              int64_t offset) {
+    at::Tensor prefix_order;
+    const bool bounded_string_window =
+        key_count == 1 && limit > 0 && offset >= 0 &&
+        limit <= 100 - std::min<int64_t>(offset, 100);
+    if (bounded_string_window) {
+        const auto selected = LoadSelectionRows(batch);
+        const auto loaded = LoadResidentSortKey(batch, keys[0]);
+        if (TryPrefixPrunedStringWindow(
+                selected, loaded, limit + offset, prefix_order)) {
+            const auto output_count = ComputeOutputCount(
+                prefix_order.numel(), limit, offset);
+            return prefix_order.narrow(0, offset, output_count);
+        }
+    }
+    auto order = SortResidentOrder(batch, keys, key_count);
+    const auto output_count = ComputeOutputCount(order.numel(), limit, offset);
+    return order.narrow(0, offset, output_count);
+}
+
 } // namespace
 
 extern "C" uint32_t tqex_sort_c_api_version(void) {
@@ -626,8 +797,8 @@ extern "C" int32_t tqex_sort_row_indices_batch(const tqex_batch_state *batch,
             throw std::invalid_argument("resident sort keys must not be null when key_count is non-zero");
         }
 
-        auto order = SortResidentOrder(batch, keys, key_count);
-        const auto output_count = ComputeOutputCount(order.numel(), limit, offset);
+        auto window = SortResidentWindow(batch, keys, key_count, limit, offset);
+        const auto output_count = window.numel();
         if (output_count > row_indices_capacity) {
             throw std::invalid_argument("row_indices_capacity is too small for the requested window");
         }
@@ -642,7 +813,6 @@ extern "C" int32_t tqex_sort_row_indices_batch(const tqex_batch_state *batch,
             return 0;
         }
 
-        auto window = order.narrow(0, offset, output_count);
         auto cpu_window = window.to(at::kCPU).contiguous();
         std::memcpy(row_indices, cpu_window.data_ptr<int64_t>(),
                     static_cast<size_t>(output_count) * sizeof(int64_t));
@@ -756,7 +926,10 @@ extern "C" int32_t tqex_row_topn_state_update(
         if (batch->row_count < 0 || batch->row_count > state->max_input_rows) {
             throw std::invalid_argument("persistent Top-N batch exceeds max_input_rows");
         }
-        auto selected_rows = LoadSelectionRows(batch);
+        auto selected_rows = SortResidentWindow(
+            batch, state->keys.data(),
+            static_cast<int64_t>(state->keys.size()),
+            state->window_rows, 0);
         if (selected_rows.numel() == 0) {
             return 0;
         }
@@ -806,10 +979,10 @@ extern "C" int32_t tqex_row_topn_state_update(
         for (size_t index = 0; index < sort_keys.size(); index++) {
             sort_keys[index].slot = static_cast<int32_t>(index);
         }
-        auto order = SortResidentOrder(&combined_batch, sort_keys.data(),
-                                       static_cast<int64_t>(sort_keys.size()));
-        const auto keep_count = std::min<int64_t>(state->window_rows, order.numel());
-        auto keep_rows = order.narrow(0, 0, keep_count);
+        auto keep_rows = SortResidentWindow(
+            &combined_batch, sort_keys.data(),
+            static_cast<int64_t>(sort_keys.size()), state->window_rows, 0);
+        const auto keep_count = keep_rows.numel();
         vector<PersistentTopNColumn> next_keys;
         vector<PersistentTopNColumn> next_payloads;
         next_keys.reserve(combined_keys.size());

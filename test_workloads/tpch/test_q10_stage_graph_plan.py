@@ -144,8 +144,10 @@ def _synthetic_query(
         "account_key, account_name, account_balance, account_phone, "
         "region_label, account_address, account_note"
     ),
+    nulls_order="",
     limit=20,
 ):
+    nulls_clause = f" {nulls_order}" if nulls_order else ""
     return f"""
         SELECT {public_outputs}
         FROM accounts, purchases, adjustments, regions
@@ -156,7 +158,7 @@ def _synthetic_query(
           AND adjustment_kind = '{flag}'
           AND region_ref = region_key
         GROUP BY {group_by}
-        ORDER BY sum(amount * (1.00 - rebate)) DESC
+        ORDER BY sum(amount * (1.00 - rebate)) DESC{nulls_clause}
         LIMIT {limit}
     """
 
@@ -467,7 +469,11 @@ def test_q10_lowering_source_is_shape_driven_and_bounded():
         "Q10",
     ):
         assert f'"{forbidden}"' not in marker
-    assert marker.count("262144ULL") == 5
+    assert marker.count("262144ULL") == 2
+    assert "roles.representative_grouping ? 2ULL * 1024ULL * 1024ULL" in marker
+    assert "roles.representative_grouping ? 8ULL * 1024ULL * 1024ULL" in marker
+    assert marker.count("build_morsel_rows") == 4
+    assert marker.count("fact_morsel_rows") == 3
     assert "1024ULL * 1024ULL, 20," in marker
     assert "1024ULL * 1024ULL, 2048" not in marker
     assert "10ULL * 1024ULL * 1024ULL" in marker
@@ -481,6 +487,14 @@ def test_q10_lowering_source_is_shape_driven_and_bounded():
     assert "UniqueConstraint" in marker
     assert "entity_key_group_position" in marker
     assert "NativeRepresentativePayloadMode::PROVEN_DETERMINANT" in marker
+    assert "SEVEN_DATED_JOIN_GROUP_ID" in marker
+    assert "SEVEN_FINAL_GROUP_ID" in marker
+    assert "? SEVEN_GROUP_ENCODE" in marker
+    assert "? SEVEN_FACT_HASH_PROBE" in marker
+    assert "if (!roles.representative_grouping)" in marker
+    assert "SEVEN_MATCH_COUNT" in marker
+    assert "NativeStageAggregateKind::COUNT_STAR" in marker
+    assert "roles.representative_grouping ? 56 : 53" in marker
 
 
 def test_stage_graph_composite_requirements_select_bounded_v3_surface():

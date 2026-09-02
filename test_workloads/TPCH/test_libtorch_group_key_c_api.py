@@ -1128,7 +1128,7 @@ class _GroupKeyTestCase(unittest.TestCase):
     def test_backend_version_and_cpu_probe(self):
         self.assertEqual(self.library.tqex_group_key_c_api_version(), 6)
         self.assertEqual(self.library.tqex_filter_c_api_version(), 2)
-        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 7)
+        self.assertEqual(self.library.tqex_grouped_aggregate_c_api_version(), 10)
         self.assertEqual(self.library.tqex_group_key_null_group_id(None), -1)
 
         available, error = self._backend_available(self.library.tqex_group_key_backend_available, -1)
@@ -1159,6 +1159,64 @@ class _GroupKeyTestCase(unittest.TestCase):
         cpu = self.run_numeric_lookup_case(-1, BatchScalarType.INT64)
         cuda = self.run_numeric_lookup_case(0, BatchScalarType.INT64)
         self.assertEqual(cuda, cpu)
+
+    def _run_fixed_shape_lookup_selection_case(self, device_index):
+        state = self.create_state(
+            BatchScalarType.INT64, device_index=device_index
+        )
+        build = self.create_batch(2, device_index=device_index)
+        probe = self.create_batch(4, device_index=device_index)
+        try:
+            build_slot = self.add_int64_column(build, [10, 20])
+            self.encode(state, build, build_slot)
+
+            probe_slot = self.add_int64_column(
+                probe, [10, 20, 99, 10], [1, 1, 1, 0]
+            )
+            selector_slot = self.add_int32_column(probe, [1, 0, 1, 1])
+            self.apply_selection_from_helper_column(probe, selector_slot)
+            output_slot = self.lookup(state, probe, probe_slot)
+            return {
+                "dense_0": self.rows_equal(
+                    probe, output_slot, BatchScalarType.INT64, 0
+                ),
+                "dense_1": self.rows_equal(
+                    probe, output_slot, BatchScalarType.INT64, 1
+                ),
+                "groups": self.library.tqex_group_key_active_group_count(
+                    state
+                ),
+            }
+        finally:
+            self.library.tqex_batch_destroy(probe)
+            self.library.tqex_batch_destroy(build)
+            self.library.tqex_group_key_state_destroy(state)
+
+    def test_numeric_lookup_preserves_selection_validity_without_compaction_cpu(self):
+        self.assertEqual(
+            self._run_fixed_shape_lookup_selection_case(-1),
+            {"dense_0": [0], "dense_1": [], "groups": 2},
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_numeric_lookup_fixed_shape_selection_cuda_matches_cpu(self):
+        self.assertEqual(
+            self._run_fixed_shape_lookup_selection_case(0),
+            self._run_fixed_shape_lookup_selection_case(-1),
+        )
+
+    def test_numeric_lookup_source_keeps_full_batch_shape_on_device(self):
+        source = (
+            PROJECT_ROOT / "native" / "src" / "tqex_group_key_c_api.cpp"
+        ).read_text(encoding="utf-8")
+        lookup = source[
+            source.index("std::pair<at::Tensor, at::Tensor> LookupNumericResident") :
+            source.index("struct ResidentStringBuffer")
+        ]
+        self.assertNotIn("SelectRows(", lookup)
+        self.assertNotIn(".nonzero(", lookup)
+        self.assertNotIn(".item<", lookup)
+        self.assertIn("at::where", lookup)
 
     def test_numeric_lookup_and_gather_reject_malformed_contracts(self):
         state = self.create_state(BatchScalarType.STRING, device_index=-1)

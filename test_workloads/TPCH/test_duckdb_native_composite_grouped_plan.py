@@ -129,14 +129,23 @@ class DuckdbNativeCompositeGroupedPlanTests(unittest.TestCase):
             plan_source,
         )
         backend_source = NATIVE_BACKEND_SOURCE.read_text(encoding="utf-8")
+        selected_start = backend_source.index(
+            "NativeAggregateBackend::ExportSelectedDenseCompositeComponent("
+        )
+        selected_end = backend_source.index(
+            "int32_t NativeAggregateBackend::AddBatchStringColumn", selected_start
+        )
+        selected_source = backend_source[selected_start:selected_end]
         self.assertIn(
-            "COMPOSITE_STRING_MAX_BYTES - selected_string_byte_count",
-            backend_source,
+            "composite_group_key_export_selected_dense_component",
+            selected_source,
         )
         self.assertIn(
-            "selected VARCHAR window exceeds the 64 MiB export limit",
-            backend_source,
+            "composite_group_key_export_selected_dense_string_component",
+            selected_source,
         )
+        self.assertIn("varchar_budget.RemainingBytes()", selected_source)
+        self.assertNotIn("vector<pair<int64_t, size_t>> requests", selected_source)
 
     def setUp(self):
         if not EXTENSION_PATH.is_file():

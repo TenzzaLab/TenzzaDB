@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "date": "2026-09-02",
+  "workload": "TPC-H",
+  "scale_factor": 1,
+  "query_ids": [16],
+  "mode": "tqex-gpu and tqex-hybrid",
+  "device": "NVIDIA GeForce RTX 4090",
+  "limits": {
+    "cpu_cores": 8,
+    "duckdb_memory_limit": "6GB",
+    "selected_export_page_rows": 4096,
+    "selected_varchar_host_budget": "64 MiB shared"
+  },
+  "implementation": {
+    "scope": "generic composite group-key arbitrary selected dense-id export",
+    "runtime": "C++20 LibTorch/ATen",
+    "abi_version": 5,
+    "dense_id_upload": "one batched host-to-device tensor upload per component and page",
+    "numeric_export": "resident index_select of values and validity",
+    "varchar_export": "resident starts/ends index_select, packed-offset cumsum, bucketize owner mapping, and one packed byte index_select",
+    "ordering": "caller order preserved exactly; duplicate dense ids supported"
+  },
+  "correctness": {
+    "pure_gpu": "PASS: exact schema and 18,314 rows, childless, zero fallback",
+    "hybrid_cuda": "PASS: exact schema and 18,314 rows, childless, zero fallback",
+    "selected_export_cpu": "PASS: order, duplicates, NULL, empty, NUL, and 0xff",
+    "selected_export_cuda": "PASS: exact CPU parity"
+  },
+  "timing": {
+    "warmups": 1,
+    "runs": 7,
+    "tqex_gpu_seconds": [
+      0.405102,
+      0.377162,
+      0.380442,
+      0.381271,
+      0.381587,
+      0.406968,
+      0.361783
+    ],
+    "tqex_hybrid_seconds": [
+      0.396206,
+      0.367911,
+      0.363245,
+      0.369090,
+      0.363326,
+      0.362808,
+      0.366345
+    ],
+    "duckdb_seconds": [
+      0.018525,
+      0.017506,
+      0.018895,
+      0.015979,
+      0.016501,
+      0.016002,
+      0.015037
+    ],
+    "tqex_gpu_median_ms": 381.271,
+    "tqex_hybrid_median_ms": 366.345,
+    "duckdb_median_ms": 16.501,
+    "tqex_gpu_speedup_vs_duckdb": 0.04328,
+    "tqex_hybrid_speedup_vs_duckdb": 0.04504,
+    "duckdb_gate": "NOT_MET",
+    "legacy_python": "UNAVAILABLE: Unsupported TQEx operator CROSS_PRODUCT"
+  },
+  "nsight_systems": {
+    "capture_scope": "one pre-change full-output execution versus two synchronized post-change warm-resident executions inside NVTX",
+    "before_queries": 1,
+    "before_profiled_wall_ms_approx": 6500,
+    "before_kernel_launches_per_query": 84887,
+    "before_device_to_host_copies_per_query": 114304,
+    "before_stream_synchronizes_per_query": 114320,
+    "after_nvtx_range": "q16_selected_export_2x",
+    "after_queries": 2,
+    "after_profiled_wall_ms_per_query": 797.9969305,
+    "after_kernel_launches_per_query": 43462,
+    "after_device_to_host_copies_per_query": 2782,
+    "after_stream_synchronizes_per_query": 2828,
+    "device_to_host_copy_reduction": "97.6%",
+    "stream_synchronize_reduction": "97.5%",
+    "kernel_launch_reduction": "48.8%",
+    "profiled_wall_reduction": "87.7%",
+    "fixed_mask_followup_single_profile": {
+      "kernel_launches": 34889,
+      "device_to_host_copies": 1438,
+      "stream_synchronizes": 1486,
+      "note": "diagnostic single-profile follow-up; final acceptance timing uses the seven-sample arrays above"
+    }
+  },
+  "acceptance_status": "NOT_MET",
+  "scope_note": "The selected-export smoking gun is removed and Q16 latency drops by more than an order of magnitude from the prior range-fragmented path. Q16 remains slower than DuckDB and the legacy Python adapter cannot execute its CROSS_PRODUCT plan, so this is focused optimization evidence rather than workload acceptance."
+}

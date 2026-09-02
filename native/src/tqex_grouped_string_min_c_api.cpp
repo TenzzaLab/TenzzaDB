@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 struct tqex_grouped_string_min_state {
     tqex_grouped_string_min_state(at::Device device_p, int64_t max_group_count_p)
@@ -24,6 +25,11 @@ struct tqex_grouped_string_min_state {
         candidate_starts = at::empty({0}, long_options);
         candidate_lengths = at::empty({0}, long_options);
         has_value = at::empty({0}, bool_options);
+        radix_weights = at::tensor(
+            std::vector<int64_t> {288136807515649LL, 1121154893057LL,
+                                  4362470401LL, 16974593LL, 66049LL,
+                                  257LL, 1LL},
+            long_options);
         arena_bytes = at::empty(
             {64}, at::TensorOptions().dtype(at::kByte).device(device));
     }
@@ -35,6 +41,7 @@ struct tqex_grouped_string_min_state {
     at::Tensor candidate_starts;
     at::Tensor candidate_lengths;
     at::Tensor has_value;
+    at::Tensor radix_weights;
 
     // Append-only candidate TCR arena. Replaced candidates become stale and
     // are compacted once stale storage materially exceeds the live payload.
@@ -49,6 +56,8 @@ constexpr int64_t kStringRadix = 257;
 constexpr int64_t kStringRadixBytes = 7;
 constexpr int64_t kCompactionMinStaleBytes = 64LL * 1024LL;
 constexpr int64_t kExactDuplicateWorkLimit = 300000000LL;
+constexpr int64_t kExactCompareByteChunk = 64;
+constexpr int64_t kExactCompareElementChunk = 1LL << 20;
 constexpr int64_t kPackByteChunk = 1LL << 20;
 
 struct PackedStrings {
@@ -199,13 +208,19 @@ PackedStrings PackStrings(const at::Tensor &starts,
 
 at::Tensor BuildRadixWords(const at::Tensor &starts,
                            const at::Tensor &lengths,
-                           const at::Tensor &bytes, int64_t base) {
+                           const at::Tensor &bytes, int64_t base,
+                           const at::Tensor &radix_weights) {
     const auto row_count = starts.numel();
     const auto device = bytes.device();
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(device);
     if (row_count == 0) {
         return at::empty({0}, long_options);
+    }
+    if (radix_weights.scalar_type() != at::kLong ||
+        radix_weights.device() != device ||
+        radix_weights.numel() != kStringRadixBytes) {
+        throw std::invalid_argument("string radix weights are invalid");
     }
     auto offsets = at::arange(kStringRadixBytes, long_options);
     auto valid = offsets.reshape({1, -1}) <
@@ -222,15 +237,10 @@ at::Tensor BuildRadixWords(const at::Tensor &starts,
         gathered = bytes.index_select(0, safe_positions.reshape({-1}))
                        .reshape({row_count, kStringRadixBytes});
     }
-    auto words = at::zeros({row_count}, long_options);
-    for (int64_t index = 0; index < kStringRadixBytes; ++index) {
-        auto digit = at::where(
-            valid.select(1, index),
-            gathered.select(1, index).to(at::kLong) + 1,
-            at::zeros({row_count}, long_options));
-        words = words * kStringRadix + digit;
-    }
-    return words;
+    auto gathered_long = gathered.to(at::kLong);
+    auto digits = at::where(valid, gathered_long + 1,
+                            at::zeros_like(gathered_long));
+    return (digits * radix_weights.reshape({1, kStringRadixBytes})).sum(1);
 }
 
 at::Tensor RowsEqualRepresentatives(const at::Tensor &starts,
@@ -252,11 +262,60 @@ at::Tensor RowsEqualRepresentatives(const at::Tensor &starts,
     auto equal = row_lengths.eq(representative_lengths);
     const auto max_length =
         at::maximum(row_lengths, representative_lengths).max().item<int64_t>();
-    for (int64_t base = 0; base < max_length; base += kStringRadixBytes) {
-        equal = equal.logical_and(
-            BuildRadixWords(row_starts, row_lengths, bytes, base)
-                .eq(BuildRadixWords(representative_starts,
-                                    representative_lengths, bytes, base)));
+    const auto row_count = rows.numel();
+    const auto row_chunk = std::max<int64_t>(
+        1, kExactCompareElementChunk / kExactCompareByteChunk);
+    const auto long_options =
+        at::TensorOptions().dtype(at::kLong).device(bytes.device());
+    auto safe_bytes = bytes.numel() == 0
+                          ? at::zeros(
+                                {1},
+                                at::TensorOptions().dtype(at::kByte).device(
+                                    bytes.device()))
+                          : bytes;
+    for (int64_t base = 0; base < max_length;
+         base += kExactCompareByteChunk) {
+        const auto byte_count =
+            std::min(kExactCompareByteChunk, max_length - base);
+        auto offsets = at::arange(base, base + byte_count, long_options)
+                           .reshape({1, byte_count});
+        for (int64_t row_base = 0; row_base < row_count;
+             row_base += row_chunk) {
+            const auto rows_in_chunk =
+                std::min(row_chunk, row_count - row_base);
+            auto chunk_row_starts =
+                row_starts.narrow(0, row_base, rows_in_chunk);
+            auto chunk_row_lengths =
+                row_lengths.narrow(0, row_base, rows_in_chunk);
+            auto chunk_representative_starts =
+                representative_starts.narrow(0, row_base, rows_in_chunk);
+            auto chunk_representative_lengths =
+                representative_lengths.narrow(0, row_base, rows_in_chunk);
+            auto row_valid = offsets.lt(chunk_row_lengths.reshape({-1, 1}));
+            auto representative_valid =
+                offsets.lt(chunk_representative_lengths.reshape({-1, 1}));
+            auto row_positions =
+                (chunk_row_starts.reshape({-1, 1}) + offsets)
+                    .clamp(0, safe_bytes.numel() - 1);
+            auto representative_positions =
+                (chunk_representative_starts.reshape({-1, 1}) + offsets)
+                    .clamp(0, safe_bytes.numel() - 1);
+            auto same_bytes =
+                safe_bytes
+                    .index_select(0, row_positions.reshape({-1}))
+                    .reshape({rows_in_chunk, byte_count})
+                    .eq(safe_bytes
+                            .index_select(
+                                0, representative_positions.reshape({-1}))
+                            .reshape({rows_in_chunk, byte_count}));
+            auto same_validity = row_valid.eq(representative_valid);
+            auto chunk_equal =
+                same_validity
+                    .logical_and(row_valid.logical_not().logical_or(same_bytes))
+                    .all(1);
+            auto destination = equal.narrow(0, row_base, rows_in_chunk);
+            destination.copy_(destination.logical_and(chunk_equal));
+        }
     }
     return equal;
 }
@@ -269,7 +328,8 @@ at::Tensor SelectGroupedMinimumRows(const at::Tensor &groups,
                                     const at::Tensor &starts,
                                     const at::Tensor &lengths,
                                     const at::Tensor &bytes,
-                                    int64_t group_capacity) {
+                                    int64_t group_capacity,
+                                    const at::Tensor &radix_weights) {
     const auto row_count = groups.numel();
     const auto device = groups.device();
     const auto long_options =
@@ -307,7 +367,8 @@ at::Tensor SelectGroupedMinimumRows(const at::Tensor &groups,
         auto active_groups = groups.index_select(0, active_rows);
         auto active_lengths = lengths.index_select(0, active_rows);
         auto words = BuildRadixWords(starts.index_select(0, active_rows),
-                                     active_lengths, bytes, base);
+                                     active_lengths, bytes, base,
+                                     radix_weights);
 
         auto min_words = at::full(
             {group_capacity}, std::numeric_limits<int64_t>::max(), long_options);
@@ -597,7 +658,8 @@ void UpdateResidentState(tqex_grouped_string_min_state *state,
     auto starts = all_starts.index_select(0, selected_rows);
     auto lengths = all_lengths.index_select(0, selected_rows);
     auto local_min_rows = SelectGroupedMinimumRows(
-        groups, starts, lengths, string_column.bytes, state->group_capacity);
+        groups, starts, lengths, string_column.bytes, state->group_capacity,
+        state->radix_weights);
     auto candidate_groups = groups.index_select(0, local_min_rows);
     auto candidate_starts = starts.index_select(0, local_min_rows);
     auto candidate_lengths = lengths.index_select(0, local_min_rows);
@@ -635,7 +697,7 @@ void UpdateResidentState(tqex_grouped_string_min_state *state,
         auto combined_groups = at::cat({existing_groups, existing_groups}, 0);
         auto winners = SelectGroupedMinimumRows(
             combined_groups, combined_starts, combined_lengths,
-            combined_bytes, state->group_capacity);
+            combined_bytes, state->group_capacity, state->radix_weights);
         auto winner_is_new = winners.ge(existing_groups.numel());
         winning_existing_groups = existing_groups.index_select(
             0, SelectRows(winner_is_new));

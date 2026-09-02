@@ -891,6 +891,85 @@ class GroupedAggregateCApiTests(unittest.TestCase):
             self._run_min_max_gather(-1),
         )
 
+    def _run_all_unselected_min_gather(self, device_index):
+        status, state, error = self.create_state(
+            [GroupedAggregateSpec(4, 2, 0)],
+            group_count=1,
+            device_index=device_index,
+        )
+        self.assertEqual(status, 0, error)
+        batch = ctypes.c_void_p()
+        filter_state = ctypes.c_void_p()
+        try:
+            groups = (ctypes.c_int64 * 1)(0)
+            values = (ctypes.c_int64 * 1)(42)
+            status, error = self.update_state(state, 0, groups, values, 1)
+            self.assertEqual(status, 0, error)
+
+            status, batch, error = self.create_batch(
+                3, device_index=device_index
+            )
+            self.assertEqual(status, 0, error)
+            lookup = (ctypes.c_int64 * 3)(0, 99, -1)
+            selection = (ctypes.c_uint8 * 3)(0, 0, 0)
+            status, group_slot, error = self.add_batch_column(
+                batch, lookup, 2
+            )
+            self.assertEqual(status, 0, error)
+            status, selection_slot, error = self.add_batch_column(
+                batch, selection, 5
+            )
+            self.assertEqual(status, 0, error)
+            self.intersect_batch_bool(batch, selection_slot)
+            self.assertEqual(self.export_batch_selection(batch), [])
+
+            status, output_slot, error = self.gather_grouped(
+                state, 0, batch, group_slot
+            )
+            self.assertEqual(status, 0, error)
+            self.reset_batch_selection(batch)
+            null_clause = FilterClause(
+                2, 0, 0, 2, None, None, 0, -1, -1
+            )
+            status, filter_state, error = self.create_filter_state(
+                [null_clause], device_index=device_index
+            )
+            self.assertEqual(status, 0, error)
+            status, error = self.evaluate_batch_selection(
+                filter_state, batch, [output_slot]
+            )
+            self.assertEqual(status, 0, error)
+            return self.export_batch_selection(batch)
+        finally:
+            if filter_state:
+                self.batch_library.tqex_filter_state_destroy(filter_state)
+            if batch:
+                self.batch_library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_min_gather_all_unselected_rows_remain_null_cpu(self):
+        self.assertEqual(self._run_all_unselected_min_gather(-1), [0, 1, 2])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_min_gather_all_unselected_matches_cpu(self):
+        self.assertEqual(
+            self._run_all_unselected_min_gather(0),
+            self._run_all_unselected_min_gather(-1),
+        )
+
+    def test_resident_gather_guards_keep_empty_masks_on_device(self):
+        source = SOURCE_FILE.read_text(encoding="utf-8")
+        functions = (
+            ("GatherInt64Aggregate", "GatherIntegerSumGreaterThan"),
+            ("GatherIntegerSumGreaterThan", "MagnitudeBase16FromSignedLimbs32"),
+            ("GatherProbeScaledGreaterThanSum", "FillResultsFromSpecSelection"),
+        )
+        for start, end in functions:
+            with self.subTest(function=start):
+                body = source[source.index(start) : source.index(end, source.index(start))]
+                self.assertNotIn("!valid_group.any().item<bool>()", body)
+                self.assertIn("group_ids.clamp", body)
+
     def test_max_gather_rejects_non_int64_state(self):
         status, state, error = self.create_state(
             [GroupedAggregateSpec(5, 1, 0)], group_count=1

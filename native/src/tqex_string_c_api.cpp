@@ -220,15 +220,23 @@ at::Tensor EvaluateContains(const at::Tensor &bytes, const at::Tensor &starts,
     auto valid_starts = starts.index_select(0, valid_row_ids);
     auto found = at::zeros({row_count}, bool_options);
 
-    // Keep temporary memory O(candidate chunk), not O(candidates * pattern).
-    // searchsorted maps each flat candidate back to its source row, then every
-    // pattern byte is compared in a separate ATen pass.
-    constexpr int64_t kCandidateChunk = 1LL << 20;
+    // Keep the candidate-position matrix bounded independently of the full
+    // pattern length. Short ClickBench literals use one broadcast compare;
+    // longer literals advance in bounded 64-byte tiles without per-byte ATen
+    // dispatch. The largest INT64 position matrix owns 8 Mi elements (64 MiB).
+    constexpr int64_t kContainsCandidateChunk = 1LL << 20;
+    constexpr int64_t kContainsMatrixElementCap = 8LL << 20;
+    constexpr int64_t kContainsPatternByteChunk = 64;
+    const auto pattern_tile_width =
+        std::min(pattern_length, kContainsPatternByteChunk);
+    const auto candidate_chunk = std::max<int64_t>(
+        1, std::min(kContainsCandidateChunk,
+                    kContainsMatrixElementCap / pattern_tile_width));
     const auto long_options = at::TensorOptions().dtype(at::kLong).device(bytes.device());
     for (int64_t candidate_offset = 0; candidate_offset < total_candidates;
-         candidate_offset += kCandidateChunk) {
+         candidate_offset += candidate_chunk) {
         const auto candidate_end =
-            std::min(total_candidates, candidate_offset + kCandidateChunk);
+            std::min(total_candidates, candidate_offset + candidate_chunk);
         auto linear_candidates = at::arange(candidate_offset, candidate_end, long_options);
         auto local_row_ids =
             at::searchsorted(candidate_ends, linear_candidates, false, true);
@@ -236,11 +244,24 @@ at::Tensor EvaluateContains(const at::Tensor &bytes, const at::Tensor &starts,
         auto candidate_starts = valid_starts.index_select(0, local_row_ids) + within_row;
         auto matched = at::ones({candidate_end - candidate_offset}, bool_options);
         for (int64_t pattern_offset = 0; pattern_offset < pattern_length;
-             ++pattern_offset) {
+             pattern_offset += kContainsPatternByteChunk) {
+            const auto pattern_end = std::min(
+                pattern_length, pattern_offset + kContainsPatternByteChunk);
+            const auto pattern_bytes = pattern_end - pattern_offset;
+            auto pattern_offsets =
+                at::arange(pattern_offset, pattern_end, long_options)
+                    .reshape({1, pattern_bytes});
+            auto candidate_positions =
+                candidate_starts.unsqueeze(1) + pattern_offsets;
             auto candidate_bytes =
-                bytes.index_select(0, candidate_starts + pattern_offset);
+                bytes.index_select(0, candidate_positions.reshape({-1}))
+                    .reshape({candidate_end - candidate_offset,
+                              pattern_bytes});
+            auto pattern_tile =
+                pattern.narrow(0, pattern_offset, pattern_bytes)
+                    .reshape({1, pattern_bytes});
             matched = matched.logical_and(
-                candidate_bytes.eq(pattern.select(0, pattern_offset)));
+                candidate_bytes.eq(pattern_tile).all(1));
         }
         auto matched_positions = matched.nonzero().view(-1);
         if (matched_positions.numel() > 0) {

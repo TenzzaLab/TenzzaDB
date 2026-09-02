@@ -1293,7 +1293,7 @@ std::pair<at::Tensor, at::Tensor> GatherInt64Aggregate(
     auto output = at::zeros(
         {row_count},
         at::TensorOptions().dtype(output_type).device(state->device));
-    if (state->active_group_count == 0 || !valid_group.any().item<bool>()) {
+    if (state->active_group_count == 0) {
         return {std::move(output), std::move(valid_group)};
     }
 
@@ -1358,7 +1358,7 @@ std::pair<at::Tensor, at::Tensor> GatherIntegerSumGreaterThan(
                            .logical_and(group_ids.ge(0))
                            .logical_and(group_ids.lt(state->active_group_count));
     auto output = at::zeros({row_count}, bool_options);
-    if (state->active_group_count == 0 || !valid_group.any().item<bool>()) {
+    if (state->active_group_count == 0) {
         return {std::move(output), std::move(valid_group)};
     }
 
@@ -1502,7 +1502,7 @@ std::pair<at::Tensor, at::Tensor> GatherProbeScaledGreaterThanSum(
                            .logical_and(group_ids.ge(0))
                            .logical_and(group_ids.lt(state->active_group_count));
     auto output = at::zeros({row_count}, bool_options);
-    if (state->active_group_count == 0 || !valid_group.any().item<bool>()) {
+    if (state->active_group_count == 0) {
         return {std::move(output), std::move(valid_group)};
     }
     auto safe_ids = group_ids.clamp(0, state->active_group_count - 1);

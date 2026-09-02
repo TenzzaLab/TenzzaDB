@@ -1,0 +1,84 @@
+{
+  "schema_version": 1,
+  "date": "2026-09-02",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "vram_mib": 24564,
+    "driver": "610.47",
+    "pytorch": "2.11.0+cu130"
+  },
+  "limits": {
+    "cpu_cores": 8,
+    "duckdb_memory_limit": "6GB",
+    "tpch_scale_factor": 1,
+    "clickbench_rows": 1000000
+  },
+  "optimizations": [
+    {
+      "workload": "TPC-H",
+      "query_id": 4,
+      "scope": "budget-adaptive persistent existence probe tile",
+      "before_median_ms": 693.8,
+      "after_tqex_gpu_median_ms": 141.7,
+      "after_tqex_hybrid_median_ms": 155.5,
+      "speedup_vs_before": 4.90,
+      "nsight": {
+        "kernel_launches_before": 44207,
+        "kernel_launches_after": 4543,
+        "stream_synchronizes_before": 6625,
+        "stream_synchronizes_after": 570,
+        "scalar_device_to_host_before": 6592,
+        "scalar_device_to_host_after": 537
+      },
+      "gate": "NOT_MET"
+    },
+    {
+      "workload": "ClickBench",
+      "query_id": 23,
+      "scope": "64-byte tensor equality, vectorized radix words, and bounded pattern matrix",
+      "before_median_ms": 681.467,
+      "after_tqex_gpu_median_ms": 271.320,
+      "after_tqex_hybrid_median_ms": 279.721,
+      "duckdb_median_ms": 7.17,
+      "speedup_vs_before": 2.51,
+      "nsight": {
+        "kernel_launches_before": 59383,
+        "kernel_launches_after": 9913,
+        "launch_api_ms_before": 369.233,
+        "launch_api_ms_after": 53.312
+      },
+      "gate": "NOT_MET"
+    },
+    {
+      "workload": "ClickBench",
+      "query_id": 26,
+      "scope": "2M ordered VARCHAR morsel plus exact prefix-pruned persistent Top-K",
+      "before_median_ms": 566.867,
+      "phase1_median_ms": 80.153,
+      "after_tqex_gpu_median_ms": 25.869,
+      "after_tqex_hybrid_median_ms": 25.860,
+      "duckdb_median_ms": 1.546,
+      "speedup_vs_before": 21.91,
+      "nsight": {
+        "kernel_launches_before": 59330,
+        "kernel_launches_after": 894,
+        "gpu_kernel_ms_before": 108.792,
+        "gpu_kernel_ms_after": 1.660,
+        "stream_synchronizes_before": 230,
+        "stream_synchronizes_after": 79
+      },
+      "gate": "NOT_MET"
+    }
+  ],
+  "correctness": {
+    "tpch_sf1": "22/22 PASS in tqex-gpu and tqex-hybrid, childless and zero fallback",
+    "clickbench_1m": "43/43 PASS in tqex-gpu and tqex-hybrid, childless and zero fallback"
+  },
+  "cuda_graph": {
+    "q10_off_median_ms": 26.24,
+    "q10_required_median_ms": 28.50,
+    "decision": "REVERTED: 8.6% regression; auto remains disabled"
+  },
+  "acceptance_status": "NOT_MET",
+  "next_system_bottleneck": "Build a snapshot-keyed resident exact-lex VARCHAR dictionary cache and reuse int32 codes across grouping, MIN/MAX, DISTINCT, and Top-N."
+}

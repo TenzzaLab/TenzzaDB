@@ -13,6 +13,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -60,6 +61,16 @@ struct tqex_representative_payload_state {
     bool validation_finalized = false;
     bool validation_failed = false;
     bool poisoned = false;
+};
+
+struct tqex_representative_payload_selected_export {
+    std::vector<int32_t> scalar_types;
+    int64_t row_count = 0;
+    at::Tensor values;
+    at::Tensor offsets;
+    at::Tensor bytes;
+    at::Tensor validity;
+    std::vector<int64_t> component_byte_offsets;
 };
 
 namespace {
@@ -543,16 +554,206 @@ StringRows LoadStringRows(const TqexBatchColumn &column,
 
 at::Tensor GatherRawStringBytes(const at::Tensor &source_bytes,
                                 const at::Tensor &starts,
-                                const at::Tensor &lengths) {
+                                const at::Tensor &lengths,
+                                int64_t output_byte_count = -1) {
     const auto count = lengths.numel();
     const auto options =
         at::TensorOptions().dtype(at::kLong).device(lengths.device());
-    auto owners = at::repeat_interleave(at::arange(count, options), lengths);
+    auto owners = output_byte_count < 0
+                      ? at::repeat_interleave(at::arange(count, options),
+                                              lengths)
+                      : at::repeat_interleave(at::arange(count, options),
+                                              lengths, std::nullopt,
+                                              output_byte_count);
     auto prefix = at::cumsum(lengths, 0) - lengths;
     auto ordinals = at::arange(owners.numel(), options) -
-                    at::repeat_interleave(prefix, lengths);
+                    (output_byte_count < 0
+                         ? at::repeat_interleave(prefix, lengths)
+                         : at::repeat_interleave(prefix, lengths,
+                                                 std::nullopt,
+                                                 output_byte_count));
     auto positions = starts.index_select(0, owners) + ordinals;
     return source_bytes.index_select(0, positions);
+}
+
+int64_t SelectedExportWorkspaceBytes(
+    const tqex_representative_payload_state *state, int64_t selected_count,
+    int64_t selected_string_bytes) {
+    const auto components = static_cast<int64_t>(state->scalar_types.size());
+    auto workspace = CheckedMultiply(
+        CheckedMultiply(
+            selected_count, components,
+            "representative selected export row-component count exceeds signed 64-bit range"),
+        128,
+        "representative selected export row workspace exceeds signed 64-bit range");
+    workspace = CheckedAdd(
+        workspace,
+        CheckedMultiply(
+            selected_string_bytes, 64,
+            "representative selected export VARCHAR workspace exceeds signed 64-bit range"),
+        "representative selected export workspace exceeds signed 64-bit range");
+    workspace = CheckedAdd(
+        workspace,
+        CheckedMultiply(
+            CheckedAdd(components, 1,
+                       "representative selected export component count exceeds signed 64-bit range"),
+            256,
+            "representative selected export metadata workspace exceeds signed 64-bit range"),
+        "representative selected export workspace exceeds signed 64-bit range");
+    return workspace;
+}
+
+std::unique_ptr<tqex_representative_payload_selected_export>
+BuildSelectedExport(const tqex_representative_payload_state *state,
+                    const int64_t *selected_dense_ids,
+                    int64_t selected_count,
+                    int64_t max_selected_string_bytes,
+                    int64_t max_call_live_payload_bytes) {
+    EnsureStateExportable(state);
+    if (selected_count < 0 ||
+        selected_count >
+            TQEX_REPRESENTATIVE_PAYLOAD_SELECTED_EXPORT_MAX_ROWS ||
+        (selected_count > 0 && !selected_dense_ids)) {
+        throw std::invalid_argument(
+            "representative selected dense ids are invalid or exceed 4096 rows");
+    }
+    if (max_selected_string_bytes < 0 ||
+        max_call_live_payload_bytes <= 0) {
+        throw std::invalid_argument(
+            "representative selected export bounds must be non-negative");
+    }
+    if (selected_count > 0) {
+        const auto bounds = std::minmax_element(
+            selected_dense_ids, selected_dense_ids + selected_count);
+        if (*bounds.first < 0 ||
+            *bounds.second >= state->active_group_count) {
+            throw std::out_of_range(
+                "representative selected dense id is outside the active range");
+        }
+    }
+
+    const auto cpu_long_options =
+        at::TensorOptions().dtype(at::kLong).device(at::kCPU);
+    auto selected_cpu = selected_count == 0
+                            ? at::empty({0}, cpu_long_options)
+                            : at::from_blob(
+                                  const_cast<int64_t *>(selected_dense_ids),
+                                  {selected_count}, cpu_long_options)
+                                  .clone();
+    auto selected = state->device.is_cpu()
+                        ? selected_cpu
+                        : selected_cpu.to(state->device);
+
+    const auto component_count = state->scalar_types.size();
+    const auto device_long_options =
+        at::TensorOptions().dtype(at::kLong).device(state->device);
+    std::vector<at::Tensor> selected_validity;
+    std::vector<at::Tensor> selected_starts(component_count);
+    std::vector<at::Tensor> selected_lengths(component_count);
+    std::vector<at::Tensor> string_byte_counts;
+    std::vector<size_t> string_components;
+    selected_validity.reserve(component_count);
+    string_byte_counts.reserve(component_count);
+    string_components.reserve(component_count);
+    for (size_t component = 0; component < component_count; ++component) {
+        auto validity = state->dense_validity[component]
+                            .index_select(0, selected)
+                            .to(at::kBool);
+        selected_validity.push_back(validity);
+        if (!IsStringScalarType(state->scalar_types[component])) {
+            continue;
+        }
+        const auto &arena = state->dense_strings[component];
+        auto starts = arena.starts.index_select(0, selected);
+        auto lengths = arena.lengths.index_select(0, selected);
+        lengths = at::where(validity, lengths, at::zeros_like(lengths));
+        selected_starts[component] = std::move(starts);
+        selected_lengths[component] = std::move(lengths);
+        string_components.push_back(component);
+        string_byte_counts.push_back(selected_lengths[component].sum());
+    }
+
+    std::vector<int64_t> component_string_bytes(component_count, 0);
+    int64_t total_string_bytes = 0;
+    if (!string_byte_counts.empty()) {
+        auto host_counts =
+            at::stack(string_byte_counts).to(at::kCPU).contiguous();
+        const auto *counts = host_counts.data_ptr<int64_t>();
+        for (size_t index = 0; index < string_components.size(); ++index) {
+            const auto count = counts[index];
+            if (count < 0) {
+                throw std::runtime_error(
+                    "representative selected VARCHAR byte count is negative");
+            }
+            component_string_bytes[string_components[index]] = count;
+            total_string_bytes = CheckedAdd(
+                total_string_bytes, count,
+                "representative selected VARCHAR bytes exceed signed 64-bit range");
+        }
+    }
+    if (total_string_bytes > max_selected_string_bytes) {
+        throw RepresentativeBudgetExceeded(
+            "representative selected VARCHAR bytes exceed their bounded output budget");
+    }
+    const auto projected_peak = CheckedAdd(
+        CurrentPersistentPayloadBytes(state),
+        SelectedExportWorkspaceBytes(state, selected_count,
+                                     total_string_bytes),
+        "representative selected export live payload exceeds signed 64-bit range");
+    EnforceLivePayloadBudget(state, projected_peak,
+                             max_call_live_payload_bytes);
+
+    std::vector<at::Tensor> values;
+    std::vector<at::Tensor> offsets;
+    std::vector<at::Tensor> bytes;
+    values.reserve(component_count);
+    offsets.reserve(component_count);
+    bytes.reserve(string_components.size());
+    auto created =
+        std::make_unique<tqex_representative_payload_selected_export>();
+    created->scalar_types = state->scalar_types;
+    created->row_count = selected_count;
+    created->component_byte_offsets.reserve(component_count + 1);
+    created->component_byte_offsets.push_back(0);
+    for (size_t component = 0; component < component_count; ++component) {
+        if (IsStringScalarType(state->scalar_types[component])) {
+            values.push_back(at::zeros({selected_count}, device_long_options));
+            offsets.push_back(at::cat(
+                {at::zeros({1}, device_long_options),
+                 at::cumsum(selected_lengths[component], 0)},
+                0));
+            bytes.push_back(GatherRawStringBytes(
+                state->dense_strings[component].bytes,
+                selected_starts[component], selected_lengths[component],
+                component_string_bytes[component]));
+        } else {
+            values.push_back(state->dense_values[component]
+                                 .index_select(0, selected)
+                                 .to(at::kLong));
+            offsets.push_back(
+                at::zeros({selected_count + 1}, device_long_options));
+        }
+        created->component_byte_offsets.push_back(CheckedAdd(
+            created->component_byte_offsets.back(),
+            component_string_bytes[component],
+            "representative selected component bytes exceed signed 64-bit range"));
+    }
+
+    created->values = at::stack(values).to(at::kCPU).contiguous();
+    created->offsets = at::stack(offsets).to(at::kCPU).contiguous();
+    created->validity =
+        at::stack(selected_validity).to(at::kByte).to(at::kCPU).contiguous();
+    created->bytes = bytes.empty()
+                         ? at::empty(
+                               {0}, at::TensorOptions()
+                                        .dtype(at::kByte)
+                                        .device(at::kCPU))
+                         : at::cat(bytes).to(at::kCPU).contiguous();
+    if (created->bytes.numel() != total_string_bytes) {
+        throw std::runtime_error(
+            "representative selected VARCHAR export byte count differs");
+    }
+    return created;
 }
 
 void CaptureNewRepresentatives(
@@ -1148,6 +1349,94 @@ tqex_representative_payload_state_export_dense_string_component(
                   "unknown native representative VARCHAR export error");
         return 1;
     }
+}
+
+extern "C" int32_t tqex_representative_payload_state_export_selected(
+    const tqex_representative_payload_state *state,
+    const int64_t *selected_dense_ids, int64_t selected_count,
+    int64_t max_selected_string_bytes,
+    int64_t max_call_live_payload_bytes,
+    tqex_representative_payload_selected_export **result, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (result) {
+        *result = nullptr;
+    }
+    try {
+        if (!result) {
+            throw std::invalid_argument(
+                "representative selected export output must not be null");
+        }
+        auto exported = BuildSelectedExport(
+            state, selected_dense_ids, selected_count,
+            max_selected_string_bytes, max_call_live_payload_bytes);
+        *result = exported.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown native representative selected export error");
+        return 1;
+    }
+}
+
+extern "C" int32_t
+tqex_representative_payload_selected_export_component_view(
+    const tqex_representative_payload_selected_export *result,
+    int32_t component_index,
+    tqex_representative_payload_selected_component_view *view, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (view) {
+        std::memset(view, 0, sizeof(*view));
+    }
+    try {
+        if (!result || !view) {
+            throw std::invalid_argument(
+                "representative selected export view arguments are invalid");
+        }
+        if (component_index < 0 ||
+            static_cast<size_t>(component_index) >=
+                result->scalar_types.size()) {
+            throw std::out_of_range(
+                "representative selected export component is out of range");
+        }
+        const auto component = static_cast<size_t>(component_index);
+        const auto string_component =
+            IsStringScalarType(result->scalar_types[component]);
+        view->scalar_type = result->scalar_types[component];
+        view->row_count = result->row_count;
+        view->validity = result->validity[component].data_ptr<uint8_t>();
+        if (string_component) {
+            const auto byte_begin =
+                result->component_byte_offsets[component];
+            const auto byte_end =
+                result->component_byte_offsets[component + 1];
+            view->offsets = result->offsets[component].data_ptr<int64_t>();
+            view->bytes = byte_end == byte_begin
+                              ? nullptr
+                              : result->bytes.data_ptr<uint8_t>() + byte_begin;
+            view->byte_count = byte_end - byte_begin;
+        } else {
+            view->values = result->values[component].data_ptr<int64_t>();
+        }
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(
+            error, error_capacity,
+            "unknown native representative selected export view error");
+        return 1;
+    }
+}
+
+extern "C" void tqex_representative_payload_selected_export_destroy(
+    tqex_representative_payload_selected_export *result) {
+    delete result;
 }
 
 extern "C" void tqex_representative_payload_state_destroy(

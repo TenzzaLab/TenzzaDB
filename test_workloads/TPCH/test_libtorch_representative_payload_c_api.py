@@ -37,6 +37,22 @@ class RepresentativeState(ctypes.Structure):
     pass
 
 
+class RepresentativeSelectedExport(ctypes.Structure):
+    pass
+
+
+class RepresentativeSelectedComponentView(ctypes.Structure):
+    _fields_ = [
+        ("scalar_type", ctypes.c_int32),
+        ("values", ctypes.POINTER(ctypes.c_int64)),
+        ("offsets", ctypes.POINTER(ctypes.c_int64)),
+        ("bytes", ctypes.POINTER(ctypes.c_uint8)),
+        ("validity", ctypes.POINTER(ctypes.c_uint8)),
+        ("row_count", ctypes.c_int64),
+        ("byte_count", ctypes.c_int64),
+    ]
+
+
 def _error():
     return ctypes.create_string_buffer(ERROR_CAPACITY)
 
@@ -129,6 +145,30 @@ def library():
         ctypes.c_size_t,
     ]
     lib.tqex_representative_payload_state_export_dense_string_component.restype = ctypes.c_int32
+    lib.tqex_representative_payload_state_export_selected.argtypes = [
+        ctypes.POINTER(RepresentativeState),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.POINTER(RepresentativeSelectedExport)),
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.tqex_representative_payload_state_export_selected.restype = ctypes.c_int32
+    lib.tqex_representative_payload_selected_export_component_view.argtypes = [
+        ctypes.POINTER(RepresentativeSelectedExport),
+        ctypes.c_int32,
+        ctypes.POINTER(RepresentativeSelectedComponentView),
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    lib.tqex_representative_payload_selected_export_component_view.restype = (
+        ctypes.c_int32
+    )
+    lib.tqex_representative_payload_selected_export_destroy.argtypes = [
+        ctypes.POINTER(RepresentativeSelectedExport)
+    ]
     lib.tqex_representative_payload_state_destroy.argtypes = [
         ctypes.POINTER(RepresentativeState)
     ]
@@ -373,8 +413,68 @@ def _export_strings(library, state, component, count, byte_capacity=4096):
     return decoded, list(validity)[:row_count]
 
 
+def _export_selected(
+    library,
+    state,
+    selected_dense_ids,
+    *,
+    max_string_bytes=1 << 20,
+    max_live_payload_bytes=1 << 30,
+):
+    selected = (
+        (ctypes.c_int64 * len(selected_dense_ids))(*selected_dense_ids)
+        if selected_dense_ids
+        else None
+    )
+    exported = ctypes.POINTER(RepresentativeSelectedExport)()
+    error = _error()
+    status = library.tqex_representative_payload_state_export_selected(
+        state,
+        selected,
+        len(selected_dense_ids),
+        max_string_bytes,
+        max_live_payload_bytes,
+        ctypes.byref(exported),
+        error,
+        len(error),
+    )
+    if status != 0:
+        return status, error.value.decode("utf-8", errors="replace"), None
+    components = []
+    try:
+        component = 0
+        while True:
+            view = RepresentativeSelectedComponentView()
+            error = _error()
+            status = (
+                library.tqex_representative_payload_selected_export_component_view(
+                    exported, component, ctypes.byref(view), error, len(error)
+                )
+            )
+            if status != 0:
+                detail = error.value.decode("utf-8", errors="replace")
+                if "out of range" in detail:
+                    break
+                raise AssertionError(detail)
+            validity = [view.validity[index] for index in range(view.row_count)]
+            if view.scalar_type == ScalarType.STRING:
+                offsets = [view.offsets[index] for index in range(view.row_count + 1)]
+                raw = bytes(view.bytes[index] for index in range(view.byte_count))
+                values = [
+                    raw[offsets[index] : offsets[index + 1]]
+                    for index in range(view.row_count)
+                ]
+            else:
+                values = [view.values[index] for index in range(view.row_count)]
+            components.append((values, validity))
+            component += 1
+    finally:
+        library.tqex_representative_payload_selected_export_destroy(exported)
+    return 0, "", components
+
+
 def test_public_version_and_cpu_backend(library):
-    assert library.tqex_representative_payload_c_api_version() == 1
+    assert library.tqex_representative_payload_c_api_version() == 2
     error = _error()
     assert (
         library.tqex_representative_payload_backend_available(
@@ -382,6 +482,32 @@ def test_public_version_and_cpu_backend(library):
         )
         == 1
     ), error.value.decode()
+
+
+def test_extension_loader_requires_selected_export_v2_symbols():
+    header = (
+        PROJECT_ROOT / "native" / "include" / "tqex_representative_payload_c_api.h"
+    ).read_text(encoding="utf-8")
+    loader = (
+        PROJECT_ROOT
+        / "duckdb_extension"
+        / "src"
+        / "tqex"
+        / "native_aggregate_backend.cpp"
+    ).read_text(encoding="utf-8")
+    assert "TQEX_REPRESENTATIVE_PAYLOAD_C_API_VERSION 2u" in header
+    for symbol in (
+        "tqex_representative_payload_state_export_selected",
+        "tqex_representative_payload_selected_export_component_view",
+        "tqex_representative_payload_selected_export_destroy",
+    ):
+        assert f'"{symbol}"' in loader
+    required = loader[
+        loader.index("!representative_payload_export_selected") :
+        loader.index("representative payload TQEX C API symbols")
+    ]
+    assert "!representative_payload_selected_export_component_view" in required
+    assert "!representative_payload_selected_export_destroy" in required
 
 
 def test_numeric_first_discovery_selection_and_cross_morsel(library):
@@ -507,6 +633,95 @@ def test_proven_mode_skips_runtime_comparison(library):
         assert _capture(library, state, batch, slots[0], slots[1:], 1) == (0, "")
         assert _finalize(library, state) == (0, "")
         assert _export_numeric(library, state, 0, 1) == ([10], [1])
+    finally:
+        if batch:
+            library.tqex_batch_destroy(batch)
+        library.tqex_representative_payload_state_destroy(state)
+
+
+def test_selected_export_preserves_arbitrary_order_duplicates_and_raw_values(library):
+    state = _create_state(
+        library,
+        [ScalarType.INT64, ScalarType.BOOL, ScalarType.STRING],
+        ValidationMode.PROVEN,
+    )
+    batch = None
+    try:
+        batch, slots = _make_batch(
+            library,
+            -1,
+            [
+                (ScalarType.INT64, [0, 1, 2, 3], None),
+                (ScalarType.INT64, [10, 0, 30, 40], [1, 0, 1, 1]),
+                (ScalarType.BOOL, [1, 0, 1, 0], None),
+                (
+                    ScalarType.STRING,
+                    [b"a\x00\xff", b"", None, b"tail"],
+                    None,
+                ),
+            ],
+        )
+        assert _capture(library, state, batch, slots[0], slots[1:], 4) == (0, "")
+        assert _finalize(library, state) == (0, "")
+        status, detail, components = _export_selected(
+            library, state, [3, 0, 2, 1, 2]
+        )
+        assert (status, detail) == (0, "")
+        assert components == [
+            ([40, 10, 30, 0, 30], [1, 1, 1, 0, 1]),
+            ([0, 1, 1, 0, 1], [1, 1, 1, 1, 1]),
+            ([b"tail", b"a\x00\xff", b"", b"", b""], [1, 1, 0, 1, 0]),
+        ]
+        assert _export_selected(library, state, [])[2] == [
+            ([], []),
+            ([], []),
+            ([], []),
+        ]
+    finally:
+        if batch:
+            library.tqex_batch_destroy(batch)
+        library.tqex_representative_payload_state_destroy(state)
+
+
+def test_selected_export_bounds_fail_before_publishing_result(library):
+    state = _create_state(
+        library, [ScalarType.STRING], ValidationMode.PROVEN
+    )
+    batch = None
+    try:
+        batch, slots = _make_batch(
+            library,
+            -1,
+            [
+                (ScalarType.INT64, [0, 1], None),
+                (ScalarType.STRING, [b"alpha", b"beta"], None),
+            ],
+        )
+        assert _capture(library, state, batch, slots[0], slots[1:], 2) == (0, "")
+        assert _finalize(library, state) == (0, "")
+
+        status, detail, components = _export_selected(library, state, [2])
+        assert status == 1
+        assert "outside the active range" in detail
+        assert components is None
+
+        status, detail, components = _export_selected(
+            library, state, [1, 0], max_string_bytes=8
+        )
+        assert status == 1
+        assert "selected VARCHAR bytes" in detail
+        assert components is None
+
+        status, detail, components = _export_selected(
+            library, state, [1, 0], max_live_payload_bytes=1
+        )
+        assert status == 1
+        assert "max_live_payload_bytes" in detail
+        assert components is None
+
+        assert _export_selected(library, state, [1, 0])[2] == [
+            ([b"beta", b"alpha"], [1, 1])
+        ]
     finally:
         if batch:
             library.tqex_batch_destroy(batch)
@@ -672,6 +887,7 @@ def test_cuda_raw_varchar_numeric_parity(library):
             actual = (
                 _export_numeric(library, state, 0, 3),
                 _export_strings(library, state, 1, 3),
+                _export_selected(library, state, [2, 0, 1, 2])[2],
             )
             if expected is None:
                 expected = actual

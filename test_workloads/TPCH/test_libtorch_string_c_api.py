@@ -815,6 +815,53 @@ class LibtorchStringCApiTests(unittest.TestCase):
         if available and torch.cuda.is_available():
             self.assertEqual(run(0), [0, 3, 6])
 
+    def test_contains_long_pattern_tiles_are_exact_and_cuda_matches_cpu(self):
+        utf8_tail = "雪人".encode("utf-8") * 16
+        pattern = b"A" * 64 + b"\x00" + utf8_tail
+        near_miss = b"A" * 64 + b"\x01" + utf8_tail
+        strings = [
+            b"prefix-" + pattern + b"-suffix",
+            b"prefix-" + near_miss + b"-suffix",
+            pattern + pattern,
+            b"ababa",
+            b"null-" + pattern,
+        ]
+        validity = [1, 1, 1, 1, 0]
+        predicate, predicate_buffer = self._make_predicate(
+            StringPredicateKind.LIKE,
+            StringLikeKind.CONTAINS,
+            pattern,
+        )
+        cpu = self._evaluate_strings(
+            predicate, strings, validity=validity, device_index=-1
+        )
+        self.assertEqual(cpu, [1, 0, 1, 0, 0])
+        available, _ = self._backend_available(0)
+        if available and torch.cuda.is_available():
+            self.assertEqual(
+                self._evaluate_strings(
+                    predicate, strings, validity=validity, device_index=0
+                ),
+                cpu,
+            )
+        _ = predicate_buffer
+
+    def test_contains_overlap_and_candidate_chunk_boundary(self):
+        payload = b"x" * ((1 << 20) + 17) + b"ababa"
+        predicate, predicate_buffer = self._make_predicate(
+            StringPredicateKind.LIKE,
+            StringLikeKind.CONTAINS,
+            b"aba",
+        )
+        self.assertEqual(
+            self._evaluate_strings(
+                predicate,
+                [payload, payload[:-1], b"aba", b"abba"],
+            ),
+            [1, 1, 1, 0],
+        )
+        _ = predicate_buffer
+
     def test_negated_empty_contains_rejects_every_valid_row(self):
         batch = self._create_batch(4)
         try:
@@ -897,12 +944,21 @@ class LibtorchStringCApiTests(unittest.TestCase):
         finally:
             self._destroy_batch(batch)
 
-    def test_contains_source_avoids_candidate_by_pattern_index_matrix(self):
+    def test_contains_source_uses_bounded_candidate_pattern_matrix(self):
         source = STRING_SOURCE.read_text(encoding="utf-8")
-        self.assertNotIn("candidate_starts.unsqueeze(1)", source)
-        self.assertNotIn("flat_indices = (candidate_starts", source)
-        self.assertIn("for (int64_t pattern_offset = 0;", source)
-        self.assertIn("constexpr int64_t kCandidateChunk = 1LL << 20;", source)
+        contains_region = source.split("at::Tensor EvaluateContains", 1)[1].split(
+            "at::Tensor CompareAtPositions", 1
+        )[0]
+        self.assertIn("kContainsCandidateChunk = 1LL << 20", contains_region)
+        self.assertIn("kContainsMatrixElementCap = 8LL << 20", contains_region)
+        self.assertIn("kContainsPatternByteChunk = 64", contains_region)
+        self.assertIn("candidate_starts.unsqueeze(1)", contains_region)
+        self.assertIn("pattern_offsets", contains_region)
+        self.assertIn(".all(1)", contains_region)
+        self.assertIn(
+            "pattern_offset += kContainsPatternByteChunk", contains_region
+        )
+        self.assertNotIn("++pattern_offset", contains_region)
         header = STRING_HEADER.read_text(encoding="utf-8")
         self.assertIn("ESCAPE/ILIKE/collation", header)
 

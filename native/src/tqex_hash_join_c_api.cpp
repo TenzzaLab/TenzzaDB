@@ -1020,6 +1020,9 @@ namespace {
 
 constexpr int32_t kPersistentHashJoinMaxCpuThreads = 8;
 constexpr int64_t kPersistentHashJoinMinimumCapacity = 16;
+constexpr int64_t kPersistentExistenceProbeTiles[] = {65536, 16384, 4096};
+constexpr int64_t kPersistentExistenceSmallHashRange = 64;
+constexpr int64_t kPersistentExistenceCollisionBuildBlockRows = 256;
 
 int64_t CheckedPayloadAdd(int64_t left, int64_t right) {
     if (left < 0 || right < 0 ||
@@ -1208,6 +1211,27 @@ bool PersistentFailBeforeBuildMatchPublishForTesting() {
     const auto configured =
         std::getenv("TQEX_TEST_HASH_JOIN_FAIL_BEFORE_BUILD_MATCH_PUBLISH");
     return configured && std::strcmp(configured, "1") == 0;
+}
+
+int64_t PersistentExistenceMaxTileRowsForTesting() {
+    const auto configured = std::getenv(
+        "TQEX_TEST_HASH_JOIN_EXISTENCE_MAX_TILE_ROWS");
+    if (!configured || !configured[0]) {
+        return kPersistentExistenceProbeTiles[0];
+    }
+    char *end = nullptr;
+    const auto parsed = std::strtoll(configured, &end, 10);
+    if (!end || *end != '\0') {
+        throw std::invalid_argument(
+            "persistent existence test tile must be 4096, 16384, or 65536");
+    }
+    for (const auto candidate : kPersistentExistenceProbeTiles) {
+        if (parsed == candidate) {
+            return parsed;
+        }
+    }
+    throw std::invalid_argument(
+        "persistent existence test tile must be 4096, 16384, or 65536");
 }
 
 void EnsurePersistentCpuThreadCap() {
@@ -2118,28 +2142,27 @@ PersistentMatches MatchPersistentProbePairs(
                               std::move(build_has_match)};
 }
 
-void PreflightPersistentProbeExistence(
+int64_t PersistentProbeExistencePayloadBytes(
     const tqex_hash_join_state *state, const PersistentProbeInput &probe,
-    int64_t probe_row_count, PersistentProbeBudget *budget) {
-    if (!budget) {
-        return;
+    int64_t probe_row_count, const PersistentProbeBudget &budget,
+    int64_t probe_tile_rows) {
+    if (probe_tile_rows <= 0) {
+        throw std::invalid_argument(
+            "persistent existence probe tile must be positive");
     }
-    constexpr int64_t kProbeChunkRows = 4096;
-    constexpr int64_t kSmallHashRange = 64;
-    constexpr int64_t kCollisionBuildBlockRows = 256;
     const auto chunk_rows = std::min<int64_t>(
-        probe.valid_rows.numel(), kProbeChunkRows);
+        probe.valid_rows.numel(), probe_tile_rows);
     const auto small_candidates = CheckedPayloadMultiply(
-        chunk_rows, kSmallHashRange);
+        chunk_rows, kPersistentExistenceSmallHashRange);
     const auto collision_cells = CheckedPayloadMultiply(
-        chunk_rows, kCollisionBuildBlockRows);
+        chunk_rows, kPersistentExistenceCollisionBuildBlockRows);
 
     // Conservatively cover the simultaneously-live existence bitmaps, one
     // probe chunk, the <=64-candidate exact path, the collision fallback
     // matrix, and one run's matched-group expansion. The constants include all
     // INT64 indices and temporary BOOL comparisons used by the current ATen
     // implementation; only one run/chunk/block is processed at a time.
-    auto requested = budget->base_live_payload_bytes;
+    auto requested = budget.base_live_payload_bytes;
     requested = CheckedPayloadAdd(
         requested, CheckedPayloadMultiply(probe_row_count, 16));
     requested = CheckedPayloadAdd(
@@ -2151,22 +2174,46 @@ void PreflightPersistentProbeExistence(
     requested = CheckedPayloadAdd(
         requested, CheckedPayloadMultiply(collision_cells, 4));
     requested = CheckedPayloadAdd(requested, 4096);
+    return requested;
+}
+
+int64_t SelectPersistentProbeExistenceTileRows(
+    const tqex_hash_join_state *state, const PersistentProbeInput &probe,
+    int64_t probe_row_count, PersistentProbeBudget *budget) {
+    const auto max_tile = PersistentExistenceMaxTileRowsForTesting();
+    if (!budget) {
+        return std::min<int64_t>(4096, max_tile);
+    }
+
+    int64_t minimum_requested = -1;
+    for (const auto candidate : kPersistentExistenceProbeTiles) {
+        if (candidate > max_tile) {
+            continue;
+        }
+        const auto requested = PersistentProbeExistencePayloadBytes(
+            state, probe, probe_row_count, *budget, candidate);
+        minimum_requested = requested;
+        if (requested <= budget->max_live_payload_bytes) {
+            PreflightPersistentProbePayload(
+                state, budget, requested, "probe existence match");
+            return candidate;
+        }
+    }
     PreflightPersistentProbePayload(
-        state, budget, requested, "probe existence match");
+        state, budget, minimum_requested, "probe existence match");
+    throw std::logic_error(
+        "persistent existence minimum probe tile preflight did not fail");
 }
 
 PersistentMatches MatchPersistentProbeExistence(
     const tqex_hash_join_state *state, const PersistentProbeInput &probe,
     int64_t probe_row_count, PersistentProbeBudget *budget) {
-    constexpr int64_t kProbeChunkRows = 4096;
-    constexpr int64_t kSmallHashRange = 64;
-    constexpr int64_t kCollisionBuildBlockRows = 256;
+    const auto probe_tile_rows = SelectPersistentProbeExistenceTileRows(
+        state, probe, probe_row_count, budget);
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(state->device);
     const auto bool_options =
         at::TensorOptions().dtype(at::kBool).device(state->device);
-    PreflightPersistentProbeExistence(
-        state, probe, probe_row_count, budget);
     auto probe_has_match = at::zeros({probe_row_count}, bool_options);
     auto build_has_match =
         at::zeros({state->build_row_count}, bool_options);
@@ -2178,9 +2225,9 @@ PersistentMatches MatchPersistentProbeExistence(
         auto existence_hit = at::zeros({run.existence_count}, bool_options);
         for (int64_t probe_base = 0;
              probe_base < probe.valid_rows.numel();
-             probe_base += kProbeChunkRows) {
+             probe_base += probe_tile_rows) {
             const auto probe_count = std::min(
-                kProbeChunkRows, probe.valid_rows.numel() - probe_base);
+                probe_tile_rows, probe.valid_rows.numel() - probe_base);
             auto query_rows =
                 probe.valid_rows.narrow(0, probe_base, probe_count);
             auto query_hashes =
@@ -2191,7 +2238,8 @@ PersistentMatches MatchPersistentProbeExistence(
             auto lengths = upper - lower;
 
             auto small_positions =
-                lengths.le(kSmallHashRange).nonzero().reshape({-1});
+                lengths.le(kPersistentExistenceSmallHashRange)
+                    .nonzero().reshape({-1});
             if (small_positions.numel() > 0) {
                 auto small_rows =
                     query_rows.index_select(0, small_positions);
@@ -2227,7 +2275,8 @@ PersistentMatches MatchPersistentProbeExistence(
             }
 
             auto large_positions =
-                lengths.gt(kSmallHashRange).nonzero().reshape({-1});
+                lengths.gt(kPersistentExistenceSmallHashRange)
+                    .nonzero().reshape({-1});
             if (large_positions.numel() == 0) {
                 continue;
             }
@@ -2236,9 +2285,9 @@ PersistentMatches MatchPersistentProbeExistence(
                 probe.row_hashes.index_select(0, large_rows);
             for (int64_t build_base = 0;
                  build_base < run.existence_count;
-                 build_base += kCollisionBuildBlockRows) {
+                 build_base += kPersistentExistenceCollisionBuildBlockRows) {
                 const auto build_count = std::min(
-                    kCollisionBuildBlockRows,
+                    kPersistentExistenceCollisionBuildBlockRows,
                     run.existence_count - build_base);
                 auto block_rows =
                     run.existence_rows.narrow(0, build_base, build_count);
@@ -3175,9 +3224,6 @@ extern "C" int32_t tqex_hash_join_state_accumulate_build_matches(
         requested = CheckedPayloadAdd(
             requested,
             CheckedPayloadMultiply(state->build_row_count, 64));
-        // MatchPersistentProbeExistence bounds collision work to 4096 probe
-        // rows by 64 small candidates or 256 large-collision build rows.
-        requested = CheckedPayloadAdd(requested, 16 * 1024 * 1024);
         budget.base_live_payload_bytes = requested;
         PreflightPersistentProbePayload(
             state, &budget, requested, "build-output probe accumulation");
@@ -3185,7 +3231,7 @@ extern "C" int32_t tqex_hash_join_state_accumulate_build_matches(
         auto probe = LoadPersistentProbeInput(
             state, probe_batch, probe_key_slots, probe_key_count);
         auto matches = MatchPersistentProbeExistence(
-            state, probe, probe_batch->row_count, nullptr);
+            state, probe, probe_batch->row_count, &budget);
         auto accumulated =
             state->accumulated_build_matches | matches.build_has_match;
 

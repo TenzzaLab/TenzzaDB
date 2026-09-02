@@ -15,9 +15,10 @@
 extern "C" {
 #endif
 
-#define TQEX_REPRESENTATIVE_PAYLOAD_C_API_VERSION 1u
+#define TQEX_REPRESENTATIVE_PAYLOAD_C_API_VERSION 2u
 #define TQEX_REPRESENTATIVE_PAYLOAD_C_API_ERROR_CAPACITY 256u
 #define TQEX_REPRESENTATIVE_PAYLOAD_MAX_COMPONENTS 8u
+#define TQEX_REPRESENTATIVE_PAYLOAD_SELECTED_EXPORT_MAX_ROWS 4096u
 
 typedef enum tqex_representative_payload_scalar_type {
     TQEX_REPRESENTATIVE_SCALAR_INT32 = 1,
@@ -33,7 +34,19 @@ typedef enum tqex_representative_payload_validation_mode {
 
 typedef struct tqex_representative_payload_state
     tqex_representative_payload_state;
+typedef struct tqex_representative_payload_selected_export
+    tqex_representative_payload_selected_export;
 typedef struct tqex_batch_state tqex_batch_state;
+
+typedef struct tqex_representative_payload_selected_component_view {
+    int32_t scalar_type;
+    const int64_t *values;
+    const int64_t *offsets;
+    const uint8_t *bytes;
+    const uint8_t *validity;
+    int64_t row_count;
+    int64_t byte_count;
+} tqex_representative_payload_selected_component_view;
 
 TQEX_REPRESENTATIVE_PAYLOAD_C_API uint32_t
 tqex_representative_payload_c_api_version(void);
@@ -111,6 +124,35 @@ tqex_representative_payload_state_export_dense_string_component(
     int64_t bytes_out_capacity, uint8_t *validity_out,
     int64_t validity_out_capacity, int64_t *offsets_written,
     int64_t *bytes_written, char *error, size_t error_capacity);
+
+// Tensorized arbitrary-order selected export. selected_dense_ids is copied to
+// the target device once; every component is gathered in the caller's exact
+// order, including duplicate ids. The opaque result owns packed CPU buffers
+// until destroy. max_selected_string_bytes bounds the combined raw VARCHAR
+// payload, while max_call_live_payload_bytes bounds state plus conservative
+// device workspace before any output result is published.
+TQEX_REPRESENTATIVE_PAYLOAD_C_API int32_t
+tqex_representative_payload_state_export_selected(
+    const tqex_representative_payload_state *state,
+    const int64_t *selected_dense_ids, int64_t selected_count,
+    int64_t max_selected_string_bytes,
+    int64_t max_call_live_payload_bytes,
+    tqex_representative_payload_selected_export **result, char *error,
+    size_t error_capacity);
+
+// Returns a read-only component view. Numeric components expose values and
+// validity; VARCHAR components expose offsets, bytes, and validity. All
+// pointers remain valid until selected_export_destroy.
+TQEX_REPRESENTATIVE_PAYLOAD_C_API int32_t
+tqex_representative_payload_selected_export_component_view(
+    const tqex_representative_payload_selected_export *result,
+    int32_t component_index,
+    tqex_representative_payload_selected_component_view *view, char *error,
+    size_t error_capacity);
+
+TQEX_REPRESENTATIVE_PAYLOAD_C_API void
+tqex_representative_payload_selected_export_destroy(
+    tqex_representative_payload_selected_export *result);
 
 TQEX_REPRESENTATIVE_PAYLOAD_C_API void
 tqex_representative_payload_state_destroy(

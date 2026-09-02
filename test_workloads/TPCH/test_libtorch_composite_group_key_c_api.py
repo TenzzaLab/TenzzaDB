@@ -182,6 +182,36 @@ class CompositeGroupKeyTest(unittest.TestCase):
             ctypes.c_size_t,
         ]
         lib.tqex_composite_group_key_state_export_dense_string_component.restype = ctypes.c_int32
+        lib.tqex_composite_group_key_state_export_selected_dense_component.argtypes = [
+            ctypes.POINTER(CompositeState),
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.tqex_composite_group_key_state_export_selected_dense_component.restype = ctypes.c_int32
+        lib.tqex_composite_group_key_state_export_selected_dense_string_component.argtypes = [
+            ctypes.POINTER(CompositeState),
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.tqex_composite_group_key_state_export_selected_dense_string_component.restype = ctypes.c_int32
         lib.tqex_composite_group_key_state_destroy.argtypes = [
             ctypes.POINTER(CompositeState)
         ]
@@ -591,6 +621,92 @@ class CompositeGroupKeyTest(unittest.TestCase):
             for index in range(string_count)
         ]
 
+    def export_selected_component(self, state, component, dense_ids):
+        count = len(dense_ids)
+        ids = (ctypes.c_int64 * max(1, count))(*dense_ids)
+        values = (ctypes.c_int64 * max(1, count))()
+        validity = (ctypes.c_uint8 * max(1, count))()
+        written = ctypes.c_int64(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_composite_group_key_state_export_selected_dense_component(
+            state,
+            component,
+            ids if count else None,
+            count,
+            values,
+            validity,
+            count,
+            ctypes.byref(written),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error(error))
+        self.assertEqual(written.value, count)
+        return [values[index] if validity[index] else None for index in range(count)]
+
+    def export_selected_string_component(
+        self, state, component, dense_ids, bytes_capacity=1024 * 1024
+    ):
+        count = len(dense_ids)
+        ids = (ctypes.c_int64 * max(1, count))(*dense_ids)
+        offsets = (ctypes.c_int64 * max(1, count + 1))()
+        payload = (ctypes.c_uint8 * max(1, bytes_capacity))()
+        validity = (ctypes.c_uint8 * max(1, count))()
+        offsets_written = ctypes.c_int64(-1)
+        bytes_written = ctypes.c_int64(-1)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_composite_group_key_state_export_selected_dense_string_component(
+            state,
+            component,
+            ids if count else None,
+            count,
+            offsets,
+            count + 1,
+            payload,
+            bytes_capacity,
+            validity,
+            count,
+            ctypes.byref(offsets_written),
+            ctypes.byref(bytes_written),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 0, self._error(error))
+        self.assertEqual(offsets_written.value, count + 1)
+        raw = bytes(payload[: bytes_written.value])
+        return [
+            raw[offsets[index] : offsets[index + 1]]
+            if validity[index]
+            else None
+            for index in range(count)
+        ]
+
+    def run_selected_export_case(self, device_index):
+        state = self.create_state(
+            [ScalarType.STRING, ScalarType.INT64], device_index
+        )
+        batch = self.create_batch(5, device_index)
+        try:
+            slots = [
+                self.add_string_column(
+                    batch, [b"", b"a\x00b", b"null", b"\xff", b"tail"],
+                    [1, 1, 0, 1, 1]
+                ),
+                self.add_column(
+                    batch, ScalarType.INT64, [10, 20, 999, 40, 50],
+                    [1, 1, 0, 1, 1]
+                ),
+            ]
+            self.encode(state, batch, slots)
+            dense_ids = [4, 1, 4, 2, 0, 3]
+            return (
+                self.export_selected_component(state, 1, dense_ids),
+                self.export_selected_string_component(state, 0, dense_ids),
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
     def count_groups(self, batch_records, group_count, device_index):
         specs = (GroupedAggregateSpec * 1)(
             GroupedAggregateSpec(GroupedAggregateKind.COUNT_STAR, ScalarType.INT32, -1)
@@ -699,7 +815,7 @@ class CompositeGroupKeyTest(unittest.TestCase):
             self.library.tqex_composite_group_key_state_destroy(state)
 
     def test_version_and_cpu_backend_probe(self):
-        self.assertEqual(self.library.tqex_composite_group_key_c_api_version(), 4)
+        self.assertEqual(self.library.tqex_composite_group_key_c_api_version(), 5)
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
         self.assertEqual(
             self.library.tqex_composite_group_key_backend_available(-1, error, len(error)),
@@ -905,6 +1021,149 @@ class CompositeGroupKeyTest(unittest.TestCase):
             )
             self.assertEqual(
                 self.export_component(state, 1), [1, 2, 3, 4]
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_selected_component_exports_preserve_order_duplicates_and_validity(self):
+        state = self.create_state(
+            [ScalarType.STRING, ScalarType.INT64, ScalarType.STRING]
+        )
+        batch = self.create_batch(6)
+        try:
+            slots = [
+                self.add_string_column(
+                    batch,
+                    [b"", b"a\x00b", b"ignored-null", b"\xff", b"tail", b"unused"],
+                    [1, 1, 0, 1, 1, 1],
+                ),
+                self.add_column(
+                    batch,
+                    ScalarType.INT64,
+                    [10, 20, 999, 40, 50, 60],
+                    [1, 1, 0, 1, 1, 1],
+                ),
+                self.add_string_column(
+                    batch,
+                    [b"zero", b"one", b"null", b"three", b"", b"unused"],
+                    [1, 1, 0, 1, 1, 1],
+                ),
+            ]
+            selector = self.add_column(
+                batch, ScalarType.INT32, [1, 1, 1, 1, 1, 0]
+            )
+            self.apply_selection(batch, selector)
+            self.encode(state, batch, slots)
+            dense_ids = [4, 1, 4, 2, 0, 3]
+            self.assertEqual(
+                self.export_selected_component(state, 1, dense_ids),
+                [50, 20, 50, None, 10, 40],
+            )
+            self.assertEqual(
+                self.export_selected_string_component(state, 0, dense_ids),
+                [b"tail", b"a\x00b", b"tail", None, b"", b"\xff"],
+            )
+            self.assertEqual(
+                self.export_selected_string_component(state, 2, dense_ids),
+                [b"", b"one", b"", None, b"zero", b"three"],
+            )
+            self.assertEqual(self.export_selected_component(state, 1, []), [])
+            self.assertEqual(
+                self.export_selected_string_component(state, 0, []), []
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_selected_string_export_preflights_capacity_and_keeps_state_reusable(self):
+        state = self.create_bounded_state(
+            [ScalarType.STRING],
+            max_groups=8,
+            max_string_bytes=1024,
+            max_live_payload_bytes=8 * 1024 * 1024,
+        )
+        batch = self.create_batch(3)
+        try:
+            slot = self.add_string_column(batch, [b"alpha", b"beta", b"gamma"])
+            self.encode(state, batch, [slot])
+            ids = (ctypes.c_int64 * 3)(2, 0, 1)
+            offsets = (ctypes.c_int64 * 4)()
+            payload = (ctypes.c_uint8 * 4)()
+            validity = (ctypes.c_uint8 * 3)()
+            offsets_written = ctypes.c_int64(-1)
+            bytes_written = ctypes.c_int64(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_composite_group_key_state_export_selected_dense_string_component(
+                state,
+                0,
+                ids,
+                3,
+                offsets,
+                4,
+                payload,
+                4,
+                validity,
+                3,
+                ctypes.byref(offsets_written),
+                ctypes.byref(bytes_written),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertIn("byte capacity", self._error(error))
+            self.assertEqual(offsets_written.value, 0)
+            self.assertEqual(bytes_written.value, 0)
+            self.assertEqual(
+                self.export_selected_string_component(state, 0, [2, 0, 1]),
+                [b"gamma", b"alpha", b"beta"],
+            )
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_composite_group_key_state_destroy(state)
+
+    def test_selected_string_export_preflights_live_workspace(self):
+        state = self.create_bounded_state(
+            [ScalarType.STRING],
+            max_groups=1,
+            max_string_bytes=16,
+            max_live_payload_bytes=1024 * 1024,
+        )
+        batch = self.create_batch(1)
+        try:
+            slot = self.add_string_column(batch, [b"resident"])
+            self.encode(state, batch, [slot])
+            count = 20_000
+            ids = (ctypes.c_int64 * count)(*([0] * count))
+            offsets = (ctypes.c_int64 * (count + 1))()
+            payload = (ctypes.c_uint8 * (count * 8))()
+            validity = (ctypes.c_uint8 * count)()
+            offsets_written = ctypes.c_int64(-1)
+            bytes_written = ctypes.c_int64(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_composite_group_key_state_export_selected_dense_string_component(
+                state,
+                0,
+                ids,
+                count,
+                offsets,
+                count + 1,
+                payload,
+                count * 8,
+                validity,
+                count,
+                ctypes.byref(offsets_written),
+                ctypes.byref(bytes_written),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertIn("max_live_payload_bytes", self._error(error))
+            self.assertEqual(offsets_written.value, 0)
+            self.assertEqual(bytes_written.value, 0)
+            self.assertEqual(
+                self.export_selected_string_component(state, 0, [0]),
+                [b"resident"],
             )
         finally:
             self.library.tqex_batch_destroy(batch)
@@ -2228,6 +2487,18 @@ class CompositeGroupKeyTest(unittest.TestCase):
             'extern "C" int32_t tqex_composite_group_key_state_export_dense_component'
         )
         encode_source = source[:export_boundary]
+        candidate_start = encode_source.find(
+            "CandidatePairStats AnalyzeCandidatePairs"
+        )
+        candidate_end = encode_source.find(
+            "void ResolveBoundedCandidatePairs", candidate_start
+        )
+        candidate_analysis = (
+            encode_source[candidate_start:candidate_end]
+            if candidate_start >= 0 and candidate_end >= 0
+            else ""
+        )
+        device_only_encode_source = encode_source.replace(candidate_analysis, "")
         for forbidden in (
             "unordered_map",
             "std::map",
@@ -2239,7 +2510,7 @@ class CompositeGroupKeyTest(unittest.TestCase):
             ".to(at::kCPU)",
             "data_ptr<",
         ):
-            self.assertNotIn(forbidden, encode_source)
+            self.assertNotIn(forbidden, device_only_encode_source)
         self.assertNotIn("at::cat({state->dense_values", encode_source)
         self.assertNotIn("at::cat({state->dense_validity", encode_source)
         self.assertIn("at::argsort", encode_source)
@@ -2250,8 +2521,21 @@ class CompositeGroupKeyTest(unittest.TestCase):
         self.assertIn("kMaxCandidatePairs", encode_source)
         self.assertIn("kMaxAverageCandidatePairs", encode_source)
         self.assertIn("ExactLookupRunFallback", encode_source)
-        self.assertIn("RequiresExactRunFallback", encode_source)
+        self.assertIn("AnalyzeCandidatePairs", encode_source)
         self.assertIn("ResolveBoundedCandidatePairs", encode_source)
+        lookup_start = encode_source.index("at::Tensor LookupExistingDenseIds")
+        lookup_end = encode_source.index("int64_t GeometricCapacity", lookup_start)
+        lookup_source = encode_source[lookup_start:lookup_end]
+        self.assertIn("auto query_ids = at::arange", lookup_source)
+        self.assertIn("auto counts = at::where", lookup_source)
+        self.assertIn("active, pair_upper - pair_lower", lookup_source)
+        self.assertNotIn(
+            "SelectRows(matched_dense_ids.lt(0))", lookup_source
+        )
+        self.assertTrue(candidate_analysis)
+        self.assertIn("at::stack", candidate_analysis)
+        self.assertEqual(candidate_analysis.count(".to(at::kCPU)"), 1)
+        self.assertNotIn("data_ptr<", candidate_analysis)
         self.assertNotIn("at::zeros_like(*matched_dense_ids)", encode_source)
         self.assertIn("InsertLookupRun", encode_source)
         self.assertIn("lookup_levels", encode_source)
@@ -2319,11 +2603,32 @@ class CompositeGroupKeyTest(unittest.TestCase):
             / "include"
             / "tqex_composite_group_key_c_api.h"
         ).read_text(encoding="utf-8")
-        self.assertIn("TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 4u", header)
+        self.assertIn("TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 5u", header)
         self.assertIn("tqex_composite_group_key_state_create_bounded", header)
         self.assertIn("tqex_composite_group_key_state_lookup_batch", header)
+        self.assertIn(
+            "tqex_composite_group_key_state_export_selected_dense_component",
+            header,
+        )
+        self.assertIn(
+            "tqex_composite_group_key_state_export_selected_dense_string_component",
+            header,
+        )
         self.assertIn("tqex_composite_group_key_current_live_payload_bytes", header)
         self.assertIn("TQEX_COMPOSITE_GROUP_KEY_SCALAR_STRING = 6", header)
+
+        selected_export = source[
+            source.index(
+                'extern "C" int32_t\n'
+                "tqex_composite_group_key_state_export_selected_dense_component"
+            ) : source.index(
+                'extern "C" void tqex_composite_group_key_state_destroy'
+            )
+        ]
+        self.assertIn("index_select", selected_export)
+        self.assertIn("at::bucketize", selected_export)
+        self.assertNotIn("for (", selected_export)
+        self.assertNotIn("while (", selected_export)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_numeric_lookup_matches_cpu(self):
@@ -2383,6 +2688,13 @@ class CompositeGroupKeyTest(unittest.TestCase):
         self.assertEqual(
             self.run_case(scalar_types, morsels, 0, bounds=bounds),
             self.run_case(scalar_types, morsels, -1, bounds=bounds),
+        )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_selected_component_exports_match_cpu(self):
+        self.assertEqual(
+            self.run_selected_export_case(0),
+            self.run_selected_export_case(-1),
         )
 
 

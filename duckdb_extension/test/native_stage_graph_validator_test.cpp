@@ -338,6 +338,104 @@ NativeStageGraph MakeGraph(const GraphFaults &faults = GraphFaults()) {
                                64 * 1024 * 1024));
 }
 
+NativeStageGraph MakeEarlyRepresentativeGroupGraph() {
+    std::vector<NativeTypedSlot> slots;
+    slots.emplace_back(1, Bigint());
+    slots.emplace_back(2, Varchar());
+    slots.emplace_back(3, Bigint());
+    slots.emplace_back(4, Bigint());
+    slots.emplace_back(5, Decimal15_2());
+    slots.emplace_back(6, Bigint());
+    slots.emplace_back(7, Decimal15_2());
+    slots.emplace_back(8, Decimal38_2());
+    slots.emplace_back(9, Bigint());
+    slots.emplace_back(10, Bigint());
+    slots.emplace_back(11, Varchar());
+    slots.emplace_back(12, Decimal38_2());
+
+    std::vector<NativeStageNode> nodes;
+    nodes.emplace_back(0, NativeStageKind::SCAN,
+                       std::vector<NativeStageId> {},
+                       std::vector<NativeStateId> {},
+                       std::vector<NativeSlotId> {},
+                       std::vector<NativeSlotId> {4, 5}, 0);
+    nodes.emplace_back(1, NativeStageKind::HASH_BUILD,
+                       std::vector<NativeStageId> {0},
+                       std::vector<NativeStateId> {},
+                       std::vector<NativeSlotId> {4, 5},
+                       std::vector<NativeSlotId> {}, 0);
+    nodes.emplace_back(2, NativeStageKind::SCAN,
+                       std::vector<NativeStageId> {},
+                       std::vector<NativeStateId> {},
+                       std::vector<NativeSlotId> {},
+                       std::vector<NativeSlotId> {1, 2}, 1);
+    nodes.emplace_back(3, NativeStageKind::GROUP_ENCODE,
+                       std::vector<NativeStageId> {2},
+                       std::vector<NativeStateId> {},
+                       std::vector<NativeSlotId> {1, 2},
+                       std::vector<NativeSlotId> {3}, 0);
+    nodes.emplace_back(4, NativeStageKind::HASH_PROBE,
+                       std::vector<NativeStageId> {3},
+                       std::vector<NativeStateId> {100},
+                       std::vector<NativeSlotId> {1, 3},
+                       std::vector<NativeSlotId> {6, 7}, 0);
+    nodes.emplace_back(5, NativeStageKind::GROUP_UPDATE,
+                       std::vector<NativeStageId> {4},
+                       std::vector<NativeStateId> {200},
+                       std::vector<NativeSlotId> {6, 7},
+                       std::vector<NativeSlotId> {8}, 0);
+    nodes.emplace_back(6, NativeStageKind::FINAL_ORDER,
+                       std::vector<NativeStageId> {5},
+                       std::vector<NativeStateId> {200, 201},
+                       std::vector<NativeSlotId> {8},
+                       std::vector<NativeSlotId> {9}, 0);
+    nodes.emplace_back(7, NativeStageKind::FINAL_PROJECT,
+                       std::vector<NativeStageId> {6},
+                       std::vector<NativeStateId> {},
+                       std::vector<NativeSlotId> {9, 1, 2, 8},
+                       std::vector<NativeSlotId> {10, 11, 12}, 0);
+
+    std::vector<NativeScanStageSpec> scans;
+    scans.emplace_back(0, std::vector<NativeSlotId> {4, 5}, 1024, 1024);
+    scans.emplace_back(1, std::vector<NativeSlotId> {1, 2}, 1024, 1024);
+    std::vector<NativeHashBuildStageSpec> builds;
+    builds.emplace_back(100, NativeStageJoinKind::INNER, true,
+                        std::vector<NativeSlotId> {4},
+                        std::vector<NativeSlotId> {5}, 1000, 1000);
+    std::vector<NativeHashProbeStageSpec> probes;
+    probes.emplace_back(100, std::vector<NativeSlotId> {1},
+                        std::vector<NativeSlotId> {3},
+                        std::vector<NativeSlotId> {5},
+                        std::vector<NativeSlotId> {6, 7});
+    std::vector<NativeGroupEncodeStageSpec> encodes;
+    encodes.emplace_back(
+        200, std::vector<NativeSlotId> {1},
+        std::vector<NativeSlotId> {2},
+        NativeRepresentativePayloadMode::PROVEN_DETERMINANT, 3, 1000);
+    std::vector<NativeGroupUpdateStageSpec> updates;
+    updates.emplace_back(
+        201, 200, 6,
+        std::vector<NativeStageAggregateSpec> {NativeStageAggregateSpec(
+            NativeStageAggregateKind::SUM, 7, 8)});
+    std::vector<NativeFinalOrderStageSpec> orders;
+    orders.emplace_back(
+        std::vector<NativeStageOrderKeySpec> {
+            NativeStageOrderKeySpec(8, true, false)},
+        9, 20, 0, true);
+    std::vector<NativeFinalProjectStageSpec> projects;
+    projects.emplace_back(9, std::vector<NativeSlotId> {1, 2, 8},
+                          std::vector<NativeSlotId> {10, 11, 12});
+    return NativeStageGraph(
+        std::move(slots), std::move(nodes), std::move(scans),
+        std::vector<NativeEvaluateStageSpec> {}, std::move(builds),
+        std::move(probes), std::move(encodes), std::move(updates),
+        std::vector<NativeGroupLookupStageSpec> {},
+        std::vector<NativeGlobalAggregateStageSpec> {}, std::move(orders),
+        std::move(projects), 7,
+        NativeStageGraphBudget(8, 13, 3, 1024, 1024, 1000, 1000, 20,
+                               64 * 1024 * 1024));
+}
+
 NativeStageGraph MakeChainedCompositeGraph() {
     std::vector<NativeTypedSlot> slots;
     slots.emplace_back(1, Bigint());
@@ -1066,6 +1164,11 @@ int main() {
     Require(valid_representative.valid,
             "valid representative GROUP_ENCODE rejected: " +
                 valid_representative.error);
+    auto valid_early_representative =
+        ValidateNativeStageGraph(MakeEarlyRepresentativeGroupGraph());
+    Require(valid_early_representative.valid,
+            "valid early representative GROUP_ENCODE with propagated dense id rejected: " +
+                valid_early_representative.error);
     representative.representative_mode_none = true;
     RequireInvalid(MakeGraph(representative),
                    "GROUP_ENCODE stage violates its key or dense-id contract");

@@ -397,6 +397,42 @@ class GroupedStringMinCApiTests(unittest.TestCase):
         finally:
             self.library.tqex_grouped_string_min_state_destroy(state)
 
+    def _run_long_repeated_representative_case(self, device_index):
+        utf8_tail = "雪人".encode("utf-8") * 70
+        repeated_winner = b"A" * 64 + b"\x00" + utf8_tail
+        later_after_64 = b"A" * 64 + b"\x01" + utf8_tail
+        late_prefix = b"B" * 448
+        late_winner = late_prefix + b"\x00" + b"z" * 44
+        late_loser = late_prefix + b"\xff" + b"a" * 44
+
+        state = self._create_state(4, device_index)
+        try:
+            self._reserve(state, 4)
+            self._update(
+                state,
+                [0, 0, 1, 1, 2, 3],
+                [
+                    later_after_64,
+                    repeated_winner,
+                    late_loser,
+                    late_winner,
+                    b"ignored-null",
+                    b"",
+                ],
+                validity=[1, 1, 1, 1, 0, 1],
+                device_index=device_index,
+            )
+            # Exercise both an exact long duplicate and a cross-morsel update.
+            self._update(
+                state,
+                [0, 1],
+                [repeated_winner, late_winner],
+                device_index=device_index,
+            )
+            return self._finalize(state, [1, 0, 2, 3])
+        finally:
+            self.library.tqex_grouped_string_min_state_destroy(state)
+
     def test_version_and_cpu_backend(self):
         self.assertEqual(self.library.tqex_grouped_string_min_c_api_version(), 1)
         available, error = self._backend_available(-1)
@@ -416,6 +452,30 @@ class GroupedStringMinCApiTests(unittest.TestCase):
         if not available:
             self.skipTest(error)
         self.assertEqual(self._run_semantics_case(0), self._run_semantics_case(-1))
+
+    def test_cpu_long_repeated_representatives_are_exact(self):
+        values, validity = self._run_long_repeated_representative_case(-1)
+        utf8_tail = "雪人".encode("utf-8") * 70
+        self.assertEqual(
+            values,
+            [
+                b"B" * 448 + b"\x00" + b"z" * 44,
+                b"A" * 64 + b"\x00" + utf8_tail,
+                b"",
+                b"",
+            ],
+        )
+        self.assertEqual(validity, [1, 1, 0, 1])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_long_repeated_representatives_match_cpu(self):
+        available, error = self._backend_available(0)
+        if not available:
+            self.skipTest(error)
+        self.assertEqual(
+            self._run_long_repeated_representative_case(0),
+            self._run_long_repeated_representative_case(-1),
+        )
 
     def test_null_only_group_exports_null_not_empty(self):
         state = self._create_state(3)
@@ -661,6 +721,8 @@ class GroupedStringMinSourceGuardTests(unittest.TestCase):
         source = SOURCE.read_text(encoding="utf-8")
         self.assertIn("kStringRadix = 257", source)
         self.assertIn("kStringRadixBytes = 7", source)
+        self.assertIn("kExactCompareByteChunk = 64", source)
+        self.assertIn("kExactCompareElementChunk = 1LL << 20", source)
         self.assertIn("SelectGroupedMinimumRows", source)
         self.assertIn("CompactArena", source)
         self.assertIn("EnsureArenaCapacity", source)
@@ -668,6 +730,19 @@ class GroupedStringMinSourceGuardTests(unittest.TestCase):
         self.assertIn("kPackByteChunk = 1LL << 20", source)
         self.assertNotIn("repeat_interleave", source)
         self.assertIn("Empty VARCHAR is valid payload", source)
+        radix_region = source.split("at::Tensor BuildRadixWords", 1)[1].split(
+            "at::Tensor RowsEqualRepresentatives", 1
+        )[0]
+        self.assertNotIn("for (int64_t index", radix_region)
+        self.assertIn("radix_weights.reshape", radix_region)
+        self.assertIn(".sum(1)", radix_region)
+        exact_region = source.split(
+            "at::Tensor RowsEqualRepresentatives", 1
+        )[1].split("at::Tensor SelectGroupedMinimumRows", 1)[0]
+        self.assertIn("kExactCompareByteChunk", exact_region)
+        self.assertIn("kExactCompareElementChunk", exact_region)
+        self.assertIn(".all(1)", exact_region)
+        self.assertNotIn("BuildRadixWords", exact_region)
         finalize_region = source.split(
             'extern "C" int32_t tqex_grouped_string_min_state_finalize_selected',
             1,

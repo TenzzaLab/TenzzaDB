@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 4u
+#define TQEX_COMPOSITE_GROUP_KEY_C_API_VERSION 5u
 #define TQEX_COMPOSITE_GROUP_KEY_C_API_ERROR_CAPACITY 256u
 #define TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS 8u
 
@@ -116,6 +116,28 @@ tqex_composite_group_key_state_export_dense_string_component(
     const tqex_composite_group_key_state *state, int32_t component_index,
     int64_t start_index, int64_t *offsets_out, int64_t offsets_out_capacity,
     uint8_t *bytes_out, int64_t bytes_out_capacity, uint8_t *validity_out,
+    int64_t validity_out_capacity, int64_t *offsets_written,
+    int64_t *bytes_written, char *error, size_t error_capacity);
+
+// Exports one numeric component for arbitrary dense ids in caller order.
+// Duplicate ids are allowed. The dense-id vector is uploaded as one tensor;
+// values and exact validity are gathered with resident index_select.
+TQEX_COMPOSITE_GROUP_KEY_C_API int32_t
+tqex_composite_group_key_state_export_selected_dense_component(
+    const tqex_composite_group_key_state *state, int32_t component_index,
+    const int64_t *dense_ids, int64_t dense_id_count, int64_t *values_out,
+    uint8_t *validity_out, int64_t output_capacity, int64_t *written,
+    char *error, size_t error_capacity);
+
+// Exports one VARCHAR component for arbitrary dense ids in caller order.
+// Duplicate ids are allowed. offsets_out receives dense_id_count+1 packed
+// offsets beginning at zero. NULL payloads remain canonical empty spans.
+TQEX_COMPOSITE_GROUP_KEY_C_API int32_t
+tqex_composite_group_key_state_export_selected_dense_string_component(
+    const tqex_composite_group_key_state *state, int32_t component_index,
+    const int64_t *dense_ids, int64_t dense_id_count, int64_t *offsets_out,
+    int64_t offsets_out_capacity, uint8_t *bytes_out,
+    int64_t bytes_out_capacity, uint8_t *validity_out,
     int64_t validity_out_capacity, int64_t *offsets_written,
     int64_t *bytes_written, char *error, size_t error_capacity);
 
