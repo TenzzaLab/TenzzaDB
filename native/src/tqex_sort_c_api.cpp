@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,12 @@ struct PersistentTopNColumn {
     at::Tensor validity;
     at::Tensor offsets;
     at::Tensor bytes;
+};
+
+enum class PersistentTopNStringKeyMode : uint8_t {
+    UNSET,
+    RAW,
+    AUTHORITATIVE_DICTIONARY,
 };
 
 struct tqex_row_topn_state {
@@ -49,6 +56,9 @@ struct tqex_row_topn_state {
     std::vector<tqex_row_topn_column_spec> payloads;
     std::vector<PersistentTopNColumn> key_columns;
     std::vector<PersistentTopNColumn> payload_columns;
+    PersistentTopNStringKeyMode string_key_mode =
+        PersistentTopNStringKeyMode::UNSET;
+    TqexDictionaryDomain dictionary_domain;
 };
 
 namespace {
@@ -64,6 +74,8 @@ struct ResidentSortKey {
     at::Tensor validity;
     at::Tensor offsets;
     at::Tensor bytes;
+    bool authoritative_dictionary = false;
+    TqexDictionaryDomain dictionary_domain;
 };
 
 at::ScalarType ToAtenScalarType(int32_t scalar_type);
@@ -472,11 +484,111 @@ ResidentSortKey LoadResidentSortKey(const tqex_batch_state *batch, const tqex_so
         loaded.validity = column.validity;
         loaded.offsets = column.offsets;
         loaded.bytes = column.bytes;
+        const auto &domain = column.dictionary_domain;
+        if (domain.semantics ==
+            TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1) {
+            if (domain.id == 0 || domain.cardinality < 0 ||
+                !column.dictionary_codes.defined() ||
+                column.dictionary_codes.scalar_type() != at::kInt ||
+                column.dictionary_codes.device() != batch->device ||
+                column.dictionary_codes.numel() != batch->row_count) {
+                throw std::invalid_argument(
+                    "persistent Top-N authoritative dictionary sidecar is malformed");
+            }
+            auto invalid_codes = column.validity.logical_and(
+                column.dictionary_codes.lt(0).logical_or(
+                    column.dictionary_codes.ge(domain.cardinality)));
+            invalid_codes = invalid_codes.logical_or(
+                column.validity.logical_not().logical_and(
+                    column.dictionary_codes.ne(0)));
+            if (invalid_codes.any().item<bool>()) {
+                throw std::out_of_range(
+                    "persistent Top-N authoritative dictionary code is outside its domain");
+            }
+            loaded.authoritative_dictionary = true;
+            loaded.dictionary_domain = domain;
+            loaded.values = column.dictionary_codes;
+        } else if (domain.semantics !=
+                       TQEX_DICTIONARY_SEMANTICS_NONE &&
+                   domain.semantics !=
+                       TQEX_DICTIONARY_SEMANTICS_BATCH_LOCAL_HINT) {
+            throw std::invalid_argument(
+                "persistent Top-N dictionary semantics are invalid");
+        }
     } else {
         loaded.values = column.values;
         loaded.validity = column.validity;
     }
     return loaded;
+}
+
+bool SameDictionaryDomain(const TqexDictionaryDomain &left,
+                          const TqexDictionaryDomain &right) {
+    return left.id == right.id &&
+           left.cardinality == right.cardinality &&
+           left.semantics == right.semantics;
+}
+
+at::Tensor StableDictionaryWindow(const at::Tensor &input_order,
+                                  const ResidentSortKey &key,
+                                  int64_t window_rows) {
+    if (!key.authoritative_dictionary ||
+        key.scalar_type != TQEX_SORT_SCALAR_STRING) {
+        throw std::invalid_argument(
+            "persistent Top-N authoritative dictionary key is invalid");
+    }
+    const auto take =
+        std::min<int64_t>(window_rows, input_order.numel());
+    if (take == 0) {
+        return input_order.narrow(0, 0, 0);
+    }
+    auto validity = key.validity.index_select(0, input_order);
+    auto codes = key.values.index_select(0, input_order).to(at::kLong);
+    const auto cardinality = key.dictionary_domain.cardinality;
+    auto value_rank = key.descending != 0
+                          ? cardinality - 1 - codes
+                          : codes;
+    at::Tensor primary_rank;
+    if (key.nulls_first != 0) {
+        primary_rank = at::where(
+            validity, value_rank + 1, at::zeros_like(value_rank));
+    } else {
+        primary_rank = at::where(
+            validity, value_rank,
+            at::full_like(value_rank, cardinality));
+    }
+    const auto stride = input_order.numel() + 1;
+    auto stable_ordinal = at::arange(
+        input_order.numel(), input_order.options());
+    auto composite = primary_rank * stride + stable_ordinal;
+    auto local_rows = std::get<1>(
+        at::topk(composite, take, 0, false, true));
+    return input_order.index_select(0, local_rows);
+}
+
+PersistentTopNColumn GatherDictionaryTopNKey(
+    const tqex_batch_state *batch, int32_t slot,
+    const at::Tensor &rows) {
+    if (slot < 0 || static_cast<size_t>(slot) >= batch->columns.size()) {
+        throw std::out_of_range(
+            "persistent Top-N dictionary key slot is out of range");
+    }
+    const auto &source = batch->columns[static_cast<size_t>(slot)];
+    if (!source.dictionary_codes.defined() ||
+        source.dictionary_codes.scalar_type() != at::kInt ||
+        source.dictionary_codes.device() != batch->device ||
+        source.dictionary_codes.numel() != batch->row_count ||
+        !source.validity.defined() ||
+        source.validity.device() != batch->device ||
+        source.validity.numel() != batch->row_count) {
+        throw std::invalid_argument(
+            "persistent Top-N dictionary key tensors are invalid");
+    }
+    PersistentTopNColumn result;
+    result.scalar_type = TQEX_SORT_SCALAR_INT32;
+    result.values = source.dictionary_codes.index_select(0, rows);
+    result.validity = source.validity.index_select(0, rows);
+    return result;
 }
 
 PersistentTopNColumn GatherTopNColumn(const tqex_batch_state *batch,
@@ -926,10 +1038,51 @@ extern "C" int32_t tqex_row_topn_state_update(
         if (batch->row_count < 0 || batch->row_count > state->max_input_rows) {
             throw std::invalid_argument("persistent Top-N batch exceeds max_input_rows");
         }
-        auto selected_rows = SortResidentWindow(
-            batch, state->keys.data(),
-            static_cast<int64_t>(state->keys.size()),
-            state->window_rows, 0);
+        const bool dictionary_shape =
+            state->keys.size() == 1 &&
+            state->keys[0].scalar_type == TQEX_SORT_SCALAR_STRING;
+        ResidentSortKey dictionary_key;
+        if (dictionary_shape) {
+            dictionary_key = LoadResidentSortKey(batch, state->keys[0]);
+        }
+        if (state->string_key_mode ==
+            PersistentTopNStringKeyMode::UNSET) {
+            if (dictionary_shape &&
+                dictionary_key.authoritative_dictionary) {
+                state->string_key_mode =
+                    PersistentTopNStringKeyMode::AUTHORITATIVE_DICTIONARY;
+                state->dictionary_domain =
+                    dictionary_key.dictionary_domain;
+                state->key_columns[0] = EmptyPersistentColumn(
+                    TQEX_SORT_SCALAR_INT32, state->device);
+            } else {
+                state->string_key_mode =
+                    PersistentTopNStringKeyMode::RAW;
+            }
+        } else if (state->string_key_mode ==
+                   PersistentTopNStringKeyMode::AUTHORITATIVE_DICTIONARY) {
+            if (!dictionary_shape ||
+                !dictionary_key.authoritative_dictionary ||
+                !SameDictionaryDomain(
+                    state->dictionary_domain,
+                    dictionary_key.dictionary_domain)) {
+                throw std::invalid_argument(
+                    "persistent Top-N authoritative dictionary domain changed across updates");
+            }
+        }
+
+        at::Tensor selected_rows;
+        if (state->string_key_mode ==
+            PersistentTopNStringKeyMode::AUTHORITATIVE_DICTIONARY) {
+            selected_rows = StableDictionaryWindow(
+                LoadSelectionRows(batch), dictionary_key,
+                state->window_rows);
+        } else {
+            selected_rows = SortResidentWindow(
+                batch, state->keys.data(),
+                static_cast<int64_t>(state->keys.size()),
+                state->window_rows, 0);
+        }
         if (selected_rows.numel() == 0) {
             return 0;
         }
@@ -940,9 +1093,16 @@ extern "C" int32_t tqex_row_topn_state_update(
         combined_payloads.reserve(state->payloads.size());
         int64_t live_payload = 0;
         for (size_t index = 0; index < state->keys.size(); index++) {
-            auto incoming = GatherTopNColumn(
-                batch, state->keys[index].slot,
-                state->keys[index].scalar_type, selected_rows);
+            auto incoming =
+                state->string_key_mode ==
+                        PersistentTopNStringKeyMode::AUTHORITATIVE_DICTIONARY
+                    ? GatherDictionaryTopNKey(
+                          batch, state->keys[index].slot,
+                          selected_rows)
+                    : GatherTopNColumn(
+                          batch, state->keys[index].slot,
+                          state->keys[index].scalar_type,
+                          selected_rows);
             auto combined = ConcatTopNColumn(state->key_columns[index], incoming);
             const auto bytes = TopNColumnPayloadBytes(combined);
             if (bytes > state->max_live_payload_bytes - live_payload) {
@@ -965,23 +1125,43 @@ extern "C" int32_t tqex_row_topn_state_update(
         }
 
         const auto combined_rows = state->retained_rows + selected_rows.numel();
-        tqex_batch_state combined_batch(combined_rows, state->device_index,
-                                        state->device);
-        combined_batch.selection = at::ones(
-            {combined_rows}, at::TensorOptions().dtype(at::kBool).device(state->device));
-        for (auto &column : combined_keys) {
-            combined_batch.columns.push_back(BatchColumnFromTopN(column));
+        at::Tensor keep_rows;
+        if (state->string_key_mode ==
+            PersistentTopNStringKeyMode::AUTHORITATIVE_DICTIONARY) {
+            ResidentSortKey combined_key;
+            combined_key.scalar_type = TQEX_SORT_SCALAR_STRING;
+            combined_key.descending = state->keys[0].descending;
+            combined_key.nulls_first = state->keys[0].nulls_first;
+            combined_key.values = combined_keys[0].values;
+            combined_key.validity = combined_keys[0].validity;
+            combined_key.authoritative_dictionary = true;
+            combined_key.dictionary_domain = state->dictionary_domain;
+            keep_rows = StableDictionaryWindow(
+                at::arange(
+                    combined_rows,
+                    at::TensorOptions().dtype(at::kLong).device(state->device)),
+                combined_key, state->window_rows);
+        } else {
+            tqex_batch_state combined_batch(
+                combined_rows, state->device_index, state->device);
+            combined_batch.selection = at::ones(
+                {combined_rows},
+                at::TensorOptions().dtype(at::kBool).device(state->device));
+            for (auto &column : combined_keys) {
+                combined_batch.columns.push_back(BatchColumnFromTopN(column));
+            }
+            for (auto &column : combined_payloads) {
+                combined_batch.columns.push_back(BatchColumnFromTopN(column));
+            }
+            vector<tqex_sort_batch_key_spec> sort_keys = state->keys;
+            for (size_t index = 0; index < sort_keys.size(); index++) {
+                sort_keys[index].slot = static_cast<int32_t>(index);
+            }
+            keep_rows = SortResidentWindow(
+                &combined_batch, sort_keys.data(),
+                static_cast<int64_t>(sort_keys.size()),
+                state->window_rows, 0);
         }
-        for (auto &column : combined_payloads) {
-            combined_batch.columns.push_back(BatchColumnFromTopN(column));
-        }
-        vector<tqex_sort_batch_key_spec> sort_keys = state->keys;
-        for (size_t index = 0; index < sort_keys.size(); index++) {
-            sort_keys[index].slot = static_cast<int32_t>(index);
-        }
-        auto keep_rows = SortResidentWindow(
-            &combined_batch, sort_keys.data(),
-            static_cast<int64_t>(sort_keys.size()), state->window_rows, 0);
         const auto keep_count = keep_rows.numel();
         vector<PersistentTopNColumn> next_keys;
         vector<PersistentTopNColumn> next_payloads;

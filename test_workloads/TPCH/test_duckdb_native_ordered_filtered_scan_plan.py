@@ -624,6 +624,26 @@ class DuckdbNativeOrderedFilteredScanPlanTests(unittest.TestCase):
 
 
 class DuckdbNativeOrderedFilteredSourceContractTests(unittest.TestCase):
+    def test_persistent_q26_topn_uses_authoritative_dictionary_codes(self):
+        source = (
+            PROJECT_ROOT / "native" / "src" / "tqex_sort_c_api.cpp"
+        ).read_text(encoding="utf-8")
+        update = source.split("tqex_row_topn_state_update", 1)[1].split(
+            "tqex_row_topn_state_finalize", 1
+        )[0]
+
+        self.assertIn("PersistentTopNStringKeyMode", source)
+        self.assertIn("AUTHORITATIVE_DICTIONARY", update)
+        self.assertIn("dictionary_codes", source)
+        self.assertIn("SameDictionaryDomain", update)
+        self.assertIn("StableDictionaryWindow", update)
+        self.assertIn("at::topk", source)
+        self.assertIn("GatherDictionaryTopNKey", update)
+        self.assertIn("authoritative dictionary sidecar is malformed", source)
+        self.assertIn("invalid_codes.any().item<bool>()", source)
+        self.assertIn("PersistentTopNStringKeyMode::RAW", update)
+        self.assertNotIn("SearchPhrase", source)
+
     def test_q6_resident_cache_ledger_counts_selection_bytes_exactly(self):
         source = (
             PROJECT_ROOT
