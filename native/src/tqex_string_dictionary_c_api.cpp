@@ -1,0 +1,1056 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "tqex_string_dictionary_c_api.h"
+
+#include "tqex_batch_internal.hpp"
+#include "tqex_string_tcr_internal.hpp"
+
+#include <ATen/ATen.h>
+#include <ATen/Parallel.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+using tqex::string_tcr::GatherStrings;
+using tqex::string_tcr::GatherStringsWorkspaceBytes;
+using tqex::string_tcr::ExactLexWorkspaceBytes;
+using tqex::string_tcr::ResidentStringBuffer;
+using tqex::string_tcr::SaturatingAdd;
+using tqex::string_tcr::SaturatingMultiply;
+using tqex::string_tcr::TensorPayloadBytes;
+
+struct tqex_string_dictionary_state {
+    tqex_string_dictionary_state(
+        at::Device device_p, int32_t device_index_p,
+        int64_t max_rows_p, int64_t max_unique_values_p,
+        int64_t max_string_bytes_p, int64_t max_live_payload_bytes_p,
+        uint64_t domain_id_p)
+        : device(std::move(device_p)), device_index(device_index_p),
+          max_rows(max_rows_p), max_unique_values(max_unique_values_p),
+          max_string_bytes(max_string_bytes_p),
+          max_live_payload_bytes(max_live_payload_bytes_p),
+          domain_id(domain_id_p) {
+        const auto long_options =
+            at::TensorOptions().dtype(at::kLong).device(device);
+        const auto bool_options =
+            at::TensorOptions().dtype(at::kBool).device(device);
+        build_row_ids = at::empty({0}, long_options);
+        build_offsets = at::zeros({1}, long_options);
+        build_bytes = at::empty(
+            {0}, at::TensorOptions().dtype(at::kByte).device(device));
+        build_validity = at::empty({0}, bool_options);
+    }
+
+    at::Device device;
+    int32_t device_index;
+    int32_t phase = TQEX_STRING_DICTIONARY_BUILDING;
+    int64_t max_rows;
+    int64_t max_unique_values;
+    int64_t max_string_bytes;
+    int64_t max_live_payload_bytes;
+    uint64_t domain_id;
+    mutable int64_t peak_live_payload_bytes = 0;
+    int64_t current_live_payload_bytes = 0;
+
+    // BUILDING-only full-column TCR and explicit ROWID identity.
+    at::Tensor build_row_ids;
+    at::Tensor build_offsets;
+    at::Tensor build_bytes;
+    at::Tensor build_validity;
+
+    // FINALIZED immutable dictionary and row lookup tensors.
+    at::Tensor sorted_row_ids;
+    at::Tensor row_codes;
+    at::Tensor row_validity;
+    at::Tensor category_offsets;
+    at::Tensor category_bytes;
+};
+
+struct tqex_string_dictionary_selected_export {
+    std::vector<int64_t> offsets {0};
+    std::vector<uint8_t> bytes;
+    std::vector<uint8_t> validity;
+};
+
+namespace {
+
+constexpr int32_t kMaxCpuThreads = 8;
+std::atomic<uint64_t> g_next_dictionary_domain_id {1};
+
+void CopyError(char *destination, size_t capacity,
+               const std::string &message) {
+    if (!destination || capacity == 0) {
+        return;
+    }
+    const auto copy_size = std::min(capacity - 1, message.size());
+    std::memcpy(destination, message.data(), copy_size);
+    destination[copy_size] = '\0';
+}
+
+std::string ExceptionMessage(const std::exception &exception) {
+    return exception.what() ? std::string(exception.what())
+                            : std::string("unknown native exception");
+}
+
+at::Device ResolveDevice(int32_t device_index) {
+    if (device_index == -1) {
+        return at::Device(at::kCPU);
+    }
+    if (device_index < -1) {
+        throw std::invalid_argument(
+            "device index must be -1 for CPU or non-negative for CUDA");
+    }
+    return at::Device(at::kCUDA, device_index);
+}
+
+int32_t ConfiguredCpuThreadCap() {
+    const auto *configured = std::getenv("TQEX_MAX_CPU_THREADS");
+    if (!configured || !configured[0]) {
+        return kMaxCpuThreads;
+    }
+    char *end = nullptr;
+    const auto parsed = std::strtol(configured, &end, 10);
+    if (!end || *end != '\0' || parsed < 1) {
+        return kMaxCpuThreads;
+    }
+    return static_cast<int32_t>(
+        std::min<long>(parsed, kMaxCpuThreads));
+}
+
+void EnsureCpuThreadCap() {
+    const auto configured = ConfiguredCpuThreadCap();
+    const auto current = at::get_num_threads();
+    const auto target = std::min(current, configured);
+    if (current > target) {
+        at::set_num_threads(target);
+    }
+    static std::once_flag interop_cap_once;
+    std::call_once(interop_cap_once, [configured]() {
+        const auto interop_current = at::get_num_interop_threads();
+        const auto interop_target = std::min<int64_t>(
+            static_cast<int64_t>(interop_current), configured);
+        if (interop_current > interop_target) {
+            at::set_num_interop_threads(
+                static_cast<int>(interop_target));
+        }
+    });
+    if (at::get_num_interop_threads() > kMaxCpuThreads) {
+        throw std::runtime_error(
+            "ATen inter-op thread pool exceeds the 8-thread TQEX cap");
+    }
+}
+
+uint64_t AllocateDomainId() {
+    const auto id =
+        g_next_dictionary_domain_id.fetch_add(1, std::memory_order_relaxed);
+    if (id == 0 || id == std::numeric_limits<uint64_t>::max()) {
+        throw std::overflow_error("string dictionary domain id space is exhausted");
+    }
+    return id;
+}
+
+int64_t StatePayloadBytes(const tqex_string_dictionary_state *state) {
+    int64_t payload = 0;
+    const auto add = [&](const at::Tensor &tensor) {
+        payload = SaturatingAdd(payload, TensorPayloadBytes(tensor));
+    };
+    add(state->build_row_ids);
+    add(state->build_offsets);
+    add(state->build_bytes);
+    add(state->build_validity);
+    add(state->sorted_row_ids);
+    add(state->row_codes);
+    add(state->row_validity);
+    add(state->category_offsets);
+    add(state->category_bytes);
+    return payload;
+}
+
+void RecordAdmittedPeak(const tqex_string_dictionary_state *state,
+                        int64_t projected) {
+    if (projected > state->max_live_payload_bytes) {
+        throw std::runtime_error(
+            "string dictionary live payload " + std::to_string(projected) +
+            " exceeds max_live_payload_bytes " +
+            std::to_string(state->max_live_payload_bytes));
+    }
+    state->peak_live_payload_bytes =
+        std::max(state->peak_live_payload_bytes, projected);
+}
+
+void RequireBuilding(const tqex_string_dictionary_state *state) {
+    if (!state) {
+        throw std::invalid_argument("string dictionary state must not be null");
+    }
+    if (state->phase == TQEX_STRING_DICTIONARY_POISONED) {
+        throw std::runtime_error("string dictionary state is poisoned");
+    }
+    if (state->phase != TQEX_STRING_DICTIONARY_BUILDING) {
+        throw std::invalid_argument(
+            "string dictionary state is already finalized");
+    }
+}
+
+void RequireFinalized(const tqex_string_dictionary_state *state) {
+    if (!state) {
+        throw std::invalid_argument("string dictionary state must not be null");
+    }
+    if (state->phase == TQEX_STRING_DICTIONARY_POISONED) {
+        throw std::runtime_error("string dictionary state is poisoned");
+    }
+    if (state->phase != TQEX_STRING_DICTIONARY_FINALIZED) {
+        throw std::invalid_argument(
+            "string dictionary state is not finalized");
+    }
+}
+
+const TqexBatchColumn &RequireRowIdColumn(
+    const tqex_batch_state *batch, int32_t row_id_slot,
+    const at::Device &device) {
+    if (!batch || batch->device != device) {
+        throw std::invalid_argument(
+            "resident batch and string dictionary devices differ");
+    }
+    if (row_id_slot < 0 ||
+        static_cast<size_t>(row_id_slot) >= batch->columns.size()) {
+        throw std::out_of_range("dictionary ROWID slot is out of range");
+    }
+    const auto &column = batch->columns[static_cast<size_t>(row_id_slot)];
+    if (column.scalar_type != TQEX_BATCH_SCALAR_INT64 ||
+        !column.values.defined() || column.values.scalar_type() != at::kLong ||
+        column.values.device() != device ||
+        column.values.numel() != batch->row_count ||
+        !column.validity.defined() ||
+        column.validity.scalar_type() != at::kBool ||
+        column.validity.device() != device ||
+        column.validity.numel() != batch->row_count) {
+        throw std::invalid_argument(
+            "dictionary ROWID column must be resident non-NULL INT64");
+    }
+    if (batch->row_count > 0 &&
+        !column.validity.all().item<bool>()) {
+        throw std::invalid_argument(
+            "dictionary ROWID column must not contain NULL");
+    }
+    return column;
+}
+
+const TqexBatchColumn &RequireStringColumn(
+    const tqex_batch_state *batch, int32_t string_slot,
+    const at::Device &device) {
+    if (string_slot < 0 ||
+        static_cast<size_t>(string_slot) >= batch->columns.size()) {
+        throw std::out_of_range("dictionary VARCHAR slot is out of range");
+    }
+    const auto &column = batch->columns[static_cast<size_t>(string_slot)];
+    if (column.scalar_type != TQEX_BATCH_SCALAR_STRING ||
+        !column.offsets.defined() || !column.bytes.defined() ||
+        !column.validity.defined() ||
+        column.offsets.scalar_type() != at::kLong ||
+        column.bytes.scalar_type() != at::kByte ||
+        column.validity.scalar_type() != at::kBool ||
+        column.offsets.device() != device ||
+        column.bytes.device() != device ||
+        column.validity.device() != device ||
+        column.offsets.numel() != batch->row_count + 1 ||
+        column.validity.numel() != batch->row_count) {
+        throw std::invalid_argument(
+            "dictionary input must be a complete resident VARCHAR column");
+    }
+    return column;
+}
+
+int64_t BuildingPayloadFor(int64_t rows, int64_t bytes) {
+    auto payload = SaturatingMultiply(rows, 8); // ROWID
+    payload = SaturatingAdd(
+        payload, SaturatingMultiply(SaturatingAdd(rows, 1), 8));
+    payload = SaturatingAdd(payload, bytes);
+    payload = SaturatingAdd(payload, rows); // validity
+    return payload;
+}
+
+int64_t FinalPayloadFor(int64_t rows, int64_t categories,
+                        int64_t category_bytes) {
+    auto payload = SaturatingMultiply(rows, 8); // sorted ROWID
+    payload = SaturatingAdd(payload, SaturatingMultiply(rows, 4));
+    payload = SaturatingAdd(payload, rows); // validity
+    payload = SaturatingAdd(
+        payload, SaturatingMultiply(SaturatingAdd(categories, 1), 8));
+    payload = SaturatingAdd(payload, category_bytes);
+    return payload;
+}
+
+int64_t ConservativeUpdatePeak(
+    const tqex_string_dictionary_state *state, int64_t rows,
+    int64_t bytes, int64_t incoming_rows, int64_t incoming_bytes) {
+    auto projected = StatePayloadBytes(state);
+    projected = SaturatingAdd(projected, BuildingPayloadFor(rows, bytes));
+    projected = SaturatingAdd(
+        projected,
+        SaturatingMultiply(SaturatingAdd(incoming_rows, 1), 80));
+    projected = SaturatingAdd(projected, incoming_bytes);
+    projected = SaturatingAdd(
+        projected, GatherStringsWorkspaceBytes(incoming_bytes));
+    return projected;
+}
+
+int64_t ConservativeFinalizePeak(
+    const tqex_string_dictionary_state *state, int64_t categories,
+    int64_t category_bytes) {
+    const auto rows = state->build_row_ids.numel();
+    const auto valid_rows = state->build_validity.sum().item<int64_t>();
+    const auto persistent = StatePayloadBytes(state);
+    const auto row_identity_stage =
+        SaturatingMultiply(SaturatingAdd(rows, 1), 16);
+    // valid row ids + compact valid offsets. The raw valid bytes alias the
+    // BUILDING arena because NULL rows already own canonical zero spans.
+    const auto valid_tcr_metadata =
+        SaturatingMultiply(SaturatingAdd(valid_rows, 1), 16);
+    auto stage_a = SaturatingAdd(
+        persistent, SaturatingAdd(row_identity_stage, valid_tcr_metadata));
+    auto stage_b = SaturatingAdd(
+        stage_a, ExactLexWorkspaceBytes(valid_rows));
+    auto stage_c = stage_a;
+    if (categories > 0 || category_bytes > 0) {
+        // Exact codes/representatives survive until row codes and category
+        // bytes have been staged, but the radix/sort workspace from stage B
+        // has already been released.
+        stage_c = SaturatingAdd(
+            stage_c,
+            SaturatingMultiply(SaturatingAdd(valid_rows, 1), 16));
+        stage_c = SaturatingAdd(
+            stage_c, FinalPayloadFor(rows, categories, category_bytes));
+        stage_c = SaturatingAdd(
+            stage_c, SaturatingMultiply(SaturatingAdd(rows, 1), 32));
+        // Representative ids and GatherStrings row metadata.
+        stage_c = SaturatingAdd(
+            stage_c,
+            SaturatingMultiply(SaturatingAdd(categories, 1), 48));
+        stage_c = SaturatingAdd(
+            stage_c, GatherStringsWorkspaceBytes(category_bytes));
+    }
+    return std::max(stage_a, std::max(stage_b, stage_c));
+}
+
+int64_t EstimateLivePayload(
+    const tqex_string_dictionary_state *state, int32_t operation,
+    int64_t row_count, int64_t string_bytes) {
+    if (!state) {
+        throw std::invalid_argument("string dictionary state must not be null");
+    }
+    if (row_count < 0 || string_bytes < 0) {
+        throw std::invalid_argument(
+            "string dictionary estimator dimensions must be non-negative");
+    }
+    switch (operation) {
+    case TQEX_STRING_DICTIONARY_WORKSPACE_UPDATE: {
+        if (state->phase != TQEX_STRING_DICTIONARY_BUILDING) {
+            throw std::invalid_argument(
+                "string dictionary UPDATE estimate requires BUILDING state");
+        }
+        const auto total_rows =
+            SaturatingAdd(state->build_row_ids.numel(), row_count);
+        const auto total_bytes =
+            SaturatingAdd(state->build_bytes.numel(), string_bytes);
+        return ConservativeUpdatePeak(
+            state, total_rows, total_bytes, row_count, string_bytes);
+    }
+    case TQEX_STRING_DICTIONARY_WORKSPACE_FINALIZE:
+        if (state->phase != TQEX_STRING_DICTIONARY_BUILDING) {
+            throw std::invalid_argument(
+                "string dictionary FINALIZE estimate requires BUILDING state");
+        }
+        if (row_count > state->max_unique_values ||
+            string_bytes > state->max_string_bytes) {
+            throw std::invalid_argument(
+                "string dictionary FINALIZE estimate exceeds state bounds");
+        }
+        return ConservativeFinalizePeak(state, row_count, string_bytes);
+    case TQEX_STRING_DICTIONARY_WORKSPACE_ATTACH:
+        RequireFinalized(state);
+        return SaturatingAdd(
+            StatePayloadBytes(state),
+            SaturatingMultiply(SaturatingAdd(row_count, 1), 64));
+    case TQEX_STRING_DICTIONARY_WORKSPACE_EXPORT:
+        RequireFinalized(state);
+        return SaturatingAdd(
+            StatePayloadBytes(state),
+            SaturatingAdd(
+                SaturatingMultiply(SaturatingAdd(row_count, 1), 64),
+                SaturatingAdd(
+                    string_bytes,
+                    GatherStringsWorkspaceBytes(string_bytes))));
+    default:
+        throw std::invalid_argument(
+            "unsupported string dictionary workspace operation");
+    }
+}
+
+bool InjectFailureAfterPublish() {
+    const auto *configured =
+        std::getenv("TQEX_TEST_STRING_DICTIONARY_FAIL_AFTER_PUBLISH");
+    return configured && configured[0] == '1' && configured[1] == '\0';
+}
+
+tqex_dictionary_domain DomainFor(
+    const tqex_string_dictionary_state *state) {
+    tqex_dictionary_domain domain {};
+    domain.id = state->domain_id;
+    domain.cardinality = state->category_offsets.numel() == 0
+                             ? 0
+                             : state->category_offsets.numel() - 1;
+    domain.semantics =
+        TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1;
+    return domain;
+}
+
+} // namespace
+
+extern "C" uint32_t tqex_string_dictionary_c_api_version(void) {
+    return TQEX_STRING_DICTIONARY_C_API_VERSION;
+}
+
+extern "C" int32_t tqex_string_dictionary_backend_available(
+    int32_t device_index, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    try {
+        EnsureCpuThreadCap();
+        auto device = ResolveDevice(device_index);
+        auto probe = at::ones(
+            {1}, at::TensorOptions().dtype(at::kLong).device(device));
+        (void)probe.sum().item<int64_t>();
+        return 1;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 0;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown string dictionary backend error");
+        return 0;
+    }
+}
+
+extern "C" int32_t tqex_string_dictionary_state_create_bounded(
+    int64_t max_rows, int64_t max_unique_values,
+    int64_t max_string_bytes, int64_t max_live_payload_bytes,
+    int32_t device_index, tqex_string_dictionary_state **state,
+    char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (state) {
+        *state = nullptr;
+    }
+    try {
+        if (!state) {
+            throw std::invalid_argument(
+                "string dictionary state output must not be null");
+        }
+        if (max_rows < 0 || max_unique_values < 0 ||
+            max_string_bytes < 0 || max_live_payload_bytes < 0) {
+            throw std::invalid_argument(
+                "string dictionary bounds must be non-negative");
+        }
+        if (max_unique_values > std::numeric_limits<int32_t>::max()) {
+            throw std::invalid_argument(
+                "string dictionary max_unique_values exceeds INT32 codes");
+        }
+        EnsureCpuThreadCap();
+        auto created = std::make_unique<tqex_string_dictionary_state>(
+            ResolveDevice(device_index), device_index, max_rows,
+            max_unique_values, max_string_bytes,
+            max_live_payload_bytes,
+            AllocateDomainId());
+        created->current_live_payload_bytes = StatePayloadBytes(created.get());
+        RecordAdmittedPeak(
+            created.get(), created->current_live_payload_bytes);
+        *state = created.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown string dictionary creation error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_string_dictionary_state_update_batch(
+    tqex_string_dictionary_state *state, const tqex_batch_state *batch,
+    int32_t row_id_slot, int32_t string_slot, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    try {
+        RequireBuilding(state);
+        EnsureCpuThreadCap();
+        if (!batch) {
+            throw std::invalid_argument(
+                "string dictionary update batch must not be null");
+        }
+        if (!batch->selection_pristine || !batch->selection.defined() ||
+            batch->selection.scalar_type() != at::kBool ||
+            batch->selection.device() != state->device ||
+            batch->selection.numel() != batch->row_count ||
+            (batch->row_count > 0 &&
+             !batch->selection.all().item<bool>())) {
+            throw std::invalid_argument(
+                "string dictionary build requires a pristine full batch selection");
+        }
+        const auto &row_ids =
+            RequireRowIdColumn(batch, row_id_slot, state->device);
+        const auto &strings =
+            RequireStringColumn(batch, string_slot, state->device);
+        const auto old_rows = state->build_row_ids.numel();
+        const auto new_rows = SaturatingAdd(old_rows, batch->row_count);
+        if (new_rows > state->max_rows) {
+            throw std::runtime_error(
+                "string dictionary row count exceeds max_rows");
+        }
+        auto input_lengths =
+            strings.offsets.narrow(0, 1, batch->row_count) -
+            strings.offsets.narrow(0, 0, batch->row_count);
+        const auto incoming_bytes =
+            (input_lengths * strings.validity.to(at::kLong))
+                .sum()
+                .item<int64_t>();
+        const auto old_bytes = state->build_bytes.numel();
+        const auto new_bytes = SaturatingAdd(old_bytes, incoming_bytes);
+        if (new_bytes > state->max_string_bytes) {
+            throw std::runtime_error(
+                "string dictionary input bytes exceed max_string_bytes");
+        }
+        RecordAdmittedPeak(
+            state, EstimateLivePayload(
+                       state, TQEX_STRING_DICTIONARY_WORKSPACE_UPDATE,
+                       batch->row_count, incoming_bytes));
+
+        auto all_rows = at::arange(
+            batch->row_count,
+            at::TensorOptions().dtype(at::kLong).device(state->device));
+        auto packed = GatherStrings(
+            strings.offsets, strings.bytes, all_rows, strings.validity);
+        if (packed.bytes.numel() != incoming_bytes) {
+            throw std::runtime_error(
+                "string dictionary valid-byte preflight is inconsistent");
+        }
+
+        auto staged_row_ids = at::cat(
+            {state->build_row_ids, row_ids.values}, 0);
+        auto staged_offsets = at::cat(
+            {state->build_offsets,
+             packed.offsets.narrow(0, 1, batch->row_count) + old_bytes},
+            0);
+        auto staged_bytes = at::cat(
+            {state->build_bytes, packed.bytes}, 0);
+        auto staged_validity = at::cat(
+            {state->build_validity, strings.validity}, 0);
+
+        state->build_row_ids = std::move(staged_row_ids);
+        state->build_offsets = std::move(staged_offsets);
+        state->build_bytes = std::move(staged_bytes);
+        state->build_validity = std::move(staged_validity);
+        state->current_live_payload_bytes = StatePayloadBytes(state);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown string dictionary update error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_string_dictionary_state_finalize(
+    tqex_string_dictionary_state *state,
+    int64_t expected_row_count_at_eof, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    try {
+        RequireBuilding(state);
+        EnsureCpuThreadCap();
+        if (expected_row_count_at_eof < 0 ||
+            expected_row_count_at_eof > state->max_rows) {
+            throw std::invalid_argument(
+                "finalize expected_row_count_at_eof is outside max_rows");
+        }
+        const auto row_count = state->build_row_ids.numel();
+        if (row_count != expected_row_count_at_eof) {
+            throw std::invalid_argument(
+                "string dictionary accumulated row count differs from expected_row_count_at_eof");
+        }
+        RecordAdmittedPeak(
+            state, EstimateLivePayload(
+                       state, TQEX_STRING_DICTIONARY_WORKSPACE_FINALIZE,
+                       0, 0));
+
+        const auto long_options =
+            at::TensorOptions().dtype(at::kLong).device(state->device);
+        auto row_order = at::argsort(
+            state->build_row_ids, true, -1, false);
+        auto sorted_row_ids =
+            state->build_row_ids.index_select(0, row_order).contiguous();
+        if (row_count > 0 && sorted_row_ids.min().item<int64_t>() < 0) {
+            throw std::invalid_argument(
+                "string dictionary ROWIDs must be non-negative");
+        }
+        if (row_count > 1 &&
+            sorted_row_ids.narrow(0, 1, row_count - 1)
+                .eq(sorted_row_ids.narrow(0, 0, row_count - 1))
+                .any()
+                .item<bool>()) {
+            throw std::invalid_argument(
+                "string dictionary ROWIDs must be unique");
+        }
+
+        auto valid_rows = state->build_validity.nonzero()
+                              .reshape({-1})
+                              .to(at::kLong);
+        auto valid_offsets = at::cat(
+            {state->build_offsets.index_select(0, valid_rows),
+             state->build_offsets.narrow(
+                 0, state->build_offsets.numel() - 1, 1)},
+            0);
+        if (valid_offsets.select(0, valid_offsets.numel() - 1)
+                .item<int64_t>() != state->build_bytes.numel()) {
+            throw std::runtime_error(
+                "canonical valid TCR offsets do not span build bytes");
+        }
+        ResidentStringBuffer valid_strings {
+            std::move(valid_offsets), state->build_bytes};
+        auto exact = tqex::string_tcr::ExactLexEncode(valid_strings);
+        const auto category_count = exact.representatives.numel();
+        if (category_count > state->max_unique_values ||
+            category_count > std::numeric_limits<int32_t>::max()) {
+            throw std::runtime_error(
+                "string dictionary category count exceeds its bound");
+        }
+        auto valid_lengths =
+            valid_strings.offsets.narrow(0, 1, valid_rows.numel()) -
+            valid_strings.offsets.narrow(0, 0, valid_rows.numel());
+        const auto category_bytes =
+            category_count == 0
+                ? 0
+                : valid_lengths.index_select(0, exact.representatives)
+                      .sum()
+                      .item<int64_t>();
+        RecordAdmittedPeak(
+            state, EstimateLivePayload(
+                       state, TQEX_STRING_DICTIONARY_WORKSPACE_FINALIZE,
+                       category_count, category_bytes));
+        auto categories = GatherStrings(
+            valid_strings.offsets, valid_strings.bytes,
+            exact.representatives);
+        if (categories.bytes.numel() != category_bytes) {
+            throw std::runtime_error(
+                "string dictionary category-byte preflight is inconsistent");
+        }
+        if (categories.bytes.numel() > state->max_string_bytes) {
+            throw std::runtime_error(
+                "string dictionary category bytes exceed max_string_bytes");
+        }
+        auto build_codes = at::zeros(
+            {row_count},
+            at::TensorOptions().dtype(at::kInt).device(state->device));
+        if (valid_rows.numel() > 0) {
+            build_codes.index_copy_(
+                0, valid_rows, exact.codes.to(at::kInt));
+        }
+        auto row_codes =
+            build_codes.index_select(0, row_order).contiguous();
+        auto row_validity =
+            state->build_validity.index_select(0, row_order).contiguous();
+
+        const auto final_payload = FinalPayloadFor(
+            row_count, category_count, categories.bytes.numel());
+        if (final_payload > state->max_live_payload_bytes) {
+            throw std::runtime_error(
+                "final string dictionary payload exceeds max_live_payload_bytes");
+        }
+
+        state->sorted_row_ids = std::move(sorted_row_ids);
+        state->row_codes = std::move(row_codes);
+        state->row_validity = std::move(row_validity);
+        state->category_offsets = std::move(categories.offsets);
+        state->category_bytes = std::move(categories.bytes);
+        state->build_row_ids = at::Tensor();
+        state->build_offsets = at::Tensor();
+        state->build_bytes = at::Tensor();
+        state->build_validity = at::Tensor();
+        state->phase = TQEX_STRING_DICTIONARY_FINALIZED;
+        state->current_live_payload_bytes = StatePayloadBytes(state);
+        state->peak_live_payload_bytes = std::max(
+            state->peak_live_payload_bytes,
+            state->current_live_payload_bytes);
+        if (InjectFailureAfterPublish()) {
+            state->phase = TQEX_STRING_DICTIONARY_POISONED;
+            throw std::runtime_error(
+                "injected string dictionary failure after publication");
+        }
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown string dictionary finalize error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_string_dictionary_state_attach_batch(
+    const tqex_string_dictionary_state *state, tqex_batch_state *batch,
+    int32_t row_id_slot, int32_t string_slot,
+    int64_t max_call_live_payload_bytes,
+    int64_t *attached_payload_bytes, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (attached_payload_bytes) {
+        *attached_payload_bytes = 0;
+    }
+    try {
+        RequireFinalized(state);
+        if (!batch || !attached_payload_bytes) {
+            throw std::invalid_argument(
+                "batch and attached payload output must not be null");
+        }
+        if (max_call_live_payload_bytes < 0) {
+            throw std::invalid_argument(
+                "attach max_call_live_payload_bytes must be non-negative");
+        }
+        EnsureCpuThreadCap();
+        const auto &row_ids =
+            RequireRowIdColumn(batch, row_id_slot, state->device);
+        const auto &strings =
+            RequireStringColumn(batch, string_slot, state->device);
+        const auto row_count = batch->row_count;
+        const auto attach_peak = EstimateLivePayload(
+            state, TQEX_STRING_DICTIONARY_WORKSPACE_ATTACH,
+            row_count, 0);
+        if (attach_peak > max_call_live_payload_bytes) {
+            throw std::runtime_error(
+                "dictionary attach live payload exceeds max_call_live_payload_bytes");
+        }
+        RecordAdmittedPeak(state, attach_peak);
+        if (row_count == 0) {
+            auto codes = at::empty(
+                {0}, at::TensorOptions().dtype(at::kInt).device(state->device));
+            TqexAttachValidatedDictionaryDomain(
+                batch->columns[static_cast<size_t>(string_slot)], codes,
+                TqexDictionaryDomain {
+                    state->domain_id,
+                    state->category_offsets.numel() - 1,
+                    TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1});
+            return 0;
+        }
+        auto positions = at::searchsorted(
+            state->sorted_row_ids, row_ids.values);
+        auto bounded = positions.clamp_max(
+            std::max<int64_t>(state->sorted_row_ids.numel() - 1, 0));
+        auto found = positions.lt(state->sorted_row_ids.numel());
+        if (state->sorted_row_ids.numel() > 0) {
+            found = found.logical_and(
+                state->sorted_row_ids.index_select(0, bounded)
+                    .eq(row_ids.values));
+        }
+        if (!found.all().item<bool>()) {
+            throw std::out_of_range(
+                "dictionary attach ROWID is absent from the finalized snapshot");
+        }
+        auto cached_validity =
+            state->row_validity.index_select(0, bounded);
+        if (!cached_validity.eq(strings.validity).all().item<bool>()) {
+            throw std::invalid_argument(
+                "dictionary attach VARCHAR validity differs from the finalized snapshot");
+        }
+        auto codes = state->row_codes.index_select(0, bounded).contiguous();
+        TqexAttachValidatedDictionaryDomain(
+            batch->columns[static_cast<size_t>(string_slot)], codes,
+            TqexDictionaryDomain {
+                state->domain_id,
+                state->category_offsets.numel() - 1,
+                TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1});
+        *attached_payload_bytes = TensorPayloadBytes(codes);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown string dictionary attach error");
+        return 1;
+    }
+}
+
+extern "C" int32_t
+tqex_string_dictionary_state_estimate_live_payload(
+    const tqex_string_dictionary_state *state, int32_t operation,
+    int64_t row_count, int64_t string_bytes,
+    int64_t *required_live_payload_bytes, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (required_live_payload_bytes) {
+        *required_live_payload_bytes = -1;
+    }
+    try {
+        if (!required_live_payload_bytes) {
+            throw std::invalid_argument(
+                "required live payload output must not be null");
+        }
+        *required_live_payload_bytes = EstimateLivePayload(
+            state, operation, row_count, string_bytes);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown string dictionary workspace estimate error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_string_dictionary_state_domain_info(
+    const tqex_string_dictionary_state *state,
+    tqex_dictionary_domain *domain, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (domain) {
+        *domain = tqex_dictionary_domain {};
+    }
+    try {
+        RequireFinalized(state);
+        if (!domain) {
+            throw std::invalid_argument(
+                "dictionary domain output must not be null");
+        }
+        *domain = DomainFor(state);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown string dictionary domain error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_string_dictionary_state_export_selected(
+    const tqex_string_dictionary_state *state,
+    const int32_t *category_codes, const uint8_t *validity,
+    int64_t code_count, int64_t max_selected_string_bytes,
+    tqex_string_dictionary_selected_export **result, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (result) {
+        *result = nullptr;
+    }
+    try {
+        RequireFinalized(state);
+        if (!result) {
+            throw std::invalid_argument(
+                "selected dictionary export output must not be null");
+        }
+        if (code_count < 0 ||
+            code_count > TQEX_STRING_DICTIONARY_SELECTED_EXPORT_MAX_ROWS ||
+            max_selected_string_bytes < 0) {
+            throw std::invalid_argument(
+                "selected dictionary export bounds are invalid");
+        }
+        if (code_count > 0 && !category_codes) {
+            throw std::invalid_argument(
+                "selected dictionary category codes must not be null");
+        }
+        const auto device = state->device;
+        const auto cpu = at::Device(at::kCPU);
+        at::Tensor selected;
+        at::Tensor selected_validity;
+        if (code_count == 0) {
+            selected = at::empty(
+                {0}, at::TensorOptions().dtype(at::kLong).device(device));
+            selected_validity = at::empty(
+                {0}, at::TensorOptions().dtype(at::kBool).device(device));
+        } else {
+            auto cpu_codes = at::from_blob(
+                const_cast<int32_t *>(category_codes), {code_count},
+                at::TensorOptions().dtype(at::kInt).device(cpu));
+            selected = (device.is_cpu() ? cpu_codes.clone()
+                                        : cpu_codes.to(device))
+                           .to(at::kLong);
+            if (validity) {
+                auto cpu_validity = at::from_blob(
+                    const_cast<uint8_t *>(validity), {code_count},
+                    at::TensorOptions().dtype(at::kByte).device(cpu));
+                selected_validity =
+                    (device.is_cpu() ? cpu_validity.clone()
+                                     : cpu_validity.to(device))
+                        .to(at::kBool);
+            } else {
+                selected_validity = at::ones(
+                    {code_count},
+                    at::TensorOptions().dtype(at::kBool).device(device));
+            }
+        }
+        const auto category_count = state->category_offsets.numel() - 1;
+        if (code_count > 0) {
+            auto invalid_codes = selected_validity.logical_and(
+                selected.lt(0).logical_or(selected.ge(category_count)));
+            if (invalid_codes.any().item<bool>()) {
+                throw std::out_of_range(
+                    "selected dictionary category code is out of range");
+            }
+        }
+        auto safe_codes = at::where(
+            selected_validity, selected, at::zeros_like(selected));
+        RecordAdmittedPeak(
+            state, EstimateLivePayload(
+                       state, TQEX_STRING_DICTIONARY_WORKSPACE_EXPORT,
+                       code_count, max_selected_string_bytes));
+        auto packed = GatherStrings(
+            state->category_offsets, state->category_bytes,
+            safe_codes, selected_validity);
+        if (packed.bytes.numel() > max_selected_string_bytes) {
+            throw std::runtime_error(
+                "selected dictionary VARCHAR bytes exceed max_selected_string_bytes");
+        }
+        auto created =
+            std::make_unique<tqex_string_dictionary_selected_export>();
+        created->offsets.resize(static_cast<size_t>(code_count + 1));
+        created->bytes.resize(static_cast<size_t>(packed.bytes.numel()));
+        created->validity.resize(static_cast<size_t>(code_count));
+        auto host_offsets = packed.offsets.to(at::kCPU).contiguous();
+        std::memcpy(
+            created->offsets.data(), host_offsets.data_ptr<int64_t>(),
+            static_cast<size_t>(code_count + 1) * sizeof(int64_t));
+        if (packed.bytes.numel() > 0) {
+            auto host_bytes = packed.bytes.to(at::kCPU).contiguous();
+            std::memcpy(
+                created->bytes.data(), host_bytes.data_ptr<uint8_t>(),
+                static_cast<size_t>(packed.bytes.numel()));
+        }
+        if (code_count > 0) {
+            auto host_validity =
+                selected_validity.to(at::kByte).to(at::kCPU).contiguous();
+            std::memcpy(
+                created->validity.data(),
+                host_validity.data_ptr<uint8_t>(),
+                static_cast<size_t>(code_count));
+        }
+        *result = created.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown selected dictionary export error");
+        return 1;
+    }
+}
+
+extern "C" int32_t tqex_string_dictionary_selected_export_view(
+    const tqex_string_dictionary_selected_export *result,
+    tqex_string_dictionary_selected_view *view, char *error,
+    size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (view) {
+        *view = tqex_string_dictionary_selected_view {};
+    }
+    try {
+        if (!result || !view) {
+            throw std::invalid_argument(
+                "selected dictionary result and view must not be null");
+        }
+        view->offsets = result->offsets.data();
+        view->bytes = result->bytes.empty() ? nullptr : result->bytes.data();
+        view->validity =
+            result->validity.empty() ? nullptr : result->validity.data();
+        view->row_count = static_cast<int64_t>(result->validity.size());
+        view->byte_count = static_cast<int64_t>(result->bytes.size());
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity,
+                  "unknown selected dictionary view error");
+        return 1;
+    }
+}
+
+extern "C" void tqex_string_dictionary_selected_export_destroy(
+    tqex_string_dictionary_selected_export *result) {
+    delete result;
+}
+
+extern "C" int32_t tqex_string_dictionary_state_phase(
+    const tqex_string_dictionary_state *state) {
+    return state ? state->phase : -1;
+}
+
+extern "C" int32_t tqex_string_dictionary_state_device_index(
+    const tqex_string_dictionary_state *state) {
+    return state ? state->device_index : -2;
+}
+
+extern "C" int64_t tqex_string_dictionary_state_row_count(
+    const tqex_string_dictionary_state *state) {
+    if (!state || state->phase == TQEX_STRING_DICTIONARY_POISONED) {
+        return -1;
+    }
+    return state->phase == TQEX_STRING_DICTIONARY_FINALIZED
+               ? state->sorted_row_ids.numel()
+               : state->build_row_ids.numel();
+}
+
+extern "C" int64_t tqex_string_dictionary_state_category_count(
+    const tqex_string_dictionary_state *state) {
+    if (!state || state->phase == TQEX_STRING_DICTIONARY_POISONED) {
+        return -1;
+    }
+    return state->phase == TQEX_STRING_DICTIONARY_FINALIZED
+               ? state->category_offsets.numel() - 1
+               : 0;
+}
+
+extern "C" int64_t tqex_string_dictionary_state_current_string_bytes(
+    const tqex_string_dictionary_state *state) {
+    if (!state || state->phase == TQEX_STRING_DICTIONARY_POISONED) {
+        return -1;
+    }
+    return state->phase == TQEX_STRING_DICTIONARY_FINALIZED
+               ? state->category_bytes.numel()
+               : state->build_bytes.numel();
+}
+
+extern "C" int64_t
+tqex_string_dictionary_state_current_live_payload_bytes(
+    const tqex_string_dictionary_state *state) {
+    if (!state || state->phase == TQEX_STRING_DICTIONARY_POISONED) {
+        return -1;
+    }
+    return state->current_live_payload_bytes;
+}
+
+extern "C" int64_t
+tqex_string_dictionary_state_peak_live_payload_bytes(
+    const tqex_string_dictionary_state *state) {
+    if (!state || state->phase == TQEX_STRING_DICTIONARY_POISONED) {
+        return -1;
+    }
+    return state->peak_live_payload_bytes;
+}
+
+extern "C" void tqex_string_dictionary_state_destroy(
+    tqex_string_dictionary_state *state) {
+    delete state;
+}
