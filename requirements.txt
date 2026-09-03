@@ -1,0 +1,18 @@
+# PyTorch CUDA 12.1 wheels
+--find-links https://mirrors.aliyun.com/pytorch-wheels/cu121/
+torch==2.1.2+cu121
+torchvision==0.16.2+cu121
+torchaudio==2.1.2+cu121
+
+# ABI compatibility for torch 2.1.x
+numpy==1.26.4
+pandas==2.3.3
+orjson==3.11.9
+
+# RAPIDS / GDS stack
+cupy-cuda12x==13.6.0
+cudf-cu12==25.8.0
+kvikio-cu12==25.8.0
+
+marisa-trie>=0.8.0
+sqlglot==30.13.0
