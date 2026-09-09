@@ -1171,6 +1171,41 @@ class DuckdbNativeCompositeGroupedPlanTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_string_case_bigint_inputs_are_native_and_exact(self):
+        connection = self._open_connection()
+        try:
+            connection.execute(
+                "CREATE TABLE string_case_bigint AS SELECT "
+                "CAST(i % 7 AS INTEGER) AS traffic, "
+                "CAST(CASE i % 4 WHEN 0 THEN NULL WHEN 1 THEN 0 "
+                "WHEN 2 THEN 0 ELSE 1 END AS BIGINT) AS search_id, "
+                "CAST(CASE (i // 4) % 4 WHEN 0 THEN NULL WHEN 1 THEN 0 "
+                "WHEN 2 THEN 0 ELSE 2 END AS BIGINT) AS adv_id, "
+                "CASE (i // 16) % 4 WHEN 0 THEN NULL WHEN 1 THEN '' "
+                "WHEN 2 THEN 'bigint' ELSE '雪' END AS referer, "
+                "CASE (i // 80) % 3 WHEN 0 THEN '' WHEN 1 THEN 'dst' "
+                "ELSE NULL END AS dst, "
+                "CAST(i % 9 AS INTEGER) AS keep "
+                "FROM range(100123) source(i)"
+            )
+            query = (
+                "SELECT traffic, search_id, adv_id, "
+                "CASE WHEN search_id = 0 AND adv_id = 0 "
+                "THEN referer ELSE '' END AS src, dst, COUNT(*) AS n "
+                "FROM string_case_bigint WHERE keep <> 8 "
+                "GROUP BY traffic, search_id, adv_id, src, dst "
+                "ORDER BY n DESC LIMIT 4096"
+            )
+            connection.execute("SET tqex_execution_mode='duckdb'")
+            expected = connection.execute(query).fetchall()
+            self._configure_native(connection, "tqex-hybrid", "cpu")
+            before = self._status(connection)["cpu_fallback_executions"]
+            actual = connection.execute(query).fetchall()
+            self.assertEqual(Counter(actual), Counter(expected))
+            self._assert_native_status(self._status(connection), "tqex-hybrid", before)
+        finally:
+            connection.close()
+
     def test_clickbench_q40_is_exact_on_cpu(self):
         self._assert_clickbench_q40("tqex-hybrid", "cpu")
 

@@ -64,6 +64,9 @@ constexpr idx_t NATIVE_GROUPED_FILTER_MAX_CLAUSES = 64;
 
 const Expression *StripNativeCasts(const Expression *expression);
 const Expression *StripInternalGroupedKeyWrappers(const Expression *expression);
+bool IsSignedFixedWidthInteger(const LogicalType &type);
+bool TryGetExactSignedIntegerConstant(
+    const BoundConstantExpression &constant, int64_t &value);
 bool GroupedProjectionMatchesChildBindings(
     const LogicalProjection &projection, const LogicalOperator &child,
     string &error);
@@ -923,26 +926,28 @@ bool TryLowerRefererDomainTransform(
 }
 
 bool IsExactNonNullIntegerZero(const Expression &expression) {
-    if (expression.GetExpressionClass() !=
-            ExpressionClass::BOUND_CONSTANT ||
-        expression.return_type.id() != LogicalTypeId::INTEGER) {
+    if (expression.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
         return false;
     }
     auto &constant = expression.Cast<BoundConstantExpression>();
-    return !constant.value.IsNull() &&
-           constant.value.type().id() == LogicalTypeId::INTEGER &&
-           constant.value.GetValue<int32_t>() == 0;
+    int64_t value = 0;
+    if (!TryGetExactSignedIntegerConstant(constant, value)) {
+        return false;
+    }
+    return value == 0;
 }
 
 bool TryResolveExactStringCaseColumn(
     const Expression &expression, LogicalTypeId expected_type,
     const LogicalOperator &scan_source, const LogicalGet &get,
     idx_t &scan_index, string &error) {
-    // User casts and derived expressions are intentionally not stripped here.
-    // The frozen string CASE kernel accepts only direct physical columns.
+    const bool type_matches =
+        expected_type == LogicalTypeId::INTEGER
+            ? IsSignedFixedWidthInteger(expression.return_type)
+            : expression.return_type.id() == expected_type;
     if (expression.GetExpressionClass() !=
             ExpressionClass::BOUND_COLUMN_REF ||
-        expression.return_type.id() != expected_type) {
+        !type_matches) {
         error = "native string CASE input must be a direct " +
                 LogicalType(expected_type).ToString() + " column";
         return false;
@@ -954,7 +959,12 @@ bool TryResolveExactStringCaseColumn(
                 error;
         return false;
     }
-    if (NativeScanColumnType(get, scan_index).id() != expected_type) {
+    const auto &physical_type = NativeScanColumnType(get, scan_index);
+    const bool physical_type_matches =
+        expected_type == LogicalTypeId::INTEGER
+            ? IsSignedFixedWidthInteger(physical_type)
+            : physical_type.id() == expected_type;
+    if (!physical_type_matches) {
         error = "native string CASE input physical type differs from its bound type";
         return false;
     }
@@ -976,16 +986,20 @@ bool TryParseStringCaseZeroComparison(
     }
 
     const Expression *column = nullptr;
-    if (IsExactNonNullIntegerZero(*comparison.right) &&
-        comparison.left->GetExpressionClass() ==
+    const auto *left = comparison.left.get();
+    const auto *right = comparison.right.get();
+    const auto *left_constant = StripNativeCasts(left);
+    const auto *right_constant = StripNativeCasts(right);
+    if (right_constant && IsExactNonNullIntegerZero(*right_constant) &&
+        left && left->GetExpressionClass() ==
             ExpressionClass::BOUND_COLUMN_REF) {
-        column = comparison.left.get();
-    } else if (IsExactNonNullIntegerZero(*comparison.left) &&
-               comparison.right->GetExpressionClass() ==
+        column = left;
+    } else if (left_constant && IsExactNonNullIntegerZero(*left_constant) &&
+               right && right->GetExpressionClass() ==
                    ExpressionClass::BOUND_COLUMN_REF) {
-        column = comparison.right.get();
+        column = right;
     } else {
-        error = "native string CASE WHEN terms require direct INTEGER = non-null INTEGER 0";
+        error = "native string CASE WHEN terms require direct signed integer = non-null signed integer 0";
         return false;
     }
     return TryResolveExactStringCaseColumn(
@@ -1084,20 +1098,29 @@ bool TryLowerStringCaseKey(
             }
         }
         expression_plan.expression_input_indices.push_back(scan_index);
+        const auto scalar_type =
+            NativeScanColumnType(get, scan_index).id() ==
+                    LogicalTypeId::BIGINT
+                ? TQEX_BATCH_SCALAR_INT64
+                : TQEX_BATCH_SCALAR_INT32;
         expression_plan.expression_input_scalar_types.push_back(
-            TQEX_BATCH_SCALAR_INT32);
+            scalar_type);
         return expression_plan.expression_input_indices.size() - 1;
     };
     const auto append_zero_comparison = [&](idx_t scan_index) {
         tqex_expression_instruction column {};
         column.opcode = TQEX_EXPRESSION_OPCODE_COLUMN;
-        column.result_type = TQEX_EXPRESSION_SCALAR_INT32;
+        column.result_type =
+            NativeScanColumnType(get, scan_index).id() ==
+                    LogicalTypeId::BIGINT
+                ? TQEX_EXPRESSION_SCALAR_INT64
+                : TQEX_EXPRESSION_SCALAR_INT32;
         column.input_index = NumericCast<int32_t>(
             find_or_add_input(scan_index));
         expression_plan.expression_instructions.push_back(column);
         tqex_expression_instruction zero {};
         zero.opcode = TQEX_EXPRESSION_OPCODE_CONSTANT;
-        zero.result_type = TQEX_EXPRESSION_SCALAR_INT32;
+        zero.result_type = column.result_type;
         zero.int64_value = 0;
         expression_plan.expression_instructions.push_back(zero);
         tqex_expression_instruction equals {};

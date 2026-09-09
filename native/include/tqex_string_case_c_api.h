@@ -75,12 +75,12 @@ tqex_string_case_state_create(int32_t device_index,
                               size_t error_capacity);
 
 // Evaluates three resident input slots and appends one resident VARCHAR slot.
-// Both numeric inputs must be INT32 and referer_slot must be VARCHAR. SQL NULL
-// in either condition operand makes the condition false, producing a valid
-// empty string for selected rows. A true condition with NULL Referer produces
-// NULL. Unselected rows remain zero-length and invalid; the current selection
-// tensor itself is never changed, and resetting it does not expose values that
-// were intentionally skipped by this transform.
+// Both numeric inputs must be resident INT32 or INT64 columns and referer_slot
+// must be VARCHAR. SQL NULL in either condition operand makes the condition
+// false, producing a valid empty string for selected rows. A true condition
+// with NULL Referer produces NULL. Unselected rows remain zero-length and
+// invalid; the current selection tensor itself is never changed, and resetting
+// it does not expose values that were intentionally skipped by this transform.
 TQEX_STRING_CASE_C_API int32_t
 tqex_string_case_state_evaluate_batch(
     const tqex_string_case_state *state, tqex_batch_state *batch,
