@@ -77,7 +77,7 @@ void ValidateResidentMask(const tqex_batch_state &batch,
     }
 }
 
-const TqexBatchColumn &ValidateInt32Column(
+const TqexBatchColumn &ValidateIntegerColumn(
     const tqex_batch_state &batch, int32_t slot, const at::Device &device,
     const char *name) {
     if (slot < 0 || static_cast<size_t>(slot) >= batch.columns.size()) {
@@ -85,12 +85,20 @@ const TqexBatchColumn &ValidateInt32Column(
                                 " resident slot is out of range");
     }
     const auto &column = batch.columns[static_cast<size_t>(slot)];
-    if (column.scalar_type != TQEX_BATCH_SCALAR_INT32 ||
+    const bool int32_column =
+        column.values.defined() &&
+        column.scalar_type == TQEX_BATCH_SCALAR_INT32 &&
+        column.values.scalar_type() == at::kInt;
+    const bool int64_column =
+        column.values.defined() &&
+        column.scalar_type == TQEX_BATCH_SCALAR_INT64 &&
+        column.values.scalar_type() == at::kLong;
+    if ((!int32_column && !int64_column) ||
         !column.values.defined() || column.values.device() != device ||
-        column.values.scalar_type() != at::kInt || column.values.dim() != 1 ||
+        column.values.dim() != 1 ||
         column.values.numel() != batch.row_count) {
         throw std::invalid_argument(std::string(name) +
-                                    " must be a row-aligned resident INT32 column");
+                                    " must be a row-aligned resident integer column");
     }
     if (!column.validity.defined() || column.validity.device() != device ||
         column.validity.scalar_type() != at::kBool ||
@@ -294,9 +302,9 @@ extern "C" int32_t tqex_string_case_state_evaluate_batch(
                 "resident batch and string CASE devices differ");
         }
         ValidateResidentMask(*batch, state->device);
-        const auto &search_engine = ValidateInt32Column(
+        const auto &search_engine = ValidateIntegerColumn(
             *batch, search_engine_slot, state->device, "SearchEngineID");
-        const auto &adv_engine = ValidateInt32Column(
+        const auto &adv_engine = ValidateIntegerColumn(
             *batch, adv_engine_slot, state->device, "AdvEngineID");
         const auto &referer =
             ValidateStringColumn(*batch, referer_slot, state->device);

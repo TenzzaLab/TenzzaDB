@@ -5077,6 +5077,8 @@ public:
         }
         if (plan.string_case) {
             const auto &string_case = *plan.string_case;
+            int32_t search_scalar_type = -1;
+            int32_t adv_scalar_type = -1;
             if (string_case.search_engine_input_index >= columns.size() ||
                 string_case.adv_engine_input_index >= columns.size() ||
                 string_case.referer_input_index >= columns.size() ||
@@ -5085,19 +5087,30 @@ public:
                     plan.runtime_input_count ||
                 string_case.output_index < columns.size() ||
                 string_case.output_index >= plan.runtime_input_count ||
-                plan.scan->output_types[string_case.search_engine_input_index]
-                        .id() != LogicalTypeId::INTEGER ||
-                plan.scan->output_types[string_case.adv_engine_input_index]
-                        .id() != LogicalTypeId::INTEGER ||
+                !TryMapBatchScalarType(
+                    plan.scan
+                        ->output_types[string_case.search_engine_input_index],
+                    search_scalar_type) ||
+                (search_scalar_type != TQEX_BATCH_SCALAR_INT32 &&
+                 search_scalar_type != TQEX_BATCH_SCALAR_INT64) ||
+                !TryMapBatchScalarType(
+                    plan.scan
+                        ->output_types[string_case.adv_engine_input_index],
+                    adv_scalar_type) ||
+                (adv_scalar_type != TQEX_BATCH_SCALAR_INT32 &&
+                 adv_scalar_type != TQEX_BATCH_SCALAR_INT64) ||
                 plan.scan->output_types[string_case.referer_input_index]
                         .id() != LogicalTypeId::VARCHAR) {
                 throw InternalException(
                     "native grouped string CASE runtime mapping is invalid");
             }
             columns[string_case.search_engine_input_index].Initialize(
-                LogicalTypeId::INTEGER, TQEX_BATCH_SCALAR_INT32);
+                plan.scan->output_types[string_case.search_engine_input_index]
+                    .id(),
+                search_scalar_type);
             columns[string_case.adv_engine_input_index].Initialize(
-                LogicalTypeId::INTEGER, TQEX_BATCH_SCALAR_INT32);
+                plan.scan->output_types[string_case.adv_engine_input_index].id(),
+                adv_scalar_type);
             columns[string_case.referer_input_index].Initialize(
                 LogicalTypeId::VARCHAR, TQEX_BATCH_SCALAR_STRING);
         }

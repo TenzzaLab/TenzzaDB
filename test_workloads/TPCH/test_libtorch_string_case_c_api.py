@@ -588,7 +588,6 @@ class StringCaseCApiTests(unittest.TestCase):
             for slots in (
                 (referer_slot, adv_slot, referer_slot),
                 (search_slot, referer_slot, referer_slot),
-                (int64_slot, adv_slot, referer_slot),
                 (search_slot, adv_slot, 99),
             ):
                 with self.subTest(slots=slots):
@@ -608,6 +607,21 @@ class StringCaseCApiTests(unittest.TestCase):
                     self.assertEqual(
                         self.base.tqex_batch_column_count(batch), original_columns
                     )
+
+            output_slot = ctypes.c_int32(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.case.tqex_string_case_state_evaluate_batch(
+                state,
+                batch,
+                int64_slot,
+                adv_slot,
+                referer_slot,
+                ctypes.byref(output_slot),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 0, self._error(error))
+            self.assertEqual(output_slot.value, original_columns)
 
             error = ctypes.create_string_buffer(ERROR_CAPACITY)
             status = self.case.tqex_string_case_state_evaluate_batch(
