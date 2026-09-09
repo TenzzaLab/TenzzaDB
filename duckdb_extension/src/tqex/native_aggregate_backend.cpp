@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex/native_aggregate_backend.hpp"
+#include "tqex/execution/numeric_order_rank.hpp"
+#include "tqex/execution/exact_code_domain.hpp"
 
 #include "duckdb/common/dl.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -3162,14 +3164,59 @@ NativeAggregateBackend::ExportNumericPairCountWindow(
     return view;
 }
 
+bool NativeAggregateBackend::SupportsGroupedWindow() const {
+    const auto version = LoadOptionalSymbol<decltype(&tqex_grouped_window_c_api_version)>(
+        handle, true, "tqex_grouped_window_c_api_version");
+    return version && version() == TQEX_GROUPED_WINDOW_C_API_VERSION &&
+        LoadOptionalSymbol<decltype(&tqex_grouped_window_export)>(
+            handle, true, "tqex_grouped_window_export");
+}
+
+NativeGroupedWindowView NativeAggregateBackend::ExportGroupedWindow(
+    const tqex_batch_state *batch, const tqex_multi_key_count_once_spec &grouping,
+    const vector<tqex_grouped_window_aggregate> &aggregates, int32_t order_aggregate) const {
+    if (!SupportsGroupedWindow() || !batch || grouping.key_count < 1 ||
+        grouping.key_count > TQEX_MULTI_KEY_COUNT_ONCE_MAX_KEYS ||
+        grouping.limit < 0 || grouping.limit > TQEX_MULTI_KEY_COUNT_ONCE_MAX_LIMIT ||
+        aggregates.empty() || aggregates.size() > TQEX_GROUPED_WINDOW_MAX_AGGREGATES) {
+        throw InvalidInputException("native grouped window capability or shape is invalid");
+    }
+    auto function = LoadOptionalSymbol<decltype(&tqex_grouped_window_export)>(
+        handle, true, "tqex_grouped_window_export");
+    NativeGroupedWindowView result;
+    result.rows.resize(NumericCast<idx_t>(grouping.limit));
+    result.key_domains.resize(grouping.key_count);
+    result.aggregate_domains.resize(aggregates.size());
+    std::array<char, 256> error {};
+    int64_t written = 0;
+    if (function(batch, &grouping, aggregates.data(), NumericCast<int32_t>(aggregates.size()),
+                 order_aggregate, result.rows.empty() ? nullptr : result.rows.data(), grouping.limit,
+                 result.key_domains.data(), grouping.key_count, result.aggregate_domains.data(),
+                 NumericCast<int64_t>(aggregates.size()), &written, error.data(), error.size()) != 0 ||
+        written < 0 || written > grouping.limit) {
+        throw ExecutorException("native grouped window export failed: " + string(error.data()));
+    }
+    result.rows.resize(NumericCast<idx_t>(written));
+    return result;
+}
+
 bool NativeAggregateBackend::SupportsMultiKeyCountOnce() const {
     return multi_key_count_once_export != nullptr;
+}
+
+bool NativeAggregateBackend::SupportsMultiKeyCountDistinctOnce() const {
+    return LoadOptionalSymbol<decltype(&tqex_multi_key_count_distinct_once_export_ordered)>(
+        handle, true, "tqex_multi_key_count_distinct_once_export_ordered") != nullptr;
 }
 
 NativeMultiKeyCountOnceView
 NativeAggregateBackend::ExportMultiKeyCountOnce(
     const tqex_batch_state *batch,
-    const tqex_multi_key_count_once_spec &spec) const {
+    const tqex_multi_key_count_once_spec &spec,
+    const tqex_multi_key_count_once_key *distinct_value,
+    const vector<shared_ptr<NativeNumericOrderRankProgram>> *numeric_ranks,
+    bool unordered,
+    const vector<shared_ptr<NativeExactCodeDomain>> *code_domains) const {
     if (!batch || spec.key_count < TQEX_MULTI_KEY_COUNT_ONCE_MIN_KEYS ||
         spec.key_count > TQEX_MULTI_KEY_COUNT_ONCE_MAX_KEYS ||
         (spec.descending != 0 && spec.descending != 1) || spec.limit < 0 ||
@@ -3199,10 +3246,102 @@ NativeAggregateBackend::ExportMultiKeyCountOnce(
     view.domains.resize(NumericCast<idx_t>(spec.key_count));
     int64_t rows_written = 0;
     std::array<char, TQEX_MULTI_KEY_COUNT_ONCE_C_API_ERROR_CAPACITY> error {};
-    if (export_fn(
-            batch, &spec, view.rows.empty() ? nullptr : view.rows.data(),
-            spec.limit, view.domains.data(), spec.key_count, &rows_written,
-            error.data(), error.size()) != 0 || rows_written < 0 ||
+    auto distinct_export = distinct_value
+        ? RequireFeature(LoadOptionalSymbol<decltype(&tqex_multi_key_count_distinct_once_export_ordered)>(
+            handle, true, "tqex_multi_key_count_distinct_once_export_ordered"),
+            "multi-key DISTINCT", "ordered export") : nullptr;
+    decltype(&tqex_multi_key_count_once_export_ordered_with_numeric_ranks) ranked_export = nullptr;
+    vector<const tqex_numeric_order_rank *> rank_states;
+    if (!distinct_value && numeric_ranks) {
+        if (numeric_ranks->size() != NumericCast<idx_t>(spec.key_count)) {
+            throw InvalidInputException("NUMERIC_RANK_KEY_ARITY_MISMATCH");
+        }
+        const auto has_rank = std::any_of(numeric_ranks->begin(), numeric_ranks->end(),
+            [](const shared_ptr<NativeNumericOrderRankProgram> &rank) {
+                return static_cast<bool>(rank);
+            });
+        if (has_rank) {
+            const auto rank_version =
+                LoadOptionalSymbol<decltype(&tqex_numeric_order_rank_c_api_version)>(
+                    handle, true, "tqex_numeric_order_rank_c_api_version");
+            if (rank_version && rank_version() == TQEX_NUMERIC_ORDER_RANK_C_API_VERSION) {
+                ranked_export = LoadOptionalSymbol<decltype(ranked_export)>(
+                    handle, true, "tqex_multi_key_count_once_export_ordered_with_numeric_ranks");
+            }
+        }
+        if (ranked_export) {
+            for (const auto &rank : *numeric_ranks) {
+                if (rank && (rank->backend->ModuleIdentity() != ModuleIdentity() ||
+                             rank->backend->DeviceIndex() != device_index)) {
+                    throw InvalidInputException("NUMERIC_RANK_SOURCE_MISMATCH: backend differs");
+                }
+                rank_states.push_back(rank ? rank->state : nullptr);
+            }
+        }
+    }
+    decltype(&tqex_multi_key_count_once_export_ordered_with_order_domains) domain_export = nullptr;
+    vector<const tqex_exact_code_domain *> domain_states;
+    if (code_domains) {
+        if (distinct_value || unordered || code_domains->size() != NumericCast<idx_t>(spec.key_count)) {
+            throw InvalidInputException("ORDER_DOMAIN_ARRAY_INVALID");
+        }
+        const auto has_domain = std::any_of(code_domains->begin(), code_domains->end(),
+            [](const shared_ptr<NativeExactCodeDomain> &domain) { return static_cast<bool>(domain); });
+        if (has_domain) {
+            domain_export = RequireFeature(
+                LoadOptionalSymbol<decltype(domain_export)>(handle, true,
+                    "tqex_multi_key_count_once_export_ordered_with_order_domains"),
+                "exact code domain", "multi-key consumer");
+            for (idx_t key = 0; key < code_domains->size(); ++key) {
+                const auto &domain = (*code_domains)[key];
+                if (domain && (!domain->state ||
+                    domain->backend->ModuleIdentity() != ModuleIdentity() ||
+                    domain->backend->DeviceIndex() != device_index)) {
+                    throw InvalidInputException("EXACT_CODE_DOMAIN_SOURCE_MISMATCH: backend differs");
+                }
+                if (domain && numeric_ranks && (*numeric_ranks)[key]) {
+                    throw InvalidInputException("ORDER_DOMAIN_AUTHORITIES_CONFLICT");
+                }
+                domain_states.push_back(domain ? domain->state : nullptr);
+            }
+        }
+    }
+    auto unordered_export = !distinct_value && unordered
+        ? LoadOptionalSymbol<decltype(&tqex_multi_key_count_once_export_unordered_bounded)>(
+            handle, true, "tqex_multi_key_count_once_export_unordered_bounded")
+        : nullptr;
+    // A bounded algorithm may decline admission without declining native
+    // ownership. Only that explicit status (or an absent symbol) retries.
+    int32_t status = 2;
+    if (unordered_export) {
+        status = unordered_export(batch, &spec,
+            rank_states.empty() ? nullptr : rank_states.data(),
+            NumericCast<int64_t>(rank_states.size()),
+            view.rows.empty() ? nullptr : view.rows.data(), spec.limit,
+            view.domains.data(), spec.key_count, &rows_written, error.data(), error.size());
+    }
+    if (status == 2) {
+        rows_written = 0;
+        error.fill(0);
+        status = domain_export
+            ? domain_export(batch, &spec, rank_states.empty() ? nullptr : rank_states.data(),
+                domain_states.data(), spec.key_count,
+                view.rows.empty() ? nullptr : view.rows.data(), spec.limit,
+                view.domains.data(), spec.key_count, &rows_written, error.data(), error.size())
+            : distinct_export
+            ? distinct_export(batch, &spec, distinct_value,
+                view.rows.empty() ? nullptr : view.rows.data(), spec.limit,
+                view.domains.data(), spec.key_count, &rows_written, error.data(), error.size())
+            : ranked_export
+            ? ranked_export(batch, &spec, rank_states.data(), spec.key_count,
+                view.rows.empty() ? nullptr : view.rows.data(), spec.limit,
+                view.domains.data(), spec.key_count, &rows_written, error.data(), error.size())
+            : export_fn(
+                batch, &spec, view.rows.empty() ? nullptr : view.rows.data(),
+                spec.limit, view.domains.data(), spec.key_count, &rows_written,
+                error.data(), error.size());
+    }
+    if (status != 0 || rows_written < 0 ||
         rows_written > spec.limit) {
         const string detail =
             error[0] ? string(error.data())
@@ -3228,7 +3367,8 @@ NativeAggregateBackend::ExportMultiKeyCountOnce(
         }
     }
     for (const auto &row : view.rows) {
-        if (row.count <= 0 || row.count > TQEX_MULTI_KEY_COUNT_ONCE_MAX_ROWS) {
+        if (row.count < 0 || (!distinct_value && row.count == 0) ||
+            row.count > TQEX_MULTI_KEY_COUNT_ONCE_MAX_ROWS) {
             throw ExecutorException(
                 "TQEX multi-key count-once returned an invalid COUNT");
         }
@@ -6069,10 +6209,15 @@ void NativeAggregateBackend::ReserveGroupedStringMin(
     program.active_group_count = active_group_count;
 }
 
+bool NativeAggregateBackend::SupportsGroupedStringMinDictionary() const {
+    return LoadOptionalSymbol<decltype(&tqex_grouped_string_min_state_update_dictionary_batch)>(
+        handle, true, "tqex_grouped_string_min_state_update_dictionary_batch") != nullptr;
+}
+
 void NativeAggregateBackend::UpdateGroupedStringMinFromBatch(
     const NativeGroupedStringMinProgram &program,
     const tqex_batch_state *batch, int32_t group_id_slot,
-    int32_t string_slot) const {
+    int32_t string_slot, const NativeStringDictionaryProgram *dictionary) const {
     auto update_fn = RequireFeature(grouped_string_min_update_batch,
                                     "grouped string MIN", "resident update");
     if (!batch) {
@@ -6084,8 +6229,17 @@ void NativeAggregateBackend::UpdateGroupedStringMinFromBatch(
             "TQEX grouped string MIN update failed: resident slots must be non-negative");
     }
     std::array<char, TQEX_GROUPED_STRING_MIN_C_API_ERROR_CAPACITY> error {};
-    if (update_fn(program.state, batch, group_id_slot, string_slot,
-                  error.data(), error.size()) != 0) {
+    using DictionaryUpdate = int32_t (*)(tqex_grouped_string_min_state *,
+        const tqex_string_dictionary_state *, const tqex_batch_state *,
+        int32_t, int32_t, char *, size_t);
+    auto dictionary_update = dictionary ? LoadOptionalSymbol<DictionaryUpdate>(
+        handle, true, "tqex_grouped_string_min_state_update_dictionary_batch") : nullptr;
+    const auto result = dictionary_update
+        ? dictionary_update(program.state, dictionary->state, batch,
+                            group_id_slot, string_slot, error.data(), error.size())
+        : update_fn(program.state, batch, group_id_slot, string_slot,
+                    error.data(), error.size());
+    if (result != 0) {
         const string detail = error[0]
                                   ? string(error.data())
                                   : "unknown grouped string MIN update failure";
@@ -6634,16 +6788,26 @@ vector<int64_t> NativeAggregateBackend::ExportBatchSelection(
     auto batch_export_selection_fn = RequireFeature(batch_export_selection, "batch selection export",
                                                     "selection export");
     const auto row_count = batch_row_count_fn(batch);
-    vector<int64_t> row_indices(NumericCast<size_t>(std::max<int64_t>(row_count, 0)));
+    if (row_count < 0) {
+        throw ExecutorException("TQEX native batch selection export returned an invalid row count");
+    }
+    // The C ABI writes exactly its returned prefix. Do not zero-fill a full
+    // input-sized vector when a selective predicate may return only a few rows.
+    std::unique_ptr<int64_t[]> scratch(new int64_t[NumericCast<size_t>(row_count)]);
     std::array<char, TQEX_BATCH_C_API_ERROR_CAPACITY> error {};
     int64_t row_indices_count = 0;
-    if (batch_export_selection_fn(batch, row_indices.data(), row_count, &row_indices_count,
+    if (batch_export_selection_fn(batch, scratch.get(), row_count, &row_indices_count,
                                   error.data(), error.size()) != 0) {
         const string detail = error[0] ? string(error.data()) : "unknown selection export failure";
         throw ExecutorException("TQEX native batch selection export failed: " + detail);
     }
-    row_indices.resize(NumericCast<size_t>(row_indices_count));
-    return row_indices;
+    if (row_indices_count < 0 || row_indices_count > row_count) {
+        throw ExecutorException("TQEX native batch selection export returned an invalid prefix");
+    }
+    if (row_indices_count == 0) {
+        return {};
+    }
+    return vector<int64_t>(scratch.get(), scratch.get() + row_indices_count);
 }
 
 void NativeAggregateBackend::ResetBatchSelection(tqex_batch_state *batch) const {
@@ -7550,10 +7714,22 @@ NativeAggregateBackend::PrepareStringCaseDictionaryResult(
     return shared_ptr<NativeStringCaseDictionaryResult>(wrapped);
 }
 
+bool NativeAggregateBackend::SupportsExactCodeOrderDomains() const {
+    return LoadOptionalSymbol<decltype(&tqex_string_case_dictionary_result_apply_codes_batch_with_domain)>(
+               handle, true, "tqex_string_case_dictionary_result_apply_codes_batch_with_domain") &&
+           LoadOptionalSymbol<decltype(&tqex_exact_code_domain_destroy)>(
+               handle, true, "tqex_exact_code_domain_destroy") &&
+           LoadOptionalSymbol<decltype(&tqex_multi_key_count_once_export_ordered_with_order_domains)>(
+               handle, true, "tqex_multi_key_count_once_export_ordered_with_order_domains");
+}
+
 int32_t NativeAggregateBackend::ApplyStringCaseDictionaryCodes(
     const NativeStringCaseDictionaryResult &result,
     tqex_batch_state *batch, int32_t condition_slot,
-    int32_t source_slot) const {
+    int32_t source_slot, shared_ptr<NativeExactCodeDomain> *order_domain) const {
+    if (order_domain) {
+        order_domain->reset();
+    }
     auto apply_fn = RequireFeature(
         string_case_dictionary_apply_codes_batch,
         "string CASE dictionary result", "derived-code application");
@@ -7582,8 +7758,31 @@ int32_t NativeAggregateBackend::ApplyStringCaseDictionaryCodes(
     }
     int32_t output_slot = -1;
     std::array<char, TQEX_STRING_CASE_C_API_ERROR_CAPACITY> error {};
-    if (apply_fn(result.result, batch, condition_slot, source_slot,
-                 &output_slot, error.data(), error.size()) != 0) {
+    shared_ptr<NativeExactCodeDomain> authority;
+    int32_t status;
+    if (order_domain && SupportsExactCodeOrderDomains()) {
+        auto apply_domain = LoadOptionalSymbol<decltype(&tqex_string_case_dictionary_result_apply_codes_batch_with_domain)>(
+            handle, true, "tqex_string_case_dictionary_result_apply_codes_batch_with_domain");
+        auto destroy_domain = LoadOptionalSymbol<decltype(&tqex_exact_code_domain_destroy)>(
+            handle, true, "tqex_exact_code_domain_destroy");
+        tqex_exact_code_domain *raw_domain = nullptr;
+        status = apply_domain(result.result, batch, condition_slot, source_slot,
+                              &output_slot, &raw_domain, error.data(), error.size());
+        // Guard native ownership before any C++ allocation or validation throws.
+        std::unique_ptr<tqex_exact_code_domain, decltype(destroy_domain)> guard(raw_domain, destroy_domain);
+        if (status == 0) {
+            if (!raw_domain) {
+                throw ExecutorException("exact code domain producer returned no authority");
+            }
+            authority = make_shared_ptr<NativeExactCodeDomain>(
+                result.backend_anchor, raw_domain, destroy_domain);
+            guard.release();
+        }
+    } else {
+        status = apply_fn(result.result, batch, condition_slot, source_slot,
+                          &output_slot, error.data(), error.size());
+    }
+    if (status != 0) {
         const string detail =
             error[0] ? string(error.data())
                      : "unknown dictionary CASE code application failure";
@@ -7596,6 +7795,9 @@ int32_t NativeAggregateBackend::ApplyStringCaseDictionaryCodes(
         column_count_after != column_count_before + 1) {
         throw ExecutorException(
             "TQEX native string CASE dictionary code application returned an invalid output slot");
+    }
+    if (order_domain) {
+        *order_domain = std::move(authority);
     }
     return output_slot;
 }
@@ -7632,6 +7834,63 @@ NativeAggregateBackend::ExportStringCaseDictionarySelected(
     if (max_selected_string_bytes < 0) {
         throw InvalidInputException(
             "TQEX dictionary CASE selected byte bound must be non-negative");
+    }
+
+    if (category_codes.size() <= TQEX_STRING_DICTIONARY_SELECTED_EXPORT_MAX_ROWS &&
+        max_selected_string_bytes <= NativeSelectedVarcharByteBudget::MAX_BYTES &&
+        string_dictionary_export_selected && string_dictionary_selected_view &&
+        string_dictionary_selected_destroy) {
+        // Reuse the source dictionary's already-accounted immutable CPU mirror
+        // when available. No new category payload or per-row CASE result is
+        // cached here; this maps only the bounded selected output codes.
+        const auto source_domain = StringDictionaryDomainInfo(*result.source_dictionary);
+        const auto &info = result.info;
+        if (source_domain.id == 0 || source_domain.id != info.source_domain.id ||
+            source_domain.cardinality != info.source_domain.cardinality ||
+            source_domain.cardinality < 0 || source_domain.cardinality > std::numeric_limits<int32_t>::max() ||
+            source_domain.semantics != TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
+            source_domain.semantics != info.source_domain.semantics ||
+            source_domain.device_index != device_index || info.source_domain.device_index != device_index ||
+            info.derived_domain_id == 0 || info.derived_cardinality <= 0 ||
+            info.derived_cardinality > std::numeric_limits<int32_t>::max() ||
+            info.derived_semantics != source_domain.semantics || info.constant_dictionary_code != 0 ||
+            info.lineage_version != TQEX_STRING_CASE_DICTIONARY_LINEAGE_VERSION ||
+            (info.reused_source_domain
+                ? (info.derived_domain_id != source_domain.id || info.derived_cardinality != source_domain.cardinality)
+                : (info.derived_domain_id == source_domain.id || info.derived_cardinality != source_domain.cardinality + 1))) {
+            throw ExecutorException("TQEX dictionary CASE base export has inconsistent domain lineage");
+        }
+        vector<int32_t> source_codes(category_codes.size(), 0);
+        vector<uint8_t> source_validity(category_codes.size(), 0);
+        vector<uint8_t> output_validity(category_codes.size(), 0);
+        for (idx_t row = 0; row < category_codes.size(); ++row) {
+            const bool valid = validity.empty() || validity[row] != 0;
+            // Test validity before arithmetic: a NULL payload can be INT32_MIN
+            // or otherwise outside either domain, and must never be decremented.
+            if (!valid) continue;
+            const auto code = category_codes[row];
+            if (code < 0 || code >= info.derived_cardinality)
+                throw ExecutorException("TQEX dictionary CASE selected category code is out of range");
+            output_validity[row] = 1;
+            if (info.reused_source_domain || code != 0) {
+                source_codes[row] = info.reused_source_domain ? code : code - 1;
+                source_validity[row] = 1;
+            }
+            // For a newly inserted empty category, source validity stays zero
+            // to obtain a zero-length span even from an empty source domain.
+            // Restore valid-empty versus SQL NULL in output_validity below.
+        }
+        auto decoded = ExportSelectedStringDictionary(
+            *result.source_dictionary, source_codes, source_validity, max_selected_string_bytes);
+        if (decoded.domain.id != source_domain.id || decoded.domain.cardinality != source_domain.cardinality ||
+            decoded.domain.semantics != source_domain.semantics || decoded.domain.device_index != device_index)
+            throw ExecutorException("TQEX dictionary CASE base export changed dictionary domain");
+        NativeStringCaseSelectedValues output;
+        output.category_codes = category_codes;
+        output.offsets = std::move(decoded.offsets);
+        output.bytes = std::move(decoded.bytes);
+        output.validity = std::move(output_validity);
+        return output;
     }
 
     tqex_string_case_dictionary_selected_export *selected = nullptr;
@@ -8596,6 +8855,14 @@ NativeAggregateBackend::CreateStringDictionary(
         device_fn(state) != device_index) {
         throw ExecutorException(
             "TQEX native VARCHAR dictionary creation returned invalid state metadata");
+    }
+    const auto mirror_budget = LoadOptionalSymbol<
+        decltype(&tqex_string_dictionary_state_set_host_category_mirror_budget)>(
+        handle, true, "tqex_string_dictionary_state_set_host_category_mirror_budget");
+    if (mirror_budget && mirror_budget(state, max_live_payload_bytes,
+                                       error.data(), error.size()) != 0) {
+        throw ExecutorException("TQEX dictionary host mirror configuration failed: " +
+                                string(error.data()));
     }
     return program;
 }

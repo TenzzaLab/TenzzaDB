@@ -10,11 +10,21 @@
 #include "tqex_temporal_count_once_c_api.h"
 #include "tqex_grouped_aggregate_c_api.h"
 #include "tqex_grouped_topn_pipeline_c_api.h"
+#include "tqex_grouped_topn_v2_c_api.h"
+#include "tqex_prepared_count_window_c_api.h"
+#include "tqex_prepared_ungrouped_aggregate_c_api.h"
+#include "tqex_prepared_multi_count_window_c_api.h"
+#include "tqex_prepared_multi_distinct_window_c_api.h"
+#include "tqex_prepared_avg_window_c_api.h"
+#include "tqex_prepared_temporal_count_window_c_api.h"
+#include "tqex_row_topn_pipeline_c_api.h"
 #include "tqex_grouped_string_min_c_api.h"
+#include "tqex_grouped_window_c_api.h"
 #include "tqex_group_key_c_api.h"
 #include "tqex_composite_group_key_c_api.h"
 #include "tqex_representative_payload_c_api.h"
 #include "tqex_filter_c_api.h"
+#include "tqex_filter_graph_c_api.h"
 #include "tqex_fused_expression_c_api.h"
 #include "tqex_expression_c_api.h"
 #include "tqex_decimal_c_api.h"
@@ -35,6 +45,14 @@ class NativeExpressionProgram;
 class NativeFusedExpressionProgram;
 class NativeGroupedAggregateProgram;
 class NativeGroupedTopNPipelineProgram;
+class NativeGroupedTopNV2Program;
+class NativePreparedCountWindowProgram;
+class NativePreparedUngroupedAggregateProgram;
+class NativePreparedMultiCountWindowProgram;
+class NativePreparedMultiDistinctWindowProgram;
+class NativePreparedAvgWindowProgram;
+class NativePreparedTemporalCountWindowProgram;
+class NativeRowTopNPipelineProgram;
 class NativeGroupedDistinctOnceResult;
 class NativeGroupedDictionaryDistinctOnceResult;
 class NativeGroupedStringMinProgram;
@@ -50,10 +68,12 @@ class NativeStringDistinctProgram;
 class NativeStringDictionaryProgram;
 class NativeStringCaseProgram;
 class NativeStringCaseDictionaryResult;
+class NativeExactCodeDomain;
 class NativeStringTransformProgram;
 class NativeStringTransformDictionaryResult;
 class NativePersistentHashJoinProgram;
 class NativeRowTopNProgram;
+class NativeNumericFilterGraphProgram;
 
 struct NativeRowTopNOutputColumn {
     int32_t scalar_type = 0;
@@ -228,6 +248,12 @@ struct NativeStringDictionarySelectedValues {
     vector<int64_t> offsets {0};
     vector<uint8_t> bytes;
     vector<uint8_t> validity;
+};
+
+struct NativeGroupedWindowView {
+    vector<tqex_grouped_window_row> rows;
+    vector<tqex_multi_key_count_once_domain> key_domains;
+    vector<tqex_multi_key_count_once_domain> aggregate_domains;
 };
 
 struct NativeStringTransformEvaluationResult {
@@ -660,6 +686,7 @@ public:
     ~NativeStringCaseProgram();
     NativeStringCaseProgram(const NativeStringCaseProgram &) = delete;
     NativeStringCaseProgram &operator=(const NativeStringCaseProgram &) = delete;
+    int32_t DeviceIndex() const { return device_index; }
 
 private:
     friend class NativeAggregateBackend;
@@ -747,6 +774,9 @@ private:
     bool build_matches_finalized = false;
 };
 
+class NativeSmallGroupedWindowProgram;
+class NativeNumericOrderRankProgram;
+
 class NativeAggregateBackend
     : public enable_shared_from_this<NativeAggregateBackend> {
 public:
@@ -785,9 +815,28 @@ public:
         const tqex_batch_state *batch,
         const tqex_numeric_pair_count_window_spec &spec) const;
     bool SupportsMultiKeyCountOnce() const;
+    bool SupportsGroupedWindow() const;
+    shared_ptr<NativeSmallGroupedWindowProgram> TryCreateSmallGroupedWindow(
+        const tqex_multi_key_count_once_spec &grouping,
+        const vector<tqex_grouped_window_aggregate> &aggregates, int32_t order_aggregate,
+        int32_t capacity, bool use_graph, int64_t budget, string &error);
+    NativeGroupedWindowView ExportGroupedWindow(
+        const tqex_batch_state *batch, const tqex_multi_key_count_once_spec &grouping,
+        const vector<tqex_grouped_window_aggregate> &aggregates, int32_t order_aggregate) const;
+    bool SupportsMultiKeyCountDistinctOnce() const;
+    bool TryEstimateNumericOrderRank(
+        int64_t row_count, int32_t scalar_type, int64_t &owned_bytes,
+        int64_t &build_estimated_bytes, string &error) const;
+    shared_ptr<NativeNumericOrderRankProgram> TryCreateNumericOrderRank(
+        const tqex_batch_state *batch, int32_t source_slot, int64_t owned_budget,
+        int64_t build_estimated_budget, string &error);
     NativeMultiKeyCountOnceView ExportMultiKeyCountOnce(
         const tqex_batch_state *batch,
-        const tqex_multi_key_count_once_spec &spec) const;
+        const tqex_multi_key_count_once_spec &spec,
+        const tqex_multi_key_count_once_key *distinct_value = nullptr,
+        const vector<shared_ptr<NativeNumericOrderRankProgram>> *numeric_ranks = nullptr,
+        bool unordered = false,
+        const vector<shared_ptr<NativeExactCodeDomain>> *code_domains = nullptr) const;
     NativeTemporalCountOnceView ExportTemporalCountOnceMinuteOrderedWindow(
         const tqex_batch_state *batch, int32_t timestamp_slot,
         bool descending, bool nulls_first, int64_t limit,
@@ -997,14 +1046,87 @@ public:
         const NativeGroupedTopNPipelineProgram &program) const;
     tqex_grouped_topn_pipeline_metrics GroupedTopNPipelineMetrics(
         const NativeGroupedTopNPipelineProgram &program) const;
+    shared_ptr<NativeGroupedTopNV2Program> TryCreateGroupedTopNV2(
+        const tqex_grouped_topn_v2_spec &spec, const tqex_batch_state *batch,
+        uint64_t snapshot_id, bool use_graph, string &error);
+    vector<tqex_grouped_topn_v2_row> ExecuteGroupedTopNV2(
+        const NativeGroupedTopNV2Program &program, const tqex_batch_state *batch,
+        uint64_t snapshot_id) const;
+    tqex_grouped_topn_v2_metrics GroupedTopNV2Metrics(
+        const NativeGroupedTopNV2Program &program) const;
+    shared_ptr<NativePreparedCountWindowProgram> TryCreatePreparedCountWindow(
+        const tqex_prepared_count_window_spec &spec, const tqex_batch_state *batch,
+        uint64_t snapshot_id, bool use_graph, string &error);
+    vector<tqex_prepared_count_window_row> ExecutePreparedCountWindow(
+        const NativePreparedCountWindowProgram &program, const tqex_batch_state *batch,
+        uint64_t snapshot_id) const;
+    tqex_prepared_count_window_metrics PreparedCountWindowMetrics(
+        const NativePreparedCountWindowProgram &program) const;
+    shared_ptr<NativePreparedUngroupedAggregateProgram> TryCreatePreparedUngroupedAggregate(
+        const vector<tqex_prepared_ungrouped_aggregate_spec> &, const tqex_batch_state *, uint64_t snapshot,
+        int64_t max_rows, int64_t budget, int32_t selection_mode, string &error);
+    vector<tqex_aggregate_result> ExecutePreparedUngroupedAggregate(
+        const NativePreparedUngroupedAggregateProgram &, const tqex_batch_state *, uint64_t snapshot) const;
+    tqex_prepared_ungrouped_aggregate_metrics PreparedUngroupedAggregateMetrics(
+        const NativePreparedUngroupedAggregateProgram &) const;
+    shared_ptr<NativePreparedUngroupedAggregateProgram> TryCreatePreparedUngroupedAggregateV2(
+        const vector<tqex_prepared_ungrouped_aggregate_spec_v2> &, const tqex_batch_state *, uint64_t snapshot,
+        int64_t max_rows, int64_t budget, int32_t selection_mode, string &error);
+    tqex_prepared_ungrouped_aggregate_sum_metrics PreparedUngroupedAggregateSumMetrics(
+        const NativePreparedUngroupedAggregateProgram &) const;
+    // CASE metadata must be the category-cache alias owner returned by
+    // TryGetCachedStringCaseCategoryPayload, retaining its registry pin/lease.
+    shared_ptr<NativePreparedMultiCountWindowProgram> TryCreatePreparedMultiCountWindow(
+        const tqex_prepared_multi_count_window_spec &, const tqex_batch_state *, uint64_t snapshot_id,
+        string &error, const vector<int32_t> *key_transforms = nullptr,
+        const tqex_prepared_multi_count_case_key_spec *case_spec = nullptr,
+        shared_ptr<NativeStringCaseDictionaryResult> category_payload = nullptr);
+    vector<tqex_multi_key_count_once_row> ExecutePreparedMultiCountWindow(
+        const NativePreparedMultiCountWindowProgram &, const tqex_batch_state *, uint64_t snapshot_id) const;
+    tqex_prepared_multi_count_window_metrics PreparedMultiCountWindowMetrics(
+        const NativePreparedMultiCountWindowProgram &) const;
+    shared_ptr<NativePreparedMultiDistinctWindowProgram> TryCreatePreparedMultiDistinctWindow(
+        const tqex_prepared_multi_distinct_window_spec &, const tqex_batch_state *,
+        uint64_t snapshot_id, string &error);
+    // count is COUNT DISTINCT; activity is independently validated, so active
+    // groups with count zero are retained in the returned rows.
+    vector<tqex_multi_key_count_once_row> ExecutePreparedMultiDistinctWindow(
+        const NativePreparedMultiDistinctWindowProgram &, const tqex_batch_state *, uint64_t snapshot_id) const;
+    tqex_prepared_multi_distinct_window_metrics PreparedMultiDistinctWindowMetrics(
+        const NativePreparedMultiDistinctWindowProgram &) const;
+    shared_ptr<NativePreparedAvgWindowProgram> TryCreatePreparedAvgWindow(
+        const tqex_prepared_avg_window_spec &, const tqex_batch_state *,
+        shared_ptr<NativeStringDictionaryProgram> source_dictionary, uint64_t snapshot_id, string &error);
+    vector<tqex_prepared_avg_window_row> ExecutePreparedAvgWindow(
+        const NativePreparedAvgWindowProgram &, const tqex_batch_state *, uint64_t snapshot_id) const;
+    tqex_prepared_avg_window_metrics PreparedAvgWindowMetrics(const NativePreparedAvgWindowProgram &) const;
+    shared_ptr<NativePreparedTemporalCountWindowProgram> TryCreatePreparedTemporalCountWindow(
+        const tqex_prepared_temporal_count_window_spec &spec, const tqex_batch_state *batch,
+        uint64_t snapshot_id, string &error);
+    vector<tqex_prepared_temporal_count_window_row> ExecutePreparedTemporalCountWindow(
+        const NativePreparedTemporalCountWindowProgram &program, const tqex_batch_state *batch,
+        uint64_t snapshot_id) const;
+    tqex_prepared_temporal_count_window_metrics PreparedTemporalCountWindowMetrics(
+        const NativePreparedTemporalCountWindowProgram &program) const;
+    shared_ptr<NativeRowTopNPipelineProgram> TryCreateRowTopNPipeline(
+        const tqex_row_topn_pipeline_spec &spec, const tqex_batch_state *batch,
+        const vector<shared_ptr<NativeNumericOrderRankProgram>> &numeric_ranks,
+        uint64_t snapshot_id, string &error);
+    vector<tqex_row_topn_pipeline_row> ExecuteRowTopNPipeline(
+        const NativeRowTopNPipelineProgram &program, const tqex_batch_state *batch,
+        uint64_t snapshot_id, tqex_dictionary_domain &payload_domain) const;
+    tqex_row_topn_pipeline_metrics RowTopNPipelineMetrics(
+        const NativeRowTopNPipelineProgram &program) const;
     shared_ptr<NativeGroupedStringMinProgram> CreateGroupedStringMin(
         int64_t max_group_count, int64_t initial_active_group_count = 0) const;
     void ReserveGroupedStringMin(NativeGroupedStringMinProgram &program,
                                  int64_t active_group_count) const;
+    bool SupportsGroupedStringMinDictionary() const;
     void UpdateGroupedStringMinFromBatch(
         const NativeGroupedStringMinProgram &program,
         const tqex_batch_state *batch, int32_t group_id_slot,
-        int32_t string_slot) const;
+        int32_t string_slot,
+        const NativeStringDictionaryProgram *dictionary = nullptr) const;
     NativeSelectedGroupedStrings FinalizeGroupedStringMinSelected(
         const NativeGroupedStringMinProgram &program,
         const vector<int64_t> &group_ids) const;
@@ -1078,6 +1200,18 @@ public:
         const vector<tqex_filter_clause> &clauses, int32_t root_index);
     void ApplyFilter(const NativeFilterProgram &filter, tqex_batch_state *batch,
                      const vector<int32_t> &column_slots) const;
+    bool TryEstimateNumericFilterGraph(
+        const NativeFilterProgram &filter, int64_t row_count, int64_t &fixed_mask_bytes,
+        int64_t &build_estimated_bytes, string &error) const;
+    shared_ptr<NativeNumericFilterGraphProgram> TryCreateNumericFilterGraph(
+        const NativeFilterProgram &filter, const tqex_batch_state *batch,
+        const vector<int32_t> &slots, uint64_t snapshot_id, int64_t budget, string &error);
+    bool TryApplyNumericFilterGraph(
+        const NativeNumericFilterGraphProgram &program, const NativeFilterProgram &filter,
+        tqex_batch_state *batch, const vector<int32_t> &slots, uint64_t snapshot_id,
+        string &reason) const;
+    tqex_filter_graph_metrics NumericFilterGraphMetrics(
+        const NativeNumericFilterGraphProgram &program) const;
     void DestroyFilter(tqex_filter_state *filter) const;
     shared_ptr<NativeExpressionProgram> CreateExpression(
         const vector<tqex_expression_instruction> &instructions,
@@ -1136,6 +1270,7 @@ public:
         const vector<uint8_t> &validity,
         int64_t max_selected_string_bytes) const;
     bool SupportsStringCaseDictionaryResult() const;
+    bool SupportsExactCodeOrderDomains() const;
     shared_ptr<NativeStringCaseDictionaryResult>
     PrepareStringCaseDictionaryResult(
         const NativeStringCaseProgram &program,
@@ -1145,7 +1280,8 @@ public:
     int32_t ApplyStringCaseDictionaryCodes(
         const NativeStringCaseDictionaryResult &result,
         tqex_batch_state *batch, int32_t condition_slot,
-        int32_t source_slot) const;
+        int32_t source_slot,
+        shared_ptr<NativeExactCodeDomain> *order_domain = nullptr) const;
     NativeStringCaseSelectedValues
     ExportStringCaseDictionarySelected(
         const NativeStringCaseDictionaryResult &result,

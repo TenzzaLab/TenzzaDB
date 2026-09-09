@@ -89,6 +89,14 @@ struct tqex_string_dictionary_state {
     at::Tensor category_offsets;
     at::Tensor category_bytes;
 
+    // Configured only while BUILDING and published with the immutable domain.
+    // CPU dictionaries alias existing categories; CUDA mirrors own an extra
+    // host TCR, charged to the same state/registry logical payload budget.
+    int64_t host_category_mirror_budget = 0;
+    int64_t host_category_mirror_owned_bytes = 0;
+    at::Tensor host_category_offsets;
+    at::Tensor host_category_bytes;
+
     // FINALIZED-only, dictionary-owned predicate results. A fixed entry cap,
     // caller admission bound, and the state's original live-payload bound
     // make keys and BOOL LUT tensors bounded. The mutex is also the
@@ -196,6 +204,7 @@ int64_t StatePayloadBytes(const tqex_string_dictionary_state *state) {
     add(state->row_validity);
     add(state->category_offsets);
     add(state->category_bytes);
+    payload = SaturatingAdd(payload, state->host_category_mirror_owned_bytes);
     payload = SaturatingAdd(
         payload,
         state->predicate_lut_payload_bytes.load(std::memory_order_relaxed));
@@ -727,16 +736,12 @@ extern "C" int32_t tqex_string_state_evaluate_dictionary_batch(
             column.validity.scalar_type() == at::kBool &&
             column.validity.device() == string_device &&
             column.validity.numel() == batch->row_count;
-        bool codes_in_range = authoritative;
-        if (codes_in_range && batch->row_count > 0) {
-            auto invalid_codes = column.validity.logical_and(
-                column.dictionary_codes.lt(0).logical_or(
-                    column.dictionary_codes.ge(domain.cardinality)));
-            codes_in_range = !invalid_codes.any().item<bool>();
-        }
-
         at::Tensor predicate_lut;
-        if (codes_in_range) {
+        // Authoritative attachment validates code ranges and canonical zero
+        // NULL codes; internal producers and projections preserve that proof.
+        // Batch-local hints do not enter this path. Avoid resynchronizing an
+        // immutable authoritative sidecar on every predicate evaluation.
+        if (authoritative) {
             auto acquired = TqexStringDictionaryAcquirePredicateLut(
                 dictionary, domain, string_device,
                 TqexStringStatePredicateLutCacheKey(string_state),
@@ -760,11 +765,8 @@ extern "C" int32_t tqex_string_state_evaluate_dictionary_batch(
                         .dtype(at::kBool)
                         .device(string_device));
             } else {
-                auto safe_codes = at::where(
-                    column.validity, column.dictionary_codes,
-                    at::zeros_like(column.dictionary_codes));
                 predicate_values = predicate_lut.index_select(
-                    0, safe_codes.to(at::kLong));
+                    0, column.dictionary_codes);
             }
             batch->selection = batch->selection
                                    .logical_and(column.validity)
@@ -861,6 +863,28 @@ extern "C" int32_t tqex_string_dictionary_state_create_bounded(
     } catch (...) {
         CopyError(error, error_capacity,
                   "unknown string dictionary creation error");
+        return 1;
+    }
+}
+
+extern "C" int32_t
+tqex_string_dictionary_state_set_host_category_mirror_budget(
+    tqex_string_dictionary_state *state, int64_t max_owned_bytes,
+    char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    try {
+        RequireBuilding(state);
+        if (max_owned_bytes < 0) {
+            throw std::invalid_argument(
+                "host category mirror budget must be non-negative");
+        }
+        state->host_category_mirror_budget = max_owned_bytes;
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown host category mirror configuration error");
         return 1;
     }
 }
@@ -1058,11 +1082,48 @@ extern "C" int32_t tqex_string_dictionary_state_finalize(
                 "final string dictionary payload exceeds max_live_payload_bytes");
         }
 
+        at::Tensor host_offsets;
+        at::Tensor host_bytes;
+        int64_t host_owned_bytes = 0;
+        if (state->device.is_cpu()) {
+            host_offsets = categories.offsets;
+            host_bytes = categories.bytes;
+        } else if (state->host_category_mirror_budget > 0) {
+            const auto mirror_bytes = SaturatingAdd(
+                TensorPayloadBytes(categories.offsets),
+                TensorPayloadBytes(categories.bytes));
+            // All finalize locals/build tensors remain alive until atomic
+            // publication. Include their conservative overlap, not just the
+            // final dictionary, when admitting the optional host allocation.
+            const auto finalize_peak = EstimateLivePayload(
+                state, TQEX_STRING_DICTIONARY_WORKSPACE_FINALIZE,
+                category_count, category_bytes);
+            const auto mirror_peak = SaturatingAdd(finalize_peak, mirror_bytes);
+            if (mirror_bytes <= state->host_category_mirror_budget &&
+                mirror_peak <= state->max_live_payload_bytes &&
+                SaturatingAdd(final_payload, mirror_bytes) <=
+                    state->max_live_payload_bytes) {
+                RecordAdmittedPeak(state, mirror_peak);
+                // One cold copy of unique categories, never raw input rows.
+                // Blocking copies finish before either tensor is published.
+                host_offsets = categories.offsets.to(at::kCPU).contiguous();
+                host_bytes = categories.bytes.to(at::kCPU).contiguous();
+                host_owned_bytes = SaturatingAdd(
+                    TensorPayloadBytes(host_offsets), TensorPayloadBytes(host_bytes));
+                if (host_owned_bytes != mirror_bytes) {
+                    throw std::runtime_error("host category mirror payload is inconsistent");
+                }
+            }
+        }
+
         state->sorted_row_ids = std::move(sorted_row_ids);
         state->row_codes = std::move(row_codes);
         state->row_validity = std::move(row_validity);
         state->category_offsets = std::move(categories.offsets);
         state->category_bytes = std::move(categories.bytes);
+        state->host_category_offsets = std::move(host_offsets);
+        state->host_category_bytes = std::move(host_bytes);
+        state->host_category_mirror_owned_bytes = host_owned_bytes;
         state->build_row_ids = at::Tensor();
         state->build_offsets = at::Tensor();
         state->build_bytes = at::Tensor();
@@ -1264,61 +1325,89 @@ extern "C" int32_t tqex_string_dictionary_state_export_selected(
         }
         const auto device = state->device;
         const auto cpu = at::Device(at::kCPU);
-        at::Tensor selected;
-        at::Tensor selected_validity;
-        if (code_count == 0) {
-            selected = at::empty(
-                {0}, at::TensorOptions().dtype(at::kLong).device(device));
-            selected_validity = at::empty(
-                {0}, at::TensorOptions().dtype(at::kBool).device(device));
-        } else {
-            auto cpu_codes = at::from_blob(
-                const_cast<int32_t *>(category_codes), {code_count},
-                at::TensorOptions().dtype(at::kInt).device(cpu));
-            selected = (device.is_cpu() ? cpu_codes.clone()
-                                        : cpu_codes.to(device))
-                           .to(at::kLong);
-            if (validity) {
-                auto cpu_validity = at::from_blob(
-                    const_cast<uint8_t *>(validity), {code_count},
-                    at::TensorOptions().dtype(at::kByte).device(cpu));
-                selected_validity =
-                    (device.is_cpu() ? cpu_validity.clone()
-                                     : cpu_validity.to(device))
-                        .to(at::kBool);
-            } else {
-                selected_validity = at::ones(
-                    {code_count},
-                    at::TensorOptions().dtype(at::kBool).device(device));
-            }
-        }
         const auto category_count = state->category_offsets.numel() - 1;
-        if (code_count > 0) {
-            auto invalid_codes = selected_validity.logical_and(
-                selected.lt(0).logical_or(selected.ge(category_count)));
-            if (invalid_codes.any().item<bool>()) {
-                throw std::out_of_range(
-                    "selected dictionary category code is out of range");
+        if (state->host_category_offsets.defined()) {
+            const auto *offsets = state->host_category_offsets.const_data_ptr<int64_t>();
+            const auto *bytes = state->host_category_bytes.const_data_ptr<uint8_t>();
+            int64_t selected_bytes = 0;
+            // Validate all bounded host indices and the complete byte budget
+            // before allocating result buffers. NULL masks arbitrary payload
+            // codes, including negative/out-of-range values and empty domains.
+            for (int64_t index = 0; index < code_count; ++index) {
+                if (validity && validity[index] == 0) {
+                    continue;
+                }
+                const auto code = category_codes[index];
+                if (code < 0 || code >= category_count) {
+                    throw std::out_of_range("selected dictionary category code is out of range");
+                }
+                const auto length = offsets[static_cast<int64_t>(code) + 1] - offsets[code];
+                if (length > max_selected_string_bytes - selected_bytes) {
+                    throw std::runtime_error(
+                        "selected dictionary VARCHAR byte budget exceeds max_selected_string_bytes");
+                }
+                selected_bytes += length;
             }
+            auto created = std::make_unique<tqex_string_dictionary_selected_export>();
+            created->offsets.resize(static_cast<size_t>(code_count + 1));
+            created->validity.resize(static_cast<size_t>(code_count));
+            created->bytes.resize(static_cast<size_t>(selected_bytes));
+            int64_t written = 0;
+            for (int64_t index = 0; index < code_count; ++index) {
+                const bool valid = !validity || validity[index] != 0;
+                created->offsets[static_cast<size_t>(index)] = written;
+                created->validity[static_cast<size_t>(index)] = valid ? 1 : 0;
+                if (valid) {
+                    const auto code = category_codes[index];
+                    const auto begin = offsets[code];
+                    const auto length = offsets[static_cast<int64_t>(code) + 1] - begin;
+                    if (length > 0) {
+                        std::memcpy(created->bytes.data() + written,
+                                    bytes + begin, static_cast<size_t>(length));
+                    }
+                    written += length;
+                }
+            }
+            created->offsets[static_cast<size_t>(code_count)] = written;
+            *result = created.release();
+            return 0;
         }
-        auto safe_codes = at::where(
-            selected_validity, selected, at::zeros_like(selected));
+        auto created = std::make_unique<tqex_string_dictionary_selected_export>();
+        created->validity.resize(static_cast<size_t>(code_count));
+        std::vector<int64_t> host_codes(static_cast<size_t>(code_count));
+        // These are already host-resident, bounded result indices, not input
+        // table rows. Validate them before any GPU work and retain their
+        // canonical validity rather than transferring it back from the device.
+        for (int64_t index = 0; index < code_count; ++index) {
+            const bool valid = !validity || validity[index] != 0;
+            if (valid && (category_codes[index] < 0 || category_codes[index] >= category_count)) {
+                throw std::out_of_range("selected dictionary category code is out of range");
+            }
+            created->validity[static_cast<size_t>(index)] = valid ? 1 : 0;
+            host_codes[static_cast<size_t>(index)] = valid ? category_codes[index] : 0;
+        }
+        if (code_count == 0 || category_count == 0) {
+            created->offsets.assign(static_cast<size_t>(code_count + 1), 0);
+            *result = created.release();
+            return 0;
+        }
+        auto safe_codes = at::from_blob(host_codes.data(), {code_count},
+            at::TensorOptions().dtype(at::kLong).device(cpu)).to(device);
+        auto selected_validity = at::from_blob(created->validity.data(), {code_count},
+            at::TensorOptions().dtype(at::kByte).device(cpu)).to(device).to(at::kBool);
         RecordAdmittedPeak(
             state, EstimateLivePayload(
                        state, TQEX_STRING_DICTIONARY_WORKSPACE_EXPORT,
                        code_count, max_selected_string_bytes));
-        auto packed = GatherStrings(
+        auto packed = tqex::string_tcr::GatherValidatedStrings(
             state->category_offsets, state->category_bytes,
-            safe_codes, selected_validity);
+            safe_codes, selected_validity, max_selected_string_bytes);
         if (packed.bytes.numel() > max_selected_string_bytes) {
             throw std::runtime_error(
                 "selected dictionary VARCHAR bytes exceed max_selected_string_bytes");
         }
-        auto created =
-            std::make_unique<tqex_string_dictionary_selected_export>();
         created->offsets.resize(static_cast<size_t>(code_count + 1));
         created->bytes.resize(static_cast<size_t>(packed.bytes.numel()));
-        created->validity.resize(static_cast<size_t>(code_count));
         auto host_offsets = packed.offsets.to(at::kCPU).contiguous();
         std::memcpy(
             created->offsets.data(), host_offsets.data_ptr<int64_t>(),
@@ -1328,14 +1417,6 @@ extern "C" int32_t tqex_string_dictionary_state_export_selected(
             std::memcpy(
                 created->bytes.data(), host_bytes.data_ptr<uint8_t>(),
                 static_cast<size_t>(packed.bytes.numel()));
-        }
-        if (code_count > 0) {
-            auto host_validity =
-                selected_validity.to(at::kByte).to(at::kCPU).contiguous();
-            std::memcpy(
-                created->validity.data(),
-                host_validity.data_ptr<uint8_t>(),
-                static_cast<size_t>(code_count));
         }
         *result = created.release();
         return 0;
@@ -1422,6 +1503,25 @@ extern "C" int64_t tqex_string_dictionary_state_current_string_bytes(
     return state->phase == TQEX_STRING_DICTIONARY_FINALIZED
                ? state->category_bytes.numel()
                : state->build_bytes.numel();
+}
+
+extern "C" int32_t
+tqex_string_dictionary_state_host_category_mirror_ready(
+    const tqex_string_dictionary_state *state) {
+    if (!state || state->phase == TQEX_STRING_DICTIONARY_POISONED) {
+        return -1;
+    }
+    return state->phase == TQEX_STRING_DICTIONARY_FINALIZED &&
+           state->host_category_offsets.defined() ? 1 : 0;
+}
+
+extern "C" int64_t
+tqex_string_dictionary_state_host_category_mirror_owned_bytes(
+    const tqex_string_dictionary_state *state) {
+    if (!state || state->phase == TQEX_STRING_DICTIONARY_POISONED) {
+        return -1;
+    }
+    return state->host_category_mirror_owned_bytes;
 }
 
 extern "C" int64_t

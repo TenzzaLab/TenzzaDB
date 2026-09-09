@@ -232,8 +232,9 @@ class DuckdbNativeGroupedPlanTests(unittest.TestCase):
             "struct CachedJoinedAggregateBatch", 1
         )[0]
         self.assertIn("pinned_dictionaries", cache_entry)
-        self.assertIn("raw_column_count", source.split("struct CachedResidentBatch", 1)[1])
-        self.assertIn("row_count", source.split("struct CachedResidentBatch", 1)[1])
+        batch_record = (PROJECT_ROOT / "duckdb_extension/src/include/tqex/execution/resident_batch.hpp").read_text()
+        self.assertIn("raw_column_count", batch_record)
+        self.assertIn("row_count", batch_record)
 
         key_builder = source.split("void AppendResidentDictionaryDomains", 1)[1].split(
             "bool IsJoinedAggregateResidentCacheShape", 1
@@ -259,8 +260,8 @@ class DuckdbNativeGroupedPlanTests(unittest.TestCase):
         self.assertLess(truncate, reset)
         self.assertLess(reset, attach)
         self.assertLess(attach, apply_filter)
-        self.assertIn("dictionary_full_range_cache_backed", replay)
-        self.assertIn("dictionary_live_reservations.empty()", replay)
+        self.assertIn("dictionary_full_range", replay)
+        self.assertIn("dictionary_reservations.empty()", replay)
 
     @unittest.skipUnless(
         os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "").startswith("cuda:"),

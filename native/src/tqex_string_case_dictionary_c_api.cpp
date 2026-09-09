@@ -2,6 +2,7 @@
 #include "tqex_string_case_c_api.h"
 
 #include "tqex_batch_internal.hpp"
+#include "tqex_exact_code_domain_internal.hpp"
 #include "tqex_string_case_internal.hpp"
 #include "tqex_string_dictionary_internal.hpp"
 #include "tqex_string_tcr_internal.hpp"
@@ -44,6 +45,50 @@ struct tqex_string_case_dictionary_selected_export {
     std::vector<int64_t> offsets {0};
     std::vector<uint8_t> bytes;
     std::vector<uint8_t> validity;
+};
+
+struct TqexExactCodeTensorIdentity {
+    explicit TqexExactCodeTensorIdentity(const at::Tensor &tensor)
+        : impl(tensor.unsafeGetTensorImpl()), storage(tensor.storage().unsafeGetStorageImpl()),
+          data(tensor.const_data_ptr()), offset(tensor.storage_offset()),
+          sizes(tensor.sizes().vec()), strides(tensor.strides().vec()),
+          device(tensor.device()), dtype(tensor.scalar_type()), layout(tensor.layout()) {
+    }
+    bool Matches(const at::Tensor &tensor) const {
+        return tensor.defined() && tensor.unsafeGetTensorImpl() == impl &&
+            tensor.layout() == layout && tensor.device() == device &&
+            tensor.scalar_type() == dtype && tensor.storage().unsafeGetStorageImpl() == storage &&
+            tensor.const_data_ptr() == data && tensor.storage_offset() == offset &&
+            tensor.sizes().equals(sizes) && tensor.strides().equals(strides);
+    }
+    const void *impl;
+    const void *storage;
+    const void *data;
+    int64_t offset;
+    std::vector<int64_t> sizes;
+    std::vector<int64_t> strides;
+    at::Device device;
+    at::ScalarType dtype;
+    at::Layout layout;
+};
+
+struct tqex_exact_code_domain {
+    tqex_exact_code_domain(const TqexBatchColumn &output, const tqex_batch_state &batch,
+                          std::shared_ptr<const TqexStringCaseDictionaryPayload> scope_p)
+        : values(output.values), validity(output.validity), values_identity(values),
+          validity_identity(validity), row_count(batch.row_count), device_index(batch.device_index),
+          scope(std::move(scope_p)), dictionary(scope->derived_domain) {
+    }
+    // Pin both tensor owners, preventing storage-address recycling, and the
+    // immutable dictionary scope even after the prepared result is destroyed.
+    at::Tensor values;
+    at::Tensor validity;
+    TqexExactCodeTensorIdentity values_identity;
+    TqexExactCodeTensorIdentity validity_identity;
+    int64_t row_count;
+    int32_t device_index;
+    std::shared_ptr<const TqexStringCaseDictionaryPayload> scope;
+    TqexDictionaryDomain dictionary;
 };
 
 namespace {
@@ -375,6 +420,33 @@ void AppendPreparedCodes(
 
 } // namespace
 
+const at::Tensor &TqexExactCodeDomainTensor(
+    const tqex_exact_code_domain *domain, const tqex_batch_state *batch,
+    int32_t source_slot, int64_t &cardinality) {
+    if (!domain || !batch || source_slot < 0 ||
+        static_cast<size_t>(source_slot) >= batch->columns.size()) {
+        throw std::invalid_argument("EXACT_CODE_DOMAIN_INVALID_SOURCE");
+    }
+    const auto &column = batch->columns[static_cast<size_t>(source_slot)];
+    if (!domain->scope || domain->dictionary.id == 0 ||
+        domain->dictionary.cardinality < 0 ||
+        domain->dictionary.cardinality > std::numeric_limits<int32_t>::max() ||
+        domain->dictionary.semantics != TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
+        !SameDictionaryDomain(domain->dictionary, domain->scope->derived_domain) ||
+        column.scalar_type != TQEX_BATCH_SCALAR_INT32 || batch->row_count != domain->row_count ||
+        batch->device_index != domain->device_index || batch->device != domain->scope->device ||
+        !domain->values_identity.Matches(column.values) ||
+        !domain->validity_identity.Matches(column.validity)) {
+        throw std::invalid_argument("EXACT_CODE_DOMAIN_SOURCE_MISMATCH");
+    }
+    cardinality = domain->dictionary.cardinality;
+    return domain->values;
+}
+
+extern "C" void tqex_exact_code_domain_destroy(tqex_exact_code_domain *domain) {
+    delete domain;
+}
+
 extern "C" int32_t
 tqex_string_case_state_prepare_dictionary_result(
     const tqex_string_case_state *state,
@@ -439,6 +511,43 @@ tqex_string_case_dictionary_result_apply_codes_batch(
                   "unknown dictionary string CASE code application error");
         return 1;
     }
+}
+
+extern "C" int32_t
+tqex_string_case_dictionary_result_apply_codes_batch_with_domain(
+    const tqex_string_case_dictionary_result *result, tqex_batch_state *batch,
+    int32_t condition_slot, int32_t source_slot, int32_t *output_slot,
+    tqex_exact_code_domain **domain, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (output_slot) {
+        *output_slot = -1;
+    }
+    if (domain) {
+        *domain = nullptr;
+    }
+    if (!output_slot || !domain || !batch) {
+        CopyError(error, error_capacity, "EXACT_CODE_DOMAIN_INVALID_OUTPUT");
+        return 1;
+    }
+    const auto original_columns = batch->columns.size();
+    const auto status = tqex_string_case_dictionary_result_apply_codes_batch(
+        result, batch, condition_slot, source_slot, output_slot, error, error_capacity);
+    if (status != 0) {
+        return status;
+    }
+    try {
+        auto authority = std::make_unique<tqex_exact_code_domain>(
+            batch->columns[static_cast<size_t>(*output_slot)], *batch, result->payload);
+        *domain = authority.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+    } catch (...) {
+        CopyError(error, error_capacity, "EXACT_CODE_DOMAIN_ALLOCATION_FAILED");
+    }
+    batch->columns.resize(original_columns);
+    *output_slot = -1;
+    return 1;
 }
 
 extern "C" int32_t

@@ -77,6 +77,103 @@ class _FakeExecutor:
 
 
 class BenchmarkNativeVsPythonTests(unittest.TestCase):
+    def test_aggregate_and_graph_evidence_merge_conservatively(self):
+        first = {
+            "aggregate_batch_cache_bytes": 4096,
+            "aggregate_batch_cache_hit": False,
+            "cuda_graph_captured": False,
+            "cuda_graph_hit": False,
+            "cuda_graph_replay_count": 8,
+            "cuda_graph_reason": "BUILDING",
+        }
+        replay = {
+            "aggregate_batch_cache_bytes": 2048,
+            "aggregate_batch_cache_hit": True,
+            "cuda_graph_captured": True,
+            "cuda_graph_hit": True,
+            "cuda_graph_replay_count": 9,
+            "cuda_graph_reason": "READY",
+        }
+        merged = benchmark._merge_runner_status(first, replay)
+        merged = benchmark._merge_runner_status(merged, replay)
+        self.assertEqual(merged["aggregate_batch_cache_bytes"], 4096)
+        self.assertEqual(merged["cuda_graph_replay_count"], 9)
+        for field in ("aggregate_batch_cache_hit", "cuda_graph_captured", "cuda_graph_hit"):
+            self.assertFalse(merged[field])
+        self.assertEqual(merged["cuda_graph_reason"], "MIXED_CUDA_GRAPH_REASON")
+        unknown = benchmark._merge_runner_status(replay, {"selected_engine": "tqex"})
+        self.assertFalse(unknown["aggregate_batch_cache_hit"])
+        self.assertFalse(unknown["cuda_graph_captured"])
+        self.assertFalse(unknown["cuda_graph_hit"])
+        self.assertEqual(unknown["cuda_graph_reason"], "MIXED_CUDA_GRAPH_REASON")
+
+    def test_new_cache_and_graph_summary_uses_timed_samples_only(self):
+        warmup = {
+            "aggregate_batch_cache_bytes": 8192,
+            "aggregate_batch_cache_hit": False,
+            "cuda_graph_captured": False,
+            "cuda_graph_hit": False,
+            "cuda_graph_replay_count": 20,
+            "cuda_graph_reason": "BUILDING",
+        }
+        timed = {
+            "aggregate_batch_cache_bytes": 2048,
+            "aggregate_batch_cache_hit": True,
+            "cuda_graph_captured": True,
+            "cuda_graph_hit": True,
+            "cuda_graph_replay_count": 2,
+            "cuda_graph_reason": "READY",
+        }
+        executor = _FakeExecutor({1: [
+            {"elapsed": elapsed, "columns": ["n"], "rows": [(42,)], "status": status}
+            for elapsed, status in [(9.0, warmup), (0.2, timed),
+                                    (0.3, {**timed, "cuda_graph_replay_count": 3})]
+        ]})
+        samples, _, rows, status, error = benchmark._run_samples(
+            executor, qid=1, sql="SELECT 42", warmups=1, runs=2
+        )
+        self.assertEqual(error, "")
+        self.assertEqual(samples, [0.2, 0.3])
+        summary = benchmark._summarize_samples(samples, len(rows), status)
+        serialized = json.loads(json.dumps(benchmark.asdict(summary)))
+        self.assertEqual(serialized["aggregate_batch_cache_bytes"], 2048)
+        self.assertEqual(serialized["cuda_graph_replay_count"], 3)
+        self.assertEqual(serialized["cuda_graph_reason"], "READY")
+        for field in ("aggregate_batch_cache_hit", "cuda_graph_captured", "cuda_graph_hit"):
+            self.assertTrue(serialized[field])
+        self.assertIsNone(benchmark._pure_gpu_residency_error("tqex-gpu", summary))
+
+    def test_known_aggregate_miss_rejects_zero_scan_profile_but_unknown_does_not(self):
+        summary = benchmark._summarize_samples([0.1], 1, {
+            "aggregate_batch_cache_bytes": 4096,
+            "aggregate_batch_cache_hit": False,
+        })
+        self.assertIn("missed the aggregate batch cache",
+                      benchmark._pure_gpu_residency_error("tqex-gpu", summary))
+        self.assertIsNone(benchmark._pure_gpu_residency_error("tqex-hybrid", summary))
+        unknown = benchmark._summarize_samples([0.1], 1, {})
+        self.assertFalse(unknown.aggregate_batch_cache_hit)
+        self.assertEqual(unknown.aggregate_batch_cache_bytes, 0)
+        self.assertIsNone(benchmark._pure_gpu_residency_error("tqex-gpu", unknown))
+        unknown.native_scan_time_ns = 1
+        self.assertIn("missed resident data",
+                      benchmark._pure_gpu_residency_error("tqex-gpu", unknown))
+
+    def test_runner_outcome_old_constructor_defaults_new_instrumentation(self):
+        old_fields = benchmark.asdict(benchmark._summarize_samples([0.1], 1, {}))
+        new_fields = ("aggregate_batch_cache_bytes", "aggregate_batch_cache_hit",
+                      "cuda_graph_captured", "cuda_graph_hit", "cuda_graph_replay_count",
+                      "cuda_graph_reason")
+        for field in new_fields:
+            old_fields.pop(field)
+        restored = benchmark.RunnerOutcome(**old_fields)
+        self.assertEqual(restored.aggregate_batch_cache_bytes, 0)
+        self.assertFalse(restored.aggregate_batch_cache_hit)
+        self.assertFalse(restored.cuda_graph_captured)
+        self.assertFalse(restored.cuda_graph_hit)
+        self.assertEqual(restored.cuda_graph_replay_count, 0)
+        self.assertEqual(restored.cuda_graph_reason, "")
+
     def test_runner_status_preserves_any_timed_resident_cache_miss(self):
         merged = benchmark._merge_runner_status(
             {
@@ -352,6 +449,12 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
                     "support_code": "SUPPORTED",
                     "native_physical_children": 0,
                     "cpu_fallback_executions": 0,
+                    "aggregate_batch_cache_bytes": 4096,
+                    "aggregate_batch_cache_hit": True,
+                    "cuda_graph_captured": True,
+                    "cuda_graph_hit": True,
+                    "cuda_graph_replay_count": 7,
+                    "cuda_graph_reason": "READY",
                 }
 
             @staticmethod
@@ -374,6 +477,12 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertEqual(rows, ((42,),))
         self.assertEqual(status["selected_engine"], "tqex")
         self.assertEqual(native.connection.status_calls, 2)
+        self.assertEqual(status["aggregate_batch_cache_bytes"], 4096)
+        self.assertTrue(status["aggregate_batch_cache_hit"])
+        self.assertTrue(status["cuda_graph_captured"])
+        self.assertTrue(status["cuda_graph_hit"])
+        self.assertEqual(status["cuda_graph_replay_count"], 7)
+        self.assertEqual(status["cuda_graph_reason"], "READY")
 
     def test_run_samples_preserves_any_earlier_fallback_or_engine_change(self):
         executor = _FakeExecutor(
@@ -578,6 +687,33 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertTrue(ok, detail)
         self.assertEqual(captured["qid"], 41)
         self.assertEqual(captured["rows"], [(7, date(2013, 7, 15), 3)])
+
+    def test_q24_legacy_normalizes_only_date_typed_columns(self):
+        with patch.object(benchmark.clickbench_verifier,
+                          "validate_nondeterministic_result",
+                          return_value=(True, "valid bounded window")) as validate:
+            ok, detail = benchmark._compare_with_oracle(
+                "clickbench", 24, ["D", "ID"], [(20130715, 20130715)],
+                [("EventDate", "DATE"), ("CounterID", "INTEGER")],
+                [(date(2013, 7, 15), 0)], oracle_connection=object(),
+                compare_schema_labels=False)
+            self.assertTrue(ok, detail)
+            self.assertEqual(validate.call_args.args[1],
+                             [(date(2013, 7, 15), 20130715)])
+            ok, detail = benchmark._compare_with_oracle(
+                "clickbench", 24, ["D"], [(20130231,)], [("EventDate", "DATE")],
+                [(date(2013, 3, 1),)], oracle_connection=object(),
+                compare_schema_labels=False)
+            self.assertFalse(ok)
+            self.assertIn("invalid", detail)
+
+    def test_temporal_wire_normalization_never_masks_native_type_errors(self):
+        args = ("clickbench", 7, ["value"], [(20130715,)],
+                [("value", "DATE")], [(date(2013, 7, 15),)])
+        self.assertFalse(benchmark._compare_with_oracle(
+            *args, oracle_connection=object())[0])
+        self.assertTrue(benchmark._compare_with_oracle(
+            *args, oracle_connection=object(), compare_schema_labels=False)[0])
 
     def test_default_oracle_comparison_keeps_public_schema_strict(self):
         ok, detail = benchmark._compare_with_oracle(

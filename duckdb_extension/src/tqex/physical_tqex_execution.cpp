@@ -2,6 +2,23 @@
 #include "tqex/physical_tqex_execution.hpp"
 
 #include "tqex/native_aggregate_backend.hpp"
+#include "tqex/execution/host_column_buffer.hpp"
+#include "tqex/execution/resident_batch.hpp"
+#include "tqex/execution/grouped_window.hpp"
+#include "tqex/execution/grouped_distinct_window.hpp"
+#include "tqex/execution/prepared_count_window_sql.hpp"
+#include "tqex/execution/prepared_multi_count_window_sql.hpp"
+#include "tqex/execution/prepared_multi_distinct_window_sql.hpp"
+#include "tqex/execution/prepared_avg_window_sql.hpp"
+#include "tqex/execution/prepared_ungrouped_aggregate_sql.hpp"
+#include "tqex/execution/prepared_temporal_count_window_sql.hpp"
+#include "tqex/execution/string_case_category_cache.hpp"
+#include "tqex/execution/small_grouped_window.hpp"
+#include "tqex/execution/numeric_order_rank_cache.hpp"
+#include "tqex/execution/exact_code_domain.hpp"
+#include "tqex/execution/numeric_filter_graph_cache.hpp"
+#include "tqex/execution/row_topn_window.hpp"
+#include "tqex/execution/scan_lifecycle.hpp"
 #include "tqex/resident_varchar_dictionary_cache.hpp"
 #include "tqex_optimizer_hook.hpp"
 
@@ -26,6 +43,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <mutex>
 #include <numeric>
@@ -55,7 +75,12 @@ constexpr int64_t NATIVE_GROUPED_UPDATE_MANY_AUTO_MAX_CAPACITY = 4096;
 bool CanUseGroupedUniqueCount(const NativePlan &plan);
 bool CanUseGroupedDistinctOnce(const NativePlan &plan);
 bool HasLengthOnlyCategoryTransforms(const NativePlan &plan);
-bool CanUseGroupedResidentCache(const NativePlan &plan);
+bool CanUseGroupedResidentCache(const NativePlan &plan, string *reason = nullptr);
+bool CanUseFilteredResidentCache(const NativePlan &plan);
+bool CanUseOrderedResidentCache(const NativePlan &plan);
+bool CanUseOrderedPersistentResidentCache(const NativePlan &plan);
+bool CanUseOrderedBoundedNumericTopN(const NativePlan &plan);
+bool CanReplayGroupedStringMin(const NativePlan &plan);
 
 bool IsGroupedUpdateManyKind(int32_t kind) {
     return kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
@@ -156,23 +181,6 @@ struct NativeVarcharDictionaryExecutionRequest {
 
 constexpr idx_t NATIVE_RESIDENT_CACHE_BYTES = 4ULL * 1024ULL * 1024ULL * 1024ULL;
 
-struct CachedResidentBatch {
-    CachedResidentBatch(tqex_batch_state *batch_p, vector<int32_t> resident_slots_p,
-                        idx_t byte_size_p, int32_t raw_column_count_p,
-                        int64_t row_count_p,
-                        ResidentCacheReservation reservation_p)
-        : batch(batch_p), resident_slots(std::move(resident_slots_p)),
-          byte_size(byte_size_p), raw_column_count(raw_column_count_p),
-          row_count(row_count_p), reservation(std::move(reservation_p)) {
-    }
-
-    tqex_batch_state *batch = nullptr;
-    vector<int32_t> resident_slots;
-    idx_t byte_size = 0;
-    int32_t raw_column_count = 0;
-    int64_t row_count = 0;
-    ResidentCacheReservation reservation;
-};
 
 struct ResidentUngroupedCacheEntry {
     ResidentUngroupedCacheEntry(
@@ -193,6 +201,10 @@ struct ResidentUngroupedCacheEntry {
         grouped_topn_pipeline_reservation.Reset();
         if (backend) {
             for (auto &item : batches) {
+                item.numeric_filter_graph.reset();
+                item.prepared_multi_distinct_window.reset();
+                item.prepared_avg_window.reset();
+                item.prepared_ungrouped_aggregate.reset();
                 backend->DestroyBatch(item.batch);
                 item.batch = nullptr;
             }
@@ -230,6 +242,13 @@ struct NumericPairCountWindowQualification {
     string reason = "DISABLED";
     NativeNumericPairCountWindowShape shape;
     tqex_numeric_pair_count_window_spec spec {};
+};
+
+struct MultiKeyCountOnceQualification {
+    bool eligible = false;
+    string reason = "DISABLED";
+    NativeMultiKeyCountOnceShape shape;
+    tqex_multi_key_count_once_spec spec {};
 };
 
 struct TemporalMinuteCountQualification {
@@ -464,7 +483,8 @@ bool IsUngroupedResidentCacheShape(const NativePlan &plan) {
         plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN && plan.scan &&
         plan.aggregate_backend && !plan.aggregates.empty() &&
         plan.expression_instructions.empty();
-    return ungrouped || CanUseGroupedResidentCache(plan);
+    return ungrouped || CanUseOrderedResidentCache(plan) ||
+           CanUseGroupedResidentCache(plan) || CanUseFilteredResidentCache(plan);
 }
 
 bool CanUseUngroupedResidentCache(ClientContext &context,
@@ -906,6 +926,42 @@ NumericPairCountWindowQualification QualifyNumericPairCountWindow(
     return result;
 }
 
+MultiKeyCountOnceQualification QualifyMultiKeyCountOnce(
+    ClientContext &context, const NativePlan &plan) {
+    MultiKeyCountOnceQualification result;
+    if (!plan.multi_key_count_once_capable || !plan.aggregate_backend ||
+        plan.aggregate_backend->DeviceIndex() < 0 ||
+        !TryGetNativeMultiKeyCountOnceShape(
+            plan, result.shape, result.reason)) {
+        result.reason = "CAPABILITY_OR_SHAPE_UNAVAILABLE";
+        return result;
+    }
+    if (!context.transaction.IsAutoCommit() ||
+        plan.scan->function.name != "seq_scan") {
+        result.reason = "SNAPSHOT_OR_SCAN_UNAVAILABLE";
+        return result;
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    if (!bind.table.ParentCatalog().GetAttached().IsReadOnly() ||
+        !bind.table.IsDuckTable() || bind.table.deleted ||
+        !bind.table.Cast<DuckTableEntry>().GetStorage().IsRoot() ||
+        !bind.table.ParentCatalog().GetCatalogVersion(context).IsValid()) {
+        result.reason = "SNAPSHOT_NOT_IMMUTABLE_ROOT";
+        return result;
+    }
+    result.spec.key_count = NumericCast<int32_t>(result.shape.key_count);
+    for (idx_t key = 0; key < result.shape.key_count; ++key) {
+        result.spec.keys[key].scalar_type = result.shape.key_scalar_types[key];
+        result.spec.keys[key].nulls_first = 0;
+    }
+    result.spec.descending = plan.grouped_unordered_limit ? 1 : plan.grouped_order_descending[0];
+    result.spec.limit = plan.grouped_limit;
+    result.spec.offset = plan.grouped_offset;
+    result.eligible = true;
+    result.reason = "ELIGIBLE";
+    return result;
+}
+
 TemporalMinuteCountQualification QualifyTemporalMinuteCount(
     ClientContext &context, const NativePlan &plan) {
     TemporalMinuteCountQualification result;
@@ -966,6 +1022,8 @@ string UngroupedResidentCacheKey(
     key += "|module=" +
            std::to_string(plan.aggregate_backend->ModuleIdentity());
     key += "|library=" + plan.aggregate_backend->Path();
+    key += "|kind=" + std::to_string(static_cast<int>(plan.kind));
+    key += "|runtime_inputs=" + std::to_string(plan.runtime_input_count);
     for (idx_t index = 0; index < plan.scan->column_ids.size(); index++) {
         key += "|column=" +
                std::to_string(plan.scan->column_ids[index].GetPrimaryIndex());
@@ -1014,6 +1072,24 @@ string UngroupedResidentCacheKey(
                std::to_string(transform.output_scalar_type);
     }
     AppendResidentDictionaryDomains(key, dictionary_requests);
+    // A projection may need raw columns that are not predicate inputs. Keep
+    // those sources in the identity while allowing predicate constants to vary.
+    if (plan.kind == NativePlanKind::FILTERED_SCAN) {
+        for (auto source : plan.filtered_output_sources) {
+            key += "|filtered_output=" + std::to_string(source);
+        }
+    }
+    if (plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN) {
+        key += "|ordered_persistent=" +
+               std::to_string(CanUseOrderedPersistentTopN(plan) ? 1 : 0);
+        for (const auto &sort : plan.ordered_sort_keys) {
+            key += "|ordered_source=" + std::to_string(sort.source_index) +
+                   ":" + sort.type.ToString();
+        }
+        for (auto source : plan.ordered_output_sources) {
+            key += "|ordered_output=" + std::to_string(source);
+        }
+    }
     if (pipeline.eligible) {
         key += pipeline.cache_suffix;
     }
@@ -1181,7 +1257,6 @@ string StageGraphResidentCacheKey(const NativePlan &plan) {
     return key;
 }
 
-class NativeHostColumnBuffer;
 bool TryMapBatchScalarType(const LogicalType &type, int32_t &scalar_type);
 
 class TqexExecutionSourceState : public GlobalSourceState {
@@ -1195,6 +1270,8 @@ public:
             QualifyGroupedTopNPipeline(context, plan);
         numeric_pair_count_window_qualification =
             QualifyNumericPairCountWindow(context, plan);
+        multi_key_count_once_qualification =
+            QualifyMultiKeyCountOnce(context, plan);
         temporal_minute_count_qualification =
             QualifyTemporalMinuteCount(context, plan);
         if (plan.cuda_graph_policy == TqexFusionPolicy::REQUIRED &&
@@ -1264,6 +1341,213 @@ public:
                 resident_cache_build = true;
             }
         }
+        grouped_window_enabled = resident_cache_hit && resident_cache_entry &&
+            resident_cache_entry->batches.size() == 1 &&
+            resident_cache_entry->batches[0].dictionary_sidecars_retained &&
+            resident_cache_entry->batches[0].row_count <= TQEX_MULTI_KEY_COUNT_ONCE_MAX_ROWS &&
+            TryGetGroupedWindowShape(plan, grouped_window_shape);
+        // Prepare/capture and acquire the cache-owned lease before choosing to
+        // omit the general grouped state. Failed admission leaves it available.
+        grouped_distinct_window_enabled = !grouped_topn_pipeline_hit &&
+            resident_cache_hit && resident_cache_entry && resident_cache_entry->complete &&
+            resident_cache_entry->batches.size() == 1 &&
+            TryPrepareGroupedDistinctWindow(plan, resident_cache_entry->batches[0],
+                                            *varchar_dictionary_ledger);
+        prepared_count_window_candidate = TryGetPreparedCountWindowShape(plan, prepared_count_window_shape);
+        if (!grouped_topn_pipeline_hit && !grouped_distinct_window_enabled &&
+            prepared_count_window_candidate && resident_cache_hit && resident_cache_entry &&
+            resident_cache_entry->complete && resident_cache_entry->batches.size() == 1) {
+            auto &cached = resident_cache_entry->batches[0];
+            if (plan.varchar_dictionary_requests.empty() || cached.dictionary_sidecars_retained) {
+                shared_ptr<NativeStringDictionaryProgram> dictionary;
+                if (prepared_count_window_shape.spec.key_scalar_type == TQEX_BATCH_SCALAR_STRING) {
+                    const auto *runtime = WarmVarcharDictionaryRequest(
+                        NumericCast<idx_t>(prepared_count_window_shape.spec.key_slot));
+                    if (runtime) dictionary = runtime->handle.Program();
+                }
+                string reason;
+                prepared_count_window_enabled = TryPreparePreparedCountWindow(
+                    plan, prepared_count_window_shape, cached.batch, cached.resident_slots, cached.row_count,
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cached.batch)), dictionary,
+                    *varchar_dictionary_ledger, cached.prepared_count_window, reason);
+            }
+        }
+        prepared_multi_count_input_candidate = TryGetPreparedMultiCountWindowShape(
+            plan, prepared_multi_count_window_shape, false);
+        prepared_multi_count_window_candidate = prepared_multi_count_input_candidate &&
+            plan.cuda_graph_policy == TqexFusionPolicy::AUTO;
+        string prepared_multi_admission_reason;
+        if (!grouped_topn_pipeline_hit && !grouped_distinct_window_enabled && !prepared_count_window_enabled &&
+            prepared_multi_count_window_candidate && resident_cache_hit && resident_cache_entry &&
+            resident_cache_entry->complete && resident_cache_entry->batches.size() == 1) {
+            auto &cached = resident_cache_entry->batches[0];
+            if (plan.varchar_dictionary_requests.empty() || cached.dictionary_sidecars_retained) {
+                vector<ResidentVarcharDictionaryHandle> dictionaries(prepared_multi_count_window_shape.spec.window.key_count);
+                for (idx_t key = 0; key < dictionaries.size(); ++key) {
+                    const auto &spec = prepared_multi_count_window_shape.spec.window.keys[key];
+                    if (spec.scalar_type == TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_AUTHORITATIVE_STRING) {
+                        const auto *runtime = WarmVarcharDictionaryRequest(NumericCast<idx_t>(spec.slot));
+                        if (runtime) dictionaries[key] = runtime->handle;
+                    }
+                }
+                prepared_multi_count_window_enabled = TryPreparePreparedMultiCountWindow(
+                    plan, prepared_multi_count_window_shape, cached.batch, cached.resident_slots,
+                    cached.raw_column_count, cached.row_count,
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cached.batch)), std::move(dictionaries),
+                    *varchar_dictionary_ledger, cached.prepared_multi_count_window, prepared_multi_admission_reason);
+            }
+        }
+        prepared_multi_distinct_input_candidate = TryGetPreparedMultiDistinctWindowShape(
+            plan, prepared_multi_distinct_window_shape, false);
+        prepared_multi_distinct_window_candidate = prepared_multi_distinct_input_candidate &&
+            plan.cuda_graph_policy == TqexFusionPolicy::AUTO;
+        string prepared_multi_distinct_reason = prepared_multi_distinct_window_candidate
+            ? "WAITING_FOR_IMMUTABLE_RESIDENT_INPUT" :
+            prepared_multi_distinct_input_candidate ? "GRAPH_POLICY_DISABLED" : "SHAPE_REJECTED";
+        if (!grouped_topn_pipeline_hit && !grouped_distinct_window_enabled &&
+            !prepared_count_window_enabled && !prepared_multi_count_window_enabled &&
+            prepared_multi_distinct_window_candidate && resident_cache_hit && resident_cache_entry &&
+            resident_cache_entry->complete && resident_cache_entry->batches.size() == 1) {
+            auto &cached = resident_cache_entry->batches[0];
+            if (plan.varchar_dictionary_requests.empty() || cached.dictionary_sidecars_retained) {
+                vector<ResidentVarcharDictionaryHandle> dictionaries(prepared_multi_distinct_window_shape.spec.window.key_count);
+                for (idx_t key = 0; key < dictionaries.size(); ++key) {
+                    const auto &spec = prepared_multi_distinct_window_shape.spec.window.keys[key];
+                    if (spec.scalar_type == TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_AUTHORITATIVE_STRING) {
+                        const auto *runtime = WarmVarcharDictionaryRequest(NumericCast<idx_t>(spec.slot));
+                        if (runtime) dictionaries[key] = runtime->handle;
+                    }
+                }
+                prepared_multi_distinct_window_enabled = TryPreparePreparedMultiDistinctWindow(
+                    plan, prepared_multi_distinct_window_shape, cached.batch, cached.resident_slots,
+                    cached.raw_column_count, cached.row_count,
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cached.batch)), std::move(dictionaries),
+                    *varchar_dictionary_ledger, cached.prepared_multi_distinct_window, prepared_multi_distinct_reason);
+            } else {
+                prepared_multi_distinct_reason = "CACHED_DICTIONARY_SIDECARS_NOT_RETAINED";
+            }
+        }
+        const auto *multi_trace = std::getenv("TQEX_PREPARED_MULTI_TRACE");
+        if (multi_trace && std::strcmp(multi_trace, "1") == 0 && prepared_multi_distinct_input_candidate) {
+            std::fprintf(stderr, "TQEX_PREPARED_MULTI_TRACE family=distinct phase=admission candidate=%d enabled=%d "
+                "resident=%d batches=%llu keys=%llu types=%llu sidecars=%d dictionary_requests=%llu reason=%s\n",
+                int(prepared_multi_distinct_window_candidate), int(prepared_multi_distinct_window_enabled),
+                int(resident_cache_hit), static_cast<unsigned long long>(resident_cache_entry ? resident_cache_entry->batches.size() : 0),
+                static_cast<unsigned long long>(plan.grouped_keys.size()), static_cast<unsigned long long>(plan.types.size()),
+                int(resident_cache_entry && resident_cache_entry->batches.size() == 1 &&
+                    resident_cache_entry->batches[0].dictionary_sidecars_retained),
+                static_cast<unsigned long long>(plan.varchar_dictionary_requests.size()),
+                prepared_multi_distinct_reason.c_str());
+        }
+        if (multi_trace && std::strcmp(multi_trace, "1") == 0 &&
+            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN) {
+            try {
+                const auto *cached = resident_cache_entry && resident_cache_entry->batches.size() == 1
+                    ? &resident_cache_entry->batches[0] : nullptr;
+                std::fprintf(stderr, "TQEX_PREPARED_MULTI_TRACE phase=constructor candidate=%d enabled=%d cache_hit=%d "
+                    "cache_build=%d complete=%d batches=%llu sidecars=%d rows=%lld raw_columns=%d requests=%llu "
+                    "dict_hit=%d grouped_graph=%d distinct_window=%d single_window=%d keys=%llu aggregates=%llu "
+                    "outputs=%llu expressions=%llu literals=%llu unordered=%d full_order=%d reason=%s cached_reason=%s\n",
+                    int(prepared_multi_count_window_candidate), int(prepared_multi_count_window_enabled), int(resident_cache_hit),
+                    int(resident_cache_build), int(resident_cache_entry && resident_cache_entry->complete),
+                    static_cast<unsigned long long>(resident_cache_entry ? resident_cache_entry->batches.size() : 0),
+                    int(cached && cached->dictionary_sidecars_retained), static_cast<long long>(cached ? cached->row_count : -1),
+                    cached ? cached->raw_column_count : -1, static_cast<unsigned long long>(plan.varchar_dictionary_requests.size()),
+                    int(varchar_dictionary_hit_mode), int(grouped_topn_pipeline_hit), int(grouped_distinct_window_enabled),
+                    int(prepared_count_window_enabled), static_cast<unsigned long long>(plan.grouped_keys.size()),
+                    static_cast<unsigned long long>(plan.grouped_aggregates.size()), static_cast<unsigned long long>(plan.types.size()),
+                    static_cast<unsigned long long>(plan.expression_instructions.size()),
+                    static_cast<unsigned long long>(plan.grouped_literal_outputs.size()), int(plan.grouped_unordered_limit),
+                    int(plan.grouped_ordered_full), prepared_multi_admission_reason.c_str(),
+                    cached && cached->prepared_multi_count_window ? cached->prepared_multi_count_window->reason.c_str() : "none");
+                for (idx_t i = 0; i < plan.grouped_keys.size(); ++i) {
+                    const auto &key = plan.grouped_keys[i];
+                    const auto *runtime = WarmVarcharDictionaryRequest(key.dictionary_source_index);
+                    std::fprintf(stderr, "TQEX_PREPARED_MULTI_TRACE key=%llu source=%llu type=%s dictionary_kind=%d "
+                        "dictionary_source=%llu slot=%d owner_valid=%d domain=%llu\n",
+                        static_cast<unsigned long long>(i), static_cast<unsigned long long>(key.runtime_source_index),
+                        key.logical_type.ToString().c_str(), int(key.dictionary_kind),
+                        static_cast<unsigned long long>(key.dictionary_source_index),
+                        cached && key.runtime_source_index < cached->resident_slots.size() ? cached->resident_slots[key.runtime_source_index] : -1,
+                        int(runtime && runtime->handle.Valid()),
+                        static_cast<unsigned long long>(runtime && runtime->handle.Valid() ? runtime->handle.DictionaryId() : 0));
+                }
+            } catch (...) { /* Optional diagnostics must not affect execution. */ }
+        }
+        prepared_avg_input_candidate = TryGetPreparedAvgWindowShape(plan, prepared_avg_window_shape);
+        string prepared_avg_admission_reason;
+        if (prepared_avg_input_candidate && plan.cuda_graph_policy == TqexFusionPolicy::AUTO &&
+            !grouped_topn_pipeline_hit && !grouped_distinct_window_enabled && !prepared_count_window_enabled &&
+            !prepared_multi_count_window_enabled && !prepared_multi_distinct_window_enabled &&
+            resident_cache_hit && resident_cache_entry && resident_cache_entry->complete &&
+            resident_cache_entry->batches.size() == 1 && varchar_dictionary_registry) {
+            auto &cached = resident_cache_entry->batches[0];
+            const auto *source = WarmVarcharDictionaryRequest(
+                NumericCast<idx_t>(prepared_avg_window_shape.spec.value_slot));
+            if (cached.dictionary_sidecars_retained && source) {
+                prepared_avg_window_enabled = TryPreparePreparedAvgWindow(
+                    plan, prepared_avg_window_shape, cached.batch, cached.resident_slots,
+                    cached.raw_column_count, cached.row_count,
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cached.batch)), source->handle,
+                    resident_cache_entry->pinned_dictionaries, *varchar_dictionary_registry,
+                    *varchar_dictionary_ledger, cached.prepared_avg_window, prepared_avg_admission_reason);
+            }
+        }
+        const auto *avg_trace = std::getenv("TQEX_PREPARED_AVG_TRACE");
+        if (avg_trace && std::strcmp(avg_trace, "1") == 0 && plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN) {
+            try {
+            string cache_reason;
+            const auto grouped_cache = CanUseGroupedResidentCache(plan, &cache_reason);
+            const auto snapshot_cache = CanUseUngroupedResidentCache(context, plan);
+            const auto dictionary_cache = CanUseResidentCacheForCurrentDictionaries(plan);
+            const auto *cached = resident_cache_entry && resident_cache_entry->batches.size() == 1
+                                     ? &resident_cache_entry->batches[0] : nullptr;
+            std::fprintf(stderr, "TQEX_PREPARED_AVG_TRACE phase=constructor candidate=%d enabled=%d "
+                "grouped_cache=%d cache_reason=%s snapshot_cache=%d dictionary_cache=%d dict_hit=%d "
+                "cache_hit=%d cache_build=%d batches=%llu complete=%d sidecars=%d raw_columns=%d rows=%lld "
+                "keys=%llu aggregates=%llu outputs=%llu filtered_topn=%d expressions=%llu transforms=%llu "
+                "requests=%llu length_only=%d having_index=%llu avg_index=%llu min_activity=%lld "
+                "key_source=%d value_source=%d length_output=%llu limit=%lld offset=%lld reason=%s\n",
+                int(prepared_avg_input_candidate), int(prepared_avg_window_enabled), int(grouped_cache), cache_reason.c_str(),
+                int(snapshot_cache), int(dictionary_cache), int(varchar_dictionary_hit_mode),
+                int(resident_cache_hit), int(resident_cache_build),
+                static_cast<unsigned long long>(resident_cache_entry ? resident_cache_entry->batches.size() : 0),
+                int(resident_cache_entry && resident_cache_entry->complete), int(cached && cached->dictionary_sidecars_retained),
+                cached ? cached->raw_column_count : -1, static_cast<long long>(cached ? cached->row_count : -1),
+                static_cast<unsigned long long>(plan.grouped_keys.size()), static_cast<unsigned long long>(plan.grouped_aggregates.size()),
+                static_cast<unsigned long long>(plan.types.size()), int(plan.grouped_filtered_topn),
+                static_cast<unsigned long long>(plan.expression_instructions.size()), static_cast<unsigned long long>(plan.string_transforms.size()),
+                static_cast<unsigned long long>(plan.varchar_dictionary_requests.size()), int(HasLengthOnlyCategoryTransforms(plan)),
+                static_cast<unsigned long long>(plan.grouped_having_count_aggregate_index),
+                static_cast<unsigned long long>(plan.grouped_order_avg_aggregate_index),
+                static_cast<long long>(prepared_avg_window_shape.spec.min_activity_count),
+                prepared_avg_window_shape.spec.key_slot, prepared_avg_window_shape.spec.value_slot,
+                static_cast<unsigned long long>(prepared_avg_window_shape.length_output_source),
+                static_cast<long long>(plan.grouped_limit), static_cast<long long>(plan.grouped_offset),
+                prepared_avg_admission_reason.empty() ? "NOT_ATTEMPTED" : prepared_avg_admission_reason.c_str());
+            if (plan.scan) for (idx_t i = 0; i < plan.scan->output_types.size(); ++i) {
+                std::fprintf(stderr, "TQEX_PREPARED_AVG_TRACE scan_source=%llu type=%s slot=%d\n",
+                    static_cast<unsigned long long>(i), plan.scan->output_types[i].ToString().c_str(),
+                    cached && i < cached->resident_slots.size() ? cached->resident_slots[i] : -1);
+            }
+            for (idx_t i = 0; i < plan.grouped_aggregates.size(); ++i) {
+                const auto &aggregate = plan.grouped_aggregates[i];
+                std::fprintf(stderr, "TQEX_PREPARED_AVG_TRACE aggregate=%llu kind=%d input=%d runtime=%llu scalar=%d\n",
+                    static_cast<unsigned long long>(i), aggregate.backend_spec.kind, aggregate.backend_spec.input_index,
+                    static_cast<unsigned long long>(aggregate.runtime_input_index), aggregate.backend_spec.scalar_type);
+            }
+            for (const auto &transform : plan.string_transforms) {
+                std::fprintf(stderr, "TQEX_PREPARED_AVG_TRACE transform=%d input=%llu output=%llu\n", transform.kind,
+                    static_cast<unsigned long long>(transform.input_index), static_cast<unsigned long long>(transform.output_index));
+            }
+            for (const auto &request : plan.varchar_dictionary_requests) {
+                const auto *runtime = WarmVarcharDictionaryRequest(request.output_source);
+                std::fprintf(stderr, "TQEX_PREPARED_AVG_TRACE request_source=%llu category_only=%d raw=%d selected_decode=%d owner=%d\n",
+                    static_cast<unsigned long long>(request.output_source), int(request.category_transform_only),
+                    int(request.requires_raw_varchar), int(request.selected_decode_only), int(runtime && runtime->handle.Valid()));
+            }
+            } catch (...) { /* Optional host diagnostics must not affect execution. */ }
+        }
         if (CanUseJoinedAggregateResidentCache(context, plan)) {
             joined_cache_guard =
                 unique_lock<mutex>(resident_joined_aggregate_cache_lock);
@@ -1315,13 +1599,9 @@ public:
                 stage_cache_build = true;
             }
         }
-        if (plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN ||
-            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN ||
-            plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN ||
-            plan.kind == NativePlanKind::FILTERED_SCAN ||
-            plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN) {
+        if (NeedsPrimaryScanInitialization(plan.kind, resident_cache_hit)) {
             auto &scan = *plan.scan;
-            if (!resident_cache_hit && scan.function.init_global) {
+            if (scan.function.init_global) {
                 TableFunctionInitInput input(scan.bind_data.get(), scan.column_ids,
                                              scan.projection_ids, scan.table_filters.get());
                 scan_global_state = scan.function.init_global(context, input);
@@ -1329,32 +1609,55 @@ public:
         }
         if (plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN) {
             D_ASSERT(plan.aggregate_backend);
-            vector<tqex_aggregate_spec> specs;
-            specs.reserve(plan.aggregates.size());
-            for (auto &aggregate : plan.aggregates) {
-                auto backend_spec = aggregate.backend_spec;
-                if (aggregate.string_distinct || aggregate.decimal_product_sum) {
-                    // Keep the standard result vector aligned with the SQL
-                    // aggregate list. The placeholder is never updated and is
-                    // replaced by the specialized resident state at finalize.
-                    backend_spec.kind = TQEX_AGGREGATE_KIND_COUNT_STAR;
-                    backend_spec.input_index = -1;
-                }
-                string_distinct_programs.push_back(
-                    aggregate.string_distinct
-                        ? plan.aggregate_backend->CreateStringDistinct()
-                        : nullptr);
-                decimal_product_sum_programs.push_back(
-                    aggregate.decimal_product_sum
-                        ? plan.aggregate_backend->CreateDecimalProductSum(
-                              aggregate.decimal_spec)
-                        : nullptr);
-                specs.push_back(backend_spec);
+            prepared_ungrouped_candidate = TryGetPreparedUngroupedAggregateShape(
+                plan, prepared_ungrouped_shape, false);
+            string prepared_ungrouped_reason = prepared_ungrouped_candidate ? "NO_COMPLETE_WARM_INPUT" : "SHAPE_REJECTED";
+            if (prepared_ungrouped_candidate && resident_cache_hit && resident_cache_entry &&
+                resident_cache_entry->complete && resident_cache_entry->batches.size() == 1) {
+                auto &cached = resident_cache_entry->batches[0];
+                prepared_ungrouped_enabled = TryPreparePreparedUngroupedAggregate(context, plan,
+                    prepared_ungrouped_shape, cached.batch, cached.resident_slots, cached.raw_column_count,
+                    cached.row_count, resident_cache_entry->batches.size(),
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cached.batch)), *varchar_dictionary_ledger,
+                    cached.prepared_ungrouped_aggregate, prepared_ungrouped_reason);
             }
-            aggregate_state = plan.aggregate_backend->Create(specs);
+            const auto *scalar_trace = std::getenv("TQEX_PREPARED_UNGROUPED_TRACE");
+            if (scalar_trace && std::strcmp(scalar_trace, "1") == 0) {
+                std::fprintf(stderr, "TQEX_PREPARED_UNGROUPED_TRACE phase=constructor candidate=%d enabled=%d "
+                    "cache_hit=%d batches=%llu complete=%d reason=%s\n", int(prepared_ungrouped_candidate),
+                    int(prepared_ungrouped_enabled), int(resident_cache_hit),
+                    static_cast<unsigned long long>(resident_cache_entry ? resident_cache_entry->batches.size() : 0),
+                    int(resident_cache_entry && resident_cache_entry->complete), prepared_ungrouped_reason.c_str());
+            }
+            if (!prepared_ungrouped_enabled) {
+                vector<tqex_aggregate_spec> specs;
+                specs.reserve(plan.aggregates.size());
+                for (auto &aggregate : plan.aggregates) {
+                    auto backend_spec = aggregate.backend_spec;
+                    if (aggregate.string_distinct || aggregate.decimal_product_sum) {
+                        // Keep the standard result vector aligned with the SQL
+                        // aggregate list. The placeholder is never updated and is
+                        // replaced by the specialized resident state at finalize.
+                        backend_spec.kind = TQEX_AGGREGATE_KIND_COUNT_STAR;
+                        backend_spec.input_index = -1;
+                    }
+                    string_distinct_programs.push_back(
+                        aggregate.string_distinct
+                            ? plan.aggregate_backend->CreateStringDistinct()
+                            : nullptr);
+                    decimal_product_sum_programs.push_back(
+                        aggregate.decimal_product_sum
+                            ? plan.aggregate_backend->CreateDecimalProductSum(
+                                  aggregate.decimal_spec)
+                            : nullptr);
+                    specs.push_back(backend_spec);
+                }
+                aggregate_state = plan.aggregate_backend->Create(specs);
+            }
         } else if (plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN) {
             D_ASSERT(plan.aggregate_backend);
-            if (!grouped_topn_pipeline_hit) {
+            if (!grouped_topn_pipeline_hit && !grouped_distinct_window_enabled && !prepared_count_window_enabled &&
+                !prepared_multi_count_window_enabled && !prepared_multi_distinct_window_enabled && !prepared_avg_window_enabled) {
             const auto *warm_dictionary_count_request =
                 plan.grouped_dictionary_count_once_eligible
                     ? WarmVarcharDictionaryRequest(
@@ -1388,9 +1691,20 @@ public:
                 CanUseStringCaseDictionary(plan);
             grouped_direct_dictionary_keys_enabled =
                 CanUseDirectGroupedDictionaryKeys(plan);
-            if (!grouped_dictionary_count_once_enabled &&
+            grouped_multi_key_count_once_enabled =
+                multi_key_count_once_qualification.eligible &&
+                (resident_cache_build || resident_cache_hit) &&
+                !numeric_pair_count_window_qualification.eligible &&
+                (!plan.string_case || grouped_string_case_dictionary_enabled) &&
+                (grouped_direct_dictionary_keys_enabled ||
+                 std::none_of(plan.grouped_keys.begin(), plan.grouped_keys.end(),
+                    [](const NativeGroupedKeySpec &key) {
+                        return key.dictionary_kind == NativeGroupedKeySpec::DictionaryKind::DIRECT;
+                    }));
+            if (!grouped_window_enabled && !grouped_dictionary_count_once_enabled &&
                 !grouped_dictionary_distinct_once_enabled &&
                 !grouped_numeric_pair_count_window_enabled &&
+                !grouped_multi_key_count_once_enabled &&
                 !grouped_temporal_minute_count_enabled &&
                 !grouped_unique_count_enabled &&
                 !grouped_distinct_once_enabled) {
@@ -1738,6 +2052,14 @@ public:
         if (!varchar_dictionary_hit_mode || request.requires_raw_varchar) {
             return false;
         }
+        for (const auto &aggregate : plan.grouped_aggregates) {
+            if (aggregate.string_min &&
+                aggregate.runtime_input_index == request.output_source &&
+                (!plan.aggregate_backend ||
+                 !plan.aggregate_backend->SupportsGroupedStringMinDictionary())) {
+                return false;
+            }
+        }
         if (request.category_case_only &&
             (!plan.aggregate_backend ||
              !plan.aggregate_backend
@@ -1745,6 +2067,8 @@ public:
             return false;
         }
         if (request.grouped_dictionary_key &&
+            !plan.grouped_dictionary_count_once_eligible &&
+            !plan.grouped_dictionary_distinct_once_eligible &&
             (!plan.aggregate_backend ||
              !plan.aggregate_backend
                   ->SupportsCompositeDictionaryCodeExport())) {
@@ -1798,6 +2122,40 @@ public:
 
     bool CanUseResidentCacheForCurrentDictionaries(
         const NativePlan &plan) const {
+        if (CanUseOrderedPersistentResidentCache(plan)) {
+            if (!varchar_dictionary_hit_mode ||
+                varchar_dictionary_requests.size() !=
+                    plan.varchar_dictionary_requests.size()) {
+                return false;
+            }
+            for (const auto &runtime : varchar_dictionary_requests) {
+                if (!runtime || !runtime->eligible || !runtime->handle.Valid() ||
+                    !runtime->request.selected_decode_only ||
+                    runtime->request.requires_raw_varchar ||
+                    runtime->handle.Semantics() !=
+                        TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
+                    runtime->handle.DeviceIndex() !=
+                        plan.aggregate_backend->DeviceIndex() ||
+                    !CanOmitVarcharRaw(plan, runtime->request)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (CanReplayGroupedStringMin(plan)) {
+            if (!varchar_dictionary_hit_mode || varchar_dictionary_requests.empty()) {
+                return false;
+            }
+            for (const auto &runtime : varchar_dictionary_requests) {
+                if (!runtime || !runtime->eligible || !runtime->handle.Valid() ||
+                    runtime->handle.Semantics() !=
+                        TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
+                    runtime->handle.DeviceIndex() != plan.aggregate_backend->DeviceIndex()) {
+                    return false;
+                }
+            }
+            return true;
+        }
         if (plan.grouped_dictionary_count_once_eligible ||
             plan.grouped_dictionary_distinct_once_eligible) {
             if (!plan.aggregate_backend ||
@@ -2369,6 +2727,120 @@ public:
         return true;
     }
 
+    void MaybePrewarmPreparedMultiCountWindow(const NativePlan &plan) {
+        if (!prepared_multi_count_window_candidate || !resident_cache_build || resident_cache_disabled ||
+            !resident_cache_entry || resident_cache_entry->batches.size() != 1) return;
+        auto &cached = resident_cache_entry->batches[0];
+        if ((!plan.varchar_dictionary_requests.empty() && !cached.dictionary_sidecars_retained) ||
+            cached.prepared_multi_count_window) return;
+        // Cold execution still owns its ordinary aggregate result. Only a
+        // successful input-index/Graph admission is published here; temporary
+        // cold memory pressure must not become a cached warm rejection.
+        shared_ptr<NativePreparedMultiCountWindowCache> prepared;
+        string reason;
+        try {
+            vector<ResidentVarcharDictionaryHandle> dictionaries(prepared_multi_count_window_shape.spec.window.key_count);
+            for (idx_t key = 0; key < dictionaries.size(); ++key) {
+                const auto &spec = prepared_multi_count_window_shape.spec.window.keys[key];
+                if (spec.scalar_type == TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_AUTHORITATIVE_STRING) {
+                    const auto *runtime = WarmVarcharDictionaryRequest(NumericCast<idx_t>(spec.slot));
+                    if (!runtime || !runtime->handle.Valid()) return;
+                    dictionaries[key] = runtime->handle;
+                }
+            }
+            const auto admitted = TryPreparePreparedMultiCountWindow(
+                plan, prepared_multi_count_window_shape, cached.batch, cached.resident_slots,
+                cached.raw_column_count, cached.row_count,
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cached.batch)), std::move(dictionaries),
+                *varchar_dictionary_ledger, prepared, reason);
+            if (admitted) {
+                cached.prepared_multi_count_window = std::move(prepared);
+                hook_state_ref->RecordCudaGraph(plan.cuda_graph_policy, true, true, false, 0,
+                    "PREPARED_MULTI_COUNT_WINDOW_PREWARM");
+            }
+            const auto *trace = std::getenv("TQEX_PREPARED_MULTI_TRACE");
+            if (trace && std::strcmp(trace, "1") == 0) {
+                std::fprintf(stderr, "TQEX_PREPARED_MULTI_TRACE phase=prewarm admitted=%d rows=%lld "
+                    "sidecars=%d published=%d reason=%s\n", int(admitted), static_cast<long long>(cached.row_count),
+                    int(cached.dictionary_sidecars_retained), int(static_cast<bool>(cached.prepared_multi_count_window)),
+                    reason.c_str());
+            }
+        } catch (const std::exception &) {
+            // Original execution remains valid; warm preparation can retry.
+        }
+    }
+
+    void MaybePrewarmPreparedMultiDistinctWindow(const NativePlan &plan) {
+        if (!prepared_multi_distinct_window_candidate || !resident_cache_build || resident_cache_disabled ||
+            !resident_cache_entry || resident_cache_entry->batches.size() != 1) return;
+        auto &cached = resident_cache_entry->batches[0];
+        if ((!plan.varchar_dictionary_requests.empty() && !cached.dictionary_sidecars_retained) ||
+            cached.prepared_multi_distinct_window) return;
+        // Keep the current cold result and states. Publish only a successfully
+        // captured, charged input index; a cold admission miss may retry warm.
+        shared_ptr<NativePreparedMultiDistinctWindowCache> prepared;
+        string reason;
+        try {
+            vector<ResidentVarcharDictionaryHandle> dictionaries(prepared_multi_distinct_window_shape.spec.window.key_count);
+            for (idx_t key = 0; key < dictionaries.size(); ++key) {
+                const auto &spec = prepared_multi_distinct_window_shape.spec.window.keys[key];
+                if (spec.scalar_type == TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_AUTHORITATIVE_STRING) {
+                    const auto *runtime = WarmVarcharDictionaryRequest(NumericCast<idx_t>(spec.slot));
+                    if (!runtime || !runtime->handle.Valid()) return;
+                    dictionaries[key] = runtime->handle;
+                }
+            }
+            const auto admitted = TryPreparePreparedMultiDistinctWindow(
+                plan, prepared_multi_distinct_window_shape, cached.batch, cached.resident_slots,
+                cached.raw_column_count, cached.row_count,
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cached.batch)), std::move(dictionaries),
+                *varchar_dictionary_ledger, prepared, reason);
+            if (admitted) {
+                cached.prepared_multi_distinct_window = std::move(prepared);
+                hook_state_ref->RecordCudaGraph(plan.cuda_graph_policy, true, true, false, 0,
+                    "PREPARED_MULTI_DISTINCT_WINDOW_PREWARM");
+            }
+            const auto *trace = std::getenv("TQEX_PREPARED_MULTI_TRACE");
+            if (trace && std::strcmp(trace, "1") == 0) {
+                std::fprintf(stderr, "TQEX_PREPARED_MULTI_TRACE family=distinct phase=prewarm admitted=%d "
+                    "rows=%lld sidecars=%d published=%d reason=%s\n", int(admitted), static_cast<long long>(cached.row_count),
+                    int(cached.dictionary_sidecars_retained), int(static_cast<bool>(cached.prepared_multi_distinct_window)),
+                    reason.c_str());
+            }
+        } catch (const std::exception &) {
+            // The independent cold native result remains authoritative.
+        }
+    }
+
+    void MaybePrewarmPreparedAvgWindow(const NativePlan &plan) {
+        if (!prepared_avg_input_candidate || plan.cuda_graph_policy != TqexFusionPolicy::AUTO ||
+            !resident_cache_build || resident_cache_disabled || !resident_cache_entry ||
+            resident_cache_entry->batches.size() != 1 || !varchar_dictionary_registry) return;
+        auto &cached = resident_cache_entry->batches[0];
+        if (!cached.dictionary_sidecars_retained || cached.prepared_avg_window) return;
+        const auto *source = WarmVarcharDictionaryRequest(
+            NumericCast<idx_t>(prepared_avg_window_shape.spec.value_slot));
+        if (!source) return;
+        // Invoked only after the ordinary cold UTF8 transform and aggregate
+        // update. v2 probes an existing LUT; it cannot prime a dictionary here.
+        // Keep cold states/results intact and publish only a charged capture.
+        shared_ptr<NativePreparedAvgWindowCache> prepared;
+        string reason;
+        const auto admitted = TryPreparePreparedAvgWindow(
+            plan, prepared_avg_window_shape, cached.batch, cached.resident_slots,
+            cached.raw_column_count, cached.row_count,
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cached.batch)), source->handle,
+            resident_cache_entry->pinned_dictionaries, *varchar_dictionary_registry,
+            *varchar_dictionary_ledger, prepared, reason);
+        if (admitted) {
+            cached.prepared_avg_window = std::move(prepared);
+            hook_state_ref->RecordCudaGraph(plan.cuda_graph_policy, true, true, false, 0,
+                "PREPARED_AVG_WINDOW_PREWARM");
+        }
+        // Admission misses return normally; genuine helper ownership/accounting
+        // errors are not hidden behind the optional cold-prewarm path.
+    }
+
     void MaybePrepareGroupedTopNPipeline(
         const NativePlan &plan, tqex_batch_state *batch,
         const vector<int32_t> &resident_slots, int64_t row_count,
@@ -2392,8 +2864,12 @@ public:
                     "required grouped Top-N CUDA Graph failed: " + reason);
             }
         };
-        if (!dictionary_full_range_cache_backed ||
-            !varchar_dictionary_hit_mode || row_count <= 0 ||
+        const auto needs_dictionary_filter =
+            grouped_topn_pipeline_qualification.shape.filter_source !=
+                DConstants::INVALID_INDEX;
+        if ((needs_dictionary_filter &&
+             (!dictionary_full_range_cache_backed || !varchar_dictionary_hit_mode)) ||
+            row_count <= 0 ||
             row_count != grouped_topn_pipeline_qualification.spec.max_input_rows) {
             fail("BUILDING_PREREQUISITES");
             return;
@@ -2460,6 +2936,31 @@ public:
             hook_state_ref->RecordCudaGraph(
                 plan.cuda_graph_policy, true, false, false, 0,
                 grouped_topn_pipeline_qualification.reason);
+        }
+    }
+
+    void MaybePrewarmPreparedUngroupedAggregate(ClientContext &context, const NativePlan &plan) {
+        if (!prepared_ungrouped_candidate || resident_cache_hit || resident_cache_disabled ||
+            !resident_cache_entry || !resident_cache_entry->complete || resident_cache_entry->batches.size() != 1) {
+            return;
+        }
+        auto &cached = resident_cache_entry->batches[0];
+        if (cached.prepared_ungrouped_aggregate) return;
+        string reason;
+        const auto admitted = TryPreparePreparedUngroupedAggregate(context, plan, prepared_ungrouped_shape,
+                cached.batch, cached.resident_slots, cached.raw_column_count, cached.row_count,
+                resident_cache_entry->batches.size(), static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cached.batch)),
+                *varchar_dictionary_ledger, cached.prepared_ungrouped_aggregate, reason);
+        const auto *scalar_trace = std::getenv("TQEX_PREPARED_UNGROUPED_TRACE");
+        if (scalar_trace && std::strcmp(scalar_trace, "1") == 0) {
+            std::fprintf(stderr, "TQEX_PREPARED_UNGROUPED_TRACE phase=prewarm admitted=%d rows=%lld raw=%d reason=%s\n",
+                int(admitted), static_cast<long long>(cached.row_count), cached.raw_column_count, reason.c_str());
+        }
+        if (admitted) {
+            // Cold output still comes from ordinary execution. The next query
+            // can reuse the validated source/capture, never a cached result.
+            hook_state_ref->RecordCudaGraph(plan.cuda_graph_policy, true, true, false, 0,
+                "PREPARED_UNGROUPED_AGGREGATE_PREWARM");
         }
     }
 
@@ -2606,6 +3107,9 @@ public:
     }
 
     bool emitted;
+    bool prepared_ungrouped_candidate = false;
+    bool prepared_ungrouped_enabled = false;
+    NativePreparedUngroupedAggregateShape prepared_ungrouped_shape;
     unique_ptr<GlobalTableFunctionState> scan_global_state;
     shared_ptr<NativeAggregateBackend> aggregate_backend;
     shared_ptr<TqexClientContextState> hook_state_ref;
@@ -2620,6 +3124,33 @@ public:
     bool grouped_numeric_pair_count_window_consumed = false;
     NativeNumericPairCountWindowView grouped_numeric_pair_count_window_rows;
     idx_t grouped_numeric_pair_count_window_output_end = 0;
+    bool grouped_window_enabled = false;
+    bool grouped_distinct_window_enabled = false;
+    bool prepared_count_window_candidate = false;
+    bool prepared_multi_count_input_candidate = false;
+    bool prepared_multi_count_window_candidate = false;
+    bool prepared_multi_count_window_enabled = false;
+    NativePreparedMultiCountWindowShape prepared_multi_count_window_shape;
+    bool prepared_multi_distinct_window_candidate = false;
+    bool prepared_multi_distinct_input_candidate = false;
+    bool prepared_multi_distinct_window_enabled = false;
+    NativePreparedMultiDistinctWindowShape prepared_multi_distinct_window_shape;
+    bool prepared_avg_input_candidate = false;
+    bool prepared_avg_window_enabled = false;
+    NativePreparedAvgWindowShape prepared_avg_window_shape;
+    bool prepared_count_window_enabled = false;
+    NativePreparedCountWindowShape prepared_count_window_shape;
+    bool grouped_window_executed = false;
+    NativeGroupedWindowShape grouped_window_shape;
+    vector<vector<Value>> grouped_window_columns;
+    bool grouped_multi_key_count_once_enabled = false;
+    bool grouped_multi_key_count_once_consumed = false;
+    NativeMultiKeyCountOnceView grouped_multi_key_count_once_rows;
+    vector<NativeStringCaseSelectedValues>
+        grouped_multi_key_case_values;
+    vector<NativeStringDictionarySelectedValues>
+        grouped_multi_key_dictionary_values;
+    idx_t grouped_multi_key_count_once_output_end = 0;
     bool grouped_temporal_minute_count_enabled = false;
     bool grouped_temporal_minute_count_consumed = false;
     NativeTemporalCountOnceView grouped_temporal_minute_count_rows;
@@ -2664,6 +3195,7 @@ public:
     GroupedTopNPipelineQualification grouped_topn_pipeline_qualification;
     NumericPairCountWindowQualification
         numeric_pair_count_window_qualification;
+    MultiKeyCountOnceQualification multi_key_count_once_qualification;
     TemporalMinuteCountQualification temporal_minute_count_qualification;
     bool grouped_topn_pipeline_hit = false;
     vector<tqex_grouped_topn_pipeline_row> grouped_topn_pipeline_rows;
@@ -2677,6 +3209,9 @@ public:
     shared_ptr<NativeLinearAggregateProgram> linear_aggregate_program;
     vector<tqex_linear_aggregate_result> linear_aggregate_results;
     bool filtered_scan_exhausted = false;
+    idx_t numeric_filter_graph_attempts = 0;
+    idx_t numeric_filter_graph_hits = 0;
+    idx_t numeric_filter_graph_replays = 0;
     idx_t filtered_output_offset = 0;
     vector<vector<Value>> filtered_output_columns;
     bool ordered_scan_exhausted = false;
@@ -2684,7 +3219,10 @@ public:
     idx_t ordered_output_offset = 0;
     vector<int64_t> ordered_sorted_indices;
     vector<NativeHostColumnBuffer> ordered_candidate_columns;
+    idx_t ordered_candidate_runs = 0;
     shared_ptr<NativeRowTopNProgram> ordered_row_topn_program;
+    bool ordered_row_window_used = false;
+    ResidentQueryLiveReservation ordered_row_window_output_lease;
     vector<NativeRowTopNOutputColumn> ordered_row_topn_outputs;
     int64_t ordered_row_topn_count = 0;
     tqex_batch_state *joined_build_batch = nullptr;
@@ -2728,13 +3266,7 @@ public:
     TqexExecutionLocalSourceState(ExecutionContext &context,
                                   TqexExecutionSourceState &global_state,
                                   const NativePlan &plan) {
-        if ((plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
-             !global_state.resident_cache_hit) ||
-            (plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
-             !global_state.resident_cache_hit) ||
-            plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN ||
-            plan.kind == NativePlanKind::FILTERED_SCAN ||
-            plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN) {
+        if (NeedsPrimaryScanInitialization(plan.kind, global_state.resident_cache_hit)) {
             auto &scan = *plan.scan;
             if (scan.function.init_local) {
                 TableFunctionInitInput input(scan.bind_data.get(), scan.column_ids,
@@ -3034,10 +3566,70 @@ bool CanApplyStringPredicateLut(const NativeStringFilterSpec &filter) {
     }
 }
 
+void RecordNumericFilterGraphProfile(const NativePlan &plan,
+                                    TqexExecutionSourceState &state) {
+    if (state.numeric_filter_graph_hits == 0) return;
+    const auto all_hit = state.numeric_filter_graph_hits == state.numeric_filter_graph_attempts;
+    state.hook_state_ref->RecordCudaGraph(
+        plan.cuda_graph_policy, true, all_hit, all_hit, state.numeric_filter_graph_replays,
+        all_hit ? "NUMERIC_FILTER_GRAPH_REPLAY" : "MIXED_NUMERIC_FILTER_GRAPH_REPLAY");
+    if (state.resident_cache_entry) {
+        idx_t bytes = state.resident_cache_entry->byte_size;
+        for (const auto &cached : state.resident_cache_entry->batches) {
+            if (cached.numeric_filter_graph) bytes += cached.numeric_filter_graph->Bytes();
+        }
+        state.hook_state_ref->RecordAggregateBatchCache(true, bytes);
+    }
+}
+
+bool TryApplyResidentNumericFilterGraph(const NativePlan &plan,
+                                       TqexExecutionSourceState &state,
+                                       tqex_batch_state *batch,
+                                       const vector<int32_t> &resident_slots,
+                                       CachedResidentBatch *cached,
+                                       bool publish_profile) {
+    if (!cached || !state.resident_cache_hit || !state.resident_cache_entry ||
+        cached->batch != batch || !plan.filter_program || plan.fused_expression_program ||
+        plan.cuda_graph_policy != TqexFusionPolicy::AUTO ||
+        state.grouped_topn_pipeline_qualification.eligible) {
+        return false;
+    }
+    // A cached input lease bounds all raw source storage. Repeated predicate
+    // mappings conservatively repeat that bound, matching native alias charges.
+    idx_t multiplicity = 1;
+    for (auto source : plan.filter_input_indices) {
+        if (source >= resident_slots.size()) return false;
+        idx_t count = 0;
+        for (auto other : plan.filter_input_indices) {
+            if (other < resident_slots.size() && resident_slots[other] == resident_slots[source]) ++count;
+        }
+        multiplicity = std::max(multiplicity, count);
+    }
+    if (cached->byte_size > std::numeric_limits<idx_t>::max() / multiplicity) return false;
+    ++state.numeric_filter_graph_attempts;
+    const auto applied = TryApplyCachedNumericFilterGraph(
+        plan, batch, resident_slots, cached->raw_column_count, cached->row_count,
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(batch)), cached->byte_size * multiplicity,
+        *state.varchar_dictionary_ledger, cached->numeric_filter_graph);
+    if (applied) {
+        ++state.numeric_filter_graph_hits;
+        state.numeric_filter_graph_replays = std::max(
+            state.numeric_filter_graph_replays, cached->numeric_filter_graph->replay_count);
+    }
+    if (publish_profile) RecordNumericFilterGraphProfile(plan, state);
+    return applied;
+}
+
 void ApplyPreparedScalarPrograms(const NativePlan &plan,
                                  TqexExecutionSourceState &state,
                                  tqex_batch_state *batch,
-                                 vector<int32_t> &resident_slots) {
+                                 vector<int32_t> &resident_slots,
+                                 CachedResidentBatch *cached = nullptr,
+                                 bool publish_filter_graph = true,
+                                 bool apply_row_expressions = true) {
+    if (!apply_row_expressions && plan.fused_expression_program) {
+        throw InternalException("native prepared key producer cannot skip a fused predicate/expression program");
+    }
     vector<int32_t> filter_slots;
     filter_slots.reserve(plan.filter_input_indices.size());
     for (auto index : plan.filter_input_indices) {
@@ -3048,12 +3640,14 @@ void ApplyPreparedScalarPrograms(const NativePlan &plan,
     }
 
     vector<int32_t> expression_input_slots;
-    expression_input_slots.reserve(plan.expression_input_indices.size());
-    for (auto index : plan.expression_input_indices) {
-        if (index >= resident_slots.size() || resident_slots[index] < 0) {
-            throw InternalException("native scalar program is missing expression input %llu", index);
+    if (apply_row_expressions) {
+        expression_input_slots.reserve(plan.expression_input_indices.size());
+        for (auto index : plan.expression_input_indices) {
+            if (index >= resident_slots.size() || resident_slots[index] < 0) {
+                throw InternalException("native scalar program is missing expression input %llu", index);
+            }
+            expression_input_slots.push_back(resident_slots[index]);
         }
-        expression_input_slots.push_back(resident_slots[index]);
     }
 
     if (plan.fused_expression_program) {
@@ -3066,7 +3660,8 @@ void ApplyPreparedScalarPrograms(const NativePlan &plan,
         return;
     }
 
-    if (plan.filter_program) {
+    if (plan.filter_program && !TryApplyResidentNumericFilterGraph(
+            plan, state, batch, resident_slots, cached, publish_filter_graph)) {
         plan.aggregate_backend->ApplyFilter(*plan.filter_program, batch, filter_slots);
     }
     for (idx_t filter = 0; filter < plan.string_filter_programs.size(); ++filter) {
@@ -3088,7 +3683,7 @@ void ApplyPreparedScalarPrograms(const NativePlan &plan,
                 resident_slots[input_index]);
         }
     }
-    if (plan.expression_program) {
+    if (plan.expression_program && apply_row_expressions) {
         auto output_slots = plan.aggregate_backend->ApplyExpression(
             *plan.expression_program, batch, expression_input_slots,
             plan.expression_output_indices.size());
@@ -3101,13 +3696,15 @@ void ApplyPreparedScalarPrograms(const NativePlan &plan,
 void ApplyPreparedFiltersOnly(const NativePlan &plan,
                               TqexExecutionSourceState &state,
                               tqex_batch_state *batch,
-                              vector<int32_t> &resident_slots) {
+                              vector<int32_t> &resident_slots,
+                              CachedResidentBatch *cached = nullptr,
+                              bool publish_filter_graph = true) {
     // A required fused program owns both the predicate and date_trunc output;
     // execute it for the predicate side effect, then deliberately ignore its
     // derived slot. AUTO/OFF keep the filter program independent and avoid
     // materializing the minute column before the temporal one-shot.
     if (plan.fused_expression_program) {
-        ApplyPreparedScalarPrograms(plan, state, batch, resident_slots);
+        ApplyPreparedScalarPrograms(plan, state, batch, resident_slots, cached, publish_filter_graph);
         return;
     }
     if (!plan.string_filters.empty() ||
@@ -3125,7 +3722,8 @@ void ApplyPreparedFiltersOnly(const NativePlan &plan,
         }
         filter_slots.push_back(resident_slots[index]);
     }
-    if (plan.filter_program) {
+    if (plan.filter_program && !TryApplyResidentNumericFilterGraph(
+            plan, state, batch, resident_slots, cached, publish_filter_graph)) {
         plan.aggregate_backend->ApplyFilter(
             *plan.filter_program, batch, filter_slots);
     }
@@ -3171,14 +3769,17 @@ void ApplyPreparedStringTransforms(const NativePlan &plan,
             warm_dictionary &&
             warm_dictionary->request.category_transform_only &&
             !warm_dictionary->request.requires_raw_varchar;
-        if (category_length) {
+        const auto dictionary_transform = warm_dictionary &&
+            (transform.kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH ||
+             transform.kind == TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN);
+        if (dictionary_transform) {
             auto evaluated =
                 plan.aggregate_backend
                     ->EvaluateStringTransformDictionaryBatch(
                         *program, *warm_dictionary->handle.Program(), batch,
                         resident_slots[transform.input_index],
                         NATIVE_VARCHAR_TRANSFORM_LUT_CACHE_BYTES);
-            if (!evaluated.used_dictionary_lut) {
+            if (category_length && !evaluated.used_dictionary_lut) {
                 throw ExecutorException(
                     "warm authoritative UTF8 length transform did not use its category LUT");
             }
@@ -3196,7 +3797,12 @@ void ApplyPreparedStringTransforms(const NativePlan &plan,
 void ApplyPreparedStringCase(const NativePlan &plan,
                              TqexExecutionSourceState &state,
                              tqex_batch_state *batch,
-                             vector<int32_t> &resident_slots) {
+                             vector<int32_t> &resident_slots,
+                             shared_ptr<NativeExactCodeDomain> *order_domain = nullptr,
+                             CachedResidentBatch *cached = nullptr) {
+    if (order_domain) {
+        order_domain->reset();
+    }
     if (static_cast<bool>(plan.string_case) !=
         static_cast<bool>(plan.string_case_program)) {
         throw InternalException(
@@ -3232,17 +3838,36 @@ void ApplyPreparedStringCase(const NativePlan &plan,
                 "warm dictionary CASE lost its authoritative source");
         }
         if (!state.grouped_string_case_dictionary_result) {
-            state.grouped_string_case_dictionary_result =
-                plan.aggregate_backend->PrepareStringCaseDictionaryResult(
-                    *plan.string_case_program, runtime->handle.Program(),
-                    batch, resident_slots[spec.referer_input_index], "",
-                    NATIVE_STRING_CASE_DICTIONARY_RESULT_BYTES);
+            if (cached && state.resident_cache_hit && state.resident_cache_entry &&
+                state.resident_cache_entry->complete && state.resident_cache_entry->batches.size() == 1 &&
+                cached == &state.resident_cache_entry->batches[0] && cached->batch == batch) {
+                string category_cache_reason;
+                // The alias returned by the helper owns the payload lease and
+                // matching source registry handle, not just native tensors.
+                state.grouped_string_case_dictionary_result = TryGetCachedStringCaseCategoryPayload(
+                    plan.aggregate_backend, *plan.string_case_program, runtime->handle,
+                    state.resident_cache_entry->pinned_dictionaries, batch,
+                    resident_slots[spec.referer_input_index], *state.varchar_dictionary_ledger,
+                    cached->string_case_category_cache, category_cache_reason);
+            }
+            if (!state.grouped_string_case_dictionary_result) {
+                // Cold execution and an optional cache admission miss retain
+                // the established query-local preparation/error behavior.
+                state.grouped_string_case_dictionary_result =
+                    plan.aggregate_backend->PrepareStringCaseDictionaryResult(
+                        *plan.string_case_program, runtime->handle.Program(),
+                        batch, resident_slots[spec.referer_input_index], "",
+                        NATIVE_STRING_CASE_DICTIONARY_RESULT_BYTES);
+            }
         }
         resident_slots[spec.output_index] =
             plan.aggregate_backend->ApplyStringCaseDictionaryCodes(
                 *state.grouped_string_case_dictionary_result, batch,
                 resident_slots[spec.condition_output_index],
-                resident_slots[spec.referer_input_index]);
+                resident_slots[spec.referer_input_index],
+                state.grouped_multi_key_count_once_enabled && !plan.grouped_unordered_limit &&
+                    state.multi_key_count_once_qualification.shape.distinct_value_source == DConstants::INVALID_INDEX
+                    ? order_domain : nullptr);
         return;
     }
     // Cold and older-library execution retains the established exact raw
@@ -3253,6 +3878,68 @@ void ApplyPreparedStringCase(const NativePlan &plan,
             resident_slots[spec.search_engine_input_index],
             resident_slots[spec.adv_engine_input_index],
             resident_slots[spec.referer_input_index]);
+}
+
+NativeMultiKeyCountOnceView ExecuteMultiKeyCountWindow(
+    const NativePlan &plan, const TqexExecutionSourceState &state,
+    const tqex_batch_state *batch, const vector<int32_t> &slots,
+    CachedResidentBatch *cached = nullptr,
+    shared_ptr<NativeExactCodeDomain> case_order_domain = nullptr) {
+    auto spec = state.multi_key_count_once_qualification.spec;
+    const auto &shape = state.multi_key_count_once_qualification.shape;
+    const auto require_slot = [&](idx_t source) {
+        if (source >= slots.size() || slots[source] < 0) {
+            throw InternalException("native multi-key COUNT input slot is unavailable");
+        }
+        return slots[source];
+    };
+    for (idx_t key = 0; key < shape.key_count; ++key) {
+        spec.keys[key].slot = require_slot(shape.key_sources[key]);
+    }
+    vector<shared_ptr<NativeExactCodeDomain>> code_domains;
+    if (case_order_domain) {
+        if (!plan.string_case || plan.grouped_unordered_limit ||
+            shape.distinct_value_source != DConstants::INVALID_INDEX) {
+            throw InternalException("CASE order domain reached an incompatible grouping");
+        }
+        code_domains.resize(shape.key_count);
+        bool bound = false;
+        for (idx_t key = 0; key < shape.key_count; ++key) {
+            if (shape.key_sources[key] == plan.string_case->output_index) {
+                code_domains[key] = case_order_domain;
+                bound = true;
+            }
+        }
+        if (!bound) {
+            throw InternalException("CASE order domain has no matching grouping key");
+        }
+    }
+    tqex_multi_key_count_once_key value {};
+    if (shape.distinct_value_source != DConstants::INVALID_INDEX) {
+        value.slot = require_slot(shape.distinct_value_source);
+        value.scalar_type = shape.distinct_value_scalar_type;
+        return plan.aggregate_backend->ExportMultiKeyCountOnce(
+            batch, spec, &value, nullptr, plan.grouped_unordered_limit);
+    }
+    if (cached) {
+        const auto ranks = PrepareCachedNumericOrderRanks(
+            *plan.aggregate_backend, batch, cached->row_count, cached->raw_column_count,
+            spec, *state.varchar_dictionary_ledger, cached->numeric_order_ranks);
+        if (cached->numeric_order_ranks || cached->string_case_category_cache) {
+            const auto numeric_bytes = cached->numeric_order_ranks ? cached->numeric_order_ranks->Bytes() : 0;
+            // A reused category domain is a valid owned-zero cache hit. Its
+            // source dictionary/mirror is already charged by the registry.
+            const auto category_bytes = cached->string_case_category_cache ? cached->string_case_category_cache->OwnedBytes() : 0;
+            state.hook_state_ref->RecordAggregateBatchCache(
+                true, state.resident_cache_entry->byte_size + numeric_bytes + category_bytes);
+        }
+        return plan.aggregate_backend->ExportMultiKeyCountOnce(
+            batch, spec, nullptr, &ranks, plan.grouped_unordered_limit,
+            code_domains.empty() ? nullptr : &code_domains);
+    }
+    return plan.aggregate_backend->ExportMultiKeyCountOnce(
+        batch, spec, nullptr, nullptr, plan.grouped_unordered_limit,
+        code_domains.empty() ? nullptr : &code_domains);
 }
 
 constexpr idx_t NATIVE_SCAN_MORSEL_ROWS = 2ULL * 1024ULL * 1024ULL;
@@ -3392,12 +4079,117 @@ bool HasLengthOnlyCategoryTransforms(const NativePlan &plan) {
     return true;
 }
 
-bool CanUseGroupedResidentCache(const NativePlan &plan) {
+bool CanUseOrderedPersistentResidentCache(const NativePlan &plan) {
+    if (!CanUseOrderedPersistentTopN(plan) || !plan.scan ||
+        !plan.scan->bind_data || !plan.aggregate_backend ||
+        plan.aggregate_backend->DeviceIndex() < 0 ||
+        !plan.aggregate_backend->SupportsRowTopNDictionaryBinding() ||
+        !plan.expression_instructions.empty() || plan.expression_program ||
+        plan.fused_expression_program || !plan.string_transforms.empty() ||
+        plan.string_case || plan.varchar_dictionary_requests.empty()) {
+        return false;
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    return bind.table.IsDuckTable() &&
+           bind.table.GetStorage().GetTotalRows() <=
+               NATIVE_ORDERED_STRING_MORSEL_ROWS;
+}
+
+bool CanUseFilteredResidentCache(const NativePlan &plan) {
+    if (plan.kind != NativePlanKind::FILTERED_SCAN || !plan.scan ||
+        !plan.scan->bind_data || !plan.aggregate_backend ||
+        plan.aggregate_backend->DeviceIndex() < 0 ||
+        !plan.expression_instructions.empty() || !plan.string_filters.empty() ||
+        !plan.string_transforms.empty() || plan.string_case ||
+        !plan.varchar_dictionary_requests.empty() ||
+        plan.filtered_output_sources.empty()) {
+        return false;
+    }
+    for (const auto &type : plan.scan->output_types) {
+        int32_t scalar_type = 0;
+        if (!TryMapBatchScalarType(type, scalar_type) ||
+            scalar_type == TQEX_BATCH_SCALAR_STRING) {
+            return false;
+        }
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    return bind.table.IsDuckTable() &&
+           bind.table.GetStorage().GetTotalRows() <= NATIVE_SCAN_MORSEL_ROWS;
+}
+
+bool CanUseOrderedResidentCache(const NativePlan &plan) {
+    if (CanUseOrderedPersistentResidentCache(plan)) {
+        return true;
+    }
+    if (plan.kind != NativePlanKind::ORDERED_FILTERED_SCAN ||
+        !plan.ordered_late_materialized || !plan.scan || !plan.scan->bind_data ||
+        !plan.aggregate_backend || plan.aggregate_backend->DeviceIndex() < 0 ||
+        !plan.expression_instructions.empty() || !plan.string_transforms.empty() ||
+        plan.string_case || plan.ordered_sort_keys.size() != 1 ||
+        plan.ordered_output_sources.size() != 1 ||
+        plan.ordered_limit <= 0 || plan.ordered_limit > 10000 ||
+        plan.ordered_offset < 0 || plan.ordered_offset > 10000) {
+        return false;
+    }
+    if (!CanUseOrderedBoundedNumericTopN(plan)) {
+        return false;
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    return bind.table.IsDuckTable() &&
+        bind.table.GetStorage().GetTotalRows() <= NATIVE_SCAN_MORSEL_ROWS;
+}
+
+bool CanReplayGroupedStringMin(const NativePlan &plan) {
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
-        !plan.scan->bind_data || !plan.aggregate_backend || plan.string_case ||
+        !plan.scan->bind_data || !plan.aggregate_backend ||
+        plan.aggregate_backend->DeviceIndex() < 0 || plan.string_case ||
+        !plan.expression_instructions.empty() || plan.grouped_keys.size() > 1 ||
+        plan.varchar_dictionary_requests.empty()) {
+        return false;
+    }
+    bool string_min = false;
+    for (const auto &aggregate : plan.grouped_aggregates) {
+        string_min |= aggregate.string_min;
+    }
+    for (const auto &transform : plan.string_transforms) {
+        if (transform.kind != TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH &&
+            transform.kind != TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN) {
+            return false;
+        }
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    return string_min && bind.table.IsDuckTable() &&
+        bind.table.GetStorage().GetTotalRows() <= NATIVE_SCAN_MORSEL_ROWS;
+}
+
+bool CanUseGroupedResidentCache(const NativePlan &plan, string *reason) {
+    if (reason) *reason = "ELIGIBLE";
+    const auto reject = [&](const char *detail) {
+        if (reason) *reason = detail;
+        return false;
+    };
+    if (CanReplayGroupedStringMin(plan)) {
+        return true;
+    }
+    NativeMultiKeyCountOnceShape multi_shape;
+    NativePreparedMultiCountWindowShape prepared_multi_shape;
+    NativePreparedMultiDistinctWindowShape prepared_multi_distinct_shape;
+    string multi_reason;
+    // The prepared raw-key consumer also validates output permutations. Keep
+    // all common storage/filter/domain admission below, including the outer
+    // read-only/autocommit/root checks, instead of tying VARCHAR residency to
+    // the legacy one-shot consumer's identity-output requirement.
+    const auto multi_key_cache =
+        (plan.multi_key_count_once_capable &&
+         TryGetNativeMultiKeyCountOnceShape(plan, multi_shape, multi_reason)) ||
+        TryGetPreparedMultiCountWindowShape(plan, prepared_multi_shape, false) ||
+        TryGetPreparedMultiDistinctWindowShape(plan, prepared_multi_distinct_shape, false);
+    if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
+        !plan.scan->bind_data || !plan.aggregate_backend ||
+        (plan.string_case && !multi_key_cache) ||
         (!plan.string_transforms.empty() &&
          !HasLengthOnlyCategoryTransforms(plan))) {
-        return false;
+        return reject("SCAN_OR_TRANSFORM_SHAPE");
     }
     NativeTemporalMinuteCountShape temporal_shape;
     string temporal_reason;
@@ -3405,21 +4197,22 @@ bool CanUseGroupedResidentCache(const NativePlan &plan) {
         plan.temporal_minute_count_capable &&
         TryGetNativeTemporalMinuteCountShape(
             plan, temporal_shape, temporal_reason);
-    if (!plan.expression_instructions.empty() && !temporal_minute_cache) {
-        return false;
+    if (!plan.expression_instructions.empty() && !temporal_minute_cache &&
+        !multi_key_cache) {
+        return reject("DERIVED_EXPRESSION_WITHOUT_RESIDENT_CONSUMER");
     }
     if (plan.grouped_dictionary_count_once_eligible ||
         plan.grouped_dictionary_distinct_once_eligible) {
         if (plan.varchar_dictionary_requests.size() != 1 ||
             !plan.varchar_dictionary_requests[0].selected_decode_only ||
             plan.varchar_dictionary_requests[0].requires_raw_varchar) {
-            return false;
+            return reject("DICTIONARY_COUNT_REQUEST_SHAPE");
         }
         for (const auto &filter : plan.string_filters) {
             if (!CanApplyStringPredicateLut(filter) ||
                 filter.input_index !=
                     plan.grouped_group_key_input_index) {
-                return false;
+                return reject("DICTIONARY_COUNT_FILTER");
             }
         }
         auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
@@ -3428,13 +4221,14 @@ bool CanUseGroupedResidentCache(const NativePlan &plan) {
                    NATIVE_SCAN_MORSEL_ROWS;
     }
     for (const auto &key : plan.grouped_keys) {
-        if (key.logical_type.id() == LogicalTypeId::VARCHAR) {
-            return false;
+        if (key.logical_type.id() == LogicalTypeId::VARCHAR &&
+            !multi_key_cache) {
+            return reject("VARCHAR_KEY_WITHOUT_RESIDENT_CONSUMER");
         }
     }
     if (plan.grouped_keys.empty() &&
         plan.grouped_group_key_type.id() == LogicalTypeId::VARCHAR) {
-        return false;
+        return reject("LEGACY_VARCHAR_KEY");
     }
     for (const auto &aggregate : plan.grouped_aggregates) {
         if (aggregate.string_min ||
@@ -3442,18 +4236,18 @@ bool CanUseGroupedResidentCache(const NativePlan &plan) {
              NumericCast<idx_t>(aggregate.backend_spec.input_index) <
                  plan.scan->output_types.size() &&
              plan.scan->output_types[NumericCast<idx_t>(
-                 aggregate.backend_spec.input_index)].id() ==
+                aggregate.backend_spec.input_index)].id() ==
                  LogicalTypeId::VARCHAR)) {
-            return false;
+            return reject("RAW_VARCHAR_AGGREGATE_OR_STRING_MIN");
         }
     }
     if (!plan.string_filters.empty()) {
         if (plan.varchar_dictionary_requests.empty()) {
-            return false;
+            return reject("STRING_FILTER_WITHOUT_DICTIONARY");
         }
         for (const auto &filter : plan.string_filters) {
             if (!CanApplyStringPredicateLut(filter)) {
-                return false;
+                return reject("STRING_FILTER_NOT_LUT_CAPABLE");
             }
             const auto request = std::find_if(
                 plan.varchar_dictionary_requests.begin(),
@@ -3465,19 +4259,19 @@ bool CanUseGroupedResidentCache(const NativePlan &plan) {
                            !candidate.requires_raw_varchar;
                 });
             if (request == plan.varchar_dictionary_requests.end()) {
-                return false;
+                return reject("STRING_FILTER_DICTIONARY_COVERAGE");
             }
         }
         for (const auto &request : plan.varchar_dictionary_requests) {
             if (request.requires_raw_varchar) {
-                return false;
+                return reject("STRING_FILTER_REQUIRES_RAW_VARCHAR");
             }
         }
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
-    return bind.table.IsDuckTable() &&
-           bind.table.GetStorage().GetTotalRows() <=
-               NATIVE_SCAN_MORSEL_ROWS;
+    if (!bind.table.IsDuckTable() || bind.table.GetStorage().GetTotalRows() > NATIVE_SCAN_MORSEL_ROWS)
+        return reject("BASE_TABLE_OR_ROW_CAP");
+    return true;
 }
 
 bool PlanRequiresStringColumns(const NativePlan &plan) {
@@ -3547,6 +4341,11 @@ idx_t GroupedScanTargetRows(const NativePlan &plan) {
 }
 
 idx_t ResidentUngroupedScanTargetRows(const NativePlan &plan) {
+    if (CanUseFilteredResidentCache(plan)) {
+        // Admission is bounded to one numeric morsel, including projections
+        // that are not predicate inputs. Adoption accounts for host and GPU.
+        return NATIVE_SCAN_MORSEL_ROWS;
+    }
     if (plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN &&
         PlanRequiresStringColumns(plan)) {
         // Ordered VARCHAR plans retain only a bounded result window. Let the
@@ -3753,395 +4552,6 @@ vector<tqex_filter_clause> BuildGroupedFilterClauses(const NativePlan &plan,
     return clauses;
 }
 
-class NativeHostColumnBuffer {
-public:
-    NativeHostColumnBuffer()
-        : active(false), scalar_type(0), logical_type(LogicalTypeId::INVALID),
-          row_count(0), all_valid(true) {
-    }
-
-    void Initialize(LogicalTypeId logical_type_p, int32_t scalar_type_p,
-                    idx_t reserve_rows = NATIVE_SCAN_MORSEL_ROWS) {
-        if (active) {
-            if (scalar_type != scalar_type_p || logical_type != logical_type_p) {
-                throw InternalException("native scan column has conflicting scalar layouts");
-            }
-            return;
-        }
-        active = true;
-        logical_type = logical_type_p;
-        scalar_type = scalar_type_p;
-        switch (scalar_type) {
-        case TQEX_BATCH_SCALAR_INT32:
-            int32_values.reserve(reserve_rows);
-            break;
-        case TQEX_BATCH_SCALAR_INT64:
-            int64_values.reserve(reserve_rows);
-            break;
-        case TQEX_BATCH_SCALAR_FLOAT32:
-            float32_values.reserve(reserve_rows);
-            break;
-        case TQEX_BATCH_SCALAR_FLOAT64:
-            float64_values.reserve(reserve_rows);
-            break;
-        case TQEX_BATCH_SCALAR_STRING:
-            string_offsets.reserve(reserve_rows + 1);
-            string_offsets.push_back(0);
-            break;
-        default:
-            throw InternalException("unsupported native scan morsel scalar type");
-        }
-    }
-
-    bool Active() const {
-        return active;
-    }
-
-    void Append(Vector &input, idx_t count) {
-        UnifiedVectorFormat format;
-        input.ToUnifiedFormat(count, format);
-        const bool identity = !format.sel->IsSet();
-        switch (logical_type) {
-        case LogicalTypeId::TINYINT:
-            AppendConverted<int8_t, int32_t>(format, count, int32_values);
-            break;
-        case LogicalTypeId::SMALLINT:
-            AppendConverted<int16_t, int32_t>(format, count, int32_values);
-            break;
-        case LogicalTypeId::INTEGER:
-        case LogicalTypeId::DATE:
-            AppendValues<int32_t>(format, count, identity, int32_values);
-            break;
-        case LogicalTypeId::UTINYINT:
-            AppendConverted<uint8_t, int32_t>(format, count, int32_values);
-            break;
-        case LogicalTypeId::USMALLINT:
-            AppendConverted<uint16_t, int32_t>(format, count, int32_values);
-            break;
-        case LogicalTypeId::UINTEGER:
-            AppendConverted<uint32_t, int32_t>(format, count, int32_values);
-            break;
-        case LogicalTypeId::BIGINT:
-        case LogicalTypeId::TIMESTAMP:
-        case LogicalTypeId::TIMESTAMP_TZ:
-            AppendValues<int64_t>(format, count, identity, int64_values);
-            break;
-        case LogicalTypeId::DECIMAL:
-            if (scalar_type == TQEX_BATCH_SCALAR_INT32) {
-                AppendValues<int32_t>(format, count, identity, int32_values);
-            } else {
-                AppendValues<int64_t>(format, count, identity, int64_values);
-            }
-            break;
-        case LogicalTypeId::UBIGINT:
-            AppendConverted<uint64_t, int64_t>(format, count, int64_values);
-            break;
-        case LogicalTypeId::FLOAT:
-            AppendValues<float>(format, count, identity, float32_values);
-            break;
-        case LogicalTypeId::DOUBLE:
-            AppendValues<double>(format, count, identity, float64_values);
-            break;
-        case LogicalTypeId::VARCHAR:
-            AppendStrings(format, count);
-            break;
-        default:
-            throw InternalException("unsupported native scan morsel input type");
-        }
-        const bool chunk_all_valid = identity && format.validity.CheckAllValid(count);
-        if (chunk_all_valid && all_valid) {
-            row_count += count;
-            return;
-        }
-        if (all_valid) {
-            validity.assign(row_count, uint8_t(1));
-            all_valid = false;
-        }
-        if (chunk_all_valid) {
-            validity.insert(validity.end(), count, uint8_t(1));
-        } else {
-            validity.reserve(validity.size() + count);
-            for (idx_t row = 0; row < count; row++) {
-                const auto source_index = format.sel->get_index(row);
-                validity.push_back(format.validity.RowIsValid(source_index) ? 1 : 0);
-            }
-        }
-        row_count += count;
-    }
-
-    void AppendValue(const Value &value) {
-        const bool value_is_valid = !value.IsNull();
-        switch (logical_type) {
-        case LogicalTypeId::TINYINT:
-            int32_values.push_back(value_is_valid ? NumericCast<int32_t>(value.GetValue<int8_t>()) : 0);
-            break;
-        case LogicalTypeId::SMALLINT:
-            int32_values.push_back(value_is_valid ? NumericCast<int32_t>(value.GetValue<int16_t>()) : 0);
-            break;
-        case LogicalTypeId::INTEGER:
-            int32_values.push_back(value_is_valid ? value.GetValue<int32_t>() : 0);
-            break;
-        case LogicalTypeId::DATE:
-            int32_values.push_back(value_is_valid ? value.GetValue<date_t>().days : 0);
-            break;
-        case LogicalTypeId::UTINYINT:
-            int32_values.push_back(value_is_valid ? NumericCast<int32_t>(value.GetValue<uint8_t>()) : 0);
-            break;
-        case LogicalTypeId::USMALLINT:
-            int32_values.push_back(value_is_valid ? NumericCast<int32_t>(value.GetValue<uint16_t>()) : 0);
-            break;
-        case LogicalTypeId::UINTEGER:
-            int32_values.push_back(value_is_valid ? NumericCast<int32_t>(value.GetValue<uint32_t>()) : 0);
-            break;
-        case LogicalTypeId::BIGINT:
-            int64_values.push_back(value_is_valid ? value.GetValue<int64_t>() : 0);
-            break;
-        case LogicalTypeId::TIMESTAMP:
-            int64_values.push_back(value_is_valid ? value.GetValue<timestamp_t>().value : 0);
-            break;
-        case LogicalTypeId::TIMESTAMP_TZ:
-            int64_values.push_back(value_is_valid ? value.GetValue<timestamp_tz_t>().value : 0);
-            break;
-        case LogicalTypeId::DECIMAL:
-            if (scalar_type == TQEX_BATCH_SCALAR_INT32) {
-                int32_values.push_back(
-                    value_is_valid ? value.GetValueUnsafe<int32_t>() : 0);
-            } else {
-                int64_values.push_back(
-                    value_is_valid ? value.GetValueUnsafe<int64_t>() : 0);
-            }
-            break;
-        case LogicalTypeId::UBIGINT:
-            int64_values.push_back(value_is_valid ? NumericCast<int64_t>(value.GetValue<uint64_t>()) : 0);
-            break;
-        case LogicalTypeId::FLOAT:
-            float32_values.push_back(value_is_valid ? value.DefaultCastAs(LogicalType::FLOAT).GetValue<float>() : 0.0f);
-            break;
-        case LogicalTypeId::DOUBLE:
-            float64_values.push_back(value_is_valid ? value.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>() : 0.0);
-            break;
-        case LogicalTypeId::VARCHAR: {
-            if (value_is_valid) {
-                const auto string_value = value.GetValue<string>();
-                const auto pointer = reinterpret_cast<const uint8_t *>(string_value.data());
-                string_bytes.insert(string_bytes.end(), pointer,
-                                    pointer + string_value.size());
-            }
-            string_offsets.push_back(NumericCast<int64_t>(string_bytes.size()));
-            break;
-        }
-        default:
-            throw InternalException("unsupported native scan morsel output type");
-        }
-
-        if (value_is_valid && all_valid) {
-            row_count++;
-            return;
-        }
-        if (all_valid) {
-            validity.assign(row_count, uint8_t(1));
-            all_valid = false;
-        }
-        validity.push_back(value_is_valid ? 1 : 0);
-        row_count++;
-    }
-
-    const void *Data() const {
-        switch (scalar_type) {
-        case TQEX_BATCH_SCALAR_INT32:
-            return int32_values.data();
-        case TQEX_BATCH_SCALAR_INT64:
-            return int64_values.data();
-        case TQEX_BATCH_SCALAR_FLOAT32:
-            return float32_values.data();
-        case TQEX_BATCH_SCALAR_FLOAT64:
-            return float64_values.data();
-        default:
-            throw InternalException("unsupported native scan morsel scalar type");
-        }
-    }
-
-    const uint8_t *Validity() const {
-        return all_valid ? nullptr : validity.data();
-    }
-
-    int32_t ScalarType() const {
-        return scalar_type;
-    }
-
-    const int64_t *StringOffsets() const {
-        return string_offsets.data();
-    }
-
-    const uint8_t *StringBytes() const {
-        return string_bytes.data();
-    }
-
-    int64_t StringByteLength() const {
-        return NumericCast<int64_t>(string_bytes.size());
-    }
-
-    idx_t StringByteSize() const {
-        return string_bytes.size();
-    }
-
-    idx_t MaximumStringByteLength() const {
-        if (scalar_type != TQEX_BATCH_SCALAR_STRING ||
-            string_offsets.size() != row_count + 1) {
-            return 0;
-        }
-        idx_t maximum = 0;
-        for (idx_t row = 0; row < row_count; ++row) {
-            maximum = std::max<idx_t>(
-                maximum,
-                NumericCast<idx_t>(string_offsets[row + 1] -
-                                   string_offsets[row]));
-        }
-        return maximum;
-    }
-
-    idx_t RowCount() const {
-        return row_count;
-    }
-
-    idx_t ResidentByteSize() const {
-        idx_t data_bytes = 0;
-        switch (scalar_type) {
-        case TQEX_BATCH_SCALAR_INT32:
-        case TQEX_BATCH_SCALAR_FLOAT32:
-            data_bytes = row_count * sizeof(int32_t);
-            break;
-        case TQEX_BATCH_SCALAR_INT64:
-        case TQEX_BATCH_SCALAR_FLOAT64:
-            data_bytes = row_count * sizeof(int64_t);
-            break;
-        case TQEX_BATCH_SCALAR_STRING:
-            data_bytes = (row_count + 1) * sizeof(int64_t) + string_bytes.size();
-            break;
-        default:
-            throw InternalException("unsupported resident cache scalar type");
-        }
-        // NativeBatch materializes a dense boolean validity tensor even when
-        // DuckDB reports an all-valid vector.
-        return data_bytes + row_count * sizeof(uint8_t);
-    }
-
-    Value ValueAt(idx_t row, const LogicalType &type) const {
-        if (row >= row_count) {
-            throw InternalException("native scan morsel row index is out of range");
-        }
-        if (!all_valid && validity[row] == 0) {
-            return Value(type);
-        }
-        switch (type.id()) {
-        case LogicalTypeId::TINYINT:
-            return Value::TINYINT(NumericCast<int8_t>(int32_values[row]));
-        case LogicalTypeId::SMALLINT:
-            return Value::SMALLINT(NumericCast<int16_t>(int32_values[row]));
-        case LogicalTypeId::INTEGER:
-            return Value::INTEGER(int32_values[row]);
-        case LogicalTypeId::UTINYINT:
-            return Value::UTINYINT(NumericCast<uint8_t>(int32_values[row]));
-        case LogicalTypeId::USMALLINT:
-            return Value::USMALLINT(NumericCast<uint16_t>(int32_values[row]));
-        case LogicalTypeId::UINTEGER:
-            return Value::UINTEGER(NumericCast<uint32_t>(int32_values[row]));
-        case LogicalTypeId::BIGINT:
-            return Value::BIGINT(int64_values[row]);
-        case LogicalTypeId::UBIGINT:
-            return Value::UBIGINT(NumericCast<uint64_t>(int64_values[row]));
-        case LogicalTypeId::FLOAT:
-            return Value::FLOAT(float32_values[row]);
-        case LogicalTypeId::DOUBLE:
-            return Value::DOUBLE(float64_values[row]);
-        case LogicalTypeId::DATE:
-            return Value::DATE(date_t(int32_values[row]));
-        case LogicalTypeId::TIMESTAMP:
-            return Value::TIMESTAMP(timestamp_t(int64_values[row]));
-        case LogicalTypeId::TIMESTAMP_TZ:
-            return Value::TIMESTAMPTZ(timestamp_tz_t(int64_values[row]));
-        case LogicalTypeId::DECIMAL:
-            return Value::DECIMAL(
-                                  scalar_type == TQEX_BATCH_SCALAR_INT32
-                                      ? int64_t(int32_values[row])
-                                      : int64_values[row],
-                                  DecimalType::GetWidth(type),
-                                  DecimalType::GetScale(type));
-        case LogicalTypeId::VARCHAR: {
-            const auto start = string_offsets[row];
-            const auto end = string_offsets[row + 1];
-            return Value(string(reinterpret_cast<const char *>(string_bytes.data() + start),
-                                NumericCast<idx_t>(end - start)));
-        }
-        default:
-            throw InternalException("unsupported filtered scan output type");
-        }
-    }
-
-    void Reset() {
-        int32_values.clear();
-        int64_values.clear();
-        float32_values.clear();
-        float64_values.clear();
-        string_offsets.clear();
-        string_offsets.push_back(0);
-        string_bytes.clear();
-        validity.clear();
-        row_count = 0;
-        all_valid = true;
-    }
-
-private:
-    template <class T>
-    void AppendValues(const UnifiedVectorFormat &format, idx_t count, bool identity,
-                      vector<T> &destination) {
-        const auto source = reinterpret_cast<const T *>(format.data);
-        if (identity) {
-            destination.insert(destination.end(), source, source + count);
-            return;
-        }
-        destination.reserve(destination.size() + count);
-        for (idx_t row = 0; row < count; row++) {
-            destination.push_back(source[format.sel->get_index(row)]);
-        }
-    }
-
-    template <class SOURCE, class TARGET>
-    void AppendConverted(const UnifiedVectorFormat &format, idx_t count,
-                         vector<TARGET> &destination) {
-        const auto source = reinterpret_cast<const SOURCE *>(format.data);
-        destination.reserve(destination.size() + count);
-        for (idx_t row = 0; row < count; row++) {
-            destination.push_back(static_cast<TARGET>(source[format.sel->get_index(row)]));
-        }
-    }
-
-    void AppendStrings(const UnifiedVectorFormat &format, idx_t count) {
-        const auto source = reinterpret_cast<const string_t *>(format.data);
-        for (idx_t row = 0; row < count; row++) {
-            const auto source_index = format.sel->get_index(row);
-            if (format.validity.RowIsValid(source_index)) {
-                const auto &value = source[source_index];
-                const auto pointer = reinterpret_cast<const uint8_t *>(value.GetData());
-                string_bytes.insert(string_bytes.end(), pointer, pointer + value.GetSize());
-            }
-            string_offsets.push_back(NumericCast<int64_t>(string_bytes.size()));
-        }
-    }
-
-    bool active;
-    int32_t scalar_type;
-    LogicalTypeId logical_type;
-    vector<int32_t> int32_values;
-    vector<int64_t> int64_values;
-    vector<float> float32_values;
-    vector<double> float64_values;
-    vector<int64_t> string_offsets;
-    vector<uint8_t> string_bytes;
-    vector<uint8_t> validity;
-    idx_t row_count;
-    bool all_valid;
-};
 
 int32_t BatchScalarTypeForLogical(const LogicalType &type) {
     switch (type.id()) {
@@ -4562,8 +4972,24 @@ void FetchLateMaterializedRows(ExecutionContext &context, DataChunk &output,
     auto &local_storage = LocalStorage::Get(transaction);
     ColumnFetchState persistent_fetch_state;
     ColumnFetchState local_fetch_state;
-    Vector rowid_vector(LogicalType::ROW_TYPE, 1);
+    Vector rowid_vector(LogicalType::ROW_TYPE, std::max<idx_t>(ordered_rowids.size(), 1));
     auto rowid_data = FlatVector::GetData<row_t>(rowid_vector);
+    bool all_persistent = true;
+    for (idx_t row = 0; row < ordered_rowids.size(); ++row) {
+        if (ordered_rowids[row] < 0) {
+            throw InternalException("late-materialized fetch received a negative rowid");
+        }
+        rowid_data[row] = NumericCast<row_t>(ordered_rowids[row]);
+        all_persistent &= rowid_data[row] < MAX_ROW_ID;
+    }
+    if (all_persistent) {
+        storage.Fetch(transaction, output, storage_columns, rowid_vector,
+                      ordered_rowids.size(), persistent_fetch_state);
+        if (output.size() != ordered_rowids.size()) {
+            throw InternalException("late-materialized rowid was not visible in the query transaction");
+        }
+        return;
+    }
     DataChunk fetched_row;
     fetched_row.Initialize(context.client, plan.types);
 
@@ -4590,6 +5016,58 @@ void FetchLateMaterializedRows(ExecutionContext &context, DataChunk &output,
             output.SetValue(column, output_row, fetched_row.GetValue(column, 0));
         }
     }
+}
+
+void EnsureOrderedRowTopNProgram(
+    const NativePlan &plan, TqexExecutionSourceState &state,
+    const vector<int32_t> &resident_slots) {
+    if (state.ordered_row_topn_program) {
+        return;
+    }
+    vector<tqex_sort_batch_key_spec> persistent_keys;
+    persistent_keys.reserve(plan.ordered_sort_keys.size());
+    for (const auto &key : plan.ordered_sort_keys) {
+        if (key.source_index >= resident_slots.size() ||
+            resident_slots[key.source_index] < 0) {
+            throw InternalException("persistent ordered Top-N sort key is unavailable");
+        }
+        persistent_keys.push_back(
+            {resident_slots[key.source_index], SortScalarTypeForLogical(key.type),
+             key.order_type != 0 ? 1 : 0, key.null_order != 0 ? 1 : 0});
+    }
+    const auto output_source = plan.ordered_output_sources[0];
+    if (output_source >= resident_slots.size() || resident_slots[output_source] < 0) {
+        throw InternalException("persistent ordered Top-N payload is unavailable");
+    }
+    vector<tqex_row_topn_column_spec> persistent_payloads {
+        {resident_slots[output_source], SortScalarTypeForLogical(plan.types[0])}};
+    state.ordered_row_topn_program = plan.aggregate_backend->CreateRowTopN(
+        persistent_keys, persistent_payloads, plan.ordered_limit,
+        plan.ordered_offset, NATIVE_ORDERED_STRING_MORSEL_ROWS,
+        256ULL * 1024ULL * 1024ULL);
+    unordered_set<idx_t> bound_dictionary_sources;
+    const auto bind_dictionary = [&](idx_t source) {
+        if (!bound_dictionary_sources.insert(source).second ||
+            source >= plan.scan->output_types.size() ||
+            plan.scan->output_types[source].id() != LogicalTypeId::VARCHAR) {
+            return;
+        }
+        const auto *runtime = state.WarmVarcharDictionaryRequest(source);
+        if (!runtime || !runtime->request.selected_decode_only ||
+            !state.CanOmitVarcharRaw(plan, runtime->request)) {
+            return;
+        }
+        if (source >= resident_slots.size() || resident_slots[source] < 0) {
+            throw InternalException("persistent ordered Top-N dictionary slot is unavailable");
+        }
+        plan.aggregate_backend->BindRowTopNDictionary(
+            *state.ordered_row_topn_program, resident_slots[source],
+            runtime->handle.Program());
+    };
+    for (const auto &key : plan.ordered_sort_keys) {
+        bind_dictionary(key.source_index);
+    }
+    bind_dictionary(output_source);
 }
 
 class NativeScanMorsel {
@@ -4688,6 +5166,19 @@ public:
                 omit_raw_varchar[request.output_source] = true;
             }
         }
+        if (plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
+            plan.aggregate_backend->DeviceIndex() >= 0 &&
+            !plan.varchar_dictionary_requests.empty()) {
+            bool raw_strings = false;
+            for (idx_t column = 0; column < columns.size(); ++column) {
+                raw_strings |= columns[column].Active() &&
+                    columns[column].ScalarType() == TQEX_BATCH_SCALAR_STRING &&
+                    !omit_raw_varchar[column];
+            }
+            if (!raw_strings) {
+                target_rows = NATIVE_SCAN_MORSEL_ROWS;
+            }
+        }
     }
 
     void Append(DataChunk &chunk) {
@@ -4778,11 +5269,12 @@ public:
                 dictionary_batch_bytes += columns[column].ResidentByteSize();
             }
         }
+        bool dictionary_full_range_cache_backed = false;
         auto dictionary_live_reservations =
             state.PrepareVarcharDictionaryBatch(
                 plan, resident_batch.Get(), resident_slots,
                 NumericCast<int64_t>(row_count), dictionary_string_bytes,
-                dictionary_batch_bytes);
+                dictionary_batch_bytes, &dictionary_full_range_cache_backed);
         (void)dictionary_live_reservations;
         if (plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN &&
             plan.linear_filter_fusion_selected) {
@@ -4812,6 +5304,17 @@ public:
                         columns[scan_index].ValueAt(row, plan.types[output_index]));
                 }
             }
+            if (state.resident_cache_build && CanUseFilteredResidentCache(plan) &&
+                state.AdoptResidentBatch(
+                    resident_batch.Get(), std::move(resident_slots),
+                    dictionary_batch_bytes * 2, raw_column_count,
+                    NumericCast<int64_t>(row_count))) {
+                resident_batch.Release();
+                // Retain raw host values for selected-row export; predicates
+                // and their result selections are recomputed on every replay.
+                state.resident_cache_entry->batches.back().ordered_host_columns =
+                    make_shared_ptr<vector<NativeHostColumnBuffer>>(columns);
+            }
             for (auto &column : columns) {
                 column.Reset();
             }
@@ -4837,7 +5340,7 @@ public:
                 resident_byte_size += columns[column].ResidentByteSize();
             }
         }
-        if (state.CanAdoptResidentBatch() &&
+        if (state.CanAdoptResidentBatch(dictionary_full_range_cache_backed) &&
             state.AdoptResidentBatch(resident_batch.Get(),
                                      std::move(resident_slots),
                                      resident_byte_size, raw_column_count,
@@ -4886,79 +5389,43 @@ public:
                 dictionary_batch_bytes += columns[column].ResidentByteSize();
             }
         }
+        bool dictionary_full_range_cache_backed = false;
         auto dictionary_live_reservations =
             state.PrepareVarcharDictionaryBatch(
                 plan, resident_batch.Get(), resident_slots,
                 NumericCast<int64_t>(row_count), dictionary_string_bytes,
-                dictionary_batch_bytes);
+                dictionary_batch_bytes, &dictionary_full_range_cache_backed);
         (void)dictionary_live_reservations;
+        int32_t raw_column_count = 0;
+        for (auto slot : resident_slots) {
+            raw_column_count = std::max(raw_column_count, slot + 1);
+        }
         ApplyPreparedScalarPrograms(
             plan, state, resident_batch.Get(), resident_slots);
 
         if (CanUseOrderedPersistentTopN(plan)) {
-            if (!state.ordered_row_topn_program) {
-                vector<tqex_sort_batch_key_spec> persistent_keys;
-                persistent_keys.reserve(plan.ordered_sort_keys.size());
-                for (const auto &key : plan.ordered_sort_keys) {
-                    if (key.source_index >= resident_slots.size() ||
-                        resident_slots[key.source_index] < 0) {
-                        throw InternalException(
-                            "persistent ordered Top-N sort key is unavailable");
-                    }
-                    persistent_keys.push_back(
-                        {resident_slots[key.source_index],
-                         SortScalarTypeForLogical(key.type),
-                         key.order_type != 0 ? 1 : 0,
-                         key.null_order != 0 ? 1 : 0});
-                }
-                const auto output_source = plan.ordered_output_sources[0];
-                if (output_source >= resident_slots.size() ||
-                    resident_slots[output_source] < 0) {
-                    throw InternalException(
-                        "persistent ordered Top-N payload is unavailable");
-                }
-                vector<tqex_row_topn_column_spec> persistent_payloads {
-                    {resident_slots[output_source],
-                     SortScalarTypeForLogical(plan.types[0])}};
-                state.ordered_row_topn_program =
-                    plan.aggregate_backend->CreateRowTopN(
-                        persistent_keys, persistent_payloads,
-                        plan.ordered_limit, plan.ordered_offset,
-                        NATIVE_ORDERED_STRING_MORSEL_ROWS,
-                        256ULL * 1024ULL * 1024ULL);
-                unordered_set<idx_t> bound_dictionary_sources;
-                const auto bind_dictionary = [&](idx_t source) {
-                    if (!bound_dictionary_sources.insert(source).second ||
-                        source >= plan.scan->output_types.size() ||
-                        plan.scan->output_types[source].id() !=
-                            LogicalTypeId::VARCHAR) {
-                        return;
-                    }
-                    const auto *runtime =
-                        state.WarmVarcharDictionaryRequest(source);
-                    if (!runtime ||
-                        !runtime->request.selected_decode_only ||
-                        !state.CanOmitVarcharRaw(
-                            plan, runtime->request)) {
-                        return;
-                    }
-                    if (source >= resident_slots.size() ||
-                        resident_slots[source] < 0) {
-                        throw InternalException(
-                            "persistent ordered Top-N dictionary slot is unavailable");
-                    }
-                    plan.aggregate_backend->BindRowTopNDictionary(
-                        *state.ordered_row_topn_program,
-                        resident_slots[source],
-                        runtime->handle.Program());
-                };
-                for (const auto &key : plan.ordered_sort_keys) {
-                    bind_dictionary(key.source_index);
-                }
-                bind_dictionary(output_source);
-            }
+            EnsureOrderedRowTopNProgram(plan, state, resident_slots);
             plan.aggregate_backend->UpdateRowTopN(
                 *state.ordered_row_topn_program, resident_batch.Get());
+            // Only retain immutable full-domain views. Their dictionary owners
+            // and leases are pinned by the enclosing input-cache entry; this
+            // reservation covers the selection and owned numeric input columns.
+            if (state.resident_cache_build &&
+                CanUseOrderedPersistentResidentCache(plan) &&
+                dictionary_full_range_cache_backed &&
+                dictionary_live_reservations.empty() &&
+                state.AdoptResidentBatch(
+                    resident_batch.Get(), std::move(resident_slots),
+                    dictionary_batch_bytes, raw_column_count,
+                    NumericCast<int64_t>(row_count))) {
+                state.resident_cache_entry->batches.back().dictionary_sidecars_retained = true;
+                resident_batch.Release();
+                if (state.resident_cache_entry->batches.size() == 1) {
+                    (void)TryPrepareRowTopNWindow(
+                        plan, state.resident_cache_entry->batches.back(),
+                        *state.varchar_dictionary_ledger);
+                }
+            }
             for (auto &column : columns) {
                 column.Reset();
             }
@@ -4990,6 +5457,20 @@ public:
             }
         }
         PruneOrderedCandidates(state, plan);
+        ++state.ordered_candidate_runs;
+        if (state.resident_cache_build && CanUseOrderedResidentCache(plan) &&
+            (plan.varchar_dictionary_requests.empty() || dictionary_full_range_cache_backed) &&
+            dictionary_live_reservations.empty()) {
+            // Account for both GPU input and retained numeric host columns.
+            // The dictionary views are already owned by the shared ledger.
+            if (state.AdoptResidentBatch(resident_batch.Get(), std::move(resident_slots),
+                    dictionary_batch_bytes * 2, raw_column_count,
+                    NumericCast<int64_t>(row_count))) {
+                resident_batch.Release();
+                state.resident_cache_entry->batches.back().ordered_host_columns =
+                    make_shared_ptr<vector<NativeHostColumnBuffer>>(columns);
+            }
+        }
 
         for (auto &column : columns) {
             column.Reset();
@@ -5190,6 +5671,7 @@ public:
         }
         D_ASSERT(state.grouped_dictionary_count_once_enabled ||
                  state.grouped_dictionary_distinct_once_enabled ||
+                 state.grouped_multi_key_count_once_enabled ||
                  state.grouped_unique_count_enabled ||
                  state.grouped_distinct_once_enabled || state.grouped_state);
         NativeBatchGuard resident_batch(plan.aggregate_backend, row_count);
@@ -5234,12 +5716,108 @@ public:
                 dictionary_batch_bytes,
                 &dictionary_full_range_cache_backed);
         (void)dictionary_live_reservations;
+        const auto retain_count_sidecars = (state.prepared_count_window_candidate || state.prepared_multi_count_input_candidate ||
+                                          state.prepared_multi_distinct_input_candidate || state.prepared_avg_input_candidate) &&
+                                          dictionary_full_range_cache_backed;
+        const auto *sidecar_trace = std::getenv("TQEX_PREPARED_MULTI_TRACE");
+        if (sidecar_trace && std::strcmp(sidecar_trace, "1") == 0 &&
+            (state.prepared_multi_count_window_candidate || state.prepared_multi_distinct_input_candidate)) {
+            std::fprintf(stderr, "TQEX_PREPARED_MULTI_TRACE phase=flush rows=%llu full_range=%d retain=%d "
+                "live_reservations=%llu cache_build=%d multi_once=%d raw_columns=%d\n",
+                static_cast<unsigned long long>(row_count), int(dictionary_full_range_cache_backed), int(retain_count_sidecars),
+                static_cast<unsigned long long>(dictionary_live_reservations.size()), int(state.resident_cache_build),
+                int(state.grouped_multi_key_count_once_enabled), raw_column_count);
+        }
+        if (CanReplayGroupedStringMin(plan) || retain_count_sidecars) {
+            // Retain immutable dictionary inputs, not query-local transforms.
+            // The cache key includes dictionary lineage and pins its owner.
+            for (auto slot : resident_slots) {
+                raw_column_count = std::max(raw_column_count, slot + 1);
+            }
+        }
         ApplyPreparedScalarPrograms(
             plan, state, resident_batch.Get(), resident_slots);
+        shared_ptr<NativeExactCodeDomain> case_order_domain;
         ApplyPreparedStringCase(
-            plan, state, resident_batch.Get(), resident_slots);
+            plan, state, resident_batch.Get(), resident_slots, &case_order_domain);
         ApplyPreparedStringTransforms(
             plan, state, resident_batch.Get(), resident_slots);
+        if (state.grouped_multi_key_count_once_enabled) {
+            const auto &shape = state.multi_key_count_once_qualification.shape;
+            state.grouped_multi_key_count_once_rows =
+                ExecuteMultiKeyCountWindow(plan, state, resident_batch.Get(), resident_slots,
+                                          nullptr, case_order_domain);
+            case_order_domain.reset();
+            const auto selected_count =
+                state.grouped_multi_key_count_once_rows.rows.size();
+            state.grouped_multi_key_case_values.resize(shape.key_count);
+            state.grouped_multi_key_dictionary_values.resize(shape.key_count);
+            NativeSelectedVarcharByteBudget selected_budget;
+            for (idx_t key = 0; key < shape.key_count; ++key) {
+                const auto &key_spec = plan.grouped_keys[key];
+                if (key_spec.dictionary_kind ==
+                    NativeGroupedKeySpec::DictionaryKind::NONE) {
+                    continue;
+                }
+                vector<int32_t> codes(selected_count);
+                vector<uint8_t> validity(selected_count);
+                for (idx_t row = 0; row < selected_count; ++row) {
+                    codes[row] = NumericCast<int32_t>(
+                        state.grouped_multi_key_count_once_rows.rows[row]
+                            .key_values[key]);
+                    validity[row] = NumericCast<uint8_t>(
+                        state.grouped_multi_key_count_once_rows.rows[row]
+                            .key_validity[key]);
+                }
+                if (key_spec.dictionary_kind ==
+                    NativeGroupedKeySpec::DictionaryKind::STRING_CASE) {
+                    state.grouped_multi_key_case_values[key] =
+                        plan.aggregate_backend->ExportStringCaseDictionarySelected(
+                            *state.grouped_string_case_dictionary_result,
+                            codes, validity, selected_budget.RemainingBytes());
+                    selected_budget.PreflightAndReserve(
+                        NumericCast<int64_t>(state.grouped_multi_key_case_values[key].bytes.size()),
+                        "multi-key CASE output");
+                } else {
+                    const auto *runtime = state.WarmVarcharDictionaryRequest(
+                        key_spec.dictionary_source_index);
+                    if (!runtime || !runtime->handle.Valid()) {
+                        throw InternalException(
+                            "native multi-key direct dictionary is unavailable");
+                    }
+                    state.grouped_multi_key_dictionary_values[key] =
+                        runtime->handle.Backend()->ExportSelectedStringDictionary(
+                            *runtime->handle.Program(), codes, validity,
+                            selected_budget.RemainingBytes());
+                    selected_budget.PreflightAndReserve(
+                        NumericCast<int64_t>(state.grouped_multi_key_dictionary_values[key].bytes.size()),
+                        "multi-key dictionary output");
+                }
+            }
+            state.grouped_multi_key_count_once_consumed = true;
+            state.grouped_multi_key_count_once_output_end = selected_count;
+            idx_t resident_bytes = row_count;
+            for (idx_t column = 0; column < columns.size(); ++column) {
+                if (columns[column].Active() && !omit_raw_varchar[column]) {
+                    resident_bytes += columns[column].ResidentByteSize();
+                }
+            }
+            if (state.CanAdoptResidentBatch(dictionary_full_range_cache_backed) &&
+                state.AdoptResidentBatch(
+                    resident_batch.Get(), std::move(resident_slots),
+                    resident_bytes, raw_column_count,
+                    NumericCast<int64_t>(row_count))) {
+                state.resident_cache_entry->batches.back().dictionary_sidecars_retained = retain_count_sidecars;
+                resident_batch.Release();
+                state.MaybePrewarmPreparedMultiCountWindow(plan);
+                state.MaybePrewarmPreparedMultiDistinctWindow(plan);
+            }
+            for (auto &column : columns) {
+                column.Reset();
+            }
+            row_count = 0;
+            return;
+        }
         state.MaybePrepareGroupedTopNPipeline(
             plan, resident_batch.Get(), resident_slots,
             NumericCast<int64_t>(row_count),
@@ -5270,7 +5848,9 @@ public:
             if (!dictionary_full_range_cache_backed ||
                 !dictionary_live_reservations.empty()) {
                 throw ExecutorException(
-                    "native grouped dictionary count-once requires a zero-materialization full-range dictionary attach");
+                    "native grouped dictionary count-once requires a zero-materialization full-range dictionary attach (rows=%llu, full_range=%d, reservations=%llu)",
+                    row_count, dictionary_full_range_cache_backed ? 1 : 0,
+                    dictionary_live_reservations.size());
             }
             if (state.CanAdoptResidentBatch(
                     dictionary_full_range_cache_backed) &&
@@ -5278,7 +5858,9 @@ public:
                     resident_batch.Get(), std::move(resident_slots),
                     dictionary_batch_bytes, raw_column_count,
                     NumericCast<int64_t>(row_count))) {
+                state.resident_cache_entry->batches.back().dictionary_sidecars_retained = retain_count_sidecars;
                 resident_batch.Release();
+                state.MaybePrewarmPreparedMultiDistinctWindow(plan);
             }
             for (auto &column : columns) {
                 column.Reset();
@@ -5322,7 +5904,9 @@ public:
                     resident_batch.Get(), std::move(resident_slots),
                     dictionary_batch_bytes, raw_column_count,
                     NumericCast<int64_t>(row_count))) {
+                state.resident_cache_entry->batches.back().dictionary_sidecars_retained = retain_count_sidecars;
                 resident_batch.Release();
+                state.MaybePrewarmPreparedMultiDistinctWindow(plan);
             }
             for (auto &column : columns) {
                 column.Reset();
@@ -5467,10 +6051,13 @@ public:
                 throw InternalException(
                     "native grouped string MIN resident input is unavailable");
             }
+            const auto *dictionary = state.WarmVarcharDictionaryRequest(
+                aggregate.runtime_input_index);
             plan.aggregate_backend->UpdateGroupedStringMinFromBatch(
                 *state.grouped_string_min_programs[aggregate_index],
                 resident_batch.Get(), group_slot,
-                resident_slots[aggregate.runtime_input_index]);
+                resident_slots[aggregate.runtime_input_index],
+                dictionary ? dictionary->handle.Program().get() : nullptr);
         }
         vector<tqex_grouped_aggregate_batch_input> grouped_update_inputs;
         unordered_set<int32_t> incompatible_grouped_inputs;
@@ -5509,13 +6096,28 @@ public:
                     resident_byte_size += columns[column].ResidentByteSize();
                 }
             }
-            if (state.CanAdoptResidentBatch(
-                    dictionary_full_range_cache_backed) &&
+            const auto raw_string_replay = CanReplayGroupedStringMin(plan);
+            if (raw_string_replay) {
+                // Drop query-local transforms/group ids before retaining the
+                // raw input. Account conservatively for attached code and
+                // validity sidecars, including partial dictionary ranges.
+                plan.aggregate_backend->TruncateBatchColumns(
+                    resident_batch.Get(), raw_column_count);
+                resident_byte_size += row_count * 32 *
+                    plan.varchar_dictionary_requests.size();
+            }
+            if ((raw_string_replay || state.CanAdoptResidentBatch(
+                    dictionary_full_range_cache_backed)) &&
                 state.AdoptResidentBatch(
                     resident_batch.Get(), std::move(resident_slots),
                     resident_byte_size, raw_column_count,
                     NumericCast<int64_t>(row_count))) {
+                state.resident_cache_entry->batches.back().dictionary_sidecars_retained =
+                    raw_string_replay || retain_count_sidecars;
                 resident_batch.Release();
+                state.MaybePrewarmPreparedMultiCountWindow(plan);
+                state.MaybePrewarmPreparedMultiDistinctWindow(plan);
+                state.MaybePrewarmPreparedAvgWindow(plan);
             }
         }
         for (auto &column : columns) {
@@ -6174,6 +6776,22 @@ Value AggregateResultValue(const NativeAggregateSpec &spec,
         return Value::TIMESTAMPTZ(timestamp_tz_t(result.int64_value));
     default:
         throw InternalException("unsupported native aggregate result type");
+    }
+}
+
+void MaterializeUngroupedAggregateResults(const NativePlan &plan,
+                                          const vector<tqex_aggregate_result> &results, DataChunk &chunk) {
+    if (results.size() != plan.aggregates.size() || plan.aggregate_output_indices.size() != chunk.ColumnCount() ||
+        plan.types.size() != chunk.ColumnCount()) {
+        throw InternalException("native ungrouped aggregate output arity mismatch");
+    }
+    chunk.SetCardinality(1);
+    for (idx_t output = 0; output < plan.aggregate_output_indices.size(); ++output) {
+        const auto aggregate = plan.aggregate_output_indices[output];
+        if (aggregate >= results.size()) throw InternalException("native ungrouped aggregate output source invalid");
+        auto spec = plan.aggregates[aggregate];
+        spec.result_type = plan.types[output];
+        chunk.SetValue(output, 0, AggregateResultValue(spec, results[aggregate]));
     }
 }
 
@@ -11554,6 +12172,28 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                                            nullptr, &state);
         }
         if (native_plan->kind == NativePlanKind::FILTERED_SCAN) {
+            if (state.resident_cache_hit && !state.filtered_scan_exhausted) {
+                for (auto &cached : state.resident_cache_entry->batches) {
+                    if (!cached.ordered_host_columns) {
+                        throw InternalException("filtered resident input has no host columns");
+                    }
+                    native_plan->aggregate_backend->ResetBatchSelection(cached.batch);
+                    ApplyPreparedScalarPrograms(*native_plan, state, cached.batch,
+                                                cached.resident_slots, &cached);
+                    const auto selected =
+                        native_plan->aggregate_backend->ExportBatchSelection(cached.batch);
+                    for (auto row : selected) {
+                        for (idx_t output = 0;
+                             output < native_plan->filtered_output_sources.size(); ++output) {
+                            const auto source = native_plan->filtered_output_sources[output];
+                            state.filtered_output_columns[output].push_back(
+                                (*cached.ordered_host_columns)[source].ValueAt(
+                                    NumericCast<idx_t>(row), native_plan->types[output]));
+                        }
+                    }
+                }
+                state.filtered_scan_exhausted = true;
+            }
             auto pending_count = state.filtered_output_columns.empty()
                                      ? idx_t(0)
                                      : state.filtered_output_columns[0].size();
@@ -11585,6 +12225,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     morsel.Append(scan_chunk);
                 }
                 morsel.Flush(state);
+                if (state.filtered_scan_exhausted) {
+                    state.CompleteResidentCacheBuild();
+                }
                 pending_count = state.filtered_output_columns.empty()
                                     ? idx_t(0)
                                     : state.filtered_output_columns[0].size();
@@ -11614,54 +12257,76 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
             return SourceResultType::HAVE_MORE_OUTPUT;
         }
         if (native_plan->kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN) {
+            if (state.prepared_ungrouped_enabled) {
+                auto &cached = state.resident_cache_entry->batches[0];
+                const auto phase_start = std::chrono::steady_clock::now();
+                native_plan->aggregate_backend->TruncateBatchColumns(cached.batch, cached.raw_column_count);
+                native_plan->aggregate_backend->ResetBatchSelection(cached.batch);
+                state.aggregate_results = ExecutePreparedUngroupedAggregateSQL(*native_plan,
+                    state.prepared_ungrouped_shape, cached.batch, *cached.prepared_ungrouped_aggregate);
+                const auto &cache = *cached.prepared_ungrouped_aggregate;
+                const auto metrics = native_plan->aggregate_backend->PreparedUngroupedAggregateMetrics(*cache.program);
+                hook_state->RecordNativeProfile(0, 0, NumericCast<idx_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - phase_start).count()));
+                hook_state->RecordCudaGraph(native_plan->cuda_graph_policy, true, true,
+                    metrics.last_replay_used_graph != 0, NumericCast<idx_t>(metrics.replay_count),
+                    "PREPARED_UNGROUPED_AGGREGATE_REPLAY");
+                hook_state->RecordAggregateBatchCache(true,
+                    state.resident_cache_entry->byte_size + cache.reservation.Bytes());
+                MaterializeUngroupedAggregateResults(*native_plan, state.aggregate_results, chunk);
+                return SourceResultType::FINISHED;
+            }
             idx_t scan_time_ns = 0;
             idx_t append_time_ns = 0;
             idx_t compute_time_ns = 0;
             vector<int64_t> exact_string_distinct_cardinality(
                 native_plan->aggregates.size(), -1);
-            if (state.resident_cache_hit) {
-                D_ASSERT(state.resident_cache_entry);
-                D_ASSERT(IsUngroupedResidentCacheShape(*native_plan));
-                auto phase_start = std::chrono::steady_clock::now();
-                bool resident_replay_required = false;
-                const auto full_unfiltered_scan =
-                    native_plan->filter_root_index < 0 &&
-                    native_plan->filter_clauses.empty() &&
-                    native_plan->string_filters.empty();
-                for (idx_t aggregate_index = 0;
-                     aggregate_index < native_plan->aggregates.size();
-                     aggregate_index++) {
-                    const auto &aggregate =
-                        native_plan->aggregates[aggregate_index];
-                    if (full_unfiltered_scan && aggregate.string_distinct &&
-                        aggregate.backend_spec.input_index >= 0) {
-                        const auto request =
-                            state.WarmVarcharDictionaryRequest(
-                                NumericCast<idx_t>(
-                                    aggregate.backend_spec.input_index));
-                        if (request &&
-                            request->handle.Semantics() ==
-                                TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
-                            request->handle.Cardinality() >= 0) {
-                            exact_string_distinct_cardinality
-                                [aggregate_index] =
-                                    request->handle.Cardinality();
-                            continue;
-                        }
+            bool resident_replay_required = false;
+            const auto full_unfiltered_scan =
+                state.resident_cache_entry &&
+                native_plan->filter_root_index < 0 &&
+                native_plan->filter_clauses.empty() &&
+                native_plan->string_filters.empty();
+            for (idx_t aggregate_index = 0;
+                 aggregate_index < native_plan->aggregates.size();
+                 aggregate_index++) {
+                const auto &aggregate =
+                    native_plan->aggregates[aggregate_index];
+                if (full_unfiltered_scan && aggregate.string_distinct &&
+                    aggregate.backend_spec.input_index >= 0) {
+                    const auto request =
+                        state.WarmVarcharDictionaryRequest(
+                            NumericCast<idx_t>(
+                                aggregate.backend_spec.input_index));
+                    if (request &&
+                        request->handle.Semantics() ==
+                            TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
+                        request->handle.Cardinality() >= 0) {
+                        exact_string_distinct_cardinality
+                            [aggregate_index] =
+                                request->handle.Cardinality();
+                        continue;
                     }
-                    resident_replay_required = true;
                 }
-                for (auto &cached : state.resident_cache_entry->batches) {
-                    if (!resident_replay_required) {
-                        break;
+                resident_replay_required = true;
+            }
+            if (state.resident_cache_hit || !resident_replay_required) {
+                auto phase_start = std::chrono::steady_clock::now();
+                if (resident_replay_required) {
+                    D_ASSERT(state.resident_cache_entry);
+                    for (auto &cached : state.resident_cache_entry->batches) {
+                        if (!resident_replay_required) {
+                            break;
+                        }
+                        native_plan->aggregate_backend->ResetBatchSelection(cached.batch);
+                        ApplyPreparedScalarPrograms(
+                            *native_plan, state, cached.batch,
+                            cached.resident_slots, &cached);
+                        state.UpdateUngroupedAggregates(
+                            *native_plan, cached.batch, cached.resident_slots,
+                            &exact_string_distinct_cardinality);
                     }
-                    native_plan->aggregate_backend->ResetBatchSelection(cached.batch);
-                    ApplyPreparedScalarPrograms(
-                        *native_plan, state, cached.batch,
-                        cached.resident_slots);
-                    state.UpdateUngroupedAggregates(
-                        *native_plan, cached.batch, cached.resident_slots,
-                        &exact_string_distinct_cardinality);
                 }
                 compute_time_ns = NumericCast<idx_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -11761,19 +12426,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     result.int128_upper = decimal_result.int128_upper;
                 }
             }
-            chunk.SetCardinality(1);
-            D_ASSERT(native_plan->aggregate_output_indices.size() == chunk.ColumnCount());
-            for (idx_t output_index = 0; output_index < native_plan->aggregate_output_indices.size();
-                 output_index++) {
-                const auto aggregate_index = native_plan->aggregate_output_indices[output_index];
-                D_ASSERT(aggregate_index < native_plan->aggregates.size());
-                auto output_spec = native_plan->aggregates[aggregate_index];
-                output_spec.result_type = native_plan->types[output_index];
-                chunk.SetValue(output_index, 0,
-                               AggregateResultValue(output_spec,
-                                                    state.aggregate_results[aggregate_index]));
-            }
+            MaterializeUngroupedAggregateResults(*native_plan, state.aggregate_results, chunk);
             state.CompleteResidentCacheBuild();
+            state.MaybePrewarmPreparedUngroupedAggregate(context.client, *native_plan);
             return SourceResultType::FINISHED;
         }
         if (native_plan->kind == NativePlanKind::LINEAR_AGGREGATE_SCAN) {
@@ -12360,6 +13015,77 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 InitializeOrderedCandidateColumns(state, *native_plan);
             }
             if (!state.ordered_scan_prepared) {
+                if (state.resident_cache_hit && CanUseOrderedResidentCache(*native_plan)) {
+                    for (auto &cached : state.resident_cache_entry->batches) {
+                        if (CanUseOrderedPersistentTopN(*native_plan)) {
+                            if (!cached.dictionary_sidecars_retained) {
+                                throw InternalException(
+                                    "ordered persistent resident input lost dictionary sidecars");
+                            }
+                            native_plan->aggregate_backend->ResetBatchSelection(cached.batch);
+                            ApplyPreparedScalarPrograms(
+                                *native_plan, state, cached.batch, cached.resident_slots, &cached, false);
+                            if (state.resident_cache_entry->batches.size() == 1 &&
+                                TryPrepareRowTopNWindow(
+                                    *native_plan, cached, *state.varchar_dictionary_ledger)) {
+                                const auto *dictionary = state.WarmVarcharDictionaryRequest(
+                                    native_plan->ordered_output_sources[0]);
+                                if (!dictionary) {
+                                    throw InternalException("row Top-N window has no payload dictionary");
+                                }
+                                auto output = ExecuteRowTopNWindow(
+                                    *native_plan, cached, dictionary->handle,
+                                    *state.varchar_dictionary_ledger);
+                                state.ordered_row_topn_count = NumericCast<int64_t>(output.column.validity.size());
+                                state.ordered_row_topn_outputs.clear();
+                                state.ordered_row_topn_outputs.push_back(std::move(output.column));
+                                state.ordered_row_window_output_lease = std::move(output.reservation);
+                                state.ordered_row_window_used = true;
+                                const auto metrics = native_plan->aggregate_backend->RowTopNPipelineMetrics(
+                                    *cached.row_topn_window->program);
+                                state.hook_state_ref->RecordCudaGraph(
+                                    native_plan->cuda_graph_policy, true, true, true,
+                                    NumericCast<idx_t>(metrics.replay_count), "ROW_TOPN_WINDOW_REPLAY");
+                                state.hook_state_ref->RecordAggregateBatchCache(
+                                    true, state.resident_cache_entry->byte_size +
+                                    cached.row_topn_window->reservation.Bytes() +
+                                    (cached.numeric_order_ranks ? cached.numeric_order_ranks->Bytes() : 0));
+                                continue;
+                            }
+                            EnsureOrderedRowTopNProgram(
+                                *native_plan, state, cached.resident_slots);
+                            native_plan->aggregate_backend->UpdateRowTopN(
+                                *state.ordered_row_topn_program, cached.batch);
+                            RecordNumericFilterGraphProfile(*native_plan, state);
+                            continue;
+                        }
+                        if (!cached.ordered_host_columns) {
+                            throw InternalException("ordered resident input has no host key columns");
+                        }
+                        native_plan->aggregate_backend->ResetBatchSelection(cached.batch);
+                        ApplyPreparedScalarPrograms(*native_plan, state,
+                            cached.batch, cached.resident_slots, &cached);
+                        vector<tqex_sort_batch_key_spec> sort_keys;
+                        for (const auto &key : native_plan->ordered_sort_keys) {
+                            sort_keys.push_back({cached.resident_slots[key.source_index],
+                                SortScalarTypeForLogical(key.type), key.order_type != 0 ? 1 : 0,
+                                key.null_order != 0 ? 1 : 0});
+                        }
+                        const auto selected = OrderedSortRowIndices(
+                            *native_plan, cached.batch, sort_keys);
+                        for (auto row : selected) {
+                            for (idx_t candidate = 0;
+                                 candidate < state.ordered_candidate_columns.size(); ++candidate) {
+                                const auto source = OrderedCandidateSourceIndex(*native_plan, candidate);
+                                state.ordered_candidate_columns[candidate].AppendValue(
+                                    (*cached.ordered_host_columns)[source].ValueAt(
+                                        NumericCast<idx_t>(row), native_plan->scan->output_types[source]));
+                            }
+                        }
+                        PruneOrderedCandidates(state, *native_plan);
+                        ++state.ordered_candidate_runs;
+                    }
+                } else {
                 auto &local_state = input.local_state.Cast<TqexExecutionLocalSourceState>();
                 auto &scan = *native_plan->scan;
                 DataChunk scan_chunk;
@@ -12383,10 +13109,14 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     }
                 }
                 morsel.FlushOrdered(state);
+                }
                 state.CompleteVarcharDictionaryBuilds(*native_plan);
+                state.CompleteResidentCacheBuild();
 
                 state.ordered_output_offset = 0;
-                if (state.ordered_row_topn_program) {
+                if (state.ordered_row_window_used) {
+                    // The prepared window already exported this query's result.
+                } else if (state.ordered_row_topn_program) {
                     state.ordered_row_topn_outputs =
                         native_plan->aggregate_backend->FinalizeRowTopN(
                             *state.ordered_row_topn_program,
@@ -12409,6 +13139,13 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     }
                     state.ordered_sorted_indices.clear();
                     if (candidate_count > 0) {
+                        if (state.ordered_candidate_runs == 1) {
+                            // A single run already has the query's ordering and
+                            // bounded window. Only multiple runs require merging.
+                            state.ordered_sorted_indices.resize(candidate_count);
+                            std::iota(state.ordered_sorted_indices.begin(),
+                                      state.ordered_sorted_indices.end(), int64_t(0));
+                        } else {
                         NativeBatchGuard sort_batch(
                             native_plan->aggregate_backend, candidate_count);
                         vector<tqex_sort_batch_key_spec> sort_keys;
@@ -12448,6 +13185,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         }
                         state.ordered_sorted_indices = OrderedSortRowIndices(
                             *native_plan, sort_batch.Get(), sort_keys);
+                        }
                         state.ordered_output_offset = NumericCast<idx_t>(
                             std::min<int64_t>(
                                 std::max<int64_t>(
@@ -12458,7 +13196,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 }
                 state.ordered_scan_prepared = true;
             }
-            if (state.ordered_row_topn_program) {
+            if (state.ordered_row_window_used || state.ordered_row_topn_program) {
                 if (state.ordered_output_offset >=
                     NumericCast<idx_t>(state.ordered_row_topn_count)) {
                     state.ordered_scan_exhausted = true;
@@ -12626,6 +13364,166 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 }
                 return SourceResultType::HAVE_MORE_OUTPUT;
             }
+            if (state.prepared_count_window_enabled || state.prepared_multi_count_window_enabled ||
+                state.prepared_multi_distinct_window_enabled || state.prepared_avg_window_enabled) {
+                if (!state.grouped_window_executed) {
+                    auto &cached = state.resident_cache_entry->batches[0];
+                    native_plan->aggregate_backend->TruncateBatchColumns(cached.batch, cached.raw_column_count);
+                    native_plan->aggregate_backend->ResetBatchSelection(cached.batch);
+                    // Prepared minute keys own a full-input feature derived
+                    // from the original TIMESTAMP. Only predicates are replayed
+                    // here; other consumers retain their ordinary expressions.
+                    const auto prepared_key_producer = state.prepared_multi_count_window_enabled &&
+                        state.prepared_multi_count_window_shape.has_key_transforms;
+                    ApplyPreparedScalarPrograms(*native_plan, state, cached.batch, cached.resident_slots, &cached, false,
+                        !prepared_key_producer);
+                    if (state.prepared_avg_window_enabled) {
+                        // Predicates are re-evaluated above. The immutable
+                        // length feature belongs to the prepared AVG program;
+                        // do not re-run ApplyPreparedStringTransforms here.
+                        const auto &cache = *cached.prepared_avg_window;
+                        if (!state.varchar_dictionary_registry || !cache.source_dictionary.Valid()) {
+                            throw InternalException("prepared AVG lost its dictionary accounting owner");
+                        }
+                        // A preceding string predicate may have published a
+                        // new dictionary-owned LUT since constructor admission.
+                        // Pay that persistent growth before reporting success.
+                        const auto source_metrics = cache.source_dictionary.Backend()->StringDictionaryMetrics(
+                            *cache.source_dictionary.Program());
+                        if (source_metrics.current_live_payload_bytes < 0) {
+                            throw InternalException("prepared AVG source payload accounting is invalid");
+                        }
+                        string accounting_reason;
+                        if (!state.varchar_dictionary_registry->EnsurePayloadAccounted(
+                                cache.source_dictionary, source_metrics.current_live_payload_bytes, accounting_reason)) {
+                            throw OutOfMemoryException("prepared AVG dictionary growth admission failed: " + accounting_reason);
+                        }
+                        state.grouped_window_columns = ExecutePreparedAvgWindowSQL(
+                            *native_plan, state.prepared_avg_window_shape, cached.batch, *cached.prepared_avg_window);
+                        const auto metrics = native_plan->aggregate_backend->PreparedAvgWindowMetrics(*cache.program);
+                        state.hook_state_ref->RecordCudaGraph(native_plan->cuda_graph_policy, true, true,
+                            metrics.last_replay_used_graph != 0, NumericCast<idx_t>(metrics.replay_count),
+                            "PREPARED_AVG_WINDOW_REPLAY");
+                        state.hook_state_ref->RecordAggregateBatchCache(true,
+                            state.resident_cache_entry->byte_size + cache.reservation.Bytes());
+                    } else if (state.prepared_multi_distinct_window_enabled) {
+                        state.grouped_window_columns = ExecutePreparedMultiDistinctWindowSQL(
+                            *native_plan, state.prepared_multi_distinct_window_shape, cached.batch,
+                            *cached.prepared_multi_distinct_window);
+                        const auto &cache = *cached.prepared_multi_distinct_window;
+                        const auto metrics = native_plan->aggregate_backend->PreparedMultiDistinctWindowMetrics(*cache.program);
+                        state.hook_state_ref->RecordCudaGraph(native_plan->cuda_graph_policy, true, true,
+                            metrics.last_replay_used_graph != 0, NumericCast<idx_t>(metrics.replay_count),
+                            "PREPARED_MULTI_DISTINCT_WINDOW_REPLAY");
+                        state.hook_state_ref->RecordAggregateBatchCache(true,
+                            state.resident_cache_entry->byte_size + cache.reservation.Bytes());
+                    } else if (state.prepared_multi_count_window_enabled) {
+                        state.grouped_window_columns = ExecutePreparedMultiCountWindowSQL(
+                            *native_plan, state.prepared_multi_count_window_shape, cached.batch, *cached.prepared_multi_count_window);
+                        const auto &cache = *cached.prepared_multi_count_window;
+                        const auto metrics = native_plan->aggregate_backend->PreparedMultiCountWindowMetrics(*cache.program);
+                        state.hook_state_ref->RecordCudaGraph(native_plan->cuda_graph_policy, true, true,
+                            metrics.last_replay_used_graph != 0, NumericCast<idx_t>(metrics.replay_count),
+                            "PREPARED_MULTI_COUNT_WINDOW_REPLAY");
+                        state.hook_state_ref->RecordAggregateBatchCache(true,
+                            state.resident_cache_entry->byte_size + cache.reservation.Bytes());
+                    } else {
+                    state.grouped_window_columns = ExecutePreparedCountWindowSQL(
+                        *native_plan, state.prepared_count_window_shape, cached.batch, *cached.prepared_count_window);
+                    const auto &cache = *cached.prepared_count_window;
+                    const auto metrics = native_plan->aggregate_backend->PreparedCountWindowMetrics(*cache.program);
+                    state.hook_state_ref->RecordCudaGraph(native_plan->cuda_graph_policy, true, true,
+                        metrics.last_replay_used_graph != 0, NumericCast<idx_t>(metrics.replay_count),
+                        "PREPARED_COUNT_WINDOW_REPLAY");
+                    state.hook_state_ref->RecordAggregateBatchCache(true,
+                        state.resident_cache_entry->byte_size + cache.reservation.Bytes());
+                    }
+                    state.grouped_window_executed = true;
+                }
+                const auto rows = state.grouped_window_columns.empty() ? idx_t(0) :
+                                  state.grouped_window_columns[0].size();
+                const auto count = std::min<idx_t>(STANDARD_VECTOR_SIZE, rows - state.grouped_output_offset);
+                chunk.SetCardinality(count);
+                for (idx_t column = 0; column < state.grouped_window_columns.size(); ++column) {
+                    for (idx_t row = 0; row < count; ++row) {
+                        chunk.SetValue(column, row, state.grouped_window_columns[column][state.grouped_output_offset + row]);
+                    }
+                }
+                state.grouped_output_offset += count;
+                return count ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
+            }
+            if (state.grouped_distinct_window_enabled) {
+                if (!state.grouped_window_executed) {
+                    auto &cached = state.resident_cache_entry->batches[0];
+                    native_plan->aggregate_backend->TruncateBatchColumns(cached.batch, cached.raw_column_count);
+                    native_plan->aggregate_backend->ResetBatchSelection(cached.batch);
+                    ApplyPreparedScalarPrograms(*native_plan, state, cached.batch, cached.resident_slots, &cached, false);
+                    state.grouped_window_columns = ExecuteGroupedDistinctWindow(*native_plan, cached);
+                    const auto &cache = *cached.grouped_distinct_window;
+                    const auto metrics = native_plan->aggregate_backend->GroupedTopNV2Metrics(*cache.program);
+                    state.hook_state_ref->RecordCudaGraph(native_plan->cuda_graph_policy, true, true,
+                        metrics.last_replay_used_graph != 0, NumericCast<idx_t>(metrics.replay_count),
+                        "GROUPED_DISTINCT_WINDOW_REPLAY");
+                    state.hook_state_ref->RecordAggregateBatchCache(true,
+                        state.resident_cache_entry->byte_size + cache.reservation.Bytes());
+                    state.grouped_window_executed = true;
+                }
+                const auto rows = state.grouped_window_columns.empty() ? idx_t(0) :
+                                  state.grouped_window_columns[0].size();
+                const auto count = std::min<idx_t>(STANDARD_VECTOR_SIZE, rows - state.grouped_output_offset);
+                chunk.SetCardinality(count);
+                for (idx_t column = 0; column < state.grouped_window_columns.size(); ++column) {
+                    for (idx_t row = 0; row < count; ++row) {
+                        chunk.SetValue(column, row, state.grouped_window_columns[column][state.grouped_output_offset + row]);
+                    }
+                }
+                state.grouped_output_offset += count;
+                return count ? SourceResultType::HAVE_MORE_OUTPUT : SourceResultType::FINISHED;
+            }
+            if (state.grouped_window_enabled) {
+                if (!state.grouped_window_executed) {
+                    auto &cached = state.resident_cache_entry->batches[0];
+                    native_plan->aggregate_backend->TruncateBatchColumns(cached.batch, cached.raw_column_count);
+                    native_plan->aggregate_backend->ResetBatchSelection(cached.batch);
+                    ApplyPreparedScalarPrograms(*native_plan, state, cached.batch, cached.resident_slots, &cached, false);
+                    vector<shared_ptr<NativeStringDictionaryProgram>> dictionaries(native_plan->runtime_input_count);
+                    for (const auto &request : native_plan->varchar_dictionary_requests) {
+                        const auto *runtime = state.WarmVarcharDictionaryRequest(request.output_source);
+                        if (runtime && request.output_source < dictionaries.size()) {
+                            dictionaries[request.output_source] = runtime->handle.Program();
+                        }
+                    }
+                    bool graph_replayed = false;
+                    state.grouped_window_columns = ExecuteGroupedWindow(
+                        *native_plan, state.grouped_window_shape, cached.batch, cached.resident_slots, dictionaries,
+                        *state.varchar_dictionary_ledger, cached.small_grouped_window, graph_replayed);
+                    if (cached.small_grouped_window &&
+                        native_plan->cuda_graph_policy == TqexFusionPolicy::AUTO) {
+                        const auto &program = *cached.small_grouped_window;
+                        state.hook_state_ref->RecordCudaGraph(
+                            native_plan->cuda_graph_policy, true,
+                            static_cast<bool>(program.program), graph_replayed,
+                            program.replay_count, program.reason);
+                        state.hook_state_ref->RecordAggregateBatchCache(
+                            true, state.resident_cache_entry->byte_size + program.reservation.Bytes());
+                    } else {
+                        RecordNumericFilterGraphProfile(*native_plan, state);
+                    }
+                    state.grouped_window_executed = true;
+                }
+                const auto rows = state.grouped_window_columns.empty() ? idx_t(0) :
+                    state.grouped_window_columns[0].size();
+                const auto count = std::min<idx_t>(STANDARD_VECTOR_SIZE, rows - state.grouped_output_offset);
+                chunk.SetCardinality(count);
+                for (idx_t column = 0; column < state.grouped_window_columns.size(); ++column) {
+                    for (idx_t row = 0; row < count; ++row) {
+                        chunk.SetValue(column, row, state.grouped_window_columns[column][state.grouped_output_offset + row]);
+                    }
+                }
+                state.grouped_output_offset += count;
+                state.grouped_finished = state.grouped_output_offset >= rows;
+                return state.grouped_finished ? SourceResultType::FINISHED : SourceResultType::HAVE_MORE_OUTPUT;
+            }
             if (!state.grouped_prepared) {
                 if (state.resident_cache_hit) {
                     if (!CanUseGroupedResidentCache(*native_plan) ||
@@ -12633,7 +13531,89 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         throw InternalException(
                             "native grouped resident replay shape is invalid");
                     }
-                    if (state.grouped_numeric_pair_count_window_enabled) {
+                    if (state.grouped_multi_key_count_once_enabled) {
+                        if (state.resident_cache_entry->batches.size() != 1) {
+                            throw InternalException(
+                                "native multi-key count-once requires one cached morsel");
+                        }
+                        auto &cached = state.resident_cache_entry->batches[0];
+                        native_plan->aggregate_backend->TruncateBatchColumns(
+                            cached.batch, cached.raw_column_count);
+                        native_plan->aggregate_backend->ResetBatchSelection(cached.batch);
+                        if (cached.dictionary_sidecars_retained) {
+                            // These full-range views and their owners were
+                            // admitted with the raw prefix. Re-attaching would
+                            // append past that prefix and replace the stable
+                            // slot mapping with a slot truncated next query.
+                            for (const auto &request : native_plan->varchar_dictionary_requests) {
+                                if (request.output_source >= cached.resident_slots.size() ||
+                                    cached.resident_slots[request.output_source] < 0 ||
+                                    cached.resident_slots[request.output_source] >= cached.raw_column_count ||
+                                    !state.WarmVarcharDictionaryRequest(request.output_source)) {
+                                    throw InternalException(
+                                        "native multi-key retained dictionary is outside its owned raw prefix");
+                                }
+                            }
+                        } else {
+                            vector<int64_t> dictionary_bytes(
+                                native_plan->varchar_dictionary_requests.size(), 0);
+                            bool dictionary_full_range = false;
+                            auto dictionary_reservations = state.PrepareVarcharDictionaryBatch(
+                                *native_plan, cached.batch, cached.resident_slots,
+                                cached.row_count, dictionary_bytes, cached.byte_size,
+                                &dictionary_full_range);
+                            if (!native_plan->varchar_dictionary_requests.empty() &&
+                                (!dictionary_full_range || !dictionary_reservations.empty())) {
+                                throw ExecutorException(
+                                    "native multi-key replay lost its cache-backed dictionaries");
+                            }
+                        }
+                        for (auto output : native_plan->expression_output_indices) {
+                            cached.resident_slots[output] = -1;
+                        }
+                        if (native_plan->string_case) {
+                            cached.resident_slots[native_plan->string_case->output_index] = -1;
+                        }
+                        ApplyPreparedScalarPrograms(
+                            *native_plan, state, cached.batch, cached.resident_slots, &cached);
+                        shared_ptr<NativeExactCodeDomain> case_order_domain;
+                        ApplyPreparedStringCase(
+                            *native_plan, state, cached.batch, cached.resident_slots, &case_order_domain, &cached);
+                        const auto &shape = state.multi_key_count_once_qualification.shape;
+                        state.grouped_multi_key_count_once_rows =
+                            ExecuteMultiKeyCountWindow(*native_plan, state,
+                                                       cached.batch, cached.resident_slots, &cached,
+                                                       case_order_domain);
+                        case_order_domain.reset();
+                        const auto selected_count = state.grouped_multi_key_count_once_rows.rows.size();
+                        state.grouped_multi_key_case_values.resize(shape.key_count);
+                        state.grouped_multi_key_dictionary_values.resize(shape.key_count);
+                        NativeSelectedVarcharByteBudget selected_budget;
+                        for (idx_t key = 0; key < shape.key_count; ++key) {
+                            const auto &key_spec = native_plan->grouped_keys[key];
+                            if (key_spec.dictionary_kind == NativeGroupedKeySpec::DictionaryKind::NONE) {
+                                continue;
+                            }
+                            vector<int32_t> codes(selected_count);
+                            vector<uint8_t> validity(selected_count);
+                            for (idx_t row = 0; row < selected_count; ++row) {
+                                codes[row] = NumericCast<int32_t>(state.grouped_multi_key_count_once_rows.rows[row].key_values[key]);
+                                validity[row] = NumericCast<uint8_t>(state.grouped_multi_key_count_once_rows.rows[row].key_validity[key]);
+                            }
+                            if (key_spec.dictionary_kind == NativeGroupedKeySpec::DictionaryKind::STRING_CASE) {
+                                state.grouped_multi_key_case_values[key] = native_plan->aggregate_backend->ExportStringCaseDictionarySelected(
+                                    *state.grouped_string_case_dictionary_result, codes, validity, selected_budget.RemainingBytes());
+                                selected_budget.PreflightAndReserve(NumericCast<int64_t>(state.grouped_multi_key_case_values[key].bytes.size()), "multi-key CASE replay output");
+                            } else {
+                                const auto *runtime = state.WarmVarcharDictionaryRequest(key_spec.dictionary_source_index);
+                                state.grouped_multi_key_dictionary_values[key] = runtime->handle.Backend()->ExportSelectedStringDictionary(
+                                    *runtime->handle.Program(), codes, validity, selected_budget.RemainingBytes());
+                                selected_budget.PreflightAndReserve(NumericCast<int64_t>(state.grouped_multi_key_dictionary_values[key].bytes.size()), "multi-key dictionary replay output");
+                            }
+                        }
+                        state.grouped_multi_key_count_once_consumed = true;
+                        state.grouped_multi_key_count_once_output_end = selected_count;
+                    } else if (state.grouped_numeric_pair_count_window_enabled) {
                         if (state.resident_cache_entry->batches.size() != 1) {
                             throw InternalException(
                                 "native numeric pair count window requires one cached morsel");
@@ -12652,7 +13632,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             cached.batch);
                         ApplyPreparedScalarPrograms(
                             *native_plan, state, cached.batch,
-                            cached.resident_slots);
+                            cached.resident_slots, &cached);
                         auto spec = state
                                         .numeric_pair_count_window_qualification
                                         .spec;
@@ -12694,7 +13674,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             cached.batch);
                         ApplyPreparedFiltersOnly(
                             *native_plan, state, cached.batch,
-                            cached.resident_slots);
+                            cached.resident_slots, &cached);
                         const auto timestamp_source =
                             state.temporal_minute_count_qualification
                                 .shape.timestamp_source;
@@ -12704,17 +13684,30 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             throw InternalException(
                                 "native temporal minute count cached timestamp slot is unavailable");
                         }
-                        state.grouped_temporal_minute_count_rows =
-                            native_plan->aggregate_backend
-                                ->ExportTemporalCountOnceMinuteOrderedWindow(
-                                    cached.batch,
-                                    cached.resident_slots[timestamp_source],
-                                    native_plan
-                                            ->grouped_order_descending[0] != 0,
-                                    native_plan
-                                            ->grouped_order_nulls_first[0] != 0,
-                                    native_plan->grouped_limit,
-                                    native_plan->grouped_offset);
+                        string temporal_reason;
+                        const auto prepared_temporal = TryExecutePreparedTemporalCountWindowSQL(
+                            *native_plan, state.temporal_minute_count_qualification.shape,
+                            cached.batch, cached.resident_slots, cached.raw_column_count, cached.row_count,
+                            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cached.batch)),
+                            state.resident_cache_hit && state.resident_cache_entry->complete,
+                            *state.varchar_dictionary_ledger, cached.prepared_temporal_count_window,
+                            state.grouped_temporal_minute_count_rows, temporal_reason);
+                        if (prepared_temporal) {
+                            const auto &cache = *cached.prepared_temporal_count_window;
+                            const auto metrics = native_plan->aggregate_backend->PreparedTemporalCountWindowMetrics(*cache.program);
+                            state.hook_state_ref->RecordCudaGraph(native_plan->cuda_graph_policy, true, true,
+                                metrics.last_replay_used_graph != 0, NumericCast<idx_t>(metrics.replay_count), temporal_reason);
+                            state.hook_state_ref->RecordAggregateBatchCache(true,
+                                state.resident_cache_entry->byte_size + cache.reservation.Bytes());
+                        } else {
+                            state.grouped_temporal_minute_count_rows =
+                                native_plan->aggregate_backend
+                                    ->ExportTemporalCountOnceMinuteOrderedWindow(
+                                        cached.batch, cached.resident_slots[timestamp_source],
+                                        native_plan->grouped_order_descending[0] != 0,
+                                        native_plan->grouped_order_nulls_first[0] != 0,
+                                        native_plan->grouped_limit, native_plan->grouped_offset);
+                        }
                         state.grouped_temporal_minute_count_consumed = true;
                     } else {
                     for (auto &cached : state.resident_cache_entry->batches) {
@@ -12741,12 +13734,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         vector<ResidentQueryLiveReservation>
                             dictionary_live_reservations;
                         bool dictionary_full_range_cache_backed = false;
-                        if (native_plan
-                                ->grouped_dictionary_count_once_eligible ||
-                            native_plan
-                                ->grouped_dictionary_distinct_once_eligible ||
-                            !native_plan->string_filters.empty() ||
-                            HasLengthOnlyCategoryTransforms(*native_plan)) {
+                        if (!native_plan->varchar_dictionary_requests.empty() &&
+                            !cached.dictionary_sidecars_retained) {
                             vector<int64_t> dictionary_string_bytes(
                                 native_plan->varchar_dictionary_requests.size(),
                                 0);
@@ -12757,15 +13746,16 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                                     dictionary_string_bytes,
                                     cached.byte_size,
                                     &dictionary_full_range_cache_backed);
-                            if (!dictionary_full_range_cache_backed ||
-                                !dictionary_live_reservations.empty()) {
+                            if (!CanReplayGroupedStringMin(*native_plan) &&
+                                (!dictionary_full_range_cache_backed ||
+                                 !dictionary_live_reservations.empty())) {
                                 throw ExecutorException(
                                     "native grouped resident dictionary replay lost its full-range cache-backed view");
                             }
                         }
                         ApplyPreparedScalarPrograms(
                             *native_plan, state, cached.batch,
-                            cached.resident_slots);
+                            cached.resident_slots, &cached);
                         ApplyPreparedStringTransforms(
                             *native_plan, state, cached.batch,
                             cached.resident_slots);
@@ -12923,12 +13913,36 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                                     input_index, data_slot,
                                     aggregate.backend_spec.kind);
                             }
+                            for (idx_t aggregate_index = 0;
+                                 aggregate_index < native_plan->grouped_aggregates.size();
+                                 ++aggregate_index) {
+                                const auto &aggregate =
+                                    native_plan->grouped_aggregates[aggregate_index];
+                                if (!aggregate.string_min) {
+                                    continue;
+                                }
+                                auto &program = state.grouped_string_min_programs[aggregate_index];
+                                if (active_group_count >= 0) {
+                                    native_plan->aggregate_backend->ReserveGroupedStringMin(
+                                        *program, active_group_count);
+                                }
+                                const auto *dictionary = state.WarmVarcharDictionaryRequest(
+                                    aggregate.runtime_input_index);
+                                native_plan->aggregate_backend->UpdateGroupedStringMinFromBatch(
+                                    *program, cached.batch, group_slot,
+                                    cached.resident_slots[aggregate.runtime_input_index],
+                                    dictionary ? dictionary->handle.Program().get() : nullptr);
+                            }
                             ApplyGroupedUpdateInputs(
                                 *native_plan->aggregate_backend,
                                 *state.grouped_state, cached.batch, group_slot,
                                 grouped_update_inputs,
                                 incompatible_grouped_inputs,
                                 native_plan->grouped_update_many_policy);
+                            if (CanReplayGroupedStringMin(*native_plan)) {
+                                native_plan->aggregate_backend->TruncateBatchColumns(
+                                    cached.batch, cached.raw_column_count);
+                            }
                         }
                     }
                     }
@@ -12959,7 +13973,15 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 }
                 state.CompleteVarcharDictionaryBuilds(*native_plan);
 
-                if (state.grouped_numeric_pair_count_window_enabled) {
+                if (state.grouped_multi_key_count_once_enabled) {
+                    if (!state.grouped_multi_key_count_once_consumed) {
+                        throw InternalException(
+                            "native multi-key count-once result is unavailable");
+                    }
+                    state.grouped_output_offset = 0;
+                    state.grouped_multi_key_count_once_output_end =
+                        state.grouped_multi_key_count_once_rows.rows.size();
+                } else if (state.grouped_numeric_pair_count_window_enabled) {
                     if (!state.grouped_numeric_pair_count_window_consumed) {
                         throw InternalException(
                             "native numeric pair count window result is unavailable");
@@ -13604,6 +14626,47 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 state.grouped_prepared = true;
                 state.CompleteResidentCacheBuild();
             }
+            if (state.grouped_multi_key_count_once_enabled) {
+                if (state.grouped_output_offset >= state.grouped_multi_key_count_once_output_end) {
+                    state.grouped_finished = true;
+                    return SourceResultType::FINISHED;
+                }
+                const auto output_count = MinValue<idx_t>(STANDARD_VECTOR_SIZE,
+                    state.grouped_multi_key_count_once_output_end - state.grouped_output_offset);
+                chunk.SetCardinality(output_count);
+                const auto key_count = state.multi_key_count_once_qualification.shape.key_count;
+                for (idx_t row = 0; row < output_count; ++row) {
+                    const auto index = state.grouped_output_offset + row;
+                    const auto &native_row = state.grouped_multi_key_count_once_rows.rows[index];
+                    for (idx_t output = 0; output < key_count; ++output) {
+                        const auto &key = native_plan->grouped_keys[output];
+                        if (!native_row.key_validity[output]) {
+                            chunk.SetValue(output, row, Value(key.logical_type));
+                        } else if (key.dictionary_kind == NativeGroupedKeySpec::DictionaryKind::NONE) {
+                            chunk.SetValue(output, row, GroupedKeyValue(key.logical_type, native_row.key_values[output]));
+                        } else {
+                            const vector<int64_t> *offsets = nullptr;
+                            const vector<uint8_t> *bytes = nullptr;
+                            if (key.dictionary_kind == NativeGroupedKeySpec::DictionaryKind::STRING_CASE) {
+                                offsets = &state.grouped_multi_key_case_values[output].offsets;
+                                bytes = &state.grouped_multi_key_case_values[output].bytes;
+                            } else {
+                                offsets = &state.grouped_multi_key_dictionary_values[output].offsets;
+                                bytes = &state.grouped_multi_key_dictionary_values[output].bytes;
+                            }
+                            const auto begin = (*offsets)[index];
+                            const auto end = (*offsets)[index + 1];
+                            chunk.SetValue(output, row, Value(string(
+                                reinterpret_cast<const char *>(bytes->data() + begin),
+                                NumericCast<idx_t>(end - begin))));
+                        }
+                    }
+                    chunk.SetValue(key_count, row, GroupedPipelineIntegerValue(
+                        native_plan->types[key_count], native_row.count));
+                }
+                state.grouped_output_offset += output_count;
+                return SourceResultType::HAVE_MORE_OUTPUT;
+            }
             if (state.grouped_numeric_pair_count_window_enabled) {
                 if (state.grouped_output_offset >=
                     state.grouped_numeric_pair_count_window_output_end) {
@@ -13724,16 +14787,15 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 chunk.SetCardinality(output_count);
                 for (idx_t row = 0; row < output_count; ++row) {
                     const auto index = state.grouped_output_offset + row;
-                    chunk.SetValue(
-                        0, row,
-                        SelectedDictionaryStringValue(
-                            state.grouped_dictionary_distinct_once_keys,
-                            index));
-                    chunk.SetValue(
-                        1, row,
-                        Value::BIGINT(
-                            state.grouped_dictionary_distinct_once_rows
-                                .counts[index]));
+                    for (idx_t output_index = 0;
+                         output_index < native_plan->grouped_output_sources.size();
+                         ++output_index) {
+                        chunk.SetValue(output_index, row,
+                            GroupedDictionaryCountOnceOutputValue(
+                                *native_plan, native_plan->grouped_output_sources[output_index], index,
+                                state.grouped_dictionary_distinct_once_keys,
+                                state.grouped_dictionary_distinct_once_rows));
+                    }
                 }
                 state.grouped_output_offset += output_count;
                 if (state.grouped_output_offset >=

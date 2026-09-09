@@ -4,6 +4,7 @@ import statistics
 import sys
 import time
 import unittest
+from collections import Counter
 from pathlib import Path
 
 import torch
@@ -857,6 +858,141 @@ class StringCaseDictionaryCApiTests(unittest.TestCase):
                     )
                 finally:
                     self._destroy_built(built, result)
+
+    def _run_exact_code_domain_consumer(self, device):
+        from test_workloads.TPCH import test_libtorch_multi_key_count_once_c_api as multi
+        lib = self.library
+        apply_domain = lib.tqex_string_case_dictionary_result_apply_codes_batch_with_domain
+        apply_domain.argtypes = [ctypes.POINTER(StringCaseDictionaryResult), ctypes.POINTER(BatchState),
+                                 ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(ctypes.c_int32),
+                                 ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_size_t]
+        apply_domain.restype = ctypes.c_int32
+        destroy_domain = lib.tqex_exact_code_domain_destroy
+        destroy_domain.argtypes = [ctypes.c_void_p]
+        destroy_domain.restype = None
+        consumer = lib.tqex_multi_key_count_once_export_ordered_with_order_domains
+        consumer.argtypes = [ctypes.c_void_p, ctypes.POINTER(multi.Spec),
+                             ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p), ctypes.c_int64,
+                             ctypes.POINTER(multi.Row), ctypes.c_int64, ctypes.POINTER(multi.Domain),
+                             ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.c_char_p, ctypes.c_size_t]
+        consumer.restype = ctypes.c_int32
+        ordinary = lib.tqex_multi_key_count_once_export_ordered
+        ordinary.argtypes = [ctypes.c_void_p, ctypes.POINTER(multi.Spec), ctypes.POINTER(multi.Row),
+                             ctypes.c_int64, ctypes.POINTER(multi.Domain), ctypes.c_int64,
+                             ctypes.POINTER(ctypes.c_int64), ctypes.c_char_p, ctypes.c_size_t]
+        ordinary.restype = ctypes.c_int32
+        create_rank = lib.tqex_numeric_order_rank_create
+        create_rank.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int64, ctypes.c_int64,
+                                ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_size_t]
+        create_rank.restype = ctypes.c_int32
+        lib.tqex_numeric_order_rank_destroy.argtypes = [ctypes.c_void_p]
+        lib.tqex_numeric_order_rank_destroy.restype = None
+        selection = [1, 1, 1, 1, 0, 1, 1, 1]
+        built = self._build([b"z", b"a", b"z", b"null", b"a", b"z", b"a", b"z"],
+                            [1, 1, 1, 0, 1, 1, 1, 1], [1, 0, 1, 1, 1, 0, 1, 1],
+                            [1] * 8, selection=selection, device=device)
+        result = None
+        authority = ctypes.c_void_p()
+        rank = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        try:
+            status, result, detail = self._prepare(built)
+            self.assertEqual(status, 0, detail)
+            before_columns = lib.tqex_batch_column_count(built["batch"])
+            rejected_slot = ctypes.c_int32(123)
+            rejected_domain = ctypes.c_void_p(1)
+            self.assertNotEqual(apply_domain(result, built["batch"], 999,
+                built["source_slot"], ctypes.byref(rejected_slot), ctypes.byref(rejected_domain),
+                error, len(error)), 0)
+            self.assertEqual(rejected_slot.value, -1)
+            self.assertIsNone(rejected_domain.value)
+            self.assertEqual(lib.tqex_batch_column_count(built["batch"]), before_columns)
+            output = ctypes.c_int32(-1)
+            self.assertEqual(apply_domain(result, built["batch"], built["condition_slot"],
+                built["source_slot"], ctypes.byref(output), ctypes.byref(authority), error, len(error)),
+                0, self._error(error))
+            codes, validity = self._gather_codes(built, output.value)
+            fresh_output = self._apply(built, result)
+            clone_output = self._add_fixed(built["batch"], codes, 1, validity)
+            numbers = [-(2**63), 2**63 - 1, -(2**63), 7, 0, 2**63 - 1, 0, -(2**63)]
+            numeric_slot = self._add_fixed(built["batch"], numbers, 2)
+            self.assertEqual(create_rank(built["batch"], numeric_slot, 32, 65536 + 128 * 8,
+                ctypes.byref(rank), error, len(error)), 0, self._error(error))
+            # The producer's immutable dictionary scope must survive this release.
+            lib.tqex_string_case_dictionary_result_destroy(result)
+            result = None
+            code_domains = (ctypes.c_void_p * 2)(authority, None)
+            ranks = (ctypes.c_void_p * 2)(None, rank)
+            oracle = Counter((codes[i] if validity[i] else None, numbers[i])
+                             for i in range(8) if selection[i])
+            keys = (multi.Key * multi.MAX_KEYS)()
+            keys[0], keys[1] = multi.Key(output.value, 1, 0), multi.Key(numeric_slot, 2, 0)
+
+            def run(spec, rank_array=ranks, code_array=code_domains, count=2, old=False):
+                rows, domains = (multi.Row * 16)(), (multi.Domain * multi.MAX_KEYS)()
+                ctypes.memset(rows, 0x6B, ctypes.sizeof(rows))
+                before = bytes(rows)
+                written = ctypes.c_int64(-1)
+                arguments = [built["batch"], ctypes.byref(spec)]
+                if not old:
+                    arguments.extend([rank_array, code_array, count])
+                arguments.extend([rows, 16, domains, multi.MAX_KEYS, ctypes.byref(written), error, len(error)])
+                status = (ordinary if old else consumer)(*arguments)
+                if status:
+                    self.assertEqual(written.value, 0)
+                    self.assertEqual(bytes(rows), before)
+                    return status, []
+                actual = [(tuple(rows[i].key_values[k] if rows[i].key_validity[k] else None
+                                 for k in range(2)), rows[i].count) for i in range(written.value)]
+                self.assertEqual([(domains[k].id, domains[k].cardinality, domains[k].semantics)
+                                  for k in range(2)], [(0, 0, 0)] * 2)
+                self.assertTrue(all(rows[i].key_values[k] == 0 for i in range(written.value)
+                                    for k in range(2) if not rows[i].key_validity[k]))
+                return status, actual
+
+            for descending in (0, 1):
+                for nulls_first in (0, 1):
+                    keys[0].nulls_first = nulls_first
+                    for limit, offset in ((10, 0), (2, 1), (0, 0), (2, 99)):
+                        spec = multi.Spec(2, keys, descending, limit, offset)
+                        def ordering(item):
+                            (code, number), count = item
+                            return (-count if descending else count,
+                                    ((0 if nulls_first else 1), 0) if code is None
+                                    else ((1 if nulls_first else 0), code), number)
+                        expected = sorted(oracle.items(), key=ordering)[offset:offset + limit]
+                        for kwargs in ({}, {"old": True}, {"rank_array": None},
+                                       {"code_array": None}):
+                            status, actual = run(spec, **kwargs)
+                            self.assertEqual(status, 0, self._error(error))
+                            self.assertEqual(actual, expected)
+            for wrong_slot in (fresh_output, clone_output):
+                spec.keys[0].slot = wrong_slot
+                self.assertNotEqual(run(spec)[0], 0)
+                self.assertIn(b"EXACT_CODE_DOMAIN_SOURCE_MISMATCH", error.value)
+            spec.keys[0].slot = output.value
+            self.assertNotEqual(run(spec, rank_array=(ctypes.c_void_p * 2)(rank, None))[0], 0)
+            self.assertIn(b"ORDER_DOMAIN_AUTHORITIES_CONFLICT", error.value)
+            self.assertNotEqual(run(spec, count=1)[0], 0)
+            self.assertIn(b"ORDER_DOMAIN_ARRAY_INVALID", error.value)
+            self.assertNotEqual(run(spec, rank_array=None, code_array=None)[0], 0)
+            self.assertIn(b"ORDER_DOMAIN_ARRAY_INVALID", error.value)
+            # Handles retain their tensors after the batch and prepared scope go.
+            self._destroy_built(built)
+            built = None
+        finally:
+            destroy_domain(authority)
+            destroy_domain(None)
+            lib.tqex_numeric_order_rank_destroy(rank)
+            if built is not None:
+                self._destroy_built(built, result)
+
+    def test_cpu_exact_code_domain_consumer_scope_and_mismatch(self):
+        self._run_exact_code_domain_consumer(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_cuda_exact_code_domain_consumer_scope_and_mismatch(self):
+        self._run_exact_code_domain_consumer(0)
 
     def test_source_is_tensorized_and_selected_only(self):
         source = SOURCE.read_text(encoding="utf-8")

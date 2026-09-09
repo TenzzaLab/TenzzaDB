@@ -110,8 +110,10 @@ tqex_string_transform_state_evaluate_batch(
 // Evaluates against an authoritative dictionary domain when one is attached
 // to input_slot. UTF8_CODEPOINT_LENGTH computes one INT64 value per category,
 // caches that resident LUT on dictionary, and expands rows only through the
-// authoritative INT32 codes. Other transforms, mismatched domains, or rejected
-// cache admission use the ordinary raw VARCHAR path. Code-only VARCHAR input
+// authoritative INT32 codes. CLICKBENCH_REFERER_DOMAIN caches category slices
+// and optional exact-lex codes, preserving complete raw output for downstream
+// consumers. Other transforms, mismatched domains, or rejected slice-cache
+// admission use the ordinary raw VARCHAR path. Code-only VARCHAR input
 // requires the category LUT. used_transform_lut is reset to zero on failure.
 TQEX_STRING_TRANSFORM_C_API int32_t
 tqex_string_transform_state_evaluate_dictionary_batch(

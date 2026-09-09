@@ -231,6 +231,13 @@ class ResidentBatchCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_batch_reset_selection.restype = ctypes.c_int32
+        cls.library.tqex_batch_truncate_columns.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_truncate_columns.restype = ctypes.c_int32
         cls.library.tqex_batch_intersect_selection_bool_slot.argtypes = [
             ctypes.c_void_p,
             ctypes.c_int32,
@@ -1259,6 +1266,7 @@ torch.cuda.synchronize()
                 "tqex_batch_c_api.cpp",
                 "tqex_composite_group_key_c_api.cpp",
                 "tqex_expression_c_api.cpp",
+                "tqex_filter_graph_c_api.cpp",
                 "tqex_fused_expression_c_api.cpp",
                 "tqex_group_key_c_api.cpp",
                 "tqex_grouped_aggregate_c_api.cpp",
@@ -1276,6 +1284,24 @@ torch.cuda.synchronize()
         self.assertIn(
             "int32_t semantics = TQEX_DICTIONARY_SEMANTICS_NONE", internal
         )
+
+        # The filter graph creates a private numeric-only view, not a new
+        # string/code producer. Its default dictionary metadata stays NONE.
+        filter_graph = (native_sources / "tqex_filter_graph_c_api.cpp").read_text(
+            encoding="utf-8"
+        )
+        admission = filter_graph.split("FILTER_GRAPH_INVALID_SOURCE_LAYOUT", 1)[1].split(
+            "FILTER_GRAPH_UNSUPPORTED_SOURCE_TYPE", 1
+        )[0]
+        for scalar in ("INT32", "INT64", "FLOAT32", "FLOAT64"):
+            self.assertIn("TQEX_BATCH_SCALAR_" + scalar, admission)
+        self.assertNotIn("TQEX_BATCH_SCALAR_STRING", admission)
+        private_view = filter_graph.split("TqexBatchColumn raw_column;", 1)[1].split(
+            "state->view->columns.push_back", 1
+        )[0]
+        self.assertIn("raw_column.values = column.values", private_view)
+        self.assertIn("raw_column.validity = column.validity", private_view)
+        self.assertNotIn("dictionary", private_view)
 
         hash_source = (native_sources / "tqex_hash_join_c_api.cpp").read_text(
             encoding="utf-8"
@@ -1684,6 +1710,208 @@ torch.cuda.synchronize()
             self.assertEqual(self.export_selection(batch), [3])
         finally:
             self.library.tqex_batch_destroy(batch)
+
+    def _reset_selection_checked(self, batch):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_reset_selection(batch, error, len(error))
+        self.assertEqual(status, 0, error.value.decode())
+
+    def _truncate_columns_checked(self, batch, count):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_truncate_columns(batch, count, error, len(error))
+        self.assertEqual(status, 0, error.value.decode())
+
+    @staticmethod
+    def _profile_operator_names(profile):
+        return {event.key for event in profile.key_averages()}
+
+    def _assert_reset_truncate_pristine_reuse(self, device):
+        for rows in (0, 17):
+            with self.subTest(device=device, rows=rows):
+                batch = self.create_batch(rows, device_index=device)
+                try:
+                    self.add_column(batch, 2, list(range(rows)))
+                    predicate = [int(i % 3 != 0) for i in range(rows)]
+                    validity = [int(i % 5 != 0) for i in range(rows)]
+                    predicate_slot = self.add_column(batch, 5, predicate, validity)
+                    self.add_column(batch, 1, [9] * rows)
+                    # Reset remains an actual write, including repeated calls.
+                    self._reset_selection_checked(batch)
+                    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+                        for _ in range(4):
+                            self._reset_selection_checked(batch)
+                            self._truncate_columns_checked(batch, 2)
+                    self.assertIn("aten::fill_", self._profile_operator_names(profile))
+                    self.assertEqual(self.library.tqex_batch_column_count(batch), 2)
+                    self.assertEqual(self.export_selection(batch), list(range(rows)))
+                    status, error = self.intersect_bool_selection(batch, predicate_slot)
+                    self.assertEqual(status, 0, error)
+                    self.assertEqual(self.export_selection(batch),
+                                     [i for i in range(rows) if predicate[i] and validity[i]])
+                    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+                        self._reset_selection_checked(batch)
+                        self._truncate_columns_checked(batch, 2)
+                        self._reset_selection_checked(batch)
+                    if rows:
+                        self.assertIn("aten::fill_", self._profile_operator_names(profile))
+                    self.assertEqual(self.export_selection(batch), list(range(rows)))
+                    # Truncation must also restore a filtered selection while
+                    # dropping the predicate column that originally produced it.
+                    status, error = self.intersect_bool_selection(batch, predicate_slot)
+                    self.assertEqual(status, 0, error)
+                    self._truncate_columns_checked(batch, 1)
+                    self.assertEqual(self.export_selection(batch), list(range(rows)))
+                    self._truncate_columns_checked(batch, 0)
+                    self._reset_selection_checked(batch)
+                    self.assertEqual(self.library.tqex_batch_column_count(batch), 0)
+                    self.assertEqual(self.export_selection(batch), list(range(rows)))
+                finally:
+                    self.library.tqex_batch_destroy(batch)
+
+    def test_cpu_repeated_reset_truncate_restore_filter(self):
+        self._assert_reset_truncate_pristine_reuse(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_same_stream_reset_truncate_restore_filter(self):
+        self._assert_reset_truncate_pristine_reuse(0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_cross_stream_reset_and_truncate_keep_fill(self):
+        batch = self.create_batch(17, device_index=0)
+        stream_a, stream_b = torch.cuda.Stream(device=0), torch.cuda.Stream(device=0)
+        try:
+            self.add_column(batch, 2, list(range(17)))
+            torch.cuda.synchronize(0)  # Input readiness, not a timing assertion.
+            with torch.cuda.stream(stream_a):
+                self._reset_selection_checked(batch)
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as same_profile:
+                with torch.cuda.stream(stream_a):
+                    self._reset_selection_checked(batch)
+                    self._truncate_columns_checked(batch, 1)
+            self.assertIn("aten::fill_", self._profile_operator_names(same_profile))
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as cross_profile:
+                with torch.cuda.stream(stream_b):
+                    self._reset_selection_checked(batch)
+            self.assertIn("aten::fill_", self._profile_operator_names(cross_profile))
+            with torch.cuda.stream(stream_b):
+                self.assertEqual(self.export_selection(batch), list(range(17)))
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as repeat_profile:
+                with torch.cuda.stream(stream_b):
+                    self._truncate_columns_checked(batch, 1)
+                    self._reset_selection_checked(batch)
+            self.assertIn("aten::fill_", self._profile_operator_names(repeat_profile))
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as return_profile:
+                with torch.cuda.stream(stream_a):
+                    self._truncate_columns_checked(batch, 1)
+            self.assertIn("aten::fill_", self._profile_operator_names(return_profile))
+            with torch.cuda.stream(stream_a):
+                self.assertEqual(self.export_selection(batch), list(range(17)))
+        finally:
+            stream_a.synchronize()
+            stream_b.synchronize()
+            self.library.tqex_batch_destroy(batch)
+
+    @unittest.skipUnless(torch.cuda.is_available() and hasattr(torch.cuda, "_sleep"), "CUDA sleep is unavailable")
+    def test_cuda_pending_reset_on_other_stream_does_not_skip_local_fill(self):
+        batch = self.create_batch(8192, device_index=0)
+        stream_a, stream_b = torch.cuda.Stream(device=0), torch.cuda.Stream(device=0)
+        try:
+            predicate = self.add_column(batch, 5, [0] * 8192)
+            self._reset_selection_checked(batch)
+            status, error = self.intersect_bool_selection(batch, predicate)
+            self.assertEqual(status, 0, error)
+            self.assertEqual(self.export_selection(batch), [])
+            torch.cuda.synchronize(0)
+            with torch.cuda.stream(stream_a):
+                torch.cuda._sleep(1000000)
+                self._reset_selection_checked(batch)
+            # Do not wait for A or assert that A is still pending. Whatever the
+            # scheduling, B's reset must issue its own ordering-producing fill.
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+                with torch.cuda.stream(stream_b):
+                    self._reset_selection_checked(batch)
+            self.assertIn("aten::fill_", self._profile_operator_names(profile))
+            with torch.cuda.stream(stream_b):
+                self.assertEqual(self.export_selection(batch), list(range(8192)))
+        finally:
+            stream_a.synchronize()
+            stream_b.synchronize()
+            self.library.tqex_batch_destroy(batch)
+
+    def test_reset_truncate_errors_preserve_columns_and_filtered_selection(self):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        self.assertNotEqual(self.library.tqex_batch_reset_selection(None, error, len(error)), 0)
+        self.assertNotEqual(self.library.tqex_batch_truncate_columns(None, 0, error, len(error)), 0)
+        for device in (-1, 0):
+            if device == 0 and not torch.cuda.is_available():
+                continue
+            batch = self.create_batch(4, device_index=device)
+            try:
+                slot = self.add_column(batch, 5, [1, 0, 1, 0])
+                status, detail = self.intersect_bool_selection(batch, slot)
+                self.assertEqual(status, 0, detail)
+                for count in (-1, 2):
+                    self.assertNotEqual(self.library.tqex_batch_truncate_columns(batch, count, error, len(error)), 0)
+                    self.assertIn("raw_column_count", error.value.decode())
+                    self.assertEqual(self.library.tqex_batch_column_count(batch), 1)
+                    self.assertEqual(self.export_selection(batch), [0, 2])
+                self._truncate_columns_checked(batch, 0)
+                self.assertEqual(self.export_selection(batch), [0, 1, 2, 3])
+            finally:
+                self.library.tqex_batch_destroy(batch)
+
+    def test_reset_source_contract_requires_layout_and_noncopyable_batch(self):
+        source = BATCH_SOURCE.read_text(encoding="utf-8")
+        reset = source.split("void ResetSelection(tqex_batch_state &state)", 1)[1].split('extern "C"', 1)[0]
+        self.assertIn("state.selection.dim() == 1", reset)
+        self.assertIn("state.selection.scalar_type() == at::kBool", reset)
+        self.assertIn("state.selection.device() == state.device", reset)
+        self.assertIn("state.selection.numel() == state.row_count", reset)
+        self.assertNotIn("if (valid_layout && state.selection_pristine", reset)
+        self.assertLess(reset.index("state.selection_pristine = false;"), reset.index("state.selection.fill_(true)"))
+        internal = (PROJECT_ROOT / "native/src/tqex_batch_internal.hpp").read_text(encoding="utf-8")
+        self.assertIn("tqex_batch_state(const tqex_batch_state &) = delete;", internal)
+        self.assertIn("tqex_batch_state &operator=(const tqex_batch_state &) = delete;", internal)
+
+    def _assert_deferred_count_star_keeps_selection_snapshot(self, device):
+        for mutation in (None, "reset", "truncate"):
+            with self.subTest(device=device, mutation=mutation):
+                batch = self.create_batch(2, device_index=device)
+                aggregate = ctypes.c_void_p()
+                error = ctypes.create_string_buffer(ERROR_CAPACITY)
+                try:
+                    predicate = self.add_column(batch, 5, [1, 0])
+                    status, detail = self.intersect_bool_selection(batch, predicate)
+                    self.assertEqual(status, 0, detail)
+                    self.assertEqual(self.export_selection(batch), [0])
+                    specs = (AggregateSpec * 1)(AggregateSpec(1, 1, -1))
+                    self.assertEqual(self.library.tqex_aggregate_state_create(
+                        specs, 1, device, ctypes.byref(aggregate), error, len(error)), 0, error.value.decode())
+                    self.assertEqual(self.library.tqex_aggregate_state_update_batch(
+                        aggregate, -1, batch, -1, error, len(error)), 0, error.value.decode())
+                    # No aggregate flush/finalize between update and mutation.
+                    # Deferred COUNT(*) must own the update-time [true,false]
+                    # mask, rather than observe an in-place reset of its alias.
+                    if mutation == "reset":
+                        self._reset_selection_checked(batch)
+                    elif mutation == "truncate":
+                        self._truncate_columns_checked(batch, 0)
+                    result = AggregateResult()
+                    self.assertEqual(self.library.tqex_aggregate_state_finalize(
+                        aggregate, ctypes.byref(result), 1, error, len(error)), 0, error.value.decode())
+                    self.assertEqual((result.status, result.is_null, result.value_kind, result.int64_value),
+                                     (0, 0, 1, 1))
+                finally:
+                    if aggregate:
+                        self.library.tqex_aggregate_state_destroy(aggregate)
+                    self.library.tqex_batch_destroy(batch)
+
+    def test_cpu_deferred_count_star_keeps_update_time_selection_after_reset_or_truncate(self):
+        self._assert_deferred_count_star_keeps_selection_snapshot(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_deferred_count_star_keeps_update_time_selection_after_reset_or_truncate(self):
+        self._assert_deferred_count_star_keeps_selection_snapshot(0)
 
 
 if __name__ == "__main__":

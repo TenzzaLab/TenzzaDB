@@ -1044,6 +1044,22 @@ extern "C" int32_t tqex_batch_export_selection(
     }
 }
 
+namespace {
+void ResetSelection(tqex_batch_state &state) {
+    const bool valid_layout = state.selection.defined() && state.selection.dim() == 1 &&
+        state.selection.scalar_type() == at::kBool && state.selection.device() == state.device &&
+        state.selection.numel() == state.row_count;
+    // Keep an actual write: a host flag alone does not prove readiness after
+    // arbitrary external graph replay. The speculative skip-fill path is not
+    // promoted; retain the established reset semantics.
+    state.selection_pristine = false;
+    if (valid_layout) state.selection.fill_(true);
+    else state.selection = at::ones({state.row_count},
+        at::TensorOptions().dtype(at::kBool).device(state.device));
+    state.selection_pristine = true;
+}
+} // namespace
+
 extern "C" int32_t tqex_batch_reset_selection(tqex_batch_state *state, char *error,
                                               size_t error_capacity) {
     CopyError(error, error_capacity, "");
@@ -1051,15 +1067,7 @@ extern "C" int32_t tqex_batch_reset_selection(tqex_batch_state *state, char *err
         if (!state) {
             throw std::invalid_argument("batch state must not be null");
         }
-        if (!state->selection.defined() || state->selection.scalar_type() != at::kBool ||
-            state->selection.device() != state->device ||
-            state->selection.numel() != state->row_count) {
-            state->selection = at::ones(
-                {state->row_count}, at::TensorOptions().dtype(at::kBool).device(state->device));
-        } else {
-            state->selection.fill_(true);
-        }
-        state->selection_pristine = true;
+        ResetSelection(*state);
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));
@@ -1085,17 +1093,7 @@ extern "C" int32_t tqex_batch_truncate_columns(
         }
         state->columns.resize(static_cast<size_t>(raw_column_count));
         state->filter_graph_cache.reset();
-        if (!state->selection.defined() ||
-            state->selection.scalar_type() != at::kBool ||
-            state->selection.device() != state->device ||
-            state->selection.numel() != state->row_count) {
-            state->selection = at::ones(
-                {state->row_count},
-                at::TensorOptions().dtype(at::kBool).device(state->device));
-        } else {
-            state->selection.fill_(true);
-        }
-        state->selection_pristine = true;
+        ResetSelection(*state);
         return 0;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));

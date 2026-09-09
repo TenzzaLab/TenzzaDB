@@ -139,6 +139,34 @@ class DuckdbWholeQueryExecutionTests(unittest.TestCase):
         )
         self.assertEqual(self.status()["selected_engine"], "tqex")
 
+    def test_hybrid_filtered_projection_preserves_residual_in_and_or(self):
+        self.require_native_aggregate_backend()
+        self.connection.execute("CREATE TABLE residual_values(id BIGINT, a INTEGER, b BIGINT)")
+        self.connection.execute(
+            "INSERT INTO residual_values VALUES "
+            "(1,-1,0),(2,6,7),(3,6,8),(4,0,0),(5,NULL,0),(6,-1,NULL),(7,6,-4)"
+        )
+        self.connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+        self.connection.execute("SET tqex_required=true")
+        cases = [
+            ("SELECT id FROM residual_values WHERE a IN (-1,6) AND b>=-3 AND b<=7",
+             [(1,), (2,)]),
+            # Project away both predicate inputs: FILTER projection_map must
+            # not make its remaining column bind to the wrong scan slot.
+            ("SELECT id FROM residual_values WHERE a=-1 OR b=7", [(1,), (2,), (6,)]),
+            ("SELECT b,id FROM residual_values WHERE (a=-1 OR b=7) AND b IS NOT NULL",
+             [(0, 1), (7, 2)]),
+            ("SELECT id FROM residual_values WHERE a IS NULL AND b<>2", [(5,)]),
+            ("SELECT id FROM residual_values WHERE b IS NOT NULL", [(1,), (2,), (3,), (4,), (5,), (7,)]),
+        ]
+        for query, expected in cases:
+            with self.subTest(query=query):
+                self.assertCountEqual(self.connection.execute(query).fetchall(), expected)
+                status = self.status()
+                self.assertEqual(status["selected_engine"], "tqex")
+                self.assertEqual(status["native_physical_children"], 0)
+                self.assertEqual(status["cpu_fallback_executions"], 0)
+
     def test_pure_gpu_rejects_explicit_cpu_device(self):
         self.require_native_aggregate_backend()
         self.connection.execute("CREATE TABLE count_values(a INTEGER)")

@@ -13,6 +13,7 @@
 #include "duckdb/storage/data_table.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <list>
 #include <mutex>
@@ -20,7 +21,6 @@
 #include <unordered_set>
 
 #ifdef TQEX_RESIDENT_VARCHAR_DICTIONARY_CACHE_TEST_MAIN
-#include <atomic>
 #include <cstdlib>
 #include <iostream>
 #include <thread>
@@ -557,11 +557,29 @@ public:
         ResidentVarcharDictionaryPublication publication_p,
         ResidentCacheReservation reservation_p)
         : key(std::move(key_p)), publication(std::move(publication_p)),
+          accounted_bytes(publication.resident_bytes),
           reservation(std::move(reservation_p)) {
+    }
+
+    ~ResidentVarcharDictionaryEntry() {
+        // Keep all charges alive while the native dictionary releases its
+        // original and derived tensors; backend owns its destroy callback.
+        publication.program.reset();
+        publication.backend.reset();
+        payload_growth_reservations.clear();
+        reservation.Reset();
+    }
+
+    idx_t AccountedBytes() const {
+        return accounted_bytes.load(std::memory_order_acquire);
     }
 
     ResidentVarcharDictionaryKey key;
     ResidentVarcharDictionaryPublication publication;
+    std::atomic<idx_t> accounted_bytes;
+    // Mutated only under the owning registry lock. Handle reads use the
+    // atomic high-water mark and cannot observe a partially published charge.
+    vector<ResidentCacheReservation> payload_growth_reservations;
     ResidentCacheReservation reservation;
 };
 
@@ -630,7 +648,7 @@ int32_t ResidentVarcharDictionaryHandle::DeviceIndex() const {
 }
 
 idx_t ResidentVarcharDictionaryHandle::ResidentBytes() const {
-    return entry ? entry->publication.resident_bytes : 0;
+    return entry ? entry->AccountedBytes() : 0;
 }
 
 struct ResidentVarcharDictionaryRegistry::Impl {
@@ -722,7 +740,7 @@ ResidentVarcharDictionaryHandle ResidentVarcharDictionaryRegistry::Acquire(
                 if (impl->query_entries.insert(key).second) {
                     impl->metrics.query_bytes = CheckedAdd(
                         impl->metrics.query_bytes,
-                        found->second.entry->publication.resident_bytes,
+                        found->second.entry->AccountedBytes(),
                         "resident VARCHAR dictionary query bytes");
                 }
                 return ResidentVarcharDictionaryHandle(
@@ -740,7 +758,7 @@ ResidentVarcharDictionaryHandle ResidentVarcharDictionaryRegistry::Acquire(
                 }
                 victim = std::move(candidate->second.entry);
                 impl->metrics.resident_bytes -=
-                    victim->publication.resident_bytes;
+                    victim->AccountedBytes();
                 impl->lru.erase(candidate->second.lru);
                 impl->entries.erase(candidate);
                 impl->metrics.evictions++;
@@ -912,7 +930,7 @@ ResidentVarcharDictionaryRegistry::BeginBuild(
                 }
                 victim = std::move(found->second.entry);
                 impl->metrics.resident_bytes -=
-                    victim->publication.resident_bytes;
+                    victim->AccountedBytes();
                 impl->lru.erase(found->second.lru);
                 impl->entries.erase(found);
                 impl->metrics.evictions++;
@@ -1025,7 +1043,7 @@ bool ResidentVarcharDictionaryRegistry::Publish(
         impl->metrics.last_reason =
             ResidentVarcharDictionaryReason::BUILT;
         impl->metrics.resident_bytes = CheckedAdd(
-            impl->metrics.resident_bytes, entry->publication.resident_bytes,
+            impl->metrics.resident_bytes, entry->AccountedBytes(),
             "resident VARCHAR dictionary cache bytes");
         impl->metrics.peak_bytes =
             std::max(impl->metrics.peak_bytes,
@@ -1033,7 +1051,7 @@ bool ResidentVarcharDictionaryRegistry::Publish(
         if (impl->query_entries.insert(key).second) {
             impl->metrics.query_bytes = CheckedAdd(
                 impl->metrics.query_bytes,
-                entry->publication.resident_bytes,
+                entry->AccountedBytes(),
                 "resident VARCHAR dictionary query bytes");
         }
     }
@@ -1073,6 +1091,55 @@ void ResidentVarcharDictionaryRegistry::Abort(
         }
     }
     flight->condition.notify_all();
+}
+
+bool ResidentVarcharDictionaryRegistry::EnsurePayloadAccounted(
+    const ResidentVarcharDictionaryHandle &handle,
+    int64_t current_live_payload_bytes, string &reason) {
+    reason.clear();
+    if (!handle.entry || current_live_payload_bytes < 0) {
+        throw InvalidInputException("DICTIONARY_PAYLOAD_INVALID_OBSERVATION");
+    }
+    std::lock_guard<std::mutex> guard(impl->lock);
+    const auto found = impl->entries.find(handle.entry->key);
+    if (found == impl->entries.end()) {
+        reason = "DICTIONARY_PAYLOAD_ENTRY_NOT_REGISTERED";
+        return false;
+    }
+    if (found->second.entry.get() != handle.entry.get()) {
+        throw InvalidInputException("DICTIONARY_PAYLOAD_ENTRY_MISMATCH");
+    }
+    auto &entry = *found->second.entry;
+    const auto observed = NumericCast<idx_t>(current_live_payload_bytes);
+    const auto paid = entry.AccountedBytes();
+    if (observed <= paid) {
+        reason = "DICTIONARY_PAYLOAD_ALREADY_ACCOUNTED";
+        return true;
+    }
+    const auto delta = observed - paid;
+    const auto next_resident = CheckedAdd(impl->metrics.resident_bytes, delta,
+                                          "dictionary payload resident bytes");
+    const auto queried = impl->query_entries.count(entry.key) != 0;
+    const auto next_query = queried
+        ? CheckedAdd(impl->metrics.query_bytes, delta, "dictionary payload query bytes")
+        : impl->metrics.query_bytes;
+    // Reserve vector capacity before committing ledger ownership, so publishing
+    // the noexcept reservation move and high-water mark cannot allocate.
+    entry.payload_growth_reservations.reserve(entry.payload_growth_reservations.size() + 1);
+    auto additional = impl->ledger->TryReserve(ResidentCacheClass::VARCHAR_DICTIONARY, delta);
+    if (!additional.Valid() || !additional.Commit()) {
+        impl->metrics.admission_rejections++;
+        impl->metrics.last_reason = ResidentVarcharDictionaryReason::BUDGET_REJECTED;
+        reason = "DICTIONARY_PAYLOAD_BUDGET_REJECTED";
+        return false;
+    }
+    entry.payload_growth_reservations.push_back(std::move(additional));
+    entry.accounted_bytes.store(observed, std::memory_order_release);
+    impl->metrics.resident_bytes = next_resident;
+    impl->metrics.query_bytes = next_query;
+    impl->metrics.peak_bytes = std::max(impl->metrics.peak_bytes, next_resident);
+    reason = "DICTIONARY_PAYLOAD_ACCOUNTED";
+    return true;
 }
 
 void ResidentVarcharDictionaryRegistry::RecordAdmissionUnavailable(
@@ -1171,9 +1238,14 @@ shared_ptr<NativeStringDictionaryProgram> FakeProgram(uintptr_t value) {
 }
 
 shared_ptr<NativeAggregateBackend> FakeBackend(uintptr_t value) {
+    // NativeAggregateBackend inherits enable_shared_from_this: constructing a
+    // shared_ptr directly from a sentinel would dereference its nonexistent
+    // weak_this, even with a noop deleter. Aliasing a real marker owner avoids
+    // that constructor path. Tests use this pointer only as identity; the
+    // TEST_MAIN publication branch must never call backend methods through it.
+    auto owner = make_shared_ptr<uintptr_t>(value);
     return shared_ptr<NativeAggregateBackend>(
-        reinterpret_cast<NativeAggregateBackend *>(value),
-        [](NativeAggregateBackend *) {});
+        owner, reinterpret_cast<NativeAggregateBackend *>(value));
 }
 
 ResidentVarcharDictionaryPublication TestPublication(idx_t bytes,
@@ -1357,6 +1429,95 @@ int main() {
     registry->Clear();
     Require(registry->Metrics().resident_bytes == 0,
             "registry clear retained resident bytes");
+
+    // Dictionary-derived payload charges belong to the publication entry,
+    // survive Clear while a handle pins it, and publish atomically once.
+    auto payload_ledger = shared_ptr<ResidentCacheLedger>(new ResidentCacheLedger(100, 50, 150));
+    auto payload_registry = shared_ptr<ResidentVarcharDictionaryRegistry>(
+        new ResidentVarcharDictionaryRegistry(payload_ledger));
+    const auto payload_key = TestKey(77);
+    bool program_released_while_paid = false;
+    auto payload = TestPublication(40, 77);
+    payload.program = shared_ptr<NativeStringDictionaryProgram>(
+        reinterpret_cast<NativeStringDictionaryProgram *>(uintptr_t(77)),
+        [&](NativeStringDictionaryProgram *) {
+            program_released_while_paid = payload_ledger->Snapshot().resident_bytes == 100;
+        });
+    auto payload_builder = payload_registry->BeginBuild(payload_key, 40);
+    Require(payload_builder.Publish(std::move(payload)), "payload accounting publication failed");
+    auto payload_handle = payload_registry->Acquire(payload_key);
+    string payload_reason;
+    Require(payload_registry->EnsurePayloadAccounted(payload_handle, 60, payload_reason) &&
+                payload_handle.ResidentBytes() == 60 && payload_ledger->Snapshot().resident_bytes == 60,
+            "payload increment was not owned by the dictionary entry");
+    std::atomic<int> payload_successes {0};
+    std::vector<std::thread> payload_threads;
+    for (int index = 0; index < 8; ++index) {
+        payload_threads.emplace_back([&] {
+            string reason;
+            if (payload_registry->EnsurePayloadAccounted(payload_handle, 80, reason)) {
+                ++payload_successes;
+            }
+        });
+    }
+    for (auto &thread : payload_threads) thread.join();
+    Require(payload_successes == 8 && payload_handle.ResidentBytes() == 80 &&
+                payload_registry->Metrics().resident_bytes == 80 &&
+                payload_registry->Metrics().query_bytes == 80 &&
+                payload_ledger->Snapshot().resident_bytes == 80,
+            "concurrent payload observations double charged or lost metrics");
+    Require(payload_registry->EnsurePayloadAccounted(payload_handle, 60, payload_reason) &&
+                payload_handle.ResidentBytes() == 80,
+            "smaller payload observation refunded the safe high-water mark");
+    Require(!payload_registry->EnsurePayloadAccounted(payload_handle, 101, payload_reason) &&
+                payload_reason == "DICTIONARY_PAYLOAD_BUDGET_REJECTED" &&
+                payload_handle.ResidentBytes() == 80 && payload_ledger->Snapshot().reserved_bytes == 0,
+            "payload budget miss changed the paid high-water mark");
+    auto active_payload_query = payload_ledger->TryReserveQueryLive(60);
+    Require(active_payload_query.Valid() &&
+                !payload_registry->EnsurePayloadAccounted(payload_handle, 100, payload_reason),
+            "payload accounting bypassed shared active-query budget");
+    active_payload_query.Reset();
+    payload_registry->BeginQuery();
+    Require(payload_registry->EnsurePayloadAccounted(payload_handle, 100, payload_reason) &&
+                payload_registry->Metrics().query_bytes == 0,
+            "unqueried payload increment changed current query accounting");
+    auto second_payload_handle = payload_registry->Acquire(payload_key);
+    Require(second_payload_handle.ResidentBytes() == 100 &&
+                payload_registry->Metrics().query_bytes == 100,
+            "acquire did not observe the final paid high-water mark");
+    bool negative_rejected = false;
+    try {
+        payload_registry->EnsurePayloadAccounted(payload_handle, -1, payload_reason);
+    } catch (const InvalidInputException &) {
+        negative_rejected = true;
+    }
+    Require(negative_rejected, "negative payload observation was accepted");
+    auto foreign_ledger = shared_ptr<ResidentCacheLedger>(new ResidentCacheLedger(100, 50, 150));
+    auto foreign_registry = shared_ptr<ResidentVarcharDictionaryRegistry>(new ResidentVarcharDictionaryRegistry(foreign_ledger));
+    auto foreign_builder = foreign_registry->BeginBuild(payload_key, 40);
+    Require(foreign_builder.Publish(TestPublication(40, 77)), "foreign entry publication failed");
+    auto foreign_handle = foreign_registry->Acquire(payload_key);
+    bool foreign_rejected = false;
+    try {
+        payload_registry->EnsurePayloadAccounted(foreign_handle, 80, payload_reason);
+    } catch (const InvalidInputException &) {
+        foreign_rejected = true;
+    }
+    Require(foreign_rejected, "same-domain foreign owner was accepted for payload charging");
+    payload_registry->Clear();
+    Require(payload_registry->Metrics().resident_bytes == 0 &&
+                payload_ledger->Snapshot().resident_bytes == 100 && payload_handle.ResidentBytes() == 100,
+            "Clear released payload leases still pinned by live handles");
+    Require(!payload_registry->EnsurePayloadAccounted(payload_handle, 100, payload_reason) &&
+                payload_reason == "DICTIONARY_PAYLOAD_ENTRY_NOT_REGISTERED",
+            "detached payload entry was unexpectedly republished");
+    payload_handle = {};
+    Require(payload_ledger->Snapshot().resident_bytes == 100,
+            "one handle release dropped another handle's payload leases");
+    second_payload_handle = {};
+    Require(payload_ledger->Snapshot().resident_bytes == 0 && program_released_while_paid,
+            "last payload handle leaked charges or released them before native tensors");
     return 0;
 }
 #endif

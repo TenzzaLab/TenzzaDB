@@ -1831,6 +1831,68 @@ class GroupedAggregateCApiTests(unittest.TestCase):
                 self.batch_library.tqex_batch_destroy(batch)
             self.library.tqex_grouped_aggregate_state_destroy(state)
 
+    def _run_count_star_distinct_mask_separation(self, device_index):
+        specs = [
+            GroupedAggregateSpec(1, 2, -1),
+            GroupedAggregateSpec(1, 2, -1),
+            GroupedAggregateSpec(7, 2, 0),
+            GroupedAggregateSpec(2, 2, 1),
+            GroupedAggregateSpec(3, 2, 1),
+            GroupedAggregateSpec(6, 2, 1),
+        ]
+        status, state, error = self.create_state(specs, 4, device_index)
+        self.assertEqual(status, 0, error)
+        batch = ctypes.c_void_p()
+        try:
+            status, batch, error = self.create_batch(9, device_index)
+            self.assertEqual(status, 0, error)
+            groups = (ctypes.c_int64 * 9)(0, 0, 0, 0, 1, 1, 2, 2, 0)
+            group_validity = (ctypes.c_uint8 * 9)(1, 1, 1, 1, 1, 1, 0, 1, 1)
+            values = (ctypes.c_int64 * 9)(5, 5, 7, 9, 11, 12, 13, 17, 19)
+            validity = (ctypes.c_uint8 * 9)(1, 1, 0, 1, 0, 0, 1, 1, 1)
+            selection = (ctypes.c_uint8 * 9)(1, 1, 1, 0, 1, 1, 1, 1, 0)
+            status, group_slot, error = self.add_batch_column(batch, groups, 2, group_validity)
+            self.assertEqual(status, 0, error)
+            status, data_slot, error = self.add_batch_column(batch, values, 2, validity)
+            self.assertEqual(status, 0, error)
+            status, selection_slot, error = self.add_batch_column(batch, selection, 5)
+            self.assertEqual(status, 0, error)
+            self.intersect_batch_bool(batch, selection_slot)
+            for _ in range(2):
+                for input_index, slot in [(-1, -1), (0, data_slot), (1, data_slot)]:
+                    error = ctypes.create_string_buffer(ERROR_CAPACITY)
+                    status = self.library.tqex_grouped_aggregate_state_update_batch(
+                        state, input_index, batch, group_slot, slot, error, len(error)
+                    )
+                    self.assertEqual(status, 0, error.value.decode())
+            status, results, error = self.finalize_state(state, len(specs) * 4)
+            self.assertEqual(status, 0, error)
+            by_key = {(item.spec_index, item.group_index): item for item in results}
+            for group, star, distinct, count, total in [
+                (0, 6, 1, 4, 20), (1, 4, 0, 0, 0),
+                (2, 2, 1, 2, 34), (3, 0, 0, 0, 0),
+            ]:
+                self.assertEqual(by_key[(0, group)].int64_value, star)
+                self.assertEqual(by_key[(1, group)].int64_value, star)
+                self.assertEqual(by_key[(2, group)].int64_value, distinct)
+                self.assertEqual(by_key[(3, group)].int64_value, count)
+                self.assertEqual(by_key[(4, group)].is_null, int(count == 0))
+                self.assertEqual(by_key[(5, group)].is_null, int(count == 0))
+                if count:
+                    self.assertEqual(decode_int128(by_key[(4, group)]), total)
+                    self.assertEqual(by_key[(5, group)].double_value, total / count)
+        finally:
+            if batch:
+                self.batch_library.tqex_batch_destroy(batch)
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_count_star_distinct_mask_separation_cpu(self):
+        self._run_count_star_distinct_mask_separation(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_count_star_distinct_mask_separation(self):
+        self._run_count_star_distinct_mask_separation(0)
+
     def _run_update_many_batch_parity(self, device_index):
         specs = [
             GroupedAggregateSpec(1, 2, -1),
@@ -1974,6 +2036,99 @@ class GroupedAggregateCApiTests(unittest.TestCase):
 
     def test_update_many_batch_matches_repeated_exact_int128_nulls_cpu(self):
         self._run_update_many_batch_parity(-1)
+
+    def _run_int32_chunked_sum_avg(self, device_index):
+        # Cross the native 2^20-row chunk boundary, then update the same state
+        # twice. Both lanes cover INT32 extrema, cancellation and NULL-only
+        # groups; masked extrema must not enter either counts or sums.
+        row_count = (1 << 20) + 17
+        group_pattern = [0, 1, 2, 2, 3, 0, 1, 2]
+        group_valid_pattern = [1, 1, 1, 1, 1, 1, 0, 1]
+        valid_pattern = [1, 1, 1, 1, 0, 0, 1, 1]
+        value_patterns = [
+            [(1 << 31) - 1, -(1 << 31), -(1 << 31),
+             (1 << 31) - 1, -(1 << 31), (1 << 31) - 1, -(1 << 31), 7],
+            [-(1 << 31), (1 << 31) - 1, (1 << 31) - 1,
+             -(1 << 31), (1 << 31) - 1, -(1 << 31), (1 << 31) - 1, -11],
+        ]
+
+        def repeat(pattern, ctype):
+            copies, remainder = divmod(row_count, len(pattern))
+            return (ctype * row_count)(*(pattern * copies + pattern[:remainder]))
+
+        specs = [
+            GroupedAggregateSpec(kind, 1, lane)
+            for lane in range(2) for kind in (2, 3, 6)
+        ]
+        states = []
+        batch = ctypes.c_void_p()
+        try:
+            for _ in range(2):
+                status, state, error = self.create_state(
+                    specs, group_count=4, device_index=device_index
+                )
+                self.assertEqual(status, 0, error)
+                states.append(state)
+            status, batch, error = self.create_batch(row_count, device_index)
+            self.assertEqual(status, 0, error)
+            groups = repeat(group_pattern, ctypes.c_int64)
+            group_validity = repeat(group_valid_pattern, ctypes.c_uint8)
+            status, group_slot, error = self.add_batch_column(
+                batch, groups, 2, group_validity
+            )
+            self.assertEqual(status, 0, error)
+            validity = repeat(valid_pattern, ctypes.c_uint8)
+            # Retain host buffers for the lifetime of the CPU batch.
+            values = [repeat(pattern, ctypes.c_int32) for pattern in value_patterns]
+            inputs = []
+            for lane, buffer in enumerate(values):
+                status, slot, error = self.add_batch_column(batch, buffer, 1, validity)
+                self.assertEqual(status, 0, error)
+                inputs.append(GroupedAggregateBatchInput(lane, slot))
+            for _ in range(2):
+                for item in inputs:
+                    error = ctypes.create_string_buffer(ERROR_CAPACITY)
+                    status = self.library.tqex_grouped_aggregate_state_update_batch(
+                        states[0], item.input_index, batch, group_slot,
+                        item.data_slot, error, len(error),
+                    )
+                    self.assertEqual(status, 0, error.value.decode())
+                status, error = self.update_many_batch(states[1], batch, group_slot, inputs)
+                self.assertEqual(status, 0, error)
+
+            for state in states:
+                status, results, error = self.finalize_state(state, len(specs) * 4)
+                self.assertEqual(status, 0, error)
+                by_key = {(item.spec_index, item.group_index): item for item in results}
+                for lane, pattern in enumerate(value_patterns):
+                    for group in range(4):
+                        count = total = 0
+                        for i, value in enumerate(pattern):
+                            if (group_pattern[i] == group and
+                                    group_valid_pattern[i] and valid_pattern[i]):
+                                occurrences = 2 * ((row_count + 7 - i) // 8)
+                                count += occurrences
+                                total += occurrences * value
+                        self.assertEqual(by_key[(lane * 3, group)].int64_value, count)
+                        sum_result = by_key[(lane * 3 + 1, group)]
+                        avg_result = by_key[(lane * 3 + 2, group)]
+                        self.assertEqual(sum_result.is_null, int(count == 0))
+                        self.assertEqual(avg_result.is_null, int(count == 0))
+                        if count:
+                            self.assertEqual(decode_int128(sum_result), total)
+                            self.assertEqual(avg_result.double_value, total / count)
+        finally:
+            if batch:
+                self.batch_library.tqex_batch_destroy(batch)
+            for state in states:
+                self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    def test_int32_chunked_sum_avg_exact_cpu(self):
+        self._run_int32_chunked_sum_avg(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_int32_chunked_sum_avg_exact(self):
+        self._run_int32_chunked_sum_avg(0)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_cuda_update_many_batch_matches_repeated_and_cpu(self):

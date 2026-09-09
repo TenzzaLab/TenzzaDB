@@ -677,6 +677,90 @@ class SortCApiTests(unittest.TestCase):
         finally:
             self.library.tqex_row_topn_state_destroy(state)
 
+    def exercise_persistent_first_window(self, device_index):
+        # Finalize before and after a second morsel to verify that the first
+        # retained window owns its data and preserves the offset and stable ties.
+        batches = [
+            [(2, 3), (None, 1), (1, 2), (1, 2), (2, None), (0, 1)],
+            [(1, 2), (None, 0), (0, 2), (2, None)],
+        ]
+        for descending in (False, True):
+            for nulls_first in (False, True):
+                with self.subTest(device=device_index, descending=descending,
+                                  nulls_first=nulls_first):
+                    keys = (ResidentSortKeySpec * 2)(
+                        ResidentSortKeySpec(0, 2, descending, nulls_first),
+                        ResidentSortKeySpec(1, 2, not descending, not nulls_first),
+                    )
+                    payload = RowTopNColumnSpec(2, 2)
+                    state = ctypes.c_void_p()
+                    error = ctypes.create_string_buffer(ERROR_CAPACITY)
+                    status = self.library.tqex_row_topn_state_create(
+                        keys, 2, ctypes.byref(payload), 1, 3, 1, 6, 4096,
+                        device_index, ctypes.byref(state), error, len(error)
+                    )
+                    self.assertEqual(status, 0, error.value.decode())
+                    seen = []
+
+                    def rank(value, reverse, null_first):
+                        return (int(not null_first), 0) if value is None else (
+                            int(null_first), -value if reverse else value
+                        )
+
+                    try:
+                        for entries in batches:
+                            first_row = len(seen)
+                            seen.extend(entries)
+                            batch = self.create_batch(len(entries), device_index)
+                            try:
+                                for column in range(2):
+                                    values = (ctypes.c_int64 * len(entries))(
+                                        *[row[column] if row[column] is not None else
+                                          (1 << 63) - 1 - first_row - index
+                                          for index, row in enumerate(entries)]
+                                    )
+                                    valid = (ctypes.c_uint8 * len(entries))(
+                                        *[row[column] is not None for row in entries]
+                                    )
+                                    self.assertEqual(
+                                        self.add_column(batch, values, 2, valid), column
+                                    )
+                                ids = (ctypes.c_int64 * len(entries))(
+                                    *range(first_row, len(seen))
+                                )
+                                self.assertEqual(self.add_column(batch, ids, 2), 2)
+                                status = self.library.tqex_row_topn_state_update(
+                                    state, batch, error, len(error)
+                                )
+                                self.assertEqual(status, 0, error.value.decode())
+                            finally:
+                                self.library.tqex_batch_destroy(batch)
+
+                            rows = (ctypes.c_int64 * 3)()
+                            valid = (ctypes.c_uint8 * 3)()
+                            output = RowTopNOutputColumn(
+                                2, ctypes.cast(rows, ctypes.c_void_p), 3,
+                                None, 0, None, 0, valid, 3, 0
+                            )
+                            count = ctypes.c_int64(-1)
+                            status = self.library.tqex_row_topn_state_finalize(
+                                state, ctypes.byref(output), 1,
+                                ctypes.byref(count), error, len(error)
+                            )
+                            self.assertEqual(status, 0, error.value.decode())
+                            expected = sorted(
+                                range(len(seen)),
+                                key=lambda row: (
+                                    rank(seen[row][0], descending, nulls_first),
+                                    rank(seen[row][1], not descending, not nulls_first),
+                                ),
+                            )[1:4]
+                            self.assertEqual(count.value, 3)
+                            self.assertEqual(list(rows), expected)
+                            self.assertEqual(list(valid), [1, 1, 1])
+                    finally:
+                        self.library.tqex_row_topn_state_destroy(state)
+
     def exercise_persistent_row_topn_full_window(self, device_index):
         row_count = 186
         key_values = [((row * 37) % 29) - 14 for row in range(row_count)]
@@ -1144,6 +1228,107 @@ class SortCApiTests(unittest.TestCase):
     def test_cpu_bound_dictionary_q27_mixed_keys_are_exact(self):
         self.exercise_bound_dictionary_q26_q27_topn(-1, q27=True)
 
+    def exercise_dictionary_finalize_lifecycle(self, device_index, budget):
+        values = [b"zeta", b"alpha", None, b"beta", b"gamma", b"aardvark"]
+        dictionary = self.build_string_dictionary(values, device_index)
+        other_dictionary = self.build_string_dictionary(values, device_index)
+        state = ctypes.c_void_p()
+        key = ResidentSortKeySpec(0, 5, 0, 0)
+        payload = RowTopNColumnSpec(0, 5)
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_row_topn_state_create(
+            ctypes.byref(key), 1, ctypes.byref(payload), 1,
+            2, 1, 3, budget, device_index,
+            ctypes.byref(state), error, len(error)
+        )
+        self.assertEqual(status, 0, error.value.decode())
+
+        def update(indices, domain=None):
+            batch = self.create_batch(len(indices), device_index)
+            try:
+                slot = self.add_string_column(batch, [values[index] for index in indices])
+                row_ids = (ctypes.c_int64 * len(indices))(*indices)
+                row_slot = self.add_column(batch, row_ids, 2)
+                self.attach_string_dictionary(
+                    dictionary if domain is None else domain, batch, row_slot, slot
+                )
+                result = self.library.tqex_row_topn_state_update(
+                    state, batch, error, len(error)
+                )
+                return result, error.value.decode()
+            finally:
+                self.library.tqex_batch_destroy(batch)
+
+        def sizing():
+            output = RowTopNOutputColumn(5, None, 0, None, 0, None, 0, None, 0, 0)
+            count = ctypes.c_int64(-1)
+            result = self.library.tqex_row_topn_state_finalize(
+                state, ctypes.byref(output), 1, ctypes.byref(count), error, len(error)
+            )
+            self.assertEqual(result, 0, error.value.decode())
+            return count.value, output.required_string_bytes
+
+        def finalized():
+            count, byte_count = sizing()
+            offsets = (ctypes.c_int64 * (count + 1))()
+            packed = (ctypes.c_uint8 * byte_count)()
+            valid = (ctypes.c_uint8 * count)()
+            output = RowTopNOutputColumn(
+                5, None, 0, offsets, count + 1, packed, byte_count, valid, count, 0
+            )
+            for _ in range(2):
+                actual_count = ctypes.c_int64(-1)
+                result = self.library.tqex_row_topn_state_finalize(
+                    state, ctypes.byref(output), 1,
+                    ctypes.byref(actual_count), error, len(error)
+                )
+                self.assertEqual(result, 0, error.value.decode())
+                self.assertEqual(actual_count.value, count)
+            data = bytes(packed)
+            return [data[offsets[row]:offsets[row + 1]] if valid[row] else None
+                    for row in range(count)]
+
+        try:
+            self.bind_row_topn_dictionary(state, 0, dictionary)
+            self.assertEqual(sizing(), (0, 0))
+            self.assertEqual(update([0, 1, 2]), (0, ""))
+            self.assertEqual(finalized(), [b"zeta", None])
+            self.assertEqual(sizing(), (2, 4))
+            # Successful update must invalidate the sized output. A single
+            # incoming row fits even the tight 20-byte canonical payload cap.
+            self.assertEqual(update([5]), (0, ""))
+            self.assertEqual(finalized(), [b"alpha", b"zeta"])
+            self.assertEqual(sizing(), (2, 9))
+            # Domain failure happens after cache eviction; canonical values
+            # must remain exportable after the input batch has been destroyed.
+            result, message = update([3], other_dictionary)
+            self.assertNotEqual(result, 0)
+            self.assertIn("domain", message)
+            self.assertEqual(finalized(), [b"alpha", b"zeta"])
+            if budget == 20:
+                result, message = update([3, 4, 0])
+                self.assertNotEqual(result, 0)
+                self.assertIn("payload budget", message)
+                self.assertEqual(finalized(), [b"alpha", b"zeta"])
+            self.assertEqual(update([]), (0, ""))
+            self.assertEqual(finalized(), [b"alpha", b"zeta"])
+        finally:
+            self.library.tqex_row_topn_state_destroy(state)
+            self.library.tqex_string_dictionary_state_destroy(other_dictionary)
+            self.library.tqex_string_dictionary_state_destroy(dictionary)
+
+    def test_cpu_dictionary_finalize_cache_update_failure_and_tight_budget(self):
+        for budget in (20, 4096):
+            with self.subTest(budget=budget):
+                self.exercise_dictionary_finalize_lifecycle(-1, budget)
+
+    def test_cuda_dictionary_finalize_cache_update_failure_and_tight_budget(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA is unavailable")
+        for budget in (20, 4096):
+            with self.subTest(budget=budget):
+                self.exercise_dictionary_finalize_lifecycle(0, budget)
+
     def test_cpu_bound_dictionary_null_descending_offset_is_exact(self):
         self.exercise_bound_dictionary_q26_q27_topn(
             -1, q27=False, descending=True, nulls_first=True,
@@ -1408,6 +1593,14 @@ class SortCApiTests(unittest.TestCase):
     def test_cpu_persistent_row_topn_two_morsels_mixed_keys_and_payloads(self):
         self.exercise_persistent_row_topn(-1)
 
+    def test_cpu_persistent_first_window_preserves_nulls_offset_and_merge(self):
+        self.exercise_persistent_first_window(-1)
+
+    def test_cuda_persistent_first_window_preserves_nulls_offset_and_merge(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA is unavailable")
+        self.exercise_persistent_first_window(0)
+
     def test_cpu_persistent_row_topn_retains_full_186_row_window_in_order(self):
         self.exercise_persistent_row_topn_full_window(-1)
 
@@ -1577,6 +1770,48 @@ class SortCApiTests(unittest.TestCase):
             self.assertEqual(row_count.value, 0)
         finally:
             self.library.tqex_row_topn_state_destroy(state)
+
+    def exercise_null_carrier_secondary_order(self, device_index):
+        # Different values underneath SQL NULLs must never reorder the
+        # previously sorted secondary key, including equal secondary ties.
+        primary = [90, -500, 7, 400, 0, -10]
+        secondary = [1, 2, 3, 0, 4, 2]
+        valid = [0, 0, 1, 0, 1, 0]
+        values = (ctypes.c_int64 * 6)(*primary)
+        seconds = (ctypes.c_int64 * 6)(*secondary)
+        validity = (ctypes.c_uint8 * 6)(*valid)
+        batch = self.create_batch(6, device_index)
+        try:
+            self.add_column(batch, values, 2, validity)
+            self.add_column(batch, seconds, 2)
+            for descending in (False, True):
+                for nulls_first in (False, True):
+                    expected = sorted(range(6), key=lambda row: (
+                        0 if not valid[row] and nulls_first else
+                        2 if not valid[row] else 1,
+                        0 if not valid[row] else (-primary[row] if descending else primary[row]),
+                        secondary[row], row,
+                    ))[1:5]
+                    host = [self.make_key(2, values, descending, nulls_first, validity),
+                            self.make_key(2, seconds)]
+                    resident = [self.make_resident_key(0, 2, descending, nulls_first),
+                                self.make_resident_key(1, 2)]
+                    for result in (self.sort_rows(host, 6, limit=4, offset=1, device_index=device_index),
+                                   self.sort_batch_rows(batch, resident, limit=4, offset=1)):
+                        status, rows, count, error = result
+                        self.assertEqual(status, 0, error)
+                        self.assertEqual(count, 4)
+                        self.assertEqual(rows, expected)
+        finally:
+            self.library.tqex_batch_destroy(batch)
+
+    def test_cpu_null_carriers_preserve_secondary_order(self):
+        self.exercise_null_carrier_secondary_order(-1)
+
+    def test_cuda_null_carriers_preserve_secondary_order(self):
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA is unavailable")
+        self.exercise_null_carrier_secondary_order(0)
 
     def test_stable_multi_key_sort_with_null_order_and_window(self):
         key_a_values = (ctypes.c_int64 * 6)(2, 0, 1, 2, 1, 0)

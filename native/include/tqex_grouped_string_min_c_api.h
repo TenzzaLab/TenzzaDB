@@ -19,6 +19,7 @@ extern "C" {
 
 typedef struct tqex_grouped_string_min_state tqex_grouped_string_min_state;
 typedef struct tqex_batch_state tqex_batch_state;
+typedef struct tqex_string_dictionary_state tqex_string_dictionary_state;
 
 TQEX_GROUPED_STRING_MIN_C_API uint32_t
 tqex_grouped_string_min_c_api_version(void);
@@ -45,12 +46,23 @@ tqex_grouped_string_min_state_reserve(
     char *error, size_t error_capacity);
 
 // Updates MIN(VARCHAR) from the current resident batch selection. SQL NULL is
-// ignored. group_id_slot must be INT32/INT64; string_slot must be VARCHAR.
+// ignored. group_id_slot must be INT32/INT64; string_slot must retain complete
+// raw VARCHAR bytes. Code-only input requires update_dictionary_batch below.
 TQEX_GROUPED_STRING_MIN_C_API int32_t
 tqex_grouped_string_min_state_update_batch(
     tqex_grouped_string_min_state *state, const tqex_batch_state *batch,
     int32_t group_id_slot, int32_t string_slot, char *error,
     size_t error_capacity);
+
+// Additive capability: retain immutable dictionary tensors and reduce codes
+// only; decode selected groups at finalize, even after the dictionary is freed.
+// Further updates must use this entry point with the same dictionary domain.
+TQEX_GROUPED_STRING_MIN_C_API int32_t
+tqex_grouped_string_min_state_update_dictionary_batch(
+    tqex_grouped_string_min_state *state,
+    const tqex_string_dictionary_state *dictionary,
+    const tqex_batch_state *batch, int32_t group_id_slot, int32_t string_slot,
+    char *error, size_t error_capacity);
 
 // Exports only the requested groups, preserving group_ids order. The output is
 // a compact TCR buffer: offsets_out has group_id_count+1 entries and validity

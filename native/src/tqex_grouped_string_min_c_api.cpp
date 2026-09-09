@@ -2,6 +2,7 @@
 #include "tqex_grouped_string_min_c_api.h"
 
 #include "tqex_batch_internal.hpp"
+#include "tqex_string_dictionary_internal.hpp"
 
 #include <ATen/ATen.h>
 
@@ -53,6 +54,8 @@ struct tqex_grouped_string_min_state {
     at::Tensor radix_weights;
     StringMinInputMode input_mode = StringMinInputMode::UNSET;
     TqexDictionaryDomain dictionary_domain;
+    at::Tensor dictionary_offsets;
+    at::Tensor dictionary_bytes;
 
     // Append-only candidate TCR arena. Replaced candidates become stale and
     // are compacted once stale storage materially exceeds the live payload.
@@ -683,21 +686,6 @@ StringMinInputMode ValidateInputMode(
     return desired;
 }
 
-void ValidateAuthoritativeCodeRange(
-    const TqexBatchColumn &string_column,
-    const TqexDictionaryDomain &domain) {
-    auto valid_codes = string_column.dictionary_codes.masked_select(
-        string_column.validity);
-    if (valid_codes.numel() == 0) {
-        return;
-    }
-    if (valid_codes.min().item<int32_t>() < 0 ||
-        valid_codes.max().item<int32_t>() >= domain.cardinality) {
-        throw std::out_of_range(
-            "grouped string MIN dictionary code is outside its domain");
-    }
-}
-
 void UpdateDictionaryResidentState(
     tqex_grouped_string_min_state *state, const tqex_batch_state *batch,
     const TqexBatchColumn &string_column,
@@ -776,7 +764,8 @@ void UpdateDictionaryResidentState(
 
 void UpdateResidentState(tqex_grouped_string_min_state *state,
                          const tqex_batch_state *batch,
-                         int32_t group_id_slot, int32_t string_slot) {
+                         int32_t group_id_slot, int32_t string_slot,
+                         const TqexStringDictionaryCategorySnapshot *snapshot = nullptr) {
     if (!state || !batch) {
         throw std::invalid_argument("string MIN state and batch must not be null");
     }
@@ -805,9 +794,17 @@ void UpdateResidentState(tqex_grouped_string_min_state *state,
     const auto domain = TqexQueryDictionaryDomain(string_column);
     const auto desired_mode = ValidateInputMode(
         state, string_column, domain, batch->row_count);
-    if (desired_mode == StringMinInputMode::GLOBAL_DICTIONARY) {
-        ValidateAuthoritativeCodeRange(string_column, domain);
+    if (state->dictionary_offsets.defined() && !snapshot) {
+        throw std::invalid_argument("dictionary-bound MIN requires a dictionary snapshot");
     }
+    if (!string_column.string_raw_payload_complete &&
+        (!snapshot || desired_mode != StringMinInputMode::GLOBAL_DICTIONARY)) {
+        throw std::invalid_argument("code-only MIN input requires a dictionary snapshot");
+    }
+    // GLOBAL_EXACT_BINARY_LEX_V1 is an attachment-time proof. Public attach
+    // validates every valid code; internal attach accepts only validated
+    // dictionary producers/projections. As in the group-key operator, do not
+    // compact and rescan the entire code column for each MIN consumer.
     if (!batch->selection.defined() ||
         batch->selection.scalar_type() != at::kBool ||
         batch->selection.device() != state->device ||
@@ -828,9 +825,8 @@ void UpdateResidentState(tqex_grouped_string_min_state *state,
         return;
     }
     auto groups = group_column.values.to(at::kLong).index_select(0, selected_rows);
-    const auto min_group = groups.min().item<int64_t>();
-    const auto max_group = groups.max().item<int64_t>();
-    if (min_group < 0 || max_group >= state->active_group_count) {
+    if (groups.lt(0).logical_or(groups.ge(state->active_group_count))
+            .any().item<bool>()) {
         throw std::out_of_range(
             "grouped string MIN group id is outside the active group range");
     }
@@ -842,6 +838,14 @@ void UpdateResidentState(tqex_grouped_string_min_state *state,
     }
 
     if (state->input_mode == StringMinInputMode::GLOBAL_DICTIONARY) {
+        if (snapshot) {
+            state->dictionary_offsets = snapshot->offsets;
+            state->dictionary_bytes = snapshot->bytes;
+            auto codes = string_column.dictionary_codes.index_select(0, selected_rows);
+            state->candidate_codes.scatter_reduce_(0, groups, codes, "amin", true);
+            state->has_value = state->candidate_codes.ne(std::numeric_limits<int32_t>::max());
+            return;
+        }
         UpdateDictionaryResidentState(
             state, batch, string_column, selected_rows, groups);
         return;
@@ -1056,6 +1060,34 @@ extern "C" int32_t tqex_grouped_string_min_state_update_batch(
     }
 }
 
+extern "C" int32_t tqex_grouped_string_min_state_update_dictionary_batch(
+    tqex_grouped_string_min_state *state,
+    const tqex_string_dictionary_state *dictionary,
+    const tqex_batch_state *batch, int32_t group_id_slot, int32_t string_slot,
+    char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    try {
+        if (!state || !batch || string_slot < 0 ||
+            static_cast<size_t>(string_slot) >= batch->columns.size()) {
+            throw std::invalid_argument("dictionary MIN input is unavailable");
+        }
+        TqexStringDictionaryCategorySnapshot snapshot;
+        const auto domain = TqexQueryDictionaryDomain(batch->columns[string_slot]);
+        if (!TqexStringDictionarySnapshotCategories(
+                dictionary, domain, state->device, &snapshot)) {
+            throw std::invalid_argument("dictionary MIN snapshot domain mismatch");
+        }
+        UpdateResidentState(state, batch, group_id_slot, string_slot, &snapshot);
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown dictionary MIN update error");
+        return 1;
+    }
+}
+
 extern "C" int32_t tqex_grouped_string_min_state_finalize_selected(
     const tqex_grouped_string_min_state *state, const int64_t *group_ids,
     int64_t group_id_count, int64_t *offsets_out,
@@ -1089,6 +1121,20 @@ extern "C" int32_t tqex_grouped_string_min_state_finalize_selected(
             validity,
             state->candidate_starts.index_select(0, selected),
             at::zeros_like(lengths));
+        const auto dictionary_backed = state->dictionary_offsets.defined();
+        if (dictionary_backed) {
+            if (group_id_count > std::numeric_limits<int64_t>::max() /
+                    std::max<int64_t>(state->dictionary_bytes.numel(), 1)) {
+                throw std::overflow_error("dictionary MIN selected payload size may overflow");
+            }
+            auto codes = at::where(validity,
+                state->candidate_codes.index_select(0, selected),
+                at::zeros({group_id_count}, state->candidate_codes.options())).to(at::kLong);
+            starts = state->dictionary_offsets.index_select(0, codes);
+            lengths = at::where(validity,
+                state->dictionary_offsets.index_select(0, codes + 1) - starts,
+                at::zeros_like(starts));
+        }
         if (lengths.numel() > 0 && lengths.min().item<int64_t>() < 0) {
             throw std::runtime_error(
                 "string MIN selected length is negative");
@@ -1098,7 +1144,8 @@ extern "C" int32_t tqex_grouped_string_min_state_finalize_selected(
         // and supplied buffers large enough for the actual export.
         const auto required_bytes =
             lengths.numel() == 0 ? 0 : lengths.sum().item<int64_t>();
-        if (required_bytes < 0 || required_bytes > state->arena_size) {
+        if (required_bytes < 0 ||
+            (!dictionary_backed && required_bytes > state->arena_size)) {
             throw std::runtime_error(
                 "string MIN selected byte count exceeds the resident arena");
         }
@@ -1125,7 +1172,8 @@ extern "C" int32_t tqex_grouped_string_min_state_finalize_selected(
 
         auto packed = PackStrings(
             starts, lengths,
-            state->arena_bytes.narrow(0, 0, state->arena_size));
+            dictionary_backed ? state->dictionary_bytes :
+                state->arena_bytes.narrow(0, 0, state->arena_size));
         if (packed.bytes.numel() != required_bytes) {
             throw std::runtime_error(
                 "string MIN packed byte count differs from sizing metadata");

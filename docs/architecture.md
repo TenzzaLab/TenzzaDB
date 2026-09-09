@@ -1,5 +1,32 @@
 # Architecture
 
+## Maintainability migration
+
+The [engine modularity design](superpowers/specs/2026-09-08-engine-modularity.md)
+defines the ongoing split of frontend lowering, execution coordination, storage
+adapters, resident cache ownership, native operator bindings and workload tools.
+The physical root should coordinate general operators; benchmark query numbers
+and schema names must not choose production implementations.
+
+The first extracted module is
+`duckdb_extension/src/include/tqex/execution/host_column_buffer.hpp`: a typed,
+plan-independent storage staging buffer. Its lifetime may extend beyond one
+physical root when immutable ordered input is cached. The remaining large
+execution/lowering/binding files are still migration work, not a finished
+architecture cleanup. Migrated C++ follows the root `.clang-format` configuration
+(development formatter: clang-format 18.1.8); vendored/build/data trees are excluded.
+
+`execution/scan_lifecycle.hpp` now owns the shared primary-scan initialization
+decision. It depends only on the lightweight `native_plan_kind.hpp`, not the
+large lowering structures. Global and local scan state creation use the same
+policy, including resident replay. A single already ordered input run reuses
+its order; multiple runs still pass through the merge ordering path.
+
+Benchmark temporal wire adaptation lives in
+`test_workloads/TPCH/legacy_result_normalization.py`. It decodes the pinned
+Python engine's temporal carriers from oracle types, independently of query IDs
+or schema names, and does not normalize native output or alter timed execution.
+
 TQEX is a SQL frontend plus a whole-query native execution engine. DuckDB parses, binds, catalogs, and optimizes SQL. Execution then belongs entirely to DuckDB or entirely to TQEX.
 
 ## Execution modes
@@ -46,6 +73,23 @@ Sparse grouped TOP-N plans use a persistent ATen group-key encoder. Fixed-width 
 Composite grouping uses a separate 1–8 component C ABI. It performs exact stable tuple grouping over INT32/INT64 physical carriers, preserves independent NULL validity for every component, and keeps append-only dense tuple IDs across morsels. Mixed keys apply the original TQEX TCR/base-257 algorithm to VARCHAR components with raw-byte verification and type-aware selected-window export. DuckDB compression projections and `LogicalGet::projection_ids` are resolved back to physical scan slots before admission. Resident expression keys cover checked INTEGER subtraction and `date_trunc('minute', TIMESTAMP)`; positive numeric residual AND/OR filters run before grouping. Aggregate or key sorting stays resident, and only the final bounded tuple window is exported. Current SQL coverage is ClickBench Q12, Q15, Q17, Q31-Q33, Q36, and Q41-Q43.
 
 Grouped string aggregates keep one old-TQEX-derived active-subset MIN state per VARCHAR aggregate and share the numeric dense group domain. Q22 and Q23 combine selected-only string MIN, COUNT, COUNT DISTINCT, positive/negated contains, and a global 64 MiB output guard. Q24 uses a narrow resident URL/EventTime/rowid scan and late-fetches only the final ten wide rows; the 105 payload columns never enter the GPU candidate pipeline.
+
+Prepared row Top-N retains immutable sort scores and can use a bounded prefix
+of the full input ordering. Eligible CUDA programs enable this prefix by
+default, subject to the existing shape, capture and memory-budget checks.
+Each execution consumes the current selection. A prefix is complete only when
+it contains the full `LIMIT + OFFSET` window; otherwise the complete program
+recomputes the result. After the first miss, that prepared state permanently
+uses the complete path. This caches input ordering and execution strategy,
+not query results, and preserves stable ties and NULL ordering.
+
+`TQEX_ROW_TOPN_PREFIX` is a diagnostic override read when preparing a new native
+state: `0` forces the complete path, `1` enables the prefix explicitly, and
+unknown values disable it. CPU defaults to the complete path; `1` permits CPU
+experiments without implying performance qualification. Prefix storage and
+both Graph pools remain covered by admission accounting. Rejected prefix
+admission retains the complete Graph, and disabling a published prefix after
+a miss keeps its ownership and memory charge stable until state destruction.
 
 The ClickBench 1M development gate now covers all 43 SQL statements in both required modes. Unordered grouped LIMIT, UTF-8 length/domain transforms, canonical HAVING/AVG, selection-scoped VARCHAR CASE, and bounded tie/offset validation complete the remaining shapes without introducing DuckDB execution fallback.
 

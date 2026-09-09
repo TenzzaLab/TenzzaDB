@@ -11,6 +11,7 @@
 
 #if defined(TQEX_HAS_CUDA_GRAPH)
 #include <ATen/cuda/CUDAGraph.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #endif
@@ -331,6 +332,17 @@ int64_t ResidentPayloadBytes(
     const auto add = [&](const at::Tensor &tensor) {
         bytes += TensorPayloadBytes(tensor);
     };
+    // These aliases keep the source allocations alive even after the batch
+    // descriptor is destroyed. Charge the entire backing storage, not just a
+    // potentially smaller view. Aliases may be charged more than once: this is
+    // a conservative admission charge rather than deduplicated physical usage.
+    for (const auto &input :
+         {state.key_inputs[0], state.key_inputs[1], state.sum_input,
+          state.avg_input, state.selection_input}) {
+        if (input.defined()) {
+            bytes += static_cast<__int128>(input.storage().nbytes());
+        }
+    }
     add(state.selected_rows);
     add(state.dense_group_ids);
     for (const auto &key : state.dense_keys) {
@@ -342,12 +354,40 @@ int64_t ResidentPayloadBytes(
     add(state.sum_state);
     add(state.top_ids);
     add(state.output);
+    add(state.host_output);
     if (bytes > std::numeric_limits<int64_t>::max()) {
         throw std::overflow_error(
             "grouped Top-N resident payload exceeds INT64_MAX");
     }
     return static_cast<int64_t>(bytes);
 }
+
+#if defined(TQEX_HAS_CUDA_GRAPH)
+int64_t CapturedResidentPayloadBytes(
+    const tqex_grouped_topn_pipeline_state &state) {
+    if (!state.graph || c10::cuda::CUDACachingAllocator::name() != "native") {
+        throw std::runtime_error(
+            "grouped Top-N graph allocator accounting unavailable");
+    }
+    const auto pool = state.graph->pool();
+    __int128 bytes = ResidentPayloadBytes(state);
+    const auto snapshot = c10::cuda::CUDACachingAllocator::snapshot({0, 0}, false);
+    for (const auto &segment : snapshot.segments) {
+        if (segment.device == state.device.index() &&
+            segment.owner_private_pool_id == pool) {
+            // Include inactive blocks and allocator slack owned by this graph.
+            // Adding to tensor payload can double-charge an output allocation;
+            // it must never omit the retained private-pool reservation.
+            bytes += static_cast<__int128>(segment.total_size);
+        }
+    }
+    if (bytes > std::numeric_limits<int64_t>::max()) {
+        throw std::overflow_error(
+            "grouped Top-N captured resident payload exceeds INT64_MAX");
+    }
+    return static_cast<int64_t>(bytes);
+}
+#endif
 
 void HashBytes(uint64_t &hash, const void *data, size_t size) {
     const auto *bytes = static_cast<const uint8_t *>(data);
@@ -836,10 +876,24 @@ extern "C" int32_t tqex_grouped_topn_pipeline_state_capture(
                     "injected grouped Top-N CUDA Graph capture failure");
             }
             CaptureGraph(state);
+            const auto *inject_accounting_failure = std::getenv(
+                "TQEX_TEST_GROUPED_TOPN_PIPELINE_ACCOUNTING_FAIL");
+            if (inject_accounting_failure && inject_accounting_failure[0] == '1' &&
+                inject_accounting_failure[1] == '\0') {
+                throw std::runtime_error(
+                    "injected grouped Top-N allocator accounting failure");
+            }
+            state->resident_payload_bytes = CapturedResidentPayloadBytes(*state);
             state->captured = true;
             state->capture_fallback = false;
             state->output_ready = true;
         } catch (const std::exception &exception) {
+            // A successfully captured graph whose accounting failed must not
+            // retain an uncharged private pool behind the eager fallback.
+            if (state->graph) {
+                state->graph->reset();
+                state->graph.reset();
+            }
             state->captured = false;
             state->capture_fallback = true;
             state->capture_failure = ExceptionMessage(exception);

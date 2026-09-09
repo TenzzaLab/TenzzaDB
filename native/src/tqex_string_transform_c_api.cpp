@@ -813,13 +813,15 @@ void AppendDictionaryLengthColumn(
             {batch->row_count},
             at::TensorOptions().dtype(at::kLong).device(batch->device));
     } else {
-        auto safe_codes = at::where(
-            input.validity, input.dictionary_codes,
-            at::zeros_like(input.dictionary_codes));
+        // Authoritative attachment proves valid codes are in range and NULL
+        // codes are canonical zero. INT32 index_select accepts that immutable
+        // sidecar directly, without a row-sized mask or INT64 conversion.
         output.values = category_lengths.index_select(
-            0, safe_codes.to(at::kLong));
+            0, input.dictionary_codes);
     }
-    output.validity = input.validity.clone();
+    // Batch validity tensors are immutable; keep their shared owner just as
+    // resident column pages do rather than copying it for each transform.
+    output.validity = input.validity;
     *output_slot = static_cast<int32_t>(batch->columns.size());
     batch->columns.push_back(std::move(output));
 }
@@ -835,6 +837,102 @@ void AppendDomainColumn(tqex_batch_state *batch,
     output.validity = input.validity.clone();
     *output_slot = static_cast<int32_t>(batch->columns.size());
     batch->columns.push_back(std::move(output));
+}
+
+bool AppendDictionaryDomainColumn(
+    const tqex_string_transform_state &state,
+    tqex_string_dictionary_state *dictionary, tqex_batch_state *batch,
+    const TqexBatchColumn &input, int64_t cache_budget,
+    int32_t *output_slot) {
+    const auto domain = TqexQueryDictionaryDomain(input);
+    TqexStringDictionaryCategorySnapshot categories;
+    if (domain.semantics !=
+            TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
+        !input.dictionary_codes.defined() ||
+        !TqexStringDictionarySnapshotCategories(
+            dictionary, domain, state.device, &categories)) {
+        return false;
+    }
+    auto invalid = input.validity.logical_and(
+        input.dictionary_codes.lt(0).logical_or(
+            input.dictionary_codes.ge(domain.cardinality)));
+    if (invalid.any().item<bool>()) {
+        return false;
+    }
+    // These dictionary-owned slices survive SQL re-preparation. Raw output
+    // remains complete for generic grouping and MIN consumers.
+    DomainSlices built;
+    const auto acquire = [&](bool starts) {
+        return TqexStringDictionaryAcquireTransformLut(
+            dictionary, domain, state.device,
+            starts ? "transform:referer-domain:starts:v1"
+                   : "transform:referer-domain:lengths:v1",
+            at::kLong, sizeof(int64_t), cache_budget,
+            [&](const at::Tensor &offsets, const at::Tensor &bytes) {
+                if (!built.starts.defined()) {
+                    TqexBatchColumn source;
+                    source.offsets = offsets;
+                    source.bytes = bytes;
+                    built = ClickBenchRefererDomain(source);
+                }
+                return (starts ? built.starts : built.lengths).contiguous();
+            });
+    };
+    auto starts = acquire(true);
+    auto lengths = acquire(false);
+    if (!starts.values.defined() || !lengths.values.defined()) {
+        return false;
+    }
+    const auto options = at::TensorOptions().dtype(at::kLong).device(state.device);
+    DomainSlices rows;
+    if (domain.cardinality == 0) {
+        rows.starts = at::zeros({batch->row_count}, options);
+        rows.lengths = at::zeros_like(rows.starts);
+    } else {
+        auto codes = at::where(input.validity, input.dictionary_codes,
+                               at::zeros_like(input.dictionary_codes)).to(at::kLong);
+        rows.starts = starts.values.index_select(0, codes);
+        rows.lengths = at::where(input.validity,
+                                 lengths.values.index_select(0, codes),
+                                 at::zeros({batch->row_count}, options));
+    }
+    auto compact = CompactSlices(categories.bytes, rows);
+    TqexBatchColumn output;
+    output.scalar_type = TQEX_BATCH_SCALAR_STRING;
+    output.offsets = std::move(compact.first);
+    output.bytes = std::move(compact.second);
+    output.validity = input.validity.clone();
+    auto category_codes = TqexStringDictionaryAcquireTransformLut(
+        dictionary, domain, state.device,
+        "transform:referer-domain:exact-lex-codes:v1",
+        at::kInt, sizeof(int32_t), cache_budget,
+        [&](const at::Tensor &, const at::Tensor &bytes) {
+            DomainSlices slices {starts.values, lengths.values};
+            auto strings = CompactSlices(bytes, slices);
+            tqex::string_tcr::ResidentStringBuffer transformed {
+                std::move(strings.first), std::move(strings.second)};
+            return tqex::string_tcr::ExactLexEncode(transformed)
+                .codes.to(at::kInt).contiguous();
+        });
+    if (category_codes.values.defined()) {
+        const auto cardinality = domain.cardinality == 0 ? int64_t {0}
+            : int64_t {category_codes.values.max().item<int32_t>()} + 1;
+        auto codes = at::zeros({batch->row_count},
+            at::TensorOptions().dtype(at::kInt).device(state.device));
+        if (domain.cardinality > 0) {
+            const auto source_codes = at::where(input.validity,
+                input.dictionary_codes, at::zeros_like(input.dictionary_codes));
+            codes = at::where(input.validity,
+                category_codes.values.index_select(0, source_codes.to(at::kLong)),
+                codes);
+        }
+        TqexAttachValidatedDictionaryDomain(output, std::move(codes),
+            {DerivedDomainId(domain, state.kind), cardinality,
+             TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1});
+    }
+    *output_slot = static_cast<int32_t>(batch->columns.size());
+    batch->columns.push_back(std::move(output));
+    return true;
 }
 
 void AppendSubstringColumn(const tqex_string_transform_state &state,
@@ -1025,6 +1123,14 @@ tqex_string_transform_state_evaluate_dictionary_batch(
         const auto &input = ValidateInput(state, batch, input_slot);
         ReserveOutputSlot(batch, output_slot);
 
+        if (state->kind == TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN &&
+            AppendDictionaryDomainColumn(*state, dictionary, batch, input,
+                                         max_transform_lut_cache_bytes,
+                                         output_slot)) {
+            *used_transform_lut = 1;
+            return 0;
+        }
+
         at::Tensor transform_lut;
         if (state->kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH) {
             const auto domain = TqexQueryDictionaryDomain(input);
@@ -1036,14 +1142,10 @@ tqex_string_transform_state_evaluate_dictionary_batch(
                 input.dictionary_codes.scalar_type() == at::kInt &&
                 input.dictionary_codes.device() == state->device &&
                 input.dictionary_codes.numel() == batch->row_count;
-            bool codes_in_range = authoritative;
-            if (codes_in_range && batch->row_count > 0) {
-                auto invalid_codes = input.validity.logical_and(
-                    input.dictionary_codes.lt(0).logical_or(
-                        input.dictionary_codes.ge(domain.cardinality)));
-                codes_in_range = !invalid_codes.any().item<bool>();
-            }
-            if (codes_in_range) {
+            // Public attachment validates codes; internal authoritative
+            // producers and projections preserve that proof. Rechecking the
+            // immutable sidecar here would synchronize every warm execution.
+            if (authoritative) {
                 auto acquired = TqexStringDictionaryAcquireTransformLut(
                     dictionary, domain, state->device,
                     "transform:utf8-codepoint-length:v1", at::kLong,

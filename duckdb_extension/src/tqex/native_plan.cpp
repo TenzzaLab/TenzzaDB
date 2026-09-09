@@ -395,13 +395,9 @@ bool VarcharSourceRequiresRawBytes(const NativePlan &plan, idx_t source) {
     // A dictionary-prepared CASE inspects the source categories once and
     // applies only codes per row. Other consumers below may still require raw
     // bytes and therefore keep this source conservative.
-    for (const auto &aggregate : plan.grouped_aggregates) {
-        // The current dictionary MIN state keeps the winning representative
-        // bytes so its final output stays self-contained.
-        if (aggregate.string_min && aggregate.runtime_input_index == source) {
-            return true;
-        }
-    }
+    // Dictionary-backed MIN retains immutable categories and decodes only
+    // selected groups. Physical admission retains raw input for older native
+    // libraries without that additive capability.
     return GroupedKeyRequiresRawVarchar(plan, source);
 }
 
@@ -845,10 +841,9 @@ bool TryResolveDirectVarcharTransformInput(
     return true;
 }
 
-bool TryLowerUtf8LengthTransform(
+bool TryResolveUtf8LengthTransformInput(
     const Expression &expression, const LogicalOperator &scan_source,
-    const LogicalGet &get, NativePlan &plan, idx_t &output_index,
-    string &error) {
+    const LogicalGet &get, idx_t &scan_index, string &error) {
     if (expression.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
         error = "native length transform must be a bound scalar function";
         return false;
@@ -860,9 +855,16 @@ bool TryLowerUtf8LengthTransform(
         error = "native length transform requires exact length(direct VARCHAR) returning BIGINT";
         return false;
     }
+    return TryResolveDirectVarcharTransformInput(
+        *function.children[0], scan_source, get, scan_index, error);
+}
+
+bool TryLowerUtf8LengthTransform(
+    const Expression &expression, const LogicalOperator &scan_source,
+    const LogicalGet &get, NativePlan &plan, idx_t &output_index,
+    string &error) {
     idx_t scan_index = 0;
-    if (!TryResolveDirectVarcharTransformInput(
-            *function.children[0], scan_source, get, scan_index, error)) {
+    if (!TryResolveUtf8LengthTransformInput(expression, scan_source, get, scan_index, error)) {
         return false;
     }
     output_index = FindOrAddStringTransform(
@@ -2085,8 +2087,25 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
             return expression && expression->GetExpressionClass() ==
                                      ExpressionClass::BOUND_CASE;
         });
+    vector<idx_t> category_transform_sources;
+    for (const auto &expression : aggregate_op.expressions) {
+        if (expression->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) continue;
+        const auto &aggregate = expression->Cast<BoundAggregateExpression>();
+        if (!StringUtil::CIEquals(aggregate.function.name, "avg") || aggregate.IsDistinct() ||
+            aggregate.filter || aggregate.order_bys || aggregate.children.size() != 1 ||
+            aggregate.return_type.id() != LogicalTypeId::DOUBLE) continue;
+        idx_t source = 0;
+        string transform_error;
+        if (TryResolveUtf8LengthTransformInput(*aggregate.children[0], *aggregate_op.children[0],
+                                               get, source, transform_error) &&
+            IsEligibleDirectBaseVarcharDictionarySource(get, source) &&
+            !ContainsSource(category_transform_sources, source)) {
+            category_transform_sources.push_back(source);
+        }
+    }
     const auto requires_dictionary_rowid =
         !direct_varchar_group_sources.empty() ||
+        !category_transform_sources.empty() ||
         has_string_case_group ||
         std::any_of(
             grouped_filter_plan.string_filters.begin(),
@@ -2440,12 +2459,19 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
         (void)AddPrimaryScanVarcharDictionaryRequest(
             *native_plan, get, source);
     }
+    // Length producers require an authoritative category source independently
+    // of WHERE. Reserve ROWID before derived slots are assigned, so it cannot
+    // collide with a later AVG(length(...)) output.
+    for (const auto source : category_transform_sources) {
+        (void)AddPrimaryScanVarcharDictionaryRequest(*native_plan, get, source);
+    }
     if (grouped_expression_plan.string_case) {
         (void)AddPrimaryScanVarcharDictionaryRequest(
             *native_plan, get,
             grouped_expression_plan.string_case->referer_input_index);
     }
     if ((!direct_varchar_group_sources.empty() ||
+         !category_transform_sources.empty() ||
          grouped_expression_plan.string_case) &&
         native_plan->runtime_input_count !=
             NativeScanColumnCount(get) + 1) {
@@ -2880,17 +2906,30 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
             aggregate_op, error,
             "PROJECTION/LIMIT/AGGREGATE/PROJECTION");
     }
+    const LogicalFilter *residual_filter = nullptr;
+    if (scan_source->type == LogicalOperatorType::LOGICAL_FILTER) {
+        if (scan_source->children.size() != 1 ||
+            scan_source->children[0]->type != LogicalOperatorType::LOGICAL_GET ||
+            scan_source->expressions.empty()) {
+            return Unsupported(
+                *scan_source,
+                "native grouped unordered LIMIT residual filter requires predicates over one base scan");
+        }
+        residual_filter = &scan_source->Cast<LogicalFilter>();
+        scan_source = scan_source->children[0].get();
+    }
     if (scan_source->type != LogicalOperatorType::LOGICAL_GET) {
         return Unsupported(
             *scan_source,
             "native grouped unordered LIMIT requires a base-table scan");
     }
     auto &get = scan_source->Cast<LogicalGet>();
-    if (aggregate_op.groups.size() != 2 ||
+    if (aggregate_op.groups.size() < 2 ||
+        aggregate_op.groups.size() > TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS ||
         aggregate_op.expressions.size() != 1) {
         return UnsupportedExpression(
             aggregate_op,
-            "native grouped unordered LIMIT supports exactly two group keys and COUNT(*)",
+            "native grouped unordered LIMIT supports two to eight group keys and COUNT(*)",
             "PROJECTION/LIMIT/AGGREGATE");
     }
     if (!TryValidateCanonicalGroupingSet(aggregate_op, error)) {
@@ -2901,22 +2940,70 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
     if (get.function.name != "seq_scan" || !get.function.function ||
         !get.bind_data || get.dynamic_filters ||
         get.extra_info.sample_options ||
-        !get.extra_info.file_filters.empty() ||
-        !get.table_filters.filters.empty()) {
+        !get.extra_info.file_filters.empty()) {
         return Unsupported(
             get,
-            "native grouped unordered LIMIT requires an unfiltered base-table sequential scan");
+            "native grouped unordered LIMIT requires a base-table sequential scan without dynamic filters or sampling");
     }
 
-    if (output_sources.size() != 3) {
+    NativePlan grouped_filter_plan;
+    int32_t filter_root = -1;
+    for (const auto &entry : get.table_filters.filters) {
+        const auto scan_index = FindScanColumn(get, entry.first);
+        if (!scan_index.IsValid() || scan_index.GetIndex() >= NativeScanColumnCount(get)) {
+            return UnsupportedExpression(
+                get, "native grouped unordered LIMIT pushed filter is outside the scan",
+                "PROJECTION/LIMIT/AGGREGATE/GET/table_filter");
+        }
+        const auto &type = NativeScanColumnType(get, scan_index.GetIndex());
+        if (type.id() == LogicalTypeId::VARCHAR) {
+            if (!AppendNativeStringFilter(*entry.second, scan_index.GetIndex(),
+                                          grouped_filter_plan, error)) {
+                return UnsupportedExpression(
+                    get, error, "PROJECTION/LIMIT/AGGREGATE/GET/string_filter");
+            }
+            continue;
+        }
+        const auto next = AppendNativeFilter(*entry.second, scan_index.GetIndex(),
+                                             type, grouped_filter_plan, error);
+        if (next == NATIVE_FILTER_IGNORED) {
+            continue;
+        }
+        if (next == NATIVE_FILTER_ERROR ||
+            !ConjoinNativeFilterRoot(grouped_filter_plan, next, filter_root, error)) {
+            return UnsupportedExpression(
+                get, error, "PROJECTION/LIMIT/AGGREGATE/GET/table_filter");
+        }
+    }
+    if (residual_filter) {
+        for (idx_t index = 0; index < residual_filter->expressions.size(); ++index) {
+            const auto next = AppendNativeResidualFilter(
+                *residual_filter->expressions[index], get, grouped_filter_plan, error);
+            if (next == NATIVE_FILTER_ERROR ||
+                !ConjoinNativeFilterRoot(grouped_filter_plan, next, filter_root, error)) {
+                return UnsupportedExpression(
+                    *residual_filter, error,
+                    "PROJECTION/LIMIT/AGGREGATE/FILTER/expression[" +
+                        std::to_string(index) + "]");
+            }
+        }
+    }
+    if (grouped_filter_plan.filter_clauses.size() > NATIVE_GROUPED_FILTER_MAX_CLAUSES) {
+        return UnsupportedExpression(
+            get, "native grouped residual filter exceeds the 64-clause safety cap",
+            "PROJECTION/LIMIT/AGGREGATE/GET/table_filter");
+    }
+    grouped_filter_plan.filter_root_index = filter_root;
+
+    if (output_sources.size() != aggregate_op.groups.size() + 1) {
         return UnsupportedExpression(
             projection,
-            "native grouped unordered LIMIT output arity must be three",
+            "native grouped unordered LIMIT must output its keys and COUNT(*)",
             "PROJECTION");
     }
 
     vector<NativeGroupedKeySpec> grouped_keys;
-    grouped_keys.reserve(2);
+    grouped_keys.reserve(aggregate_op.groups.size());
     vector<bool> required_scan_columns(NativeScanColumnCount(get), false);
     idx_t required_scan_column_count = 0;
     for (idx_t group_index = 0; group_index < aggregate_op.groups.size();
@@ -2955,12 +3042,17 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
         }
         grouped_keys.push_back(std::move(key_spec));
     }
-    if (grouped_keys[0].logical_type.id() != LogicalTypeId::BIGINT ||
-        grouped_keys[1].logical_type.id() != LogicalTypeId::VARCHAR) {
-        return UnsupportedExpression(
-            aggregate_op,
-            "native grouped unordered LIMIT requires BIGINT and VARCHAR group keys",
-            "AGGREGATE/groups");
+    const auto require_filter_column = [&](idx_t source) {
+        if (!required_scan_columns[source]) {
+            required_scan_columns[source] = true;
+            required_scan_column_count++;
+        }
+    };
+    for (auto source : grouped_filter_plan.filter_input_indices) {
+        require_filter_column(source);
+    }
+    for (const auto &filter : grouped_filter_plan.string_filters) {
+        require_filter_column(filter.input_index);
     }
     if (required_scan_column_count != NativeScanColumnCount(get)) {
         return UnsupportedExpression(
@@ -2992,11 +3084,15 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
     for (auto &expression : projection.expressions) {
         output_types.push_back(expression->return_type);
     }
-    const vector<LogicalType> source_types = {
-        grouped_keys[0].logical_type,
-        grouped_keys[1].logical_type,
-        aggregate.return_type,
-    };
+    vector<LogicalType> source_types;
+    for (auto &key : grouped_keys) {
+        source_types.push_back(key.logical_type);
+        if (key.logical_type.id() == LogicalTypeId::VARCHAR) {
+            key.dictionary_kind = NativeGroupedKeySpec::DictionaryKind::DIRECT;
+            key.dictionary_source_index = key.runtime_source_index;
+        }
+    }
+    source_types.push_back(aggregate.return_type);
     for (idx_t output_index = 0; output_index < output_sources.size();
          output_index++) {
         if (output_sources[output_index] >= source_types.size() ||
@@ -3026,6 +3122,11 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
     native_plan->grouped_unordered_limit = true;
     native_plan->requires_group_key_encoding = true;
     native_plan->grouped_output_sources = std::move(output_sources);
+    native_plan->filter_clauses = std::move(grouped_filter_plan.filter_clauses);
+    native_plan->filter_input_indices = std::move(grouped_filter_plan.filter_input_indices);
+    native_plan->filter_input_scalar_types = std::move(grouped_filter_plan.filter_input_scalar_types);
+    native_plan->filter_root_index = grouped_filter_plan.filter_root_index;
+    native_plan->string_filters = std::move(grouped_filter_plan.string_filters);
 
     NativeGroupedAggregateSpec grouped_spec;
     if (!TryLowerGroupedAggregateSpec(
@@ -3070,11 +3171,19 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
     (void)scan_first_projection;
     (void)scan_last_projection;
 
+    for (const auto &key : native_plan->grouped_keys) {
+        if (key.logical_type.id() == LogicalTypeId::VARCHAR) {
+            (void)AddPrimaryScanVarcharDictionaryRequest(
+                *native_plan, get, key.runtime_source_index);
+        }
+    }
+    AddPrimaryScanVarcharDictionaryRequestsForStringFilters(*native_plan, get);
+
     NativePlanCandidate result;
     result.plan = std::move(native_plan);
     result.decision = TqexSupportDecision(
         true, TqexSupportCode::SUPPORTED,
-        "grouped unordered LIMIT uses resident discovery-order dense ids",
+        "grouped unordered LIMIT uses complete native grouped counts",
         "PROJECTION/LIMIT/AGGREGATE/GET");
     return result;
 }
@@ -3527,6 +3636,31 @@ int32_t AppendNativeFilter(const TableFilter &filter, idx_t filter_column,
     case TableFilterType::IS_NOT_NULL:
         clause.kind = TQEX_FILTER_CLAUSE_IS_NOT_NULL;
         break;
+    case TableFilterType::EXPRESSION_FILTER: {
+        // DuckDB's generic scan pushdown also wraps direct NULL tests in an
+        // ExpressionFilter with one local BoundRef. Preserve the same native
+        // validity-mask semantics as the specialized NULL filter variants.
+        const auto &expression_filter = filter.Cast<ExpressionFilter>();
+        if (!expression_filter.expr || expression_filter.expr->GetExpressionClass() !=
+                ExpressionClass::BOUND_OPERATOR) {
+            error = "native numeric expression filter requires a direct NULL check";
+            return NATIVE_FILTER_ERROR;
+        }
+        const auto &expression = expression_filter.expr->Cast<BoundOperatorExpression>();
+        const auto kind = expression.GetExpressionType();
+        if ((kind != ExpressionType::OPERATOR_IS_NULL &&
+             kind != ExpressionType::OPERATOR_IS_NOT_NULL) ||
+            expression.children.size() != 1 ||
+            expression.children[0]->GetExpressionClass() != ExpressionClass::BOUND_REF ||
+            expression.children[0]->Cast<BoundReferenceExpression>().index != 0 ||
+            expression.children[0]->return_type != column_type) {
+            error = "native numeric expression NULL filter must reference its single scan column";
+            return NATIVE_FILTER_ERROR;
+        }
+        clause.kind = kind == ExpressionType::OPERATOR_IS_NULL
+                          ? TQEX_FILTER_CLAUSE_IS_NULL : TQEX_FILTER_CLAUSE_IS_NOT_NULL;
+        break;
+    }
     case TableFilterType::IN_FILTER: {
         auto &in_filter = filter.Cast<InFilter>();
         clause.kind = TQEX_FILTER_CLAUSE_IN;
@@ -14537,9 +14671,28 @@ NativePlanCandidate LowerGroupedAggregateScan(const LogicalOperator &root) {
     scan->projection_ids.clear();
     scan->table_filters = make_uniq<TableFilterSet>();
 
+    // Optimizer hooks run before ResolveTypes populates LogicalOperator::types.
+    // The validated identity projection's expressions already carry the SQL
+    // output types, including internal decompression to the original key type.
+    vector<LogicalType> grouped_output_types;
+    const auto *output_projection = outer_projection ? outer_projection : order_projection;
+    if (output_projection) {
+        for (const auto &expression : output_projection->expressions) {
+            grouped_output_types.push_back(expression->return_type);
+        }
+    } else {
+        grouped_output_types = {group_type, aggregate.return_type};
+    }
+    if (grouped_output_types.size() != 2 ||
+        (!root.types.empty() && root.types != grouped_output_types)) {
+        return UnsupportedExpression(root,
+            "native grouped COUNT output types differ from its validated SQL projection",
+            "ORDER_BY/PROJECTION");
+    }
+
     auto native_plan = make_uniq<NativePlan>();
     native_plan->kind = NativePlanKind::GROUPED_AGGREGATE_SCAN;
-    native_plan->types = root.types;
+    native_plan->types = std::move(grouped_output_types);
     native_plan->scan = std::move(scan);
     native_plan->grouped_group_key_input_index = group_column_index;
     native_plan->grouped_group_key_type = group_type;
@@ -15908,6 +16061,37 @@ NativePlanCandidate LowerJoinUngroupedAggregate(const LogicalOperator &root) {
     return LowerPersistentFilteredRevenueJoinAggregate(root);
 }
 
+// Integer SUM returns HUGEINT regardless of these signed input widths. A
+// lossless widening cast therefore does not change values, NULLs or the exact
+// sum, and need not materialize an entire derived column. This resolver is
+// deliberately SUM-only: AVG's bound argument type determines its rounding.
+const Expression *TryResolveRawSignedWideningSumInput(const Expression &input, const LogicalGet &get) {
+    if (input.GetExpressionClass() != ExpressionClass::BOUND_CAST) return nullptr;
+    const auto signed_width = [](const LogicalType &type) -> int32_t {
+        switch (type.id()) {
+        case LogicalTypeId::TINYINT: return 8;
+        case LogicalTypeId::SMALLINT: return 16;
+        case LogicalTypeId::INTEGER: return 32;
+        case LogicalTypeId::BIGINT: return 64;
+        default: return 0;
+        }
+    };
+    const Expression *current = &input;
+    while (current->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const auto &cast = current->Cast<BoundCastExpression>();
+        const auto from = signed_width(cast.child->return_type);
+        const auto to = signed_width(cast.return_type);
+        if (cast.try_cast || !from || !to || from > to) return nullptr;
+        current = cast.child.get();
+    }
+    if (current->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) return nullptr;
+    const auto &column = current->Cast<BoundColumnRefExpression>();
+    if (column.depth != 0 || column.binding.table_index != get.table_index ||
+        column.binding.column_index >= NativeScanColumnCount(get) ||
+        current->return_type != NativeScanColumnType(get, column.binding.column_index)) return nullptr;
+    return current;
+}
+
 NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
     NativePlanCandidate result;
     auto &aggregate_op = root.children[0]->Cast<LogicalAggregate>();
@@ -16058,7 +16242,12 @@ NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
             continue;
         }
 
-        auto &input = *aggregate.children[0];
+        const Expression *input_expression = aggregate.children[0].get();
+        if (spec.backend_spec.kind == TQEX_AGGREGATE_KIND_SUM && spec.result_type == LogicalType::HUGEINT) {
+            const auto *raw_sum_input = TryResolveRawSignedWideningSumInput(*input_expression, get);
+            if (raw_sum_input) input_expression = raw_sum_input;
+        }
+        const auto &input = *input_expression;
         if (input.return_type.id() == LogicalTypeId::DECIMAL) {
             string decimal_error;
             if (TryLowerDecimalProductSum(aggregate, get, spec, decimal_error)) {
@@ -16250,6 +16439,14 @@ NativePlanCandidate LowerFilteredScan(const LogicalOperator &root) {
     }
 
     auto *get_node = root.children[0].get();
+    const LogicalFilter *residual_filter = nullptr;
+    if (get_node->type == LogicalOperatorType::LOGICAL_FILTER) {
+        if (get_node->children.size() != 1 || get_node->expressions.empty()) {
+            return Unsupported(*get_node, "native filtered scan requires a unary non-empty residual filter");
+        }
+        residual_filter = &get_node->Cast<LogicalFilter>();
+        get_node = get_node->children[0].get();
+    }
     if (get_node->type != LogicalOperatorType::LOGICAL_GET) {
         return Unsupported(*get_node, "native filtered scan requires a sequential scan child");
     }
@@ -16259,8 +16456,8 @@ NativePlanCandidate LowerFilteredScan(const LogicalOperator &root) {
         return Unsupported(get,
                            "native filtered scan requires a base-table sequential scan without dynamic filters or sampling");
     }
-    if (get.table_filters.filters.empty()) {
-        return Unsupported(get, "native filtered scan requires pushed filters");
+    if (get.table_filters.filters.empty() && !residual_filter) {
+        return Unsupported(get, "native filtered scan requires pushed or residual filters");
     }
     if (root.types.size() != root.expressions.size()) {
         return Unsupported(root, "native filtered scan output arity differs from its projection");
@@ -16280,13 +16477,14 @@ NativePlanCandidate LowerFilteredScan(const LogicalOperator &root) {
                                          "PROJECTION/expression[" + std::to_string(output_index) + "]");
         }
         auto &reference = output.Cast<BoundColumnRefExpression>();
-        if (reference.depth != 0 || reference.binding.table_index != get.table_index ||
-            reference.binding.column_index >= NativeScanColumnCount(get)) {
+        idx_t scan_index = 0;
+        string binding_error;
+        if (!TryResolveGroupedScanBinding(
+                *root.children[0], reference, get, scan_index, binding_error)) {
             return UnsupportedExpression(root,
-                                         "native filtered scan output reference is outside the scan",
+                                         "native filtered scan output reference is outside the scan: " + binding_error,
                                          "PROJECTION/expression[" + std::to_string(output_index) + "]");
         }
-        const auto scan_index = reference.binding.column_index;
         if (root.types[output_index] != NativeScanColumnType(get, scan_index)) {
             return UnsupportedExpression(root,
                                          "native filtered scan output type does not match the scan column",
@@ -16340,6 +16538,26 @@ NativePlanCandidate LowerFilteredScan(const LogicalOperator &root) {
             filter_root = NumericCast<int32_t>(filtered_filter_plan.filter_clauses.size() - 1);
         }
     }
+    if (residual_filter) {
+        // DuckDB may retain IN as mandatory OR comparisons above a scan with
+        // an optional IN hint. Preserve that residual as well as pushed ranges.
+        for (idx_t index = 0; index < residual_filter->expressions.size(); ++index) {
+            string filter_error;
+            const auto next = AppendNativeResidualFilter(
+                *residual_filter->expressions[index], get, filtered_filter_plan, filter_error);
+            if (next == NATIVE_FILTER_ERROR ||
+                !ConjoinNativeFilterRoot(filtered_filter_plan, next, filter_root, filter_error)) {
+                return UnsupportedExpression(
+                    *residual_filter, filter_error,
+                    "PROJECTION/FILTER/expression[" + std::to_string(index) + "]");
+            }
+        }
+        if (filtered_filter_plan.filter_clauses.size() > NATIVE_GROUPED_FILTER_MAX_CLAUSES) {
+            return UnsupportedExpression(
+                *residual_filter, "native residual filter exceeds the 64-clause safety cap",
+                "PROJECTION/FILTER");
+        }
+    }
     filtered_filter_plan.filter_root_index = filter_root;
 
     auto scan = make_uniq<NativeScanSpec>();
@@ -16373,6 +16591,7 @@ struct OrderedFilteredScanShape {
     const vector<BoundOrderByNode> *orders = nullptr;
     const LogicalProjection *order_projection = nullptr;
     const LogicalGet *get = nullptr;
+    vector<idx_t> projection_sources;
     int64_t limit = -1;
     int64_t offset = 0;
     bool has_limit_wrapper = false;
@@ -16456,8 +16675,9 @@ bool TryParseOrderedFilteredScanShape(const LogicalOperator &root, OrderedFilter
 
     for (idx_t order_index = 0; order_index < shape.orders->size(); order_index++) {
         const auto &order_spec = (*shape.orders)[order_index];
-        if (order_spec.type != OrderType::ASCENDING) {
-            error = "native ordered filtered scan currently supports ORDER BY ... ASC only";
+        if (order_spec.type != OrderType::ASCENDING &&
+            order_spec.type != OrderType::DESCENDING) {
+            error = "native ordered filtered scan requires resolved ASC or DESC ordering";
             return false;
         }
         const auto *order_expression = StripInternalIntegralWrappers(order_spec.expression.get());
@@ -16468,12 +16688,54 @@ bool TryParseOrderedFilteredScanShape(const LogicalOperator &root, OrderedFilter
     }
 
     const auto *source = current->children[0].get();
-    const LogicalProjection *first_projection = nullptr;
-    const LogicalProjection *last_projection = nullptr;
-    if (!PeelIdentityProjectionChain(source, first_projection, last_projection, error)) {
-        return false;
+    while (source->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           source->children.size() == 1) {
+        const auto &projection = source->Cast<LogicalProjection>();
+        const auto child_bindings =
+            const_cast<LogicalOperator &>(*source->children[0]).GetColumnBindings();
+        if (projection.expressions.size() != child_bindings.size()) {
+            error = "native ordered projection must preserve its child arity";
+            return false;
+        }
+        vector<idx_t> next_sources;
+        vector<bool> seen(child_bindings.size(), false);
+        for (const auto &projected : projection.expressions) {
+            const auto *expression = StripInternalIntegralWrappers(projected.get());
+            if (!expression || expression->GetExpressionClass() !=
+                                   ExpressionClass::BOUND_COLUMN_REF) {
+                error = "native ordered projection requires direct column references";
+                return false;
+            }
+            const auto &reference = expression->Cast<BoundColumnRefExpression>();
+            optional_idx child_source;
+            for (idx_t index = 0; index < child_bindings.size(); ++index) {
+                if (reference.depth == 0 && reference.binding == child_bindings[index]) {
+                    child_source = index;
+                    break;
+                }
+            }
+            if (!child_source.IsValid() || seen[child_source.GetIndex()]) {
+                error = "native ordered projection requires a one-to-one column permutation";
+                return false;
+            }
+            seen[child_source.GetIndex()] = true;
+            next_sources.push_back(child_source.GetIndex());
+        }
+        if (!shape.order_projection) {
+            shape.order_projection = &projection;
+            shape.projection_sources = std::move(next_sources);
+        } else {
+            for (auto &index : shape.projection_sources) {
+                if (index >= next_sources.size()) {
+                    error = "native ordered projection composition is outside its child";
+                    return false;
+                }
+                index = next_sources[index];
+            }
+        }
+        source = source->children[0].get();
     }
-    if (!first_projection || !last_projection) {
+    if (!shape.order_projection) {
         error = "native ordered filtered scan requires a projection chain below ORDER BY";
         return false;
     }
@@ -16489,7 +16751,18 @@ bool TryParseOrderedFilteredScanShape(const LogicalOperator &root, OrderedFilter
         return false;
     }
     shape.get = &get;
-    shape.order_projection = first_projection;
+    const auto scan_bindings = const_cast<LogicalGet &>(get).GetColumnBindings();
+    for (auto &index : shape.projection_sources) {
+        if (index >= scan_bindings.size() ||
+            scan_bindings[index].table_index != get.table_index ||
+            scan_bindings[index].column_index >= NativeScanColumnCount(get)) {
+            error = "native ordered projection cannot map its source to the stored scan";
+            return false;
+        }
+        // GET can expose a projection_ids subset. Bindings name the original
+        // scan slot, whereas the composed projection names its visible ordinal.
+        index = scan_bindings[index].column_index;
+    }
     return true;
 }
 
@@ -16539,12 +16812,22 @@ NativePlanCandidate LowerOrderedFilteredScan(const LogicalOperator &root) {
                                              "native ordered filtered scan output reference is outside the projection",
                                              "PROJECTION/expression[" + std::to_string(output_index) + "]");
             }
-            native_plan->ordered_output_sources.push_back(reference.binding.column_index);
+            if (reference.binding.column_index >= shape.projection_sources.size()) {
+                return UnsupportedExpression(root,
+                    "native ordered output is outside its scan projection mapping",
+                    "PROJECTION/expression[" + std::to_string(output_index) + "]");
+            }
+            native_plan->ordered_output_sources.push_back(
+                shape.projection_sources[reference.binding.column_index]);
         }
     } else {
         native_plan->ordered_output_sources.reserve(native_plan->types.size());
         for (idx_t output_index = 0; output_index < native_plan->types.size(); output_index++) {
-            native_plan->ordered_output_sources.push_back(output_index);
+            if (output_index >= shape.projection_sources.size()) {
+                return UnsupportedExpression(root,
+                    "native ordered output is outside its scan projection mapping", "ORDER_BY");
+            }
+            native_plan->ordered_output_sources.push_back(shape.projection_sources[output_index]);
         }
     }
 
@@ -16555,13 +16838,13 @@ NativePlanCandidate LowerOrderedFilteredScan(const LogicalOperator &root) {
         auto &reference = order_expression->Cast<BoundColumnRefExpression>();
         if (reference.depth != 0 ||
             reference.binding.table_index != shape.order_projection->table_index ||
-            reference.binding.column_index >= NativeScanColumnCount(*shape.get)) {
+            reference.binding.column_index >= shape.projection_sources.size()) {
             return UnsupportedExpression(
                 root, "native ordered filtered scan sort key is outside the projection",
                 "ORDER_BY/ordering[" + std::to_string(order_index) + "]");
         }
         NativeOrderedSortKeySpec key_spec;
-        key_spec.source_index = reference.binding.column_index;
+        key_spec.source_index = shape.projection_sources[reference.binding.column_index];
         key_spec.type = NativeScanColumnType(*shape.get, key_spec.source_index);
         string key_collation;
         if (key_spec.type.id() == LogicalTypeId::VARCHAR &&
@@ -16739,7 +17022,7 @@ bool ResolveLateMaterializedScanColumn(
 
 bool LooksLikeLateMaterializedOrderedScan(const LogicalOperator &root) {
     const LogicalOperator *current = &root;
-    if (current->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+    while (current->type == LogicalOperatorType::LOGICAL_PROJECTION) {
         if (current->children.size() != 1) {
             return false;
         }
@@ -16768,8 +17051,14 @@ NativePlanCandidate LowerLateMaterializedOrderedScan(const LogicalOperator &root
     NativePlanCandidate result;
     const LogicalProjection *output_projection = nullptr;
     const LogicalOperator *order_source = &root;
-    if (order_source->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-        output_projection = &order_source->Cast<LogicalProjection>();
+    vector<const LogicalProjection *> output_projections;
+    while (order_source->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        if (order_source->children.size() != 1) {
+            return Unsupported(*order_source, "native late-materialized output projection must be unary");
+        }
+        const auto *projection = &order_source->Cast<LogicalProjection>();
+        if (!output_projection) output_projection = projection;
+        output_projections.push_back(projection);
         order_source = order_source->children[0].get();
     }
     auto &outer_order = order_source->Cast<LogicalOrder>();
@@ -16791,9 +17080,14 @@ NativePlanCandidate LowerLateMaterializedOrderedScan(const LogicalOperator &root
     if (!output_projection) {
         output_projection = left_projections.front();
     }
+    // Optimizer compression can add decompression projections above ORDER BY.
+    // Resolve their bindings through the same strict, source-preserving wrapper
+    // checks used for the projections below it; no arbitrary expression is admitted.
+    left_projections.insert(left_projections.end(), output_projections.begin(), output_projections.end());
     auto &join = left_source->Cast<LogicalComparisonJoin>();
     if (outer_order.orders.size() != 1 ||
-        outer_order.orders[0].type != OrderType::ASCENDING ||
+        (outer_order.orders[0].type != OrderType::ASCENDING &&
+         outer_order.orders[0].type != OrderType::DESCENDING) ||
         join.join_type != JoinType::SEMI || join.conditions.size() != 1 ||
         join.conditions[0].comparison != ExpressionType::COMPARE_EQUAL ||
         join.children.size() != 2 ||
@@ -16805,7 +17099,7 @@ NativePlanCandidate LowerLateMaterializedOrderedScan(const LogicalOperator &root
     auto &left_get = join.children[0]->Cast<LogicalGet>();
     auto &top_n = join.children[1]->Cast<LogicalTopN>();
     if (top_n.children.size() != 1 || top_n.orders.size() != 1 ||
-        top_n.orders[0].type != OrderType::ASCENDING ||
+        top_n.orders[0].type != outer_order.orders[0].type ||
         top_n.orders[0].null_order != outer_order.orders[0].null_order ||
         top_n.limit > STANDARD_VECTOR_SIZE ||
         top_n.offset > NATIVE_ORDERED_MAX_WINDOW ||
@@ -16974,7 +17268,7 @@ NativePlanCandidate LowerLateMaterializedOrderedScan(const LogicalOperator &root
     NativeOrderedSortKeySpec sort_key;
     sort_key.source_index = right_sort_index;
     sort_key.type = NativeScanColumnType(right_get, right_sort_index);
-    sort_key.order_type = 0;
+    sort_key.order_type = top_n.orders[0].type == OrderType::DESCENDING ? 1 : 0;
     sort_key.null_order =
         top_n.orders[0].null_order == OrderByNullType::NULLS_FIRST ? 1 : 0;
     native_plan->ordered_sort_keys.push_back(std::move(sort_key));
@@ -17042,13 +17336,44 @@ NativePlanCandidate LowerLateMaterializedOrderedScan(const LogicalOperator &root
     fetch_scan->table_filters = make_uniq<TableFilterSet>();
     native_plan->ordered_fetch_scan = std::move(fetch_scan);
     native_plan->ordered_fetch_output_sources = std::move(fetch_output_sources);
+    bool resident_varchar_output = false;
+    if (native_plan->types.size() == 1 && native_plan->types[0].id() == LogicalTypeId::VARCHAR &&
+        native_plan->ordered_limit > 0 && native_plan->ordered_offset >= 0 &&
+        native_plan->ordered_offset <= static_cast<int64_t>(TQEX_ROW_TOPN_MAX_WINDOW) &&
+        native_plan->ordered_limit <= static_cast<int64_t>(TQEX_ROW_TOPN_MAX_WINDOW) - native_plan->ordered_offset) {
+        const auto left_source = native_plan->ordered_fetch_output_sources[0];
+        const auto &left_column = left_get.GetColumnIds()[left_source];
+        for (idx_t right_source = 0; right_source < NativeScanColumnCount(right_get); ++right_source) {
+            if (!SameLateMaterializedColumn(left_column, right_get.GetColumnIds()[right_source]) ||
+                NativeScanColumnType(right_get, right_source) != native_plan->types[0]) continue;
+            // The same-table/ROWID proof above already establishes identical
+            // source rows. Reuse a VARCHAR payload present in the narrow scan
+            // instead of fetching it again through the late-output scan.
+            const auto previous_requests = native_plan->varchar_dictionary_requests.size();
+            if (!AddPrimaryScanVarcharDictionaryRequest(*native_plan, right_get, right_source)) break;
+            native_plan->ordered_output_sources = {right_source};
+            native_plan->ordered_late_materialized = false;
+            if (CanUseOrderedPersistentTopNPlan(*native_plan)) {
+                native_plan->ordered_fetch_scan.reset();
+                native_plan->ordered_fetch_output_sources.clear();
+                resident_varchar_output = true;
+            } else {
+                native_plan->ordered_output_sources = {right_rowid.GetIndex()};
+                native_plan->ordered_late_materialized = true;
+                native_plan->varchar_dictionary_requests.resize(previous_requests);
+            }
+            break;
+        }
+    }
     native_plan->supports_gpu = true;
     native_plan->supports_hybrid = true;
 
     result.plan = std::move(native_plan);
     result.decision = TqexSupportDecision(
         true, TqexSupportCode::SUPPORTED,
-        "late-materialized rowid TOP_N uses resident ATen and selected-row storage fetch",
+        resident_varchar_output
+            ? "proven rowid TOP_N reuses its existing resident VARCHAR payload"
+            : "late-materialized rowid TOP_N uses resident ATen and selected-row storage fetch",
         "PROJECTION/ORDER_BY/PROJECTION/SEMI_JOIN/TOP_N/GET");
     return result;
 }
@@ -24202,7 +24527,10 @@ NativePlanCandidate LowerTqexPlan(const LogicalOperator &plan) {
         return LowerUngroupedAggregateScan(plan);
     }
     if (plan.type == LogicalOperatorType::LOGICAL_PROJECTION && plan.children.size() == 1 &&
-        plan.children[0]->type == LogicalOperatorType::LOGICAL_GET) {
+        (plan.children[0]->type == LogicalOperatorType::LOGICAL_GET ||
+         (plan.children[0]->type == LogicalOperatorType::LOGICAL_FILTER &&
+          plan.children[0]->children.size() == 1 &&
+          plan.children[0]->children[0]->type == LogicalOperatorType::LOGICAL_GET))) {
         return LowerFilteredScan(plan);
     }
     if (plan.type == LogicalOperatorType::LOGICAL_PROJECTION && plan.children.size() == 1 &&
@@ -24270,10 +24598,11 @@ bool TryGetNativeGroupedTopNPipelineShape(
     if (!plan.filter_clauses.empty() ||
         !plan.expression_instructions.empty() ||
         !plan.string_transforms.empty() || plan.string_case ||
-        plan.string_filters.size() != 1 ||
-        plan.string_filters[0].kind != TQEX_STRING_PREDICATE_NE ||
-        plan.string_filters[0].negate != 0 ||
-        !plan.string_filters[0].literal.empty()) {
+        (!plan.string_filters.empty() &&
+         (plan.string_filters.size() != 1 ||
+          plan.string_filters[0].kind != TQEX_STRING_PREDICATE_NE ||
+          plan.string_filters[0].negate != 0 ||
+          !plan.string_filters[0].literal.empty()))) {
         return reject("FILTER_NOT_CODE_ONLY_EMPTY_NE");
     }
     if (plan.grouped_order_sources.size() != 1 ||
@@ -24368,18 +24697,20 @@ bool TryGetNativeGroupedTopNPipelineShape(
             aggregate_source_offset + shape.avg_aggregate_index})) {
         return reject("OUTPUT_MAPPING");
     }
-    shape.filter_source = plan.string_filters[0].input_index;
-    const auto request = std::find_if(
-        plan.varchar_dictionary_requests.begin(),
-        plan.varchar_dictionary_requests.end(),
-        [&](const NativeVarcharDictionaryRequest &candidate) {
-            return candidate.scan_kind ==
-                       NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
-                   candidate.output_source == shape.filter_source &&
-                   !candidate.requires_raw_varchar;
-        });
-    if (request == plan.varchar_dictionary_requests.end()) {
-        return reject("DICTIONARY_NOT_CODE_ONLY");
+    if (!plan.string_filters.empty()) {
+        shape.filter_source = plan.string_filters[0].input_index;
+        const auto request = std::find_if(
+            plan.varchar_dictionary_requests.begin(),
+            plan.varchar_dictionary_requests.end(),
+            [&](const NativeVarcharDictionaryRequest &candidate) {
+                return candidate.scan_kind ==
+                           NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
+                       candidate.output_source == shape.filter_source &&
+                       !candidate.requires_raw_varchar;
+            });
+        if (request == plan.varchar_dictionary_requests.end()) {
+            return reject("DICTIONARY_NOT_CODE_ONLY");
+        }
     }
     reason = "ELIGIBLE";
     return true;
@@ -24468,6 +24799,7 @@ bool TryGetNativeNumericPairCountWindowShape(
     reason = "ELIGIBLE";
     return true;
 }
+
 
 bool TryGetNativeTemporalMinuteCountShape(
     const NativePlan &plan, NativeTemporalMinuteCountShape &shape,
@@ -24778,6 +25110,11 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
         TryGetNativeNumericPairCountWindowShape(
             plan, numeric_pair_shape, numeric_pair_reason);
     plan.numeric_pair_count_window_capable = false;
+    NativeMultiKeyCountOnceShape multi_key_shape;
+    string multi_key_reason;
+    const auto multi_key_candidate = TryGetNativeMultiKeyCountOnceShape(
+        plan, multi_key_shape, multi_key_reason);
+    plan.multi_key_count_once_capable = false;
     NativeTemporalMinuteCountShape temporal_minute_shape;
     string temporal_minute_reason;
     const auto temporal_minute_candidate =
@@ -24788,6 +25125,8 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
         auto device_requirements = backend_requirements;
         device_requirements.numeric_pair_count_window =
             numeric_pair_candidate && device_index >= 0;
+        device_requirements.multi_key_count_once =
+            multi_key_candidate && device_index >= 0;
         device_requirements.temporal_count_once =
             temporal_minute_candidate && device_index >= 0;
         auto backend = NativeAggregateBackend::Open(
@@ -24795,22 +25134,30 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
         auto numeric_pair_capable =
             static_cast<bool>(backend) &&
             device_requirements.numeric_pair_count_window;
+        auto multi_key_capable = static_cast<bool>(backend) &&
+                                 device_requirements.multi_key_count_once &&
+                                 (multi_key_shape.distinct_value_source == DConstants::INVALID_INDEX ||
+                                  backend->SupportsMultiKeyCountDistinctOnce());
         auto temporal_minute_capable =
             static_cast<bool>(backend) &&
             device_requirements.temporal_count_once;
         if (!backend &&
             (device_requirements.numeric_pair_count_window ||
+             device_requirements.multi_key_count_once ||
              device_requirements.temporal_count_once)) {
             device_requirements.numeric_pair_count_window = false;
+            device_requirements.multi_key_count_once = false;
             device_requirements.temporal_count_once = false;
             backend = NativeAggregateBackend::Open(
                 device_index, device_requirements, error);
             numeric_pair_capable = false;
+            multi_key_capable = false;
             temporal_minute_capable = false;
         }
         if (backend) {
             plan.aggregate_backend = std::move(backend);
             plan.numeric_pair_count_window_capable = numeric_pair_capable;
+            plan.multi_key_count_once_capable = multi_key_capable;
             plan.temporal_minute_count_capable = temporal_minute_capable;
             selected_device = device_index < 0 ? "cpu" : "cuda:" + std::to_string(device_index);
             break;

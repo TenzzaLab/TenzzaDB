@@ -72,7 +72,7 @@ def test_dictionary_count_once_admission_is_shape_based_and_bounded():
     assert "NativePlanKind::GROUPED_AGGREGATE_SCAN" in helper
     assert "TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR" in helper
     assert "LogicalTypeId::VARCHAR" in helper
-    assert "grouped_order_sources[0] != 1" in helper
+    assert "grouped_order_sources[0] != aggregate_source" in helper
     assert "TQEX_DICTIONARY_COUNT_ONCE_MAX_INPUT_ROWS" in helper
     assert "GetTotalRows()" in helper
     assert "TQEX_DICTIONARY_COUNT_ONCE_MAX_LIMIT" in helper
@@ -125,7 +125,7 @@ def test_dictionary_count_once_physical_path_is_warm_only_and_single_morsel():
     replay = source.split(
         "native grouped resident replay shape is invalid", 1
     )[1].split("auto &local_state", 1)[0]
-    assert "grouped_dictionary_count_once_eligible" in replay
+    assert "!native_plan->varchar_dictionary_requests.empty()" in replay
     assert "TruncateBatchColumns" in replay
     assert "ResetBatchSelection" in replay
     assert "PrepareVarcharDictionaryBatch" in replay

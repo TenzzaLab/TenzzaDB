@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "tqex/native_plan_kind.hpp"
 
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -12,6 +13,7 @@
 #include "tqex_grouped_aggregate_c_api.h"
 #include "tqex_hash_join_c_api.h"
 #include "tqex_linear_aggregate_c_api.h"
+#include "tqex_multi_key_count_once_c_api.h"
 #include "tqex/native_stage_graph.hpp"
 #include "tqex_sort_c_api.h"
 #include "tqex_string_transform_c_api.h"
@@ -20,18 +22,6 @@
 namespace duckdb {
 namespace tqex {
 
-enum class NativePlanKind : uint8_t {
-    CONSTANT_ROW,
-    EMPTY_RESULT,
-    FILTERED_SCAN,
-    ORDERED_FILTERED_SCAN,
-    UNGROUPED_AGGREGATE_SCAN,
-    GROUPED_AGGREGATE_SCAN,
-    LINEAR_AGGREGATE_SCAN,
-    JOIN_UNGROUPED_AGGREGATE,
-    PERSISTENT_JOIN_UNGROUPED_DECIMAL_AGGREGATE,
-    STAGE_GRAPH,
-};
 
 class NativeAggregateBackend;
 class NativeFilterProgram;
@@ -105,6 +95,15 @@ struct NativeNumericPairCountWindowShape {
     idx_t key_sources[2] {0, 0};
     int32_t key_scalar_types[2] {0, 0};
     idx_t count_aggregate_index = DConstants::INVALID_INDEX;
+};
+
+struct NativeMultiKeyCountOnceShape {
+    idx_t key_count = 0;
+    idx_t key_sources[TQEX_MULTI_KEY_COUNT_ONCE_MAX_KEYS] {};
+    int32_t key_scalar_types[TQEX_MULTI_KEY_COUNT_ONCE_MAX_KEYS] {};
+    idx_t count_aggregate_index = DConstants::INVALID_INDEX;
+    idx_t distinct_value_source = DConstants::INVALID_INDEX;
+    int32_t distinct_value_scalar_type = 0;
 };
 
 struct NativeTemporalMinuteCountShape {
@@ -286,6 +285,11 @@ struct NativeExpressionCseEntry {
 
 struct NativePlan {
     NativePlanKind kind;
+    // Owned preparation metadata; never a pointer to an expired logical tree.
+    // An empty fingerprint marks an immediate, non-reusable preparation.
+    string prepared_policy_fingerprint;
+    uint64_t prepared_policy_epoch = 0;
+    uint64_t prepared_owner_generation = 0;
     TqexFusionPolicy fusion_policy = TqexFusionPolicy::AUTO;
     TqexFusionPolicy grouped_update_many_policy = TqexFusionPolicy::AUTO;
     TqexFusionPolicy cuda_graph_policy = TqexFusionPolicy::OFF;
@@ -325,6 +329,7 @@ struct NativePlan {
     bool grouped_dictionary_count_once_eligible = false;
     bool grouped_dictionary_distinct_once_eligible = false;
     bool numeric_pair_count_window_capable = false;
+    bool multi_key_count_once_capable = false;
     bool temporal_minute_count_capable = false;
     vector<idx_t> ordered_output_sources;
     vector<NativeOrderedSortKeySpec> ordered_sort_keys;
@@ -411,6 +416,9 @@ bool TryGetNativeGroupedTopNPipelineShape(
     string &reason);
 bool TryGetNativeNumericPairCountWindowShape(
     const NativePlan &plan, NativeNumericPairCountWindowShape &shape,
+    string &reason);
+bool TryGetNativeMultiKeyCountOnceShape(
+    const NativePlan &plan, NativeMultiKeyCountOnceShape &shape,
     string &reason);
 bool TryGetNativeTemporalMinuteCountShape(
     const NativePlan &plan, NativeTemporalMinuteCountShape &shape,

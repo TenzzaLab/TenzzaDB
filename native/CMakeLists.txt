@@ -20,10 +20,18 @@ add_library(tqex_libtorch SHARED
     src/tqex_dictionary_count_once_c_api.cpp
     src/tqex_expression_c_api.cpp
     src/tqex_filter_c_api.cpp
+    src/tqex_filter_graph_c_api.cpp
     src/tqex_fused_expression_c_api.cpp
     src/tqex_group_key_c_api.cpp
     src/tqex_grouped_aggregate_c_api.cpp
     src/tqex_grouped_topn_pipeline_c_api.cpp
+    src/tqex_grouped_topn_v2_c_api.cpp
+    src/tqex_prepared_count_window_c_api.cpp
+    src/tqex_prepared_multi_count_window_c_api.cpp
+    src/tqex_prepared_multi_distinct_window_c_api.cpp
+    src/tqex_prepared_avg_window_c_api.cpp
+    src/tqex_prepared_ungrouped_aggregate_c_api.cpp
+    src/tqex_row_topn_pipeline_c_api.cpp
     src/tqex_grouped_string_min_c_api.cpp
     src/tqex_hash_join_c_api.cpp
     src/tqex_sort_c_api.cpp
@@ -35,9 +43,12 @@ add_library(tqex_libtorch SHARED
     src/tqex_string_tcr_internal.cpp
     src/tqex_string_transform_c_api.cpp
     src/tqex_temporal_count_once_c_api.cpp
+    src/tqex_prepared_temporal_count_window_c_api.cpp
     src/tqex_linear_aggregate_c_api.cpp
     src/tqex_multi_key_count_once_c_api.cpp
+    src/tqex_small_grouped_window_c_api.cpp
     src/tqex_numeric_pair_count_window_c_api.cpp
+    src/tqex_numeric_order_rank_c_api.cpp
     src/tqex_representative_payload_c_api.cpp
     src/tqex_c_api.cpp
     src/tqex_aggregate_c_api.cpp)

@@ -124,6 +124,19 @@ class StringDictionaryCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         cls.library.tqex_string_dictionary_state_create_bounded.restype = ctypes.c_int32
+        cls.library.tqex_string_dictionary_state_set_host_category_mirror_budget.argtypes = [
+            ctypes.POINTER(DictionaryState), ctypes.c_int64,
+            ctypes.c_char_p, ctypes.c_size_t,
+        ]
+        cls.library.tqex_string_dictionary_state_set_host_category_mirror_budget.restype = ctypes.c_int32
+        cls.library.tqex_string_dictionary_state_host_category_mirror_ready.argtypes = [
+            ctypes.POINTER(DictionaryState)
+        ]
+        cls.library.tqex_string_dictionary_state_host_category_mirror_ready.restype = ctypes.c_int32
+        cls.library.tqex_string_dictionary_state_host_category_mirror_owned_bytes.argtypes = [
+            ctypes.POINTER(DictionaryState)
+        ]
+        cls.library.tqex_string_dictionary_state_host_category_mirror_owned_bytes.restype = ctypes.c_int64
         cls.library.tqex_string_dictionary_state_update_batch.argtypes = [
             ctypes.POINTER(DictionaryState),
             ctypes.POINTER(BatchState),
@@ -690,6 +703,135 @@ class StringDictionaryCApiTests(unittest.TestCase):
         self.assertGreater(domains[0], 0)
         self.assertGreater(domains[1], domains[0])
 
+    def _set_host_mirror_budget(self, state, budget, expect_success=True):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_string_dictionary_state_set_host_category_mirror_budget(
+            state, budget, error, len(error))
+        if expect_success:
+            self.assertEqual(status, 0, error.value.decode())
+        else:
+            self.assertNotEqual(status, 0)
+        return error.value.decode()
+
+    def _assert_host_category_mirror(self, device):
+        for values, validity in (
+            ([b"", b"a\x00b", "雪é".encode(), b"\xff", b"a\x00b", b"ignored"],
+             [1, 1, 1, 1, 1, 0]),
+            ([b"ignored", b"also-ignored"], [0, 0]),
+        ):
+            categories = sorted({v for v, valid in zip(values, validity) if valid})
+            mirror_bytes = (len(categories) + 1) * 8 + sum(map(len, categories))
+            original_payload = len(values) * 13 + mirror_bytes
+            for budget in (0, mirror_bytes - 1, mirror_bytes):
+                with self.subTest(device=device, categories=categories, budget=budget):
+                    _, state, _ = self._create_state(device=device)
+                    batch, row_slot, string_slot = self._create_batch(
+                        list(range(len(values))), values, validity, device=device)
+                    try:
+                        self.assertEqual(self.library.tqex_string_dictionary_state_host_category_mirror_ready(state), 0)
+                        self._set_host_mirror_budget(state, budget)
+                        self._update(state, batch, row_slot, string_slot)
+                        self._finalize(state)
+                        expected_ready = int(device == -1 or budget >= mirror_bytes)
+                        expected_owned = mirror_bytes if device >= 0 and expected_ready else 0
+                        self.assertEqual(self.library.tqex_string_dictionary_state_host_category_mirror_ready(state), expected_ready)
+                        self.assertEqual(self.library.tqex_string_dictionary_state_host_category_mirror_owned_bytes(state), expected_owned)
+                        self.assertEqual(self.library.tqex_string_dictionary_state_current_live_payload_bytes(state), original_payload + expected_owned)
+                        self._set_host_mirror_budget(state, 1 << 20, expect_success=False)
+                        domain = DictionaryDomain()
+                        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+                        self.assertEqual(self.library.tqex_string_dictionary_state_domain_info(
+                            state, ctypes.byref(domain), error, len(error)), 0)
+                        self.assertGreater(domain.id, 0)
+                        self.assertEqual((domain.cardinality, domain.semantics), (len(categories), 2))
+                        codes = list(reversed(range(len(categories)))) * 2 + [-2147483648, 2147483647]
+                        selected_validity = [2] * (len(codes) - 2) + [0, 0]
+                        expected = list(reversed(categories)) * 2 + [b"", b""]
+                        exact_bytes = sum(map(len, expected))
+                        for _ in range(3):
+                            self.assertEqual(self._export(state, codes, selected_validity, exact_bytes),
+                                             (expected, [1] * (len(codes) - 2) + [0, 0]))
+                        self.assertEqual(self.library.tqex_string_dictionary_state_current_live_payload_bytes(state), original_payload + expected_owned)
+                        if exact_bytes:
+                            result = ctypes.POINTER(SelectedExport)()
+                            status = self.library.tqex_string_dictionary_state_export_selected(
+                                state, _i32(codes), _u8(selected_validity), len(codes), exact_bytes - 1,
+                                ctypes.byref(result), error, len(error))
+                            self.assertNotEqual(status, 0)
+                            self.assertFalse(result)
+                            self.assertIn(b"budget", error.value)
+                        result = ctypes.POINTER(SelectedExport)()
+                        status = self.library.tqex_string_dictionary_state_export_selected(
+                            state, _i32([len(categories)]), _u8([1]), 1, 100,
+                            ctypes.byref(result), error, len(error))
+                        self.assertNotEqual(status, 0)
+                        self.assertFalse(result)
+                        self.assertIn(b"out of range", error.value)
+                    finally:
+                        self.library.tqex_batch_destroy(batch)
+                        self.library.tqex_string_dictionary_state_destroy(state)
+
+    def test_host_category_mirror_cpu_alias_has_no_extra_payload(self):
+        self._assert_host_category_mirror(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_host_category_mirror_cuda_budget_and_byte_exact_export(self):
+        self._assert_host_category_mirror(0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_host_category_mirror_respects_finalize_overlap_budget(self):
+        values = [f"category-{i:03d}".encode() for i in range(64)]
+        _, state, _ = self._create_state(device=0)
+        batch, row_slot, string_slot = self._create_batch(list(range(64)), values, device=0)
+        try:
+            self._update(state, batch, row_slot, string_slot)
+            finalize_peak = self._estimate(state, 2, rows=64, string_bytes=sum(map(len, values)))
+            self.assertLessEqual(self.library.tqex_string_dictionary_state_peak_live_payload_bytes(state), finalize_peak)
+        finally:
+            self.library.tqex_string_dictionary_state_destroy(state)
+        _, state, _ = self._create_state(device=0, max_live=finalize_peak)
+        try:
+            self._set_host_mirror_budget(state, 1 << 20)
+            self._update(state, batch, row_slot, string_slot)
+            self._finalize(state)
+            self.assertEqual(self.library.tqex_string_dictionary_state_host_category_mirror_ready(state), 0)
+            self.assertEqual(self.library.tqex_string_dictionary_state_host_category_mirror_owned_bytes(state), 0)
+            self.assertLessEqual(self.library.tqex_string_dictionary_state_peak_live_payload_bytes(state), finalize_peak)
+            self.assertEqual(self._export(state, [0], max_bytes=len(values[0])), ([values[0]], [1]))
+        finally:
+            self.library.tqex_batch_destroy(batch)
+            self.library.tqex_string_dictionary_state_destroy(state)
+
+    def test_host_category_mirror_invalid_budget_and_owned_export_lifetime(self):
+        _, state, _ = self._create_state()
+        batch, row_slot, string_slot = self._create_batch([0, 1], [b"a\x00b", b"\xff"])
+        result = ctypes.POINTER(SelectedExport)()
+        try:
+            self.assertIn("non-negative", self._set_host_mirror_budget(state, -1, expect_success=False))
+            self._update(state, batch, row_slot, string_slot)
+            self._finalize(state)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_string_dictionary_state_export_selected(
+                state, _i32([1, 0, -99]), _u8([1, 1, 0]), 3, 4,
+                ctypes.byref(result), error, len(error))
+            self.assertEqual(status, 0, error.value.decode())
+            self.library.tqex_string_dictionary_state_destroy(state)
+            state = None
+            view = SelectedView()
+            self.assertEqual(self.library.tqex_string_dictionary_selected_export_view(
+                result, ctypes.byref(view), error, len(error)), 0)
+            self.assertEqual(bytes(view.bytes[:view.byte_count]), b"\xffa\x00b")
+            self.assertEqual(list(view.offsets[:4]), [0, 1, 4, 4])
+            self.assertEqual(list(view.validity[:3]), [1, 1, 0])
+        finally:
+            if result:
+                self.library.tqex_string_dictionary_selected_export_destroy(result)
+            if state:
+                self.library.tqex_string_dictionary_state_destroy(state)
+            self.library.tqex_batch_destroy(batch)
+        self.assertEqual(self.library.tqex_string_dictionary_state_host_category_mirror_ready(None), -1)
+        self.assertEqual(self.library.tqex_string_dictionary_state_host_category_mirror_owned_bytes(None), -1)
+
     def test_exact_raw_byte_dictionary_selected_export_and_metrics(self):
         state, batches, _, values, validity = self._build_reference_state()
         try:
@@ -718,6 +860,60 @@ class StringDictionaryCApiTests(unittest.TestCase):
             for batch in batches:
                 self.library.tqex_batch_destroy(batch)
             self.library.tqex_string_dictionary_state_destroy(state)
+
+    def test_selected_host_indices_preserve_validity_and_reject_bad_valid_codes(self):
+        for device in (-1, 0):
+            if device == 0 and not torch.cuda.is_available():
+                continue
+            with self.subTest(device=device):
+                state, batches, _, values, validity = self._build_reference_state(device)
+                try:
+                    categories = sorted(set(value for value, valid in zip(values, validity) if valid))
+                    self.assertEqual(self._export(state, [-99, len(categories), 1], [0, 0, 2]),
+                                     ([b'', b'', categories[1]], [0, 0, 1]))
+                    self.assertEqual(self._export(state, []), ([], []))
+                    result = ctypes.POINTER(SelectedExport)()
+                    error = ctypes.create_string_buffer(ERROR_CAPACITY)
+                    status = self.library.tqex_string_dictionary_state_export_selected(
+                        state, _i32([len(categories)]), _u8([2]), 1, 100,
+                        ctypes.byref(result), error, len(error))
+                    self.assertNotEqual(status, 0)
+                    self.assertFalse(result)
+                    self.assertIn(b'out of range', error.value)
+                finally:
+                    for batch in batches:
+                        self.library.tqex_batch_destroy(batch)
+                    self.library.tqex_string_dictionary_state_destroy(state)
+
+    def test_empty_dictionary_exports_nulls_and_selected_byte_cap_is_enforced(self):
+        for device in (-1, 0):
+            if device == 0 and not torch.cuda.is_available():
+                continue
+            with self.subTest(device=device):
+                _, state, _ = self._create_state(device=device)
+                batch, row_slot, string_slot = self._create_batch(
+                    [0, 1], [b'', b''], [0, 0], device=device)
+                try:
+                    self._update(state, batch, row_slot, string_slot)
+                    self._finalize(state)
+                    self.assertEqual(self._export(state, [0, -1], [0, 0], max_bytes=0),
+                                     ([b'', b''], [0, 0]))
+                finally:
+                    self.library.tqex_batch_destroy(batch)
+                    self.library.tqex_string_dictionary_state_destroy(state)
+                state, batches, _, _, _ = self._build_reference_state(device)
+                try:
+                    result = ctypes.POINTER(SelectedExport)()
+                    error = ctypes.create_string_buffer(ERROR_CAPACITY)
+                    status = self.library.tqex_string_dictionary_state_export_selected(
+                        state, _i32([1]), None, 1, 0, ctypes.byref(result), error, len(error))
+                    self.assertNotEqual(status, 0)
+                    self.assertFalse(result)
+                    self.assertIn(b'budget', error.value)
+                finally:
+                    for batch in batches:
+                        self.library.tqex_batch_destroy(batch)
+                    self.library.tqex_string_dictionary_state_destroy(state)
 
     def test_rowid_attach_sets_authoritative_domain_and_reports_sidecar_bytes(self):
         state, batches, _, _, _ = self._build_reference_state()
@@ -784,6 +980,54 @@ class StringDictionaryCApiTests(unittest.TestCase):
             for batch in batches:
                 self.library.tqex_batch_destroy(batch)
             self.library.tqex_string_dictionary_state_destroy(state)
+
+    def _assert_code_only_predicate_null_replay(self, device):
+        for validity in ([1, 1, 0, 1], [0, 0, 0, 0]):
+            with self.subTest(validity=validity):
+                values = [b"", b"alpha", b"ignored-null", b"beta"]
+                _, dictionary, _ = self._create_state(device=device)
+                build, row_slot, string_slot = self._create_batch(
+                    list(range(4)), values, validity, device=device
+                )
+                query = predicate = None
+                try:
+                    self._update(dictionary, build, row_slot, string_slot)
+                    self._finalize(dictionary, expected_rows=4)
+                    query, row_slot = self._create_rowid_batch(
+                        [3, 2, 0, 1], device=device
+                    )
+                    self._attach(dictionary, query, row_slot, -1)
+                    self.library.tqex_batch_destroy(build)
+                    build = None
+                    predicate, literal_owner = self._make_string_state(
+                        2, 0, b"", device=device
+                    )
+                    for _ in range(3):
+                        self._reset_selection(query)
+                        status, used, detail = self._evaluate_dictionary_predicate(
+                            predicate, dictionary, query, 1, 1 << 20
+                        )
+                        self.assertEqual(status, 0, detail)
+                        self.assertEqual(used, 1)
+                        self.assertEqual(
+                            self._selection(query), [0, 3] if any(validity) else []
+                        )
+                    _ = literal_owner
+                finally:
+                    if predicate:
+                        self.library.tqex_string_state_destroy(predicate)
+                    if query:
+                        self.library.tqex_batch_destroy(query)
+                    if build:
+                        self.library.tqex_batch_destroy(build)
+                    self.library.tqex_string_dictionary_state_destroy(dictionary)
+
+    def test_code_only_predicate_null_replay_cpu(self):
+        self._assert_code_only_predicate_null_replay(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_code_only_predicate_null_replay_cuda(self):
+        self._assert_code_only_predicate_null_replay(0)
 
     def test_predicate_lut_evaluates_each_category_once_for_all_shapes_cpu(self):
         values = [
@@ -1892,7 +2136,45 @@ class StringDictionaryCApiTests(unittest.TestCase):
             'extern "C" int32_t tqex_string_dictionary_state_attach_batch', 1
         )[0]
         self.assertNotIn("to(at::kCPU)", update_region)
-        self.assertNotIn("to(at::kCPU)", finalize_region)
+        # Encoding, exact deduplication and category gathering stay on the
+        # device. Only the finished unique-category TCR may be mirrored after
+        # the optional persistent and finalize-overlap budgets admit it.
+        encoding_region, mirror_and_publication = finalize_region.split(
+            "at::Tensor host_offsets;", 1)
+        mirror_region, publication_region = mirror_and_publication.split(
+            "state->sorted_row_ids =", 1)
+        self.assertNotIn("to(at::kCPU)", encoding_region)
+        self.assertNotIn("to(at::kCPU)", publication_region)
+        self.assertIn("ExactLexEncode(valid_strings)", encoding_region)
+        self.assertIn("auto categories = GatherStrings(", encoding_region)
+        self.assertIn("exact.representatives", encoding_region)
+        self.assertEqual(
+            [line.strip() for line in mirror_region.splitlines()
+             if "to(at::kCPU)" in line],
+            ["host_offsets = categories.offsets.to(at::kCPU).contiguous();",
+             "host_bytes = categories.bytes.to(at::kCPU).contiguous();"],
+        )
+        self.assertRegex(
+            mirror_region,
+            r"if \(mirror_bytes <= state->host_category_mirror_budget &&\s*"
+            r"mirror_peak <= state->max_live_payload_bytes &&\s*"
+            r"SaturatingAdd\(final_payload, mirror_bytes\) <=\s*"
+            r"state->max_live_payload_bytes\) \{\s*"
+            r"RecordAdmittedPeak\(state, mirror_peak\);",
+        )
+        self.assertLess(
+            mirror_region.index("RecordAdmittedPeak(state, mirror_peak);"),
+            mirror_region.index("to(at::kCPU)"),
+        )
+        self.assertIn("state->host_category_mirror_budget > 0", mirror_region)
+        self.assertIn("SaturatingAdd(finalize_peak, mirror_bytes)", mirror_region)
+        self.assertIn("host_offsets = categories.offsets;", mirror_region)
+        self.assertIn("host_bytes = categories.bytes;", mirror_region)
+        self.assertIn("state->host_category_mirror_owned_bytes = host_owned_bytes;", publication_region)
+        self.assertIn("SaturatingAdd(payload, state->host_category_mirror_owned_bytes)", source)
+        # Runtime host_category_mirror tests complement these placement guards:
+        # CPU alias ownership, CUDA budget 0/D-1/D, overlap rejection, exact
+        # binary/NULL bytes, export lifetime and no warm payload growth.
         self.assertNotIn("unordered_map", source)
         self.assertIn("EstimateLivePayload", update_region)
         self.assertIn("EstimateLivePayload", finalize_region)

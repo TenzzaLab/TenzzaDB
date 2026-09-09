@@ -1,0 +1,25 @@
+{
+  "scope": "Pre-fix native C ABI graph creation; diagnostic only, not SQL timing",
+  "device": "cuda:0",
+  "method": "Create one program at a time using its formula estimate as max_workspace_bytes; sum torch.cuda.memory_snapshot total_size for newly created nonzero segment_pool_id values. Excludes ordinary allocator pool (0,0).",
+  "shape": {
+    "keys": 1,
+    "aggregates": ["COUNT_STAR", "COUNT_DISTINCT_INT64", "MIN_AUTHORITATIVE_STRING", "MAX_INT64"],
+    "limit": 10,
+    "offset": 0
+  },
+  "measurements": [
+    {"capacity": 16, "create_status": 0, "budget_bytes": 1112704, "graph_pool_reserved_bytes": 2097152},
+    {"capacity": 256, "create_status": 0, "budget_bytes": 15837184, "graph_pool_reserved_bytes": 2097152},
+    {"capacity": 512, "create_status": 0, "budget_bytes": 59985920, "graph_pool_reserved_bytes": 25165824}
+  ],
+  "finding": "The capacity-16 graph pool alone exceeds the accepted budget. Existing estimate is not conservative for allocator granularity. SQL admission must not use this estimate as proven physical accounting.",
+  "limitations": ["Input buffers and CUDA graph driver allocations are not included in private pool totals.", "Graph program is not yet integrated into SQL."],
+  "fix_validation": {
+    "behavior": "Post-capture accounting now charges private segments and rounded persistent-input allocations; over-budget creation fails.",
+    "regression": "Capacity-16 1.2 MB budget returned success before the fix; after the fix it is rejected and a subsequent 64 MiB creation succeeds.",
+    "real_cuda_tests": "2 passed, 72 semantic subtests passed",
+    "native_suite": "407 tests, OK, 85 skipped without GPU access",
+    "cxx23_build": "passed"
+  }
+}

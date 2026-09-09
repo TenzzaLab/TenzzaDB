@@ -1,5 +1,6 @@
 #include "tqex_filter_c_api.h"
 #include "tqex_batch_internal.hpp"
+#include "tqex_filter_graph_internal.hpp"
 
 #include <ATen/ATen.h>
 #if defined(TQEX_HAS_CUDA_GRAPH)
@@ -23,6 +24,7 @@
 struct CompiledClause {
     tqex_filter_clause spec {};
     at::Tensor scalar_value;
+    at::Scalar comparison_scalar;
     at::Tensor in_values;
 };
 
@@ -140,6 +142,13 @@ std::string BuildGraphKey(const tqex_filter_clause *clauses,
         } else if (clause.kind != TQEX_FILTER_CLAUSE_AND) {
             graphable = false;
         }
+        if (clause.kind == TQEX_FILTER_CLAUSE_IN) {
+            AppendGraphKey(key, clause.in_value_count);
+            if (clause.in_value_count > 0) {
+                key.append(reinterpret_cast<const char *>(clause.in_values),
+                           static_cast<size_t>(clause.in_value_count) * ScalarByteWidth(clause.scalar_type));
+            }
+        }
     }
     return key;
 }
@@ -201,7 +210,7 @@ at::Tensor MaterializeByteMask(const at::Tensor &mask, uint8_t *output_mask, int
     return bytes;
 }
 
-at::Tensor CompareTensor(const at::Tensor &data, const at::Tensor &scalar, int32_t compare_kind) {
+at::Tensor CompareTensor(const at::Tensor &data, const at::Scalar &scalar, int32_t compare_kind) {
     switch (compare_kind) {
     case TQEX_FILTER_COMPARE_EQ:
         return data.eq(scalar);
@@ -234,7 +243,12 @@ CompiledClause CompileClause(const tqex_filter_clause &spec, const at::Device &d
         if (!spec.scalar_value) {
             throw std::invalid_argument("compare clause requires scalar_value");
         }
-        clause.scalar_value = CopyTensorFromBlob(spec.scalar_value, 1, spec.scalar_type, device);
+        // Preserve the declared scalar width and own its original host bytes.
+        // Tensor/Scalar comparison passes this value to the kernel directly:
+        // compiling a predicate no longer uploads a one-element CUDA tensor.
+        clause.scalar_value = CopyTensorFromBlob(
+            spec.scalar_value, 1, spec.scalar_type, at::Device(at::kCPU));
+        clause.comparison_scalar = clause.scalar_value.item();
     } else if (spec.kind == TQEX_FILTER_CLAUSE_IN) {
         if (spec.in_value_count < 0) {
             throw std::invalid_argument("in clause value count must be non-negative");
@@ -296,7 +310,8 @@ void ValidateClause(const tqex_filter_clause &spec, int64_t clause_count, int64_
 
 at::Tensor EvaluateCompiled(const tqex_filter_state &state,
                             const std::vector<at::Tensor> &column_data,
-                            const std::vector<at::Tensor> &column_validity) {
+                            const std::vector<at::Tensor> &column_validity,
+                            bool fixed_small_in = false) {
     std::vector<at::Tensor> results(state.clauses.size());
     for (size_t index = 0; index < state.clauses.size(); ++index) {
         const auto &compiled = state.clauses[index];
@@ -312,7 +327,7 @@ at::Tensor EvaluateCompiled(const tqex_filter_state &state,
                 throw std::invalid_argument("compare clause scalar type does not match column");
             }
             results[index] = at::logical_and(
-                CompareTensor(data, compiled.scalar_value, spec.compare_kind),
+                CompareTensor(data, compiled.comparison_scalar, spec.compare_kind),
                 column_validity[static_cast<size_t>(spec.column_index)]);
             break;
         }
@@ -328,9 +343,17 @@ at::Tensor EvaluateCompiled(const tqex_filter_state &state,
             if (NormalizeScalarType(spec.scalar_type) != data.scalar_type()) {
                 throw std::invalid_argument("in clause scalar type does not match column");
             }
+            auto membership = fixed_small_in
+                ? at::zeros_like(data, data.options().dtype(at::kBool))
+                : EvaluateIn(data, compiled.in_values);
+            if (fixed_small_in) {
+                for (int64_t value = 0; value < compiled.in_values.numel(); ++value) {
+                    membership = at::logical_or(
+                        membership, data.eq(compiled.in_values.narrow(0, value, 1)));
+                }
+            }
             results[index] = at::logical_and(
-                EvaluateIn(data, compiled.in_values),
-                column_validity[static_cast<size_t>(spec.column_index)]);
+                membership, column_validity[static_cast<size_t>(spec.column_index)]);
             break;
         }
         case TQEX_FILTER_CLAUSE_AND:
@@ -393,6 +416,9 @@ bool TryApplyCapturedFilter(const tqex_filter_state &state,
     auto cached = std::dynamic_pointer_cast<CapturedFilterGraph>(
         batch->filter_graph_cache);
     if (cached && cached->key == key) {
+        // The disabled legacy path can alias graph output to this selection.
+        // If restored, a failed replay must not leave a stale pristine proof.
+        batch->selection_pristine = false;
         {
             c10::cuda::CUDAStreamGuard guard(cached->stream);
             cached->graph.replay();
@@ -444,6 +470,39 @@ bool TryApplyCapturedFilter(const tqex_filter_state &state,
 #endif
 
 } // namespace
+
+TqexFilterGraphCompiled TqexCloneFilterForGraph(const tqex_filter_state *state) {
+    if (!state) throw std::invalid_argument("FILTER_GRAPH_INVALID_PROGRAM");
+    if (state->clauses.empty() || state->clauses.size() > TQEX_FILTER_GRAPH_MAX_CLAUSES)
+        throw TqexFilterGraphAdmissionMiss("FILTER_GRAPH_CLAUSE_LIMIT");
+    TqexFilterGraphCompiled result;
+    result.semantic_key = state->graph_key;
+    result.device = state->device;
+    result.clause_count = static_cast<int64_t>(state->clauses.size());
+    for (const auto &clause : state->clauses) {
+        if (clause.spec.kind == TQEX_FILTER_CLAUSE_IN) {
+            if (clause.in_values.numel() > TQEX_FILTER_GRAPH_MAX_IN_VALUES)
+                throw TqexFilterGraphAdmissionMiss("FILTER_GRAPH_IN_LIMIT");
+            result.in_value_count += clause.in_values.numel();
+        }
+        for (const auto &literal : {clause.scalar_value, clause.in_values}) {
+            if (literal.defined())
+                result.literal_storage_bytes += static_cast<int64_t>(literal.storage().nbytes());
+        }
+    }
+    result.owner = std::make_shared<tqex_filter_state>(*state);
+    return result;
+}
+
+bool TqexFilterGraphMatchesProgram(const TqexFilterGraphCompiled &compiled,
+                                  const tqex_filter_state *state) {
+    return state && compiled.device == state->device && compiled.semantic_key == state->graph_key;
+}
+
+at::Tensor TqexEvaluateFilterForGraph(const TqexFilterGraphCompiled &compiled,
+    const std::vector<at::Tensor> &values, const std::vector<at::Tensor> &validity) {
+    return EvaluateCompiled(*compiled.owner, values, validity, true);
+}
 
 extern "C" uint32_t tqex_filter_c_api_version(void) {
     return TQEX_FILTER_C_API_VERSION;

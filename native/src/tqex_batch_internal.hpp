@@ -51,6 +51,10 @@ struct tqex_batch_state {
     tqex_batch_state(int64_t row_count_p, int32_t device_index_p, at::Device device_p)
         : row_count(row_count_p), device_index(device_index_p), device(std::move(device_p)) {
     }
+    // A selection tensor and its value/readiness proof must not be shallow
+    // copied into independently mutable batch objects.
+    tqex_batch_state(const tqex_batch_state &) = delete;
+    tqex_batch_state &operator=(const tqex_batch_state &) = delete;
 
     int64_t row_count;
     int32_t device_index;

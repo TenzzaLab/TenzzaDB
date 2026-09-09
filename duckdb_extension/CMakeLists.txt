@@ -14,6 +14,30 @@ set(EXTENSION_SOURCES
     src/tqex/native_aggregate_backend.cpp
     src/tqex/native_stage_graph.cpp
     src/tqex/native_plan.cpp
+    src/tqex/planner/multi_key_count_shape.cpp
+    src/tqex/execution/grouped_window.cpp
+    src/tqex/execution/grouped_topn_v2.cpp
+    src/tqex/execution/prepared_count_window.cpp
+    src/tqex/execution/prepared_multi_count_window.cpp
+    src/tqex/execution/prepared_multi_count_window_sql.cpp
+    src/tqex/execution/prepared_multi_distinct_window.cpp
+    src/tqex/execution/prepared_multi_distinct_window_sql.cpp
+    src/tqex/execution/prepared_avg_window.cpp
+    src/tqex/execution/prepared_avg_window_sql.cpp
+    src/tqex/execution/prepared_ungrouped_aggregate.cpp
+    src/tqex/execution/prepared_ungrouped_aggregate_sql.cpp
+    src/tqex/execution/prepared_temporal_count_window.cpp
+    src/tqex/execution/prepared_temporal_count_window_sql.cpp
+    src/tqex/execution/string_case_category_cache.cpp
+    src/tqex/execution/prepared_count_window_sql.cpp
+    src/tqex/execution/row_topn_pipeline.cpp
+    src/tqex/execution/row_topn_window.cpp
+    src/tqex/execution/grouped_distinct_window.cpp
+    src/tqex/execution/small_grouped_window.cpp
+    src/tqex/execution/numeric_order_rank_cache.cpp
+    src/tqex/execution/numeric_order_rank.cpp
+    src/tqex/execution/numeric_filter_graph.cpp
+    src/tqex/execution/numeric_filter_graph_cache.cpp
     src/tqex/resident_column_page_cache.cpp
     src/tqex/resident_varchar_dictionary_cache.cpp
     src/tqex/physical_tqex_execution.cpp
@@ -91,6 +115,17 @@ target_link_libraries(
 set_target_properties(
   tqex_native_string_case_dictionary_backend_test
   PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+
+add_executable(
+  tqex_string_case_category_cache_test EXCLUDE_FROM_ALL
+  test/string_case_category_cache_test.cpp
+  src/tqex/native_aggregate_backend.cpp
+  src/tqex/resident_varchar_dictionary_cache.cpp
+  src/tqex/execution/string_case_category_cache.cpp)
+target_include_directories(tqex_string_case_category_cache_test PRIVATE src/include)
+target_link_libraries(tqex_string_case_category_cache_test PRIVATE duckdb ${CMAKE_DL_LIBS})
+set_target_properties(tqex_string_case_category_cache_test
+  PROPERTIES CXX_STANDARD 11 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
 
 add_executable(
   tqex_native_count_window_backend_test EXCLUDE_FROM_ALL

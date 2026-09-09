@@ -1,4 +1,5 @@
 import os
+import json
 import unittest
 from pathlib import Path
 
@@ -30,6 +31,50 @@ class DuckdbHookTests(unittest.TestCase):
     def tearDown(self):
         if hasattr(self, "connection"):
             self.connection.close()
+
+    def test_plan_json_exact_bytes_match_pre_append_writer(self):
+        # These bytes were captured from the previously built serializer before
+        # its implementation changed. Do not regenerate them from the candidate.
+        fixtures = json.loads((Path(__file__).parent / "fixtures" / "plan_json_exact.json").read_text())
+        self.connection.execute("CREATE TABLE plan_fixture(a INTEGER, b INTEGER)")
+        for index, fixture in enumerate(fixtures):
+            with self.subTest(fixture=index):
+                actual = self.connection.execute(
+                    "SELECT tqex_plan_json FROM get_tqex_plan_json(?, enable_optimizer := ?)",
+                    [fixture["sql"], fixture["optimizer"]],
+                ).fetchone()[0]
+                self.assertEqual(actual, fixture["expected"])
+                # Covers JSON escaping separately from exact byte equivalence:
+                # controls 0..31, quotes, backslash and UTF-8 survive parsing.
+                parsed = json.loads(actual)
+                self.assertIn("op", parsed)
+                self.assertIn("children", parsed)
+        escaped = json.loads(fixtures[-1]["expected"])["params"]["exprs"][0]
+        self.assertEqual(escaped["alias"], ''.join(chr(i) for i in range(1, 32)) + '"\\雪')
+        self.assertEqual(escaped["expr"]["alias"], escaped["alias"])
+        self.assertIn(chr(0), escaped["expr"]["const"])
+
+    def test_plan_json_status_rotation_preserves_exact_bytes_and_counts(self):
+        self.connection.execute("PREPARE json_status AS SELECT * FROM tqex_hook_status()")
+
+        def status():
+            row = self.connection.execute("EXECUTE json_status").fetchone()
+            return dict(zip([column[0] for column in self.connection.description], row))
+
+        before = status()
+        self.assertEqual(status(), before)
+        self.assertEqual(self.connection.execute('SELECT 17 AS "quote""\\雪"').fetchone(), (17,))
+        first = status()
+        self.assertEqual(first["previous_plan_json"], before["last_plan_json"])
+        self.assertIn('"alias":"quote\\"\\\\雪"', first["last_plan_json"])
+        self.assertEqual(self.connection.execute("SELECT 29 AS next_alias").fetchone(), (29,))
+        second = status()
+        self.assertEqual(second["previous_plan_json"], first["last_plan_json"])
+        self.assertEqual(status(), second)
+        for previous, current in [(before, first), (first, second)]:
+            for counter in ["captured_plans", "finalized_plans", "physical_handoffs"]:
+                self.assertEqual(current[counter], previous[counter] + 1)
+            self.assertIsInstance(json.loads(current["last_plan_json"]), dict)
 
     def test_optimizer_hook_captures_plan_and_preserves_cpu_result(self):
         self.connection.execute("CREATE TABLE hits(a INTEGER)")

@@ -1,8 +1,126 @@
 # Performance ledger
 
-Updated 2026-09-02. This is an engineering ledger, not a release claim. A
+ClickBench updated 2026-09-09; TPC-H retains the 2026-09-02 snapshot.
+This is an engineering ledger, not a release claim. A
 speedup is reported only when the compared samples have the same SQL, data,
 timing scope, and a passing correctness check.
+
+Latest full-workload refresh: [prepared AVG/default-prefix matrix with cache/Graph evidence](docs/benchmarks/2026-09-09-avg-prefix-full-matrix.json),
+2 warmups / 7 samples, 43/43 correct, childless and zero-fallback in each mode.
+Fifteen queries pass both baselines in both modes: Q6, Q9, Q10, Q21, Q22,
+Q23, Q24, Q25, Q28, Q29, Q31, Q32, Q33, Q35, Q37.
+Compared with the preceding fourteen-query checkpoint, Q9/Q24/Q25/Q28 qualify,
+while Q17/Q34/Q38 do not reproduce their shared gates. Q25 and Q28 now confirm
+their focused gains in the full workload. Q28 reaches Python/DuckDB ratios
+12.844x/8.753x (GPU) and 10.028x/7.406x (hybrid).
+Earlier focused and full samples are preserved, not substituted for this matrix;
+28 queries still miss at least one required gate.
+No timed sample reports a known allocated input-cache miss. The full 2x
+objective remains unmet. Optimization priority
+is now the queries slower than the fixed Python baseline, first reaching Python
+2x before continuing toward the unchanged DuckDB gate. Current leading gaps
+include Q7, Q3, Q40, Q20, Q19 and Q42 in that full matrix; master-era Python source is the algorithm and
+input-reuse reference, not a license to change timing scope or cache results.
+
+Newer [isolated AVG/prefix focused evidence](docs/benchmarks/2026-09-09-avg-prefix-isolated-sql.json)
+qualifies Q25 and Q28 in both modes, with two warmups and seven complete-SQL samples.
+Q28 reaches Python/DuckDB ratios 9.636x/8.167x (GPU), 7.127x/6.824x (hybrid);
+Q25 reaches 2.515x/2.478x and 2.350x/2.774x. All eight cases are correct,
+childless and zero-fallback, but Q26/Q27 still lack a shared gate.
+These focused runs explicitly enable the row-prefix strategy; the subsequent
+default-configuration full matrix above confirms Q25/Q28 without that override.
+The earlier admission A/B/formal reports are marked for remeasurement because
+an unscheduled CPU probe could have overlapped. Only the subsequent isolated
+reports support these focused figures.
+
+[Producer-backed minute-key evidence](docs/benchmarks/2026-09-09-minute-key-sql.json)
+subsequently qualifies Q19 in both modes: GPU Python3.667x/DuckDB9.517x and
+hybrid3.105x/7.683x. The warm path reuses a proven full-input minute feature
+and group index, while recomputing predicates and counts. Both modes are
+oracle-correct, childless and zero-fallback. This focused pass awaits the next
+full refresh and does not change the fifteen-query count above.
+
+Newest [row Top-N / numeric-pair focused evidence](docs/benchmarks/2026-09-09-row-pair-sql.json)
+uses the same 2 warmups / 7 complete-SQL samples. Q27 reaches Python 2x in
+both modes (2.329x GPU, 2.416x hybrid), but DuckDB ratios are only 1.226x/1.359x.
+Q26, Q41 and Q42 reach Python 2x in this GPU run but not in hybrid; retain
+their samples as provisional, not shared passes. All eight query/mode results
+are oracle-correct, childless and zero-fallback. None adds a shared double-2x
+pass, and this focused run does not replace the full-workload matrix above.
+
+The subsequent [prepared-count focused run](docs/benchmarks/2026-09-09-prepared-count-sql.json)
+independently qualifies Q37 in both modes: GPU 1.255 ms (2.533x Python,
+12.326x DuckDB), hybrid 1.380 ms (2.526x Python, 12.363x DuckDB).
+All fourteen cases are oracle-correct, childless and zero-fallback. Q14/Q16
+pass both baselines only in hybrid, so they are not shared passes. Q13, Q35,
+Q38 and Q39 still miss at least one gate. These focused samples are historical;
+the full-workload checkpoint above now supersedes their pass counts.
+
+The [filter/literal focused run](docs/benchmarks/2026-09-09-filter-literal-sql.json)
+also qualifies Q35 in both modes after general typed-literal projection support:
+GPU 1.034 ms (2.808x Python, 18.084x DuckDB), hybrid 1.003 ms (2.556x Python,
+16.457x DuckDB). All fourteen cases pass the oracle with zero fallback and
+children. Q39/Q43 pass both gates only in GPU, not hybrid. These are focused
+qualifications, not an all-query completion claim. The new full matrix confirms
+Q35/Q37 and adds Q9/Q34 to the shared passes compared with the previous ten-query
+checkpoint; 29 queries still fail at least one required gate.
+
+The later [small-domain/range/CASE focused check](docs/benchmarks/2026-09-09-small-domain-range-case-sql.json)
+adds no shared double-2x pass. Q8 improves to 0.805/1.324 ms (GPU/hybrid),
+but Python ratios are 2.174x/1.651x and DuckDB ratios 0.886x/0.616x.
+Q19/Q40 remain below Python 2x in both modes. All six cases pass correctness,
+childless and zero-fallback checks. Separate [variant A/B evidence](docs/benchmarks/2026-09-09-range-and-case-ab.json)
+and [Q19 latency attribution](docs/benchmarks/2026-09-09-q19-latency-attribution.json)
+are diagnostics, not replacements for the full-matrix gate.
+
+Newest [raw multi-key prepared COUNT focused evidence](docs/benchmarks/2026-09-09-prepared-multi-count-sql.json)
+qualifies Q15, Q17 and Q42 in both modes. Q15 Python/DuckDB ratios are
+2.649x/2.532x (GPU) and 3.079x/2.449x (hybrid); Q17 is 3.858x/7.164x and
+4.128x/7.078x; Q42 is 2.643x/2.244x and 2.300x/2.059x. Q41 still misses the
+GPU DuckDB gate (1.999x); it is not rounded into a pass. All eight cases pass
+the oracle, childless and zero-fallback checks. Q15's first timed preparation
+outlier remains included. These focused samples precede the new full refresh;
+the full matrix above, not their union with earlier passes, defines current status.
+
+[Cold-priming verification](docs/benchmarks/2026-09-09-multi-prewarm-sql.json)
+retains Q15/Q17/Q42 shared focused passes without increasing the two warmups.
+Q15's first timed sample falls to 3.37/1.70 ms (GPU/hybrid); all samples remain
+included. Q41 now records DuckDB ratios 1.551x/1.860x and remains below the gate.
+
+Second parallel batch, [focused evidence](docs/benchmarks/2026-09-09-parallel-batch2-focus.json):
+Q33 now passes both baselines in both modes after admitting unfiltered numeric
+groups to the existing general grouped Top-N Graph. GPU is 1.169 ms (3.034x
+Python, 18.751x DuckDB); hybrid is 1.193 ms (2.919x, 16.997x). Q20's numeric
+input replay cuts native time to 0.850/0.878 ms, but Python speedups remain
+1.433x/1.300x. Q26/Q27 dictionary input replay also improves latency, but both
+still miss Python 2x. These focused results do not replace a new full matrix.
+
+Newer [v2/mirror focused qualification](docs/benchmarks/2026-09-09-v2-mirror-focus.json)
+adds Q10 to the independently verified dual-mode passes: GPU 0.879 ms (3.495x
+Python, 8.582x DuckDB), hybrid 1.122 ms (3.676x, 6.648x). Every timed Q10 sample
+reports input-cache and Graph hits. Q18 remains below Python 2x (1.972x GPU,
+1.704x hybrid); Q26/Q27 also remain below that gate despite reduced latency.
+
+The formal runner now preserves aggregate-cache and CUDA Graph evidence in JSON.
+A known aggregate cache allocation with any timed cache miss is rejected for
+pure-GPU residency even when scan/append counters are zero. Zero bytes remain
+unknown, not proof of a cache hit. Timing boundaries and baseline code are
+unchanged; old records lacking these fields are not retroactively upgraded.
+
+Latest checkpoint (2026-09-09): the bounded small-group ATen/CUDA Graph program
+is SQL-wired for eligible resident grouped windows under `tqex_cuda_graph=auto`.
+Its cache owns a measured-memory lease and a shape-bound program, not results;
+over-capacity inputs use the existing general native window. Version 2 rejects
+libraries without post-capture memory accounting. CPU/CUDA/Graph semantic tests,
+dual-mode SQL replay/overflow/off-auto tests and the SQL boundary suite pass.
+
+Focused 1M Q22 now passes both baselines in both modes: GPU 2.707 ms (2.249x
+DuckDB, 13.327x Python), hybrid 2.260 ms (2.163x, 16.123x). Q23 remains below the
+DuckDB gate: GPU 4.073 ms (1.662x), hybrid 3.170 ms (1.855x). These are warm
+whole-SQL medians, 2 warmups / 7 samples, correct/childless/zero fallback.
+This does not certify the full 43-query matrix. See
+[focused evidence](docs/benchmarks/2026-09-09-small-grouped-window-sql.json) and
+[design](docs/superpowers/specs/2026-09-09-grouped-window.md).
 
 ## Acceptance definition and limits
 
@@ -62,66 +180,231 @@ modes; the other 20 queries remain below that partial gate.
 
 ## ClickBench 1M: Q1-Q43
 
-The table uses refreshed pure-GPU and hybrid runs against the pinned master-era
-Python adapter and DuckDB CPU. Native correctness is PASS for all 43 queries
-in both modes. Q6, Q31, and Q32 clear both 2x baselines in both modes; Q1 and
-Q30 clear the master ratio only, while Q16, Q34, Q35, Q36, and Q37 clear the
-DuckDB ratio only. The other queries remain below the strict gate, with
-resident misses or mismatched legacy results kept explicit.
+Updated 2026-09-09. **Overall gate: NOT_MET.** Both modes pass 43/43 native
+correctness checks, with zero fallback and zero physical children. All 43
+Python baselines per mode now validate: the pinned engine's DATE and minute
+TIMESTAMP carriers are decoded by oracle column type before comparison.
+The execution and measured materialization remain unchanged; invalid calendar
+values fail, and native results never receive legacy wire normalization.
 
-| Query | TQEX GPU | TQEX hybrid | DuckDB CPU | Master Python | GPU speedups (master / DuckDB) | Hybrid speedups (master / DuckDB) | Native correctness | Status |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| Q1 | 0.337 ms | 0.411 ms | 0.256 ms | 0.995 ms | 2.950x / 0.759x | 2.451x / 0.800x | PASS; childless; 0 fallback | Below 2x gate |
-| Q2 | 0.683 ms | 0.620 ms | 0.492 ms | 1.071 ms | 1.568x / 0.720x | 1.755x / 0.718x | PASS; childless; 0 fallback | Resident replay; below gate |
-| Q3 | 0.931 ms | 0.936 ms | 0.656 ms | 1.183 ms | 1.270x / 0.704x | 1.285x / 1.179x | PASS; childless; 0 fallback | Resident replay; below gate |
-| Q4 | 0.663 ms | 0.669 ms | 0.664 ms | 0.918 ms | 1.384x / 1.002x | 1.414x / 1.212x | PASS; childless; 0 fallback | Resident replay; below gate |
-| Q5 | 0.990 ms | 0.887 ms | 4.303 ms | 1.219 ms | 1.232x / 4.348x | 1.523x / 5.735x | PASS; childless; 0 fallback | DuckDB gate met; master gate below 2x |
-| Q6 | 0.343 ms | 0.341 ms | 3.486 ms | 1.044 ms | 3.042x / 10.154x | 3.731x / 11.957x | PASS; childless; 0 fallback | PASS: 2x both baselines in both modes |
-| Q7 | 0.679 ms | 0.731 ms | 0.421 ms | 1.339 ms‡ | — / 0.619x | — / 0.568x | PASS; childless; 0 fallback | Resident replay; master mismatch |
-| Q8 | 1.547 ms | 1.456 ms | 0.618 ms | 1.557 ms | 1.007x / 0.400x | 1.031x / 0.431x | PASS; childless; 0 fallback | Faster than master; below 2x gate |
-| Q9 | 2.225 ms | 2.659 ms | 4.854 ms | 2.045 ms | 0.919x / 2.182x | 0.703x / 1.731x | PASS; childless; 0 fallback | One-shot distinct; GPU DuckDB gate met; master gate below 2x |
-| Q10 | 7.185 ms | 6.920 ms | 7.195 ms | 2.818 ms | 0.392x / 1.001x | 0.483x / 1.066x | PASS; childless; 0 fallback | Grouped resident replay; faster than DuckDB, master gate below 2x |
-| Q11 | 17.166 ms | 17.889 ms | 2.126 ms | 2.626 ms | 0.153x / 0.124x | 0.216x / 0.118x | PASS; childless; 0 fallback | Dictionary-code grouping; below 2x gate |
-| Q12 | 18.637 ms | 19.057 ms | 2.287 ms | 2.747 ms | 0.147x / 0.123x | 0.131x / 0.096x | PASS; childless; 0 fallback | Below 2x gate |
-| Q13 | 3.152 ms | 2.794 ms | 2.421 ms | 2.192 ms | 0.696x / 0.768x | 0.838x / 1.040x | PASS; childless; 0 fallback | One-shot dictionary COUNT + resident ROWID replay; below gate |
-| Q14 | 3.251 ms | 3.142 ms | 2.971 ms | 2.517 ms | 0.774x / 0.914x | 0.824x / 0.947x | PASS; childless; 0 fallback | Dense dictionary COUNT DISTINCT + resident replay; below gate |
-| Q15 | 21.497 ms | 26.768 ms | 2.480 ms | 2.172 ms | 0.101x / 0.115x | 0.084x / 0.101x | PASS; childless; 0 fallback | Below 2x gate |
-| Q16 | 1.579 ms | 1.617 ms | 3.902 ms | 1.621 ms | 1.027x / 2.471x | 0.983x / 2.356x | PASS; childless; 0 fallback | DuckDB 2x gate met in both modes; master gate below 2x |
-| Q17 | 21.569 ms | 23.081 ms | 5.368 ms | 2.316 ms | 0.107x / 0.249x | 0.099x / 0.210x | PASS; childless; 0 fallback | Below 2x gate |
-| Q18 | 22.887 ms | 24.857 ms | 5.204 ms | 2.314 ms | 0.101x / 0.227x | 0.080x / 0.256x | PASS; childless; 0 fallback | Below 2x gate |
-| Q19 | 25.128 ms | 28.320 ms | 9.083 ms | 3.239 ms | 0.129x / 0.361x | 0.113x / 0.355x | PASS; childless; 0 fallback | Below 2x gate |
-| Q20 | 3.105 ms | 3.596 ms | 0.328 ms | 0.938 ms | 0.302x / 0.106x | 0.269x / 0.090x | PASS; childless; 0 fallback | Below 2x gate |
-| Q21 | 88.671 ms† | 89.903 ms | 7.490 ms | 30.635 ms | — / — | 0.345x / 0.078x | PASS; childless; 0 fallback | GPU resident miss; below gate |
-| Q22 | 125.024 ms | 134.554 ms | 5.278 ms | 33.572 ms | 0.269x / 0.042x | 0.251x / 0.038x | PASS; childless; 0 fallback | Below 2x gate |
-| Q23 | 299.178 ms | 279.216 ms | 6.022 ms | 44.942 ms | 0.150x / 0.020x | 0.161x / 0.024x | PASS; childless; 0 fallback | Below 2x gate |
-| Q24 | 98.476 ms | 111.322 ms | 13.684 ms | 51.416 ms‡ | — / 0.139x | — / 0.129x | PASS; childless; 0 fallback | Bounded numeric Top-N; master mismatch; below gate |
-| Q25 | 12.039 ms | 11.769 ms | 2.289 ms | 1.632 ms | 0.136x / 0.190x | 0.139x / 0.181x | PASS; childless; 0 fallback | Dictionary payload Top-N; below gate |
-| Q26 | 7.189 ms | 6.441 ms | 1.173 ms | 1.505 ms | 0.209x / 0.163x | 0.244x / 0.176x | PASS; childless; 0 fallback | Dictionary key/payload Top-N; below gate |
-| Q27 | 13.465 ms | 12.836 ms | 1.286 ms | 2.078 ms | 0.154x / 0.096x | 0.146x / 0.098x | PASS; childless; 0 fallback | Numeric + dictionary-key Top-N; below gate |
-| Q28 | 8.958 ms | 9.155 ms | 8.869 ms | 9.516 ms | 1.062x / 0.990x | 1.053x / 0.861x | PASS; childless; 0 fallback | Category length LUT + resident replay; below gate |
-| Q29 | 350.323 ms | 351.062 ms | 87.065 ms | 270.003 ms | 0.771x / 0.249x | 0.762x / 0.283x | PASS; childless; 0 fallback | Below 2x gate |
-| Q30 | 5.680 ms | 5.360 ms | 3.734 ms | 12.313 ms | 2.168x / 0.657x | 2.368x / 0.733x | PASS; childless; 0 fallback | Below 2x gate |
-| Q31 | 0.433 ms | 0.400 ms | 2.621 ms | 3.364 ms | 7.78x / 6.06x | 7.47x / 6.65x | PASS; childless; 0 fallback | PASS: CUDA Graph 2x both baselines in both modes |
-| Q32 | 0.387 ms | 0.395 ms | 2.933 ms | 3.274 ms | 8.45x / 7.57x | 8.13x / 8.69x | PASS; childless; 0 fallback | PASS: CUDA Graph 2x both baselines in both modes |
-| Q33 | 14.604 ms | 13.514 ms | 18.286 ms | 3.049 ms | 0.209x / 1.252x | 0.192x / 1.455x | PASS; childless; 0 fallback | Below 2x gate |
-| Q34 | 2.903 ms | 2.741 ms | 14.242 ms | 1.633 ms | 0.563x / 4.906x | 0.641x / 5.877x | PASS; childless; 0 fallback | DuckDB 2x gate met in both modes; master gate below 2x |
-| Q35 | 2.542 ms | 2.282 ms | 16.132 ms | 2.494 ms | 0.981x / 6.346x | 0.949x / 6.404x | PASS; childless; 0 fallback | Typed literal + dictionary COUNT one-shot; DuckDB gate met, master below 2x |
-| Q36 | 2.210 ms | 2.171 ms | 4.582 ms | 3.022 ms | 1.368x / 2.074x | 1.615x / 2.214x | PASS; childless; 0 fallback | Determinant affine grouping; DuckDB gate met, master below 2x |
-| Q37 | 3.373 ms | 3.286 ms | 12.389 ms | 2.752 ms | 0.816x / 3.673x | 0.784x / 3.877x | PASS; childless; 0 fallback | DuckDB 2x gate met in both modes; master gate below 2x |
-| Q38 | 2.890 ms | 2.814 ms | 2.829 ms | 2.557 ms | 0.885x / 0.979x | 0.969x / 0.912x | PASS; childless; 0 fallback | One-shot dictionary COUNT; below gate |
-| Q39 | 2.941 ms | 2.730 ms | 4.099 ms | 2.133 ms | 0.725x / 1.394x | 0.769x / 1.347x | PASS; childless; 0 fallback | One-shot dictionary COUNT with OFFSET; below gate |
-| Q40 | 294.534 ms | 292.988 ms | 26.498 ms | 3.588 ms | 0.012x / 0.090x | 0.013x / 0.088x | PASS; childless; 0 fallback | Below 2x gate |
-| Q41 | 20.699 ms | 21.868 ms | 2.199 ms | 3.461 ms‡ | — / 0.106x | — / 0.098x | PASS; childless; 0 fallback | Master mismatch; below gate |
-| Q42 | 21.848 ms | 21.157 ms | 2.772 ms | 2.058 ms | 0.094x / 0.127x | 0.097x / 0.117x | PASS; childless; 0 fallback | Below 2x gate |
-| Q43 | 18.230 ms | 17.302 ms | 4.444 ms | 2.788 ms‡ | — / 0.244x | — / 0.260x | PASS; childless; 0 fallback | Master mismatch; below gate |
+Five queries pass both 2x baselines in both modes: Q6, Q21, Q29, Q31, Q32.
+Q36 passes only in the GPU run. The [dated matrix and all samples](docs/benchmarks/2026-09-09-clickbench-1m-lifecycle-matrix.json)
+contains full sequential GPU/hybrid runs, with Q7/Q43 replaced by the latest
+focused temporal-wire validation runs (identified per row). These are the
+latest samples, not selections of the fastest runs. Each query uses two
+warmups and five timed runs; ratios use each mode's own measured baselines.
 
-The `†` GPU sample (Q21) reports non-zero native scan/append time under the
-pure-GPU warm-residency contract. Q7, Q24, Q41, and Q43 retain a
-numeric master sample only for diagnosis; their legacy oracle/tie validation
-failed, so the master ratio is deliberately `—`. The refreshed reports are
-local and ignored; the committed [native-vs-Python focus report](docs/benchmarks/clickbench-1m-native-vs-python.json) covers only historical Q2/Q3/Q5/Q21 samples and is not this gate.
+| Query | GPU ms | Hybrid ms | GPU speedups (Python / DuckDB) | Hybrid speedups (Python / DuckDB) | Both-mode gate |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Q1 | 0.476 | 0.393 | 2.341x / 0.557x | 2.864x / 0.648x | Below 2x |
+| Q2 | 0.651 | 0.869 | 1.729x / 0.683x | 2.187x / 0.515x | Below 2x |
+| Q3 | 1.031 | 0.996 | 1.237x / 0.661x | 1.879x / 0.982x | Below 2x |
+| Q4 | 0.814 | 0.761 | 1.353x / 1.021x | 1.476x / 0.814x | Below 2x |
+| Q5 | 1.059 | 1.329 | 1.329x / 3.084x | 1.260x / 2.460x | Below 2x |
+| Q6 | 0.423 | 0.397 | 3.400x / 11.794x | 3.709x / 9.682x | PASS |
+| Q7 | 0.685 | 0.816 | 1.526x / 0.727x | 1.469x / 0.560x | Below 2x |
+| Q8 | 2.365 | 2.389 | 1.155x / 0.283x | 0.876x / 0.261x | Below 2x |
+| Q9 | 3.640 | 3.408 | 0.686x / 1.283x | 0.724x / 1.304x | Below 2x |
+| Q10 | 9.507 | 10.260 | 0.377x / 0.796x | 0.300x / 0.730x | Below 2x |
+| Q11 | 3.828 | 6.003 | 0.822x / 0.438x | 0.501x / 0.264x | Below 2x |
+| Q12 | 14.940 | 16.365 | 0.183x / 0.124x | 0.222x / 0.125x | Below 2x |
+| Q13 | 3.545 | 3.374 | 0.569x / 0.718x | 0.673x / 0.651x | Below 2x |
+| Q14 | 4.227 | 6.473 | 0.597x / 0.783x | 0.423x / 0.513x | Below 2x |
+| Q15 | 14.783 | 15.995 | 0.168x / 0.171x | 0.155x / 0.164x | Below 2x |
+| Q16 | 2.594 | 2.478 | 0.626x / 1.413x | 0.631x / 1.479x | Below 2x |
+| Q17 | 7.612 | 8.934 | 0.300x / 0.721x | 0.298x / 0.637x | Below 2x |
+| Q18 | 26.406 | 27.035 | 0.080x / 0.196x | 0.087x / 0.200x | Below 2x |
+| Q19 | 23.662 | 23.985 | 0.168x / 0.397x | 0.184x / 0.405x | Below 2x |
+| Q20 | 4.660 | 3.572 | 0.203x / 0.066x | 0.290x / 0.087x | Below 2x |
+| Q21 | 1.017 | 1.123 | 30.666x / 7.072x | 28.999x / 6.346x | PASS |
+| Q22 | 5.951 | 5.841 | 5.774x / 0.831x | 6.046x / 0.819x | Below 2x |
+| Q23 | 10.557 | 9.748 | 4.298x / 0.635x | 4.896x / 0.610x | Below 2x |
+| Q24 | 8.011 | 7.907 | 6.961x / 1.739x | 7.334x / 1.786x | Below 2x |
+| Q25 | 1.800 | 1.841 | 1.363x / 1.309x | 1.086x / 1.168x | Below 2x |
+| Q26 | 7.714 | 8.205 | 0.327x / 0.155x | 0.245x / 0.148x | Below 2x |
+| Q27 | 9.567 | 10.427 | 0.297x / 0.137x | 0.281x / 0.134x | Below 2x |
+| Q28 | 10.891 | 10.585 | 0.958x / 0.851x | 1.000x / 0.739x | Below 2x |
+| Q29 | 16.817 | 17.579 | 18.259x / 5.214x | 17.426x / 5.126x | PASS |
+| Q30 | 5.960 | 7.096 | 2.513x / 0.696x | 1.845x / 0.512x | Below 2x |
+| Q31 | 0.766 | 0.893 | 5.253x / 3.378x | 4.854x / 3.590x | PASS |
+| Q32 | 0.904 | 0.943 | 5.069x / 3.765x | 4.648x / 3.407x | PASS |
+| Q33 | 8.213 | 9.272 | 0.694x / 2.275x | 0.318x / 1.969x | Below 2x |
+| Q34 | 2.806 | 3.012 | 0.890x / 5.206x | 0.573x / 5.384x | Below 2x |
+| Q35 | 3.217 | 3.183 | 0.941x / 4.751x | 0.638x / 4.799x | Below 2x |
+| Q36 | 1.916 | 2.505 | 2.324x / 2.881x | 1.256x / 1.884x | Below 2x |
+| Q37 | 2.874 | 3.663 | 1.639x / 4.208x | 0.637x / 3.807x | Below 2x |
+| Q38 | 3.769 | 3.477 | 1.078x / 1.024x | 0.673x / 0.698x | Below 2x |
+| Q39 | 4.067 | 3.149 | 0.812x / 1.065x | 0.631x / 1.206x | Below 2x |
+| Q40 | 8.014 | 8.911 | 0.679x / 3.395x | 0.683x / 3.396x | Below 2x |
+| Q41 | 4.271 | 3.242 | 1.056x / 0.490x | 1.532x / 1.029x | Below 2x |
+| Q42 | 3.139 | 2.529 | 0.803x / 0.852x | 0.890x / 1.064x | Below 2x |
+| Q43 | 2.192 | 2.170 | 1.149x / 2.308x | 1.461x / 2.323x | Below 2x |
+
+Current slowest unmet priorities are Q18, Q19, Q12 and Q15. Q29 remains
+substantial but clears both baselines. The execution lifecycle now shares one
+scan-initialization policy; a single ordered run avoids redundant final sorting.
+Complete unfiltered authoritative dictionary counts no longer require rebuilding
+an input batch cache after dictionary publication. These mechanisms use operator
+properties and snapshot proofs, not query identifiers.
+
+Validation for this slice: 59 scan/order/aggregate regressions; 73 SQL boundary
+tests (1 skipped); 44 baseline/temporal tests (1 skipped). Earlier focused
+native-before/after experiments remain below with their original scopes.
 
 ## Focused optimization evidence
+
+### Bounded selected-string export, 2026-09-09
+
+The [paired A/B and complete SQL samples](docs/benchmarks/2026-09-09-selected-string-export.json)
+validate selected host indices before GPU gather, retain host validity rather
+than transferring it back, and skip redundant device range reductions through
+a producer-validated internal gather entry point. The gather checks its byte
+limit before allocation; empty dictionaries support all-NULL selected output.
+This processes bounded result indices, not input table rows on the CPU.
+
+| Query | GPU ms | Hybrid ms | Current gate |
+| --- | ---: | ---: | --- |
+| Q13 | 3.348 | 2.478 | Below 2x |
+| Q22 | 3.408 | 2.718 | Hybrid passes both; GPU still below DuckDB 2x |
+| Q23 | 5.070 | 5.119 | Below DuckDB 2x |
+
+All outputs validate, with zero fallback and no physical children. The 21-run
+native A/B improves Q22/Q23 in both modes; its ratios are separate from the
+seven-sample complete SQL gate above. Dictionary/transform CPU/CUDA tests pass,
+the C++23 canary passes, and those test modules now run in `make -C native test`.
+
+### Shared grouped window SQL integration, 2026-09-09
+
+The [report with paired native A/B](docs/benchmarks/2026-09-09-shared-grouped-window.json)
+uses one grouped window for mixed COUNT, MIN/MAX and DISTINCT, reusing grouping
+and selection. Eligibility and execution are in `execution/grouped_window.cpp`;
+the physical root coordinates the module. Old libraries and other shapes retain
+their existing native execution. Output dictionary lineage and COUNT validity
+are checked before materialization.
+
+| Query | Full SQL GPU | Full SQL hybrid | Native A/B GPU / hybrid |
+| --- | ---: | ---: | ---: |
+| Q22 | 4.686 ms | 3.823 ms | 1.487x / 1.390x |
+| Q23 | 7.095 ms | 5.106 ms | 1.682x / 1.656x |
+
+The A/B used 21 alternating samples in isolated warm workers; full SQL timings
+use two warmups and seven runs with both baselines. All results validate,
+remain childless and report zero fallback. Neither query yet meets the strict
+2x DuckDB gate. These focused rows supersede prior Q22/Q23 samples, not the
+last full-workload acceptance status.
+
+### Retained dictionary inputs, 2026-09-09
+
+The [latest focused report](docs/benchmarks/2026-09-09-retained-dictionary-inputs.json)
+retains immutable dictionary sidecars with grouped MIN input batches instead
+of dropping and reattaching them on every warm execution. Dictionary lineage
+is part of the input-cache key, owners stay pinned, and sidecar payload remains
+covered by the existing conservative reservation. Selections, transforms and
+aggregates are recomputed; results are not cached.
+
+| Query | GPU ms | Hybrid ms |
+| --- | ---: | ---: |
+| Q22 | 4.975 | 5.901 |
+| Q23 | 8.822 | 9.381 |
+| Q29 | 15.487 | 17.144 |
+
+All rows validate against both baselines, with zero fallback and no physical
+children. Q22/Q23 still miss the DuckDB 2x gate; Q29 retains both-baseline passes.
+These seven-sample runs supersede earlier focused timing rows for these queries;
+they do not constitute a new full-workload acceptance pass.
+
+### Multi-key COUNT(DISTINCT), 2026-09-09
+
+The [Q12 report and width A/B evidence](docs/benchmarks/2026-09-09-multi-key-distinct-q12.json)
+covers an additive native grouped DISTINCT capability. It shares typed key
+sorting and selected-window export with COUNT, preserves zero-count groups
+whose values are all NULL, and ignores NULL values during distinct counting.
+SQL admission currently covers direct integer DISTINCT values with supported
+multi-key inputs. Older native libraries retain their generic native path.
+
+| Mode | Q12 native | DuckDB | Python | Speedup vs DuckDB / Python |
+| --- | ---: | ---: | ---: | ---: |
+| GPU | 4.650 ms | 2.072 ms | 3.370 ms | 0.446x / 0.725x |
+| Hybrid | 3.771 ms | 1.733 ms | 2.647 ms | 0.460x / 0.702x |
+
+Both modes validate, remain childless and report zero fallback. Q12 remains
+below the strict 2x gate. Native timings improve substantially from the prior
+full-matrix roughly 15/16 ms samples, but that historical comparison is not a
+controlled A/B. The controlled width experiment improved Q12 in both modes;
+narrow sorting is enabled only for DISTINCT because ordinary COUNT did not
+improve consistently. Native suite: 356 run, 72 skipped; focused CPU/CUDA and
+SQL tests: 6 passed; SQL boundaries: 73 passed, 1 skipped; C++23 canary passed.
+
+### General multi-key COUNT, 2026-09-09
+
+The [dated dual-mode report](docs/benchmarks/2026-09-09-general-multi-key-count.json)
+records the existing native tensor COUNT primitive generalized beyond CASE
+plans. Eligibility now lives in `planner/multi_key_count_shape.cpp` and uses
+types, supported integer expression outputs, bounded windows and immutable
+input admission. Unordered grouped LIMIT supports two to eight direct keys
+and returns complete groups; it does not promise discovery order. Explicit
+required grouped-update policy retains its requested implementation.
+
+| Query | GPU ms | Hybrid ms |
+| --- | ---: | ---: |
+| Q15 | 3.883 | 4.318 |
+| Q17 | 3.764 | 3.924 |
+| Q18 | 3.276 | 3.981 |
+| Q19 | 4.267 | 5.064 |
+| Q40 | 7.328 | 7.496 |
+
+All five queries validate against both oracles, remain childless, and report
+zero fallback. Two warmups and seven samples were used. Prior full-matrix GPU
+times for Q18/Q19 were approximately 26.4/23.7 ms; these historical comparisons are not
+controlled A/B. None of these queries yet clears both 2x baselines in both
+modes. Related grouped/expression regressions: 47 passed; SQL boundaries:
+73 passed, 1 skipped. The full table above retains its earlier dated sample;
+this focused report supersedes its five native timing rows.
+
+### Ordered input residency and general late fetch, 2026-09-09
+
+Q24 now reuses immutable native sort/filter input, reruns predicates and sorting,
+and batch-fetches selected persistent rows through the storage adapter. Admission
+uses supported numeric sort types and bounded windows; ascending/descending and
+numeric-only filters are covered by renamed synthetic-schema tests. Raw buffers
+were extracted into the independent host-column staging module.
+
+The [dated Q24 report](docs/benchmarks/2026-09-09-ordered-resident-q24.json)
+has seven samples after two warmups. Both modes are oracle-correct, childless,
+and zero-fallback. The pinned Python comparison is now valid after normalizing
+its YYYYMMDD DATE representation at typed oracle membership; no query execution
+or non-DATE values were changed. The latest full table above incorporates the
+schema-driven temporal validation correction.
+
+| Mode | Native | DuckDB | Python | Speedup vs DuckDB / Python |
+| --- | ---: | ---: | ---: | ---: |
+| GPU | 7.823 ms | 12.783 ms | 55.264 ms | 1.634x / 7.065x |
+| Hybrid | 7.268 ms | 14.208 ms | 55.927 ms | 1.955x / 7.695x |
+
+Q24 remains below the strict 2x DuckDB gate. The pre-residency GPU diagnostic
+was 29.705 ms. Ordered/transaction regressions: 32 passed; SQL/baseline boundary
+suite: 110 passed, 2 skipped. Project-wide modularization remains in progress.
+
+### Native dictionary MIN selected decoding, 2026-09-08
+
+The [controlled native-library A/B](docs/benchmarks/2026-09-08-grouped-min-selected-decode.json)
+alternates two independently warm processes, 21 samples per variant/query,
+with the same library hashes in GPU and hybrid runs. All samples pass the
+DuckDB oracle, hit resident input cache, and remain childless with zero
+fallback. This measures native before/after, not the full two-baseline gate.
+
+| Query | GPU before → after | GPU improvement | Hybrid before → after | Hybrid improvement |
+| --- | ---: | ---: | ---: | ---: |
+| Q22 | 10.678 → 7.071 ms | 1.510x | 8.708 → 6.411 ms | 1.358x |
+| Q23 | 31.369 → 11.258 ms | 2.786x | 28.262 → 9.959 ms | 2.838x |
+| Q29 | 19.828 → 18.336 ms | 1.081x | 18.357 → 16.267 ms | 1.128x |
+
+MIN now reduces authoritative dictionary codes using native ATen and retains
+immutable category tensors until selected output decoding. Code-only MIN
+inputs omit raw VARCHAR batches when the native library exposes the additive
+capability; older libraries retain the raw path. No Triton is used. The full
+43-query table above is now refreshed with this optimization; Q23 has not yet
+reached 2x against DuckDB.
 
 These rows are prepared-query or single-query A/B experiments. `off -> warm`
 and `off -> required` compare two native policies; they are not comparisons to
@@ -155,6 +438,9 @@ pass.
 | Native micro | Q31-like fused grouped Top-N, 1M rows | Fixed-shape eager / CUDA Graph replay | 0.234 / 0.201 ms CUDA | — | — | 1.160x graph vs fused eager | Exact; backend wired, physical admission deferred |
 | Native micro | Q29-like dense dictionary grouped window, 1M rows | COUNT/AVG/MIN/HAVING selected window | 1.816 ms CUDA | — | 1.802 ms generic CUDA | 0.992x CUDA; 2.555x CPU | Exact foundation; CUDA auto disabled |
 | Native micro | Q40-like dictionary CASE, 32K rows | Code-preserving CASE + selected decode | 0.103 ms CUDA | — | 0.248 ms raw CUDA | 2.413x CUDA; 11.63x CPU | Exact; backend/physical admission deferred |
+| Native micro | Q40-like multi-key COUNT, 1M rows | Exact 5-key lex one-shot + selected window | 3.758 ms CUDA | — | 6.743 ms generic composite CUDA | 1.794x CUDA | Exact; backend wired, physical admission deferred |
+| Native micro | Q41/Q42-like numeric-pair COUNT, 1M rows | Mixed-radix / exact-lex one-shot | 0.881 / 1.231 ms CUDA | — | 3.909 / 3.411 ms generic CUDA | 4.439x / 2.770x | Exact; backend and physical wired |
+| Native micro | Q43-like temporal minute COUNT, 1M rows | Finite-safe bucket + selected window | 0.611 ms CUDA | — | 1.473 ms staged CUDA | 2.409x | Exact; backend and physical wired |
 | ClickBench 1M | Q24/Q25 | Bounded numeric Top-N physical path | 98.476 / 14.802 ms | — | prior 111.750 / 15.775 ms | 1.135x / 1.066x GPU | Exact; childless; 0 fallback; gates `NOT_MET` |
 | ClickBench 1M | Q25-Q27 | Persistent per-slot dictionary Top-N | 12.039 / 7.189 / 13.465 ms | 11.769 / 6.441 / 12.836 ms | prior 14.802 / 24.537 / 79.941 ms GPU | 1.23x / 3.41x / 5.94x GPU; 1.22x / 3.37x / 6.41x hybrid | Exact; childless; 0 fallback; gates `NOT_MET` |
 | ClickBench 1M | Q28 | Category length LUT + 2M resident replay | 8.958 ms | 9.155 ms | 8.869 / 9.516 ms GPU DuckDB/master | 10.49x / 11.17x vs prior native GPU/hybrid | Exact; childless; 0 fallback; gate `NOT_MET` |
@@ -163,6 +449,9 @@ pass.
 | ClickBench 1M | Q31/Q32 | Qualified fused CUDA Graph replay | 0.433 / 0.387 ms | 0.400 / 0.395 ms | 3.364 / 3.274 ms GPU master; 2.621 / 2.933 ms DuckDB | 14.63x-16.41x vs eager; 6.06x-8.69x vs both baselines | Exact or validated tie window; childless; 0 fallback; full dual-mode gates `MET` |
 | ClickBench 1M | Q34 | Dictionary COUNT one-shot + resident ROWID replay | 2.903 ms | 2.741 ms | 14.242 / 1.633 ms GPU DuckDB/master | 115.6x / 122.6x vs prior native GPU/hybrid; 4.906x / 5.877x vs DuckDB | Exact; childless; 0 fallback; DuckDB gate `MET`, master gate `NOT_MET` |
 | ClickBench 1M | Q37-Q39 | Reused dictionary COUNT one-shot template | 3.373 / 2.890 / 2.941 ms | 3.286 / 2.814 / 2.730 ms | prior native 319.083 / 135.983 / 265.162 ms GPU | 94.6x / 47.1x / 90.2x vs prior native GPU | Exact or validated tie window; childless; 0 fallback; Q37 DuckDB gate `MET` |
+| ClickBench 1M | Q40 | Code-preserving CASE + direct URL dictionary grouping | 56.826 ms | 56.120 ms | 27.160 / 3.499 ms GPU DuckDB/master | 5.18x / 5.22x vs prior native GPU/hybrid | Exact; childless; 0 fallback; mixed-domain packing next |
+| ClickBench 1M | Q41/Q42 | Numeric-pair COUNT one-shot + resident replay | 2.538 / 1.858 ms | 2.357 / 1.633 ms | prior 20.699 / 21.848 ms GPU | 8.16x / 11.76x GPU; 9.28x / 12.96x hybrid | Validated tie window / exact empty; childless; 0 fallback; gates `NOT_MET` |
+| ClickBench 1M | Q43 | Temporal minute COUNT one-shot + resident replay | 1.519 ms | 1.515 ms | 4.388 ms DuckDB; master oracle mismatch | 2.889x / 3.013x vs DuckDB | Exact; childless; 0 fallback; DuckDB gate `MET` |
 | ClickBench 1M | Q35 | Eliminate redundant constant composite key | 77.768 ms | 77.440 ms | prior 235.484 / 216.262 ms | 3.028x / 2.793x GPU/hybrid | Exact; childless; 0 fallback; gate `NOT_MET` |
 | ClickBench 1M | Q35 | Typed literal + dictionary COUNT one-shot | 2.542 ms | 2.282 ms | 16.132 / 2.494 ms GPU DuckDB/master | 30.6x / 33.9x vs prior native; 6.346x / 6.404x vs DuckDB | Exact; childless; 0 fallback; DuckDB gate `MET`, master gate `NOT_MET` |
 | ClickBench 1M | Q36 | Determinant key reduction + affine selected outputs | 2.210 ms | 2.171 ms | 4.582 / 3.022 ms GPU DuckDB/master | 3.52x / 3.78x vs prior native; 2.074x / 2.214x vs DuckDB | Exact; childless; 0 fallback; DuckDB gate `MET`, master gate `NOT_MET` |
@@ -186,8 +475,8 @@ fusion or CUDA Graph capture is next. The ignored local reports are
 
 An earlier Q1 Nsight profile's additional counters were 168.514 ms CUDA synchronization API,
 115.381 ms H2D API, and 1,008.205 MB H2D. The native profile is the local
-`/tmp/tqex-q1-sf1-current.nsys-rep` capture (with
-`/tmp/tqex-q1-sf1-current.sqlite`); the DuckDB sample is the local
+`tqex-q1-sf1-current.nsys-rep` local capture (with
+`tqex-q1-sf1-current.sqlite`); the DuckDB sample is the local
 `.duckdb-tmp/tpch-sf1-q1-cpu-diagnostic.json`. Both are diagnostic artifacts,
 not the missing all-query gate report.
 
@@ -246,11 +535,11 @@ TPC-H acceptance and should not be merged with the current bounded diagnostic.
 
 ### One-run smoke records
 
-For completeness, `/tmp/tqex-clickbench-large-diagnostic-smoke.json` recorded
+For completeness, local `tqex-clickbench-large-diagnostic-smoke.json` recorded
 ClickBench 1M Q1 hybrid at 0.402 ms vs DuckDB 0.306 ms (0.762x), while
-`/tmp/tqex-tpch-large-diagnostic-smoke.json` recorded TPC-H SF1 Q6 hybrid at
+local `tqex-tpch-large-diagnostic-smoke.json` recorded TPC-H SF1 Q6 hybrid at
 136.057 ms vs DuckDB 7.262 ms (0.053x). Both are one-run smoke records with no
 master baseline; the latter includes non-zero scan/append work and is not
 comparable to the focused warm-resident Q6 result. An earlier failed attempt is
-logged in `/tmp/clickbench-1m-origin-main-formal-gpu.log`; it stopped before
+logged in local `clickbench-1m-origin-main-formal-gpu.log`; it stopped before
 timing because the origin/main worktree was missing.

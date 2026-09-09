@@ -56,7 +56,7 @@ def test_dictionary_distinct_once_admission_is_shape_based_and_bounded():
     assert "TQEX_GROUPED_AGGREGATE_SCALAR_INT32" in helper
     assert "TQEX_GROUPED_AGGREGATE_SCALAR_INT64" in helper
     assert "LogicalTypeId::VARCHAR" in helper
-    assert "grouped_order_sources[0] != 1" in helper
+    assert "grouped_order_sources[0] != aggregate_source" in helper
     assert "TQEX_DICTIONARY_COUNT_ONCE_MAX_INPUT_ROWS" in helper
     assert "TQEX_DICTIONARY_COUNT_ONCE_MAX_LIMIT" in helper
     assert "TQEX_DICTIONARY_COUNT_ONCE_MAX_OFFSET" in helper

@@ -69,6 +69,28 @@ tqex_string_dictionary_state_create_bounded(
     int32_t device_index, tqex_string_dictionary_state **state,
     char *error, size_t error_capacity);
 
+// Optional BUILDING-only budget for an immutable CPU category mirror. Zero
+// (the default) disables additional CUDA-to-host payload. CPU dictionaries
+// reuse their category tensors without additional ownership even at zero.
+// Finalize omits the optional mirror if its payload or conservative build
+// overlap would exceed this budget or the state's original max_live bound.
+// Configure before dictionary registry publication; FINALIZED states reject
+// changes so warm exports cannot add uncharged persistent memory.
+TQEX_STRING_DICTIONARY_C_API int32_t
+tqex_string_dictionary_state_set_host_category_mirror_budget(
+    tqex_string_dictionary_state *state, int64_t max_owned_bytes,
+    char *error, size_t error_capacity);
+
+// Ready is 0 while BUILDING and 0/1 when FINALIZED. Owned bytes are additional
+// CPU tensor payload, included in current_live_payload_bytes; CPU aliases cost
+// zero. Both getters return -1 for NULL/poisoned state.
+TQEX_STRING_DICTIONARY_C_API int32_t
+tqex_string_dictionary_state_host_category_mirror_ready(
+    const tqex_string_dictionary_state *state);
+TQEX_STRING_DICTIONARY_C_API int64_t
+tqex_string_dictionary_state_host_category_mirror_owned_bytes(
+    const tqex_string_dictionary_state *state);
+
 // Appends one pristine full-selection resident morsel. row_id_slot must be a
 // valid non-NULL INT64 column; string_slot must be VARCHAR. SQL NULL strings
 // retain row validity but contribute no dictionary category or bytes.

@@ -646,6 +646,90 @@ class GroupedStringMinCApiTests(unittest.TestCase):
         finally:
             self.library.tqex_grouped_string_min_state_destroy(state)
 
+    def test_dictionary_snapshot_min_owns_selected_decode_after_inputs_destroyed(self):
+        from test_workloads.TPCH.test_libtorch_string_transform_c_api import (
+            StringTransformCApiTests,
+        )
+        StringTransformCApiTests.setUpClass()
+        helper = StringTransformCApiTests()
+        update = self.library.tqex_grouped_string_min_state_update_dictionary_batch
+        update.argtypes = [ctypes.POINTER(StringMinState), ctypes.c_void_p,
+                           ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32,
+                           ctypes.c_char_p, ctypes.c_size_t]
+        update.restype = ctypes.c_int32
+        for device in (-1, 0):
+            if device == 0 and not self._backend_available(0)[0]:
+                continue
+            with self.subTest(device=device):
+                values = [b'z', b'a\x00b', b'long-' * 100, b'ignored', b'long-' * 100]
+                batch, string_slot, _ = helper._create_batch(values, [1, 1, 1, 0, 1], device)
+                row_slot = helper._add_row_ids(batch, len(values), device)
+                dictionary = helper._create_dictionary(batch, row_slot, string_slot, values, device)
+                helper._attach_dictionary(dictionary, batch, row_slot, string_slot)
+                state = self._create_state(4, device)
+                try:
+                    self._reserve(state, 4)
+                    groups = (ctypes.c_int32 * 5)(0, 0, 1, 1, 2)
+                    group_slot = ctypes.c_int32(-1)
+                    error = ctypes.create_string_buffer(ERROR_CAPACITY)
+                    self.assertEqual(helper.base.tqex_batch_add_column(
+                        batch, ctypes.cast(groups, ctypes.c_void_p), 1, None,
+                        ctypes.byref(group_slot), error, len(error)), 0)
+                    self.assertEqual(update(state, dictionary, batch,
+                        group_slot.value, string_slot, error, len(error)), 0, error.value)
+                    ordinary = self.library.tqex_grouped_string_min_state_update_batch
+                    self.assertNotEqual(ordinary(state,
+                        ctypes.cast(batch, ordinary.argtypes[1]), group_slot.value,
+                        string_slot, error, len(error)), 0)
+                    self.assertIn(b'snapshot', error.value)
+                    self.assertEqual(update(state, dictionary, batch,
+                        group_slot.value, string_slot, error, len(error)), 0, error.value)
+                    self.assertNotEqual(update(state, None, batch,
+                        group_slot.value, string_slot, error, len(error)), 0)
+                    # Ordinary updates cannot mutate a snapshot-bound state.
+                    status, detail = self._update(state, [0], [b'bad'],
+                        dictionary_codes=[0], domain_id=9999,
+                        domain_cardinality=1, device_index=device, expect_success=False)
+                    self.assertNotEqual(status, 0, detail)
+                    helper.base.tqex_string_dictionary_state_destroy(dictionary)
+                    dictionary = None
+                    helper.base.tqex_batch_destroy(batch)
+                    batch = None
+                    self.assertEqual(self._finalize(state, [1, 0, 2, 3]),
+                        ([b'long-' * 100, b'a\x00b', b'long-' * 100, b''], [1, 1, 1, 0]))
+                finally:
+                    self.library.tqex_grouped_string_min_state_destroy(state)
+                    if dictionary:
+                        helper.base.tqex_string_dictionary_state_destroy(dictionary)
+                    if batch:
+                        helper.base.tqex_batch_destroy(batch)
+
+    def test_dictionary_min_handles_large_codes_and_repeated_winners(self):
+        for device in (-1, 0):
+            if device == 0 and not self._backend_available(0)[0]:
+                continue
+            with self.subTest(device=device):
+                state = self._create_state(4, device)
+                try:
+                    self._reserve(state, 4)
+                    self._update(
+                        state, [0, 0, 1, 1, 2],
+                        [b"z", b"a", b"z", b"z", b"ignored"],
+                        validity=[1, 1, 1, 1, 0],
+                        dictionary_codes=[2**31 - 2, 1, 2**31 - 2, 2**31 - 2, 0],
+                        domain_id=9101, domain_cardinality=2**31 - 1,
+                        device_index=device,
+                    )
+                    self._update(
+                        state, [0, 1, 1], [b"a", b"b", b"b"],
+                        dictionary_codes=[1, 2, 2], domain_id=9101,
+                        domain_cardinality=2**31 - 1, device_index=device,
+                    )
+                    self.assertEqual(self._finalize(state, [0, 1, 2, 3]),
+                                     ([b"a", b"b", b"", b""], [1, 1, 0, 0]))
+                finally:
+                    self.library.tqex_grouped_string_min_state_destroy(state)
+
     def test_update_honors_existing_batch_selection(self):
         state = self._create_state(2)
         try:
@@ -895,7 +979,7 @@ class GroupedStringMinSourceGuardTests(unittest.TestCase):
             "at::Tensor ValidateSelectedGroups", 1
         )[0]
         self.assertLess(
-            mode_region.index("ValidateAuthoritativeCodeRange"),
+            mode_region.index("ValidateInputMode"),
             mode_region.index("state->input_mode = desired_mode"),
         )
         self.assertIn("candidate_codes = at::empty", source)

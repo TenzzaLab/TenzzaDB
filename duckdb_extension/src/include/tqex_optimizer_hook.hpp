@@ -130,6 +130,19 @@ struct TqexOptimizerEpoch {
     }
 };
 
+// Value-only proof: validating owner A never validates owner B in the same
+// query, and no borrowed statement/physical address survives a callback.
+struct TqexPreparedPolicyProof {
+    TqexPreparedPolicyProof(uint64_t query_p = 0, uint64_t owner_p = 0, uint64_t epoch_p = 0)
+        : query(query_p), owner(owner_p), epoch(epoch_p) {}
+    bool Matches(uint64_t query_p, uint64_t owner_p, uint64_t epoch_p) const {
+        return query_p != 0 && owner_p != 0 && query == query_p && owner == owner_p && epoch == epoch_p;
+    }
+    uint64_t query;
+    uint64_t owner;
+    uint64_t epoch;
+};
+
 class TqexClientContextState : public ClientContextState {
 public:
     ~TqexClientContextState() override;
@@ -140,6 +153,10 @@ public:
                                     ErrorData &error) override;
     RebindQueryInfo OnFinalizePrepare(ClientContext &context, PreparedStatementData &prepared_statement,
                                       PreparedStatementMode mode) override;
+    RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
+                                               RebindQueryInfo current_rebind) override;
+    RebindQueryInfo OnExecutePrepared(ClientContext &context, PreparedStatementCallbackInfo &info,
+                                      RebindQueryInfo current_rebind) override;
 
     void CapturePlan(string plan_json);
     void CaptureError(string error);
@@ -188,6 +205,8 @@ public:
     TqexHookSnapshot Snapshot();
 
 private:
+    RebindQueryInfo GuardPreparedPolicy(ClientContext &context, PreparedStatementData &prepared,
+                                         RebindQueryInfo current_rebind);
     void InvalidateOptimizerPlanningLocked();
     bool IsActiveOptimizerEpochLocked(const TqexOptimizerEpoch &epoch) const;
 
@@ -196,6 +215,8 @@ private:
     idx_t query_epoch_sequence = 0;
     idx_t optimizer_epoch_sequence = 0;
     idx_t current_query_epoch = 0;
+    uint64_t prepared_policy_epoch = 1;
+    TqexPreparedPolicyProof prepared_policy_proof;
     TqexOptimizerEpoch active_optimizer_epoch;
     TqexOptimizerEpoch pending_semantic_filters_epoch;
     TqexOptimizerEpoch pending_native_candidate_epoch;

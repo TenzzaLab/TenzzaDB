@@ -254,6 +254,8 @@ class FusedExpressionCApiTests(unittest.TestCase):
             ctypes.c_size_t,
         ]
         lib.tqex_batch_export_selection.restype = ctypes.c_int32
+        lib.tqex_batch_reset_selection.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+        lib.tqex_batch_reset_selection.restype = ctypes.c_int32
         lib.tqex_batch_destroy.argtypes = [ctypes.c_void_p]
 
         lib.tqex_aggregate_state_create.argtypes = [
@@ -1143,6 +1145,58 @@ class FusedExpressionCApiTests(unittest.TestCase):
                             self.library.tqex_batch_destroy(batch)
                 finally:
                     self.library.tqex_fused_expression_program_destroy(program)
+
+    def test_partial_filter_then_overflow_reset_restores_every_row(self):
+        zero = ctypes.c_int32(0)
+        clause = FilterClause(FILTER_COMPARE, 0, COMPARE_GREATER_THAN, FILTER_INT32,
+                              ctypes.cast(ctypes.pointer(zero), ctypes.c_void_p), None, 0, -1, -1)
+        status, program, error = self.create_program(
+            [clause], 0,
+            [instruction(OP_COLUMN, SCALAR_INT64, input_index=0),
+             instruction(OP_COLUMN, SCALAR_INT64, input_index=1),
+             instruction(OP_DIVIDE, SCALAR_INT64)],
+            [ExpressionOutputSpec(0, 3, SCALAR_INT64, 0)],
+        )
+        self.assertEqual(status, 0, error)
+        batch = None
+        try:
+            batch, buffers, slots = self.create_batch([
+                ([10, -(1 << 63)], None, BATCH_INT64, ctypes.c_int64),
+                ([2, -1], None, BATCH_INT64, ctypes.c_int64),
+                ([0, 1], None, BATCH_INT32, ctypes.c_int32),
+            ])
+            self.assertEqual(self.selection(batch, 2), [0, 1])
+            filter_slots = (ctypes.c_int32 * 1)(slots[2])
+            expression_slots = (ctypes.c_int32 * 2)(slots[0], slots[1])
+            output_slots = (ctypes.c_int32 * 1)(-1)
+            message = ctypes.create_string_buffer(ERROR_CAPACITY)
+            # Two rows are below parallel_for's grain size: row 0 is filtered
+            # out before row 1 evaluates INT64_MIN / -1 and throws.
+            status = self.library.tqex_fused_expression_program_evaluate_batch(
+                program, batch, filter_slots, 1, expression_slots, 2,
+                output_slots, 1, message, len(message),
+            )
+            self.assertNotEqual(status, 0)
+            self.assertIn("integer division overflow", message.value.decode())
+            self.assertEqual(self.selection(batch, 2), [1])
+            self.assertEqual(self.library.tqex_batch_reset_selection(batch, message, len(message)),
+                             0, message.value.decode())
+            self.assertEqual(self.selection(batch, 2), [0, 1])
+        finally:
+            if batch:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_fused_expression_program_destroy(program)
+
+    def test_pristine_proof_is_invalidated_before_parallel_selection_writes(self):
+        evaluation = FUSED_SOURCE.read_text().split(
+            'extern "C" int32_t tqex_fused_expression_program_evaluate_batch(', 1)[1]
+        invalidation = evaluation.index("batch->selection_pristine = false;")
+        pointer = evaluation.index("auto *selection = batch->selection.data_ptr<bool>();")
+        parallel = evaluation.index("at::parallel_for(")
+        mutation = evaluation.index("selection[row] = selection[row] && predicate;")
+        self.assertLess(invalidation, pointer)
+        self.assertLess(pointer, parallel)
+        self.assertLess(parallel, mutation)
 
     def test_invalid_filter_root_is_rejected(self):
         clause = FilterClause(FILTER_IS_NOT_NULL, 0, 0, FILTER_INT64, None, None, 0, -1, -1)

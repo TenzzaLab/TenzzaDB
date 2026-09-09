@@ -49,6 +49,7 @@ from test_workloads.TPCH import tpch_config
 from test_workloads.TPCH import verify_clickbench as clickbench_verifier
 from test_workloads.TPCH.info.ddl import table_info
 from test_workloads.TPCH.info.sqls import sqls as clickbench_sqls
+from test_workloads.TPCH.legacy_result_normalization import normalize_temporal_rows
 from test_workloads.TPCH.origin_main_baseline import (
     ORIGIN_MAIN_TIMING_SCOPE,
     PINNED_ORIGIN_MAIN_SHA,
@@ -178,6 +179,13 @@ class RunnerOutcome:
     stage_scan_cache_hit: bool
     joined_result_cache_bytes: int
     joined_result_cache_hit: bool
+    # Optional instrumentation: zero bytes is unknown/not applicable, not a hit.
+    aggregate_batch_cache_bytes: int = 0
+    aggregate_batch_cache_hit: bool = False
+    cuda_graph_captured: bool = False
+    cuda_graph_hit: bool = False
+    cuda_graph_replay_count: int = 0
+    cuda_graph_reason: str = ""
 
 
 @dataclass
@@ -649,6 +657,12 @@ def _compare_with_oracle(
         return False, f"row width differs from oracle schema width={expected_width}"
 
     schema_detail = "exact schema" if compare_schema_labels else "legacy schema labels ignored"
+    if not compare_schema_labels:
+        try:
+            candidate_rows = normalize_temporal_rows(
+                candidate_rows, oracle_description, oracle_rows)
+        except ValueError as error:
+            return False, str(error)
     if _compare_exact(candidate_rows, oracle_rows):
         return True, f"{schema_detail} and exact {len(candidate_rows)} rows"
 
@@ -656,21 +670,6 @@ def _compare_with_oracle(
         return False, f"rows differ: tqex={len(candidate_rows)} oracle={len(oracle_rows)}"
 
     validation_rows = [tuple(row) for row in candidate_rows]
-    if not compare_schema_labels and qid == 41:
-        # Pinned origin/main materializes DATE as YYYYMMDD INTEGER, while the
-        # public DuckDB SQL path returns datetime.date. Normalize only this
-        # known legacy wire representation before the typed bounded-membership
-        # query; value comparison above remains unchanged.
-        normalized_rows = []
-        for row in validation_rows:
-            normalized = list(row)
-            encoded_date = normalized[1]
-            if isinstance(encoded_date, int) and 10_000_000 <= encoded_date <= 99_999_999:
-                normalized[1] = datetime.strptime(
-                    str(encoded_date), "%Y%m%d"
-                ).date()
-            normalized_rows.append(tuple(normalized))
-        validation_rows = normalized_rows
 
     try:
         matches, detail = clickbench_verifier.validate_nondeterministic_result(
@@ -845,6 +844,12 @@ class _TqexSqlExecutor(_BaseExecutor):
                 "stage_scan_cache_hit": bool(status.get("stage_scan_cache_hit", False)),
                 "joined_result_cache_bytes": int(status.get("joined_result_cache_bytes", 0)),
                 "joined_result_cache_hit": bool(status.get("joined_result_cache_hit", False)),
+                "aggregate_batch_cache_bytes": int(status.get("aggregate_batch_cache_bytes", 0)),
+                "aggregate_batch_cache_hit": bool(status.get("aggregate_batch_cache_hit", False)),
+                "cuda_graph_captured": bool(status.get("cuda_graph_captured", False)),
+                "cuda_graph_hit": bool(status.get("cuda_graph_hit", False)),
+                "cuda_graph_replay_count": int(status.get("cuda_graph_replay_count", 0)),
+                "cuda_graph_reason": str(status.get("cuda_graph_reason", "")),
             }
         return elapsed, description, rows, snapshot
 
@@ -945,6 +950,8 @@ def _merge_runner_status(
         "native_append_time_ns",
         "stage_scan_cache_bytes",
         "joined_result_cache_bytes",
+        "aggregate_batch_cache_bytes",
+        "cuda_graph_replay_count",
     ):
         merged[counter] = max(
             int(accumulated.get(counter, 0)), int(observed.get(counter, 0))
@@ -959,10 +966,18 @@ def _merge_runner_status(
             merged[field] = mixed_value
         elif previous and not current:
             merged[field] = previous
-    for field in ("stage_scan_cache_hit", "joined_result_cache_hit"):
+    for field in (
+        "stage_scan_cache_hit", "joined_result_cache_hit", "aggregate_batch_cache_hit",
+        "cuda_graph_captured", "cuda_graph_hit",
+    ):
         merged[field] = bool(accumulated.get(field, False)) and bool(
             observed.get(field, False)
         )
+    previous_reason = str(accumulated.get("cuda_graph_reason", ""))
+    current_reason = str(observed.get("cuda_graph_reason", ""))
+    merged["cuda_graph_reason"] = (
+        previous_reason if previous_reason == current_reason else "MIXED_CUDA_GRAPH_REASON"
+    )
     return merged
 
 
@@ -984,6 +999,13 @@ def _pure_gpu_residency_error(
             "pure-GPU timed sample missed the joined-result cache: "
             f"bytes={status.joined_result_cache_bytes}"
         )
+    if status.aggregate_batch_cache_bytes > 0 and not status.aggregate_batch_cache_hit:
+        return (
+            "pure-GPU timed sample missed the aggregate batch cache: "
+            f"bytes={status.aggregate_batch_cache_bytes}"
+        )
+    # Older/partial instrumentation can report zero bytes. Do not invent a
+    # cache hit or reject that unknown state; retain the scan/append gate.
     if status.native_scan_time_ns == 0 and status.native_append_time_ns == 0:
         return None
     return (
@@ -1077,8 +1099,16 @@ def _run_samples(
             "stage_scan_cache_hit",
             "joined_result_cache_bytes",
             "joined_result_cache_hit",
+            "aggregate_batch_cache_bytes",
+            "aggregate_batch_cache_hit",
+            "cuda_graph_captured",
+            "cuda_graph_hit",
+            "cuda_graph_replay_count",
+            "cuda_graph_reason",
         ):
-            accumulated_status[field] = timed_status.get(field, 0)
+            accumulated_status[field] = timed_status.get(
+                field, "" if field == "cuda_graph_reason" else 0
+            )
     return sampled, last_columns, last_rows, accumulated_status, error
 
 
@@ -1114,6 +1144,12 @@ def _summarize_samples(
         stage_scan_cache_hit=bool(status.get("stage_scan_cache_hit", False)),
         joined_result_cache_bytes=int(status.get("joined_result_cache_bytes", 0)),
         joined_result_cache_hit=bool(status.get("joined_result_cache_hit", False)),
+        aggregate_batch_cache_bytes=int(status.get("aggregate_batch_cache_bytes", 0)),
+        aggregate_batch_cache_hit=bool(status.get("aggregate_batch_cache_hit", False)),
+        cuda_graph_captured=bool(status.get("cuda_graph_captured", False)),
+        cuda_graph_hit=bool(status.get("cuda_graph_hit", False)),
+        cuda_graph_replay_count=int(status.get("cuda_graph_replay_count", 0)),
+        cuda_graph_reason=str(status.get("cuda_graph_reason", "")),
     )
 
 

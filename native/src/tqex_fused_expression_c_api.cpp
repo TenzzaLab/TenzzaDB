@@ -1031,6 +1031,8 @@ extern "C" int32_t tqex_fused_expression_program_evaluate_batch(
             batch->columns.push_back(std::move(column));
         }
 
+        // Row evaluation may throw after earlier rows have already changed.
+        batch->selection_pristine = false;
         auto *selection = batch->selection.data_ptr<bool>();
         at::parallel_for(0, batch->row_count, 1024, [&](int64_t begin, int64_t end) {
             std::vector<uint8_t> filter_results(program->filter_clauses.size());

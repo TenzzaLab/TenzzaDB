@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "tqex_exact_code_domain_c_api.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -123,6 +124,16 @@ tqex_string_case_dictionary_result_apply_codes_batch(
     tqex_batch_state *batch, int32_t condition_slot,
     int32_t source_slot, int32_t *output_slot, char *error,
     size_t error_capacity);
+
+// Additive application publishing authority bound to this exact output tensor
+// pair and derived dictionary scope. Destroy the handle after consumption;
+// applying CASE again produces a new pair and requires a new handle.
+TQEX_STRING_CASE_C_API int32_t
+tqex_string_case_dictionary_result_apply_codes_batch_with_domain(
+    const tqex_string_case_dictionary_result *result,
+    tqex_batch_state *batch, int32_t condition_slot, int32_t source_slot,
+    int32_t *output_slot, tqex_exact_code_domain **domain,
+    char *error, size_t error_capacity);
 
 TQEX_STRING_CASE_C_API int32_t
 tqex_string_case_dictionary_result_info(

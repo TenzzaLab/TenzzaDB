@@ -134,3 +134,24 @@ def test_dictionary_case_wrapper_preserves_raii_lineage_and_selected_export():
     assert "retained_dictionary.expired()" in smoke
     assert "retained_backend.expired()" in smoke
     assert "ExportStringCaseDictionarySelected" in smoke
+
+
+def test_case_selected_decode_reuses_bounded_base_export_without_row_cache():
+    source = BACKEND_SOURCE.read_text(encoding="utf-8")
+    selected = source.split("NativeAggregateBackend::ExportStringCaseDictionarySelected", 1)[1].split(
+        "NativeAggregateBackend::CreateStringCase", 1)[0]
+    assert "category_codes.size() <= TQEX_STRING_DICTIONARY_SELECTED_EXPORT_MAX_ROWS" in selected
+    assert "max_selected_string_bytes <= NativeSelectedVarcharByteBudget::MAX_BYTES" in selected
+    assert "source_domain.id != info.source_domain.id" in selected
+    assert "info.derived_cardinality != source_domain.cardinality + 1" in selected
+    assert "info.reused_source_domain ? code : code - 1" in selected
+    assert selected.index("if (!valid) continue;") < selected.index("code - 1")
+    assert "source_validity[row] = 1;" in selected
+    assert "output.validity = std::move(output_validity);" in selected
+    assert "*result.source_dictionary, source_codes, source_validity, max_selected_string_bytes" in selected
+    # The complete existing CASE exporter remains after the bounded base path.
+    assert selected.index("auto decoded = ExportSelectedStringDictionary(") < selected.index("if (export_fn(")
+    smoke = BACKEND_SMOKE.read_text(encoding="utf-8")
+    assert "int64_t(4096), int64_t(4097)" in smoke
+    assert "null_dictionary.reset()" in smoke
+    assert "std::numeric_limits<int32_t>::min()" in smoke

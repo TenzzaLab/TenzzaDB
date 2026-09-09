@@ -242,6 +242,8 @@ struct GroupedRuns {
     std::array<at::Tensor, kKeyCount> keys;
     std::array<at::Tensor, kKeyCount> validity;
     at::Tensor counts;
+    at::Tensor representative_order;
+    at::Tensor group_starts;
 };
 
 GroupedRuns BuildGroupedRuns(
@@ -257,7 +259,7 @@ GroupedRuns BuildGroupedRuns(
     if (selected_count == 0) {
         return {{at::empty({0}, long_options), at::empty({0}, long_options)},
                 {at::empty({0}, bool_options), at::empty({0}, bool_options)},
-                at::empty({0}, long_options)};
+                at::empty({0}, long_options), {}, {}};
     }
 
     std::array<at::Tensor, kKeyCount> selected_keys;
@@ -265,8 +267,8 @@ GroupedRuns BuildGroupedRuns(
     for (size_t key = 0; key < kKeyCount; ++key) {
         const auto &column = RequireColumn(
             batch, spec.key_slots[key], spec.key_scalar_types[key]);
-        selected_keys[key] = column.values.to(at::kLong)
-                                 .index_select(0, selected_rows)
+        selected_keys[key] = column.values.index_select(0, selected_rows)
+                                 .to(at::kLong)
                                  .contiguous();
         selected_validity[key] =
             spec.key_nullable[key] != 0
@@ -288,7 +290,17 @@ GroupedRuns BuildGroupedRuns(
             spec.nulls_first != 0);
         // key0 is the major lexicographic component; key1 is the minor one.
         packed = digit1 + digit0 * packed_domain.width1;
-        order = at::argsort(packed, true, -1, false);
+        auto sorted = at::sort(packed, true, -1, false);
+        GroupedRuns grouped;
+        grouped.counts = std::get<2>(
+            at::unique_consecutive(std::get<0>(sorted), false, true));
+        grouped.group_starts = at::cumsum(grouped.counts, 0) - grouped.counts;
+        grouped.representative_order = std::get<1>(sorted);
+        // Keep selected inputs, not per-group key copies. The output window
+        // chooses representative rows only after COUNT/lexicographic TopN.
+        grouped.keys = std::move(selected_keys);
+        grouped.validity = std::move(selected_validity);
+        return grouped;
     } else {
         order = StableLexOrder(selected_keys, selected_validity, spec);
     }
@@ -390,17 +402,24 @@ at::Tensor SelectPackedOutput(
     auto retained = std::get<1>(at::topk(
         scores, retained_count, 0, spec.descending != 0, true));
     auto selected = retained.narrow(0, spec.offset, selected_count);
+    const auto key_rows = groups.representative_order.defined()
+        ? groups.representative_order.index_select(
+              0, groups.group_starts.index_select(0, selected))
+        : selected;
+    auto validity0 = groups.validity[0].index_select(0, key_rows);
+    auto validity1 = groups.validity[1].index_select(0, key_rows);
+    auto key0 = groups.keys[0].index_select(0, key_rows);
+    auto key1 = groups.keys[1].index_select(0, key_rows);
+    if (groups.representative_order.defined()) {
+        const auto zeros = at::zeros({selected_count}, long_options);
+        key0 = at::where(validity0, key0, zeros);
+        key1 = at::where(validity1, key1, zeros);
+    }
 
     return at::stack(
-               {groups.keys[0].index_select(0, selected),
-                groups.keys[1].index_select(0, selected),
+               {key0, key1,
                 groups.counts.index_select(0, selected),
-                groups.validity[0]
-                    .index_select(0, selected)
-                    .to(at::kLong),
-                groups.validity[1]
-                    .index_select(0, selected)
-                    .to(at::kLong)},
+                validity0.to(at::kLong), validity1.to(at::kLong)},
                1)
         .contiguous();
 }

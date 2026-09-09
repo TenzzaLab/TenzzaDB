@@ -1,0 +1,32 @@
+[
+  {
+    "sql": "SELECT 42",
+    "optimizer": false,
+    "expected": "{\"op\":\"PROJECTION\",\"params\":{\"exprs\":[{\"expr\":{\"const\":\"42\",\"alias\":\"42\"},\"alias\":\"42\"}]},\"children\":[{\"op\":\"DUMMY_SCAN\",\"children\":[]}]}"
+  },
+  {
+    "sql": "SELECT -9223372036854775808 AS n, NULL::INTEGER AS nil, 'O''Brien' AS txt",
+    "optimizer": false,
+    "expected": "{\"op\":\"PROJECTION\",\"params\":{\"exprs\":[{\"expr\":{\"const\":\"-9223372036854775808\",\"alias\":\"n\"},\"alias\":\"n\"},{\"expr\":{\"cast\":{\"const\":\"NULL\",\"alias\":\"NULL\"},\"alias\":\"nil\"},\"alias\":\"nil\"},{\"expr\":{\"const\":\"'O''Brien'\",\"alias\":\"txt\"},\"alias\":\"txt\"}]},\"children\":[{\"op\":\"DUMMY_SCAN\",\"children\":[]}]}"
+  },
+  {
+    "sql": "SELECT CASE WHEN (a > 1 AND b IS NOT NULL) OR a IN (2, 3) THEN CAST(a + 7 AS BIGINT) ELSE -5 END FROM plan_fixture",
+    "optimizer": false,
+    "expected": "{\"op\":\"PROJECTION\",\"params\":{\"exprs\":[{\"expr\":{\"case\":[{\"when\":{\"fn\":\"or\",\"args\":[{\"fn\":\"and\",\"args\":[{\"fn\":\"gt\",\"args\":[{\"col\":0,\"alias\":\"a\"},{\"cast\":{\"const\":\"1\",\"alias\":\"1\"},\"alias\":\"CAST(1 AS INTEGER)\"}],\"alias\":\"(a > CAST(1 AS INTEGER))\"},{\"fn\":\"IS_NOT_NULL\",\"args\":[{\"col\":1,\"alias\":\"b\"}],\"alias\":\"(b IS NOT NULL)\"}],\"alias\":\"((a > CAST(1 AS INTEGER)) AND (b IS NOT NULL))\"},{\"fn\":\"in\",\"args\":[{\"col\":0,\"alias\":\"a\"},{\"cast\":{\"const\":\"2\",\"alias\":\"2\"},\"alias\":\"CAST(2 AS INTEGER)\"},{\"cast\":{\"const\":\"3\",\"alias\":\"3\"},\"alias\":\"CAST(3 AS INTEGER)\"}],\"alias\":\"(a IN (CAST(2 AS INTEGER), CAST(3 AS INTEGER)))\"}],\"alias\":\"(((a > CAST(1 AS INTEGER)) AND (b IS NOT NULL)) OR (a IN (CAST(2 AS INTEGER), CAST(3 AS INTEGER))))\"},\"then\":{\"cast\":{\"fn\":\"add\",\"args\":[{\"col\":0,\"alias\":\"a\"},{\"const\":\"7\",\"alias\":\"7\"}],\"alias\":\"(a + 7)\"},\"alias\":\"CAST((a + 7) AS BIGINT)\"}}],\"else\":{\"cast\":{\"const\":\"-5\",\"alias\":\"-5\"},\"alias\":\"CAST(-5 AS BIGINT)\"},\"alias\":\"CASE  WHEN ((((a > CAST(1 AS INTEGER)) AND (b IS NOT NULL)) OR (a IN (CAST(2 AS INTEGER), CAST(3 AS INTEGER))))) THEN (CAST((a + 7) AS BIGINT)) ELSE CAST(-5 AS BIGINT) END\"},\"alias\":\"CASE  WHEN ((((a > CAST(1 AS INTEGER)) AND (b IS NOT NULL)) OR (a IN (CAST(2 AS INTEGER), CAST(3 AS INTEGER))))) THEN (CAST((a + 7) AS BIGINT)) ELSE CAST(-5 AS BIGINT) END\"}]},\"children\":[{\"op\":\"TABLE_SCAN\",\"params\":{\"table\":\"plan_fixture\",\"columns\":[],\"column_ids\":[0,1]},\"children\":[]}]}"
+  },
+  {
+    "sql": "SELECT b, SUM(a) FILTER (WHERE a > 0) AS total, COUNT(DISTINCT a) AS n FROM plan_fixture GROUP BY b ORDER BY total DESC LIMIT 3 OFFSET 1",
+    "optimizer": false,
+    "expected": "{\"op\":\"LIMIT\",\"params\":{\"limit\":3,\"offset\":1},\"children\":[{\"op\":\"ORDER_BY\",\"params\":{\"orders\":[{\"expr\":{\"col\":1,\"alias\":\"sum(memory.main.plan_fixture.a) FILTER (WHERE (memory.main.plan_fixture.a > 0))\"},\"desc\":true}]},\"children\":[{\"op\":\"PROJECTION\",\"params\":{\"exprs\":[{\"expr\":{\"col\":0,\"alias\":\"b\"},\"alias\":\"b\"},{\"expr\":{\"col\":1,\"alias\":\"total\"},\"alias\":\"total\"},{\"expr\":{\"col\":2,\"alias\":\"n\"},\"alias\":\"n\"}]},\"children\":[{\"op\":\"HASH_GROUP_BY\",\"params\":{\"groups\":[{\"col\":0,\"alias\":\"b\"}],\"aggregates\":[{\"func\":\"SUM\",\"alias\":\"sum(a) FILTER (WHERE (a > CAST(0 AS INTEGER)))\",\"distinct\":false,\"input\":{\"col\":1,\"alias\":\"a\"},\"filter\":{\"fn\":\"gt\",\"args\":[{\"col\":1,\"alias\":\"a\"},{\"cast\":{\"const\":\"0\",\"alias\":\"0\"},\"alias\":\"CAST(0 AS INTEGER)\"}],\"alias\":\"(a > CAST(0 AS INTEGER))\"}},{\"func\":\"COUNT_COL\",\"alias\":\"count(DISTINCT a)\",\"distinct\":true,\"input\":{\"col\":1,\"alias\":\"a\"}}]},\"children\":[{\"op\":\"TABLE_SCAN\",\"params\":{\"table\":\"plan_fixture\",\"columns\":[],\"column_ids\":[1,0]},\"children\":[]}]}]}]}]}"
+  },
+  {
+    "sql": "SELECT l.a, r.b FROM plan_fixture l JOIN plan_fixture r ON l.a = r.b WHERE l.b <> 9 ORDER BY l.a LIMIT 2",
+    "optimizer": false,
+    "expected": "{\"op\":\"LIMIT\",\"params\":{\"limit\":2,\"offset\":0},\"children\":[{\"op\":\"ORDER_BY\",\"params\":{\"orders\":[{\"expr\":{\"col\":0,\"alias\":\"l.a\"},\"desc\":false}]},\"children\":[{\"op\":\"PROJECTION\",\"params\":{\"exprs\":[{\"expr\":{\"col\":0,\"alias\":\"a\"},\"alias\":\"a\"},{\"expr\":{\"col\":2,\"alias\":\"b\"},\"alias\":\"b\"}]},\"children\":[{\"op\":\"FILTER\",\"params\":{\"predicates\":[{\"fn\":\"ne\",\"args\":[{\"col\":1,\"alias\":\"b\"},{\"cast\":{\"const\":\"9\",\"alias\":\"9\"},\"alias\":\"CAST(9 AS INTEGER)\"}],\"alias\":\"(b != CAST(9 AS INTEGER))\"}]},\"children\":[{\"op\":\"JOIN\",\"params\":{\"join_type\":\"INNER\",\"conditions\":[{\"op\":\"EQUAL\",\"left\":{\"col\":0,\"alias\":\"a\"},\"right\":{\"col\":0,\"alias\":\"b\"}}]},\"children\":[{\"op\":\"TABLE_SCAN\",\"params\":{\"table\":\"plan_fixture\",\"columns\":[],\"column_ids\":[0,1]},\"children\":[]},{\"op\":\"TABLE_SCAN\",\"params\":{\"table\":\"plan_fixture\",\"columns\":[],\"column_ids\":[1]},\"children\":[]}]}]}]}]}]}"
+  },
+  {
+    "sql": "SELECT chr(0) || chr(1) || chr(2) || chr(3) || chr(4) || chr(5) || chr(6) || chr(7) || chr(8) || chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(14) || chr(15) || chr(16) || chr(17) || chr(18) || chr(19) || chr(20) || chr(21) || chr(22) || chr(23) || chr(24) || chr(25) || chr(26) || chr(27) || chr(28) || chr(29) || chr(30) || chr(31) || '雪\\' AS \"\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\t\n\u000b\f\r\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f\"\"\\雪\"",
+    "optimizer": true,
+    "expected": "{\"op\":\"PROJECTION\",\"params\":{\"exprs\":[{\"expr\":{\"const\":\"'\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f雪\\\\'\",\"alias\":\"\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\\"\\\\雪\"},\"alias\":\"\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\\"\\\\雪\"}]},\"children\":[{\"op\":\"DUMMY_SCAN\",\"children\":[]}]}"
+  }
+]

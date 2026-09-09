@@ -978,7 +978,9 @@ extern "C" int32_t tqex_aggregate_state_update_batch(
                 throw std::invalid_argument("COUNT_STAR resident update expects column_slot=-1");
             }
             auto &pending = state->pending_inputs[input_index];
-            pending.validity.push_back(batch->selection);
+            // Deferred aggregation owns the selection at update time. A later
+            // batch reset/truncate or in-place predicate must not rewrite it.
+            pending.validity.push_back(batch->selection.clone());
             AddCount(pending.row_count, batch->row_count);
             if (pending.row_count >= RESIDENT_AGGREGATE_MORSEL_ROWS) {
                 FlushResidentInput(*state, input_index);

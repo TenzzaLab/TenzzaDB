@@ -261,8 +261,31 @@ at::Tensor ScatterCount(const at::Tensor &groups, int64_t group_count) {
     return result;
 }
 
+std::array<at::Tensor, 4> Int128LimbsFromInt64(const at::Tensor &values) {
+    auto negative = values.lt(0);
+    auto zero = at::zeros_like(values);
+    return {
+        at::bitwise_and(values, at::Scalar(static_cast<int64_t>(kInt128Mask32))),
+        at::bitwise_and(at::bitwise_right_shift(values, at::Scalar(32)),
+                        at::Scalar(static_cast<int64_t>(kInt128Mask32))),
+        at::where(negative, at::full_like(values, static_cast<int64_t>(kInt128Mask32)), zero),
+        at::where(negative, at::full_like(values, -1), zero),
+    };
+}
+
 std::array<at::Tensor, 4> ScatterInt128Batch(const at::Tensor &values, int32_t scalar_type,
                                              const at::Tensor &groups, int64_t group_count) {
+    if (scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_INT32 &&
+        values.numel() <= kChunkRows) {
+        // A chunk contains at most 2^20 signed INT32 values, so every
+        // intermediate scatter sum is bounded by 2^51 in magnitude. Widen
+        // only the grouped output into the persistent exact INT128 state.
+        auto sums = at::zeros({group_count}, values.options().dtype(at::kLong));
+        if (values.numel() > 0) {
+            sums.scatter_add_(0, groups, values.to(at::kLong));
+        }
+        return Int128LimbsFromInt64(sums);
+    }
     std::array<at::Tensor, 4> batch {
         at::zeros({group_count}, values.options().dtype(at::kLong)),
         at::zeros({group_count}, values.options().dtype(at::kLong)),
@@ -624,6 +647,19 @@ std::vector<size_t> MatchSpecs(const tqex_grouped_aggregate_state &state, int32_
 void ApplyResidentUpdate(tqex_grouped_aggregate_state *state, const std::vector<size_t> &matching_specs,
                          const at::Tensor &groups, const at::Tensor *data, const at::Tensor *count_mask,
                          const at::Tensor *value_mask) {
+    bool needs_count_star = false;
+    bool needs_values = false;
+    bool needs_valid_counts = false;
+    bool needs_has_valid = false;
+    for (auto spec_index : matching_specs) {
+        const auto kind = state->specs[spec_index].spec.kind;
+        needs_count_star |= kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR;
+        needs_values |= kind != TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR;
+        needs_valid_counts |= kind != TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
+                              kind != TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT;
+        needs_has_valid |= kind == TQEX_GROUPED_AGGREGATE_KIND_MIN ||
+                           kind == TQEX_GROUPED_AGGREGATE_KIND_MAX;
+    }
     const auto row_count = groups.numel();
     for (int64_t offset = 0; offset < row_count; offset += kChunkRows) {
         const auto end = std::min(offset + kChunkRows, row_count);
@@ -634,10 +670,20 @@ void ApplyResidentUpdate(tqex_grouped_aggregate_state *state, const std::vector<
 
         const bool has_count_mask = chunk_count_mask.defined();
         const bool has_value_mask = chunk_value_mask.defined();
-        const auto count_groups = has_count_mask ? chunk_groups.masked_select(chunk_count_mask) : chunk_groups;
-        const auto valid_groups = has_value_mask ? chunk_groups.masked_select(chunk_value_mask) : chunk_groups;
-        const auto valid_counts = ScatterCount(valid_groups, state->group_count);
-        const auto has_valid = valid_counts.gt(0);
+        // COUNT(*) consumes selection/group validity only. COUNT(DISTINCT)
+        // needs valid rows but no per-group value count. Do not launch their
+        // unused masks/reductions, and share duplicate COUNT(*) specifications.
+        const auto count_groups = needs_count_star
+            ? (has_count_mask ? chunk_groups.masked_select(chunk_count_mask) : chunk_groups)
+            : at::Tensor();
+        const auto star_counts = needs_count_star
+            ? ScatterCount(count_groups, state->group_count) : at::Tensor();
+        const auto valid_groups = needs_values
+            ? (has_value_mask ? chunk_groups.masked_select(chunk_value_mask) : chunk_groups)
+            : at::Tensor();
+        const auto valid_counts = needs_valid_counts
+            ? ScatterCount(valid_groups, state->group_count) : at::Tensor();
+        const auto has_valid = needs_has_valid ? valid_counts.gt(0) : at::Tensor();
         const auto valid_data = data && data->defined()
                                     ? (has_value_mask ? chunk_data.masked_select(chunk_value_mask) : chunk_data)
                                     : at::Tensor();
@@ -648,7 +694,7 @@ void ApplyResidentUpdate(tqex_grouped_aggregate_state *state, const std::vector<
 
             switch (spec.kind) {
             case TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR:
-                spec_state.count = spec_state.count + ScatterCount(count_groups, state->group_count);
+                spec_state.count = spec_state.count + star_counts;
                 break;
             case TQEX_GROUPED_AGGREGATE_KIND_COUNT_VALUE:
                 spec_state.count = spec_state.count + valid_counts;
@@ -985,12 +1031,35 @@ void ApplyResidentManyUpdate(
         if (!integer_lanes.empty()) {
             auto values = at::stack(integer_values, 0);
             auto masks = at::stack(integer_masks, 0);
-            auto batch_limbs = ScatterInt128Lanes(
-                values, masks, scatter_groups, scatter_group_count);
-            for (auto &limb : batch_limbs) {
-                limb = ReduceVirtualLanes(
-                    limb, state->active_group_count, state->group_count,
+            const bool all_int32 = std::all_of(
+                integer_lanes.begin(), integer_lanes.end(),
+                [&](size_t lane) {
+                    return data_inputs[lane].scalar_type ==
+                           TQEX_GROUPED_AGGREGATE_SCALAR_INT32;
+                });
+            std::array<at::Tensor, 4> batch_limbs;
+            if (all_int32) {
+                // The same 2^51 chunk bound holds across virtual partitions.
+                // Reduce these exact INT64 partials before expanding limbs,
+                // avoiding four input-sized scatter operations and temporary
+                // sign-extension tensors for narrow integer SUM/AVG lanes.
+                auto sums = at::zeros(
+                    {values.size(0), scatter_group_count}, values.options());
+                sums.scatter_add_(
+                    1, scatter_groups.unsqueeze(0).expand(values.sizes()),
+                    at::where(masks, values, at::zeros_like(values)));
+                sums = ReduceVirtualLanes(
+                    sums, state->active_group_count, state->group_count,
                     virtual_factor);
+                batch_limbs = Int128LimbsFromInt64(sums);
+            } else {
+                batch_limbs = ScatterInt128Lanes(
+                    values, masks, scatter_groups, scatter_group_count);
+                for (auto &limb : batch_limbs) {
+                    limb = ReduceVirtualLanes(
+                        limb, state->active_group_count, state->group_count,
+                        virtual_factor);
+                }
             }
             std::array<at::Tensor, 4> candidate_limbs;
             for (size_t limb = 0; limb < candidate_limbs.size(); ++limb) {

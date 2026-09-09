@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -95,11 +96,11 @@ duckdb::vector<std::string> Unpack(
             values.emplace_back("<NULL>");
             continue;
         }
-        values.emplace_back(
-            reinterpret_cast<const char *>(selected.bytes.data()) +
-                selected.offsets[row],
-            static_cast<size_t>(selected.offsets[row + 1] -
-                                selected.offsets[row]));
+        const auto length = selected.offsets[row + 1] - selected.offsets[row];
+        if (length == 0) values.emplace_back("");
+        else values.emplace_back(
+            reinterpret_cast<const char *>(selected.bytes.data()) + selected.offsets[row],
+            static_cast<size_t>(length));
     }
     return values;
 }
@@ -193,6 +194,33 @@ int Run(int32_t device_index) {
                 Unpack(selected) == expected,
             "dictionary CASE selected export is not exact");
 
+    const auto masked = backend->ExportStringCaseDictionarySelected(
+        *prepared, {std::numeric_limits<int32_t>::min(), 0, 1, std::numeric_limits<int32_t>::max()},
+        {0, 2, 7, 0}, 3);
+    Require(masked.validity == duckdb::vector<uint8_t>({0, 1, 1, 0}) &&
+            Unpack(masked) == duckdb::vector<std::string>({"<NULL>", "", std::string("a\0b", 3), "<NULL>"}),
+            "base CASE decode lost masked invalid codes or valid empty semantics");
+    bool invalid_code_rejected = false;
+    try {
+        (void)backend->ExportStringCaseDictionarySelected(*prepared, {5}, {1}, 1024);
+    } catch (const std::exception &) { invalid_code_rejected = true; }
+    Require(invalid_code_rejected, "CASE decode accepted a valid out-of-range derived code");
+    // The base exporter handles <=4096 rows; larger CASE windows must keep the
+    // established <=10000-row native exporter with identical byte semantics.
+    for (const auto count : {int64_t(4096), int64_t(4097)}) {
+        duckdb::vector<int32_t> codes(static_cast<size_t>(count));
+        for (int64_t i = 0; i < count; ++i) codes[i] = static_cast<int32_t>(i % 5);
+        const auto boundary = backend->ExportStringCaseDictionarySelected(*prepared, codes, {}, count * 3);
+        const auto decoded = Unpack(boundary);
+        Require(decoded.size() == static_cast<size_t>(count) && boundary.category_codes == codes,
+                "CASE export changed output size/codes at the base exporter boundary");
+        for (int64_t i = 0; i < count; ++i)
+            Require(decoded[i] == expected[i % 5], "CASE base/legacy decode boundary byte mismatch");
+    }
+    const auto empty_selected = backend->ExportStringCaseDictionarySelected(*prepared, {}, {}, 0);
+    Require(empty_selected.offsets == duckdb::vector<int64_t>({0}) && empty_selected.bytes.empty() &&
+            empty_selected.validity.empty(), "empty selected CASE export is malformed");
+
     bool selected_budget_rejected = false;
     try {
         (void)backend->ExportStringCaseDictionarySelected(
@@ -225,6 +253,29 @@ int Run(int32_t device_index) {
                     reused->Info().source_domain.id &&
                 reused->Info().resident_payload_bytes == 0,
             "dictionary CASE did not reuse an existing empty category");
+    const auto reused_selected = backend->ExportStringCaseDictionarySelected(
+        *reused, {1, 0, std::numeric_limits<int32_t>::min()}, {2, 1, 0}, 1);
+    Require(Unpack(reused_selected) == duckdb::vector<std::string>({"a", "", "<NULL>"}) &&
+            reused_selected.validity == duckdb::vector<uint8_t>({1, 1, 0}),
+            "CASE reused domain did not decode through unchanged source codes");
+
+    const duckdb::vector<std::string> null_values {"ignored", "also-ignored"};
+    const duckdb::vector<uint8_t> null_validity {0, 0};
+    const auto null_strings = Pack(null_values);
+    auto null_dictionary = BuildDictionary(backend, empty_row_ids, null_strings, null_validity);
+    int32_t null_source_slot = -1, null_condition_slot = -1;
+    auto null_query = CreateAttachedBatch(backend, null_dictionary, empty_row_ids, null_strings,
+        null_validity, empty_condition, empty_validity, &null_source_slot, &null_condition_slot);
+    auto null_prepared = backend->PrepareStringCaseDictionaryResult(
+        *case_program, null_dictionary, null_query, null_source_slot, "", 1024);
+    null_dictionary.reset();
+    const auto null_selected = backend->ExportStringCaseDictionarySelected(
+        *null_prepared, {0, std::numeric_limits<int32_t>::max(), 0}, {1, 0, 2}, 0);
+    Require(Unpack(null_selected) == duckdb::vector<std::string>({"", "<NULL>", ""}) &&
+            null_selected.validity == duckdb::vector<uint8_t>({1, 0, 1}) && null_selected.bytes.empty(),
+            "CASE empty source domain lost valid constant or masked NULL output");
+    backend->DestroyBatch(null_query);
+    null_prepared.reset();
 
     backend->DestroyBatch(empty_query);
     reused.reset();

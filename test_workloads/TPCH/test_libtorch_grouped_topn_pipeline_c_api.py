@@ -237,12 +237,18 @@ class LibtorchGroupedTopNPipelineCApiTests(unittest.TestCase):
             device_index,
         )
 
-    def _create_batch(self, device_index=-1, validity=None):
+    def _create_batch(self, device_index=-1, validity=None, row_count=8):
         key0_values = [1, 1, 1, 2, 2, 3, 3, 4]
         key1_values = [10, 10, 10, 20, 20, 30, 30, 40]
         sum_values = [1, 2, 3, 4, 5, 6, 7, 8]
         avg_values = [100, 200, 300, 400, 500, 600, 800, 900]
         selection = [1, 1, 1, 1, 1, 1, 0, 0]
+        if row_count != 8:
+            key0_values = [i % 65536 for i in range(row_count)]
+            key1_values = [i % 32768 for i in range(row_count)]
+            sum_values = [i % 9 for i in range(row_count)]
+            avg_values = [i % 999 for i in range(row_count)]
+            selection = [1] * row_count
         buffers = [
             _i32(key0_values),
             _i64(key1_values),
@@ -392,6 +398,9 @@ class LibtorchGroupedTopNPipelineCApiTests(unittest.TestCase):
             self.assertEqual(metrics.active_group_count, 3)
             self.assertEqual(metrics.output_row_count, 3)
             self.assertGreater(metrics.resident_payload_bytes, 0)
+            # The resident program owns 528 tensor bytes and pins all eight
+            # source rows (168 bytes), including rows omitted by selection.
+            self.assertGreaterEqual(metrics.resident_payload_bytes, 528 + 168)
             self.assertNotEqual(metrics.capture_key, 0)
 
             status, error = self._replay(state)
@@ -521,12 +530,33 @@ class LibtorchGroupedTopNPipelineCApiTests(unittest.TestCase):
         try:
             status, error = self._prepare(state, batch)
             self.assertEqual(status, 0, error)
-            first_key = self._metrics(state).capture_key
+            prepared_metrics = self._metrics(state)
+            first_key = prepared_metrics.capture_key
+            pools_before = {
+                tuple(segment["segment_pool_id"])
+                for segment in torch.cuda.memory_snapshot()
+                if segment["device"] == 0
+            }
             status, error = self._capture(state)
             self.assertEqual(status, 0, error)
             metrics = self._metrics(state)
             self.assertEqual(metrics.captured, 1)
             self.assertEqual(metrics.capture_fallback, 0)
+            new_private_segments = [
+                segment for segment in torch.cuda.memory_snapshot()
+                if segment["device"] == 0
+                and tuple(segment["segment_pool_id"]) != (0, 0)
+                and tuple(segment["segment_pool_id"]) not in pools_before
+            ]
+            # Test runs with exclusive GPU access. The newly created pool is
+            # this program's pool; include inactive blocks and allocator slack.
+            # A fully preallocated out-kernel shape can legitimately allocate
+            # no private segments; accounting must still cover prepare storage.
+            private_bytes = sum(segment["total_size"] for segment in new_private_segments)
+            self.assertGreaterEqual(
+                metrics.resident_payload_bytes,
+                prepared_metrics.resident_payload_bytes + private_bytes,
+            )
 
             outputs = []
             for _ in range(2):
@@ -549,15 +579,19 @@ class LibtorchGroupedTopNPipelineCApiTests(unittest.TestCase):
             del buffers
         torch.cuda.synchronize()
 
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
-    def test_cuda_capture_failure_falls_back_to_exact_eager(self):
+    def _run_cuda_capture_failure(self, injection):
         batch, buffers, slots = self._create_batch(device_index=0)
         state = self._create_state(self._spec(slots), 0)
-        previous = os.environ.get("TQEX_TEST_GROUPED_TOPN_PIPELINE_CAPTURE_FAIL")
+        previous = os.environ.get(injection)
         try:
             status, error = self._prepare(state, batch)
             self.assertEqual(status, 0, error)
-            os.environ["TQEX_TEST_GROUPED_TOPN_PIPELINE_CAPTURE_FAIL"] = "1"
+            pools_before = {
+                tuple(segment["segment_pool_id"])
+                for segment in torch.cuda.memory_snapshot()
+                if segment["device"] == 0
+            }
+            os.environ[injection] = "1"
             status, error = self._capture(state)
             self.assertEqual(status, 0, error)
             status, error = self._replay(state)
@@ -569,19 +603,60 @@ class LibtorchGroupedTopNPipelineCApiTests(unittest.TestCase):
             self.assertEqual(metrics.captured, 0)
             self.assertEqual(metrics.capture_fallback, 1)
             self.assertEqual(metrics.last_replay_used_graph, 0)
+            torch.cuda.synchronize()
+            new_private_segments = [
+                segment for segment in torch.cuda.memory_snapshot()
+                if segment["device"] == 0
+                and tuple(segment["segment_pool_id"]) != (0, 0)
+                and tuple(segment["segment_pool_id"]) not in pools_before
+            ]
+            # Check before destroying the live eager state: no output/member
+            # may keep a failed graph's private allocations alive.
+            self.assertEqual(sum(segment["active_size"] for segment in new_private_segments), 0)
         finally:
             if previous is None:
-                os.environ.pop(
-                    "TQEX_TEST_GROUPED_TOPN_PIPELINE_CAPTURE_FAIL", None
-                )
+                os.environ.pop(injection, None)
             else:
-                os.environ[
-                    "TQEX_TEST_GROUPED_TOPN_PIPELINE_CAPTURE_FAIL"
-                ] = previous
+                os.environ[injection] = previous
             self.library.tqex_grouped_topn_pipeline_state_destroy(state)
             self.library.tqex_batch_destroy(batch)
             del buffers
         torch.cuda.synchronize()
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_capture_failure_falls_back_to_exact_eager(self):
+        self._run_cuda_capture_failure("TQEX_TEST_GROUPED_TOPN_PIPELINE_CAPTURE_FAIL")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_large_group_capture_charges_observed_private_segments(self):
+        batch, buffers, slots = self._create_batch(device_index=0, row_count=131071)
+        spec = self._spec(slots)
+        spec.max_input_rows = 131071
+        spec.key_max_values[:] = [65536, 32768]
+        state = self._create_state(spec, 0)
+        try:
+            status, error = self._prepare(state, batch)
+            self.assertEqual(status, 0, error)
+            before = self._metrics(state).resident_payload_bytes
+            pools = {tuple(s["segment_pool_id"]) for s in torch.cuda.memory_snapshot() if s["device"] == 0}
+            status, error = self._capture(state)
+            self.assertEqual(status, 0, error)
+            metrics = self._metrics(state)
+            self.assertEqual(metrics.captured, 1)
+            private_bytes = sum(s["total_size"] for s in torch.cuda.memory_snapshot()
+                                if s["device"] == 0 and tuple(s["segment_pool_id"]) != (0, 0)
+                                and tuple(s["segment_pool_id"]) not in pools)
+            # Algorithm/backend versions may still use fully preallocated out
+            # kernels; measure the actual pool, without requiring an allocation.
+            self.assertGreaterEqual(metrics.resident_payload_bytes, before + private_bytes)
+        finally:
+            self.library.tqex_grouped_topn_pipeline_state_destroy(state)
+            self.library.tqex_batch_destroy(batch)
+            del buffers
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_accounting_failure_releases_private_pool_before_eager(self):
+        self._run_cuda_capture_failure("TQEX_TEST_GROUPED_TOPN_PIPELINE_ACCOUNTING_FAIL")
 
     def test_header_and_replay_body_keep_capture_contract_explicit(self):
         header = PIPELINE_HEADER.read_text(encoding="utf-8")

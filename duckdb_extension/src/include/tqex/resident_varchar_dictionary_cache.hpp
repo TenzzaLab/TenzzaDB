@@ -331,6 +331,13 @@ public:
     ResidentVarcharDictionaryBuildLease BeginBuild(
         const ResidentVarcharDictionaryKey &key, idx_t requested_bytes,
         idx_t current_query_live_bytes = 0);
+    // Account an observed native payload high-water mark. This transfers no
+    // transient query lease: the entry owns additional committed reservations
+    // until its final handle is released. Failure preserves prior accounting.
+    // Callers must serialize producers and pass a freshly observed native
+    // current_live_payload_bytes; this does not authorize unreserved growth.
+    bool EnsurePayloadAccounted(const ResidentVarcharDictionaryHandle &handle,
+                                int64_t current_live_payload_bytes, string &reason);
     void RecordAdmissionUnavailable(
         ResidentVarcharDictionaryReason reason,
         idx_t requested_bytes = 0);

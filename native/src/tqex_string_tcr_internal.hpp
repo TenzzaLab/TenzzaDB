@@ -35,6 +35,13 @@ ResidentStringBuffer GatherStrings(
     const at::Tensor &source_offsets, const at::Tensor &source_bytes,
     const at::Tensor &rows, const at::Tensor &include);
 
+// Caller proves all row indices are in range for an immutable valid TCR.
+// Enforces the output byte limit before allocation; skips redundant range
+// reductions when the selected host indices have already been validated.
+ResidentStringBuffer GatherValidatedStrings(
+    const at::Tensor &source_offsets, const at::Tensor &source_bytes,
+    const at::Tensor &rows, const at::Tensor &include, int64_t max_output_bytes);
+
 // Exact raw-byte dictionary encoding. Codes are dense [0, category_count) and
 // strictly follow unsigned-byte binary lexicographic order. The implementation
 // uses bounded tensor tiles; it never loops over rows or individual bytes.

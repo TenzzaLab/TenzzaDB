@@ -82,6 +82,11 @@ typedef struct tqex_grouped_topn_pipeline_metrics {
     int64_t output_row_count;
     int64_t eager_replay_count;
     int64_t graph_replay_count;
+    // Conservative retained admission charge. Prepare includes owned tensors,
+    // pinned output and the full storage of borrowed input aliases. Successful
+    // capture additionally includes every private allocator-pool segment,
+    // including unused blocks. Shared inputs/output may be charged twice;
+    // driver allocations and transient execution peaks are not measured here.
     int64_t resident_payload_bytes;
     uint64_t capture_key;
 } tqex_grouped_topn_pipeline_metrics;

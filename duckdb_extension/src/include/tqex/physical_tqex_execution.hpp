@@ -18,6 +18,9 @@ public:
                           shared_ptr<TqexClientContextState> hook_state);
 
     string GetName() const override;
+    const string &PreparedPolicyFingerprint() const { return native_plan->prepared_policy_fingerprint; }
+    uint64_t PreparedPolicyEpoch() const { return native_plan->prepared_policy_epoch; }
+    uint64_t PreparedOwnerGeneration() const { return native_plan->prepared_owner_generation; }
     unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &context) const override;
     unique_ptr<LocalSourceState> GetLocalSourceState(ExecutionContext &context,
                                                      GlobalSourceState &global_state) const override;

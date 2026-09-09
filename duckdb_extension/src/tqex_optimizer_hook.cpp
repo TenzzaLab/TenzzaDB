@@ -5,6 +5,8 @@
 #include "tqex/resident_column_page_cache.hpp"
 #include "tqex/resident_varchar_dictionary_cache.hpp"
 #include "tqex_plan_generator.hpp"
+#include <atomic>
+#include <limits>
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -55,6 +57,67 @@ bool TqexHookEnabledForConnection(ClientContext &context) {
     auto state = context.registered_state->Get<TqexClientContextState>(
         TQEX_STATE_KEY);
     return state && state->IsHookOptedIn();
+}
+
+uint64_t NextPreparedOwnerGeneration() {
+    static std::atomic<uint64_t> sequence(1);
+    auto next = sequence.load(std::memory_order_relaxed);
+    do {
+        if (next == std::numeric_limits<uint64_t>::max()) {
+            throw OutOfRangeException("TQEX prepared owner generation exhausted");
+        }
+    } while (!sequence.compare_exchange_weak(next, next + 1, std::memory_order_relaxed));
+    return next;
+}
+
+bool IsPreparedPolicyBarrier(StatementType type) {
+    // This runs before mode/opt-in early returns, including raw chained SET.
+    // PREPARE itself does not change a policy and must not invalidate siblings.
+    return type != StatementType::SELECT_STATEMENT && type != StatementType::PREPARE_STATEMENT &&
+           type != StatementType::EXECUTE_STATEMENT && type != StatementType::EXPLAIN_STATEMENT;
+}
+
+string PreparedPolicyFingerprint(ClientContext &context) {
+    string fingerprint = "prepared-policy-v1:autocommit=" + std::to_string(context.transaction.IsAutoCommit()) +
+                         ":hook=" + std::to_string(TqexHookEnabledForConnection(context));
+    // Native memory lookups, not SQL queries. Local control statements also
+    // bump the epoch, even when a setting is changed back to its old value.
+    for (const char *name : {"tqex_execution_mode", "tqex_device", "tqex_required", "tqex_expression_fusion",
+             "tqex_grouped_update_many", "tqex_cuda_graph", "tqex_string_dictionary_cache", "tqex_resident_column_cache",
+             "threads", "memory_limit", "temp_directory", "TimeZone", "search_path", "schema",
+             "default_collation", "default_null_order", "default_order", "preserve_insertion_order", "disabled_optimizers"}) {
+        Value value;
+        fingerprint += ":" + string(name) + "=";
+        if (context.TryGetCurrentSetting(name, value)) {
+            const auto type = value.type().ToString();
+            const auto text = value.ToString();
+            fingerprint += std::to_string(type.size()) + ":" + type + std::to_string(text.size()) + ":" + text;
+        } else {
+            fingerprint += "unavailable";
+        }
+    }
+    return fingerprint;
+}
+
+void CollectPreparedNativeOwners(const PhysicalOperator &op, vector<const PhysicalTqexExecution *> &owners) {
+    // References exist only for the callback's live PreparedStatementData
+    // owner; no pointer or address is retained in the context between calls.
+    if (const auto *native = dynamic_cast<const PhysicalTqexExecution *>(&op)) {
+        owners.push_back(native);
+        return;
+    }
+    if (op.type == PhysicalOperatorType::PREPARE) {
+        const auto &prepare = op.Cast<PhysicalPrepare>();
+        if (prepare.prepared && prepare.prepared->physical_plan) {
+            CollectPreparedNativeOwners(prepare.prepared->physical_plan->Root(), owners);
+        }
+        return;
+    }
+    if (op.type == PhysicalOperatorType::EXECUTE) {
+        CollectPreparedNativeOwners(op.Cast<PhysicalExecute>().plan, owners);
+        return;
+    }
+    for (const auto &child : op.GetChildren()) CollectPreparedNativeOwners(child.get(), owners);
 }
 
 struct BaseColumnIdentity {
@@ -1473,6 +1536,7 @@ void TqexClientContextState::QueryBegin(ClientContext &) {
         query_epoch_sequence++;
     }
     current_query_epoch = query_epoch_sequence;
+    prepared_policy_proof = TqexPreparedPolicyProof();
     InvalidateOptimizerPlanningLocked();
 }
 
@@ -1484,6 +1548,55 @@ void TqexClientContextState::QueryEnd(ClientContext &,
     }
     InvalidateOptimizerPlanningLocked();
     current_query_epoch = 0;
+    prepared_policy_proof = TqexPreparedPolicyProof();
+}
+
+RebindQueryInfo TqexClientContextState::GuardPreparedPolicy(ClientContext &context,
+    PreparedStatementData &prepared, RebindQueryInfo current_rebind) {
+    if (!prepared.physical_plan) return current_rebind;
+    vector<const PhysicalTqexExecution *> owners;
+    CollectPreparedNativeOwners(prepared.physical_plan->Root(), owners);
+    for (const auto *owner : owners) {
+        uint64_t policy_epoch;
+        {
+            lock_guard<mutex> guard(state_lock);
+            policy_epoch = prepared_policy_epoch;
+            // Immediate ordinary SQL and the second callback for a validated
+            // EXECUTE reuse the proof only for this exact owner and query.
+            if (current_rebind == RebindQueryInfo::DO_NOT_REBIND &&
+                prepared_policy_proof.Matches(current_query_epoch, owner->PreparedOwnerGeneration(), policy_epoch) &&
+                owner->PreparedPolicyEpoch() == policy_epoch) continue;
+        }
+        // Never leave an old TQEX root executable after the user selects DuckDB,
+        // even though the normal TQEX preparation hook now returns early.
+        if (GetTqexExecutionMode(context) == TqexExecutionMode::DUCKDB) {
+            return RebindQueryInfo::ATTEMPT_TO_REBIND;
+        }
+        if (current_rebind == RebindQueryInfo::ATTEMPT_TO_REBIND || !TqexHookEnabledForConnection(context) ||
+            owner->PreparedPolicyEpoch() != policy_epoch || owner->PreparedPolicyFingerprint().empty() ||
+            owner->PreparedPolicyFingerprint() != PreparedPolicyFingerprint(context)) {
+            // Native LOGICAL_EXECUTE re-handoff is not implemented yet. Reject
+            // before execution rather than silently rebinding to DuckDB.
+            const string error = "PREPARED_POLICY_CHANGED: native prepared statement must be prepared again";
+            RecordNativeError(error);
+            throw InvalidInputException(error);
+        }
+        {
+            lock_guard<mutex> guard(state_lock);
+            prepared_policy_proof = TqexPreparedPolicyProof(current_query_epoch, owner->PreparedOwnerGeneration(), policy_epoch);
+        }
+    }
+    return current_rebind;
+}
+
+RebindQueryInfo TqexClientContextState::OnRebindPreparedStatement(ClientContext &context,
+    BindPreparedStatementCallbackInfo &info, RebindQueryInfo current_rebind) {
+    return GuardPreparedPolicy(context, info.prepared_statement, current_rebind);
+}
+
+RebindQueryInfo TqexClientContextState::OnExecutePrepared(ClientContext &context,
+    PreparedStatementCallbackInfo &info, RebindQueryInfo current_rebind) {
+    return GuardPreparedPolicy(context, info.prepared_statement, current_rebind);
 }
 
 bool TqexClientContextState::CanRequestRebind() {
@@ -1501,7 +1614,17 @@ RebindQueryInfo TqexClientContextState::OnPlanningError(ClientContext &,
 
 RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context,
                                                           PreparedStatementData &prepared_statement,
-                                                          PreparedStatementMode) {
+                                                          PreparedStatementMode prepare_mode) {
+    {
+        lock_guard<mutex> guard(state_lock);
+        if (internal_planning_depth == 0 && IsPreparedPolicyBarrier(prepared_statement.statement_type)) {
+            if (prepared_policy_epoch == std::numeric_limits<uint64_t>::max()) {
+                throw OutOfRangeException("TQEX prepared policy epoch exhausted");
+            }
+            ++prepared_policy_epoch;
+            prepared_policy_proof = TqexPreparedPolicyProof();
+        }
+    }
     if (IsInternalPlanningActive()) {
         return RebindQueryInfo::DO_NOT_REBIND;
     }
@@ -1590,6 +1713,16 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
                  candidate.plan->linear_filter_fusion_selected));
     }
     if (select_plan && candidate.plan && candidate.decision.supported) {
+        const auto reusable = prepare_mode == PreparedStatementMode::PREPARE_ONLY ||
+                              outer_root.type == PhysicalOperatorType::PREPARE;
+        if (reusable) candidate.plan->prepared_policy_fingerprint = PreparedPolicyFingerprint(context);
+        candidate.plan->prepared_owner_generation = NextPreparedOwnerGeneration();
+        {
+            lock_guard<mutex> guard(state_lock);
+            candidate.plan->prepared_policy_epoch = prepared_policy_epoch;
+            prepared_policy_proof = TqexPreparedPolicyProof(current_query_epoch,
+                candidate.plan->prepared_owner_generation, prepared_policy_epoch);
+        }
         auto hook_state = GetOrCreateTqexState(context);
         auto &original_root = select_plan->Root();
         auto &native_root = select_plan->Make<PhysicalTqexExecution>(

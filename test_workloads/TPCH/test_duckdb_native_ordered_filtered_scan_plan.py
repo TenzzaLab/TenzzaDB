@@ -721,11 +721,15 @@ class DuckdbNativeOrderedFilteredScanPlanTests(unittest.TestCase):
             self.assertEqual(status["native_physical_children"], 0)
             self.assertEqual(status["cpu_fallback_executions"], 0)
 
+            descending = sql.replace("ORDER BY EventTime", "ORDER BY EventTime DESC")
+            connection.execute("SET tqex_execution_mode='duckdb'")
+            connection.execute("SET tqex_required=false")
+            descending_oracle = connection.execute(descending).fetchall()
+            connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+            connection.execute("SET tqex_required=true")
+            self.assertEqual(connection.execute(descending).fetchall(), descending_oracle)
+
             rejected_queries = {
-                "descending": (
-                    "SELECT * FROM HITS WHERE URL LIKE '%google%' "
-                    "ORDER BY EventTime DESC LIMIT 2"
-                ),
                 "arbitrary_wrapper": (
                     "SELECT lower(payload), tags FROM HITS "
                     "WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 2"

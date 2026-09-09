@@ -1273,6 +1273,118 @@ class StringTransformCApiTests(unittest.TestCase):
     def test_utf8_length_dictionary_lut_reuses_category_work_cpu(self):
         self._run_utf8_length_dictionary_lut_case(-1)
 
+    def _run_code_only_length_replay(self, device_index):
+        for values, validity in (
+            ([b"abc", "é中😀", b"ignored-null", b""], [1, 1, 0, 1]),
+            ([b"ignored-null", b"also-null"], [0, 0]),
+        ):
+            with self.subTest(validity=validity):
+                batch, string_slot, _ = self._create_batch(
+                    values, validity, device_index
+                )
+                dictionary = transform = None
+                try:
+                    row_slot = self._add_row_ids(batch, len(values), device_index)
+                    dictionary = self._create_dictionary(
+                        batch, row_slot, string_slot, values, device_index
+                    )
+                    # Appends slot 2 with immutable dictionary codes and no raw
+                    # VARCHAR payload, including canonical zero NULL codes.
+                    self._attach_dictionary(dictionary, batch, row_slot, -1)
+                    transform = self._create_transform(
+                        TransformKind.UTF8_CODEPOINT_LENGTH, device_index
+                    )
+                    for _ in range(3):
+                        output_slot, used = self._evaluate_dictionary(
+                            transform, dictionary, batch, 2, 1 << 20
+                        )
+                        self.assertEqual(used, 1)
+                        actual, actual_validity = self._gather_int64(
+                            batch, output_slot, len(values)
+                        )
+                        self.assertEqual(actual_validity, validity)
+                        for index, valid in enumerate(validity):
+                            if valid:
+                                self.assertEqual(
+                                    actual[index],
+                                    _old_tqex_character_length(_raw(values[index])),
+                                )
+                        self._truncate_columns(batch, 3)
+                    output_slot, _ = self._evaluate_dictionary(
+                        transform, dictionary, batch, 2, 1 << 20
+                    )
+                    self.base.tqex_string_dictionary_state_destroy(dictionary)
+                    dictionary = None
+                    # Length output and its validity must retain their owners.
+                    self.assertEqual(
+                        self._gather_int64(batch, output_slot, len(values))[1],
+                        validity,
+                    )
+                finally:
+                    if transform:
+                        self.transform.tqex_string_transform_state_destroy(transform)
+                    if dictionary:
+                        self.base.tqex_string_dictionary_state_destroy(dictionary)
+                    self.base.tqex_batch_destroy(batch)
+
+    def test_code_only_length_replay_preserves_nulls_and_lifetime_cpu(self):
+        self._run_code_only_length_replay(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_code_only_length_replay_preserves_nulls_and_lifetime_cuda(self):
+        self._run_code_only_length_replay(0)
+
+    def _run_domain_slice_lut_case(self, device_index):
+        values = [b"http://www.a.example/x", b"https://a.example/y",
+                  b"not-a-url", b"", b"http://line\nhost/x",
+                  b"http://nul\x00host/x", b"http://\xffhost/x",
+                  b"http://www.a.example/x", b"ignored-null"]
+        validity = [1] * 8 + [0]
+        batch, slot, _ = self._create_batch(values, validity, device_index)
+        dictionary = transform = None
+        try:
+            row_slot = self._add_row_ids(batch, len(values), device_index)
+            dictionary = self._create_dictionary(
+                batch, row_slot, slot, values, device_index)
+            self._attach_dictionary(dictionary, batch, row_slot, slot)
+            expected = _discovery_categories(
+                [_referer_domain_oracle(value) for value in values],
+                validity, [1] * len(values))
+            live = None
+            # New SQL preparations must share the dictionary-owned slices.
+            for budget, used in ((0, 0), (1 << 20, 1), (1 << 20, 1)):
+                transform = self._create_transform(
+                    TransformKind.CLICKBENCH_REFERER_DOMAIN, device_index)
+                output, actual_used = self._evaluate_dictionary(
+                    transform, dictionary, batch, slot, budget)
+                self.assertEqual(actual_used, used)
+                self.assertEqual(self._output_categories(
+                    batch, output, BatchScalarType.STRING, device_index,
+                    sum(map(len, values)) + 64), expected)
+                self.assertEqual(self._selection(batch, len(values)),
+                                 list(range(len(values))))
+                current = self.base.tqex_string_dictionary_state_current_live_payload_bytes(dictionary)
+                if live is not None:
+                    self.assertEqual(current, live)
+                if used:
+                    live = current
+                self.transform.tqex_string_transform_state_destroy(transform)
+                transform = None
+                self._truncate_columns(batch, 2)
+        finally:
+            if transform:
+                self.transform.tqex_string_transform_state_destroy(transform)
+            if dictionary:
+                self.base.tqex_string_dictionary_state_destroy(dictionary)
+            self.base.tqex_batch_destroy(batch)
+
+    def test_domain_slice_lut_reuses_sql_preparations_cpu(self):
+        self._run_domain_slice_lut_case(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_domain_slice_lut_reuses_sql_preparations_cuda(self):
+        self._run_domain_slice_lut_case(0)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_utf8_length_dictionary_lut_matches_cpu_on_cuda(self):
         self.assertEqual(

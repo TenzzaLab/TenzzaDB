@@ -37,6 +37,22 @@ struct PersistentTopNColumn {
     const tqex_string_dictionary_state *dictionary = nullptr;
 };
 
+using OwnedDictionaryTopNExport = std::unique_ptr<
+    tqex_string_dictionary_selected_export,
+    decltype(&tqex_string_dictionary_selected_export_destroy)>;
+
+// One optional, query-local decoded payload. The owned chunks are the same
+// allocations used by an uncached finalize; retaining them requires room for
+// their offsets, validity and bytes alongside the canonical resident window.
+struct CachedDictionaryTopNExport {
+    int64_t output_index = -1;
+    int64_t row_count = 0;
+    int64_t required_bytes = 0;
+    int64_t payload_bytes = 0;
+    std::vector<OwnedDictionaryTopNExport> chunks;
+    std::vector<tqex_string_dictionary_selected_view> views;
+};
+
 struct tqex_row_topn_state {
     tqex_row_topn_state(at::Device device_p, int32_t device_index_p,
                         int64_t limit_p, int64_t offset_p,
@@ -65,6 +81,7 @@ struct tqex_row_topn_state {
     std::vector<size_t> key_column_indices;
     std::vector<size_t> payload_column_indices;
     bool update_started = false;
+    mutable std::unique_ptr<CachedDictionaryTopNExport> cached_dictionary_export;
 };
 
 namespace {
@@ -421,11 +438,18 @@ bool TryPrefixPrunedStringWindow(const at::Tensor &input_order,
     return true;
 }
 
-at::Tensor StableSortByValue(const at::Tensor &order, const at::Tensor &values, bool descending) {
+at::Tensor StableSortByValue(const at::Tensor &order, const at::Tensor &values,
+                             bool descending, const at::Tensor &validity = {}) {
     if (values.numel() == 0) {
         return order;
     }
     auto ordered_values = at::index_select(values, 0, order);
+    if (validity.defined() && validity.numel() != 0) {
+        // Equal SQL NULLs must retain the lower-priority key order, regardless
+        // of the arbitrary physical carriers in their value tensor.
+        ordered_values = at::where(validity.index_select(0, order).to(at::kBool),
+                                   ordered_values, at::zeros_like(ordered_values));
+    }
     auto local_order = at::argsort(ordered_values, true, -1, descending);
     return at::index_select(order, 0, local_order);
 }
@@ -702,6 +726,39 @@ int64_t TopNColumnPayloadBytes(const PersistentTopNColumn &column) {
     return bytes + column.values.numel() * ScalarWidth(column.scalar_type);
 }
 
+void CopyDictionaryTopNExport(const CachedDictionaryTopNExport &decoded,
+                             tqex_row_topn_output_column &output, bool sizing) {
+    output.required_string_bytes = decoded.required_bytes;
+    if (sizing) {
+        return;
+    }
+    if (!output.string_offsets || !output.validity ||
+        output.string_offsets_capacity < decoded.row_count + 1 ||
+        output.validity_capacity < decoded.row_count ||
+        output.string_bytes_capacity < decoded.required_bytes ||
+        (decoded.required_bytes > 0 && !output.string_bytes)) {
+        throw std::invalid_argument("persistent Top-N string output capacity is too small");
+    }
+    int64_t row_base = 0;
+    int64_t byte_base = 0;
+    for (const auto &view : decoded.views) {
+        // These are bounded host result offsets, not input-table processing.
+        for (int64_t row = row_base == 0 ? 0 : 1; row <= view.row_count; ++row) {
+            output.string_offsets[row_base + row] = view.offsets[row] + byte_base;
+        }
+        if (view.row_count > 0) {
+            std::memcpy(output.validity + row_base, view.validity,
+                        static_cast<size_t>(view.row_count));
+        }
+        if (view.byte_count > 0) {
+            std::memcpy(output.string_bytes + byte_base, view.bytes,
+                        static_cast<size_t>(view.byte_count));
+        }
+        row_base += view.row_count;
+        byte_base += view.byte_count;
+    }
+}
+
 PersistentTopNColumn SelectTopNColumn(const PersistentTopNColumn &source,
                                       const at::Tensor &rows) {
     PersistentTopNColumn result = source;
@@ -741,10 +798,13 @@ PersistentTopNColumn SelectTopNColumn(const PersistentTopNColumn &source,
 
 at::Tensor SortResidentOrder(const tqex_batch_state *batch,
                              const tqex_sort_batch_key_spec *keys,
-                             int64_t key_count) {
+                             int64_t key_count,
+                             const vector<ResidentSortKey> *validated_keys = nullptr) {
     auto order = LoadSelectionRows(batch);
     for (int64_t key_index = key_count - 1; key_index >= 0; --key_index) {
-        const auto loaded = LoadResidentSortKey(batch, keys[key_index]);
+        const auto loaded = validated_keys
+                                ? (*validated_keys)[static_cast<size_t>(key_index)]
+                                : LoadResidentSortKey(batch, keys[key_index]);
         if (loaded.scalar_type == TQEX_SORT_SCALAR_STRING) {
             if (loaded.authoritative_dictionary) {
                 order = StableSortByValue(order, loaded.values,
@@ -758,7 +818,7 @@ at::Tensor SortResidentOrder(const tqex_batch_state *batch,
             }
         } else {
             order = StableSortByValue(order, loaded.values,
-                                      loaded.descending != 0);
+                                      loaded.descending != 0, loaded.validity);
             order = StableSortByNulls(order, loaded.validity.to(at::kLong),
                                       loaded.nulls_first != 0);
         }
@@ -780,14 +840,16 @@ int64_t ComputeOutputCount(int64_t row_count, int64_t limit, int64_t offset) {
 at::Tensor SortResidentWindow(const tqex_batch_state *batch,
                               const tqex_sort_batch_key_spec *keys,
                               int64_t key_count, int64_t limit,
-                              int64_t offset) {
+                              int64_t offset,
+                              const vector<ResidentSortKey> *validated_keys = nullptr) {
     at::Tensor prefix_order;
     const bool bounded_string_window =
         key_count == 1 && limit > 0 && offset >= 0 &&
         limit <= 100 - std::min<int64_t>(offset, 100);
     if (key_count == 1 && limit > 0 && offset >= 0) {
         const auto selected = LoadSelectionRows(batch);
-        const auto loaded = LoadResidentSortKey(batch, keys[0]);
+        const auto loaded = validated_keys ? (*validated_keys)[0]
+                                          : LoadResidentSortKey(batch, keys[0]);
         if (loaded.authoritative_dictionary) {
             auto window = StableDictionaryWindow(
                 selected, loaded, limit + offset);
@@ -798,7 +860,8 @@ at::Tensor SortResidentWindow(const tqex_batch_state *batch,
     }
     if (bounded_string_window) {
         const auto selected = LoadSelectionRows(batch);
-        const auto loaded = LoadResidentSortKey(batch, keys[0]);
+        const auto loaded = validated_keys ? (*validated_keys)[0]
+                                          : LoadResidentSortKey(batch, keys[0]);
         if (TryPrefixPrunedStringWindow(
                 selected, loaded, limit + offset, prefix_order)) {
             const auto output_count = ComputeOutputCount(
@@ -806,7 +869,7 @@ at::Tensor SortResidentWindow(const tqex_batch_state *batch,
             return prefix_order.narrow(0, offset, output_count);
         }
     }
-    auto order = SortResidentOrder(batch, keys, key_count);
+    auto order = SortResidentOrder(batch, keys, key_count, validated_keys);
     const auto output_count = ComputeOutputCount(order.numel(), limit, offset);
     return order.narrow(0, offset, output_count);
 }
@@ -1026,7 +1089,7 @@ size_t FindPersistentColumn(
 
 PersistentTopNColumn LockPersistentColumnMode(
     const tqex_row_topn_state *state, const tqex_batch_state *batch,
-    const PersistentTopNColumn &source) {
+    const PersistentTopNColumn &source, const ResidentSortKey &loaded) {
     if (source.slot < 0 ||
         static_cast<size_t>(source.slot) >= batch->columns.size()) {
         throw std::out_of_range(
@@ -1034,9 +1097,6 @@ PersistentTopNColumn LockPersistentColumnMode(
     }
     PersistentTopNColumn result = source;
     if (source.scalar_type != TQEX_SORT_SCALAR_STRING) {
-        tqex_sort_batch_key_spec validation {
-            source.slot, source.scalar_type, 0, 0};
-        (void)LoadResidentSortKey(batch, validation);
         if (source.mode != PersistentTopNStorageMode::UNSET &&
             source.mode != PersistentTopNStorageMode::NUMERIC) {
             throw std::invalid_argument(
@@ -1049,9 +1109,6 @@ PersistentTopNColumn LockPersistentColumnMode(
         return result;
     }
 
-    tqex_sort_batch_key_spec validation {
-        source.slot, TQEX_SORT_SCALAR_STRING, 0, 0};
-    const auto loaded = LoadResidentSortKey(batch, validation);
     const auto &batch_column =
         batch->columns[static_cast<size_t>(source.slot)];
     TqexDictionaryDomain bound_domain;
@@ -1154,7 +1211,9 @@ at::Tensor SortPersistentWindow(
                 key.descending != 0, key.nulls_first != 0);
         } else {
             order = StableSortByValue(order, column.values,
-                                      key.descending != 0);
+                                      key.descending != 0,
+                                      column.mode == PersistentTopNStorageMode::NUMERIC
+                                          ? column.validity : at::Tensor());
             order = StableSortByNulls(order, column.validity.to(at::kLong),
                                       key.nulls_first != 0);
         }
@@ -1225,9 +1284,9 @@ extern "C" int32_t tqex_sort_row_indices(const tqex_sort_key_spec *keys, int64_t
             ValidateBinaryFlag(spec.descending, "descending");
             ValidateBinaryFlag(spec.nulls_first, "nulls_first");
             auto values = LoadDenseTensor(spec, row_count, device);
-            order = StableSortByValue(order, values, spec.descending != 0);
+            auto validity = LoadValidityTensor(spec, row_count, device);
+            order = StableSortByValue(order, values, spec.descending != 0, validity);
             if (spec.validity) {
-                auto validity = LoadValidityTensor(spec, row_count, device);
                 order = StableSortByNulls(order, validity, spec.nulls_first != 0);
             }
         }
@@ -1553,16 +1612,34 @@ extern "C" int32_t tqex_row_topn_state_update(
         if (batch->row_count < 0 || batch->row_count > state->max_input_rows) {
             throw std::invalid_argument("persistent Top-N batch exceeds max_input_rows");
         }
+        // Evict optional host output before allocating incoming candidates.
+        // Failed updates keep the canonical resident window intact, so their
+        // previous result remains available through a fresh finalize.
+        state->cached_dictionary_export.reset();
         state->update_started = true;
         auto locked_columns = state->columns;
+        vector<ResidentSortKey> validated_columns;
+        validated_columns.reserve(locked_columns.size());
         for (auto &column : locked_columns) {
-            column = LockPersistentColumnMode(state, batch, column);
+            const tqex_sort_batch_key_spec validation {
+                column.slot, column.scalar_type, 0, 0};
+            validated_columns.push_back(LoadResidentSortKey(batch, validation));
+            column = LockPersistentColumnMode(
+                state, batch, column, validated_columns.back());
+        }
+        vector<ResidentSortKey> validated_keys;
+        validated_keys.reserve(state->keys.size());
+        for (size_t index = 0; index < state->keys.size(); ++index) {
+            auto key = validated_columns[state->key_column_indices[index]];
+            key.descending = state->keys[index].descending;
+            key.nulls_first = state->keys[index].nulls_first;
+            validated_keys.push_back(std::move(key));
         }
 
         auto selected_rows = SortResidentWindow(
             batch, state->keys.data(),
             static_cast<int64_t>(state->keys.size()),
-            state->window_rows, 0);
+            state->window_rows, 0, &validated_keys);
         if (selected_rows.numel() == 0) {
             state->columns = std::move(locked_columns);
             return 0;
@@ -1577,13 +1654,26 @@ extern "C" int32_t tqex_row_topn_state_update(
                         PersistentTopNStorageMode::AUTHORITATIVE_DICTIONARY
                     ? GatherDictionaryTopNColumn(batch, column, selected_rows)
                     : GatherTopNColumn(batch, column, selected_rows);
-            auto combined = ConcatTopNColumn(column, incoming);
+            auto combined = state->retained_rows == 0
+                                ? std::move(incoming)
+                                : ConcatTopNColumn(column, incoming);
             const auto bytes = TopNColumnPayloadBytes(combined);
             if (bytes > state->max_live_payload_bytes - live_payload) {
                 throw std::overflow_error("persistent Top-N live payload budget exceeded");
             }
             live_payload += bytes;
             combined_columns.push_back(std::move(combined));
+        }
+
+        // SortResidentWindow already orders and bounds the incoming rows. With
+        // no retained prefix there is nothing to merge: preserve these owned
+        // gathers directly, including the offset prefix needed by finalize.
+        // Publish only after every column has passed the live payload budget.
+        if (state->retained_rows == 0) {
+            state->columns = std::move(combined_columns);
+            state->retained_rows = selected_rows.numel();
+            state->retained_payload_bytes = live_payload;
+            return 0;
         }
 
         const auto combined_rows = state->retained_rows + selected_rows.numel();
@@ -1642,9 +1732,7 @@ extern "C" int32_t tqex_row_topn_state_finalize(
             *row_count = 0;
             return 0;
         }
-        auto rows = at::arange(
-            state->offset, state->offset + result_count,
-            at::TensorOptions().dtype(at::kLong).device(state->device));
+        at::Tensor rows;
         for (int64_t index = 0; index < output_count; index++) {
             auto &output = outputs[index];
             const auto &spec = state->payloads[static_cast<size_t>(index)];
@@ -1652,37 +1740,57 @@ extern "C" int32_t tqex_row_topn_state_finalize(
                 throw std::invalid_argument("persistent Top-N output scalar type differs from payload spec");
             }
             output.required_string_bytes = 0;
-            auto selected = SelectTopNColumn(
-                state->columns[state->payload_column_indices[
-                    static_cast<size_t>(index)]],
-                rows);
+            const auto &source = state->columns[state->payload_column_indices[
+                static_cast<size_t>(index)]];
             const bool sizing = !output.values && !output.string_offsets &&
                                 !output.string_bytes && !output.validity;
+            if (source.mode == PersistentTopNStorageMode::AUTHORITATIVE_DICTIONARY) {
+                if (!source.dictionary) {
+                    throw std::invalid_argument(
+                        "persistent Top-N dictionary output is missing its decoder");
+                }
+                const auto current_domain = BoundDictionaryDomain(
+                    source.dictionary, state->device_index);
+                if (!SameDictionaryDomain(current_domain, source.dictionary_domain)) {
+                    throw std::invalid_argument(
+                        "persistent Top-N dictionary output domain changed before finalize");
+                }
+                const auto &cached = state->cached_dictionary_export;
+                if (cached && cached->output_index == index &&
+                    cached->row_count == result_count) {
+                    CopyDictionaryTopNExport(*cached, output, sizing);
+                    continue;
+                }
+            }
+            // Keep at most one decoded output live. A different payload uses
+            // the original transient finalize budget, without a second cache.
+            state->cached_dictionary_export.reset();
+            auto selected = source;
+            if (source.mode == PersistentTopNStorageMode::AUTHORITATIVE_DICTIONARY) {
+                selected.values = source.values.narrow(0, state->offset, result_count);
+                selected.validity = source.validity.narrow(0, state->offset, result_count);
+            } else {
+                if (!rows.defined()) {
+                    rows = at::arange(
+                        state->offset, state->offset + result_count,
+                        at::TensorOptions().dtype(at::kLong).device(state->device));
+                }
+                selected = SelectTopNColumn(source, rows);
+            }
             if (spec.scalar_type == TQEX_SORT_SCALAR_STRING) {
                 if (selected.mode ==
                     PersistentTopNStorageMode::AUTHORITATIVE_DICTIONARY) {
-                    if (!selected.dictionary) {
-                        throw std::invalid_argument(
-                            "persistent Top-N dictionary output is missing its decoder");
-                    }
-                    const auto current_domain = BoundDictionaryDomain(
-                        selected.dictionary, state->device_index);
-                    if (!SameDictionaryDomain(
-                            current_domain, selected.dictionary_domain)) {
-                        throw std::invalid_argument(
-                            "persistent Top-N dictionary output domain changed before finalize");
-                    }
                     auto cpu_codes = selected.values.to(at::kCPU).contiguous();
                     auto cpu_validity = selected.validity.to(at::kByte)
                                             .to(at::kCPU)
                                             .contiguous();
                     char dictionary_error[
                         TQEX_STRING_DICTIONARY_C_API_ERROR_CAPACITY] = {};
-                    using DictionaryExport = std::unique_ptr<
-                        tqex_string_dictionary_selected_export,
-                        decltype(&tqex_string_dictionary_selected_export_destroy)>;
-                    std::vector<DictionaryExport> decoded_chunks;
-                    std::vector<tqex_string_dictionary_selected_view> views;
+                    auto decoded_output = std::make_unique<CachedDictionaryTopNExport>();
+                    decoded_output->output_index = index;
+                    decoded_output->row_count = result_count;
+                    auto &decoded_chunks = decoded_output->chunks;
+                    auto &views = decoded_output->views;
                     constexpr int64_t max_export_rows =
                         static_cast<int64_t>(
                             TQEX_STRING_DICTIONARY_SELECTED_EXPORT_MAX_ROWS);
@@ -1705,7 +1813,7 @@ extern "C" int32_t tqex_row_topn_state_finalize(
                                     "persistent Top-N selected dictionary decode failed: ") +
                                 dictionary_error);
                         }
-                        DictionaryExport decoded(
+                        OwnedDictionaryTopNExport decoded(
                             raw_export,
                             &tqex_string_dictionary_selected_export_destroy);
                         tqex_string_dictionary_selected_view view {};
@@ -1726,51 +1834,31 @@ extern "C" int32_t tqex_row_topn_state_finalize(
                         decoded_chunks.push_back(std::move(decoded));
                         views.push_back(view);
                     }
-                    output.required_string_bytes = required_bytes;
-                    if (sizing) {
-                        continue;
-                    }
-                    if (!output.string_offsets || !output.validity ||
-                        output.string_offsets_capacity < result_count + 1 ||
-                        output.validity_capacity < result_count ||
-                        output.string_bytes_capacity < required_bytes ||
-                        (required_bytes > 0 && !output.string_bytes)) {
-                        throw std::invalid_argument(
-                            "persistent Top-N string output capacity is too small");
-                    }
-                    int64_t output_row_base = 0;
-                    int64_t output_byte_base = 0;
-                    const auto cpu_long = at::TensorOptions()
-                                              .dtype(at::kLong)
-                                              .device(at::kCPU);
+                    decoded_output->required_bytes = required_bytes;
+                    CopyDictionaryTopNExport(*decoded_output, output, sizing);
+                    auto remaining = state->max_live_payload_bytes -
+                                     state->retained_payload_bytes;
+                    bool cache_fits = remaining >= 0;
                     for (const auto &view : views) {
-                        auto chunk_offsets = at::from_blob(
-                            const_cast<int64_t *>(view.offsets),
-                            {view.row_count + 1}, cpu_long);
-                        auto adjusted_offsets =
-                            chunk_offsets + output_byte_base;
-                        const auto skip_first = output_row_base == 0 ? 0 : 1;
-                        std::memcpy(
-                            output.string_offsets + output_row_base +
-                                skip_first,
-                            adjusted_offsets.data_ptr<int64_t>() + skip_first,
-                            static_cast<size_t>(view.row_count + 1 -
-                                                skip_first) *
-                                sizeof(int64_t));
-                        if (view.row_count > 0) {
-                            std::memcpy(
-                                output.validity + output_row_base,
-                                view.validity,
-                                static_cast<size_t>(view.row_count));
+                        const auto metadata_bytes =
+                            (view.row_count + 1) * int64_t(sizeof(int64_t)) +
+                            view.row_count;
+                        if (!cache_fits || metadata_bytes > remaining) {
+                            cache_fits = false;
+                            break;
                         }
-                        if (view.byte_count > 0) {
-                            std::memcpy(
-                                output.string_bytes + output_byte_base,
-                                view.bytes,
-                                static_cast<size_t>(view.byte_count));
+                        remaining -= metadata_bytes;
+                        if (view.byte_count > remaining) {
+                            cache_fits = false;
+                            break;
                         }
-                        output_row_base += view.row_count;
-                        output_byte_base += view.byte_count;
+                        remaining -= view.byte_count;
+                    }
+                    if (cache_fits) {
+                        decoded_output->payload_bytes =
+                            state->max_live_payload_bytes -
+                            state->retained_payload_bytes - remaining;
+                        state->cached_dictionary_export = std::move(decoded_output);
                     }
                     continue;
                 }

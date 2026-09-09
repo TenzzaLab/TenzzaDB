@@ -249,16 +249,17 @@ void ValidateResidentTcr(const ResidentStringBuffer &strings) {
     }
 }
 
-ResidentStringBuffer GatherStrings(
+static ResidentStringBuffer GatherStringsImpl(
     const at::Tensor &source_offsets, const at::Tensor &source_bytes,
-    const at::Tensor &rows, const at::Tensor &include) {
+    const at::Tensor &rows, const at::Tensor &include,
+    bool validate_rows, int64_t max_output_bytes) {
     const auto device = source_offsets.device();
     if (source_offsets.scalar_type() != at::kLong ||
         source_bytes.scalar_type() != at::kByte ||
         source_bytes.device() != device || rows.device() != device ||
         rows.scalar_type() != at::kLong || include.device() != device ||
         include.scalar_type() != at::kBool ||
-        include.numel() != rows.numel()) {
+        include.numel() != rows.numel() || max_output_bytes < 0) {
         throw std::invalid_argument("resident string gather arguments are invalid");
     }
     if (rows.numel() == 0) {
@@ -269,8 +270,8 @@ ResidentStringBuffer GatherStrings(
                 {0}, at::TensorOptions().dtype(at::kByte).device(device)),
         };
     }
-    if (rows.min().item<int64_t>() < 0 ||
-        rows.max().item<int64_t>() >= source_offsets.numel() - 1) {
+    if (validate_rows && (rows.min().item<int64_t>() < 0 ||
+        rows.max().item<int64_t>() >= source_offsets.numel() - 1)) {
         throw std::out_of_range("resident string gather row is out of range");
     }
     auto starts = source_offsets.index_select(0, rows);
@@ -285,6 +286,9 @@ ResidentStringBuffer GatherStrings(
         0);
     const auto byte_count =
         cumulative.select(0, cumulative.numel() - 1).item<int64_t>();
+    if (byte_count < 0 || byte_count > max_output_bytes) {
+        throw std::runtime_error("resident string gather output byte budget exceeded");
+    }
     if (byte_count == 0) {
         result.bytes = source_bytes.narrow(0, 0, 0);
         return result;
@@ -306,6 +310,19 @@ ResidentStringBuffer GatherStrings(
             .copy_(gathered);
     }
     return result;
+}
+
+ResidentStringBuffer GatherStrings(
+    const at::Tensor &source_offsets, const at::Tensor &source_bytes,
+    const at::Tensor &rows, const at::Tensor &include) {
+    return GatherStringsImpl(source_offsets, source_bytes, rows, include, true,
+                             std::numeric_limits<int64_t>::max());
+}
+
+ResidentStringBuffer GatherValidatedStrings(
+    const at::Tensor &source_offsets, const at::Tensor &source_bytes,
+    const at::Tensor &rows, const at::Tensor &include, int64_t max_output_bytes) {
+    return GatherStringsImpl(source_offsets, source_bytes, rows, include, false, max_output_bytes);
 }
 
 ResidentStringBuffer GatherStrings(

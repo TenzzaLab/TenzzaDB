@@ -1,4 +1,6 @@
 import ctypes
+import gc
+import operator
 import os
 import subprocess
 import tempfile
@@ -385,6 +387,57 @@ class LibtorchFilterCApiTests(unittest.TestCase):
             self.assertIn("in clause", error)
         finally:
             self.library.tqex_filter_state_destroy(state)
+
+    def _check_host_owned_comparison_literals(self, device):
+        comparisons = [operator.eq, operator.ne, operator.lt, operator.le, operator.gt, operator.ge]
+        cases = [
+            (FilterScalarType.INT32, [-(2**31), -1, 0, 1, 2**31-1], [-(2**31), 0, 2**31-1]),
+            (FilterScalarType.INT64, [-(2**63), -1, 0, 2**53, 2**53+1, 2**63-1],
+             [-(2**63), 2**53+1, 2**63-1]),
+            (FilterScalarType.FLOAT32,
+             [float("nan"), -float("inf"), -0.0, 0.0, 1.0, 1.0+2**-23, float("inf")],
+             [float("nan"), -float("inf"), -0.0, 0.0, 1.0+2**-24, float("inf")]),
+            (FilterScalarType.FLOAT64,
+             [float("nan"), -float("inf"), -0.0, 0.0, 1.0, 1.0+2**-52, float("inf")],
+             [float("nan"), -float("inf"), -0.0, 0.0, 1.0+2**-52, float("inf")]),
+        ]
+        for scalar_type, raw_values, literals in cases:
+            values = _scalar_array(raw_values, scalar_type)
+            valid = [1] * len(values)
+            valid[-1] = 0  # A NULL value never passes, including a NE/NaN predicate.
+            validity = (ctypes.c_uint8 * len(values))(*valid)
+            columns = [FilterColumn(scalar_type, _pointer(values), validity)]
+            for literal_value in literals:
+                for kind, comparison in enumerate(comparisons, 1):
+                    with self.subTest(device=device, scalar_type=scalar_type,
+                                      literal=literal_value, comparison=kind):
+                        literal = _scalar_array([literal_value], scalar_type)
+                        declared_value = literal[0]
+                        expected = [int(bool(valid[i]) and comparison(values[i], declared_value))
+                                    for i in range(len(values))]
+                        clause = FilterClause(kind=FilterClauseKind.COMPARE, column_index=0,
+                            compare_kind=kind, scalar_type=scalar_type, scalar_value=_pointer(literal),
+                            left_index=-1, right_index=-1)
+                        status, state, error = self._create_state([clause], 0, device)
+                        self.assertEqual(status, 0, error)
+                        try:
+                            # The compiled program must retain its own typed
+                            # value after caller storage is mutated and freed.
+                            literal[0] = 7
+                            del clause, literal
+                            status, output, error = self._evaluate(state, columns, len(values))
+                            self.assertEqual(status, 0, error)
+                            self.assertEqual(output, expected)
+                        finally:
+                            self.library.tqex_filter_state_destroy(state)
+        gc.collect()
+
+    def test_host_owned_comparison_literals_keep_declared_types_on_cpu(self):
+        self._check_host_owned_comparison_literals(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_host_owned_comparison_literals_keep_declared_types_on_cuda(self):
+        self._check_host_owned_comparison_literals(0)
 
     def test_cuda_graph_fast_path_is_fail_closed(self):
         source = FILTER_SOURCE.read_text(encoding="utf-8")

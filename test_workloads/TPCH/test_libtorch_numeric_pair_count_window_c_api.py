@@ -280,6 +280,11 @@ class LibtorchNumericPairCountWindowCApiTests(unittest.TestCase):
             ctypes.byref(written),
         )
         self.assertEqual(status, 0, error)
+        for row in rows[:written.value]:
+            if not row.key0_valid:
+                self.assertEqual(row.key0, 0)
+            if not row.key1_valid:
+                self.assertEqual(row.key1, 0)
         return [
             (
                 row.key0 if row.key0_valid else None,
@@ -422,6 +427,41 @@ class LibtorchNumericPairCountWindowCApiTests(unittest.TestCase):
             self.assertEqual(actual, expected)
         finally:
             self.library.tqex_batch_destroy(batch)
+
+    def _assert_packed_extreme_ranges_and_tied_windows(self, device_index):
+        for base in (-(2**63), 2**63 - 3):
+            null_payload = 2**63 - 1 if base < 0 else -(2**63)
+            key0 = [base + 2, null_payload, base, base + 1] * 2
+            key1 = [-(2**31) + 2, -(2**31), -(2**31) + 1, 2**31 - 1] * 2
+            validity0 = [1, 0, 1, 1] * 2
+            validity1 = [1, 1, 1, 0] * 2
+            for selection in ([1] * 8, [1] * 7 + [0], [0] * 8):
+                batch, slots, keepalive = self._create_batch(
+                    key0, key1, scalar_types=(2, 1), validity0=validity0,
+                    validity1=validity1, selection=selection, device_index=device_index)
+                try:
+                    for descending in (0, 1):
+                        for nulls_first in (0, 1):
+                            for limit, offset in ((4, 0), (2, 1), (1, 2), (0, 0), (3, 99)):
+                                actual = self._export(batch, slots,
+                                    scalar_types=(2, 1), minima=(base, -(2**31)),
+                                    maxima=(base + 2, -(2**31) + 2), nullable=(1, 1),
+                                    descending=descending, nulls_first=nulls_first,
+                                    limit=limit, offset=offset)
+                                expected = self._oracle(key0, key1, validity0, validity1, selection,
+                                    descending=descending, nulls_first=nulls_first,
+                                    limit=limit, offset=offset)
+                                self.assertEqual(actual, expected)
+                    self.assertTrue(keepalive)
+                finally:
+                    self.library.tqex_batch_destroy(batch)
+
+    def test_cpu_packed_extreme_ranges_and_tied_windows(self):
+        self._assert_packed_extreme_ranges_and_tied_windows(-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_cuda_packed_extreme_ranges_and_tied_windows(self):
+        self._assert_packed_extreme_ranges_and_tied_windows(0)
 
     def test_cpu_mixed_radix_and_exact_fallback(self):
         self.assertEqual(self.library.tqex_numeric_pair_count_window_c_api_version(), 1)
