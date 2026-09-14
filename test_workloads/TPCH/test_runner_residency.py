@@ -108,6 +108,7 @@ class RunnerResidencyTests(unittest.TestCase):
             database="CLICKBENCH_100K",
             mode="tqex-gpu",
             require_native=False,
+            read_write=False,
             verbose=False,
             stop_on_error=False,
         )
@@ -119,6 +120,13 @@ class RunnerResidencyTests(unittest.TestCase):
         command = run.call_args.args[0]
         database_index = command.index("--database")
         self.assertEqual(command[database_index + 1], "CLICKBENCH_100K")
+        self.assertNotIn("--read-write", command)
+
+        args.read_write = True
+        with patch.object(runner.subprocess, "run", return_value=completed) as run:
+            runner._run_query_in_worker(args, 7)
+
+        self.assertIn("--read-write", run.call_args.args[0])
 
     def test_main_applies_database_before_dispatch(self):
         original_database = tpch_config.database_name

@@ -604,6 +604,8 @@ def _run_query_in_worker(args: argparse.Namespace, qid: int) -> List[QueryRun]:
     ]
     if args.require_native:
         cmd.append("--require-native")
+    if args.read_write:
+        cmd.append("--read-write")
     if args.verbose:
         cmd.append("--verbose")
     if args.stop_on_error:
@@ -637,6 +639,7 @@ def _run_isolated_worker(args: argparse.Namespace) -> None:
                 mode=args.mode,
                 device=native_device,
                 require_native=args.require_native,
+                read_only=not args.read_write,
             )
             try:
                 sql = sqls[qid - 1]
@@ -704,6 +707,7 @@ def _run_clickbench(args: argparse.Namespace) -> None:
             mode=args.mode,
             device=native_device,
             require_native=args.require_native,
+            read_only=not args.read_write,
         )
 
     query_ids = _parse_query_ids(args.queries)
@@ -866,6 +870,15 @@ def main():
         "--rebuild",
         action="store_true",
         help="Drop and reload the TQEx database before running; required to measure load time.",
+    )
+    parser.add_argument(
+        "--read-write",
+        action="store_true",
+        help=(
+            "Open the ClickBench SQL database read-write. Read-only is the default because "
+            "the snapshot-proof native fast paths require it; read-write reproduces the "
+            "legacy numbers that silently disable them."
+        ),
     )
     parser.add_argument(
         "--verbose",

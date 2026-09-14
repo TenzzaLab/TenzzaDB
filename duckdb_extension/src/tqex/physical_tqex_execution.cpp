@@ -23,6 +23,7 @@
 #include "tqex_optimizer_hook.hpp"
 
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/function/partition_stats.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -81,6 +82,269 @@ bool CanUseOrderedResidentCache(const NativePlan &plan);
 bool CanUseOrderedPersistentResidentCache(const NativePlan &plan);
 bool CanUseOrderedBoundedNumericTopN(const NativePlan &plan);
 bool CanReplayGroupedStringMin(const NativePlan &plan);
+
+bool TryGetIntegralFilterValue(const Value &value, const LogicalType &type,
+                               int64_t &result) {
+    try {
+        const auto cast_value = value.DefaultCastAs(type);
+        switch (type.id()) {
+        case LogicalTypeId::TINYINT:
+            result = cast_value.GetValue<int8_t>();
+            return true;
+        case LogicalTypeId::SMALLINT:
+            result = cast_value.GetValue<int16_t>();
+            return true;
+        case LogicalTypeId::INTEGER:
+            result = cast_value.GetValue<int32_t>();
+            return true;
+        case LogicalTypeId::DATE:
+            result = cast_value.GetValue<date_t>().days;
+            return true;
+        case LogicalTypeId::BIGINT:
+            result = cast_value.GetValue<int64_t>();
+            return true;
+        default:
+            return false;
+        }
+    } catch (...) {
+        return false;
+    }
+}
+
+bool TryGetExactFilterColumnRange(ClientContext &context, const NativePlan &plan,
+                                  idx_t filter_input_index, int64_t &minimum,
+                                  int64_t &maximum) {
+    if (!plan.scan || !plan.scan->bind_data ||
+        filter_input_index >= plan.filter_input_indices.size()) {
+        return false;
+    }
+    const auto source = plan.filter_input_indices[filter_input_index];
+    if (source >= plan.scan->column_ids.size() ||
+        source >= plan.scan->output_types.size()) {
+        return false;
+    }
+    const auto &column_id = plan.scan->column_ids[source];
+    if (column_id.IsRowIdColumn() || column_id.IsEmptyColumn()) {
+        return false;
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    if (!bind.table.IsDuckTable() || bind.table.deleted ||
+        !bind.table.ParentCatalog().GetAttached().IsReadOnly() ||
+        !bind.table.Cast<DuckTableEntry>().GetStorage().IsRoot() ||
+        !bind.table.ParentCatalog().GetCatalogVersion(context).IsValid()) {
+        return false;
+    }
+    auto &table = bind.table.Cast<DuckTableEntry>();
+    auto stats = table.GetStatistics(
+        context, NumericCast<column_t>(column_id.GetPrimaryIndex()));
+    if (!stats || !NumericStats::HasMinMax(*stats) ||
+        !stats->CanHaveNoNull()) {
+        return false;
+    }
+    return TryGetIntegralFilterValue(
+               NumericStats::Min(*stats), plan.scan->output_types[source],
+               minimum) &&
+           TryGetIntegralFilterValue(
+               NumericStats::Max(*stats), plan.scan->output_types[source],
+               maximum) &&
+           minimum <= maximum;
+}
+
+bool NativeFilterClauseCannotMatch(ClientContext &context,
+                                   const NativePlan &plan,
+                                   int32_t clause_index) {
+    if (clause_index < 0 ||
+        NumericCast<idx_t>(clause_index) >= plan.filter_clauses.size()) {
+        return false;
+    }
+    const auto &clause = plan.filter_clauses[NumericCast<idx_t>(clause_index)];
+    if (clause.kind == TQEX_FILTER_CLAUSE_AND) {
+        return NativeFilterClauseCannotMatch(context, plan,
+                                             clause.left_index) ||
+               NativeFilterClauseCannotMatch(context, plan,
+                                             clause.right_index);
+    }
+    if (clause.kind == TQEX_FILTER_CLAUSE_OR) {
+        return NativeFilterClauseCannotMatch(context, plan,
+                                             clause.left_index) &&
+               NativeFilterClauseCannotMatch(context, plan,
+                                             clause.right_index);
+    }
+    if (clause.kind != TQEX_FILTER_CLAUSE_COMPARE) {
+        return false;
+    }
+    if (clause.scalar_type != TQEX_FILTER_SCALAR_INT32 &&
+        clause.scalar_type != TQEX_FILTER_SCALAR_INT64 &&
+        clause.scalar_type != TQEX_FILTER_SCALAR_DATE) {
+        return false;
+    }
+    if (clause.column_index < 0 ||
+        NumericCast<idx_t>(clause.column_index) >=
+            plan.filter_input_indices.size()) {
+        return false;
+    }
+    const auto source =
+        plan.filter_input_indices[NumericCast<idx_t>(clause.column_index)];
+    if (source >= plan.scan->output_types.size()) {
+        return false;
+    }
+    int64_t constant = 0;
+    int64_t minimum = 0;
+    int64_t maximum = 0;
+    if (!TryGetIntegralFilterValue(
+            clause.scalar_value, plan.scan->output_types[source],
+            constant) ||
+        !TryGetExactFilterColumnRange(
+            context, plan, NumericCast<idx_t>(clause.column_index),
+            minimum, maximum)) {
+        return false;
+    }
+    switch (clause.compare_kind) {
+    case TQEX_FILTER_COMPARE_EQ:
+        return constant < minimum || constant > maximum;
+    case TQEX_FILTER_COMPARE_LT:
+        return minimum >= constant;
+    case TQEX_FILTER_COMPARE_LE:
+        return minimum > constant;
+    case TQEX_FILTER_COMPARE_GT:
+        return maximum <= constant;
+    case TQEX_FILTER_COMPARE_GE:
+        return maximum < constant;
+    default:
+        return false;
+    }
+}
+
+bool FilteredScanCanPruneToEmpty(ClientContext &context,
+                                 const NativePlan &plan) {
+    return plan.kind == NativePlanKind::FILTERED_SCAN && plan.scan &&
+           plan.filter_root_index >= 0 &&
+           plan.string_filters.empty() &&
+           NativeFilterClauseCannotMatch(context, plan,
+                                         plan.filter_root_index);
+}
+
+// Storage metadata (appended row counts and column min/max) describes every
+// row ever appended to a table, not the rows that are still visible: a row
+// group that carries version information keeps the counts and bounds of the
+// rows a delete removed until they are vacuumed. Answering a query from that
+// metadata is only allowed when DuckDB proves every row group is exact, which
+// is the same proof its own COUNT(*) rewrite requires.
+bool TryGetExactTableRowCount(ClientContext &context, const NativePlan &plan,
+                              idx_t &row_count) {
+    if (!plan.scan || !plan.scan->bind_data) {
+        return false;
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    if (!bind.table.IsDuckTable() || bind.table.deleted ||
+        !bind.table.ParentCatalog().GetAttached().IsReadOnly() ||
+        !bind.table.Cast<DuckTableEntry>().GetStorage().IsRoot() ||
+        !bind.table.ParentCatalog().GetCatalogVersion(context).IsValid()) {
+        return false;
+    }
+    auto &storage = bind.table.Cast<DuckTableEntry>().GetStorage();
+    idx_t exact_rows = 0;
+    for (const auto &partition : storage.GetPartitionStats(context)) {
+        if (partition.count_type != CountType::COUNT_EXACT) {
+            return false;
+        }
+        exact_rows += partition.count;
+    }
+    if (exact_rows != storage.GetTotalRows()) {
+        return false;
+    }
+    row_count = exact_rows;
+    return true;
+}
+
+bool TryGetUngroupedMinMaxStorageValues(ClientContext &context,
+                                        const NativePlan &plan,
+                                        vector<Value> &values) {
+    values.clear();
+    if (plan.kind != NativePlanKind::UNGROUPED_AGGREGATE_SCAN ||
+        !plan.scan || !plan.scan->bind_data ||
+        plan.aggregates.size() != 2 || plan.types.size() != 2 ||
+        plan.aggregate_output_indices.size() != 2 ||
+        !plan.filter_clauses.empty() || plan.filter_root_index >= 0 ||
+        !plan.string_filters.empty() || !plan.string_transforms.empty() ||
+        plan.string_case || !plan.expression_instructions.empty() ||
+        !plan.varchar_dictionary_requests.empty()) {
+        return false;
+    }
+
+    idx_t source = DConstants::INVALID_INDEX;
+    for (idx_t aggregate_index = 0; aggregate_index < plan.aggregates.size();
+         ++aggregate_index) {
+        const auto &aggregate = plan.aggregates[aggregate_index];
+        if ((aggregate.backend_spec.kind != TQEX_AGGREGATE_KIND_MIN &&
+             aggregate.backend_spec.kind != TQEX_AGGREGATE_KIND_MAX) ||
+            aggregate.backend_spec.input_index < 0 ||
+            aggregate.string_distinct || aggregate.decimal_product_sum) {
+            return false;
+        }
+        const auto aggregate_source =
+            NumericCast<idx_t>(aggregate.backend_spec.input_index);
+        if (aggregate_source >= plan.scan->column_ids.size() ||
+            aggregate_source >= plan.scan->output_types.size() ||
+            plan.scan->column_ids[aggregate_source].IsRowIdColumn() ||
+            plan.scan->column_ids[aggregate_source].IsEmptyColumn() ||
+            aggregate.input_type != plan.scan->output_types[aggregate_source] ||
+            aggregate.result_type != aggregate.input_type ||
+            (source != DConstants::INVALID_INDEX &&
+             source != aggregate_source)) {
+            return false;
+        }
+        source = aggregate_source;
+    }
+    for (idx_t output = 0; output < plan.aggregate_output_indices.size();
+         ++output) {
+        if (plan.aggregate_output_indices[output] >= plan.aggregates.size() ||
+            plan.types[output] !=
+                plan.aggregates[plan.aggregate_output_indices[output]].result_type) {
+            return false;
+        }
+    }
+    if (source == DConstants::INVALID_INDEX) {
+        return false;
+    }
+
+    idx_t row_count = 0;
+    if (!TryGetExactTableRowCount(context, plan, row_count)) {
+        values.clear();
+        return false;
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    values.resize(plan.types.size());
+    if (row_count == 0) {
+        for (idx_t output = 0; output < values.size(); ++output) {
+            values[output] = Value(plan.types[output]);
+        }
+        return true;
+    }
+
+    auto stats = bind.table.Cast<DuckTableEntry>().GetStatistics(
+        context, NumericCast<column_t>(
+                     plan.scan->column_ids[source].GetPrimaryIndex()));
+    if (!stats || !NumericStats::HasMinMax(*stats)) {
+        values.clear();
+        return false;
+    }
+    for (idx_t output = 0; output < values.size(); ++output) {
+        const auto aggregate_index = plan.aggregate_output_indices[output];
+        const auto &aggregate = plan.aggregates[aggregate_index];
+        const auto &stat_value =
+            aggregate.backend_spec.kind == TQEX_AGGREGATE_KIND_MIN
+                ? NumericStats::Min(*stats)
+                : NumericStats::Max(*stats);
+        try {
+            values[output] = stat_value.DefaultCastAs(plan.types[output]);
+        } catch (...) {
+            values.clear();
+            return false;
+        }
+    }
+    return true;
+}
 
 bool IsGroupedUpdateManyKind(int32_t kind) {
     return kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
@@ -1293,8 +1557,15 @@ public:
             plan.fusion_policy,
             static_cast<bool>(plan.fused_expression_program) ||
                 plan.linear_filter_fusion_selected);
-        InitializeVarcharDictionaryRequests(context, plan);
-        if (CanUseUngroupedResidentCache(context, plan) &&
+        filtered_scan_pruned_empty = FilteredScanCanPruneToEmpty(context, plan);
+        fast_min_max_from_storage =
+            TryGetUngroupedMinMaxStorageValues(
+                context, plan, fast_min_max_values);
+        if (!filtered_scan_pruned_empty && !fast_min_max_from_storage) {
+            InitializeVarcharDictionaryRequests(context, plan);
+        }
+        if (!filtered_scan_pruned_empty && !fast_min_max_from_storage &&
+            CanUseUngroupedResidentCache(context, plan) &&
             CanUseResidentCacheForCurrentDictionaries(plan)) {
             resident_cache_guard =
                 unique_lock<mutex>(resident_ungrouped_cache_lock);
@@ -1599,7 +1870,8 @@ public:
                 stage_cache_build = true;
             }
         }
-        if (NeedsPrimaryScanInitialization(plan.kind, resident_cache_hit)) {
+        if (!filtered_scan_pruned_empty && !fast_min_max_from_storage &&
+            NeedsPrimaryScanInitialization(plan.kind, resident_cache_hit)) {
             auto &scan = *plan.scan;
             if (scan.function.init_global) {
                 TableFunctionInitInput input(scan.bind_data.get(), scan.column_ids,
@@ -1629,7 +1901,7 @@ public:
                     static_cast<unsigned long long>(resident_cache_entry ? resident_cache_entry->batches.size() : 0),
                     int(resident_cache_entry && resident_cache_entry->complete), prepared_ungrouped_reason.c_str());
             }
-            if (!prepared_ungrouped_enabled) {
+            if (!prepared_ungrouped_enabled && !fast_min_max_from_storage) {
                 vector<tqex_aggregate_spec> specs;
                 specs.reserve(plan.aggregates.size());
                 for (auto &aggregate : plan.aggregates) {
@@ -1783,7 +2055,9 @@ public:
             }
         } else if (plan.kind == NativePlanKind::FILTERED_SCAN) {
             D_ASSERT(plan.aggregate_backend);
-            filtered_output_columns.resize(plan.types.size());
+            if (!filtered_scan_pruned_empty) {
+                filtered_output_columns.resize(plan.types.size());
+            }
         } else if (plan.kind == NativePlanKind::JOIN_UNGROUPED_AGGREGATE ||
                    plan.kind == NativePlanKind::PERSISTENT_JOIN_UNGROUPED_DECIMAL_AGGREGATE) {
             D_ASSERT(plan.aggregate_backend);
@@ -3107,6 +3381,9 @@ public:
     }
 
     bool emitted;
+    bool filtered_scan_pruned_empty = false;
+    bool fast_min_max_from_storage = false;
+    vector<Value> fast_min_max_values;
     bool prepared_ungrouped_candidate = false;
     bool prepared_ungrouped_enabled = false;
     NativePreparedUngroupedAggregateShape prepared_ungrouped_shape;
@@ -3266,7 +3543,9 @@ public:
     TqexExecutionLocalSourceState(ExecutionContext &context,
                                   TqexExecutionSourceState &global_state,
                                   const NativePlan &plan) {
-        if (NeedsPrimaryScanInitialization(plan.kind, global_state.resident_cache_hit)) {
+        if (!global_state.filtered_scan_pruned_empty &&
+            !global_state.fast_min_max_from_storage &&
+            NeedsPrimaryScanInitialization(plan.kind, global_state.resident_cache_hit)) {
             auto &scan = *plan.scan;
             if (scan.function.init_local) {
                 TableFunctionInitInput input(scan.bind_data.get(), scan.column_ids,
@@ -12185,6 +12464,11 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                                            nullptr, &state);
         }
         if (native_plan->kind == NativePlanKind::FILTERED_SCAN) {
+            if (state.filtered_scan_pruned_empty) {
+                state.filtered_scan_exhausted = true;
+                chunk.SetCardinality(0);
+                return SourceResultType::FINISHED;
+            }
             if (state.resident_cache_hit && !state.filtered_scan_exhausted) {
                 for (auto &cached : state.resident_cache_entry->batches) {
                     if (!cached.ordered_host_columns) {
@@ -12270,6 +12554,20 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
             return SourceResultType::HAVE_MORE_OUTPUT;
         }
         if (native_plan->kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN) {
+            if (state.fast_min_max_from_storage) {
+                if (state.fast_min_max_values.size() != chunk.ColumnCount()) {
+                    throw InternalException(
+                        "native storage MIN/MAX result arity differs");
+                }
+                chunk.SetCardinality(1);
+                for (idx_t column = 0; column < chunk.ColumnCount();
+                     ++column) {
+                    chunk.SetValue(column, 0,
+                                   state.fast_min_max_values[column]);
+                }
+                hook_state->RecordNativeProfile(0, 0, 0);
+                return SourceResultType::FINISHED;
+            }
             if (state.prepared_ungrouped_enabled) {
                 auto &cached = state.resident_cache_entry->batches[0];
                 const auto phase_start = std::chrono::steady_clock::now();

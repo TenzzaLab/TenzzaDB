@@ -852,6 +852,9 @@ def main() -> int:
                 cpu_threads=int(cpu_threads),
                 memory_limit=memory_limit,
                 temp_directory=shared_spill,
+                # The measured ClickBench configuration is a read-only attach;
+                # the snapshot-proof native fast paths only run there.
+                read_only=True,
             )
             try:
                 _ensure_clickbench_row_cap(target, "target")
