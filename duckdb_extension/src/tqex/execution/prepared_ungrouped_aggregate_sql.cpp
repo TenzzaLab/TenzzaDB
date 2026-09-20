@@ -63,8 +63,9 @@ bool TryGetPreparedUngroupedAggregateShape(const NativePlan &plan,
         plan.aggregate_backend->DeviceIndex() < 0 ||
         (require_graph_auto && plan.cuda_graph_policy != TqexFusionPolicy::AUTO) ||
         plan.aggregates.empty() || plan.aggregates.size() > TQEX_PREPARED_UNGROUPED_AGGREGATE_MAX_SPECS ||
-        plan.types.empty() || plan.types.size() > TQEX_PREPARED_UNGROUPED_AGGREGATE_MAX_SPECS ||
-        plan.aggregate_output_indices.size() != plan.types.size()) return false;
+        plan.types.empty() || plan.aggregate_output_indices.size() != plan.types.size() ||
+        (!plan.ungrouped_affine_outputs.empty() &&
+         plan.ungrouped_affine_outputs.size() != plan.types.size())) return false;
     if ((plan.scan->table_filters && !plan.scan->table_filters->filters.empty()) ||
         plan.filter_root_index >= 0 || !plan.filter_clauses.empty() || !plan.filter_input_indices.empty() ||
         plan.filter_program || !plan.string_filters.empty() || !plan.string_filter_programs.empty() ||
@@ -142,7 +143,29 @@ bool TryGetPreparedUngroupedAggregateShape(const NativePlan &plan,
     if (!has_minmax && !has_additive) return false; // Preserve metadata-only COUNT(*) ownership.
     for (idx_t output = 0; output < plan.types.size(); ++output) {
         const auto index = plan.aggregate_output_indices[output];
-        if (index >= plan.aggregates.size() || plan.types[output] != plan.aggregates[index].result_type) return false;
+        if (index >= plan.aggregates.size()) return false;
+        const bool affine_output = !plan.ungrouped_affine_outputs.empty() &&
+            plan.ungrouped_affine_outputs[output].base_sum_aggregate_index != DConstants::INVALID_INDEX;
+        if (affine_output) {
+            const auto &affine = plan.ungrouped_affine_outputs[output];
+            if (index != affine.base_sum_aggregate_index ||
+                affine.base_sum_aggregate_index >= plan.aggregates.size() ||
+                affine.count_aggregate_index >= plan.aggregates.size() ||
+                plan.types[output] != LogicalType::HUGEINT) return false;
+            const auto &base = plan.aggregates[affine.base_sum_aggregate_index];
+            const auto &count = plan.aggregates[affine.count_aggregate_index];
+            if (base.string_distinct || base.decimal_product_sum ||
+                count.string_distinct || count.decimal_product_sum ||
+                base.backend_spec.kind != TQEX_AGGREGATE_KIND_SUM ||
+                count.backend_spec.kind != TQEX_AGGREGATE_KIND_COUNT_VALUE ||
+                base.backend_spec.input_index != count.backend_spec.input_index ||
+                base.input_type != count.input_type ||
+                base.result_type != LogicalType::HUGEINT ||
+                count.result_type != LogicalType::BIGINT) return false;
+            signature += ":out_affine=" + std::to_string(index) + ":" +
+                std::to_string(affine.count_aggregate_index) + ":" +
+                std::to_string(affine.constant) + ":" + plan.types[output].ToString();
+        } else if (plan.types[output] != plan.aggregates[index].result_type) return false;
         shape.output_aggregate_indices.push_back(index);
         signature += ":out=" + std::to_string(index) + ":" + plan.types[output].ToString();
     }

@@ -5139,6 +5139,78 @@ NativePlanCandidate LowerLinearAggregateScan(const LogicalOperator &root) {
     scan->column_ids = get.GetColumnIds();
     scan->projection_ids.clear();
     scan->table_filters = make_uniq<TableFilterSet>();
+    const bool can_use_prepared_ungrouped =
+        native_plan->filter_root_index < 0 &&
+        native_plan->filter_clauses.empty() &&
+        native_plan->filter_input_indices.empty() &&
+        native_plan->string_filters.empty() &&
+        native_plan->string_filter_programs.empty() &&
+        IsSignedFixedWidthInteger(input_type) &&
+        std::all_of(native_plan->linear_aggregate_specs.begin(),
+                    native_plan->linear_aggregate_specs.end(),
+                    [](const tqex_linear_aggregate_spec &spec) {
+                        return spec.scale == 1;
+                    });
+    if (can_use_prepared_ungrouped) {
+        int32_t aggregate_scalar_type = 0;
+        if (!TryMapAggregateScalarType(input_type, aggregate_scalar_type)) {
+            return UnsupportedExpression(aggregate_op,
+                                         "prepared linear aggregate input type is not implemented: " +
+                                             input_type.ToString());
+        }
+        auto prepared_plan = make_uniq<NativePlan>();
+        prepared_plan->kind = NativePlanKind::UNGROUPED_AGGREGATE_SCAN;
+        prepared_plan->types = root.types;
+        prepared_plan->scan = std::move(scan);
+        prepared_plan->runtime_input_count = NativeScanColumnCount(get);
+        NativeAggregateSpec sum_spec;
+        sum_spec.backend_spec.kind = TQEX_AGGREGATE_KIND_SUM;
+        sum_spec.backend_spec.input_index =
+            NumericCast<int32_t>(scan_input_index);
+        sum_spec.backend_spec.scalar_type = aggregate_scalar_type;
+        sum_spec.input_type = input_type;
+        sum_spec.result_type = LogicalType::HUGEINT;
+        prepared_plan->aggregates.push_back(sum_spec);
+        bool has_affine_output = false;
+        for (const auto &spec : native_plan->linear_aggregate_specs) {
+            has_affine_output |= spec.offset != 0;
+        }
+        if (has_affine_output) {
+            NativeAggregateSpec count_spec;
+            count_spec.backend_spec.kind = TQEX_AGGREGATE_KIND_COUNT_VALUE;
+            count_spec.backend_spec.input_index =
+                NumericCast<int32_t>(scan_input_index);
+            count_spec.backend_spec.scalar_type = aggregate_scalar_type;
+            count_spec.input_type = input_type;
+            count_spec.result_type = LogicalType::BIGINT;
+            prepared_plan->aggregates.push_back(count_spec);
+            prepared_plan->ungrouped_affine_outputs.reserve(
+                native_plan->linear_aggregate_specs.size());
+        }
+        prepared_plan->aggregate_output_indices.reserve(
+            native_plan->linear_aggregate_specs.size());
+        for (const auto &spec : native_plan->linear_aggregate_specs) {
+            prepared_plan->aggregate_output_indices.push_back(0);
+            if (has_affine_output) {
+                NativeUngroupedAffineAggregateOutputSpec affine;
+                if (spec.offset != 0) {
+                    affine.base_sum_aggregate_index = 0;
+                    affine.count_aggregate_index = 1;
+                    affine.constant = spec.offset;
+                }
+                prepared_plan->ungrouped_affine_outputs.push_back(affine);
+            }
+        }
+        prepared_plan->supports_gpu = true;
+        prepared_plan->supports_hybrid = true;
+        NativePlanCandidate result;
+        result.plan = std::move(prepared_plan);
+        result.decision = TqexSupportDecision(
+            true, TqexSupportCode::SUPPORTED,
+            "complete affine SUM rewrite lowered to prepared ungrouped aggregate replay",
+            "PROJECTION/PROJECTION/AGGREGATE/GET");
+        return result;
+    }
     native_plan->scan = std::move(scan);
     native_plan->supports_gpu = true;
     native_plan->supports_hybrid = true;
@@ -16088,8 +16160,7 @@ NativePlanCandidate LowerJoinUngroupedAggregate(const LogicalOperator &root) {
 // lossless widening cast therefore does not change values, NULLs or the exact
 // sum, and need not materialize an entire derived column. This resolver is
 // deliberately SUM-only: AVG's bound argument type determines its rounding.
-const Expression *TryResolveRawSignedWideningSumInput(const Expression &input, const LogicalGet &get) {
-    if (input.GetExpressionClass() != ExpressionClass::BOUND_CAST) return nullptr;
+const Expression *TryResolveRawSignedColumnInput(const Expression &input, const LogicalGet &get) {
     const auto signed_width = [](const LogicalType &type) -> int32_t {
         switch (type.id()) {
         case LogicalTypeId::TINYINT: return 8;
@@ -16113,6 +16184,54 @@ const Expression *TryResolveRawSignedWideningSumInput(const Expression &input, c
         column.binding.column_index >= NativeScanColumnCount(get) ||
         current->return_type != NativeScanColumnType(get, column.binding.column_index)) return nullptr;
     return current;
+}
+
+const Expression *TryResolveRawSignedWideningSumInput(const Expression &input, const LogicalGet &get) {
+    if (input.GetExpressionClass() != ExpressionClass::BOUND_CAST) return nullptr;
+    return TryResolveRawSignedColumnInput(input, get);
+}
+
+bool TryResolveSignedIntegerConstant(const Expression &expression, int64_t &value) {
+    const auto *stripped = StripNativeCasts(&expression);
+    if (!stripped || stripped->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return false;
+    return TryGetExactSignedIntegerConstant(stripped->Cast<BoundConstantExpression>(), value);
+}
+
+bool TryResolveRawSignedAffineSumInput(const BoundAggregateExpression &aggregate, const LogicalGet &get,
+                                       idx_t &input_index, LogicalType &input_type, int64_t &constant) {
+    if ((!StringUtil::CIEquals(aggregate.function.name, "sum") &&
+         !StringUtil::CIEquals(aggregate.function.name, "sum_no_overflow")) ||
+        aggregate.children.size() != 1 || aggregate.return_type != LogicalType::HUGEINT) {
+        return false;
+    }
+    const auto *input = StripNativeCasts(aggregate.children[0].get());
+    if (!input || input->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+        !IsSignedFixedWidthInteger(input->return_type)) {
+        return false;
+    }
+    const auto &function = input->Cast<BoundFunctionExpression>();
+    if ((function.function.name != "+" && function.function.name != "-") ||
+        function.children.size() != 2) {
+        return false;
+    }
+    const Expression *column_input = nullptr;
+    int64_t offset = 0;
+    if (function.function.name == "+" &&
+        TryResolveSignedIntegerConstant(*function.children[0], offset)) {
+        column_input = TryResolveRawSignedColumnInput(*function.children[1], get);
+    } else if (TryResolveSignedIntegerConstant(*function.children[1], offset)) {
+        column_input = TryResolveRawSignedColumnInput(*function.children[0], get);
+        if (function.function.name == "-") {
+            if (offset == std::numeric_limits<int64_t>::min()) return false;
+            offset = -offset;
+        }
+    }
+    if (!column_input) return false;
+    const auto &column = column_input->Cast<BoundColumnRefExpression>();
+    input_index = column.binding.column_index;
+    input_type = NativeScanColumnType(get, input_index);
+    constant = offset;
+    return true;
 }
 
 NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
@@ -16174,7 +16293,6 @@ NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
     native_plan->kind = NativePlanKind::UNGROUPED_AGGREGATE_SCAN;
     native_plan->types = root.types;
     native_plan->scan = std::move(scan);
-    native_plan->aggregate_output_indices = std::move(output_indices);
     native_plan->runtime_input_count = native_plan->scan->output_types.size();
     // Share only numeric projection/aggregate producers. VARCHAR and
     // dedicated string-transform paths never enter this expression cache,
@@ -16234,6 +16352,27 @@ NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
         }
     }
     native_plan->aggregates.reserve(aggregate_op.expressions.size());
+    vector<idx_t> native_aggregate_indices(aggregate_op.expressions.size(),
+                                           DConstants::INVALID_INDEX);
+    vector<NativeUngroupedAffineAggregateOutputSpec> affine_outputs_by_aggregate(
+        aggregate_op.expressions.size());
+    bool has_affine_outputs = false;
+    const auto find_or_append_aggregate = [&](const NativeAggregateSpec &candidate) -> idx_t {
+        for (idx_t index = 0; index < native_plan->aggregates.size(); ++index) {
+            const auto &current = native_plan->aggregates[index];
+            if (current.backend_spec.kind == candidate.backend_spec.kind &&
+                current.backend_spec.input_index == candidate.backend_spec.input_index &&
+                current.backend_spec.scalar_type == candidate.backend_spec.scalar_type &&
+                current.input_type == candidate.input_type &&
+                current.result_type == candidate.result_type &&
+                !current.string_distinct && !candidate.string_distinct &&
+                !current.decimal_product_sum && !candidate.decimal_product_sum) {
+                return index;
+            }
+        }
+        native_plan->aggregates.push_back(candidate);
+        return native_plan->aggregates.size() - 1;
+    };
     for (idx_t aggregate_index = 0; aggregate_index < aggregate_op.expressions.size(); aggregate_index++) {
         auto &expression = *aggregate_op.expressions[aggregate_index];
         if (expression.GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
@@ -16245,6 +16384,43 @@ NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
             return UnsupportedExpression(
                 aggregate_op, "filtered and ordered aggregates are not implemented",
                 "AGGREGATE/expression[" + std::to_string(aggregate_index) + "]");
+        }
+
+        idx_t affine_input_index = DConstants::INVALID_INDEX;
+        LogicalType affine_input_type;
+        int64_t affine_constant = 0;
+        if (TryResolveRawSignedAffineSumInput(aggregate, get, affine_input_index,
+                                              affine_input_type, affine_constant)) {
+            int32_t scalar_type;
+            if (!TryMapAggregateScalarType(affine_input_type, scalar_type)) {
+                result.decision = TqexSupportDecision(
+                    false, TqexSupportCode::UNSUPPORTED_TYPE,
+                    "aggregate input type is not implemented: " + affine_input_type.ToString(),
+                    "AGGREGATE/expression[" + std::to_string(aggregate_index) + "]/input");
+                return result;
+            }
+            NativeAggregateSpec base_sum;
+            base_sum.backend_spec.kind = TQEX_AGGREGATE_KIND_SUM;
+            base_sum.backend_spec.input_index = NumericCast<int32_t>(affine_input_index);
+            base_sum.backend_spec.scalar_type = scalar_type;
+            base_sum.input_type = affine_input_type;
+            base_sum.result_type = LogicalType::HUGEINT;
+            const auto base_sum_index = find_or_append_aggregate(base_sum);
+            native_aggregate_indices[aggregate_index] = base_sum_index;
+            if (affine_constant != 0) {
+                NativeAggregateSpec count_value;
+                count_value.backend_spec.kind = TQEX_AGGREGATE_KIND_COUNT_VALUE;
+                count_value.backend_spec.input_index = NumericCast<int32_t>(affine_input_index);
+                count_value.backend_spec.scalar_type = scalar_type;
+                count_value.input_type = affine_input_type;
+                count_value.result_type = LogicalType::BIGINT;
+                const auto count_index = find_or_append_aggregate(count_value);
+                affine_outputs_by_aggregate[aggregate_index].base_sum_aggregate_index = base_sum_index;
+                affine_outputs_by_aggregate[aggregate_index].count_aggregate_index = count_index;
+                affine_outputs_by_aggregate[aggregate_index].constant = affine_constant;
+                has_affine_outputs = true;
+            }
+            continue;
         }
 
         NativeAggregateSpec spec;
@@ -16261,7 +16437,7 @@ NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
         }
         if (spec.backend_spec.kind == TQEX_AGGREGATE_KIND_COUNT_STAR) {
             spec.input_type = LogicalType::INVALID;
-            native_plan->aggregates.push_back(std::move(spec));
+            native_aggregate_indices[aggregate_index] = find_or_append_aggregate(spec);
             continue;
         }
 
@@ -16274,7 +16450,7 @@ NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
         if (input.return_type.id() == LogicalTypeId::DECIMAL) {
             string decimal_error;
             if (TryLowerDecimalProductSum(aggregate, get, spec, decimal_error)) {
-                native_plan->aggregates.push_back(std::move(spec));
+                native_aggregate_indices[aggregate_index] = find_or_append_aggregate(spec);
                 continue;
             }
             if (!decimal_error.empty()) {
@@ -16355,7 +16531,23 @@ NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
                 "AGGREGATE/expression[" + std::to_string(aggregate_index) + "]/input");
             return result;
         }
-        native_plan->aggregates.push_back(std::move(spec));
+        native_aggregate_indices[aggregate_index] = find_or_append_aggregate(spec);
+    }
+    native_plan->aggregate_output_indices.reserve(output_indices.size());
+    if (has_affine_outputs) {
+        native_plan->ungrouped_affine_outputs.reserve(output_indices.size());
+    }
+    for (const auto aggregate_index : output_indices) {
+        if (aggregate_index >= native_aggregate_indices.size() ||
+            native_aggregate_indices[aggregate_index] == DConstants::INVALID_INDEX) {
+            return UnsupportedExpression(root, "native aggregate output source was not lowered",
+                                         "PROJECTION/AGGREGATE/output");
+        }
+        native_plan->aggregate_output_indices.push_back(native_aggregate_indices[aggregate_index]);
+        if (has_affine_outputs) {
+            native_plan->ungrouped_affine_outputs.push_back(
+                affine_outputs_by_aggregate[aggregate_index]);
+        }
     }
     for (const auto &spec : native_plan->aggregates) {
         if (!spec.string_distinct || spec.backend_spec.input_index < 0) {

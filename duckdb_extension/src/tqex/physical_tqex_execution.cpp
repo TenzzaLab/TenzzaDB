@@ -7071,16 +7071,65 @@ Value AggregateResultValue(const NativeAggregateSpec &spec,
     }
 }
 
+Value UngroupedAffineAggregateOutputValue(
+    const NativePlan &plan,
+    const NativeUngroupedAffineAggregateOutputSpec &affine,
+    const vector<tqex_aggregate_result> &results,
+    const LogicalType &result_type) {
+    if (result_type != LogicalType::HUGEINT ||
+        affine.base_sum_aggregate_index >= results.size() ||
+        affine.count_aggregate_index >= results.size()) {
+        throw InternalException("native affine aggregate output descriptor is invalid");
+    }
+    const auto &base_spec = plan.aggregates[affine.base_sum_aggregate_index];
+    const auto &count_spec = plan.aggregates[affine.count_aggregate_index];
+    const auto &base = results[affine.base_sum_aggregate_index];
+    const auto &count = results[affine.count_aggregate_index];
+    if (base_spec.backend_spec.kind != TQEX_AGGREGATE_KIND_SUM ||
+        base_spec.result_type != LogicalType::HUGEINT ||
+        count_spec.backend_spec.kind != TQEX_AGGREGATE_KIND_COUNT_VALUE ||
+        count_spec.result_type != LogicalType::BIGINT ||
+        base_spec.backend_spec.input_index != count_spec.backend_spec.input_index ||
+        base.value_kind != TQEX_AGGREGATE_VALUE_KIND_INT128 ||
+        count.value_kind != TQEX_AGGREGATE_VALUE_KIND_INT64 ||
+        count.is_null || count.int64_value < 0) {
+        throw InternalException("native affine aggregate output source is invalid");
+    }
+    if (base.is_null) {
+        return Value(result_type);
+    }
+    hugeint_t delta;
+    if (!Hugeint::TryMultiply(Hugeint::Convert(affine.constant),
+                              Hugeint::Convert(count.int64_value), delta)) {
+        throw OutOfRangeException("native affine aggregate output overflow");
+    }
+    hugeint_t value;
+    value = hugeint_t(base.int128_upper, base.int128_lower);
+    if (!Hugeint::TryAddInPlace(value, delta)) {
+        throw OutOfRangeException("native affine aggregate output overflow");
+    }
+    return Value::HUGEINT(value);
+}
+
 void MaterializeUngroupedAggregateResults(const NativePlan &plan,
                                           const vector<tqex_aggregate_result> &results, DataChunk &chunk) {
     if (results.size() != plan.aggregates.size() || plan.aggregate_output_indices.size() != chunk.ColumnCount() ||
-        plan.types.size() != chunk.ColumnCount()) {
+        plan.types.size() != chunk.ColumnCount() ||
+        (!plan.ungrouped_affine_outputs.empty() &&
+         plan.ungrouped_affine_outputs.size() != chunk.ColumnCount())) {
         throw InternalException("native ungrouped aggregate output arity mismatch");
     }
     chunk.SetCardinality(1);
     for (idx_t output = 0; output < plan.aggregate_output_indices.size(); ++output) {
         const auto aggregate = plan.aggregate_output_indices[output];
         if (aggregate >= results.size()) throw InternalException("native ungrouped aggregate output source invalid");
+        const bool affine_output = !plan.ungrouped_affine_outputs.empty() &&
+            plan.ungrouped_affine_outputs[output].base_sum_aggregate_index != DConstants::INVALID_INDEX;
+        if (affine_output) {
+            chunk.SetValue(output, 0, UngroupedAffineAggregateOutputValue(
+                plan, plan.ungrouped_affine_outputs[output], results, plan.types[output]));
+            continue;
+        }
         auto spec = plan.aggregates[aggregate];
         spec.result_type = plan.types[output];
         chunk.SetValue(output, 0, AggregateResultValue(spec, results[aggregate]));
@@ -12570,16 +12619,50 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
             }
             if (state.prepared_ungrouped_enabled) {
                 auto &cached = state.resident_cache_entry->batches[0];
+                // Opt-in replay phase trace; see TQEX_PREPARED_UNGROUPED_TRACE.
+                // The recorded compute figure for a captured replay bundles
+                // batch reset, native replay, export and admission re-checks,
+                // so it cannot attribute a slow warm replay on its own.
+                const auto *trace_setting =
+                    std::getenv("TQEX_PREPARED_UNGROUPED_TRACE");
+                const bool ungrouped_trace =
+                    trace_setting && std::strcmp(trace_setting, "1") == 0;
                 const auto phase_start = std::chrono::steady_clock::now();
+                auto phase_truncate = phase_start;
+                auto phase_reset = phase_start;
+                auto phase_execute = phase_start;
                 native_plan->aggregate_backend->TruncateBatchColumns(cached.batch, cached.raw_column_count);
+                if (ungrouped_trace) phase_truncate = std::chrono::steady_clock::now();
                 native_plan->aggregate_backend->ResetBatchSelection(cached.batch);
+                if (ungrouped_trace) phase_reset = std::chrono::steady_clock::now();
                 state.aggregate_results = ExecutePreparedUngroupedAggregateSQL(*native_plan,
                     state.prepared_ungrouped_shape, cached.batch, *cached.prepared_ungrouped_aggregate);
+                if (ungrouped_trace) phase_execute = std::chrono::steady_clock::now();
                 const auto &cache = *cached.prepared_ungrouped_aggregate;
                 const auto metrics = native_plan->aggregate_backend->PreparedUngroupedAggregateMetrics(*cache.program);
+                const auto phase_end = std::chrono::steady_clock::now();
+                if (ungrouped_trace) {
+                    const auto micros = [](const std::chrono::steady_clock::time_point &from,
+                                           const std::chrono::steady_clock::time_point &to) {
+                        return std::chrono::duration_cast<
+                                   std::chrono::duration<double, std::micro>>(to - from)
+                            .count();
+                    };
+                    std::fprintf(stderr,
+                        "TQEX_PREPARED_UNGROUPED_TRACE phase=operator rows=%lld specs=%zu "
+                        "truncate_us=%.1f selection_reset_us=%.1f execute_us=%.1f metrics_us=%.1f "
+                        "host_total_us=%.1f\n",
+                        static_cast<long long>(cached.row_count),
+                        static_cast<size_t>(native_plan->aggregates.size()),
+                        micros(phase_start, phase_truncate),
+                        micros(phase_truncate, phase_reset),
+                        micros(phase_reset, phase_execute),
+                        micros(phase_execute, phase_end),
+                        micros(phase_start, phase_end));
+                }
                 hook_state->RecordNativeProfile(0, 0, NumericCast<idx_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - phase_start).count()));
+                        phase_end - phase_start).count()));
                 hook_state->RecordCudaGraph(native_plan->cuda_graph_policy, true, true,
                     metrics.last_replay_used_graph != 0, NumericCast<idx_t>(metrics.replay_count),
                     "PREPARED_UNGROUPED_AGGREGATE_REPLAY");

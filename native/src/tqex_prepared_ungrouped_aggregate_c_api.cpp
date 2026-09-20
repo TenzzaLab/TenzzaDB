@@ -11,6 +11,9 @@
 #include <c10/cuda/CUDAStream.h>
 #endif
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -301,6 +304,22 @@ int64_t SumWorkspace(const tqex_prepared_ungrouped_aggregate_state &s) {
             if (t.defined()) bytes += t.storage().nbytes();
     return CheckedBytes(bytes);
 }
+// Opt-in phase trace for warm prepared replay. A captured replay reports a
+// single aggregated compute time, which cannot distinguish "the recorded graph
+// really costs this much GPU time" from "the host spends it in per-replay
+// setup, metrics checks and the synchronous export". The trace is off unless
+// TQEX_PREPARED_UNGROUPED_TRACE=1 and never changes execution or accounting.
+bool UngroupedTraceEnabled() {
+    static const bool enabled = [] {
+        const auto *setting = std::getenv("TQEX_PREPARED_UNGROUPED_TRACE");
+        return setting && std::strcmp(setting, "1") == 0;
+    }();
+    return enabled;
+}
+double MicrosBetween(const std::chrono::steady_clock::time_point &start,
+                     const std::chrono::steady_clock::time_point &end) {
+    return std::chrono::duration_cast<std::chrono::duration<double, std::micro>>(end - start).count();
+}
 #if defined(TQEX_HAS_CUDA_GRAPH)
 int64_t PoolBytes(const tqex_prepared_ungrouped_aggregate_state &s) {
     Require(c10::cuda::CUDACachingAllocator::name() == "native", "ungrouped allocator accounting unavailable");
@@ -437,6 +456,9 @@ extern "C" int32_t tqex_prepared_ungrouped_aggregate_replay(
     tqex_prepared_ungrouped_aggregate_state *s, const tqex_batch_state *b,
     uint64_t snapshot, char *error, size_t size) {
     if (s) { s->ready = false; s->used_graph = false; }
+    const bool trace = UngroupedTraceEnabled();
+    auto t_begin = std::chrono::steady_clock::now();
+    auto t_wait = t_begin, t_copy = t_begin, t_replay = t_begin, t_publish = t_begin;
     bool policy_miss = false;
     const auto status = Check(error, size, [&] {
         Require(s && s->prepared && snapshot && snapshot == s->snapshot, "ungrouped snapshot/state mismatch");
@@ -457,19 +479,38 @@ extern "C" int32_t tqex_prepared_ungrouped_aggregate_replay(
             const auto caller = c10::cuda::getCurrentCUDAStream(s->device.index());
             at::cuda::CUDAEvent before;
             before.record(caller); before.block(*s->stream);
+            if (trace) t_wait = std::chrono::steady_clock::now();
             c10::cuda::CUDAStreamGuard stream_guard(*s->stream);
             if (s->selection.defined()) s->selection.copy_(b->selection);
+            if (trace) t_copy = std::chrono::steady_clock::now();
             if (s->captured) s->graph->replay(); else ReplayBody(*s);
+            if (trace) t_replay = std::chrono::steady_clock::now();
             at::cuda::CUDAEvent after;
             after.record(*s->stream); after.block(caller);
+            if (trace) t_publish = std::chrono::steady_clock::now();
         } else
 #endif
         {
             if (s->selection.defined()) s->selection.copy_(b->selection);
+            if (trace) t_copy = std::chrono::steady_clock::now();
             ReplayBody(*s);
+            if (trace) { t_replay = t_publish = std::chrono::steady_clock::now(); }
         }
         s->used_graph = s->captured; s->ready = true; ++s->replays;
     });
+    if (trace) {
+        const auto t_end = std::chrono::steady_clock::now();
+        std::fprintf(stderr,
+            "TQEX_PREPARED_UNGROUPED_TRACE phase=replay replay=%lld mode=%d graph=%d rows=%lld "
+            "specs=%zu status=%d event_wait_us=%.1f selection_copy_us=%.1f replay_us=%.1f "
+            "publish_us=%.1f host_total_us=%.1f\n",
+            static_cast<long long>(s ? s->replays : -1), s ? s->mode : -1,
+            s ? int(s->captured) : 0, s ? static_cast<long long>(s->n) : -1,
+            s ? s->specs.size() : 0u, status,
+            MicrosBetween(t_begin, t_wait), MicrosBetween(t_wait, t_copy),
+            MicrosBetween(t_copy, t_replay), MicrosBetween(t_replay, t_publish),
+            MicrosBetween(t_begin, t_end));
+    }
     return policy_miss ? 2 : status;
 }
 extern "C" int32_t tqex_prepared_ungrouped_aggregate_export(
@@ -478,15 +519,24 @@ extern "C" int32_t tqex_prepared_ungrouped_aggregate_export(
     return Check(error, size, [&] {
         Require(s && s->ready && results && count == static_cast<int64_t>(s->specs.size()),
                 "ungrouped invalid export state/buffer");
+        const bool trace = UngroupedTraceEnabled();
+        auto t_begin = std::chrono::steady_clock::now();
+        auto t_copy = t_begin, t_sync = t_begin, t_end = t_begin;
         try {
 #if defined(TQEX_HAS_CUDA_GRAPH)
             if (s->stream) {
                 c10::cuda::CUDAGuard guard(s->device);
                 c10::cuda::CUDAStreamGuard stream_guard(*s->stream);
-                s->host_output.copy_(s->output, true); s->stream->synchronize();
+                s->host_output.copy_(s->output, true);
+                if (trace) t_copy = std::chrono::steady_clock::now();
+                s->stream->synchronize();
+                if (trace) t_sync = std::chrono::steady_clock::now();
             } else
 #endif
-            s->host_output.copy_(s->output);
+            {
+                s->host_output.copy_(s->output);
+                if (trace) { t_copy = t_sync = std::chrono::steady_clock::now(); }
+            }
             const auto *data = s->host_output.data_ptr<int64_t>();
             std::vector<tqex_aggregate_result> temporary(static_cast<size_t>(count));
             for (int64_t i = 0; i < count; ++i) {
@@ -536,7 +586,16 @@ extern "C" int32_t tqex_prepared_ungrouped_aggregate_export(
                     Require(r.int64_value == valid_count, "ungrouped inconsistent count result");
             }
             std::memcpy(results, temporary.data(), temporary.size() * sizeof(tqex_aggregate_result));
+            if (trace) t_end = std::chrono::steady_clock::now();
         } catch (...) { s->ready = false; s->used_graph = false; throw; }
+        if (trace) {
+            std::fprintf(stderr,
+                "TQEX_PREPARED_UNGROUPED_TRACE phase=export replay=%lld graph=%d d2h_enqueue_us=%.1f "
+                "device_sync_us=%.1f host_validate_us=%.1f host_total_us=%.1f\n",
+                static_cast<long long>(s->replays), int(s->captured),
+                MicrosBetween(t_begin, t_copy), MicrosBetween(t_copy, t_sync),
+                MicrosBetween(t_sync, t_end), MicrosBetween(t_begin, t_end));
+        }
     });
 }
 extern "C" int32_t tqex_prepared_ungrouped_aggregate_get_metrics(

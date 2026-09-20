@@ -86,7 +86,7 @@ class DuckdbNativeAggregatePlanTests(unittest.TestCase):
         self.assertTrue(math.isclose(result[5], 8.0 / 3.0, rel_tol=1e-12))
         self.assert_childless_tqex()
 
-    def test_clickbench_q30_keeps_one_numeric_producer_for_90_outputs(self):
+    def test_clickbench_q30_lowers_to_shared_ungrouped_affine_replay(self):
         if not CLICKBENCH_1M_PATH.is_file():
             self.skipTest("ClickBench 1M database has not been prepared")
         attached_path = str(CLICKBENCH_1M_PATH).replace("'", "''")
@@ -107,7 +107,8 @@ class DuckdbNativeAggregatePlanTests(unittest.TestCase):
         self.assertEqual(len(actual), 90)
         self.assertEqual(actual, expected)
         self.assertIn(
-            "shared_numeric_producer_outputs=90", status["support_message"]
+            "affine SUM rewrite lowered to prepared ungrouped aggregate replay",
+            status["support_message"],
         )
         self.assert_childless_tqex()
 

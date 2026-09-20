@@ -277,6 +277,12 @@ struct NativePostAggregateRatioSpec {
     LogicalType result_type;
 };
 
+struct NativeUngroupedAffineAggregateOutputSpec {
+    idx_t base_sum_aggregate_index = DConstants::INVALID_INDEX;
+    idx_t count_aggregate_index = DConstants::INVALID_INDEX;
+    int64_t constant = 0;
+};
+
 struct NativeExpressionCseEntry {
     string key;
     idx_t instruction_index = 0;
@@ -298,6 +304,7 @@ struct NativePlan {
     unique_ptr<NativeScanSpec> scan;
     vector<NativeAggregateSpec> aggregates;
     vector<idx_t> aggregate_output_indices;
+    vector<NativeUngroupedAffineAggregateOutputSpec> ungrouped_affine_outputs;
     vector<idx_t> filtered_output_sources;
     idx_t grouped_group_key_input_index = 0;
     LogicalType grouped_group_key_type;

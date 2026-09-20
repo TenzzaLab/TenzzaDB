@@ -132,6 +132,9 @@ def test_prepared_ungrouped_raw_sum_avg_and_q3_q4_shapes(tmp_path, mode, table):
         f"SELECT AVG(i64_alt) FROM {table}",
         f"SELECT AVG(i32_alt), SUM(i64_alt), AVG(i32_alt), COUNT(i32_alt), "
         f"SUM(i32_alt), COUNT(*) FROM {table}",
+        f"SELECT SUM(i64_alt + 1), SUM(2 + i64_alt), SUM(i64_alt - 3), SUM(i64_alt) FROM {table}",
+        "SELECT " + ",".join(f"SUM(i64_alt + {offset})" for offset in range(1, 21)) +
+        f" FROM {table}",
     ]
     expected, types = [], []
     for query in queries:
@@ -224,7 +227,7 @@ def test_prepared_ungrouped_bound_smallint_avg_and_wide_sum(tmp_path, mode):
 
 def test_sum_raw_widening_lowering_preserves_avg_and_rejects_unsafe_casts():
     source = (Path(__file__).resolve().parents[2] / "duckdb_extension/src/tqex/native_plan.cpp").read_text()
-    resolver = source.split("const Expression *TryResolveRawSignedWideningSumInput", 1)[1].split(
+    resolver = source.split("const Expression *TryResolveRawSignedColumnInput", 1)[1].split(
         "NativePlanCandidate LowerUngroupedAggregateScan", 1)[0]
     assert "cast.try_cast || !from || !to || from > to" in resolver
     assert "ExpressionClass::BOUND_COLUMN_REF" in resolver
@@ -235,6 +238,9 @@ def test_sum_raw_widening_lowering_preserves_avg_and_rejects_unsafe_casts():
     call_prefix = lowerer.split("const auto *raw_sum_input =", 1)[0]
     assert call_prefix.rstrip().endswith(
         "if (spec.backend_spec.kind == TQEX_AGGREGATE_KIND_SUM && spec.result_type == LogicalType::HUGEINT) {")
+    assert "TryResolveRawSignedAffineSumInput" in source
+    assert "TQEX_AGGREGATE_KIND_COUNT_VALUE" in source
+    assert "ungrouped_affine_outputs" in source
 
 
 
@@ -282,7 +288,6 @@ def test_noneligible_ungrouped_shapes_keep_old_native_paths(tmp_path, mode):
     queries = [
         "SELECT COUNT(*) FROM all_valid",
         "SELECT COUNT(i32), COUNT(stamp), COUNT(*) FROM all_valid",
-        "SELECT SUM(i32_alt + 1) FROM all_valid",
         "SELECT AVG(i32_alt + 1) FROM all_valid",
         "SELECT MIN(i32_alt), SUM(i32_alt), COUNT(*) FROM all_valid WHERE i32_alt >= 0",
         "SELECT MAX(i64_alt), AVG(i32_alt), COUNT(*) FROM all_valid WHERE i32_alt >= 0",
