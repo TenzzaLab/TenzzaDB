@@ -4,7 +4,9 @@ This repository keeps benchmark numbers in dated reports rather than in the READ
 
 ## Where to look
 
-- `docs/benchmarks/2026-08-30-rtx4090-clickbench-1m.md` records the current ClickBench 1M comparison set.
+- `docs/benchmarks/2026-09-24-remote-baseline.md` records a fresh remote-commit baseline: all 43 ClickBench 1M and 22 TPC-H SF1 queries in both modes. Native results match DuckDB with zero fallback; the pinned Python source has no canonical TPC-H SQL runner.
+- `docs/benchmarks/2026-09-24-clickbench-case-count.md` records the prepared CASE COUNT optimization, controlled before/after measurements, and the subsequent full 43-query refresh. The full per-query dual-baseline gate remains unmet.
+- `docs/benchmarks/2026-08-30-rtx4090-clickbench-1m.md` records the historical ClickBench 1M comparison set.
 - `docs/benchmarks/clickbench-1m-verification.json` stores the machine-readable query-by-query verification result.
 - `docs/benchmarks/clickbench-1m-native-support.json` tracks required-native pure-GPU/hybrid support without accepting fallback.
 - `docs/benchmarks/2026-08-31-clickbench-1m-tqex-gpu-support-matrix.json` and `docs/benchmarks/2026-08-31-clickbench-1m-tqex-hybrid-support-matrix.json` are the current full 43-query, one-subprocess-per-query support matrices: 43 PASS, zero fail, zero mismatch, and zero fallback in each mode.

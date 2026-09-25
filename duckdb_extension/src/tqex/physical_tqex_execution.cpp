@@ -1665,7 +1665,8 @@ public:
                     plan, prepared_multi_count_window_shape, cached.batch, cached.resident_slots,
                     cached.raw_column_count, cached.row_count,
                     static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cached.batch)), std::move(dictionaries),
-                    *varchar_dictionary_ledger, cached.prepared_multi_count_window, prepared_multi_admission_reason);
+                    *varchar_dictionary_ledger, cached.prepared_multi_count_window, prepared_multi_admission_reason,
+                    &resident_cache_entry->pinned_dictionaries, &cached.string_case_category_cache);
             }
         }
         prepared_multi_distinct_input_candidate = TryGetPreparedMultiDistinctWindowShape(
@@ -3026,7 +3027,8 @@ public:
                 plan, prepared_multi_count_window_shape, cached.batch, cached.resident_slots,
                 cached.raw_column_count, cached.row_count,
                 static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cached.batch)), std::move(dictionaries),
-                *varchar_dictionary_ledger, prepared, reason);
+                *varchar_dictionary_ledger, prepared, reason,
+                &resident_cache_entry->pinned_dictionaries, &cached.string_case_category_cache);
             if (admitted) {
                 cached.prepared_multi_count_window = std::move(prepared);
                 hook_state_ref->RecordCudaGraph(plan.cuda_graph_policy, true, true, false, 0,
@@ -13764,11 +13766,12 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     auto &cached = state.resident_cache_entry->batches[0];
                     native_plan->aggregate_backend->TruncateBatchColumns(cached.batch, cached.raw_column_count);
                     native_plan->aggregate_backend->ResetBatchSelection(cached.batch);
-                    // Prepared minute keys own a full-input feature derived
-                    // from the original TIMESTAMP. Only predicates are replayed
-                    // here; other consumers retain their ordinary expressions.
+                    // Prepared minute and CASE keys own full-input features
+                    // derived from pinned raw inputs. Replay current predicates;
+                    // the prepared producer replaces the ordinary key expression.
                     const auto prepared_key_producer = state.prepared_multi_count_window_enabled &&
-                        state.prepared_multi_count_window_shape.has_key_transforms;
+                        (state.prepared_multi_count_window_shape.has_key_transforms ||
+                         state.prepared_multi_count_window_shape.has_case_key);
                     ApplyPreparedScalarPrograms(*native_plan, state, cached.batch, cached.resident_slots, &cached, false,
                         !prepared_key_producer);
                     if (state.prepared_avg_window_enabled) {
@@ -13819,8 +13822,10 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         state.hook_state_ref->RecordCudaGraph(native_plan->cuda_graph_policy, true, true,
                             metrics.last_replay_used_graph != 0, NumericCast<idx_t>(metrics.replay_count),
                             "PREPARED_MULTI_COUNT_WINDOW_REPLAY");
+                        const auto case_category_bytes = cached.string_case_category_cache
+                            ? cached.string_case_category_cache->OwnedBytes() : idx_t(0);
                         state.hook_state_ref->RecordAggregateBatchCache(true,
-                            state.resident_cache_entry->byte_size + cache.reservation.Bytes());
+                            state.resident_cache_entry->byte_size + cache.reservation.Bytes() + case_category_bytes);
                     } else {
                     state.grouped_window_columns = ExecutePreparedCountWindowSQL(
                         *native_plan, state.prepared_count_window_shape, cached.batch, *cached.prepared_count_window);

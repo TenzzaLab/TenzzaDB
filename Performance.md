@@ -1,9 +1,32 @@
 # Performance ledger
 
-ClickBench updated 2026-09-09; TPC-H retains the 2026-09-02 snapshot.
+ClickBench and TPC-H baseline refreshed 2026-09-24.
 This is an engineering ledger, not a release claim. A
 speedup is reported only when the compared samples have the same SQL, data,
 timing scope, and a passing correctness check.
+
+## 2026-09-24 refresh and ClickBench optimization
+
+The [remote baseline](docs/benchmarks/2026-09-24-remote-baseline.md) measures
+commit `2ff0a79` on RTX 4090: ClickBench 1M 43/43 and TPC-H SF1 22/22 are
+native-correct in both modes, childless, and zero-fallback. ClickBench has
+24 shared double-2x passes in that snapshot. TPC-H's pinned Python baseline
+is unsupported; most native TPC-H timings remain slower than DuckDB.
+
+The subsequent [prepared CASE COUNT change](docs/benchmarks/2026-09-24-clickbench-case-count.md)
+wires existing dictionary owners into the generic prepared group-index path.
+The final all-43 alternating A/B measures Q40 improvements of 1.448x GPU and
+1.480x hybrid. All queries pass both variants' oracle and ownership checks.
+
+The separate post-change dual-baseline matrix records 23 GPU and 17 hybrid
+passes, with 17 shared passes. Q40 is 1.402/1.888 ms (GPU/hybrid), reaching
+2.817x/1.858x versus Python and 19.852x/14.008x versus DuckDB. Its hybrid
+Python gate and the full-workload goal remain unmet. Baseline and unaffected
+query timings also shifted; do not interpret the independent 24-to-17 pass
+count change as a controlled implementation comparison or combine their best
+query rows. The report retains paired controls and all raw samples.
+
+## Historical 2026-09-09 checkpoint
 
 Latest full-workload refresh: [prepared AVG/default-prefix matrix with cache/Graph evidence](docs/benchmarks/2026-09-09-avg-prefix-full-matrix.json),
 2 warmups / 7 samples, 43/43 correct, childless and zero-fallback in each mode.

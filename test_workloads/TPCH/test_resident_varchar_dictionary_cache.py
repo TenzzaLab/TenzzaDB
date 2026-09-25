@@ -182,7 +182,7 @@ def test_resident_dictionary_status_defaults_are_stable():
     assert required_status["lex_dictionary_cache_policy"] == "required"
 
 
-def test_resident_dictionary_policy_is_benchmark_gated_and_fail_closed():
+def test_resident_dictionary_policies_fail_closed():
     header = CACHE_HEADER.read_text(encoding="utf-8")
     source = CACHE_SOURCE.read_text(encoding="utf-8")
     execution_mode = (
@@ -194,4 +194,5 @@ def test_resident_dictionary_policy_is_benchmark_gated_and_fail_closed():
     assert "ThrowResidentVarcharDictionaryAdmissionUnavailable" in header
     assert "LEX_CACHE_ADMISSION_UNAVAILABLE" in source
     assert '"tqex_string_dictionary_cache"' in execution_mode
-    assert 'LogicalType::VARCHAR, Value("off")' in execution_mode
+    # The current AUTO default is checked through current_setting above;
+    # admission failures must still preserve the explicit OFF/REQUIRED policies.

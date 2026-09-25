@@ -60,7 +60,11 @@ must be at least 2x faster than both required baselines; an aggregate mean or a
 fast subset cannot hide a slow, unsupported, mismatched, OOM, or timed-out
 query. All runs are capped at 8 CPU cores, and every DuckDB connection is
 capped at 6 GB with an explicit spill directory. Current acceptance is not yet
-complete: ClickBench has full 1M native correctness but lacks the new 43-query
-dual-baseline performance artifact, while TPC-H has full SF1 dual-mode 22/22
-native correctness but still lacks the corresponding 22-query performance
-artifacts.
+complete. The [2026-09-24 refresh](benchmarks/2026-09-24-remote-baseline.md)
+records full dual-mode ClickBench 1M and TPC-H SF1 correctness and timings.
+ClickBench still misses the per-query dual-baseline 2x gate; the
+[CASE COUNT optimization report](benchmarks/2026-09-24-clickbench-case-count.md)
+separates controlled implementation improvements from full-matrix gate counts.
+TPC-H remains below the DuckDB gate on most queries, and its pinned Python
+baseline reports `BASELINE_UNSUPPORTED` because it has no canonical TPC-H SQL
+runner. Current optimization work prioritizes ClickBench.

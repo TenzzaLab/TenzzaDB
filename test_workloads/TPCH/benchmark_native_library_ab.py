@@ -47,9 +47,13 @@ def worker(args):
             sql = sqls[qid - 1]
             for _ in range(request.get('warmups', 0)):
                 target.execute(sql).fetchall()
+            if args.device.startswith('cuda:'):
+                torch.cuda.synchronize(args.device)
             start = time.perf_counter()
             result = target.execute(sql)
             rows = result.fetchall()
+            if args.device.startswith('cuda:'):
+                torch.cuda.synchronize(args.device)
             elapsed = time.perf_counter() - start
             names = [col[0] for col in result.description]
             status = target.status()

@@ -9,6 +9,59 @@ import tqex
 
 
 @pytest.mark.parametrize("mode", ["tqex-gpu", "tqex-hybrid"])
+def test_case_keys_pin_dictionary_owners_and_replay_changed_predicates(tmp_path, mode):
+    device = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "cpu")
+    if not device.startswith("cuda:"):
+        pytest.skip("real CUDA Graph capture required")
+    database = tmp_path / "case-owner.duckdb"
+    setup = duckdb.connect(str(database), config={"threads": 4})
+    setup.execute(
+        "CREATE TABLE events AS SELECT g::INTEGER AS tenant, "
+        "CASE WHEN g=5 THEN NULL ELSE (g%3)::INTEGER END AS flag_a, "
+        "CASE WHEN g=7 THEN NULL ELSE (g%2)::INTEGER END AS flag_b, "
+        "CASE WHEN g=6 THEN NULL WHEN g=12 THEN '' ELSE '雪-' || g::VARCHAR END AS label_a, "
+        "CASE WHEN g=12 THEN NULL ELSE 'other-' || g::VARCHAR END AS label_b, "
+        "CASE WHEN g=9 THEN NULL ELSE 'dst-' || (g%4)::VARCHAR END AS destination "
+        "FROM range(1,25) groups(g), LATERAL range(g+10) copies(i)"
+    )
+    queries = [
+        "SELECT tenant,flag_a,flag_b,"
+        f"CASE WHEN flag_a=0 AND flag_b=0 THEN {source} ELSE '' END AS category,"
+        "destination,COUNT(*) AS n FROM events "
+        f"WHERE tenant>={minimum} GROUP BY tenant,flag_a,flag_b,category,destination "
+        f"ORDER BY n {direction} LIMIT 7 OFFSET {offset}"
+        for source, minimum, direction, offset in [
+            ("label_a", 1, "DESC", 2),
+            ("label_b", 5, "ASC", 1),
+            ("label_a", 8, "ASC", 0),
+        ]
+    ]
+    expected = [setup.execute(sql).fetchall() for sql in queries]
+    setup.close()
+    with tqex.connect(database, mode=mode, device=device, read_only=True,
+                      require_native=True, cpu_threads=4) as target:
+        for graph in ("auto", "off", "auto"):
+            target.execute(f"SET tqex_cuda_graph='{graph}'")
+            for index in (0, 1, 2, 0):
+                for _ in range(4):
+                    assert target.execute(queries[index]).fetchall() == expected[index]
+                status = target.status()
+                assert status["native_physical_children"] == 0
+                assert status["cpu_fallback_executions"] == 0
+                assert status["aggregate_batch_cache_hit"]
+                if graph == "auto":
+                    assert status["cuda_graph_hit"]
+                    assert status["cuda_graph_reason"] == "PREPARED_MULTI_COUNT_WINDOW_REPLAY"
+        # Replacing the dictionary owner must also replace the derived CASE
+        # domain and decoder, even when the SQL returns to an earlier shape.
+        for policy in ("off", "auto"):
+            target.execute(f"SET tqex_string_dictionary_cache='{policy}'")
+            for _ in range(4):
+                assert target.execute(queries[0]).fetchall() == expected[0]
+        assert target.status()["cuda_graph_reason"] == "PREPARED_MULTI_COUNT_WINDOW_REPLAY"
+
+
+@pytest.mark.parametrize("mode", ["tqex-gpu", "tqex-hybrid"])
 @pytest.mark.parametrize("keys", ["bucket, label", "wide, day", "bucket, other"])
 def test_raw_keys_dates_nulls_projection_and_changing_selection(tmp_path, mode, keys):
     device = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "cpu")
