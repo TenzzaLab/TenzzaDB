@@ -89,6 +89,16 @@ idx_t NativeNumericFilterGraphCache::Bytes() const {
     return reservation.Bytes();
 }
 
+string NativeFilterPredicateSignature(const NativePlan &plan,
+                                      const vector<int32_t> &filter_slots) {
+    string signature;
+    Append(signature, NumericCast<int64_t>(filter_slots.size()));
+    for (auto slot : filter_slots) Append(signature, slot);
+    int64_t literal_bytes = 0;
+    if (!AppendPredicate(signature, plan, literal_bytes)) return string();
+    return signature;
+}
+
 bool TryApplyCachedNumericFilterGraph(
     const NativePlan &plan, tqex_batch_state *batch,
     const vector<int32_t> &resident_slots, int32_t raw_column_count,

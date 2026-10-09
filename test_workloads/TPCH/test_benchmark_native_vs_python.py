@@ -1443,6 +1443,89 @@ class BenchmarkNativeVsPythonTests(unittest.TestCase):
         self.assertEqual(status, {})
         self.assertIn("TimeoutError: query deadline exceeded", error)
 
+    def test_interleaved_samples_flip_the_leading_engine_every_round(self):
+        log: list[str] = []
+
+        def recording(name: str, elapsed: float):
+            def measure(qid, sql):
+                log.append(name)
+                return elapsed, ["answer"], ((1,),), {
+                    "selected_engine": name,
+                    "support_code": "SUPPORTED",
+                    "native_physical_children": 0,
+                    "cpu_fallback_executions": 0,
+                }
+
+            return measure
+
+        duckdb_baseline = unittest.mock.Mock()
+        duckdb_baseline.measure = recording("duckdb", 0.5)
+        native = unittest.mock.Mock()
+        native.measure = recording("native", 0.2)
+
+        with patch.object(
+            benchmark,
+            "_measure_executor",
+            side_effect=lambda executor, *, qid, sql: executor.measure(qid, sql),
+        ):
+            outputs = benchmark._run_interleaved_samples(
+                {"duckdb": duckdb_baseline, "native": native},
+                qid=1,
+                sql="SELECT 1",
+                warmups=0,
+                runs=4,
+                leader="native",
+            )
+
+        # Trailing edge case: a leader that never flips is exactly the block
+        # sampling this replaces, so the order itself is the contract.
+        self.assertEqual(
+            log, ["native", "duckdb", "duckdb", "native",
+                  "native", "duckdb", "duckdb", "native"]
+        )
+        self.assertEqual(outputs["native"][0], [0.2] * 4)
+        self.assertEqual(outputs["duckdb"][0], [0.5] * 4)
+        self.assertEqual(outputs["native"][3]["selected_engine"], "native")
+        self.assertEqual(outputs["duckdb"][3]["selected_engine"], "duckdb")
+
+    def test_interleaved_samples_keep_the_other_engine_when_one_fails(self):
+        seen: list[str] = []
+        duckdb_baseline = _FakeExecutor(
+            {1: [
+                {"elapsed": 0.5, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "duckdb", "support_code": "MODE_DUCKDB", "native_physical_children": 0, "cpu_fallback_executions": 0}},
+            ] * 3}
+        )
+        native = _FakeExecutor(
+            {1: [
+                {"elapsed": 0.2, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
+                RuntimeError("native Q1 failed"),
+            ]}
+        )
+
+        def measure(executor, *, qid, sql):
+            seen.append("native" if executor is native else "duckdb")
+            return executor.measure(qid, sql)
+
+        with patch.object(benchmark, "_measure_executor", side_effect=measure):
+            outputs = benchmark._run_interleaved_samples(
+                {"duckdb": duckdb_baseline, "native": native},
+                qid=1,
+                sql="SELECT 1",
+                warmups=0,
+                runs=3,
+                leader="duckdb",
+            )
+
+        # The failure must not erase the healthy engine's samples: that is the
+        # whole point of dropping one side out instead of aborting the round.
+        self.assertEqual(outputs["native"][0], [0.2])
+        self.assertIn("RuntimeError: native Q1 failed", outputs["native"][4])
+        self.assertEqual(outputs["duckdb"][0], [0.5, 0.5, 0.5])
+        self.assertEqual(outputs["duckdb"][4], "")
+        # Native runs once, then fails on its next turn; every later round must
+        # skip it rather than re-raising into the healthy engine's samples.
+        self.assertEqual(seen, ["duckdb", "native", "native", "duckdb", "duckdb"])
+
     def test_tpch_legacy_executor_runs_through_the_symmetric_gate(self):
         query = benchmark.QuerySpec(1, "SELECT 1")
         legacy = _FakeExecutor(

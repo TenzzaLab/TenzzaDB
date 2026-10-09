@@ -225,6 +225,94 @@ def test_prepared_ungrouped_bound_smallint_avg_and_wide_sum(tmp_path, mode):
         target.close()
 
 
+@pytest.mark.parametrize("mode", ["tqex-gpu", "tqex-hybrid"])
+@pytest.mark.parametrize("table", ["all_valid", "nullable", "all_nulls", "empty_input"])
+def test_prepared_ungrouped_count_distinct_replay(tmp_path, mode, table):
+    """Ungrouped COUNT(DISTINCT) resolves once at prepare and must replay.
+
+    The reduction has a data-dependent output shape, so it can never live in a
+    captured replay body. The pristine whole-table program freezes the input and
+    stores the count, which is what makes the counted value exact across replays.
+    """
+    device = _device()
+    database = tmp_path / "ungrouped-distinct.duckdb"
+    setup = _create_database(database)
+    queries = [
+        f"SELECT COUNT(DISTINCT i32) FROM {table}",
+        f"SELECT COUNT(DISTINCT i64_alt) FROM {table}",
+        f"SELECT COUNT(DISTINCT day_alt) FROM {table}",
+        f"SELECT COUNT(DISTINCT stamp_alt) FROM {table}",
+        f"SELECT COUNT(DISTINCT i32), COUNT(DISTINCT i64_alt) FROM {table}",
+    ]
+    expected, types = [], []
+    for query in queries:
+        cursor = setup.execute(query)
+        types.append([str(column[1]) for column in cursor.description])
+        expected.append(cursor.fetchall())
+    setup.close()
+    target = tqex.connect(database, read_only=True, mode=mode, device=device,
+                          require_native=True, cpu_threads=4, memory_limit="6GB")
+    try:
+        target.execute("SET tqex_cuda_graph='auto'")
+        for index, query in enumerate(queries):
+            for iteration in range(5):
+                cursor = target.execute(query)
+                actual = cursor.fetchall()
+                actual_types = [str(column[1]) for column in cursor.description]
+                status = target.status()
+                detail = json.dumps({"query_index": index, "query": query, "iteration": iteration,
+                                     "table": table, "actual": actual, "expected": expected[index],
+                                     "status": status}, default=str)
+                assert actual == expected[index], detail
+                assert actual_types == types[index], detail
+                _check_native(status)
+            if table != "empty_input":
+                assert status["aggregate_batch_cache_hit"], detail
+                assert status["cuda_graph_captured"] and status["cuda_graph_hit"], detail
+                assert status["cuda_graph_reason"] == GRAPH_REASON, detail
+                assert status["cuda_graph_replay_count"] > 0, detail
+            elif status["cuda_graph_hit"]:
+                assert status["cuda_graph_reason"] == GRAPH_REASON
+    finally:
+        target.close()
+
+
+@pytest.mark.parametrize("mode", ["tqex-gpu", "tqex-hybrid"])
+def test_ungrouped_distinct_with_additive_or_varchar_stays_general(tmp_path, mode):
+    """The new distinct lane must not absorb additive mixes or string DISTINCT."""
+    device = _device()
+    database = tmp_path / "ungrouped-distinct-declined.duckdb"
+    setup = duckdb.connect(str(database), config={"threads": 4})
+    setup.execute(
+        "CREATE TABLE input AS SELECT r AS i32, (r%7)::BIGINT AS i64, "
+        "('s'||(r%5))::VARCHAR AS label, CASE WHEN r%3=0 THEN NULL ELSE r%7 END AS nullable "
+        "FROM range(256) rows(r)")
+    queries = [
+        "SELECT COUNT(DISTINCT i32), SUM(i32) FROM input",
+        "SELECT COUNT(DISTINCT i32), AVG(i64) FROM input",
+        "SELECT COUNT(DISTINCT label) FROM input",
+        "SELECT COUNT(DISTINCT i32), COUNT(DISTINCT label) FROM input",
+    ]
+    expected = [setup.execute(query).fetchall() for query in queries]
+    setup.close()
+    target = tqex.connect(database, read_only=True, mode=mode, device=device,
+                          require_native=True, cpu_threads=4, memory_limit="6GB")
+    try:
+        target.execute("SET tqex_cuda_graph='auto'")
+        for index, query in enumerate(queries):
+            for iteration in range(4):
+                actual = target.execute(query).fetchall()
+                status = target.status()
+                detail = json.dumps({"query_index": index, "query": query, "iteration": iteration,
+                                     "actual": actual, "expected": expected[index],
+                                     "status": status}, default=str)
+                assert actual == expected[index], detail
+                _check_native(status)
+                assert status["cuda_graph_reason"] != GRAPH_REASON, detail
+    finally:
+        target.close()
+
+
 def test_sum_raw_widening_lowering_preserves_avg_and_rejects_unsafe_casts():
     source = (Path(__file__).resolve().parents[2] / "duckdb_extension/src/tqex/native_plan.cpp").read_text()
     resolver = source.split("const Expression *TryResolveRawSignedColumnInput", 1)[1].split(

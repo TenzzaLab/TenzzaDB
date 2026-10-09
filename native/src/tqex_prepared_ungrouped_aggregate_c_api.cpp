@@ -26,10 +26,10 @@ static_assert(sizeof(tqex_prepared_ungrouped_aggregate_sum_metrics) == 64, "ungr
 struct UngroupedSource {
     int32_t slot = -1, type = 0;
     bool all_valid = false, need_min = false, need_max = false, aminmax = false;
-    bool need_sum = false, fast_sum = false;
+    bool need_sum = false, fast_sum = false, need_distinct = false;
     int32_t logical_bits = 64; // Tightest valid-value bound of all v2 specs.
     at::Tensor values, validity, mask, count, minimum, maximum, min_lane, max_lane;
-    at::Tensor sum_low, sum_high, sum_values, sum_scratch;
+    at::Tensor sum_low, sum_high, sum_values, sum_scratch, distinct_count;
 };
 struct tqex_prepared_ungrouped_aggregate_state {
     std::vector<tqex_prepared_ungrouped_aggregate_spec> specs;
@@ -90,7 +90,7 @@ int64_t Retained(const tqex_prepared_ungrouped_aggregate_state &s) {
         if (t.defined()) bytes += t.storage().nbytes();
     for (const auto &c : s.sources)
         for (const auto &t : {c.values, c.validity, c.mask, c.count, c.minimum, c.maximum, c.min_lane, c.max_lane,
-                              c.sum_low, c.sum_high, c.sum_values, c.sum_scratch})
+                              c.sum_low, c.sum_high, c.sum_values, c.sum_scratch, c.distinct_count})
             if (t.defined()) bytes += t.storage().nbytes();
     return CheckedBytes(bytes);
 }
@@ -131,13 +131,18 @@ void Prepare(tqex_prepared_ungrouped_aggregate_state &s, const tqex_batch_state 
             c.need_min |= spec.kind == TQEX_AGGREGATE_KIND_MIN;
             c.need_max |= spec.kind == TQEX_AGGREGATE_KIND_MAX;
             c.need_sum |= spec.kind == TQEX_AGGREGATE_KIND_SUM || spec.kind == TQEX_AGGREGATE_KIND_AVG;
+            c.need_distinct |= spec.kind == TQEX_AGGREGATE_KIND_COUNT_DISTINCT;
             if (!s.specs_v2.empty())
                 c.logical_bits = std::min(c.logical_bits, s.specs_v2[spec_index].logical_input_type);
         }
         s.source_for_spec.push_back(index);
     }
+    int64_t distinct_sources = 0;
+    for (const auto &spec : s.specs)
+        distinct_sources += spec.kind == TQEX_AGGREGATE_KIND_COUNT_DISTINCT ? 1 : 0;
     s.estimate = CheckedBytes(source_bytes + static_cast<__int128>(s.n) *
-        (1 + (s.specs_v2.empty() ? 48 : 96) * s.sources.size()) + 1048576 +
+        (1 + (s.specs_v2.empty() ? 48 : 96) * s.sources.size()) +
+        static_cast<__int128>(s.n) * 24 * distinct_sources + 1048576 +
         (s.specs_v2.empty() ? 64 : 96) * s.specs.size());
     Require(s.estimate <= s.budget, "ungrouped prepare budget exceeded");
     auto longs = at::TensorOptions().device(s.device).dtype(at::kLong);
@@ -146,6 +151,20 @@ void Prepare(tqex_prepared_ungrouped_aggregate_state &s, const tqex_batch_state 
         s.selection = at::ones({s.n}, longs.dtype(at::kBool));
     for (auto &c : s.sources) {
         c.all_valid = c.validity.all().item<bool>();
+        if (c.need_distinct) {
+            // COUNT(DISTINCT) is a prepare-time reduction: a unique/sort output
+            // shape is data dependent, so it can never live in the captured
+            // replay body. Pristine mode pins the immutable input for the life
+            // of the program, so the frozen count stays exact across replays.
+            c.distinct_count = at::zeros({}, longs);
+            if (s.n > 0) {
+                auto selected = c.all_valid ? c.values : c.values.masked_select(c.validity);
+                if (selected.numel() > 0) {
+                    auto unique = std::get<0>(at::_unique2(selected.to(at::kLong), true, false, false));
+                    c.distinct_count.fill_(unique.numel());
+                }
+            }
+        }
         if (!s.specs_v2.empty()) {
             // Full immutable valid-value bounds, independent of selection.
             // Never abs(INT64_MIN) in an INT64 tensor. Widen on host first.
@@ -272,7 +291,8 @@ void ReplayBody(tqex_prepared_ungrouped_aggregate_state &s) {
             value.copy_(spec.kind == TQEX_AGGREGATE_KIND_MIN ? c.minimum :
                         spec.kind == TQEX_AGGREGATE_KIND_MAX ? c.maximum :
                         (spec.kind == TQEX_AGGREGATE_KIND_SUM || spec.kind == TQEX_AGGREGATE_KIND_AVG) ?
-                        c.sum_low : c.count);
+                        c.sum_low :
+                        spec.kind == TQEX_AGGREGATE_KIND_COUNT_DISTINCT ? c.distinct_count : c.count);
             validity_count.copy_(c.count);
         }
         if (!s.specs_v2.empty()) {
@@ -349,14 +369,21 @@ extern "C" int32_t tqex_prepared_ungrouped_aggregate_create(
                 device >= -1 && device <= std::numeric_limits<c10::DeviceIndex>::max() &&
                 max_rows >= 0 && max_rows <= TQEX_PREPARED_UNGROUPED_AGGREGATE_MAX_ROWS &&
                 budget > 0 && (mode == 0 || mode == 1), "ungrouped invalid create arguments");
+        bool has_distinct = false;
         for (int64_t i = 0; i < count; ++i) {
             const auto &p = specs[i];
             Require(!p.reserved && (p.kind == TQEX_AGGREGATE_KIND_COUNT_STAR ?
                 p.input_slot == -1 : ((p.kind == TQEX_AGGREGATE_KIND_COUNT_VALUE ||
-                p.kind == TQEX_AGGREGATE_KIND_MIN || p.kind == TQEX_AGGREGATE_KIND_MAX) &&
+                p.kind == TQEX_AGGREGATE_KIND_MIN || p.kind == TQEX_AGGREGATE_KIND_MAX ||
+                p.kind == TQEX_AGGREGATE_KIND_COUNT_DISTINCT) &&
                 p.input_slot >= 0 && (p.scalar_type == TQEX_BATCH_SCALAR_INT32 ||
                 p.scalar_type == TQEX_BATCH_SCALAR_INT64))), "ungrouped invalid aggregate specification");
+            has_distinct |= p.kind == TQEX_AGGREGATE_KIND_COUNT_DISTINCT;
         }
+        // The count is frozen at prepare, so the input must be guaranteed
+        // immutable: only the whole-table pristine resident batch qualifies.
+        Require(!has_distinct || mode == TQEX_PREPARED_UNGROUPED_PRISTINE_ONLY,
+                "ungrouped COUNT(DISTINCT) requires pristine immutable input");
         if (at::get_num_threads() > 8) at::set_num_threads(8);
         TqexInitializeInteropThreadCapOnce();
         auto s = std::make_unique<tqex_prepared_ungrouped_aggregate_state>();

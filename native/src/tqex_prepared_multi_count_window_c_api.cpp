@@ -13,9 +13,31 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
+
+namespace {
+// Diagnostic only; see TQEX_PREPARED_WINDOW_PHASE_TRACE in the extension. It
+// separates the host-to-device selection feed from the kernel launch and the
+// device-to-host export so a replay total can be attributed.
+bool PhaseTraceEnabled() {
+    static const bool enabled = [] {
+        const auto *value = std::getenv("TQEX_PREPARED_WINDOW_PHASE_TRACE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
+double PhaseMicros(const std::chrono::steady_clock::time_point &from,
+                   const std::chrono::steady_clock::time_point &to) {
+    return std::chrono::duration_cast<
+               std::chrono::duration<double, std::micro>>(to - from)
+        .count();
+}
+} // namespace
 
 static_assert(sizeof(tqex_multi_key_count_once_row) == 17 * sizeof(int64_t), "multi COUNT row ABI");
 static_assert(sizeof(tqex_prepared_multi_count_key_transform_metrics) == 32, "multi COUNT transform metadata ABI");
@@ -459,7 +481,13 @@ extern "C" int32_t tqex_prepared_multi_count_window_capture(tqex_prepared_multi_
         Require(s && s->prepared && !s->attempted_capture, "invalid multi COUNT capture transition");
         s->attempted_capture = true; s->fallback = true; s->ready = false;
 #if defined(TQEX_HAS_CUDA_GRAPH)
-        if (s->stream && s->width) {
+        // An empty window (OFFSET at or past the group count) replays no work.
+        // Skipping capture for it reported captured=0, which the dense-input
+        // admission reads as a capture failure and refuses; capturing the empty
+        // graph keeps the metric truthful (a graph exists and replay uses it).
+        // If CUDA refuses an empty capture the catch below restores the eager
+        // fallback, so this cannot make admission less safe than it is today.
+        if (s->stream) {
             c10::cuda::CUDAGuard guard(s->device);
             c10::cuda::CUDAStreamGuard stream_guard(*s->stream);
             bool capturing = false;
@@ -486,6 +514,11 @@ extern "C" int32_t tqex_prepared_multi_count_window_replay(tqex_prepared_multi_c
     const tqex_batch_state *batch, uint64_t snapshot, char *error, size_t size) {
     if (s) { s->ready = false; s->used_graph = false; }
     return Check(error, size, [&] {
+        const bool phase_trace = PhaseTraceEnabled();
+        const auto phase_start = std::chrono::steady_clock::now();
+        auto phase_batch = phase_start;
+        auto phase_selection = phase_start;
+        auto phase_launch = phase_start;
         Require(s && s->prepared && snapshot && snapshot == s->snapshot, "multi COUNT snapshot mismatch");
         Batch(*s, batch); Require(batch->row_count == s->n, "multi COUNT row count mismatch");
         for (size_t i = 0; i < s->sources.size(); ++i) {
@@ -501,6 +534,7 @@ extern "C" int32_t tqex_prepared_multi_count_window_replay(tqex_prepared_multi_c
             Require(SameTensor(actual.values, expected.values) && SameTensor(actual.validity, expected.validity),
                 "multi COUNT CASE predicate storage mismatch");
         }
+        if (phase_trace) phase_batch = std::chrono::steady_clock::now();
 #if defined(TQEX_HAS_CUDA_GRAPH)
         if (s->stream) {
             c10::cuda::CUDAGuard guard(s->device);
@@ -509,12 +543,32 @@ extern "C" int32_t tqex_prepared_multi_count_window_replay(tqex_prepared_multi_c
             before.record(caller); before.block(*s->stream);
             c10::cuda::CUDAStreamGuard stream_guard(*s->stream);
             s->selection.copy_(batch->selection);
+            if (phase_trace) phase_selection = std::chrono::steady_clock::now();
             if (s->captured) s->graph->replay(); else ReplayBody(*s);
+            if (phase_trace) phase_launch = std::chrono::steady_clock::now();
             at::cuda::CUDAEvent after;
             after.record(*s->stream); after.block(caller);
         } else
 #endif
-        { s->selection.copy_(batch->selection); ReplayBody(*s); }
+        {
+            s->selection.copy_(batch->selection);
+            if (phase_trace) phase_selection = std::chrono::steady_clock::now();
+            ReplayBody(*s);
+            if (phase_trace) phase_launch = std::chrono::steady_clock::now();
+        }
+        if (phase_trace) {
+            const auto phase_end = std::chrono::steady_clock::now();
+            std::fprintf(stderr,
+                "TQEX_PREPARED_WINDOW_PHASE_TRACE phase=backend_replay rows=%lld "
+                "graph=%d batch_us=%.1f selection_us=%.1f launch_us=%.1f "
+                "tail_us=%.1f total_us=%.1f\n",
+                static_cast<long long>(s->n), int(s->captured),
+                PhaseMicros(phase_start, phase_batch),
+                PhaseMicros(phase_batch, phase_selection),
+                PhaseMicros(phase_selection, phase_launch),
+                PhaseMicros(phase_launch, phase_end),
+                PhaseMicros(phase_start, phase_end));
+        }
         s->used_graph = s->captured; s->ready = true; ++s->replays;
     });
 }
@@ -525,14 +579,30 @@ extern "C" int32_t tqex_prepared_multi_count_window_export(tqex_prepared_multi_c
     return Check(error, size, [&] {
         Require(s && s->ready && written && domains && domain_capacity >= s->spec.window.key_count &&
             capacity >= s->width && (s->width == 0 || rows), "multi COUNT output not ready or invalid buffer");
+        const bool phase_trace = PhaseTraceEnabled();
+        const auto phase_start = std::chrono::steady_clock::now();
+        auto phase_copy = phase_start;
 #if defined(TQEX_HAS_CUDA_GRAPH)
         if (s->stream) {
             c10::cuda::CUDAGuard guard(s->device);
             c10::cuda::CUDAStreamGuard stream_guard(*s->stream);
-            s->host_output.copy_(s->output, true); s->stream->synchronize();
+            s->host_output.copy_(s->output, true);
+            if (phase_trace) phase_copy = std::chrono::steady_clock::now();
+            s->stream->synchronize();
         } else
 #endif
-        s->host_output.copy_(s->output);
+        {
+            s->host_output.copy_(s->output);
+            if (phase_trace) phase_copy = std::chrono::steady_clock::now();
+        }
+        if (phase_trace) {
+            const auto phase_end = std::chrono::steady_clock::now();
+            std::fprintf(stderr,
+                "TQEX_PREPARED_WINDOW_PHASE_TRACE phase=backend_export width=%lld "
+                "copy_us=%.1f sync_us=%.1f total_us=%.1f\n",
+                static_cast<long long>(s->width), PhaseMicros(phase_start, phase_copy),
+                PhaseMicros(phase_copy, phase_end), PhaseMicros(phase_start, phase_end));
+        }
         const auto *data = s->host_output.data_ptr<int64_t>();
         for (int64_t i = 0; i < s->width; ++i) {
             const auto count = data[16 * s->width + i];

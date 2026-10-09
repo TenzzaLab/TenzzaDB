@@ -21,6 +21,14 @@ struct NativeNumericFilterGraphCache {
     idx_t Bytes() const;
 };
 
+// Canonical identity of one plan's immutable literal predicate over the
+// resident slots it maps to. A resident input entry is shared by every query
+// that scans the same columns, so anything materialized from that predicate
+// must be keyed on this signature and rebuilt when it differs. Returns an
+// empty string when the predicate cannot be encoded.
+string NativeFilterPredicateSignature(const NativePlan &plan,
+                                      const vector<int32_t> &filter_slots);
+
 // Call only for warm, immutable input batches when graph policy permits it.
 // source_storage_budget bounds the sum of referenced raw values/validity
 // storage bytes (including repeated mappings); literals are added here.

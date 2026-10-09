@@ -1192,6 +1192,12 @@ public:
     void ResetBatchSelection(tqex_batch_state *batch) const;
     void TruncateBatchColumns(tqex_batch_state *batch,
                               int32_t raw_column_count) const;
+    // Produces a dense batch holding exactly the current selection (or the
+    // explicit row indices) of ``batch``. The source batch is not modified.
+    tqex_batch_state *CompactBatch(const tqex_batch_state *batch, int32_t gather_mode,
+                                   const int64_t *row_indices,
+                                   int64_t row_indices_count) const;
+    int64_t BatchRowCount(const tqex_batch_state *batch) const;
     void IntersectBatchSelectionBool(tqex_batch_state *batch, int32_t bool_slot) const;
     void UpdateFromBatch(tqex_aggregate_state *state, int32_t input_index,
                          const tqex_batch_state *batch, int32_t column_slot) const;

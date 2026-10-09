@@ -23,6 +23,20 @@ struct NativeNumericFilterGraphCache;
 struct NativePreparedTemporalCountWindowCache;
 struct NativeStringCaseCategoryCache;
 
+// A dense copy of the rows that survive this plan's immutable literal
+// filters, built once while the resident morsel is being adopted. Pipelines
+// whose replay walks the whole scan width consume this instead of masking the
+// full batch. It is never a cached result: the programs still execute.
+struct NativeFilteredResidentInput {
+    tqex_batch_state *batch = nullptr;
+    int64_t row_count = 0;
+    ResidentCacheReservation reservation;
+    // At most one family program is prepared over the dense copy, matching the
+    // window family that admitted this plan. The others stay empty.
+    shared_ptr<NativePreparedCountWindowCache> prepared_count_window;
+    shared_ptr<NativePreparedMultiCountWindowCache> prepared_multi_count_window;
+};
+
 // Owns the ledger lease and optional host inputs. The enclosing cache entry
 // destroys the opaque native batch through its matching backend instance.
 struct CachedResidentBatch {
@@ -54,6 +68,14 @@ struct CachedResidentBatch {
     shared_ptr<NativeNumericFilterGraphCache> numeric_filter_graph;
     shared_ptr<NativePreparedTemporalCountWindowCache> prepared_temporal_count_window;
     shared_ptr<NativeStringCaseCategoryCache> string_case_category_cache;
+    shared_ptr<NativeFilteredResidentInput> filtered_input;
+    // Identity of the immutable literal predicate ``filtered_input`` was built
+    // for. This entry is shared by every query that scans the same columns, so
+    // a different predicate must never reuse the dense copy.
+    string filtered_input_signature;
+    // Set when that predicate was attempted for this snapshot and rejected, so
+    // later replays do not repeat a failed materialization.
+    bool filtered_input_closed = false;
 };
 
 } // namespace tqex

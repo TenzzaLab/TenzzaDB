@@ -212,6 +212,48 @@ def test_fresh_reductions_and_extreme_null_payloads(api, device, kind, nullable,
         batch.close()
 
 
+@pytest.mark.parametrize("kind", [1, 2])
+@pytest.mark.parametrize("nullable", [False, True])
+def test_count_distinct_freezes_pristine_reduction(api, device, kind, nullable):
+    """COUNT(DISTINCT) is a prepare-time reduction over immutable input."""
+    lo, hi = -(1 << (31 if kind == 1 else 63)), (1 << (31 if kind == 1 else 63)) - 1
+    values = [hi, lo, 9, -4, lo, hi, 0, 9]
+    valid = [1, 1, 1, 1, 0, 0, 1, 1] if nullable else [1] * len(values)
+    batch = Batch(api, values, values, valid, valid, device, kind, kind)
+    specs = [Spec(7, kind, 0, 0), Spec(1, 0, -1, 0), Spec(7, kind, 1, 0)]
+    active = {value for value, ok in zip(values, valid) if ok}
+    wanted = [len(active), len(values), len(active)]
+    # A frozen reduce is only exact while the source is guaranteed immutable.
+    handle, error = C.c_void_p(), C.create_string_buffer(512)
+    result = api.lib.tqex_prepared_ungrouped_aggregate_create(
+        (Spec * len(specs))(*specs), len(specs), device, len(values), 64 << 20, 0,
+        C.byref(handle), error, len(error))
+    assert result == 1 and "pristine" in error.value.decode(), error.value.decode()
+    state = api.create(specs, device, len(values), mode=1)
+    try:
+        api.op("prepare", state, batch.handle, 17)
+        api.op("capture", state)
+        captured = api.metrics(state)
+        assert captured.captured == int(device >= 0)
+        # The distinct factor is data dependent, so the recorded replay body can
+        # only copy the frozen scalar; every replay returns the same count.
+        for iteration in range(3):
+            api.op("replay", state, batch.handle, 17)
+            assert api.result(state, len(specs)) == wanted
+            assert api.metrics(state).replay_count == iteration + 1
+            assert api.metrics(state).last_replay_used_graph == captured.captured
+        # A mutable selection is not an immutable source, so the frozen count
+        # can no longer be proven: replay must decline instead of publishing it.
+        batch.select([0, 0, 1, 1, 1, 1, 1, 1])
+        api.op("replay", state, batch.handle, 17, failure="NOT_PRISTINE", status=2)
+        assert api.metrics(state).replay_count == 3
+        assert api.metrics(state).last_replay_used_graph == 0
+        api.op("replay", state, batch.handle, 18, failure="snapshot", status=1)
+    finally:
+        api.destroy(state)
+        batch.close()
+
+
 @pytest.fixture
 def duckdb_oracle():
     import duckdb
@@ -571,9 +613,9 @@ def test_metadata_capacity_and_output_bounds_are_nonpublishing(api):
         batch.close()
 
 
-@pytest.mark.parametrize("spec", [Spec(3, 2, 0, 0), Spec(6, 2, 0, 0), Spec(7, 2, 0, 0),
-                                  Spec(4, 3, 0, 0), Spec(4, 5, 0, 0), Spec(4, 6, 0, 0),
-                                  Spec(1, 0, 0, 0), Spec(4, 2, 0, 1)])
+@pytest.mark.parametrize("spec", [Spec(3, 2, 0, 0), Spec(6, 2, 0, 0), Spec(7, 3, 0, 0),
+                                  Spec(7, 0, 0, 0), Spec(4, 3, 0, 0), Spec(4, 5, 0, 0),
+                                  Spec(4, 6, 0, 0), Spec(1, 0, 0, 0), Spec(4, 2, 0, 1)])
 def test_unsupported_spec_fails_closed(api, spec):
     state = C.c_void_p(123)
     api.op("create", C.byref(spec), 1, -1, 2, 1 << 20, 0, C.byref(state), failure="specification")

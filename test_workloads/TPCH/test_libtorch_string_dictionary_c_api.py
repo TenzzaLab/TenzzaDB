@@ -308,6 +308,16 @@ class StringDictionaryCApiTests(unittest.TestCase):
             ctypes.POINTER(BatchState)
         ]
         cls.library.tqex_batch_column_count.restype = ctypes.c_int32
+        cls.library.tqex_batch_compact.argtypes = [
+            ctypes.POINTER(BatchState),
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.POINTER(BatchState)),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_compact.restype = ctypes.c_int32
         cls.library.tqex_batch_row_count.argtypes = [
             ctypes.POINTER(BatchState)
         ]
@@ -977,6 +987,72 @@ class StringDictionaryCApiTests(unittest.TestCase):
         finally:
             if query:
                 self.library.tqex_batch_destroy(query)
+            for batch in batches:
+                self.library.tqex_batch_destroy(batch)
+            self.library.tqex_string_dictionary_state_destroy(state)
+
+    def test_compact_preserves_code_only_dictionary_sidecar(self):
+        # The dense filtered replay input compacts a resident morsel down to the
+        # rows its predicates select. A dictionary code-only VARCHAR sidecar has
+        # no row payload (its offsets/bytes alias the immutable dictionary and
+        # its empty offset view is deliberately non-contiguous), so the gather
+        # must project validity/codes and keep the authoritative domain instead
+        # of routing the sidecar through the raw VARCHAR page validation.
+        state, batches, _, _, _ = self._build_reference_state()
+        query = None
+        compacted = ctypes.POINTER(BatchState)()
+        try:
+            query, row_slot = self._create_rowid_batch([60, 10, 30, 50])
+            attached = self._attach(state, query, row_slot, -1)
+            # Codes plus validity, not a row-shaped payload.
+            self.assertGreater(attached, 0)
+            state_domain = DictionaryDomain()
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            self.assertEqual(
+                self.library.tqex_string_dictionary_state_domain_info(
+                    state, ctypes.byref(state_domain), error, len(error)
+                ),
+                0,
+                error.value.decode(),
+            )
+            code_slot = self.library.tqex_batch_column_count(query) - 1
+            before = DictionaryDomain()
+            self.assertEqual(
+                self.library.tqex_batch_query_dictionary_domain(
+                    query, code_slot, ctypes.byref(before), error, len(error)
+                ),
+                0,
+                error.value.decode(),
+            )
+            self.assertEqual(before.id, state_domain.id)
+
+            rows = _i64([3, 1])
+            status = self.library.tqex_batch_compact(
+                query, 2, rows, 2, ctypes.byref(compacted), error, len(error)
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            self.assertTrue(compacted)
+            self.assertEqual(self.library.tqex_batch_row_count(compacted), 2)
+            self.assertEqual(
+                self.library.tqex_batch_column_count(compacted),
+                self.library.tqex_batch_column_count(query),
+            )
+            after = DictionaryDomain()
+            self.assertEqual(
+                self.library.tqex_batch_query_dictionary_domain(
+                    compacted, code_slot, ctypes.byref(after), error, len(error)
+                ),
+                0,
+                error.value.decode(),
+            )
+            self.assertEqual(
+                (after.id, after.cardinality, after.semantics),
+                (before.id, before.cardinality, before.semantics),
+            )
+        finally:
+            for batch in (query, compacted):
+                if batch:
+                    self.library.tqex_batch_destroy(batch)
             for batch in batches:
                 self.library.tqex_batch_destroy(batch)
             self.library.tqex_string_dictionary_state_destroy(state)

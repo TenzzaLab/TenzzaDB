@@ -1090,26 +1090,116 @@ def _run_samples(
             sampled.append(elapsed)
     except Exception as exception:  # noqa: BLE001 - benchmark records executor-level failures
         error = f"{type(exception).__name__}: {exception}"
+    accumulated_status = _finalize_timed_status(accumulated_status, timed_status)
+    return sampled, last_columns, last_rows, accumulated_status, error
+
+
+# Counters accumulate over warmups and timed samples, but these instrumented
+# fields describe the timed samples a gate reads, so warmup transfers must not
+# be reported as if a timed sample had produced them.
+_TIMED_STATUS_FIELDS = (
+    "native_scan_time_ns",
+    "native_append_time_ns",
+    "native_compute_time_ns",
+    "stage_scan_cache_bytes",
+    "stage_scan_cache_hit",
+    "joined_result_cache_bytes",
+    "joined_result_cache_hit",
+    "aggregate_batch_cache_bytes",
+    "aggregate_batch_cache_hit",
+    "cuda_graph_captured",
+    "cuda_graph_hit",
+    "cuda_graph_replay_count",
+    "cuda_graph_reason",
+)
+
+
+def _finalize_timed_status(
+    accumulated_status: dict[str, Any], timed_status: dict[str, Any]
+) -> dict[str, Any]:
     if accumulated_status:
-        for field in (
-            "native_scan_time_ns",
-            "native_append_time_ns",
-            "native_compute_time_ns",
-            "stage_scan_cache_bytes",
-            "stage_scan_cache_hit",
-            "joined_result_cache_bytes",
-            "joined_result_cache_hit",
-            "aggregate_batch_cache_bytes",
-            "aggregate_batch_cache_hit",
-            "cuda_graph_captured",
-            "cuda_graph_hit",
-            "cuda_graph_replay_count",
-            "cuda_graph_reason",
-        ):
+        for field in _TIMED_STATUS_FIELDS:
             accumulated_status[field] = timed_status.get(
                 field, "" if field == "cuda_graph_reason" else 0
             )
-    return sampled, last_columns, last_rows, accumulated_status, error
+    return accumulated_status
+
+
+def _run_interleaved_samples(
+    executors: dict[str, _BaseExecutor],
+    *,
+    qid: int,
+    sql: str,
+    warmups: int,
+    runs: int,
+    leader: str,
+) -> dict[str, RunnerSamples]:
+    """Times two in-process engines with the leader flipping every round.
+
+    One block per engine charges whatever the machine did between the blocks to
+    whichever engine ran second, and on this workload that drift is as large as
+    the effects under test. Alternating inside one loop keeps both engines under
+    the same machine state, and flipping the leader every round stops either
+    engine from owning the transient that opens the measurement. A failing
+    engine drops out of the alternation so the other one still completes all of
+    its samples instead of losing them with the block.
+
+    Both engines must be sampleable one statement at a time in this process;
+    the origin/main baseline's bulk worker protocol stays on ``_run_samples``.
+    """
+
+    if warmups < 0:
+        raise ValueError("warmups must be >= 0")
+    if runs < 1:
+        raise ValueError("runs must be >= 1")
+    names = tuple(executors)
+    if len(names) != 2 or leader not in names:
+        raise ValueError("interleaving needs exactly two engines and a leader")
+    follower = names[0] if leader == names[1] else names[1]
+
+    sampled: dict[str, list[float]] = {name: [] for name in names}
+    columns: dict[str, list[str]] = {name: [] for name in names}
+    rows: dict[str, tuple[tuple[Any, ...], ...]] = {name: tuple() for name in names}
+    accumulated: dict[str, dict[str, Any]] = {name: {} for name in names}
+    timed: dict[str, dict[str, Any]] = {name: {} for name in names}
+    errors: dict[str, str] = {name: "" for name in names}
+
+    round_index = 0
+    for timed_sample, count in ((False, warmups), (True, runs)):
+        for _ in range(count):
+            order = (
+                (leader, follower)
+                if round_index % 2 == 0
+                else (follower, leader)
+            )
+            round_index += 1
+            for name in order:
+                if errors[name]:
+                    continue
+                try:
+                    elapsed, observed_columns, observed_rows, status = (
+                        _measure_executor(executors[name], qid=qid, sql=sql)
+                    )
+                except Exception as exception:  # noqa: BLE001 - one engine must not hide the other
+                    errors[name] = f"{type(exception).__name__}: {exception}"
+                    continue
+                accumulated[name] = _merge_runner_status(accumulated[name], status)
+                columns[name] = observed_columns
+                rows[name] = observed_rows
+                if timed_sample:
+                    timed[name] = _merge_runner_status(timed[name], status)
+                    sampled[name].append(elapsed)
+
+    return {
+        name: (
+            sampled[name],
+            columns[name],
+            rows[name],
+            _finalize_timed_status(accumulated[name], timed[name]),
+            errors[name],
+        )
+        for name in names
+    }
 
 
 def _close_legacy_phase(executor: _BaseExecutor) -> None:
@@ -1532,14 +1622,20 @@ def run_benchmark(
             runner_outputs: dict[str, RunnerSamples] = {
                 "legacy": stored_baseline.legacy_output
             }
-            for runner_name in runner_order:
-                runner_outputs[runner_name] = _run_samples(
-                    executors[runner_name],
+            # These two share one process, so they are sampled in one
+            # alternation instead of two blocks that would each absorb the
+            # drift the other one caused. Which engine leads still alternates
+            # per query so the choice itself cannot favour one baseline.
+            runner_outputs.update(
+                _run_interleaved_samples(
+                    executors,
                     qid=query.qid,
                     sql=query.sql,
                     warmups=warmups,
                     runs=runs,
+                    leader=runner_order[0],
                 )
+            )
 
             legacy_samples, legacy_columns, legacy_rows, legacy_status, legacy_error = runner_outputs["legacy"]
             duckdb_samples, duckdb_columns, duckdb_rows, duckdb_status, duckdb_error = runner_outputs["duckdb"]

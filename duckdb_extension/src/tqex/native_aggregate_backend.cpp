@@ -6869,6 +6869,42 @@ void NativeAggregateBackend::DestroyBatch(tqex_batch_state *batch) const {
     }
 }
 
+tqex_batch_state *NativeAggregateBackend::CompactBatch(
+    const tqex_batch_state *batch, int32_t gather_mode,
+    const int64_t *row_indices, int64_t row_indices_count) const {
+    using CompactFn = int32_t (*)(const tqex_batch_state *, int32_t,
+                                  const int64_t *, int64_t, tqex_batch_state **,
+                                  char *, size_t);
+    if (!batch) {
+        throw InvalidInputException(
+            "TQEX native batch compaction requires a resident batch");
+    }
+    if (batch_device_index(batch) != device_index) {
+        throw InvalidInputException(
+            "TQEX native batch compaction source belongs to another backend device");
+    }
+    auto compact = LoadSymbol<CompactFn>(handle, "tqex_batch_compact");
+    tqex_batch_state *compacted = nullptr;
+    std::array<char, TQEX_BATCH_C_API_ERROR_CAPACITY> error {};
+    if (compact(batch, gather_mode, row_indices, row_indices_count, &compacted,
+                error.data(), error.size()) != 0 ||
+        !compacted) {
+        throw ExecutorException(
+            "TQEX native batch compaction failed: " +
+            string(error[0] ? error.data() : "unknown compaction failure"));
+    }
+    return compacted;
+}
+
+int64_t NativeAggregateBackend::BatchRowCount(
+    const tqex_batch_state *batch) const {
+    if (!batch || !batch_row_count) {
+        throw InvalidInputException(
+            "TQEX native batch row count requires a resident batch");
+    }
+    return batch_row_count(batch);
+}
+
 shared_ptr<NativeFilterProgram> NativeAggregateBackend::CreateFilter(
     const vector<tqex_filter_clause> &clauses, int32_t root_index) {
     auto filter_create_fn = RequireFeature(filter_create, "filter", "creation");

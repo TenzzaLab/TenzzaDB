@@ -238,9 +238,8 @@ struct PreparedColumnGather {
     at::Tensor bytes;
 };
 
-PreparedColumnGather PrepareColumnGather(
-    const tqex_batch_state *state, int32_t column_slot, int32_t gather_mode,
-    const int64_t *row_indices, int64_t row_indices_count,
+PreparedColumnGather PrepareColumnGatherWithRows(
+    const tqex_batch_state *state, int32_t column_slot, const at::Tensor &rows,
     bool materialize_output) {
     if (!state || column_slot < 0 ||
         static_cast<size_t>(column_slot) >= state->columns.size()) {
@@ -249,8 +248,6 @@ PreparedColumnGather PrepareColumnGather(
     }
     const auto &column = state->columns[static_cast<size_t>(column_slot)];
     ValidateResidentColumnLayout(column, state->row_count, state->device);
-    auto rows = ResolveGatherRows(state, gather_mode, row_indices,
-                                  row_indices_count);
 
     PreparedColumnGather result;
     result.metadata.scalar_type = column.scalar_type;
@@ -300,6 +297,16 @@ PreparedColumnGather PrepareColumnGather(
     auto positions = starts.index_select(0, owners) + ordinals;
     result.bytes = column.bytes.index_select(0, positions);
     return result;
+}
+
+PreparedColumnGather PrepareColumnGather(
+    const tqex_batch_state *state, int32_t column_slot, int32_t gather_mode,
+    const int64_t *row_indices, int64_t row_indices_count,
+    bool materialize_output) {
+    auto rows = ResolveGatherRows(state, gather_mode, row_indices,
+                                  row_indices_count);
+    return PrepareColumnGatherWithRows(state, column_slot, rows,
+                                       materialize_output);
 }
 
 void ValidateGatherCapacities(const PreparedColumnGather &gather,
@@ -999,6 +1006,95 @@ extern "C" int32_t tqex_batch_gather_column(
 
 extern "C" int64_t tqex_batch_row_count(const tqex_batch_state *state) {
     return state ? state->row_count : -1;
+}
+
+extern "C" int32_t tqex_batch_compact(
+    const tqex_batch_state *state, int32_t gather_mode,
+    const int64_t *row_indices, int64_t row_indices_count,
+    tqex_batch_state **out, char *error, size_t error_capacity) {
+    CopyError(error, error_capacity, "");
+    if (out) {
+        *out = nullptr;
+    }
+    try {
+        EnsureCpuThreadCap();
+        if (!state || !out) {
+            throw std::invalid_argument(
+                "batch compact state and output must not be null");
+        }
+        const auto rows = ResolveGatherRows(state, gather_mode, row_indices,
+                                            row_indices_count);
+        auto created = std::unique_ptr<tqex_batch_state>(new tqex_batch_state(
+            rows.numel(), state->device_index, state->device));
+        created->columns.reserve(state->columns.size());
+        for (size_t slot = 0; slot < state->columns.size(); ++slot) {
+            const auto &source = state->columns[slot];
+            TqexBatchColumn column;
+            // A dictionary code-only VARCHAR sidecar carries no row payload:
+            // its offsets/bytes alias the immutable dictionary (the empty
+            // offset view is deliberately non-contiguous), so there is nothing
+            // row-shaped to gather beyond validity and the code projection.
+            const bool code_only_varchar =
+                source.scalar_type == TQEX_BATCH_SCALAR_STRING &&
+                !source.string_raw_payload_complete;
+            if (code_only_varchar) {
+                if (!source.validity.defined() ||
+                    source.validity.numel() != state->row_count ||
+                    !source.dictionary_codes.defined()) {
+                    throw std::invalid_argument(
+                        "resident dictionary code-only VARCHAR sidecar is invalid");
+                }
+                const auto long_options =
+                    at::TensorOptions().dtype(at::kLong).device(state->device);
+                column.scalar_type = source.scalar_type;
+                column.validity = source.validity.index_select(0, rows);
+                column.offsets =
+                    source.offsets.defined() && source.offsets.numel() >= 1
+                        ? source.offsets.narrow(0, 0, 1).expand({rows.numel() + 1})
+                        : at::zeros({rows.numel() + 1}, long_options);
+                column.bytes = source.bytes.defined() && source.bytes.numel() == 0
+                                   ? source.bytes
+                                   : at::empty({0}, at::TensorOptions()
+                                                        .dtype(at::kByte)
+                                                        .device(state->device));
+                column.string_raw_payload_complete = false;
+                TqexPropagateDictionaryDomain(
+                    source, column,
+                    source.dictionary_codes.index_select(0, rows));
+            } else {
+                auto gather = PrepareColumnGatherWithRows(
+                    state, static_cast<int32_t>(slot), rows, true);
+                column.scalar_type = source.scalar_type;
+                column.values = std::move(gather.values);
+                column.validity = std::move(gather.validity);
+                column.offsets = std::move(gather.offsets);
+                column.bytes = std::move(gather.bytes);
+                column.string_raw_payload_complete =
+                    source.string_raw_payload_complete;
+                if (source.dictionary_codes.defined()) {
+                    TqexPropagateDictionaryDomain(
+                        source, column,
+                        source.dictionary_codes.index_select(0, rows));
+                }
+                ValidateResidentColumnLayout(column, created->row_count,
+                                             created->device);
+            }
+            created->columns.push_back(std::move(column));
+        }
+        // A freshly allocated all-true selection is the same state
+        // ``tqex_batch_create`` publishes for an unfiltered batch.
+        created->selection = at::ones(
+            {created->row_count},
+            at::TensorOptions().dtype(at::kBool).device(created->device));
+        *out = created.release();
+        return 0;
+    } catch (const std::exception &exception) {
+        CopyError(error, error_capacity, ExceptionMessage(exception));
+        return 1;
+    } catch (...) {
+        CopyError(error, error_capacity, "unknown native batch compaction error");
+        return 1;
+    }
 }
 
 extern "C" int32_t tqex_batch_column_count(const tqex_batch_state *state) {

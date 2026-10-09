@@ -4,6 +4,10 @@
 #include "duckdb/common/dl.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <set>
@@ -339,16 +343,26 @@ vector<tqex_multi_key_count_once_row> NativeAggregateBackend::ExecutePreparedMul
     const NativePreparedMultiCountWindowProgram &program, const tqex_batch_state *batch, uint64_t snapshot) const {
     if (!batch || !snapshot || snapshot != program.snapshot)
         throw InvalidInputException("PREPARED_MULTI_COUNT_SNAPSHOT_MISMATCH");
+    // Opt-in phase trace; see TQEX_PREPARED_WINDOW_PHASE_TRACE. The export
+    // call owns the device-to-host copy and the stream synchronize, so one
+    // total cannot separate kernel replay from the host hand-off.
+    const auto *trace_setting = std::getenv("TQEX_PREPARED_WINDOW_PHASE_TRACE");
+    const bool phase_trace = trace_setting && std::strcmp(trace_setting, "1") == 0;
+    const auto phase_start = std::chrono::steady_clock::now();
+    auto phase_replay = phase_start;
+    auto phase_export = phase_start;
     const auto before = PreparedMultiCountWindowMetrics(program);
     if (before.replay_count == std::numeric_limits<int64_t>::max()) throw ExecutorException("multi COUNT replay counter overflow");
     std::array<char, 512> error {};
     if (program.replay(program.state, batch, snapshot, error.data(), error.size()) != 0)
         throw ExecutorException("PREPARED_MULTI_COUNT_REPLAY_FAILED: " + string(error.data()));
+    if (phase_trace) phase_replay = std::chrono::steady_clock::now();
     vector<tqex_multi_key_count_once_row> rows(NumericCast<idx_t>(before.output_capacity));
     vector<tqex_multi_key_count_once_domain> domains(program.domains.size()); int64_t written = 0;
     if (program.export_rows(program.state, rows.empty() ? nullptr : rows.data(), before.output_capacity,
         domains.data(), NumericCast<int64_t>(domains.size()), &written, error.data(), error.size()) != 0)
         throw ExecutorException("PREPARED_MULTI_COUNT_EXPORT_FAILED: " + string(error.data()));
+    if (phase_trace) phase_export = std::chrono::steady_clock::now();
     const auto after = PreparedMultiCountWindowMetrics(program);
     if (!after.output_ready || !after.last_replay_used_graph || after.replay_count != before.replay_count + 1 ||
         written < 0 || written > before.output_capacity) throw ExecutorException("PREPARED_MULTI_COUNT_INVALID_OUTPUT_METADATA");
@@ -392,6 +406,23 @@ vector<tqex_multi_key_count_once_row> NativeAggregateBackend::ExecutePreparedMul
             if (invalid) throw ExecutorException("invalid multi COUNT result ordering");
         }
         previous = &row;
+    }
+    if (phase_trace) {
+        const auto phase_end = std::chrono::steady_clock::now();
+        const auto micros = [](const std::chrono::steady_clock::time_point &from,
+                               const std::chrono::steady_clock::time_point &to) {
+            return std::chrono::duration_cast<
+                       std::chrono::duration<double, std::micro>>(to - from)
+                .count();
+        };
+        std::fprintf(stderr,
+            "TQEX_PREPARED_WINDOW_PHASE_TRACE phase=backend family=multi_count "
+            "rows=%lld output=%lld graph=%d replay_us=%.1f export_us=%.1f "
+            "validate_us=%.1f total_us=%.1f\n",
+            static_cast<long long>(before.row_count),
+            static_cast<long long>(written), int(after.last_replay_used_graph),
+            micros(phase_start, phase_replay), micros(phase_replay, phase_export),
+            micros(phase_export, phase_end), micros(phase_start, phase_end));
     }
     return rows;
 }

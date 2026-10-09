@@ -5,6 +5,7 @@
 #include "tqex/resident_column_page_cache.hpp"
 #include "tqex/resident_varchar_dictionary_cache.hpp"
 #include "tqex_plan_generator.hpp"
+#include "tqex/native_phase_scope.hpp"
 #include <atomic>
 #include <limits>
 
@@ -1149,6 +1150,7 @@ bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op) {
 
 void CapturePreOptimizedSemanticFilters(OptimizerExtensionInput &input,
                                         unique_ptr<LogicalOperator> &plan) {
+    tqex::NativePhaseScope phase_scope("hook_pre_optimize");
     if (!TqexHookEnabledForConnection(input.context)) {
         return;
     }
@@ -1169,6 +1171,7 @@ void CapturePreOptimizedSemanticFilters(OptimizerExtensionInput &input,
 }
 
 void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+    tqex::NativePhaseScope phase_scope("hook_optimize");
     if (!TqexHookEnabledForConnection(input.context)) {
         return;
     }

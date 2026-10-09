@@ -212,6 +212,16 @@ class ResidentBatchCApiTests(unittest.TestCase):
         cls.library.tqex_batch_append_scalar.restype = ctypes.c_int32
         cls.library.tqex_batch_row_count.argtypes = [ctypes.c_void_p]
         cls.library.tqex_batch_row_count.restype = ctypes.c_int64
+        cls.library.tqex_batch_compact.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_int64),
+            ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        cls.library.tqex_batch_compact.restype = ctypes.c_int32
         cls.library.tqex_batch_column_count.argtypes = [ctypes.c_void_p]
         cls.library.tqex_batch_column_count.restype = ctypes.c_int32
         cls.library.tqex_batch_device_index.argtypes = [ctypes.c_void_p]
@@ -883,11 +893,197 @@ class ResidentBatchCApiTests(unittest.TestCase):
         gather_start = source.index(
             'extern "C" int32_t tqex_batch_gather_column'
         )
-        gather_end = source.index('extern "C" void tqex_batch_destroy', gather_start)
+        gather_end = source.index(
+            'extern "C" int64_t tqex_batch_row_count', gather_start
+        )
         gather = source[gather_start:gather_end]
         self.assertNotIn("for (", gather)
         self.assertIn("index_select", source)
         self.assertIn("repeat_interleave", source)
+
+    def compact(self, batch, *, row_indices=None):
+        mode = GATHER_SELECTION if row_indices is None else GATHER_ROW_INDICES
+        index_buffer = (
+            None
+            if row_indices is None or not row_indices
+            else (ctypes.c_int64 * len(row_indices))(*row_indices)
+        )
+        count = 0 if row_indices is None else len(row_indices)
+        state = ctypes.c_void_p()
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.library.tqex_batch_compact(
+            batch,
+            mode,
+            index_buffer,
+            count,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        return status, state, error.value.decode()
+
+    def test_compact_selection_publishes_dense_batch_without_mutating_source(self):
+        batch = self.create_batch(6)
+        compacted = ctypes.c_void_p()
+        try:
+            values_slot = self.add_column(batch, 1, [10, 11, 12, 13, 14, 15])
+            mask_slot = self.add_column(batch, 5, [0, 1, 0, 1, 1, 0])
+            status, detail = self.intersect_bool_selection(batch, mask_slot)
+            self.assertEqual(status, 0, detail)
+            self.assertEqual(self.export_selection(batch), [1, 3, 4])
+
+            status, compacted, detail = self.compact(batch)
+            self.assertEqual(status, 0, detail)
+            self.assertTrue(compacted.value)
+            self.assertEqual(self.library.tqex_batch_row_count(compacted), 3)
+            self.assertEqual(self.library.tqex_batch_column_count(compacted), 2)
+            self.assertEqual(self.library.tqex_batch_device_index(compacted), -1)
+            self.assertEqual(self.export_selection(compacted), [0, 1, 2])
+            metadata, values, validity = self.gather_column(compacted, values_slot)
+            self.assertEqual(metadata.row_count, 3)
+            self.assertEqual(values, [11, 13, 14])
+            self.assertEqual(validity, [1, 1, 1])
+
+            # The source keeps its rows, its narrowed selection and its columns.
+            self.assertEqual(self.library.tqex_batch_row_count(batch), 6)
+            self.assertEqual(self.export_selection(batch), [1, 3, 4])
+            metadata, values, validity = self.gather_column(
+                batch, values_slot, row_indices=[0, 1, 2]
+            )
+            self.assertEqual(values, [10, 11, 12])
+        finally:
+            if compacted.value:
+                self.library.tqex_batch_destroy(compacted)
+            self.library.tqex_batch_destroy(batch)
+
+    def test_compact_row_indices_keep_order_duplicates_and_null_validity(self):
+        batch = self.create_batch(5)
+        compacted = ctypes.c_void_p()
+        try:
+            values_slot = self.add_column(
+                batch, 2, [10, 11, 12, 13, 14], [1, 0, 1, 1, 1]
+            )
+            status, compacted, detail = self.compact(
+                batch, row_indices=[4, 4, 1, 0]
+            )
+            self.assertEqual(status, 0, detail)
+            self.assertEqual(self.library.tqex_batch_row_count(compacted), 4)
+            metadata, values, validity = self.gather_column(compacted, values_slot)
+            self.assertEqual(values, [14, 14, 11, 10])
+            self.assertEqual(validity, [1, 1, 0, 1])
+        finally:
+            if compacted.value:
+                self.library.tqex_batch_destroy(compacted)
+            self.library.tqex_batch_destroy(batch)
+
+    def test_compact_empty_selection_yields_empty_batch(self):
+        batch = self.create_batch(3)
+        compacted = ctypes.c_void_p()
+        try:
+            self.add_column(batch, 1, [1, 2, 3])
+            mask_slot = self.add_column(batch, 5, [0, 0, 0])
+            status, detail = self.intersect_bool_selection(batch, mask_slot)
+            self.assertEqual(status, 0, detail)
+            self.assertEqual(self.export_selection(batch), [])
+            status, compacted, detail = self.compact(batch)
+            self.assertEqual(status, 0, detail)
+            self.assertEqual(self.library.tqex_batch_row_count(compacted), 0)
+            self.assertEqual(self.export_selection(compacted), [])
+        finally:
+            if compacted.value:
+                self.library.tqex_batch_destroy(compacted)
+            self.library.tqex_batch_destroy(batch)
+
+    def test_compact_preserves_authoritative_dictionary_domain(self):
+        batch = self.create_batch(4)
+        compacted = ctypes.c_void_p()
+        try:
+            slot = self.add_string_column(
+                batch,
+                [b"alpha", b"beta", None, b"alpha"],
+                [1, 1, 0, 1],
+                dictionary_codes=[0, 1, 0, 0],
+            )
+            domain = DictionaryDomain(7, 2, DICTIONARY_GLOBAL_EXACT_BINARY_LEX_V1)
+            codes = (ctypes.c_int32 * 4)(0, 1, 0, 0)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.library.tqex_batch_attach_dictionary_domain(
+                batch, slot, codes, 4, ctypes.byref(domain), error, len(error)
+            )
+            self.assertEqual(status, 0, error.value.decode())
+
+            status, compacted, detail = self.compact(batch, row_indices=[3, 2, 1])
+            self.assertEqual(status, 0, detail)
+            self.assertEqual(self.library.tqex_batch_row_count(compacted), 3)
+            query_status, observed, query_detail = self.query_dictionary_domain(
+                compacted, slot
+            )
+            self.assertEqual(query_status, 0, query_detail)
+            self.assertEqual(
+                (observed.id, observed.cardinality, observed.semantics),
+                (7, 2, DICTIONARY_GLOBAL_EXACT_BINARY_LEX_V1),
+            )
+            metadata, values, validity = self.gather_column(compacted, slot)
+            self.assertEqual(values, [b"alpha", None, b"beta"])
+            self.assertEqual(validity, [1, 0, 1])
+        finally:
+            if compacted.value:
+                self.library.tqex_batch_destroy(compacted)
+            self.library.tqex_batch_destroy(batch)
+
+    def test_compact_rejects_malformed_arguments_without_publishing(self):
+        batch = self.create_batch(3)
+        empty = ctypes.c_void_p()
+        try:
+            self.add_column(batch, 1, [1, 2, 3])
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+
+            # An explicit empty row-index list is a valid empty gather, not an
+            # error; the result is a published batch with no rows.
+            status = self.library.tqex_batch_compact(
+                batch, GATHER_ROW_INDICES, None, 0, ctypes.byref(empty), error, len(error)
+            )
+            self.assertEqual(status, 0, error.value.decode())
+            self.assertEqual(self.library.tqex_batch_row_count(empty), 0)
+
+            state = ctypes.c_void_p(1234)
+            out_of_range = (ctypes.c_int64 * 2)(0, 3)
+            status = self.library.tqex_batch_compact(
+                batch, GATHER_ROW_INDICES, out_of_range, 2, ctypes.byref(state),
+                error, len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertIsNone(state.value)
+            self.assertTrue(error.value.decode())
+
+            state = ctypes.c_void_p(1234)
+            status = self.library.tqex_batch_compact(
+                batch, 99, None, 0, ctypes.byref(state), error, len(error)
+            )
+            self.assertEqual(status, 1)
+            self.assertIsNone(state.value)
+
+            state = ctypes.c_void_p(1234)
+            status = self.library.tqex_batch_compact(
+                None, GATHER_SELECTION, None, 0, ctypes.byref(state), error, len(error)
+            )
+            self.assertEqual(status, 1)
+            self.assertIsNone(state.value)
+        finally:
+            if empty.value:
+                self.library.tqex_batch_destroy(empty)
+            self.library.tqex_batch_destroy(batch)
+
+    def test_compact_implementation_stays_device_resident(self):
+        source = BATCH_SOURCE.read_text(encoding="utf-8")
+        start = source.index('extern "C" int32_t tqex_batch_compact')
+        end = source.index('extern "C" int32_t tqex_batch_column_count', start)
+        implementation = source[start:end]
+        self.assertIn("PrepareColumnGatherWithRows", implementation)
+        self.assertIn("TqexPropagateDictionaryDomain", implementation)
+        self.assertIn("ValidateResidentColumnLayout", implementation)
+        for forbidden in (".cpu()", "copy_", "from_blob", ".item<"):
+            self.assertNotIn(forbidden, implementation)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_cuda_column_page_wrong_device_and_teardown_subprocess(self):
@@ -1082,7 +1278,7 @@ torch.cuda.synchronize()
                 os.environ["TQEX_MAX_CPU_THREADS"] = previous
 
     def test_dictionary_domain_legacy_codes_are_batch_local_only(self):
-        self.assertEqual(self.library.tqex_batch_c_api_version(), 7)
+        self.assertEqual(self.library.tqex_batch_c_api_version(), 8)
         batch = self.create_batch(4)
         try:
             slot = self.add_string_column(
@@ -1335,7 +1531,7 @@ torch.cuda.synchronize()
         )
 
     def test_cpu_batch_metadata_and_resident_aggregate(self):
-        self.assertEqual(self.library.tqex_batch_c_api_version(), 7)
+        self.assertEqual(self.library.tqex_batch_c_api_version(), 8)
         batch = self.create_batch(4)
         aggregate = ctypes.c_void_p()
         filter_state = ctypes.c_void_p()

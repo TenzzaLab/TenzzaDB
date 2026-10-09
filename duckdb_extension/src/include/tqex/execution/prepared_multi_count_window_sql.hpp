@@ -31,14 +31,17 @@ struct NativePreparedMultiCountWindowCache {
 // AUTO factory admission remains separately checked in TryPrepare below.
 bool TryGetPreparedMultiCountWindowShape(const NativePlan &, NativePreparedMultiCountWindowShape &,
                                         bool require_graph_auto = true);
-// Caller proves immutable-root/autocommit/read-only complete single batch.
-// Only successful capture, source/domain validation and lease commit publish.
+// Caller proves immutable-root/autocommit/read-only complete single batch, or
+// explicitly marks ``complete_filtered_input`` to prove the handed batch is
+// the dense result of this plan's immutable literal filters. Only successful
+// capture, source/domain validation and lease commit publish.
 bool TryPreparePreparedMultiCountWindow(const NativePlan &, const NativePreparedMultiCountWindowShape &,
     const tqex_batch_state *, const vector<int32_t> &slots, int32_t raw_column_count, int64_t row_count,
     uint64_t snapshot, vector<ResidentVarcharDictionaryHandle> dictionaries, ResidentCacheLedger &,
     shared_ptr<NativePreparedMultiCountWindowCache> &, string &error,
     const vector<ResidentVarcharDictionaryHandle> *parent_pins = nullptr,
-    shared_ptr<NativeStringCaseCategoryCache> *case_category_cache = nullptr);
+    shared_ptr<NativeStringCaseCategoryCache> *case_category_cache = nullptr,
+    bool complete_filtered_input = false);
 vector<vector<Value>> ExecutePreparedMultiCountWindowSQL(const NativePlan &,
     const NativePreparedMultiCountWindowShape &, const tqex_batch_state *,
     const NativePreparedMultiCountWindowCache &);

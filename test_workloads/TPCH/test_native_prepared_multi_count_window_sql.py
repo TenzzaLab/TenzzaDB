@@ -196,3 +196,104 @@ def test_cold_prewarm_publishes_only_successful_temporary_cache():
     assert "*varchar_dictionary_ledger, prepared, reason" in method
     assert method.index("if (admitted)") < method.index("cached.prepared_multi_count_window = std::move(prepared)")
     assert "prepared_multi_count_window_enabled =" not in method
+
+
+def test_filtered_resident_input_swap_defaults_on_and_fails_closed():
+    root = Path(__file__).resolve().parents[2]
+    source = (root / "duckdb_extension/src/tqex/physical_tqex_execution.cpp").read_text()
+    header = (root / "duckdb_extension/src/include/tqex/execution/resident_batch.hpp").read_text()
+    policy = source.split("bool FilteredResidentInputRequested()", 1)[1].split(
+        "class TqexExecutionSourceState", 1)[0]
+    # On unless a run opts out: an unset variable still requests the swap and
+    # only the explicit disable spellings turn it off.
+    assert "TQEX_FILTERED_RESIDENT_INPUT" in policy
+    assert policy.index("if (!value || !*value) {") < \
+        policy.index('std::strcmp(value, "0") == 0')
+    assert 'std::strcmp(value, "off") == 0' in policy
+    assert 'std::strcmp(value, "false") == 0' in policy
+    assert "return true;\n}" in policy.split("return false;", 1)[1]
+    # Only this plan's literal predicates over raw scan columns may be
+    # materialized; every query-local producer is named and rejected.
+    for rejection in ('"NOT_GROUPED_AGGREGATE"', '"CASE_KEY_PRODUCER"',
+                      '"KEY_TRANSFORM_PRODUCER"', '"FUSED_EXPRESSION_PROGRAM"',
+                      '"ROW_EXPRESSIONS"', '"STRING_PREDICATE"',
+                      '"STRING_TRANSFORM"', '"NO_LITERAL_PREDICATE"'):
+        assert rejection in policy
+    assert "return nullptr;" in policy
+    # The verdict is hoisted so an env-gated trace can name the first failing
+    # term; the swap still fails closed on it and on the request/resident gates.
+    admission = source.split("const char *dense_replay_rejection =", 1)[1].split(
+        "filtered_resident_input_swap =", 1)[0]
+    # The single COUNT window admits resident string predicates; the multi
+    # family keeps its literal-only policy so its admitted set does not change.
+    assert "FilteredResidentInputRejection(plan, true, false, false)" in admission
+    assert "prepared_multi_count_window_shape.has_case_key" in admission
+    assert "prepared_multi_count_window_shape.has_key_transforms" in admission
+    swap = source.split(
+        "filtered_resident_input_swap = dense_family_enabled", 1)[1].split(
+        ";", 1)[0]
+    assert "FilteredResidentInputRequested()" in swap
+    assert "dense_replay_rejection == nullptr" in swap
+    assert "resident_cache_entry && resident_cache_entry->batches.size() == 1" in swap
+    assert policy.index("bool allow_string_predicates") < \
+        policy.index("if (!allow_string_predicates &&")
+    # The resident entry is shared by every query that scans the same columns,
+    # so the dense copy is keyed on the predicate and released when it differs.
+    assert "string filtered_input_signature;" in header
+    assert "bool filtered_input_closed = false;" in header
+    signature = source.split("string FilteredResidentInputSignature(", 1)[1].split(
+        "\n    }", 1)[0]
+    assert "cached.resident_slots[source] < 0" in signature
+    assert "NativeFilterPredicateSignature(plan, filter_slots)" in signature
+    # The numeric signature misses resident string predicates, so the dense key
+    # has to mix them in or two plans could share the wrong selection.
+    assert "for (const auto &filter : plan.string_filters)" in signature
+    clear = source.split("struct ResidentUngroupedCacheEntry {", 1)[1].split("string key;", 1)[0]
+    assert "ReleaseFilteredResidentInput(item, backend.get());" in clear
+    build = source.split("bool TryBuildFilteredResidentInput(", 1)[1].split(
+        "void MaybePrewarmPreparedMultiDistinctWindow(", 1)[0]
+    # Built at most once per predicate, and only the admitted program publishes
+    # the dense batch. Anything else closes the swap for that predicate and
+    # leaves the ordinary whole-morsel replay in place.
+    assert build.index("const auto signature = FilteredResidentInputSignature(plan, cached);") < \
+        build.index("if (cached.filtered_input_signature == signature) {")
+    assert build.index("if (cached.filtered_input_signature == signature) {") < \
+        build.index("ReleaseFilteredResidentInput(cached, plan.aggregate_backend.get());")
+    assert "TryPreparePreparedMultiCountWindow(" in build
+    assert "nullptr, nullptr, true)" in build
+    # The single COUNT window can own the dense copy too, and only a family
+    # whose program was admitted may publish it.
+    assert "TryPreparePreparedCountWindow(" in build
+    assert "prepared_count_window_shape, dense" in build
+    assert "prepared, admission_reason, true)" in build
+    assert "input->prepared_count_window = std::move(prepared);" in build
+    assert build.index("if (!admitted)") < build.index("cached.filtered_input = std::move(input);")
+    assert build.index("cached.filtered_input = std::move(input);") < build.index("published = true;")
+    # Both families report a family-specific ready verdict after the signature
+    # is stored, so a later replay reuses it instead of rebuilding.
+    assert build.index("cached.filtered_input_signature = signature;") < \
+        build.index('"PREPARED_MULTI_COUNT_FILTERED_INPUT_READY"')
+    assert '"PREPARED_COUNT_FILTERED_INPUT_READY"' in build
+    assert "cached.filtered_input_closed = true;" in build
+    assert 'reused ? "MATERIALIZED" : "PREVIOUSLY_REJECTED"' in build
+    assert "DestroyBatch(dense)" in build
+    replay = source.split(
+        "const auto dense_input = state.filtered_resident_input_swap &&", 1)[1].split(
+        "if (state.prepared_avg_window_enabled) {", 1)[0]
+    assert "state.TryBuildFilteredResidentInput(*native_plan, cached)" in replay
+    assert "if (!dense_input) {" in replay
+    assert "state.ReplayPreparedPredicates(*native_plan, cached);" in replay
+    # The dense input reports as growth, never as a saving: the whole-morsel
+    # program it replaces stays resident.
+    resident = source.split("// Charge every byte this resident entry still holds", 1)[1].split(
+        "state.hook_state_ref->RecordAggregateBatchCache(", 1)[0]
+    assert "cache.reservation.Bytes();" in resident
+    assert "cached.prepared_multi_count_window->reservation.Bytes() +" in resident
+    assert "cached.filtered_input->reservation.Bytes();" in resident
+    # The single COUNT window consumes the dense batch on the same terms.
+    count_replay = source.split(
+        "// The dense predicate selection replaces the whole-morsel", 1)[1].split(
+        "state.grouped_window_executed = true;", 1)[0]
+    assert "cached.filtered_input->prepared_count_window" in count_replay
+    assert "cached.filtered_input->batch" in count_replay
+    assert "cached.prepared_count_window->reservation.Bytes() +" in count_replay

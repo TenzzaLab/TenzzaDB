@@ -74,10 +74,12 @@ bool TryGetPreparedUngroupedAggregateShape(const NativePlan &plan,
         plan.string_case || !plan.string_transforms.empty() || !plan.varchar_dictionary_requests.empty() ||
         !plan.values.empty() || plan.join || plan.stage_graph || !plan.grouped_keys.empty() ||
         !plan.filtered_output_sources.empty()) return false;
-    bool has_minmax = false, has_additive = false;
-    for (const auto &aggregate : plan.aggregates)
+    bool has_minmax = false, has_additive = false, has_distinct = false;
+    for (const auto &aggregate : plan.aggregates) {
         has_additive |= aggregate.backend_spec.kind == TQEX_AGGREGATE_KIND_SUM ||
                         aggregate.backend_spec.kind == TQEX_AGGREGATE_KIND_AVG;
+        has_distinct |= aggregate.backend_spec.kind == TQEX_AGGREGATE_KIND_COUNT_DISTINCT;
+    }
     string signature = has_additive ? "prepared-ungrouped:pristine:v2" : "prepared-ungrouped:pristine:v1";
     for (const auto &aggregate : plan.aggregates) {
         const auto &original = aggregate.backend_spec;
@@ -86,7 +88,12 @@ bool TryGetPreparedUngroupedAggregateShape(const NativePlan &plan,
         const bool count = original.kind == TQEX_AGGREGATE_KIND_COUNT_STAR || original.kind == TQEX_AGGREGATE_KIND_COUNT_VALUE;
         const bool sum = original.kind == TQEX_AGGREGATE_KIND_SUM;
         const bool average = original.kind == TQEX_AGGREGATE_KIND_AVG;
-        if (!minmax && !count && !sum && !average) return false;
+        const bool distinct = original.kind == TQEX_AGGREGATE_KIND_COUNT_DISTINCT;
+        if (!minmax && !count && !sum && !average && !distinct) return false;
+        // COUNT(DISTINCT) resolves once at prepare over the whole immutable
+        // input, so it must never join the additive (v2) lane set, whose
+        // replay body is captured with input-independent shapes.
+        if (distinct && has_additive) return false;
         tqex_prepared_ungrouped_aggregate_spec spec {};
         spec.kind = original.kind;
         spec.input_slot = original.input_index;
@@ -125,6 +132,7 @@ bool TryGetPreparedUngroupedAggregateShape(const NativePlan &plan,
                 (minmax && aggregate.result_type != aggregate.input_type) ||
                 (count && aggregate.result_type != LogicalType::BIGINT) ||
                 (sum && aggregate.result_type != LogicalType::HUGEINT) ||
+                (distinct && aggregate.result_type != LogicalType::BIGINT) ||
                 (average && aggregate.result_type != LogicalType::DOUBLE)) return false;
         }
         has_minmax |= minmax;
@@ -140,7 +148,9 @@ bool TryGetPreparedUngroupedAggregateShape(const NativePlan &plan,
             ":" + std::to_string(spec.input_slot) + ":" + aggregate.input_type.ToString() +
             ":" + aggregate.result_type.ToString();
     }
-    if (!has_minmax && !has_additive) return false; // Preserve metadata-only COUNT(*) ownership.
+    // Pure metadata-only COUNT(*) ownership stays with the statistics path;
+    // COUNT(DISTINCT) has no metadata answer and must claim this program.
+    if (!has_minmax && !has_additive && !has_distinct) return false;
     for (idx_t output = 0; output < plan.types.size(); ++output) {
         const auto index = plan.aggregate_output_indices[output];
         if (index >= plan.aggregates.size()) return false;

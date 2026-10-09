@@ -53,6 +53,71 @@ def test_grouped_distinct_window_projection_and_null_distinct(tmp_path, mode, ke
 
 
 @pytest.mark.parametrize("mode", ["tqex-gpu", "tqex-hybrid"])
+def test_bigint_sum_and_avg_inputs_keep_grouped_distinct_replay(tmp_path, mode):
+    """BIGINT SUM/AVG carriers admit: ClickBench stores integer columns as BIGINT."""
+    device = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "cpu")
+    if not device.startswith("cuda:"):
+        pytest.skip("requires real CUDA graph capture")
+    database = tmp_path / "bigint-window.duckdb"
+    setup = duckdb.connect(str(database), config={"threads": 8})
+    setup.execute(
+        "CREATE TABLE events AS SELECT CAST(g AS BIGINT) AS region, "
+        "CAST(i * 3 AS BIGINT) AS amount, CAST(i % 17 AS BIGINT) AS width, "
+        "CAST(i % 11 AS BIGINT) AS visitor "
+        "FROM range(1, 13) AS grp(g), LATERAL range(g * 11) AS input_rows(i)"
+    )
+    query = ("SELECT region, SUM(amount), COUNT(*) AS c, AVG(width), COUNT(DISTINCT visitor) "
+             "FROM events GROUP BY region ORDER BY c DESC LIMIT 10")
+    expected = setup.execute(query).fetchall()
+    setup.close()
+    target = tqex.connect(database, read_only=True, mode=mode, device=device, require_native=True)
+    try:
+        target.execute("SET tqex_cuda_graph='auto'")
+        # The first execution builds the resident batch; replay starts warm.
+        assert target.execute(query).fetchall() == expected
+        for _ in range(3):
+            assert target.execute(query).fetchall() == expected
+            status = target.status()
+            assert status["cuda_graph_reason"] == "GROUPED_DISTINCT_WINDOW_REPLAY"
+            assert status["cuda_graph_hit"]
+            assert status["native_physical_children"] == 0
+            assert status["cpu_fallback_executions"] == 0
+    finally:
+        target.close()
+
+
+@pytest.mark.parametrize("mode", ["tqex-gpu", "tqex-hybrid"])
+def test_out_of_range_bigint_sum_declines_replay_but_stays_native(tmp_path, mode):
+    """Values beyond the declared accumulation bound fall back, never overflow."""
+    device = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "cpu")
+    if not device.startswith("cuda:"):
+        pytest.skip("requires real CUDA native execution")
+    database = tmp_path / "bigint-range-window.duckdb"
+    setup = duckdb.connect(str(database), config={"threads": 8})
+    setup.execute(
+        "CREATE TABLE events AS SELECT CAST(i % 5 AS BIGINT) AS region, "
+        "CAST(i * 900000000000000 AS BIGINT) AS amount, CAST(i % 19 AS BIGINT) AS width, "
+        "CAST(i % 3 AS BIGINT) AS visitor FROM range(131) AS input_rows(i)"
+    )
+    query = ("SELECT region, SUM(amount), COUNT(*) AS c, AVG(width), COUNT(DISTINCT visitor) "
+             "FROM events GROUP BY region ORDER BY c DESC LIMIT 10")
+    expected = setup.execute(query).fetchall()
+    setup.close()
+    target = tqex.connect(database, read_only=True, mode=mode, device=device, require_native=True)
+    try:
+        target.execute("SET tqex_cuda_graph='auto'")
+        assert sorted(target.execute(query).fetchall()) == sorted(expected)
+        for _ in range(3):
+            assert sorted(target.execute(query).fetchall()) == sorted(expected)
+            status = target.status()
+            assert not status["cuda_graph_hit"]
+            assert status["native_physical_children"] == 0
+            assert status["cpu_fallback_executions"] == 0
+    finally:
+        target.close()
+
+
+@pytest.mark.parametrize("mode", ["tqex-gpu", "tqex-hybrid"])
 def test_rejected_nullable_sum_keeps_general_native_state(tmp_path, mode):
     device = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "cpu")
     if not device.startswith("cuda:"):

@@ -138,5 +138,12 @@ def test_minute_shape_has_fixed_producer_and_policy_independent_input_contract()
     assert 'signature += ":key="' in source and '":transform="' in source
     physical = (root / "duckdb_extension/src/tqex/physical_tqex_execution.cpp").read_text()
     assert "plan.expression_program && apply_row_expressions" in physical
-    assert "state.prepared_multi_count_window_shape.has_key_transforms" in physical
+    # The minute key owns its producer, so the warm input boundary must skip
+    # the row expression whenever the admitted shape asked for that transform.
+    # Every prepared window family shares that single boundary.
+    warm_input = physical.split("void ReplayPreparedPredicates(", 1)[1].split(
+        "\n    }", 1)[0]
+    assert "prepared_key_producer = prepared_multi_count_window_enabled &&" in warm_input
+    assert "prepared_multi_count_window_shape.has_key_transforms" in warm_input
+    assert "!prepared_key_producer" in warm_input
     assert "!prepared_key_producer" in physical

@@ -325,6 +325,32 @@ def test_empty_and_independently_bounded_windows(api, device, n, limit, offset):
         batch.close()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_empty_window_is_captured_not_merely_fallen_back(api):
+    # OFFSET at or past the group count leaves nothing to replay. The dense
+    # replay input is only admitted behind a captured graph, so a window with
+    # no rows must still report a real (empty) graph rather than the capture
+    # failure that captured=0 means everywhere else.
+    n = 7
+    batch, raw = fixture(api, 0, n=n)
+    state = C.c_void_p()
+    try:
+        spec = make_spec(n, 2, limit=10, offset=10000)
+        api.op("create", C.byref(spec), 0, C.byref(state))
+        api.op("prepare", state, batch.handle, 1)
+        api.op("capture", state)
+        captured = api.metrics(state)
+        assert captured.output_capacity == 0
+        assert captured.captured == 1
+        assert captured.capture_fallback == 0
+        api.op("replay", state, batch.handle, 1)
+        assert api.metrics(state).last_replay_used_graph == 1
+        assert api.result(state, 2)[0] == oracle(raw, [1] * n, spec) == []
+    finally:
+        api.lib.tqex_prepared_multi_count_window_destroy(state)
+        batch.close()
+
+
 def test_source_alias_ownership_and_duplicate_slot_charging(api):
     batch, _ = fixture(api, -1, key_type=2)
     state, alias = C.c_void_p(), C.c_void_p()

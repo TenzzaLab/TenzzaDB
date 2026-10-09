@@ -37,7 +37,7 @@ def test_batch_v4_provider_exports_bool_selection_intersection():
     library = ctypes.CDLL(str(NATIVE_LIBRARY))
     assert hasattr(library, "tqex_batch_intersect_selection_bool_slot")
     library.tqex_batch_c_api_version.restype = ctypes.c_uint32
-    assert library.tqex_batch_c_api_version() == 7
+    assert library.tqex_batch_c_api_version() == 8
 
 
 def test_backend_bridge_requires_and_wraps_batch_v4_intersection():

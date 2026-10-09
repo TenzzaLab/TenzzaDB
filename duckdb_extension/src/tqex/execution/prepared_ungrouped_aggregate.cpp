@@ -62,7 +62,8 @@ bool ValidSpecs(const vector<tqex_prepared_ungrouped_aggregate_spec> &specs) {
             continue;
         }
         if ((spec.kind != TQEX_AGGREGATE_KIND_COUNT_VALUE && spec.kind != TQEX_AGGREGATE_KIND_MIN &&
-             spec.kind != TQEX_AGGREGATE_KIND_MAX) || spec.input_slot < 0 ||
+             spec.kind != TQEX_AGGREGATE_KIND_MAX &&
+             spec.kind != TQEX_AGGREGATE_KIND_COUNT_DISTINCT) || spec.input_slot < 0 ||
             (spec.scalar_type != TQEX_BATCH_SCALAR_INT32 && spec.scalar_type != TQEX_BATCH_SCALAR_INT64)) return false;
         const auto inserted = sources.emplace(spec.input_slot, spec.scalar_type);
         if (!inserted.second && inserted.first->second != spec.scalar_type) return false;
@@ -94,7 +95,10 @@ bool ValidMetrics(const tqex_prepared_ungrouped_aggregate_metrics &m,
         m.retained_bytes - m.base_retained_bytes == m.private_pool_bytes && m.retained_bytes <= budget;
 }
 bool CountKind(int32_t kind) {
-    return kind == TQEX_AGGREGATE_KIND_COUNT_STAR || kind == TQEX_AGGREGATE_KIND_COUNT_VALUE;
+    // COUNT(DISTINCT) shares the count carrier contract: non-NULL, bounded by
+    // the row count, and never forced to equal it.
+    return kind == TQEX_AGGREGATE_KIND_COUNT_STAR || kind == TQEX_AGGREGATE_KIND_COUNT_VALUE ||
+           kind == TQEX_AGGREGATE_KIND_COUNT_DISTINCT;
 }
 bool AdditiveKind(int32_t kind) {
     return kind == TQEX_AGGREGATE_KIND_SUM || kind == TQEX_AGGREGATE_KIND_AVG;

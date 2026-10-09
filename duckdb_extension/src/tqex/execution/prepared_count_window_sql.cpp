@@ -172,7 +172,8 @@ bool TryGetPreparedCountWindowShape(const NativePlan &plan, NativePreparedCountW
 bool TryPreparePreparedCountWindow(const NativePlan &plan, const NativePreparedCountWindowShape &shape,
     const tqex_batch_state *batch, const vector<int32_t> &slots, int64_t row_count, uint64_t snapshot_id,
     shared_ptr<NativeStringDictionaryProgram> dictionary, ResidentCacheLedger &ledger,
-    shared_ptr<NativePreparedCountWindowCache> &cache, string &error) {
+    shared_ptr<NativePreparedCountWindowCache> &cache, string &error,
+    bool complete_filtered_input) {
     error.clear();
     CountTrace(plan, "prepare_enter", "CHECK", &shape, row_count, snapshot_id);
     const auto reject_early = [&](const char *reason) {
@@ -182,7 +183,12 @@ bool TryPreparePreparedCountWindow(const NativePlan &plan, const NativePreparedC
     if (!batch || !snapshot_id || row_count <= 0 || row_count > TQEX_PREPARED_COUNT_WINDOW_MAX_ROWS)
         return reject_early("BATCH_SNAPSHOT_ROWS");
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
-    if (!bind.table.IsDuckTable() || row_count != NumericCast<int64_t>(bind.table.GetStorage().GetTotalRows()))
+    // ``complete_filtered_input`` is only set by the caller that materialized
+    // the plan's immutable literal filters into this dense batch, so the row
+    // count deliberately differs from the table row count.
+    if (!bind.table.IsDuckTable() ||
+        (!complete_filtered_input &&
+         row_count != NumericCast<int64_t>(bind.table.GetStorage().GetTotalRows())))
         return reject_early("INCOMPLETE_INPUT_ROWS");
     if (shape.bounded_full_output && (bind.table.deleted ||
         !bind.table.ParentCatalog().GetAttached().IsReadOnly() || !bind.table.GetStorage().IsRoot()))

@@ -233,7 +233,8 @@ bool TryPreparePreparedMultiCountWindow(const NativePlan &plan, const NativePrep
     uint64_t snapshot, vector<ResidentVarcharDictionaryHandle> dictionaries, ResidentCacheLedger &ledger,
     shared_ptr<NativePreparedMultiCountWindowCache> &cache, string &error,
     const vector<ResidentVarcharDictionaryHandle> *parent_pins,
-    shared_ptr<NativeStringCaseCategoryCache> *case_category_cache) {
+    shared_ptr<NativeStringCaseCategoryCache> *case_category_cache,
+    bool complete_filtered_input) {
     error.clear();
     if (!plan.aggregate_backend || plan.aggregate_backend->DeviceIndex() < 0 ||
         plan.cuda_graph_policy != TqexFusionPolicy::AUTO ||
@@ -253,7 +254,12 @@ bool TryPreparePreparedMultiCountWindow(const NativePlan &plan, const NativePrep
         error = "PREPARED_MULTI_COUNT_CASE_SHAPE_MISMATCH"; return false;
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
-    if (!bind.table.IsDuckTable() || rows != NumericCast<int64_t>(bind.table.GetStorage().GetTotalRows())) {
+    // ``complete_filtered_input`` is only set by callers that materialized the
+    // plan's immutable literal filters into this dense batch, so the row count
+    // deliberately differs from the table row count.
+    if (!bind.table.IsDuckTable() ||
+        (!complete_filtered_input &&
+         rows != NumericCast<int64_t>(bind.table.GetStorage().GetTotalRows()))) {
         error = "PREPARED_MULTI_COUNT_INCOMPLETE_INPUT"; return false;
     }
     auto spec = shape.spec; spec.max_input_rows = rows;

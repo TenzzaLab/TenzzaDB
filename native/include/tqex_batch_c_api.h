@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define TQEX_BATCH_C_API_VERSION 7u
+#define TQEX_BATCH_C_API_VERSION 8u
 #define TQEX_BATCH_C_API_ERROR_CAPACITY 256u
 
 typedef enum tqex_batch_scalar_type {
@@ -156,6 +156,16 @@ TQEX_BATCH_C_API int32_t tqex_batch_gather_column(
     int64_t string_bytes_capacity, char *error, size_t error_capacity);
 
 TQEX_BATCH_C_API int64_t tqex_batch_row_count(const tqex_batch_state *state);
+// Produces a new batch holding exactly the gathered rows of ``state`` in
+// gather order, and returns it with every row selected. The source batch is
+// never modified. Column descriptors, validity, VARCHAR payloads and
+// authoritative dictionary codes/domains are preserved, so a compacted batch
+// may replace its source wherever the row set, not the row identity, is the
+// contract. The caller owns the returned batch and must destroy it.
+TQEX_BATCH_C_API int32_t tqex_batch_compact(
+    const tqex_batch_state *state, int32_t gather_mode,
+    const int64_t *row_indices, int64_t row_indices_count,
+    tqex_batch_state **out, char *error, size_t error_capacity);
 TQEX_BATCH_C_API int32_t tqex_batch_column_count(const tqex_batch_state *state);
 TQEX_BATCH_C_API int32_t tqex_batch_device_index(const tqex_batch_state *state);
 TQEX_BATCH_C_API int32_t tqex_batch_export_selection(

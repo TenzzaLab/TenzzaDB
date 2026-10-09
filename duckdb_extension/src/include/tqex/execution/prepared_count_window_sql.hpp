@@ -27,10 +27,14 @@ bool TryGetPreparedCountWindowShape(const NativePlan &, NativePreparedCountWindo
 // Caller proves immutable-root/autocommit snapshot and complete single resident
 // batch. Keep code/domain sidecars and raw input column storage unchanged across
 // uses: selection alone may vary. Return true only after graph capture + lease.
+// ``complete_filtered_input`` marks a dense batch that already carries this
+// plan's immutable literal filters, so its row count deliberately differs from
+// the table's and the program indexes only the surviving rows.
 bool TryPreparePreparedCountWindow(const NativePlan &, const NativePreparedCountWindowShape &,
     const tqex_batch_state *, const vector<int32_t> &slots, int64_t row_count, uint64_t snapshot_id,
     shared_ptr<NativeStringDictionaryProgram> dictionary, ResidentCacheLedger &,
-    shared_ptr<NativePreparedCountWindowCache> &, string &error);
+    shared_ptr<NativePreparedCountWindowCache> &, string &error,
+    bool complete_filtered_input = false);
 vector<vector<Value>> ExecutePreparedCountWindowSQL(const NativePlan &, const NativePreparedCountWindowShape &,
     const tqex_batch_state *, const NativePreparedCountWindowCache &);
 } // namespace tqex
