@@ -225,10 +225,12 @@ def test_filtered_resident_input_swap_defaults_on_and_fails_closed():
     admission = source.split("const char *dense_replay_rejection =", 1)[1].split(
         "filtered_resident_input_swap =", 1)[0]
     # The single COUNT window admits resident string predicates; the multi
-    # family keeps its literal-only policy so its admitted set does not change.
-    assert "FilteredResidentInputRejection(plan, true, false, false)" in admission
+    # family admits its fixed CASE/string producers through the same dense
+    # predicate replay while still rejecting arbitrary row expressions.
+    assert "FilteredResidentInputRejection(plan, true, false, false, false)" in admission
     assert "prepared_multi_count_window_shape.has_case_key" in admission
     assert "prepared_multi_count_window_shape.has_key_transforms" in admission
+    assert "prepared_multi_count_window_shape.has_case_key)" in admission
     swap = source.split(
         "filtered_resident_input_swap = dense_family_enabled", 1)[1].split(
         ";", 1)[0]
@@ -245,6 +247,8 @@ def test_filtered_resident_input_swap_defaults_on_and_fails_closed():
         "\n    }", 1)[0]
     assert "cached.resident_slots[source] < 0" in signature
     assert "NativeFilterPredicateSignature(plan, filter_slots)" in signature
+    assert 'signature = "string-only";' in signature
+    assert "filter.input_index >= cached.resident_slots.size()" in signature
     # The numeric signature misses resident string predicates, so the dense key
     # has to mix them in or two plans could share the wrong selection.
     assert "for (const auto &filter : plan.string_filters)" in signature
@@ -260,7 +264,8 @@ def test_filtered_resident_input_swap_defaults_on_and_fails_closed():
     assert build.index("if (cached.filtered_input_signature == signature) {") < \
         build.index("ReleaseFilteredResidentInput(cached, plan.aggregate_backend.get());")
     assert "TryPreparePreparedMultiCountWindow(" in build
-    assert "nullptr, nullptr, true)" in build
+    assert "&resident_cache_entry->pinned_dictionaries," in build
+    assert "&cached.string_case_category_cache, true)" in build
     # The single COUNT window can own the dense copy too, and only a family
     # whose program was admitted may publish it.
     assert "TryPreparePreparedCountWindow(" in build
@@ -287,9 +292,10 @@ def test_filtered_resident_input_swap_defaults_on_and_fails_closed():
     # program it replaces stays resident.
     resident = source.split("// Charge every byte this resident entry still holds", 1)[1].split(
         "state.hook_state_ref->RecordAggregateBatchCache(", 1)[0]
-    assert "cache.reservation.Bytes();" in resident
-    assert "cached.prepared_multi_count_window->reservation.Bytes() +" in resident
-    assert "cached.filtered_input->reservation.Bytes();" in resident
+    assert "cache.reservation.Bytes()" in resident
+    assert "if (cached.prepared_multi_count_window)" in resident
+    assert "cached.prepared_multi_count_window->reservation.Bytes()" in resident
+    assert "cached.filtered_input->reservation.Bytes()" in resident
     # The single COUNT window consumes the dense batch on the same terms.
     count_replay = source.split(
         "// The dense predicate selection replaces the whole-morsel", 1)[1].split(

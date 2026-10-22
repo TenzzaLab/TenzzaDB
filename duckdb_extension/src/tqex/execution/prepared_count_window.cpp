@@ -149,7 +149,9 @@ vector<tqex_prepared_count_window_row> NativeAggregateBackend::ExecutePreparedCo
     const auto metrics = PreparedCountWindowMetrics(program);
     if (written < 0 || written > program.spec.limit ||
         written > std::max<int64_t>(0, metrics.group_count - program.spec.offset) ||
-        metrics.replay_count <= 0 || bool(metrics.last_replay_used_graph) != program.use_graph)
+        metrics.replay_count <= 0 ||
+        (program.use_graph && !metrics.captured) ||
+        (!program.use_graph && metrics.last_replay_used_graph))
         throw ExecutorException("PREPARED_COUNT_INVALID_RESULT_FLAGS");
     rows.resize(NumericCast<idx_t>(written));
     std::set<std::pair<int32_t, int64_t>> seen;

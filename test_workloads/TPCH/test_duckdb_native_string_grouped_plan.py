@@ -91,9 +91,14 @@ class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
             "bool PlanRequiresStringColumns", 1
         )[0]
         self.assertIn("HasLengthOnlyCategoryTransforms", cache_gate)
+        # Bound the resident replay region by the end of the grouped warm path
+        # instead of the first nested branch: the multi-key count-once replay
+        # and the single-key replay both prepare dictionaries before applying
+        # string transforms, and the first "} else {" belongs to an inner
+        # sub-branch that no longer holds the calls.
         replay = physical.split(
             '"native grouped resident replay shape is invalid"', 1
-        )[1].split("} else {", 1)[0]
+        )[1].split("state.grouped_prepared = true;", 1)[0]
         self.assertLess(
             replay.index("PrepareVarcharDictionaryBatch"),
             replay.index("ApplyPreparedStringTransforms"),
@@ -798,8 +803,6 @@ class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
                 "SELECT k, MIN(k2), COUNT(*) AS c FROM unsupported_groups "
                 "GROUP BY k ORDER BY MIN(k2) LIMIT 10",
                 "SELECT k, MIN(k2), COUNT(*) AS c FROM unsupported_groups "
-                "WHERE k2 NOT LIKE 'x%y' GROUP BY k ORDER BY c DESC LIMIT 10",
-                "SELECT k, MIN(k2), COUNT(*) AS c FROM unsupported_groups "
                 "WHERE contains('abc', k2) GROUP BY k ORDER BY c DESC LIMIT 10",
                 "SELECT k, MIN(k2), COUNT(*) AS c FROM unsupported_groups "
                 "WHERE NOT contains('abc', k2) GROUP BY k ORDER BY c DESC LIMIT 10",
@@ -817,6 +820,33 @@ class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
                     self.assertEqual(status["selected_engine"], "none")
                     self.assertNotEqual(status["support_code"], "SUPPORTED")
                     self.assertEqual(status["cpu_fallback_executions"], before)
+        finally:
+            connection.close()
+
+    def test_negated_like_filter_runs_native_and_preserves_the_negation(self):
+        # Table-filter lowering has long mapped `!~~`/NOT LIKE onto the LIKE
+        # ordered-segment predicate with negate=1. This shape used to sit in
+        # the fail-closed list; keep it pinned as an exact native result so a
+        # regression cannot silently drop the NOT and return the complement.
+        connection = self._open_connection()
+        try:
+            connection.execute(
+                "CREATE TABLE negated_like_groups(k VARCHAR, k2 VARCHAR)"
+            )
+            connection.execute(
+                "INSERT INTO negated_like_groups VALUES "
+                "('a', 'x'), ('a', 'y'), ('b', 'x%y'), ('b', NULL), ('c', 'zzy')"
+            )
+            self._configure_native(connection, "tqex-hybrid", "cpu")
+            query = (
+                "SELECT k, MIN(k2), COUNT(*) AS c FROM negated_like_groups "
+                "WHERE k2 NOT LIKE 'x%y' GROUP BY k ORDER BY c DESC LIMIT 10"
+            )
+            before = self._status(connection)["cpu_fallback_executions"]
+            actual = connection.execute(query).fetchall()
+            status = self._status(connection)
+            self.assertEqual(actual, [("a", "x", 2), ("c", "zzy", 1)])
+            self._assert_native_status(status, "tqex-hybrid", before)
         finally:
             connection.close()
 

@@ -41,6 +41,7 @@ struct TqexStringDictionaryPredicateLutEntry {
 struct TqexStringDictionaryTransformLutEntry {
     std::string key;
     at::Tensor values;
+    int64_t derived_cardinality = 0;
 };
 
 struct tqex_string_dictionary_state {
@@ -637,6 +638,7 @@ TqexStringDictionaryAcquireTransformLut(
         if (entry.key == cache_key) {
             result.values = entry.values;
             result.cache_hit = true;
+            result.derived_cardinality = entry.derived_cardinality;
             return result;
         }
     }
@@ -673,9 +675,17 @@ TqexStringDictionaryAcquireTransformLut(
             throw std::runtime_error(
                 "string dictionary transform LUT builder returned an invalid tensor");
         }
+        // The derived category cardinality is invariant for an immutable LUT.
+        // Only INT32 code tensors publish it; other transform LUTs keep zero
+        // so their builders pay no extra device reduction.
+        int64_t derived_cardinality = 0;
+        if (expected_scalar_type == at::kInt && candidate.numel() > 0) {
+            derived_cardinality = candidate.max().item<int64_t>() + 1;
+        }
         TqexStringDictionaryTransformLutEntry entry {
-            cache_key, std::move(candidate)};
+            cache_key, std::move(candidate), derived_cardinality};
         result.values = entry.values;
+        result.derived_cardinality = entry.derived_cardinality;
         state->transform_luts.push_back(std::move(entry));
         state->transform_lut_payload_bytes.store(
             projected_cache_payload, std::memory_order_relaxed);

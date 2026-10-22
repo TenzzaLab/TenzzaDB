@@ -158,8 +158,7 @@ public:
     RebindQueryInfo OnExecutePrepared(ClientContext &context, PreparedStatementCallbackInfo &info,
                                       RebindQueryInfo current_rebind) override;
 
-    void CapturePlan(string plan_json);
-    void CaptureError(string error);
+    void CapturePlan(const LogicalOperator &plan);
     void RecordFinalizedPlan();
     void RecordPhysicalHandoff();
     void RecordCpuFallbackExecution();
@@ -223,6 +222,8 @@ private:
     bool optimizer_epoch_armed = false;
     bool optimizer_post_completed = false;
     bool hook_opted_in = false;
+    uint64_t last_plan_fingerprint = 0;
+    bool plan_json_fingerprint_valid = false;
     NativePlanCandidate pending_native_candidate;
     bool pending_reject_duckdb_fallback = false;
     TqexSemanticFilterCapture pending_semantic_filters;

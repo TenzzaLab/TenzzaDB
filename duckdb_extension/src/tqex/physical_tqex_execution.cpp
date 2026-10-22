@@ -1568,6 +1568,12 @@ bool FilteredResidentInputRequested() {
     return true;
 }
 
+bool PlanHasResidentPredicates(const NativePlan &plan) {
+    return plan.filter_program || !plan.filter_clauses.empty() ||
+        !plan.filter_input_indices.empty() || !plan.string_filters.empty() ||
+        !plan.string_filter_programs.empty();
+}
+
 // Admission policy for that input. The surviving row set is materialized once
 // and reused by every later replay, so it must be a pure function of the
 // immutable snapshot plus this plan's literal table filters. Any query-local
@@ -1575,18 +1581,17 @@ bool FilteredResidentInputRequested() {
 // key producers) disqualifies the swap; NULL means admitted.
 //
 // ``allow_string_predicates`` splits the two families. The multi COUNT window
-// keeps its original literal-only policy so its already-admitted set does not
-// change. The single COUNT window admits resident string predicates
-// (``<> ''`` and friends) because the dense builder replays exactly the same
-// predicate pass the ordinary warm path runs and then gathers the surviving
-// rows, so the selection is identical.
+// admits the fixed CASE producer and string predicates because its dense
+// builder gathers the same selection the ordinary warm path computes. Both
+// families still reject query-local row expressions and transforms, whose
+// full-input features cannot be reconstructed from a filtered copy.
 const char *FilteredResidentInputRejection(
     const NativePlan &plan, bool allow_string_predicates, bool has_case_key,
-    bool has_key_transforms) {
+    bool has_key_transforms, bool allow_case_key) {
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || plan.stage_graph) {
         return "NOT_GROUPED_AGGREGATE";
     }
-    if (has_case_key) {
+    if (has_case_key && !allow_case_key) {
         return "CASE_KEY_PRODUCER";
     }
     if (has_key_transforms) {
@@ -1595,20 +1600,23 @@ const char *FilteredResidentInputRejection(
     if (plan.fused_expression_program) {
         return "FUSED_EXPRESSION_PROGRAM";
     }
-    if (plan.expression_program || plan.joined_expression_program ||
-        !plan.expression_instructions.empty() ||
-        !plan.expression_outputs.empty() ||
-        !plan.stage_expression_programs.empty()) {
+    if (!has_case_key &&
+        (plan.expression_program || plan.joined_expression_program ||
+         !plan.expression_instructions.empty() ||
+         !plan.expression_outputs.empty() ||
+         !plan.stage_expression_programs.empty())) {
         return "ROW_EXPRESSIONS";
     }
     if (!allow_string_predicates &&
         (!plan.string_filters.empty() || !plan.string_filter_programs.empty())) {
         return "STRING_PREDICATE";
     }
-    if (plan.string_case_program || !plan.string_transforms.empty()) {
+    if ((!has_case_key && plan.string_case_program) ||
+        !plan.string_transforms.empty()) {
         return "STRING_TRANSFORM";
     }
-    if (!plan.filter_program || plan.filter_clauses.empty()) {
+    if ((!plan.filter_program || plan.filter_clauses.empty()) &&
+        plan.string_filters.empty()) {
         return "NO_LITERAL_PREDICATE";
     }
     return nullptr;
@@ -1739,8 +1747,11 @@ public:
             plan, prepared_multi_count_window_shape, false);
         prepared_multi_count_window_candidate = prepared_multi_count_input_candidate &&
             plan.cuda_graph_policy == TqexFusionPolicy::AUTO;
+        const bool prepared_multi_filtered_input =
+            PlanHasResidentPredicates(plan);
         string prepared_multi_admission_reason;
         if (!grouped_topn_pipeline_hit && !grouped_distinct_window_enabled && !prepared_count_window_enabled &&
+            !plan.grouped_filtered_topn &&
             prepared_multi_count_window_candidate && resident_cache_hit && resident_cache_entry &&
             resident_cache_entry->complete && resident_cache_entry->batches.size() == 1) {
             auto &cached = resident_cache_entry->batches[0];
@@ -1761,6 +1772,18 @@ public:
                     &resident_cache_entry->pinned_dictionaries, &cached.string_case_category_cache);
             }
         }
+        if (!prepared_multi_count_window_enabled &&
+            prepared_multi_count_window_candidate &&
+            (prepared_multi_filtered_input || plan.grouped_filtered_topn) &&
+            resident_cache_hit && resident_cache_entry &&
+            resident_cache_entry->complete &&
+            resident_cache_entry->batches.size() == 1) {
+            auto &cached = resident_cache_entry->batches[0];
+            const auto signature = FilteredResidentInputSignature(plan, cached);
+            prepared_multi_count_window_enabled = !signature.empty() &&
+                cached.filtered_input_signature == signature && cached.filtered_input &&
+                cached.filtered_input->prepared_multi_count_window;
+        }
         // Optional dense replay input: without it every warm replay re-derives
         // the same literal predicate selection across the whole resident
         // morsel before a replay that only needs the surviving rows.
@@ -1771,16 +1794,19 @@ public:
         // family did not claim this plan, so at most one family owns the dense
         // copy. Its string-predicate policy differs; see the rejection helper.
         const bool dense_count_family = prepared_count_window_enabled;
-        const bool dense_multi_family = prepared_multi_count_window_enabled;
+        const bool dense_multi_family = prepared_multi_count_window_enabled ||
+            (prepared_multi_count_window_candidate &&
+             (prepared_multi_filtered_input || plan.grouped_filtered_topn));
         const bool dense_family_enabled = dense_count_family || dense_multi_family;
         const char *dense_replay_rejection =
             dense_count_family
-                ? FilteredResidentInputRejection(plan, true, false, false)
+                ? FilteredResidentInputRejection(plan, true, false, false, false)
                 : dense_multi_family
                       ? FilteredResidentInputRejection(
                             plan, false,
                             prepared_multi_count_window_shape.has_case_key,
-                            prepared_multi_count_window_shape.has_key_transforms)
+                            prepared_multi_count_window_shape.has_key_transforms,
+                            prepared_multi_count_window_shape.has_case_key)
                       : "PREPARED_WINDOW_NOT_ENABLED";
         const char *dense_replay_reason =
             !dense_family_enabled ? "PREPARED_WINDOW_NOT_ENABLED"
@@ -1820,7 +1846,7 @@ public:
             std::fprintf(stderr,
                 "TQEX_PREPARED_MULTI_TRACE phase=filtered-input-admission enabled=%d reason=%s "
                 "prepared_multi=%d prepared_count=%d fused=%d expressions=%llu string_filters=%llu string_case=%d "
-                "string_transforms=%llu filter_program=%d filter_clauses=%llu stage_graph=%d "
+                "string_transforms=%llu filter_program=%d filter_clauses=%llu filtered_topn=%d stage_graph=%d "
                 "signature_bytes=%llu filter_inputs=%llu filter_slots=%s\n",
                 int(filtered_resident_input_swap), dense_replay_reason,
                 int(prepared_multi_count_window_enabled),
@@ -1832,6 +1858,7 @@ public:
                 static_cast<unsigned long long>(plan.string_transforms.size()),
                 int(plan.filter_program != nullptr),
                 static_cast<unsigned long long>(plan.filter_clauses.size()),
+                int(plan.grouped_filtered_topn),
                 int(plan.stage_graph != nullptr),
                 static_cast<unsigned long long>(dense_signature_bytes),
                 static_cast<unsigned long long>(plan.filter_input_indices.size()),
@@ -3172,7 +3199,8 @@ public:
 
     void MaybePrewarmPreparedMultiCountWindow(const NativePlan &plan) {
         if (!prepared_multi_count_window_candidate || !resident_cache_build || resident_cache_disabled ||
-            !resident_cache_entry || resident_cache_entry->batches.size() != 1) return;
+            !resident_cache_entry || resident_cache_entry->batches.size() != 1 ||
+            plan.grouped_filtered_topn) return;
         auto &cached = resident_cache_entry->batches[0];
         if ((!plan.varchar_dictionary_requests.empty() && !cached.dictionary_sidecars_retained) ||
             cached.prepared_multi_count_window) return;
@@ -3245,19 +3273,29 @@ public:
             }
             filter_slots.push_back(cached.resident_slots[source]);
         }
-        if (filter_slots.empty()) {
+        if (filter_slots.empty() && plan.string_filters.empty()) {
             return string();
         }
-        auto signature = NativeFilterPredicateSignature(plan, filter_slots);
-        if (signature.empty()) {
-            return string();
+        string signature;
+        if (!filter_slots.empty()) {
+            signature = NativeFilterPredicateSignature(plan, filter_slots);
+            if (signature.empty()) {
+                return string();
+            }
+        } else {
+            signature = "string-only";
         }
         // ``NativeFilterPredicateSignature`` encodes the numeric clauses only.
         // Resident string predicates run as a separate program, so mix their
         // specs in too; otherwise two plans over the same columns could reuse
         // a dense selection built for a different predicate.
         for (const auto &filter : plan.string_filters) {
-            signature += "|s" + std::to_string(filter.input_index) + ":" +
+            if (filter.input_index >= cached.resident_slots.size() ||
+                cached.resident_slots[filter.input_index] < 0) {
+                return string();
+            }
+            signature += "|s" +
+                         std::to_string(cached.resident_slots[filter.input_index]) + ":" +
                          std::to_string(filter.kind) + ":" +
                          std::to_string(filter.like_kind) + ":" +
                          std::to_string(filter.negate) + ":" +
@@ -3420,7 +3458,9 @@ public:
                             dense_rows,
                             static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dense)),
                             std::move(dictionaries), *varchar_dictionary_ledger,
-                            prepared, admission_reason, nullptr, nullptr, true);
+                            prepared, admission_reason,
+                            &resident_cache_entry->pinned_dictionaries,
+                            &cached.string_case_category_cache, true);
                         if (!admitted) {
                             reason = "PREPARED_MULTI_COUNT_FILTERED_INPUT_REJECTED:" +
                                      admission_reason;
@@ -13069,6 +13109,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 const auto &cache = *cached.prepared_ungrouped_aggregate;
                 const auto metrics = native_plan->aggregate_backend->PreparedUngroupedAggregateMetrics(*cache.program);
                 const auto phase_end = std::chrono::steady_clock::now();
+                MaterializeUngroupedAggregateResults(*native_plan, state.aggregate_results, chunk);
+                const auto phase_materialize = std::chrono::steady_clock::now();
                 if (ungrouped_trace) {
                     const auto micros = [](const std::chrono::steady_clock::time_point &from,
                                            const std::chrono::steady_clock::time_point &to) {
@@ -13079,14 +13121,15 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     std::fprintf(stderr,
                         "TQEX_PREPARED_UNGROUPED_TRACE phase=operator rows=%lld specs=%zu "
                         "truncate_us=%.1f selection_reset_us=%.1f execute_us=%.1f metrics_us=%.1f "
-                        "host_total_us=%.1f\n",
+                        "materialize_us=%.1f host_total_us=%.1f\n",
                         static_cast<long long>(cached.row_count),
                         static_cast<size_t>(native_plan->aggregates.size()),
                         micros(phase_start, phase_truncate),
                         micros(phase_truncate, phase_reset),
                         micros(phase_reset, phase_execute),
                         micros(phase_execute, phase_end),
-                        micros(phase_start, phase_end));
+                        micros(phase_end, phase_materialize),
+                        micros(phase_start, phase_materialize));
                 }
                 hook_state->RecordNativeProfile(0, 0, NumericCast<idx_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -13096,7 +13139,6 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     "PREPARED_UNGROUPED_AGGREGATE_REPLAY");
                 hook_state->RecordAggregateBatchCache(true,
                     state.resident_cache_entry->byte_size + cache.reservation.Bytes());
-                MaterializeUngroupedAggregateResults(*native_plan, state.aggregate_results, chunk);
                 return SourceResultType::FINISHED;
             }
             idx_t scan_time_ns = 0;
@@ -14186,6 +14228,36 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 }
                 return SourceResultType::HAVE_MORE_OUTPUT;
             }
+            // A filtered multi-key COUNT cannot run over the unfiltered
+            // resident batch: the prepared program has no predicate pass.
+            // Build and admit its dense filtered input first, then let the
+            // normal prepared-window branch replay it. A rejected build falls
+            // through to the ordinary native aggregate path.
+            if (state.filtered_resident_input_swap &&
+                state.prepared_multi_count_window_candidate &&
+                !state.prepared_count_window_enabled &&
+                !state.prepared_multi_count_window_enabled &&
+                state.resident_cache_entry &&
+                state.resident_cache_entry->batches.size() == 1) {
+                auto &cached = state.resident_cache_entry->batches[0];
+                if (state.TryBuildFilteredResidentInput(*native_plan, cached) &&
+                    cached.filtered_input &&
+                    cached.filtered_input->prepared_multi_count_window) {
+                    state.prepared_multi_count_window_enabled = true;
+                }
+            }
+            if (state.prepared_multi_count_window_enabled &&
+                !state.prepared_count_window_enabled &&
+                state.resident_cache_entry &&
+                state.resident_cache_entry->batches.size() == 1) {
+                auto &cached = state.resident_cache_entry->batches[0];
+                const auto dense_ready = state.filtered_resident_input_swap &&
+                    cached.filtered_input &&
+                    cached.filtered_input->prepared_multi_count_window;
+                if (!cached.prepared_multi_count_window && !dense_ready) {
+                    state.prepared_multi_count_window_enabled = false;
+                }
+            }
             if (state.prepared_count_window_enabled || state.prepared_multi_count_window_enabled ||
                 state.prepared_multi_distinct_window_enabled || state.prepared_avg_window_enabled) {
                 if (!state.grouped_window_executed) {
@@ -14292,9 +14364,10 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             state.resident_cache_entry->byte_size +
                             cache.reservation.Bytes() + case_category_bytes;
                         if (dense_input) {
-                            resident_bytes +=
-                                cached.prepared_multi_count_window->reservation.Bytes() +
-                                cached.filtered_input->reservation.Bytes();
+                            if (cached.prepared_multi_count_window) {
+                                resident_bytes += cached.prepared_multi_count_window->reservation.Bytes();
+                            }
+                            resident_bytes += cached.filtered_input->reservation.Bytes();
                         }
                         state.hook_state_ref->RecordAggregateBatchCache(
                             true, resident_bytes);

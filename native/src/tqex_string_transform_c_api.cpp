@@ -915,8 +915,10 @@ bool AppendDictionaryDomainColumn(
                 .codes.to(at::kInt).contiguous();
         });
     if (category_codes.values.defined()) {
-        const auto cardinality = domain.cardinality == 0 ? int64_t {0}
-            : int64_t {category_codes.values.max().item<int32_t>()} + 1;
+        // The LUT is immutable and dictionary-owned, so its cardinality was
+        // computed once at build time. Rereading it here used to force a
+        // blocking device reduction on every replay of every morsel.
+        const auto cardinality = category_codes.derived_cardinality;
         auto codes = at::zeros({batch->row_count},
             at::TensorOptions().dtype(at::kInt).device(state.device));
         if (domain.cardinality > 0) {

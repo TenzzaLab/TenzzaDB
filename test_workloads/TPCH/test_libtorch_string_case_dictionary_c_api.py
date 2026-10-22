@@ -377,6 +377,7 @@ class StringCaseDictionaryCApiTests(unittest.TestCase):
         *,
         selection=None,
         device=-1,
+        predicate_scalar=1,
     ):
         row_count = len(values)
         self.assertEqual(
@@ -410,11 +411,11 @@ class StringCaseDictionaryCApiTests(unittest.TestCase):
             search_slot = self._add_fixed(
                 batch,
                 [0 if value else 1 for value in condition],
-                1,
+                predicate_scalar,
                 condition_validity,
             )
             adv_slot = self._add_fixed(
-                batch, [0] * row_count, 1, [1] * row_count
+                batch, [0] * row_count, predicate_scalar, [1] * row_count
             )
 
             max_string_bytes = max(1, sum(len(value) for value in values))

@@ -184,10 +184,18 @@ std::pair<at::Tensor, at::Tensor> ProduceCaseFeature(
     tqex_prepared_multi_count_window_state &s, const tqex_batch_state &batch,
     const tqex_string_case_dictionary_result *metadata) {
     const auto &c = s.case_spec;
+    const bool int64_predicate =
+        c.predicate_kind == TQEX_PREPARED_MULTI_COUNT_CASE_INT64_EQ_AND;
+    const auto batch_scalar = int64_predicate
+        ? TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_INT64
+        : TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_INT32;
+    const auto expression_scalar = int64_predicate
+        ? TQEX_EXPRESSION_SCALAR_INT64
+        : TQEX_EXPRESSION_SCALAR_INT32;
     tqex_batch_state local(batch.row_count, batch.device_index, batch.device);
     local.selection = at::ones({batch.row_count}, batch.selection.options());
     for (auto slot : {c.left_slot, c.right_slot}) {
-        auto source = Source(batch, {slot, TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_INT32, 0});
+        auto source = Source(batch, {slot, batch_scalar, 0});
         s.case_metrics.predicate_retained_bytes = CheckedBytes(
             static_cast<__int128>(s.case_metrics.predicate_retained_bytes) +
             source.values.storage().nbytes() + source.validity.storage().nbytes());
@@ -199,10 +207,10 @@ std::pair<at::Tensor, at::Tensor> ProduceCaseFeature(
     for (int i = 0; i < 2; ++i) {
         auto &column = instructions[i * 3];
         column.opcode = TQEX_EXPRESSION_OPCODE_COLUMN;
-        column.result_type = TQEX_EXPRESSION_SCALAR_INT32; column.input_index = i;
+        column.result_type = expression_scalar; column.input_index = i;
         auto &constant = instructions[i * 3 + 1];
         constant.opcode = TQEX_EXPRESSION_OPCODE_CONSTANT;
-        constant.result_type = TQEX_EXPRESSION_SCALAR_INT32;
+        constant.result_type = expression_scalar;
         constant.int64_value = i ? c.right_constant : c.left_constant;
         instructions[i * 3 + 2].opcode = TQEX_EXPRESSION_OPCODE_EQUAL;
         instructions[i * 3 + 2].result_type = TQEX_EXPRESSION_SCALAR_BOOL;
@@ -442,13 +450,16 @@ extern "C" int32_t tqex_prepared_multi_count_window_create_with_case_key(
     return Check(error, size, [&] {
         Require(spec && c && out && c->struct_size == sizeof(*c) &&
             c->abi_version == TQEX_PREPARED_MULTI_COUNT_CASE_KEY_VERSION && !c->reserved &&
-            c->predicate_kind == TQEX_PREPARED_MULTI_COUNT_CASE_INT32_EQ_AND &&
+            (c->predicate_kind == TQEX_PREPARED_MULTI_COUNT_CASE_INT32_EQ_AND ||
+             c->predicate_kind == TQEX_PREPARED_MULTI_COUNT_CASE_INT64_EQ_AND) &&
             c->key_index >= 0 && c->key_index < spec->window.key_count && c->key_index < 8 &&
             c->left_slot >= 0 && c->right_slot >= 0 && c->source_slot >= 0 &&
-            c->left_constant >= std::numeric_limits<int32_t>::min() &&
-            c->left_constant <= std::numeric_limits<int32_t>::max() &&
-            c->right_constant >= std::numeric_limits<int32_t>::min() &&
-            c->right_constant <= std::numeric_limits<int32_t>::max(), "invalid multi COUNT CASE descriptor");
+            (c->predicate_kind == TQEX_PREPARED_MULTI_COUNT_CASE_INT64_EQ_AND ||
+             (c->left_constant >= std::numeric_limits<int32_t>::min() &&
+              c->left_constant <= std::numeric_limits<int32_t>::max() &&
+              c->right_constant >= std::numeric_limits<int32_t>::min() &&
+              c->right_constant <= std::numeric_limits<int32_t>::max())),
+            "invalid multi COUNT CASE descriptor");
         const auto &key = spec->window.keys[c->key_index];
         Require(key.slot == c->source_slot && key.scalar_type == TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_AUTHORITATIVE_STRING,
             "multi COUNT CASE requires original authoritative source key");
@@ -529,8 +540,12 @@ extern "C" int32_t tqex_prepared_multi_count_window_replay(tqex_prepared_multi_c
             Require(SameTensor(actual.values, expected.values) && SameTensor(actual.validity, expected.validity),
                 "multi COUNT source storage mismatch");
         }
+        const auto predicate_scalar =
+            s->case_spec.predicate_kind == TQEX_PREPARED_MULTI_COUNT_CASE_INT64_EQ_AND
+                ? TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_INT64
+                : TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_INT32;
         for (const auto &expected : s->predicate_sources) {
-            const auto actual = Source(*batch, {expected.slot, TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_INT32, 0});
+            const auto actual = Source(*batch, {expected.slot, predicate_scalar, 0});
             Require(SameTensor(actual.values, expected.values) && SameTensor(actual.validity, expected.validity),
                 "multi COUNT CASE predicate storage mismatch");
         }

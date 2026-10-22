@@ -7,9 +7,11 @@
 #include "tqex_plan_generator.hpp"
 #include "tqex/native_phase_scope.hpp"
 #include <atomic>
+#include <cstring>
 #include <limits>
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/execution/expression_executor.hpp"
@@ -21,23 +23,30 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/filter/optional_filter.hpp"
-#include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_column_data_get.hpp"
-#include "duckdb/planner/operator/logical_filter.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_execute.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_limit.hpp"
+#include "duckdb/planner/operator/logical_order.hpp"
 #include "duckdb/planner/operator/logical_prepare.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_top_n.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 
 #if __has_include("duckdb/main/extension_callback_manager.hpp")
@@ -1218,13 +1227,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
             "native lowering raised a non-standard exception");
         state->CaptureNativeCandidate(epoch, std::move(candidate));
     }
-    try {
-        state->CapturePlan(TqexPlanGenerator::CreatePlanJson(*plan));
-    } catch (std::exception &exception) {
-        state->CaptureError(exception.what());
-    } catch (...) {
-        state->CaptureError("unknown plan capture error");
-    }
+    state->CapturePlan(*plan);
 }
 
 unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctionBindInput &input,
@@ -1780,17 +1783,212 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
     return RebindQueryInfo::DO_NOT_REBIND;
 }
 
-void TqexClientContextState::CapturePlan(string plan_json) {
+namespace {
+
+// The optimizer hook publishes the DuckDB plan as debug JSON. Rebuilding that
+// JSON on every execution is pure instrumentation overhead inside the timed
+// path, and repeated executions of one statement produce byte-identical JSON.
+// The fingerprint below mirrors every field TqexPlanGenerator serializes, so a
+// stable fingerprint lets the hook reuse the previous serialization instead of
+// rebuilding it while still tracking real plan changes.
+void MixFingerprint(uint64_t &state, uint64_t value) {
+    state ^= value + 0x9e3779b97f4a7c15ULL + (state << 6) + (state >> 2);
+}
+
+// Value::Hash() materializes a one-element vector pair per call, which is far
+// too heavy for a per-constant fingerprint on aggregate-heavy plans. Hash the
+// scalar payloads directly and fall back to Value::Hash() only for the rare
+// composite constant.
+void MixConstantFingerprint(uint64_t &state, const Value &value) {
+    MixFingerprint(state, static_cast<uint64_t>(value.type().id()));
+    if (value.IsNull()) {
+        return;
+    }
+    switch (value.type().id()) {
+    case LogicalTypeId::BOOLEAN:
+        MixFingerprint(state, value.GetValue<bool>() ? 1ULL : 0ULL);
+        break;
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+        MixFingerprint(state, static_cast<uint64_t>(value.GetValue<int64_t>()));
+        break;
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::UBIGINT:
+        MixFingerprint(state, static_cast<uint64_t>(value.GetValue<uint64_t>()));
+        break;
+    case LogicalTypeId::FLOAT:
+    case LogicalTypeId::DOUBLE: {
+        const auto number = value.GetValue<double>();
+        uint64_t bits = 0;
+        std::memcpy(&bits, &number, sizeof(bits));
+        MixFingerprint(state, bits);
+        break;
+    }
+    case LogicalTypeId::VARCHAR: {
+        const auto &text = StringValue::Get(value);
+        MixFingerprint(state, Hash(text.c_str(), text.size()));
+        break;
+    }
+    default:
+        MixFingerprint(state, value.Hash());
+        break;
+    }
+}
+
+uint64_t FingerprintExpression(const Expression &expression) {
+    uint64_t state = 0xcbf29ce484222325ULL;
+    MixFingerprint(state, static_cast<uint64_t>(expression.expression_class));
+    MixFingerprint(state, static_cast<uint64_t>(expression.GetExpressionType()));
+    MixFingerprint(state, expression.return_type.Hash());
+    MixFingerprint(state, Hash(expression.alias.c_str(), expression.alias.size()));
+    switch (expression.expression_class) {
+    case ExpressionClass::BOUND_REF:
+        MixFingerprint(
+            state,
+            static_cast<uint64_t>(expression.Cast<BoundReferenceExpression>().index));
+        break;
+    case ExpressionClass::BOUND_CONSTANT: {
+        auto &constant = expression.Cast<BoundConstantExpression>();
+        MixConstantFingerprint(state, constant.value);
+        break;
+    }
+    case ExpressionClass::BOUND_FUNCTION: {
+        auto &function = expression.Cast<BoundFunctionExpression>();
+        MixFingerprint(state, Hash(function.function.name.c_str(), function.function.name.size()));
+        break;
+    }
+    case ExpressionClass::BOUND_AGGREGATE: {
+        auto &aggregate = expression.Cast<BoundAggregateExpression>();
+        MixFingerprint(state,
+                       Hash(aggregate.function.name.c_str(), aggregate.function.name.size()));
+        MixFingerprint(state, aggregate.IsDistinct() ? 1ULL : 0ULL);
+        break;
+    }
+    default:
+        break;
+    }
+    ExpressionIterator::EnumerateChildren(expression, [&](const Expression &child) {
+        MixFingerprint(state, FingerprintExpression(child));
+    });
+    return state;
+}
+
+uint64_t FingerprintOperator(const LogicalOperator &op) {
+    uint64_t state = 0x84222325cbf29ce4ULL;
+    MixFingerprint(state, static_cast<uint64_t>(op.type));
+    for (const auto &expression : op.expressions) {
+        MixFingerprint(state, FingerprintExpression(*expression));
+    }
+    switch (op.type) {
+    case LogicalOperatorType::LOGICAL_GET: {
+        auto &get = op.Cast<LogicalGet>();
+        auto table = get.GetTable();
+        MixFingerprint(state, table ? Hash(table->name.c_str(), table->name.size()) : 0ULL);
+        for (auto index : get.projection_ids) {
+            MixFingerprint(state, static_cast<uint64_t>(index));
+        }
+        for (const auto &column : get.GetColumnIds()) {
+            MixFingerprint(state, static_cast<uint64_t>(column.GetPrimaryIndex()));
+        }
+        break;
+    }
+    case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
+        auto &aggregate = op.Cast<LogicalAggregate>();
+        for (const auto &group : aggregate.groups) {
+            MixFingerprint(state, FingerprintExpression(*group));
+        }
+        break;
+    }
+    case LogicalOperatorType::LOGICAL_FILTER:
+        for (auto index : op.Cast<LogicalFilter>().projection_map) {
+            MixFingerprint(state, static_cast<uint64_t>(index));
+        }
+        break;
+    case LogicalOperatorType::LOGICAL_ORDER_BY:
+        for (const auto &order : op.Cast<LogicalOrder>().orders) {
+            MixFingerprint(state, FingerprintExpression(*order.expression));
+            MixFingerprint(state, static_cast<uint64_t>(order.type));
+        }
+        break;
+    case LogicalOperatorType::LOGICAL_TOP_N: {
+        auto &top_n = op.Cast<LogicalTopN>();
+        for (const auto &order : top_n.orders) {
+            MixFingerprint(state, FingerprintExpression(*order.expression));
+            MixFingerprint(state, static_cast<uint64_t>(order.type));
+        }
+        MixFingerprint(state, static_cast<uint64_t>(top_n.limit));
+        MixFingerprint(state, static_cast<uint64_t>(top_n.offset));
+        break;
+    }
+    case LogicalOperatorType::LOGICAL_LIMIT: {
+        auto &limit = op.Cast<LogicalLimit>();
+        MixFingerprint(state, static_cast<uint64_t>(limit.limit_val.Type()));
+        if (limit.limit_val.Type() == LimitNodeType::CONSTANT_VALUE) {
+            MixFingerprint(state, static_cast<uint64_t>(limit.limit_val.GetConstantValue()));
+        }
+        MixFingerprint(state, static_cast<uint64_t>(limit.offset_val.Type()));
+        if (limit.offset_val.Type() == LimitNodeType::CONSTANT_VALUE) {
+            MixFingerprint(state, static_cast<uint64_t>(limit.offset_val.GetConstantValue()));
+        }
+        break;
+    }
+    case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+    case LogicalOperatorType::LOGICAL_DELIM_JOIN: {
+        auto &join = op.Cast<LogicalComparisonJoin>();
+        MixFingerprint(state, static_cast<uint64_t>(join.join_type));
+        for (const auto &condition : join.conditions) {
+            MixFingerprint(state, static_cast<uint64_t>(condition.comparison));
+            MixFingerprint(state, FingerprintExpression(*condition.left));
+            MixFingerprint(state, FingerprintExpression(*condition.right));
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    for (const auto &child : op.children) {
+        MixFingerprint(state, FingerprintOperator(*child));
+    }
+    return state;
+}
+
+} // namespace
+
+void TqexClientContextState::CapturePlan(const LogicalOperator &plan) {
+    tqex::NativePhaseScope phase_scope("capture_plan");
+    const auto fingerprint = FingerprintOperator(plan);
+    {
+        lock_guard<mutex> guard(state_lock);
+        if (plan_json_fingerprint_valid && fingerprint == last_plan_fingerprint) {
+            state.previous_plan_json = state.last_plan_json;
+            state.last_error.clear();
+            state.captured_plans++;
+            return;
+        }
+    }
+    string plan_json;
+    try {
+        plan_json = TqexPlanGenerator::CreatePlanJson(plan);
+    } catch (std::exception &exception) {
+        lock_guard<mutex> guard(state_lock);
+        state.last_error = exception.what();
+        return;
+    } catch (...) {
+        lock_guard<mutex> guard(state_lock);
+        state.last_error = "unknown plan capture error";
+        return;
+    }
     lock_guard<mutex> guard(state_lock);
     state.previous_plan_json = std::move(state.last_plan_json);
     state.last_plan_json = std::move(plan_json);
+    last_plan_fingerprint = fingerprint;
+    plan_json_fingerprint_valid = true;
     state.last_error.clear();
     state.captured_plans++;
-}
-
-void TqexClientContextState::CaptureError(string error) {
-    lock_guard<mutex> guard(state_lock);
-    state.last_error = std::move(error);
 }
 
 void TqexClientContextState::RecordFinalizedPlan() {

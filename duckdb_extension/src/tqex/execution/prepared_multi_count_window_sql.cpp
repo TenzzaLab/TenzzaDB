@@ -73,22 +73,35 @@ bool CaseShape(const NativePlan &plan) {
     if (!plan.string_case || !plan.string_case_program || plan.expression_instructions.size() != 7 ||
         plan.expression_outputs.size() != 1 || plan.expression_output_indices.size() != 1 ||
         plan.expression_input_indices.size() != 2 ||
-        plan.expression_input_scalar_types != vector<int32_t>({TQEX_BATCH_SCALAR_INT32, TQEX_BATCH_SCALAR_INT32})) return false;
+        plan.expression_input_indices[0] >= plan.scan->output_types.size() ||
+        plan.expression_input_indices[1] >= plan.scan->output_types.size()) return false;
     const auto &s = *plan.string_case;
     const idx_t sources[] = {s.search_engine_input_index, s.adv_engine_input_index};
     if (sources[0] == sources[1]) return false;
+    const auto &predicate_type = plan.scan->output_types[sources[0]];
+    if (predicate_type != plan.scan->output_types[sources[1]] ||
+        (predicate_type.id() != LogicalTypeId::INTEGER &&
+         predicate_type.id() != LogicalTypeId::BIGINT)) return false;
+    const auto predicate_scalar = predicate_type.id() == LogicalTypeId::BIGINT
+        ? TQEX_BATCH_SCALAR_INT64
+        : TQEX_BATCH_SCALAR_INT32;
+    const auto expression_scalar = predicate_type.id() == LogicalTypeId::BIGINT
+        ? TQEX_EXPRESSION_SCALAR_INT64
+        : TQEX_EXPRESSION_SCALAR_INT32;
+    if (plan.expression_input_scalar_types !=
+        vector<int32_t>({predicate_scalar, predicate_scalar})) return false;
     for (idx_t i = 0; i < 2; ++i) {
         const auto source = sources[i];
         if (source >= plan.scan->output_types.size() || source >= plan.scan->column_ids.size() ||
-            plan.scan->output_types[source].id() != LogicalTypeId::INTEGER ||
+            plan.scan->output_types[source] != predicate_type ||
             plan.scan->column_ids[source].IsRowIdColumn() || plan.scan->column_ids[source].IsEmptyColumn()) return false;
         const auto &column = plan.expression_instructions[3 * i];
         const auto &constant = plan.expression_instructions[3 * i + 1];
         const auto &equals = plan.expression_instructions[3 * i + 2];
-        if (column.opcode != TQEX_EXPRESSION_OPCODE_COLUMN || column.result_type != TQEX_EXPRESSION_SCALAR_INT32 ||
+        if (column.opcode != TQEX_EXPRESSION_OPCODE_COLUMN || column.result_type != expression_scalar ||
             column.input_index < 0 || NumericCast<idx_t>(column.input_index) >= plan.expression_input_indices.size() ||
             plan.expression_input_indices[column.input_index] != source ||
-            constant.opcode != TQEX_EXPRESSION_OPCODE_CONSTANT || constant.result_type != TQEX_EXPRESSION_SCALAR_INT32 ||
+            constant.opcode != TQEX_EXPRESSION_OPCODE_CONSTANT || constant.result_type != expression_scalar ||
             constant.int64_value != 0 || equals.opcode != TQEX_EXPRESSION_OPCODE_EQUAL ||
             equals.result_type != TQEX_EXPRESSION_SCALAR_BOOL) return false;
     }
@@ -123,7 +136,7 @@ bool TryGetPreparedMultiCountWindowShape(const NativePlan &plan, NativePreparedM
         plan.fused_expression_program ||
         !plan.string_transforms.empty() || !plan.grouped_literal_outputs.empty() ||
         !plan.grouped_affine_outputs.empty() || plan.grouped_unordered_limit || plan.grouped_ordered_full ||
-        plan.grouped_filtered_topn || plan.grouped_order_sources != vector<idx_t>({count}) ||
+        plan.grouped_order_sources != vector<idx_t>({count}) ||
         plan.grouped_order_descending.size() != 1 || plan.grouped_order_nulls_first.size() != 1 ||
         plan.grouped_limit < 0 || plan.grouped_limit > 10000 || plan.grouped_offset < 0 || plan.grouped_offset > 10000 ||
         plan.grouped_output_sources.size() != plan.types.size()) return false;
@@ -142,7 +155,11 @@ bool TryGetPreparedMultiCountWindowShape(const NativePlan &plan, NativePreparedM
         shape.case_spec.left_slot = NumericCast<int32_t>(plan.string_case->search_engine_input_index);
         shape.case_spec.right_slot = NumericCast<int32_t>(plan.string_case->adv_engine_input_index);
         shape.case_spec.source_slot = NumericCast<int32_t>(plan.string_case->referer_input_index);
-        shape.case_spec.predicate_kind = TQEX_PREPARED_MULTI_COUNT_CASE_INT32_EQ_AND;
+        shape.case_spec.predicate_kind =
+            plan.scan->output_types[plan.string_case->search_engine_input_index].id() ==
+                    LogicalTypeId::BIGINT
+                ? TQEX_PREPARED_MULTI_COUNT_CASE_INT64_EQ_AND
+                : TQEX_PREPARED_MULTI_COUNT_CASE_INT32_EQ_AND;
         for (auto source : plan.filter_input_indices)
             if (source >= plan.scan->output_types.size()) return false;
         for (const auto &filter : plan.string_filters)
@@ -218,7 +235,8 @@ bool TryGetPreparedMultiCountWindowShape(const NativePlan &plan, NativePreparedM
         if (shape.case_spec.key_index < 0 || shape.has_key_transforms) return false;
         shape.output_signature += ":case=" + std::to_string(shape.case_spec.key_index) + ":" +
             std::to_string(shape.case_spec.left_slot) + ":" + std::to_string(shape.case_spec.right_slot) + ":" +
-            std::to_string(shape.case_spec.source_slot) + ":eq0-and-eq0:empty:abi1";
+            std::to_string(shape.case_spec.source_slot) + ":eq0-and-eq0:empty:abi1:kind=" +
+            std::to_string(shape.case_spec.predicate_kind);
     }
     for (idx_t i = 0; i < plan.types.size(); ++i) {
         const auto source = plan.grouped_output_sources[i];

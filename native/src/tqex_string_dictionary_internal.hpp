@@ -19,6 +19,11 @@ struct TqexStringDictionaryPredicateLutResult {
 struct TqexStringDictionaryTransformLutResult {
     at::Tensor values;
     bool cache_hit = false;
+    // Maximum transform code plus one, computed once when the immutable LUT
+    // is built. Zero means the LUT has no categories. Recomputing this from
+    // the device tensor on every morsel forces a blocking device read, so the
+    // value travels with the cache entry instead.
+    int64_t derived_cardinality = 0;
 };
 
 struct TqexStringDictionaryCategorySnapshot {

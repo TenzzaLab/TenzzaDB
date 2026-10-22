@@ -821,8 +821,13 @@ class _TqexSqlExecutor(_BaseExecutor):
         cursor = self.connection.execute(sql)
         rows = tuple(cursor.fetchall())
         description = [str(item[0]) for item in cursor.description]
-        _synchronize_cuda(self.device)
         elapsed = time.perf_counter() - started
+        # Drain the device after the reported boundary.  The SQL-to-Python
+        # tuples interval ends when the tuples exist, which is already
+        # synchronous for DuckDB and the legacy worker; charging native the
+        # extra drain made the boundary asymmetric.  The drain still runs so
+        # the next sample starts from an idle device.
+        _synchronize_cuda(self.device)
         if self.mode == "duckdb":
             snapshot = {
                 "selected_engine": "duckdb",

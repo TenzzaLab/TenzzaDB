@@ -97,9 +97,13 @@ bool ValidCaseDescriptor(const tqex_prepared_multi_count_case_key_spec &c,
                          const tqex_prepared_multi_count_window_spec &spec) {
     return c.struct_size == sizeof(c) && c.abi_version == TQEX_PREPARED_MULTI_COUNT_CASE_KEY_VERSION &&
         c.key_index >= 0 && c.key_index < spec.window.key_count && c.left_slot >= 0 && c.right_slot >= 0 &&
-        c.source_slot >= 0 && c.predicate_kind == TQEX_PREPARED_MULTI_COUNT_CASE_INT32_EQ_AND && c.reserved == 0 &&
-        c.left_constant >= std::numeric_limits<int32_t>::min() && c.left_constant <= std::numeric_limits<int32_t>::max() &&
-        c.right_constant >= std::numeric_limits<int32_t>::min() && c.right_constant <= std::numeric_limits<int32_t>::max() &&
+        c.source_slot >= 0 && (c.predicate_kind == TQEX_PREPARED_MULTI_COUNT_CASE_INT32_EQ_AND ||
+                               c.predicate_kind == TQEX_PREPARED_MULTI_COUNT_CASE_INT64_EQ_AND) && c.reserved == 0 &&
+        (c.predicate_kind == TQEX_PREPARED_MULTI_COUNT_CASE_INT64_EQ_AND ||
+         (c.left_constant >= std::numeric_limits<int32_t>::min() &&
+          c.left_constant <= std::numeric_limits<int32_t>::max() &&
+          c.right_constant >= std::numeric_limits<int32_t>::min() &&
+          c.right_constant <= std::numeric_limits<int32_t>::max())) &&
         spec.window.keys[c.key_index].scalar_type == TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_AUTHORITATIVE_STRING &&
         spec.window.keys[c.key_index].slot == c.source_slot;
 }

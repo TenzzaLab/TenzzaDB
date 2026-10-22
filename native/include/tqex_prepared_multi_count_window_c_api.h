@@ -60,6 +60,7 @@ typedef struct tqex_prepared_multi_count_key_transform_metrics {
 // Additive fixed producer contract; not a query-local feature import API.
 #define TQEX_PREPARED_MULTI_COUNT_CASE_KEY_VERSION 1u
 #define TQEX_PREPARED_MULTI_COUNT_CASE_INT32_EQ_AND 1
+#define TQEX_PREPARED_MULTI_COUNT_CASE_INT64_EQ_AND 2
 typedef struct tqex_prepared_multi_count_case_key_spec {
     uint32_t struct_size, abi_version;
     int32_t key_index, left_slot, right_slot, source_slot;
@@ -74,10 +75,12 @@ typedef struct tqex_prepared_multi_count_case_metrics {
     // Zero after successful prepare: full-input CASE/condition/authority is temporary.
     int64_t feature_retained_bytes;
 } tqex_prepared_multi_count_case_metrics;
-// Exactly one CASE key: WHEN raw INT32=constant AND raw INT32=constant
-// THEN authoritative source ELSE non-NULL empty string. Both constants must
-// fit INT32. The designated base key slot MUST equal source_slot. Descriptor
-// is copied; no external derived tensor or authority is accepted.
+// Exactly one CASE key: WHEN raw INT32|INT64=constant AND
+// raw INT32|INT64=constant THEN authoritative source ELSE non-NULL empty
+// string. Both predicate columns use the scalar width selected by
+// predicate_kind; INT32 constants must fit INT32. The designated base key slot
+// MUST equal source_slot. Descriptor is copied; no external derived tensor or
+// authority is accepted.
 TQEX_PREPARED_MULTI_COUNT_API int32_t tqex_prepared_multi_count_window_create_with_case_key(
     const tqex_prepared_multi_count_window_spec *, const tqex_prepared_multi_count_case_key_spec *,
     int32_t, tqex_prepared_multi_count_window_state **, char *, size_t);

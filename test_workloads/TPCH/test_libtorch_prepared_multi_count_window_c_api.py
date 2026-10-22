@@ -145,8 +145,10 @@ def oracle(raw, mask, spec):
 
 
 @pytest.mark.parametrize("device", [-1, 0])
-@pytest.mark.parametrize("constant,offset", [(0, 0), (1, 2)])
-def test_case_producer_full_input_nullable_changing_selection(api, device, constant, offset):
+@pytest.mark.parametrize("predicate_kind,predicate_scalar,constant,offset", [
+    (1, 1, 0, 0), (1, 1, 1, 2), (2, 2, 0, 0), (2, 2, 1, 2)])
+def test_case_producer_full_input_nullable_changing_selection(
+        api, device, predicate_kind, predicate_scalar, constant, offset):
     from test_workloads.TPCH import test_libtorch_string_case_dictionary_c_api as case
     if device == 0 and not torch.cuda.is_available():
         pytest.skip("CUDA required")
@@ -160,16 +162,17 @@ def test_case_producer_full_input_nullable_changing_selection(api, device, const
     condition = [int(i % 3 == 0) for i in range(n)]
     condition_valid = [int(i % 11 != 0) for i in range(n)]
     built = helper._build(values, valid, condition, condition_valid,
-                          selection=[0] * n, device=device)
+                          selection=[0] * n, device=device,
+                          predicate_scalar=predicate_scalar)
     metadata, state = None, C.c_void_p()
     try:
         status, metadata, error = helper._prepare(built)
         assert status == 0, error
         spec = make_spec(n, 2, offset=offset, limit=20)
         spec.window.keys[0] = Key(built["source_slot"], 6, 0)
-        spec.window.keys[1] = Key(built["adv_slot"], 1, 1)
+        spec.window.keys[1] = Key(built["adv_slot"], predicate_scalar, 1)
         descriptor = CaseSpec(48, 1, 0, built["search_slot"], built["adv_slot"],
-                              built["source_slot"], 1, 0, constant, 0)
+                              built["source_slot"], predicate_kind, 0, constant, 0)
         api.op("create_with_case_key", C.byref(spec), C.byref(descriptor), device, C.byref(state))
         descriptor.left_constant = 999  # Native descriptor must be owned, not borrowed.
         api.op("prepare", state, built["batch"], 71, failure="transition")
@@ -250,7 +253,7 @@ def test_case_producer_full_input_nullable_changing_selection(api, device, const
 
 
 @pytest.mark.parametrize("field,value", [("struct_size", 47), ("abi_version", 2), ("reserved", 1),
-    ("predicate_kind", 2), ("left_constant", 1 << 31), ("right_constant", -(1 << 31) - 1),
+    ("predicate_kind", 3), ("left_constant", 1 << 31), ("right_constant", -(1 << 31) - 1),
     ("source_slot", 1), ("key_index", 8)])
 def test_case_descriptor_rejects_without_publication(api, field, value):
     spec = make_spec(10, 2)

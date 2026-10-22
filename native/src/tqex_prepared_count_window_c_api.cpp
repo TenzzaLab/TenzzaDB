@@ -34,6 +34,10 @@ struct tqex_prepared_count_window_state {
     at::Tensor group_scatter, pair_scatter, pair_group_scatter, selection;
     at::Tensor group_lanes, pair_lanes, distinct_lanes, pair_totals;
     at::Tensor group_partials, pair_partials, distinct_partials, activity, distinct_counts;
+    // Full-input counts proved valid by tqex_batch_state::selection_pristine.
+    // Computing them once at prepare avoids a selection conversion and scatter
+    // over every source row on each replay of an unfiltered window.
+    at::Tensor pristine_activity, pristine_distinct_counts;
     at::Tensor top_scores, top_ids, output, host_output;
 #if defined(TQEX_HAS_CUDA_GRAPH)
     std::optional<c10::cuda::CUDAStream> stream;
@@ -124,6 +128,7 @@ int64_t Retained(const tqex_prepared_count_window_state &s) {
                          s.group_scatter, s.pair_scatter, s.pair_group_scatter, s.selection,
                          s.group_lanes, s.pair_lanes, s.distinct_lanes, s.pair_totals,
                          s.group_partials, s.pair_partials, s.distinct_partials, s.activity, s.distinct_counts,
+                         s.pristine_activity, s.pristine_distinct_counts,
                          s.top_scores, s.top_ids, s.output, s.host_output}) {
         if (t.defined()) bytes += static_cast<__int128>(t.numel()) * t.element_size();
     }
@@ -202,6 +207,11 @@ void Prepare(tqex_prepared_count_window_state &s, const tqex_batch_state &batch,
     s.top_ids = at::empty({s.top_count}, longs);
     s.output = at::empty({4, s.width}, longs);
     s.host_output = at::empty({4, s.width}, at::TensorOptions().dtype(at::kLong).device(at::kCPU).pinned_memory(s.device.is_cuda()));
+    if (batch.selection_pristine) {
+        s.pristine_activity = at::bincount(s.row_groups, std::nullopt, s.g);
+        s.pristine_distinct_counts = s.p ? at::bincount(s.pair_groups, std::nullopt, s.g)
+                                         : at::zeros({s.g}, longs);
+    }
     s.bytes = Retained(s);
     Require(s.bytes <= s.spec.max_workspace_bytes, "prepared count retained budget exceeded");
 #if defined(TQEX_HAS_CUDA_GRAPH)
@@ -228,22 +238,27 @@ void MergeStripePartials(at::Tensor &output, const at::Tensor &partials,
 }
 // Fixed tensor shapes; all member storage is prepare-owned. Capture-created
 // temporaries never replace state members, so reset releases private references.
-void ReplayBody(tqex_prepared_count_window_state &s) {
+void ReplayBody(tqex_prepared_count_window_state &s, bool pristine_selection) {
     if (!s.width) return;
-    s.group_partials.zero_();
-    s.group_partials.scatter_add_(0, s.group_scatter, s.selection.to(at::kLong));
-    MergeStripePartials(s.activity, s.group_partials, s.group_lanes);
-    if (s.p) {
-        s.pair_partials.zero_();
-        s.pair_partials.scatter_add_(0, s.pair_scatter,
-            s.selection.logical_and(s.distinct_valid_source).to(at::kLong));
-        MergeStripePartials(s.pair_totals, s.pair_partials, s.pair_lanes);
-        auto present = s.pair_totals.gt(0).to(at::kLong);
-        s.distinct_partials.zero_();
-        s.distinct_partials.scatter_add_(0, s.pair_group_scatter, present);
-        MergeStripePartials(s.distinct_counts, s.distinct_partials, s.distinct_lanes);
+    if (pristine_selection && s.pristine_activity.defined()) {
+        s.activity.copy_(s.pristine_activity);
+        s.distinct_counts.copy_(s.pristine_distinct_counts);
     } else {
-        s.distinct_counts.zero_();
+        s.group_partials.zero_();
+        s.group_partials.scatter_add_(0, s.group_scatter, s.selection.to(at::kLong));
+        MergeStripePartials(s.activity, s.group_partials, s.group_lanes);
+        if (s.p) {
+            s.pair_partials.zero_();
+            s.pair_partials.scatter_add_(0, s.pair_scatter,
+                s.selection.logical_and(s.distinct_valid_source).to(at::kLong));
+            MergeStripePartials(s.pair_totals, s.pair_partials, s.pair_lanes);
+            auto present = s.pair_totals.gt(0).to(at::kLong);
+            s.distinct_partials.zero_();
+            s.distinct_partials.scatter_add_(0, s.pair_group_scatter, present);
+            MergeStripePartials(s.distinct_counts, s.distinct_partials, s.distinct_lanes);
+        } else {
+            s.distinct_counts.zero_();
+        }
     }
     const auto &metric = s.spec.order_kind == TQEX_PREPARED_COUNT_ORDER_COUNT ? s.activity : s.distinct_counts;
     auto primary = s.spec.descending ? metric : s.n - metric;
@@ -310,13 +325,13 @@ extern "C" int32_t tqex_prepared_count_window_capture(tqex_prepared_count_window
         if (s->stream && s->width) {
             c10::cuda::CUDAGuard guard(s->device);
             c10::cuda::CUDAStreamGuard stream_guard(*s->stream);
-            ReplayBody(*s);
+            ReplayBody(*s, false);
             s->stream->synchronize();
             bool capturing = false;
             try {
                 s->graph = std::make_unique<at::cuda::CUDAGraph>();
                 s->graph->capture_begin(); capturing = true;
-                ReplayBody(*s);
+                ReplayBody(*s, false);
                 s->graph->capture_end(); capturing = false;
                 const auto pool = PrivatePoolBytes(*s);
                 const auto retained = CheckedBytes(static_cast<__int128>(Retained(*s)) + pool);
@@ -357,6 +372,12 @@ extern "C" int32_t tqex_prepared_count_window_replay(tqex_prepared_count_window_
         // unavailable rather than expose a partially recomputed window.
         s->ready = false;
         s->used_graph = false;
+        // A pristine selection denotes every source row. Precomputed counts
+        // avoid a scatter when no captured graph is available. Once captured,
+        // the graph is still faster than copying group-sized count vectors,
+        // so prefer it and treat pristine like any other selection.
+        const bool pristine_counts = batch->selection_pristine &&
+            s->pristine_activity.defined() && !s->captured;
 #if defined(TQEX_HAS_CUDA_GRAPH)
         if (s->stream) {
             c10::cuda::CUDAGuard guard(s->device);
@@ -364,17 +385,18 @@ extern "C" int32_t tqex_prepared_count_window_replay(tqex_prepared_count_window_
             at::cuda::CUDAEvent before;
             before.record(caller); before.block(*s->stream);
             c10::cuda::CUDAStreamGuard stream_guard(*s->stream);
-            s->selection.copy_(batch->selection);
-            if (s->captured) s->graph->replay(); else ReplayBody(*s);
+            if (!pristine_counts) s->selection.copy_(batch->selection);
+            if (!pristine_counts && s->captured) s->graph->replay();
+            else ReplayBody(*s, pristine_counts);
             at::cuda::CUDAEvent after;
             after.record(*s->stream); after.block(caller);
         } else
 #endif
         {
-            s->selection.copy_(batch->selection);
-            ReplayBody(*s);
+            if (!pristine_counts) s->selection.copy_(batch->selection);
+            ReplayBody(*s, pristine_counts);
         }
-        s->used_graph = s->captured;
+        s->used_graph = s->captured && !pristine_counts;
         s->ready = true;
         ++s->replays;
     });

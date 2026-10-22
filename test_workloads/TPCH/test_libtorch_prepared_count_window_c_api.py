@@ -23,7 +23,9 @@ def test_execution_failure_invalidates_output_after_identity_validation():
     assert "s->selection.copy_" not in validation
     assert "ReplayBody(*s)" not in validation
     assert "s->used_graph = false;" not in validation
-    execution, success = execution.split("s->used_graph = s->captured;", 1)
+    execution, success = execution.split(
+        "s->used_graph = s->captured && !pristine_counts;", 1
+    )
     assert execution.index("s->used_graph = false;") < execution.index("s->selection.copy_")
     assert execution.count("s->selection.copy_(batch->selection);") == 2
     assert "s->ready = true;" not in execution
@@ -273,6 +275,34 @@ def test_empty_inputs_and_window_boundaries(api, device, empty, limit, offset):
         api.op("capture", state)
         api.op("replay", state, batch.handle, 1)
         assert api.result(state) == oracle(batch, [1] * len(values), spec)
+    finally:
+        api.lib.tqex_prepared_count_window_destroy(state)
+        batch.close()
+
+
+@pytest.mark.parametrize("device", [-1, 0])
+def test_pristine_selection_uses_prepared_full_input_counts_then_tracks_selection(api, device):
+    # The pristine fast path freezes full-input counts at prepare. It must not
+    # leak into a later selective replay once the batch's pristine proof is
+    # invalidated, including after a CUDA Graph was captured.
+    if device == 0 and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    keys = [3, 3, 3, 7, 7, 11, 11, 11, 11]
+    values = [1, 1, 2, 4, 5, 6, 6, 6, 7]
+    batch = Batch(api, keys, values, [1] * len(keys), [1] * len(values), device)
+    state = C.c_void_p()
+    try:
+        spec = spec_for(batch.n, 2, 2, 1, 0)
+        api.op("create", C.byref(spec), device, C.byref(state))
+        api.op("prepare", state, batch.handle, 77)
+        api.op("capture", state)
+        api.op("replay", state, batch.handle, 77)
+        assert api.result(state) == oracle(batch, [1] * batch.n, spec)
+
+        mask = [1, 0, 1, 0, 1, 1, 0, 1, 0]
+        batch.select(mask)
+        api.op("replay", state, batch.handle, 77)
+        assert api.result(state) == oracle(batch, mask, spec)
     finally:
         api.lib.tqex_prepared_count_window_destroy(state)
         batch.close()
