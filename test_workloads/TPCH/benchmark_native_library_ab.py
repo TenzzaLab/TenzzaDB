@@ -25,7 +25,7 @@ def worker(args):
     import torch
     import tqex
     from test_workloads.TPCH.info.sqls import sqls
-    from test_workloads.TPCH.benchmark_native_vs_python import _compare_with_oracle
+    from test_workloads.TPCH.benchmark_native_vs_duckdb import _compare_with_oracle
 
     torch.set_num_threads(8)
     if torch.get_num_interop_threads() != 8:

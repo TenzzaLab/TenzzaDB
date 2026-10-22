@@ -22,7 +22,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 import duckdb
 
-from test_workloads.TPCH.benchmark_native_vs_python import (
+from test_workloads.TPCH.benchmark_native_vs_duckdb import (
     DUCKDB_MEMORY_LIMIT,
     MAX_CPU_CORES,
     TIMING_SCOPE,
@@ -39,7 +39,7 @@ from test_workloads.TPCH.benchmark_native_vs_python import (
     _select_queries,
     _summarize_samples,
     _TqexSqlExecutor,
-    _validate_cuda_health,
+    _validate_gpu_health,
     _write_json_atomic,
 )
 
@@ -266,7 +266,7 @@ def run_diagnostic(
         raise ValueError(f"unsupported workload: {workload}")
     native_mode = _normalize_native_mode(native_mode)
     device = _resolve_device(device)
-    _validate_cuda_health(device)
+    _validate_gpu_health(device)
 
     database_path = Path(database).expanduser().resolve()
     selected_queries = _select_queries(_load_queries(workload), queries)

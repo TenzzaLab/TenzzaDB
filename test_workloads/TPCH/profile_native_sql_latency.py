@@ -2,7 +2,7 @@
 
 Uses the acceptance runner's connection/settings and complete SQL operations.
 Additional clocks and optional NVTX instrumentation make these diagnostic
-samples unsuitable for replacing the formal DuckDB/Python comparisons.
+samples unsuitable for replacing the formal DuckDB comparison.
 """
 import argparse
 import json
@@ -19,7 +19,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from test_workloads.TPCH.benchmark_native_vs_python import (
+from test_workloads.TPCH.benchmark_native_vs_duckdb import (
     MAX_CPU_CORES, _DuckDBExecutor, _TqexSqlExecutor, _compare_with_oracle,
 )
 from test_workloads.TPCH.info.sqls import sqls

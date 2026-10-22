@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from test_workloads.TPCH import benchmark_large_scale_diagnostic as diagnostic
-from test_workloads.TPCH import benchmark_native_vs_python as shared_benchmark
+from test_workloads.TPCH import benchmark_native_vs_duckdb as shared_benchmark
 
 
 class _FakeCursor:
@@ -207,7 +207,7 @@ class LargeScaleDiagnosticTests(unittest.TestCase):
             ),
             patch.object(diagnostic, "_DuckDBExecutor", return_value=duckdb_executor),
             patch.object(diagnostic, "_TqexSqlExecutor", return_value=native_executor),
-            patch.object(diagnostic, "_validate_cuda_health"),
+            patch.object(diagnostic, "_validate_gpu_health"),
         ):
             report = diagnostic.run_diagnostic(
                 workload="clickbench",
@@ -287,7 +287,7 @@ class LargeScaleDiagnosticTests(unittest.TestCase):
             ),
             patch.object(diagnostic, "_DuckDBExecutor", return_value=duckdb_executor),
             patch.object(diagnostic, "_TqexSqlExecutor", return_value=native_executor),
-            patch.object(diagnostic, "_validate_cuda_health"),
+            patch.object(diagnostic, "_validate_gpu_health"),
         ):
             report = diagnostic.run_diagnostic(
                 workload="clickbench",

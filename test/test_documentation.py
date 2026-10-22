@@ -114,7 +114,7 @@ def test_documented_local_cli_entrypoints_have_working_help():
         [sys.executable, "-m", "test_workloads.tpch.prepare_legacy_tpch", "--help"],
         [sys.executable, "test_workloads/TPCH/main.py", "--help"],
         [sys.executable, "test_workloads/TPCH/verify_clickbench.py", "--help"],
-        [sys.executable, "test_workloads/TPCH/benchmark_native_vs_python.py", "--help"],
+        [sys.executable, "test_workloads/TPCH/benchmark_native_vs_duckdb.py", "--help"],
         [sys.executable, "test_workloads/TPCH/benchmark_fused_where_select.py", "--help"],
     ]
     for command in commands:
