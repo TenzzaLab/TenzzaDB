@@ -1590,6 +1590,51 @@ class SortCApiTests(unittest.TestCase):
             self.library.tqex_batch_destroy(cuda_batch)
             self.library.tqex_batch_destroy(cpu_batch)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_cuda_bounded_numeric_topn_small_integer_batch_matches_cpu(self):
+        # torch 2.12 ROCm can return stale values and out-of-range indices from
+        # topk for small INT64 tensors. The bounded Top-N result must not
+        # depend on that backend primitive.
+        row_count = 95
+        values = [((index * 37) % row_count) * 1000003 for index in range(row_count)]
+        values_array = (ctypes.c_int64 * row_count)(*values)
+        cpu_batch = self.create_batch(row_count, -1)
+        cuda_batch = self.create_batch(row_count, 0)
+        try:
+            cpu_slot = self.add_column(cpu_batch, values_array, 2)
+            cuda_slot = self.add_column(cuda_batch, values_array, 2)
+            for descending, limit, offset in (
+                (False, 10, 0),
+                (True, 10, 0),
+                (False, 5, 3),
+            ):
+                with self.subTest(
+                    descending=descending, limit=limit, offset=offset
+                ):
+                    cpu_key = self.make_resident_key(
+                        cpu_slot, 2, descending=descending
+                    )
+                    cuda_key = self.make_resident_key(
+                        cuda_slot, 2, descending=descending
+                    )
+                    cpu_status, cpu_rows, cpu_count, error = (
+                        self.bounded_sort_batch_rows(
+                            cpu_batch, [cpu_key], limit, offset
+                        )
+                    )
+                    self.assertEqual(cpu_status, 0, error)
+                    cuda_status, cuda_rows, cuda_count, error = (
+                        self.bounded_sort_batch_rows(
+                            cuda_batch, [cuda_key], limit, offset
+                        )
+                    )
+                    self.assertEqual(cuda_status, 0, error)
+                    self.assertEqual(cuda_count, cpu_count)
+                    self.assertEqual(cuda_rows, cpu_rows)
+        finally:
+            self.library.tqex_batch_destroy(cuda_batch)
+            self.library.tqex_batch_destroy(cpu_batch)
+
     def test_cpu_persistent_row_topn_two_morsels_mixed_keys_and_payloads(self):
         self.exercise_persistent_row_topn(-1)
 

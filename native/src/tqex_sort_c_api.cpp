@@ -895,6 +895,17 @@ at::Tensor StableBoundedFiniteNumericRows(const at::Tensor &rows,
         return rows.index_select(0, order);
     }
 
+#if defined(USE_ROCM)
+    // torch 2.12 ROCm can return stale values and out-of-range indices from
+    // topk for some integer tensor shapes (for example a 95-row INT64 key).
+    // The bounded window is capped at 10000 rows, so an exact stable sort is
+    // cheap and keeps the Top-N contract independent of that primitive.
+    if (values.is_cuda()) {
+        auto order = at::argsort(values, true, -1, descending);
+        return rows.index_select(0, order.narrow(0, 0, take));
+    }
+#endif
+
     // topk finds the value boundary in O(N log K). The boundary equality
     // pass selects the earliest input rows at that boundary, which preserves
     // the stable sort contract even when many values tie at the cutoff.
