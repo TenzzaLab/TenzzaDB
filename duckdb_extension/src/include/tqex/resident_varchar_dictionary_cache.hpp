@@ -6,7 +6,9 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -35,6 +37,40 @@ constexpr idx_t TQEX_RESIDENT_EXECUTION_HEADROOM_BYTES =
     2ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr uint32_t TQEX_RESIDENT_VARCHAR_DICTIONARY_ABI_VERSION = 1;
 constexpr uint32_t TQEX_RESIDENT_VARCHAR_EXACT_BINARY_LEX_V1 = 1;
+
+inline idx_t TqexResidentEnvBytes(const char *name, idx_t fallback,
+                                  idx_t maximum) {
+    const auto *raw = std::getenv(name);
+    if (!raw || !*raw) {
+        return fallback;
+    }
+    char *end = nullptr;
+    errno = 0;
+    const auto parsed = std::strtoull(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || parsed == 0) {
+        return fallback;
+    }
+    return parsed > maximum ? maximum : static_cast<idx_t>(parsed);
+}
+inline idx_t TqexResidentCacheCapBytes() {
+    static const idx_t value = TqexResidentEnvBytes(
+        "TQEX_RESIDENT_CACHE_CAP_BYTES", TQEX_RESIDENT_CACHE_CAP_BYTES,
+        64ULL * 1024ULL * 1024ULL * 1024ULL);
+    return value;
+}
+inline idx_t TqexResidentExecutionHeadroomBytes() {
+    static const idx_t value = TqexResidentEnvBytes(
+        "TQEX_RESIDENT_EXECUTION_HEADROOM_BYTES",
+        TQEX_RESIDENT_EXECUTION_HEADROOM_BYTES,
+        16ULL * 1024ULL * 1024ULL * 1024ULL);
+    return value;
+}
+inline idx_t TqexResidentTotalLiveBytes() {
+    static const idx_t value = TqexResidentEnvBytes(
+        "TQEX_RESIDENT_TOTAL_LIVE_BYTES", TQEX_RESIDENT_TOTAL_LIVE_BYTES,
+        128ULL * 1024ULL * 1024ULL * 1024ULL);
+    return value;
+}
 
 enum class ResidentCacheClass : uint8_t {
     STAGE_SCAN,
@@ -203,10 +239,10 @@ private:
 class ResidentCacheLedger {
 public:
     explicit ResidentCacheLedger(
-        idx_t resident_cap_bytes = TQEX_RESIDENT_CACHE_CAP_BYTES,
+        idx_t resident_cap_bytes = TqexResidentCacheCapBytes(),
         idx_t execution_headroom_bytes =
-            TQEX_RESIDENT_EXECUTION_HEADROOM_BYTES,
-        idx_t total_live_budget_bytes = TQEX_RESIDENT_TOTAL_LIVE_BYTES);
+            TqexResidentExecutionHeadroomBytes(),
+        idx_t total_live_budget_bytes = TqexResidentTotalLiveBytes());
     ~ResidentCacheLedger();
 
     ResidentCacheReservation TryReserve(

@@ -830,13 +830,13 @@ class DuckdbNativeOrderedFilteredSourceContractTests(unittest.TestCase):
         assert "AddPrimaryScanVarcharDictionaryRequest" in lower
 
         assert "CanUseOrderedPersistentTopN" in physical
-        flush = physical.split("void FlushOrdered", 1)[1].split(
-            "private:", 1
-        )[0]
-        assert "persistent_keys.reserve" in flush
-        assert "BindRowTopNDictionary" in flush
-        assert "WarmVarcharDictionaryRequest" in flush
-        assert "bound_dictionary_sources" in flush
+        ensure = physical.split(
+            "void EnsureOrderedRowTopNProgram", 1
+        )[1].split("class NativeScanMorsel", 1)[0]
+        assert "persistent_keys.reserve" in ensure
+        assert "BindRowTopNDictionary" in ensure
+        assert "WarmVarcharDictionaryRequest" in ensure
+        assert "bound_dictionary_sources" in ensure
 
     def test_numeric_single_key_ordered_scan_uses_bounded_resident_topn(self):
         source = (

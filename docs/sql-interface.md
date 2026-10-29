@@ -78,3 +78,25 @@ There is no partial-offload mode. `auto` reports either `selected_engine=tqex` f
 ## Benchmark selectors
 
 ClickBench and TPC-H runners accept query IDs only to select bundled canonical SQL. The selected SQL goes through the same connection API as user-provided SQL.
+
+## Large-scale diagnostics
+
+The acceptance gate remains ClickBench 1M and TPC-H SF1. Larger diagnostics can
+opt into wider native capacities without changing the defaults used by
+acceptance. These environment variables are read once per process and are
+clamped to the hard safety limits in the extension:
+
+- `TQEX_NATIVE_GROUPED_MAX_GROUPS` (default 10,000,000)
+- `TQEX_VARCHAR_DICTIONARY_MAX_ROWS` (default 10,000,000)
+- `TQEX_VARCHAR_DICTIONARY_MAX_STRING_BYTES` (default 512 MiB)
+- `TQEX_VARCHAR_DICTIONARY_RESERVATION_BYTES` (default 512 MiB)
+- `TQEX_VARCHAR_DICTIONARY_RESIDENT_CAP_BYTES` (default 512 MiB)
+- `TQEX_NATIVE_RESIDENT_CACHE_BYTES` (default 4 GiB)
+- `TQEX_RESIDENT_CACHE_CAP_BYTES`, `TQEX_RESIDENT_EXECUTION_HEADROOM_BYTES`,
+  and `TQEX_RESIDENT_TOTAL_LIVE_BYTES` (defaults 4 GiB, 2 GiB, and 6 GiB)
+- `TQEX_STRING_CASE_DICTIONARY_RESULT_BYTES`,
+  `TQEX_VARCHAR_PREDICATE_LUT_CACHE_BYTES`, and
+  `TQEX_VARCHAR_TRANSFORM_LUT_CACHE_BYTES` (default 64 MiB each)
+
+The persistent ordered VARCHAR Top-N path is limited to one 2M-row morsel; larger
+base tables use the bounded sort fallback instead of failing at update time.

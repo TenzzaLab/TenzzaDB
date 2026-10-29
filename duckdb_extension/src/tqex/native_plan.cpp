@@ -47,6 +47,7 @@
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 
+#include <cerrno>
 #include <cstdlib>
 
 namespace duckdb {
@@ -57,7 +58,24 @@ namespace {
 constexpr int32_t NATIVE_FILTER_ERROR = -1;
 constexpr int32_t NATIVE_FILTER_IGNORED = -2;
 constexpr int64_t NATIVE_ORDERED_MAX_WINDOW = 100000;
-constexpr int64_t NATIVE_GROUPED_MAX_GROUPS = 10000000;
+constexpr idx_t NATIVE_ORDERED_STRING_MORSEL_ROWS =
+    2ULL * 1024ULL * 1024ULL;
+
+int64_t NativeGroupedMaxGroups() {
+    constexpr int64_t kDefault = 10000000;
+    constexpr int64_t kMaximum = 268435456;
+    const auto *raw = std::getenv("TQEX_NATIVE_GROUPED_MAX_GROUPS");
+    if (!raw || !*raw) {
+        return kDefault;
+    }
+    char *end = nullptr;
+    errno = 0;
+    const auto parsed = std::strtoll(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || parsed <= 0) {
+        return kDefault;
+    }
+    return std::min<int64_t>(parsed, kMaximum);
+}
 constexpr int64_t NATIVE_GROUPED_STRING_OUTPUT_MAX_ROWS = 4096;
 constexpr int64_t NATIVE_GROUPED_COMPOSITE_OUTPUT_MAX_ROWS = 4096;
 constexpr idx_t NATIVE_GROUPED_FILTER_MAX_CLAUSES = 64;
@@ -598,6 +616,17 @@ bool CanUseOrderedPersistentTopNPlan(const NativePlan &plan) {
         plan.ordered_limit >
             static_cast<int64_t>(TQEX_ROW_TOPN_MAX_WINDOW) -
                 plan.ordered_offset) {
+        return false;
+    }
+    if (!plan.scan->bind_data) {
+        return false;
+    }
+    const auto &persistent_bind =
+        plan.scan->bind_data->Cast<TableScanBindData>();
+    if (persistent_bind.table.GetStorage().GetTotalRows() >
+        NATIVE_ORDERED_STRING_MORSEL_ROWS) {
+        // The persistent row Top-N state accepts at most one bounded morsel
+        // per update. Larger base tables use the bounded sort fallback.
         return false;
     }
     vector<idx_t> dictionary_sources;
@@ -2506,10 +2535,12 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     auto &scan_bind_data = get.bind_data->Cast<TableScanBindData>();
     const auto total_rows = NumericCast<int64_t>(
         scan_bind_data.table.GetStorage().GetTotalRows());
-    if (total_rows > NATIVE_GROUPED_MAX_GROUPS) {
+    const auto grouped_max_groups = NativeGroupedMaxGroups();
+    if (total_rows > grouped_max_groups) {
         return UnsupportedExpression(
             aggregate_op,
-            "native grouped top-n scan exceeds the 10000000-group safety capacity",
+            "native grouped top-n scan exceeds the " +
+                std::to_string(grouped_max_groups) + "-group safety capacity",
             "AGGREGATE/groups[0]");
     }
     native_plan->grouped_group_count = std::max<int64_t>(total_rows, 1);
@@ -3170,16 +3201,18 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
     auto &scan_bind_data = get.bind_data->Cast<TableScanBindData>();
     const auto total_rows = NumericCast<int64_t>(
         scan_bind_data.table.GetStorage().GetTotalRows());
-    if (total_rows > NATIVE_GROUPED_MAX_GROUPS) {
+    const auto grouped_max_groups = NativeGroupedMaxGroups();
+    if (total_rows > grouped_max_groups) {
         return UnsupportedExpression(
             aggregate_op,
-            "native grouped unordered LIMIT exceeds the 10000000-group safety capacity",
+            "native grouped unordered LIMIT exceeds the " +
+                std::to_string(grouped_max_groups) + "-group safety capacity",
             "AGGREGATE/groups");
     }
     // CreateGroupedBounded allocates only its small initial capacity. Keep the
     // query-level ceiling available for transaction-local rows without
     // preallocating the full ten-million-group state.
-    native_plan->grouped_group_count = NATIVE_GROUPED_MAX_GROUPS;
+    native_plan->grouped_group_count = NativeGroupedMaxGroups();
 
     auto scan = make_uniq<NativeScanSpec>();
     scan->function = get.function;

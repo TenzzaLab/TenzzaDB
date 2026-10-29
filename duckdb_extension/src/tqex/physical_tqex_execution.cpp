@@ -43,6 +43,7 @@
 #include "duckdb/transaction/local_storage.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -59,19 +60,69 @@ namespace tqex {
 
 namespace {
 
-constexpr int64_t NATIVE_VARCHAR_DICTIONARY_MAX_ROWS = 10000000;
-constexpr int64_t NATIVE_VARCHAR_DICTIONARY_MAX_STRING_BYTES =
-    512LL * 1024LL * 1024LL;
-constexpr idx_t NATIVE_VARCHAR_DICTIONARY_RESERVATION_BYTES =
-    512ULL * 1024ULL * 1024ULL;
-constexpr idx_t NATIVE_VARCHAR_DICTIONARY_RESIDENT_CAP_BYTES =
-    512ULL * 1024ULL * 1024ULL;
-constexpr int64_t NATIVE_VARCHAR_PREDICATE_LUT_CACHE_BYTES =
-    64LL * 1024LL * 1024LL;
-constexpr int64_t NATIVE_VARCHAR_TRANSFORM_LUT_CACHE_BYTES =
-    64LL * 1024LL * 1024LL;
-constexpr int64_t NATIVE_STRING_CASE_DICTIONARY_RESULT_BYTES =
-    64LL * 1024LL * 1024LL;
+int64_t NativeEnvPositiveInt64(const char *name, int64_t fallback,
+                               int64_t maximum) {
+    const auto *raw = std::getenv(name);
+    if (!raw || !*raw) {
+        return fallback;
+    }
+    char *end = nullptr;
+    errno = 0;
+    const auto parsed = std::strtoll(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || parsed <= 0) {
+        return fallback;
+    }
+    return std::min<int64_t>(parsed, maximum);
+}
+
+int64_t NativeVarcharDictionaryMaxRows() {
+    static const auto value = NativeEnvPositiveInt64(
+        "TQEX_VARCHAR_DICTIONARY_MAX_ROWS", 10000000, 268435456);
+    return value;
+}
+int64_t NativeVarcharDictionaryMaxStringBytes() {
+    static const auto value = NativeEnvPositiveInt64(
+        "TQEX_VARCHAR_DICTIONARY_MAX_STRING_BYTES",
+        512LL * 1024LL * 1024LL, 64LL * 1024LL * 1024LL * 1024LL);
+    return value;
+}
+idx_t NativeVarcharDictionaryReservationBytes() {
+    static const auto value = static_cast<idx_t>(NativeEnvPositiveInt64(
+        "TQEX_VARCHAR_DICTIONARY_RESERVATION_BYTES",
+        512LL * 1024LL * 1024LL, 32LL * 1024LL * 1024LL * 1024LL));
+    return value;
+}
+idx_t NativeVarcharDictionaryResidentCapBytes() {
+    static const auto value = static_cast<idx_t>(NativeEnvPositiveInt64(
+        "TQEX_VARCHAR_DICTIONARY_RESIDENT_CAP_BYTES",
+        512LL * 1024LL * 1024LL, 64LL * 1024LL * 1024LL * 1024LL));
+    return value;
+}
+idx_t NativeResidentCacheBytes() {
+    static const auto value = static_cast<idx_t>(NativeEnvPositiveInt64(
+        "TQEX_NATIVE_RESIDENT_CACHE_BYTES",
+        4LL * 1024LL * 1024LL * 1024LL,
+        64LL * 1024LL * 1024LL * 1024LL));
+    return value;
+}
+int64_t NativeVarcharPredicateLutCacheBytes() {
+    static const auto value = NativeEnvPositiveInt64(
+        "TQEX_VARCHAR_PREDICATE_LUT_CACHE_BYTES", 64LL * 1024LL * 1024LL,
+        8LL * 1024LL * 1024LL * 1024LL);
+    return value;
+}
+int64_t NativeVarcharTransformLutCacheBytes() {
+    static const auto value = NativeEnvPositiveInt64(
+        "TQEX_VARCHAR_TRANSFORM_LUT_CACHE_BYTES", 64LL * 1024LL * 1024LL,
+        8LL * 1024LL * 1024LL * 1024LL);
+    return value;
+}
+int64_t NativeStringCaseDictionaryResultBytes() {
+    static const auto value = NativeEnvPositiveInt64(
+        "TQEX_STRING_CASE_DICTIONARY_RESULT_BYTES", 64LL * 1024LL * 1024LL,
+        16LL * 1024LL * 1024LL * 1024LL);
+    return value;
+}
 constexpr int64_t NATIVE_GROUPED_UPDATE_MANY_AUTO_MAX_CAPACITY = 4096;
 
 bool CanUseGroupedUniqueCount(const NativePlan &plan);
@@ -443,9 +494,6 @@ struct NativeVarcharDictionaryExecutionRequest {
     int64_t scanned_rows = 0;
     bool eligible = false;
 };
-
-constexpr idx_t NATIVE_RESIDENT_CACHE_BYTES = 4ULL * 1024ULL * 1024ULL * 1024ULL;
-
 
 // Drops the optional dense replay input, returning its native batch and its
 // resident ledger lease.
@@ -1664,9 +1712,13 @@ public:
         if (!filtered_scan_pruned_empty && !fast_min_max_from_storage) {
             InitializeVarcharDictionaryRequests(context, plan);
         }
-        if (!filtered_scan_pruned_empty && !fast_min_max_from_storage &&
-            CanUseUngroupedResidentCache(context, plan) &&
-            CanUseResidentCacheForCurrentDictionaries(plan)) {
+        const bool ungrouped_cache_eligible =
+            !filtered_scan_pruned_empty && !fast_min_max_from_storage &&
+            CanUseUngroupedResidentCache(context, plan);
+        const bool resident_dictionary_ready =
+            !filtered_scan_pruned_empty && !fast_min_max_from_storage &&
+            CanUseResidentCacheForCurrentDictionaries(plan);
+        if (ungrouped_cache_eligible && resident_dictionary_ready) {
             resident_cache_guard =
                 unique_lock<mutex>(resident_ungrouped_cache_lock);
             const auto cache_key = UngroupedResidentCacheKey(
@@ -2443,10 +2495,10 @@ public:
 
         const auto physical_rows = bind.table.GetStorage().GetTotalRows();
         if (physical_rows >
-            NumericCast<idx_t>(NATIVE_VARCHAR_DICTIONARY_MAX_ROWS)) {
+            NumericCast<idx_t>(NativeVarcharDictionaryMaxRows())) {
             varchar_dictionary_registry->RecordAdmissionUnavailable(
                 ResidentVarcharDictionaryReason::BUDGET_REJECTED,
-                NATIVE_VARCHAR_DICTIONARY_RESERVATION_BYTES);
+                NativeVarcharDictionaryReservationBytes());
             if (varchar_dictionary_policy ==
                 ResidentVarcharDictionaryPolicy::REQUIRED) {
                 ThrowResidentVarcharDictionaryAdmissionUnavailable(
@@ -2461,7 +2513,7 @@ public:
             }
             runtime->build_lease = varchar_dictionary_registry->BeginBuild(
                 runtime->key,
-                NATIVE_VARCHAR_DICTIONARY_RESERVATION_BYTES, 0);
+                NativeVarcharDictionaryReservationBytes(), 0);
             if (!runtime->build_lease.Valid()) {
                 if (varchar_dictionary_policy ==
                     ResidentVarcharDictionaryPolicy::REQUIRED) {
@@ -2495,9 +2547,9 @@ public:
             try {
                 runtime->builder =
                     plan.aggregate_backend->CreateStringDictionary(
-                        NATIVE_VARCHAR_DICTIONARY_MAX_ROWS,
-                        NATIVE_VARCHAR_DICTIONARY_MAX_ROWS,
-                        NATIVE_VARCHAR_DICTIONARY_MAX_STRING_BYTES,
+                        NativeVarcharDictionaryMaxRows(),
+                        NativeVarcharDictionaryMaxRows(),
+                        NativeVarcharDictionaryMaxStringBytes(),
                         NumericCast<int64_t>(
                             runtime->build_lease.ReservedBytes()));
             } catch (const std::exception &exception) {
@@ -3091,7 +3143,7 @@ public:
                     metrics.current_live_payload_bytes <= 0 ||
                     NumericCast<idx_t>(
                         metrics.current_live_payload_bytes) >
-                        NATIVE_VARCHAR_DICTIONARY_RESIDENT_CAP_BYTES) {
+                        NativeVarcharDictionaryResidentCapBytes()) {
                     throw ExecutorException(
                         "resident VARCHAR dictionary final publication metadata is invalid");
                 }
@@ -3176,8 +3228,8 @@ public:
             !batch || raw_column_count <= 0 || row_count <= 0) {
             return false;
         }
-        if (resident_cache_entry->byte_size > NATIVE_RESIDENT_CACHE_BYTES ||
-            byte_size > NATIVE_RESIDENT_CACHE_BYTES - resident_cache_entry->byte_size) {
+        if (resident_cache_entry->byte_size > NativeResidentCacheBytes() ||
+            byte_size > NativeResidentCacheBytes() - resident_cache_entry->byte_size) {
             resident_cache_disabled = true;
             resident_cache_entry->Clear();
             return false;
@@ -3648,8 +3700,8 @@ public:
             const auto payload =
                 NumericCast<idx_t>(metrics.resident_payload_bytes);
             if (resident_cache_entry->byte_size >
-                    NATIVE_RESIDENT_CACHE_BYTES ||
-                payload > NATIVE_RESIDENT_CACHE_BYTES -
+                    NativeResidentCacheBytes() ||
+                payload > NativeResidentCacheBytes() -
                               resident_cache_entry->byte_size) {
                 fail("CACHE_BUDGET_REJECTED");
                 return;
@@ -3746,9 +3798,9 @@ public:
             !stage_cache_entry || !batch) {
             return false;
         }
-        if (stage_cache_entry->byte_size > NATIVE_RESIDENT_CACHE_BYTES ||
+        if (stage_cache_entry->byte_size > NativeResidentCacheBytes() ||
             byte_size >
-                NATIVE_RESIDENT_CACHE_BYTES - stage_cache_entry->byte_size) {
+                NativeResidentCacheBytes() - stage_cache_entry->byte_size) {
             stage_cache_disabled = true;
             stage_cache_entry->Clear();
             return false;
@@ -3806,8 +3858,8 @@ public:
             !joined_cache_entry || !batch || raw_column_count <= 0) {
             return false;
         }
-        if (joined_cache_entry->byte_size > NATIVE_RESIDENT_CACHE_BYTES ||
-            byte_size > NATIVE_RESIDENT_CACHE_BYTES -
+        if (joined_cache_entry->byte_size > NativeResidentCacheBytes() ||
+            byte_size > NativeResidentCacheBytes() -
                             joined_cache_entry->byte_size) {
             joined_cache_disabled = true;
             joined_cache_entry->Clear();
@@ -4423,7 +4475,7 @@ void ApplyPreparedScalarPrograms(const NativePlan &plan,
                 *plan.string_filter_programs[filter],
                 *dictionary->handle.Program(), batch,
                 resident_slots[input_index],
-                NATIVE_VARCHAR_PREDICATE_LUT_CACHE_BYTES);
+                NativeVarcharPredicateLutCacheBytes());
         } else {
             plan.aggregate_backend->ApplyStringFilter(
                 *plan.string_filter_programs[filter], batch,
@@ -4525,7 +4577,7 @@ void ApplyPreparedStringTransforms(const NativePlan &plan,
                     ->EvaluateStringTransformDictionaryBatch(
                         *program, *warm_dictionary->handle.Program(), batch,
                         resident_slots[transform.input_index],
-                        NATIVE_VARCHAR_TRANSFORM_LUT_CACHE_BYTES);
+                        NativeVarcharTransformLutCacheBytes());
             if (category_length && !evaluated.used_dictionary_lut) {
                 throw ExecutorException(
                     "warm authoritative UTF8 length transform did not use its category LUT");
@@ -4604,7 +4656,7 @@ void ApplyPreparedStringCase(const NativePlan &plan,
                     plan.aggregate_backend->PrepareStringCaseDictionaryResult(
                         *plan.string_case_program, runtime->handle.Program(),
                         batch, resident_slots[spec.referer_input_index], "",
-                        NATIVE_STRING_CASE_DICTIONARY_RESULT_BYTES);
+                        NativeStringCaseDictionaryResultBytes());
             }
         }
         resident_slots[spec.output_index] =
@@ -6087,7 +6139,11 @@ public:
                 resident_byte_size += columns[column].ResidentByteSize();
             }
         }
-        if (state.CanAdoptResidentBatch(dictionary_full_range_cache_backed) &&
+        const bool resident_dictionary_hit =
+            state.varchar_dictionary_hit_mode &&
+            !state.varchar_dictionary_requests.empty();
+        if ((state.CanAdoptResidentBatch(dictionary_full_range_cache_backed) ||
+             resident_dictionary_hit) &&
             state.AdoptResidentBatch(resident_batch.Get(),
                                      std::move(resident_slots),
                                      resident_byte_size, raw_column_count,
@@ -13600,9 +13656,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     idx_t cache_bytes = 0;
                     if (bytes_per_row > 0 &&
                         output_rows >
-                            (NATIVE_RESIDENT_CACHE_BYTES - 8) /
+                            (NativeResidentCacheBytes() - 8) /
                                 bytes_per_row) {
-                        cache_bytes = NATIVE_RESIDENT_CACHE_BYTES + 1;
+                        cache_bytes = NativeResidentCacheBytes() + 1;
                     } else {
                         cache_bytes = 8 + output_rows * bytes_per_row;
                     }
