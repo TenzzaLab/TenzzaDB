@@ -81,10 +81,12 @@ ClickBench and TPC-H runners accept query IDs only to select bundled canonical S
 
 ## Large-scale diagnostics
 
-The acceptance gate remains ClickBench 1M and TPC-H SF1. Larger diagnostics can
-opt into wider native capacities without changing the defaults used by
-acceptance. These environment variables are read once per process and are
-clamped to the hard safety limits in the extension:
+The native safety defaults remain the bounded acceptance profile. The ClickBench
+benchmark runner detects a full hits table (at least 10M rows) and opts into
+wider capacities for that process unless the caller already set them. TPC-H SF1
+and the ClickBench 1M slice continue to use the smaller defaults. These
+environment variables are read once per process and are clamped to the hard
+safety limits in the extension:
 
 - `TQEX_NATIVE_GROUPED_MAX_GROUPS` (default 10,000,000)
 - `TQEX_VARCHAR_DICTIONARY_MAX_ROWS` (default 10,000,000)

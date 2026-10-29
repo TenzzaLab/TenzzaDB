@@ -26,11 +26,12 @@ This repository keeps benchmark numbers in dated reports rather than in the READ
 - `docs/benchmarks/tpch-q4-sf1-native-support.json` records the first build-output SEMI/EXISTS stage-graph slice: exact childless CPU, pure-GPU, and hybrid correctness at SF1 with bounded matched-build state/windows.
 - `docs/benchmarks/tpch-sf001-native-vs-python-smoke.json` records a historical development smoke of the canonical legacy-Python adapter and native comparison. It is below SF1 and has no timed DuckDB baseline.
 - `docs/benchmarks/tpch-sf10-q6-native-vs-python.json` consolidates the historical focused SF10 Q6 result: 12.99x in pure-GPU mode and 15.09x in hybrid mode versus legacy Python. The per-mode raw reports are `tpch-sf10-q6-native-vs-python-gpu.json` and `tpch-sf10-q6-native-vs-python-hybrid.json`; none is current 22-query acceptance evidence.
-- `test_workloads/TPCH/benchmark_native_vs_duckdb.py` is the current schema-v5 gate. Acceptance mode requires all 43 ClickBench queries at 1M or all 22 TPC-H queries at SF1, with at most 8 CPU cores. It times native TQEX and DuckDB CPU independently, interleaving the two engines within each query so machine drift cannot be charged to one side. Schema v5 retains the all-sample ownership aggregation, CUDA synchronization, connection resource observations, and resident-cache provenance; it drops the historical master-era Python baseline and reports the DuckDB speedup only.
+- `test_workloads/TPCH/benchmark_native_vs_duckdb.py` is the ClickBench-only schema-v5 gate. It defaults to the full hits table and all 43 queries; pass `--database .../clickbench-small-1000000.duckdb` for the bounded 1M slice. Acceptance mode requires all 43 queries with at most 8 CPU cores and accepts either the full hits table or 1M. It times native TQEX and DuckDB CPU independently, interleaving the two engines within each query so machine drift cannot be charged to one side. Schema v5 retains the all-sample ownership aggregation, CUDA synchronization, connection resource observations, and resident-cache provenance; it drops the historical master-era Python baseline and reports the DuckDB speedup only.
 
 ## What is measured
 
-The current acceptance datasets are ClickBench 1M and TPC-H SF1. Pure GPU and
+The current acceptance datasets are ClickBench (the full hits table by default,
+with the 1M database as a bounded slice) and TPC-H SF1. Pure GPU and
 hybrid are gated separately with an 8-core CPU cap. For each query, the harness
 uses the same SQL and source rows, warm-up count, timed-run count, warm-residency
 policy, and conversion to Python tuple rows for native TQEX and DuckDB CPU. A
@@ -160,9 +161,10 @@ One focused Q6 SF1 optimization slice used the safe resident large-morsel config
 
 ## Current all-query acceptance
 
-ClickBench 1M is the current 43-query correctness and performance scale. TPC-H
-SF1 is the corresponding 22-query scale. Always state whether data is cold,
-warm, pinned, cached, or streamed, and cap CPU use at 8 cores.
+The full ClickBench hits table is the default 43-query correctness and
+performance scale; the 1M database remains available as a bounded slice. TPC-H
+has separate canonical verify/run entry points. Always state whether data is
+cold, warm, pinned, cached, or streamed, and cap CPU use at 8 cores.
 
 The machine-readable gate uses one declared timing scope for both timed
 runners. After symmetric warm-ups establish each engine's documented
@@ -173,8 +175,22 @@ Reports label the database access and residency policy, take per-query medians,
 and refuse partial query selections in acceptance mode.
 
 ```bash
+# Default: full hits table, all 43 ClickBench queries.
 .venv/bin/python test_workloads/TPCH/benchmark_native_vs_duckdb.py \
-  --workload clickbench \
+  --queries all \
+  --native-mode tqex-gpu \
+  --device cuda:0 \
+  --acceptance \
+  --results-json clickbench-full-native-vs-duckdb-gpu.json
+```
+
+On tables with at least 10M rows the runner opts into the documented wider
+native capacities unless the caller already set those environment variables.
+
+For the bounded 1M slice, pass the small database explicitly:
+
+```bash
+.venv/bin/python test_workloads/TPCH/benchmark_native_vs_duckdb.py \
   --database test_workloads/TPCH/generate_data/clickbench-small-1000000.duckdb \
   --hits-csv test_workloads/TPCH/generate_data/hits-small-1000000.csv \
   --rows 1000000 \
@@ -185,9 +201,9 @@ and refuse partial query selections in acceptance mode.
   --results-json clickbench-1m-native-vs-duckdb-gpu.json
 ```
 
-Run the same command again with `--native-mode tqex-hybrid` and a distinct JSON
-path. TPC-H uses the same contract with `--workload tpch --scale-factor 1` and
-the SF1 database. Acceptance refuses `--threshold` values below 2.0.
+Run the same commands again with `--native-mode tqex-hybrid` and a distinct JSON
+path. Acceptance refuses `--threshold` values below 2.0 and accepts only the
+full hits row count or 1M.
 
 The separately timed DuckDB runner must finish and match the independent oracle,
 and native must match the same oracle while reporting childless execution with

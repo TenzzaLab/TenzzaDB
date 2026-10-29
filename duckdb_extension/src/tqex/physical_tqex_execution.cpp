@@ -45,13 +45,17 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <numeric>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -129,6 +133,7 @@ bool CanUseGroupedUniqueCount(const NativePlan &plan);
 bool CanUseGroupedDistinctOnce(const NativePlan &plan);
 bool HasLengthOnlyCategoryTransforms(const NativePlan &plan);
 bool CanUseGroupedResidentCache(const NativePlan &plan, string *reason = nullptr);
+bool ScanFiltersPushed(const NativePlan &plan);
 bool CanUseFilteredResidentCache(const NativePlan &plan);
 bool CanUseOrderedResidentCache(const NativePlan &plan);
 bool CanUseOrderedPersistentResidentCache(const NativePlan &plan);
@@ -809,6 +814,18 @@ void DestroyResidentJoinedAggregateCache() {
     resident_joined_aggregate_cache = nullptr;
 }
 
+// A native scan may hand DuckDB's pushed predicates back to the table scan so
+// row groups are pruned and non-matching rows never reach TQEX materialization.
+// Every resident replay cache stores the *input* rows and re-applies predicates
+// on replay, so those caches are disabled for a filtered scan: their key does
+// not encode predicate constants, and a filtered batch must never be replayed
+// for a different predicate. The scan itself is then cheap enough that the
+// whole-query cost stays below the cached full-input replay.
+bool ScanFiltersPushed(const NativePlan &plan) {
+    return plan.scan && plan.scan->table_filters &&
+           !plan.scan->table_filters->filters.empty();
+}
+
 bool IsUngroupedResidentCacheShape(const NativePlan &plan) {
     const auto ungrouped =
         plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN && plan.scan &&
@@ -820,7 +837,7 @@ bool IsUngroupedResidentCacheShape(const NativePlan &plan) {
 
 bool CanUseUngroupedResidentCache(ClientContext &context,
                                   const NativePlan &plan) {
-    if (!IsUngroupedResidentCacheShape(plan) ||
+    if (ScanFiltersPushed(plan) || !IsUngroupedResidentCacheShape(plan) ||
         !context.transaction.IsAutoCommit() ||
         plan.scan->function.name != "seq_scan" || !plan.scan->bind_data) {
         return false;
@@ -1432,32 +1449,30 @@ bool IsJoinedAggregateResidentCacheShape(const NativePlan &plan) {
             NativePlanKind::PERSISTENT_JOIN_UNGROUPED_DECIMAL_AGGREGATE ||
         !plan.join || plan.join->strategy != NativeJoinStrategy::PERSISTENT ||
         !plan.join->build_scan || !plan.join->probe_scan ||
-        !plan.aggregate_backend || plan.post_aggregate_ratios.size() != 1 ||
-        plan.joined_decimal_aggregates.size() != 2 ||
-        plan.joined_string_bools.size() != 1 ||
-        plan.join->build_payload_sources.size() != 1 ||
-        plan.join->probe_payload_sources.size() != 2) {
+        !plan.aggregate_backend || plan.post_aggregate_ratios.size() > 1 ||
+        plan.joined_decimal_aggregates.empty() ||
+        (plan.post_aggregate_ratios.empty() &&
+         plan.joined_decimal_aggregates.size() != 1) ||
+        plan.join->build_payload_sources.empty() ||
+        plan.join->probe_payload_sources.empty()) {
         return false;
     }
-    const auto build_source = plan.join->build_payload_sources[0];
-    const auto probe_lhs = plan.join->probe_payload_sources[0];
-    const auto probe_rhs = plan.join->probe_payload_sources[1];
-    if (build_source >= plan.join->build_scan->output_types.size() ||
-        probe_lhs >= plan.join->probe_scan->output_types.size() ||
-        probe_rhs >= plan.join->probe_scan->output_types.size()) {
-        return false;
+    for (auto build_source : plan.join->build_payload_sources) {
+        if (build_source >= plan.join->build_scan->output_types.size()) {
+            return false;
+        }
     }
-    return plan.join->build_scan->output_types[build_source].id() ==
-               LogicalTypeId::VARCHAR &&
-           plan.join->probe_scan->output_types[probe_lhs].InternalType() ==
-               PhysicalType::INT64 &&
-           plan.join->probe_scan->output_types[probe_rhs].InternalType() ==
-               PhysicalType::INT64;
+    for (auto probe_source : plan.join->probe_payload_sources) {
+        if (probe_source >= plan.join->probe_scan->output_types.size()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool CanUseJoinedAggregateResidentCache(ClientContext &context,
                                         const NativePlan &plan) {
-    if (!IsJoinedAggregateResidentCacheShape(plan) ||
+    if (ScanFiltersPushed(plan) || !IsJoinedAggregateResidentCacheShape(plan) ||
         !context.transaction.IsAutoCommit()) {
         return false;
     }
@@ -1529,12 +1544,59 @@ string JoinedAggregateResidentCacheKey(const NativePlan &plan) {
             key += ":in=" + value.ToString();
         }
     }
+    for (const auto &predicate : plan.joined_string_bools) {
+        key += "|joined_string=" +
+               std::to_string(predicate.joined_input_index) + ":" +
+               std::to_string(predicate.predicate.kind) + ":" +
+               std::to_string(predicate.predicate.like_kind) + ":" +
+               std::to_string(predicate.predicate.negate);
+        for (auto byte : predicate.predicate.literal) {
+            key += ":b" + std::to_string(byte);
+        }
+    }
+    for (const auto &aggregate : plan.joined_decimal_aggregates) {
+        key += "|joined_decimal=" +
+               std::to_string(aggregate.lhs_input_index) + ":" +
+               std::to_string(aggregate.rhs_input_index) + ":" +
+               std::to_string(aggregate.lhs_multiplier) + ":" +
+               std::to_string(aggregate.lhs_offset) + ":" +
+               std::to_string(aggregate.rhs_multiplier) + ":" +
+               std::to_string(aggregate.rhs_offset) + ":" +
+               std::to_string(aggregate.predicate_bool_index) + ":" +
+               std::to_string(aggregate.decimal_spec.lhs_scale) + ":" +
+               std::to_string(aggregate.decimal_spec.rhs_scale) + ":" +
+               std::to_string(aggregate.decimal_spec.product_width) + ":" +
+               std::to_string(aggregate.decimal_spec.product_scale) + ":" +
+               std::to_string(aggregate.decimal_spec.aggregate_width) + ":" +
+               std::to_string(aggregate.decimal_spec.aggregate_scale);
+    }
+    for (const auto &instruction : plan.joined_expression_instructions) {
+        key += "|joined_expr=" + std::to_string(instruction.opcode) + ":" +
+               std::to_string(instruction.result_type) + ":" +
+               std::to_string(instruction.input_index) + ":" +
+               std::to_string(instruction.is_null) + ":" +
+               std::to_string(instruction.int64_value) + ":" +
+               std::to_string(instruction.double_value);
+    }
+    for (const auto &output : plan.joined_expression_outputs) {
+        key += "|joined_expr_out=" +
+               std::to_string(output.instruction_offset) + ":" +
+               std::to_string(output.instruction_count) + ":" +
+               std::to_string(output.result_type);
+    }
+    for (auto input : plan.joined_expression_value_inputs) {
+        key += "|joined_expr_value=" + std::to_string(input);
+    }
+    for (auto input : plan.joined_expression_bool_inputs) {
+        key += "|joined_expr_bool=" + std::to_string(input);
+    }
     return key;
 }
 
 bool CanUseStageGraphResidentCache(ClientContext &context,
                                    const NativePlan &plan) {
-    if (plan.kind != NativePlanKind::STAGE_GRAPH || !plan.stage_graph ||
+    if (ScanFiltersPushed(plan) ||
+        plan.kind != NativePlanKind::STAGE_GRAPH || !plan.stage_graph ||
         !plan.aggregate_backend ||
         !context.transaction.IsAutoCommit() ||
         plan.stage_scan_runtime_specs.empty()) {
@@ -1712,6 +1774,58 @@ public:
         if (!filtered_scan_pruned_empty && !fast_min_max_from_storage) {
             InitializeVarcharDictionaryRequests(context, plan);
         }
+        const auto *plan_trace = std::getenv("TQEX_PLAN_TRACE");
+        if (plan_trace && std::strcmp(plan_trace, "1") == 0) {
+            idx_t stage_filters = 0;
+            for (const auto &runtime : plan.stage_scan_runtime_specs) {
+                if (runtime.scan && runtime.scan->table_filters) {
+                    stage_filters += runtime.scan->table_filters->filters.size();
+                }
+            }
+            idx_t join_filters = 0;
+            if (plan.join) {
+                if (plan.join->build_scan &&
+                    plan.join->build_scan->table_filters) {
+                    join_filters +=
+                        plan.join->build_scan->table_filters->filters.size();
+                }
+                if (plan.join->probe_scan &&
+                    plan.join->probe_scan->table_filters) {
+                    join_filters +=
+                        plan.join->probe_scan->table_filters->filters.size();
+                }
+            }
+            std::fprintf(
+                stderr,
+                "TQEX_PLAN_TRACE kind=%d pushed_filters=%llu string_filters=%llu "
+                "late_materialized=%d ordered_limit=%lld rows=%llu "
+                "stage_scans=%llu stage_filters=%llu join_filters=%llu "
+                "persistent_topn=%d ordered_outputs=%llu ordered_keys=%llu\n",
+                static_cast<int>(plan.kind),
+                static_cast<unsigned long long>(
+                    plan.scan && plan.scan->table_filters
+                        ? plan.scan->table_filters->filters.size()
+                        : 0),
+                static_cast<unsigned long long>(plan.string_filters.size()),
+                int(plan.ordered_late_materialized),
+                static_cast<long long>(plan.ordered_limit),
+                static_cast<unsigned long long>(
+                    plan.scan && plan.scan->bind_data &&
+                            plan.scan->function.name == "seq_scan"
+                        ? plan.scan->bind_data->Cast<TableScanBindData>()
+                              .table.GetStorage()
+                              .GetTotalRows()
+                        : 0),
+                static_cast<unsigned long long>(
+                    plan.stage_scan_runtime_specs.size()),
+                static_cast<unsigned long long>(stage_filters),
+                static_cast<unsigned long long>(join_filters),
+                int(plan.ordered_persistent_topn_eligible),
+                static_cast<unsigned long long>(
+                    plan.ordered_output_sources.size()),
+                static_cast<unsigned long long>(
+                    plan.ordered_sort_keys.size()));
+        }
         const bool ungrouped_cache_eligible =
             !filtered_scan_pruned_empty && !fast_min_max_from_storage &&
             CanUseUngroupedResidentCache(context, plan);
@@ -1868,6 +1982,7 @@ public:
                 ? "RESIDENT_BATCH_NOT_SINGLE"
                 : "ADMITTED";
         filtered_resident_input_swap = dense_family_enabled &&
+            !ScanFiltersPushed(plan) &&
             FilteredResidentInputRequested() &&
             dense_replay_rejection == nullptr &&
             resident_cache_entry && resident_cache_entry->batches.size() == 1;
@@ -2451,7 +2566,11 @@ public:
                 context, bind.table, request.physical_column,
                 plan.scan->output_types[request.output_source],
                 request.bound_collation,
-                plan.scan->function.name == "seq_scan", false,
+                plan.scan->function.name == "seq_scan",
+                // A pushed filter narrows the rows seen by the scan, so the
+                // resulting dictionary is not a full-column domain and must
+                // never be published to the shared per-column cache.
+                ScanFiltersPushed(plan),
                 plan.aggregate_backend->DeviceIndex(),
                 plan.aggregate_backend->ModuleIdentity(),
                 plan.aggregate_backend->Path());
@@ -2644,6 +2763,9 @@ public:
 
     bool CanUseResidentCacheForCurrentDictionaries(
         const NativePlan &plan) const {
+        if (ScanFiltersPushed(plan)) {
+            return false;
+        }
         if (CanUseOrderedPersistentResidentCache(plan)) {
             if (!varchar_dictionary_hit_mode ||
                 varchar_dictionary_requests.size() !=
@@ -4463,7 +4585,13 @@ void ApplyPreparedScalarPrograms(const NativePlan &plan,
             plan, state, batch, resident_slots, cached, publish_filter_graph)) {
         plan.aggregate_backend->ApplyFilter(*plan.filter_program, batch, filter_slots);
     }
-    for (idx_t filter = 0; filter < plan.string_filter_programs.size(); ++filter) {
+    // Pushed string predicates have already been executed by the table scan.
+    // Re-running them would only repeat work and, when the raw column was
+    // dropped above, would reference a slot that no longer exists.
+    const auto apply_string_filters = !ScanFiltersPushed(plan);
+    for (idx_t filter = 0;
+         apply_string_filters && filter < plan.string_filter_programs.size();
+         ++filter) {
         const auto &filter_spec = plan.string_filters[filter];
         const auto input_index = filter_spec.input_index;
         const auto *dictionary =
@@ -4743,6 +4871,9 @@ NativeMultiKeyCountOnceView ExecuteMultiKeyCountWindow(
 
 constexpr idx_t NATIVE_SCAN_MORSEL_ROWS = 2ULL * 1024ULL * 1024ULL;
 constexpr idx_t NATIVE_STAGE_SCAN_MORSEL_ROWS = 8ULL * 1024ULL * 1024ULL;
+// Raw composite VARCHAR grouping can replay a multi-morsel resident input, so
+// admit a bounded TPC-H-sized table instead of the single-morsel numeric cap.
+constexpr idx_t NATIVE_GROUPED_RESIDENT_MAX_ROWS = 16ULL * 1024ULL * 1024ULL;
 constexpr idx_t NATIVE_ORDERED_STRING_MORSEL_ROWS =
     2ULL * 1024ULL * 1024ULL;
 constexpr idx_t NATIVE_STRING_MORSEL_BYTES = 64ULL * 1024ULL * 1024ULL;
@@ -4879,7 +5010,7 @@ bool HasLengthOnlyCategoryTransforms(const NativePlan &plan) {
 }
 
 bool CanUseOrderedPersistentResidentCache(const NativePlan &plan) {
-    if (!CanUseOrderedPersistentTopN(plan) || !plan.scan ||
+    if (ScanFiltersPushed(plan) || !CanUseOrderedPersistentTopN(plan) || !plan.scan ||
         !plan.scan->bind_data || !plan.aggregate_backend ||
         plan.aggregate_backend->DeviceIndex() < 0 ||
         !plan.aggregate_backend->SupportsRowTopNDictionaryBinding() ||
@@ -4895,7 +5026,8 @@ bool CanUseOrderedPersistentResidentCache(const NativePlan &plan) {
 }
 
 bool CanUseFilteredResidentCache(const NativePlan &plan) {
-    if (plan.kind != NativePlanKind::FILTERED_SCAN || !plan.scan ||
+    if (ScanFiltersPushed(plan) ||
+        plan.kind != NativePlanKind::FILTERED_SCAN || !plan.scan ||
         !plan.scan->bind_data || !plan.aggregate_backend ||
         plan.aggregate_backend->DeviceIndex() < 0 ||
         !plan.expression_instructions.empty() || !plan.string_filters.empty() ||
@@ -4917,6 +5049,9 @@ bool CanUseFilteredResidentCache(const NativePlan &plan) {
 }
 
 bool CanUseOrderedResidentCache(const NativePlan &plan) {
+    if (ScanFiltersPushed(plan)) {
+        return false;
+    }
     if (CanUseOrderedPersistentResidentCache(plan)) {
         return true;
     }
@@ -4962,6 +5097,10 @@ bool CanReplayGroupedStringMin(const NativePlan &plan) {
 }
 
 bool CanUseGroupedResidentCache(const NativePlan &plan, string *reason) {
+    if (ScanFiltersPushed(plan)) {
+        if (reason) *reason = "SCAN_FILTER_PUSHDOWN";
+        return false;
+    }
     if (reason) *reason = "ELIGIBLE";
     const auto reject = [&](const char *detail) {
         if (reason) *reason = detail;
@@ -4997,7 +5136,7 @@ bool CanUseGroupedResidentCache(const NativePlan &plan, string *reason) {
         TryGetNativeTemporalMinuteCountShape(
             plan, temporal_shape, temporal_reason);
     if (!plan.expression_instructions.empty() && !temporal_minute_cache &&
-        !multi_key_cache) {
+        !multi_key_cache && !plan.string_transforms.empty()) {
         return reject("DERIVED_EXPRESSION_WITHOUT_RESIDENT_CONSUMER");
     }
     if (plan.grouped_dictionary_count_once_eligible ||
@@ -5021,7 +5160,9 @@ bool CanUseGroupedResidentCache(const NativePlan &plan, string *reason) {
     }
     for (const auto &key : plan.grouped_keys) {
         if (key.logical_type.id() == LogicalTypeId::VARCHAR &&
-            !multi_key_cache) {
+            !multi_key_cache && (!plan.string_transforms.empty() ||
+                                 plan.string_case ||
+                                 !plan.string_filters.empty())) {
             return reject("VARCHAR_KEY_WITHOUT_RESIDENT_CONSUMER");
         }
     }
@@ -5068,8 +5209,19 @@ bool CanUseGroupedResidentCache(const NativePlan &plan, string *reason) {
         }
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
-    if (!bind.table.IsDuckTable() || bind.table.GetStorage().GetTotalRows() > NATIVE_SCAN_MORSEL_ROWS)
+    const auto resident_row_cap =
+        plan.requires_group_key_encoding && plan.grouped_keys.size() > 1 &&
+                std::any_of(plan.grouped_keys.begin(), plan.grouped_keys.end(),
+                            [](const NativeGroupedKeySpec &key) {
+                                return key.logical_type.id() ==
+                                       LogicalTypeId::VARCHAR;
+                            })
+            ? NATIVE_GROUPED_RESIDENT_MAX_ROWS
+            : NATIVE_SCAN_MORSEL_ROWS;
+    if (!bind.table.IsDuckTable() ||
+        bind.table.GetStorage().GetTotalRows() > resident_row_cap) {
         return reject("BASE_TABLE_OR_ROW_CAP");
+    }
     return true;
 }
 
@@ -5121,6 +5273,108 @@ bool PlanRequiresStringColumns(const NativePlan &plan) {
         }
     }
     return false;
+}
+
+// Returns true when a scan column feeds any consumer other than the pushed
+// string predicates. When every pushed predicate is already executed by the
+// table scan, a VARCHAR column that only served such a predicate can be
+// dropped from the host/GPU morsel instead of copying its payload.
+bool ColumnNeededOutsidePushedStringFilters(const NativePlan &plan,
+                                            idx_t column) {
+    if (plan.grouped_group_key_input_index == column) {
+        return true;
+    }
+    if (plan.requires_group_key_encoding) {
+        for (const auto &key : plan.grouped_keys) {
+            if (key.runtime_source_index == column) {
+                return true;
+            }
+        }
+    }
+    for (const auto &aggregate : plan.aggregates) {
+        if (aggregate.backend_spec.input_index >= 0 &&
+            NumericCast<idx_t>(aggregate.backend_spec.input_index) == column) {
+            return true;
+        }
+        if (aggregate.decimal_rhs_input_index >= 0 &&
+            NumericCast<idx_t>(aggregate.decimal_rhs_input_index) == column) {
+            return true;
+        }
+    }
+    for (const auto &aggregate : plan.grouped_aggregates) {
+        if (aggregate.runtime_input_index == column) {
+            return true;
+        }
+        if (aggregate.backend_spec.input_index >= 0 &&
+            NumericCast<idx_t>(aggregate.backend_spec.input_index) == column) {
+            return true;
+        }
+    }
+    for (auto input : plan.expression_input_indices) {
+        if (input == column) {
+            return true;
+        }
+    }
+    for (const auto &transform : plan.string_transforms) {
+        if (transform.input_index == column) {
+            return true;
+        }
+    }
+    if (plan.string_case) {
+        const auto &string_case = *plan.string_case;
+        if (string_case.search_engine_input_index == column ||
+            string_case.adv_engine_input_index == column ||
+            string_case.referer_input_index == column) {
+            return true;
+        }
+    }
+    for (const auto &key : plan.ordered_sort_keys) {
+        if (key.source_index == column) {
+            return true;
+        }
+    }
+    for (auto source : plan.ordered_output_sources) {
+        if (source == column) {
+            return true;
+        }
+    }
+    for (auto source : plan.filtered_output_sources) {
+        if (source == column) {
+            return true;
+        }
+    }
+    if (plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN &&
+        plan.linear_input_index == column) {
+        return true;
+    }
+    return false;
+}
+
+bool ColumnHasPushedStringFilter(const NativePlan &plan, idx_t column) {
+    for (const auto &filter : plan.string_filters) {
+        if (filter.input_index == column) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void OmitPushedStringFilterOnlyColumns(const NativePlan &plan,
+                                       vector<NativeHostColumnBuffer> &columns,
+                                       vector<bool> &omit_raw_varchar) {
+    if (!ScanFiltersPushed(plan)) {
+        return;
+    }
+    for (idx_t column = 0; column < columns.size(); ++column) {
+        if (!columns[column].Active() ||
+            columns[column].ScalarType() != TQEX_BATCH_SCALAR_STRING) {
+            continue;
+        }
+        if (ColumnHasPushedStringFilter(plan, column) &&
+            !ColumnNeededOutsidePushedStringFilters(plan, column)) {
+            omit_raw_varchar[column] = true;
+        }
+    }
 }
 
 idx_t GroupedScanTargetRows(const NativePlan &plan) {
@@ -5406,6 +5660,233 @@ NativeScanRuntimeState CreateNativeScanRuntimeState(ExecutionContext &context,
         result.local_state = scan.function.init_local(context, input, result.global_state.get());
     }
     return result;
+}
+
+// A DuckDB table scan hands out disjoint row-group partitions to independent
+// local states. TQEX currently drives one local state, so a filtered 100M-row
+// scan is single-threaded even though DuckDB's own baseline uses eight. This
+// producer keeps the morsel and GPU work on the calling thread but fans the
+// scan function out over several local states, preserving each partition's
+// scan order inside its own chunk stream while leaving aggregation commutative.
+class ParallelChunkScan {
+public:
+    ParallelChunkScan(ExecutionContext &context, const NativeScanSpec &scan,
+                      GlobalTableFunctionState *global_state,
+                      idx_t thread_count,
+                      LocalTableFunctionState *seed_local_state)
+        : context_(context), scan_(scan), global_state_(global_state),
+          seed_local_state_(seed_local_state) {
+        if (!global_state_ || !scan_.function.function || thread_count < 2) {
+            thread_count = 1;
+        }
+        for (idx_t index = 0; index < thread_count + 2; index++) {
+            auto chunk = make_uniq<DataChunk>();
+            chunk->Initialize(context_.client, scan_.output_types);
+            free_chunks_.push_back(std::move(chunk));
+        }
+        active_workers_ = thread_count;
+        workers_.reserve(thread_count);
+        for (idx_t index = 0; index < thread_count; index++) {
+            const bool use_seed = index == 0 && seed_local_state_ != nullptr;
+            workers_.emplace_back([this, use_seed]() { Worker(use_seed); });
+        }
+    }
+
+    ~ParallelChunkScan() {
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            stop_ = true;
+        }
+        cv_free_.notify_all();
+        cv_ready_.notify_all();
+        for (auto &worker : workers_) {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    }
+
+    // The returned chunk stays valid until the next call.
+    DataChunk *Next() {
+        if (current_) {
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                free_chunks_.push_back(std::move(current_));
+            }
+            cv_free_.notify_one();
+        }
+        std::unique_lock<std::mutex> guard(mutex_);
+        cv_ready_.wait(guard, [this]() {
+            return error_ || !ready_chunks_.empty() || active_workers_ == 0;
+        });
+        if (error_) {
+            std::rethrow_exception(error_);
+        }
+        if (ready_chunks_.empty()) {
+            return nullptr;
+        }
+        current_ = std::move(ready_chunks_.front());
+        ready_chunks_.pop_front();
+        return current_.get();
+    }
+
+private:
+    void Worker(bool use_seed) {
+        unique_ptr<LocalTableFunctionState> owned_local_state;
+        LocalTableFunctionState *local_state =
+            use_seed ? seed_local_state_ : nullptr;
+        try {
+            if (!local_state && scan_.function.init_local) {
+                TableFunctionInitInput input(
+                    scan_.bind_data.get(), scan_.column_ids,
+                    scan_.projection_ids, scan_.table_filters.get());
+                owned_local_state =
+                    scan_.function.init_local(context_, input, global_state_);
+                local_state = owned_local_state.get();
+            }
+            while (true) {
+                unique_ptr<DataChunk> chunk;
+                {
+                    std::unique_lock<std::mutex> guard(mutex_);
+                    cv_free_.wait(guard, [this]() {
+                        return stop_ || !free_chunks_.empty();
+                    });
+                    if (stop_) {
+                        return;
+                    }
+                    chunk = std::move(free_chunks_.front());
+                    free_chunks_.pop_front();
+                }
+                chunk->Reset();
+                TableFunctionInput input(scan_.bind_data.get(),
+                                         local_state, global_state_);
+                scan_.function.function(context_.client, input, *chunk);
+                if (chunk->size() == 0) {
+                    {
+                        std::lock_guard<std::mutex> guard(mutex_);
+                        free_chunks_.push_back(std::move(chunk));
+                        active_workers_--;
+                    }
+                    cv_ready_.notify_all();
+                    return;
+                }
+                {
+                    std::lock_guard<std::mutex> guard(mutex_);
+                    ready_chunks_.push_back(std::move(chunk));
+                }
+                cv_ready_.notify_one();
+            }
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                if (!error_) {
+                    error_ = std::current_exception();
+                }
+                stop_ = true;
+                active_workers_--;
+            }
+            cv_free_.notify_all();
+            cv_ready_.notify_all();
+        }
+    }
+
+    ExecutionContext &context_;
+    const NativeScanSpec &scan_;
+    GlobalTableFunctionState *global_state_;
+    LocalTableFunctionState *seed_local_state_;
+    std::mutex mutex_;
+    std::condition_variable cv_free_;
+    std::condition_variable cv_ready_;
+    std::deque<unique_ptr<DataChunk>> free_chunks_;
+    std::deque<unique_ptr<DataChunk>> ready_chunks_;
+    std::vector<std::thread> workers_;
+    unique_ptr<DataChunk> current_;
+    idx_t active_workers_ = 0;
+    bool stop_ = false;
+    std::exception_ptr error_;
+};
+
+// Parallel scan is used for commutative aggregate shapes with a pushed
+// predicate, plus unfiltered grouped plans that cannot use the resident cache.
+// Non-commutative aggregate and string-key cases stay on the serial path.
+idx_t NativeScanParallelThreads(const NativePlan &plan,
+                                GlobalTableFunctionState *global_state) {
+    if (!global_state ||
+        !plan.scan || !plan.scan->bind_data ||
+        plan.scan->function.name != "seq_scan") {
+        return 1;
+    }
+    // Floating-point aggregation is not associative. Parallel batches change
+    // the accumulation order and can move AVG/SUM results in the last bits,
+    // which breaks exact oracle comparisons even though counts stay correct.
+    const auto floating_type = [](const LogicalType &type) {
+        return type.id() == LogicalTypeId::FLOAT ||
+               type.id() == LogicalTypeId::DOUBLE;
+    };
+    for (const auto &aggregate : plan.aggregates) {
+        if (floating_type(aggregate.input_type) ||
+            floating_type(aggregate.result_type)) {
+            return 1;
+        }
+    }
+    for (const auto &aggregate : plan.grouped_aggregates) {
+        if (floating_type(aggregate.input_type) ||
+            floating_type(aggregate.result_type)) {
+            return 1;
+        }
+    }
+    for (const auto &ratio : plan.post_aggregate_ratios) {
+        if (floating_type(ratio.result_type)) {
+            return 1;
+        }
+    }
+    const bool filtered = ScanFiltersPushed(plan);
+    // The raw VARCHAR group-key encoder's all-selected fast path is
+    // discovery-order sensitive: an unfiltered parallel scan can shift group
+    // counts. Filtered batches exercise the selection path and stay exact, so
+    // only unfiltered string-key grouping is held on the serial path.
+    if (!filtered) {
+        for (const auto &key : plan.grouped_keys) {
+            if (key.logical_type.id() == LogicalTypeId::VARCHAR) {
+                return 1;
+            }
+        }
+        if (plan.grouped_keys.empty() &&
+            plan.grouped_group_key_type.id() == LogicalTypeId::VARCHAR) {
+            return 1;
+        }
+    }
+    const bool unfiltered_grouped =
+        plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN && !filtered &&
+        !CanUseGroupedResidentCache(plan);
+    if (!filtered && !unfiltered_grouped) {
+        return 1;
+    }
+    if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+        plan.kind != NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
+        plan.kind != NativePlanKind::LINEAR_AGGREGATE_SCAN &&
+        plan.kind != NativePlanKind::ORDERED_FILTERED_SCAN) {
+        return 1;
+    }
+    auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+    if (!bind.table.IsDuckTable() ||
+        bind.table.GetStorage().GetTotalRows() < 4ULL * 1024ULL * 1024ULL) {
+        return 1;
+    }
+    idx_t max_threads = global_state->MaxThreads();
+    const auto *configured = std::getenv("TQEX_NATIVE_SCAN_THREADS");
+    if (configured && *configured) {
+        char *end = nullptr;
+        errno = 0;
+        const auto parsed = std::strtoull(configured, &end, 10);
+        if (errno == 0 && end != configured && *end == '\0') {
+            max_threads = parsed;
+        }
+    }
+    if (max_threads > 8) {
+        max_threads = 8;
+    }
+    return max_threads < 2 ? 1 : max_threads;
 }
 
 class NativeJoinMorsel {
@@ -5965,6 +6446,7 @@ public:
                 omit_raw_varchar[request.output_source] = true;
             }
         }
+        OmitPushedStringFilterOnlyColumns(plan, columns, omit_raw_varchar);
         if (plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
             plan.aggregate_backend->DeviceIndex() >= 0 &&
             !plan.varchar_dictionary_requests.empty()) {
@@ -6414,6 +6896,7 @@ public:
                 omit_raw_varchar[request.output_source] = true;
             }
         }
+        OmitPushedStringFilterOnlyColumns(plan, columns, omit_raw_varchar);
         if (target_rows < NATIVE_SCAN_MORSEL_ROWS) {
             bool requires_raw_varchar = false;
             for (idx_t column = 0; column < columns.size(); ++column) {
@@ -9730,11 +10213,22 @@ SourceResultType ExecuteNativeStageGraphSingleHash(ExecutionContext &context,
     return SourceResultType::FINISHED;
 }
 
-bool NativeStageNeedsChainedExecutor(const NativeStageGraph &graph) {
+bool NativeStageNeedsChainedExecutor(const NativeStageGraph &graph,
+                                     bool prefer_resident_replay = false) {
     for (const auto &build : graph.HashBuilds()) {
         if (build.join_kind == NativeStageJoinKind::LEFT ||
             build.join_kind == NativeStageJoinKind::ANTI) {
             return true;
+        }
+    }
+    if (prefer_resident_replay) {
+        // The single-hash fast path scans its build and probe inputs on every
+        // replay. Prefer the chained executor when a resident stage cache is
+        // available so an inner-join graph can replay its cached input.
+        for (const auto &build : graph.HashBuilds()) {
+            if (build.join_kind == NativeStageJoinKind::INNER) {
+                return true;
+            }
         }
     }
     if (graph.HashBuilds().size() != 1 || graph.GroupEncodes().size() != 1 ||
@@ -12900,7 +13394,11 @@ SourceResultType ExecuteNativeStageGraph(ExecutionContext &context,
         throw InternalException("native stage graph failed physical validation: %s",
                                 validation.error);
     }
-    if (NativeStageNeedsChainedExecutor(*plan.stage_graph)) {
+    const bool prefer_resident_replay =
+        source_state != nullptr &&
+        CanUseStageGraphResidentCache(context.client, plan);
+    if (NativeStageNeedsChainedExecutor(*plan.stage_graph,
+                                        prefer_resident_replay)) {
         NativeStageChainedExecutor executor(context, chunk, plan,
                                             materialized_output,
                                             source_state);
@@ -13253,55 +13751,79 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         std::chrono::steady_clock::now() - phase_start)
                         .count());
             } else {
-                auto &local_state = input.local_state.Cast<TqexExecutionLocalSourceState>();
                 auto &scan = *native_plan->scan;
-                DataChunk scan_chunk;
-                scan_chunk.Initialize(context.client, scan.output_types);
-                NativeScanMorsel morsel(*native_plan, state);
-                while (true) {
-                    scan_chunk.Reset();
-                    TableFunctionInput function_input(
-                        scan.bind_data.get(), local_state.scan_local_state.get(),
-                        state.scan_global_state.get());
-                    auto phase_start = std::chrono::steady_clock::now();
-                    scan.function.function(context.client, function_input, scan_chunk);
-                    scan_time_ns += NumericCast<idx_t>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - phase_start)
-                            .count());
-                    if (scan_chunk.size() == 0) {
-                        break;
+                const auto parallel_threads = NativeScanParallelThreads(
+                    *native_plan, state.scan_global_state.get());
+                auto phase_start = std::chrono::steady_clock::now();
+                if (parallel_threads > 1) {
+                    auto &local_state =
+                        input.local_state.Cast<TqexExecutionLocalSourceState>();
+                    ParallelChunkScan scan_source(
+                        context, scan, state.scan_global_state.get(),
+                        parallel_threads, local_state.scan_local_state.get());
+                    NativeScanMorsel morsel(*native_plan, state);
+                    while (auto *scan_chunk = scan_source.Next()) {
+                        if (morsel.WouldExceedStringBudget(*scan_chunk)) {
+                            morsel.Flush(state);
+                        }
+                        morsel.Append(*scan_chunk);
+                        if (morsel.Full()) {
+                            morsel.Flush(state);
+                        }
                     }
-                    phase_start = std::chrono::steady_clock::now();
-                    if (morsel.WouldExceedStringBudget(scan_chunk)) {
+                    morsel.Flush(state);
+                } else {
+                    auto &local_state =
+                        input.local_state.Cast<TqexExecutionLocalSourceState>();
+                    DataChunk scan_chunk;
+                    scan_chunk.Initialize(context.client, scan.output_types);
+                    NativeScanMorsel morsel(*native_plan, state);
+                    while (true) {
+                        scan_chunk.Reset();
+                        TableFunctionInput function_input(
+                            scan.bind_data.get(),
+                            local_state.scan_local_state.get(),
+                            state.scan_global_state.get());
+                        auto chunk_start = std::chrono::steady_clock::now();
+                        scan.function.function(context.client, function_input,
+                                               scan_chunk);
+                        scan_time_ns += NumericCast<idx_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - chunk_start)
+                                .count());
+                        if (scan_chunk.size() == 0) {
+                            break;
+                        }
+                        chunk_start = std::chrono::steady_clock::now();
+                        if (morsel.WouldExceedStringBudget(scan_chunk)) {
+                            append_time_ns += NumericCast<idx_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - chunk_start)
+                                    .count());
+                            chunk_start = std::chrono::steady_clock::now();
+                            morsel.Flush(state);
+                            compute_time_ns += NumericCast<idx_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - chunk_start)
+                                    .count());
+                            chunk_start = std::chrono::steady_clock::now();
+                        }
+                        morsel.Append(scan_chunk);
                         append_time_ns += NumericCast<idx_t>(
                             std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::steady_clock::now() - phase_start)
+                                std::chrono::steady_clock::now() - chunk_start)
                                 .count());
-                        phase_start = std::chrono::steady_clock::now();
-                        morsel.Flush(state);
-                        compute_time_ns += NumericCast<idx_t>(
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::steady_clock::now() - phase_start)
-                                .count());
-                        phase_start = std::chrono::steady_clock::now();
+                        if (morsel.Full()) {
+                            chunk_start = std::chrono::steady_clock::now();
+                            morsel.Flush(state);
+                            compute_time_ns += NumericCast<idx_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - chunk_start)
+                                    .count());
+                        }
                     }
-                    morsel.Append(scan_chunk);
-                    append_time_ns += NumericCast<idx_t>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - phase_start)
-                            .count());
-                    if (morsel.Full()) {
-                        phase_start = std::chrono::steady_clock::now();
-                        morsel.Flush(state);
-                        compute_time_ns += NumericCast<idx_t>(
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                std::chrono::steady_clock::now() - phase_start)
-                                .count());
-                    }
+                    morsel.Flush(state);
                 }
-                auto phase_start = std::chrono::steady_clock::now();
-                morsel.Flush(state);
                 compute_time_ns += NumericCast<idx_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - phase_start)
@@ -13352,26 +13874,47 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
             return SourceResultType::FINISHED;
         }
         if (native_plan->kind == NativePlanKind::LINEAR_AGGREGATE_SCAN) {
-            auto &local_state = input.local_state.Cast<TqexExecutionLocalSourceState>();
             auto &scan = *native_plan->scan;
-            DataChunk scan_chunk;
-            scan_chunk.Initialize(context.client, scan.output_types);
-            NativeScanMorsel morsel(*native_plan, state);
-            while (true) {
-                scan_chunk.Reset();
-                TableFunctionInput function_input(scan.bind_data.get(),
-                                                  local_state.scan_local_state.get(),
-                                                  state.scan_global_state.get());
-                scan.function.function(context.client, function_input, scan_chunk);
-                if (scan_chunk.size() == 0) {
-                    break;
+            const auto parallel_threads = NativeScanParallelThreads(
+                *native_plan, state.scan_global_state.get());
+            if (parallel_threads > 1) {
+                auto &local_state =
+                    input.local_state.Cast<TqexExecutionLocalSourceState>();
+                ParallelChunkScan scan_source(
+                    context, scan, state.scan_global_state.get(),
+                    parallel_threads, local_state.scan_local_state.get());
+                NativeScanMorsel morsel(*native_plan, state);
+                while (auto *scan_chunk = scan_source.Next()) {
+                    morsel.Append(*scan_chunk);
+                    if (morsel.Full()) {
+                        morsel.Flush(state);
+                    }
                 }
-                morsel.Append(scan_chunk);
-                if (morsel.Full()) {
-                    morsel.Flush(state);
+                morsel.Flush(state);
+            } else {
+                auto &local_state =
+                    input.local_state.Cast<TqexExecutionLocalSourceState>();
+                DataChunk scan_chunk;
+                scan_chunk.Initialize(context.client, scan.output_types);
+                NativeScanMorsel morsel(*native_plan, state);
+                while (true) {
+                    scan_chunk.Reset();
+                    TableFunctionInput function_input(
+                        scan.bind_data.get(),
+                        local_state.scan_local_state.get(),
+                        state.scan_global_state.get());
+                    scan.function.function(context.client, function_input,
+                                           scan_chunk);
+                    if (scan_chunk.size() == 0) {
+                        break;
+                    }
+                    morsel.Append(scan_chunk);
+                    if (morsel.Full()) {
+                        morsel.Flush(state);
+                    }
                 }
+                morsel.Flush(state);
             }
-            morsel.Flush(state);
             state.linear_aggregate_results = native_plan->aggregate_backend->FinalizeLinear(
                 *state.linear_aggregate_program,
                 native_plan->linear_aggregate_specs.size());
@@ -13613,9 +14156,16 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                                native_plan->join->probe_payload_sources);
                 append_sources(probe_sources,
                                native_plan->filter_input_indices);
+                idx_t probe_max_string_byte_length = 0;
                 auto process_probe_morsel = [&](NativeJoinMorsel &morsel) {
                     if (morsel.Empty()) {
                         return;
+                    }
+                    for (auto source :
+                         native_plan->join->probe_payload_sources) {
+                        probe_max_string_byte_length = std::max<idx_t>(
+                            probe_max_string_byte_length,
+                            morsel.MaximumStringByteLength(source));
                     }
                     NativeBatchGuard probe_batch(native_plan->aggregate_backend,
                                                  morsel.RowCount());
@@ -13647,12 +14197,16 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         native_plan->join->build_payload_sources.size());
                     const auto output_rows = NumericCast<idx_t>(
                         probe_result.counters.output_count);
-                    // Q14 caches exactly two INT64 probe payloads and one
-                    // build-side VARCHAR payload. Include dense validity,
-                    // offsets, selection, and the maximum possible p_type
-                    // bytes for every joined row.
+                    // Every joined payload column owns a value/offset carrier,
+                    // a validity byte, and at most one maximum-length string.
+                    // Keep the estimate conservative for both VARCHAR sides.
+                    const auto payload_columns =
+                        native_plan->join->probe_payload_sources.size() +
+                        native_plan->join->build_payload_sources.size();
                     const auto bytes_per_row =
-                        idx_t(28) + build_max_string_byte_length;
+                        payload_columns * (sizeof(int64_t) + 1) +
+                        build_max_string_byte_length +
+                        probe_max_string_byte_length;
                     idx_t cache_bytes = 0;
                     if (bytes_per_row > 0 &&
                         output_rows >
@@ -14006,29 +14560,53 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         ++state.ordered_candidate_runs;
                     }
                 } else {
-                auto &local_state = input.local_state.Cast<TqexExecutionLocalSourceState>();
                 auto &scan = *native_plan->scan;
-                DataChunk scan_chunk;
-                scan_chunk.Initialize(context.client, scan.output_types);
-                NativeScanMorsel morsel(*native_plan, state);
-                while (true) {
-                    scan_chunk.Reset();
-                    TableFunctionInput function_input(scan.bind_data.get(),
-                                                      local_state.scan_local_state.get(),
-                                                      state.scan_global_state.get());
-                    scan.function.function(context.client, function_input, scan_chunk);
-                    if (scan_chunk.size() == 0) {
-                        break;
+                const auto parallel_threads = NativeScanParallelThreads(
+                    *native_plan, state.scan_global_state.get());
+                if (parallel_threads > 1) {
+                    auto &local_state =
+                        input.local_state.Cast<TqexExecutionLocalSourceState>();
+                    ParallelChunkScan scan_source(
+                        context, scan, state.scan_global_state.get(),
+                        parallel_threads, local_state.scan_local_state.get());
+                    NativeScanMorsel morsel(*native_plan, state);
+                    while (auto *scan_chunk = scan_source.Next()) {
+                        if (morsel.WouldExceedStringBudget(*scan_chunk)) {
+                            morsel.FlushOrdered(state);
+                        }
+                        morsel.Append(*scan_chunk);
+                        if (morsel.Full()) {
+                            morsel.FlushOrdered(state);
+                        }
                     }
-                    if (morsel.WouldExceedStringBudget(scan_chunk)) {
-                        morsel.FlushOrdered(state);
+                    morsel.FlushOrdered(state);
+                } else {
+                    auto &local_state =
+                        input.local_state.Cast<TqexExecutionLocalSourceState>();
+                    DataChunk scan_chunk;
+                    scan_chunk.Initialize(context.client, scan.output_types);
+                    NativeScanMorsel morsel(*native_plan, state);
+                    while (true) {
+                        scan_chunk.Reset();
+                        TableFunctionInput function_input(
+                            scan.bind_data.get(),
+                            local_state.scan_local_state.get(),
+                            state.scan_global_state.get());
+                        scan.function.function(context.client, function_input,
+                                               scan_chunk);
+                        if (scan_chunk.size() == 0) {
+                            break;
+                        }
+                        if (morsel.WouldExceedStringBudget(scan_chunk)) {
+                            morsel.FlushOrdered(state);
+                        }
+                        morsel.Append(scan_chunk);
+                        if (morsel.Full()) {
+                            morsel.FlushOrdered(state);
+                        }
                     }
-                    morsel.Append(scan_chunk);
-                    if (morsel.Full()) {
-                        morsel.FlushOrdered(state);
-                    }
+                    morsel.FlushOrdered(state);
                 }
-                morsel.FlushOrdered(state);
                 }
                 state.CompleteVarcharDictionaryBuilds(*native_plan);
                 state.CompleteResidentCacheBuild();
@@ -14987,29 +15565,53 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     }
                     }
                 } else {
-                auto &local_state = input.local_state.Cast<TqexExecutionLocalSourceState>();
                 auto &scan = *native_plan->scan;
-                DataChunk scan_chunk;
-                scan_chunk.Initialize(context.client, scan.output_types);
-                NativeGroupedScanMorsel morsel(*native_plan, state);
-                while (true) {
-                    scan_chunk.Reset();
-                    TableFunctionInput function_input(scan.bind_data.get(),
-                                                      local_state.scan_local_state.get(),
-                                                      state.scan_global_state.get());
-                    scan.function.function(context.client, function_input, scan_chunk);
-                    if (scan_chunk.size() == 0) {
-                        break;
+                const auto parallel_threads = NativeScanParallelThreads(
+                    *native_plan, state.scan_global_state.get());
+                if (parallel_threads > 1) {
+                    auto &local_state =
+                        input.local_state.Cast<TqexExecutionLocalSourceState>();
+                    ParallelChunkScan scan_source(
+                        context, scan, state.scan_global_state.get(),
+                        parallel_threads, local_state.scan_local_state.get());
+                    NativeGroupedScanMorsel morsel(*native_plan, state);
+                    while (auto *scan_chunk = scan_source.Next()) {
+                        if (morsel.WouldExceedStringBudget(*scan_chunk)) {
+                            morsel.Flush(state);
+                        }
+                        morsel.Append(*scan_chunk);
+                        if (morsel.Full()) {
+                            morsel.Flush(state);
+                        }
                     }
-                    if (morsel.WouldExceedStringBudget(scan_chunk)) {
-                        morsel.Flush(state);
+                    morsel.Flush(state);
+                } else {
+                    auto &local_state =
+                        input.local_state.Cast<TqexExecutionLocalSourceState>();
+                    DataChunk scan_chunk;
+                    scan_chunk.Initialize(context.client, scan.output_types);
+                    NativeGroupedScanMorsel morsel(*native_plan, state);
+                    while (true) {
+                        scan_chunk.Reset();
+                        TableFunctionInput function_input(
+                            scan.bind_data.get(),
+                            local_state.scan_local_state.get(),
+                            state.scan_global_state.get());
+                        scan.function.function(context.client, function_input,
+                                               scan_chunk);
+                        if (scan_chunk.size() == 0) {
+                            break;
+                        }
+                        if (morsel.WouldExceedStringBudget(scan_chunk)) {
+                            morsel.Flush(state);
+                        }
+                        morsel.Append(scan_chunk);
+                        if (morsel.Full()) {
+                            morsel.Flush(state);
+                        }
                     }
-                    morsel.Append(scan_chunk);
-                    if (morsel.Full()) {
-                        morsel.Flush(state);
-                    }
+                    morsel.Flush(state);
                 }
-                morsel.Flush(state);
                 }
                 state.CompleteVarcharDictionaryBuilds(*native_plan);
 

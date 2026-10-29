@@ -5,6 +5,38 @@ This is an engineering ledger, not a release claim. A
 speedup is reported only when the compared samples have the same SQL, data,
 timing scope, and a passing correctness check.
 
+## 2026-10-29 TPC-H resident replay
+
+A full `tpch --queries all` run on the ROCm host (2 warmups / 3 samples,
+`tqex-gpu`, `cuda:0`) keeps all 22 queries exact, childless, and zero-fallback
+while cutting total native time from 3.42 s to 2.43 s. Three queries that
+previously rescanned or rebuilt their inputs on every warm sample now replay
+resident state:
+
+| Query | Before | After | Native improvement | Change |
+| --- | ---: | ---: | ---: | --- |
+| Q1 | 440.3 ms | 115.6 ms | 3.8x | Raw multi-morsel VARCHAR composite grouping and derived expressions are admitted to the grouped resident cache. |
+| Q12 | 234.7 ms | 34.6 ms | 6.8x | An inner-join stage graph with a rescan-only single-hash shape now uses the chained executor when its stage scan cache is resident. |
+| Q19 | 558.3 ms | 45.0 ms | 12.4x | The persistent joined-result cache is generalized from the Q14-only shape to any bounded persistent decimal aggregate. |
+
+The TPC-H DuckDB 2x gate remains unmet outside Q6, Q10, and Q14; unaffected
+queries moved only within run-to-run drift. A matching ClickBench 1M run keeps
+43/43 oracle-correct with 24 DuckDB 2x passes and no fallback.
+
+## 2026-10-29 ClickBench full filter pushdown and parallel scan
+
+A targeted full-scale run of 26 slow ClickBench queries keeps all of them
+oracle-correct, childless, and zero-fallback while cutting native time by
+2x-136x on 20 of them. Pushed predicates now stay on the DuckDB table scan
+(pruning row groups before TQEX materializes columns), filter-only VARCHAR
+payloads are skipped, and commutative aggregates fan the scan out over up to
+eight DuckDB local states. Pushdown starts at 10M rows so 1M and SF1 keep the
+resident replay path. Floating-point aggregates and unfiltered VARCHAR group
+keys remain serial because their accumulation/discovery order is not
+commutative. Q6, Q17-Q19, Q28, Q34/Q35, and the multi-key Q27 top-N remain the
+largest gaps.
+[Report and samples](docs/benchmarks/2026-10-29-clickbench-full-pushdown-parallel-scan.md).
+
 ## 2026-09-24 refresh and ClickBench optimization
 
 The [remote baseline](docs/benchmarks/2026-09-24-remote-baseline.md) measures

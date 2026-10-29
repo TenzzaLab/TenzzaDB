@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from decimal import Decimal
@@ -223,89 +224,41 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
 
     def test_acceptance_requires_all_queries_and_canonical_coverage(self):
         benchmark._validate_acceptance_query_coverage(
-            workload="clickbench",
             selector="all",
             total_query_count=43,
             selected_query_count=43,
         )
-        benchmark._validate_acceptance_query_coverage(
-            workload="tpch",
-            selector="all",
-            total_query_count=22,
-            selected_query_count=22,
-        )
 
         with self.assertRaises(ValueError):
             benchmark._validate_acceptance_query_coverage(
-                workload="clickbench",
                 selector="1",
                 total_query_count=43,
                 selected_query_count=1,
             )
         with self.assertRaises(ValueError):
             benchmark._validate_acceptance_query_coverage(
-                workload="tpch",
-                selector="all",
-                total_query_count=22,
-                selected_query_count=21,
-            )
-        with self.assertRaises(ValueError):
-            benchmark._validate_acceptance_query_coverage(
-                workload="clickbench",
                 selector="all",
                 total_query_count=42,
                 selected_query_count=42,
             )
         with self.assertRaises(ValueError):
             benchmark._validate_acceptance_query_coverage(
-                workload="tpch",
                 selector="all",
-                total_query_count=23,
-                selected_query_count=23,
+                total_query_count=43,
+                selected_query_count=42,
             )
 
-    def test_acceptance_gate_allows_only_expected_scales(self):
+    def test_acceptance_gate_allows_one_million_or_the_full_hits_table(self):
+        benchmark._validate_acceptance_target(rows=1_000_000, acceptance=True)
         benchmark._validate_acceptance_target(
-            workload="clickbench",
-            rows=1_000_000,
-            scale_factor=None,
-            acceptance=True,
-        )
-        benchmark._validate_acceptance_target(
-            workload="tpch",
-            rows=None,
-            scale_factor=1.0,
-            acceptance=True,
+            rows=benchmark.CLICKBENCH_FULL_ROWS, acceptance=True
         )
         with self.assertRaises(ValueError):
             benchmark._validate_acceptance_target(
-                workload="clickbench",
-                rows=100_000_000,
-                scale_factor=None,
-                acceptance=True,
+                rows=10_000_000, acceptance=True
             )
         with self.assertRaises(ValueError):
-            benchmark._validate_acceptance_target(
-                workload="tpch",
-                rows=None,
-                scale_factor=30.0,
-                acceptance=True,
-            )
-
-        with self.assertRaises(ValueError):
-            benchmark._validate_acceptance_target(
-                workload="clickbench",
-                rows=10_000_000,
-                scale_factor=None,
-                acceptance=True,
-            )
-        with self.assertRaises(ValueError):
-            benchmark._validate_acceptance_target(
-                workload="tpch",
-                rows=None,
-                scale_factor=10.0,
-                acceptance=True,
-            )
+            benchmark._validate_acceptance_target(rows=100_000_000, acceptance=True)
 
     def test_acceptance_threshold_cannot_be_lowered_below_two(self):
         benchmark._validate_threshold(2.0, acceptance=True)
@@ -317,15 +270,27 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             benchmark._validate_threshold(0.0, acceptance=False)
 
-    def test_prepare_tpch_database_reuses_existing_file_when_not_rebuilding(self):
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            database_path = Path(temporary_directory) / "tpch-sf10.duckdb"
-            database_path.touch()
-            with patch.object(benchmark, "prepare_tpch") as prepare:
-                result = benchmark._prepare_tpch_database(database_path, scale_factor=10.0, rebuild=False)
+    def test_default_database_is_the_full_clickbench_hits_table(self):
+        self.assertEqual(
+            benchmark._default_database_path().name,
+            "clickbench-full.duckdb",
+        )
 
-        self.assertEqual(result, database_path.resolve())
-        prepare.assert_not_called()
+    def test_full_scale_capacities_are_enabled_only_for_large_hits_tables(self):
+        with patch.dict(os.environ, {}, clear=False):
+            for name in benchmark.FULL_SCALE_NATIVE_ENVIRONMENT:
+                os.environ.pop(name, None)
+            benchmark._configure_full_scale_native_capacities(1_000_000)
+            self.assertNotIn("TQEX_NATIVE_GROUPED_MAX_GROUPS", os.environ)
+            benchmark._configure_full_scale_native_capacities(
+                benchmark.CLICKBENCH_FULL_ROWS
+            )
+            self.assertEqual(
+                os.environ["TQEX_NATIVE_GROUPED_MAX_GROUPS"],
+                benchmark.FULL_SCALE_NATIVE_ENVIRONMENT[
+                    "TQEX_NATIVE_GROUPED_MAX_GROUPS"
+                ],
+            )
 
     def test_native_executor_builder_passes_eight_cpu_threads_to_public_connect(self):
         fake_connection = object()
@@ -539,7 +504,7 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
 
     def test_oracle_comparison_rejects_value_mismatch(self):
         ok, detail = benchmark._compare_with_oracle(
-            "tpch",
+            "clickbench",
             1,
             ["revenue"],
             [(Decimal("123.46"),)],
@@ -573,7 +538,7 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
 
     def test_default_oracle_comparison_keeps_public_schema_strict(self):
         ok, detail = benchmark._compare_with_oracle(
-            "tpch",
+            "clickbench",
             1,
             ["generated_label"],
             [(Decimal("123.45"),)],
@@ -612,7 +577,7 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
         )
 
         with (
-            patch.object(benchmark, "_load_queries", return_value=[query]),
+            patch.object(benchmark, "_load_clickbench_queries", return_value=[query]),
             patch.object(benchmark, "_prepare_clickbench_database", return_value=Path("/tmp/clickbench.duckdb")),
             patch.object(benchmark, "_clickbench_row_count", return_value=1_000_000),
             patch.object(
@@ -627,13 +592,11 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
             patch.object(benchmark.duckdb, "connect", return_value=oracle),
         ):
             report = benchmark.run_benchmark(
-                workload="clickbench",
                 database="/tmp/clickbench.duckdb",
                 device="cpu",
                 native_mode="tqex-gpu",
                 hits_csv="/tmp/hits.csv",
                 rows=1_000_000,
-                scale_factor=None,
                 queries="1",
                 warmups=1,
                 runs=2,
@@ -732,7 +695,7 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
         )
 
         with (
-            patch.object(benchmark, "_load_queries", return_value=queries),
+            patch.object(benchmark, "_load_clickbench_queries", return_value=queries),
             patch.object(benchmark, "_prepare_clickbench_database"),
             patch.object(benchmark, "_clickbench_row_count", return_value=1_000_000),
             patch.object(
@@ -751,13 +714,11 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
             patch.object(benchmark.duckdb, "connect", return_value=oracle),
         ):
             report = benchmark.run_benchmark(
-                workload="clickbench",
                 database="/tmp/clickbench.duckdb",
                 device="cpu",
                 native_mode="tqex-gpu",
                 hits_csv="/tmp/hits.csv",
                 rows=1_000_000,
-                scale_factor=None,
                 queries="1,2",
                 warmups=0,
                 runs=1,
@@ -787,7 +748,7 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
         oracle = _FakeOracleConnection({"SELECT 1": ([("answer", None)], [(1,)])})
 
         with (
-            patch.object(benchmark, "_load_queries", return_value=[query]),
+            patch.object(benchmark, "_load_clickbench_queries", return_value=[query]),
             patch.object(benchmark, "_prepare_clickbench_database", return_value=Path("/tmp/clickbench.duckdb")),
             patch.object(benchmark, "_clickbench_row_count", return_value=1_000_000),
             patch.object(
@@ -802,13 +763,11 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
             patch.object(benchmark.duckdb, "connect", return_value=oracle),
         ):
             report = benchmark.run_benchmark(
-                workload="clickbench",
                 database="/tmp/clickbench.duckdb",
                 device="cpu",
                 native_mode="tqex-gpu",
                 hits_csv="/tmp/hits.csv",
                 rows=1_000_000,
-                scale_factor=None,
                 queries="1",
                 warmups=0,
                 runs=1,
@@ -834,7 +793,7 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
             raise RuntimeError("native startup failed")
 
         with (
-            patch.object(benchmark, "_load_queries", return_value=[query]),
+            patch.object(benchmark, "_load_clickbench_queries", return_value=[query]),
             patch.object(benchmark, "_prepare_clickbench_database"),
             patch.object(benchmark, "_clickbench_row_count", return_value=1_000_000),
             patch.object(benchmark, "_build_executor", side_effect=build_executor),
@@ -842,13 +801,11 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "native startup failed"),
         ):
             benchmark.run_benchmark(
-                workload="clickbench",
                 database="/tmp/clickbench.duckdb",
                 device="cpu",
                 native_mode="tqex-hybrid",
                 hits_csv="/tmp/hits.csv",
                 rows=1_000_000,
-                scale_factor=None,
                 queries="1",
                 warmups=0,
                 runs=1,
@@ -864,18 +821,16 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
     def test_run_benchmark_rejects_acceptance_subset_queries(self):
         query = benchmark.QuerySpec(1, "SELECT 1")
         with (
-            patch.object(benchmark, "_load_queries", return_value=[query]),
+            patch.object(benchmark, "_load_clickbench_queries", return_value=[query]),
             patch.object(benchmark, "_validate_gpu_health"),
         ):
             with self.assertRaisesRegex(ValueError, "acceptance mode requires queries=all"):
                 benchmark.run_benchmark(
-                    workload="clickbench",
                     database="/tmp/clickbench.duckdb",
                     device="cuda:0",
                     native_mode="tqex-gpu",
                     hits_csv="/tmp/hits.csv",
                     rows=1_000_000,
-                    scale_factor=None,
                     queries="1",
                     warmups=0,
                     runs=1,
@@ -891,13 +846,11 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "tqex-gpu or tqex-hybrid"),
         ):
             benchmark.run_benchmark(
-                workload="clickbench",
                 database="/tmp/clickbench.duckdb",
                 device="cpu",
                 native_mode="auto",
                 hits_csv="/tmp/hits.csv",
                 rows=1_000_000,
-                scale_factor=None,
                 queries="all",
                 warmups=0,
                 runs=1,
@@ -916,13 +869,11 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "explicit cuda:N"),
         ):
             benchmark.run_benchmark(
-                workload="clickbench",
                 database="/tmp/clickbench.duckdb",
                 device="auto",
                 native_mode="tqex-gpu",
                 hits_csv="/tmp/hits.csv",
                 rows=1_000_000,
-                scale_factor=None,
                 queries="all",
                 warmups=1,
                 runs=1,
@@ -1038,64 +989,6 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
         # Native runs once, then fails on its next turn; every later round must
         # skip it rather than re-raising into the healthy engine's samples.
         self.assertEqual(seen, ["duckdb", "native", "native", "duckdb", "duckdb"])
-
-    def test_tpch_native_runs_through_the_symmetric_gate(self):
-        query = benchmark.QuerySpec(1, "SELECT 1")
-        duckdb_baseline = _FakeExecutor(
-            {
-                1: [
-                    {"elapsed": 0.3, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "duckdb", "support_code": "MODE_DUCKDB", "native_physical_children": 0, "cpu_fallback_executions": 0}},
-                ]
-            }
-        )
-        native = _FakeExecutor(
-            {
-                1: [
-                    {"elapsed": 0.1, "columns": ["answer"], "rows": [(1,)], "status": {"selected_engine": "tqex", "support_code": "SUPPORTED", "native_physical_children": 0, "cpu_fallback_executions": 0}},
-                ]
-            }
-        )
-        oracle = _FakeOracleConnection(
-            {
-                "SELECT 1": ([("answer", None)], [(1,)]),
-            }
-        )
-
-        with (
-            patch.object(benchmark, "_load_queries", return_value=[query]),
-            patch.object(benchmark, "_prepare_tpch_database", return_value=Path("/tmp/tpch-sf1.duckdb")),
-            patch.object(
-                benchmark,
-                "_build_executor",
-                side_effect=lambda **kwargs: {
-                    "duckdb": duckdb_baseline,
-                    "native": native,
-                }[kwargs["role"]],
-            ),
-            patch.object(benchmark, "_measure_executor", side_effect=lambda executor, *, qid, sql: executor.measure(qid, sql)),
-            patch.object(benchmark.duckdb, "connect", return_value=oracle),
-        ):
-            report = benchmark.run_benchmark(
-                workload="tpch",
-                database="/tmp/tpch-sf1.duckdb",
-                device="cpu",
-                native_mode="tqex-gpu",
-                hits_csv=None,
-                rows=None,
-                scale_factor=1.0,
-                queries="1",
-                warmups=0,
-                runs=1,
-                threshold=2.0,
-                acceptance=False,
-                rebuild=False,
-                require_native=True,
-            )
-
-        self.assertTrue(report.passed)
-        self.assertEqual(report.workload, "tpch")
-        self.assertEqual(report.results[0].status, "PASS")
-        self.assertAlmostEqual(report.results[0].speedup_vs_duckdb, 3.0)
 
     def test_atomic_json_writer_uses_tempfile_fsync_and_replace(self):
         with tempfile.TemporaryDirectory() as tempdir:

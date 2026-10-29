@@ -49,17 +49,30 @@ from test_workloads.TPCH import tpch_config
 from test_workloads.TPCH import verify_clickbench as clickbench_verifier
 from test_workloads.TPCH.info.ddl import table_info
 from test_workloads.TPCH.info.sqls import sqls as clickbench_sqls
-from test_workloads.tpch.prepare_tpch import prepare_tpch
 
 
-CLICKBENCH_ACCEPTANCE_ROWS = {1_000_000}
+CLICKBENCH_FULL_ROWS = 99_997_497
+CLICKBENCH_ACCEPTANCE_ROWS = {1_000_000, CLICKBENCH_FULL_ROWS}
 CLICKBENCH_CANONICAL_QUERY_COUNT = 43
-TPCH_ACCEPTANCE_SCALE_FACTORS = {1.0}
-TPCH_CANONICAL_QUERY_COUNT = 22
 DEFAULT_THRESHOLD = 2.0
 DEFAULT_WARMUPS = 2
 DEFAULT_RUNS = 3
 DEFAULT_NATIVE_MODE = "tqex-gpu"
+# Full ClickBench is an order of magnitude larger than the bounded 1M gate.
+# These opt-in capacities keep the default full-table run from hitting the
+# small-scale native safety defaults; callers can still override them.
+FULL_SCALE_NATIVE_ENVIRONMENT = {
+    "TQEX_NATIVE_GROUPED_MAX_GROUPS": "268435456",
+    "TQEX_VARCHAR_DICTIONARY_MAX_ROWS": "268435456",
+    "TQEX_VARCHAR_DICTIONARY_MAX_STRING_BYTES": str(16 * 1024**3),
+    "TQEX_VARCHAR_DICTIONARY_RESERVATION_BYTES": str(4 * 1024**3),
+    "TQEX_VARCHAR_DICTIONARY_RESIDENT_CAP_BYTES": str(16 * 1024**3),
+    "TQEX_NATIVE_RESIDENT_CACHE_BYTES": str(32 * 1024**3),
+    "TQEX_RESIDENT_CACHE_CAP_BYTES": str(32 * 1024**3),
+    "TQEX_RESIDENT_EXECUTION_HEADROOM_BYTES": str(8 * 1024**3),
+    "TQEX_RESIDENT_TOTAL_LIVE_BYTES": str(64 * 1024**3),
+}
+FULL_SCALE_MIN_ROWS = 10_000_000
 TIMING_SCOPE = (
     "sql_to_python_tuple_rows_with_warm_residency_reuse_and_materialization_"
     "excluding_one_time_setup_and_validation_status"
@@ -206,7 +219,6 @@ class BenchmarkReport:
     threshold: float
     acceptance: bool
     rows: int | None
-    scale_factor: float | None
     query_count: int
     max_cpu_cores: int
     duckdb_memory_limit: str
@@ -227,11 +239,7 @@ class BenchmarkReport:
         if not self.results:
             return False
         if self.acceptance:
-            expected = {
-                "clickbench": CLICKBENCH_CANONICAL_QUERY_COUNT,
-                "tpch": TPCH_CANONICAL_QUERY_COUNT,
-            }.get(self.workload)
-            if expected is None or len(self.results) != expected:
+            if len(self.results) != CLICKBENCH_CANONICAL_QUERY_COUNT:
                 return False
         return all(result.status == "PASS" for result in self.results)
 
@@ -273,27 +281,9 @@ def _load_clickbench_queries() -> list[QuerySpec]:
     return [QuerySpec(qid=index + 1, sql=sql) for index, sql in enumerate(clickbench_sqls)]
 
 
-def _load_tpch_queries() -> list[QuerySpec]:
-    from test_workloads.tpch.queries import load_tpch_queries
-
-    return [QuerySpec(qid=query.qid, sql=query.sql) for query in load_tpch_queries()]
-
-
-def _load_queries(workload: str) -> list[QuerySpec]:
-    if workload == "clickbench":
-        return _load_clickbench_queries()
-    if workload == "tpch":
-        return _load_tpch_queries()
-    raise ValueError(f"unsupported workload: {workload}")
-
-
-def _default_database_path(workload: str) -> Path:
+def _default_database_path() -> Path:
     root = Path(__file__).resolve().parent / "generate_data"
-    if workload == "clickbench":
-        return root / "clickbench-small-1000000.duckdb"
-    if workload == "tpch":
-        return Path(__file__).resolve().parents[1] / "tpch" / "tpch-sf1.duckdb"
-    raise ValueError(f"unsupported workload: {workload}")
+    return root / "clickbench-full.duckdb"
 
 
 def _normalize_result_value(value: Any) -> Any:
@@ -342,27 +332,20 @@ def _write_json_atomic(path: str | os.PathLike[str], payload: Any) -> None:
 
 def _validate_acceptance_query_coverage(
     *,
-    workload: str,
     selector: str,
     total_query_count: int,
     selected_query_count: int,
 ) -> None:
-    expected_query_count = {
-        "clickbench": CLICKBENCH_CANONICAL_QUERY_COUNT,
-        "tpch": TPCH_CANONICAL_QUERY_COUNT,
-    }.get(workload)
-    if expected_query_count is None:
-        raise ValueError(f"unsupported workload: {workload}")
     if selector.strip().lower() not in ("", "all", "*"):
         raise ValueError("acceptance mode requires queries=all")
-    if total_query_count != expected_query_count:
+    if total_query_count != CLICKBENCH_CANONICAL_QUERY_COUNT:
         raise ValueError(
-            f"acceptance mode requires canonical query coverage for {workload}: "
-            f"loaded={total_query_count}, expected={expected_query_count}"
+            "acceptance mode requires canonical ClickBench query coverage: "
+            f"loaded={total_query_count}, expected={CLICKBENCH_CANONICAL_QUERY_COUNT}"
         )
     if selected_query_count != total_query_count:
         raise ValueError(
-            f"acceptance mode requires full canonical coverage for {workload}: "
+            "acceptance mode requires full canonical ClickBench coverage: "
             f"selected={selected_query_count}, canonical={total_query_count}"
         )
 
@@ -374,13 +357,6 @@ def _validate_threshold(threshold: float, *, acceptance: bool) -> None:
         raise ValueError(
             f"acceptance mode requires a threshold of at least {DEFAULT_THRESHOLD:g}"
         )
-
-
-def _scale_factor_sql(scale_factor: float) -> str:
-    value = float(scale_factor)
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError("scale_factor must be a finite value greater than zero")
-    return format(value, ".15g")
 
 
 def _prepare_clickbench_database(
@@ -435,6 +411,13 @@ def _clickbench_row_count(database_path: Path) -> int:
     return int(row[0])
 
 
+def _configure_full_scale_native_capacities(rows: int) -> None:
+    if rows < FULL_SCALE_MIN_ROWS:
+        return
+    for name, value in FULL_SCALE_NATIVE_ENVIRONMENT.items():
+        os.environ.setdefault(name, value)
+
+
 def import_clickbench_hits_csv(con, hits_csv_path: str | os.PathLike[str]) -> None:
     hits_csv_path = os.fspath(hits_csv_path)
     con.execute("DROP TABLE IF EXISTS hits_raw;")
@@ -476,17 +459,6 @@ def import_clickbench_hits_csv(con, hits_csv_path: str | os.PathLike[str]) -> No
     for raw_name, target_name in zip(raw_cols[: len(target_cols)], target_cols):
         con.execute(f'ALTER TABLE hits_raw RENAME COLUMN "{raw_name}" TO "{target_name}";')
     con.execute("ALTER TABLE hits_raw RENAME TO hits;")
-
-
-def _prepare_tpch_database(
-    database_path: str | os.PathLike[str],
-    scale_factor: float,
-    rebuild: bool,
-) -> Path:
-    destination = Path(database_path).expanduser().resolve()
-    if destination.exists() and not rebuild:
-        return destination
-    return prepare_tpch(destination, scale_factor=scale_factor, force=rebuild)
 
 
 def _value_equal(left: Any, right: Any) -> bool:
@@ -1113,35 +1085,21 @@ def _summarize_samples(
     )
 
 
-def _acceptance_label(workload: str, rows: int | None, scale_factor: float | None) -> str:
-    if workload == "clickbench":
-        if rows is None:
-            return "clickbench"
-        return f"clickbench-{rows // 1_000_000}M"
-    if workload == "tpch":
-        if scale_factor is None:
-            return "tpch"
-        return f"tpch-SF{scale_factor:g}"
-    return workload
+def _acceptance_label(rows: int | None) -> str:
+    if rows is None:
+        return "clickbench"
+    if rows == CLICKBENCH_FULL_ROWS:
+        return "clickbench-full"
+    return f"clickbench-{rows // 1_000_000}M"
 
 
-def _validate_acceptance_target(
-    *,
-    workload: str,
-    rows: int | None,
-    scale_factor: float | None,
-    acceptance: bool,
-) -> None:
+def _validate_acceptance_target(*, rows: int | None, acceptance: bool) -> None:
     if not acceptance:
         return
-    if workload == "clickbench":
-        if rows not in CLICKBENCH_ACCEPTANCE_ROWS:
-            raise ValueError("acceptance mode only allows ClickBench 1M")
-    elif workload == "tpch":
-        if scale_factor is None or float(scale_factor) not in TPCH_ACCEPTANCE_SCALE_FACTORS:
-            raise ValueError("acceptance mode only allows TPC-H SF1")
-    else:
-        raise ValueError(f"unsupported workload: {workload}")
+    if rows not in CLICKBENCH_ACCEPTANCE_ROWS:
+        raise ValueError(
+            "acceptance mode only allows ClickBench 1M or the full hits table"
+        )
 
 
 def _device_backend() -> str:
@@ -1192,13 +1150,11 @@ def _select_queries(queries: list[QuerySpec], selector: str) -> list[QuerySpec]:
 
 def run_benchmark(
     *,
-    workload: str,
     database: str | os.PathLike[str] | None,
     device: str,
     native_mode: str,
     hits_csv: str | os.PathLike[str] | None,
     rows: int | None,
-    scale_factor: float | None,
     queries: str,
     warmups: int,
     runs: int,
@@ -1221,50 +1177,32 @@ def run_benchmark(
             "acceptance mode requires an explicit cuda:N device for synchronized GPU timing"
         )
     _validate_gpu_health(device)
-    if workload == "tpch" and scale_factor is None:
-        scale_factor = 1.0
-    if acceptance and (workload != "clickbench" or rows is not None):
-        _validate_acceptance_target(
-            workload=workload,
-            rows=rows,
-            scale_factor=scale_factor,
-            acceptance=True,
-        )
+    if acceptance and rows is not None:
+        _validate_acceptance_target(rows=rows, acceptance=True)
 
-    queries_all = _load_queries(workload)
+    queries_all = _load_clickbench_queries()
     selected_queries = _select_queries(queries_all, queries)
     if acceptance:
         _validate_acceptance_query_coverage(
-            workload=workload,
             selector=queries,
             total_query_count=len(queries_all),
             selected_query_count=len(selected_queries),
         )
-    database_path = Path(database).expanduser().resolve() if database is not None else _default_database_path(workload)
+    database_path = Path(database).expanduser().resolve() if database is not None else _default_database_path()
 
-    if workload == "clickbench":
-        if rows is not None and rows <= 0:
-            raise ValueError("ClickBench rows must be greater than zero")
-        if hits_csv is None:
-            hits_csv = Path(tpch_config.original_path) / "hits.csv"
-        _prepare_clickbench_database(database_path, hits_csv, rebuild=rebuild)
-        actual_rows = _clickbench_row_count(database_path)
-        if rows is not None and rows != actual_rows:
-            raise ValueError(
-                f"--rows={rows:,} does not match the database row count {actual_rows:,}"
-            )
-        rows = actual_rows
-    elif workload == "tpch":
-        _scale_factor_sql(scale_factor)
-        _prepare_tpch_database(database_path, scale_factor=scale_factor, rebuild=rebuild)
-    else:
-        raise ValueError(f"unsupported workload: {workload}")
-    _validate_acceptance_target(
-        workload=workload,
-        rows=rows,
-        scale_factor=scale_factor,
-        acceptance=acceptance,
-    )
+    if rows is not None and rows <= 0:
+        raise ValueError("ClickBench rows must be greater than zero")
+    if hits_csv is None:
+        hits_csv = Path(tpch_config.original_path) / "hits.csv"
+    _prepare_clickbench_database(database_path, hits_csv, rebuild=rebuild)
+    actual_rows = _clickbench_row_count(database_path)
+    if rows is not None and rows != actual_rows:
+        raise ValueError(
+            f"--rows={rows:,} does not match the database row count {actual_rows:,}"
+        )
+    rows = actual_rows
+    _configure_full_scale_native_capacities(rows)
+    _validate_acceptance_target(rows=rows, acceptance=acceptance)
 
     oracle = duckdb.connect(
         str(database_path),
@@ -1405,7 +1343,7 @@ def run_benchmark(
                     comparisons[runner_name] = (False, f"{runner_name} failed: {runner_error}")
                 else:
                     comparisons[runner_name] = _compare_with_oracle(
-                        workload,
+                        "clickbench",
                         query.qid,
                         columns,
                         rows_result,
@@ -1507,7 +1445,7 @@ def run_benchmark(
 
     return BenchmarkReport(
         schema_version=5,
-        workload=workload,
+        workload="clickbench",
         database=str(database_path),
         device=device,
         timing_scope=TIMING_SCOPE,
@@ -1518,7 +1456,6 @@ def run_benchmark(
         threshold=threshold,
         acceptance=acceptance,
         rows=rows,
-        scale_factor=scale_factor,
         query_count=len(results),
         max_cpu_cores=MAX_CPU_CORES,
         duckdb_memory_limit=DUCKDB_MEMORY_LIMIT,
@@ -1538,13 +1475,21 @@ def run_benchmark(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Benchmark native public SQL against DuckDB CPU"
+        description="Benchmark native ClickBench SQL against DuckDB CPU"
     )
-    parser.add_argument("--workload", choices=("clickbench", "tpch"), required=True)
-    parser.add_argument("--database")
-    parser.add_argument("--hits-csv", help="ClickBench hits.csv source for the database path")
-    parser.add_argument("--rows", type=int, help="ClickBench row-count metadata")
-    parser.add_argument("--scale-factor", type=float, help="TPC-H scale factor metadata")
+    parser.add_argument(
+        "--database",
+        help="ClickBench database (default: the full hits table)",
+    )
+    parser.add_argument(
+        "--hits-csv",
+        help="ClickBench hits.csv source used when the database must be built",
+    )
+    parser.add_argument(
+        "--rows",
+        type=int,
+        help="Optional row-count metadata; defaults to the database hits count",
+    )
     parser.add_argument(
         "--queries",
         default="all",
@@ -1574,19 +1519,17 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     arguments = build_parser().parse_args(argv)
     device = _resolve_device(arguments.device)
-    if arguments.workload == "clickbench" and arguments.hits_csv is None:
+    if arguments.hits_csv is None:
         arguments.hits_csv = os.path.join(tpch_config.original_path, "hits.csv")
     if arguments.database is None:
-        arguments.database = str(_default_database_path(arguments.workload))
+        arguments.database = str(_default_database_path())
 
     report = run_benchmark(
-        workload=arguments.workload,
         database=arguments.database,
         device=device,
         native_mode=arguments.native_mode,
         hits_csv=arguments.hits_csv,
         rows=arguments.rows,
-        scale_factor=arguments.scale_factor,
         queries=arguments.queries,
         warmups=arguments.warmups,
         runs=arguments.runs,
@@ -1607,7 +1550,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"torch:{report.observed_torch_intraop_threads}/"
         f"{report.observed_torch_interop_threads} memory_limit={report.duckdb_memory_limit} "
         f"acceptance={report.acceptance} "
-        f"label={_acceptance_label(report.workload, report.rows, report.scale_factor)}"
+        f"label={_acceptance_label(report.rows)}"
     )
     for result in report.results:
         duckdb_times = ", ".join(f"{sample:.6f}" for sample in result.duckdb.samples) or "-"

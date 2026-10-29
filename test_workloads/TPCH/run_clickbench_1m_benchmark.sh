@@ -20,9 +20,10 @@ if [ "$QUERIES" != "all" ] && [ -z "${ACCEPTANCE:-}" ]; then
 else
     ACCEPTANCE=${ACCEPTANCE:-1}
 fi
-# Building the ClickBench database needs the raw CSV. Prefer the canonical
-# generate_data/hits.csv, else the 1M extract this repository ships.
-if [ -z "${HITS_CSV:-}" ]; then
+# Building the ClickBench database needs the raw CSV. Reuse an existing
+# database without a CSV, or prefer the canonical generate_data/hits.csv and
+# then the bounded 1M extract when a build is required.
+if [ ! -f "$D" ] && [ -z "${HITS_CSV:-}" ]; then
     for candidate in test_workloads/TPCH/generate_data/hits.csv \
                      test_workloads/TPCH/generate_data/hits-small-1000000.csv; do
         if [ -f "$candidate" ]; then
@@ -31,17 +32,19 @@ if [ -z "${HITS_CSV:-}" ]; then
         fi
     done
 fi
-if [ -z "${HITS_CSV:-}" ]; then
+if [ ! -f "$D" ] && [ -z "${HITS_CSV:-}" ]; then
     echo "ClickBench hits CSV not found; set HITS_CSV=/path/to/hits.csv" >&2
     exit 2
 fi
 JSON=${JSON:-/tmp/clickbench-1m-dense${DENSE}.json}
 echo "dense=$DENSE queries=$QUERIES runs=$RUNS acceptance=$ACCEPTANCE"
-echo "hits_csv=$HITS_CSV json=$JSON"
-args=(--workload clickbench --database "$D" --device "$DEVICE"
+echo "hits_csv=${HITS_CSV:-existing-database} json=$JSON"
+args=(--database "$D" --device "$DEVICE"
       --runs "$RUNS" --warmups "$WARMUPS" --queries "$QUERIES"
-      --hits-csv "$HITS_CSV"
       --results-json "$JSON")
+if [ -n "${HITS_CSV:-}" ]; then
+    args+=(--hits-csv "$HITS_CSV")
+fi
 if [ "$ACCEPTANCE" = 1 ]; then
     args+=(--acceptance)
 fi

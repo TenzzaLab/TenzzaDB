@@ -26,11 +26,11 @@ from test_workloads.TPCH.benchmark_native_vs_duckdb import (
     DUCKDB_MEMORY_LIMIT,
     MAX_CPU_CORES,
     TIMING_SCOPE,
+    QuerySpec,
     RunnerOutcome,
     _compare_with_oracle,
     _DuckDBExecutor,
     _duckdb_temp_directory,
-    _load_queries,
     _memory_limit_bytes,
     _pure_gpu_residency_error,
     _resolve_device,
@@ -42,6 +42,23 @@ from test_workloads.TPCH.benchmark_native_vs_duckdb import (
     _validate_gpu_health,
     _write_json_atomic,
 )
+from test_workloads.TPCH.info.sqls import sqls as clickbench_sqls
+
+
+def _load_queries(workload: str) -> list[QuerySpec]:
+    if workload == "clickbench":
+        return [
+            QuerySpec(qid=index + 1, sql=sql)
+            for index, sql in enumerate(clickbench_sqls)
+        ]
+    if workload == "tpch":
+        from test_workloads.tpch.queries import load_tpch_queries
+
+        return [
+            QuerySpec(qid=query.qid, sql=query.sql)
+            for query in load_tpch_queries()
+        ]
+    raise ValueError(f"unsupported workload: {workload}")
 
 
 DEFAULT_WARMUPS = 1

@@ -137,6 +137,7 @@ bool PeelIdentityProjectionChain(const LogicalOperator *&source,
                                  const LogicalProjection *&first_projection,
                                  const LogicalProjection *&last_projection, string &error);
 optional_idx FindScanColumn(const LogicalGet &get, idx_t primary_column);
+unique_ptr<TableFilterSet> CopyNativeScanFilters(const LogicalGet &get);
 idx_t NativeScanColumnCount(const LogicalGet &get);
 const LogicalType &NativeScanColumnType(const LogicalGet &get, idx_t scan_index);
 vector<LogicalType> NativeScanOutputTypes(const LogicalGet &get);
@@ -2488,7 +2489,11 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     scan->output_types = NativeScanOutputTypes(get);
     scan->column_ids = get.GetColumnIds();
     scan->projection_ids.clear();
-    scan->table_filters = make_uniq<TableFilterSet>();
+    // Keep DuckDB's pushed predicates on the scan. The native filter program
+    // below is still authoritative, but letting the table scan apply the same
+    // predicate first prunes row groups and avoids materializing VARCHAR
+    // payloads for rows that cannot contribute to the result.
+    scan->table_filters = CopyNativeScanFilters(get);
 
     auto native_plan = make_uniq<NativePlan>();
     native_plan->kind = NativePlanKind::GROUPED_AGGREGATE_SCAN;
@@ -3220,7 +3225,7 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
     scan->output_types = NativeScanOutputTypes(get);
     scan->column_ids = get.GetColumnIds();
     scan->projection_ids.clear();
-    scan->table_filters = make_uniq<TableFilterSet>();
+    scan->table_filters = CopyNativeScanFilters(get);
     native_plan->scan = std::move(scan);
     native_plan->supports_gpu = true;
     native_plan->supports_hybrid = true;
@@ -3612,6 +3617,47 @@ optional_idx FindScanColumn(const LogicalGet &get, idx_t primary_column) {
         }
     }
     return optional_idx();
+}
+
+// LogicalGet::table_filters is keyed by absolute table column id at optimizer
+// hook time. A table scan executes its filters against positions in its own
+// column_ids vector, so re-key the same predicates before handing them to the
+// scan function. Keeping them on the scan lets DuckDB prune row groups and
+// drop non-matching rows before TQEX materializes the projected columns.
+// Below full scale the resident replay caches are both eligible and faster
+// than re-scanning, and their keys deliberately exclude predicate constants.
+// Only hand predicates back to the table scan once the table is large enough
+// that a full rescan dominates; execution then also disables those caches.
+constexpr idx_t NATIVE_FILTER_PUSHDOWN_MIN_ROWS = 10ULL * 1000ULL * 1000ULL;
+
+unique_ptr<TableFilterSet> CopyNativeScanFilters(const LogicalGet &get) {
+    auto filters = make_uniq<TableFilterSet>();
+    if (get.function.name != "seq_scan" || !get.bind_data) {
+        return filters;
+    }
+    auto &bind = get.bind_data->Cast<TableScanBindData>();
+    if (!bind.table.IsDuckTable() || bind.table.deleted ||
+        bind.table.GetStorage().GetTotalRows() <
+            NATIVE_FILTER_PUSHDOWN_MIN_ROWS) {
+        return filters;
+    }
+    auto &column_ids = get.GetColumnIds();
+    for (auto &entry : get.table_filters.filters) {
+        optional_idx column_index;
+        for (idx_t index = 0; index < column_ids.size(); index++) {
+            if (column_ids[index].GetPrimaryIndex() == entry.first) {
+                column_index = optional_idx(index);
+                break;
+            }
+        }
+        if (!column_index.IsValid()) {
+            // Fail closed: leave the predicate with the native filter program
+            // instead of handing a partially keyed set to the table scan.
+            return make_uniq<TableFilterSet>();
+        }
+        filters->filters.emplace(column_index.GetIndex(), entry.second->Copy());
+    }
+    return filters;
 }
 
 idx_t NativeScanColumnCount(const LogicalGet &get) {
@@ -5171,7 +5217,7 @@ NativePlanCandidate LowerLinearAggregateScan(const LogicalOperator &root) {
     scan->output_types = NativeScanOutputTypes(get);
     scan->column_ids = get.GetColumnIds();
     scan->projection_ids.clear();
-    scan->table_filters = make_uniq<TableFilterSet>();
+    scan->table_filters = CopyNativeScanFilters(get);
     const bool can_use_prepared_ungrouped =
         native_plan->filter_root_index < 0 &&
         native_plan->filter_clauses.empty() &&
@@ -13418,7 +13464,7 @@ struct StageNestedCountLeftRoles {
     NativeStringFilterSpec build_string_filter;
     vector<idx_t> public_output_sources;
     vector<LogicalType> public_output_types;
-    bool count_order_nulls_first = false;
+    bool aggregate_order_nulls_first = false;
     bool key_order_nulls_first = false;
 };
 
@@ -13758,7 +13804,7 @@ bool TryParseStageNestedCountLeftRoles(
         }
         order_sources.push_back(source);
         if (index == 0) {
-            roles.count_order_nulls_first =
+            roles.aggregate_order_nulls_first =
                 order.null_order == OrderByNullType::NULLS_FIRST;
         } else {
             roles.key_order_nulls_first =
@@ -13947,7 +13993,7 @@ unique_ptr<NativePlan> BuildStageNestedCountLeftPlan(
     order_specs.emplace_back(
         vector<NativeStageOrderKeySpec> {
             NativeStageOrderKeySpec(NESTED_OUTER_COUNT, true,
-                                    roles.count_order_nulls_first),
+                                    roles.aggregate_order_nulls_first),
             NativeStageOrderKeySpec(NESTED_OUTER_KEY_ORDER, true,
                                     roles.key_order_nulls_first)},
         NESTED_SELECTED_GROUP_ID, -1, 0, true);
@@ -14296,7 +14342,7 @@ NativePlanCandidate LowerGroupedFullOrderScan(const LogicalOperator &root) {
     scan->output_types = NativeScanOutputTypes(get);
     scan->column_ids = get.GetColumnIds();
     scan->projection_ids.clear();
-    scan->table_filters = make_uniq<TableFilterSet>();
+    scan->table_filters = CopyNativeScanFilters(get);
     native_plan->scan = std::move(scan);
 
     native_plan->grouped_keys.reserve(aggregate_op.groups.size());
@@ -14797,7 +14843,10 @@ NativePlanCandidate LowerGroupedAggregateScan(const LogicalOperator &root) {
     // column must be present in the resident morsel. DuckDB projection IDs can
     // otherwise hide filter-only columns from the table-function output.
     scan->projection_ids.clear();
-    scan->table_filters = make_uniq<TableFilterSet>();
+    // Reusing the pushed filter set lets the table scan prune row groups and
+    // drop non-matching rows before TQEX materializes them. The native filter
+    // program still re-applies the same predicate to the surviving rows.
+    scan->table_filters = CopyNativeScanFilters(get);
 
     // Optimizer hooks run before ResolveTypes populates LogicalOperator::types.
     // The validated identity projection's expressions already carry the SQL
@@ -16320,7 +16369,7 @@ NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
     scan->output_types = NativeScanOutputTypes(get);
     scan->column_ids = get.GetColumnIds();
     scan->projection_ids.clear();
-    scan->table_filters = make_uniq<TableFilterSet>();
+    scan->table_filters = CopyNativeScanFilters(get);
 
     auto native_plan = make_uniq<NativePlan>();
     native_plan->kind = NativePlanKind::UNGROUPED_AGGREGATE_SCAN;
@@ -16814,7 +16863,7 @@ NativePlanCandidate LowerFilteredScan(const LogicalOperator &root) {
     scan->output_types = NativeScanOutputTypes(get);
     scan->column_ids = get.GetColumnIds();
     scan->projection_ids.clear();
-    scan->table_filters = make_uniq<TableFilterSet>();
+    scan->table_filters = CopyNativeScanFilters(get);
     native_plan->scan = std::move(scan);
     native_plan->filter_clauses = std::move(filtered_filter_plan.filter_clauses);
     native_plan->filter_input_indices = std::move(filtered_filter_plan.filter_input_indices);
@@ -17160,7 +17209,7 @@ NativePlanCandidate LowerOrderedFilteredScan(const LogicalOperator &root) {
     scan->output_types = NativeScanOutputTypes(*shape.get);
     scan->column_ids = shape.get->GetColumnIds();
     scan->projection_ids.clear();
-    scan->table_filters = make_uniq<TableFilterSet>();
+    scan->table_filters = CopyNativeScanFilters(*shape.get);
     native_plan->scan = std::move(scan);
     AddPrimaryScanVarcharDictionaryRequestsForStringFilters(
         *native_plan, *shape.get);
@@ -17570,7 +17619,7 @@ NativePlanCandidate LowerLateMaterializedOrderedScan(const LogicalOperator &root
     scan->output_types = NativeScanOutputTypes(right_get);
     scan->column_ids = right_get.GetColumnIds();
     scan->projection_ids.clear();
-    scan->table_filters = make_uniq<TableFilterSet>();
+    scan->table_filters = CopyNativeScanFilters(right_get);
     native_plan->scan = std::move(scan);
     AddPrimaryScanVarcharDictionaryRequestsForStringFilters(
         *native_plan, right_get);
