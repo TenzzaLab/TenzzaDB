@@ -6,6 +6,11 @@ ClickBench bottlenecks from
 Q28, Q34, and Q35. The machine-readable 43-query result is
 `2026-11-02-clickbench-full-string-morsel-dictionary.json`.
 
+Follow-up: `2026-11-02-clickbench-full-buffer-dictionary-reuse.md` keeps this
+report as the before baseline and records the later buffer-growth, dictionary
+reuse, Top-N, and parallel raw-string fixes. Its 43-query run is 43/43
+oracle-correct with 12 DuckDB 2x passes.
+
 优化时间：2026-11-02。本轮集中优化了 Q6、Q17、Q18、Q19、Q27、Q28、Q34、Q35，
 并把 43 条全量结果保存到同一目录下的 JSON。优化前后的延迟都在相同数据库、
 相同设备和相同 SQL 下测得。

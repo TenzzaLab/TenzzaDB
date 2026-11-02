@@ -5,6 +5,7 @@
 #include <ATen/ATen.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <exception>
 #include <numeric>
@@ -837,6 +838,91 @@ int64_t ComputeOutputCount(int64_t row_count, int64_t limit, int64_t offset) {
     return std::min(limit, remaining);
 }
 
+at::Tensor SortResidentOrderFrom(const tqex_batch_state *batch,
+                                 const tqex_sort_batch_key_spec *keys,
+                                 int64_t key_count, at::Tensor order,
+                                 const vector<ResidentSortKey> *validated_keys) {
+    for (int64_t key_index = key_count - 1; key_index >= 0; --key_index) {
+        const auto loaded = validated_keys
+                                ? (*validated_keys)[static_cast<size_t>(key_index)]
+                                : LoadResidentSortKey(batch, keys[key_index]);
+        if (loaded.scalar_type == TQEX_SORT_SCALAR_STRING) {
+            if (loaded.authoritative_dictionary) {
+                order = StableSortByValue(order, loaded.values,
+                                          loaded.descending != 0);
+                order = StableSortByNulls(order, loaded.validity.to(at::kLong),
+                                          loaded.nulls_first != 0);
+            } else {
+                order = StableSortByResidentString(
+                    order, loaded.offsets, loaded.bytes, loaded.validity,
+                    loaded.descending != 0, loaded.nulls_first != 0);
+            }
+        } else {
+            order = StableSortByValue(order, loaded.values,
+                                      loaded.descending != 0, loaded.validity);
+            order = StableSortByNulls(order, loaded.validity.to(at::kLong),
+                                      loaded.nulls_first != 0);
+        }
+    }
+    return order;
+}
+
+// Multi-key Top-N only needs the rows whose leading key can still reach the
+// bounded window. Sort once by the leading numeric key to find its cutoff,
+// then run the full lexicographic sort over the (usually tiny) prefix that
+// includes the cutoff tie block. Sorting both keys over the whole morsel is
+// quadratic across the many full-scale scan batches.
+//
+// ClickBench Q27 (`ORDER BY EventTime, SearchPhrase LIMIT 10` over 100M rows)
+// is the motivating case: two stable sorts per 2M-row morsel held it at ~4.3s,
+// while one leading-key sort plus a small tie-block sort brings it to ~0.65s
+// with an identical result.
+bool TryBoundedLeadingNumericWindow(
+    const tqex_batch_state *batch, const tqex_sort_batch_key_spec *keys,
+    int64_t key_count, int64_t window_rows,
+    const vector<ResidentSortKey> *validated_keys, at::Tensor &result) {
+    if (key_count < 2 || window_rows <= 0 || window_rows > 10000) {
+        return false;
+    }
+    const auto leading = validated_keys
+                             ? (*validated_keys)[0]
+                             : LoadResidentSortKey(batch, keys[0]);
+    if (leading.scalar_type == TQEX_SORT_SCALAR_STRING) {
+        return false;
+    }
+    const auto selected = LoadSelectionRows(batch);
+    if (selected.numel() <= window_rows) {
+        return false;
+    }
+    std::array<tqex_sort_batch_key_spec, 1> leading_spec {keys[0]};
+    auto leading_order =
+        SortResidentOrder(batch, leading_spec.data(), 1, validated_keys);
+    const auto boundary_row = leading_order.select(0, window_rows - 1);
+    const auto boundary_valid = leading.validity.index_select(0, boundary_row);
+    const auto boundary_value = leading.values.index_select(0, boundary_row);
+    const auto ordered_valid = leading.validity.index_select(0, leading_order);
+    const auto ordered_values = leading.values.index_select(0, leading_order);
+    const auto equal =
+        ordered_valid.eq(boundary_valid)
+            .logical_and(
+                ordered_valid.logical_not().logical_or(
+                    ordered_values.eq(boundary_value)));
+    const auto equal_positions = equal.nonzero().reshape({-1});
+    if (equal_positions.numel() == 0) {
+        return false;
+    }
+    const auto last_equal = equal_positions.select(0, equal_positions.numel() - 1)
+                                .item<int64_t>();
+    const auto prefix_len = last_equal + 1;
+    if (prefix_len <= 0 || prefix_len >= leading_order.numel()) {
+        return false;
+    }
+    auto prefix = leading_order.narrow(0, 0, prefix_len);
+    result = SortResidentOrderFrom(batch, keys, key_count, std::move(prefix),
+                                   validated_keys);
+    return true;
+}
+
 at::Tensor SortResidentWindow(const tqex_batch_state *batch,
                               const tqex_sort_batch_key_spec *keys,
                               int64_t key_count, int64_t limit,
@@ -867,6 +953,16 @@ at::Tensor SortResidentWindow(const tqex_batch_state *batch,
             const auto output_count = ComputeOutputCount(
                 prefix_order.numel(), limit, offset);
             return prefix_order.narrow(0, offset, output_count);
+        }
+    }
+    if (limit > 0 && offset >= 0) {
+        at::Tensor bounded_order;
+        if (TryBoundedLeadingNumericWindow(
+                batch, keys, key_count, limit + offset, validated_keys,
+                bounded_order)) {
+            const auto output_count = ComputeOutputCount(
+                bounded_order.numel(), limit, offset);
+            return bounded_order.narrow(0, offset, output_count);
         }
     }
     auto order = SortResidentOrder(batch, keys, key_count, validated_keys);

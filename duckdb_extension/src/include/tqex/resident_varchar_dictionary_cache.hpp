@@ -150,10 +150,14 @@ struct ResidentVarcharDictionaryKeyResult {
     std::string detail;
 };
 
+// The key always describes the full physical column domain. A scan with a
+// pushed predicate may only *acquire* an existing full-domain handle; it must
+// not publish a partial build under this key. That hit-only admission is
+// enforced by InitializeVarcharDictionaryRequests in the executor.
 ResidentVarcharDictionaryKeyResult TryMakeResidentVarcharDictionaryKey(
     ClientContext &context, TableCatalogEntry &table,
     const ColumnIndex &column_id, const LogicalType &logical_type,
-    const std::string &bound_collation, bool sequential_scan, bool sampled,
+    const std::string &bound_collation, bool sequential_scan,
     int32_t device_index, uintptr_t backend_instance,
     const std::string &backend_library,
     uint32_t dictionary_abi_version =

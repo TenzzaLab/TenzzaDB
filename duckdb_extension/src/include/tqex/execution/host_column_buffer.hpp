@@ -120,10 +120,14 @@ public:
             validity.assign(row_count, uint8_t(1));
             all_valid = false;
         }
+        // Keep validity on the same amortized-growth rule as the value buffer:
+        // an exact per-chunk reserve made filtered ClickBench scans copy the
+        // whole validity prefix on every 2048-row chunk.
         if (chunk_all_valid) {
+            ReserveAmortized(validity, count);
             validity.insert(validity.end(), count, uint8_t(1));
         } else {
-            validity.reserve(validity.size() + count);
+            ReserveAmortized(validity, count);
             for (idx_t row = 0; row < count; row++) {
                 const auto source_index = format.sel->get_index(row);
                 validity.push_back(format.validity.RowIsValid(source_index) ? 1 : 0);
@@ -363,7 +367,14 @@ private:
             destination.insert(destination.end(), source, source + count);
             return;
         }
-        destination.reserve(destination.size() + count);
+        // A filtered scan emits one small chunk per standard vector while the
+        // morsel accumulates hundreds of thousands of rows. Reserving exactly
+        // size+count on every chunk reallocates and copies the whole prefix
+        // each time, which is quadratic in the morsel row count. Grow
+        // geometrically so selective filters stay linear. ClickBench Q2
+        // (AdvEngineID<>0) and Q11/Q12 showed the endpoint: the 64K-row
+        // filtered morsel spent seconds in this copy loop.
+        ReserveAmortized(destination, count);
         for (idx_t row = 0; row < count; row++) {
             destination.push_back(source[format.sel->get_index(row)]);
         }
@@ -373,10 +384,20 @@ private:
     void AppendConverted(const UnifiedVectorFormat &format, idx_t count,
                          vector<TARGET> &destination) {
         const auto source = reinterpret_cast<const SOURCE *>(format.data);
-        destination.reserve(destination.size() + count);
+        ReserveAmortized(destination, count);
         for (idx_t row = 0; row < count; row++) {
             destination.push_back(static_cast<TARGET>(source[format.sel->get_index(row)]));
         }
+    }
+
+    template <class T>
+    static void ReserveAmortized(vector<T> &destination, idx_t count) {
+        if (destination.capacity() - destination.size() >= count) {
+            return;
+        }
+        const auto required = destination.size() + count;
+        const auto doubled = destination.capacity() * 2;
+        destination.reserve(std::max<idx_t>(required, doubled));
     }
 
     void AppendStrings(const UnifiedVectorFormat &format, idx_t count) {

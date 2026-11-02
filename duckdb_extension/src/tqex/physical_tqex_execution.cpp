@@ -2567,10 +2567,6 @@ public:
                 plan.scan->output_types[request.output_source],
                 request.bound_collation,
                 plan.scan->function.name == "seq_scan",
-                // A pushed filter narrows the rows seen by the scan, so the
-                // resulting dictionary is not a full-column domain and must
-                // never be published to the shared per-column cache.
-                ScanFiltersPushed(plan),
                 plan.aggregate_backend->DeviceIndex(),
                 plan.aggregate_backend->ModuleIdentity(),
                 plan.aggregate_backend->Path());
@@ -2622,6 +2618,18 @@ public:
         varchar_dictionary_hit_mode =
             all_hit && !varchar_dictionary_requests.empty();
         if (varchar_dictionary_hit_mode) {
+            return;
+        }
+        if (ScanFiltersPushed(plan)) {
+            // A pushed filter narrows the rows seen by the scan. Reusing an
+            // existing full-domain dictionary is still exact, but building a
+            // new one here would publish a partial domain and corrupt later
+            // queries, so stop after the cache lookup.
+            //
+            // This hit-only rule is what lets a filtered ClickBench query use
+            // the dictionary warmed by an earlier full scan: Q13/Q14/Q15/
+            // Q31/Q32 reuse Q6's SearchPhrase domain, and Q37/Q39 reuse
+            // Q34's URL domain. Without a hit they keep the raw scan path.
             return;
         }
 
@@ -4755,13 +4763,25 @@ void ApplyPreparedStringTransforms(const NativePlan &plan,
         }
         const auto *warm_dictionary =
             state.WarmVarcharDictionaryRequest(transform.input_index);
+        // A request that is still building has no usable handle yet. The
+        // build run keeps the raw VARCHAR payload, so evaluate the transform
+        // from raw bytes; later runs attach the finished dictionary and can
+        // use its category LUT.
+        //
+        // Q28/Q29 style AVG(length(...)) transforms hit this on their first
+        // warmup: calling the dictionary LUT evaluator with an unfinished
+        // handle failed with "LUT unavailable and raw payload unavailable".
+        // The handle check keeps the build run on raw bytes and lets later
+        // runs switch to the category LUT.
+        const bool dictionary_ready =
+            warm_dictionary && warm_dictionary->handle.Valid();
         const auto category_length =
             transform.kind ==
                 TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH &&
-            warm_dictionary &&
+            dictionary_ready &&
             warm_dictionary->request.category_transform_only &&
             !warm_dictionary->request.requires_raw_varchar;
-        const auto dictionary_transform = warm_dictionary &&
+        const auto dictionary_transform = dictionary_ready &&
             (transform.kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH ||
              transform.kind == TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN);
         if (dictionary_transform) {
@@ -5746,12 +5766,18 @@ public:
     ParallelChunkScan(ExecutionContext &context, const NativeScanSpec &scan,
                       GlobalTableFunctionState *global_state,
                       idx_t thread_count,
-                      LocalTableFunctionState *seed_local_state)
+                      LocalTableFunctionState *seed_local_state,
+                      bool own_raw_strings)
         : context_(context), scan_(scan), global_state_(global_state),
           seed_local_state_(seed_local_state) {
         if (!global_state_ || !scan_.function.function || thread_count < 2) {
             thread_count = 1;
         }
+        own_strings_ = own_raw_strings &&
+            std::any_of(scan_.output_types.begin(), scan_.output_types.end(),
+                        [](const LogicalType &type) {
+                            return type.id() == LogicalTypeId::VARCHAR;
+                        });
         for (idx_t index = 0; index < thread_count + 2; index++) {
             auto chunk = make_uniq<DataChunk>();
             chunk->Initialize(context_.client, scan_.output_types);
@@ -5817,6 +5843,10 @@ private:
                     scan_.function.init_local(context_, input, global_state_);
                 local_state = owned_local_state.get();
             }
+            DataChunk scratch;
+            if (own_strings_) {
+                scratch.Initialize(context_.client, scan_.output_types);
+            }
             while (true) {
                 unique_ptr<DataChunk> chunk;
                 {
@@ -5833,8 +5863,33 @@ private:
                 chunk->Reset();
                 TableFunctionInput input(scan_.bind_data.get(),
                                          local_state, global_state_);
-                scan_.function.function(context_.client, input, *chunk);
-                if (chunk->size() == 0) {
+                // VARCHAR vectors usually reference storage pages (or another
+                // scan-owned buffer) that the local state may recycle as soon
+                // as this call returns. Copy those payloads into the handed-off
+                // chunk so the consumer always sees immutable bytes. Numeric
+                // scans keep the zero-copy path.
+                //
+                // ClickBench Q28 is the regression this guards: after the
+                // Q1-Q27 prefix, parallel URL scans let AVG(length(URL)) read
+                // recycled/truncated string bytes. COUNT(*) stayed exact, but
+                // the averages drifted (e.g. 453.16 -> 452.72) and the oracle
+                // tie window failed. Q29 has the same raw Referer shape.
+                // `own_raw_strings` is false for dictionary-coded or
+                // filter-only VARCHAR columns, so Q13/Q15/Q25-Q27/Q31/Q32
+                // keep the zero-copy path.
+                DataChunk *scanned = chunk.get();
+                if (own_strings_) {
+                    scratch.Reset();
+                    scan_.function.function(context_.client, input, scratch);
+                    if (scratch.size() != 0) {
+                        scratch.Copy(*chunk);
+                    }
+                    scanned = &scratch;
+                } else {
+                    scan_.function.function(context_.client, input, *chunk);
+                    scanned = chunk.get();
+                }
+                if (scanned->size() == 0) {
                     {
                         std::lock_guard<std::mutex> guard(mutex_);
                         free_chunks_.push_back(std::move(chunk));
@@ -5875,6 +5930,7 @@ private:
     std::vector<std::thread> workers_;
     unique_ptr<DataChunk> current_;
     idx_t active_workers_ = 0;
+    bool own_strings_ = false;
     bool stop_ = false;
     std::exception_ptr error_;
 };
@@ -5889,11 +5945,18 @@ idx_t NativeScanParallelThreads(const NativePlan &plan,
         plan.scan->function.name != "seq_scan") {
         return 1;
     }
-    // Only floating-point *inputs* are order sensitive for a single ungrouped
-    // row. Grouped floating results also affect tie ordering at the LIMIT
-    // boundary: parallel batches change dense group discovery order, so keep
-    // that family serial. Integer SUM/AVG keep exact integer state and divide
-    // once, so their values are order independent.
+    // Only floating-point *inputs* are order sensitive: their SUM/AVG would
+    // change with a parallel reduction order. Integer inputs keep exact
+    // integer state (including AVG, which divides once at finalize), so a
+    // floating *result* type does not force the serial path. Parallel group
+    // discovery may permute equal keys at an ORDER BY ... LIMIT boundary,
+    // which SQL leaves unspecified.
+    //
+    // ClickBench Q31/Q32 (AVG(ResolutionWidth) as a payload, ORDER BY COUNT)
+    // are the intended beneficiaries: their integer sums are exact, while
+    // Q28's AVG(length(URL)) mismatch came from raw string ownership in the
+    // parallel scan, fixed in ParallelChunkScan rather than by serializing
+    // this path again.
     const auto floating_type = [](const LogicalType &type) {
         return type.id() == LogicalTypeId::FLOAT ||
                type.id() == LogicalTypeId::DOUBLE;
@@ -5904,13 +5967,7 @@ idx_t NativeScanParallelThreads(const NativePlan &plan,
         }
     }
     for (const auto &aggregate : plan.grouped_aggregates) {
-        if (floating_type(aggregate.input_type) ||
-            floating_type(aggregate.result_type)) {
-            return 1;
-        }
-    }
-    for (const auto &ratio : plan.post_aggregate_ratios) {
-        if (floating_type(ratio.result_type)) {
+        if (floating_type(aggregate.input_type)) {
             return 1;
         }
     }
@@ -6397,7 +6454,14 @@ void EnsureOrderedRowTopNProgram(
         {resident_slots[output_source], SortScalarTypeForLogical(plan.types[0])}};
     state.ordered_row_topn_program = plan.aggregate_backend->CreateRowTopN(
         persistent_keys, persistent_payloads, plan.ordered_limit,
-        plan.ordered_offset, NATIVE_ORDERED_STRING_MORSEL_ROWS,
+        plan.ordered_offset,
+        // A scan chunk is appended whole, so a morsel that reaches its row
+        // target can overshoot by up to one standard vector. Keep the
+        // persistent-state cap above the morsel target instead of equal to it.
+        // ClickBench Q25/Q26/Q27 failed with "persistent Top-N batch exceeds
+        // max_input_rows" once a warm SearchPhrase dictionary let the morsel
+        // reach exactly the 2M-row target without the string-byte guard.
+        NATIVE_ORDERED_STRING_MORSEL_ROWS + STANDARD_VECTOR_SIZE,
         256ULL * 1024ULL * 1024ULL);
     unordered_set<idx_t> bound_dictionary_sources;
     const auto bind_dictionary = [&](idx_t source) {
@@ -6584,6 +6648,19 @@ public:
 
     bool Empty() const {
         return row_count == 0;
+    }
+
+    // Tells ParallelChunkScan whether this morsel will consume the actual
+    // VARCHAR bytes. Only then must the producer deep-copy the scan chunk;
+    // dictionary-coded keys and pushed filter-only columns never read them.
+    bool RequiresRawStrings() const {
+        for (idx_t column = 0; column < columns.size(); column++) {
+            if (columns[column].Active() && !omit_raw_varchar[column] &&
+                columns[column].ScalarType() == TQEX_BATCH_SCALAR_STRING) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void Flush(TqexExecutionSourceState &state) {
@@ -7036,6 +7113,18 @@ public:
 
     bool Empty() const {
         return row_count == 0;
+    }
+
+    // Grouped Q28/Q29 style transforms need real URL/Referer bytes; direct
+    // dictionary-coded group keys (Q13/Q15/Q34) do not and stay zero-copy.
+    bool RequiresRawStrings() const {
+        for (idx_t column = 0; column < columns.size(); column++) {
+            if (columns[column].Active() && !omit_raw_varchar[column] &&
+                columns[column].ScalarType() == TQEX_BATCH_SCALAR_STRING) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void Flush(TqexExecutionSourceState &state) {
@@ -13832,10 +13921,11 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 if (parallel_threads > 1) {
                     auto &local_state =
                         input.local_state.Cast<TqexExecutionLocalSourceState>();
+                    NativeScanMorsel morsel(*native_plan, state);
                     ParallelChunkScan scan_source(
                         context, scan, state.scan_global_state.get(),
-                        parallel_threads, local_state.scan_local_state.get());
-                    NativeScanMorsel morsel(*native_plan, state);
+                        parallel_threads, local_state.scan_local_state.get(),
+                        morsel.RequiresRawStrings());
                     while (auto *scan_chunk = scan_source.Next()) {
                         if (morsel.WouldExceedStringBudget(*scan_chunk)) {
                             morsel.Flush(state);
@@ -13954,10 +14044,11 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
             if (parallel_threads > 1) {
                 auto &local_state =
                     input.local_state.Cast<TqexExecutionLocalSourceState>();
+                NativeScanMorsel morsel(*native_plan, state);
                 ParallelChunkScan scan_source(
                     context, scan, state.scan_global_state.get(),
-                    parallel_threads, local_state.scan_local_state.get());
-                NativeScanMorsel morsel(*native_plan, state);
+                    parallel_threads, local_state.scan_local_state.get(),
+                    morsel.RequiresRawStrings());
                 while (auto *scan_chunk = scan_source.Next()) {
                     morsel.Append(*scan_chunk);
                     if (morsel.Full()) {
@@ -14640,10 +14731,11 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 if (parallel_threads > 1) {
                     auto &local_state =
                         input.local_state.Cast<TqexExecutionLocalSourceState>();
+                    NativeScanMorsel morsel(*native_plan, state);
                     ParallelChunkScan scan_source(
                         context, scan, state.scan_global_state.get(),
-                        parallel_threads, local_state.scan_local_state.get());
-                    NativeScanMorsel morsel(*native_plan, state);
+                        parallel_threads, local_state.scan_local_state.get(),
+                        morsel.RequiresRawStrings());
                     while (auto *scan_chunk = scan_source.Next()) {
                         if (morsel.WouldExceedStringBudget(*scan_chunk)) {
                             morsel.FlushOrdered(state);
@@ -15645,10 +15737,11 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 if (parallel_threads > 1) {
                     auto &local_state =
                         input.local_state.Cast<TqexExecutionLocalSourceState>();
+                    NativeGroupedScanMorsel morsel(*native_plan, state);
                     ParallelChunkScan scan_source(
                         context, scan, state.scan_global_state.get(),
-                        parallel_threads, local_state.scan_local_state.get());
-                    NativeGroupedScanMorsel morsel(*native_plan, state);
+                        parallel_threads, local_state.scan_local_state.get(),
+                        morsel.RequiresRawStrings());
                     while (auto *scan_chunk = scan_source.Next()) {
                         if (morsel.WouldExceedStringBudget(*scan_chunk)) {
                             morsel.Flush(state);

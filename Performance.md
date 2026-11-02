@@ -5,6 +5,27 @@ This is an engineering ledger, not a release claim. A
 speedup is reported only when the compared samples have the same SQL, data,
 timing scope, and a passing correctness check.
 
+## 2026-11-02 ClickBench full: amortized buffers, dictionary reuse, and raw-string ownership
+
+The follow-up full `clickbench --queries all` run on the same ROCm host
+(2 warmups / 3 samples, `tqex-gpu`, `cuda:0`) keeps **43/43 oracle-correct**,
+childless execution, and zero fallback, and raises the DuckDB 2x passes from
+9 to **12** (adds Q37/Q39 to Q3-Q7 and Q33-Q36). Focused full-run medians:
+
+| Query | Before | After | Improvement | Change |
+| --- | ---: | ---: | ---: | --- |
+| Q2 / Q8 | 229 / 203 ms | 63 / 50 ms | 3.6x / 4.1x | Filtered host columns now grow geometrically instead of re-copying the whole prefix per 2048-row chunk. |
+| Q11 / Q12 | 9.70 / 9.62 s | 0.46 / 0.39 s | 21x / 25x | The same amortized growth removes the quadratic validity copy on filtered string scans. |
+| Q13 / Q14 / Q15 | 1.46 / 1.57 / 3.94 s | 0.53 / 0.60 / 0.38 s | 2.7x / 2.6x / 10.4x | Filtered scans may now acquire the warm full-domain SearchPhrase dictionary without publishing a partial domain. |
+| Q25 / Q26 / Q27 | 0.96 / 0.76 / 4.37 s | 0.25 / 0.20 / 0.28 s | 3.8x / 3.8x / 15.4x | Warm dictionary reuse plus a Top-N row cap that allows one chunk of overshoot, and a leading-key bounded sort for two-key Top-N. |
+| Q28 | 11.09 s | 6.54 s | 1.7x | Parallel scan remains, but raw URL bytes are deep-copied before hand-off; this fixes the prior `AVG(length(URL))` drift without serializing the query. |
+| Q31 / Q32 | 3.35 / 3.20 s | 0.71 / 0.79 s | 4.7x / 4.1x | Integer-input AVG can use the parallel scan path; only floating inputs remain serial. |
+| Q37 / Q39 | 0.31 / 0.087 s | 0.073 / 0.018 s | 4.3x / 4.8x | Filtered scans reuse the warm URL dictionary built by Q34. |
+
+The full JSON and samples are
+`docs/benchmarks/2026-11-02-clickbench-full-buffer-dictionary-reuse.json`.
+[Report](docs/benchmarks/2026-11-02-clickbench-full-buffer-dictionary-reuse.md).
+
 ## 2026-11-02 ClickBench full string morsels, streaming Top-N, and URL dictionary
 
 A full `clickbench --queries all` run on the ROCm host (2 warmups / 3 samples,

@@ -67,6 +67,11 @@ FULL_SCALE_NATIVE_ENVIRONMENT = {
     "TQEX_VARCHAR_DICTIONARY_MAX_STRING_BYTES": str(40 * 1024**3),
     "TQEX_VARCHAR_DICTIONARY_RESERVATION_BYTES": str(40 * 1024**3),
     "TQEX_VARCHAR_DICTIONARY_RESIDENT_CAP_BYTES": str(48 * 1024**3),
+    # A warm URL dictionary makes the CASE result payload scale with the
+    # category bytes; full scale needs hundreds of MiB rather than 64 MiB.
+    # ClickBench Q40 needs ~236 MiB after Q34 warms the URL dictionary, so the
+    # 64 MiB default rejected a query that previously ran on the raw path.
+    "TQEX_STRING_CASE_DICTIONARY_RESULT_BYTES": str(1024 * 1024**2),
     "TQEX_NATIVE_RESIDENT_CACHE_BYTES": str(64 * 1024**3),
     "TQEX_RESIDENT_CACHE_CAP_BYTES": str(64 * 1024**3),
     "TQEX_RESIDENT_EXECUTION_HEADROOM_BYTES": str(8 * 1024**3),

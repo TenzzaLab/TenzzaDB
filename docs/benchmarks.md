@@ -4,7 +4,8 @@ This repository keeps benchmark numbers in dated reports rather than in the READ
 
 ## Where to look
 
-- `docs/benchmarks/2026-11-02-clickbench-full-string-morsel-dictionary.md` records the full-scale string-morsel, streaming multi-key Top-N, integer ungrouped-AVG parallel-scan, and URL-dictionary changes for Q6, Q17-Q19, Q27, Q28, Q34, and Q35. The matching 43-query JSON has 43/43 oracle-correct, childless, zero-fallback results and 9 DuckDB 2x passes.
+- `docs/benchmarks/2026-11-02-clickbench-full-buffer-dictionary-reuse.md` is the follow-up full-scale run: amortized host-column growth, parallel grouped integer AVG, bounded leading-key Top-N, warm dictionary reuse behind pushed filters, and a parallel raw-string ownership fix. The matching JSON has 43/43 oracle-correct, childless, zero-fallback results and 12 DuckDB 2x passes.
+- `docs/benchmarks/2026-11-02-clickbench-full-string-morsel-dictionary.md` records the earlier full-scale string-morsel, streaming multi-key Top-N, integer ungrouped-AVG parallel-scan, and URL-dictionary changes for Q6, Q17-Q19, Q27, Q28, Q34, and Q35. The matching 43-query JSON has 43/43 oracle-correct, childless, zero-fallback results and 9 DuckDB 2x passes.
 - `docs/benchmarks/2026-09-24-remote-baseline.md` records a fresh remote-commit baseline: all 43 ClickBench 1M and 22 TPC-H SF1 queries in both modes. Native results match DuckDB with zero fallback; the pinned Python source has no canonical TPC-H SQL runner.
 - `docs/benchmarks/2026-09-24-clickbench-case-count.md` records the prepared CASE COUNT optimization, controlled before/after measurements, and the subsequent full 43-query refresh. The full per-query dual-baseline gate remains unmet.
 - `docs/benchmarks/2026-08-30-rtx4090-clickbench-1m.md` records the historical ClickBench 1M comparison set.

@@ -198,12 +198,12 @@ bool ResidentVarcharDictionaryKey::operator==(
 ResidentVarcharDictionaryKeyResult TryMakeResidentVarcharDictionaryKey(
     ClientContext &context, TableCatalogEntry &table,
     const ColumnIndex &column_id, const LogicalType &logical_type,
-    const std::string &bound_collation, bool sequential_scan, bool sampled,
+    const std::string &bound_collation, bool sequential_scan,
     int32_t device_index, uintptr_t backend_instance,
     const std::string &backend_library, uint32_t dictionary_abi_version,
     uint32_t code_semantics_version) {
     ResidentVarcharDictionaryKeyResult result;
-    if (!sequential_scan || sampled || !context.transaction.IsAutoCommit() ||
+    if (!sequential_scan || !context.transaction.IsAutoCommit() ||
         !table.IsDuckTable() || table.deleted ||
         !table.ParentCatalog().GetAttached().IsReadOnly()) {
         result.detail =
