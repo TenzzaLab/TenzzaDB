@@ -5,6 +5,29 @@ This is an engineering ledger, not a release claim. A
 speedup is reported only when the compared samples have the same SQL, data,
 timing scope, and a passing correctness check.
 
+## 2026-11-02 ClickBench full string morsels, streaming Top-N, and URL dictionary
+
+A full `clickbench --queries all` run on the ROCm host (2 warmups / 3 samples,
+`tqex-gpu`, `cuda:0`) cuts the remaining string-heavy full-table bottlenecks
+while keeping the independent DuckDB oracle, childless execution, and zero
+fallback explicit. Focused 1-warmup / 1-run before/after results are:
+
+| Query | Before | After | Improvement | Change |
+| --- | ---: | ---: | ---: | --- |
+| Q6 | 14.56 s | 1 ms | warm dictionary cardinality | String morsels now flush on UTF8 bytes instead of every 64K rows, and the warm full-domain `SearchPhrase` dictionary answers the distinct count directly. |
+| Q17/Q18/Q19 | 11.62 / 11.81 / 10.79 s | 2.18 / 2.14 / 2.86 s | 3.8x-5.5x | Composite VARCHAR morsels use the 8M-row target while the 64 MiB string-byte guard remains the real bound. |
+| Q27 | 5.35 s | 4.39 s | 1.2x | Persistent two-key row Top-N streams bounded updates instead of falling back to the bounded sort at full scale. |
+| Q28 | 16.72 s | 11.09 s | 1.5x | 2M-row string morsels; grouped floating AVG stays serial for tie-order stability. |
+| Q34/Q35 | 40.18 / 38.24 s | 10.42 / 6.75 s | 3.9x / 5.7x | Full-scale URL dictionary (40 GiB reservation, 8.3 GB final payload) and dictionary-coded grouping. |
+
+The full-scale runner now raises the optional VARCHAR dictionary reservation
+and resident-cache ledger at 10M rows and above; smaller 1M/SF1 runs keep their
+bounded defaults. The full 43-query run reaches **9 DuckDB 2x passes** (Q3, Q4,
+Q5, Q6, Q7, Q33, Q34, Q35, Q36) with **43/43 oracle-correct**, childless
+execution and zero fallback. The full JSON and per-query samples are
+`docs/benchmarks/2026-11-02-clickbench-full-string-morsel-dictionary.json`.
+[Report](docs/benchmarks/2026-11-02-clickbench-full-string-morsel-dictionary.md).
+
 ## 2026-10-29 TPC-H resident replay
 
 A full `tpch --queries all` run on the ROCm host (2 warmups / 3 samples,

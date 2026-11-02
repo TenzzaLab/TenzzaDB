@@ -58,8 +58,6 @@ namespace {
 constexpr int32_t NATIVE_FILTER_ERROR = -1;
 constexpr int32_t NATIVE_FILTER_IGNORED = -2;
 constexpr int64_t NATIVE_ORDERED_MAX_WINDOW = 100000;
-constexpr idx_t NATIVE_ORDERED_STRING_MORSEL_ROWS =
-    2ULL * 1024ULL * 1024ULL;
 
 int64_t NativeGroupedMaxGroups() {
     constexpr int64_t kDefault = 10000000;
@@ -624,10 +622,11 @@ bool CanUseOrderedPersistentTopNPlan(const NativePlan &plan) {
     }
     const auto &persistent_bind =
         plan.scan->bind_data->Cast<TableScanBindData>();
-    if (persistent_bind.table.GetStorage().GetTotalRows() >
-        NATIVE_ORDERED_STRING_MORSEL_ROWS) {
-        // The persistent row Top-N state accepts at most one bounded morsel
-        // per update. Larger base tables use the bounded sort fallback.
+    // Persistent row Top-N accepts many bounded updates, so a base table larger
+    // than one morsel no longer forces the bounded-sort fallback. Resident
+    // replay still requires the single-morsel snapshot cap, which is checked
+    // separately by CanUseOrderedPersistentResidentCache.
+    if (!persistent_bind.table.IsDuckTable()) {
         return false;
     }
     vector<idx_t> dictionary_sources;

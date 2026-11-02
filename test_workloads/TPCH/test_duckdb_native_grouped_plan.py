@@ -250,9 +250,13 @@ class DuckdbNativeGroupedPlanTests(unittest.TestCase):
         ):
             self.assertIn(field, key_builder)
 
+        # Bound the resident replay region by the end of the grouped warm path
+        # instead of the first nested branch: both the multi-key and single-key
+        # replays prepare dictionaries before applying scalar programs, and the
+        # first "} else {" belongs to an inner sub-branch.
         replay = source.split(
             '"native grouped resident replay shape is invalid"', 1
-        )[1].split("} else {", 1)[0]
+        )[1].split("state.grouped_prepared = true;", 1)[0]
         truncate = replay.index("TruncateBatchColumns")
         reset = replay.index("ResetBatchSelection")
         attach = replay.index("PrepareVarcharDictionaryBatch")

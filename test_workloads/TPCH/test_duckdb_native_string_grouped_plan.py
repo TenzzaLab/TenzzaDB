@@ -85,7 +85,7 @@ class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
         self.assertIn("category_transform_only", dispatcher)
         self.assertIn("EvaluateStringTransformDictionaryBatch", dispatcher)
         self.assertIn("used_dictionary_lut", dispatcher)
-        self.assertIn("NATIVE_VARCHAR_TRANSFORM_LUT_CACHE_BYTES", dispatcher)
+        self.assertIn("NativeVarcharTransformLutCacheBytes", dispatcher)
 
         cache_gate = physical.split("bool CanUseGroupedResidentCache", 2)[2].split(
             "bool PlanRequiresStringColumns", 1

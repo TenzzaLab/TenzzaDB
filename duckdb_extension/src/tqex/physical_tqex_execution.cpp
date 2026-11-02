@@ -93,7 +93,7 @@ int64_t NativeVarcharDictionaryMaxStringBytes() {
 idx_t NativeVarcharDictionaryReservationBytes() {
     static const auto value = static_cast<idx_t>(NativeEnvPositiveInt64(
         "TQEX_VARCHAR_DICTIONARY_RESERVATION_BYTES",
-        512LL * 1024LL * 1024LL, 32LL * 1024LL * 1024LL * 1024LL));
+        512LL * 1024LL * 1024LL, 64LL * 1024LL * 1024LL * 1024LL));
     return value;
 }
 idx_t NativeVarcharDictionaryResidentCapBytes() {
@@ -2575,6 +2575,19 @@ public:
                 plan.aggregate_backend->ModuleIdentity(),
                 plan.aggregate_backend->Path());
             if (!key.eligible) {
+                const auto *dictionary_trace =
+                    std::getenv("TQEX_VARCHAR_DICTIONARY_TRACE");
+                if (dictionary_trace &&
+                    std::strcmp(dictionary_trace, "1") == 0) {
+                    std::fprintf(
+                        stderr,
+                        "TQEX_VARCHAR_DICTIONARY_TRACE phase=ineligible "
+                        "source=%llu reason=%s detail=%s\n",
+                        static_cast<unsigned long long>(
+                            request.output_source),
+                        ResidentVarcharDictionaryReasonName(key.reason),
+                        key.detail.c_str());
+                }
                 varchar_dictionary_registry->RecordAdmissionUnavailable(
                     key.reason);
                 if (varchar_dictionary_policy ==
@@ -2685,6 +2698,32 @@ public:
                         runtime->handle.Valid();
         }
         varchar_dictionary_hit_mode = all_ready;
+        const auto *dictionary_trace =
+            std::getenv("TQEX_VARCHAR_DICTIONARY_TRACE");
+        if (dictionary_trace && std::strcmp(dictionary_trace, "1") == 0) {
+            std::fprintf(
+                stderr,
+                "TQEX_VARCHAR_DICTIONARY_TRACE phase=init rows=%llu "
+                "requests=%llu hit=%d\n",
+                static_cast<unsigned long long>(physical_rows),
+                static_cast<unsigned long long>(
+                    varchar_dictionary_requests.size()),
+                int(varchar_dictionary_hit_mode));
+            for (const auto &runtime : varchar_dictionary_requests) {
+                std::fprintf(
+                    stderr,
+                    "TQEX_VARCHAR_DICTIONARY_TRACE request source=%llu "
+                    "eligible=%d handle=%d builder=%d scanned=%lld "
+                    "selected=%d raw=%d category=%d\n",
+                    static_cast<unsigned long long>(runtime->request.output_source),
+                    int(runtime->eligible), int(runtime->handle.Valid()),
+                    int(runtime->builder != nullptr),
+                    static_cast<long long>(runtime->scanned_rows),
+                    int(runtime->request.selected_decode_only),
+                    int(runtime->request.requires_raw_varchar),
+                    int(runtime->request.category_transform_only));
+            }
+        }
     }
 
     bool CanOmitVarcharRaw(
@@ -3282,6 +3321,21 @@ public:
                     throw ExecutorException(
                         "resident VARCHAR dictionary atomic publication failed");
                 }
+                const auto *dictionary_trace =
+                    std::getenv("TQEX_VARCHAR_DICTIONARY_TRACE");
+                if (dictionary_trace &&
+                    std::strcmp(dictionary_trace, "1") == 0) {
+                    std::fprintf(
+                        stderr,
+                        "TQEX_VARCHAR_DICTIONARY_TRACE phase=build source=%llu "
+                        "scanned=%lld cardinality=%lld bytes=%lld\n",
+                        static_cast<unsigned long long>(
+                            runtime->request.output_source),
+                        static_cast<long long>(runtime->scanned_rows),
+                        static_cast<long long>(domain.cardinality),
+                        static_cast<long long>(
+                            metrics.current_live_payload_bytes));
+                }
             } catch (const std::exception &exception) {
                 HandleVarcharDictionaryBuildFailure(
                     *runtime, exception.what());
@@ -3307,6 +3361,17 @@ public:
                 : ResidentVarcharDictionaryReason::BUILD_FAILED;
         runtime.build_lease.Abort(reason);
         runtime.builder.reset();
+        const auto *dictionary_trace =
+            std::getenv("TQEX_VARCHAR_DICTIONARY_TRACE");
+        if (dictionary_trace && std::strcmp(dictionary_trace, "1") == 0) {
+            std::fprintf(
+                stderr,
+                "TQEX_VARCHAR_DICTIONARY_TRACE phase=failure source=%llu "
+                "scanned=%lld reason=%s detail=%s\n",
+                static_cast<unsigned long long>(runtime.request.output_source),
+                static_cast<long long>(runtime.scanned_rows),
+                ResidentVarcharDictionaryReasonName(reason), detail.c_str());
+        }
         if (!expected_budget ||
             varchar_dictionary_policy ==
                 ResidentVarcharDictionaryPolicy::REQUIRED) {
@@ -5378,19 +5443,23 @@ void OmitPushedStringFilterOnlyColumns(const NativePlan &plan,
 }
 
 idx_t GroupedScanTargetRows(const NativePlan &plan) {
+    // The 64 MiB string-byte guard below already bounds a morsel, so a fixed
+    // 64K-row cap only multiplies launch and merge overhead. Let larger row
+    // targets reach the byte guard, which flushes earlier for wide payloads
+    // such as URL and keeps grouping work amortized for short keys such as
+    // SearchPhrase.
     if (plan.requires_group_key_encoding) {
         if (!plan.grouped_keys.empty()) {
             for (auto &key : plan.grouped_keys) {
                 if (key.logical_type.id() == LogicalTypeId::VARCHAR) {
-                    return NATIVE_SCAN_MORSEL_ROWS;
+                    return NATIVE_STAGE_SCAN_MORSEL_ROWS;
                 }
             }
         } else if (plan.grouped_group_key_type.id() == LogicalTypeId::VARCHAR) {
-            return NATIVE_SCAN_MORSEL_ROWS;
+            return NATIVE_STAGE_SCAN_MORSEL_ROWS;
         }
     }
-    return PlanRequiresStringColumns(plan) ? 64ULL * 1024ULL
-                                           : NATIVE_SCAN_MORSEL_ROWS;
+    return NATIVE_SCAN_MORSEL_ROWS;
 }
 
 idx_t ResidentUngroupedScanTargetRows(const NativePlan &plan) {
@@ -5409,8 +5478,12 @@ idx_t ResidentUngroupedScanTargetRows(const NativePlan &plan) {
     if (!IsUngroupedResidentCacheShape(plan) ||
         plan.aggregate_backend->DeviceIndex() < 0 ||
         PlanRequiresStringColumns(plan)) {
-        return PlanRequiresStringColumns(plan) ? 64ULL * 1024ULL
-                                               : NATIVE_SCAN_MORSEL_ROWS;
+        // String columns are bounded by WouldExceedStringBudget(), which
+        // flushes on the actual UTF8 byte volume. Returning a fixed 64K-row
+        // target here forced thousands of tiny native string-distinct and
+        // transform batches for a 100M-row scan; the byte guard already
+        // protects memory, so keep the regular morsel row target.
+        return NATIVE_SCAN_MORSEL_ROWS;
     }
 
     vector<int32_t> scalar_types(plan.scan->output_types.size(), -1);
@@ -5816,16 +5889,17 @@ idx_t NativeScanParallelThreads(const NativePlan &plan,
         plan.scan->function.name != "seq_scan") {
         return 1;
     }
-    // Floating-point aggregation is not associative. Parallel batches change
-    // the accumulation order and can move AVG/SUM results in the last bits,
-    // which breaks exact oracle comparisons even though counts stay correct.
+    // Only floating-point *inputs* are order sensitive for a single ungrouped
+    // row. Grouped floating results also affect tie ordering at the LIMIT
+    // boundary: parallel batches change dense group discovery order, so keep
+    // that family serial. Integer SUM/AVG keep exact integer state and divide
+    // once, so their values are order independent.
     const auto floating_type = [](const LogicalType &type) {
         return type.id() == LogicalTypeId::FLOAT ||
                type.id() == LogicalTypeId::DOUBLE;
     };
     for (const auto &aggregate : plan.aggregates) {
-        if (floating_type(aggregate.input_type) ||
-            floating_type(aggregate.result_type)) {
+        if (floating_type(aggregate.input_type)) {
             return 1;
         }
     }
