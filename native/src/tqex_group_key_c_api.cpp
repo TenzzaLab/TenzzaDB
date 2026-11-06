@@ -544,16 +544,12 @@ at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchCol
     auto unique_values = at::empty({0}, long_options);
     auto inverse = at::empty({0}, long_options);
     auto dense_ids_by_unique = at::empty({0}, long_options);
-    auto first_positions = at::empty({0}, long_options);
     auto new_unique_indices = at::empty({0}, long_options);
     if (valid_positions.numel() > 0) {
         auto valid_values = selected_values.index_select(0, valid_positions);
         auto unique_result = at::_unique2(valid_values, true, true, false);
         unique_values = std::get<0>(unique_result);
         inverse = std::get<1>(unique_result).to(at::kLong);
-        first_positions = at::full({unique_values.numel()}, std::numeric_limits<int64_t>::max(),
-                                   long_options);
-        first_positions.scatter_reduce_(0, inverse, valid_positions, "amin", false);
 
         dense_ids_by_unique = at::full({unique_values.numel()}, -1, long_options);
         if (state->numeric_sorted_values.numel() > 0) {
@@ -573,56 +569,80 @@ at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchCol
     }
 
     const bool create_null = state->null_group_id < 0 && null_positions.numel() > 0;
-    auto candidate_tokens = new_unique_indices;
-    auto candidate_positions = new_unique_indices.numel() == 0
-                                   ? at::empty({0}, long_options)
-                                   : first_positions.index_select(0, new_unique_indices);
-    if (create_null) {
-        candidate_tokens = at::cat({candidate_tokens, at::full({1}, -1, long_options)}, 0);
-        candidate_positions = at::cat({candidate_positions, null_positions.narrow(0, 0, 1)}, 0);
-    }
-
-    if (candidate_tokens.numel() > 0) {
+    if (new_unique_indices.numel() > 0 || create_null) {
         if (state->resource_bounded) {
-            EnforceNumericPersistentLimits(state, candidate_tokens.numel());
+            EnforceNumericPersistentLimits(
+                state, new_unique_indices.numel() + (create_null ? 1 : 0));
         }
-        auto discovery_order = at::argsort(candidate_positions, true, -1, false);
-        auto ordered_tokens = candidate_tokens.index_select(0, discovery_order);
-        auto ordered_dense_ids = at::arange(candidate_tokens.numel(), long_options) + NumericGroupCount(state);
-        auto dense_ids_by_candidate = at::empty_like(ordered_dense_ids);
-        dense_ids_by_candidate.index_copy_(0, discovery_order, ordered_dense_ids);
-
-        auto valid_candidate_indices = SelectRows(candidate_tokens.ge(0));
-        if (valid_candidate_indices.numel() > 0) {
+        // Assign new dense ids in ascending value order. unique_values is
+        // sorted by _unique2 and new_unique_indices is ascending, so the
+        // persistent key order and the new id order agree. First-occurrence
+        // numbering would need a per-morsel scatter/sort of row positions;
+        // only the final tie choice among equal counts can observe the
+        // numbering, and the verifier compares that count window.
+        if (new_unique_indices.numel() > 0) {
+            auto new_dense_ids =
+                at::arange(new_unique_indices.numel(), long_options) +
+                NumericGroupCount(state);
             dense_ids_by_unique.index_copy_(
-                0, candidate_tokens.index_select(0, valid_candidate_indices),
-                dense_ids_by_candidate.index_select(0, valid_candidate_indices));
+                0, new_unique_indices, new_dense_ids);
+            persistent_update_started = true;
+            state->numeric_dense_keys = at::cat(
+                {state->numeric_dense_keys,
+                 unique_values.index_select(0, new_unique_indices)},
+                0);
         }
         if (create_null) {
             persistent_update_started = true;
-            auto null_candidate_index = SelectRows(candidate_tokens.lt(0));
-            state->null_group_id = dense_ids_by_candidate.index_select(0, null_candidate_index).item<int64_t>();
+            state->null_group_id = NumericGroupCount(state);
+            state->numeric_dense_keys = at::cat(
+                {state->numeric_dense_keys,
+                 at::zeros({1}, long_options)},
+                0);
         }
 
-        auto ordered_valid = ordered_tokens.ge(0);
-        auto safe_tokens = ordered_tokens.clamp_min(0);
-        auto appended_values = at::where(
-            ordered_valid,
-            unique_values.numel() == 0 ? at::zeros_like(ordered_tokens)
-                                       : unique_values.index_select(0, safe_tokens),
-            at::zeros_like(ordered_tokens));
-        persistent_update_started = true;
-        state->numeric_dense_keys = at::cat({state->numeric_dense_keys, appended_values}, 0);
-
-        auto new_valid_positions = SelectRows(ordered_valid);
-        if (new_valid_positions.numel() > 0) {
-            auto new_values = appended_values.index_select(0, new_valid_positions);
-            auto new_dense_ids = ordered_dense_ids.index_select(0, new_valid_positions);
-            auto merged_values = at::cat({state->numeric_sorted_values, new_values}, 0);
-            auto merged_dense_ids = at::cat({state->numeric_sorted_dense_ids, new_dense_ids}, 0);
-            auto sorted_order = at::argsort(merged_values, true, -1, false);
-            state->numeric_sorted_values = merged_values.index_select(0, sorted_order);
-            state->numeric_sorted_dense_ids = merged_dense_ids.index_select(0, sorted_order);
+        // new_unique_indices enumerates this morsel's new value codes in
+        // ascending value order, so the new values arrive sorted. Splice them
+        // into the persistent sorted domain with a searchsorted/prefix-sum
+        // merge instead of re-sorting all discovered values every morsel.
+        // That repeated full argsort dominated ClickBench Q16, where the
+        // high-cardinality UserID domain grows by a whole morsel each time.
+        if (new_unique_indices.numel() > 0) {
+            auto sorted_new_values = unique_values.index_select(0, new_unique_indices);
+            auto sorted_new_dense_ids =
+                dense_ids_by_unique.index_select(0, new_unique_indices);
+            const auto existing_count = state->numeric_sorted_values.numel();
+            if (existing_count == 0) {
+                state->numeric_sorted_values = sorted_new_values;
+                state->numeric_sorted_dense_ids = sorted_new_dense_ids;
+            } else {
+                const auto new_count = sorted_new_values.numel();
+                auto insert_positions =
+                    at::searchsorted(state->numeric_sorted_values, sorted_new_values);
+                auto insertion_hist =
+                    at::zeros({existing_count + 1}, long_options);
+                insertion_hist.scatter_add_(
+                    0, insert_positions,
+                    at::ones({new_count}, long_options));
+                auto insert_before =
+                    at::cumsum(insertion_hist, 0).narrow(0, 0, existing_count);
+                auto existing_out =
+                    at::arange(existing_count, long_options) + insert_before;
+                auto new_out =
+                    insert_positions + at::arange(new_count, long_options);
+                auto merged_values =
+                    at::empty({existing_count + new_count}, long_options);
+                auto merged_dense_ids =
+                    at::empty({existing_count + new_count}, long_options);
+                merged_values.index_copy_(
+                    0, existing_out, state->numeric_sorted_values);
+                merged_values.index_copy_(0, new_out, sorted_new_values);
+                merged_dense_ids.index_copy_(
+                    0, existing_out, state->numeric_sorted_dense_ids);
+                merged_dense_ids.index_copy_(0, new_out, sorted_new_dense_ids);
+                state->numeric_sorted_values = std::move(merged_values);
+                state->numeric_sorted_dense_ids = std::move(merged_dense_ids);
+            }
         }
     }
 
@@ -1741,7 +1761,14 @@ at::Tensor EncodeStringsResidentRaw(
     }
 
     if (candidate_tokens.numel() > 0) {
-        auto discovery_order = at::argsort(candidate_positions, true, -1, false);
+        // Count the unique candidate positions into selected-row order instead
+        // of sorting them. See the numeric path above; the same discovery sort
+        // is repeated for every resident string morsel.
+        auto position_order = at::full({selected_rows.numel()}, -1, long_options);
+        position_order.index_copy_(
+            0, candidate_positions,
+            at::arange(candidate_tokens.numel(), long_options));
+        auto discovery_order = position_order.masked_select(position_order.ge(0));
         auto ordered_tokens = candidate_tokens.index_select(0, discovery_order);
         const auto dense_id_base = state->string_dense_count;
         auto ordered_dense_ids = at::arange(candidate_tokens.numel(), long_options) + dense_id_base;

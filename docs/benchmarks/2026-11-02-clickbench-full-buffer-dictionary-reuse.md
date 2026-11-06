@@ -11,6 +11,10 @@ Q37-Q40, and the ordered Top-N payload path used by Q25-Q27.
 设备和 43 条查询契约保持一致，重点处理 Q2、Q8、Q11–Q15、Q25–Q29、Q31/Q32、
 Q37–Q40，以及 Q25–Q27 的有序 Top-N 路径。
 
+Follow-up: `2026-11-06-clickbench-near-1x-grouping.md` continues the near-1x
+work, replacing the repeated high-cardinality numeric domain sort and lifting
+Q16 from 0.788x to 1.113x.
+
 ## Run
 
 - Workload: `clickbench`

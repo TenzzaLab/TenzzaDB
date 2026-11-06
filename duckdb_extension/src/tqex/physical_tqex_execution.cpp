@@ -33,7 +33,9 @@
 #include "duckdb/common/operator/add.hpp"
 #include "duckdb/common/operator/subtract.hpp"
 #include "duckdb/common/types/date.hpp"
+#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
@@ -4956,6 +4958,12 @@ NativeMultiKeyCountOnceView ExecuteMultiKeyCountWindow(
 
 constexpr idx_t NATIVE_SCAN_MORSEL_ROWS = 2ULL * 1024ULL * 1024ULL;
 constexpr idx_t NATIVE_STAGE_SCAN_MORSEL_ROWS = 8ULL * 1024ULL * 1024ULL;
+// Numeric group discovery has no string-byte guard and its resident merge is
+// linear in the discovered domain, so a larger row target amortizes the merge
+// and per-morsel selection work. The value is tuned so the growing domain
+// still fits comfortably beside the scan's host and device buffers.
+constexpr idx_t NATIVE_GROUPED_NUMERIC_MORSEL_ROWS =
+    4ULL * 1024ULL * 1024ULL;
 // Raw composite VARCHAR grouping can replay a multi-morsel resident input, so
 // admit a bounded TPC-H-sized table instead of the single-morsel numeric cap.
 constexpr idx_t NATIVE_GROUPED_RESIDENT_MAX_ROWS = 16ULL * 1024ULL * 1024ULL;
@@ -5478,6 +5486,14 @@ idx_t GroupedScanTargetRows(const NativePlan &plan) {
         } else if (plan.grouped_group_key_type.id() == LogicalTypeId::VARCHAR) {
             return NATIVE_STAGE_SCAN_MORSEL_ROWS;
         }
+        // Numeric group discovery merges each morsel's new codes into the
+        // persistent sorted domain. A larger morsel cuts the number of merges
+        // (and the total elements copied through the merge) without growing
+        // the per-morsel payload beyond the numeric key and aggregate state.
+        // ClickBench Q16's high-cardinality UserID grouping is the motivating
+        // shape: the 2M-row morsel re-copied a growing 100M-element domain
+        // fifty times.
+        return NATIVE_GROUPED_NUMERIC_MORSEL_ROWS;
     }
     return NATIVE_SCAN_MORSEL_ROWS;
 }
@@ -5970,6 +5986,67 @@ idx_t NativeScanParallelThreads(const NativePlan &plan,
         if (floating_type(aggregate.input_type)) {
             return 1;
         }
+    }
+    // A selective numeric predicate leaves few surviving rows. Fanning the
+    // scan across worker threads then costs more in chunk hand-off and wakeups
+    // than the scan itself: ClickBench Q8 (AdvEngineID<>0, 0.6% selective)
+    // measured 93 ms with eight workers against 31 ms on the serial path, and
+    // Q42/Q43 showed the same inversion. Keep parallel scan for string keys
+    // and string predicates, where the scan work per surviving row is large.
+    bool has_pushed_numeric_filter = false;
+    bool has_pushed_string_filter = false;
+    bool has_high_cardinality_equality = false;
+    if (plan.scan && plan.scan->table_filters) {
+        for (const auto &entry : plan.scan->table_filters->filters) {
+            if (entry.first >= plan.scan->output_types.size()) {
+                continue;
+            }
+            const auto &type = plan.scan->output_types[entry.first];
+            if (type.id() == LogicalTypeId::VARCHAR) {
+                has_pushed_string_filter = true;
+                continue;
+            }
+            has_pushed_numeric_filter = true;
+            if (entry.second->filter_type ==
+                    TableFilterType::CONSTANT_COMPARISON &&
+                entry.second->Cast<ConstantFilter>().comparison_type ==
+                    ExpressionType::COMPARE_EQUAL &&
+                (type.id() == LogicalTypeId::BIGINT ||
+                 type.id() == LogicalTypeId::UBIGINT ||
+                 (type.id() == LogicalTypeId::DECIMAL &&
+                  DecimalType::GetWidth(type) > 18))) {
+                // A point lookup on a wide hash/id column is already cheap in
+                // the parallel scan. Keep that schedule; only range and
+                // inequality predicates over many rows invert on the serial
+                // path. ClickBench Q41/Q42 are the wide point lookups.
+                has_high_cardinality_equality = true;
+            }
+        }
+    }
+    bool has_varchar_group_key = false;
+    for (const auto &key : plan.grouped_keys) {
+        if (key.logical_type.id() == LogicalTypeId::VARCHAR) {
+            has_varchar_group_key = true;
+            break;
+        }
+    }
+    if (plan.grouped_keys.empty() &&
+        plan.grouped_group_key_type.id() == LogicalTypeId::VARCHAR) {
+        has_varchar_group_key = true;
+    }
+    const bool numeric_only_predicate =
+        has_pushed_numeric_filter && !has_pushed_string_filter &&
+        plan.string_filters.empty() && plan.string_filter_programs.empty();
+    // Only grouped numeric-key scans take the serial path. Ungrouped count
+    // scans and FILTERED_SCAN keep their existing parallel schedule: the
+    // former records scan time in the pure-GPU residency contract, and the
+    // latter already amortizes a point filter through the filtered cache.
+    const bool small_scalar_shape =
+        plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+        !has_varchar_group_key;
+    if (numeric_only_predicate && small_scalar_shape &&
+        !has_high_cardinality_equality) {
+        return 1;
     }
     const bool filtered = ScanFiltersPushed(plan);
     // The raw VARCHAR group-key encoder's all-selected fast path is

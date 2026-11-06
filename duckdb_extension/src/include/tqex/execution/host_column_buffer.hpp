@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 
 namespace duckdb {
 namespace tqex {
@@ -402,14 +403,36 @@ private:
 
     void AppendStrings(const UnifiedVectorFormat &format, idx_t count) {
         const auto source = reinterpret_cast<const string_t *>(format.data);
+        ReserveAmortized(string_offsets, count);
+        // String scans used to call vector::insert once per row. ClickBench
+        // Q11/Q12/Q24-Q27 decode up to 100M VARCHARs, so the per-row capacity
+        // check and short memcpy dominated the host scan. Size the payload
+        // once, then copy into the known destination range.
+        idx_t incoming_bytes = 0;
+        for (idx_t row = 0; row < count; row++) {
+            const auto source_index = format.sel->get_index(row);
+            if (format.validity.RowIsValid(source_index)) {
+                incoming_bytes += source[source_index].GetSize();
+            }
+        }
+        const auto start = string_bytes.size();
+        const auto required = start + incoming_bytes;
+        if (required > string_bytes.size()) {
+            string_bytes.resize(required);
+        }
+        auto *destination = string_bytes.data() + start;
         for (idx_t row = 0; row < count; row++) {
             const auto source_index = format.sel->get_index(row);
             if (format.validity.RowIsValid(source_index)) {
                 const auto &value = source[source_index];
-                const auto pointer = reinterpret_cast<const uint8_t *>(value.GetData());
-                string_bytes.insert(string_bytes.end(), pointer, pointer + value.GetSize());
+                const auto size = value.GetSize();
+                if (size > 0) {
+                    std::memcpy(destination, value.GetData(), size);
+                    destination += size;
+                }
             }
-            string_offsets.push_back(NumericCast<int64_t>(string_bytes.size()));
+            string_offsets.push_back(NumericCast<int64_t>(
+                destination - string_bytes.data()));
         }
     }
 
