@@ -14731,7 +14731,7 @@ NativePlanCandidate LowerGroupedAggregateScan(const LogicalOperator &root) {
                                      "ORDER_BY/ordering[0]");
     }
 
-    const auto group_column_index = group_ref.binding.column_index;
+    const auto group_projection_index = group_ref.binding.column_index;
     if (scan_first_projection) {
         if (group_ref.binding.table_index != scan_first_projection->table_index) {
             return UnsupportedExpression(aggregate_op,
@@ -14745,14 +14745,14 @@ NativePlanCandidate LowerGroupedAggregateScan(const LogicalOperator &root) {
     }
     (void)scan_last_projection;
     if (!scan_first_projection ||
-        group_ref.binding.column_index >= scan_first_projection->expressions.size()) {
+        group_projection_index >= scan_first_projection->expressions.size()) {
         return UnsupportedExpression(
             aggregate_op,
             "native grouped aggregate requires a bounded integral compression domain",
             "AGGREGATE/groups[0]");
     }
     auto &compressed_group =
-        *scan_first_projection->expressions[group_ref.binding.column_index];
+        *scan_first_projection->expressions[group_projection_index];
     if (compressed_group.return_type.id() != LogicalTypeId::UTINYINT ||
         compressed_group.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
         return UnsupportedExpression(
@@ -14775,6 +14775,18 @@ NativePlanCandidate LowerGroupedAggregateScan(const LogicalOperator &root) {
             aggregate_op,
             "native grouped aggregate compression domain must have zero base",
             "AGGREGATE/groups[0]");
+    }
+    // The compression projection's output position is not the base scan's
+    // output position: DuckDB orders column_ids by predicate/projection use,
+    // while the materialization projection keeps the table order. Resolve the
+    // projection expression back to the scan binding so a predicate on a
+    // different column cannot shift the grouped key onto the filter column.
+    idx_t group_column_index = 0;
+    if (!TryResolveGroupedScanBinding(*aggregate_op.children[0], group_ref, get,
+                                      group_column_index,
+                                      result.decision.message)) {
+        return UnsupportedExpression(aggregate_op, result.decision.message,
+                                     "AGGREGATE/groups[0]");
     }
     if (group_column_index >= NativeScanColumnCount(get)) {
         return GroupedNotWired("native grouped aggregate group key is outside the scan output");

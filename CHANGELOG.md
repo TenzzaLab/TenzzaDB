@@ -4,6 +4,19 @@ All notable project changes will be documented here. The current package version
 
 ## Unreleased
 
+- Batched numeric parallel-scan hand-offs into 32K-row chunks and removed the selective
+  numeric-predicate serial override, so selective filtered grouped scans can use all scan
+  workers. Batches also skip VARCHAR vectors that the morsel will not read, extending the
+  schedule to ordered and dictionary-coded scans, and unfiltered VARCHAR grouping now runs
+  parallel when every key is an authoritative dictionary code. Full-scale ClickBench Q2 drops
+  from 62.2 ms to 9.2 ms and Q8 from 34.8 ms to 8.2 ms; Q17/Q18/Q19 fall from
+  2210/2211/3279 ms to 1085/1091/1795 ms and Q34/Q35 from 6786/10963 ms to 3232/3288 ms.
+  Q25/Q26/Q27 fall from 288/223/315 ms to 193/178/187 ms, and Q31/Q32 cross 1x. The same
+  change exposed a grouped-key binding bug: the single-key grouped lowering used the
+  compression projection's output position as the base-scan position, so a predicate on a
+  different column could group by the filter column. The lowering now resolves the binding
+  through `TryResolveGroupedScanBinding`, with a 5M-row grouped/ungrouped regression test.
+  Report: `docs/benchmarks/2026-11-15-clickbench-batched-parallel-scan.md`.
 - Replaced the per-morsel full-domain `argsort` in native numeric group discovery with a
   `searchsorted` prefix-sum splice and ascending-value dense ids, and raised the grouped numeric
   morsel target to 4M rows. Full-scale ClickBench Q16 (`GROUP BY UserID`) moves from 0.788x to

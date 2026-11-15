@@ -11,6 +11,12 @@ Q38, Q40, and Q43. The machine-readable result is
 Speedup 仍接近 1x 的 Q8、Q13–Q16、Q21–Q23、Q38、Q40、Q43。数据库、设备和
 43 条查询契约保持不变。
 
+Follow-up: `2026-11-15-clickbench-batched-parallel-scan.md` batches parallel
+scan hand-offs, removes the selective numeric serial schedule introduced here,
+extends batching to ordered/dictionary-coded scans, and parallelizes unfiltered
+dictionary-coded VARCHAR grouping; Q2/Q8/Q15/Q17-Q19/Q25-Q27/Q31-Q35/Q41-Q43
+move to the batched or parallel path.
+
 ## Run
 
 - Workload: `clickbench`

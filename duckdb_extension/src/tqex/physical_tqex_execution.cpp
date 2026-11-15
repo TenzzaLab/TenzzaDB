@@ -35,6 +35,7 @@
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/storage/data_table.hpp"
@@ -2810,6 +2811,33 @@ public:
         return found;
     }
 
+    bool DictionaryCodedGroupKeysAvailable(const NativePlan &plan) const {
+        if (!varchar_dictionary_hit_mode || !plan.requires_group_key_encoding) {
+            return false;
+        }
+        bool found = false;
+        for (const auto &key : plan.grouped_keys) {
+            if (key.logical_type.id() != LogicalTypeId::VARCHAR) {
+                continue;
+            }
+            found = true;
+            if (key.dictionary_kind !=
+                    NativeGroupedKeySpec::DictionaryKind::DIRECT ||
+                !WarmVarcharDictionaryRequest(key.dictionary_source_index)) {
+                return false;
+            }
+        }
+        if (plan.grouped_keys.empty() &&
+            plan.grouped_group_key_type.id() == LogicalTypeId::VARCHAR) {
+            found = true;
+            if (!WarmVarcharDictionaryRequest(
+                    plan.grouped_group_key_input_index)) {
+                return false;
+            }
+        }
+        return found;
+    }
+
     bool CanUseResidentCacheForCurrentDictionaries(
         const NativePlan &plan) const {
         if (ScanFiltersPushed(plan)) {
@@ -4969,6 +4997,9 @@ constexpr idx_t NATIVE_GROUPED_NUMERIC_MORSEL_ROWS =
 constexpr idx_t NATIVE_GROUPED_RESIDENT_MAX_ROWS = 16ULL * 1024ULL * 1024ULL;
 constexpr idx_t NATIVE_ORDERED_STRING_MORSEL_ROWS =
     2ULL * 1024ULL * 1024ULL;
+// Parallel scan workers accumulate this many rows before handing a batch to
+// the consumer, so a morsel can overshoot its row target by one batch.
+constexpr idx_t NATIVE_PARALLEL_SCAN_BATCH_ROWS = 32ULL * 1024ULL;
 constexpr idx_t NATIVE_STRING_MORSEL_BYTES = 64ULL * 1024ULL * 1024ULL;
 constexpr idx_t NATIVE_JOIN_BUILD_MAX_ROWS = 4ULL * 1024ULL * 1024ULL;
 constexpr idx_t NATIVE_GROUPED_STRING_OUTPUT_MAX_ROWS = 4096;
@@ -5794,6 +5825,24 @@ public:
                         [](const LogicalType &type) {
                             return type.id() == LogicalTypeId::VARCHAR;
                         });
+        const bool has_varchar_output =
+            std::any_of(scan_.output_types.begin(), scan_.output_types.end(),
+                        [](const LogicalType &type) {
+                            return type.id() == LogicalTypeId::VARCHAR;
+                        });
+        // Handing off one 2048-row block per scan call makes the consumer pay
+        // a queue wakeup and a morsel append for every block. Numeric scans can
+        // accumulate a larger batch locally and hand off 32K rows at a time.
+        // The same batching is safe when every VARCHAR column is dictionary
+        // coded or filter-only: the morsel never reads those raw vectors, so
+        // the batch copies only the fixed-width columns and leaves the string
+        // vectors empty. Raw-string scans keep their zero-copy hand-off.
+        // This batching is what lets a selective filtered grouped scan such as
+        // ClickBench Q8 use the parallel schedule without losing to the serial
+        // path, and it removes the same per-block cost from ordered scans such
+        // as Q25-Q27 and dictionary-coded grouping such as Q13/Q34.
+        batch_mode_ = !own_strings_;
+        skip_batch_varchar_ = has_varchar_output;
         for (idx_t index = 0; index < thread_count + 2; index++) {
             auto chunk = make_uniq<DataChunk>();
             chunk->Initialize(context_.client, scan_.output_types);
@@ -5846,6 +5895,91 @@ public:
     }
 
 private:
+    static constexpr idx_t BATCH_TARGET_ROWS =
+        NATIVE_PARALLEL_SCAN_BATCH_ROWS;
+    // A scan call can return a full standard vector, so leave room for the
+    // final append that crosses the target.
+    static constexpr idx_t BATCH_CAPACITY =
+        BATCH_TARGET_ROWS + 4096;
+
+    void AppendBatchChunk(DataChunk &batch, DataChunk &source) {
+        const auto old_size = batch.size();
+        const auto new_size = old_size + source.size();
+        if (new_size > batch.GetCapacity()) {
+            throw InternalException(
+                "native parallel scan batch exceeds its capacity");
+        }
+        for (idx_t column = 0; column < batch.ColumnCount(); ++column) {
+            if (skip_batch_varchar_ &&
+                batch.data[column].GetType().id() ==
+                    LogicalTypeId::VARCHAR) {
+                continue;
+            }
+            VectorOperations::Copy(source.data[column], batch.data[column],
+                                   source.size(), 0, old_size);
+        }
+        batch.SetCardinality(new_size);
+    }
+
+    void WorkerBatch(LocalTableFunctionState *local_state) {
+        DataChunk scanned;
+        scanned.Initialize(context_.client, scan_.output_types);
+        auto make_batch = [&]() {
+            auto batch = make_uniq<DataChunk>();
+            batch->Initialize(context_.client, scan_.output_types);
+            batch->SetCapacity(BATCH_CAPACITY);
+            for (auto &column : batch->data) {
+                if (skip_batch_varchar_ &&
+                    column.GetType().id() == LogicalTypeId::VARCHAR) {
+                    continue;
+                }
+                column.Resize(0, BATCH_CAPACITY);
+            }
+            return batch;
+        };
+        auto batch = make_batch();
+        auto flush = [&]() {
+            if (batch->size() == 0) {
+                return;
+            }
+            bool wake = false;
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                wake = ready_chunks_.empty();
+                ready_chunks_.push_back(std::move(batch));
+            }
+            if (wake) {
+                cv_ready_.notify_one();
+            }
+            batch = make_batch();
+        };
+        while (true) {
+            {
+                std::lock_guard<std::mutex> guard(mutex_);
+                if (stop_) {
+                    return;
+                }
+            }
+            scanned.Reset();
+            TableFunctionInput input(scan_.bind_data.get(), local_state,
+                                     global_state_);
+            scan_.function.function(context_.client, input, scanned);
+            if (scanned.size() == 0) {
+                break;
+            }
+            AppendBatchChunk(*batch, scanned);
+            if (batch->size() >= BATCH_TARGET_ROWS) {
+                flush();
+            }
+        }
+        flush();
+        {
+            std::lock_guard<std::mutex> guard(mutex_);
+            active_workers_--;
+        }
+        cv_ready_.notify_all();
+    }
+
     void Worker(bool use_seed) {
         unique_ptr<LocalTableFunctionState> owned_local_state;
         LocalTableFunctionState *local_state =
@@ -5862,6 +5996,10 @@ private:
             DataChunk scratch;
             if (own_strings_) {
                 scratch.Initialize(context_.client, scan_.output_types);
+            }
+            if (batch_mode_) {
+                WorkerBatch(local_state);
+                return;
             }
             while (true) {
                 unique_ptr<DataChunk> chunk;
@@ -5916,7 +6054,16 @@ private:
                 }
                 {
                     std::lock_guard<std::mutex> guard(mutex_);
+                    // Waking the consumer for every 2048-row block costs a
+                    // syscall and a context switch per block. When the scan
+                    // outruns the consumer the queue is usually non-empty, so
+                    // only the empty->non-empty transition needs a wakeup; the
+                    // consumer drains the queue without sleeping in between.
+                    const bool was_empty = ready_chunks_.empty();
                     ready_chunks_.push_back(std::move(chunk));
+                    if (!was_empty) {
+                        continue;
+                    }
                 }
                 cv_ready_.notify_one();
             }
@@ -5947,6 +6094,8 @@ private:
     unique_ptr<DataChunk> current_;
     idx_t active_workers_ = 0;
     bool own_strings_ = false;
+    bool batch_mode_ = false;
+    bool skip_batch_varchar_ = false;
     bool stop_ = false;
     std::exception_ptr error_;
 };
@@ -5955,7 +6104,8 @@ private:
 // predicate, plus unfiltered grouped plans that cannot use the resident cache.
 // Non-commutative aggregate and string-key cases stay on the serial path.
 idx_t NativeScanParallelThreads(const NativePlan &plan,
-                                GlobalTableFunctionState *global_state) {
+                                GlobalTableFunctionState *global_state,
+                                bool dictionary_coded_string_keys) {
     if (!global_state ||
         !plan.scan || !plan.scan->bind_data ||
         plan.scan->function.name != "seq_scan") {
@@ -5987,73 +6137,19 @@ idx_t NativeScanParallelThreads(const NativePlan &plan,
             return 1;
         }
     }
-    // A selective numeric predicate leaves few surviving rows. Fanning the
-    // scan across worker threads then costs more in chunk hand-off and wakeups
-    // than the scan itself: ClickBench Q8 (AdvEngineID<>0, 0.6% selective)
-    // measured 93 ms with eight workers against 31 ms on the serial path, and
-    // Q42/Q43 showed the same inversion. Keep parallel scan for string keys
-    // and string predicates, where the scan work per surviving row is large.
-    bool has_pushed_numeric_filter = false;
-    bool has_pushed_string_filter = false;
-    bool has_high_cardinality_equality = false;
-    if (plan.scan && plan.scan->table_filters) {
-        for (const auto &entry : plan.scan->table_filters->filters) {
-            if (entry.first >= plan.scan->output_types.size()) {
-                continue;
-            }
-            const auto &type = plan.scan->output_types[entry.first];
-            if (type.id() == LogicalTypeId::VARCHAR) {
-                has_pushed_string_filter = true;
-                continue;
-            }
-            has_pushed_numeric_filter = true;
-            if (entry.second->filter_type ==
-                    TableFilterType::CONSTANT_COMPARISON &&
-                entry.second->Cast<ConstantFilter>().comparison_type ==
-                    ExpressionType::COMPARE_EQUAL &&
-                (type.id() == LogicalTypeId::BIGINT ||
-                 type.id() == LogicalTypeId::UBIGINT ||
-                 (type.id() == LogicalTypeId::DECIMAL &&
-                  DecimalType::GetWidth(type) > 18))) {
-                // A point lookup on a wide hash/id column is already cheap in
-                // the parallel scan. Keep that schedule; only range and
-                // inequality predicates over many rows invert on the serial
-                // path. ClickBench Q41/Q42 are the wide point lookups.
-                has_high_cardinality_equality = true;
-            }
-        }
-    }
-    bool has_varchar_group_key = false;
-    for (const auto &key : plan.grouped_keys) {
-        if (key.logical_type.id() == LogicalTypeId::VARCHAR) {
-            has_varchar_group_key = true;
-            break;
-        }
-    }
-    if (plan.grouped_keys.empty() &&
-        plan.grouped_group_key_type.id() == LogicalTypeId::VARCHAR) {
-        has_varchar_group_key = true;
-    }
-    const bool numeric_only_predicate =
-        has_pushed_numeric_filter && !has_pushed_string_filter &&
-        plan.string_filters.empty() && plan.string_filter_programs.empty();
-    // Only grouped numeric-key scans take the serial path. Ungrouped count
-    // scans and FILTERED_SCAN keep their existing parallel schedule: the
-    // former records scan time in the pure-GPU residency contract, and the
-    // latter already amortizes a point filter through the filtered cache.
-    const bool small_scalar_shape =
-        plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
-        !has_varchar_group_key;
-    if (numeric_only_predicate && small_scalar_shape &&
-        !has_high_cardinality_equality) {
-        return 1;
-    }
+    // A selective numeric predicate used to force this scan serial because the
+    // per-2048-row hand-off cost dominated. ParallelChunkScan now batches
+    // numeric rows into 32K-row hand-offs, so ClickBench Q8 (AdvEngineID<>0,
+    // 0.6% selective) runs 10.4 ms on eight workers instead of 31 ms serial.
     const bool filtered = ScanFiltersPushed(plan);
     // The raw VARCHAR group-key encoder's all-selected fast path is
     // discovery-order sensitive: an unfiltered parallel scan can shift group
     // counts. Filtered batches exercise the selection path and stay exact, so
-    // only unfiltered string-key grouping is held on the serial path.
-    if (!filtered) {
+    // unfiltered string-key grouping stays serial unless every VARCHAR key is
+    // bound to an authoritative dictionary. Dictionary-coded batches have
+    // exact code/count pairs, so only the (SQL-unspecified) tie order at the
+    // ORDER BY ... LIMIT boundary can differ.
+    if (!filtered && !dictionary_coded_string_keys) {
         for (const auto &key : plan.grouped_keys) {
             if (key.logical_type.id() == LogicalTypeId::VARCHAR) {
                 return 1;
@@ -6538,7 +6634,8 @@ void EnsureOrderedRowTopNProgram(
         // ClickBench Q25/Q26/Q27 failed with "persistent Top-N batch exceeds
         // max_input_rows" once a warm SearchPhrase dictionary let the morsel
         // reach exactly the 2M-row target without the string-byte guard.
-        NATIVE_ORDERED_STRING_MORSEL_ROWS + STANDARD_VECTOR_SIZE,
+        NATIVE_ORDERED_STRING_MORSEL_ROWS +
+            NATIVE_PARALLEL_SCAN_BATCH_ROWS + STANDARD_VECTOR_SIZE,
         256ULL * 1024ULL * 1024ULL);
     unordered_set<idx_t> bound_dictionary_sources;
     const auto bind_dictionary = [&](idx_t source) {
@@ -13993,7 +14090,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
             } else {
                 auto &scan = *native_plan->scan;
                 const auto parallel_threads = NativeScanParallelThreads(
-                    *native_plan, state.scan_global_state.get());
+                    *native_plan, state.scan_global_state.get(),
+                    state.DictionaryCodedGroupKeysAvailable(*native_plan));
                 auto phase_start = std::chrono::steady_clock::now();
                 if (parallel_threads > 1) {
                     auto &local_state =
@@ -14117,7 +14215,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
         if (native_plan->kind == NativePlanKind::LINEAR_AGGREGATE_SCAN) {
             auto &scan = *native_plan->scan;
             const auto parallel_threads = NativeScanParallelThreads(
-                *native_plan, state.scan_global_state.get());
+                *native_plan, state.scan_global_state.get(),
+                state.DictionaryCodedGroupKeysAvailable(*native_plan));
             if (parallel_threads > 1) {
                 auto &local_state =
                     input.local_state.Cast<TqexExecutionLocalSourceState>();
@@ -14804,7 +14903,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 } else {
                 auto &scan = *native_plan->scan;
                 const auto parallel_threads = NativeScanParallelThreads(
-                    *native_plan, state.scan_global_state.get());
+                    *native_plan, state.scan_global_state.get(),
+                    state.DictionaryCodedGroupKeysAvailable(*native_plan));
                 if (parallel_threads > 1) {
                     auto &local_state =
                         input.local_state.Cast<TqexExecutionLocalSourceState>();
@@ -15810,7 +15910,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 } else {
                 auto &scan = *native_plan->scan;
                 const auto parallel_threads = NativeScanParallelThreads(
-                    *native_plan, state.scan_global_state.get());
+                    *native_plan, state.scan_global_state.get(),
+                    state.DictionaryCodedGroupKeysAvailable(*native_plan));
                 if (parallel_threads > 1) {
                     auto &local_state =
                         input.local_state.Cast<TqexExecutionLocalSourceState>();

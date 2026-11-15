@@ -873,10 +873,10 @@ at::Tensor SortResidentOrderFrom(const tqex_batch_state *batch,
 // includes the cutoff tie block. Sorting both keys over the whole morsel is
 // quadratic across the many full-scale scan batches.
 //
-// ClickBench Q27 (`ORDER BY EventTime, SearchPhrase LIMIT 10` over 100M rows)
-// is the motivating case: two stable sorts per 2M-row morsel held it at ~4.3s,
-// while one leading-key sort plus a small tie-block sort brings it to ~0.65s
-// with an identical result.
+// ClickBench's two-key ordered scan over 100M rows is the motivating case:
+// two stable sorts per 2M-row morsel held it at ~4.3s, while one leading-key
+// sort plus a small tie-block sort brings it to ~0.65s with an identical
+// result.
 bool TryBoundedLeadingNumericWindow(
     const tqex_batch_state *batch, const tqex_sort_batch_key_spec *keys,
     int64_t key_count, int64_t window_rows,
