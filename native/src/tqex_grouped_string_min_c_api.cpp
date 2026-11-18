@@ -3,6 +3,9 @@
 
 #include "tqex_batch_internal.hpp"
 #include "tqex_string_dictionary_internal.hpp"
+#if defined(TQEX_ROCM_STRING_KERNELS)
+#include "tqex_rocm_string_kernels.hpp"
+#endif
 
 #include <ATen/ATen.h>
 
@@ -762,6 +765,35 @@ void UpdateDictionaryResidentState(
         0, publish_groups, publish_codes);
 }
 
+at::Tensor CompareMinimumCandidates(const tqex_grouped_string_min_state &state,
+                                    const at::Tensor &groups,
+                                    const at::Tensor &new_starts,
+                                    const at::Tensor &new_lengths,
+                                    const at::Tensor &new_bytes) {
+    auto old_starts = state.candidate_starts.index_select(0, groups);
+    auto old_lengths = state.candidate_lengths.index_select(0, groups);
+    auto old_bytes = state.arena_bytes.narrow(0, 0, state.arena_size);
+#if defined(TQEX_ROCM_STRING_KERNELS)
+    if (state.device.is_cuda()) {
+        // Keep the prior winner on equality; compare unsigned bytes in place.
+        return RunRocmStringLess(new_starts, new_lengths, new_bytes,
+                                 old_starts, old_lengths, old_bytes);
+    }
+#endif
+    const auto count = groups.numel();
+    auto old_packed = PackStrings(old_starts, old_lengths, old_bytes);
+    auto new_packed = PackStrings(new_starts, new_lengths, new_bytes);
+    auto combined_starts = at::cat(
+        {old_packed.offsets.narrow(0, 0, count),
+         new_packed.offsets.narrow(0, 0, count) + old_packed.bytes.numel()}, 0);
+    auto combined_lengths = at::cat({old_lengths, new_lengths}, 0);
+    auto combined_bytes = at::cat({old_packed.bytes, new_packed.bytes}, 0);
+    auto combined_groups = at::cat({groups, groups}, 0);
+    return SelectGroupedMinimumRows(
+               combined_groups, combined_starts, combined_lengths, combined_bytes,
+               state.group_capacity, state.radix_weights).ge(count);
+}
+
 void UpdateResidentState(tqex_grouped_string_min_state *state,
                          const tqex_batch_state *batch,
                          int32_t group_id_slot, int32_t string_slot,
@@ -856,9 +888,18 @@ void UpdateResidentState(tqex_grouped_string_min_state *state,
                        all_starts;
     auto starts = all_starts.index_select(0, selected_rows);
     auto lengths = all_lengths.index_select(0, selected_rows);
-    auto local_min_rows = SelectGroupedMinimumRows(
-        groups, starts, lengths, string_column.bytes, state->group_capacity,
-        state->radix_weights);
+    at::Tensor local_min_rows;
+#if defined(TQEX_ROCM_STRING_KERNELS)
+    if (state->device.is_cuda() && groups.numel() <= std::numeric_limits<int32_t>::max()) {
+        local_min_rows = RunRocmGroupedStringMin(
+            groups, starts, lengths, string_column.bytes, state->group_capacity);
+    } else
+#endif
+    {
+        local_min_rows = SelectGroupedMinimumRows(
+            groups, starts, lengths, string_column.bytes, state->group_capacity,
+            state->radix_weights);
+    }
     auto candidate_groups = groups.index_select(0, local_min_rows);
     auto candidate_starts = starts.index_select(0, local_min_rows);
     auto candidate_lengths = lengths.index_select(0, local_min_rows);
@@ -873,31 +914,11 @@ void UpdateResidentState(tqex_grouped_string_min_state *state,
     if (existing_groups.numel() > 0) {
         auto existing_positions =
             at::searchsorted(candidate_groups, existing_groups);
-        auto old_packed = PackStrings(
-            state->candidate_starts.index_select(0, existing_groups),
-            state->candidate_lengths.index_select(0, existing_groups),
-            state->arena_bytes.narrow(0, 0, state->arena_size));
-        auto new_packed = PackStrings(
+        auto winner_is_new = CompareMinimumCandidates(
+            *state, existing_groups,
             candidate_starts.index_select(0, existing_positions),
             candidate_lengths.index_select(0, existing_positions),
             string_column.bytes);
-        auto combined_starts = at::cat(
-            {old_packed.offsets.narrow(0, 0, existing_groups.numel()),
-             new_packed.offsets.narrow(0, 0, existing_groups.numel()) +
-                 old_packed.bytes.numel()},
-            0);
-        auto combined_lengths = at::cat(
-            {old_packed.offsets.narrow(0, 1, existing_groups.numel()) -
-                 old_packed.offsets.narrow(0, 0, existing_groups.numel()),
-             new_packed.offsets.narrow(0, 1, existing_groups.numel()) -
-                 new_packed.offsets.narrow(0, 0, existing_groups.numel())},
-            0);
-        auto combined_bytes = at::cat({old_packed.bytes, new_packed.bytes}, 0);
-        auto combined_groups = at::cat({existing_groups, existing_groups}, 0);
-        auto winners = SelectGroupedMinimumRows(
-            combined_groups, combined_starts, combined_lengths,
-            combined_bytes, state->group_capacity, state->radix_weights);
-        auto winner_is_new = winners.ge(existing_groups.numel());
         winning_existing_groups = existing_groups.index_select(
             0, SelectRows(winner_is_new));
     }

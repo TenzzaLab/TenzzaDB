@@ -797,6 +797,35 @@ class GroupedStringMinCApiTests(unittest.TestCase):
         finally:
             self.library.tqex_grouped_string_min_state_destroy(state)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_cross_morsel_min_compares_raw_bytes(self):
+        available, error = self._backend_available(0)
+        if not available:
+            self.skipTest(error)
+        prefix = b"p" * 4096
+        ids = list(range(8))
+        previous = [
+            prefix + b"\xff", prefix + b"\xff", b"\x7f", b"\x00same",
+            b"x", b"", b"z", b"z",
+        ]
+        current = [
+            prefix, prefix + b"\x00", b"\x80", b"\x00same", b"", b"\x00", b"a", b"a",
+        ]
+        expected = (
+            [prefix, prefix + b"\x00", b"\x7f", b"\x00same", b"", b"", b"z", b""],
+            [1, 1, 1, 1, 1, 1, 1, 0],
+        )
+        for device in (-1, 0):
+            with self.subTest(device=device):
+                state = self._create_state(len(ids), device)
+                try:
+                    self._reserve(state, len(ids))
+                    self._update(state, ids, previous, [1] * 7 + [0], device_index=device)
+                    self._update(state, ids, current, [1] * 6 + [0, 0], device_index=device)
+                    self.assertEqual(self._finalize(state, ids), expected)
+                finally:
+                    self.library.tqex_grouped_string_min_state_destroy(state)
+
     def test_base257_distinguishes_old_byte_shift_collision(self):
         state = self._create_state(1)
         try:
@@ -806,6 +835,47 @@ class GroupedStringMinCApiTests(unittest.TestCase):
             # Put the lexicographically larger value first to catch that error.
             self._update(state, [0, 0], [b"\xfe\xff", b"\xfe"])
             self.assertEqual(self._finalize(state, [0]), ([b"\xfe"], [1]))
+        finally:
+            self.library.tqex_grouped_string_min_state_destroy(state)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_skewed_batch_min_matches_bytes_oracle(self):
+        available, error = self._backend_available(0)
+        if not available:
+            self.skipTest(error)
+        group_count = 257
+        sparse_groups = list(range(2, group_count - 1, 2))
+        prefix = b"long-shared\x00\xff" * 20
+        rng = random.Random(229)
+        expected = [None] * group_count
+        state = self._create_state(group_count, 0)
+        try:
+            self._reserve(state, group_count)
+            for batch in range(3):
+                rows = [
+                    (0, prefix + (i + batch).to_bytes(2, "big"), 1)
+                    for i in reversed(range(4096))
+                ]
+                rows += [
+                    (rng.choice(sparse_groups), rng.randbytes(rng.randrange(32)),
+                     int(rng.randrange(9) != 0))
+                    for _ in range(1500)
+                ]
+                rows += [(1, b"", 1), (1, b"\x00", 1), (256, b"ignored", 0)]
+                if batch != 0:
+                    rows.extend([(0, prefix, 1), (0, prefix, 1), (0, b"", 0)])
+                    rng.shuffle(rows)
+                for group, value, valid in rows:
+                    if valid and (expected[group] is None or value < expected[group]):
+                        expected[group] = value
+                groups, values, validity = zip(*rows)
+                self._update(state, groups, values, validity, device_index=0)
+                ids = list(reversed(range(group_count)))
+                self.assertEqual(
+                    self._finalize(state, ids),
+                    ([expected[i] or b"" for i in ids],
+                     [int(expected[i] is not None) for i in ids]),
+                )
         finally:
             self.library.tqex_grouped_string_min_state_destroy(state)
 
@@ -970,7 +1040,7 @@ class GroupedStringMinSourceGuardTests(unittest.TestCase):
         self.assertIn("TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1", source)
         dictionary_region = source.split(
             "void UpdateDictionaryResidentState", 1
-        )[1].split("void UpdateResidentState", 1)[0]
+        )[1].split("at::Tensor CompareMinimumCandidates", 1)[0]
         self.assertIn("scatter_reduce_", dictionary_region)
         self.assertIn("candidate_codes", dictionary_region)
         self.assertNotIn("SelectGroupedMinimumRows", dictionary_region)

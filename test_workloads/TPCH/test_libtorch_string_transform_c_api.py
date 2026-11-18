@@ -2193,11 +2193,18 @@ class StringTransformCApiTests(unittest.TestCase):
             b"http://one.example/path",
             b"https://www.two.example/x",
             b"http://www./x",
+            b"http:///x",
+            b"http://host",
+            b"http://ho\nst/",
             b"http://three.example/x\ny",
+            b"http://\xffhost/x",
+            b"http://nul\x00host/x",
+            "https://www.\u96ea.example/\U0001f642",
             b"null",
         ]
-        validity = [1, 1, 1, 1, 1, 1, 1, 0]
-        selection = [1, 1, 0, 1, 1, 1, 1, 1]
+        validity = [1] * (len(values) - 1) + [0]
+        selection = [1] * len(values)
+        selection[2] = 0
         for kind in (
             TransformKind.UTF8_CODEPOINT_LENGTH,
             TransformKind.CLICKBENCH_REFERER_DOMAIN,

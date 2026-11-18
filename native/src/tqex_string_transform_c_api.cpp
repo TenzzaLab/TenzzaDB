@@ -6,6 +6,10 @@
 
 #include <ATen/ATen.h>
 
+#if defined(TQEX_ROCM_STRING_KERNELS)
+#include "tqex_rocm_string_kernels.hpp"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -220,9 +224,24 @@ void ReserveOutputSlot(const tqex_batch_state *batch, int32_t *output_slot) {
     }
 }
 
+#if defined(TQEX_ROCM_STRING_KERNELS)
+bool UseRocmStringRows(const TqexBatchColumn &column) {
+    return column.bytes.is_cuda() && column.bytes.is_contiguous() &&
+           column.offsets.is_contiguous();
+}
+
+#endif
+
 // Exact old-TQEX length semantics: one character for every byte that is not a
 // UTF-8 continuation byte. This deliberately does not validate lead bytes.
 at::Tensor Utf8CodepointLength(const TqexBatchColumn &column) {
+#if defined(TQEX_ROCM_STRING_KERNELS)
+    if (UseRocmStringRows(column)) {
+        at::Tensor lengths;
+        RunRocmStringRows(column.offsets, column.bytes, nullptr, nullptr, &lengths);
+        return lengths;
+    }
+#endif
     const auto row_count = column.offsets.numel() - 1;
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(column.offsets.device());
@@ -490,6 +509,14 @@ at::Tensor DetectWww(const at::Tensor &starts, const at::Tensor &lengths,
 DomainSlices ClickBenchRefererDomain(
     const TqexBatchColumn &column,
     at::Tensor *utf8_codepoint_lengths = nullptr) {
+#if defined(TQEX_ROCM_STRING_KERNELS)
+    if (UseRocmStringRows(column)) {
+        DomainSlices slices;
+        RunRocmStringRows(column.offsets, column.bytes, &slices.starts, &slices.lengths,
+                          utf8_codepoint_lengths);
+        return slices;
+    }
+#endif
     const auto row_count = column.offsets.numel() - 1;
     auto starts = column.offsets.narrow(0, 0, row_count);
     auto row_ends = column.offsets.narrow(0, 1, row_count);

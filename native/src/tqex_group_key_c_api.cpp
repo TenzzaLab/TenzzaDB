@@ -3,6 +3,9 @@
 #include "tqex_batch_internal.hpp"
 #include "tqex_string_tcr_internal.hpp"
 #include "tqex_thread_config_internal.hpp"
+#if defined(TQEX_ROCM_STRING_KERNELS)
+#include "tqex_rocm_string_kernels.hpp"
+#endif
 
 #include <ATen/ATen.h>
 #include <ATen/Parallel.h>
@@ -518,6 +521,29 @@ at::Tensor SelectNumericDenseIdWindow(const tqex_group_key_state *state,
     return selected;
 }
 
+std::pair<at::Tensor, at::Tensor> UniqueNumericKeys(const at::Tensor &values) {
+    if (values.is_cuda() && values.numel() >= kUniqueCountDenseMinimumRows) {
+        const auto [minimum, maximum] = values.aminmax();
+        const auto low = minimum.item<int64_t>();
+        const auto high = maximum.item<int64_t>();
+        // Use unsigned subtraction so even INT64_MIN..INT64_MAX is safe.
+        const auto distance = static_cast<uint64_t>(high) - static_cast<uint64_t>(low);
+        if (distance < kUniqueCountDenseMaximumSpan &&
+            distance < static_cast<uint64_t>(values.numel())) {
+            auto slots = values - low;
+            auto present = at::zeros({static_cast<int64_t>(distance) + 1},
+                                     values.options().dtype(at::kBool));
+            present.index_fill_(0, slots, true);
+            auto keys = SelectRows(present) + low;
+            // Prefix ranks preserve the ascending key order of _unique2.
+            auto ranks = at::cumsum(present, 0, at::kLong) - 1;
+            return {std::move(keys), ranks.index_select(0, slots)};
+        }
+    }
+    auto [keys, inverse, counts] = at::_unique2(values, true, true, false);
+    return {std::move(keys), std::move(inverse)};
+}
+
 at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchColumn &column,
                                  const at::Tensor &selection, int64_t row_count,
                                  bool &persistent_update_started) {
@@ -547,9 +573,7 @@ at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchCol
     auto new_unique_indices = at::empty({0}, long_options);
     if (valid_positions.numel() > 0) {
         auto valid_values = selected_values.index_select(0, valid_positions);
-        auto unique_result = at::_unique2(valid_values, true, true, false);
-        unique_values = std::get<0>(unique_result);
-        inverse = std::get<1>(unique_result).to(at::kLong);
+        std::tie(unique_values, inverse) = UniqueNumericKeys(valid_values);
 
         dense_ids_by_unique = at::full({unique_values.numel()}, -1, long_options);
         if (state->numeric_sorted_values.numel() > 0) {
@@ -575,7 +599,7 @@ at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchCol
                 state, new_unique_indices.numel() + (create_null ? 1 : 0));
         }
         // Assign new dense ids in ascending value order. unique_values is
-        // sorted by _unique2 and new_unique_indices is ascending, so the
+        // sorted by UniqueNumericKeys and new_unique_indices is ascending, so the
         // persistent key order and the new id order agree. First-occurrence
         // numbering would need a per-morsel scatter/sort of row positions;
         // only the final tie choice among equal counts can observe the
@@ -700,6 +724,12 @@ struct ResidentStringBuffer {
     at::Tensor bytes;
 };
 
+struct ResidentStringSlices {
+    at::Tensor starts;
+    at::Tensor lengths;
+    at::Tensor bytes;
+};
+
 ResidentStringBuffer EmptyStringBuffer(const at::Device &device) {
     return {
         at::zeros({1}, at::TensorOptions().dtype(at::kLong).device(device)),
@@ -720,21 +750,14 @@ void ValidateResidentStringColumn(const TqexBatchColumn &column, const at::Devic
     }
 }
 
-// Device-resident compact TCR gather, matching master VarChar_String.apply_index.
-ResidentStringBuffer GatherStrings(const at::Tensor &source_offsets, const at::Tensor &source_bytes,
-                                   const at::Tensor &rows, const at::Tensor &include) {
-    const auto device = source_offsets.device();
-    if (rows.numel() == 0) {
+ResidentStringBuffer PackStrings(const ResidentStringSlices &slices) {
+    const auto &starts = slices.starts;
+    const auto &lengths = slices.lengths;
+    const auto &source_bytes = slices.bytes;
+    const auto device = starts.device();
+    if (starts.numel() == 0) {
         return EmptyStringBuffer(device);
     }
-    if (rows.device() != device || rows.scalar_type() != at::kLong || include.device() != device ||
-        include.scalar_type() != at::kBool || include.numel() != rows.numel()) {
-        throw std::invalid_argument("resident string gather arguments are invalid");
-    }
-    auto safe_rows = rows.clamp_min(0);
-    auto starts = source_offsets.index_select(0, safe_rows);
-    auto ends = source_offsets.index_select(0, safe_rows + 1);
-    auto lengths = at::where(include, ends - starts, at::zeros_like(starts));
     auto cumulative = at::cumsum(lengths, 0);
     ResidentStringBuffer result;
     result.offsets = at::cat(
@@ -751,6 +774,27 @@ ResidentStringBuffer GatherStrings(const at::Tensor &source_offsets, const at::T
                             destination_starts.index_select(0, owner);
     result.bytes = source_bytes.index_select(0, source_positions);
     return result;
+}
+
+ResidentStringBuffer GatherStrings(const at::Tensor &source_offsets, const at::Tensor &source_bytes,
+                                   const at::Tensor &rows, const at::Tensor &include) {
+    const auto device = source_offsets.device();
+    if (rows.numel() == 0) {
+        return EmptyStringBuffer(device);
+    }
+    if (rows.device() != device || rows.scalar_type() != at::kLong || include.device() != device ||
+        include.scalar_type() != at::kBool || include.numel() != rows.numel()) {
+        throw std::invalid_argument("resident string gather arguments are invalid");
+    }
+    auto safe_rows = rows.clamp_min(0);
+    auto starts = source_offsets.index_select(0, safe_rows);
+    auto ends = source_offsets.index_select(0, safe_rows + 1);
+    return PackStrings({starts, at::where(include, ends - starts, at::zeros_like(starts)), source_bytes});
+}
+
+ResidentStringBuffer GatherStrings(const ResidentStringSlices &slices, const at::Tensor &rows) {
+    return PackStrings({slices.starts.index_select(0, rows),
+                        slices.lengths.index_select(0, rows), slices.bytes});
 }
 
 ResidentStringBuffer GatherStrings(const at::Tensor &source_offsets, const at::Tensor &source_bytes,
@@ -1091,15 +1135,25 @@ struct StringFingerprints {
 };
 
 StringFingerprints BuildStringFingerprints(tqex_group_key_state *state,
-                                           const ResidentStringBuffer &strings) {
-    const auto device = strings.offsets.device();
-    const auto row_count = strings.offsets.numel() - 1;
+                                           const ResidentStringSlices &strings) {
+    const auto &starts = strings.starts;
+    const auto &lengths = strings.lengths;
+    const auto device = starts.device();
+    const auto row_count = starts.numel();
     const auto long_options = at::TensorOptions().dtype(at::kLong).device(device);
-    auto starts = strings.offsets.narrow(0, 0, row_count);
-    auto lengths = strings.offsets.narrow(0, 1, row_count) - starts;
     if (row_count == 0) {
         return {at::empty({0}, long_options), at::empty({0}, long_options), lengths};
     }
+#if defined(TQEX_ROCM_STRING_KERNELS)
+    if (device.is_cuda()) {
+        at::Tensor primary;
+        at::Tensor secondary;
+        RunRocmStringFingerprints(starts, lengths, strings.bytes, primary, secondary);
+        return {ApplyFingerprintMask(primary, state->string_fingerprint_bits).contiguous(),
+                ApplyFingerprintMask(secondary, state->string_fingerprint_bits).contiguous(),
+                lengths};
+    }
+#endif
     auto primary = lengths * kFingerprintBase1;
     auto secondary = lengths * kFingerprintBase2;
     auto last_bases = (lengths - kStringRadixBytes).clamp_min(0);
@@ -1125,20 +1179,19 @@ at::Tensor StableArgsort(const at::Tensor &values, const at::Tensor &order) {
         0, at::argsort(values.index_select(0, order), true, -1, false));
 }
 
-at::Tensor RowsEqualRepresentatives(const ResidentStringBuffer &strings,
+at::Tensor RowsEqualRepresentatives(const ResidentStringSlices &strings,
                                     const at::Tensor &rows,
                                     const at::Tensor &representatives) {
     const auto pair_count = rows.numel();
-    const auto device = strings.offsets.device();
+    const auto device = strings.starts.device();
     if (pair_count == 0) {
         return at::empty(
             {0}, at::TensorOptions().dtype(at::kBool).device(device));
     }
-    auto starts = strings.offsets.index_select(0, rows);
-    auto lengths = strings.offsets.index_select(0, rows + 1) - starts;
-    auto representative_starts = strings.offsets.index_select(0, representatives);
-    auto representative_lengths =
-        strings.offsets.index_select(0, representatives + 1) - representative_starts;
+    auto starts = strings.starts.index_select(0, rows);
+    auto lengths = strings.lengths.index_select(0, rows);
+    auto representative_starts = strings.starts.index_select(0, representatives);
+    auto representative_lengths = strings.lengths.index_select(0, representatives);
     auto equal = lengths.eq(representative_lengths);
     auto compare_lengths = at::minimum(lengths, representative_lengths);
     const auto total_bytes = compare_lengths.sum().item<int64_t>();
@@ -1188,35 +1241,46 @@ struct LocalStringEncodeResult {
 };
 
 LocalStringEncodeResult EncodeLocalStrings(tqex_group_key_state *state,
-                                           const ResidentStringBuffer &strings,
+                                           const ResidentStringSlices &strings,
                                            StringPhaseProfile *profile) {
     const auto started = ProfileClock::now();
-    const auto device = strings.offsets.device();
-    const auto row_count = strings.offsets.numel() - 1;
+    const auto device = strings.starts.device();
+    const auto row_count = strings.starts.numel();
     const auto long_options = at::TensorOptions().dtype(at::kLong).device(device);
     auto fingerprint_started = ProfileClock::now();
     auto row_fingerprints = BuildStringFingerprints(state, strings);
     if (profile) {
         profile->fingerprint_ms += ElapsedMilliseconds(fingerprint_started);
     }
+#if defined(TQEX_ROCM_STRING_KERNELS)
+    const bool use_row_kernel = device.is_cuda();
+#else
+    constexpr bool use_row_kernel = false;
+#endif
     auto unique_result = at::_unique2(
-        row_fingerprints.primary, true, true, true);
+        row_fingerprints.primary, true, true, !use_row_kernel);
     auto group_by_row = std::get<1>(unique_result).to(at::kLong);
-    auto counts = std::get<2>(unique_result).to(at::kLong);
     const auto group_count = std::get<0>(unique_result).numel();
     auto row_indices = at::arange(row_count, long_options);
     auto group_first = at::full({group_count}, row_count, long_options);
     group_first.scatter_reduce_(0, group_by_row, row_indices, "amin", false);
-    auto representative_rows = group_first.index_select(0, group_by_row);
-    auto row_exact = at::ones(
-        {row_count}, at::TensorOptions().dtype(at::kBool).device(device));
-    auto duplicate_rows = SelectRows(counts.gt(1).index_select(0, group_by_row));
-    if (duplicate_rows.numel() > 0) {
-        row_exact.index_copy_(
-            0, duplicate_rows,
-            RowsEqualRepresentatives(
-                strings, duplicate_rows,
-                representative_rows.index_select(0, duplicate_rows)));
+    at::Tensor row_exact;
+#if defined(TQEX_ROCM_STRING_KERNELS)
+    if (use_row_kernel) {
+        row_exact = RunRocmStringGroupEquality(
+            strings.starts, strings.lengths, strings.bytes, group_by_row, group_first);
+    } else
+#endif
+    {
+        const auto &counts = std::get<2>(unique_result);
+        auto duplicate_rows = SelectRows(counts.gt(1).index_select(0, group_by_row));
+        row_exact = at::ones(
+            {row_count}, at::TensorOptions().dtype(at::kBool).device(device));
+        if (duplicate_rows.numel() > 0) {
+            auto duplicate_groups = group_by_row.index_select(0, duplicate_rows);
+            row_exact.index_copy_(0, duplicate_rows, RowsEqualRepresentatives(
+                strings, duplicate_rows, group_first.index_select(0, duplicate_groups)));
+        }
     }
     auto collision_counts = at::zeros({group_count}, long_options);
     collision_counts.scatter_add_(0, group_by_row, (~row_exact).to(at::kLong));
@@ -1238,16 +1302,14 @@ LocalStringEncodeResult EncodeLocalStrings(tqex_group_key_state *state,
                 0, group_by_row.index_select(0, clean_rows)));
     }
     auto clean_representatives = group_first.index_select(0, clean_group_ids);
-    auto clean_categories =
-        GatherStrings(strings.offsets, strings.bytes, clean_representatives);
+    auto clean_categories = GatherStrings(strings, clean_representatives);
 
     auto collision_rows = SelectRows(~clean_row_mask);
     auto collision_categories = EmptyStringBuffer(device);
     auto collision_codes = at::empty({0}, long_options);
     auto collision_representatives = at::empty({0}, long_options);
     if (collision_rows.numel() > 0) {
-        auto collision_strings =
-            GatherStrings(strings.offsets, strings.bytes, collision_rows);
+        auto collision_strings = GatherStrings(strings, collision_rows);
         auto collision_encoded = ExactLexEncode(collision_strings, profile);
         collision_codes = collision_encoded.codes;
         collision_representatives =
@@ -1721,7 +1783,10 @@ at::Tensor EncodeStringsResidentRaw(
     auto first_positions_by_local_category = at::empty({0}, long_options);
     auto new_local_categories = at::empty({0}, long_options);
     if (valid_rows.numel() > 0) {
-        auto local = GatherStrings(column.offsets, column.bytes, valid_rows);
+        // Borrow input bytes; only representatives and collision buckets are packed.
+        auto starts = column.offsets.index_select(0, valid_rows);
+        auto lengths = column.offsets.index_select(0, valid_rows + 1) - starts;
+        ResidentStringSlices local {std::move(starts), std::move(lengths), column.bytes};
         auto local_encoded = EncodeLocalStrings(state, local, &profile);
         local_codes = std::move(local_encoded.codes);
         local_categories = std::move(local_encoded.categories);

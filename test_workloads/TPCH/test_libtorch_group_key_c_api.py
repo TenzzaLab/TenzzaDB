@@ -3575,6 +3575,26 @@ class _GroupKeyTestCase(unittest.TestCase):
         self.assertEqual(cuda_result["null_group_id"], cpu_result["null_group_id"])
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_numeric_encode_compact_and_wide_signed_ranges(self):
+        low = -(2**63)
+        high = 2**63 - 1
+        for scalar_type, first, second, wide in (
+            (BatchScalarType.INT64, low, low + 10, high),
+            (BatchScalarType.INT32, -7, 5, 2**31 - 1),
+        ):
+            with self.subTest(scalar_type=scalar_type):
+                validity = [1, 1, 1, 1, 1, 0] * 1300
+                selection = [1, 1, 1, 1, 0, 1] * 1300
+                morsels = [
+                    ([first, second, first, second, wide, wide] * 1300,
+                     validity, selection),
+                    ([second, first, wide, first, wide, wide] * 1300,
+                     validity, selection),
+                ]
+                self.assertEqual(self.run_case(0, scalar_type, morsels),
+                                 self.run_case(-1, scalar_type, morsels))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_numeric_topn_and_timestamp_carrier_match_cpu(self):
         def run(device_index):
             state = self.create_state(BatchScalarType.INT64, device_index=device_index)
@@ -3709,6 +3729,24 @@ class _GroupKeyTestCase(unittest.TestCase):
         self.assertEqual(cuda_result["exported_strings"], cpu_result["exported_strings"])
         self.assertEqual(cuda_result["counts"], cpu_result["counts"])
         self.assertEqual(cuda_result["group_count"], cpu_result["group_count"])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_string_slices_with_selection_holes_and_long_collision_keys(self):
+        stem = b"https://example.org/" + b"x" * 4096 + b"\x00"
+        a, b = stem + b"a", stem + b"\xff"
+        morsels = [
+            ([b, b"filtered-out", a, b, b"", b"invalid"],
+             [1, 1, 1, 1, 1, 0], [1, 0, 1, 1, 1, 1]),
+            ([b"", a, b"ignored", b, stem, a],
+             [1, 1, 1, 1, 1, 1], [1, 1, 0, 1, 1, 1]),
+        ]
+        for bits in ("64", "0"):
+            with self.subTest(bits=bits), mock.patch.dict(
+                os.environ, {"TQEX_TEST_STRING_FINGERPRINT_BITS": bits}
+            ):
+                cpu_result = self.run_string_case(-1, morsels)
+                gpu_result = self.run_string_case(0, morsels)
+                self.assertEqual(gpu_result, cpu_result)
 
 
 if __name__ == "__main__":

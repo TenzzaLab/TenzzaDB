@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstdint>
+
+namespace at {
+class Tensor;
+}
+
+void RunRocmStringRows(const at::Tensor &offsets, const at::Tensor &bytes,
+                       at::Tensor *domain_starts, at::Tensor *domain_lengths,
+                       at::Tensor *utf8_lengths);
+
+void RunRocmStringFingerprints(const at::Tensor &starts, const at::Tensor &lengths,
+                               const at::Tensor &bytes, at::Tensor &primary,
+                               at::Tensor &secondary);
+at::Tensor RunRocmStringGroupEquality(const at::Tensor &starts,
+                                     const at::Tensor &lengths, const at::Tensor &bytes,
+                                     const at::Tensor &row_groups,
+                                     const at::Tensor &group_first);
+at::Tensor RunRocmStringLess(const at::Tensor &left_starts, const at::Tensor &left_lengths,
+                            const at::Tensor &left_bytes, const at::Tensor &right_starts,
+                            const at::Tensor &right_lengths, const at::Tensor &right_bytes);
+at::Tensor RunRocmGroupedStringMin(const at::Tensor &groups, const at::Tensor &starts,
+                                  const at::Tensor &lengths, const at::Tensor &bytes,
+                                  int64_t group_capacity);
+
+// Enqueue on the caller's LibTorch stream. A null output disables that work.
+const char *TqexRocmStringRows(const int64_t *offsets, const uint8_t *bytes,
+                             int64_t rows, int64_t *domain_starts,
+                             int64_t *domain_lengths, int64_t *utf8_lengths,
+                             void *stream);
+const char *TqexRocmStringFingerprints(const int64_t *starts, const int64_t *lengths,
+                                     const uint8_t *bytes, int64_t rows,
+                                     int64_t *primary, int64_t *secondary, void *stream);
+const char *TqexRocmStringGroupEquality(const int64_t *starts, const int64_t *lengths,
+                                      const uint8_t *bytes, const int64_t *row_groups,
+                                      const int64_t *group_first, int64_t rows,
+                                      bool *equal, void *stream);
+const char *TqexRocmStringLess(const int64_t *left_starts, const int64_t *left_lengths,
+                             const uint8_t *left_bytes, const int64_t *right_starts,
+                             const int64_t *right_lengths, const uint8_t *right_bytes,
+                             int64_t rows, bool *less, void *stream);
+const char *TqexRocmGroupedStringMin(const int64_t *groups, const int64_t *starts,
+                                   const int64_t *lengths, const uint8_t *bytes,
+                                   int32_t rows, int32_t *winner_by_group, void *stream);

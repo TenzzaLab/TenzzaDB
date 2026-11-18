@@ -4,6 +4,8 @@ SQL text is the only public query language. The Python package is a thin connect
 
 The published package is source-only. It does not bundle the DuckDB extension or the native LibTorch library. Build them locally, then either let the repo-local default search path find `duckdb_extension/build/release/extension/tqex_planner/tqex_planner.duckdb_extension` or point `TQEX_DUCKDB_EXTENSION` / `extension_path=` at a built extension file.
 
+For an AMD GPU with ROCm LibTorch, see the [opt-in HIP build instructions](benchmarks/2026-11-18-clickbench-rocm-first-execution.md#build-and-enable). The device is still named `cuda:N` by PyTorch on ROCm.
+
 ## CLI
 
 Execute inline SQL through the module entrypoint:

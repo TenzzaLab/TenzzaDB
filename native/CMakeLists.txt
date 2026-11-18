@@ -11,6 +11,18 @@ endif()
 
 find_package(Torch REQUIRED)
 
+option(TQEX_ROCM_STRING_KERNELS "Build query-local string kernels for ROCm LibTorch" OFF)
+if(TQEX_ROCM_STRING_KERNELS)
+    if(CMAKE_VERSION VERSION_LESS 3.21)
+        message(FATAL_ERROR "TQEX_ROCM_STRING_KERNELS requires CMake 3.21 or later")
+    endif()
+    if(NOT TORCH_HIP_VERSION)
+        message(FATAL_ERROR "TQEX_ROCM_STRING_KERNELS requires a ROCm LibTorch build")
+    endif()
+    enable_language(HIP)
+    find_package(hip CONFIG REQUIRED)
+endif()
+
 add_library(tqex_libtorch SHARED
     src/filter_ops.cpp
     src/tqex_batch_c_api.cpp
@@ -54,6 +66,14 @@ add_library(tqex_libtorch SHARED
     src/tqex_aggregate_c_api.cpp)
 target_include_directories(tqex_libtorch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tqex_libtorch PRIVATE "${TORCH_LIBRARIES}")
+if(TQEX_ROCM_STRING_KERNELS)
+    target_sources(tqex_libtorch PRIVATE
+        src/tqex_rocm_string_kernels.cpp
+        src/tqex_rocm_string_kernels.hip)
+    target_compile_definitions(tqex_libtorch PRIVATE TQEX_ROCM_STRING_KERNELS=1)
+    target_link_libraries(tqex_libtorch PRIVATE hip::host)
+    set_target_properties(tqex_libtorch PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
+endif()
 if(TORCH_CUDA_LIBRARIES)
     target_compile_definitions(tqex_libtorch PRIVATE TQEX_HAS_CUDA_GRAPH=1)
 endif()

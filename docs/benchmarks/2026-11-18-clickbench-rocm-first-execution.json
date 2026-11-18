@@ -1,0 +1,244 @@
+{
+  "workload": "clickbench",
+  "rows": 10000000,
+  "input": "Parquet shards 0-9",
+  "diagnostic_only": true,
+  "baseline_revision": "94d0c323aa6464d9fad365987161d37c27f42e72",
+  "warmups": 0,
+  "timed_runs_per_process": 1,
+  "device": "cuda:0 (ROCm gfx1100)",
+  "native_mode": "tqex-gpu",
+  "duckdb_version": "1.3.0",
+  "cpu_threads": 8,
+  "duckdb_memory_limit": "6GB",
+  "samples": [
+    {
+      "qid": 28,
+      "sequence": 1,
+      "arm": "baseline",
+      "sql": "SELECT CounterID, AVG(length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY CounterID HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "native_s": 1.5688681676983833,
+      "duckdb_s": 0.0690151322633028,
+      "oracle_status": "PASS",
+      "oracle_row_count": 12,
+      "native_support_code": "SUPPORTED",
+      "native_physical_children": 0,
+      "cpu_fallback_executions": 0,
+      "native_cache_hits": {
+        "stage_scan": false,
+        "joined_result": false,
+        "aggregate_batch": false,
+        "cuda_graph": false
+      }
+    },
+    {
+      "qid": 28,
+      "sequence": 2,
+      "arm": "optimized",
+      "sql": "SELECT CounterID, AVG(length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY CounterID HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "native_s": 1.4024783316999674,
+      "duckdb_s": 0.06997943110764027,
+      "oracle_status": "PASS",
+      "oracle_row_count": 12,
+      "native_support_code": "SUPPORTED",
+      "native_physical_children": 0,
+      "cpu_fallback_executions": 0,
+      "native_cache_hits": {
+        "stage_scan": false,
+        "joined_result": false,
+        "aggregate_batch": false,
+        "cuda_graph": false
+      }
+    },
+    {
+      "qid": 28,
+      "sequence": 3,
+      "arm": "optimized",
+      "sql": "SELECT CounterID, AVG(length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY CounterID HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "native_s": 1.4046689812093973,
+      "duckdb_s": 0.07040013559162617,
+      "oracle_status": "PASS",
+      "oracle_row_count": 12,
+      "native_support_code": "SUPPORTED",
+      "native_physical_children": 0,
+      "cpu_fallback_executions": 0,
+      "native_cache_hits": {
+        "stage_scan": false,
+        "joined_result": false,
+        "aggregate_batch": false,
+        "cuda_graph": false
+      }
+    },
+    {
+      "qid": 28,
+      "sequence": 4,
+      "arm": "baseline",
+      "sql": "SELECT CounterID, AVG(length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY CounterID HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "native_s": 1.5867326743900776,
+      "duckdb_s": 0.06825225986540318,
+      "oracle_status": "PASS",
+      "oracle_row_count": 12,
+      "native_support_code": "SUPPORTED",
+      "native_physical_children": 0,
+      "cpu_fallback_executions": 0,
+      "native_cache_hits": {
+        "stage_scan": false,
+        "joined_result": false,
+        "aggregate_batch": false,
+        "cuda_graph": false
+      }
+    },
+    {
+      "qid": 29,
+      "sequence": 1,
+      "arm": "baseline",
+      "sql": "SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "native_s": 4.422783197835088,
+      "duckdb_s": 1.2259768042713404,
+      "oracle_status": "PASS",
+      "oracle_row_count": 15,
+      "native_support_code": "SUPPORTED",
+      "native_physical_children": 0,
+      "cpu_fallback_executions": 0,
+      "native_cache_hits": {
+        "stage_scan": false,
+        "joined_result": false,
+        "aggregate_batch": false,
+        "cuda_graph": false
+      }
+    },
+    {
+      "qid": 29,
+      "sequence": 2,
+      "arm": "optimized",
+      "sql": "SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "native_s": 2.2910441141575575,
+      "duckdb_s": 1.188276855275035,
+      "oracle_status": "PASS",
+      "oracle_row_count": 15,
+      "native_support_code": "SUPPORTED",
+      "native_physical_children": 0,
+      "cpu_fallback_executions": 0,
+      "native_cache_hits": {
+        "stage_scan": false,
+        "joined_result": false,
+        "aggregate_batch": false,
+        "cuda_graph": false
+      }
+    },
+    {
+      "qid": 29,
+      "sequence": 3,
+      "arm": "optimized",
+      "sql": "SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "native_s": 2.2196932788938284,
+      "duckdb_s": 1.2041111066937447,
+      "oracle_status": "PASS",
+      "oracle_row_count": 15,
+      "native_support_code": "SUPPORTED",
+      "native_physical_children": 0,
+      "cpu_fallback_executions": 0,
+      "native_cache_hits": {
+        "stage_scan": false,
+        "joined_result": false,
+        "aggregate_batch": false,
+        "cuda_graph": false
+      }
+    },
+    {
+      "qid": 29,
+      "sequence": 4,
+      "arm": "baseline",
+      "sql": "SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+      "native_s": 4.351058078929782,
+      "duckdb_s": 1.229673407971859,
+      "oracle_status": "PASS",
+      "oracle_row_count": 15,
+      "native_support_code": "SUPPORTED",
+      "native_physical_children": 0,
+      "cpu_fallback_executions": 0,
+      "native_cache_hits": {
+        "stage_scan": false,
+        "joined_result": false,
+        "aggregate_batch": false,
+        "cuda_graph": false
+      }
+    },
+    {
+      "qid": 34,
+      "sequence": 1,
+      "arm": "baseline",
+      "sql": "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC LIMIT 10;",
+      "native_s": 4.27483132854104,
+      "duckdb_s": 0.15204165689647198,
+      "oracle_status": "PASS",
+      "oracle_row_count": 10,
+      "native_support_code": "SUPPORTED",
+      "native_physical_children": 0,
+      "cpu_fallback_executions": 0,
+      "native_cache_hits": {
+        "stage_scan": false,
+        "joined_result": false,
+        "aggregate_batch": false,
+        "cuda_graph": false
+      }
+    },
+    {
+      "qid": 34,
+      "sequence": 2,
+      "arm": "optimized",
+      "sql": "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC LIMIT 10;",
+      "native_s": 3.9174347780644894,
+      "duckdb_s": 0.15481295622885227,
+      "oracle_status": "PASS",
+      "oracle_row_count": 10,
+      "native_support_code": "SUPPORTED",
+      "native_physical_children": 0,
+      "cpu_fallback_executions": 0,
+      "native_cache_hits": {
+        "stage_scan": false,
+        "joined_result": false,
+        "aggregate_batch": false,
+        "cuda_graph": false
+      }
+    },
+    {
+      "qid": 34,
+      "sequence": 3,
+      "arm": "optimized",
+      "sql": "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC LIMIT 10;",
+      "native_s": 3.8275614082813263,
+      "duckdb_s": 0.15442470833659172,
+      "oracle_status": "PASS",
+      "oracle_row_count": 10,
+      "native_support_code": "SUPPORTED",
+      "native_physical_children": 0,
+      "cpu_fallback_executions": 0,
+      "native_cache_hits": {
+        "stage_scan": false,
+        "joined_result": false,
+        "aggregate_batch": false,
+        "cuda_graph": false
+      }
+    },
+    {
+      "qid": 34,
+      "sequence": 4,
+      "arm": "baseline",
+      "sql": "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC LIMIT 10;",
+      "native_s": 4.309051904827356,
+      "duckdb_s": 0.1575049962848425,
+      "oracle_status": "PASS",
+      "oracle_row_count": 10,
+      "native_support_code": "SUPPORTED",
+      "native_physical_children": 0,
+      "cpu_fallback_executions": 0,
+      "native_cache_hits": {
+        "stage_scan": false,
+        "joined_result": false,
+        "aggregate_batch": false,
+        "cuda_graph": false
+      }
+    }
+  ]
+}
