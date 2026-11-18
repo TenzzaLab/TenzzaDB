@@ -3748,6 +3748,46 @@ class _GroupKeyTestCase(unittest.TestCase):
                 gpu_result = self.run_string_case(0, morsels)
                 self.assertEqual(gpu_result, cpu_result)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_string_fingerprints_keep_unaligned_slices_exact(self):
+        # Offset 8 falls between the original sampling windows for length 256.
+        a = b"x" * 256
+        b = a[:8] + b"\xff" + a[9:]
+        boundaries = [b"x" * (length - 1) + b"\x00" for length in (7, 8, 9, 15, 16, 17)]
+        first = [b"pad", a, b, *boundaries, a]
+        second = [b"z", b, a, *reversed(boundaries), b]
+        morsels = [
+            (values, [1] * len(values), [0] + [1] * (len(values) - 1))
+            for values in (first, second)
+        ]
+        self.assertEqual(self.run_string_case(0, morsels), self.run_string_case(-1, morsels))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_string_representatives_preserve_discovery_order(self):
+        prefix = b"x" * 128
+        z, a = prefix + b"z", prefix + b"a"
+        morsels = [
+            ([a, z, b"null", a, z, b"", a, b"null"],
+             [1, 1, 0, 1, 1, 1, 1, 0], [0, 1, 1, 1, 1, 1, 1, 1]),
+            ([b"b", a, b"c", b"null", b"b", z, b"d", b"c"],
+             [1, 1, 1, 0, 1, 1, 1, 1], [1, 1, 0, 1, 1, 1, 1, 0]),
+            ([a, b"", z], [1, 1, 1], [1, 1, 1]),
+        ]
+        for bits in ("64", "0"):
+            with self.subTest(bits=bits), mock.patch.dict(
+                os.environ, {"TQEX_TEST_STRING_FINGERPRINT_BITS": bits}
+            ):
+                for device in (-1, 0):
+                    with self.subTest(device=device):
+                        result = self.run_string_case(device, morsels)
+                        self.assertEqual(result["dense_string_history"], [
+                            [z, b"", a, b""],
+                            [z, b"", a, b"", b"b", b"d"],
+                            [z, b"", a, b"", b"b", b"d"],
+                        ])
+                        self.assertEqual(result["null_group_id"], 1)
+                        self.assertEqual(result["counts"], [4, 3, 4, 2, 2, 1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -974,6 +974,8 @@ LexEncodeResult ExactLexEncode(const ResidentStringBuffer &strings,
     }
     auto dense_sequence = at::cumsum(boundary.to(at::kLong), 0) - 1;
     groups.index_copy_(0, order, dense_sequence);
+    // Stable refinements keep equal strings in input order, so the first
+    // representative of each exact class is also its first input row.
     return {groups, order.index_select(0, SelectRows(boundary))};
 }
 
@@ -1238,6 +1240,7 @@ struct LocalStringEncodeResult {
     at::Tensor codes;
     ResidentStringBuffer categories;
     StringFingerprints fingerprints;
+    at::Tensor first_valid_rows;
 };
 
 LocalStringEncodeResult EncodeLocalStrings(tqex_group_key_state *state,
@@ -1334,7 +1337,8 @@ LocalStringEncodeResult EncodeLocalStrings(tqex_group_key_state *state,
     }
     return {codes,
             ConcatenateLocalStrings(clean_categories, collision_categories),
-            std::move(category_fingerprints)};
+            std::move(category_fingerprints),
+            std::move(category_representatives)};
 }
 
 StringLookupRun MakeLookupRun(at::Tensor primary, at::Tensor secondary,
@@ -1346,8 +1350,9 @@ StringLookupRun MakeLookupRun(at::Tensor primary, at::Tensor secondary,
     }
     auto order = at::arange(
         row_count, at::TensorOptions().dtype(at::kLong).device(dense_ids.device()));
-    order = StableArgsort(lengths, order);
-    order = StableArgsort(secondary, order);
+    // Lookup narrows ranges with searchsorted(primary), then checks secondary,
+    // length, and full bytes explicitly.  Only primary must be sorted; the
+    // other two stable refinements only add work to every LSM merge.
     order = StableArgsort(primary, order);
     return {primary.index_select(0, order), secondary.index_select(0, order),
             lengths.index_select(0, order), dense_ids.index_select(0, order),
@@ -1796,11 +1801,12 @@ at::Tensor EncodeStringsResidentRaw(
             LookupExistingDenseIds(state, local_categories, fingerprints, &profile);
         profile.lookup_ms += ElapsedMilliseconds(lookup_started);
         new_local_categories = SelectRows(dense_ids_by_local_category.lt(0));
-        first_positions_by_local_category = at::full(
-            {local_categories.offsets.numel() - 1},
-            std::numeric_limits<int64_t>::max(), long_options);
-        first_positions_by_local_category.scatter_reduce_(
-            0, local_codes, valid_positions, "amin", false);
+        if (new_local_categories.numel() > 0) {
+            // Map compact valid-row indices back to selected-row positions
+            // before interleaving new valid keys with the first NULL.
+            first_positions_by_local_category =
+                valid_positions.index_select(0, local_encoded.first_valid_rows);
+        }
     }
 
     const bool create_null = state->null_group_id < 0 && null_positions.numel() > 0;
@@ -1854,21 +1860,42 @@ at::Tensor EncodeStringsResidentRaw(
         }
 
         auto ordered_valid = ordered_tokens.ge(0);
-        auto candidate_selected_positions = at::zeros({ordered_tokens.numel()}, long_options);
-        if (first_positions_by_local_category.numel() > 0) {
-            auto valid_ordered_indices = SelectRows(ordered_valid);
-            if (valid_ordered_indices.numel() > 0) {
-                candidate_selected_positions.index_copy_(
-                    0, valid_ordered_indices,
-                    first_positions_by_local_category.index_select(
-                        0, ordered_tokens.index_select(0, valid_ordered_indices)));
-            }
-        }
-        auto candidate_rows = selected_rows.index_select(0, candidate_selected_positions);
         auto append_started = ProfileClock::now();
         persistent_update_started = true;
-        AppendDenseStrings(
-            state, GatherStrings(column.offsets, column.bytes, candidate_rows, ordered_valid));
+        ResidentStringBuffer ordered_categories;
+        if (!create_null) {
+            // The common all-valid path keeps the original single gather.
+            ordered_categories = GatherStrings(
+                local_categories.offsets, local_categories.bytes,
+                ordered_tokens);
+        } else {
+            // local_categories only contains valid representatives. Gather
+            // those rows first, then restore zero-length entries for NULL
+            // candidates so dense IDs retain candidate order without indexing
+            // an empty category buffer.
+            auto valid_ordered_indices = SelectRows(ordered_valid);
+            auto valid_ordered_tokens = ordered_tokens.index_select(
+                0, valid_ordered_indices);
+            auto valid_categories = GatherStrings(
+                local_categories.offsets, local_categories.bytes,
+                valid_ordered_tokens);
+            auto ordered_lengths = at::zeros(
+                {ordered_tokens.numel()}, long_options);
+            if (valid_ordered_indices.numel() > 0) {
+                auto valid_lengths = valid_categories.offsets.narrow(
+                    0, 1, valid_ordered_indices.numel()) -
+                    valid_categories.offsets.narrow(
+                        0, 0, valid_ordered_indices.numel());
+                ordered_lengths.index_copy_(
+                    0, valid_ordered_indices, valid_lengths);
+            }
+            ordered_categories = ResidentStringBuffer {
+                at::cat({at::zeros({1}, long_options),
+                         at::cumsum(ordered_lengths, 0)}, 0),
+                valid_categories.bytes,
+            };
+        }
+        AppendDenseStrings(state, ordered_categories);
         if (InjectFailureAfterStringAppend()) {
             throw std::runtime_error(
                 "injected group key failure after string arena append");

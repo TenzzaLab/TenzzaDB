@@ -23,25 +23,34 @@ __global__ void FingerprintRows(const int64_t *starts, const int64_t *lengths,
     if (row >= rows) {
         return;
     }
-    constexpr uint64_t base1 = 1315423911;
-    constexpr uint64_t base2 = 2654435761;
-    constexpr int64_t width = 7;
-    constexpr int64_t samples = 9;
     const auto start = starts[row];
     const auto length = lengths[row];
-    const auto last_base = length > width ? length - width : 0;
-    // Match the tensor encoder's sampled base-257 words and wrapping arithmetic.
+    constexpr int64_t width = sizeof(uint64_t);
+    constexpr uint64_t base1 = 0x9e3779b185ebca87ULL;
+    constexpr uint64_t base2 = 0xc2b2ae3d27d4eb4fULL;
+    // Sampled words leave gaps in long strings. Mix every byte into the
+    // candidate fingerprints; the exact comparer still decides membership.
     auto first = uint64_t(length) * base1;
     auto second = uint64_t(length) * base2;
-    for (int64_t sample = 0; sample < samples; ++sample) {
-        const auto pos = (last_base * sample) / (samples - 1);
-        uint64_t word = 0;
-        for (int64_t i = 0; i < width; ++i) {
-            word = word * 257 + (pos + i < length ? uint64_t(bytes[start + pos + i]) + 1 : 0);
-        }
-        first = first * base1 + word;
-        second = second * base2 + word * (sample + 1);
+    int64_t pos = 0;
+    for (; length - pos >= width; pos += width) {
+        uint64_t word;
+        __builtin_memcpy(&word, bytes + start + pos, sizeof(word));
+        first = (first ^ word) * base1;
+        second = (second + word) * base2;
     }
+    uint64_t tail = 0;
+    for (int64_t shift = 0; pos < length; ++pos, shift += 8) {
+        tail |= uint64_t(bytes[start + pos]) << shift;
+    }
+    first = (first ^ tail) * base1;
+    second = (second + tail) * base2;
+    first ^= first >> 33;
+    second ^= second >> 29;
+    first *= 0xff51afd7ed558ccdULL;
+    second *= 0x165667b19e3779f9ULL;
+    first ^= first >> 33;
+    second ^= second >> 32;
     primary[row] = static_cast<int64_t>(first);
     secondary[row] = static_cast<int64_t>(second);
 }

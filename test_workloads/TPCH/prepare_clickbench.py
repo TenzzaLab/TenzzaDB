@@ -136,7 +136,9 @@ def write_csv_atomic(
             suffix=".tmp",
         ) as temp_handle:
             temp_path = Path(temp_handle.name)
-            writer = csv.writer(temp_handle, lineterminator="\n")
+            # The writer quotes characters in its line terminator. Include CR
+            # so a bare CR inside a field cannot split an output record.
+            writer = csv.writer(temp_handle)
             for row in rows:
                 writer.writerow(row)
                 written_rows += 1

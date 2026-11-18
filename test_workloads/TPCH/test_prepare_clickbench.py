@@ -167,7 +167,7 @@ class PrepareClickbenchTests(unittest.TestCase):
                 for row in rows:
                     self.writerow(row)
 
-        def fake_writer(_handle, lineterminator="\n"):
+        def fake_writer(_handle):
             return FailingWriter()
 
         with patch.object(pc.csv, "writer", fake_writer):
@@ -176,6 +176,13 @@ class PrepareClickbenchTests(unittest.TestCase):
 
         self.assertEqual(output_path.read_text(encoding="utf-8"), "old\n")
         self.assertEqual(list(Path(self._tmp_dir.name).iterdir()), [output_path])
+
+    def test_write_csv_atomic_preserves_embedded_line_breaks(self):
+        output_path = Path(self._tmp_dir.name) / "hits.csv"
+        rows = [["bare\rcr", ""], ["bare\nlf", "both\r\nchars"]]
+
+        self.assertEqual(pc.write_csv_atomic(rows, output_path), 2)
+        self.assertEqual(list(pc.iter_csv_rows(output_path)), rows)
 
     def setUp(self):
         import tempfile

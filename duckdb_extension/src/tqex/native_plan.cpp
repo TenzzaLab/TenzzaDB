@@ -3659,6 +3659,23 @@ unique_ptr<TableFilterSet> CopyNativeScanFilters(const LogicalGet &get) {
     return filters;
 }
 
+// A copied exact integer comparison is evaluated on every returned tuple by
+// the storage scan. Optional hints and residual expressions are not proofs.
+bool NativeScanOwnsIntegerComparison(const NativeScanSpec &scan,
+                                     idx_t scan_index,
+                                     const TableFilter &filter) {
+    if (!scan.table_filters || !scan.table_filters->filters.count(scan_index) ||
+        filter.filter_type != TableFilterType::CONSTANT_COMPARISON) {
+        return false;
+    }
+    const auto &comparison = filter.Cast<ConstantFilter>();
+    int32_t kind;
+    const auto &type = scan.output_types[scan_index];
+    return IsSignedFixedWidthInteger(type) && !comparison.constant.IsNull() &&
+           comparison.constant.type() == type &&
+           TryMapFilterComparison(comparison.comparison_type, kind);
+}
+
 idx_t NativeScanColumnCount(const LogicalGet &get) {
     return get.GetColumnIds().size();
 }
@@ -14449,6 +14466,10 @@ NativePlanCandidate LowerGroupedFullOrderScan(const LogicalOperator &root) {
                 "native full ordered grouped filter column cannot be mapped to the scan",
                 "ORDER_BY/PROJECTION/AGGREGATE/PROJECTION/GET/table_filter");
         }
+        if (NativeScanOwnsIntegerComparison(*native_plan->scan,
+                                            scan_index.GetIndex(), *entry.second)) {
+            continue;
+        }
         string filter_error;
         const auto &column_type =
             NativeScanColumnType(get, scan_index.GetIndex());
@@ -14798,6 +14819,13 @@ NativePlanCandidate LowerGroupedAggregateScan(const LogicalOperator &root) {
                                group_type.ToString());
     }
 
+    auto scan = make_uniq<NativeScanSpec>();
+    scan->function = get.function;
+    scan->bind_data = get.bind_data->Copy();
+    scan->output_types = NativeScanOutputTypes(get);
+    scan->column_ids = get.GetColumnIds();
+    scan->table_filters = CopyNativeScanFilters(get);
+
     NativePlan grouped_filter_plan;
     int32_t filter_root = -1;
     for (auto &entry : get.table_filters.filters) {
@@ -14808,6 +14836,9 @@ NativePlanCandidate LowerGroupedAggregateScan(const LogicalOperator &root) {
                 "pushed filter column cannot be mapped to the native scan output",
                 "ORDER_BY/PROJECTION/AGGREGATE/PROJECTION/GET/table_filter");
             return result;
+        }
+        if (NativeScanOwnsIntegerComparison(*scan, scan_index.GetIndex(), *entry.second)) {
+            continue;
         }
         string filter_error;
         if (NativeScanColumnType(get, scan_index.GetIndex()).id() == LogicalTypeId::VARCHAR) {
@@ -14844,20 +14875,6 @@ NativePlanCandidate LowerGroupedAggregateScan(const LogicalOperator &root) {
         }
     }
     grouped_filter_plan.filter_root_index = filter_root;
-
-    auto scan = make_uniq<NativeScanSpec>();
-    scan->function = get.function;
-    scan->bind_data = get.bind_data->Copy();
-    scan->output_types = NativeScanOutputTypes(get);
-    scan->column_ids = get.GetColumnIds();
-    // TQEX applies pushed predicates itself, so every required scan/filter
-    // column must be present in the resident morsel. DuckDB projection IDs can
-    // otherwise hide filter-only columns from the table-function output.
-    scan->projection_ids.clear();
-    // Reusing the pushed filter set lets the table scan prune row groups and
-    // drop non-matching rows before TQEX materializes them. The native filter
-    // program still re-applies the same predicate to the surviving rows.
-    scan->table_filters = CopyNativeScanFilters(get);
 
     // Optimizer hooks run before ResolveTypes populates LogicalOperator::types.
     // The validated identity projection's expressions already carry the SQL
@@ -16671,6 +16688,10 @@ NativePlanCandidate LowerUngroupedAggregateScan(const LogicalOperator &root) {
             LogicalTypeId::VARCHAR) {
             continue;
         }
+        if (NativeScanOwnsIntegerComparison(*native_plan->scan,
+                                            scan_index.GetIndex(), *entry.second)) {
+            continue;
+        }
         const auto next = AppendNativeFilter(
             *entry.second, scan_index.GetIndex(),
             native_plan->scan->output_types[scan_index.GetIndex()],
@@ -16801,6 +16822,13 @@ NativePlanCandidate LowerFilteredScan(const LogicalOperator &root) {
         native_plan->filtered_output_sources.push_back(scan_index);
     }
 
+    auto scan = make_uniq<NativeScanSpec>();
+    scan->function = get.function;
+    scan->bind_data = get.bind_data->Copy();
+    scan->output_types = NativeScanOutputTypes(get);
+    scan->column_ids = get.GetColumnIds();
+    scan->table_filters = CopyNativeScanFilters(get);
+
     NativePlan filtered_filter_plan;
     int32_t filter_root = -1;
     for (auto &entry : get.table_filters.filters) {
@@ -16811,6 +16839,9 @@ NativePlanCandidate LowerFilteredScan(const LogicalOperator &root) {
                 "pushed filter column cannot be mapped to the native scan output",
                 "PROJECTION/GET/table_filter");
             return result;
+        }
+        if (NativeScanOwnsIntegerComparison(*scan, scan_index.GetIndex(), *entry.second)) {
+            continue;
         }
         string filter_error;
         if (NativeScanColumnType(get, scan_index.GetIndex()).id() == LogicalTypeId::VARCHAR) {
@@ -16868,13 +16899,6 @@ NativePlanCandidate LowerFilteredScan(const LogicalOperator &root) {
     }
     filtered_filter_plan.filter_root_index = filter_root;
 
-    auto scan = make_uniq<NativeScanSpec>();
-    scan->function = get.function;
-    scan->bind_data = get.bind_data->Copy();
-    scan->output_types = NativeScanOutputTypes(get);
-    scan->column_ids = get.GetColumnIds();
-    scan->projection_ids.clear();
-    scan->table_filters = CopyNativeScanFilters(get);
     native_plan->scan = std::move(scan);
     native_plan->filter_clauses = std::move(filtered_filter_plan.filter_clauses);
     native_plan->filter_input_indices = std::move(filtered_filter_plan.filter_input_indices);

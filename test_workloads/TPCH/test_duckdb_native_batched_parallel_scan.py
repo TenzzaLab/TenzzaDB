@@ -16,7 +16,8 @@ import pytest
 import tqex
 
 
-ROWS = 5_000_000
+# The planner keeps filters on the device below the storage pushdown cutoff.
+ROWS = 10_000_000
 
 
 @pytest.fixture(scope="module")
@@ -28,7 +29,9 @@ def batched_database(tmp_path_factory):
     with duckdb.connect(str(database), config={"threads": 8}) as setup:
         setup.execute(
             "CREATE TABLE items AS SELECT i AS row_id, "
-            "i % 32 AS key, i % 7 AS sparse FROM range(?) t(i)",
+            "i % 32 AS key, CASE WHEN i % 19 = 0 THEN NULL "
+            "WHEN i % 199 = 0 THEN i % 7 ELSE 0 END AS sparse "
+            "FROM range(?) t(i)",
             [ROWS],
         )
     return database, device
@@ -77,6 +80,22 @@ def test_selective_grouped_numeric_filter_uses_batched_parallel_scan(
 
 
 @pytest.mark.parametrize("mode", ["tqex-gpu", "tqex-hybrid"])
+def test_pushed_filtered_projection_streams_exact_rows(batched_database, mode):
+    database, device = batched_database
+    queries = [
+        "SELECT key, row_id, key FROM items WHERE sparse = 5",
+        "SELECT row_id, sparse FROM items WHERE sparse <> 0 AND row_id IN (199, 398, 597)",
+    ]
+    expected = [_oracle(database, query) for query in queries]
+    assert len(expected[0]) > 2048
+    assert len(expected[1]) == 3
+    with tqex.connect(database, read_only=True, mode=mode, device=device,
+                      require_native=True) as connection:
+        for query, rows in zip(queries, expected):
+            _assert_execution(connection, query, rows)
+
+
+@pytest.mark.parametrize("mode", ["tqex-gpu", "tqex-hybrid"])
 def test_selective_ungrouped_numeric_filter_uses_batched_parallel_scan(
     batched_database, mode
 ):
@@ -84,6 +103,7 @@ def test_selective_ungrouped_numeric_filter_uses_batched_parallel_scan(
     queries = [
         "SELECT COUNT(*) FROM items WHERE key <> 0",
         "SELECT COUNT(*), SUM(key) FROM items WHERE sparse <> 0",
+        "SELECT COUNT(*) FROM items WHERE sparse = 5",
     ]
     expected = [_oracle(database, query) for query in queries]
     with tqex.connect(
