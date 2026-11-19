@@ -8,6 +8,18 @@
 #include <stdexcept>
 #include <string>
 
+void RunRocmStringLookup(RocmStringLookupView queries, RocmStringLookupView run,
+                         const int64_t *run_lengths, const int64_t *run_ids,
+                         at::Tensor &matches, at::Tensor *counts) {
+    const c10::hip::HIPGuard guard(matches.get_device());
+    const auto stream = c10::hip::getCurrentHIPStream(matches.get_device());
+    if (const auto *error = TqexRocmStringLookup(
+            queries, run, run_lengths, run_ids, matches.data_ptr<int64_t>(),
+            counts ? counts->data_ptr<int64_t>() : nullptr, stream.stream())) {
+        throw std::runtime_error(std::string("ROCm string lookup: ") + error);
+    }
+}
+
 void RunRocmPackStrings(const at::Tensor &starts, const at::Tensor &offsets,
                         const at::Tensor &bytes, at::Tensor &packed) {
     const c10::hip::HIPGuard guard(bytes.get_device());

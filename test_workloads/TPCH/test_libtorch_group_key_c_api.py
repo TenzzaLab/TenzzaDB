@@ -3731,6 +3731,21 @@ class _GroupKeyTestCase(unittest.TestCase):
         self.assertEqual(cuda_result["group_count"], cpu_result["group_count"])
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_lookup_checks_raw_bytes_across_multiple_sorted_runs(self):
+        keys = [b"\x00key\xff" + bytes([i]) for i in range(20)]
+        morsels = []
+        for i in range(9):
+            rows = [keys[i], keys[i + 9], keys[0], b"", b"null", keys[19]]
+            morsels.append((rows, [1, 1, 1, 1, 0, 1], [1, 1, 1, 1, 1, 0]))
+        rows = list(reversed(keys))
+        morsels.append((rows, [1] * len(rows), [1] * len(rows)))
+        for bits in ("0", "2", "64"):
+            with self.subTest(bits=bits), mock.patch.dict(
+                os.environ, {"TQEX_TEST_STRING_FINGERPRINT_BITS": bits}
+            ):
+                self.assertEqual(self.run_string_case(0, morsels), self.run_string_case(-1, morsels))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_string_slices_with_selection_holes_and_long_collision_keys(self):
         stem = b"https://example.org/" + b"x" * 4096 + b"\x00"
         a, b = stem + b"a", stem + b"\xff"

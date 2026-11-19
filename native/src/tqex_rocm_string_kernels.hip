@@ -119,6 +119,47 @@ __global__ void CompareStringOrder(const int64_t *left_starts, const int64_t *le
     }
 }
 
+__global__ void LookupStringRows(RocmStringLookupView q, RocmStringLookupView run,
+                                 const int64_t *lengths, const int64_t *ids,
+                                 int64_t *matches, int64_t *counts) {
+    const auto row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= q.rows || matches[row] != -1) {
+        return;
+    }
+    const auto primary = q.primary[row];
+    int64_t lo = 0, hi = run.rows;
+    while (lo < hi) {
+        const auto mid = lo + (hi - lo) / 2;
+        if (run.primary[mid] < primary) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    const auto start = q.offsets[row];
+    const auto length = q.offsets[row + 1] - start;
+    int64_t match = -1, candidates = 0, exact = 0;
+    for (auto i = lo; i < run.rows && run.primary[i] == primary; ++i) {
+        ++candidates;
+        if (run.secondary[i] != q.secondary[row] || lengths[i] != length) {
+            continue;
+        }
+        ++exact;
+        const auto id = ids[i];
+        const auto other = run.offsets[id];
+        if (run.offsets[id + 1] - other == length &&
+            CompareStringSlices(q.bytes, start, length, run.bytes, other, length) == 0) {
+            // -2 signals two exact matches in one immutable run.
+            match = match == -1 ? id : -2;
+        }
+    }
+    matches[row] = match;
+    if (counts && candidates) {
+        atomicAdd(reinterpret_cast<unsigned long long *>(counts), candidates);
+        atomicAdd(reinterpret_cast<unsigned long long *>(counts + 1), exact);
+    }
+}
+
 __global__ void ReduceGroupedStringMin(const int64_t *groups, const int64_t *starts,
                                        const int64_t *lengths, const uint8_t *bytes,
                                        int32_t rows, int32_t *winner_by_group) {
@@ -207,6 +248,17 @@ __global__ void TransformRows(const int64_t *offsets, const uint8_t *bytes,
 }
 
 } // namespace
+
+const char *TqexRocmStringLookup(RocmStringLookupView queries, RocmStringLookupView run,
+                                const int64_t *run_lengths, const int64_t *run_ids,
+                                int64_t *matches, int64_t *counts, void *stream) {
+    if (queries.rows && run.rows) {
+        LookupStringRows<<<Blocks(queries.rows), kThreads, 0, static_cast<hipStream_t>(stream)>>>(
+            queries, run, run_lengths, run_ids, matches, counts);
+        return LaunchError();
+    }
+    return nullptr;
+}
 
 const char *TqexRocmPackStrings(const int64_t *starts, const int64_t *offsets,
                                const uint8_t *bytes, int64_t rows,

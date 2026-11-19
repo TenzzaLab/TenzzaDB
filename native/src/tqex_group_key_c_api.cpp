@@ -1513,6 +1513,40 @@ at::Tensor LookupExistingDenseIds(const tqex_group_key_state *state,
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(state->device);
     auto matched_dense_ids = at::full({query_count}, -1, long_options);
+#if defined(TQEX_ROCM_STRING_KERNELS)
+    if (state->device.is_cuda() && query_count > 0) {
+        const RocmStringLookupView query_view{
+            fingerprints.primary.const_data_ptr<int64_t>(), fingerprints.secondary.const_data_ptr<int64_t>(),
+            queries.offsets.const_data_ptr<int64_t>(), queries.bytes.const_data_ptr<uint8_t>(), query_count};
+        at::Tensor counts;
+        if (profile && profile->enabled) {
+            counts = at::zeros({2}, long_options);
+        }
+        bool probed = false;
+        for (const auto &run : state->string_lookup_levels) {
+            if (!run.row_count) {
+                continue;
+            }
+            const RocmStringLookupView run_view{
+                run.primary.const_data_ptr<int64_t>(), run.secondary.const_data_ptr<int64_t>(),
+                state->string_dense_offsets.const_data_ptr<int64_t>(),
+                state->string_dense_bytes.const_data_ptr<uint8_t>(), run.row_count};
+            RunRocmStringLookup(query_view, run_view, run.lengths.const_data_ptr<int64_t>(),
+                                run.dense_ids.const_data_ptr<int64_t>(), matched_dense_ids,
+                                counts.defined() ? &counts : nullptr);
+            probed = true;
+        }
+        if (probed && matched_dense_ids.min().item<int64_t>() < -1) {
+            throw std::runtime_error("string fingerprint run contains duplicate exact keys");
+        }
+        if (counts.defined()) {
+            const auto cpu = counts.cpu();
+            profile->lookup_candidates += cpu.const_data_ptr<int64_t>()[0];
+            profile->exact_candidates += cpu.const_data_ptr<int64_t>()[1];
+        }
+        return matched_dense_ids;
+    }
+#endif
     for (const auto &run : state->string_lookup_levels) {
         if (run.row_count == 0) {
             continue;

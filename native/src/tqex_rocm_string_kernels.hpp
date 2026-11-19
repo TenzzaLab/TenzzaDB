@@ -7,6 +7,21 @@ namespace at {
 class Tensor;
 }
 
+struct RocmStringLookupView {
+    const int64_t *primary;
+    const int64_t *secondary;
+    const int64_t *offsets;
+    const uint8_t *bytes;
+    int64_t rows;
+};
+
+void RunRocmStringLookup(RocmStringLookupView queries, RocmStringLookupView run,
+                         const int64_t *run_lengths, const int64_t *run_ids,
+                         at::Tensor &matches, at::Tensor *counts);
+const char *TqexRocmStringLookup(RocmStringLookupView queries, RocmStringLookupView run,
+                                const int64_t *run_lengths, const int64_t *run_ids,
+                                int64_t *matches, int64_t *counts, void *stream);
+
 void RunRocmPackStrings(const at::Tensor &starts, const at::Tensor &offsets,
                         const at::Tensor &bytes, at::Tensor &packed);
 const char *TqexRocmPackStrings(const int64_t *starts, const int64_t *offsets,
