@@ -37,6 +37,8 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/planner/filter/dynamic_filter.hpp"
+#include "duckdb/planner/filter/optional_filter.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
@@ -2241,8 +2243,24 @@ public:
             NeedsPrimaryScanInitialization(plan.kind, resident_cache_hit)) {
             auto &scan = *plan.scan;
             if (scan.function.init_global) {
+                if (plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN &&
+                    CanUseOrderedPersistentTopN(plan) && ScanFiltersPushed(plan) &&
+                    !resident_cache_hit && !resident_cache_build && !plan.ordered_late_materialized &&
+                    varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::OFF &&
+                    !plan.ordered_sort_keys.empty() && !plan.ordered_sort_keys[0].null_order &&
+                    (plan.ordered_sort_keys[0].type.id() == LogicalTypeId::TIMESTAMP ||
+                     plan.ordered_sort_keys[0].type.id() == LogicalTypeId::INTEGER ||
+                     plan.ordered_sort_keys[0].type.id() == LogicalTypeId::BIGINT) &&
+                    OrderedWindowLimit(plan) <= 32 && plan.aggregate_backend->DeviceIndex() >= 0 &&
+                    plan.aggregate_backend->HostWindowAPI()) {
+                    const auto &key = plan.ordered_sort_keys[0];
+                    window_storage_bound = make_shared_ptr<DynamicFilterData>();
+                    window_scan_filters = scan.table_filters->Copy();
+                    window_scan_filters->PushFilter(ColumnIndex(key.source_index),
+                        make_uniq<OptionalFilter>(make_uniq<DynamicFilter>(window_storage_bound)));
+                }
                 TableFunctionInitInput input(scan.bind_data.get(), scan.column_ids,
-                                             scan.projection_ids, scan.table_filters.get());
+                                             scan.projection_ids, window_scan_filters ? window_scan_filters.get() : scan.table_filters.get());
                 scan_global_state = scan.function.init_global(context, input);
             }
         }
@@ -4131,6 +4149,19 @@ public:
     bool prepared_ungrouped_candidate = false;
     bool prepared_ungrouped_enabled = false;
     NativePreparedUngroupedAggregateShape prepared_ungrouped_shape;
+    void PublishStorageBound(const Value &value, bool descending) {
+        if (!window_storage_bound || value.IsNull()) return;
+        lock_guard<mutex> guard(window_storage_bound->lock);
+        if (!window_storage_bound->initialized) {
+            window_storage_bound->filter = make_uniq<ConstantFilter>(descending
+                ? ExpressionType::COMPARE_GREATERTHANOREQUALTO : ExpressionType::COMPARE_LESSTHANOREQUALTO, value);
+            window_storage_bound->initialized = true;
+        } else {
+            window_storage_bound->filter->constant = value;
+        }
+    }
+    shared_ptr<DynamicFilterData> window_storage_bound;
+    unique_ptr<TableFilterSet> window_scan_filters;
     unique_ptr<GlobalTableFunctionState> scan_global_state;
     shared_ptr<NativeAggregateBackend> aggregate_backend;
     shared_ptr<TqexClientContextState> hook_state_ref;
@@ -4295,7 +4326,7 @@ public:
             auto &scan = *plan.scan;
             if (scan.function.init_local) {
                 TableFunctionInitInput input(scan.bind_data.get(), scan.column_ids,
-                                             scan.projection_ids, scan.table_filters.get());
+                                             scan.projection_ids, global_state.window_scan_filters ? global_state.window_scan_filters.get() : scan.table_filters.get());
                 scan_local_state = scan.function.init_local(context, input,
                                                             global_state.scan_global_state.get());
             }
@@ -5817,9 +5848,9 @@ public:
                       LocalTableFunctionState *seed_local_state,
                       bool own_raw_strings,
                       const NativeOrderedSortKeySpec *prune_key = nullptr,
-                      const Value *prune_bound = nullptr)
+                      const Value *prune_bound = nullptr, TableFilterSet *scan_filters = nullptr)
         : context_(context), scan_(scan), global_state_(global_state),
-          seed_local_state_(seed_local_state), prune_key_(prune_key), prune_bound_(prune_bound ? *prune_bound : Value()) {
+          seed_local_state_(seed_local_state), scan_filters_(scan_filters ? scan_filters : scan.table_filters.get()), prune_key_(prune_key), prune_bound_(prune_bound ? *prune_bound : Value()) {
         bound_version_.store(prune_bound ? 1 : 0);
         if (!global_state_ || !scan_.function.function || thread_count < 2) {
             thread_count = 1;
@@ -5999,7 +6030,7 @@ private:
             if (!local_state && scan_.function.init_local) {
                 TableFunctionInitInput input(
                     scan_.bind_data.get(), scan_.column_ids,
-                    scan_.projection_ids, scan_.table_filters.get());
+                    scan_.projection_ids, scan_filters_);
                 owned_local_state =
                     scan_.function.init_local(context_, input, global_state_);
                 local_state = owned_local_state.get();
@@ -6116,6 +6147,7 @@ private:
     const NativeScanSpec &scan_;
     GlobalTableFunctionState *global_state_;
     LocalTableFunctionState *seed_local_state_;
+    TableFilterSet *scan_filters_;
     const NativeOrderedSortKeySpec *prune_key_;
     Value prune_bound_;
     std::mutex bound_mutex_;
@@ -15028,11 +15060,13 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             seed_rows += seed.size();
                         }
                         morsel.FlushOrdered(state, &bound);
+                        state.PublishStorageBound(bound, lead.order_type);
                     }
                     ParallelChunkScan scan_source(
                         context, scan, state.scan_global_state.get(),
                         parallel_threads, local_state.scan_local_state.get(),
-                        morsel.RequiresRawStrings(), feedback ? &lead : nullptr, bound.IsNull() ? nullptr : &bound);
+                        morsel.RequiresRawStrings(), feedback ? &lead : nullptr, bound.IsNull() ? nullptr : &bound,
+                        state.window_scan_filters.get());
                     idx_t since_feedback = 0, forwarded = 0, updates = 0;
                     while (auto *scan_chunk = scan_source.Next()) {
                         if (morsel.WouldExceedStringBudget(*scan_chunk)) {
@@ -15045,6 +15079,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             Value next;
                             morsel.FlushOrdered(state, &next);
                             scan_source.PublishBound(next);
+                            state.PublishStorageBound(next, lead.order_type);
                             since_feedback = 0;
                             ++updates;
                         } else if (morsel.Full()) {

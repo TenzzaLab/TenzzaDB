@@ -52,3 +52,35 @@ run; this is a smoke check, not a speedup claim for those queries. Generic
 tensor sorting is unchanged. A separate authoritative-dictionary test had
 already demonstrated a HIP launch failure on `6538ff9`; this change does not
 claim to fix it or turn the complete suite green.
+
+## Query-local storage pruning
+
+The GPU window cutoff now also feeds an optional storage statistics filter
+for a non-null leading INTEGER, BIGINT or TIMESTAMP cutoff under NULLS LAST.
+The filter belongs to the execution, not the prepared plan. No value is
+installed until K qualifying rows have been seen. Both comparisons are
+inclusive; the existing exact row filter and GPU merge remain authoritative.
+The change does not target Q26's string-first order.
+
+Same-host comparison against `0118728`, without diagnostic probes. Each row
+is three new processes per arm, alternating arm order. All twelve candidate
+times were below all corresponding baseline times within each query/size.
+
+| Rows | Query | Before (ms) | Storage pruning (ms) | DuckDB (ms) |
+| ---: | --- | ---: | ---: | ---: |
+| 10M | Q25 | 57.26 | 42.80 | 10.66 |
+| 10M | Q27 | 59.96 | 47.20 | 9.54 |
+| 18M | Q25 | 75.33 | 50.94 | 13.73 |
+| 18M | Q27 | 78.80 | 51.81 | 13.86 |
+
+All oracle checks passed, including the permitted Q25 timestamp ties; no
+children, fallbacks, cache hits/builds or graph replay. All four DuckDB speed
+gates are still missed. A separate 10M synthetic whole-SQL test reuses one
+connection for six executions covering direction changes, ties, OFFSET, zero
+rows and fewer than K matches. Each result matches DuckDB exactly.
+
+Diagnostic runs of `0118728` put the first GPU window at 10.9-12.5 ms, seed
+scan/pack below 0.5 ms and worker startup below 1 ms. Starting workers before
+that first GPU call did not consistently help in an independent three-pair
+10M comparison: Q25 57.10 -> 58.84 ms, Q26 47.65 -> 48.06 ms, Q27 57.34 ->
+55.58 ms. The scheduling change is not included.
