@@ -113,12 +113,14 @@ extern "C" int32_t tqex_rocm_host_window_v1(const tqex_host_window_key *keys, in
     struct Scope {
         int prev=-1; hipStream_t stream=nullptr; uint8_t *allocation=nullptr;
         ~Scope() { if(stream) (void)hipStreamSynchronize(stream); if(allocation) (void)hipFree(allocation);
-            if(stream) (void)hipStreamDestroy(stream); if(prev>=0) (void)hipSetDevice(prev); }
+            if(prev>=0) (void)hipSetDevice(prev); }
     } s;
 #define TQEX_WINDOW_HIP(call) do { const auto rc=(call); if(rc!=hipSuccess) return fail(hipGetErrorString(rc)); } while(false)
     TQEX_WINDOW_HIP(hipGetDevice(&s.prev));
     TQEX_WINDOW_HIP(hipSetDevice(device));
-    TQEX_WINDOW_HIP(hipStreamCreateWithFlags(&s.stream,hipStreamNonBlocking));
+    // The API is synchronous and has no input device buffers. All transfers and
+    // kernels use this calling thread's stream, including the final wait.
+    s.stream = hipStreamPerThread;
     TQEX_WINDOW_HIP(hipMalloc(&s.allocation,size));
     TqexRowKeyView view[2]{};
     for (int i=0;i<nkeys;i++) {

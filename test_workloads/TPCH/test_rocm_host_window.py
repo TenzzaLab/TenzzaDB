@@ -2,6 +2,8 @@
 import ctypes as c
 import functools
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -12,9 +14,7 @@ class Key(c.Structure):
         (k, c.c_void_p) for k in ('values', 'valid', 'bytes')] + [('nbytes', c.c_int64)]
 
 
-@pytest.mark.parametrize('n,keep', [(1, 16), (32, 32), (255, 1), (257, 17), (65539, 32)])
-@pytest.mark.parametrize('reverse', [False, True])
-def test_exact_window(n, keep, reverse):
+def check_exact_window(n, keep, reverse, barrier=None):
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip('requires ROCm')
     library = os.getenv('TQEX_LIBTORCH_LIBRARY')
@@ -49,5 +49,22 @@ def test_exact_window(n, keep, reverse):
     expected = sorted(range(n), key=functools.cmp_to_key(compare))[:keep]
     out = (c.c_int64*len(expected))()
     error = c.create_string_buffer(256)
+    if barrier is not None:
+        barrier.wait(timeout=30)
     assert call((Key*2)(*(keys[j] for j in order)), 2, n, keep, 0, out, len(out), error, 256) == 0, error.value
     assert list(out) == expected
+
+
+@pytest.mark.parametrize('n,keep', [(1, 16), (32, 32), (255, 1), (257, 17), (65539, 32)])
+@pytest.mark.parametrize('reverse', [False, True])
+def test_exact_window(n, keep, reverse):
+    check_exact_window(n, keep, reverse)
+
+
+def test_concurrent_window_calls():
+    barrier = threading.Barrier(2)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(check_exact_window, n, k, rev, barrier)
+                   for n, k, rev in [(65539, 32, True), (8193, 7, False)]]
+        for f in futures:
+            f.result()

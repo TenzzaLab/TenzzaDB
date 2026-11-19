@@ -84,3 +84,33 @@ scan/pack below 0.5 ms and worker startup below 1 ms. Starting workers before
 that first GPU call did not consistently help in an independent three-pair
 10M comparison: Q25 57.10 -> 58.84 ms, Q26 47.65 -> 48.06 ms, Q27 57.34 ->
 55.58 ms. The scheduling change is not included.
+
+## Synchronous window calls on the per-thread HIP stream
+
+An independent `rocprofv3` trace of 10M Q27 on `4df25ea` showed 11 row
+window GPU dispatches totaling 0.82 ms. Creating the first private stream
+took 6.49 ms; the six subsequent creations took 0.67-0.91 ms each. The
+first call's `hipMalloc` took only 0.04 ms. The synchronous host-input
+window now uses `hipStreamPerThread` on the requested device. It still
+copies each input, waits for the returned row IDs, releases its allocation
+and restores the previous device. There is no query-data reuse, workspace
+pool, extra warmup or benchmark harness change.
+
+Uninstrumented SQL-to-tuples timings: same extension, fresh process per
+query, zero warmups, three alternated pairs per cell. The old library uses
+a private stream per call; the new library uses the calling thread's stream.
+
+| Rows | Query | Old (ms) | New (ms) | DuckDB (ms) |
+| ---: | --- | ---: | ---: | ---: |
+| 10M | Q25 | 43.34 | 34.13 | 10.97 |
+| 10M | Q26 | 49.19 | 44.73 | 14.11 |
+| 10M | Q27 | 45.49 | 35.71 | 8.46 |
+| 18M | Q25 | 46.44 | 41.32 | 15.32 |
+| 18M | Q26 | 56.81 | 52.92 | 22.58 |
+| 18M | Q27 | 49.80 | 42.19 | 15.58 |
+
+All 18 candidate samples beat their paired TQEX baseline, not DuckDB.
+All 36 runs passed the oracle with zero physical children, CPU fallbacks,
+cache builds/hits or graph replay. The ROCm exact-window suite passed all
+11 tests, including simultaneous calls from two host threads with different
+inputs, directions and limits.
