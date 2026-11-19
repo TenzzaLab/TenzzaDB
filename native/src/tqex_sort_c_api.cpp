@@ -1,6 +1,9 @@
 #include "tqex_sort_c_api.h"
 #include "tqex_batch_internal.hpp"
 #include "tqex_string_dictionary_c_api.h"
+#ifdef TQEX_ROCM_STRING_KERNELS
+#include "tqex_rocm_device_probe.hpp"
+#endif
 
 #include <ATen/ATen.h>
 
@@ -1339,6 +1342,12 @@ extern "C" int32_t tqex_sort_backend_available(int32_t device_index, char *error
     CopyError(error, error_capacity, "");
     try {
         const auto device = ResolveDevice(device_index);
+#ifdef TQEX_ROCM_STRING_KERNELS
+        if (device.is_cuda()) {
+            TqexCheckRocmDevice(device);
+            return 1;
+        }
+#endif
         auto probe = at::ones({1}, at::TensorOptions().dtype(at::kLong).device(device));
         (void)probe.sum().item<int64_t>();
         return 1;

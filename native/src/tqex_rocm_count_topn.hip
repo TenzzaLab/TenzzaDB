@@ -6,6 +6,8 @@
 #include <algorithm>
 
 namespace {
+__global__ void WriteProbe(int64_t *value) { *value = 1; }
+
 template<bool Desc>
 __global__ void BlockTop(const int64_t *counts, const int64_t *input, int64_t length,
                          int keep, int64_t *output) {
@@ -39,6 +41,12 @@ __global__ void BlockTop(const int64_t *counts, const int64_t *input, int64_t le
     }
 }
 } // namespace
+
+const char *TqexRocmWriteProbe(int64_t *value, void *stream) {
+    WriteProbe<<<1, 1, 0, static_cast<hipStream_t>(stream)>>>(value);
+    const auto err = hipGetLastError();
+    return err == hipSuccess ? nullptr : hipGetErrorString(err);
+}
 
 namespace {
 __device__ int CompareRow(TqexRowKeyView k, int64_t a, int64_t b) {

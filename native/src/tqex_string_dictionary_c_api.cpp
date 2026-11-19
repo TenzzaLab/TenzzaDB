@@ -7,6 +7,9 @@
 #include "tqex_string_internal.hpp"
 #include "tqex_string_tcr_internal.hpp"
 #include "tqex_thread_config_internal.hpp"
+#ifdef TQEX_ROCM_STRING_KERNELS
+#include "tqex_rocm_device_probe.hpp"
+#endif
 
 #include <ATen/ATen.h>
 #include <ATen/Parallel.h>
@@ -819,6 +822,12 @@ extern "C" int32_t tqex_string_dictionary_backend_available(
     try {
         EnsureCpuThreadCap();
         auto device = ResolveDevice(device_index);
+#ifdef TQEX_ROCM_STRING_KERNELS
+        if (device.is_cuda()) {
+            TqexCheckRocmDevice(device);
+            return 1;
+        }
+#endif
         auto probe = at::ones(
             {1}, at::TensorOptions().dtype(at::kLong).device(device));
         (void)probe.sum().item<int64_t>();

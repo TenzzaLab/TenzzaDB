@@ -114,3 +114,38 @@ All 36 runs passed the oracle with zero physical children, CPU fallbacks,
 cache builds/hits or graph replay. The ROCm exact-window suite passed all
 11 tests, including simultaneous calls from two host threads with different
 inputs, directions and limits.
+
+## Device health check on first SQL
+
+The sort and string-dictionary availability checks execute inside the timed
+SQL. A diagnostic 18M Q26 run attributed 8.95 ms to the first dictionary
+check. Removing just the single-element sum did not fix that cost: filling
+the first LibTorch tensor took 8.84 ms, and reading it took 0.16 ms. With
+the optional ROCm kernel build, the checks now allocate a LibTorch tensor on
+the requested device, write to it with a precompiled kernel on the current
+stream and verify the host readback. The diagnostic first check fell to
+1.10 ms. No health check is skipped or moved outside timing. Other backends
+retain their original implementation.
+
+Uninstrumented, same-host medians against `c485d22`; one SQL per fresh
+process, zero warmups. Wins count paired runs, not wins against DuckDB.
+
+| Rows | Query | Old (ms) | New (ms) | DuckDB (ms) | Paired wins |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 10M | Q25 | 37.15 | 26.53 | 10.59 | 3/3 |
+| 10M | Q26 | 47.67 | 36.56 | 14.88 | 3/3 |
+| 10M | Q27 | 35.61 | 34.77 | 9.92 | 2/3 |
+| 18M | Q25 | 42.20 | 36.32 | 14.81 | 5/7 |
+| 18M | Q26 | 55.68 | 48.12 | 22.67 | 6/7 |
+| 18M | Q27 | 43.89 | 32.50 | 15.02 | 6/7 |
+
+The first three 18M pairs had high variance (including a 104.7 ms candidate
+Q25 run); four additional pairs per query were collected, with no samples
+excluded. All 60 timed executions passed the oracle without cache evidence,
+physical children or CPU fallback. None of the six candidate medians beat
+DuckDB. Thirteen focused tests passed, including both health checks on valid
+and invalid devices and host-window parity.
+
+A separate diagnostic batching experiment reduced Q26 scan handoffs from
+1,313 to 46 at 18M but did not improve end-to-end time (55.7 vs 56.4 ms,
+one diagnostic sample per arm). It is not included.
