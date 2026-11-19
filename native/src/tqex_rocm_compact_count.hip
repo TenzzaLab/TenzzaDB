@@ -20,6 +20,20 @@ struct Slice {
     const unsigned char *p;
     unsigned n;
 };
+// Normalize each immutable packet entry once before any worker can publish a
+// reference to it. Keep the eight-byte field width so all offsets remain valid.
+__global__ void normalize_minutes(uint8_t *bytes, const uint32_t *ends, unsigned entries) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= entries) return;
+    auto *key = bytes + ends[i];
+    int64_t ts;
+    __builtin_memcpy(&ts, key + 9, sizeof(ts));
+    const bool valid = (key[0] & 4) && ts != INT64_MAX && ts != -INT64_MAX;
+    const auto micros = ts % 3600000000LL;
+    const int64_t value = valid ? (micros + (micros < 0 ? 3600000000LL : 0)) / 60000000 : 0;
+    if (!valid) key[0] &= ~4u;
+    __builtin_memcpy(key + 9, &value, sizeof(value));
+}
 __device__ Slice load(const tqex_compact_packet &p, unsigned c) {
     if (c == UINT32_MAX)
         return {nullptr, UINT32_MAX};
@@ -229,12 +243,20 @@ int create(unsigned bound, unsigned workers, uint64_t budget, void **out, char *
         return TQEX_COMPACT_ERROR;
     }
 }
+template<bool Minute = false>
 int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
     try {
         auto &s = *static_cast<Session *>(opaque);
         auto &p = *src;
         if (w >= s.nworkers || !p.rows)
             throw std::runtime_error("invalid stream batch");
+        if (Minute) {
+            if (!p.bytes || !p.ends || !p.entries || p.ends[0] || p.ends[p.entries] != p.nbytes)
+                throw std::runtime_error("invalid minute packet");
+            for (unsigned i = 0; i < p.entries; ++i)
+                if (p.ends[i+1] < p.ends[i] || p.ends[i+1]-p.ends[i] < 17)
+                    throw std::runtime_error("invalid minute key width");
+        }
         auto b = s.parts.fetch_add(1);
         if ((!s.pool && b >= maxparts) || p.rows > s.bound ||
             s.rows.fetch_add(p.rows) > s.bound - p.rows)
@@ -265,6 +287,10 @@ int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
         };
         send(bytes, p.bytes, p.nbytes);
         send(ends, p.ends, 4ull * (p.entries + 1));
+        if (Minute) {
+            normalize_minutes<<<(p.entries+255)/256,256,0,wk.stream>>>(bytes, ends, p.entries);
+            ok(hipGetLastError());
+        }
         send(wk.codes, p.codes, 4ull * p.rows);
         send(wk.ids, p.positions, 8ull * p.rows);
         unsigned overflow = 0;
@@ -405,6 +431,11 @@ extern "C" const tqex_compact_count_api *tqex_rocm_compact_count_v1() {
 }
 extern "C" const tqex_compact_count_api *tqex_rocm_compact_count_v2() {
     static const tqex_compact_count_api api = {streaming::create, streaming::push,
+                                               streaming::finish, streaming::destroy};
+    return &api;
+}
+extern "C" const tqex_compact_count_api *tqex_rocm_compact_minute_count_v1() {
+    static const tqex_compact_count_api api = {streaming::create, streaming::push<true>,
                                                streaming::finish, streaming::destroy};
     return &api;
 }

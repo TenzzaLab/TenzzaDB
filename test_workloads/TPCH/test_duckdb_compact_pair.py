@@ -10,6 +10,37 @@ import torch
 
 @unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), 'ROCm device required')
 class CompactPairTest(unittest.TestCase):
+    def test_timestamp_minute_triplets(self):
+        import duckdb.duckdb as duckdb_lib
+        ctypes.CDLL(duckdb_lib.__file__, mode=ctypes.RTLD_GLOBAL)
+        from test_workloads.TPCH.benchmark_native_vs_duckdb import _TqexSqlExecutor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'triples.duckdb'
+            with duckdb.connect(str(path)) as oracle:
+                oracle.execute("""CREATE TABLE t AS SELECT CASE WHEN i%3=0 THEN NULL ELSE i%5 END a,
+                    CASE i%4 WHEN 0 THEN NULL WHEN 1 THEN '' ELSE 'x'||chr(0)||'y' END b,
+                    CASE i%9 WHEN 0 THEN NULL WHEN 1 THEN TIMESTAMP 'infinity'
+                    WHEN 2 THEN TIMESTAMP '-infinity' WHEN 3 THEN make_timestamp(-1)
+                    WHEN 4 THEN make_timestamp(-3600000001) WHEN 5 THEN make_timestamp(3600000000)
+                    WHEN 6 THEN make_timestamp(-60000000) WHEN 7 THEN make_timestamp(0)
+                    ELSE make_timestamp(3660000000) END ts FROM range(250003) t(i)""")
+                queries = ['SELECT '+order+',count(*) n FROM t GROUP BY 1,2,3 '
+                           'ORDER BY n DESC LIMIT 1024' for order in
+                           ('a,b,extract(minute from ts)', 'extract(minute from ts),b,a')]
+                expected = [oracle.execute(sql).fetchall() for sql in queries]
+            for sql, ref in zip(queries, expected):
+                e = _TqexSqlExecutor(database_path=path, mode='tqex-gpu', device='cuda:0', require_native=True)
+                try:
+                    e.configure_first_execution()
+                    _, _, rows, status = e.measure(0, sql)
+                    self.assertCountEqual(rows, ref)
+                    self.assertEqual([r[-1] for r in rows], [r[-1] for r in ref])
+                    self.assertEqual(status['native_physical_children'], 0)
+                    self.assertEqual(status['cpu_fallback_executions'], 0)
+                finally:
+                    e.close()
+
     def test_exact_pairs_and_residency(self):
         import duckdb.duckdb as duckdb_lib
         ctypes.CDLL(duckdb_lib.__file__, mode=ctypes.RTLD_GLOBAL)

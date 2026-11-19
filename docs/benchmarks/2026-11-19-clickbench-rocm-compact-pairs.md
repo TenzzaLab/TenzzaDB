@@ -43,6 +43,27 @@ generated rows to a full DuckDB grouping, including NULL/empty, embedded NUL,
 UTF-8, minimum BIGINT, swapped keys, OFFSET and unordered LIMIT. The same test
 also checks ordinary batch admission/replay followed by disabling the cache.
 
-Q19 adds a derived minute key, and Q40 has pushed predicates and a conditional
-string key. Neither is admitted by this implementation. Both need separate
-correctness and performance measurements before making a broader claim.
+## Follow-up: timestamp minute as a third key
+
+Q19 previously took 2022.52 ms vs DuckDB's 144.56 ms in a strict 10M process.
+The compact scan now recognizes a raw BIGINT, a binary VARCHAR and an exact
+`EXTRACT(MINUTE FROM TIMESTAMP)` producer in any key order. It reuses the
+existing planner shape proof, not any prepared data. Each scan packet carries
+the original nullable microsecond timestamp. A HIP kernel normalizes it to the
+SQL minute before hashing full keys. Negative epochs use floor semantics;
+both infinities and SQL NULL group as NULL. The minute API is optional: a
+library without it continues through the ordinary native grouped executor.
+
+| Rows | TQEX ms (three new processes) | DuckDB ms (paired) | Paired speedups |
+| --- | --- | --- | --- |
+| 10M | 101.35, 101.31, 95.21 | 141.81, 149.33, 157.25 | 1.40x, 1.47x, 1.65x |
+| 18M | 132.97, 137.95, 136.31 | 246.31, 244.41, 237.49 | 1.85x, 1.77x, 1.74x |
+
+Same strict flags and timing boundary as above; all six passed the result
+oracle, native-only, cache and speed gates. 18M crosses the compact backend's
+2^24-row threshold and uses owned key storage instead of retained packets.
+The independent SQL regression checks negative fractional minutes, exact hour
+and minute boundaries, NULL, infinities, NUL bytes, reordered keys and full
+counts. It also passed with the previous backend, without the new entry point.
+These results are not a 100M submission. Q40's predicates and conditional
+second string key are still outside this path.

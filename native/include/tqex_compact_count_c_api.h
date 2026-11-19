@@ -29,6 +29,10 @@ typedef struct {
 const tqex_compact_count_api *tqex_rocm_compact_count_v1(void);
 /* Same packet ABI; v2 additionally accepts large inputs with bounded owned keys. */
 const tqex_compact_count_api *tqex_rocm_compact_count_v2(void);
+/* Keys: validity byte (text=1, integer=2, timestamp=4), int64, int64
+ * microsecond TIMESTAMP, then VARCHAR bytes. finish returns the timestamp
+ * field normalized to a nullable int64 SQL minute on the device. */
+const tqex_compact_count_api *tqex_rocm_compact_minute_count_v1(void);
 #ifdef __cplusplus
 }
 #endif

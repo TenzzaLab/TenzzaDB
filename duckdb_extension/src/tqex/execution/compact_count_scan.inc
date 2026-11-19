@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Included beside the grouped executor's private scan and result-mapping helpers.
 struct CompactScanLimit {};
-bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s) {
+struct CompactKeyLayout {
+    idx_t text = 0, number = DConstants::INVALID_INDEX, minute = DConstants::INVALID_INDEX;
+    idx_t timestamp_slot = DConstants::INVALID_INDEX;
+};
+bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s, CompactKeyLayout &layout) {
     if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 || !p.scan ||
         !p.scan->bind_data || p.scan->function.name != "seq_scan" || !s.scan_global_state ||
         s.resident_cache_hit || s.resident_cache_build ||
@@ -9,24 +13,42 @@ bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s
         p.varchar_dictionary_requests.size() != 1 || !p.filter_clauses.empty() ||
         !p.string_filters.empty() || !p.string_transforms.empty() || p.string_case ||
         ScanFiltersPushed(p) || p.grouped_filtered_topn || !p.grouped_affine_outputs.empty() ||
-        p.grouped_keys.size() > 2 || p.grouped_having_count_greater_than >= 0 ||
+        p.grouped_keys.size() > 3 || p.grouped_having_count_greater_than >= 0 ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
-        !p.expression_input_indices.empty())
+        (p.grouped_keys.size() != 3 && !p.expression_input_indices.empty()))
         return false;
     const auto &req = p.varchar_dictionary_requests[0];
-    const auto pair = p.grouped_keys.size() == 2;
-    idx_t text_key = 0;
+    const auto pair = p.grouped_keys.size() >= 2;
+    if (p.grouped_keys.size() == 3) {
+        NativePreparedMultiCountWindowShape shape;
+        if (!TryGetPreparedMultiCountWindowShape(p, shape, false) || !shape.has_key_transforms)
+            return false;
+        for (idx_t i = 0; i < 3; ++i) {
+            if (shape.key_transforms[i] == TQEX_PREPARED_MULTI_COUNT_KEY_EXTRACT_MINUTE_TIMESTAMP) {
+                if (layout.minute != DConstants::INVALID_INDEX) return false;
+                layout.minute = i;
+                layout.timestamp_slot = shape.spec.window.keys[i].slot;
+            }
+        }
+        if (layout.minute == DConstants::INVALID_INDEX) return false;
+    }
     if (pair) {
-        text_key = p.grouped_keys[0].runtime_source_index == req.output_source ? 0 : 1;
-        const auto &number = p.grouped_keys[1 - text_key];
-        if (p.grouped_keys[text_key].logical_type != LogicalType::VARCHAR ||
+        for (idx_t i = 0; i < p.grouped_keys.size(); ++i) {
+            if (i == layout.minute) continue;
+            if (p.grouped_keys[i].runtime_source_index == req.output_source) layout.text = i;
+            else layout.number = i;
+        }
+        if (layout.number == DConstants::INVALID_INDEX || layout.text == layout.number) return false;
+        const auto &number = p.grouped_keys[layout.number];
+        if (p.grouped_keys[layout.text].logical_type != LogicalType::VARCHAR ||
             number.logical_type != LogicalType::BIGINT ||
             number.runtime_source_index >= p.scan->output_types.size() ||
             p.scan->output_types[number.runtime_source_index] != LogicalType::BIGINT ||
             number.runtime_source_index == req.rowid_source ||
-            !p.expression_outputs.empty() || !p.grouped_literal_outputs.empty())
+            (p.grouped_keys.size() == 2 && !p.expression_outputs.empty()) || !p.grouped_literal_outputs.empty())
             return false;
     }
+    const auto text_key = layout.text;
     const auto &type =
         p.grouped_keys.empty() ? p.grouped_group_key_type : p.grouped_keys[text_key].logical_type;
     auto &bind = p.scan->bind_data->Cast<TableScanBindData>();
@@ -61,18 +83,18 @@ struct CCPayload {
     std::vector<uint32_t> ends{0}, codes;
     std::vector<int64_t> ids;
 };
-bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &output) {
+bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &output, const CompactKeyLayout &layout) {
     const auto &scan = *p.scan;
     const auto bound = scan.bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows();
     if (bound > (1u << 27))
         return false;
-    const auto *available = p.aggregate_backend->CompactCountAPI(bound > (1u << 24));
+    const bool minute = layout.minute != DConstants::INVALID_INDEX;
+    const auto *available = p.aggregate_backend->CompactCountAPI(bound > (1u << 24), minute);
     if (!available)
         return false;
     const auto &api = *available;
     const auto &req = p.varchar_dictionary_requests[0];
-    const bool pair = p.grouped_keys.size() == 2;
-    const idx_t text_key = pair && p.grouped_keys[1].runtime_source_index == req.output_source ? 1 : 0;
+    const bool pair = layout.number != DConstants::INVALID_INDEX;
     // Leave the ordinary native cursor untouched, even if the fast scan exhausts
     // its budget after claiming row groups. Both cursors share one snapshot.
     auto runtime = CreateNativeScanRuntimeState(ctx, scan);
@@ -191,10 +213,12 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
                 if (pair) {
                     // Fixed-width prefix and two validity bits make this injective,
                     // including NULL/zero, NULL/empty, and embedded zero bytes.
-                    UnifiedVectorFormat ints;
-                    chunk.data[p.grouped_keys[1 - text_key].runtime_source_index].ToUnifiedFormat(n, ints);
+                    UnifiedVectorFormat ints, times;
+                    chunk.data[p.grouped_keys[layout.number].runtime_source_index].ToUnifiedFormat(n, ints);
+                    if (minute) chunk.data[layout.timestamp_slot].ToUnifiedFormat(n, times);
                     auto nums = reinterpret_cast<const int64_t *>(ints.data);
-                    size_t incoming = 9 * n;
+                    const size_t prefix = minute ? 17 : 9;
+                    size_t incoming = prefix * n;
                     for (idx_t r = 0; r < n; ++r) {
                         const auto i = f.sel->get_index(r);
                         if (f.validity.RowIsValid(i)) {
@@ -217,9 +241,16 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
                         a.bytes[off] = (sv ? 1 : 0) | (iv ? 2 : 0);
                         const int64_t value = iv ? nums[j] : 0;
                         std::memcpy(a.bytes.data() + off + 1, &value, sizeof(value));
+                        if (minute) {
+                            const auto ti = times.sel->get_index(r);
+                            const bool tv = times.validity.RowIsValid(ti);
+                            const auto ts = tv ? reinterpret_cast<const timestamp_t *>(times.data)[ti].value : 0;
+                            a.bytes[off] |= tv ? 4 : 0;
+                            std::memcpy(a.bytes.data() + off + 9, &ts, sizeof(ts));
+                        }
                         if (len)
-                            std::memcpy(a.bytes.data() + off + 9, str[i].GetData(), len);
-                        off += 9 + len;
+                            std::memcpy(a.bytes.data() + off + prefix, str[i].GetData(), len);
+                        off += prefix + len;
                         dst[r] = base + r - 1;
                         a.ends[base + r] = off;
                     }
@@ -307,25 +338,30 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
     struct Result {
         std::vector<Value> keys;
         std::vector<Value> numbers;
+        std::vector<Value> minutes;
+        bool minute = false;
         bool pair = false;
         std::vector<tqex_compact_winner> winners;
         std::exception_ptr error;
     } result;
     result.pair = pair;
+    result.minute = minute;
     auto emit = [](void *ctx, unsigned, const tqex_compact_winner *v, const uint8_t *ptr,
                    unsigned n) {
         auto &r = *static_cast<Result *>(ctx);
         try {
             r.winners.push_back(*v);
             if (r.pair) {
-                if (!ptr || n == UINT32_MAX || n < 9)
+                const unsigned prefix = r.minute ? 17 : 9;
+                if (!ptr || n == UINT32_MAX || n < prefix)
                     throw InternalException("invalid compact composite key payload");
                 auto flags = *ptr;
                 int64_t value;
                 std::memcpy(&value, ptr + 1, sizeof(value));
                 r.numbers.push_back(flags & 2 ? Value::BIGINT(value) : Value(LogicalType::BIGINT));
-                ptr += 9;
-                n = flags & 1 ? n - 9 : UINT32_MAX;
+                if (r.minute) r.minutes.push_back(flags & 4 ? Value::BIGINT(ptr[9]) : Value(LogicalType::BIGINT));
+                ptr += prefix;
+                n = flags & 1 ? n - prefix : UINT32_MAX;
             }
             r.keys.push_back(n == UINT32_MAX
                                  ? Value(LogicalType::VARCHAR)
@@ -354,7 +390,8 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
         for (idx_t j = 0; j < p.grouped_output_sources.size(); j++) {
             auto src = p.grouped_output_sources[j];
             output.SetValue(j, i - offset,
-                            pair && src < 2 ? (src == text_key ? key : result.numbers[i])
+                            minute && src == layout.minute ? result.minutes[i]
+                            : pair && src < p.grouped_keys.size() ? (src == layout.text ? key : result.numbers[i])
                             : src == 0 ? key
                             : src == GroupedAggregateSourceOffset(p)
                                 ? Value::BIGINT(v.count)

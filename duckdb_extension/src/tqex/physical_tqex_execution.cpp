@@ -15294,8 +15294,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
             if (state.grouped_finished) {
                 return SourceResultType::FINISHED;
             }
-            if (!state.grouped_prepared && CompactCountAdmitted(*native_plan, state)) {
-                if (RunCompactCount(context, *native_plan, chunk)) {
+            CompactKeyLayout compact_layout;
+            if (!state.grouped_prepared && CompactCountAdmitted(*native_plan, state, compact_layout)) {
+                if (RunCompactCount(context, *native_plan, chunk, compact_layout)) {
                     state.grouped_finished = true;
                     return SourceResultType::FINISHED;
                 }
