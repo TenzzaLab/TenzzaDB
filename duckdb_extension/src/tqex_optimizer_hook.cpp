@@ -94,7 +94,7 @@ string PreparedPolicyFingerprint(ClientContext &context) {
     // bump the epoch, even when a setting is changed back to its old value.
     for (const char *name : {"tqex_execution_mode", "tqex_device", "tqex_required", "tqex_expression_fusion",
              "tqex_grouped_update_many", "tqex_cuda_graph", "tqex_string_dictionary_cache", "tqex_resident_column_cache",
-             "threads", "memory_limit", "temp_directory", "TimeZone", "search_path", "schema",
+             "tqex_execution_cache", "threads", "memory_limit", "temp_directory", "TimeZone", "search_path", "schema",
              "default_collation", "default_null_order", "default_order", "preserve_insertion_order", "disabled_optimizers"}) {
         Value value;
         fingerprint += ":" + string(name) + "=";

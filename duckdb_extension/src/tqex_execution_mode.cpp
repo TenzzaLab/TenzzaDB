@@ -255,6 +255,10 @@ void RegisterTqexExecutionOptions(DatabaseInstance &database) {
         LogicalType::VARCHAR, Value("auto"),
         ValidateStringDictionaryCachePolicy);
     config.AddExtensionOption(
+        "tqex_execution_cache",
+        "Allow aggregate batches, join results and stage scans to be retained across executions",
+        LogicalType::BOOLEAN, Value::BOOLEAN(true));
+    config.AddExtensionOption(
         "tqex_resident_column_cache",
         "Resident immutable column page cache policy: off, gpu, or all",
         LogicalType::VARCHAR, Value("gpu"),

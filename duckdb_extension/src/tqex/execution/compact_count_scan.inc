@@ -9,17 +9,30 @@ bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s
         p.varchar_dictionary_requests.size() != 1 || !p.filter_clauses.empty() ||
         !p.string_filters.empty() || !p.string_transforms.empty() || p.string_case ||
         ScanFiltersPushed(p) || p.grouped_filtered_topn || !p.grouped_affine_outputs.empty() ||
-        p.grouped_keys.size() > 1 || p.grouped_having_count_greater_than >= 0 ||
+        p.grouped_keys.size() > 2 || p.grouped_having_count_greater_than >= 0 ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         !p.expression_input_indices.empty())
         return false;
     const auto &req = p.varchar_dictionary_requests[0];
+    const auto pair = p.grouped_keys.size() == 2;
+    idx_t text_key = 0;
+    if (pair) {
+        text_key = p.grouped_keys[0].runtime_source_index == req.output_source ? 0 : 1;
+        const auto &number = p.grouped_keys[1 - text_key];
+        if (p.grouped_keys[text_key].logical_type != LogicalType::VARCHAR ||
+            number.logical_type != LogicalType::BIGINT ||
+            number.runtime_source_index >= p.scan->output_types.size() ||
+            p.scan->output_types[number.runtime_source_index] != LogicalType::BIGINT ||
+            number.runtime_source_index == req.rowid_source ||
+            !p.expression_outputs.empty() || !p.grouped_literal_outputs.empty())
+            return false;
+    }
     const auto &type =
-        p.grouped_keys.empty() ? p.grouped_group_key_type : p.grouped_keys[0].logical_type;
+        p.grouped_keys.empty() ? p.grouped_group_key_type : p.grouped_keys[text_key].logical_type;
     auto &bind = p.scan->bind_data->Cast<TableScanBindData>();
     const auto offset = GroupedAggregateSourceOffset(p);
     const auto source = p.grouped_keys.empty() ? p.grouped_group_key_input_index
-                                               : p.grouped_keys[0].runtime_source_index;
+                                               : p.grouped_keys[text_key].runtime_source_index;
     if (source != req.output_source || req.output_source >= p.scan->column_ids.size() ||
         req.rowid_source >= p.scan->column_ids.size() ||
         p.scan->column_ids[req.output_source] != req.physical_column ||
@@ -37,8 +50,9 @@ bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s
            p.scan->output_types[req.output_source].id() == LogicalTypeId::VARCHAR &&
            type.id() == LogicalTypeId::VARCHAR && p.grouped_aggregates.size() == 1 &&
            p.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
-           p.grouped_order_sources.size() == 1 && p.grouped_order_sources[0] == offset &&
-           p.grouped_order_descending.size() == 1 && p.grouped_order_descending[0] &&
+           ((p.grouped_order_sources.size() == 1 && p.grouped_order_sources[0] == offset &&
+             p.grouped_order_descending.size() == 1 && p.grouped_order_descending[0]) ||
+            (pair && p.grouped_unordered_limit && p.grouped_order_sources.empty())) &&
            p.grouped_limit > 0 && p.grouped_limit <= 1024 && p.grouped_offset >= 0 &&
            p.grouped_offset <= 1024;
 }
@@ -57,6 +71,8 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
         return false;
     const auto &api = *available;
     const auto &req = p.varchar_dictionary_requests[0];
+    const bool pair = p.grouped_keys.size() == 2;
+    const idx_t text_key = pair && p.grouped_keys[1].runtime_source_index == req.output_source ? 1 : 0;
     // Leave the ordinary native cursor untouched, even if the fast scan exhausts
     // its budget after claiming row groups. Both cursors share one snapshot.
     auto runtime = CreateNativeScanRuntimeState(ctx, scan);
@@ -142,7 +158,7 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
                             DictionaryVector::DictionarySize(v).IsValid() &&
                             !DictionaryVector::DictionaryId(v).empty() &&
                             DictionaryVector::Child(v).GetVectorType() == VectorType::FLAT_VECTOR;
-                if (dict) {
+                if (dict && !pair) {
                     auto &next = DictionaryVector::DictionaryId(v);
                     auto size = DictionaryVector::DictionarySize(v).GetIndex();
                     if (next != id || size != map.size()) {
@@ -172,7 +188,42 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
                 auto cb = a.codes.size();
                 a.codes.resize(cb + n);
                 auto *dst = a.codes.data() + cb;
-                if (!dict && f.validity.AllValid() && !f.sel->IsSet()) {
+                if (pair) {
+                    // Fixed-width prefix and two validity bits make this injective,
+                    // including NULL/zero, NULL/empty, and embedded zero bytes.
+                    UnifiedVectorFormat ints;
+                    chunk.data[p.grouped_keys[1 - text_key].runtime_source_index].ToUnifiedFormat(n, ints);
+                    auto nums = reinterpret_cast<const int64_t *>(ints.data);
+                    size_t incoming = 9 * n;
+                    for (idx_t r = 0; r < n; ++r) {
+                        const auto i = f.sel->get_index(r);
+                        if (f.validity.RowIsValid(i)) {
+                            const auto len = str[i].GetSize();
+                            if (len > (64u << 20))
+                                throw CompactScanLimit{};
+                            incoming += len;
+                        }
+                    }
+                    if (initial + incoming > (80u << 20))
+                        throw CompactScanLimit{};
+                    a.bytes.resize(initial + incoming);
+                    const auto base = a.ends.size();
+                    a.ends.resize(base + n);
+                    auto off = initial;
+                    for (idx_t r = 0; r < n; ++r) {
+                        const auto i = f.sel->get_index(r), j = ints.sel->get_index(r);
+                        const bool sv = f.validity.RowIsValid(i), iv = ints.validity.RowIsValid(j);
+                        const size_t len = sv ? str[i].GetSize() : 0;
+                        a.bytes[off] = (sv ? 1 : 0) | (iv ? 2 : 0);
+                        const int64_t value = iv ? nums[j] : 0;
+                        std::memcpy(a.bytes.data() + off + 1, &value, sizeof(value));
+                        if (len)
+                            std::memcpy(a.bytes.data() + off + 9, str[i].GetData(), len);
+                        off += 9 + len;
+                        dst[r] = base + r - 1;
+                        a.ends[base + r] = off;
+                    }
+                } else if (!dict && f.validity.AllValid() && !f.sel->IsSet()) {
                     size_t incoming = 0;
                     for (idx_t r = 0; r < n; r++) {
                         if (str[r].GetSize() > (64u << 20))
@@ -255,14 +306,27 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
     }
     struct Result {
         std::vector<Value> keys;
+        std::vector<Value> numbers;
+        bool pair = false;
         std::vector<tqex_compact_winner> winners;
         std::exception_ptr error;
     } result;
+    result.pair = pair;
     auto emit = [](void *ctx, unsigned, const tqex_compact_winner *v, const uint8_t *ptr,
                    unsigned n) {
         auto &r = *static_cast<Result *>(ctx);
         try {
             r.winners.push_back(*v);
+            if (r.pair) {
+                if (!ptr || n == UINT32_MAX || n < 9)
+                    throw InternalException("invalid compact composite key payload");
+                auto flags = *ptr;
+                int64_t value;
+                std::memcpy(&value, ptr + 1, sizeof(value));
+                r.numbers.push_back(flags & 2 ? Value::BIGINT(value) : Value(LogicalType::BIGINT));
+                ptr += 9;
+                n = flags & 1 ? n - 9 : UINT32_MAX;
+            }
             r.keys.push_back(n == UINT32_MAX
                                  ? Value(LogicalType::VARCHAR)
                                  : Value(n ? std::string(reinterpret_cast<const char *>(ptr), n)
@@ -290,7 +354,8 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
         for (idx_t j = 0; j < p.grouped_output_sources.size(); j++) {
             auto src = p.grouped_output_sources[j];
             output.SetValue(j, i - offset,
-                            src == 0 ? key
+                            pair && src < 2 ? (src == text_key ? key : result.numbers[i])
+                            : src == 0 ? key
                             : src == GroupedAggregateSourceOffset(p)
                                 ? Value::BIGINT(v.count)
                                 : GroupedLiteralOutputValue(p, src - 1));

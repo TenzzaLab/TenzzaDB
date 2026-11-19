@@ -1832,10 +1832,13 @@ public:
                 static_cast<unsigned long long>(
                     plan.ordered_sort_keys.size()));
         }
-        const bool ungrouped_cache_eligible =
+        Value execution_cache_setting;
+        const bool allow_execution_cache = context.TryGetCurrentSetting("tqex_execution_cache", execution_cache_setting) &&
+            !execution_cache_setting.IsNull() && execution_cache_setting.GetValue<bool>();
+        const bool ungrouped_cache_eligible = allow_execution_cache &&
             !filtered_scan_pruned_empty && !fast_min_max_from_storage &&
             CanUseUngroupedResidentCache(context, plan);
-        const bool resident_dictionary_ready =
+        const bool resident_dictionary_ready = allow_execution_cache &&
             !filtered_scan_pruned_empty && !fast_min_max_from_storage &&
             CanUseResidentCacheForCurrentDictionaries(plan);
         if (ungrouped_cache_eligible && resident_dictionary_ready) {
@@ -2138,7 +2141,7 @@ public:
             try {
             string cache_reason;
             const auto grouped_cache = CanUseGroupedResidentCache(plan, &cache_reason);
-            const auto snapshot_cache = CanUseUngroupedResidentCache(context, plan);
+            const auto snapshot_cache = allow_execution_cache && CanUseUngroupedResidentCache(context, plan);
             const auto dictionary_cache = CanUseResidentCacheForCurrentDictionaries(plan);
             const auto *cached = resident_cache_entry && resident_cache_entry->batches.size() == 1
                                      ? &resident_cache_entry->batches[0] : nullptr;
@@ -2188,7 +2191,7 @@ public:
             }
             } catch (...) { /* Optional host diagnostics must not affect execution. */ }
         }
-        if (CanUseJoinedAggregateResidentCache(context, plan)) {
+        if (allow_execution_cache && CanUseJoinedAggregateResidentCache(context, plan)) {
             joined_cache_guard =
                 unique_lock<mutex>(resident_joined_aggregate_cache_lock);
             const auto cache_key = JoinedAggregateResidentCacheKey(plan);
@@ -2214,7 +2217,7 @@ public:
                 joined_cache_build = true;
             }
         }
-        if (CanUseStageGraphResidentCache(context, plan)) {
+        if (allow_execution_cache && CanUseStageGraphResidentCache(context, plan)) {
             stage_cache_guard =
                 unique_lock<mutex>(resident_stage_graph_cache_lock);
             const auto cache_key = StageGraphResidentCacheKey(plan);

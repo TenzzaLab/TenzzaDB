@@ -732,6 +732,7 @@ class _TqexSqlExecutor(_BaseExecutor):
     cache_evidence = None
 
     def configure_first_execution(self) -> None:
+        self.connection.execute("SET tqex_execution_cache=false")
         for name in ("tqex_string_dictionary_cache", "tqex_resident_column_cache", "tqex_cuda_graph"):
             self.connection.execute(f"SET {name}='off'")
         self.strict_first_execution = True
