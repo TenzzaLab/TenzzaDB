@@ -7,6 +7,34 @@ namespace {
 
 constexpr unsigned kThreads = 256;
 
+__global__ void MergeRuns(RocmLookupRunInput left, RocmLookupRunInput right, RocmLookupRunOutput out) {
+    const auto row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const bool from_left = row < left.size;
+    const auto src = from_left ? left : right;
+    const auto other = from_left ? right : left;
+    const auto i = from_left ? row : row - left.size;
+    if (i >= src.size) {
+        return;
+    }
+    const auto key = src.primary[i];
+    int64_t lo = 0, hi = other.size;
+    while (lo < hi) {
+        const auto mid = lo + (hi - lo) / 2;
+        // Equal keys in the left run precede equal keys in the right run.
+        const auto other_key = other.primary[mid];
+        if (other_key < key || (!from_left && other_key == key)) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    const auto dest = i + lo;
+    out.primary[dest] = key;
+    out.secondary[dest] = src.secondary[i];
+    out.lengths[dest] = src.lengths[i];
+    out.ids[dest] = src.ids[i];
+}
+
 unsigned Blocks(int64_t rows) {
     return static_cast<unsigned>((rows - 1) / kThreads + 1);
 }
@@ -248,6 +276,12 @@ __global__ void TransformRows(const int64_t *offsets, const uint8_t *bytes,
 }
 
 } // namespace
+
+const char *TqexRocmMergeRuns(RocmLookupRunInput left, RocmLookupRunInput right,
+                              RocmLookupRunOutput out, void *stream) {
+    MergeRuns<<<Blocks(left.size + right.size), kThreads, 0, static_cast<hipStream_t>(stream)>>>(left, right, out);
+    return LaunchError();
+}
 
 const char *TqexRocmStringLookup(RocmStringLookupView queries, RocmStringLookupView run,
                                 const int64_t *run_lengths, const int64_t *run_ids,

@@ -15,6 +15,18 @@ struct RocmStringLookupView {
     int64_t rows;
 };
 
+struct RocmLookupRunInput {
+    const int64_t *primary, *secondary, *lengths, *ids;
+    int64_t size;
+};
+struct RocmLookupRunOutput {
+    int64_t *primary, *secondary, *lengths, *ids;
+};
+void RunRocmMergeRuns(RocmLookupRunInput left, RocmLookupRunInput right,
+                      RocmLookupRunOutput out, int device);
+const char *TqexRocmMergeRuns(RocmLookupRunInput left, RocmLookupRunInput right,
+                              RocmLookupRunOutput out, void *stream);
+
 void RunRocmStringLookup(RocmStringLookupView queries, RocmStringLookupView run,
                          const int64_t *run_lengths, const int64_t *run_ids,
                          at::Tensor &matches, at::Tensor *counts);

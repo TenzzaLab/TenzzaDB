@@ -1248,6 +1248,7 @@ struct LocalStringEncodeResult {
     ResidentStringBuffer categories;
     StringFingerprints fingerprints;
     at::Tensor first_valid_rows;
+    bool primary_sorted;
 };
 
 LocalStringEncodeResult EncodeLocalStrings(tqex_group_key_state *state,
@@ -1342,18 +1343,23 @@ LocalStringEncodeResult EncodeLocalStrings(tqex_group_key_state *state,
         profile->local_collision_rows += collision_rows.numel();
         profile->local_encode_ms += ElapsedMilliseconds(started);
     }
+    // Non-colliding representatives follow _unique2's signed primary order.
+    // Appended lexical collision groups do not carry that ordering proof.
     return {codes,
             ConcatenateLocalStrings(clean_categories, collision_categories),
             std::move(category_fingerprints),
-            std::move(category_representatives)};
+            std::move(category_representatives), collision_rows.numel() == 0};
 }
 
 StringLookupRun MakeLookupRun(at::Tensor primary, at::Tensor secondary,
-                              at::Tensor lengths, at::Tensor dense_ids) {
+                              at::Tensor lengths, at::Tensor dense_ids, bool primary_sorted = false) {
     const auto row_count = dense_ids.numel();
     if (primary.numel() != row_count || secondary.numel() != row_count ||
         lengths.numel() != row_count) {
         throw std::invalid_argument("string lookup run columns have different lengths");
+    }
+    if (primary_sorted) {
+        return {std::move(primary), std::move(secondary), std::move(lengths), std::move(dense_ids), row_count};
     }
     auto order = at::arange(
         row_count, at::TensorOptions().dtype(at::kLong).device(dense_ids.device()));
@@ -1374,6 +1380,22 @@ StringLookupRun MergeLookupRuns(const StringLookupRun &left,
     if (right.row_count == 0) {
         return left;
     }
+#if defined(TQEX_ROCM_STRING_KERNELS)
+    if (left.primary.is_cuda()) {
+        auto input = [](const StringLookupRun &r) -> RocmLookupRunInput {
+            return {r.primary.const_data_ptr<int64_t>(), r.secondary.const_data_ptr<int64_t>(),
+                    r.lengths.const_data_ptr<int64_t>(), r.dense_ids.const_data_ptr<int64_t>(), r.row_count};
+        };
+        const auto count = left.row_count + right.row_count;
+        const auto opts = left.primary.options();
+        StringLookupRun out{at::empty({count}, opts), at::empty({count}, opts),
+                            at::empty({count}, opts), at::empty({count}, opts), count};
+        RunRocmMergeRuns(input(left), input(right),
+                         {out.primary.data_ptr<int64_t>(), out.secondary.data_ptr<int64_t>(),
+                          out.lengths.data_ptr<int64_t>(), out.dense_ids.data_ptr<int64_t>()}, left.primary.get_device());
+        return out;
+    }
+#endif
     return MakeLookupRun(at::cat({left.primary, right.primary}, 0),
                          at::cat({left.secondary, right.secondary}, 0),
                          at::cat({left.lengths, right.lengths}, 0),
@@ -1819,6 +1841,7 @@ at::Tensor EncodeStringsResidentRaw(
     auto selected_dense_ids = at::zeros({selected_rows.numel()}, long_options);
 
     auto local_codes = at::empty({0}, long_options);
+    bool local_primary_sorted = false;
     auto local_categories = EmptyStringBuffer(state->device);
     StringFingerprints fingerprints {
         at::empty({0}, long_options),
@@ -1834,6 +1857,7 @@ at::Tensor EncodeStringsResidentRaw(
         auto lengths = column.offsets.index_select(0, valid_rows + 1) - starts;
         ResidentStringSlices local {std::move(starts), std::move(lengths), column.bytes};
         auto local_encoded = EncodeLocalStrings(state, local, &profile);
+        local_primary_sorted = local_encoded.primary_sorted;
         local_codes = std::move(local_encoded.codes);
         local_categories = std::move(local_encoded.categories);
         fingerprints = std::move(local_encoded.fingerprints);
@@ -1950,7 +1974,7 @@ at::Tensor EncodeStringsResidentRaw(
                     fingerprints.secondary.index_select(0, new_local_categories),
                     fingerprints.lengths.index_select(0, new_local_categories),
                     dense_ids_by_local_category.index_select(
-                        0, new_local_categories)));
+                        0, new_local_categories), local_primary_sorted));
         }
         profile.append_ms += ElapsedMilliseconds(append_started);
     }

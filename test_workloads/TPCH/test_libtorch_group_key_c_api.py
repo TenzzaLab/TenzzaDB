@@ -3731,6 +3731,16 @@ class _GroupKeyTestCase(unittest.TestCase):
         self.assertEqual(cuda_result["group_count"], cpu_result["group_count"])
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_string_merge_keeps_payloads_across_block_boundaries(self):
+        keys = [i.to_bytes(2, 'little') + b'\xff' * (i % 5) for i in range(607)]
+        morsels = []
+        for subset in (keys[::2], keys[1:150:2], keys[151::2], list(reversed(keys))):
+            morsels.append((subset, [1] * len(subset), [1] * len(subset)))
+        for bits in ('2', '64'):
+            with self.subTest(bits=bits), mock.patch.dict(os.environ, {'TQEX_TEST_STRING_FINGERPRINT_BITS': bits}):
+                self.assertEqual(self.run_string_case(0, morsels), self.run_string_case(-1, morsels))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_lookup_checks_raw_bytes_across_multiple_sorted_runs(self):
         keys = [b"\x00key\xff" + bytes([i]) for i in range(20)]
         morsels = []

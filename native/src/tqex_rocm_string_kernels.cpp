@@ -8,6 +8,14 @@
 #include <stdexcept>
 #include <string>
 
+void RunRocmMergeRuns(RocmLookupRunInput left, RocmLookupRunInput right,
+                      RocmLookupRunOutput out, int device) {
+    const c10::hip::HIPGuard guard(static_cast<c10::DeviceIndex>(device));
+    if (const auto *error = TqexRocmMergeRuns(left, right, out, c10::hip::getCurrentHIPStream(device).stream())) {
+        throw std::runtime_error(std::string("ROCm merge lookup runs: ") + error);
+    }
+}
+
 void RunRocmStringLookup(RocmStringLookupView queries, RocmStringLookupView run,
                          const int64_t *run_lengths, const int64_t *run_ids,
                          at::Tensor &matches, at::Tensor *counts) {

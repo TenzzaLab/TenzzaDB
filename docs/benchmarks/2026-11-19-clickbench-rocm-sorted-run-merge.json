@@ -1,0 +1,161 @@
+[
+  {
+    "query": 34,
+    "A": [
+      {
+        "native_s": 1.6372265759855509,
+        "duckdb_s": 0.13990863040089607,
+        "torch_peak_allocated_bytes": 1131828736
+      },
+      {
+        "native_s": 1.6695150155574083,
+        "duckdb_s": 0.14204815961420536,
+        "torch_peak_allocated_bytes": 1131828736
+      },
+      {
+        "native_s": 1.6921277400106192,
+        "duckdb_s": 0.14706220291554928,
+        "torch_peak_allocated_bytes": 1131828736
+      },
+      {
+        "native_s": 1.6466048639267683,
+        "duckdb_s": 0.14158046431839466,
+        "torch_peak_allocated_bytes": 1131828736
+      }
+    ],
+    "B": [
+      {
+        "native_s": 1.7301304880529642,
+        "duckdb_s": 0.14529721811413765,
+        "torch_peak_allocated_bytes": 1132864000
+      },
+      {
+        "native_s": 1.6280812788754702,
+        "duckdb_s": 0.15047373808920383,
+        "torch_peak_allocated_bytes": 1132864000
+      },
+      {
+        "native_s": 1.6824325919151306,
+        "duckdb_s": 0.14518997259438038,
+        "torch_peak_allocated_bytes": 1132864000
+      },
+      {
+        "native_s": 1.6624997109174728,
+        "duckdb_s": 0.14493252709507942,
+        "torch_peak_allocated_bytes": 1132864000
+      }
+    ],
+    "native_medians_s": {
+      "A": 1.6580599397420883,
+      "B": 1.6724661514163017
+    },
+    "duckdb_median_s": 0.1450612498447299,
+    "latency_reduction_pct": -0.8688595224400908
+  },
+  {
+    "query": 29,
+    "A": [
+      {
+        "native_s": 1.718136616051197,
+        "duckdb_s": 1.1714209616184235,
+        "torch_peak_allocated_bytes": 450750976
+      },
+      {
+        "native_s": 1.757518708705902,
+        "duckdb_s": 1.2475687954574823,
+        "torch_peak_allocated_bytes": 450589696
+      },
+      {
+        "native_s": 1.722817363217473,
+        "duckdb_s": 1.2129259072244167,
+        "torch_peak_allocated_bytes": 452437504
+      },
+      {
+        "native_s": 1.7134979888796806,
+        "duckdb_s": 1.2090835962444544,
+        "torch_peak_allocated_bytes": 450966528
+      }
+    ],
+    "B": [
+      {
+        "native_s": 1.5355259459465742,
+        "duckdb_s": 1.2170673552900553,
+        "torch_peak_allocated_bytes": 451870720
+      },
+      {
+        "native_s": 1.6068616267293692,
+        "duckdb_s": 1.1923157405108213,
+        "torch_peak_allocated_bytes": 451435008
+      },
+      {
+        "native_s": 1.5804796293377876,
+        "duckdb_s": 1.2271563466638327,
+        "torch_peak_allocated_bytes": 450974208
+      },
+      {
+        "native_s": 1.5443442072719336,
+        "duckdb_s": 1.2227571289986372,
+        "torch_peak_allocated_bytes": 450955264
+      }
+    ],
+    "native_medians_s": {
+      "A": 1.720476989634335,
+      "B": 1.5624119183048606
+    },
+    "duckdb_median_s": 1.214996631257236,
+    "latency_reduction_pct": 9.187281915526757
+  },
+  {
+    "query": 35,
+    "A": [
+      {
+        "native_s": 1.6662881895899773,
+        "duckdb_s": 0.15973671525716782,
+        "torch_peak_allocated_bytes": 1131828736
+      },
+      {
+        "native_s": 1.6786274835467339,
+        "duckdb_s": 0.15983142144978046,
+        "torch_peak_allocated_bytes": 1131828736
+      },
+      {
+        "native_s": 1.6865508817136288,
+        "duckdb_s": 0.15819650888442993,
+        "torch_peak_allocated_bytes": 1131828736
+      },
+      {
+        "native_s": 1.6989153530448675,
+        "duckdb_s": 0.15651478059589863,
+        "torch_peak_allocated_bytes": 1131828736
+      }
+    ],
+    "B": [
+      {
+        "native_s": 1.7035040762275457,
+        "duckdb_s": 0.15732946246862411,
+        "torch_peak_allocated_bytes": 1132864000
+      },
+      {
+        "native_s": 1.6761936452239752,
+        "duckdb_s": 0.15659981593489647,
+        "torch_peak_allocated_bytes": 1132864000
+      },
+      {
+        "native_s": 1.661650175228715,
+        "duckdb_s": 0.15613914094865322,
+        "torch_peak_allocated_bytes": 1132864000
+      },
+      {
+        "native_s": 1.6882682871073484,
+        "duckdb_s": 0.15813602693378925,
+        "torch_peak_allocated_bytes": 1132864000
+      }
+    ],
+    "native_medians_s": {
+      "A": 1.6825891826301813,
+      "B": 1.6822309661656618
+    },
+    "duckdb_median_s": 0.15773274470120668,
+    "latency_reduction_pct": 0.02128959749756465
+  }
+]
