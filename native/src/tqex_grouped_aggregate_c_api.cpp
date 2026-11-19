@@ -1,6 +1,11 @@
 #include "tqex_grouped_aggregate_c_api.h"
 #include "tqex_batch_internal.hpp"
 #include "tqex_thread_config_internal.hpp"
+#if defined(TQEX_ROCM_STRING_KERNELS)
+#include "tqex_rocm_count_topn.hpp"
+#include <c10/hip/HIPGuard.h>
+#include <c10/hip/HIPStream.h>
+#endif
 
 #include <ATen/ATen.h>
 #include <ATen/Parallel.h>
@@ -1365,13 +1370,36 @@ at::Tensor SelectResidentTopNGroupIds(tqex_grouped_aggregate_state *state,
     } else {
         values = spec_state.count.narrow(0, 0, topn.active_group_count);
     }
+    const auto selected_count = std::min(topn.limit, topn.active_group_count - topn.offset);
+#if defined(TQEX_ROCM_STRING_KERNELS)
+    const auto keep = topn.offset + selected_count;
+    if (values.is_cuda() && values.is_contiguous() && topn.active_group_count >= kCountTopNBlock &&
+        topn.active_group_count <= std::numeric_limits<int32_t>::max() && keep <= kCountTopNMaxWindow) {
+        const c10::hip::HIPGuard guard(values.get_device());
+        const auto stream = c10::hip::getCurrentHIPStream(values.get_device()).stream();
+        at::Tensor ids;
+        auto length = topn.active_group_count;
+        while (true) {
+            const auto blocks = (length + kCountTopNBlock - 1) / kCountTopNBlock;
+            auto next = at::empty({blocks * keep}, long_options);
+            if (const auto *error = TqexRocmCountTopNPass(values.const_data_ptr<int64_t>(),
+                    ids.defined() ? ids.const_data_ptr<int64_t>() : nullptr, length, static_cast<int>(blocks),
+                    static_cast<int>(keep), topn.descending != 0, next.data_ptr<int64_t>(), stream)) {
+                throw std::runtime_error(std::string("ROCm count Top-N: ") + error);
+            }
+            if (blocks == 1) {
+                return next.narrow(0, topn.offset, selected_count);
+            }
+            ids = std::move(next);
+            length = ids.numel();
+        }
+    }
+#endif
     // argsort already returns the original dense group ids.  Keeping a second
     // arange(G) plus index_select(G) needlessly triples the resident INT64
     // index footprint for high-cardinality groupings.
     auto ordered_group_ids =
         at::argsort(values, true, -1, topn.descending != 0);
-    const auto selected_count = std::min(
-        topn.limit, topn.active_group_count - topn.offset);
     return ordered_group_ids.narrow(0, topn.offset, selected_count).contiguous();
 }
 

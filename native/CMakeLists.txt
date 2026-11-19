@@ -68,6 +68,7 @@ target_include_directories(tqex_libtorch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/incl
 target_link_libraries(tqex_libtorch PRIVATE "${TORCH_LIBRARIES}")
 if(TQEX_ROCM_STRING_KERNELS)
     target_sources(tqex_libtorch PRIVATE
+        src/tqex_rocm_count_topn.hip
         src/tqex_rocm_string_kernels.cpp
         src/tqex_rocm_string_kernels.hip)
     target_compile_definitions(tqex_libtorch PRIVATE TQEX_ROCM_STRING_KERNELS=1)

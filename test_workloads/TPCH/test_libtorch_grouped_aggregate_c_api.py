@@ -2773,6 +2773,30 @@ class GroupedAggregateCApiTests(unittest.TestCase):
             finally:
                 self.library.tqex_grouped_aggregate_state_destroy(state)
 
+    def test_cuda_count_topn_cross_block_ties_prefix_and_window(self):
+        if not self.backend_available(0)[0]:
+            self.skipTest("GPU unavailable")
+        total = 8197
+        specs = [GroupedAggregateSpec(1, 2, -1)]
+        status, state, error = self.create_state(specs, group_count=total, device_index=0)
+        self.assertEqual(status, 0, error)
+        try:
+            counts = [(i * 7 + i // 256) % 5 for i in range(total)]
+            counts[-1] = 15  # Outside one tested active prefix.
+            rows = [i for i, count in enumerate(counts) for _ in range(count)]
+            groups = (ctypes.c_int64 * len(rows))(*rows)
+            status, error = self.update_state(state, -1, groups, None, len(rows))
+            self.assertEqual(status, 0, error)
+            for active in (255, 256, 257, total - 1, total):
+                for desc in (0, 1):
+                    expected = sorted(range(active), key=lambda i: (-counts[i] if desc else counts[i], i))
+                    for offset, limit in ((0, 1), (3, 14), (26, 6), (26, 7)):
+                        status, ids, error = self.select_topn(state, GroupedTopNSpec(0, desc, 0, active, limit, offset))
+                        self.assertEqual(status, 0, error)
+                        self.assertEqual(ids, expected[offset:offset + limit])
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
     def test_resident_topn_high_active_prefix_returns_only_bounded_window(self):
         specs = [GroupedAggregateSpec(1, 2, -1)]
         active_groups = 1_000_000
