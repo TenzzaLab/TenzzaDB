@@ -1,0 +1,79 @@
+import ctypes as C
+import os
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import torch
+
+
+U = C.c_uint32
+P = C.c_void_p
+
+
+class Packet(C.Structure):
+    _fields_ = [(k, P) for k in ('bytes', 'ends', 'codes', 'ids')] + [
+        (k, U) for k in ('nbytes', 'entries', 'rows')]
+
+
+class Winner(C.Structure):
+    _fields_ = [(k, C.c_uint64) for k in ('token', 'count', 'first')]
+
+
+Emit = C.CFUNCTYPE(C.c_int, P, U, C.POINTER(Winner), P, U)
+
+
+class API(C.Structure):
+    _fields_ = [
+        ('create', C.CFUNCTYPE(C.c_int, U, U, C.c_uint64, C.POINTER(P), C.c_char_p)),
+        ('push', C.CFUNCTYPE(C.c_int, P, U, C.POINTER(Packet), C.c_char_p)),
+        ('finish', C.CFUNCTYPE(C.c_int, P, U, Emit, P, C.c_char_p)),
+        ('destroy', C.CFUNCTYPE(None, P)),
+    ]
+
+
+@unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), 'ROCm device required')
+class TestCompactCount(unittest.TestCase):
+    def test_concurrent_collision_groups_and_budget(self):
+        default = Path(__file__).resolve().parents[2] / 'native/build/libtqex_libtorch.so'
+        lib = C.CDLL(os.environ.get('TQEX_LIBTORCH_LIBRARY', str(default)))
+        if not hasattr(lib, 'tqex_rocm_compact_count_v1'):
+            self.skipTest('ROCm string kernels not built')
+        lib.tqex_rocm_compact_count_v1.restype = C.POINTER(API)
+        api = lib.tqex_rocm_compact_count_v1().contents
+        msg = C.create_string_buffer(256)
+        session = P()
+        self.assertEqual(api.create(10000, 2, 1, C.byref(session), msg), 1)
+        self.assertFalse(session.value)
+        self.assertEqual(api.create(10000, 2, 64 << 20, C.byref(session), msg), 0)
+        # The first two keys collide under 32-bit FNV-1a before its final mixing.
+        keys = [bytes.fromhex('deaffa35ed36fcb0'), bytes.fromhex('ffab4d08e6e495fb'),
+                b'', b'left\0right', None]
+        first = 1 << 35
+
+        def producer(worker):
+            for batch in range(8):
+                raw = C.create_string_buffer(b''.join(keys[:-1]))
+                ends = (U * 5)(0, 8, 16, 16, 26)
+                codes = (U * 500)(*([0, 1, 2, 3, 0xffffffff] * 100))
+                start = first + (2 * batch + worker) * 500
+                pos = (C.c_int64 * 500)(*range(start, start + 500))
+                packet = Packet(*(C.addressof(x) for x in (raw, ends, codes, pos)), 26, 4, 500)
+                error = C.create_string_buffer(256)
+                self.assertEqual(api.push(session, worker, C.byref(packet), error), 0, error.value)
+
+        result = []
+
+        @Emit
+        def capture(_, index, winner, ptr, length):
+            value = None if length == 0xffffffff else C.string_at(ptr, length)
+            result.append((value, winner.contents.count, winner.contents.first))
+            return 0
+
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(producer, range(2)))
+            self.assertEqual(api.finish(session, 10, capture, None, msg), 0, msg.value)
+            self.assertEqual(result, [(key, 1600, first+i) for i, key in enumerate(keys)])
+        finally:
+            api.destroy(session)

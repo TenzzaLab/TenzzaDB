@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "tqex_compact_count_c_api.h"
 
 #include "duckdb/common/common.hpp"
 #include "tqex_aggregate_c_api.h"
@@ -1397,6 +1398,7 @@ public:
     void Destroy(tqex_aggregate_state *state) const;
 
     int32_t DeviceIndex() const;
+    const tqex_compact_count_api *CompactCountAPI() const;
     uintptr_t ModuleIdentity() const;
     const string &Path() const;
 

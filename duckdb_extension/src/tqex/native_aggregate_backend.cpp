@@ -9241,6 +9241,11 @@ int32_t NativeAggregateBackend::DeviceIndex() const {
     return device_index;
 }
 
+const tqex_compact_count_api *NativeAggregateBackend::CompactCountAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_rocm_compact_count_v1)>(handle, "tqex_rocm_compact_count_v1");
+    return get ? get() : nullptr;
+}
+
 uintptr_t NativeAggregateBackend::ModuleIdentity() const {
     return reinterpret_cast<uintptr_t>(handle);
 }

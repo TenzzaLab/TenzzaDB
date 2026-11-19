@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* One producer owns each worker ID. Offsets are monotone, start at zero,
+ * and end at nbytes; codes index entries (UINT32_MAX denotes SQL NULL).
+ * Host buffers may be reused after push returns. finish follows all pushes. */
+typedef struct {
+    const uint8_t *bytes;
+    const uint32_t *ends, *codes;
+    const int64_t *positions;
+    uint32_t nbytes, entries, rows;
+} tqex_compact_packet;
+typedef struct {
+    uint64_t token, count, first;
+} tqex_compact_winner;
+typedef int (*tqex_compact_emit)(void *, unsigned, const tqex_compact_winner *, const uint8_t *,
+                                 unsigned);
+enum { TQEX_COMPACT_OK = 0, TQEX_COMPACT_RETRY = 1, TQEX_COMPACT_ERROR = -1 };
+/* Each error buffer has space for 256 bytes. Only RETRY permits rescan. */
+typedef struct {
+    int (*create)(unsigned, unsigned, uint64_t, void **, char *);
+    int (*push)(void *, unsigned, const tqex_compact_packet *, char *);
+    int (*finish)(void *, unsigned, tqex_compact_emit, void *, char *);
+    void (*destroy)(void *);
+} tqex_compact_count_api;
+const tqex_compact_count_api *tqex_rocm_compact_count_v1(void);
+#ifdef __cplusplus
+}
+#endif

@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: Apache-2.0
+// Included beside the grouped executor's private scan and result-mapping helpers.
+struct CompactScanLimit {};
+bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s) {
+    if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 || !p.scan ||
+        !p.scan->bind_data || p.scan->function.name != "seq_scan" || !s.scan_global_state ||
+        s.resident_cache_hit || s.resident_cache_build ||
+        s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF ||
+        p.varchar_dictionary_requests.size() != 1 || !p.filter_clauses.empty() ||
+        !p.string_filters.empty() || !p.string_transforms.empty() || p.string_case ||
+        ScanFiltersPushed(p) || p.grouped_filtered_topn || !p.grouped_affine_outputs.empty() ||
+        p.grouped_keys.size() > 1 || p.grouped_having_count_greater_than >= 0 ||
+        p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
+        !p.expression_input_indices.empty())
+        return false;
+    const auto &req = p.varchar_dictionary_requests[0];
+    const auto &type =
+        p.grouped_keys.empty() ? p.grouped_group_key_type : p.grouped_keys[0].logical_type;
+    auto &bind = p.scan->bind_data->Cast<TableScanBindData>();
+    const auto offset = GroupedAggregateSourceOffset(p);
+    const auto source = p.grouped_keys.empty() ? p.grouped_group_key_input_index
+                                               : p.grouped_keys[0].runtime_source_index;
+    if (source != req.output_source || req.output_source >= p.scan->column_ids.size() ||
+        req.rowid_source >= p.scan->column_ids.size() ||
+        p.scan->column_ids[req.output_source] != req.physical_column ||
+        !p.scan->column_ids[req.rowid_source].IsRowIdColumn() || !p.scan->projection_ids.empty() ||
+        !req.grouped_dictionary_key)
+        return false;
+    for (auto source_id : p.grouped_output_sources)
+        if (source_id > offset)
+            return false;
+    return bind.table.IsDuckTable() && bind.table.GetStorage().GetTotalRows() <= (1U << 24) &&
+           req.scan_kind == NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
+           req.bound_collation.empty() && req.rowid_source < p.scan->output_types.size() &&
+           req.output_source < p.scan->output_types.size() &&
+           p.scan->output_types[req.rowid_source].id() == LogicalTypeId::BIGINT &&
+           p.scan->output_types[req.output_source].id() == LogicalTypeId::VARCHAR &&
+           type.id() == LogicalTypeId::VARCHAR && p.grouped_aggregates.size() == 1 &&
+           p.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
+           p.grouped_order_sources.size() == 1 && p.grouped_order_sources[0] == offset &&
+           p.grouped_order_descending.size() == 1 && p.grouped_order_descending[0] &&
+           p.grouped_limit > 0 && p.grouped_limit <= 1024 && p.grouped_offset >= 0 &&
+           p.grouped_offset <= 1024;
+}
+struct CCPayload {
+    std::vector<uint8_t> bytes;
+    std::vector<uint32_t> ends{0}, codes;
+    std::vector<int64_t> ids;
+};
+bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, const tqex_compact_count_api &api,
+                     DataChunk &output) {
+    const auto &scan = *p.scan;
+    const auto &req = p.varchar_dictionary_requests[0];
+    // Leave the ordinary native cursor untouched, even if the fast scan exhausts
+    // its budget after claiming row groups. Both cursors share one snapshot.
+    auto runtime = CreateNativeScanRuntimeState(ctx, scan);
+    auto global = runtime.global_state.get();
+    auto seed = runtime.local_state.get();
+    if (!global || !seed)
+        return false;
+    unsigned workers = std::min<idx_t>(
+        std::min<idx_t>(8, TaskScheduler::GetScheduler(ctx.client).NumberOfThreads()),
+        std::max<idx_t>(1, global->MaxThreads()));
+    struct Scope {
+        void *session = nullptr;
+        const tqex_compact_count_api *api = nullptr;
+        ~Scope() {
+            if (session)
+                api->destroy(session);
+        }
+    } gpu;
+    char msg[256]{};
+    gpu.api = &api;
+    auto bound = scan.bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows();
+    const auto init =
+        api.create(NumericCast<unsigned>(bound), workers,
+                   std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes()),
+                   &gpu.session, msg);
+    if (init == TQEX_COMPACT_RETRY)
+        return false;
+    if (init != TQEX_COMPACT_OK)
+        throw ExecutorException("compact count create failed: %s", msg);
+    std::vector<std::exception_ptr> errors(workers);
+    std::vector<std::thread> threads;
+    std::atomic<size_t> bytes_read{0}, rows_read{0};
+    const bool trace = std::getenv("TQEX_COMPACT_COUNT_TRACE") != nullptr;
+    std::atomic<bool> exhausted{false};
+    auto run = [&](unsigned w) {
+        try {
+            unique_ptr<LocalTableFunctionState> owned;
+            if (w) {
+                TableFunctionInitInput ti(scan.bind_data.get(), scan.column_ids,
+                                          scan.projection_ids, scan.table_filters.get());
+                owned = scan.function.init_local(ctx, ti, global);
+            }
+            TableFunctionInput in(scan.bind_data.get(), w ? owned.get() : seed, global);
+            DataChunk chunk;
+            chunk.Initialize(ctx.client, scan.output_types);
+            std::vector<uint32_t> map;
+            std::string id;
+            CCPayload a;
+            auto flush = [&]() {
+                if (a.codes.empty())
+                    return;
+                tqex_compact_packet packet = {a.bytes.data(),           a.ends.data(),
+                                              a.codes.data(),           a.ids.data(),
+                                              (uint32_t)a.bytes.size(), (uint32_t)a.ends.size() - 1,
+                                              (uint32_t)a.codes.size()};
+                char error[256]{};
+                int rc = api.push(gpu.session, w, &packet, error);
+                if (rc == TQEX_COMPACT_RETRY)
+                    throw CompactScanLimit{};
+                if (rc)
+                    throw ExecutorException("compact count update failed: %s", error);
+                a.bytes.clear();
+                a.ends.resize(1);
+                a.codes.clear();
+                a.ids.clear();
+                map.clear();
+                id.clear();
+            };
+            for (;;) {
+                if (exhausted.load())
+                    return;
+                chunk.Reset();
+                scan.function.function(ctx.client, in, chunk);
+                idx_t n = chunk.size();
+                if (!n)
+                    break;
+                if (rows_read.fetch_add(n) + n > (1u << 24))
+                    throw CompactScanLimit{};
+                if (a.codes.size() >= 32768 || a.bytes.size() >= (4u << 20))
+                    flush();
+                auto &v = chunk.data[req.output_source];
+                UnifiedVectorFormat f, g;
+                bool dict = v.GetVectorType() == VectorType::DICTIONARY_VECTOR &&
+                            DictionaryVector::DictionarySize(v).IsValid() &&
+                            !DictionaryVector::DictionaryId(v).empty() &&
+                            DictionaryVector::Child(v).GetVectorType() == VectorType::FLAT_VECTOR;
+                if (dict) {
+                    auto &next = DictionaryVector::DictionaryId(v);
+                    auto size = DictionaryVector::DictionarySize(v).GetIndex();
+                    if (next != id || size != map.size()) {
+                        id = next;
+                        map.assign(size, UINT32_MAX);
+                    }
+                } else {
+                    id.clear();
+                    map.clear();
+                }
+                v.ToUnifiedFormat(n, f);
+                chunk.data[req.rowid_source].ToUnifiedFormat(n, g);
+                auto str = reinterpret_cast<const string_t *>(f.data);
+                auto pos = reinterpret_cast<const int64_t *>(g.data);
+                auto initial = a.bytes.size();
+                if (g.validity.AllValid() && !g.sel->IsSet()) {
+                    if (*std::min_element(pos, pos + n) < 0)
+                        throw ExecutorException("negative row position");
+                    a.ids.insert(a.ids.end(), pos, pos + n);
+                } else
+                    for (idx_t r = 0; r < n; ++r) {
+                        auto i = g.sel->get_index(r);
+                        if (!g.validity.RowIsValid(i) || pos[i] < 0)
+                            throw ExecutorException("invalid compact row position");
+                        a.ids.push_back(pos[i]);
+                    }
+                auto cb = a.codes.size();
+                a.codes.resize(cb + n);
+                auto *dst = a.codes.data() + cb;
+                if (!dict && f.validity.AllValid() && !f.sel->IsSet()) {
+                    size_t incoming = 0;
+                    for (idx_t r = 0; r < n; r++) {
+                        if (str[r].GetSize() > (64u << 20))
+                            throw CompactScanLimit{};
+                        incoming += str[r].GetSize();
+                    }
+                    if (initial + incoming > (80u << 20))
+                        throw CompactScanLimit{};
+                    a.bytes.resize(initial + incoming);
+                    auto ec = a.ends.size();
+                    a.ends.resize(ec + n);
+                    auto off = initial;
+                    for (idx_t r = 0; r < n; r++) {
+                        auto len = str[r].GetSize();
+                        if (len)
+                            std::memcpy(a.bytes.data() + off, str[r].GetData(), len);
+                        off += len;
+                        a.ends[ec + r] = off;
+                        dst[r] = ec + r - 1;
+                    }
+                } else
+                    for (idx_t r = 0; r < n; ++r) {
+                        auto i = f.sel->get_index(r);
+                        if (!f.validity.RowIsValid(i)) {
+                            dst[r] = UINT32_MAX;
+                            continue;
+                        }
+                        if (dict && i >= map.size())
+                            throw InternalException("invalid compact dictionary index");
+                        uint32_t code = dict ? map[i] : UINT32_MAX;
+                        if (code == UINT32_MAX) {
+                            code = a.ends.size() - 1;
+                            auto len = str[i].GetSize();
+                            if (len > (64u << 20) || a.bytes.size() + len > (80u << 20))
+                                throw CompactScanLimit{};
+                            auto end = a.bytes.size();
+                            a.bytes.resize(end + len);
+                            if (len)
+                                std::memcpy(a.bytes.data() + end, str[i].GetData(), len);
+                            a.ends.push_back(a.bytes.size());
+                            if (dict)
+                                map[i] = code;
+                        }
+                        dst[r] = code;
+                    }
+                auto delta = a.bytes.size() - initial;
+                if (bytes_read.fetch_add(delta) + delta > (1ULL << 30))
+                    throw CompactScanLimit{};
+            }
+            if (!exhausted.load())
+                flush();
+        } catch (const CompactScanLimit &) {
+            exhausted.store(true);
+        } catch (const std::bad_alloc &) {
+            exhausted.store(true);
+        } catch (...) {
+            errors[w] = std::current_exception();
+            exhausted.store(true);
+        }
+    };
+    try {
+        for (unsigned w = 1; w < workers; w++)
+            threads.emplace_back(run, w);
+        run(0);
+    } catch (...) {
+        for (auto &t : threads)
+            t.join();
+        throw;
+    }
+    for (auto &t : threads)
+        t.join();
+    for (auto &e : errors)
+        if (e)
+            std::rethrow_exception(e);
+    if (exhausted.load()) {
+        if (trace)
+            std::fprintf(stderr, "TQEX_COMPACT_COUNT retry rows_read=%llu\n",
+                         static_cast<unsigned long long>(rows_read.load()));
+        return false;
+    }
+    struct Result {
+        std::vector<Value> keys;
+        std::vector<tqex_compact_winner> winners;
+        std::exception_ptr error;
+    } result;
+    auto emit = [](void *ctx, unsigned, const tqex_compact_winner *v, const uint8_t *ptr,
+                   unsigned n) {
+        auto &r = *static_cast<Result *>(ctx);
+        try {
+            r.winners.push_back(*v);
+            r.keys.push_back(n == UINT32_MAX
+                                 ? Value(LogicalType::VARCHAR)
+                                 : Value(n ? std::string(reinterpret_cast<const char *>(ptr), n)
+                                           : std::string()));
+            return 0;
+        } catch (...) {
+            r.error = std::current_exception();
+            return -1;
+        }
+    };
+    unsigned k = p.grouped_limit + p.grouped_offset;
+    int rc = api.finish(gpu.session, k, emit, &result, msg);
+    if (result.error)
+        std::rethrow_exception(result.error);
+    if (rc == TQEX_COMPACT_RETRY)
+        return false;
+    if (rc)
+        throw ExecutorException("compact count finish failed: %s", msg);
+    unsigned n = result.keys.size();
+    unsigned offset = std::min<unsigned>(p.grouped_offset, n);
+    output.SetCardinality(n - offset);
+    for (unsigned i = offset; i < n; i++) {
+        auto &v = result.winners[i];
+        auto &key = result.keys[i];
+        for (idx_t j = 0; j < p.grouped_output_sources.size(); j++) {
+            auto src = p.grouped_output_sources[j];
+            output.SetValue(j, i - offset,
+                            src == 0 ? key
+                            : src == GroupedAggregateSourceOffset(p)
+                                ? Value::BIGINT(v.count)
+                                : GroupedLiteralOutputValue(p, src - 1));
+        }
+    }
+    if (trace)
+        std::fprintf(stderr, "TQEX_COMPACT_COUNT complete rows_read=%llu\n",
+                     static_cast<unsigned long long>(rows_read.load()));
+    return true;
+}

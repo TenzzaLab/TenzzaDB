@@ -48,6 +48,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include "duckdb/parallel/task_scheduler.hpp"
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -7805,6 +7806,7 @@ const LogicalType &GroupedKeyType(const NativePlan &plan, idx_t key_index) {
     return plan.grouped_group_key_type;
 }
 
+#include "execution/compact_count_scan.inc"
 Value GroupedKeyValue(const LogicalType &type, int64_t group_id) {
     switch (type.id()) {
     case LogicalTypeId::TINYINT:
@@ -15129,6 +15131,13 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
         if (native_plan->kind == NativePlanKind::GROUPED_AGGREGATE_SCAN) {
             if (state.grouped_finished) {
                 return SourceResultType::FINISHED;
+            }
+            if (!state.grouped_prepared && CompactCountAdmitted(*native_plan, state)) {
+                const auto *api = native_plan->aggregate_backend->CompactCountAPI();
+                if (api && RunCompactCount(context, *native_plan, *api, chunk)) {
+                    state.grouped_finished = true;
+                    return SourceResultType::FINISHED;
+                }
             }
             if (state.grouped_topn_pipeline_hit) {
                 if (!state.grouped_prepared) {
