@@ -8,6 +8,21 @@
 #include <stdexcept>
 #include <string>
 
+at::Tensor RunRocmStringPairEquality(const at::Tensor &left_offsets, const at::Tensor &left_bytes,
+                                    const at::Tensor &left_ids, const at::Tensor &right_offsets,
+                                    const at::Tensor &right_bytes, const at::Tensor &right_ids) {
+    const c10::hip::HIPGuard guard(left_ids.get_device());
+    const auto stream = c10::hip::getCurrentHIPStream(left_ids.get_device());
+    auto out = at::empty({left_ids.numel()}, left_ids.options().dtype(at::kBool));
+    if (const auto *error = TqexRocmStringPairEquality(
+            {left_offsets.contiguous().const_data_ptr<int64_t>(), left_bytes.contiguous().const_data_ptr<uint8_t>(),
+             left_ids.contiguous().const_data_ptr<int64_t>()},
+            {right_offsets.contiguous().const_data_ptr<int64_t>(), right_bytes.contiguous().const_data_ptr<uint8_t>(),
+             right_ids.contiguous().const_data_ptr<int64_t>()}, left_ids.numel(), out.data_ptr<bool>(), stream.stream()))
+        throw std::runtime_error(std::string("ROCm string pair equality: ") + error);
+    return out;
+}
+
 void RunRocmRunSort(const at::Tensor &keys, const at::Tensor &indices,
                     at::Tensor &sorted, at::Tensor &order) {
     const c10::hip::HIPGuard guard(keys.get_device());

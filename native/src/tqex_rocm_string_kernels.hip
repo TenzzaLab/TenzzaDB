@@ -137,6 +137,15 @@ __device__ int CompareStringSlices(const uint8_t *left_bytes, int64_t left_start
     return (left_length > right_length) - (left_length < right_length);
 }
 
+__global__ void EqualStringPairs(RocmIndexedStrings left, RocmIndexedStrings right, int64_t rows, bool *out) {
+    const auto i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= rows) return;
+    const auto l = left.ids[i], r = right.ids[i];
+    const auto a = left.offsets[l], b = right.offsets[r];
+    const auto n = left.offsets[l+1] - a;
+    out[i] = n == right.offsets[r+1] - b && CompareStringSlices(left.bytes, a, n, right.bytes, b, n) == 0;
+}
+
 __global__ void CompareStringOrder(const int64_t *left_starts, const int64_t *left_lengths,
                                    const uint8_t *left_bytes, const int64_t *right_starts,
                                    const int64_t *right_lengths, const uint8_t *right_bytes,
@@ -411,6 +420,13 @@ const char *TqexRocmStringGroupEquality(const int64_t *starts, const int64_t *le
     }
     CompareGroupRows<<<Blocks(rows), kThreads, 0, static_cast<hipStream_t>(stream)>>>(
         starts, lengths, bytes, row_groups, group_first, rows, equal);
+    return LaunchError();
+}
+
+const char *TqexRocmStringPairEquality(RocmIndexedStrings left, RocmIndexedStrings right,
+                                      int64_t count, bool *out, void *stream) {
+    if (!count) return nullptr;
+    EqualStringPairs<<<Blocks(count), kThreads, 0, static_cast<hipStream_t>(stream)>>>(left, right, count, out);
     return LaunchError();
 }
 

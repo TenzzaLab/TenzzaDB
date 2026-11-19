@@ -2,6 +2,9 @@
 
 #include "tqex_batch_internal.hpp"
 #include "tqex_thread_config_internal.hpp"
+#ifdef TQEX_ROCM_STRING_KERNELS
+#include "tqex_rocm_string_kernels.hpp"
+#endif
 
 #include <ATen/ATen.h>
 #include <ATen/Parallel.h>
@@ -402,6 +405,13 @@ ResidentStringBuffer GatherStrings(
         result.bytes = source_bytes.narrow(0, 0, 0);
         return result;
     }
+#ifdef TQEX_ROCM_STRING_KERNELS
+    if (device.is_cuda() && source_bytes.is_contiguous()) {
+        result.bytes = at::empty({byte_count}, source_bytes.options());
+        RunRocmPackStrings(starts, result.offsets, source_bytes, result.bytes);
+        return result;
+    }
+#endif
     auto destination = at::arange(
         byte_count,
         at::TensorOptions().dtype(at::kLong).device(device));
@@ -830,6 +840,13 @@ TupleFingerprints BuildStringFingerprints(
     if (row_count == 0) {
         return {at::empty({0}, long_options), at::empty({0}, long_options)};
     }
+#ifdef TQEX_ROCM_STRING_KERNELS
+    if (device.is_cuda()) {
+        at::Tensor first, second;
+        RunRocmStringFingerprints(starts.contiguous(), lengths.contiguous(), strings.bytes.contiguous(), first, second);
+        return {std::move(first), std::move(second)};
+    }
+#endif
     // The TCR bytes are already compact and row ordered. Map every byte to its
     // owner once, derive its within-string position once, then scatter two
     // independent position-sensitive mixes. This replaces nine sampled
@@ -1050,6 +1067,12 @@ at::Tensor ExactLocalStringMatches(
     }
     const auto pair_count = row_ids.numel();
     const auto device = row_ids.device();
+#ifdef TQEX_ROCM_STRING_KERNELS
+    if (device.is_cuda()) {
+        return RunRocmStringPairEquality(strings.offsets, strings.bytes, row_ids,
+                                         strings.offsets, strings.bytes, representative_ids);
+    }
+#endif
     const auto long_options =
         at::TensorOptions().dtype(at::kLong).device(device);
     auto starts = strings.offsets.narrow(0, 0, strings.RowCount());
@@ -1269,6 +1292,12 @@ at::Tensor ExactStringCandidateMatches(
         return matches;
     }
     const auto &arena = state->dense_strings[component];
+#ifdef TQEX_ROCM_STRING_KERNELS
+    if (state->device.is_cuda()) {
+        return RunRocmStringPairEquality(queries.offsets, queries.bytes, query_ids,
+                                         arena.offsets, arena.bytes, dense_ids);
+    }
+#endif
     auto query_starts = queries.offsets.index_select(0, query_ids);
     auto query_lengths =
         queries.offsets.index_select(0, query_ids + 1) - query_starts;

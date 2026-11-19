@@ -8,6 +8,17 @@ namespace at {
 class Tensor;
 }
 
+struct RocmIndexedStrings {
+    const int64_t *offsets;
+    const uint8_t *bytes;
+    const int64_t *ids;
+};
+const char *TqexRocmStringPairEquality(RocmIndexedStrings left, RocmIndexedStrings right,
+                                      int64_t count, bool *out, void *stream);
+at::Tensor RunRocmStringPairEquality(const at::Tensor &left_offsets, const at::Tensor &left_bytes,
+                                    const at::Tensor &left_ids, const at::Tensor &right_offsets,
+                                    const at::Tensor &right_bytes, const at::Tensor &right_ids);
+
 at::Tensor TryRocmLocalRepresentatives(const at::Tensor &starts, const at::Tensor &lengths,
                                        const at::Tensor &bytes, const at::Tensor &primary);
 const char *TqexRocmLocalRepresentatives(const int64_t *starts, const int64_t *lengths,
