@@ -1265,6 +1265,26 @@ LocalStringEncodeResult EncodeLocalStrings(tqex_group_key_state *state,
     }
 #if defined(TQEX_ROCM_STRING_KERNELS)
     const bool use_row_kernel = device.is_cuda();
+    if (use_row_kernel) {
+        auto first = TryRocmLocalRepresentatives(strings.starts, strings.lengths, strings.bytes,
+                                                row_fingerprints.primary);
+        if (first.defined()) {
+            auto first_mask = first.eq(at::arange(row_count, long_options));
+            auto representatives = SelectRows(first_mask);
+            auto codes = at::cumsum(first_mask, 0, at::kLong).index_select(0, first) - 1;
+            auto categories = GatherStrings(strings, representatives);
+            StringFingerprints fingerprints{
+                row_fingerprints.primary.index_select(0, representatives),
+                row_fingerprints.secondary.index_select(0, representatives),
+                row_fingerprints.lengths.index_select(0, representatives)};
+            if (profile) {
+                profile->local_fingerprint_groups += representatives.numel();
+                profile->local_encode_ms += ElapsedMilliseconds(started);
+            }
+            return {std::move(codes), std::move(categories), std::move(fingerprints),
+                    std::move(representatives), false};
+        }
+    }
 #else
     constexpr bool use_row_kernel = false;
 #endif
@@ -1366,6 +1386,15 @@ StringLookupRun MakeLookupRun(at::Tensor primary, at::Tensor secondary,
     // Lookup narrows ranges with searchsorted(primary), then checks secondary,
     // length, and full bytes explicitly.  Only primary must be sorted; the
     // other two stable refinements only add work to every LSM merge.
+#if defined(TQEX_ROCM_STRING_KERNELS)
+    if (row_count > 1 && primary.is_cuda()) {
+        auto sorted = at::empty_like(primary);
+        auto indices = at::empty_like(order);
+        RunRocmRunSort(primary, order, sorted, indices);
+        return {std::move(sorted), secondary.index_select(0, indices),
+                lengths.index_select(0, indices), dense_ids.index_select(0, indices), row_count};
+    }
+#endif
     order = StableArgsort(primary, order);
     return {primary.index_select(0, order), secondary.index_select(0, order),
             lengths.index_select(0, order), dense_ids.index_select(0, order),

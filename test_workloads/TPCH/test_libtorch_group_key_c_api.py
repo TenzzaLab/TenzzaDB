@@ -3798,6 +3798,20 @@ class _GroupKeyTestCase(unittest.TestCase):
         self.assertEqual(self.run_string_case(0, morsels), self.run_string_case(-1, morsels))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_string_contended_first_occurrence_across_blocks(self):
+        hot = [b"z\xff", b"", b"\x00a", b"other"]
+        rows = [hot[(i // 17 + i % 3) % len(hot)] for i in range(8193)]
+        morsels = [(values, [i % 113 != 1 for i in range(len(values))],
+                    [i % 7 != 0 for i in range(len(values))])
+                   for values in (rows, [b"new"] + rows[::-1])]
+        keys, counts, _, null_id = self.expected_string_from_morsels(morsels)
+        for bits in ("0", "64"):
+            with self.subTest(bits=bits), mock.patch.dict(os.environ, {"TQEX_TEST_STRING_FINGERPRINT_BITS": bits}):
+                actual = self.run_string_case(0, morsels)
+                self.assertEqual((actual["exported_strings"], actual["counts"], actual["null_group_id"]),
+                                 (keys, counts, null_id))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_string_representatives_preserve_discovery_order(self):
         prefix = b"x" * 128
         z, a = prefix + b"z", prefix + b"a"

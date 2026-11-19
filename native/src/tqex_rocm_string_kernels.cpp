@@ -8,6 +8,51 @@
 #include <stdexcept>
 #include <string>
 
+void RunRocmRunSort(const at::Tensor &keys, const at::Tensor &indices,
+                    at::Tensor &sorted, at::Tensor &order) {
+    const c10::hip::HIPGuard guard(keys.get_device());
+    const auto stream = c10::hip::getCurrentHIPStream(keys.get_device()).stream();
+    std::size_t size = 0;
+    auto sort = [&](void *workspace) {
+        if (const auto *error = TqexRocmRadixPairs(workspace, size, keys.const_data_ptr<int64_t>(),
+                sorted.data_ptr<int64_t>(), indices.const_data_ptr<int64_t>(), order.data_ptr<int64_t>(),
+                keys.numel(), stream)) {
+            throw std::runtime_error(std::string("ROCm run radix sort: ") + error);
+        }
+    };
+    sort(nullptr);
+    auto scratch = at::empty({static_cast<int64_t>(size ? size : 1)}, keys.options().dtype(at::kByte));
+    sort(scratch.data_ptr());
+}
+
+at::Tensor TryRocmLocalRepresentatives(const at::Tensor &starts, const at::Tensor &lengths,
+                                       const at::Tensor &bytes, const at::Tensor &primary) {
+    const auto rows = starts.numel();
+    // Bound scratch and keep slot arithmetic in signed 32 bits.
+    if (rows == 0 || rows > (1 << 22)) {
+        return {};
+    }
+    const c10::hip::HIPGuard guard(bytes.get_device());
+    int capacity = 2;
+    while (capacity < rows * 2) {
+        capacity *= 2;
+    }
+    const auto opts = starts.options().dtype(at::kInt);
+    auto table = at::full({capacity}, -1, opts);
+    auto slots = at::empty({rows}, opts);
+    auto representatives = at::empty_like(starts);
+    auto failed = at::zeros({1}, opts);
+    if (const auto *error = TqexRocmLocalRepresentatives(
+            starts.const_data_ptr<int64_t>(), lengths.const_data_ptr<int64_t>(),
+            bytes.const_data_ptr<uint8_t>(), primary.const_data_ptr<int64_t>(),
+            static_cast<int>(rows), table.data_ptr<int>(), capacity, slots.data_ptr<int>(),
+            representatives.data_ptr<int64_t>(), failed.data_ptr<int>(),
+            c10::hip::getCurrentHIPStream(bytes.get_device()).stream())) {
+        throw std::runtime_error(std::string("ROCm local representatives: ") + error);
+    }
+    return failed.item<int>() ? at::Tensor() : representatives;
+}
+
 void RunRocmMergeRuns(RocmLookupRunInput left, RocmLookupRunInput right,
                       RocmLookupRunOutput out, int device) {
     const c10::hip::HIPGuard guard(static_cast<c10::DeviceIndex>(device));

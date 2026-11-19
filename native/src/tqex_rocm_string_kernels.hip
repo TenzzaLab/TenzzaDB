@@ -2,6 +2,7 @@
 #include "tqex_rocm_string_kernels.hpp"
 
 #include <hip/hip_runtime.h>
+#include <rocprim/device/device_radix_sort.hpp>
 
 namespace {
 
@@ -147,6 +148,46 @@ __global__ void CompareStringOrder(const int64_t *left_starts, const int64_t *le
     }
 }
 
+__global__ void IndexLocalRows(const int64_t *starts, const int64_t *lengths,
+                               const uint8_t *bytes, const int64_t *primary,
+                               int rows, int *table, int mask, int *slots, int *failed) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) {
+        return;
+    }
+    int slot = static_cast<uint64_t>(primary[row]) & mask;
+    for (int probe = 0; probe < 64; ++probe, slot = (slot + 1) & mask) {
+        const int previous = atomicCAS(table + slot, -1, row);
+        if (previous < 0) {
+            slots[row] = slot;
+            return;
+        }
+        if (primary[previous] != primary[row]) {
+            continue;
+        }
+        const auto length = lengths[row];
+        if (length != lengths[previous] || CompareStringSlices(
+                bytes, starts[row], length, bytes, starts[previous], length) != 0) {
+            break;
+        }
+        // Once occupied, a slot may only change to an earlier byte-equal row.
+        if (row < previous) {
+            atomicMin(table + slot, row);
+        }
+        slots[row] = slot;
+        return;
+    }
+    slots[row] = -1;
+    atomicExch(failed, 1);
+}
+
+__global__ void ReadLocalFirstRows(const int *table, const int *slots, int rows, int64_t *first) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row < rows) {
+        first[row] = slots[row] < 0 ? -1 : table[slots[row]];
+    }
+}
+
 __global__ void LookupStringRows(RocmStringLookupView q, RocmStringLookupView run,
                                  const int64_t *lengths, const int64_t *ids,
                                  int64_t *matches, int64_t *counts) {
@@ -276,6 +317,28 @@ __global__ void TransformRows(const int64_t *offsets, const uint8_t *bytes,
 }
 
 } // namespace
+
+const char *TqexRocmRadixPairs(void *scratch, std::size_t &size, const int64_t *keys,
+                              int64_t *sorted, const int64_t *indices, int64_t *order,
+                              int64_t rows, void *stream) {
+    const auto status = rocprim::radix_sort_pairs(scratch, size, keys, sorted, indices, order,
+                                                  rows, 0, 64, static_cast<hipStream_t>(stream));
+    return status == hipSuccess ? nullptr : hipGetErrorString(status);
+}
+
+const char *TqexRocmLocalRepresentatives(const int64_t *starts, const int64_t *lengths,
+                                         const uint8_t *bytes, const int64_t *primary,
+                                         int rows, int *table, int capacity, int *slots,
+                                         int64_t *representatives, int *failed, void *stream_handle) {
+    auto stream = static_cast<hipStream_t>(stream_handle);
+    IndexLocalRows<<<Blocks(rows), kThreads, 0, stream>>>(starts, lengths, bytes, primary, rows,
+                                                         table, capacity - 1, slots, failed);
+    if (const auto *error = LaunchError()) {
+        return error;
+    }
+    ReadLocalFirstRows<<<Blocks(rows), kThreads, 0, stream>>>(table, slots, rows, representatives);
+    return LaunchError();
+}
 
 const char *TqexRocmMergeRuns(RocmLookupRunInput left, RocmLookupRunInput right,
                               RocmLookupRunOutput out, void *stream) {

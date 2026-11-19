@@ -2,10 +2,18 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 
 namespace at {
 class Tensor;
 }
+
+at::Tensor TryRocmLocalRepresentatives(const at::Tensor &starts, const at::Tensor &lengths,
+                                       const at::Tensor &bytes, const at::Tensor &primary);
+const char *TqexRocmLocalRepresentatives(const int64_t *starts, const int64_t *lengths,
+                                         const uint8_t *bytes, const int64_t *primary,
+                                         int rows, int *table, int capacity, int *slots,
+                                         int64_t *representatives, int *failed, void *stream);
 
 struct RocmStringLookupView {
     const int64_t *primary;
@@ -14,6 +22,12 @@ struct RocmStringLookupView {
     const uint8_t *bytes;
     int64_t rows;
 };
+
+void RunRocmRunSort(const at::Tensor &keys, const at::Tensor &indices,
+                    at::Tensor &sorted, at::Tensor &order);
+const char *TqexRocmRadixPairs(void *scratch, std::size_t &size, const int64_t *keys,
+                              int64_t *sorted, const int64_t *indices, int64_t *order,
+                              int64_t rows, void *stream);
 
 struct RocmLookupRunInput {
     const int64_t *primary, *secondary, *lengths, *ids;
