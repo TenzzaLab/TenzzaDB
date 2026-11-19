@@ -2749,6 +2749,30 @@ class GroupedAggregateCApiTests(unittest.TestCase):
         finally:
             self.library.tqex_grouped_aggregate_state_destroy(state)
 
+    def test_selected_finalize_windows_keep_order_and_reject_invalid_ids(self):
+        specs = [GroupedAggregateSpec(1, 2, -1)]
+        for device in (-1, 0):
+            if not self.backend_available(device)[0]:
+                continue
+            status, state, error = self.create_state(specs, group_count=67, device_index=device)
+            self.assertEqual(status, 0, error)
+            try:
+                groups = (ctypes.c_int64 * 3)(0, 2, 2)
+                self.assertEqual(self.update_state(state, -1, groups, None, 3)[0], 0)
+                for count in (0, 1, 64, 65):
+                    ids = list(reversed(range(count)))
+                    status, selected, error = self.finalize_selected(state, ids, 1)
+                    self.assertEqual(status, 0, error)
+                    self.assertEqual([(row.group_index, row.int64_value) for row in selected],
+                                     [(i, {0: 1, 2: 2}.get(i, 0)) for i in ids])
+                    if count > 1:
+                        for invalid, reason in ((ids[0], 'duplicates'), (-1, 'outside'), (67, 'outside')):
+                            status, _, error = self.finalize_selected(state, ids[:-1] + [invalid], 1)
+                            self.assertNotEqual(status, 0)
+                            self.assertIn(reason, error)
+            finally:
+                self.library.tqex_grouped_aggregate_state_destroy(state)
+
     def test_resident_topn_high_active_prefix_returns_only_bounded_window(self):
         specs = [GroupedAggregateSpec(1, 2, -1)]
         active_groups = 1_000_000

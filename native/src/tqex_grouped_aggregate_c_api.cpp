@@ -1683,11 +1683,25 @@ at::Tensor ValidateSelectedGroupIds(tqex_grouped_aggregate_state *state,
         throw std::invalid_argument(
             "selected group_ids must not be null when group_id_count is positive");
     }
+    // This C API receives host IDs. Validate short output windows before
+    // transfer; keep the caller's order for the subsequent resident gather.
+    std::array<int64_t, 64> ordered;
+    if (group_id_count <= static_cast<int64_t>(ordered.size())) {
+        for (int64_t i = 0; i < group_id_count; ++i) {
+            if (group_ids[i] < 0 || group_ids[i] >= state->active_group_count) {
+                throw std::out_of_range("selected group id is outside the logical active group range");
+            }
+            ordered[i] = group_ids[i];
+        }
+        const auto end = ordered.begin() + group_id_count;
+        std::sort(ordered.begin(), end);
+        if (std::adjacent_find(ordered.begin(), end) != end) {
+            throw std::invalid_argument("selected group ids must not contain duplicates");
+        }
+        return LoadTensorFromBlob(group_ids, group_id_count, at::kLong, state->device);
+    }
     auto selected = LoadTensorFromBlob(
         group_ids, group_id_count, at::kLong, state->device).to(at::kLong);
-    if (group_id_count == 0) {
-        return selected;
-    }
     const auto min_group = selected.min().item<int64_t>();
     const auto max_group = selected.max().item<int64_t>();
     if (min_group < 0 || max_group >= state->active_group_count) {
