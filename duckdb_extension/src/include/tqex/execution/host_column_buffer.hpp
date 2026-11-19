@@ -61,7 +61,7 @@ public:
         return active;
     }
 
-    void Append(Vector &input, idx_t count) {
+    void Append(Vector &input, idx_t count, int64_t measured_string_bytes = -1) {
         UnifiedVectorFormat format;
         input.ToUnifiedFormat(count, format);
         const bool identity = !format.sel->IsSet();
@@ -107,7 +107,7 @@ public:
             AppendValues<double>(format, count, identity, float64_values);
             break;
         case LogicalTypeId::VARCHAR:
-            AppendStrings(format, count);
+            AppendStrings(format, count, measured_string_bytes);
             break;
         default:
             throw InternalException("unsupported native scan morsel input type");
@@ -401,18 +401,20 @@ private:
         destination.reserve(std::max<idx_t>(required, doubled));
     }
 
-    void AppendStrings(const UnifiedVectorFormat &format, idx_t count) {
+    void AppendStrings(const UnifiedVectorFormat &format, idx_t count, int64_t measured_bytes) {
         const auto source = reinterpret_cast<const string_t *>(format.data);
         ReserveAmortized(string_offsets, count);
         // String scans used to call vector::insert once per row. ClickBench
         // Q11/Q12/Q24-Q27 decode up to 100M VARCHARs, so the per-row capacity
         // check and short memcpy dominated the host scan. Size the payload
         // once, then copy into the known destination range.
-        idx_t incoming_bytes = 0;
-        for (idx_t row = 0; row < count; row++) {
-            const auto source_index = format.sel->get_index(row);
-            if (format.validity.RowIsValid(source_index)) {
-                incoming_bytes += source[source_index].GetSize();
+        idx_t incoming_bytes = measured_bytes >= 0 ? idx_t(measured_bytes) : 0;
+        if (measured_bytes < 0) {
+            for (idx_t row = 0; row < count; row++) {
+                const auto source_index = format.sel->get_index(row);
+                if (format.validity.RowIsValid(source_index)) {
+                    incoming_bytes += source[source_index].GetSize();
+                }
             }
         }
         const auto start = string_bytes.size();
@@ -420,19 +422,24 @@ private:
         if (required > string_bytes.size()) {
             string_bytes.resize(required);
         }
-        auto *destination = string_bytes.data() + start;
+        idx_t cursor = start;
         for (idx_t row = 0; row < count; row++) {
             const auto source_index = format.sel->get_index(row);
             if (format.validity.RowIsValid(source_index)) {
                 const auto &value = source[source_index];
                 const auto size = value.GetSize();
                 if (size > 0) {
-                    std::memcpy(destination, value.GetData(), size);
-                    destination += size;
+                    if (size > required - cursor) {
+                        throw InternalException("native VARCHAR chunk exceeds its measured size");
+                    }
+                    std::memcpy(string_bytes.data() + cursor, value.GetData(), size);
+                    cursor += size;
                 }
             }
-            string_offsets.push_back(NumericCast<int64_t>(
-                destination - string_bytes.data()));
+            string_offsets.push_back(NumericCast<int64_t>(cursor));
+        }
+        if (cursor != required) {
+            throw InternalException("native VARCHAR chunk shorter than its measured size");
         }
     }
 

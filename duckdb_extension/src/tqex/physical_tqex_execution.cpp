@@ -7244,18 +7244,10 @@ public:
         }
     }
 
-    void Append(DataChunk &chunk) {
-        for (idx_t column = 0; column < columns.size(); column++) {
-            if (columns[column].Active() && !omit_raw_varchar[column]) {
-                columns[column].Append(chunk.data[column], chunk.size());
-            }
-        }
-        row_count += chunk.size();
-    }
-
-    bool WouldExceedStringBudget(DataChunk &chunk) const {
+    void AppendBudgeted(DataChunk &chunk, TqexExecutionSourceState &state) {
         idx_t current_bytes = 0;
         idx_t incoming_bytes = 0;
+        measured_bytes.resize(columns.size(), -1);
         for (idx_t column = 0; column < columns.size(); column++) {
             if (!columns[column].Active() ||
                 omit_raw_varchar[column] ||
@@ -7266,19 +7258,30 @@ public:
             UnifiedVectorFormat format;
             chunk.data[column].ToUnifiedFormat(chunk.size(), format);
             const auto strings = reinterpret_cast<const string_t *>(format.data);
+            idx_t bytes = 0;
             for (idx_t row = 0; row < chunk.size(); row++) {
                 const auto source_index = format.sel->get_index(row);
                 if (format.validity.RowIsValid(source_index)) {
-                    incoming_bytes += strings[source_index].GetSize();
+                    bytes += strings[source_index].GetSize();
                 }
             }
+            measured_bytes[column] = NumericCast<int64_t>(bytes);
+            incoming_bytes += bytes;
         }
         if (incoming_bytes > NATIVE_STRING_MORSEL_BYTES) {
             throw OutOfMemoryException(
                 "one DuckDB scan chunk contains %llu bytes of required strings, above the %llu-byte native morsel cap",
                 incoming_bytes, NATIVE_STRING_MORSEL_BYTES);
         }
-        return current_bytes + incoming_bytes > NATIVE_STRING_MORSEL_BYTES;
+        if (current_bytes + incoming_bytes > NATIVE_STRING_MORSEL_BYTES) {
+            Flush(state);
+        }
+        for (idx_t column = 0; column < columns.size(); column++) {
+            if (columns[column].Active() && !omit_raw_varchar[column]) {
+                columns[column].Append(chunk.data[column], chunk.size(), measured_bytes[column]);
+            }
+        }
+        row_count += chunk.size();
     }
 
     bool Full() const {
@@ -7768,6 +7771,7 @@ private:
     idx_t target_rows;
     vector<NativeHostColumnBuffer> columns;
     vector<bool> omit_raw_varchar;
+    vector<int64_t> measured_bytes;
 };
 
 idx_t GroupedKeyCount(const NativePlan &plan) {
@@ -15921,10 +15925,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         parallel_threads, local_state.scan_local_state.get(),
                         morsel.RequiresRawStrings());
                     while (auto *scan_chunk = scan_source.Next()) {
-                        if (morsel.WouldExceedStringBudget(*scan_chunk)) {
-                            morsel.Flush(state);
-                        }
-                        morsel.Append(*scan_chunk);
+                        morsel.AppendBudgeted(*scan_chunk, state);
                         if (morsel.Full()) {
                             morsel.Flush(state);
                         }
@@ -15947,10 +15948,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         if (scan_chunk.size() == 0) {
                             break;
                         }
-                        if (morsel.WouldExceedStringBudget(scan_chunk)) {
-                            morsel.Flush(state);
-                        }
-                        morsel.Append(scan_chunk);
+                        morsel.AppendBudgeted(scan_chunk, state);
                         if (morsel.Full()) {
                             morsel.Flush(state);
                         }

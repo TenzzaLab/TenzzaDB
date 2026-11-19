@@ -283,6 +283,27 @@ class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
             "tqex-hybrid", "cpu"
         )
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_grouped_raw_strings_cross_byte_budget_with_empty_and_null(self):
+        connection = self._open_connection()
+        try:
+            connection.execute("SET tqex_execution_mode='duckdb'")
+            connection.execute("CREATE TABLE payload AS SELECT CASE WHEN i < 4096 THEN NULL "
+                               "WHEN i % 17 = 0 THEN '' WHEN i % 23 = 0 THEN ? "
+                               "ELSE repeat('a', 1200) || cast(i % 3 as varchar) END AS k "
+                               "FROM range(80003) t(i)", ["a\x00b"])
+            self.assertGreater(connection.execute("SELECT sum(length(k)) FROM payload").fetchone()[0], 64 << 20)
+            sql = "SELECT k, COUNT(*) AS c FROM payload GROUP BY k ORDER BY c DESC LIMIT 10"
+            expected = connection.execute(sql).fetchall()
+            self._configure_native(connection, "tqex-gpu", "cuda:0")
+            connection.execute("SET tqex_string_dictionary_cache='off'")
+            before = self._status(connection)["cpu_fallback_executions"]
+            actual = connection.execute(sql).fetchall()
+            self.assertEqual(Counter(actual), Counter(expected))
+            self._assert_native_status(self._status(connection), "tqex-gpu", before)
+        finally:
+            connection.close()
+
     def test_multiple_string_min_not_contains_and_cross_morsel_are_exact(self):
         connection = self._open_connection()
         try:
