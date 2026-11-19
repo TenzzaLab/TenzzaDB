@@ -11,9 +11,14 @@ implementation does. The next run skips already resolved queries. One
 duplicate-status reduction remains after all probes. A profile-only counter
 records candidate pairs; ordinary timings do not allocate these counters.
 
-Nothing is retained between queries. Local encoding, dense ID assignment,
+The fused lookup itself retains nothing between queries. Local encoding, dense ID assignment,
 NULL handling, run creation, and the authoritative-dictionary path have not
 changed. CPU and builds without ROCm string kernels retain the ATen probe.
+
+**Correction:** fresh processes prevented reuse, but the default AUTO policy
+did not prevent a separate dictionary build/publication. Q34 actually built
+one during its timed execution. For results that disallow even building
+this sidecar, see the [strict measurements](2026-11-19-clickbench-rocm-strict-first-execution.md).
 
 ## Independent first executions
 

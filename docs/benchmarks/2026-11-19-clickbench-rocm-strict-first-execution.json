@@ -1,0 +1,268 @@
+{
+  "arms": {
+    "A": "0ad07f4",
+    "B": "71286d4"
+  },
+  "common_cache_evidence": {
+    "lex_dictionary_cache_policy": "off",
+    "column_page_cache_policy": "off",
+    "cuda_graph_policy": "off",
+    "lex_dictionary_cache_builds": 0,
+    "lex_dictionary_cache_hits": 0,
+    "lex_dictionary_cache_resident_bytes": 0,
+    "column_page_cache_builds": 0,
+    "column_page_cache_hits": 0,
+    "column_page_cache_resident_bytes": 0,
+    "stage_scan_cache_hit": false,
+    "stage_scan_cache_bytes": 0,
+    "joined_result_cache_hit": false,
+    "joined_result_cache_bytes": 0,
+    "aggregate_batch_cache_hit": false,
+    "aggregate_batch_cache_bytes": 0,
+    "cuda_graph_captured": false,
+    "cuda_graph_hit": false,
+    "cuda_graph_replay_count": 0
+  },
+  "samples": [
+    {
+      "qid": 29,
+      "native_s": 1.772160755470395,
+      "duckdb_s": 1.28377422131598,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "A",
+      "repetition": 1
+    },
+    {
+      "qid": 29,
+      "native_s": 1.807559784501791,
+      "duckdb_s": 1.1822092775255442,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "A",
+      "repetition": 2
+    },
+    {
+      "qid": 29,
+      "native_s": 1.7588157374411821,
+      "duckdb_s": 1.2021837290376425,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "A",
+      "repetition": 3
+    },
+    {
+      "qid": 29,
+      "native_s": 1.788006890565157,
+      "duckdb_s": 1.209414303302765,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "A",
+      "repetition": 4
+    },
+    {
+      "qid": 29,
+      "native_s": 1.7486681826412678,
+      "duckdb_s": 1.2384410593658686,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "B",
+      "repetition": 1
+    },
+    {
+      "qid": 29,
+      "native_s": 1.7200128305703402,
+      "duckdb_s": 1.1871519349515438,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "B",
+      "repetition": 2
+    },
+    {
+      "qid": 29,
+      "native_s": 1.7289675436913967,
+      "duckdb_s": 1.1988501455634832,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "B",
+      "repetition": 3
+    },
+    {
+      "qid": 29,
+      "native_s": 1.713416276499629,
+      "duckdb_s": 1.2311644926667213,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "B",
+      "repetition": 4
+    },
+    {
+      "qid": 34,
+      "native_s": 1.764013409614563,
+      "duckdb_s": 0.1413586251437664,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "A",
+      "repetition": 1
+    },
+    {
+      "qid": 34,
+      "native_s": 1.8036005552858114,
+      "duckdb_s": 0.14934424869716167,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "A",
+      "repetition": 2
+    },
+    {
+      "qid": 34,
+      "native_s": 1.7614601254463196,
+      "duckdb_s": 0.14691256172955036,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "A",
+      "repetition": 3
+    },
+    {
+      "qid": 34,
+      "native_s": 1.8136127348989248,
+      "duckdb_s": 0.1438285894691944,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "A",
+      "repetition": 4
+    },
+    {
+      "qid": 34,
+      "native_s": 1.6596422288566828,
+      "duckdb_s": 0.14370130375027657,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "B",
+      "repetition": 1
+    },
+    {
+      "qid": 34,
+      "native_s": 1.6439928002655506,
+      "duckdb_s": 0.14686737582087517,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "B",
+      "repetition": 2
+    },
+    {
+      "qid": 34,
+      "native_s": 1.659198047593236,
+      "duckdb_s": 0.14069273695349693,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "B",
+      "repetition": 3
+    },
+    {
+      "qid": 34,
+      "native_s": 1.6530423779040575,
+      "duckdb_s": 0.14445636421442032,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "B",
+      "repetition": 4
+    },
+    {
+      "qid": 35,
+      "native_s": 1.7854294013231993,
+      "duckdb_s": 0.1565968096256256,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "A",
+      "repetition": 1
+    },
+    {
+      "qid": 35,
+      "native_s": 1.7947676852345467,
+      "duckdb_s": 0.15650149807333946,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "A",
+      "repetition": 2
+    },
+    {
+      "qid": 35,
+      "native_s": 1.7750372122973204,
+      "duckdb_s": 0.1557426769286394,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "A",
+      "repetition": 3
+    },
+    {
+      "qid": 35,
+      "native_s": 1.7838754635304213,
+      "duckdb_s": 0.1589756365865469,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "A",
+      "repetition": 4
+    },
+    {
+      "qid": 35,
+      "native_s": 1.6464243568480015,
+      "duckdb_s": 0.15668109990656376,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "B",
+      "repetition": 1
+    },
+    {
+      "qid": 35,
+      "native_s": 1.7109746970236301,
+      "duckdb_s": 0.1586968693882227,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "B",
+      "repetition": 2
+    },
+    {
+      "qid": 35,
+      "native_s": 1.6644676830619574,
+      "duckdb_s": 0.16089776530861855,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "B",
+      "repetition": 3
+    },
+    {
+      "qid": 35,
+      "native_s": 1.6630843132734299,
+      "duckdb_s": 0.1581196915358305,
+      "oracle": "PASS",
+      "children": 0,
+      "fallbacks": 0,
+      "arm": "B",
+      "repetition": 4
+    }
+  ]
+}

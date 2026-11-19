@@ -238,6 +238,7 @@ class BenchmarkReport:
     database_access: str
     residency_policy: str
     results: list[QueryOutcome]
+    first_execution_cache_evidence: dict[str, Any] | None = None
 
     @property
     def passed(self) -> bool:
@@ -705,7 +706,36 @@ class _DuckDBExecutor(_BaseExecutor):
         )
 
 
+_FIRST_EXECUTION_SCOPE = "first_sql_to_python_tuple_rows_including_scan_and_materialization"
+
+
+def _first_execution_cache_evidence(status: dict[str, Any]) -> dict[str, Any]:
+    expected = {
+        "lex_dictionary_cache_policy": "off", "column_page_cache_policy": "off",
+        "cuda_graph_policy": "off", "lex_dictionary_cache_builds": 0,
+        "lex_dictionary_cache_hits": 0, "lex_dictionary_cache_resident_bytes": 0,
+        "column_page_cache_builds": 0, "column_page_cache_hits": 0,
+        "column_page_cache_resident_bytes": 0, "stage_scan_cache_hit": False,
+        "stage_scan_cache_bytes": 0, "joined_result_cache_hit": False,
+        "joined_result_cache_bytes": 0, "aggregate_batch_cache_hit": False,
+        "aggregate_batch_cache_bytes": 0, "cuda_graph_captured": False,
+        "cuda_graph_hit": False, "cuda_graph_replay_count": 0,
+    }
+    for key, required in expected.items():
+        if status.get(key) != required:
+            raise ValueError(f"strict first execution requires {key}={required!r}; observed {status.get(key)!r}")
+    return {key: status[key] for key in expected}
+
+
 class _TqexSqlExecutor(_BaseExecutor):
+    strict_first_execution = False
+    cache_evidence = None
+
+    def configure_first_execution(self) -> None:
+        for name in ("tqex_string_dictionary_cache", "tqex_resident_column_cache", "tqex_cuda_graph"):
+            self.connection.execute(f"SET {name}='off'")
+        self.strict_first_execution = True
+
     def __init__(
         self,
         *,
@@ -760,6 +790,8 @@ class _TqexSqlExecutor(_BaseExecutor):
             }
         else:
             status = self.connection.status()
+            if self.strict_first_execution:
+                self.cache_evidence = _first_execution_cache_evidence(status)
             snapshot = {
                 "selected_engine": str(status.get("selected_engine", "none")),
                 "support_code": str(status.get("support_code", "UNKNOWN")),
@@ -1167,7 +1199,10 @@ def run_benchmark(
     acceptance: bool,
     rebuild: bool,
     require_native: bool,
+    strict_first_execution: bool = False,
 ) -> BenchmarkReport:
+    if strict_first_execution and (warmups != 0 or runs != 1 or acceptance or not require_native):
+        raise ValueError("strict first execution requires --warmups 0 --runs 1 and required native diagnostic mode")
     if warmups < 0:
         raise ValueError("warmups must be >= 0")
     if runs < 1:
@@ -1187,6 +1222,8 @@ def run_benchmark(
 
     queries_all = _load_clickbench_queries()
     selected_queries = _select_queries(queries_all, queries)
+    if strict_first_execution and len(selected_queries) != 1:
+        raise ValueError("strict first execution requires exactly one query per process")
     if acceptance:
         _validate_acceptance_query_coverage(
             selector=queries,
@@ -1238,6 +1275,8 @@ def run_benchmark(
             require_native=require_native,
         )
         startup_cleanup.callback(native_executor.close)
+        if strict_first_execution:
+            native_executor.configure_first_execution()
         observed_native_duckdb_threads = native_executor.duckdb_threads()
         observed_native_duckdb_memory_limit = native_executor.duckdb_memory_limit()
         observed_duckdb_baseline_threads = duckdb_executor.duckdb_threads()
@@ -1370,9 +1409,12 @@ def run_benchmark(
                 fallback_delta=fallback_delta,
                 require_native=require_native,
             )
-            pure_gpu_residency_error = _pure_gpu_residency_error(
-                native_mode, native_summary
-            )
+            if strict_first_execution:
+                # A cold diagnostic includes input transfers; warm acceptance does not.
+                pure_gpu_residency_error = None if native_executor.cache_evidence else "missing strict first-execution evidence"
+                native_summary.timing_scope = duckdb_summary.timing_scope = _FIRST_EXECUTION_SCOPE
+            else:
+                pure_gpu_residency_error = _pure_gpu_residency_error(native_mode, native_summary)
 
             duckdb_ms = duckdb_summary.median * 1000.0 if duckdb_summary.median is not None else None
             native_ms = native_summary.median * 1000.0 if native_summary.median is not None else None
@@ -1453,7 +1495,7 @@ def run_benchmark(
         workload="clickbench",
         database=str(database_path),
         device=device,
-        timing_scope=TIMING_SCOPE,
+        timing_scope=_FIRST_EXECUTION_SCOPE if strict_first_execution else TIMING_SCOPE,
         native_mode=native_mode,
         duckdb_baseline=f"duckdb-{duckdb.__version__}-cpu",
         warmups=warmups,
@@ -1473,7 +1515,8 @@ def run_benchmark(
         observed_torch_intraop_threads=observed_torch_intraop_threads,
         observed_torch_interop_threads=observed_torch_interop_threads,
         database_access="read_only",
-        residency_policy="native_workload_resident_before_timing",
+        residency_policy="strict_first_execution" if strict_first_execution else "native_workload_resident_before_timing",
+        first_execution_cache_evidence=native_executor.cache_evidence if strict_first_execution else None,
         results=results,
     )
 
@@ -1515,6 +1558,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Per-query speedup required against DuckDB (acceptance minimum: 2.0)",
     )
     parser.add_argument("--acceptance", action="store_true")
+    parser.add_argument("--strict-first-execution", action="store_true",
+                        help="Single-query cold diagnostic; use a fresh process, --warmups 0 --runs 1")
     parser.add_argument("--rebuild", action="store_true")
     parser.add_argument("--require-native", action="store_true", default=True)
     parser.add_argument("--results-json")
@@ -1542,6 +1587,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         acceptance=arguments.acceptance,
         rebuild=arguments.rebuild,
         require_native=arguments.require_native,
+        strict_first_execution=arguments.strict_first_execution,
     )
 
     print(

@@ -8,8 +8,12 @@ lanes to each row and copies its bytes to the same prefix-sum offsets. The
 prefix sum and its scalar size read are still required. Zero-byte buffers,
 CPU, non-HIP builds and noncontiguous inputs retain their previous behavior.
 First-discovery dense IDs, selection, NULL handling, full-byte equality and
-collision resolution are unchanged. No dictionary, answer or device buffer is
-built for reuse by another query; no SQL text or query ID selects this path.
+collision resolution are unchanged. No SQL text or query ID selects this path.
+**Correction:** these fresh processes ran with the extension's default AUTO
+dictionary policy. Raw grouping did not consume a prior query's dictionary,
+but a separate cache builder can publish one during the measured execution.
+Do not use these samples as evidence of a no-build first execution. See the
+[strict first-execution measurements](2026-11-19-clickbench-rocm-strict-first-execution.md).
 
 ## First-execution results
 

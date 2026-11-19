@@ -77,6 +77,33 @@ class _FakeExecutor:
 
 
 class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
+    def test_strict_first_execution_rejects_published_or_missing_evidence(self):
+        evidence = dict.fromkeys((
+            "lex_dictionary_cache_builds", "lex_dictionary_cache_hits", "lex_dictionary_cache_resident_bytes",
+            "column_page_cache_builds", "column_page_cache_hits", "column_page_cache_resident_bytes",
+            "stage_scan_cache_hit", "stage_scan_cache_bytes", "joined_result_cache_hit", "joined_result_cache_bytes",
+            "aggregate_batch_cache_hit", "aggregate_batch_cache_bytes", "cuda_graph_captured", "cuda_graph_hit",
+            "cuda_graph_replay_count",
+        ), 0)
+        evidence.update(lex_dictionary_cache_policy="off", column_page_cache_policy="off", cuda_graph_policy="off")
+        self.assertEqual(benchmark._first_execution_cache_evidence(evidence), evidence)
+        for name in evidence:
+            with self.subTest(name=name):
+                missing = evidence.copy()
+                del missing[name]
+                with self.assertRaisesRegex(ValueError, name):
+                    benchmark._first_execution_cache_evidence(missing)
+                with self.assertRaisesRegex(ValueError, name):
+                    benchmark._first_execution_cache_evidence({**evidence, name: 1})
+
+    def test_strict_first_execution_rejects_warm_or_multi_query_runs(self):
+        args = dict(database=None, device="cpu", native_mode="tqex-hybrid", hits_csv=None,
+                    rows=None, queries="1", warmups=0, runs=1, threshold=0.01,
+                    acceptance=False, rebuild=False, require_native=True, strict_first_execution=True)
+        for invalid in (dict(warmups=1), dict(runs=2), dict(require_native=False), dict(acceptance=True), dict(queries="1,2")):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "strict first execution"):
+                benchmark.run_benchmark(**{**args, **invalid})
+
     def test_aggregate_and_graph_evidence_merge_conservatively(self):
         first = {
             "aggregate_batch_cache_bytes": 4096,
