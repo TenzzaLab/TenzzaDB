@@ -44,6 +44,17 @@ typedef struct tqex_sort_batch_key_spec {
     int32_t nulls_first;
 } tqex_sort_batch_key_spec;
 
+// Optional ROCm entry point. Input has already been filtered. VARCHAR values
+// are int64 offsets into bytes. The first min(rows, window) row ids are written.
+typedef struct tqex_host_window_key {
+    int32_t type, descending, nulls_first;
+    const void *values;
+    const uint8_t *validity, *bytes;
+    int64_t byte_count;
+} tqex_host_window_key;
+TQEX_SORT_C_API int32_t tqex_rocm_host_window_v1(const tqex_host_window_key *keys, int32_t nkeys,
+    int64_t rows, int32_t window, int32_t device, int64_t *ids, size_t capacity, char *error, size_t error_capacity);
+
 typedef struct tqex_row_topn_column_spec {
     int32_t slot;
     int32_t scalar_type;

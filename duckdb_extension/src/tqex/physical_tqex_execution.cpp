@@ -5815,9 +5815,12 @@ public:
                       GlobalTableFunctionState *global_state,
                       idx_t thread_count,
                       LocalTableFunctionState *seed_local_state,
-                      bool own_raw_strings)
+                      bool own_raw_strings,
+                      const NativeOrderedSortKeySpec *prune_key = nullptr,
+                      const Value *prune_bound = nullptr)
         : context_(context), scan_(scan), global_state_(global_state),
-          seed_local_state_(seed_local_state) {
+          seed_local_state_(seed_local_state), prune_key_(prune_key), prune_bound_(prune_bound ? *prune_bound : Value()) {
+        bound_version_.store(prune_bound ? 1 : 0);
         if (!global_state_ || !scan_.function.function || thread_count < 2) {
             thread_count = 1;
         }
@@ -5869,6 +5872,13 @@ public:
                 worker.join();
             }
         }
+    }
+
+    void PublishBound(const Value &value) {
+        if (value.IsNull()) return;
+        std::lock_guard<std::mutex> guard(bound_mutex_);
+        prune_bound_ = value;
+        bound_version_.fetch_add(1, std::memory_order_release);
     }
 
     // The returned chunk stays valid until the next call.
@@ -5995,6 +6005,9 @@ private:
                 local_state = owned_local_state.get();
             }
             DataChunk scratch;
+            unique_ptr<Vector> bound;
+            idx_t seen_bound = 0;
+            SelectionVector keep(prune_key_ ? STANDARD_VECTOR_SIZE : 0);
             if (own_strings_) {
                 scratch.Initialize(context_.client, scan_.output_types);
             }
@@ -6034,10 +6047,27 @@ private:
                 // keep the zero-copy path.
                 DataChunk *scanned = chunk.get();
                 if (own_strings_) {
-                    scratch.Reset();
-                    scan_.function.function(context_.client, input, scratch);
-                    if (scratch.size() != 0) {
-                        scratch.Copy(*chunk);
+                    for (;;) {
+                        scratch.Reset();
+                        scan_.function.function(context_.client, input, scratch);
+                        if (!scratch.size()) break;
+                        if (prune_key_ && bound_version_.load(std::memory_order_acquire) != seen_bound) {
+                            std::lock_guard<std::mutex> lock(bound_mutex_);
+                            bound = make_uniq<Vector>(prune_bound_);
+                            seen_bound = bound_version_.load(std::memory_order_relaxed);
+                        }
+                        if (!bound) {
+                            scratch.Copy(*chunk);
+                            break;
+                        }
+                        auto &key = scratch.data[prune_key_->source_index];
+                        const auto n = prune_key_->order_type
+                            ? VectorOperations::GreaterThanEquals(key, *bound, nullptr, scratch.size(), &keep, nullptr)
+                            : VectorOperations::LessThanEquals(key, *bound, nullptr, scratch.size(), &keep, nullptr);
+                        if (n) {
+                            scratch.Copy(*chunk, keep, n);
+                            break;
+                        }
                     }
                     scanned = &scratch;
                 } else {
@@ -6086,6 +6116,10 @@ private:
     const NativeScanSpec &scan_;
     GlobalTableFunctionState *global_state_;
     LocalTableFunctionState *seed_local_state_;
+    const NativeOrderedSortKeySpec *prune_key_;
+    Value prune_bound_;
+    std::mutex bound_mutex_;
+    std::atomic<idx_t> bound_version_{0};
     std::mutex mutex_;
     std::condition_variable cv_free_;
     std::condition_variable cv_ready_;
@@ -6964,11 +6998,12 @@ public:
         row_count = 0;
     }
 
-    void FlushOrdered(TqexExecutionSourceState &state) {
+    void FlushOrdered(TqexExecutionSourceState &state, Value *seed_bound = nullptr) {
         if (Empty()) {
             return;
         }
         D_ASSERT(plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN);
+        if (TryHostWindow(state, seed_bound)) return;
         NativeBatchGuard resident_batch(plan.aggregate_backend, row_count);
         vector<int32_t> resident_slots(plan.runtime_input_count, -1);
         for (idx_t column = 0; column < columns.size(); column++) {
@@ -7089,7 +7124,67 @@ public:
         row_count = 0;
     }
 
+    bool CanUseHostWindow(const TqexExecutionSourceState &state) const {
+        if (!CanUseOrderedPersistentTopN(plan) || !ScanFiltersPushed(plan) || state.resident_cache_hit ||
+            state.resident_cache_build || plan.ordered_late_materialized || plan.aggregate_backend->DeviceIndex()<0 ||
+            state.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF ||
+            plan.filter_program || !plan.filter_clauses.empty() || plan.expression_program || plan.fused_expression_program ||
+            !plan.expression_instructions.empty() || plan.string_case || !plan.string_transforms.empty() ||
+            plan.ordered_sort_keys.empty() || plan.ordered_sort_keys.size()>2 || OrderedWindowLimit(plan)>32)
+            return false;
+        for (const auto &key:plan.ordered_sort_keys) {
+            const auto id=key.type.id();
+            if (omit_raw_varchar[key.source_index] || (id!=LogicalTypeId::INTEGER && id!=LogicalTypeId::BIGINT &&
+                id!=LogicalTypeId::TIMESTAMP && id!=LogicalTypeId::VARCHAR)) return false;
+        }
+        for (auto index:plan.ordered_output_sources) if (omit_raw_varchar[index]) return false;
+        return plan.aggregate_backend->HostWindowAPI()!=nullptr;
+    }
 private:
+    bool TryHostWindow(TqexExecutionSourceState &state, Value *bound) {
+        if (!CanUseHostWindow(state)) return false;
+        const auto api=plan.aggregate_backend->HostWindowAPI();
+        const auto window=OrderedWindowLimit(plan);
+        auto select=[&](const vector<NativeHostColumnBuffer> &inputs, idx_t n, bool merged) {
+            tqex_host_window_key keys[2]{};
+            for (idx_t i=0;i<plan.ordered_sort_keys.size();++i) {
+                const auto &spec=plan.ordered_sort_keys[i]; const auto &col=inputs[merged?i:spec.source_index];
+                const auto type=SortScalarTypeForLogical(spec.type);
+                const bool str=type==TQEX_SORT_SCALAR_STRING;
+                keys[i]={type,spec.order_type,spec.null_order,str?col.StringOffsets():col.Data(),col.Validity(),
+                    str?col.StringBytes():nullptr,str?col.StringByteLength():0};
+            }
+            vector<int64_t> rows(std::min(n,window)); char msg[256]{};
+            if (api(keys,plan.ordered_sort_keys.size(),n,window,plan.aggregate_backend->DeviceIndex(),
+                rows.data(),rows.size(),msg,sizeof(msg))) throw ExecutorException("ROCm host window failed: %s",msg);
+            return rows;
+        };
+        auto append=[&](vector<NativeHostColumnBuffer> &target,const vector<NativeHostColumnBuffer> &inputs,
+                         const vector<int64_t> &rows,bool merged) {
+            for (idx_t i=0;i<target.size();++i) {
+                const auto src=OrderedCandidateSourceIndex(plan,i);
+                for (const auto row:rows) target[i].AppendValue(inputs[merged?i:src].ValueAt(row,plan.scan->output_types[src]));
+            }
+        };
+        InitializeOrderedCandidateColumns(state,plan);
+        const auto rows=select(columns,row_count,false);
+        auto &candidates=state.ordered_candidate_columns;
+        const auto prior=candidates.front().RowCount();
+        append(candidates,columns,rows,false);
+        if (prior) {
+            const auto selected=select(candidates,prior+rows.size(),true);
+            auto combined=std::move(candidates);
+            candidates.clear();
+            InitializeOrderedCandidateColumns(state,plan);
+            append(candidates,combined,selected,true);
+        }
+        state.ordered_candidate_runs=1; // candidate columns always contain one merged sorted run
+        if (bound && candidates.front().RowCount()==window)
+            *bound=candidates.front().ValueAt(window-1,plan.ordered_sort_keys.front().type);
+        for(auto &col:columns) col.Reset();
+        row_count=0;
+        return true;
+    }
     const NativePlan &plan;
     idx_t row_count;
     idx_t target_rows;
@@ -14915,20 +15010,49 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     auto &local_state =
                         input.local_state.Cast<TqexExecutionLocalSourceState>();
                     NativeScanMorsel morsel(*native_plan, state);
+                    Value bound;
+                    const auto &lead = native_plan->ordered_sort_keys.front();
+                    const bool feedback = morsel.CanUseHostWindow(state) && morsel.RequiresRawStrings() && !lead.null_order;
+                    if (feedback) {
+                        DataChunk seed;
+                        seed.Initialize(context.client, scan.output_types);
+                        idx_t seed_rows = 0;
+                        while (seed_rows < 4096) {
+                            seed.Reset();
+                            TableFunctionInput args(scan.bind_data.get(), local_state.scan_local_state.get(),
+                                                    state.scan_global_state.get());
+                            scan.function.function(context.client, args, seed);
+                            if (!seed.size()) break;
+                            if (morsel.WouldExceedStringBudget(seed)) morsel.FlushOrdered(state);
+                            morsel.Append(seed);
+                            seed_rows += seed.size();
+                        }
+                        morsel.FlushOrdered(state, &bound);
+                    }
                     ParallelChunkScan scan_source(
                         context, scan, state.scan_global_state.get(),
                         parallel_threads, local_state.scan_local_state.get(),
-                        morsel.RequiresRawStrings());
+                        morsel.RequiresRawStrings(), feedback ? &lead : nullptr, bound.IsNull() ? nullptr : &bound);
+                    idx_t since_feedback = 0, forwarded = 0, updates = 0;
                     while (auto *scan_chunk = scan_source.Next()) {
                         if (morsel.WouldExceedStringBudget(*scan_chunk)) {
                             morsel.FlushOrdered(state);
                         }
                         morsel.Append(*scan_chunk);
-                        if (morsel.Full()) {
+                        since_feedback += scan_chunk->size();
+                        forwarded += scan_chunk->size();
+                        if (feedback && since_feedback >= 4096) {
+                            Value next;
+                            morsel.FlushOrdered(state, &next);
+                            scan_source.PublishBound(next);
+                            since_feedback = 0;
+                            ++updates;
+                        } else if (morsel.Full()) {
                             morsel.FlushOrdered(state);
                         }
                     }
                     morsel.FlushOrdered(state);
+                    if (feedback && std::getenv("TQEX_BOUND_PROFILE")) std::fprintf(stderr, "feedback forwarded=%llu checkpoints=%llu\n", (unsigned long long)forwarded, (unsigned long long)updates);
                 } else {
                     auto &local_state =
                         input.local_state.Cast<TqexExecutionLocalSourceState>();
