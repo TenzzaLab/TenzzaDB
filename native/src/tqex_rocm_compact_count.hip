@@ -64,6 +64,46 @@ __global__ void update(const tqex_compact_packet *pack, unsigned b, Slot *t, uns
     }
 }
 constexpr unsigned bins = 2048;
+// Large-input variant: publish a reference to immutable key bytes only after
+// copying them. Losing insertions may consume space; no key is approximated.
+__global__ void update_owned(tqex_compact_packet p, Slot *table, unsigned mask, unsigned char *pool,
+                             unsigned cap, U *used, unsigned *overflow) {
+    unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= p.rows)
+        return;
+    auto key = load(p, p.codes[r]);
+    unsigned slot = hash(key) & mask;
+    U candidate = 0;
+    for (unsigned step = 0; step < 512; ++step, slot = (slot + 1) & mask) {
+        U old = __hip_atomic_load(&table[slot].key, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        if (!old) {
+            if (!candidate) {
+                unsigned off = 0;
+                if (key.n && key.n != UINT32_MAX) {
+                    U at = atomicAdd(used, U(key.n));
+                    if (at + key.n > cap) {
+                        atomicExch(overflow, 1u);
+                        return;
+                    }
+                    off = unsigned(at);
+                    for (unsigned i = 0; i < key.n; ++i)
+                        pool[off + i] = key.p[i];
+                }
+                candidate = (U(key.n) << 32) | (off + 1);
+            }
+            if (__hip_atomic_compare_exchange_strong(&table[slot].key, &old, candidate,
+                                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE,
+                                                     __HIP_MEMORY_SCOPE_AGENT))
+                old = candidate;
+        }
+        if (old == candidate || same(key, {pool + (unsigned(old) - 1), unsigned(old >> 32)})) {
+            atomicAdd(&table[slot].count, 1ULL);
+            atomicMax(&table[slot].first_inv, ~U(p.positions[r]));
+            return;
+        }
+    }
+    atomicExch(overflow, 1u);
+}
 __global__ void histogram(Slot *t, unsigned size, unsigned *hist) {
     __shared__ unsigned h[bins];
     for (unsigned i = threadIdx.x; i < bins; i += blockDim.x)
@@ -144,6 +184,9 @@ struct Session {
     Slot *t = nullptr;
     unsigned size = 1, bound = 0, nworkers = 0;
     std::atomic<unsigned> parts{0}, rows{0};
+    unsigned char *pool = nullptr;
+    unsigned pool_cap = 0, *overflow = nullptr;
+    U *used = nullptr;
 };
 int create(unsigned bound, unsigned workers, uint64_t budget, void **out, char *err) {
     try {
@@ -152,14 +195,23 @@ int create(unsigned bound, unsigned workers, uint64_t budget, void **out, char *
         ok(hipGetDevice(&device));
         if (device != 0)
             return TQEX_COMPACT_RETRY;
-        if (bound > (1u << 24) || workers > 8 || !workers)
+        if (bound > (1u << 27) || workers > 8 || !workers)
             throw std::runtime_error("invalid stream admission");
         std::unique_ptr<Session> s(new Session);
         s->bound = bound;
         s->nworkers = workers;
         s->a.cap = std::min<uint64_t>(budget, 3ULL << 30);
-        while (s->size < bound + bound / 2 + 1)
-            s->size *= 2;
+        if (bound > (1u << 24)) {
+            s->size = 1u << 24;
+            s->pool_cap = std::min<uint64_t>(s->a.cap / 2, 1ULL << 30);
+            s->pool = s->a.alloc<unsigned char>(s->pool_cap);
+            s->used = s->a.alloc<U>(1);
+            s->overflow = s->a.alloc<unsigned>(workers);
+            ok(hipMemset(s->used, 0, sizeof(U)));
+            ok(hipMemset(s->overflow, 0, workers * sizeof(unsigned)));
+        } else
+            while (s->size < bound + bound / 2 + 1)
+                s->size *= 2;
         s->t = s->a.alloc<Slot>(s->size);
         s->dp = s->a.alloc<tqex_compact_packet>(maxparts);
         ok(hipMemset(s->t, 0, sizeof(Slot) * s->size));
@@ -184,7 +236,8 @@ int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
         if (w >= s.nworkers || !p.rows)
             throw std::runtime_error("invalid stream batch");
         auto b = s.parts.fetch_add(1);
-        if (b >= maxparts || p.rows > s.bound || s.rows.fetch_add(p.rows) > s.bound - p.rows)
+        if ((!s.pool && b >= maxparts) || p.rows > s.bound ||
+            s.rows.fetch_add(p.rows) > s.bound - p.rows)
             return TQEX_COMPACT_RETRY;
         auto &wk = s.workers[w];
         size_t aligned = (size_t(p.nbytes) + 7) & ~size_t(7),
@@ -196,14 +249,16 @@ int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
         }
         uint8_t *bytes = wk.slab;
         auto ends = reinterpret_cast<uint32_t *>(wk.slab + aligned);
-        wk.slab += n;
-        wk.remaining -= n;
+        if (!s.pool) {
+            wk.slab += n;
+            wk.remaining -= n;
+        }
         if (p.rows > wk.cap) {
             wk.cap = std::max(p.rows, 32768u);
             wk.codes = s.a.alloc<uint32_t>(wk.cap);
             wk.ids = s.a.alloc<int64_t>(wk.cap);
         }
-        s.hp[b] = {bytes, ends, wk.codes, wk.ids, p.nbytes, p.entries, p.rows};
+        tqex_compact_packet current = {bytes, ends, wk.codes, wk.ids, p.nbytes, p.entries, p.rows};
         auto send = [&](auto dst, auto src, size_t n) {
             if (n)
                 ok(hipMemcpyAsync(dst, src, n, hipMemcpyHostToDevice, wk.stream));
@@ -212,11 +267,21 @@ int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
         send(ends, p.ends, 4ull * (p.entries + 1));
         send(wk.codes, p.codes, 4ull * p.rows);
         send(wk.ids, p.positions, 8ull * p.rows);
-        send(s.dp + b, s.hp + b, sizeof(tqex_compact_packet));
-        update<<<(p.rows + 255) / 256, 256, 0, wk.stream>>>(s.dp, b, s.t, s.size - 1);
+        unsigned overflow = 0;
+        if (s.pool) {
+            update_owned<<<(p.rows + 255) / 256, 256, 0, wk.stream>>>(
+                current, s.t, s.size - 1, s.pool, s.pool_cap, s.used, s.overflow + w);
+            ok(hipGetLastError());
+            ok(hipMemcpyAsync(&overflow, s.overflow + w, sizeof(overflow), hipMemcpyDeviceToHost,
+                              wk.stream));
+        } else {
+            s.hp[b] = current;
+            send(s.dp + b, s.hp + b, sizeof(current));
+            update<<<(p.rows + 255) / 256, 256, 0, wk.stream>>>(s.dp, b, s.t, s.size - 1);
+        }
         ok(hipGetLastError());
         ok(hipStreamSynchronize(wk.stream));
-        return 0;
+        return overflow ? TQEX_COMPACT_RETRY : TQEX_COMPACT_OK;
     } catch (const std::exception &e) {
         if (w < 8 && static_cast<Session *>(opaque)->workers[w].stream) {
             auto sync = hipStreamSynchronize(static_cast<Session *>(opaque)->workers[w].stream);
@@ -269,6 +334,21 @@ int finish(void *opaque, unsigned k, tqex_compact_emit emit, void *ctx, char *er
         size_t remaining = 64ULL << 20;
         for (unsigned i = 0; i < winners.size(); ++i) {
             auto v = winners[i];
+            if (s.pool) {
+                unsigned len = v.token >> 32;
+                unsigned off = unsigned(v.token) - 1;
+                if (len != UINT32_MAX) {
+                    if (len > remaining || off > s.pool_cap || len > s.pool_cap - off)
+                        return TQEX_COMPACT_RETRY;
+                    remaining -= len;
+                    bytes.resize(len);
+                    if (len)
+                        ok(hipMemcpy(bytes.data(), s.pool + off, len, hipMemcpyDeviceToHost));
+                }
+                if (emit(ctx, i, &v, len == UINT32_MAX ? nullptr : bytes.data(), len))
+                    throw std::runtime_error("result callback failed");
+                continue;
+            }
             auto b = (v.token >> 32) - 1;
             unsigned code = v.token;
             if (b >= s.parts.load())
@@ -308,9 +388,22 @@ int finish(void *opaque, unsigned k, tqex_compact_emit emit, void *ctx, char *er
 void destroy(void *opaque) {
     delete static_cast<Session *>(opaque);
 }
+int create_v1(unsigned bound, unsigned workers, uint64_t budget, void **out, char *err) {
+    if (bound > (1u << 24)) {
+        *out = nullptr;
+        snprintf(err, 256, "invalid v1 compact count row bound");
+        return TQEX_COMPACT_ERROR;
+    }
+    return create(bound, workers, budget, out, err);
+}
 } // namespace streaming
 } // namespace
 extern "C" const tqex_compact_count_api *tqex_rocm_compact_count_v1() {
+    static const tqex_compact_count_api api = {streaming::create_v1, streaming::push,
+                                               streaming::finish, streaming::destroy};
+    return &api;
+}
+extern "C" const tqex_compact_count_api *tqex_rocm_compact_count_v2() {
     static const tqex_compact_count_api api = {streaming::create, streaming::push,
                                                streaming::finish, streaming::destroy};
     return &api;

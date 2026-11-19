@@ -15133,8 +15133,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 return SourceResultType::FINISHED;
             }
             if (!state.grouped_prepared && CompactCountAdmitted(*native_plan, state)) {
-                const auto *api = native_plan->aggregate_backend->CompactCountAPI();
-                if (api && RunCompactCount(context, *native_plan, *api, chunk)) {
+                if (RunCompactCount(context, *native_plan, chunk)) {
                     state.grouped_finished = true;
                     return SourceResultType::FINISHED;
                 }

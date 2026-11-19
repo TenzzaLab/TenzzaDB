@@ -35,17 +35,27 @@ class API(C.Structure):
 @unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), 'ROCm device required')
 class TestCompactCount(unittest.TestCase):
     def test_concurrent_collision_groups_and_budget(self):
+        self._check_collision_groups('v1', 10000, 64 << 20)
+
+    def test_owned_collision_groups_and_budget(self):
+        self._check_collision_groups('v2', (1 << 24) + 1, 2 << 30)
+
+    def _check_collision_groups(self, version, bound, budget):
         default = Path(__file__).resolve().parents[2] / 'native/build/libtqex_libtorch.so'
         lib = C.CDLL(os.environ.get('TQEX_LIBTORCH_LIBRARY', str(default)))
         if not hasattr(lib, 'tqex_rocm_compact_count_v1'):
             self.skipTest('ROCm string kernels not built')
-        lib.tqex_rocm_compact_count_v1.restype = C.POINTER(API)
-        api = lib.tqex_rocm_compact_count_v1().contents
+        getter = getattr(lib, 'tqex_rocm_compact_count_' + version)
+        getter.restype = C.POINTER(API)
+        api = getter().contents
         msg = C.create_string_buffer(256)
         session = P()
         self.assertEqual(api.create(10000, 2, 1, C.byref(session), msg), 1)
         self.assertFalse(session.value)
-        self.assertEqual(api.create(10000, 2, 64 << 20, C.byref(session), msg), 0)
+        if version == 'v1':
+            self.assertEqual(api.create((1 << 24) + 1, 2, budget, C.byref(session), msg), -1)
+            self.assertFalse(session.value)
+        self.assertEqual(api.create(bound, 2, budget, C.byref(session), msg), 0)
         # The first two keys collide under 32-bit FNV-1a before its final mixing.
         keys = [bytes.fromhex('deaffa35ed36fcb0'), bytes.fromhex('ffab4d08e6e495fb'),
                 b'', b'left\0right', None]

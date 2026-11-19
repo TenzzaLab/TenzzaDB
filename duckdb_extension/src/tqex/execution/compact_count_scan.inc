@@ -29,7 +29,7 @@ bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s
     for (auto source_id : p.grouped_output_sources)
         if (source_id > offset)
             return false;
-    return bind.table.IsDuckTable() && bind.table.GetStorage().GetTotalRows() <= (1U << 24) &&
+    return bind.table.IsDuckTable() && bind.table.GetStorage().GetTotalRows() <= (1U << 27) &&
            req.scan_kind == NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
            req.bound_collation.empty() && req.rowid_source < p.scan->output_types.size() &&
            req.output_source < p.scan->output_types.size() &&
@@ -47,9 +47,15 @@ struct CCPayload {
     std::vector<uint32_t> ends{0}, codes;
     std::vector<int64_t> ids;
 };
-bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, const tqex_compact_count_api &api,
-                     DataChunk &output) {
+bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &output) {
     const auto &scan = *p.scan;
+    const auto bound = scan.bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows();
+    if (bound > (1u << 27))
+        return false;
+    const auto *available = p.aggregate_backend->CompactCountAPI(bound > (1u << 24));
+    if (!available)
+        return false;
+    const auto &api = *available;
     const auto &req = p.varchar_dictionary_requests[0];
     // Leave the ordinary native cursor untouched, even if the fast scan exhausts
     // its budget after claiming row groups. Both cursors share one snapshot.
@@ -71,7 +77,6 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, const tqex_comp
     } gpu;
     char msg[256]{};
     gpu.api = &api;
-    auto bound = scan.bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows();
     const auto init =
         api.create(NumericCast<unsigned>(bound), workers,
                    std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes()),
@@ -127,7 +132,7 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, const tqex_comp
                 idx_t n = chunk.size();
                 if (!n)
                     break;
-                if (rows_read.fetch_add(n) + n > (1u << 24))
+                if (rows_read.fetch_add(n) + n > (1u << 27))
                     throw CompactScanLimit{};
                 if (a.codes.size() >= 32768 || a.bytes.size() >= (4u << 20))
                     flush();
@@ -214,7 +219,7 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, const tqex_comp
                         dst[r] = code;
                     }
                 auto delta = a.bytes.size() - initial;
-                if (bytes_read.fetch_add(delta) + delta > (1ULL << 30))
+                if (bound <= (1u << 24) && bytes_read.fetch_add(delta) + delta > (1ULL << 30))
                     throw CompactScanLimit{};
             }
             if (!exhausted.load())

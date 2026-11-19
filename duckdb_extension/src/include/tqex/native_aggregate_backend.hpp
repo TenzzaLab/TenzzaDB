@@ -1398,7 +1398,7 @@ public:
     void Destroy(tqex_aggregate_state *state) const;
 
     int32_t DeviceIndex() const;
-    const tqex_compact_count_api *CompactCountAPI() const;
+    const tqex_compact_count_api *CompactCountAPI(bool large_input) const;
     uintptr_t ModuleIdentity() const;
     const string &Path() const;
 
