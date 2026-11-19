@@ -767,6 +767,13 @@ ResidentStringBuffer PackStrings(const ResidentStringSlices &slices) {
         result.bytes = source_bytes.narrow(0, 0, 0);
         return result;
     }
+#if defined(TQEX_ROCM_STRING_KERNELS)
+    if (device.is_cuda() && starts.is_contiguous() && source_bytes.is_contiguous()) {
+        result.bytes = at::empty({byte_count}, source_bytes.options());
+        RunRocmPackStrings(starts, result.offsets, source_bytes, result.bytes);
+        return result;
+    }
+#endif
     auto destination = at::arange(byte_count, at::TensorOptions().dtype(at::kLong).device(device));
     auto owner = at::bucketize(destination, cumulative, false, true);
     auto destination_starts = cumulative - lengths;

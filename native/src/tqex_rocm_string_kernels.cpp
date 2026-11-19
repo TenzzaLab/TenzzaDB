@@ -8,6 +8,18 @@
 #include <stdexcept>
 #include <string>
 
+void RunRocmPackStrings(const at::Tensor &starts, const at::Tensor &offsets,
+                        const at::Tensor &bytes, at::Tensor &packed) {
+    const c10::hip::HIPGuard guard(bytes.get_device());
+    const auto stream = c10::hip::getCurrentHIPStream(bytes.get_device());
+    if (const auto *error = TqexRocmPackStrings(
+            starts.const_data_ptr<int64_t>(), offsets.const_data_ptr<int64_t>(),
+            bytes.const_data_ptr<uint8_t>(), starts.numel(),
+            packed.data_ptr<uint8_t>(), stream.stream())) {
+        throw std::runtime_error(std::string("ROCm pack strings: ") + error);
+    }
+}
+
 void RunRocmStringRows(const at::Tensor &offsets, const at::Tensor &bytes,
                        at::Tensor *domain_starts, at::Tensor *domain_lengths,
                        at::Tensor *utf8_lengths) {

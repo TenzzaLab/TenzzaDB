@@ -7,6 +7,12 @@ namespace at {
 class Tensor;
 }
 
+void RunRocmPackStrings(const at::Tensor &starts, const at::Tensor &offsets,
+                        const at::Tensor &bytes, at::Tensor &packed);
+const char *TqexRocmPackStrings(const int64_t *starts, const int64_t *offsets,
+                               const uint8_t *bytes, int64_t rows,
+                               uint8_t *packed, void *stream);
+
 void RunRocmStringRows(const at::Tensor &offsets, const at::Tensor &bytes,
                        at::Tensor *domain_starts, at::Tensor *domain_lengths,
                        at::Tensor *utf8_lengths);

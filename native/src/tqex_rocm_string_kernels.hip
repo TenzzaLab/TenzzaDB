@@ -16,6 +16,22 @@ const char *LaunchError() {
     return status == hipSuccess ? nullptr : hipGetErrorString(status);
 }
 
+// Cooperate within each row. No byte-sized owner map or offset search.
+constexpr unsigned kCopyLanes = 16;
+__global__ void PackStringRows(const int64_t *starts, const int64_t *offsets,
+                               const uint8_t *bytes, int64_t rows, uint8_t *packed) {
+    const auto row = int64_t(blockIdx.x) * (kThreads / kCopyLanes) + threadIdx.x / kCopyLanes;
+    if (row >= rows) {
+        return;
+    }
+    const auto dest = offsets[row];
+    const auto length = offsets[row + 1] - dest;
+    const auto src = starts[row];
+    for (int64_t i = threadIdx.x % kCopyLanes; i < length; i += kCopyLanes) {
+        packed[dest + i] = bytes[src + i];
+    }
+}
+
 __global__ void FingerprintRows(const int64_t *starts, const int64_t *lengths,
                                 const uint8_t *bytes, int64_t rows,
                                 int64_t *primary, int64_t *secondary) {
@@ -191,6 +207,18 @@ __global__ void TransformRows(const int64_t *offsets, const uint8_t *bytes,
 }
 
 } // namespace
+
+const char *TqexRocmPackStrings(const int64_t *starts, const int64_t *offsets,
+                               const uint8_t *bytes, int64_t rows,
+                               uint8_t *packed, void *stream) {
+    if (rows == 0) {
+        return nullptr;
+    }
+    const auto blocks = static_cast<unsigned>((rows - 1) / (kThreads / kCopyLanes) + 1);
+    PackStringRows<<<blocks, kThreads, 0, static_cast<hipStream_t>(stream)>>>(
+        starts, offsets, bytes, rows, packed);
+    return LaunchError();
+}
 
 const char *TqexRocmStringRows(const int64_t *offsets, const uint8_t *bytes,
                              int64_t rows, int64_t *domain_starts,

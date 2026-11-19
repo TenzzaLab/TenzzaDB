@@ -3763,6 +3763,16 @@ class _GroupKeyTestCase(unittest.TestCase):
         self.assertEqual(self.run_string_case(0, morsels), self.run_string_case(-1, morsels))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_packed_representatives_cross_lane_and_block_boundaries(self):
+        rows = [bytes([i]) + b"\xff\x00" * i for i in range(34)] + [b"", b"z" * 65537]
+        morsels = [
+            (values, [i != 2 for i in range(len(values))],
+             [i != 5 for i in range(len(values))])
+            for values in (rows, list(reversed(rows)))
+        ]
+        self.assertEqual(self.run_string_case(0, morsels), self.run_string_case(-1, morsels))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_string_representatives_preserve_discovery_order(self):
         prefix = b"x" * 128
         z, a = prefix + b"z", prefix + b"a"
