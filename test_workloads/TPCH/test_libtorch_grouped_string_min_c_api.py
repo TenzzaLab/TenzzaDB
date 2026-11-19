@@ -747,6 +747,32 @@ class GroupedStringMinCApiTests(unittest.TestCase):
         finally:
             self.library.tqex_grouped_string_min_state_destroy(state)
 
+    def test_selected_window_validation_preserves_requested_order(self):
+        for device in (-1, 0):
+            if device == 0 and not self._backend_available(0)[0]:
+                continue
+            state = self._create_state(67, device)
+            try:
+                self._reserve(state, 65)
+                self._update(state, [0, 64, 2], [b"a\x00\xff", b"last", b""], device_index=device)
+                known = {0: b"a\x00\xff", 64: b"last", 2: b""}
+                for n in (64, 65):
+                    ids = list(reversed(range(n)))
+                    self.assertEqual(self._finalize(state, ids),
+                                     ([known.get(i, b"") for i in ids], [int(i in known) for i in ids]))
+                    for invalid, reason in ((ids[0], "duplicates"), (-1, "active string MIN range"),
+                                            (65, "active string MIN range")):
+                        needed = ctypes.c_int64(-1)
+                        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+                        status = self.library.tqex_grouped_string_min_state_finalize_selected(
+                            state, _i64_array(ids[:-1] + [invalid]), n, None, 0, None, 0, None, 0,
+                            ctypes.byref(needed), error, len(error))
+                        self.assertNotEqual(status, 0)
+                        self.assertIn(reason, error.value.decode())
+                        self.assertEqual(needed.value, 0)
+            finally:
+                self.library.tqex_grouped_string_min_state_destroy(state)
+
     def test_logical_active_range_rejects_physical_spare_capacity(self):
         state = self._create_state(16)
         try:

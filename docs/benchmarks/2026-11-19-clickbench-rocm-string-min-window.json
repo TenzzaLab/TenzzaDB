@@ -1,0 +1,128 @@
+[
+  {
+    "sample": "q29-A1",
+    "threshold": 0.001,
+    "native_s": 1.3309001214802265,
+    "duckdb_s": 1.198631428182125,
+    "oracle_status": "PASS",
+    "row_count": 15,
+    "native_faster": false
+  },
+  {
+    "sample": "q29-A2",
+    "threshold": 0.001,
+    "native_s": 1.4025056697428226,
+    "duckdb_s": 1.1980319023132324,
+    "oracle_status": "PASS",
+    "row_count": 15,
+    "native_faster": false
+  },
+  {
+    "sample": "q29-A3",
+    "threshold": 0.001,
+    "native_s": 1.4397046267986298,
+    "duckdb_s": 1.2435273099690676,
+    "oracle_status": "PASS",
+    "row_count": 15,
+    "native_faster": false
+  },
+  {
+    "sample": "q29-A4",
+    "threshold": 0.001,
+    "native_s": 1.2970269564539194,
+    "duckdb_s": 1.19830072671175,
+    "oracle_status": "PASS",
+    "row_count": 15,
+    "native_faster": false
+  },
+  {
+    "sample": "q29-B1",
+    "threshold": 0.001,
+    "native_s": 1.11599494330585,
+    "duckdb_s": 1.2211426831781864,
+    "oracle_status": "PASS",
+    "row_count": 15,
+    "native_faster": true
+  },
+  {
+    "sample": "q29-B2",
+    "threshold": 0.001,
+    "native_s": 1.1392360907047987,
+    "duckdb_s": 1.2021361999213696,
+    "oracle_status": "PASS",
+    "row_count": 15,
+    "native_faster": true
+  },
+  {
+    "sample": "q29-B3",
+    "threshold": 0.001,
+    "native_s": 1.1629917621612549,
+    "duckdb_s": 1.1861864496022463,
+    "oracle_status": "PASS",
+    "row_count": 15,
+    "native_faster": true
+  },
+  {
+    "sample": "q29-B4",
+    "threshold": 0.001,
+    "native_s": 1.1383210849016905,
+    "duckdb_s": 1.2299835477024317,
+    "oracle_status": "PASS",
+    "row_count": 15,
+    "native_faster": true
+  },
+  {
+    "sample": "gate-1",
+    "threshold": 1.0,
+    "native_s": 1.161220472306013,
+    "duckdb_s": 1.2172097116708755,
+    "oracle_status": "PASS",
+    "row_count": 15,
+    "native_faster": true
+  },
+  {
+    "sample": "gate-2",
+    "threshold": 1.0,
+    "native_s": 1.152297606691718,
+    "duckdb_s": 1.2142409570515156,
+    "oracle_status": "PASS",
+    "row_count": 15,
+    "native_faster": true
+  },
+  {
+    "sample": "gate-3",
+    "threshold": 1.0,
+    "native_s": 1.119273727759719,
+    "duckdb_s": 1.2121896892786026,
+    "oracle_status": "PASS",
+    "row_count": 15,
+    "native_faster": true
+  },
+  {
+    "sample": "gate-4",
+    "threshold": 1.0,
+    "native_s": 1.2003911212086678,
+    "duckdb_s": 1.2079896684736013,
+    "oracle_status": "PASS",
+    "row_count": 15,
+    "native_faster": true
+  },
+  {
+    "sample": "gate-5",
+    "threshold": 1.0,
+    "native_s": 1.146110625937581,
+    "duckdb_s": 1.2013500481843948,
+    "oracle_status": "PASS",
+    "row_count": 15,
+    "native_faster": true
+  },
+  {
+    "sample": "gate-6",
+    "threshold": 1.0,
+    "native_s": 1.1204768363386393,
+    "duckdb_s": 1.182253897190094,
+    "oracle_status": "PASS",
+    "row_count": 15,
+    "native_faster": true
+  }
+]

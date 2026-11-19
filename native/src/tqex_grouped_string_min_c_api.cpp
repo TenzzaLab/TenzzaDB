@@ -2,6 +2,7 @@
 #include "tqex_grouped_string_min_c_api.h"
 
 #include "tqex_batch_internal.hpp"
+#include "tqex_selected_ids_internal.hpp"
 #include "tqex_string_dictionary_internal.hpp"
 #if defined(TQEX_ROCM_STRING_KERNELS)
 #include "tqex_rocm_string_kernels.hpp"
@@ -958,10 +959,15 @@ at::Tensor ValidateSelectedGroups(const tqex_grouped_string_min_state *state,
     if (group_id_count == 0) {
         return at::empty({0}, long_options);
     }
+    const bool validated = ValidateShortHostGroupIds(group_ids, group_id_count, state->active_group_count,
+            "selected group id is outside the active string MIN range");
     auto cpu = at::from_blob(const_cast<int64_t *>(group_ids),
                              {group_id_count},
                              at::TensorOptions().dtype(at::kLong).device(at::kCPU));
     auto selected = state->device.is_cpu() ? cpu.clone() : cpu.to(state->device);
+    if (validated) {
+        return selected;
+    }
     const auto minimum = selected.min().item<int64_t>();
     const auto maximum = selected.max().item<int64_t>();
     if (minimum < 0 || maximum >= state->active_group_count) {
