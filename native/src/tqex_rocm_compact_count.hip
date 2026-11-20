@@ -185,16 +185,13 @@ struct Arena {
 namespace streaming {
 constexpr unsigned maxparts = 4096;
 struct Worker {
-    hipStream_t stream = nullptr;
+    // push drains the calling thread's stream before the packet can be reused.
+    hipStream_t stream = hipStreamPerThread;
     uint8_t *slab = nullptr;
     size_t remaining = 0;
     uint32_t *codes = nullptr;
     int64_t *ids = nullptr;
     unsigned cap = 0;
-    ~Worker() {
-        if (stream)
-            (void)hipStreamDestroy(stream);
-    }
 };
 struct Session {
     Arena a;
@@ -236,8 +233,6 @@ int create(unsigned bound, unsigned workers, uint64_t budget, void **out, char *
         s->dp = s->a.alloc<tqex_compact_packet>(maxparts);
         ok(hipMemset(s->t, 0, sizeof(Slot) * s->size));
         ok(hipDeviceSynchronize());
-        for (unsigned i = 0; i < workers; ++i)
-            ok(hipStreamCreateWithFlags(&s->workers[i].stream, hipStreamNonBlocking));
         *out = s.release();
         return TQEX_COMPACT_OK;
     } catch (const Limit &) {

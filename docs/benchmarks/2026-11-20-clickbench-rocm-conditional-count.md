@@ -93,3 +93,35 @@ the independent bounded SQL oracle, with zero DuckDB physical children and
 CPU fallbacks. None passed the speed gate. The string CASE C API suite
 passed on gfx1100 (9 tests, 3 subtests), including explicit GPU availability
 and rejection of an out-of-range GPU index; both grouped SQL tests also passed.
+
+## Use the submitting thread's HIP stream
+
+Compact count pushes are synchronous at the packet boundary, including the
+error path. Use `hipStreamPerThread` on the thread executing the push rather
+than creating and destroying up to eight private HIP streams per SQL. The
+table, counters and key bytes still belong exclusively to this execution.
+Table sizing and exact comparisons are unchanged. In a separate create/destroy
+probe, reducing the row bound from 10M to 1M reduced the slot array from 384
+to 48 MiB but saved only about 3 ms. No capacity change was adopted.
+
+Old = `ea10fcd`. Same fresh-process protocol, hardware, data, and extension
+as above. Q40 run order was old/new/new/old/old/new at each size:
+
+| Rows | Old TQEX (ms) | New TQEX (ms) | Paired DuckDB for new (ms) |
+| --- | --- | --- | --- |
+| 10M | 81.96, 80.21, 80.62 | 71.95, 74.81, 73.22 | 32.84, 38.87, 40.25 |
+| 18M | 81.58, 89.13, 87.02 | 78.45, 79.68, 73.70 | 41.69, 39.55, 36.59 |
+
+Medians fell 9.2% and 9.8%; no Q40 run beat DuckDB. Q34/Q35 also use the
+changed backend, so each ran in old/new/new/old order at both sizes:
+
+| Rows | Query | Old TQEX (ms) | New TQEX (ms) | Paired DuckDB for new (ms) |
+| --- | --- | --- | --- | --- |
+| 10M | Q34 | 120.96, 123.28 | 115.62, 113.51 | 144.21, 142.54 |
+| 18M | Q34 | 166.01, 165.26 | 158.11, 160.85 | 203.36, 206.66 |
+| 10M | Q35 | 123.44, 127.84 | 115.12, 116.69 | 166.15, 161.73 |
+| 18M | Q35 | 167.92, 168.71 | 162.52, 161.22 | 241.34, 242.01 |
+
+All 28 measurements passed the result oracle. Eight targeted GPU tests
+passed, including concurrent producers, owned keys, budget retry, minute
+and conditional keys, and exact output windows.
