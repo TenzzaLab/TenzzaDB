@@ -60,6 +60,11 @@ class TestCompactCount(unittest.TestCase):
     def test_owned_collision_groups_and_budget(self):
         self._check_collision_groups('v2', (1 << 24) + 1, 2 << 30)
 
+    def test_wide_owned_collision_groups_and_budget(self):
+        if torch.cuda.mem_get_info()[0] < (8 << 30):
+            self.skipTest('wide owned-key tier requires 8 GiB free')
+        self._check_collision_groups('v2', 1 << 26, 8 << 30)
+
     def _check_collision_groups(self, version, bound, budget):
         default = Path(__file__).resolve().parents[2] / 'native/build/libtqex_libtorch.so'
         lib = C.CDLL(os.environ.get('TQEX_LIBTORCH_LIBRARY', str(default)))
@@ -78,17 +83,17 @@ class TestCompactCount(unittest.TestCase):
         self.assertEqual(api.create(bound, 2, budget, C.byref(session), msg), 0)
         # The first two keys collide under 32-bit FNV-1a before its final mixing.
         keys = [bytes.fromhex('deaffa35ed36fcb0'), bytes.fromhex('ffab4d08e6e495fb'),
-                b'', b'left\0right', None]
+                b'', b'left\0side', None]
         first = 1 << 35
 
         def producer(worker):
             for batch in range(8):
                 raw = C.create_string_buffer(b''.join(keys[:-1]))
-                ends = (U * 5)(0, 8, 16, 16, 26)
+                ends = (U * 5)(0, 8, 16, 16, 25)
                 codes = (U * 500)(*([0, 1, 2, 3, 0xffffffff] * 100))
                 start = first + (2 * batch + worker) * 500
                 pos = (C.c_int64 * 500)(*range(start, start + 500))
-                packet = Packet(*(C.addressof(x) for x in (raw, ends, codes, pos)), 26, 4, 500)
+                packet = Packet(*(C.addressof(x) for x in (raw, ends, codes, pos)), 25, 4, 500)
                 error = C.create_string_buffer(256)
                 self.assertEqual(api.push(session, worker, C.byref(packet), error), 0, error.value)
 

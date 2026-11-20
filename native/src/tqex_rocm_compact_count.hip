@@ -86,37 +86,49 @@ template<bool Case> __global__ void update(const tqex_compact_packet *pack, unsi
 constexpr unsigned bins = 2048;
 // Large-input variant: publish a reference to immutable key bytes only after
 // copying them. Losing insertions may consume space; no key is approximated.
+// In wide pools, a token stores a halfword offset plus one. Its upper half
+// still stores the exact byte length, including the sentinel for SQL NULL.
+__host__ __device__ constexpr U owned_token(unsigned len, U off, unsigned shift) {
+    return (U(len) << 32) | ((off >> shift) + 1);
+}
+__host__ __device__ constexpr U owned_offset(U token, unsigned shift) {
+    return U(unsigned(token) - 1) << shift;
+}
+static_assert(owned_offset(owned_token(3, (1ULL << 32) - 2, 1), 1) == (1ULL << 32) - 2);
+static_assert(owned_offset(owned_token(3, 1ULL << 32, 1), 1) == (1ULL << 32));
+static_assert((owned_token(3, 1ULL << 32, 1) >> 32) == 3);
 template<bool Case> __global__ void update_owned(tqex_compact_packet p, Slot *table, unsigned mask, unsigned char *pool,
-                             unsigned cap, U *used, unsigned *overflow) {
+                             U cap, U *used, unsigned *overflow) {
     unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= p.rows)
         return;
     auto key = load<Case>(p, p.codes[r]);
     unsigned slot = hash(key) & mask;
+    const unsigned shift = cap > UINT32_MAX;
     U candidate = 0;
     for (unsigned step = 0; step < 512; ++step, slot = (slot + 1) & mask) {
         U old = __hip_atomic_load(&table[slot].key, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
         if (!old) {
             if (!candidate) {
-                unsigned off = 0;
+                U off = 0;
                 if (key.n && key.n != UINT32_MAX) {
-                    U at = atomicAdd(used, U(key.n));
+                    U at = atomicAdd(used, (U(key.n) + shift) & ~U(shift));
                     if (at + key.n > cap) {
                         atomicExch(overflow, 1u);
                         return;
                     }
-                    off = unsigned(at);
+                    off = at;
                     for (unsigned i = 0; i < key.n; ++i)
                         pool[off + i] = key.p[i];
                 }
-                candidate = (U(key.n) << 32) | (off + 1);
+                candidate = owned_token(key.n, off, shift);
             }
             if (__hip_atomic_compare_exchange_strong(&table[slot].key, &old, candidate,
                                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE,
                                                      __HIP_MEMORY_SCOPE_AGENT))
                 old = candidate;
         }
-        if (old == candidate || same(key, {pool + (unsigned(old) - 1), unsigned(old >> 32)})) {
+        if (old == candidate || same(key, {pool + owned_offset(old, shift), unsigned(old >> 32)})) {
             atomicAdd(&table[slot].count, 1ULL);
             atomicMax(&table[slot].first_inv, ~U(p.positions[r]));
             return;
@@ -202,10 +214,11 @@ struct Session {
     unsigned size = 1, bound = 0, nworkers = 0;
     std::atomic<unsigned> parts{0}, rows{0};
     unsigned char *pool = nullptr;
-    unsigned pool_cap = 0, *overflow = nullptr;
+    U pool_cap = 0;
+    unsigned *overflow = nullptr;
     U *used = nullptr;
 };
-int create(unsigned bound, unsigned workers, uint64_t budget, void **out, char *err) {
+template<bool Grow = false> int create(unsigned bound, unsigned workers, uint64_t budget, void **out, char *err) {
     try {
         *out = nullptr;
         int device = -1;
@@ -221,6 +234,19 @@ int create(unsigned bound, unsigned workers, uint64_t budget, void **out, char *
         if (bound > (1u << 24)) {
             s->size = 1u << 24;
             s->pool_cap = std::min<uint64_t>(s->a.cap / 2, 1ULL << 30);
+            // Grow slots with the input bound; reserve at least 1 GiB for
+            // packets and ranking at each larger tier. Arena enforces the total.
+            for (uint64_t tier = 1ULL << 25; Grow && tier <= bound &&
+                 s->size < (1u << 26) && budget >= tier * 64; tier *= 2) {
+                const uint64_t slots = s->size * 2ULL;
+                const uint64_t cap = std::min<uint64_t>(budget, 8ULL << 30);
+                const uint64_t reserve = slots * sizeof(Slot) + (1ULL << 30);
+                if (reserve + s->pool_cap >= cap)
+                    break;
+                s->a.cap = cap;
+                s->size = unsigned(slots);
+                s->pool_cap = std::min<uint64_t>(tier * 96, cap - reserve);
+            }
             s->pool = s->a.alloc<unsigned char>(s->pool_cap);
             s->used = s->a.alloc<U>(1);
             s->overflow = s->a.alloc<unsigned>(workers);
@@ -380,7 +406,7 @@ template<bool Case> int finish_window(void *opaque, unsigned k, unsigned skip, t
             auto v = winners[i];
             if (s.pool) {
                 unsigned len = v.token >> 32;
-                unsigned off = unsigned(v.token) - 1;
+                U off = owned_offset(v.token, s.pool_cap > UINT32_MAX);
                 if (len != UINT32_MAX) {
                     if (len > remaining || off > s.pool_cap || len > s.pool_cap - off)
                         return TQEX_COMPACT_RETRY;
@@ -463,7 +489,7 @@ extern "C" const tqex_compact_count_api *tqex_rocm_compact_count_v1() {
     return &api;
 }
 extern "C" const tqex_compact_count_api *tqex_rocm_compact_count_v2() {
-    static const tqex_compact_count_api api = {streaming::create, streaming::push,
+    static const tqex_compact_count_api api = {streaming::create<true>, streaming::push,
                                                streaming::finish, streaming::destroy};
     return &api;
 }
