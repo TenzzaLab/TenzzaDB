@@ -2,6 +2,11 @@
 #include "tqex_batch_internal.hpp"
 
 #include <ATen/ATen.h>
+#ifdef TQEX_ROCM_STRING_KERNELS
+#include <c10/hip/HIPGuard.h>
+#include <c10/hip/HIPStream.h>
+hipError_t TqexCountBooleanMask(const bool *, unsigned, int *, unsigned, hipStream_t);
+#endif
 
 #include <algorithm>
 #include <array>
@@ -815,6 +820,24 @@ ResidentManyStatistics BuildResidentManyStatistics(
 
 constexpr int64_t RESIDENT_AGGREGATE_MORSEL_ROWS = 1LL << 20;
 
+int64_t CountSelected(const at::Tensor &mask) {
+#ifdef TQEX_ROCM_STRING_KERNELS
+    if (mask.is_cuda() && mask.scalar_type() == at::kBool && mask.is_contiguous() &&
+        mask.numel() > 0 && mask.numel() <= std::numeric_limits<int>::max()) {
+        const c10::hip::HIPGuard guard(mask.get_device());
+        const unsigned n = static_cast<unsigned>(mask.numel());
+        const unsigned blocks = std::min(1024u, (n + 255) / 256);
+        auto tmp = at::empty({blocks + 1}, mask.options().dtype(at::kInt));
+        auto rc = TqexCountBooleanMask(mask.const_data_ptr<bool>(), n, tmp.data_ptr<int>(),
+                                      blocks, c10::hip::getCurrentHIPStream(mask.get_device()).stream());
+        if (rc != hipSuccess)
+            throw std::runtime_error(hipGetErrorString(rc));
+        return tmp.select(0, blocks).item<int>();
+    }
+#endif
+    return mask.to(at::kLong).sum().item<int64_t>();
+}
+
 void FlushResidentInput(tqex_aggregate_state &state, int32_t input_index) {
     auto pending_entry = state.pending_inputs.find(input_index);
     if (pending_entry == state.pending_inputs.end() || pending_entry->second.row_count == 0) {
@@ -828,7 +851,7 @@ void FlushResidentInput(tqex_aggregate_state &state, int32_t input_index) {
     auto validity = pending.validity.size() == 1 ? pending.validity[0]
                                                  : at::cat(pending.validity, 0);
     if (input_index < 0) {
-        const auto selected_count = validity.to(at::kLong).sum().item<int64_t>();
+        const auto selected_count = CountSelected(validity);
         for (auto spec_index : matching) {
             ApplyCountStar(state.specs[spec_index], selected_count);
         }

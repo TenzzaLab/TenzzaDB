@@ -2109,6 +2109,36 @@ torch.cuda.synchronize()
     def test_cuda_deferred_count_star_keeps_update_time_selection_after_reset_or_truncate(self):
         self._assert_deferred_count_star_keeps_selection_snapshot(0)
 
+    @unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), 'ROCm required')
+    def test_count_star_on_mixed_gpu_masks_across_flush(self):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        spec = AggregateSpec(1, 1, -1)
+        state = ctypes.c_void_p()
+        self.assertEqual(self.library.tqex_aggregate_state_create(
+            ctypes.byref(spec), 1, 0, ctypes.byref(state), error, len(error)), 0, error.value.decode())
+        expected = 0
+        try:
+            for rows, period in [(257, 0), (1 << 20, 7), (259, 2)]:
+                batch = self.create_batch(rows, device_index=0)
+                try:
+                    flags = bytearray(rows)
+                    if period:
+                        flags[::period] = b'\x01' * ((rows + period - 1) // period)
+                    slot = self.add_column(batch, 5, flags)
+                    status, detail = self.intersect_bool_selection(batch, slot)
+                    self.assertEqual(status, 0, detail)
+                    self.assertEqual(self.library.tqex_aggregate_state_update_batch(
+                        state, -1, batch, -1, error, len(error)), 0, error.value.decode())
+                    expected += sum(flags)
+                finally:
+                    self.library.tqex_batch_destroy(batch)
+            result = AggregateResult()
+            self.assertEqual(self.library.tqex_aggregate_state_finalize(
+                state, ctypes.byref(result), 1, error, len(error)), 0, error.value.decode())
+            self.assertEqual((result.status, result.is_null, result.int64_value), (0, 0, expected))
+        finally:
+            self.library.tqex_aggregate_state_destroy(state)
+
 
 if __name__ == "__main__":
     unittest.main()
