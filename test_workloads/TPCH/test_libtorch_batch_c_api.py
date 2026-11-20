@@ -2165,6 +2165,33 @@ torch.cuda.synchronize()
                     finally:
                         self.library.tqex_batch_destroy(batch)
 
+    @unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), 'ROCm required')
+    def test_small_gpu_numeric_upload_owns_host_data_on_current_stream(self):
+        stream = torch.cuda.Stream(device=0)
+        with torch.cuda.stream(stream):
+            for rows in (1, 256, 257):
+                batch = self.create_batch(rows, device_index=0)
+                try:
+                    self.assertEqual(self.export_selection(batch), list(range(rows)))
+                    for typ, ct in enumerate((ctypes.c_int32, ctypes.c_int64, ctypes.c_float,
+                                              ctypes.c_double, ctypes.c_uint8), 1):
+                        expected = [i % 2 if typ == 5 else i - 13 for i in range(rows)]
+                        data = (ct * rows)(*expected)
+                        valid = (ctypes.c_uint8 * rows)(*([255, 2, 0] * rows)[:rows])
+                        slot = ctypes.c_int32(-1)
+                        err = ctypes.create_string_buffer(ERROR_CAPACITY)
+                        rc = self.library.tqex_batch_add_column(batch, ctypes.cast(data, ctypes.c_void_p),
+                            typ, valid, ctypes.byref(slot), err, len(err))
+                        self.assertEqual(rc, 0, err.value.decode())
+                        ctypes.memset(data, 0, ctypes.sizeof(data))
+                        ctypes.memset(valid, 0, rows)
+                        _, values, mask = self.gather_column(batch, slot.value)
+                        self.assertEqual(mask, [int(i % 3 != 2) for i in range(rows)])
+                        self.assertEqual([x for x, v in zip(values, mask) if v],
+                                         [x for x, v in zip(expected, mask) if v])
+                finally:
+                    self.library.tqex_batch_destroy(batch)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@
 #include <ATen/Parallel.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <cstdlib>
 #include <exception>
@@ -21,6 +22,37 @@
 #include <string>
 
 namespace {
+
+#ifdef TQEX_ROCM_STRING_KERNELS
+void CheckTransfer(hipError_t result) {
+    if (result != hipSuccess)
+        throw std::runtime_error(hipGetErrorString(result));
+}
+
+bool IsSmallDeviceBatch(at::Device device, int64_t rows) {
+    if (!device.is_cuda() || rows <= 0 || rows > TQEX_SMALL_SELECTION_ROWS)
+        return false;
+    const c10::hip::HIPGuard guard(device.index());
+    hipStreamCaptureStatus capture;
+    CheckTransfer(hipStreamIsCapturing(c10::hip::getCurrentHIPStream(device.index()).stream(), &capture));
+    return capture == hipStreamCaptureStatusNone;
+}
+
+at::Tensor NewSmallMask(at::Device device, int64_t rows, const uint8_t *validity = nullptr) {
+    const c10::hip::HIPGuard guard(device.index());
+    auto stream = c10::hip::getCurrentHIPStream(device.index()).stream();
+    auto mask = at::empty({rows}, at::TensorOptions().dtype(at::kBool).device(device));
+    if (!validity) {
+        CheckTransfer(hipMemsetAsync(mask.data_ptr<bool>(), 1, rows, stream));
+    } else {
+        std::array<uint8_t, TQEX_SMALL_SELECTION_ROWS> normalized;
+        std::transform(validity, validity + rows, normalized.begin(), [](uint8_t x) { return x != 0; });
+        CheckTransfer(hipMemcpyAsync(mask.data_ptr<bool>(), normalized.data(), rows, hipMemcpyHostToDevice, stream));
+        CheckTransfer(hipStreamSynchronize(stream));
+    }
+    return mask;
+}
+#endif
 
 constexpr int32_t kMaxCpuThreads = 8;
 
@@ -472,8 +504,15 @@ extern "C" int32_t tqex_batch_create(int64_t row_count, int32_t device_index,
         }
         auto created = std::unique_ptr<tqex_batch_state>(
             new tqex_batch_state(row_count, device_index, ResolveDevice(device_index)));
-        created->selection = at::ones(
-            {row_count}, at::TensorOptions().dtype(at::kBool).device(created->device));
+#ifdef TQEX_ROCM_STRING_KERNELS
+        if (IsSmallDeviceBatch(created->device, row_count)) {
+            created->selection = NewSmallMask(created->device, row_count);
+        } else
+#endif
+        {
+            created->selection = at::ones(
+                {row_count}, at::TensorOptions().dtype(at::kBool).device(created->device));
+        }
         *state = created.release();
         return 0;
     } catch (const std::exception &exception) {
@@ -505,6 +544,17 @@ extern "C" int32_t tqex_batch_add_column(tqex_batch_state *state, const void *da
         }
         const auto aten_type = ResolveScalarType(scalar_type);
         at::Tensor resident_values;
+#ifdef TQEX_ROCM_STRING_KERNELS
+        const bool small_device_batch = IsSmallDeviceBatch(state->device, state->row_count);
+        if (small_device_batch) {
+            const c10::hip::HIPGuard guard(state->device.index());
+            auto stream = c10::hip::getCurrentHIPStream(state->device.index()).stream();
+            resident_values = at::empty({state->row_count}, at::TensorOptions().dtype(aten_type).device(state->device));
+            CheckTransfer(hipMemcpyAsync(resident_values.data_ptr(), data, resident_values.nbytes(), hipMemcpyHostToDevice, stream));
+            // The caller may immediately reuse this host buffer after add_column returns.
+            CheckTransfer(hipStreamSynchronize(stream));
+        } else
+#endif
         if (state->row_count == 0) {
             resident_values = at::empty(
                 {0}, at::TensorOptions().dtype(aten_type).device(state->device));
@@ -515,6 +565,11 @@ extern "C" int32_t tqex_batch_add_column(tqex_batch_state *state, const void *da
         }
 
         at::Tensor resident_validity;
+#ifdef TQEX_ROCM_STRING_KERNELS
+        if (small_device_batch) {
+            resident_validity = NewSmallMask(state->device, state->row_count, validity);
+        } else
+#endif
         if (state->row_count == 0) {
             resident_validity = at::empty(
                 {0}, at::TensorOptions().dtype(at::kBool).device(state->device));
