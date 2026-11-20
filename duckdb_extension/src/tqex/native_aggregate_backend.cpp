@@ -9256,6 +9256,11 @@ const tqex_length_avg::API *NativeAggregateBackend::LengthAvgAPI() const {
     return get ? get() : nullptr;
 }
 
+const tqex_numeric_count::API *NativeAggregateBackend::NumericCountAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_rocm_numeric_count_v1)>(handle, "tqex_rocm_numeric_count_v1");
+    return get ? get() : nullptr;
+}
+
 decltype(&tqex_rocm_compact_count_window_v1) NativeAggregateBackend::CompactCountWindowAPI() const {
     return LoadSymbol<decltype(&tqex_rocm_compact_count_window_v1)>(handle, "tqex_rocm_compact_count_window_v1");
 }

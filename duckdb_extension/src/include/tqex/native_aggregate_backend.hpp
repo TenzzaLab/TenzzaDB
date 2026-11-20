@@ -2,6 +2,7 @@
 #pragma once
 #include "tqex_compact_count_c_api.h"
 #include "tqex_length_avg_api.hpp"
+#include "tqex_numeric_count_api.hpp"
 
 #include "duckdb/common/common.hpp"
 #include "tqex_aggregate_c_api.h"
@@ -1402,6 +1403,7 @@ public:
     const tqex_compact_count_api *CompactCountAPI(bool large_input, bool minute_key, bool case_key = false) const;
     decltype(&tqex_rocm_compact_count_window_v1) CompactCountWindowAPI() const;
     const tqex_length_avg::API *LengthAvgAPI() const;
+    const tqex_numeric_count::API *NumericCountAPI() const;
     decltype(&tqex_rocm_host_window_v1) HostWindowAPI() const;
     uintptr_t ModuleIdentity() const;
     const string &Path() const;

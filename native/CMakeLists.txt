@@ -71,6 +71,7 @@ if(TQEX_ROCM_STRING_KERNELS)
         src/tqex_rocm_count_topn.hip
         src/tqex_rocm_compact_count.hip
         src/tqex_rocm_length_avg.hip
+        src/tqex_rocm_numeric_count.hip
         src/tqex_rocm_string_kernels.cpp
         src/tqex_rocm_string_kernels.hip)
     target_compile_definitions(tqex_libtorch PRIVATE TQEX_ROCM_STRING_KERNELS=1)
