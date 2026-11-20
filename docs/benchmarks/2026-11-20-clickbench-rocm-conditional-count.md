@@ -67,3 +67,29 @@ Window readback alone reduced median latency by 38.6% at 10M and 18.5% at
 18M. All twelve results passed the bounded SQL oracle, none used DuckDB
 physical children or CPU fallback, and none beat DuckDB. Both scales were
 tested on the same instance as the direct-count experiment above.
+
+## First-execution device check
+
+A separate monotonic-clock trace located a further startup cost in backend
+preparation: about 4 ms to open the shared library and, in one traced 10M
+process, 29.1 ms between entry to the string CASE availability check and the
+next health check. The former created an INT32 tensor containing one on the
+requested device and reduced that single value before reading it. The new
+check still fills on the device and synchronously reads the value, but checks
+it directly against one. The ABI, device-error reporting, and actual query
+operators are unchanged. No code or allocation moved outside the timed SQL.
+
+Same protocol as above, same released extension in both arms. Old backend is
+from `f114a69`; new backend changes only the string CASE availability check.
+Uninstrumented old/new/new/old/old/new, one fresh process per sample:
+
+| Input | Old TQEX (ms) | New TQEX (ms) | Paired DuckDB for new (ms) |
+| --- | --- | --- | --- |
+| 10M | 101.04, 100.60, 104.10 | 80.78, 80.62, 84.31 | 43.03, 36.27, 40.42 |
+| 18M | 103.19, 102.73, 104.14 | 83.95, 84.58, 88.47 | 38.50, 38.74, 50.77 |
+
+Median reduction: 20.1% at 10M and 18.0% at 18M. All twelve results passed
+the independent bounded SQL oracle, with zero DuckDB physical children and
+CPU fallbacks. None passed the speed gate. The string CASE C API suite
+passed on gfx1100 (9 tests, 3 subtests), including explicit GPU availability
+and rejection of an out-of-range GPU index; both grouped SQL tests also passed.

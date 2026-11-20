@@ -554,6 +554,14 @@ class StringCaseCApiTests(unittest.TestCase):
         finally:
             self.base.tqex_batch_destroy(batch)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "GPU is not available")
+    def test_device_probe_checks_selected_gpu(self):
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        available = self.case.tqex_string_case_backend_available
+        self.assertEqual(available(0, error, len(error)), 1, self._error(error))
+        self.assertEqual(available(torch.cuda.device_count(), error, len(error)), 0)
+        self.assertTrue(self._error(error))
+
     def test_version_backend_and_abi_boundaries_are_strict(self):
         self.assertEqual(self.case.tqex_string_case_c_api_version(), 2)
         error = ctypes.create_string_buffer(ERROR_CAPACITY)

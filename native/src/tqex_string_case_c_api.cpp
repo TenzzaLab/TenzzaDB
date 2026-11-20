@@ -245,7 +245,11 @@ extern "C" int32_t tqex_string_case_backend_available(
         const auto device = ResolveDevice(device_index);
         auto probe =
             at::ones({1}, at::TensorOptions().dtype(at::kInt).device(device));
-        (void)probe.sum().item<int32_t>();
+        // The device fill and synchronous readback exercise the selected device.
+        // A one-element probe does not need a separate reduction kernel.
+        if (probe.item<int32_t>() != 1) {
+            throw std::runtime_error("string CASE device probe returned an unexpected value");
+        }
         return 1;
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));
