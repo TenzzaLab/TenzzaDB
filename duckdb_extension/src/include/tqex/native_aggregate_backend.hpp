@@ -1399,6 +1399,7 @@ public:
 
     int32_t DeviceIndex() const;
     const tqex_compact_count_api *CompactCountAPI(bool large_input, bool minute_key, bool case_key = false) const;
+    decltype(&tqex_rocm_compact_count_window_v1) CompactCountWindowAPI() const;
     decltype(&tqex_rocm_host_window_v1) HostWindowAPI() const;
     uintptr_t ModuleIdentity() const;
     const string &Path() const;

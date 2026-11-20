@@ -389,7 +389,9 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
         }
     };
     unsigned k = p.grouped_limit + p.grouped_offset;
-    int rc = api.finish(gpu.session, k, emit, &result, msg);
+    const auto window = p.grouped_offset ? p.aggregate_backend->CompactCountWindowAPI() : nullptr;
+    int rc = window ? window(gpu.session, k, p.grouped_offset, conditional, emit, &result, msg)
+                    : api.finish(gpu.session, k, emit, &result, msg);
     if (result.error)
         std::rethrow_exception(result.error);
     if (rc == TQEX_COMPACT_RETRY)
@@ -397,7 +399,7 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
     if (rc)
         throw ExecutorException("compact count finish failed: %s", msg);
     unsigned n = result.winners.size();
-    unsigned offset = std::min<unsigned>(p.grouped_offset, n);
+    unsigned offset = window ? 0 : std::min<unsigned>(p.grouped_offset, n);
     output.SetCardinality(n - offset);
     for (unsigned i = offset; i < n; i++) {
         auto &v = result.winners[i];

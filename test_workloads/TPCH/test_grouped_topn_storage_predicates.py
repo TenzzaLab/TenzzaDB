@@ -32,6 +32,9 @@ def test_conditional_compact_groups(tmp_path, capfd, monkeypatch):
         assert [r[-1] for r in rows] == [r[-1] for r in expected]
         assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
         assert 'complete rows_read=270003 key=conditional' in capfd.readouterr().err
+        _, _, empty, status = executor.measure(0, query + ' OFFSET 1024')
+        assert not empty and 'complete rows_read=270003 key=conditional' in capfd.readouterr().err
+        assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
     finally:
         executor.close()
 

@@ -343,7 +343,7 @@ int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
         return TQEX_COMPACT_ERROR;
     }
 }
-template<bool Case = false> int finish(void *opaque, unsigned k, tqex_compact_emit emit, void *ctx, char *err) {
+template<bool Case> int finish_window(void *opaque, unsigned k, unsigned skip, tqex_compact_emit emit, void *ctx, char *err) {
     try {
         auto &s = *static_cast<Session *>(opaque);
         auto &a = s.a;
@@ -373,8 +373,10 @@ template<bool Case = false> int finish(void *opaque, unsigned k, tqex_compact_em
         ok(rocprim::merge_sort(nullptr, sz, c, sorted, n, Before{}));
         auto tmp = a.alloc<uint8_t>(sz);
         ok(rocprim::merge_sort(tmp, sz, c, sorted, n, Before{}));
-        std::vector<tqex_compact_winner> winners(std::min(k, n));
-        ok(hipMemcpy(winners.data(), sorted, winners.size() * sizeof(tqex_compact_winner),
+        const unsigned end = std::min(k, n);
+        if (skip >= end) return TQEX_COMPACT_OK;
+        std::vector<tqex_compact_winner> winners(end - skip);
+        ok(hipMemcpy(winners.data(), sorted + skip, winners.size() * sizeof(tqex_compact_winner),
                      hipMemcpyDeviceToHost));
         std::vector<uint8_t> bytes;
         // Match the grouped executor's 64 MiB selected VARCHAR output budget.
@@ -439,6 +441,9 @@ template<bool Case = false> int finish(void *opaque, unsigned k, tqex_compact_em
         return -1;
     }
 }
+template<bool Case = false> int finish(void *opaque, unsigned k, tqex_compact_emit emit, void *ctx, char *err) {
+    return finish_window<Case>(opaque, k, 0, emit, ctx, err);
+}
 void destroy(void *opaque) {
     delete static_cast<Session *>(opaque);
 }
@@ -452,6 +457,11 @@ int create_v1(unsigned bound, unsigned workers, uint64_t budget, void **out, cha
 }
 } // namespace streaming
 } // namespace
+extern "C" int tqex_rocm_compact_count_window_v1(void *opaque, unsigned k, unsigned skip, int conditional,
+                                                tqex_compact_emit emit, void *ctx, char *err) {
+    return conditional ? streaming::finish_window<true>(opaque, k, skip, emit, ctx, err)
+                       : streaming::finish_window<false>(opaque, k, skip, emit, ctx, err);
+}
 extern "C" const tqex_compact_count_api *tqex_rocm_compact_count_v1() {
     static const tqex_compact_count_api api = {streaming::create_v1, streaming::push,
                                                streaming::finish, streaming::destroy};

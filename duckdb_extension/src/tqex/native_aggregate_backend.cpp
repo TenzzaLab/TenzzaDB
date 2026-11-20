@@ -9251,6 +9251,10 @@ uintptr_t NativeAggregateBackend::ModuleIdentity() const {
     return reinterpret_cast<uintptr_t>(handle);
 }
 
+decltype(&tqex_rocm_compact_count_window_v1) NativeAggregateBackend::CompactCountWindowAPI() const {
+    return LoadSymbol<decltype(&tqex_rocm_compact_count_window_v1)>(handle, "tqex_rocm_compact_count_window_v1");
+}
+
 decltype(&tqex_rocm_host_window_v1) NativeAggregateBackend::HostWindowAPI() const {
     return LoadSymbol<decltype(&tqex_rocm_host_window_v1)>(handle, "tqex_rocm_host_window_v1");
 }

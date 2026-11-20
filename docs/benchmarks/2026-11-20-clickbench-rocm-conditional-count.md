@@ -48,3 +48,22 @@ against DuckDB. Shared key normalization is independently checked against
 SQLite. The HIP C API rejects invalid conditional key extents and indices;
 existing exact collision, budget retry, mixed pair and minute-key tests also
 passed on this instance.
+
+## Materialize only the requested OFFSET window
+
+Q40 ranks 1,010 groups but returns only ranks 1,001 through 1,010. With the
+optional compact-window API the backend still counts all groups and applies
+the same ranking and tie comparison, but only copies and decodes the requested
+keys. Older libraries retain the full-prefix materialization behavior. The
+change applies to compact counts with offsets, not to a particular SQL.
+Same protocol and run order; the control is the direct-count build `73698ac`.
+
+| Input | Direct count control (ms) | With window readback (ms) | Paired DuckDB (ms) |
+| --- | --- | --- | --- |
+| 10M | 169.75, 162.02, 166.36 | 102.11, 103.76, 102.18 | 38.46, 40.03, 33.51 |
+| 18M | 128.41, 127.75, 125.20 | 104.99, 104.11, 102.02 | 39.16, 40.56, 40.83 |
+
+Window readback alone reduced median latency by 38.6% at 10M and 18.5% at
+18M. All twelve results passed the bounded SQL oracle, none used DuckDB
+physical children or CPU fallback, and none beat DuckDB. Both scales were
+tested on the same instance as the direct-count experiment above.

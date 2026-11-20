@@ -35,6 +35,10 @@ const tqex_compact_count_api *tqex_rocm_compact_count_v2(void);
 const tqex_compact_count_api *tqex_rocm_compact_minute_count_v1(void);
 /* Full mixed keys as specified by tqex_compact_case_key.hpp. */
 const tqex_compact_count_api *tqex_rocm_compact_case_count_v1(void);
+/* Optional for sessions from this library: rank [0, end), emit [skip, end).
+ * conditional selects the mixed CASE packet layout used to create the keys. */
+int tqex_rocm_compact_count_window_v1(void *session, unsigned end, unsigned skip,
+                                      int conditional, tqex_compact_emit emit, void *ctx, char *err);
 #ifdef __cplusplus
 }
 #endif
