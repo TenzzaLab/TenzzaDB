@@ -2139,6 +2139,32 @@ torch.cuda.synchronize()
         finally:
             self.library.tqex_aggregate_state_destroy(state)
 
+    @unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), 'ROCm required')
+    def test_small_gpu_selection_export_order_and_capacity(self):
+        for rows in (0, 1, 31, 32, 33, 255, 256, 257):
+            for period in (0, 1, 3):
+                with self.subTest(rows=rows, period=period):
+                    batch = self.create_batch(rows, device_index=0)
+                    try:
+                        expected = list(range(0, rows, period)) if period else []
+                        flags = bytearray(rows)
+                        for row in expected:
+                            flags[row] = 1
+                        slot = self.add_column(batch, 5, flags)
+                        status, detail = self.intersect_bool_selection(batch, slot)
+                        self.assertEqual(status, 0, detail)
+                        self.assertEqual(self.export_selection(batch), expected)
+                        count = ctypes.c_int64(-1)
+                        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+                        out = (ctypes.c_int64 * rows)(*([-1] * rows))
+                        rc = self.library.tqex_batch_export_selection(batch, out if expected else None,
+                            max(0, len(expected)-1), ctypes.byref(count), error, len(error))
+                        self.assertEqual(rc != 0, bool(expected))
+                        self.assertEqual(count.value, 0)
+                        self.assertEqual(list(out), [-1] * rows)
+                    finally:
+                        self.library.tqex_batch_destroy(batch)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,4 +1,9 @@
 #include "tqex_batch_c_api.h"
+#ifdef TQEX_ROCM_STRING_KERNELS
+#include "tqex_rocm_selection_export.hpp"
+#include <c10/hip/HIPGuard.h>
+#include <c10/hip/HIPStream.h>
+#endif
 #include "tqex_batch_internal.hpp"
 #include "tqex_thread_config_internal.hpp"
 
@@ -1119,6 +1124,27 @@ extern "C" int32_t tqex_batch_export_selection(
         if (!state || !row_indices_count || row_indices_capacity < 0) {
             throw std::invalid_argument("selection export arguments are invalid");
         }
+#ifdef TQEX_ROCM_STRING_KERNELS
+        const auto &mask = state->selection;
+        if (mask.is_cuda() && mask.scalar_type() == at::kBool && mask.dim() == 1 &&
+            mask.is_contiguous() && mask.numel() > 0 && mask.numel() <= TQEX_SMALL_SELECTION_ROWS) {
+            const c10::hip::HIPGuard guard(mask.get_device());
+            auto packed = at::empty({1 + mask.numel()}, mask.options().dtype(at::kInt));
+            auto rc = TqexPackSmallSelection(mask.const_data_ptr<bool>(), static_cast<unsigned>(mask.numel()),
+                                            packed.data_ptr<int>(), c10::hip::getCurrentHIPStream(mask.get_device()).stream());
+            if (rc != hipSuccess)
+                throw std::runtime_error(hipGetErrorString(rc));
+            auto host = packed.to(at::kCPU);
+            const int *indices = host.const_data_ptr<int>();
+            const auto count = indices[0];
+            if (count > row_indices_capacity || (count > 0 && !row_indices))
+                throw std::invalid_argument("selection output buffer is too small");
+            if (count)
+                std::copy_n(indices + 1, count, row_indices);
+            *row_indices_count = count;
+            return 0;
+        }
+#endif
         auto selected = state->selection.nonzero().reshape({-1});
         const auto count = selected.numel();
         if (count > row_indices_capacity || (count > 0 && !row_indices)) {
