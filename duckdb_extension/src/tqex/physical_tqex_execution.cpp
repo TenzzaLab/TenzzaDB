@@ -38,6 +38,7 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/execution/partition_info.hpp"
 #include "duckdb/planner/filter/dynamic_filter.hpp"
 #include "duckdb/planner/filter/optional_filter.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -4148,6 +4149,7 @@ public:
 
     bool emitted;
     bool filtered_scan_pruned_empty = false;
+    bool tried_sparse_parallel_scan = false;
     bool fast_min_max_from_storage = false;
     vector<Value> fast_min_max_values;
     bool prepared_ungrouped_candidate = false;
@@ -13952,6 +13954,8 @@ unique_ptr<LocalSourceState> PhysicalTqexExecution::GetLocalSourceState(
     }
 }
 
+#include "execution/sparse_filtered_scan.inc"
+
 SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataChunk &chunk,
                                                 OperatorSourceInput &input) const {
     auto &state = input.global_state.Cast<TqexExecutionSourceState>();
@@ -14015,6 +14019,11 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 state.filtered_scan_exhausted = true;
                 chunk.SetCardinality(0);
                 return SourceResultType::FINISHED;
+            }
+            if (!state.tried_sparse_parallel_scan) {
+                state.tried_sparse_parallel_scan = true;
+                if (TrySparseParallelScan(context, *native_plan, state))
+                    state.filtered_scan_exhausted = true;
             }
             if (state.resident_cache_hit && !state.filtered_scan_exhausted) {
                 for (auto &cached : state.resident_cache_entry->batches) {
