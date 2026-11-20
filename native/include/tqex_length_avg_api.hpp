@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <cstdint>
+
+namespace tqex_length_avg {
+struct FLRow {
+    unsigned long long key, sum, count;
+};
+// The high bit of end denotes a NULL group key. Empty spans do not pass <> ''.
+struct FLEntry {
+    uint32_t key, end;
+};
+constexpr unsigned FLRows = 65536, FLBytes = 8u << 20, FLWindow = 1024;
+struct API {
+    void *(*create)(unsigned slots, unsigned workers);
+    // Exactly one caller per worker. Host packets may be reused after return.
+    int (*push)(void *, unsigned, const FLEntry *, unsigned, const uint8_t *, unsigned);
+    // Called after all workers join. Output must hold FLWindow rows.
+    // Returns 0 on success, 1 on capacity exhaustion, -1 on error.
+    int (*finish)(void *, unsigned long long, bool, FLRow *, unsigned *);
+    void (*destroy)(void *);
+};
+} // namespace tqex_length_avg
+extern "C" const tqex_length_avg::API *tqex_rocm_length_avg_v1();

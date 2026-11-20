@@ -7938,6 +7938,7 @@ const LogicalType &GroupedKeyType(const NativePlan &plan, idx_t key_index) {
 }
 
 #include "execution/compact_count_scan.inc"
+#include "execution/fused_length_avg_scan.inc"
 Value GroupedKeyValue(const LogicalType &type, int64_t group_id) {
     switch (type.id()) {
     case LogicalTypeId::TINYINT:
@@ -15296,6 +15297,10 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 return SourceResultType::FINISHED;
             }
             CompactKeyLayout compact_layout;
+            if (!state.grouped_prepared && TryFusedLengths(context, *native_plan, state, chunk)) {
+                state.grouped_finished = true;
+                return SourceResultType::FINISHED;
+            }
             if (!state.grouped_prepared && CompactCountAdmitted(*native_plan, state, compact_layout)) {
                 if (RunCompactCount(context, *native_plan, chunk, compact_layout)) {
                     state.grouped_finished = true;

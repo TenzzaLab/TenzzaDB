@@ -9251,6 +9251,11 @@ uintptr_t NativeAggregateBackend::ModuleIdentity() const {
     return reinterpret_cast<uintptr_t>(handle);
 }
 
+const tqex_length_avg::API *NativeAggregateBackend::LengthAvgAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_rocm_length_avg_v1)>(handle, "tqex_rocm_length_avg_v1");
+    return get ? get() : nullptr;
+}
+
 decltype(&tqex_rocm_compact_count_window_v1) NativeAggregateBackend::CompactCountWindowAPI() const {
     return LoadSymbol<decltype(&tqex_rocm_compact_count_window_v1)>(handle, "tqex_rocm_compact_count_window_v1");
 }
