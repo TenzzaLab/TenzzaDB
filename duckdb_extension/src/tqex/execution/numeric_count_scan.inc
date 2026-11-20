@@ -64,6 +64,12 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
     if (!session)
         return false;
     std::vector<std::exception_ptr> errs(workers);
+    struct Tail {
+        std::unique_ptr<int64_t[]> keys;
+        std::unique_ptr<uint8_t[]> valid;
+        unsigned n = 0;
+    };
+    std::vector<Tail> tails(small && workers > 1 ? workers : 0);
     std::atomic<bool> stop{false};
     auto run = [&](unsigned w) {
         try {
@@ -80,8 +86,10 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
             std::unique_ptr<uint8_t[]> valid(new uint8_t[NCRows]);
             unsigned n = 0;
             bool nulls = false;
+            bool submitted = false;
             auto flush = [&]() {
                 if (n) {
+                    submitted = true;
                     int rc =
                         api->push(session.get(), w, keys.get(), nulls ? valid.get() : nullptr, n);
                     if (rc == 1)
@@ -123,7 +131,15 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
                     }
                 n += rows;
             }
-            if (!stop.load())
+            // Sparse producers can hand off their only packet without copying it or
+            // initializing a HIP submission stream on every scan thread.
+            if (!tails.empty() && !submitted && n && !stop.load()) {
+                auto &tail = tails[w];
+                tail.keys = std::move(keys);
+                if (nulls)
+                    tail.valid = std::move(valid);
+                tail.n = n;
+            } else if (!stop.load())
                 flush();
         } catch (...) {
             errs[w] = std::current_exception();
@@ -148,6 +164,16 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
             std::rethrow_exception(e);
     if (stop.load())
         return false;
+    for (unsigned w = 0; w < tails.size(); ++w) {
+        const auto &tail = tails[w];
+        if (!tail.n)
+            continue;
+        int rc = api->push(session.get(), w, tail.keys.get(), tail.valid.get(), tail.n);
+        if (rc == 1)
+            return false;
+        if (rc)
+            throw ExecutorException("numeric count GPU update failed");
+    }
     NCRow winners[NCWindow];
     unsigned n = 0;
     // Ask for one extra group so an unbounded SQL result is never truncated.

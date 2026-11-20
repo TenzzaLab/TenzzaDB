@@ -22,10 +22,15 @@ class NumericCountTest(unittest.TestCase):
                 c.executemany('INSERT INTO t VALUES (?)', [(None,), (None,), (-32768,), (32767,), (0,), (-1,), (1,)])
                 c.execute('CREATE TABLE narrow AS SELECT (i%19)::SMALLINT k FROM range(100003) t(i)')
                 c.execute('INSERT INTO narrow VALUES (NULL)')
+                # Enough row groups for parallel scan: sparse survivors fit in one
+                # packet per worker; dense survivors also exercise normal flushes.
+                c.execute('CREATE TABLE packets AS SELECT (CASE WHEN i%97=0 THEN NULL '
+                          'ELSE i%31 END)::SMALLINT k FROM range(4194307) t(i)')
                 for n in (1024, 1025):
                     c.execute(f'CREATE TABLE g{n} AS SELECT (i-512)::SMALLINT k FROM range({n}) t(i)')
                 query = 'SELECT k,count(*) c FROM {} {} GROUP BY k ORDER BY c DESC'
                 queries = [query.format('narrow',''), query.format('narrow','WHERE k<>0'),
+                           query.format('packets',''), query.format('packets','WHERE k < 3'),
                            query.format('t','')+' LIMIT 10', query.format('t','WHERE k<0')+' LIMIT 10',
                            query.format('g1024','')+' LIMIT 10',query.format('g1025','')+' LIMIT 10']
                 refs = [c.execute(sql).fetchall() for sql in queries]
