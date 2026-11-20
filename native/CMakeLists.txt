@@ -69,6 +69,7 @@ target_link_libraries(tqex_libtorch PRIVATE "${TORCH_LIBRARIES}")
 if(TQEX_ROCM_STRING_KERNELS)
     target_sources(tqex_libtorch PRIVATE
         src/tqex_rocm_count_topn.hip
+        src/tqex_rocm_distinct_merge.hip
         src/tqex_rocm_compact_count.hip
         src/tqex_rocm_length_avg.hip
         src/tqex_rocm_numeric_count.hip

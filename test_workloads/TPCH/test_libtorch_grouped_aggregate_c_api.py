@@ -2518,13 +2518,24 @@ class GroupedAggregateCApiTests(unittest.TestCase):
             self.library.tqex_grouped_aggregate_state_destroy(state)
 
     def test_count_distinct_lsm_one_million_rows_100k_distinct(self):
+        self._assert_large_count_distinct_lsm(device_index=-1)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_count_distinct_lsm_one_million_rows_100k_distinct(self):
+        self._assert_large_count_distinct_lsm(device_index=0)
+
+    def _assert_large_count_distinct_lsm(self, device_index):
         specs = [GroupedAggregateSpec(7, 2, 0)]
-        status, state, error = self.create_state(specs, group_count=1)
+        status, state, error = self.create_state(
+            specs, group_count=1, device_index=device_index
+        )
         self.assertEqual(status, 0, error)
         distinct_count = 100_000
         morsel_count = 10
         groups = (ctypes.c_int64 * distinct_count)()
-        value_storage = array("q", range(distinct_count))
+        value_storage = array("q", range(-distinct_count // 2, distinct_count // 2))
+        value_storage[0] = -(1 << 63)
+        value_storage[-1] = (1 << 63) - 1
         self.assertEqual(value_storage.itemsize, ctypes.sizeof(ctypes.c_int64))
         values = (ctypes.c_int64 * distinct_count).from_buffer(value_storage)
         old_thread_count = torch.get_num_threads()

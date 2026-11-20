@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "tqex_rocm_distinct_merge.hpp"
+
+#include <rocprim/device/device_merge.hpp>
+#include <rocprim/device/device_select.hpp>
+#include <rocprim/iterator/zip_iterator.hpp>
+
+#include <algorithm>
+
+namespace {
+struct PairLess {
+    template <class L, class R>
+    __host__ __device__ bool operator()(const L &left, const R &right) const {
+        const auto group = rocprim::get<0>(left);
+        const auto other_group = rocprim::get<0>(right);
+        return group < other_group ||
+               (group == other_group && rocprim::get<1>(left) < rocprim::get<1>(right));
+    }
+};
+
+struct PairEqual {
+    template <class L, class R>
+    __host__ __device__ bool operator()(const L &left, const R &right) const {
+        return rocprim::get<0>(left) == rocprim::get<0>(right) &&
+               rocprim::get<1>(left) == rocprim::get<1>(right);
+    }
+};
+
+template <class T>
+auto ZipPairs(T *groups, T *values) {
+    return rocprim::make_zip_iterator(rocprim::make_tuple(groups, values));
+}
+} // namespace
+
+hipError_t TqexRocmMergeSortedPairs(
+    void *scratch, std::size_t &scratch_bytes,
+    TqexRocmDistinctPairs left, TqexRocmDistinctPairs right,
+    int64_t *merged, int64_t *unique, int64_t *unique_count, hipStream_t stream) {
+    const auto rows = left.rows + right.rows;
+    const auto left_keys = ZipPairs(left.groups, left.values);
+    const auto right_keys = ZipPairs(right.groups, right.values);
+    const auto merged_keys = ZipPairs(merged, merged + rows);
+    const auto unique_keys = ZipPairs(unique, unique + rows);
+
+    auto merge_bytes = scratch_bytes;
+    auto status = rocprim::merge(scratch, merge_bytes, left_keys, right_keys, merged_keys,
+                                 left.rows, right.rows, PairLess{}, stream);
+    if (status != hipSuccess) {
+        return status;
+    }
+    auto unique_bytes = scratch_bytes;
+    status = rocprim::unique(scratch, unique_bytes, merged_keys, unique_keys, unique_count,
+                             rows, PairEqual{}, stream);
+    if (!scratch) {
+        scratch_bytes = std::max(merge_bytes, unique_bytes);
+    }
+    return status;
+}

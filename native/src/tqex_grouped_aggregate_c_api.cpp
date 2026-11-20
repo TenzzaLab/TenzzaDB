@@ -4,6 +4,7 @@
 #include "tqex_thread_config_internal.hpp"
 #if defined(TQEX_ROCM_STRING_KERNELS)
 #include "tqex_rocm_count_topn.hpp"
+#include "tqex_rocm_distinct_merge.hpp"
 #include <c10/hip/HIPGuard.h>
 #include <c10/hip/HIPStream.h>
 #endif
@@ -417,6 +418,50 @@ bool HasDistinctRun(const DistinctPairRun &run) {
 
 DistinctPairRun MergeDistinctPairRuns(const DistinctPairRun &left,
                                       const DistinctPairRun &right) {
+#ifdef TQEX_ROCM_STRING_KERNELS
+    const auto rows = left.groups.numel() + right.groups.numel();
+    if (left.groups.is_cuda() && rows >= 4096 &&
+        rows <= std::numeric_limits<int32_t>::max()) {
+        const c10::hip::HIPGuard guard(left.groups.get_device());
+        const auto stream = c10::hip::getCurrentHIPStream(left.groups.get_device()).stream();
+        hipStreamCaptureStatus capture;
+        const auto capture_status = hipStreamIsCapturing(stream, &capture);
+        if (capture_status != hipSuccess) {
+            throw std::runtime_error(hipGetErrorString(capture_status));
+        }
+        if (capture == hipStreamCaptureStatusNone) {
+            const auto options = left.groups.options();
+            auto merged = at::empty({2, rows}, options);
+            auto unique = at::empty_like(merged);
+            auto count = at::empty({}, options);
+            const TqexRocmDistinctPairs left_pairs{
+                left.groups.const_data_ptr<int64_t>(), left.values.const_data_ptr<int64_t>(),
+                static_cast<size_t>(left.groups.numel())};
+            const TqexRocmDistinctPairs right_pairs{
+                right.groups.const_data_ptr<int64_t>(), right.values.const_data_ptr<int64_t>(),
+                static_cast<size_t>(right.groups.numel())};
+            size_t scratch_bytes = 0;
+            auto merge = [&](void *scratch) {
+                auto status = TqexRocmMergeSortedPairs(
+                    scratch, scratch_bytes, left_pairs, right_pairs, merged.data_ptr<int64_t>(),
+                    unique.data_ptr<int64_t>(), count.data_ptr<int64_t>(), stream);
+                if (status != hipSuccess) {
+                    throw std::runtime_error(hipGetErrorString(status));
+                }
+            };
+            merge(nullptr);
+            auto scratch = at::empty({static_cast<int64_t>(scratch_bytes)}, options.dtype(at::kByte));
+            merge(scratch.data_ptr());
+            const auto selected = count.item<int64_t>();
+            auto pairs = unique.narrow(1, 0, selected);
+            // Release excess capacity when many pairs occurred in both runs.
+            if (selected <= rows / 2) {
+                pairs = pairs.contiguous();
+            }
+            return {pairs.select(0, 0), pairs.select(0, 1)};
+        }
+    }
+#endif
     auto combined_groups = at::cat({left.groups, right.groups}, 0);
     auto combined_values = at::cat({left.values, right.values}, 0);
     return SortUniqueDistinctPairs(combined_groups, combined_values);
