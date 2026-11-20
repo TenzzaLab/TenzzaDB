@@ -218,7 +218,7 @@ struct Session {
     unsigned *overflow = nullptr;
     U *used = nullptr;
 };
-template<bool Grow = false> int create(unsigned bound, unsigned workers, uint64_t budget, void **out, char *err) {
+template<unsigned MaxSlots = (1u << 24)> int create(unsigned bound, unsigned workers, uint64_t budget, void **out, char *err) {
     try {
         *out = nullptr;
         int device = -1;
@@ -236,12 +236,18 @@ template<bool Grow = false> int create(unsigned bound, unsigned workers, uint64_
             s->pool_cap = std::min<uint64_t>(s->a.cap / 2, 1ULL << 30);
             // Grow slots with the input bound; reserve at least 1 GiB for
             // packets and ranking at each larger tier. Arena enforces the total.
-            for (uint64_t tier = 1ULL << 25; Grow && tier <= bound &&
-                 s->size < (1u << 26) && budget >= tier * 64; tier *= 2) {
-                const uint64_t slots = s->size * 2ULL;
+            // Minute keys can approach one distinct key per input row.
+            // Permit the next power of two at the largest tier to keep probes bounded.
+            const uint64_t slot_bound =
+                MaxSlots > (1u << 26) && bound > (1u << 26) ? MaxSlots : bound;
+            for (uint64_t tier = 1ULL << 25; tier <= slot_bound &&
+                 tier <= MaxSlots && budget >= tier * 64; tier *= 2) {
+                const uint64_t slots = tier;
                 const uint64_t cap = std::min<uint64_t>(budget, 8ULL << 30);
                 const uint64_t reserve = slots * sizeof(Slot) + (1ULL << 30);
-                if (reserve + s->pool_cap >= cap)
+                // The largest minute table can trade pool capacity for slots.
+                const uint64_t min_pool = tier == (1ULL << 27) ? (1ULL << 30) : s->pool_cap;
+                if (reserve + min_pool >= cap)
                     break;
                 s->a.cap = cap;
                 s->size = unsigned(slots);
@@ -489,12 +495,12 @@ extern "C" const tqex_compact_count_api *tqex_rocm_compact_count_v1() {
     return &api;
 }
 extern "C" const tqex_compact_count_api *tqex_rocm_compact_count_v2() {
-    static const tqex_compact_count_api api = {streaming::create<true>, streaming::push,
+    static const tqex_compact_count_api api = {streaming::create<(1u << 26)>, streaming::push,
                                                streaming::finish, streaming::destroy};
     return &api;
 }
 extern "C" const tqex_compact_count_api *tqex_rocm_compact_minute_count_v1() {
-    static const tqex_compact_count_api api = {streaming::create, streaming::push<true>,
+    static const tqex_compact_count_api api = {streaming::create<(1u << 27)>, streaming::push<true>,
                                                streaming::finish, streaming::destroy};
     return &api;
 }
