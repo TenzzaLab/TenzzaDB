@@ -2,22 +2,34 @@
 bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSourceState &state,
                       DataChunk &out) {
     using namespace tqex_numeric_count;
+    const bool small = p.scan && p.scan->output_types.size() == 1 &&
+                       p.scan->output_types[0] == LogicalType::SMALLINT;
+    const bool full = small && p.grouped_limit == -1 && p.grouped_offset == 0;
+    constexpr unsigned full_window = 1024;
+    const bool unordered_full =
+        full && p.grouped_order_sources.empty() && p.grouped_order_descending.empty();
     if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 || !p.scan ||
         !p.scan->bind_data || p.scan->function.name != "seq_scan" ||
-        p.scan->output_types.size() != 1 || p.scan->output_types[0] != LogicalType::BIGINT ||
+        p.scan->output_types.size() != 1 ||
+        (!small && p.scan->output_types[0] != LogicalType::BIGINT) ||
         p.scan->column_ids.size() != 1 || p.scan->column_ids[0].IsRowIdColumn() ||
         !p.scan->projection_ids.empty() || p.grouped_group_key_input_index != 0 ||
+        (small && (p.types.size() != 2 || p.types[0] != LogicalType::SMALLINT ||
+                   p.types[1] != LogicalType::BIGINT ||
+                   p.grouped_group_key_type != LogicalType::SMALLINT)) ||
         p.grouped_keys.size() > 1 || !p.grouped_affine_outputs.empty() ||
         !p.grouped_literal_outputs.empty() ||
         (!p.grouped_keys.empty() && (p.grouped_keys[0].runtime_source_index != 0 ||
-                                     p.grouped_keys[0].logical_type != LogicalType::BIGINT)) ||
+                                     p.grouped_keys[0].logical_type != p.scan->output_types[0])) ||
         p.grouped_aggregates.size() != 1 ||
         p.grouped_aggregates[0].backend_spec.kind != TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
-        p.grouped_order_sources != vector<idx_t>{1} || p.grouped_order_descending.size() != 1 ||
-        !p.grouped_order_descending[0] || p.grouped_having_count_greater_than >= 0 ||
-        p.grouped_filtered_topn || p.grouped_output_sources != vector<idx_t>({0, 1}) ||
-        !p.filter_clauses.empty() || p.filter_program || p.fused_expression_program ||
-        !p.string_filters.empty() || !p.expression_instructions.empty() || p.grouped_limit < 1 ||
+        (!unordered_full &&
+         (p.grouped_order_sources != vector<idx_t>{1} || p.grouped_order_descending.size() != 1 ||
+          !p.grouped_order_descending[0])) ||
+        p.grouped_having_count_greater_than >= 0 || p.grouped_filtered_topn ||
+        p.grouped_output_sources != vector<idx_t>({0, 1}) || !p.filter_clauses.empty() ||
+        p.filter_program || p.fused_expression_program || !p.string_filters.empty() ||
+        !p.expression_instructions.empty() || (!full && p.grouped_limit < 1) ||
         p.grouped_limit > 1024 || p.grouped_offset < 0 || p.grouped_offset > 1024 ||
         state.resident_cache_hit || state.resident_cache_build ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
@@ -45,7 +57,7 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
         std::min<idx_t>({8, idx_t(TaskScheduler::GetScheduler(ctx.client).NumberOfThreads()),
                          std::max<idx_t>(1, global->MaxThreads())});
     unsigned slots = 1024;
-    while (slots < bound && slots < (1u << 25))
+    while (slots < bound && slots < (small ? (1u << 17) : (1u << 25)))
         slots *= 2;
     std::unique_ptr<void, decltype(api->destroy)> session(
         api->create(slots, workers, unsigned(bound)), api->destroy);
@@ -96,7 +108,7 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
                     std::memset(valid.get(), 1, n);
                     nulls = true;
                 }
-                if (all && !a.sel->IsSet()) {
+                if (!small && all && !a.sel->IsSet()) {
                     std::memcpy(keys.get() + n, ks, rows * 8);
                     if (nulls)
                         std::memset(valid.get() + n, 1, rows);
@@ -104,7 +116,8 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
                     for (idx_t i = 0; i < rows; ++i) {
                         auto j = a.sel->get_index(i);
                         bool v = all || a.validity.RowIsValid(j);
-                        keys[n + i] = v ? ks[j] : 0;
+                        keys[n + i] =
+                            v ? (small ? reinterpret_cast<const int16_t *>(a.data)[j] : ks[j]) : 0;
                         if (nulls)
                             valid[n + i] = v;
                     }
@@ -137,18 +150,23 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
         return false;
     NCRow winners[NCWindow];
     unsigned n = 0;
-    int rc = api->finish(session.get(), p.grouped_limit + p.grouped_offset, winners, &n);
+    // Ask for one extra group so an unbounded SQL result is never truncated.
+    int rc = api->finish(session.get(), full ? full_window + 1 : p.grouped_limit + p.grouped_offset,
+                         winners, &n);
     if (std::getenv("TQEX_NUMERIC_COUNT_TRACE"))
         std::fprintf(stderr, "TQEX_NUMERIC_COUNT finish rc=%d rows=%u\n", rc, n);
     if (rc == 1)
         return false;
     if (rc)
         throw ExecutorException("numeric count GPU ranking failed");
+    if (full && n > full_window)
+        return false;
     unsigned start = std::min<unsigned>(n, p.grouped_offset);
     out.SetCardinality(n - start);
     for (unsigned i = start; i < n; ++i) {
         out.SetValue(0, i - start,
-                     winners[i].null_key ? Value(LogicalType::BIGINT)
+                     winners[i].null_key ? Value(p.scan->output_types[0])
+                     : small             ? Value::SMALLINT(int16_t(winners[i].key))
                                          : Value::BIGINT(winners[i].key));
         out.SetValue(1, i - start, Value::BIGINT(winners[i].count));
     }
