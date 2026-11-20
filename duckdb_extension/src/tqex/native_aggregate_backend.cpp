@@ -9241,9 +9241,9 @@ int32_t NativeAggregateBackend::DeviceIndex() const {
     return device_index;
 }
 
-const tqex_compact_count_api *NativeAggregateBackend::CompactCountAPI(bool large_input, bool minute_key) const {
+const tqex_compact_count_api *NativeAggregateBackend::CompactCountAPI(bool large_input, bool minute_key, bool case_key) const {
     const auto get = LoadSymbol<decltype(&tqex_rocm_compact_count_v1)>(handle,
-        minute_key ? "tqex_rocm_compact_minute_count_v1" : large_input ? "tqex_rocm_compact_count_v2" : "tqex_rocm_compact_count_v1");
+        case_key ? "tqex_rocm_compact_case_count_v1" : minute_key ? "tqex_rocm_compact_minute_count_v1" : large_input ? "tqex_rocm_compact_count_v2" : "tqex_rocm_compact_count_v1");
     return get ? get() : nullptr;
 }
 

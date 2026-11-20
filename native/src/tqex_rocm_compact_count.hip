@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex_compact_count_c_api.h"
+#include "tqex_compact_case_key.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -34,10 +35,15 @@ __global__ void normalize_minutes(uint8_t *bytes, const uint32_t *ends, unsigned
     if (!valid) key[0] &= ~4u;
     __builtin_memcpy(key + 9, &value, sizeof(value));
 }
-__device__ Slice load(const tqex_compact_packet &p, unsigned c) {
+__global__ void normalize_case_keys(uint8_t *bytes, const uint32_t *ends, unsigned entries) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < entries) tqex_compact_case::normalize(bytes + ends[i], ends[i + 1] - ends[i]);
+}
+template<bool Case> __device__ Slice load(const tqex_compact_packet &p, unsigned c) {
     if (c == UINT32_MAX)
         return {nullptr, UINT32_MAX};
-    return {p.bytes + p.ends[c], p.ends[c + 1] - p.ends[c]};
+    const auto *key = p.bytes + p.ends[c];
+    return {key, Case ? tqex_compact_case::read<uint32_t>(key) : p.ends[c + 1] - p.ends[c]};
 }
 __device__ unsigned hash(Slice s) {
     if (s.n == UINT32_MAX)
@@ -59,18 +65,18 @@ __device__ bool same(Slice a, Slice b) {
             return false;
     return true;
 }
-__global__ void update(const tqex_compact_packet *pack, unsigned b, Slot *t, unsigned mask) {
+template<bool Case> __global__ void update(const tqex_compact_packet *pack, unsigned b, Slot *t, unsigned mask) {
     unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
     auto &p = pack[b];
     if (r >= p.rows)
         return;
     unsigned c = p.codes[r];
     U token = (U(b + 1) << 32) | c;
-    auto s = load(p, c);
+    auto s = load<Case>(p, c);
     unsigned slot = hash(s) & mask;
     for (;; slot = (slot + 1) & mask) {
         U old = atomicCAS(&t[slot].key, 0ULL, token);
-        if (!old || token == old || same(s, load(pack[(old >> 32) - 1], unsigned(old)))) {
+        if (!old || token == old || same(s, load<Case>(pack[(old >> 32) - 1], unsigned(old)))) {
             atomicAdd(&t[slot].count, 1ULL);
             atomicMax(&t[slot].first_inv, ~U(p.positions[r]));
             return;
@@ -80,12 +86,12 @@ __global__ void update(const tqex_compact_packet *pack, unsigned b, Slot *t, uns
 constexpr unsigned bins = 2048;
 // Large-input variant: publish a reference to immutable key bytes only after
 // copying them. Losing insertions may consume space; no key is approximated.
-__global__ void update_owned(tqex_compact_packet p, Slot *table, unsigned mask, unsigned char *pool,
+template<bool Case> __global__ void update_owned(tqex_compact_packet p, Slot *table, unsigned mask, unsigned char *pool,
                              unsigned cap, U *used, unsigned *overflow) {
     unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= p.rows)
         return;
-    auto key = load(p, p.codes[r]);
+    auto key = load<Case>(p, p.codes[r]);
     unsigned slot = hash(key) & mask;
     U candidate = 0;
     for (unsigned step = 0; step < 512; ++step, slot = (slot + 1) & mask) {
@@ -243,13 +249,24 @@ int create(unsigned bound, unsigned workers, uint64_t budget, void **out, char *
         return TQEX_COMPACT_ERROR;
     }
 }
-template<bool Minute = false>
+template<bool Minute = false, bool Case = false>
 int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
     try {
         auto &s = *static_cast<Session *>(opaque);
         auto &p = *src;
         if (w >= s.nworkers || !p.rows)
             throw std::runtime_error("invalid stream batch");
+        if (Case) {
+            if (!p.bytes || !p.ends || !p.codes || !p.entries || p.ends[0] || p.ends[p.entries] != p.nbytes)
+                throw std::runtime_error("invalid conditional packet");
+            for (unsigned i = 0; i < p.entries; ++i) {
+                const auto a = p.ends[i], b = p.ends[i+1];
+                if (b < a || b > p.nbytes || !tqex_compact_case::valid_layout(p.bytes + a, b - a))
+                    throw std::runtime_error("invalid conditional key extent");
+            }
+            for (unsigned i = 0; i < p.rows; ++i)
+                if (p.codes[i] >= p.entries) throw std::runtime_error("invalid conditional key code");
+        }
         if (Minute) {
             if (!p.bytes || !p.ends || !p.entries || p.ends[0] || p.ends[p.entries] != p.nbytes)
                 throw std::runtime_error("invalid minute packet");
@@ -287,6 +304,10 @@ int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
         };
         send(bytes, p.bytes, p.nbytes);
         send(ends, p.ends, 4ull * (p.entries + 1));
+        if (Case) {
+            normalize_case_keys<<<(p.entries+255)/256,256,0,wk.stream>>>(bytes, ends, p.entries);
+            ok(hipGetLastError());
+        }
         if (Minute) {
             normalize_minutes<<<(p.entries+255)/256,256,0,wk.stream>>>(bytes, ends, p.entries);
             ok(hipGetLastError());
@@ -295,7 +316,7 @@ int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
         send(wk.ids, p.positions, 8ull * p.rows);
         unsigned overflow = 0;
         if (s.pool) {
-            update_owned<<<(p.rows + 255) / 256, 256, 0, wk.stream>>>(
+            update_owned<Case><<<(p.rows + 255) / 256, 256, 0, wk.stream>>>(
                 current, s.t, s.size - 1, s.pool, s.pool_cap, s.used, s.overflow + w);
             ok(hipGetLastError());
             ok(hipMemcpyAsync(&overflow, s.overflow + w, sizeof(overflow), hipMemcpyDeviceToHost,
@@ -303,7 +324,7 @@ int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
         } else {
             s.hp[b] = current;
             send(s.dp + b, s.hp + b, sizeof(current));
-            update<<<(p.rows + 255) / 256, 256, 0, wk.stream>>>(s.dp, b, s.t, s.size - 1);
+            update<Case><<<(p.rows + 255) / 256, 256, 0, wk.stream>>>(s.dp, b, s.t, s.size - 1);
         }
         ok(hipGetLastError());
         ok(hipStreamSynchronize(wk.stream));
@@ -322,7 +343,7 @@ int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
         return TQEX_COMPACT_ERROR;
     }
 }
-int finish(void *opaque, unsigned k, tqex_compact_emit emit, void *ctx, char *err) {
+template<bool Case = false> int finish(void *opaque, unsigned k, tqex_compact_emit emit, void *ctx, char *err) {
     try {
         auto &s = *static_cast<Session *>(opaque);
         auto &a = s.a;
@@ -391,7 +412,14 @@ int finish(void *opaque, unsigned k, tqex_compact_emit emit, void *ctx, char *er
             ok(hipMemcpy(ends, p.ends + code, sizeof(ends), hipMemcpyDeviceToHost));
             if (ends[1] > p.nbytes || ends[0] > ends[1])
                 throw std::runtime_error("invalid offsets");
-            const size_t length = ends[1] - ends[0];
+            size_t length = ends[1] - ends[0];
+            if (Case) {
+                uint32_t logical;
+                ok(hipMemcpy(&logical, p.bytes + ends[0], sizeof(logical), hipMemcpyDeviceToHost));
+                if (logical < tqex_compact_case::header || logical > length)
+                    throw std::runtime_error("invalid conditional key result");
+                length = logical;
+            }
             if (length > remaining)
                 return TQEX_COMPACT_RETRY;
             remaining -= length;
@@ -437,5 +465,10 @@ extern "C" const tqex_compact_count_api *tqex_rocm_compact_count_v2() {
 extern "C" const tqex_compact_count_api *tqex_rocm_compact_minute_count_v1() {
     static const tqex_compact_count_api api = {streaming::create, streaming::push<true>,
                                                streaming::finish, streaming::destroy};
+    return &api;
+}
+extern "C" const tqex_compact_count_api *tqex_rocm_compact_case_count_v1() {
+    static const tqex_compact_count_api api = {streaming::create, streaming::push<false, true>,
+                                               streaming::finish<true>, streaming::destroy};
     return &api;
 }

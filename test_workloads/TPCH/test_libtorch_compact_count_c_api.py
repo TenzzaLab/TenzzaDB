@@ -34,6 +34,26 @@ class API(C.Structure):
 
 @unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), 'ROCm device required')
 class TestCompactCount(unittest.TestCase):
+    def test_conditional_packet_validation(self):
+        default = Path(__file__).resolve().parents[2] / 'native/build/libtqex_libtorch.so'
+        lib = C.CDLL(os.environ.get('TQEX_LIBTORCH_LIBRARY', str(default)))
+        if not hasattr(lib, 'tqex_rocm_compact_case_count_v1'):
+            self.skipTest('conditional count API not built')
+        getter = lib.tqex_rocm_compact_case_count_v1
+        getter.restype = C.POINTER(API)
+        api, msg, session = getter().contents, C.create_string_buffer(256), P()
+        self.assertEqual(api.create(4, 1, 64 << 20, C.byref(session), msg), 0)
+        raw = (C.c_uint8 * 27)()
+        ends, codes, pos = (U * 2)(0, 27), (U * 1)(0), (C.c_int64 * 1)(0)
+        packet = Packet(*(C.addressof(x) for x in (raw, ends, codes, pos)), 27, 1, 1)
+        try:
+            for count, code, error in ((0, 0, b'extent'), (3, 0, b'extent'), (2, 1, b'code')):
+                raw[4], codes[0] = count, code
+                self.assertEqual(api.push(session, 0, C.byref(packet), msg), -1)
+                self.assertIn(error, msg.value)
+        finally:
+            api.destroy(session)
+
     def test_concurrent_collision_groups_and_budget(self):
         self._check_collision_groups('v1', 10000, 64 << 20)
 

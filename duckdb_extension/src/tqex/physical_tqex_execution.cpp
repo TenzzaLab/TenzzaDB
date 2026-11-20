@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex/physical_tqex_execution.hpp"
+#include "tqex_compact_case_key.hpp"
 
 #include "tqex/native_aggregate_backend.hpp"
 #include "tqex/execution/host_column_buffer.hpp"

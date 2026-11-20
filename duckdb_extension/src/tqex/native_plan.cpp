@@ -136,6 +136,7 @@ bool PeelIdentityProjectionChain(const LogicalOperator *&source,
                                  const LogicalProjection *&last_projection, string &error);
 optional_idx FindScanColumn(const LogicalGet &get, idx_t primary_column);
 unique_ptr<TableFilterSet> CopyNativeScanFilters(const LogicalGet &get);
+bool StorageOwnsGroupedComparison(const TableFilter &filter, const LogicalType &type);
 idx_t NativeScanColumnCount(const LogicalGet &get);
 const LogicalType &NativeScanColumnType(const LogicalGet &get, idx_t scan_index);
 vector<LogicalType> NativeScanOutputTypes(const LogicalGet &get);
@@ -1117,7 +1118,7 @@ bool TryLowerStringCaseKey(
     case_spec->referer_input_index = referer_index;
     const auto instruction_offset =
         expression_plan.expression_instructions.size();
-    const auto find_or_add_input = [&](idx_t scan_index) {
+    const auto find_or_add_input = [&](idx_t scan_index) -> idx_t {
         for (idx_t index = 0;
              index < expression_plan.expression_input_indices.size();
              ++index) {
@@ -2054,6 +2055,7 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
         }
     }
 
+    auto storage_filters = CopyNativeScanFilters(get);
     NativePlan grouped_filter_plan;
     int32_t filter_root = -1;
     for (auto &entry : get.table_filters.filters) {
@@ -2065,6 +2067,12 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
                 "pushed filter column cannot be mapped to the native scan output",
                 "TOP_N/PROJECTION/AGGREGATE/GET/table_filter");
             return result;
+        }
+        // The set is an exact re-keyed copy of this GET's filters and is moved
+        // to this scan below. Residual expressions are lowered separately.
+        if (storage_filters->filters.count(scan_index.GetIndex()) &&
+            StorageOwnsGroupedComparison(*entry.second, NativeScanColumnType(get, scan_index.GetIndex()))) {
+            continue;
         }
         string filter_error;
         if (NativeScanColumnType(get, scan_index.GetIndex()).id() ==
@@ -2488,11 +2496,7 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     scan->output_types = NativeScanOutputTypes(get);
     scan->column_ids = get.GetColumnIds();
     scan->projection_ids.clear();
-    // Keep DuckDB's pushed predicates on the scan. The native filter program
-    // below is still authoritative, but letting the table scan apply the same
-    // predicate first prunes row groups and avoids materializing VARCHAR
-    // payloads for rows that cannot contribute to the result.
-    scan->table_filters = CopyNativeScanFilters(get);
+    scan->table_filters = std::move(storage_filters);
 
     auto native_plan = make_uniq<NativePlan>();
     native_plan->kind = NativePlanKind::GROUPED_AGGREGATE_SCAN;
@@ -3661,6 +3665,22 @@ unique_ptr<TableFilterSet> CopyNativeScanFilters(const LogicalGet &get) {
 
 // A copied exact integer comparison is evaluated on every returned tuple by
 // the storage scan. Optional hints and residual expressions are not proofs.
+bool StorageOwnsGroupedComparison(const TableFilter &filter, const LogicalType &type) {
+    if (!IsSignedFixedWidthInteger(type) && type.id() != LogicalTypeId::DATE) return false;
+    if (filter.filter_type == TableFilterType::CONJUNCTION_AND) {
+        const auto &children = filter.Cast<ConjunctionAndFilter>().child_filters;
+        for (const auto &child : children) {
+            if (!StorageOwnsGroupedComparison(*child, type)) return false;
+        }
+        return !children.empty();
+    }
+    if (filter.filter_type != TableFilterType::CONSTANT_COMPARISON) return false;
+    const auto &comparison = filter.Cast<ConstantFilter>();
+    int32_t kind;
+    return !comparison.constant.IsNull() && comparison.constant.type() == type &&
+           TryMapFilterComparison(comparison.comparison_type, kind);
+}
+
 bool NativeScanOwnsIntegerComparison(const NativeScanSpec &scan,
                                      idx_t scan_index,
                                      const TableFilter &filter) {

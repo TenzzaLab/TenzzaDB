@@ -33,6 +33,8 @@ const tqex_compact_count_api *tqex_rocm_compact_count_v2(void);
  * microsecond TIMESTAMP, then VARCHAR bytes. finish returns the timestamp
  * field normalized to a nullable int64 SQL minute on the device. */
 const tqex_compact_count_api *tqex_rocm_compact_minute_count_v1(void);
+/* Full mixed keys as specified by tqex_compact_case_key.hpp. */
+const tqex_compact_count_api *tqex_rocm_compact_case_count_v1(void);
 #ifdef __cplusplus
 }
 #endif

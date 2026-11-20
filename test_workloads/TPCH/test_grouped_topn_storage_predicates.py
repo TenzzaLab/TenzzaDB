@@ -1,0 +1,75 @@
+"""Storage-owned comparisons must not discard residual grouped predicates."""
+import ctypes
+import os
+
+import duckdb.duckdb
+import pytest
+
+
+def test_conditional_compact_groups(tmp_path, capfd, monkeypatch):
+    device = os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE', '')
+    if device != 'cuda:0':
+        pytest.skip('requires the ROCm compact-count backend on cuda:0')
+    ctypes.CDLL(duckdb.duckdb.__file__, mode=ctypes.RTLD_GLOBAL)
+    from test_workloads.TPCH.benchmark_native_vs_duckdb import _TqexSqlExecutor
+    database = tmp_path / 'case.duckdb'
+    with duckdb.connect(str(database)) as con:
+        con.execute("""create table events as select (i%3)::smallint z,
+            case when i%11=0 then null else (i%2)::smallint end b,
+            case when i%7=0 then null else (i%3-1)::smallint end a,
+            case i%3 when 0 then null when 1 then '' else 'x'||chr(0) end direct,
+            case i%4 when 0 then null when 1 then '' when 2 then 'x' else 'x'||chr(0) end source
+            from range(270003) r(i)""")
+        query = """select direct, b, case when a=0 and b=0 then source else '' end k, z, a, count(*) n
+            from events group by 1,2,3,4,5 order by n desc limit 1024"""
+        expected = con.execute(query).fetchall()
+    monkeypatch.setenv('TQEX_COMPACT_COUNT_TRACE', '1')
+    executor = _TqexSqlExecutor(database_path=database, mode='tqex-gpu', device=device, require_native=True)
+    try:
+        executor.configure_first_execution()
+        _, _, rows, status = executor.measure(0, query)
+        assert sorted(rows, key=repr) == sorted(expected, key=repr)
+        assert [r[-1] for r in rows] == [r[-1] for r in expected]
+        assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
+        assert 'complete rows_read=270003 key=conditional' in capfd.readouterr().err
+    finally:
+        executor.close()
+
+
+def test_grouped_storage_and_residual_predicates(tmp_path):
+    device = os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE', '')
+    if not device.startswith('cuda:'):
+        pytest.skip('set TQEX_TEST_DUCKDB_NATIVE_DEVICE=cuda:N for GPU coverage')
+    ctypes.CDLL(duckdb.duckdb.__file__, mode=ctypes.RTLD_GLOBAL)
+    from test_workloads.TPCH.benchmark_native_vs_duckdb import _TqexSqlExecutor
+
+    database = tmp_path / 'predicates.duckdb'
+    predicates = [
+        "d BETWEEN DATE '2013-07-01' AND DATE '2013-07-02' AND flag = 1",
+        "d BETWEEN DATE '2013-07-01' AND DATE '2013-07-02' AND (flag = 1 OR x = 2)",
+        "d = DATE '2013-06-30' AND flag = 0",
+        # July 1 rows have odd i (flag=1 or NULL). The individual predicates
+        # are in range, so an empty result still exercises a real scan.
+        "d = DATE '2013-07-01' AND flag = 0",
+    ]
+    queries = [f'SELECT x, group_text, count(*) n FROM t WHERE {p} GROUP BY x, group_text '
+               'ORDER BY n DESC LIMIT 64' for p in predicates]
+    with duckdb.connect(str(database)) as con:
+        # 10M is the storage pushdown threshold. Use all groups instead of relying on ties.
+        con.execute("""CREATE TABLE t AS SELECT (i%5)::BIGINT x, (i%3)::VARCHAR AS group_text,
+                    CASE WHEN i%11=0 THEN NULL ELSE (i%2)::SMALLINT END flag,
+                    CASE WHEN i%7=0 THEN NULL ELSE DATE '2013-06-30' + (i%4)::INT END d
+                    FROM range(10000000) t(i)""")
+        expected = [con.execute(q).fetchall() for q in queries]
+        assert not expected[-1] and all(expected[:-1])
+    for query, want in zip(queries, expected):
+        executor = _TqexSqlExecutor(database_path=database, mode='tqex-gpu', device=device, require_native=True)
+        try:
+            executor.configure_first_execution()
+            _, _, rows, status = executor.measure(0, query)
+            assert sorted(rows) == sorted(want)
+            assert [r[-1] for r in rows] == [r[-1] for r in want]
+            assert status['selected_engine'] == 'tqex'
+            assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
+        finally:
+            executor.close()

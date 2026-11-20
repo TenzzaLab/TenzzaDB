@@ -4,8 +4,12 @@ struct CompactScanLimit {};
 struct CompactKeyLayout {
     idx_t text = 0, number = DConstants::INVALID_INDEX, minute = DConstants::INVALID_INDEX;
     idx_t timestamp_slot = DConstants::INVALID_INDEX;
+    idx_t text_request = 0, case_key = DConstants::INVALID_INDEX;
+    vector<idx_t> numbers;
 };
+#include "compact_case_scan.inc"
 bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s, CompactKeyLayout &layout) {
+    if (p.string_case) return CompactCaseAdmitted(p, s, layout);
     if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 || !p.scan ||
         !p.scan->bind_data || p.scan->function.name != "seq_scan" || !s.scan_global_state ||
         s.resident_cache_hit || s.resident_cache_build ||
@@ -89,11 +93,12 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
     if (bound > (1u << 27))
         return false;
     const bool minute = layout.minute != DConstants::INVALID_INDEX;
-    const auto *available = p.aggregate_backend->CompactCountAPI(bound > (1u << 24), minute);
+    const bool conditional = layout.case_key != DConstants::INVALID_INDEX;
+    const auto *available = p.aggregate_backend->CompactCountAPI(bound > (1u << 24), minute, conditional);
     if (!available)
         return false;
     const auto &api = *available;
-    const auto &req = p.varchar_dictionary_requests[0];
+    const auto &req = p.varchar_dictionary_requests[layout.text_request];
     const bool pair = layout.number != DConstants::INVALID_INDEX;
     // Leave the ordinary native cursor untouched, even if the fast scan exhausts
     // its budget after claiming row groups. Both cursors share one snapshot.
@@ -180,7 +185,7 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
                             DictionaryVector::DictionarySize(v).IsValid() &&
                             !DictionaryVector::DictionaryId(v).empty() &&
                             DictionaryVector::Child(v).GetVectorType() == VectorType::FLAT_VECTOR;
-                if (dict && !pair) {
+                if (dict && !pair && !conditional) {
                     auto &next = DictionaryVector::DictionaryId(v);
                     auto size = DictionaryVector::DictionarySize(v).GetIndex();
                     if (next != id || size != map.size()) {
@@ -210,7 +215,9 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
                 auto cb = a.codes.size();
                 a.codes.resize(cb + n);
                 auto *dst = a.codes.data() + cb;
-                if (pair) {
+                if (conditional) {
+                    AppendCompactCase(p, layout, chunk, f, a.bytes, a.ends, dst);
+                } else if (pair) {
                     // Fixed-width prefix and two validity bits make this injective,
                     // including NULL/zero, NULL/empty, and embedded zero bytes.
                     UnifiedVectorFormat ints, times;
@@ -336,6 +343,9 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
         return false;
     }
     struct Result {
+        const NativePlan *plan = nullptr;
+        const CompactKeyLayout *layout = nullptr;
+        vector<vector<Value>> case_rows;
         std::vector<Value> keys;
         std::vector<Value> numbers;
         std::vector<Value> minutes;
@@ -345,12 +355,17 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
         std::exception_ptr error;
     } result;
     result.pair = pair;
+    if (conditional) { result.plan = &p; result.layout = &layout; }
     result.minute = minute;
     auto emit = [](void *ctx, unsigned, const tqex_compact_winner *v, const uint8_t *ptr,
                    unsigned n) {
         auto &r = *static_cast<Result *>(ctx);
         try {
             r.winners.push_back(*v);
+            if (r.layout) {
+                r.case_rows.push_back(DecodeCompactCase(*r.plan, *r.layout, ptr, n));
+                return 0;
+            }
             if (r.pair) {
                 const unsigned prefix = r.minute ? 17 : 9;
                 if (!ptr || n == UINT32_MAX || n < prefix)
@@ -381,11 +396,18 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
         return false;
     if (rc)
         throw ExecutorException("compact count finish failed: %s", msg);
-    unsigned n = result.keys.size();
+    unsigned n = result.winners.size();
     unsigned offset = std::min<unsigned>(p.grouped_offset, n);
     output.SetCardinality(n - offset);
     for (unsigned i = offset; i < n; i++) {
         auto &v = result.winners[i];
+        if (conditional) {
+            for (idx_t j = 0; j < p.grouped_output_sources.size(); ++j) {
+                auto src = p.grouped_output_sources[j];
+                output.SetValue(j, i-offset, src == p.grouped_keys.size() ? Value::BIGINT(v.count) : result.case_rows[i][src]);
+            }
+            continue;
+        }
         auto &key = result.keys[i];
         for (idx_t j = 0; j < p.grouped_output_sources.size(); j++) {
             auto src = p.grouped_output_sources[j];
@@ -399,7 +421,7 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
         }
     }
     if (trace)
-        std::fprintf(stderr, "TQEX_COMPACT_COUNT complete rows_read=%llu\n",
-                     static_cast<unsigned long long>(rows_read.load()));
+        std::fprintf(stderr, "TQEX_COMPACT_COUNT complete rows_read=%llu%s\n",
+                     static_cast<unsigned long long>(rows_read.load()), conditional ? " key=conditional" : "");
     return true;
 }
