@@ -1907,12 +1907,13 @@ class GroupedAggregateCApiTests(unittest.TestCase):
             GroupedAggregateSpec(3, 4, 2),
             GroupedAggregateSpec(6, 4, 2),
         ]
+        group_count = 263
         status, repeated_state, error = self.create_state(
-            specs, group_count=4, device_index=device_index
+            specs, group_count=group_count, device_index=device_index
         )
         self.assertEqual(status, 0, error)
         status, many_state, error = self.create_state(
-            specs, group_count=4, device_index=device_index
+            specs, group_count=group_count, device_index=device_index
         )
         self.assertEqual(status, 0, error)
         batch = ctypes.c_void_p()
@@ -1977,31 +1978,36 @@ class GroupedAggregateCApiTests(unittest.TestCase):
                 GroupedAggregateBatchInput(1, int32_slot),
                 GroupedAggregateBatchInput(2, float64_slot),
             ]
-            for _ in range(2):
-                for item in inputs:
-                    err = ctypes.create_string_buffer(ERROR_CAPACITY)
-                    status = self.library.tqex_grouped_aggregate_state_update_batch(
-                        repeated_state,
-                        item.input_index,
-                        batch,
-                        group_slot,
-                        item.data_slot,
-                        err,
-                        len(err),
+            for update in range(3):
+                # The last pass uses single-input updates after the fused
+                # path has shared output storage between SUM and AVG.
+                states = (repeated_state, many_state) if update == 2 else (repeated_state,)
+                for state in states:
+                    for item in inputs:
+                        err = ctypes.create_string_buffer(ERROR_CAPACITY)
+                        status = self.library.tqex_grouped_aggregate_state_update_batch(
+                            state,
+                            item.input_index,
+                            batch,
+                            group_slot,
+                            item.data_slot,
+                            err,
+                            len(err),
+                        )
+                        self.assertEqual(
+                            status, 0, err.value.decode("utf-8", errors="replace")
+                        )
+                if update != 2:
+                    status, error = self.update_many_batch(
+                        many_state, batch, group_slot, inputs
                     )
-                    self.assertEqual(
-                        status, 0, err.value.decode("utf-8", errors="replace")
-                    )
-                status, error = self.update_many_batch(
-                    many_state, batch, group_slot, inputs
-                )
-                self.assertEqual(status, 0, error)
+                    self.assertEqual(status, 0, error)
 
             status, repeated, error = self.finalize_state(
-                repeated_state, len(specs) * 4
+                repeated_state, len(specs) * group_count
             )
             self.assertEqual(status, 0, error)
-            status, many, error = self.finalize_state(many_state, len(specs) * 4)
+            status, many, error = self.finalize_state(many_state, len(specs) * group_count)
             self.assertEqual(status, 0, error)
 
             def packed(results):
@@ -2022,10 +2028,10 @@ class GroupedAggregateCApiTests(unittest.TestCase):
             self.assertEqual(packed(many), packed(repeated))
             by_key = {(item.spec_index, item.group_index): item for item in many}
             self.assertEqual(decode_int128(by_key[(2, 0)]), 0)
-            self.assertEqual(decode_int128(by_key[(2, 1)]), -4)
-            self.assertEqual(decode_int128(by_key[(2, 2)]), 10)
-            self.assertEqual(decode_int128(by_key[(5, 0)]), 2)
-            self.assertEqual(decode_int128(by_key[(5, 1)]), -2)
+            self.assertEqual(decode_int128(by_key[(2, 1)]), -6)
+            self.assertEqual(decode_int128(by_key[(2, 2)]), 15)
+            self.assertEqual(decode_int128(by_key[(5, 0)]), 3)
+            self.assertEqual(decode_int128(by_key[(5, 1)]), -3)
             self.assertEqual(decode_int128(by_key[(5, 2)]), 0)
             self.assertEqual(by_key[(0, 3)].int64_value, 0)
             return packed(many)
@@ -3244,8 +3250,9 @@ class GroupedAggregateCApiTests(unittest.TestCase):
             GroupedAggregateSpec(3, 1, 1),  # SUM int32
             GroupedAggregateSpec(6, 1, 1),  # AVG int32
         ]
+        group_count = 521  # Exercise a partial final block as well as empty groups.
         status, state, error = self.create_state(
-            specs, group_count=4, device_index=device_index
+            specs, group_count=group_count, device_index=device_index
         )
         self.assertEqual(status, 0, error)
         try:
@@ -3319,7 +3326,7 @@ class GroupedAggregateCApiTests(unittest.TestCase):
                     if batch:
                         self.batch_library.tqex_batch_destroy(batch)
 
-            status, full, error = self.finalize_state(state, len(specs) * 4)
+            status, full, error = self.finalize_state(state, len(specs) * group_count)
             self.assertEqual(status, 0, error)
             full_by_key = {
                 (item.spec_index, item.group_index): item for item in full
@@ -3345,6 +3352,9 @@ class GroupedAggregateCApiTests(unittest.TestCase):
                     full_by_key[(3, group_id)].double_value,
                     expected_avg32[group_id],
                 )
+
+            for spec_index in range(len(specs)):
+                self.assertTrue(full_by_key[(spec_index, group_count - 1)].is_null)
 
             selected_ids = [3, 0, 2]
             status, selected, error = self.finalize_selected(

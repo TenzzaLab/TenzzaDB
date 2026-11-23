@@ -2,6 +2,7 @@
 #include "tqex_batch_internal.hpp"
 #include "tqex_string_dictionary_c_api.h"
 #ifdef TQEX_ROCM_STRING_KERNELS
+#include "tqex_rocm_count_topn.hpp"
 #include "tqex_rocm_device_probe.hpp"
 #endif
 
@@ -1086,7 +1087,7 @@ at::Tensor StableBoundedNumericRows(const at::Tensor &rows,
         {finite_result, nan_rows.narrow(0, 0, remaining)}, 0);
 }
 
-at::Tensor LoadValidatedSelectionRows(const tqex_batch_state *batch) {
+void ValidateBatchSelection(const tqex_batch_state *batch) {
     if (!batch || !batch->selection.defined() ||
         batch->selection.scalar_type() != at::kBool ||
         batch->selection.device() != batch->device ||
@@ -1094,13 +1095,68 @@ at::Tensor LoadValidatedSelectionRows(const tqex_batch_state *batch) {
         batch->selection.numel() != batch->row_count) {
         throw std::invalid_argument("resident batch selection layout is invalid");
     }
-    return batch->selection.nonzero().reshape({-1}).to(at::kLong);
 }
+
+#ifdef TQEX_ROCM_STRING_KERNELS
+at::Tensor TryRocmPristineNumericWindow(const tqex_batch_state &batch,
+                                       const ResidentSortKey &key,
+                                       int64_t window_rows) {
+    if (!batch.device.is_cuda() || !batch.selection_pristine ||
+        window_rows > kCountTopNMaxWindow ||
+        (key.scalar_type != TQEX_SORT_SCALAR_INT32 &&
+         key.scalar_type != TQEX_SORT_SCALAR_INT64) ||
+        !key.values.is_contiguous() || !key.validity.is_contiguous() ||
+        key.values.numel() != batch.row_count ||
+        key.validity.numel() != batch.row_count) {
+        return {};
+    }
+
+    const c10::hip::HIPGuard guard(batch.device.index());
+    const auto stream = c10::hip::getCurrentHIPStream(batch.device.index());
+    const TqexRowKeyView view{
+        key.values.const_data_ptr(), nullptr,
+        reinterpret_cast<const uint8_t *>(key.validity.const_data_ptr<bool>()),
+        key.scalar_type == TQEX_SORT_SCALAR_INT64 ? 1 : 0,
+        key.descending != 0, key.nulls_first != 0};
+    const auto block_count = [](int64_t rows) {
+        return 1 + (rows - 1) / kCountTopNBlock;
+    };
+    const auto first_blocks = block_count(batch.row_count);
+    if (first_blocks > std::numeric_limits<int>::max()) {
+        return {};
+    }
+    const auto options = key.values.options().dtype(at::kLong);
+    std::array<at::Tensor, 2> scratch{
+        at::empty({first_blocks * window_rows}, options),
+        first_blocks == 1 ? at::Tensor() :
+            at::empty({block_count(first_blocks * window_rows) * window_rows}, options)};
+
+    // Each block keeps its best stable window. Repeating on the union of
+    // those candidates preserves every row in the global window.
+    const int64_t *input = nullptr;
+    int target = 0;
+    for (auto rows = batch.row_count;;) {
+        const auto blocks = block_count(rows);
+        auto *output = scratch[target].data_ptr<int64_t>();
+        if (const auto *error = TqexRocmRowWindowPass(
+                view, {}, 1, input, rows, static_cast<int>(blocks),
+                static_cast<int>(window_rows), output, stream.stream())) {
+            throw std::runtime_error(error);
+        }
+        if (blocks == 1) {
+            return scratch[target].narrow(0, 0, window_rows);
+        }
+        input = output;
+        rows = blocks * window_rows;
+        target = 1 - target;
+    }
+}
+#endif
 
 at::Tensor SelectBoundedNumericWindow(const tqex_batch_state *batch,
                                      const tqex_sort_batch_key_spec &key,
                                      int64_t window_rows) {
-    auto rows = LoadValidatedSelectionRows(batch);
+    ValidateBatchSelection(batch);
     const auto loaded = LoadResidentSortKey(batch, key);
     if (!IsFloatingSortScalarType(loaded.scalar_type) &&
         loaded.scalar_type != TQEX_SORT_SCALAR_INT32 &&
@@ -1108,8 +1164,18 @@ at::Tensor SelectBoundedNumericWindow(const tqex_batch_state *batch,
         throw std::invalid_argument(
             "bounded numeric Top-N supports only fixed-width numeric keys");
     }
-    if (window_rows <= 0 || rows.numel() == 0) {
-        return rows.narrow(0, 0, 0);
+    if (window_rows <= 0) {
+        return at::empty({0}, batch->selection.options().dtype(at::kLong));
+    }
+#ifdef TQEX_ROCM_STRING_KERNELS
+    auto rocm_window = TryRocmPristineNumericWindow(*batch, loaded, window_rows);
+    if (rocm_window.defined()) {
+        return rocm_window;
+    }
+#endif
+    auto rows = batch->selection.nonzero().reshape({-1}).to(at::kLong);
+    if (rows.numel() == 0) {
+        return rows;
     }
 
     auto selected_validity = loaded.validity.index_select(0, rows);

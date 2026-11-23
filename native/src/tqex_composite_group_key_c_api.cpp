@@ -296,6 +296,18 @@ bool UsesPackedKeys(const tqex_composite_group_key_state *state) {
     return true;
 }
 
+bool UsesExactInt32PairKeys(const tqex_composite_group_key_state *state) {
+#ifdef TQEX_ROCM_STRING_KERNELS
+    return state->device.is_cuda() && state->fingerprint_bits == 64 &&
+           state->scalar_types.size() == 2 &&
+           std::all_of(state->scalar_types.begin(), state->scalar_types.end(),
+                       [](int32_t type) { return type == TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT32; });
+#else
+    (void)state;
+    return false;
+#endif
+}
+
 at::Tensor SelectRows(const at::Tensor &mask) {
     if (mask.numel() == 0) {
         return at::empty(
@@ -953,6 +965,16 @@ TupleFingerprints BuildTupleFingerprints(
         auto packed = PackExactMixedTuple(state, tuple);
         return {std::move(packed), at::zeros({row_count}, long_options)};
     }
+    if (UsesExactInt32PairKeys(state)) {
+        // The signed high word and unsigned low word together fit in INT64.
+        // Canonical NULL values are zero; the second word distinguishes their
+        // validity patterns from real zeros without losing either value bit.
+        constexpr int64_t word = int64_t{1} << 32;
+        auto primary = tuple.values[0] * word + tuple.values[1].bitwise_and(word - 1);
+        auto validity = tuple.validity[0].to(at::kLong) * 2 +
+                        tuple.validity[1].to(at::kLong);
+        return {std::move(primary), std::move(validity)};
+    }
     auto primary = at::full({row_count}, 1469598103934665603LL, long_options);
     auto secondary = at::full({row_count}, 1099511628211LL, long_options);
     for (size_t component = 0; component < tuple.values.size(); ++component) {
@@ -1201,7 +1223,7 @@ FingerprintFirstEncodeResult FingerprintFirstExactMixedTupleEncode(
     // Packed keys are injective over the declared numeric ranges and exact
     // authoritative dictionary-code domains, including reserved NULL digits.
     // Equal packed keys are exact tuple identity and need no collision check.
-    if (UsesPackedKeys(state)) {
+    if (UsesPackedKeys(state) || UsesExactInt32PairKeys(state)) {
         return {{std::move(codes), std::move(representatives)},
                 std::move(fingerprints)};
     }
@@ -1369,11 +1391,11 @@ at::Tensor ExactCandidateMatches(
 at::Tensor SecondaryBoundWithinPrimaryRange(
     const CompositeLookupRun &run, const at::Tensor &query_secondary,
     const at::Tensor &primary_lower, const at::Tensor &primary_upper,
-    bool upper_bound) {
+    bool upper_bound, int64_t max_width = std::numeric_limits<int64_t>::max()) {
     auto lower = primary_lower.clone();
     auto upper = primary_upper.clone();
     int64_t iterations = 0;
-    for (auto width = run.row_count; width > 0; width /= 2) {
+    for (auto width = std::min(run.row_count, max_width); width > 0; width /= 2) {
         ++iterations;
     }
     for (int64_t iteration = 0; iteration < iterations; ++iteration) {
@@ -1619,6 +1641,28 @@ at::Tensor LookupPackedNumericDenseIds(
     return matched_dense_ids;
 }
 
+at::Tensor LookupExactInt32PairDenseIds(
+    const tqex_composite_group_key_state *state,
+    const TupleFingerprints &keys) {
+    auto matched = at::full_like(keys.primary, -1);
+    for (const auto &run : state->lookup_levels) {
+        if (run.row_count == 0) {
+            continue;
+        }
+        const auto lower = at::searchsorted(run.primary, keys.primary);
+        const auto upper = at::searchsorted(run.primary, keys.primary, false, true);
+        // A primary word has at most four different validity patterns.
+        const auto position = SecondaryBoundWithinPrimaryRange(
+            run, keys.secondary, lower, upper, false, 4);
+        const auto safe = position.clamp_max(run.row_count - 1);
+        const auto same_key = position.lt(upper).logical_and(
+            run.secondary.index_select(0, safe).eq(keys.secondary));
+        const auto publish = matched.lt(0).logical_and(same_key);
+        matched = at::where(publish, run.dense_ids.index_select(0, safe), matched);
+    }
+    return matched;
+}
+
 at::Tensor LookupExistingDenseIds(
     const tqex_composite_group_key_state *state,
     const ResidentMixedTuple &queries,
@@ -1630,6 +1674,9 @@ at::Tensor LookupExistingDenseIds(
         at::TensorOptions().dtype(at::kLong).device(state->device);
     if (UsesPackedKeys(state)) {
         return LookupPackedNumericDenseIds(state, fingerprints.primary);
+    }
+    if (UsesExactInt32PairKeys(state)) {
+        return LookupExactInt32PairDenseIds(state, fingerprints);
     }
     auto matched_dense_ids = at::full({query_count}, -1, long_options);
     auto query_ids = at::arange(query_count, long_options);

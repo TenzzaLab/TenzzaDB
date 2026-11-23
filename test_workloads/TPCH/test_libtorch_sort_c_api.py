@@ -1543,8 +1543,9 @@ class SortCApiTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
     def test_cuda_bounded_numeric_topn_matches_cpu(self):
-        values = [5, 1, 5, 0, 3, 5, 2, 4, 1]
-        validity = [1, 1, 0, 1, 1, 1, 1, 0, 1]
+        # Span multiple ROCm blocks with ties, NULLs and signed extrema.
+        values = [5, 1, 5, -(2**63), 3, 2**63 - 1, 2, 4, 1] * 97
+        validity = [1, 1, 0, 1, 1, 1, 1, 0, 1] * 97
         cpu_values = (ctypes.c_int64 * len(values))(*values)
         cpu_validity = (ctypes.c_uint8 * len(validity))(*validity)
         cpu_batch = self.create_batch(len(values), -1)

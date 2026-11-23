@@ -5,6 +5,7 @@
 #if defined(TQEX_ROCM_STRING_KERNELS)
 #include "tqex_rocm_count_topn.hpp"
 #include "tqex_rocm_distinct_merge.hpp"
+#include "tqex_rocm_grouped_int128.hpp"
 #include <c10/hip/HIPGuard.h>
 #include <c10/hip/HIPStream.h>
 #endif
@@ -282,17 +283,6 @@ std::array<at::Tensor, 4> Int128LimbsFromInt64(const at::Tensor &values) {
 
 std::array<at::Tensor, 4> ScatterInt128Batch(const at::Tensor &values, int32_t scalar_type,
                                              const at::Tensor &groups, int64_t group_count) {
-    if (scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_INT32 &&
-        values.numel() <= kChunkRows) {
-        // A chunk contains at most 2^20 signed INT32 values, so every
-        // intermediate scatter sum is bounded by 2^51 in magnitude. Widen
-        // only the grouped output into the persistent exact INT128 state.
-        auto sums = at::zeros({group_count}, values.options().dtype(at::kLong));
-        if (values.numel() > 0) {
-            sums.scatter_add_(0, groups, values.to(at::kLong));
-        }
-        return Int128LimbsFromInt64(sums);
-    }
     std::array<at::Tensor, 4> batch {
         at::zeros({group_count}, values.options().dtype(at::kLong)),
         at::zeros({group_count}, values.options().dtype(at::kLong)),
@@ -336,6 +326,30 @@ void NormalizeInt128Limbs(std::array<at::Tensor, 4> &limbs) {
     // exactly [-2^127, 2^127 - 1].  Keeping the sign in that coefficient avoids
     // confusing the ordinary modular carry produced by two or more negative
     // addends with signed-128 overflow.
+#ifdef TQEX_ROCM_STRING_KERNELS
+    if (limbs[0].is_cuda() && limbs[0].numel() > 0 &&
+        std::all_of(limbs.begin(), limbs.end(),
+                    [](const auto &limb) { return limb.is_contiguous(); })) {
+        const c10::hip::HIPGuard guard(limbs[0].get_device());
+        const auto stream = c10::hip::getCurrentHIPStream(limbs[0].get_device()).stream();
+        auto overflow = at::zeros({}, limbs[0].options().dtype(at::kInt));
+        TqexRocmInt128Output output{{
+            limbs[0].data_ptr<int64_t>(), limbs[1].data_ptr<int64_t>(),
+            limbs[2].data_ptr<int64_t>(), limbs[3].data_ptr<int64_t>()}};
+        const TqexRocmInt128Input current{{
+            output.limbs[0], output.limbs[1], output.limbs[2], output.limbs[3]}};
+        const auto status = TqexRocmAddInt128Limbs(
+            current, {}, output, limbs[0].numel(),
+            kInt128SignedTopMin, kInt128SignedTopMax, overflow.data_ptr<int32_t>(), stream);
+        if (status != hipSuccess) {
+            throw std::runtime_error(hipGetErrorString(status));
+        }
+        if (overflow.item<int32_t>() != 0) {
+            throw std::overflow_error("grouped integer SUM overflowed signed 128-bit range");
+        }
+        return;
+    }
+#endif
     auto carry = at::floor_divide(limbs[0], at::Scalar(kInt128Base));
     limbs[0] = at::remainder(limbs[0], at::Scalar(kInt128Base));
     limbs[1] = limbs[1] + carry;
@@ -355,13 +369,133 @@ void NormalizeInt128Limbs(std::array<at::Tensor, 4> &limbs) {
     }
 }
 
-void AddInt128Batch(std::array<at::Tensor, 4> &state_limbs, const std::array<at::Tensor, 4> &batch_limbs) {
-    auto candidate = state_limbs;
-    for (size_t i = 0; i < state_limbs.size(); ++i) {
-        candidate[i] = candidate[i] + batch_limbs[i];
+#ifdef TQEX_ROCM_STRING_KERNELS
+bool HasExclusiveTensorStorage(const at::Tensor &tensor) {
+    return tensor.use_count() == 1 && tensor.storage().unique();
+}
+
+bool PreferSparseRocmGroups(const at::Tensor &groups, int64_t group_count) {
+    constexpr int64_t min_groups_per_row = 16;
+    return groups.is_cuda() && groups.numel() > 0 &&
+           group_count / groups.numel() >= min_groups_per_row;
+}
+
+bool CanFuseRocmInt128Add(const std::array<at::Tensor, 4> &limbs) {
+    return limbs[0].is_cuda() && limbs[0].numel() > 0 &&
+           std::all_of(limbs.begin(), limbs.end(),
+                       [](const auto &limb) { return limb.is_contiguous(); });
+}
+
+std::array<at::Tensor, 4> RocmInt128Sum(
+    const std::array<at::Tensor, 4> &current, TqexRocmInt128Input batch,
+    const int64_t *signed_batch = nullptr, const at::Tensor &group_ids = {}) {
+    const c10::hip::HIPGuard guard(current[0].get_device());
+    const auto stream = c10::hip::getCurrentHIPStream(current[0].get_device()).stream();
+    const auto rows = group_ids.defined() ? group_ids.numel() : current[0].numel();
+    std::array<at::Tensor, 4> candidate;
+    TqexRocmInt128Input current_input{};
+    TqexRocmInt128Output output{};
+    for (size_t limb = 0; limb < candidate.size(); ++limb) {
+        candidate[limb] = group_ids.defined() ? at::empty({rows}, current[limb].options())
+                                             : at::empty_like(current[limb]);
+        current_input.limbs[limb] = current[limb].const_data_ptr<int64_t>();
+        output.limbs[limb] = candidate[limb].data_ptr<int64_t>();
+    }
+    auto overflow = at::zeros({}, current[0].options().dtype(at::kInt));
+    const auto status = TqexRocmAddInt128Limbs(
+        current_input, batch, output, rows,
+        kInt128SignedTopMin, kInt128SignedTopMax, overflow.data_ptr<int32_t>(),
+        stream, signed_batch, group_ids.defined() ? group_ids.const_data_ptr<int64_t>() : nullptr);
+    if (status != hipSuccess) {
+        throw std::runtime_error(hipGetErrorString(status));
+    }
+    if (overflow.item<int32_t>() != 0) {
+        throw std::overflow_error("grouped integer SUM overflowed signed 128-bit range");
+    }
+    return candidate;
+}
+
+bool TryUpdateSparseRocmIntegerSum(std::array<at::Tensor, 4> &current,
+                                   const at::Tensor &groups, const at::Tensor &values,
+                                   int64_t group_count) {
+    // Avoid touching the dense state when a chunk can update at most a small
+    // fraction. Shared storage can occur after a multi-input aggregate update.
+    if (!CanFuseRocmInt128Add(current) ||
+        !PreferSparseRocmGroups(groups, group_count) ||
+        !std::all_of(current.begin(), current.end(), HasExclusiveTensorStorage)) {
+        return false;
+    }
+
+    auto [touched, inverse, unused] = at::_unique2(groups, true, true, false);
+    auto sums = at::zeros({touched.numel()}, groups.options().dtype(at::kLong));
+    sums.scatter_add_(0, inverse, values.to(at::kLong));
+    auto updated = RocmInt128Sum(current, {}, sums.const_data_ptr<int64_t>(), touched);
+
+    const c10::hip::HIPGuard guard(current[0].get_device());
+    const auto stream = c10::hip::getCurrentHIPStream(current[0].get_device()).stream();
+    TqexRocmInt128Input input{};
+    TqexRocmInt128Output output{};
+    for (size_t limb = 0; limb < current.size(); ++limb) {
+        input.limbs[limb] = updated[limb].const_data_ptr<int64_t>();
+        output.limbs[limb] = current[limb].data_ptr<int64_t>();
+    }
+    // Publish only after the checked accumulation has finished successfully.
+    const auto status = TqexRocmWriteInt128Groups(
+        input, output, touched.const_data_ptr<int64_t>(), touched.numel(), stream);
+    if (status != hipSuccess) {
+        throw std::runtime_error(hipGetErrorString(status));
+    }
+    return true;
+}
+#endif
+
+void AddInt128Batch(std::array<at::Tensor, 4> &current,
+                    const std::array<at::Tensor, 4> &batch) {
+#ifdef TQEX_ROCM_STRING_KERNELS
+    if (CanFuseRocmInt128Add(current) &&
+        std::all_of(batch.begin(), batch.end(),
+                    [](const auto &limb) { return limb.is_contiguous(); })) {
+        const TqexRocmInt128Input input{{
+            batch[0].const_data_ptr<int64_t>(), batch[1].const_data_ptr<int64_t>(),
+            batch[2].const_data_ptr<int64_t>(), batch[3].const_data_ptr<int64_t>()}};
+        current = RocmInt128Sum(current, input);
+        return;
+    }
+#endif
+    std::array<at::Tensor, 4> candidate;
+    for (size_t limb = 0; limb < candidate.size(); ++limb) {
+        candidate[limb] = current[limb] + batch[limb];
     }
     NormalizeInt128Limbs(candidate);
-    state_limbs = std::move(candidate);
+    current = std::move(candidate);
+}
+
+void UpdateGroupedIntegerSum(std::array<at::Tensor, 4> &current,
+                             const at::Tensor &values, int32_t scalar_type,
+                             const at::Tensor &groups, int64_t group_count) {
+    if (scalar_type == TQEX_GROUPED_AGGREGATE_SCALAR_INT32 &&
+        values.numel() <= kChunkRows) {
+        // At most 2^20 signed INT32 inputs can reach a group in one chunk,
+        // so the magnitude of its partial sum is at most 2^51.
+#ifdef TQEX_ROCM_STRING_KERNELS
+        if (TryUpdateSparseRocmIntegerSum(current, groups, values, group_count)) {
+            return;
+        }
+#endif
+        auto sums = at::zeros({group_count}, values.options().dtype(at::kLong));
+        if (values.numel() > 0) {
+            sums.scatter_add_(0, groups, values.to(at::kLong));
+        }
+#ifdef TQEX_ROCM_STRING_KERNELS
+        if (CanFuseRocmInt128Add(current)) {
+            current = RocmInt128Sum(current, {}, sums.const_data_ptr<int64_t>());
+            return;
+        }
+#endif
+        AddInt128Batch(current, Int128LimbsFromInt64(sums));
+        return;
+    }
+    AddInt128Batch(current, ScatterInt128Batch(values, scalar_type, groups, group_count));
 }
 
 void MergeNullableInt64(at::Tensor &state_value, at::Tensor &state_has_value, const at::Tensor &batch_value,
@@ -727,13 +861,35 @@ void ApplyResidentUpdate(tqex_grouped_aggregate_state *state, const std::vector<
         const auto count_groups = needs_count_star
             ? (has_count_mask ? chunk_groups.masked_select(chunk_count_mask) : chunk_groups)
             : at::Tensor();
-        const auto star_counts = needs_count_star
-            ? ScatterCount(count_groups, state->group_count) : at::Tensor();
         const auto valid_groups = needs_values
             ? (has_value_mask ? chunk_groups.masked_select(chunk_value_mask) : chunk_groups)
             : at::Tensor();
-        const auto valid_counts = needs_valid_counts
-            ? ScatterCount(valid_groups, state->group_count) : at::Tensor();
+#ifdef TQEX_ROCM_STRING_KERNELS
+        // Fused updates may share count storage across aggregate specs.
+        // Preserve copy-on-update semantics whenever any count is shared.
+        const bool sparse_counts = !needs_has_valid &&
+            PreferSparseRocmGroups(chunk_groups, state->group_count) &&
+            std::all_of(matching_specs.begin(), matching_specs.end(), [&](size_t index) {
+                const auto &count = state->specs[index].count;
+                return !count.defined() || HasExclusiveTensorStorage(count);
+            });
+#else
+        constexpr bool sparse_counts = false;
+#endif
+        const auto count_delta = [&](const at::Tensor &rows) {
+            return sparse_counts ? at::ones_like(rows)
+                                 : ScatterCount(rows, state->group_count);
+        };
+        const auto add_count = [&](at::Tensor &count, const at::Tensor &rows,
+                                   const at::Tensor &delta) {
+            if (sparse_counts) {
+                count.scatter_add_(0, rows, delta);
+            } else {
+                count = count + delta;
+            }
+        };
+        const auto star_counts = needs_count_star ? count_delta(count_groups) : at::Tensor();
+        const auto valid_counts = needs_valid_counts ? count_delta(valid_groups) : at::Tensor();
         const auto has_valid = needs_has_valid ? valid_counts.gt(0) : at::Tensor();
         const auto valid_data = data && data->defined()
                                     ? (has_value_mask ? chunk_data.masked_select(chunk_value_mask) : chunk_data)
@@ -745,17 +901,17 @@ void ApplyResidentUpdate(tqex_grouped_aggregate_state *state, const std::vector<
 
             switch (spec.kind) {
             case TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR:
-                spec_state.count = spec_state.count + star_counts;
+                add_count(spec_state.count, count_groups, star_counts);
                 break;
             case TQEX_GROUPED_AGGREGATE_KIND_COUNT_VALUE:
-                spec_state.count = spec_state.count + valid_counts;
+                add_count(spec_state.count, valid_groups, valid_counts);
                 break;
             case TQEX_GROUPED_AGGREGATE_KIND_SUM:
                 if (IsIntegerScalarType(spec.scalar_type)) {
-                    AddInt128Batch(spec_state.int128_limbs,
-                                   ScatterInt128Batch(valid_data, spec.scalar_type, valid_groups,
-                                                      state->group_count));
-                    spec_state.count = spec_state.count + valid_counts;
+                    UpdateGroupedIntegerSum(spec_state.int128_limbs, valid_data,
+                                            spec.scalar_type, valid_groups,
+                                            state->group_count);
+                    add_count(spec_state.count, valid_groups, valid_counts);
                 } else {
                     auto values = valid_data.to(at::kDouble);
                     auto batch = at::zeros({state->group_count},
@@ -764,7 +920,7 @@ void ApplyResidentUpdate(tqex_grouped_aggregate_state *state, const std::vector<
                         batch.scatter_add_(0, valid_groups, values);
                     }
                     spec_state.double_value = spec_state.double_value + batch;
-                    spec_state.count = spec_state.count + valid_counts;
+                    add_count(spec_state.count, valid_groups, valid_counts);
                 }
                 break;
             case TQEX_GROUPED_AGGREGATE_KIND_MIN:
@@ -800,10 +956,10 @@ void ApplyResidentUpdate(tqex_grouped_aggregate_state *state, const std::vector<
                         valid_data.lt(0).any().item<bool>()) {
                         spec_state.saw_negative_value = true;
                     }
-                    AddInt128Batch(spec_state.int128_limbs,
-                                   ScatterInt128Batch(valid_data, spec.scalar_type, valid_groups,
-                                                      state->group_count));
-                    spec_state.count = spec_state.count + valid_counts;
+                    UpdateGroupedIntegerSum(spec_state.int128_limbs, valid_data,
+                                            spec.scalar_type, valid_groups,
+                                            state->group_count);
+                    add_count(spec_state.count, valid_groups, valid_counts);
                 } else {
                     auto values = valid_data.to(at::kDouble);
                     auto batch = at::zeros({state->group_count},
@@ -812,7 +968,7 @@ void ApplyResidentUpdate(tqex_grouped_aggregate_state *state, const std::vector<
                         batch.scatter_add_(0, valid_groups, values);
                     }
                     spec_state.double_value = spec_state.double_value + batch;
-                    spec_state.count = spec_state.count + valid_counts;
+                    add_count(spec_state.count, valid_groups, valid_counts);
                 }
                 break;
             case TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT:

@@ -3503,6 +3503,24 @@ class CompositeGroupKeyTest(unittest.TestCase):
             self.run_numeric_lookup_case(-1),
         )
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_cuda_exact_int32_pair_null_patterns_and_extrema_match_cpu(self):
+        types = [ScalarType.INT32, ScalarType.INT32]
+        minimum, maximum = -(2**31), 2**31 - 1
+        first = (
+            [[0, 0, 0, 0, minimum, maximum, minimum, maximum],
+             [0, 0, 0, 0, maximum, minimum, minimum, maximum]],
+            [[0, 0, 1, 1, 1, 1, 1, 1], [0, 1, 0, 1, 1, 1, 1, 1]],
+            [1] * 8,
+        )
+        second = (
+            [values[::-1] for values in first[0]],
+            [validity[::-1] for validity in first[1]],
+            [1, 1, 1, 0, 1, 1, 1, 1],
+        )
+        expected = self.run_case(types, [first, second, first], -1)
+        self.assertEqual(self.run_case(types, [first, second, first], 0), expected)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_four_component_parity_matches_cpu(self):
         scalar_types = [ScalarType.INT32, ScalarType.INT64, ScalarType.INT32, ScalarType.INT64]
