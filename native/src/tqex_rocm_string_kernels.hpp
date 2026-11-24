@@ -21,6 +21,11 @@ at::Tensor RunRocmStringPairEquality(const at::Tensor &left_offsets, const at::T
 
 at::Tensor TryRocmLocalRepresentatives(const at::Tensor &starts, const at::Tensor &lengths,
                                        const at::Tensor &bytes, const at::Tensor &primary);
+at::Tensor TryRocmDistinctMask(const at::Tensor &starts, const at::Tensor &lengths,
+                               const at::Tensor &bytes, const at::Tensor &primary);
+const char *TqexRocmDistinctMask(const int64_t *starts, const int64_t *lengths, const uint8_t *bytes,
+                                 const int64_t *hash, int rows, int *table, int capacity,
+                                 bool *winners, int *failed, void *stream);
 const char *TqexRocmLocalRepresentatives(const int64_t *starts, const int64_t *lengths,
                                          const uint8_t *bytes, const int64_t *primary,
                                          int rows, int *table, int capacity, int *slots,

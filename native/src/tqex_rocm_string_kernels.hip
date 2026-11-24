@@ -157,6 +157,24 @@ __global__ void CompareStringOrder(const int64_t *left_starts, const int64_t *le
     }
 }
 
+__global__ void MarkDistinct(const int64_t *starts, const int64_t *lengths, const uint8_t *bytes,
+                             const int64_t *hash, int rows, int *table, int mask, bool *winners, int *failed) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    int slot = static_cast<uint64_t>(hash[row]) & mask;
+    for (int step = 0; step < 128; ++step, slot = (slot + 1) & mask) {
+        // The published row references immutable input. No earliest-row ordering is needed for DISTINCT.
+        const int other = atomicCAS(table + slot, -1, row);
+        if (other < 0) { winners[row] = true; return; }
+        if (hash[row] == hash[other] && lengths[row] == lengths[other] &&
+            CompareStringSlices(bytes, starts[row], lengths[row], bytes, starts[other], lengths[other]) == 0) {
+            winners[row] = false;
+            return;
+        }
+    }
+    atomicExch(failed, 1);
+}
+
 __global__ void IndexLocalRows(const int64_t *starts, const int64_t *lengths,
                                const uint8_t *bytes, const int64_t *primary,
                                int rows, int *table, int mask, int *slots, int *failed) {
@@ -333,6 +351,14 @@ const char *TqexRocmRadixPairs(void *scratch, std::size_t &size, const int64_t *
     const auto status = rocprim::radix_sort_pairs(scratch, size, keys, sorted, indices, order,
                                                   rows, 0, 64, static_cast<hipStream_t>(stream));
     return status == hipSuccess ? nullptr : hipGetErrorString(status);
+}
+
+const char *TqexRocmDistinctMask(const int64_t *starts, const int64_t *lengths, const uint8_t *bytes,
+                                 const int64_t *hash, int rows, int *table, int capacity,
+                                 bool *winners, int *failed, void *stream) {
+    MarkDistinct<<<Blocks(rows), kThreads, 0, static_cast<hipStream_t>(stream)>>>(
+        starts, lengths, bytes, hash, rows, table, capacity - 1, winners, failed);
+    return LaunchError();
 }
 
 const char *TqexRocmLocalRepresentatives(const int64_t *starts, const int64_t *lengths,

@@ -691,11 +691,12 @@ class LibtorchStringDistinctCApiTests(unittest.TestCase):
         # all keys have the same ROCm primary fingerprint but different bytes.
         mask, base = (1 << 64) - 1, 0x9e3779b185ebca87
         collisions = [i.to_bytes(8, 'little') + ((((16 * base) ^ i) * base) & mask).to_bytes(8, 'little')
-                      for i in range(90)]
+                      for i in range(193)]
         state = self.create_state(device_index=0)
         expected = set()
         try:
-            for values in ([], [None] * 23, [b''] * 91, collisions, list(reversed(collisions)),
+            # Exercise both successful colliding probes and the 128-probe full-run retry.
+            for values in ([], [None] * 23, [b''] * 91, collisions[:90], collisions, list(reversed(collisions)),
                            [b'', None, b'a', b'a\0', b'a\0b', '搜索'.encode(), *collisions[::2]]):
                 if values:
                     batch = self.create_batch(len(values), device_index=0)

@@ -122,3 +122,40 @@ query in rotated order, same strict settings, ratios of medians):
 All nine passed the oracle with zero cache evidence and no CPU fallback.
 These queries do not use the new single-DISTINCT path: their wins confirm
 existing performance and are not additional speedups attributed to this patch.
+
+## Follow-up: membership-only GPU hash table
+
+Two diagnostic runs of `2a49205` spent 958/1087 ms in 12 batch flushes
+and another 162/165 ms in final DISTINCT. Workers handed off 48,891 chunks
+containing 22,596,441 rows after folding. The flush timer includes upload and
+native updates; it is not a GPU-only measurement. One merge trace showed a
+6.40M-row final input, beyond the old 4 Mi-row representative-table bound.
+A separate candidate changing only the CPU fold sample was rejected: 1824.86
+vs 1757.18 ms medians (three trials each). That change is not included.
+
+For raw DISTINCT only, mark the successful inserter of each exact value with
+one Boolean. This operator does not need the earliest input position. Slots
+refer to immutable input rows; length and full bytes decide equality. A
+different value with the same hash continues probing. Up to 8 Mi rows use a
+table of at most 64 MiB plus at most 8 MiB for the winner mask. If any row
+exhausts 128 probes or the row bound is exceeded, ignore the mask and use the
+existing sort-based algorithm for the entire run. Other users of ordered
+representatives retain the previous kernel.
+
+Only the native library is switched; fixed `2a49205` planner, same strict
+protocol as above, no instrumentation in either timed library:
+
+| Order | Library | TQEX ms | DuckDB ms |
+|---:|:---|---:|---:|
+| 1 | baseline | 1773.86 | 373.39 |
+| 2 | candidate | 1071.91 | 374.29 |
+| 3 | candidate | 998.13 | 365.24 |
+| 4 | baseline | 1811.25 | 365.12 |
+| 5 | baseline | 1822.10 | 370.78 |
+| 6 | candidate | 1001.49 | 369.26 |
+
+Median 1811.25 -> 1001.49 ms (-44.7%); still 2.71x the paired DuckDB median.
+All six exact oracles passed, with no cache evidence and zero CPU fallback.
+Both test modules above passed (18 tests), including 90 distinct keys sharing
+one primary hash and 193 such keys to force a full-run retry. No other SQL
+performance is attributed to this change.

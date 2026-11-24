@@ -40,6 +40,25 @@ void RunRocmRunSort(const at::Tensor &keys, const at::Tensor &indices,
     sort(scratch.data_ptr());
 }
 
+at::Tensor TryRocmDistinctMask(const at::Tensor &starts, const at::Tensor &lengths,
+                               const at::Tensor &bytes, const at::Tensor &primary) {
+    const auto rows = starts.numel();
+    // At most 64 MiB for slots and 8 MiB for the winner mask.
+    if (rows == 0 || rows > (1 << 23)) return {};
+    const c10::hip::HIPGuard guard(bytes.get_device());
+    int capacity = 2;
+    while (capacity < rows * 2) capacity *= 2;
+    auto table = at::full({capacity}, -1, starts.options().dtype(at::kInt));
+    auto failed = at::zeros({1}, table.options());
+    auto winners = at::empty({rows}, starts.options().dtype(at::kBool));
+    if (const auto *error = TqexRocmDistinctMask(starts.const_data_ptr<int64_t>(), lengths.const_data_ptr<int64_t>(),
+            bytes.const_data_ptr<uint8_t>(), primary.const_data_ptr<int64_t>(), static_cast<int>(rows),
+            table.data_ptr<int>(), capacity, winners.data_ptr<bool>(), failed.data_ptr<int>(),
+            c10::hip::getCurrentHIPStream(bytes.get_device()).stream()))
+        throw std::runtime_error(std::string("ROCm distinct mask: ") + error);
+    return failed.item<int>() ? at::Tensor() : winners;
+}
+
 at::Tensor TryRocmLocalRepresentatives(const at::Tensor &starts, const at::Tensor &lengths,
                                        const at::Tensor &bytes, const at::Tensor &primary) {
     const auto rows = starts.numel();

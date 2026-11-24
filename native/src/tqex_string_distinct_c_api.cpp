@@ -354,11 +354,10 @@ StringRun DeduplicateByFingerprint(const at::Tensor &offsets, const at::Tensor &
 
 #ifdef TQEX_ROCM_STRING_KERNELS
     if (bytes.is_cuda()) {
-        // The bounded table only returns representatives after full byte equality.
-        // A full primary collision or probe exhaustion retries the entire run below.
-        auto first = TryRocmLocalRepresentatives(starts, lengths, bytes, hash1);
-        if (first.defined()) {
-            auto keep = first.eq(at::arange(row_count, starts.options())).nonzero().reshape({-1});
+        // A bounded probe failure discards the entire candidate mask.
+        auto winners = TryRocmDistinctMask(starts, lengths, bytes, hash1);
+        if (winners.defined()) {
+            auto keep = winners.nonzero().reshape({-1});
             if (keep.numel() == row_count) return MakeRun(offsets, bytes, hash1, hash2);
             auto compact = ExtractRows(starts.index_select(0, keep), lengths.index_select(0, keep), bytes);
             return MakeRun(std::move(compact.first), std::move(compact.second),
