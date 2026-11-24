@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex_rocm_string_kernels.hpp"
+#include "tqex_rocm_distinct_merge.hpp"
 
 #include <ATen/ATen.h>
 #include <c10/hip/HIPGuard.h>
@@ -38,6 +39,29 @@ void RunRocmRunSort(const at::Tensor &keys, const at::Tensor &indices,
     sort(nullptr);
     auto scratch = at::empty({static_cast<int64_t>(size ? size : 1)}, keys.options().dtype(at::kByte));
     sort(scratch.data_ptr());
+}
+
+at::Tensor TryRocmMergePairRuns(const at::Tensor &a, const at::Tensor &b, const at::Tensor &ids,
+                                const at::Tensor &x, const at::Tensor &y, const at::Tensor &other_ids) {
+    const c10::hip::HIPGuard guard(a.get_device());
+    const auto total = a.numel() + x.numel();
+    auto cols = at::empty({3, total}, a.options());
+    auto *p = cols.data_ptr<int64_t>();
+    const TqexRocmPairRun left{a.const_data_ptr<int64_t>(), b.const_data_ptr<int64_t>(),
+                               ids.const_data_ptr<int64_t>(), static_cast<size_t>(a.numel())};
+    const TqexRocmPairRun right{x.const_data_ptr<int64_t>(), y.const_data_ptr<int64_t>(),
+                                other_ids.const_data_ptr<int64_t>(), static_cast<size_t>(x.numel())};
+    size_t bytes = 0;
+    auto merge = [&](void *tmp) {
+        auto rc = TqexRocmMergePairRuns(tmp, bytes, left, right, p, p + total, p + 2 * total,
+                                       c10::hip::getCurrentHIPStream(a.get_device()).stream());
+        if (rc != hipSuccess) throw std::runtime_error(hipGetErrorString(rc));
+    };
+    merge(nullptr);
+    if (bytes > static_cast<size_t>(total) * sizeof(int64_t)) return {};
+    auto tmp = at::empty({static_cast<int64_t>(bytes ? bytes : 1)}, cols.options().dtype(at::kByte));
+    merge(tmp.data_ptr());
+    return cols;
 }
 
 void RunRocmExactPairLookup(const at::Tensor &a, const at::Tensor &b, const at::Tensor &ra,

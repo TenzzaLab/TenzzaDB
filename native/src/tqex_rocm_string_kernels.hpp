@@ -41,6 +41,8 @@ struct RocmStringLookupView {
 
 void RunRocmExactPairLookup(const at::Tensor &a, const at::Tensor &b, const at::Tensor &ra,
                             const at::Tensor &rb, const at::Tensor &ids, at::Tensor &out);
+at::Tensor TryRocmMergePairRuns(const at::Tensor &a, const at::Tensor &b, const at::Tensor &ids,
+                                const at::Tensor &x, const at::Tensor &y, const at::Tensor &other_ids);
 const char *TqexRocmExactPairLookup(const int64_t *a, const int64_t *b, int64_t n, const int64_t *ra,
                                     const int64_t *rb, const int64_t *ids, int64_t m, int64_t *out, void *stream);
 

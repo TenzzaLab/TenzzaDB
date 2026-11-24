@@ -1316,6 +1316,19 @@ void InsertLookupRun(tqex_composite_group_key_state *state,
             slot = std::move(carry);
             return;
         }
+#ifdef TQEX_ROCM_STRING_KERNELS
+        if (UsesExactMixedWidthPair(state) && !UsesPackedKeys(state) &&
+            slot.row_count + carry.row_count <= std::numeric_limits<int32_t>::max()) {
+            const auto total = slot.row_count + carry.row_count;
+            auto cols = TryRocmMergePairRuns(slot.primary, slot.secondary, slot.dense_ids,
+                                             carry.primary, carry.secondary, carry.dense_ids);
+            if (cols.defined()) {
+                carry = {cols[0], cols[1], cols[2], total, false};
+                slot = CompositeLookupRun {};
+                continue;
+            }
+        }
+#endif
         carry = MergeLookupRuns(slot, carry);
         slot = CompositeLookupRun {};
     }
@@ -2415,12 +2428,12 @@ void EncodeResidentTupleChunk(
             call_owned_payload_bytes, peak_live_payload_bytes);
 
     const auto local_category_count = local_categories.RowCount();
-    auto first_positions = at::full(
-        {local_category_count}, std::numeric_limits<int64_t>::max(),
-        long_options);
-    first_positions.scatter_reduce_(
-        0, local_encoded.codes,
-        at::arange(selected_rows.numel(), long_options), "amin", false);
+    const bool sorted_pair = UsesExactMixedWidthPair(state) && !UsesPackedKeys(state);
+    auto first_positions = local_encoded.representatives;
+    if (!sorted_pair) {
+        first_positions = at::full({local_category_count}, std::numeric_limits<int64_t>::max(), long_options);
+        first_positions.scatter_reduce_(0, local_encoded.codes, at::arange(selected_rows.numel(), long_options), "amin", false);
+    }
     auto new_local_categories =
         SelectRows(dense_ids_by_local_category.lt(0));
     if (new_local_categories.numel() > 0) {
@@ -2474,12 +2487,19 @@ void EncodeResidentTupleChunk(
             throw std::runtime_error(
                 "injected composite fault after arena append");
         }
-        InsertLookupRun(
-            state,
-            MakeLookupRun(
+        // Stable local pair sorting already selected the earliest row per key,
+        // in lexicographic order. Keep that order for lookup, not for dense ids.
+        if (sorted_pair) {
+            InsertLookupRun(state, {fingerprints.primary.index_select(0, new_local_categories),
+                                    fingerprints.secondary.index_select(0, new_local_categories),
+                                    dense_ids_by_local_category.index_select(0, new_local_categories),
+                                    new_local_categories.numel(), false});
+        } else {
+            InsertLookupRun(state, MakeLookupRun(
                 fingerprints.primary.index_select(0, ordered_new_categories),
                 fingerprints.secondary.index_select(0, ordered_new_categories),
                 ordered_dense_ids, UsesPackedKeys(state)));
+        }
         state->current_live_payload_bytes =
             CurrentPersistentPayloadBytes(state);
     }

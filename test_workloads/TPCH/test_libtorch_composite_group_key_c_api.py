@@ -3535,6 +3535,18 @@ class CompositeGroupKeyTest(unittest.TestCase):
             self.assertEqual(self.run_case(types, parts, 0), self.run_case(types, parts, -1))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_mixed_pair_sorted_merges_keep_discovery_order(self):
+        rng = random.Random(71)
+        parts = []
+        for batch in range(9):
+            rows = list(range(batch * 1800, (batch + 1) * 1800)) + list(range(0, batch * 1800, 11))
+            rng.shuffle(rows)
+            parts.append(([[r % 37 for r in rows], [r // 37 for r in rows]],
+                          [[int(r % 101 != 0) for r in rows], [1] * len(rows)], [1] * len(rows)))
+        types = [ScalarType.INT64, ScalarType.INT32]
+        self.assertEqual(self.run_case(types, parts, 0), self.run_case(types, parts, -1))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_four_component_parity_matches_cpu(self):
         scalar_types = [ScalarType.INT32, ScalarType.INT64, ScalarType.INT32, ScalarType.INT64]
         morsels = [

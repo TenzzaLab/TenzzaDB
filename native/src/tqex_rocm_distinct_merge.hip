@@ -32,6 +32,15 @@ auto ZipPairs(T *groups, T *values) {
 }
 } // namespace
 
+hipError_t TqexRocmMergePairRuns(void *scratch, std::size_t &size, TqexRocmPairRun left,
+                                 TqexRocmPairRun right, int64_t *primary, int64_t *secondary,
+                                 int64_t *ids, hipStream_t stream) {
+    auto a = rocprim::make_zip_iterator(rocprim::make_tuple(left.primary, left.secondary, left.ids));
+    auto b = rocprim::make_zip_iterator(rocprim::make_tuple(right.primary, right.secondary, right.ids));
+    auto out = rocprim::make_zip_iterator(rocprim::make_tuple(primary, secondary, ids));
+    return rocprim::merge(scratch, size, a, b, out, left.rows, right.rows, PairLess{}, stream);
+}
+
 hipError_t TqexRocmMergeSortedPairs(
     void *scratch, std::size_t &scratch_bytes,
     TqexRocmDistinctPairs left, TqexRocmDistinctPairs right,

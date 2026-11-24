@@ -12,6 +12,14 @@ struct TqexRocmDistinctPairs {
     std::size_t rows;
 };
 
+struct TqexRocmPairRun {
+    const int64_t *primary, *secondary, *ids;
+    std::size_t rows;
+};
+hipError_t TqexRocmMergePairRuns(void *scratch, std::size_t &size, TqexRocmPairRun left,
+                                 TqexRocmPairRun right, int64_t *primary, int64_t *secondary,
+                                 int64_t *ids, hipStream_t stream);
+
 hipError_t TqexRocmMergeSortedPairs(
     void *scratch, std::size_t &scratch_bytes,
     TqexRocmDistinctPairs left, TqexRocmDistinctPairs right,
