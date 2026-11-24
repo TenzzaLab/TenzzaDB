@@ -6735,6 +6735,45 @@ void EnsureOrderedRowTopNProgram(
     bind_dictionary(output_source);
 }
 
+// Only one direct DISTINCT consumes these rows. Do not fold inputs used to
+// build replayable batches, evaluate predicates, or compute other aggregates.
+static idx_t FoldableStringDistinctSlot(const NativePlan &p, const TqexExecutionSourceState &s) {
+    if (p.kind != NativePlanKind::UNGROUPED_AGGREGATE_SCAN || p.aggregates.size() != 1 ||
+        !p.aggregates[0].string_distinct || p.aggregate_backend->DeviceIndex() < 0 ||
+        s.resident_cache_hit || s.resident_cache_build || s.resident_cache_entry ||
+        s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF ||
+        p.filter_root_index >= 0 || !p.filter_clauses.empty() || !p.string_filters.empty() ||
+        ScanFiltersPushed(p) || !p.expression_outputs.empty() || !p.string_transforms.empty() || p.string_case)
+        return DConstants::INVALID_INDEX;
+    const auto slot = p.aggregates[0].backend_spec.input_index;
+    if (slot < 0 || idx_t(slot) >= p.scan->output_types.size() ||
+        p.scan->output_types[slot].id() != LogicalTypeId::VARCHAR)
+        return DConstants::INVALID_INDEX;
+    return idx_t(slot);
+}
+
+static void FoldRepeatedString(DataChunk &chunk, idx_t slot, SelectionVector &keep) {
+    const idx_t n = chunk.size();
+    if (n < 8) return;
+    UnifiedVectorFormat f;
+    chunk.data[slot].ToUnifiedFormat(n, f);
+    const auto *values = UnifiedVectorFormat::GetData<string_t>(f);
+    const auto first = f.sel->get_index(0);
+    const bool valid = f.validity.RowIsValid(first);
+    auto duplicate = [&](idx_t row) {
+        const auto i = f.sel->get_index(row);
+        return valid ? f.validity.RowIsValid(i) && values[first] == values[i] : !f.validity.RowIsValid(i);
+    };
+    // Sampling decides only whether folding is worthwhile, never equality.
+    if (!duplicate(n / 4) && !duplicate(n / 2) && !duplicate(3 * n / 4)) return;
+    keep.set_index(0, 0);
+    idx_t count = 1;
+    for (idx_t row = 1; row < n; ++row) {
+        if (!duplicate(row)) keep.set_index(count++, row);
+    }
+    chunk.Slice(keep, count);
+}
+
 class NativeScanMorsel {
 public:
     NativeScanMorsel(const NativePlan &plan_p,
@@ -14265,6 +14304,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     DataChunk scan_chunk;
                     scan_chunk.Initialize(context.client, scan.output_types);
                     NativeScanMorsel morsel(*native_plan, state);
+                    const auto fold_slot = FoldableStringDistinctSlot(*native_plan, state);
+                    sel_t fold_indices[STANDARD_VECTOR_SIZE];
+                    SelectionVector fold_selection(fold_indices);
                     while (true) {
                         scan_chunk.Reset();
                         TableFunctionInput function_input(
@@ -14282,6 +14324,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             break;
                         }
                         chunk_start = std::chrono::steady_clock::now();
+                        if (fold_slot != DConstants::INVALID_INDEX)
+                            FoldRepeatedString(scan_chunk, fold_slot, fold_selection);
                         if (morsel.WouldExceedStringBudget(scan_chunk)) {
                             append_time_ns += NumericCast<idx_t>(
                                 std::chrono::duration_cast<std::chrono::nanoseconds>(

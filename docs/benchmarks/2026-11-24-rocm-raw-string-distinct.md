@@ -49,3 +49,36 @@ The 17 tests in `test_workloads.TPCH.test_libtorch_string_distinct_c_api`
 passed against the actual candidate shared library, including constructed
 equal-primary/non-equal-byte keys, empty input, NULL-only input, empty string,
 embedded NUL, UTF-8, cross-batch duplicates, selection and dictionary paths.
+
+## Follow-up: fold a repeated input before packing
+
+For a direct, unfiltered, single raw VARCHAR DISTINCT, the serial scanner
+can discard duplicate copies of the first value in each DuckDB vector. Three
+probes decide whether to attempt folding; an exact validity and string
+comparison decides each removal. Keep the first row, including when it is NULL.
+The surviving rows still go through the same GPU DISTINCT, including cross-vector
+merges. No preprocessing, row counts, dictionary or aggregate result is reused.
+Do not apply this to filters, transformed inputs, multiple aggregates, or cache
+builds/replays. This optimization only targets chunks with repeated values.
+
+Relative to `412d27c`, same database and protocol as above; switch **only the
+planner extension** and hold the native library fixed. Scan and append timings
+below are existing serial-path counters; they do not isolate PCIe transfer.
+
+| Order | Extension | TQEX ms | DuckDB ms |
+|---:|:---|---:|---:|
+| 1 | baseline | 3315.44 | 380.49 |
+| 2 | candidate | 2440.64 | 370.72 |
+| 3 | candidate | 2438.19 | 372.33 |
+| 4 | baseline | 3358.17 | 371.37 |
+| 5 | baseline | 3285.11 | 375.08 |
+| 6 | candidate | 2507.06 | 374.60 |
+
+Median 3315.44 -> 2440.64 ms (-26.4%); scan 660.79 -> 665.43 ms;
+append 1144.82 -> 558.06 ms (includes folding). All six strict-first-execution
+oracles passed, without cache evidence or CPU fallback. Q6 still loses to
+DuckDB (candidate CPU median 372.33 ms). No new score for other queries.
+`python -m unittest test_workloads.TPCH.test_native_raw_string_distinct_fold`
+checks the built extension against DuckDB on a skewed mixed column including
+embedded NUL and common prefixes, multiple aggregates, filtered input, all
+NULL, all unique, and empty input. Set both artifact environment variables as above.
