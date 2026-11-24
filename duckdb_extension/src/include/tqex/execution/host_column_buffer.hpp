@@ -386,6 +386,11 @@ private:
                          vector<TARGET> &destination) {
         const auto source = reinterpret_cast<const SOURCE *>(format.data);
         ReserveAmortized(destination, count);
+        if (count > STANDARD_VECTOR_SIZE && !format.sel->IsSet() && format.validity.AllValid()) {
+            // Widen a coalesced scan batch directly into the reserved tail.
+            destination.insert(destination.end(), source, source + count);
+            return;
+        }
         for (idx_t row = 0; row < count; row++) {
             destination.push_back(static_cast<TARGET>(source[format.sel->get_index(row)]));
         }

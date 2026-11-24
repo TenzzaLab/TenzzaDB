@@ -65,3 +65,43 @@ repeatable Q32 speedup claimed for this change. All twelve passed the
 bounded Top-N oracle, with zero cache evidence and no CPU fallback.
 Composite key suite: 62 passed, two skipped, including a nine-batch shuffled
 key regression comparing the complete dense-key order and counts to CPU.
+
+## Follow-up: bulk integer conversion at scan handoff
+
+Baseline `37f9785`. A diagnostic build on Q33 spent 532/534 ms appending
+scan chunks and 1693/1687 ms flushing 24 morsels; 863/862 ms of the flush
+was composite encoding. These two instrumented runs are not timing samples.
+For an identity selection with no validity mask and more than one DuckDB
+standard vector, append converted integers into the reserved tail in a single
+range insertion. The signed/unsigned conversion semantics are unchanged.
+Short, selected and nullable inputs keep the existing loop. There is no
+query inspection, preliminary scan, dictionary, or change to group identity.
+
+Same full-scale, strict first-execution protocol as above. Only the planner
+extension changed. Times below are milliseconds, chronological within each
+arm. Q33 used ABBA/BAAB and Q32 BAAB/ABBA (A = baseline).
+
+| SQL / arm | Native samples | Native median | DuckDB median | Wins vs DuckDB |
+|:--|:--|--:|--:|--:|
+| Q33 base | 2319.86, 2385.19, 2398.12, 2386.56 | 2385.87 | 2038.98 | 0/4 |
+| Q33 bulk | 1992.35, 1992.75, 2045.08, 2004.14 | 1998.44 | 2009.86 | 2/4 |
+| Q32 base | 1731.93, 1714.91, 1880.61, 1793.88 | 1762.91 | 343.25 | 0/4 |
+| Q32 bulk | 1828.56, 1811.37, 1778.58, 1722.12 | 1794.98 | 353.11 | 0/4 |
+
+Q33 latency fell 16.2%; every candidate was faster than every baseline,
+but only half beat the paired DuckDB run. Q32's median was 1.8% slower with
+overlapping samples, not a Q32 improvement. An earlier unrestricted range
+insertion was not retained: Q33 2372.70 -> 2024.86 ms, Q32 1729.47 ->
+1780.96 ms (six samples per arm). All 40 samples across the two experiments
+passed the bounded composite-group Top-N oracle, with native execution,
+zero CPU fallbacks, and cache/graph policies off and counters zero.
+
+Fixed native library SHA-256: `7cb7f9bb454e1cfaa0985ff5b626638eb1917ebe15343ca16d39cb245cc16f4e`.
+Baseline planner `301066e5554696c3f6be7da21e89a63dea6ca02d256bf04464ec7381fbf8d764`;
+retained planner `1d9ff7a8aa70f5d00225e958bdf35378061c708d8e855157a9ed88ddc8913fc5`.
+For reproduction, alternate `TQEX_DUCKDB_EXTENSION` with the same native
+library and invoke the strict benchmark separately for each sample. The
+standalone `duckdb_extension/test/host_column_widen_test.cpp` fixture checks
+all six conversions, including extrema, conversion across a whole coalesced
+vector, and a following non-identity selection with a repeated row and NULL.
+It returned zero against the benchmark's DuckDB 1.3.0 runtime.
