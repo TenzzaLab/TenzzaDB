@@ -157,6 +157,21 @@ __global__ void CompareStringOrder(const int64_t *left_starts, const int64_t *le
     }
 }
 
+__global__ void ExactPairLookup(const int64_t *a, const int64_t *b, int64_t n, const int64_t *ra,
+                                const int64_t *rb, const int64_t *ids, int64_t m, int64_t *out) {
+    const auto i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n || out[i] >= 0) return;
+    const auto x = a[i], y = b[i];
+    int64_t lo = 0, hi = m;
+    while (lo < hi) {
+        const auto mid = lo + (hi - lo) / 2;
+        const auto p = ra[mid];
+        if (p < x || (p == x && rb[mid] < y)) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < m && ra[lo] == x && rb[lo] == y) out[i] = ids[lo];
+}
+
 __global__ void MarkDistinct(const int64_t *starts, const int64_t *lengths, const uint8_t *bytes,
                              const int64_t *hash, int rows, int *table, int mask, bool *winners, int *failed) {
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
@@ -351,6 +366,13 @@ const char *TqexRocmRadixPairs(void *scratch, std::size_t &size, const int64_t *
     const auto status = rocprim::radix_sort_pairs(scratch, size, keys, sorted, indices, order,
                                                   rows, 0, 64, static_cast<hipStream_t>(stream));
     return status == hipSuccess ? nullptr : hipGetErrorString(status);
+}
+
+const char *TqexRocmExactPairLookup(const int64_t *a, const int64_t *b, int64_t n, const int64_t *ra,
+                                    const int64_t *rb, const int64_t *ids, int64_t m, int64_t *out, void *stream) {
+    if (n == 0) return nullptr;
+    ExactPairLookup<<<Blocks(n), kThreads, 0, static_cast<hipStream_t>(stream)>>>(a, b, n, ra, rb, ids, m, out);
+    return LaunchError();
 }
 
 const char *TqexRocmDistinctMask(const int64_t *starts, const int64_t *lengths, const uint8_t *bytes,

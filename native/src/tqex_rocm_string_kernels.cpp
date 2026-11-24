@@ -40,6 +40,15 @@ void RunRocmRunSort(const at::Tensor &keys, const at::Tensor &indices,
     sort(scratch.data_ptr());
 }
 
+void RunRocmExactPairLookup(const at::Tensor &a, const at::Tensor &b, const at::Tensor &ra,
+                            const at::Tensor &rb, const at::Tensor &ids, at::Tensor &out) {
+    const c10::hip::HIPGuard guard(a.get_device());
+    if (const auto *error = TqexRocmExactPairLookup(a.const_data_ptr<int64_t>(), b.const_data_ptr<int64_t>(),
+            a.numel(), ra.const_data_ptr<int64_t>(), rb.const_data_ptr<int64_t>(), ids.const_data_ptr<int64_t>(),
+            ra.numel(), out.data_ptr<int64_t>(), c10::hip::getCurrentHIPStream(a.get_device()).stream()))
+        throw std::runtime_error(std::string("ROCm exact pair lookup: ") + error);
+}
+
 at::Tensor TryRocmDistinctMask(const at::Tensor &starts, const at::Tensor &lengths,
                                const at::Tensor &bytes, const at::Tensor &primary) {
     const auto rows = starts.numel();

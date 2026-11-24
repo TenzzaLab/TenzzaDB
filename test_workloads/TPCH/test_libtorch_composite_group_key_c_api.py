@@ -3521,6 +3521,19 @@ class CompositeGroupKeyTest(unittest.TestCase):
         expected = self.run_case(types, [first, second, first], -1)
         self.assertEqual(self.run_case(types, [first, second, first], 0), expected)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is unavailable")
+    def test_cuda_mixed_width_pair_run_lookup_matches_cpu(self):
+        wide = [0, 0, 0, 0, -(1 << 63), (1 << 63) - 1] + [37] * 128
+        narrow = [0, 0, 0, 0, -(1 << 31), (1 << 31) - 1] + list(range(-64, 64))
+        vw, vn = [0, 0, 1, 1] + [1] * 130, [0, 1, 0, 1] + [1] * 130
+        for reverse in (False, True):
+            types = [ScalarType.INT32, ScalarType.INT64] if reverse else [ScalarType.INT64, ScalarType.INT32]
+            keys, valid = ([narrow, wide], [vn, vw]) if reverse else ([wide, narrow], [vw, vn])
+            parts = [([k[start:start+29] for k in keys], [v[start:start+29] for v in valid],
+                      [1] * len(wide[start:start+29])) for start in range(0, len(wide), 29)]
+            parts.append(([k[::-1] for k in keys], [v[::-1] for v in valid], [int(i % 11 != 0) for i in range(len(wide))]))
+            self.assertEqual(self.run_case(types, parts, 0), self.run_case(types, parts, -1))
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_four_component_parity_matches_cpu(self):
         scalar_types = [ScalarType.INT32, ScalarType.INT64, ScalarType.INT32, ScalarType.INT64]

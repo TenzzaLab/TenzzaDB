@@ -39,6 +39,11 @@ struct RocmStringLookupView {
     int64_t rows;
 };
 
+void RunRocmExactPairLookup(const at::Tensor &a, const at::Tensor &b, const at::Tensor &ra,
+                            const at::Tensor &rb, const at::Tensor &ids, at::Tensor &out);
+const char *TqexRocmExactPairLookup(const int64_t *a, const int64_t *b, int64_t n, const int64_t *ra,
+                                    const int64_t *rb, const int64_t *ids, int64_t m, int64_t *out, void *stream);
+
 void RunRocmRunSort(const at::Tensor &keys, const at::Tensor &indices,
                     at::Tensor &sorted, at::Tensor &order);
 const char *TqexRocmRadixPairs(void *scratch, std::size_t &size, const int64_t *keys,
