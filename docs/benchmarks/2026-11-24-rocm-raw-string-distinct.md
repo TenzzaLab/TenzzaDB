@@ -82,3 +82,43 @@ DuckDB (candidate CPU median 372.33 ms). No new score for other queries.
 checks the built extension against DuckDB on a skewed mixed column including
 embedded NUL and common prefixes, multiple aggregates, filtered input, all
 NULL, all unique, and empty input. Set both artifact environment variables as above.
+
+## Follow-up: overlap the folded scan with the GPU consumer
+
+On large native table scans (at least 4 Mi rows), the same direct raw DISTINCT
+shape can now use independent DuckDB local scan states. Workers fold each
+vector and copy the surviving strings into owned chunks before the scan
+buffer can be reused. A bounded queue feeds one caller doing morsel packing
+and exact GPU aggregation. With eight configured threads at most seven scan
+producers are used. This is overlap, not fewer input partitions or a dictionary.
+
+Against `c227582`, switch only planner extensions; same strict protocol:
+
+| Order | Extension | TQEX ms | DuckDB ms |
+|---:|:---|---:|---:|
+| 1 | baseline | 2418.19 | 372.04 |
+| 2 | candidate | 1851.35 | 368.54 |
+| 3 | candidate | 1755.10 | 359.12 |
+| 4 | baseline | 2417.37 | 369.65 |
+| 5 | baseline | 2418.79 | 369.41 |
+| 6 | candidate | 1795.33 | 361.97 |
+
+Q6 median 2418.19 -> 1795.33 ms (-25.8%). All exact oracles passed; none
+of the runs won the DuckDB speed gate. The parallel path does not separately
+time scan/append, so its zero counters are not evidence of zero transfer or
+packing cost. The SQL regression suite also checks two 4,200,001-row cases
+with long, embedded-NUL keys recurring across many partitions. One input is
+highly skewed; the other has dispersed keys with few local repeats.
+
+Priority-query regression check on this candidate (three fresh processes per
+query in rotated order, same strict settings, ratios of medians):
+
+| Query | TQEX median ms | DuckDB median ms | DuckDB/TQEX | Wins |
+|---|---:|---:|---:|---:|
+| Q29 | 3664.84 | 9670.26 | 2.639x | 3/3 |
+| Q34 | 1292.35 | 1996.06 | 1.545x | 3/3 |
+| Q35 | 1276.57 | 2205.23 | 1.727x | 3/3 |
+
+All nine passed the oracle with zero cache evidence and no CPU fallback.
+These queries do not use the new single-DISTINCT path: their wins confirm
+existing performance and are not additional speedups attributed to this patch.

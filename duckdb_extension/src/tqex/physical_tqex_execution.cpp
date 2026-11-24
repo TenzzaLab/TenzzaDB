@@ -5846,6 +5846,8 @@ NativeScanRuntimeState CreateNativeScanRuntimeState(ExecutionContext &context,
 // producer keeps the morsel and GPU work on the calling thread but fans the
 // scan function out over several local states, preserving each partition's
 // scan order inside its own chunk stream while leaving aggregation commutative.
+static void FoldRepeatedString(DataChunk &chunk, idx_t slot, SelectionVector &keep);
+
 class ParallelChunkScan {
 public:
     ParallelChunkScan(ExecutionContext &context, const NativeScanSpec &scan,
@@ -5854,9 +5856,11 @@ public:
                       LocalTableFunctionState *seed_local_state,
                       bool own_raw_strings,
                       const NativeOrderedSortKeySpec *prune_key = nullptr,
-                      const Value *prune_bound = nullptr, TableFilterSet *scan_filters = nullptr)
+                      const Value *prune_bound = nullptr, TableFilterSet *scan_filters = nullptr,
+                      idx_t fold_slot = DConstants::INVALID_INDEX)
         : context_(context), scan_(scan), global_state_(global_state),
           seed_local_state_(seed_local_state), scan_filters_(scan_filters ? scan_filters : scan.table_filters.get()), prune_key_(prune_key), prune_bound_(prune_bound ? *prune_bound : Value()) {
+        fold_slot_ = fold_slot;
         bound_version_.store(prune_bound ? 1 : 0);
         if (!global_state_ || !scan_.function.function || thread_count < 2) {
             thread_count = 1;
@@ -6044,7 +6048,7 @@ private:
             DataChunk scratch;
             unique_ptr<Vector> bound;
             idx_t seen_bound = 0;
-            SelectionVector keep(prune_key_ ? STANDARD_VECTOR_SIZE : 0);
+            SelectionVector keep(prune_key_ || fold_slot_ != DConstants::INVALID_INDEX ? STANDARD_VECTOR_SIZE : 0);
             if (own_strings_) {
                 scratch.Initialize(context_.client, scan_.output_types);
             }
@@ -6094,6 +6098,8 @@ private:
                             seen_bound = bound_version_.load(std::memory_order_relaxed);
                         }
                         if (!bound) {
+                            if (fold_slot_ != DConstants::INVALID_INDEX)
+                                FoldRepeatedString(scratch, fold_slot_, keep);
                             scratch.Copy(*chunk);
                             break;
                         }
@@ -6167,6 +6173,7 @@ private:
     unique_ptr<DataChunk> current_;
     idx_t active_workers_ = 0;
     bool own_strings_ = false;
+    idx_t fold_slot_ = DConstants::INVALID_INDEX;
     bool batch_mode_ = false;
     bool skip_batch_varchar_ = false;
     bool stop_ = false;
@@ -6178,7 +6185,7 @@ private:
 // Non-commutative aggregate and string-key cases stay on the serial path.
 idx_t NativeScanParallelThreads(const NativePlan &plan,
                                 GlobalTableFunctionState *global_state,
-                                bool dictionary_coded_string_keys) {
+                                bool dictionary_coded_string_keys, bool raw_distinct = false) {
     if (!global_state ||
         !plan.scan || !plan.scan->bind_data ||
         plan.scan->function.name != "seq_scan") {
@@ -6236,7 +6243,7 @@ idx_t NativeScanParallelThreads(const NativePlan &plan,
     const bool unfiltered_grouped =
         plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN && !filtered &&
         !CanUseGroupedResidentCache(plan);
-    if (!filtered && !unfiltered_grouped) {
+    if (!filtered && !unfiltered_grouped && !raw_distinct) {
         return 1;
     }
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN &&
@@ -14276,9 +14283,14 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         .count());
             } else {
                 auto &scan = *native_plan->scan;
-                const auto parallel_threads = NativeScanParallelThreads(
+                const auto fold_slot = FoldableStringDistinctSlot(*native_plan, state);
+                auto parallel_threads = NativeScanParallelThreads(
                     *native_plan, state.scan_global_state.get(),
-                    state.DictionaryCodedGroupKeysAvailable(*native_plan));
+                    state.DictionaryCodedGroupKeysAvailable(*native_plan), fold_slot != DConstants::INVALID_INDEX);
+                if (fold_slot != DConstants::INVALID_INDEX) {
+                    const auto threads = TaskScheduler::GetScheduler(context.client).NumberOfThreads();
+                    parallel_threads = std::min<idx_t>(parallel_threads, threads > 1 ? threads - 1 : 1);
+                }
                 auto phase_start = std::chrono::steady_clock::now();
                 if (parallel_threads > 1) {
                     auto &local_state =
@@ -14287,7 +14299,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     ParallelChunkScan scan_source(
                         context, scan, state.scan_global_state.get(),
                         parallel_threads, local_state.scan_local_state.get(),
-                        morsel.RequiresRawStrings());
+                        morsel.RequiresRawStrings(), nullptr, nullptr, nullptr, fold_slot);
                     while (auto *scan_chunk = scan_source.Next()) {
                         if (morsel.WouldExceedStringBudget(*scan_chunk)) {
                             morsel.Flush(state);
@@ -14304,7 +14316,6 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     DataChunk scan_chunk;
                     scan_chunk.Initialize(context.client, scan.output_types);
                     NativeScanMorsel morsel(*native_plan, state);
-                    const auto fold_slot = FoldableStringDistinctSlot(*native_plan, state);
                     sel_t fold_indices[STANDARD_VECTOR_SIZE];
                     SelectionVector fold_selection(fold_indices);
                     while (true) {
