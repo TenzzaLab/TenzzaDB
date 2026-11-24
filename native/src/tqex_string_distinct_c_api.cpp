@@ -1,6 +1,9 @@
 #include "tqex_string_distinct_c_api.h"
 
 #include "tqex_batch_internal.hpp"
+#ifdef TQEX_ROCM_STRING_KERNELS
+#include "tqex_rocm_string_kernels.hpp"
+#endif
 
 #include <ATen/ATen.h>
 
@@ -292,6 +295,13 @@ std::pair<at::Tensor, at::Tensor> BuildStringFingerprint(const at::Tensor &offse
     }
     auto starts = offsets.narrow(0, 0, row_count);
     auto lengths = offsets.narrow(0, 1, row_count) - starts;
+#ifdef TQEX_ROCM_STRING_KERNELS
+    if (bytes.is_cuda()) {
+        at::Tensor primary, secondary;
+        RunRocmStringFingerprints(starts, lengths, bytes, primary, secondary);
+        return {std::move(primary), std::move(secondary)};
+    }
+#endif
     auto total = lengths.sum().item<int64_t>();
     if (total == 0) {
         auto empty = at::zeros({row_count}, at::TensorOptions().dtype(at::kLong).device(bytes.device()));
@@ -342,6 +352,20 @@ StringRun DeduplicateByFingerprint(const at::Tensor &offsets, const at::Tensor &
     auto starts = offsets.narrow(0, 0, row_count);
     auto lengths = offsets.narrow(0, 1, row_count) - starts;
 
+#ifdef TQEX_ROCM_STRING_KERNELS
+    if (bytes.is_cuda()) {
+        // The bounded table only returns representatives after full byte equality.
+        // A full primary collision or probe exhaustion retries the entire run below.
+        auto first = TryRocmLocalRepresentatives(starts, lengths, bytes, hash1);
+        if (first.defined()) {
+            auto keep = first.eq(at::arange(row_count, starts.options())).nonzero().reshape({-1});
+            if (keep.numel() == row_count) return MakeRun(offsets, bytes, hash1, hash2);
+            auto compact = ExtractRows(starts.index_select(0, keep), lengths.index_select(0, keep), bytes);
+            return MakeRun(std::move(compact.first), std::move(compact.second),
+                           hash1.index_select(0, keep), hash2.index_select(0, keep));
+        }
+    }
+#endif
     auto order = at::arange(row_count, at::TensorOptions().dtype(at::kLong).device(bytes.device()));
     order = StableArgsort(lengths, order, false);
     order = StableArgsort(hash2, order, false);
@@ -495,6 +519,10 @@ StringRun BuildRunFromSelection(const TqexBatchColumn &column, const at::Tensor 
     if (selected_rows.numel() == 0) {
         return EmptyRun(column.bytes.device());
     }
+    if (selected_rows.numel() == column.offsets.numel() - 1) {
+        auto hashes = BuildStringFingerprint(column.offsets, column.bytes);
+        return DeduplicateByFingerprint(column.offsets, column.bytes, hashes.first, hashes.second);
+    }
     auto selected_starts = column.offsets.index_select(0, selected_rows);
     auto selected_lengths = column.offsets.index_select(0, selected_rows + 1) - selected_starts;
     auto compact = ExtractRows(selected_starts, selected_lengths, column.bytes);
@@ -586,6 +614,13 @@ std::pair<at::Tensor, at::Tensor> ExtractRows(const at::Tensor &starts, const at
     if (total == 0) {
         return {offsets, EmptyByte(starts.device())};
     }
+#ifdef TQEX_ROCM_STRING_KERNELS
+    if (bytes.is_cuda()) {
+        auto packed = at::empty({total}, bytes.options());
+        RunRocmPackStrings(starts, offsets, bytes, packed);
+        return {offsets, packed};
+    }
+#endif
     auto row_ids = at::repeat_interleave(at::arange(row_count, at::TensorOptions().dtype(at::kLong).device(starts.device())),
                                          lengths);
     auto prefix = at::cumsum(lengths, 0) - lengths;

@@ -74,6 +74,9 @@ def _ptr(value):
 
 
 def _build_library():
+    if os.environ.get("TQEX_LIBTORCH_LIBRARY"):
+        library = Path(os.environ["TQEX_LIBTORCH_LIBRARY"]).resolve(strict=True)
+        return library.parent, library
     build_dir = Path(tempfile.mkdtemp(prefix="tqex_string_distinct_"))
     output = build_dir / "libtqex_string_distinct_c_api.so"
     torch_include = include_paths()
@@ -681,6 +684,34 @@ class LibtorchStringDistinctCApiTests(unittest.TestCase):
             for batch in batches:
                 self.library.tqex_batch_destroy(batch)
         self.assertLess(elapsed, 25.0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_gpu_raw_primary_collisions_and_nulls_across_batches(self):
+        # Cancel the first 64-bit word's contribution with the second word:
+        # all keys have the same ROCm primary fingerprint but different bytes.
+        mask, base = (1 << 64) - 1, 0x9e3779b185ebca87
+        collisions = [i.to_bytes(8, 'little') + ((((16 * base) ^ i) * base) & mask).to_bytes(8, 'little')
+                      for i in range(90)]
+        state = self.create_state(device_index=0)
+        expected = set()
+        try:
+            for values in ([], [None] * 23, [b''] * 91, collisions, list(reversed(collisions)),
+                           [b'', None, b'a', b'a\0', b'a\0b', '搜索'.encode(), *collisions[::2]]):
+                if values:
+                    batch = self.create_batch(len(values), device_index=0)
+                    try:
+                        slot, *_ = self.add_string_column(batch, [v or b'' for v in values],
+                                                          validity=[v is not None for v in values])
+                        status, error = self.update_state(state, batch, slot)
+                        self.assertEqual(status, 0, error)
+                    finally:
+                        self.library.tqex_batch_destroy(batch)
+                expected.update(v for v in values if v is not None)
+                status, count, error = self.finalize_state(state)
+                self.assertEqual(status, 0, error)
+                self.assertEqual(count, len(expected))
+        finally:
+            self.library.tqex_string_distinct_state_destroy(state)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_cuda_backend_matches_cpu(self):
