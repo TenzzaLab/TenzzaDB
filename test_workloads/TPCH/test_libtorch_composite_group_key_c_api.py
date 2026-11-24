@@ -3535,6 +3535,16 @@ class CompositeGroupKeyTest(unittest.TestCase):
             self.assertEqual(self.run_case(types, parts, 0), self.run_case(types, parts, -1))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_mixed_pair_tie_order_and_late_inversion(self):
+        # Both batches repeat primary keys and complete pairs. Only the
+        # second has a secondary inversion at the end of a primary run.
+        primary = [2, 1, 2, 1, 2, 1]
+        parts = [([primary, secondary], [[1] * 6, [1] * 6], [1] * 6)
+                 for secondary in ([0, 2, 0, 3, 1, 4], [5, 2, 5, 3, -1, 4])]
+        types = [ScalarType.INT64, ScalarType.INT32]
+        self.assertEqual(self.run_case(types, parts, 0), self.run_case(types, parts, -1))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_mixed_pair_sorted_merges_keep_discovery_order(self):
         rng = random.Random(71)
         parts = []

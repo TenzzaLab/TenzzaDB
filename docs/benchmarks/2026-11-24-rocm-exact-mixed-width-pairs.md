@@ -105,3 +105,54 @@ standalone `duckdb_extension/test/host_column_widen_test.cpp` fixture checks
 all six conversions, including extrema, conversion across a whole coalesced
 vector, and a following non-identity selection with a repeated row and NULL.
 It returned zero against the benchmark's DuckDB 1.3.0 runtime.
+
+## Follow-up: verify the secondary order before sorting again
+
+Against `1834744`, sort the primary word stably. For each adjacent pair with
+the same primary, check whether the secondary word decreases. If none do,
+the order is already the exact stable pair order, including duplicate pairs.
+Otherwise sort by secondary and then stably by primary as before. This check
+is over every row in the current batch, not a sample, a cached statistic or
+an assumption that a column is unique. This applies only to the exact
+unpacked INT32/INT64 pair path. The run lookup, equality, NULL encoding,
+dense ID order and aggregation are unchanged.
+
+Fixed planner `1d9ff7a8aa70f5d00225e958bdf35378061c708d8e855157a9ed88ddc8913fc5`.
+The baseline native library was `7cb7f9bb454e1cfaa0985ff5b626638eb1917ebe15343ca16d39cb245cc16f4e`;
+the candidate was `b11e67132f0b6656ae1d075120b03a75fc0f0b6178c3ddbbeb0a7b56726f5538`.
+All twelve single-library A/B samples passed the same strict oracle.
+
+| Query | Baseline native samples (ms) | Candidate native samples (ms) | Native medians (ms) | Candidate DuckDB median (ms) | Candidate wins vs DuckDB |
+|:--|:--|:--|:--|--:|--:|
+| Q33 | 2004.79, 2175.77, 1987.32, 2056.61 | 1935.00, 1997.46, 1947.98, 1953.51 | 2030.70 -> 1950.74 | 2004.15 | 3/4 |
+| Q32 | 1794.61, 1738.12 | 1801.77, 1786.20 | 1766.36 -> 1793.99 | 344.08 | 0/2 |
+
+The full composite group-key suite passed 63 tests with two skips. It
+compares complete CPU/GPU group order and counts, including a new two-batch
+case with both an already ordered tie and a late secondary inversion.
+
+Two other variants were tested separately and **discarded**. Compaction of
+first-row marks instead of sorting new categories changed Q33 from 1966.63
+to 2011.08 ms (four samples per arm). Reusing a bounded producer chunk pool
+changed it from 1990.36 to 2069.18 ms (four samples per arm). Neither change
+is present in the release binaries.
+
+### Final combined check against `37f9785`
+
+Rebuilt both release binaries and compared them byte-for-byte to the
+retained A/B artifacts. Nineteen fresh processes, one SQL per process;
+all passed their correctness oracles, all ran natively with zero fallback
+and zero first-execution cache evidence. Figures below are milliseconds.
+
+| Query | Baseline native median | Final native median | Paired DuckDB median (final arm) | Final wins vs DuckDB |
+|:--|--:|--:|--:|--:|
+| Q33 | 2420.22 | 1989.04 | 1987.96 | 2/4 |
+| Q32 | 1719.41 | 1788.73 | 345.90 | 0/4 |
+| Q29 | not repeated | 3602.40 | 9080.97 | 1/1 |
+| Q34 | not repeated | 1265.51 | 1970.15 | 1/1 |
+| Q35 | not repeated | 1277.97 | 2145.49 | 1/1 |
+
+Q33 improved by 17.8% over the start of this round, not a consistent win
+over DuckDB. Q32 regressed 4.0% in this comparison and remains the larger
+performance gap. The last three queries were regression spot checks, not
+new improvements or a full-suite rerun.

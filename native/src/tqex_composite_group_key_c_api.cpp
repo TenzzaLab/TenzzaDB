@@ -1215,13 +1215,31 @@ FingerprintFirstEncodeResult FingerprintFirstExactMixedTupleEncode(
                 std::move(fingerprints)};
     }
 
-    auto order = at::arange(row_count, long_options);
-    if (!UsesPackedKeys(state)) {
-        order = StableArgsort(fingerprints.secondary, order);
+    at::Tensor order;
+    if (UsesExactMixedWidthPair(state) && !UsesPackedKeys(state)) {
+        order = at::argsort(fingerprints.primary, true, -1, false);
+    } else {
+        order = at::arange(row_count, long_options);
+        if (!UsesPackedKeys(state)) {
+            order = StableArgsort(fingerprints.secondary, order);
+        }
+        order = StableArgsort(fingerprints.primary, order);
     }
-    order = StableArgsort(fingerprints.primary, order);
     auto ordered_primary = fingerprints.primary.index_select(0, order);
     auto ordered_secondary = fingerprints.secondary.index_select(0, order);
+    if (row_count > 1 && UsesExactMixedWidthPair(state) && !UsesPackedKeys(state)) {
+        // A stable primary sort is already a stable pair sort unless a tie
+        // contains a descending secondary word. Check this batch in full.
+        auto prev = ordered_primary.narrow(0, 0, row_count - 1);
+        auto next = ordered_primary.narrow(0, 1, row_count - 1);
+        auto descending = ordered_secondary.narrow(0, 0, row_count - 1) >
+                          ordered_secondary.narrow(0, 1, row_count - 1);
+        if ((prev.eq(next) & descending).any().item<bool>()) {
+            order = StableArgsort(fingerprints.primary, at::argsort(fingerprints.secondary, true, -1, false));
+            // Sorted primary words are identical for either order.
+            ordered_secondary = fingerprints.secondary.index_select(0, order);
+        }
+    }
     auto boundary = at::ones(
         {row_count},
         at::TensorOptions().dtype(at::kBool).device(state->device));
