@@ -663,6 +663,21 @@ bool CanUseOrderedPersistentTopN(const NativePlan &plan) {
     return plan.ordered_persistent_topn_eligible;
 }
 
+// The late-fetch planner derives every string predicate from this same scan's
+// table filters. CopyNativeScanFilters copies all of them, or none. A bounded
+// window therefore needs only the sort column and the original physical rowid.
+bool CanUseLateFetchWindow(const NativePlan &plan) {
+    if (!plan.ordered_late_materialized || !plan.ordered_fetch_scan || !ScanFiltersPushed(plan) ||
+        plan.ordered_output_sources.size() != 1 || plan.ordered_sort_keys.size() != 1 ||
+        plan.ordered_limit <= 0 || plan.ordered_offset < 0 || OrderedWindowLimit(plan) > 32 ||
+        plan.string_filters.empty() || plan.filter_program || !plan.filter_clauses.empty()) return false;
+    const auto source = plan.ordered_output_sources[0];
+    const auto &key = plan.ordered_sort_keys.front();
+    return !key.null_order && (key.type == LogicalType::TIMESTAMP || key.type == LogicalType::INTEGER ||
+           key.type == LogicalType::BIGINT) && source < plan.scan->column_ids.size() &&
+           plan.scan->column_ids[source].IsRowIdColumn();
+}
+
 Value OrderedRowTopNStringValue(const NativeRowTopNOutputColumn &column,
                                 int64_t row, int64_t row_count) {
     if (column.scalar_type != TQEX_SORT_SCALAR_STRING || row < 0 ||
@@ -2249,8 +2264,8 @@ public:
             auto &scan = *plan.scan;
             if (scan.function.init_global) {
                 if (plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN &&
-                    CanUseOrderedPersistentTopN(plan) && ScanFiltersPushed(plan) &&
-                    !resident_cache_hit && !resident_cache_build && !plan.ordered_late_materialized &&
+                    (CanUseOrderedPersistentTopN(plan) || CanUseLateFetchWindow(plan)) && ScanFiltersPushed(plan) &&
+                    !resident_cache_hit && !resident_cache_build &&
                     varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::OFF &&
                     !plan.ordered_sort_keys.empty() && !plan.ordered_sort_keys[0].null_order &&
                     (plan.ordered_sort_keys[0].type.id() == LogicalTypeId::TIMESTAMP ||
@@ -5976,16 +5991,18 @@ private:
     void WorkerBatch(LocalTableFunctionState *local_state) {
         DataChunk scanned;
         scanned.Initialize(context_.client, scan_.output_types);
+        const auto target_rows = prune_key_ ? idx_t(32) : BATCH_TARGET_ROWS;
+        const auto capacity = prune_key_ ? target_rows + STANDARD_VECTOR_SIZE : BATCH_CAPACITY;
         auto make_batch = [&]() {
             auto batch = make_uniq<DataChunk>();
             batch->Initialize(context_.client, scan_.output_types);
-            batch->SetCapacity(BATCH_CAPACITY);
+            batch->SetCapacity(capacity);
             for (auto &column : batch->data) {
                 if (skip_batch_varchar_ &&
                     column.GetType().id() == LogicalTypeId::VARCHAR) {
                     continue;
                 }
-                column.Resize(0, BATCH_CAPACITY);
+                column.Resize(0, capacity);
             }
             return batch;
         };
@@ -6020,7 +6037,9 @@ private:
                 break;
             }
             AppendBatchChunk(*batch, scanned);
-            if (batch->size() >= BATCH_TARGET_ROWS) {
+            // With query-local Top-N feedback, a full batch can arrive too
+            // late to prune the remaining row groups of a selective scan.
+            if (batch->size() >= target_rows) {
                 flush();
             }
         }
@@ -7209,8 +7228,8 @@ public:
     }
 
     bool CanUseHostWindow(const TqexExecutionSourceState &state) const {
-        if (!CanUseOrderedPersistentTopN(plan) || !ScanFiltersPushed(plan) || state.resident_cache_hit ||
-            state.resident_cache_build || plan.ordered_late_materialized || plan.aggregate_backend->DeviceIndex()<0 ||
+        if ((!CanUseOrderedPersistentTopN(plan) && !CanUseLateFetchWindow(plan)) || !ScanFiltersPushed(plan) || state.resident_cache_hit ||
+            state.resident_cache_build || plan.aggregate_backend->DeviceIndex()<0 ||
             state.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF ||
             plan.filter_program || !plan.filter_clauses.empty() || plan.expression_program || plan.fused_expression_program ||
             !plan.expression_instructions.empty() || plan.string_case || !plan.string_transforms.empty() ||
@@ -15114,12 +15133,23 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     NativeScanMorsel morsel(*native_plan, state);
                     Value bound;
                     const auto &lead = native_plan->ordered_sort_keys.front();
-                    const bool feedback = morsel.CanUseHostWindow(state) && morsel.RequiresRawStrings() && !lead.null_order;
+                    const bool feedback = morsel.CanUseHostWindow(state) && !lead.null_order &&
+                        (morsel.RequiresRawStrings() || (native_plan->ordered_late_materialized && state.window_storage_bound));
+                    const bool profile_window = feedback && std::getenv("TQEX_BOUND_PROFILE");
+                    auto phase = std::chrono::steady_clock::now();
+                    auto log_phase = [&](const char *name, idx_t rows) {
+                        if (!profile_window) return;
+                        const auto now = std::chrono::steady_clock::now();
+                        std::fprintf(stderr, "window phase=%s rows=%llu ms=%.3f\n", name,
+                            (unsigned long long)rows, std::chrono::duration<double, std::milli>(now-phase).count());
+                        phase = now;
+                    };
                     if (feedback) {
                         DataChunk seed;
                         seed.Initialize(context.client, scan.output_types);
                         idx_t seed_rows = 0;
-                        while (seed_rows < 4096) {
+                        const auto seed_target = native_plan->ordered_late_materialized ? OrderedWindowLimit(*native_plan) : 4096;
+                        while (seed_rows < seed_target) {
                             seed.Reset();
                             TableFunctionInput args(scan.bind_data.get(), local_state.scan_local_state.get(),
                                                     state.scan_global_state.get());
@@ -15129,8 +15159,10 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             morsel.Append(seed);
                             seed_rows += seed.size();
                         }
+                        log_phase("seed", seed_rows);
                         morsel.FlushOrdered(state, &bound);
                         state.PublishStorageBound(bound, lead.order_type);
+                        log_phase("select", seed_rows);
                     }
                     ParallelChunkScan scan_source(
                         context, scan, state.scan_global_state.get(),
@@ -15145,7 +15177,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         morsel.Append(*scan_chunk);
                         since_feedback += scan_chunk->size();
                         forwarded += scan_chunk->size();
-                        if (feedback && since_feedback >= 4096) {
+                        if (feedback && since_feedback >= (native_plan->ordered_late_materialized ? 32 : 4096)) {
                             Value next;
                             morsel.FlushOrdered(state, &next);
                             scan_source.PublishBound(next);
@@ -15157,6 +15189,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         }
                     }
                     morsel.FlushOrdered(state);
+                    log_phase("scan_and_merge", forwarded);
                     if (feedback && std::getenv("TQEX_BOUND_PROFILE")) std::fprintf(stderr, "feedback forwarded=%llu checkpoints=%llu\n", (unsigned long long)forwarded, (unsigned long long)updates);
                 } else {
                     auto &local_state =
