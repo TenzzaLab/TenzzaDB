@@ -5,15 +5,16 @@ struct CompactKeyLayout {
     idx_t text = 0, number = DConstants::INVALID_INDEX, minute = DConstants::INVALID_INDEX;
     idx_t timestamp_slot = DConstants::INVALID_INDEX;
     idx_t text_request = 0, case_key = DConstants::INVALID_INDEX;
+    idx_t distinct_slot = DConstants::INVALID_INDEX;
     vector<idx_t> numbers;
 };
 #include "compact_case_scan.inc"
 // A storage hint is not proof of a predicate. Accept only a direct comparison
 // copied to the scan on exactly the same slot with the same literal bytes.
-static bool CompactScanOwnsFilter(const NativePlan &p) {
+static bool CompactScanOwnsFilter(const NativePlan &p, bool distinct) {
     if (!ScanFiltersPushed(p)) return p.string_filters.empty();
     if (p.string_filters.size() != 1 || p.scan->table_filters->filters.size() != 1 ||
-        p.grouped_keys.size() > 1 || p.filter_program) return false;
+        (!distinct && p.grouped_keys.size() > 1) || p.filter_program) return false;
     const auto &spec = p.string_filters[0];
     const auto &entry = *p.scan->table_filters->filters.begin();
     if (entry.first != spec.input_index || entry.second->filter_type != TableFilterType::CONSTANT_COMPARISON ||
@@ -27,18 +28,29 @@ static bool CompactScanOwnsFilter(const NativePlan &p) {
 }
 bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s, CompactKeyLayout &layout) {
     if (p.string_case) return CompactCaseAdmitted(p, s, layout);
+    const bool distinct = p.grouped_aggregates.size() == 1 &&
+        p.grouped_aggregates.front().backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT;
     if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 || !p.scan ||
         !p.scan->bind_data || p.scan->function.name != "seq_scan" || !s.scan_global_state ||
         s.resident_cache_hit || s.resident_cache_build ||
         s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF ||
         p.varchar_dictionary_requests.size() != 1 || !p.filter_clauses.empty() ||
-        !CompactScanOwnsFilter(p) || !p.string_transforms.empty() || p.string_case ||
+        !CompactScanOwnsFilter(p, distinct) || !p.string_transforms.empty() || p.string_case ||
         p.grouped_filtered_topn || !p.grouped_affine_outputs.empty() ||
         p.grouped_keys.size() > 3 || p.grouped_having_count_greater_than >= 0 ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         (p.grouped_keys.size() != 3 && !p.expression_input_indices.empty()))
         return false;
     const auto &req = p.varchar_dictionary_requests[0];
+    if (distinct) {
+        const auto &agg = p.grouped_aggregates.front();
+        if (!ScanFiltersPushed(p) || p.string_filters[0].input_index != req.output_source ||
+            p.grouped_keys.size() > 2 || p.grouped_unordered_limit || !p.expression_outputs.empty() ||
+            agg.runtime_input_index >= p.scan->output_types.size() || agg.input_type != LogicalType::BIGINT ||
+            p.scan->output_types[agg.runtime_input_index] != LogicalType::BIGINT || agg.result_type != LogicalType::BIGINT)
+            return false;
+        layout.distinct_slot = agg.runtime_input_index;
+    }
     const auto pair = p.grouped_keys.size() >= 2;
     if (p.grouped_keys.size() == 3) {
         NativePreparedMultiCountWindowShape shape;
@@ -62,9 +74,10 @@ bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s
         if (layout.number == DConstants::INVALID_INDEX || layout.text == layout.number) return false;
         const auto &number = p.grouped_keys[layout.number];
         if (p.grouped_keys[layout.text].logical_type != LogicalType::VARCHAR ||
-            number.logical_type != LogicalType::BIGINT ||
+            (number.logical_type != LogicalType::BIGINT && !(distinct && (number.logical_type == LogicalType::SMALLINT ||
+                number.logical_type == LogicalType::INTEGER || number.logical_type == LogicalType::TINYINT))) ||
             number.runtime_source_index >= p.scan->output_types.size() ||
-            p.scan->output_types[number.runtime_source_index] != LogicalType::BIGINT ||
+            p.scan->output_types[number.runtime_source_index] != number.logical_type ||
             number.runtime_source_index == req.rowid_source ||
             (p.grouped_keys.size() == 2 && !p.expression_outputs.empty()) || !p.grouped_literal_outputs.empty())
             return false;
@@ -92,7 +105,7 @@ bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s
            p.scan->output_types[req.rowid_source].id() == LogicalTypeId::BIGINT &&
            p.scan->output_types[req.output_source].id() == LogicalTypeId::VARCHAR &&
            type.id() == LogicalTypeId::VARCHAR && p.grouped_aggregates.size() == 1 &&
-           p.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
+           (distinct || p.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR) &&
            ((p.grouped_order_sources.size() == 1 && p.grouped_order_sources[0] == offset &&
              p.grouped_order_descending.size() == 1 && p.grouped_order_descending[0]) ||
             (pair && p.grouped_unordered_limit && p.grouped_order_sources.empty())) &&
@@ -111,7 +124,8 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
         return false;
     const bool minute = layout.minute != DConstants::INVALID_INDEX;
     const bool conditional = layout.case_key != DConstants::INVALID_INDEX;
-    const auto *available = p.aggregate_backend->CompactCountAPI(bound > (1u << 24), minute, conditional);
+    const bool distinct = layout.distinct_slot != DConstants::INVALID_INDEX;
+    const auto *available = p.aggregate_backend->CompactCountAPI(bound > (1u << 24), minute, conditional, distinct);
     if (!available)
         return false;
     const auto &api = *available;
@@ -232,7 +246,46 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
                 auto cb = a.codes.size();
                 a.codes.resize(cb + n);
                 auto *dst = a.codes.data() + cb;
-                if (conditional) {
+                if (distinct) {
+                    UnifiedVectorFormat values, keys;
+                    chunk.data[layout.distinct_slot].ToUnifiedFormat(n, values);
+                    if (pair) chunk.data[p.grouped_keys[layout.number].runtime_source_index].ToUnifiedFormat(n, keys);
+                    const idx_t header = pair ? 18 : 9;
+                    idx_t total = n * header;
+                    for (idx_t r = 0; r < n; ++r) {
+                        const auto i = f.sel->get_index(r);
+                        if (!f.validity.RowIsValid(i)) throw CompactScanLimit{};
+                        total += str[i].GetSize();
+                    }
+                    if (initial + total > (80u << 20)) throw CompactScanLimit{};
+                    a.bytes.resize(initial + total);
+                    auto off = initial;
+                    for (idx_t r = 0; r < n; ++r) {
+                        dst[r] = a.ends.size()-1;
+                        const auto j = values.sel->get_index(r);
+                        const bool valid = values.validity.RowIsValid(j);
+                        const int64_t v = valid ? UnifiedVectorFormat::GetData<int64_t>(values)[j] : 0;
+                        auto *out = a.bytes.data()+off;
+                        out[0] = valid;
+                        std::memcpy(out+1, &v, 8);
+                        if (pair) {
+                            const auto k = keys.sel->get_index(r);
+                            const bool key_valid = keys.validity.RowIsValid(k);
+                            int64_t number = 0;
+                            if (key_valid) switch (p.grouped_keys[layout.number].logical_type.id()) {
+                                case LogicalTypeId::TINYINT: number = UnifiedVectorFormat::GetData<int8_t>(keys)[k]; break;
+                                case LogicalTypeId::SMALLINT: number = UnifiedVectorFormat::GetData<int16_t>(keys)[k]; break;
+                                case LogicalTypeId::INTEGER: number = UnifiedVectorFormat::GetData<int32_t>(keys)[k]; break;
+                                default: number = UnifiedVectorFormat::GetData<int64_t>(keys)[k]; break;
+                            }
+                            out[9] = 1 | (key_valid ? 2 : 0);
+                            std::memcpy(out+10, &number, 8);
+                        }
+                        const auto &text = str[f.sel->get_index(r)];
+                        if (text.GetSize()) std::memcpy(out+header,text.GetData(),text.GetSize());
+                        off += header + text.GetSize(); a.ends.push_back(off);
+                    }
+                } else if (conditional) {
                     AppendCompactCase(p, layout, chunk, f, a.bytes, a.ends, dst);
                 } else if (pair) {
                     // Fixed-width prefix and two validity bits make this injective,
@@ -406,7 +459,7 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
         }
     };
     unsigned k = p.grouped_limit + p.grouped_offset;
-    const auto window = p.grouped_offset ? p.aggregate_backend->CompactCountWindowAPI() : nullptr;
+    const auto window = p.grouped_offset && !distinct ? p.aggregate_backend->CompactCountWindowAPI() : nullptr;
     int rc = window ? window(gpu.session, k, p.grouped_offset, conditional, emit, &result, msg)
                     : api.finish(gpu.session, k, emit, &result, msg);
     if (result.error)

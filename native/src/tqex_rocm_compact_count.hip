@@ -152,6 +152,29 @@ __global__ void histogram(Slot *t, unsigned size, unsigned *hist) {
         if (h[i])
             atomicAdd(hist + i, h[i]);
 }
+// Each occupied input slot is one exact (nullable integer, group bytes) pair.
+// Group tokens borrow immutable suffixes from the same byte pool. Bias counts
+// by one per occupied group so an all-NULL group survives histogram ranking.
+__global__ void reduce_distinct(const Slot *pairs, unsigned size, const uint8_t *pool,
+                                Slot *groups, unsigned mask, unsigned *overflow) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size || !pairs[i].key) return;
+    const U pair = pairs[i].key;
+    const auto off = owned_offset(pair, 0);
+    const auto len = unsigned(pair >> 32) - 9;
+    Slice group{pool + off + 9, len};
+    U token = owned_token(len, off + 9, 0);
+    unsigned slot = hash(group) & mask;
+    for (unsigned step = 0; step < 512; ++step, slot = (slot + 1) & mask) {
+        const U old = atomicCAS(&groups[slot].key, 0ULL, token);
+        if (!old || same(group, {pool + owned_offset(old, 0), unsigned(old >> 32)})) {
+            atomicAdd(&groups[slot].count, U(!old) + U(pool[off] != 0));
+            atomicMax(&groups[slot].first_inv, pairs[i].first_inv);
+            return;
+        }
+    }
+    atomicExch(overflow, 1u);
+}
 __global__ void collect(Slot *t, unsigned size, unsigned threshold, tqex_compact_winner *out,
                         unsigned *cursor) {
     for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < size;
@@ -218,7 +241,7 @@ struct Session {
     unsigned *overflow = nullptr;
     U *used = nullptr;
 };
-template<unsigned MaxSlots = (1u << 24)> int create(unsigned bound, unsigned workers, uint64_t budget, void **out, char *err) {
+template<unsigned MaxSlots = (1u << 24), bool Distinct = false> int create(unsigned bound, unsigned workers, uint64_t budget, void **out, char *err) {
     try {
         *out = nullptr;
         int device = -1;
@@ -231,9 +254,14 @@ template<unsigned MaxSlots = (1u << 24)> int create(unsigned bound, unsigned wor
         s->bound = bound;
         s->nworkers = workers;
         s->a.cap = std::min<uint64_t>(budget, 3ULL << 30);
-        if (bound > (1u << 24)) {
+        if (Distinct || bound > (1u << 24)) {
             s->size = 1u << 24;
             s->pool_cap = std::min<uint64_t>(s->a.cap / 2, 1ULL << 30);
+            if (Distinct) {
+                s->size = 1;
+                while (s->size < MaxSlots && s->size < 2ULL * bound) s->size *= 2;
+                s->pool_cap = std::min<uint64_t>(s->pool_cap, std::max<uint64_t>(4096, 64ULL * bound));
+            }
             // Grow slots with the input bound; reserve at least 1 GiB for
             // packets and ranking at each larger tier. Arena enforces the total.
             // Minute keys can approach one distinct key per input row.
@@ -276,13 +304,22 @@ template<unsigned MaxSlots = (1u << 24)> int create(unsigned bound, unsigned wor
         return TQEX_COMPACT_ERROR;
     }
 }
-template<bool Minute = false, bool Case = false>
+template<bool Minute = false, bool Case = false, bool Distinct = false>
 int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
     try {
         auto &s = *static_cast<Session *>(opaque);
         auto &p = *src;
         if (w >= s.nworkers || !p.rows)
             throw std::runtime_error("invalid stream batch");
+        if (Distinct) {
+            if (!p.bytes || !p.ends || !p.codes || !p.positions || !p.entries || p.ends[0] || p.ends[p.entries] != p.nbytes)
+                throw std::runtime_error("invalid distinct packet");
+            for (unsigned i = 0; i < p.entries; ++i)
+                if (p.ends[i+1] > p.nbytes || p.ends[i+1] < p.ends[i] || p.ends[i+1]-p.ends[i] < 9)
+                    throw std::runtime_error("invalid distinct pair width");
+            for (unsigned i = 0; i < p.rows; ++i)
+                if (p.codes[i] >= p.entries) throw std::runtime_error("invalid distinct pair code");
+        }
         if (Case) {
             if (!p.bytes || !p.ends || !p.codes || !p.entries || p.ends[0] || p.ends[p.entries] != p.nbytes)
                 throw std::runtime_error("invalid conditional packet");
@@ -370,7 +407,7 @@ int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
         return TQEX_COMPACT_ERROR;
     }
 }
-template<bool Case> int finish_window(void *opaque, unsigned k, unsigned skip, tqex_compact_emit emit, void *ctx, char *err) {
+template<bool Case, bool Distinct = false> int finish_window(void *opaque, unsigned k, unsigned skip, tqex_compact_emit emit, void *ctx, char *err) {
     try {
         auto &s = *static_cast<Session *>(opaque);
         auto &a = s.a;
@@ -378,6 +415,17 @@ template<bool Case> int finish_window(void *opaque, unsigned k, unsigned skip, t
         auto table = s.t;
         if (!s.rows.load() || !k)
             return 0;
+        if (Distinct) {
+            size = 1;
+            while (size < s.size && size < 2ULL * s.rows.load()) size *= 2;
+            table = a.alloc<Slot>(size);
+            ok(hipMemset(table, 0, sizeof(Slot)*size));
+            reduce_distinct<<<(s.size+255)/256,256>>>(s.t, s.size, s.pool, table, size-1, s.overflow);
+            ok(hipGetLastError());
+            unsigned overflow;
+            ok(hipMemcpy(&overflow, s.overflow, sizeof(overflow), hipMemcpyDeviceToHost));
+            if (overflow) return TQEX_COMPACT_RETRY;
+        }
         auto hist = a.alloc<unsigned>(bins);
         ok(hipMemset(hist, 0, bins * 4));
         histogram<<<std::min(512u, (size + 255) / 256), 256>>>(table, size, hist);
@@ -410,6 +458,7 @@ template<bool Case> int finish_window(void *opaque, unsigned k, unsigned skip, t
         size_t remaining = 64ULL << 20;
         for (unsigned i = 0; i < winners.size(); ++i) {
             auto v = winners[i];
+            if (Distinct) --v.count;
             if (s.pool) {
                 unsigned len = v.token >> 32;
                 U off = owned_offset(v.token, s.pool_cap > UINT32_MAX);
@@ -468,8 +517,8 @@ template<bool Case> int finish_window(void *opaque, unsigned k, unsigned skip, t
         return -1;
     }
 }
-template<bool Case = false> int finish(void *opaque, unsigned k, tqex_compact_emit emit, void *ctx, char *err) {
-    return finish_window<Case>(opaque, k, 0, emit, ctx, err);
+template<bool Case = false, bool Distinct = false> int finish(void *opaque, unsigned k, tqex_compact_emit emit, void *ctx, char *err) {
+    return finish_window<Case, Distinct>(opaque, k, 0, emit, ctx, err);
 }
 void destroy(void *opaque) {
     delete static_cast<Session *>(opaque);
@@ -497,6 +546,11 @@ extern "C" const tqex_compact_count_api *tqex_rocm_compact_count_v1() {
 extern "C" const tqex_compact_count_api *tqex_rocm_compact_count_v2() {
     static const tqex_compact_count_api api = {streaming::create<(1u << 26)>, streaming::push,
                                                streaming::finish, streaming::destroy};
+    return &api;
+}
+extern "C" const tqex_compact_count_api *tqex_rocm_compact_distinct_v1() {
+    static const tqex_compact_count_api api = {streaming::create<(1u<<24), true>, streaming::push<false,false,true>,
+                                               streaming::finish<false,true>, streaming::destroy};
     return &api;
 }
 extern "C" const tqex_compact_count_api *tqex_rocm_compact_minute_count_v1() {

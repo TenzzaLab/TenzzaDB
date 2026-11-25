@@ -6,6 +6,35 @@ import duckdb.duckdb
 import pytest
 
 
+def test_compact_distinct_null_groups_and_offset(tmp_path, capfd, monkeypatch):
+    if os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE') != 'cuda:0':
+        pytest.skip('requires ROCm compact DISTINCT')
+    ctypes.CDLL(duckdb.duckdb.__file__, mode=ctypes.RTLD_GLOBAL)
+    from test_workloads.TPCH.benchmark_native_vs_duckdb import _TqexSqlExecutor
+    db = tmp_path / 'pairs.duckdb'
+    with duckdb.connect(str(db)) as con:
+        con.execute("""create table t as select case when i%37<>0 then '' when i%3=0 then 'none'
+            when i%3=1 then chr(0) else 'x' end k,
+            case when i%5=0 then null else (i%5-3)::smallint end g,
+            case when i%3=0 then null when i%7=0 then '-9223372036854775808'::bigint
+            when i%7=1 then 9223372036854775807 else i%11-5 end v from range(10000000) r(i)""")
+        q = "select g,k,count(distinct v) n from t where k<>'' group by g,k order by n desc"
+        all_rows = con.execute(q).fetchall()
+        assert any(n == 0 for _, _, n in all_rows)
+    monkeypatch.setenv('TQEX_COMPACT_COUNT_TRACE', '1')
+    for limit, offset in [(32, 0), (6, 2), (32, 31)]:
+        ex = _TqexSqlExecutor(database_path=db, mode='tqex-gpu', device='cuda:0', require_native=True)
+        try:
+            ex.configure_first_execution()
+            _, _, rows, status = ex.measure(0, f'{q} limit {limit} offset {offset}')
+            assert [r[-1] for r in rows] == [r[-1] for r in all_rows[offset:offset+limit]]
+            assert set(rows) <= set(all_rows) and len(rows) == len(set(rows))
+            assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
+            assert 'TQEX_COMPACT_COUNT complete' in capfd.readouterr().err
+        finally:
+            ex.close()
+
+
 def test_sparse_string_distinct_handoffs(tmp_path):
     if os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE') != 'cuda:0':
         pytest.skip('requires the ROCm native backend')
