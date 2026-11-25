@@ -2527,6 +2527,30 @@ class GroupedAggregateCApiTests(unittest.TestCase):
         self._assert_large_count_distinct_lsm(device_index=-1)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
+    def test_cuda_count_distinct_radix_pairs_multiple_groups(self):
+        count, n = 257, 20000
+        expected = [set() for _ in range(count)]
+        status, state, error = self.create_state([GroupedAggregateSpec(7, 2, 0)], count, device_index=0)
+        self.assertEqual(status, 0, error)
+        try:
+            for batch in range(3):
+                keys = [(i * 19 + batch) % count for i in range(n)]
+                values = [(-(1 << 63), (1 << 63) - 1, -7, i % 599)[i % 4] for i in range(n)]
+                valid = [int((i + batch) % 13 != 0) for i in range(n)]
+                for g, v, ok in zip(keys, values, valid):
+                    if ok:
+                        expected[g].add(v)
+                status, error = self.update_state(state, 0, (ctypes.c_int64 * n)(*keys),
+                    (ctypes.c_int64 * n)(*values), n, validity=(ctypes.c_uint8 * n)(*valid))
+                self.assertEqual(status, 0, error)
+            status, rows, error = self.finalize_state(state, count)
+            self.assertEqual(status, 0, error)
+            self.assertEqual({r.group_index: r.int64_value for r in rows},
+                             {g: len(s) for g, s in enumerate(expected)})
+        finally:
+            self.library.tqex_grouped_aggregate_state_destroy(state)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_cuda_count_distinct_lsm_one_million_rows_100k_distinct(self):
         self._assert_large_count_distinct_lsm(device_index=0)
 

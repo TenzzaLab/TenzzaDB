@@ -2,6 +2,7 @@
 #include "tqex_rocm_distinct_merge.hpp"
 
 #include <rocprim/device/device_merge.hpp>
+#include <rocprim/device/device_radix_sort.hpp>
 #include <rocprim/device/device_select.hpp>
 #include <rocprim/iterator/zip_iterator.hpp>
 
@@ -31,6 +32,20 @@ auto ZipPairs(T *groups, T *values) {
     return rocprim::make_zip_iterator(rocprim::make_tuple(groups, values));
 }
 } // namespace
+
+hipError_t TqexRocmSortUniquePairs(void *scratch, std::size_t &bytes, TqexRocmDistinctPairs in,
+    unsigned group_bits, int64_t *tmp, int64_t *sorted, int64_t *out, int64_t *count, hipStream_t stream) {
+    const auto n = in.rows;
+    auto a = bytes, b = bytes, c = bytes;
+    auto status = rocprim::radix_sort_pairs(scratch, a, in.values, tmp + n, in.groups, tmp, n, 0, 64, stream);
+    if (status != hipSuccess) return status;
+    // Stable primary sort only needs the bits of the validated dense group ids.
+    status = rocprim::radix_sort_pairs(scratch, b, tmp, sorted, tmp+n, sorted+n, n, 0, group_bits, stream);
+    if (status != hipSuccess) return status;
+    status = rocprim::unique(scratch, c, ZipPairs(sorted, sorted+n), ZipPairs(out, out+n), count, n, PairEqual{}, stream);
+    if (!scratch) bytes = std::max({a, b, c});
+    return status;
+}
 
 hipError_t TqexRocmMergePairRuns(void *scratch, std::size_t &size, TqexRocmPairRun left,
                                  TqexRocmPairRun right, int64_t *primary, int64_t *secondary,

@@ -12,6 +12,9 @@ struct TqexRocmDistinctPairs {
     std::size_t rows;
 };
 
+hipError_t TqexRocmSortUniquePairs(void *scratch, std::size_t &bytes, TqexRocmDistinctPairs in,
+    unsigned group_bits, int64_t *tmp, int64_t *sorted, int64_t *out, int64_t *count, hipStream_t stream);
+
 struct TqexRocmPairRun {
     const int64_t *primary, *secondary, *ids;
     std::size_t rows;

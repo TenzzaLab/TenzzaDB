@@ -601,13 +601,40 @@ DistinctPairRun MergeDistinctPairRuns(const DistinctPairRun &left,
     return SortUniqueDistinctPairs(combined_groups, combined_values);
 }
 
-void AddDistinctPairRun(GroupedAggregateSpecState &spec_state,
-                        const at::Tensor &groups, const at::Tensor &values) {
-    if (groups.numel() == 0) {
-        return;
+DistinctPairRun SortDistinctUpdate(const at::Tensor &groups, const at::Tensor &values, int64_t group_count) {
+#ifdef TQEX_ROCM_STRING_KERNELS
+    const auto n = groups.numel();
+    if (groups.is_cuda() && n >= 4096 && n <= INT32_MAX && groups.is_contiguous() && values.is_contiguous()) {
+        const c10::hip::HIPGuard guard(groups.get_device());
+        auto stream = c10::hip::getCurrentHIPStream(groups.get_device()).stream();
+        hipStreamCaptureStatus capture;
+        auto check = [](hipError_t rc) { if (rc != hipSuccess) throw std::runtime_error(hipGetErrorString(rc)); };
+        check(hipStreamIsCapturing(stream, &capture));
+        if (capture == hipStreamCaptureStatusNone) {
+            auto tmp = at::empty({2,n}, groups.options()), sorted = at::empty_like(tmp), out = at::empty_like(tmp);
+            auto count = at::empty({}, groups.options());
+            const unsigned bits = 64 - __builtin_clzll(static_cast<unsigned long long>(std::max<int64_t>(1, group_count-1)));
+            size_t bytes = 0;
+            auto sort = [&](void *buf) {
+                check(TqexRocmSortUniquePairs(buf, bytes, {groups.const_data_ptr<int64_t>(), values.const_data_ptr<int64_t>(),
+                    static_cast<size_t>(n)}, bits, tmp.data_ptr<int64_t>(), sorted.data_ptr<int64_t>(),
+                    out.data_ptr<int64_t>(), count.data_ptr<int64_t>(), stream));
+            };
+            sort(nullptr);
+            auto scratch = at::empty({static_cast<int64_t>(bytes)}, groups.options().dtype(at::kByte));
+            sort(scratch.data_ptr());
+            auto pairs = out.narrow(1, 0, count.item<int64_t>()).contiguous();
+            return {pairs.select(0,0), pairs.select(0,1)};
+        }
     }
+#endif
+    return SortUniqueDistinctPairs(groups, values);
+}
 
-    auto carry = SortUniqueDistinctPairs(groups, values);
+void AddDistinctPairRun(GroupedAggregateSpecState &spec_state,
+                        const at::Tensor &groups, const at::Tensor &values, int64_t group_count) {
+    if (groups.numel() == 0) return;
+    auto carry = SortDistinctUpdate(groups, values, group_count);
     auto next_levels = spec_state.distinct_levels;
     size_t level = 0;
     while (level < next_levels.size() && HasDistinctRun(next_levels[level])) {
@@ -976,7 +1003,7 @@ void ApplyResidentUpdate(tqex_grouped_aggregate_state *state, const std::vector<
                     break;
                 }
                 AddDistinctPairRun(spec_state, valid_groups,
-                                   valid_data.to(at::kLong));
+                                   valid_data.to(at::kLong), state->group_count);
                 break;
             default:
                 throw std::invalid_argument("unsupported grouped aggregate kind");
