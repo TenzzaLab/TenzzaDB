@@ -1676,6 +1676,7 @@ string StageGraphResidentCacheKey(const NativePlan &plan) {
 bool TryMapBatchScalarType(const LogicalType &type, int32_t &scalar_type);
 
 class TqexExecutionSourceState;
+static bool CanDeferCompactDistinctState(const NativePlan &, const TqexExecutionSourceState &);
 
 void ApplyPreparedScalarPrograms(const NativePlan &plan,
                                  TqexExecutionSourceState &state,
@@ -2385,62 +2386,8 @@ public:
                 !grouped_temporal_minute_count_enabled &&
                 !grouped_unique_count_enabled &&
                 !grouped_distinct_once_enabled) {
-            vector<tqex_grouped_aggregate_spec> specs;
-            specs.reserve(plan.grouped_numeric_aggregate_output_indices.size());
-            for (auto output_index : plan.grouped_numeric_aggregate_output_indices) {
-                if (output_index >= plan.grouped_aggregates.size() ||
-                    plan.grouped_aggregates[output_index].string_min) {
-                    throw InternalException(
-                        "native grouped numeric aggregate mapping is invalid");
-                }
-                specs.push_back(
-                    plan.grouped_aggregates[output_index].backend_spec);
-            }
-            grouped_state = plan.requires_group_key_encoding
-                                ? plan.aggregate_backend->CreateGroupedBounded(
-                                      specs,
-                                      std::min<int64_t>(1024,
-                                                        plan.grouped_group_count),
-                                      plan.grouped_group_count,
-                                      plan.grouped_group_key_scalar_type)
-                                : plan.aggregate_backend->CreateGroupedAggregate(
-                                      specs, plan.grouped_group_count,
-                                      plan.grouped_group_key_scalar_type);
-            grouped_string_min_programs.resize(plan.grouped_aggregates.size());
-            grouped_string_min_results.resize(plan.grouped_aggregates.size());
-            for (idx_t aggregate_index = 0;
-                 aggregate_index < plan.grouped_aggregates.size();
-                 aggregate_index++) {
-                if (plan.grouped_aggregates[aggregate_index].string_min) {
-                    grouped_string_min_programs[aggregate_index] =
-                        plan.aggregate_backend->CreateGroupedStringMin(
-                            plan.grouped_group_count);
-                }
-            }
-            if (plan.requires_group_key_encoding) {
-                if (plan.grouped_keys.size() > 1) {
-                    vector<int32_t> scalar_types;
-                    scalar_types.reserve(plan.grouped_keys.size());
-                    for (auto &key : plan.grouped_keys) {
-                        scalar_types.push_back(
-                            grouped_string_case_dictionary_enabled &&
-                                    key.dictionary_kind ==
-                                        NativeGroupedKeySpec::DictionaryKind::STRING_CASE
-                                ? TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT32
-                                : key.encoder_scalar_type);
-                    }
-                    grouped_composite_group_key_program =
-                        plan.aggregate_backend->CreateCompositeGroupKey(scalar_types);
-                } else {
-                    grouped_group_key_program = plan.aggregate_backend->CreateGroupKey(
-                        grouped_string_case_dictionary_enabled &&
-                                !plan.grouped_keys.empty() &&
-                                plan.grouped_keys[0].dictionary_kind ==
-                                    NativeGroupedKeySpec::DictionaryKind::STRING_CASE
-                            ? TQEX_GROUP_KEY_SCALAR_INT32
-                            : plan.grouped_group_key_encoder_scalar_type);
-                }
-            }
+                generic_grouped_deferred = CanDeferCompactDistinctState(plan, *this);
+                if (!generic_grouped_deferred) InitializeGenericGroupedState(plan);
             }
             grouped_filter_program = plan.filter_program;
             grouped_string_filter_programs = plan.string_filter_programs;
@@ -3457,6 +3404,65 @@ public:
         }
     }
 
+    void InitializeGenericGroupedState(const NativePlan &plan) {
+        vector<tqex_grouped_aggregate_spec> specs;
+        specs.reserve(plan.grouped_numeric_aggregate_output_indices.size());
+        for (auto output_index : plan.grouped_numeric_aggregate_output_indices) {
+            if (output_index >= plan.grouped_aggregates.size() ||
+                plan.grouped_aggregates[output_index].string_min) {
+                throw InternalException(
+                    "native grouped numeric aggregate mapping is invalid");
+            }
+            specs.push_back(
+                plan.grouped_aggregates[output_index].backend_spec);
+        }
+        grouped_state = plan.requires_group_key_encoding
+                            ? plan.aggregate_backend->CreateGroupedBounded(
+                                  specs,
+                                  std::min<int64_t>(1024,
+                                                    plan.grouped_group_count),
+                                  plan.grouped_group_count,
+                                  plan.grouped_group_key_scalar_type)
+                            : plan.aggregate_backend->CreateGroupedAggregate(
+                                  specs, plan.grouped_group_count,
+                                  plan.grouped_group_key_scalar_type);
+        grouped_string_min_programs.resize(plan.grouped_aggregates.size());
+        grouped_string_min_results.resize(plan.grouped_aggregates.size());
+        for (idx_t aggregate_index = 0;
+             aggregate_index < plan.grouped_aggregates.size();
+             aggregate_index++) {
+            if (plan.grouped_aggregates[aggregate_index].string_min) {
+                grouped_string_min_programs[aggregate_index] =
+                    plan.aggregate_backend->CreateGroupedStringMin(
+                        plan.grouped_group_count);
+            }
+        }
+        if (plan.requires_group_key_encoding) {
+            if (plan.grouped_keys.size() > 1) {
+                vector<int32_t> scalar_types;
+                scalar_types.reserve(plan.grouped_keys.size());
+                for (auto &key : plan.grouped_keys) {
+                    scalar_types.push_back(
+                        grouped_string_case_dictionary_enabled &&
+                                key.dictionary_kind ==
+                                    NativeGroupedKeySpec::DictionaryKind::STRING_CASE
+                            ? TQEX_COMPOSITE_GROUP_KEY_SCALAR_INT32
+                            : key.encoder_scalar_type);
+                }
+                grouped_composite_group_key_program =
+                    plan.aggregate_backend->CreateCompositeGroupKey(scalar_types);
+            } else {
+                grouped_group_key_program = plan.aggregate_backend->CreateGroupKey(
+                    grouped_string_case_dictionary_enabled &&
+                            !plan.grouped_keys.empty() &&
+                            plan.grouped_keys[0].dictionary_kind ==
+                                NativeGroupedKeySpec::DictionaryKind::STRING_CASE
+                        ? TQEX_GROUP_KEY_SCALAR_INT32
+                        : plan.grouped_group_key_encoder_scalar_type);
+            }
+        }
+    }
+
     ~TqexExecutionSourceState() override {
         if (aggregate_state && aggregate_backend) {
             aggregate_backend->Destroy(aggregate_state);
@@ -4255,6 +4261,7 @@ public:
     shared_ptr<NativeFilterProgram> grouped_filter_program;
     vector<shared_ptr<NativeStringProgram>> grouped_string_filter_programs;
     bool grouped_prepared = false;
+    bool generic_grouped_deferred = false;
     bool grouped_finished = false;
     idx_t grouped_finalized_group_count = 0;
     vector<int64_t> grouped_group_values;
@@ -8037,6 +8044,13 @@ const LogicalType &GroupedKeyType(const NativePlan &plan, idx_t key_index) {
 }
 
 #include "execution/compact_count_scan.inc"
+
+static bool CanDeferCompactDistinctState(const NativePlan &plan, const TqexExecutionSourceState &state) {
+    CompactKeyLayout layout;
+    return plan.grouped_aggregates.size() == 1 &&
+           plan.grouped_aggregates.front().backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT &&
+           CompactCountAdmitted(plan, state, layout);
+}
 #include "execution/fused_length_avg_scan.inc"
 #include "execution/numeric_count_scan.inc"
 Value GroupedKeyValue(const LogicalType &type, int64_t group_id) {
@@ -15443,6 +15457,10 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     state.grouped_finished = true;
                     return SourceResultType::FINISHED;
                 }
+            }
+            if (state.generic_grouped_deferred) {
+                state.InitializeGenericGroupedState(*native_plan);
+                state.generic_grouped_deferred = false;
             }
             if (state.grouped_topn_pipeline_hit) {
                 if (!state.grouped_prepared) {
