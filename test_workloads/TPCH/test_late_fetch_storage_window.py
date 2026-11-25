@@ -39,3 +39,4 @@ def test_late_fetch_storage_window(tmp_path, capfd, monkeypatch):
         trace = capfd.readouterr().err
         if expected:
             assert 'feedback forwarded=' in trace
+            assert 'window phase=seed' not in trace

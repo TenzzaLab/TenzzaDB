@@ -15176,7 +15176,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             (unsigned long long)rows, std::chrono::duration<double, std::milli>(now-phase).count());
                         phase = now;
                     };
-                    if (feedback) {
+                    const bool parallel_seed = feedback && native_plan->ordered_late_materialized;
+                    if (feedback && !parallel_seed) {
                         DataChunk seed;
                         seed.Initialize(context.client, scan.output_types);
                         idx_t seed_rows = 0;
@@ -15209,7 +15210,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         morsel.Append(*scan_chunk);
                         since_feedback += scan_chunk->size();
                         forwarded += scan_chunk->size();
-                        if (feedback && since_feedback >= (native_plan->ordered_late_materialized ? 32 : 4096)) {
+                        const auto feedback_rows = parallel_seed && !updates ? OrderedWindowLimit(*native_plan) :
+                            idx_t(native_plan->ordered_late_materialized ? 32 : 4096);
+                        if (feedback && since_feedback >= feedback_rows) {
                             Value next;
                             morsel.FlushOrdered(state, &next);
                             scan_source.PublishBound(next);
