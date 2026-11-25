@@ -553,26 +553,29 @@ at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchCol
             "numeric encode");
     }
     const auto long_options = at::TensorOptions().dtype(at::kLong).device(state->device);
-    auto output = at::zeros({row_count}, long_options);
-    auto selected_rows = SelectRows(selection);
-    if (selected_rows.numel() == 0) {
-        return output;
-    }
-
-    auto values = LoadResidentValues(column, state->scalar_type, state->device, row_count).to(at::kLong);
     auto validity = LoadResidentValidity(column, state->device, row_count).to(at::kBool);
-    auto selected_values = values.index_select(0, selected_rows);
-    auto selected_validity = validity.index_select(0, selected_rows);
-    auto valid_positions = SelectRows(selected_validity);
-    auto null_positions = SelectRows(~selected_validity);
-    auto selected_dense_ids = at::zeros({selected_rows.numel()}, long_options);
+    // A full, non-null batch is already in output row order. Prove both
+    // masks before bypassing index construction and the two scatter steps.
+    const bool identity = selection.is_cuda() && row_count >= kUniqueCountDenseMinimumRows &&
+                          (selection.all() & validity.all()).item<bool>();
+    at::Tensor output, selected_rows, valid_positions, null_positions, selected_dense_ids;
+    if (!identity) {
+        output = at::zeros({row_count}, long_options);
+        selected_rows = SelectRows(selection);
+        if (selected_rows.numel() == 0) return output;
+        auto selected_validity = validity.index_select(0, selected_rows);
+        valid_positions = SelectRows(selected_validity);
+        null_positions = SelectRows(~selected_validity);
+        selected_dense_ids = at::zeros({selected_rows.numel()}, long_options);
+    }
+    auto values = LoadResidentValues(column, state->scalar_type, state->device, row_count).to(at::kLong);
 
     auto unique_values = at::empty({0}, long_options);
     auto inverse = at::empty({0}, long_options);
     auto dense_ids_by_unique = at::empty({0}, long_options);
     auto new_unique_indices = at::empty({0}, long_options);
-    if (valid_positions.numel() > 0) {
-        auto valid_values = selected_values.index_select(0, valid_positions);
+    if (identity || valid_positions.numel() > 0) {
+        auto valid_values = identity ? values : values.index_select(0, selected_rows.index_select(0, valid_positions));
         std::tie(unique_values, inverse) = UniqueNumericKeys(valid_values);
 
         dense_ids_by_unique = at::full({unique_values.numel()}, -1, long_options);
@@ -592,7 +595,7 @@ at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchCol
         new_unique_indices = SelectRows(dense_ids_by_unique.lt(0));
     }
 
-    const bool create_null = state->null_group_id < 0 && null_positions.numel() > 0;
+    const bool create_null = !identity && state->null_group_id < 0 && null_positions.numel() > 0;
     if (new_unique_indices.numel() > 0 || create_null) {
         if (state->resource_bounded) {
             EnforceNumericPersistentLimits(
@@ -670,6 +673,7 @@ at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchCol
         }
     }
 
+    if (identity) return dense_ids_by_unique.index_select(0, inverse);
     if (valid_positions.numel() > 0) {
         selected_dense_ids.index_copy_(0, valid_positions, dense_ids_by_unique.index_select(0, inverse));
     }

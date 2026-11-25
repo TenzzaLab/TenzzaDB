@@ -3595,6 +3595,21 @@ class _GroupKeyTestCase(unittest.TestCase):
                                  self.run_case(-1, scalar_type, morsels))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
+    def test_cuda_numeric_identity_then_partial_batches(self):
+        n = 8192
+        full = [1] * n
+        partial = full.copy()
+        partial[-1] = 0
+        for dtype, low, high in ((BatchScalarType.INT32, -(2**31), 2**31 - 1),
+                                 (BatchScalarType.INT64, -(2**63), 2**63 - 1)):
+            with self.subTest(dtype=dtype):
+                keys = [low, high, 3, -7] * (n // 4)
+                morsels = [(keys, full, full), (keys, partial, full),
+                           (keys, full, partial), (keys, full, full)]
+                self.assertEqual(self.run_case(0, dtype, morsels),
+                                 self.run_case(-1, dtype, morsels))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available in this environment")
     def test_cuda_numeric_topn_and_timestamp_carrier_match_cpu(self):
         def run(device_index):
             state = self.create_state(BatchScalarType.INT64, device_index=device_index)
