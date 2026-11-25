@@ -31,6 +31,15 @@ const tqex_compact_count_api *tqex_rocm_compact_count_v1(void);
 const tqex_compact_count_api *tqex_rocm_compact_count_v2(void);
 /* Entries are [0 or 1 validity][signed int64 (0 for NULL)][exact group bytes]. */
 const tqex_compact_count_api *tqex_rocm_compact_distinct_v1(void);
+typedef struct {
+    const int64_t *ends; /* rows + 1 offsets, starting at zero */
+    const uint8_t *bytes, *valid;
+    uint32_t nbytes;
+} tqex_small_text;
+typedef struct { uint32_t first, minimum, count; } tqex_small_group;
+/* Output row references are one-based; zero minimum denotes SQL NULL. */
+int tqex_rocm_small_text_min_count_v1(tqex_small_text keys, tqex_small_text values,
+    uint32_t rows, uint32_t limit, tqex_small_group *out, uint32_t *written, char *error);
 /* Keys: validity byte (text=1, integer=2, timestamp=4), int64, int64
  * microsecond TIMESTAMP, then VARCHAR bytes. finish returns the timestamp
  * field normalized to a nullable int64 SQL minute on the device. */

@@ -553,6 +553,94 @@ extern "C" const tqex_compact_count_api *tqex_rocm_compact_distinct_v1() {
                                                streaming::finish<false,true>, streaming::destroy};
     return &api;
 }
+
+namespace {
+__device__ Slice small_slice(tqex_small_text col, unsigned row) {
+    if (col.valid && !col.valid[row]) return {nullptr, UINT32_MAX};
+    return {col.bytes + col.ends[row], unsigned(col.ends[row+1] - col.ends[row])};
+}
+__device__ bool small_less(Slice a, Slice b) {
+    for (unsigned j = 0; j < a.n && j < b.n; ++j)
+        if (a.p[j] != b.p[j]) return a.p[j] < b.p[j];
+    return a.n < b.n;
+}
+__global__ void small_min_count(tqex_small_text keys, tqex_small_text vals, unsigned n,
+                                unsigned mask, unsigned *owners, tqex_small_group *groups) {
+    const unsigned row = blockDim.x * blockIdx.x + threadIdx.x;
+    if (row >= n) return;
+    const auto key = small_slice(keys, row);
+    unsigned s = hash(key) & mask;
+    for (;;) {
+        const unsigned owner = atomicCAS(owners+s, 0u, row+1);
+        if (!owner || same(key, small_slice(keys, owner-1))) break;
+        s = (s+1) & mask;
+    }
+    auto &g = groups[s];
+    atomicAdd(&g.count, 1u);
+    atomicMax(&g.first, ~row);
+    const auto val = small_slice(vals, row);
+    if (val.n == UINT32_MAX) return;
+    unsigned old = atomicCAS(&g.minimum, 0u, row+1);
+    while (old && small_less(val, small_slice(vals, old-1))) {
+        const unsigned previous = atomicCAS(&g.minimum, old, row+1);
+        if (previous == old) break;
+        old = previous;
+    }
+}
+struct SmallBefore {
+    __host__ __device__ bool operator()(tqex_small_group a, tqex_small_group b) const {
+        return a.count != b.count ? a.count > b.count : a.first > b.first;
+    }
+};
+}
+
+extern "C" int tqex_rocm_small_text_min_count_v1(tqex_small_text keys, tqex_small_text vals,
+    unsigned rows, unsigned limit, tqex_small_group *out, unsigned *written, char *err) {
+    try {
+        if (!written || !out || !err) return TQEX_COMPACT_ERROR;
+        *written = 0;
+        int device = -1;
+        ok(hipGetDevice(&device));
+        if (device != 0 || !rows || rows > 8192 || limit > 1024) return TQEX_COMPACT_RETRY;
+        Arena a;
+        a.cap = 32u << 20;
+        auto upload = [&](tqex_small_text h) {
+            if (!h.ends || (h.nbytes && !h.bytes) || h.ends[0] || h.ends[rows] != h.nbytes ||
+                !std::is_sorted(h.ends, h.ends+rows+1)) throw std::invalid_argument("invalid text offsets");
+            auto ends = a.alloc<int64_t>(rows+1);
+            auto bytes = a.alloc<uint8_t>(h.nbytes);
+            ok(hipMemcpy(ends, h.ends, 8ull*(rows+1), hipMemcpyHostToDevice));
+            if (h.nbytes) ok(hipMemcpy(bytes,h.bytes,h.nbytes,hipMemcpyHostToDevice));
+            uint8_t *valid = nullptr;
+            if (h.valid) {
+                valid = a.alloc<uint8_t>(rows);
+                ok(hipMemcpy(valid,h.valid,rows,hipMemcpyHostToDevice));
+            }
+            return tqex_small_text{ends,bytes,valid,h.nbytes};
+        };
+        auto k = upload(keys), v = upload(vals);
+        unsigned capacity = 2;
+        while (capacity < 2*rows) capacity *= 2;
+        auto owners = a.alloc<unsigned>(capacity);
+        auto groups = a.alloc<tqex_small_group>(capacity), sorted = a.alloc<tqex_small_group>(capacity);
+        ok(hipMemset(owners,0,sizeof(unsigned)*capacity));
+        ok(hipMemset(groups,0,sizeof(*groups)*capacity));
+        small_min_count<<<(rows+255)/256,256>>>(k,v,rows,capacity-1,owners,groups);
+        ok(hipGetLastError());
+        size_t size = 0;
+        ok(rocprim::merge_sort(nullptr,size,groups,sorted,capacity,SmallBefore{}));
+        auto tmp = a.alloc<uint8_t>(size);
+        ok(rocprim::merge_sort(tmp,size,groups,sorted,capacity,SmallBefore{}));
+        const unsigned n = std::min(rows,limit);
+        ok(hipMemcpy(out,sorted,n*sizeof(*out),hipMemcpyDeviceToHost));
+        while (*written < n && out[*written].count) {
+            auto &winner = out[(*written)++];
+            winner.first = (~winner.first)+1;
+        }
+        return TQEX_COMPACT_OK;
+    } catch (const Limit &) { return TQEX_COMPACT_RETRY; }
+    catch (const std::exception &e) { snprintf(err,256,"%s",e.what()); return TQEX_COMPACT_ERROR; }
+}
 extern "C" const tqex_compact_count_api *tqex_rocm_compact_minute_count_v1() {
     static const tqex_compact_count_api api = {streaming::create<(1u << 27)>, streaming::push<true>,
                                                streaming::finish, streaming::destroy};

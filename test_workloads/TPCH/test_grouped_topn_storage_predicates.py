@@ -6,6 +6,35 @@ import duckdb.duckdb
 import pytest
 
 
+def test_small_text_min_count_exact_window(tmp_path, capfd, monkeypatch):
+    if os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE') != 'cuda:0':
+        pytest.skip('requires ROCm small text group execution')
+    ctypes.CDLL(duckdb.duckdb.__file__, mode=ctypes.RTLD_GLOBAL)
+    from test_workloads.TPCH.benchmark_native_vs_duckdb import _TqexSqlExecutor
+    db = tmp_path / 'small_min.duckdb'
+    with duckdb.connect(str(db)) as con:
+        con.execute("""create table t as select case when i%7=0 then null when i%7=1 then ''
+            when i%7=2 then 'ab'||chr(0) else (i%7)::varchar end k,
+            case when i%7=0 or i%5=0 then null when i%3=0 then '' when i%3=1 then 'A'||chr(0)
+            else 'A' end v, case when i<1500 then 'few' when i<11500 then 'many' else '' end marker
+            from range(10000000) r(i)""")
+    monkeypatch.setenv('TQEX_SMALL_GROUP_TRACE', '1')
+    for marker, offset, fast in [('few', 0, True), ('few', 2, True), ('few', 9, True), ('many', 0, False)]:
+        base = f"select min(v), count(*) n, k from t where marker='{marker}' group by k order by n desc"
+        with duckdb.connect(str(db)) as con:
+            all_rows = con.execute(base).fetchall()
+        ex = _TqexSqlExecutor(database_path=db, mode='tqex-gpu', device='cuda:0', require_native=True)
+        try:
+            ex.configure_first_execution()
+            _, _, rows, status = ex.measure(0, f'{base} limit 10 offset {offset}')
+            assert [r[1] for r in rows] == [r[1] for r in all_rows[offset:offset+10]]
+            assert set(rows) <= set(all_rows) and len(set(rows)) == len(rows)
+            assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
+            assert ('small string group rows=' in capfd.readouterr().err) == fast
+        finally:
+            ex.close()
+
+
 def test_compact_distinct_null_groups_and_offset(tmp_path, capfd, monkeypatch):
     if os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE') != 'cuda:0':
         pytest.skip('requires ROCm compact DISTINCT')

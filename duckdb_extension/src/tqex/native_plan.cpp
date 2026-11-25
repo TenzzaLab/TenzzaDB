@@ -24728,6 +24728,31 @@ NativePlanCandidate LowerStageCompositeCorrelatedSum(
 
 } // namespace
 
+bool StorageOwnsAllStringPredicates(const NativePlan &plan) {
+    NativePlan parsed;
+    string error;
+    if (plan.scan && plan.scan->table_filters) {
+        for (const auto &entry : plan.scan->table_filters->filters) {
+            if (!AppendNativeStringFilter(*entry.second, entry.first, parsed, error)) return false;
+        }
+    }
+    if (parsed.string_filters.size() != plan.string_filters.size()) return false;
+    vector<bool> matched(parsed.string_filters.size(), false);
+    for (const auto &want : plan.string_filters) {
+        bool found = false;
+        for (idx_t i = 0; i < matched.size(); ++i) {
+            const auto &got = parsed.string_filters[i];
+            if (!matched[i] && got.input_index == want.input_index && got.kind == want.kind &&
+                got.like_kind == want.like_kind && got.negate == want.negate && got.literal == want.literal) {
+                matched[i] = found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
 NativePlanCandidate LowerTqexPlan(const LogicalOperator &plan) {
     if (plan.type == LogicalOperatorType::LOGICAL_PREPARE && plan.children.size() == 1) {
         auto result = LowerTqexPlan(*plan.children[0]);

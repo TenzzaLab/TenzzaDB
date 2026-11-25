@@ -7546,6 +7546,7 @@ public:
         if (Empty()) {
             return;
         }
+        already_flushed = true;
         D_ASSERT(state.grouped_dictionary_count_once_enabled ||
                  state.grouped_dictionary_distinct_once_enabled ||
                  state.grouped_multi_key_count_once_enabled ||
@@ -8003,6 +8004,61 @@ public:
         row_count = 0;
     }
 
+    bool FinishSmallTextWindow(TqexExecutionSourceState &state, DataChunk &out) {
+        if (already_flushed || !row_count || row_count > 8192 || !plan.aggregate_backend ||
+            plan.aggregate_backend->DeviceIndex() != 0 || state.resident_cache_hit || state.resident_cache_build ||
+            state.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF ||
+            plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
+            !plan.grouped_literal_outputs.empty() || !plan.grouped_affine_outputs.empty() ||
+            plan.grouped_keys.size() > 1 || plan.grouped_aggregates.size() != 2 ||
+            plan.grouped_filtered_topn || plan.grouped_having_count_greater_than >= 0 ||
+            plan.grouped_order_sources.size() != 1 || plan.grouped_order_descending.size() != 1 ||
+            !plan.grouped_order_descending[0] || plan.grouped_limit <= 0 || plan.grouped_limit > 1024 ||
+            plan.grouped_offset < 0 || plan.grouped_offset > 1024-plan.grouped_limit ||
+            !plan.expression_instructions.empty() || !plan.expression_outputs.empty() || plan.string_case ||
+            !plan.string_transforms.empty() || plan.filter_program || !plan.filter_clauses.empty() ||
+            plan.fused_expression_program || !StorageOwnsAllStringPredicates(plan)) return false;
+        const idx_t m = plan.grouped_aggregates[0].string_min ? 0 : 1;
+        const auto &min = plan.grouped_aggregates[m], &count = plan.grouped_aggregates[1-m];
+        if (!min.string_min || count.string_min || count.backend_spec.kind != TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
+            plan.grouped_order_sources[0] != 2-m || min.result_type != LogicalType::VARCHAR ||
+            count.result_type != LogicalType::BIGINT) return false;
+        const auto key = plan.grouped_keys.empty() ? plan.grouped_group_key_input_index : plan.grouped_keys[0].runtime_source_index;
+        const auto value = min.runtime_input_index;
+        if (key >= columns.size() || value >= columns.size() || omit_raw_varchar[key] || omit_raw_varchar[value] ||
+            columns[key].RowCount() != row_count || columns[value].RowCount() != row_count ||
+            plan.scan->output_types[key] != LogicalType::VARCHAR || plan.scan->output_types[value] != LogicalType::VARCHAR ||
+            !StringType::GetCollation(plan.scan->output_types[key]).empty() ||
+            !StringType::GetCollation(plan.scan->output_types[value]).empty() ||
+            columns[key].StringByteSize() + columns[value].StringByteSize() > (8u<<20) ||
+            std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes()) < (32u<<20)) return false;
+        for (const auto &req : plan.varchar_dictionary_requests) if (!req.bound_collation.empty()) return false;
+        for (auto source : plan.grouped_output_sources) if (source > 2) return false;
+        auto api = plan.aggregate_backend->SmallTextMinCountAPI();
+        if (!api) return false;
+        auto text = [&](idx_t i) { auto &c = columns[i]; return tqex_small_text{c.StringOffsets(), c.StringBytes(), c.Validity(), NumericCast<uint32_t>(c.StringByteSize())}; };
+        vector<tqex_small_group> winners(plan.grouped_limit+plan.grouped_offset);
+        unsigned n = 0;
+        char error[256]{};
+        auto rc = api(text(key), text(value), row_count, winners.size(), winners.data(), &n, error);
+        if (rc == TQEX_COMPACT_RETRY) return false;
+        if (rc != TQEX_COMPACT_OK || n > winners.size()) throw ExecutorException("small string group failed: %s", error);
+        const idx_t skip = std::min<idx_t>(n,plan.grouped_offset);
+        out.SetCardinality(n-skip);
+        for (idx_t i = skip; i < n; ++i) {
+            const auto &r = winners[i];
+            if (!r.first || r.first > row_count || r.minimum > row_count || !r.count) throw InternalException("invalid small string group result");
+            for (idx_t c = 0; c < plan.grouped_output_sources.size(); ++c) {
+                const auto src = plan.grouped_output_sources[c];
+                out.SetValue(c, i-skip, src == 0 ? columns[key].ValueAt(r.first-1, LogicalType::VARCHAR) :
+                    src == 1+m ? (r.minimum ? columns[value].ValueAt(r.minimum-1, LogicalType::VARCHAR) : Value(LogicalType::VARCHAR)) : Value::BIGINT(r.count));
+            }
+        }
+        if (std::getenv("TQEX_SMALL_GROUP_TRACE")) std::fprintf(stderr,"small string group rows=%llu returned=%u\n",(unsigned long long)row_count,n);
+        state.grouped_finished = true;
+        return true;
+    }
+
 private:
     const NativePlan &plan;
     idx_t row_count;
@@ -8010,6 +8066,7 @@ private:
     vector<NativeHostColumnBuffer> columns;
     vector<bool> omit_raw_varchar;
     vector<int64_t> measured_bytes;
+    bool already_flushed = false;
 };
 
 idx_t GroupedKeyCount(const NativePlan &plan) {
@@ -16265,6 +16322,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             morsel.Flush(state);
                         }
                     }
+                    if (morsel.FinishSmallTextWindow(state, chunk)) return SourceResultType::FINISHED;
                     morsel.Flush(state);
                 } else {
                     auto &local_state =
@@ -16288,6 +16346,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                             morsel.Flush(state);
                         }
                     }
+                    if (morsel.FinishSmallTextWindow(state, chunk)) return SourceResultType::FINISHED;
                     morsel.Flush(state);
                 }
                 }

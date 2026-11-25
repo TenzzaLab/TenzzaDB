@@ -1401,6 +1401,7 @@ public:
 
     int32_t DeviceIndex() const;
     const tqex_compact_count_api *CompactCountAPI(bool large_input, bool minute_key, bool case_key = false, bool distinct = false) const;
+    decltype(&tqex_rocm_small_text_min_count_v1) SmallTextMinCountAPI() const;
     decltype(&tqex_rocm_compact_count_window_v1) CompactCountWindowAPI() const;
     const tqex_length_avg::API *LengthAvgAPI() const;
     const tqex_numeric_count::API *NumericCountAPI() const;

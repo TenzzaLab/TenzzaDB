@@ -434,5 +434,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                                     const string &device,
                                     TqexFusionPolicy fusion_policy);
 
+bool StorageOwnsAllStringPredicates(const NativePlan &plan);
+
 } // namespace tqex
 } // namespace duckdb
