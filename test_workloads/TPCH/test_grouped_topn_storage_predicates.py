@@ -6,6 +6,32 @@ import duckdb.duckdb
 import pytest
 
 
+def test_compact_count_storage_string_comparison(tmp_path, capfd, monkeypatch):
+    if os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE') != 'cuda:0':
+        pytest.skip('requires the ROCm compact-count backend')
+    ctypes.CDLL(duckdb.duckdb.__file__, mode=ctypes.RTLD_GLOBAL)
+    from test_workloads.TPCH.benchmark_native_vs_duckdb import _TqexSqlExecutor
+    db = tmp_path / 'filtered.duckdb'
+    with duckdb.connect(str(db)) as con:
+        con.execute("""create table t as select case i%5 when 0 then NULL when 1 then ''
+                    when 2 then 'x' when 3 then 'x'||chr(0) else 'z' end k
+                    from range(10000000) s(i)""")
+        queries = [f'select k,count(*) n from t where {pred} group by k order by n desc limit 10'
+                   for pred in ("k <> ''", "k = 'x'")]
+        expected = [con.execute(q).fetchall() for q in queries]
+    monkeypatch.setenv('TQEX_COMPACT_COUNT_TRACE', '1')
+    for sql, want in zip(queries, expected):
+        ex = _TqexSqlExecutor(database_path=db, mode='tqex-gpu', device='cuda:0', require_native=True)
+        try:
+            ex.configure_first_execution()
+            _, _, rows, status = ex.measure(0, sql)
+            assert sorted(rows) == sorted(want)
+            assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
+            assert f'complete rows_read={sum(n for _, n in want)}' in capfd.readouterr().err
+        finally:
+            ex.close()
+
+
 def test_conditional_compact_groups(tmp_path, capfd, monkeypatch):
     device = os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE', '')
     if device != 'cuda:0':

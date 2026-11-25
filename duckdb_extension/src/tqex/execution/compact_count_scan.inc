@@ -8,6 +8,23 @@ struct CompactKeyLayout {
     vector<idx_t> numbers;
 };
 #include "compact_case_scan.inc"
+// A storage hint is not proof of a predicate. Accept only a direct comparison
+// copied to the scan on exactly the same slot with the same literal bytes.
+static bool CompactScanOwnsFilter(const NativePlan &p) {
+    if (!ScanFiltersPushed(p)) return p.string_filters.empty();
+    if (p.string_filters.size() != 1 || p.scan->table_filters->filters.size() != 1 ||
+        p.grouped_keys.size() > 1 || p.filter_program) return false;
+    const auto &spec = p.string_filters[0];
+    const auto &entry = *p.scan->table_filters->filters.begin();
+    if (entry.first != spec.input_index || entry.second->filter_type != TableFilterType::CONSTANT_COMPARISON ||
+        spec.negate || (spec.kind != TQEX_STRING_PREDICATE_EQ && spec.kind != TQEX_STRING_PREDICATE_NE)) return false;
+    const auto &cmp = entry.second->Cast<ConstantFilter>();
+    if (cmp.comparison_type != (spec.kind == TQEX_STRING_PREDICATE_EQ ? ExpressionType::COMPARE_EQUAL : ExpressionType::COMPARE_NOTEQUAL) ||
+        cmp.constant.IsNull() || cmp.constant.type() != LogicalType::VARCHAR) return false;
+    const auto value = cmp.constant.GetValue<string>();
+    return value.size() == spec.literal.size() &&
+           (value.empty() || std::memcmp(value.data(), spec.literal.data(), value.size()) == 0);
+}
 bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s, CompactKeyLayout &layout) {
     if (p.string_case) return CompactCaseAdmitted(p, s, layout);
     if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 || !p.scan ||
@@ -15,8 +32,8 @@ bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s
         s.resident_cache_hit || s.resident_cache_build ||
         s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF ||
         p.varchar_dictionary_requests.size() != 1 || !p.filter_clauses.empty() ||
-        !p.string_filters.empty() || !p.string_transforms.empty() || p.string_case ||
-        ScanFiltersPushed(p) || p.grouped_filtered_topn || !p.grouped_affine_outputs.empty() ||
+        !CompactScanOwnsFilter(p) || !p.string_transforms.empty() || p.string_case ||
+        p.grouped_filtered_topn || !p.grouped_affine_outputs.empty() ||
         p.grouped_keys.size() > 3 || p.grouped_having_count_greater_than >= 0 ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         (p.grouped_keys.size() != 3 && !p.expression_input_indices.empty()))
