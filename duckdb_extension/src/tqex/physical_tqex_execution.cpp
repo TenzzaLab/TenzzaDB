@@ -5872,7 +5872,7 @@ public:
                       bool own_raw_strings,
                       const NativeOrderedSortKeySpec *prune_key = nullptr,
                       const Value *prune_bound = nullptr, TableFilterSet *scan_filters = nullptr,
-                      idx_t fold_slot = DConstants::INVALID_INDEX)
+                      idx_t fold_slot = DConstants::INVALID_INDEX, bool batch_filtered_strings = false)
         : context_(context), scan_(scan), global_state_(global_state),
           seed_local_state_(seed_local_state), scan_filters_(scan_filters ? scan_filters : scan.table_filters.get()), prune_key_(prune_key), prune_bound_(prune_bound ? *prune_bound : Value()) {
         fold_slot_ = fold_slot;
@@ -5902,6 +5902,7 @@ public:
         // path, and it removes the same per-block cost from ordered scans such
         // as Q25-Q27 and dictionary-coded grouping such as Q13/Q34.
         batch_mode_ = !own_strings_;
+        batch_strings_ = own_strings_ && batch_filtered_strings && !prune_key_ && fold_slot_ == DConstants::INVALID_INDEX;
         skip_batch_varchar_ = has_varchar_output;
         for (idx_t index = 0; index < thread_count + 2; index++) {
             auto chunk = make_uniq<DataChunk>();
@@ -6075,6 +6076,8 @@ private:
                 WorkerBatch(local_state);
                 return;
             }
+            bool pending = false, exhausted = false;
+            idx_t pending_bytes = 0;
             while (true) {
                 unique_ptr<DataChunk> chunk;
                 {
@@ -6106,7 +6109,35 @@ private:
                 // filter-only VARCHAR columns, so Q13/Q15/Q25-Q27/Q31/Q32
                 // keep the zero-copy path.
                 DataChunk *scanned = chunk.get();
-                if (own_strings_) {
+                if (batch_strings_) {
+                    constexpr idx_t byte_limit = 2 * 1024 * 1024;
+                    idx_t bytes = 0;
+                    while (!exhausted && chunk->size() < STANDARD_VECTOR_SIZE && bytes < byte_limit) {
+                        if (!pending) {
+                            scratch.Reset();
+                            scan_.function.function(context_.client, input, scratch);
+                            if (!scratch.size()) { exhausted = true; break; }
+                            pending_bytes = 0;
+                            for (auto &column : scratch.data) {
+                                if (column.GetType().id() != LogicalTypeId::VARCHAR) continue;
+                                UnifiedVectorFormat fmt;
+                                column.ToUnifiedFormat(scratch.size(), fmt);
+                                const auto strings = UnifiedVectorFormat::GetData<string_t>(fmt);
+                                for (idx_t i = 0; i < scratch.size(); ++i) {
+                                    const auto row = fmt.sel->get_index(i);
+                                    if (fmt.validity.RowIsValid(row)) pending_bytes += strings[row].GetSize();
+                                }
+                            }
+                        }
+                        // Keep the scan vector live until its contents have been copied.
+                        pending = true;
+                        if (chunk->size() && (chunk->size() + scratch.size() > STANDARD_VECTOR_SIZE ||
+                            bytes + pending_bytes > byte_limit)) break;
+                        chunk->Append(scratch);
+                        bytes += pending_bytes;
+                        pending = false;
+                    }
+                } else if (own_strings_) {
                     for (;;) {
                         scratch.Reset();
                         scan_.function.function(context_.client, input, scratch);
@@ -6192,6 +6223,7 @@ private:
     unique_ptr<DataChunk> current_;
     idx_t active_workers_ = 0;
     bool own_strings_ = false;
+    bool batch_strings_ = false;
     idx_t fold_slot_ = DConstants::INVALID_INDEX;
     bool batch_mode_ = false;
     bool skip_batch_varchar_ = false;
@@ -16202,7 +16234,10 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     ParallelChunkScan scan_source(
                         context, scan, state.scan_global_state.get(),
                         parallel_threads, local_state.scan_local_state.get(),
-                        morsel.RequiresRawStrings());
+                        morsel.RequiresRawStrings(), nullptr, nullptr, nullptr, DConstants::INVALID_INDEX,
+                        ScanFiltersPushed(*native_plan) && state.varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::OFF &&
+                        native_plan->grouped_aggregates.size() == 1 &&
+                        native_plan->grouped_aggregates.front().backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT);
                     while (auto *scan_chunk = scan_source.Next()) {
                         morsel.AppendBudgeted(*scan_chunk, state);
                         if (morsel.Full()) {

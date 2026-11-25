@@ -6,6 +6,33 @@ import duckdb.duckdb
 import pytest
 
 
+def test_sparse_string_distinct_handoffs(tmp_path):
+    if os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE') != 'cuda:0':
+        pytest.skip('requires the ROCm native backend')
+    ctypes.CDLL(duckdb.duckdb.__file__, mode=ctypes.RTLD_GLOBAL)
+    from test_workloads.TPCH.benchmark_native_vs_duckdb import _TqexSqlExecutor
+    db = tmp_path / 'sparse.duckdb'
+    with duckdb.connect(str(db)) as con:
+        con.execute("""create table t as select case when i%31<>0 then ''
+                    when i%5=0 then null when i%5=1 then 'x'||chr(0)
+                    when i%5=2 then 'x' else repeat('z', 4096) end k,
+                    case when i%4=0 then null else (i%4)::integer end n,
+                    case when i%7=0 then null else i%1009-503 end v
+                    from range(10000000) s(i)""")
+        queries = [f'select {keys}, count(distinct v) c from t where k <> \'\' '
+                   f'group by {keys} order by c desc limit 32' for keys in ('k', 'k,n')]
+        expected = [con.execute(q).fetchall() for q in queries]
+    for sql, want in zip(queries, expected):
+        ex = _TqexSqlExecutor(database_path=db, mode='tqex-gpu', device='cuda:0', require_native=True)
+        try:
+            ex.configure_first_execution()
+            _, _, rows, status = ex.measure(0, sql)
+            assert sorted(rows, key=repr) == sorted(want, key=repr)
+            assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
+        finally:
+            ex.close()
+
+
 def test_compact_count_storage_string_comparison(tmp_path, capfd, monkeypatch):
     if os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE') != 'cuda:0':
         pytest.skip('requires the ROCm compact-count backend')
