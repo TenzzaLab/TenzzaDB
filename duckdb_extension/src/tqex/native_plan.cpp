@@ -3686,6 +3686,43 @@ struct NativeStorageContains {
     }
 };
 
+struct NativeStorageContainsWide {
+    template <class L, class R, class O>
+    __attribute__((target("avx512bw"))) static O Operation(L text, R needle) {
+        const auto n = text.GetSize(), m = needle.GetSize();
+        if (!m) return true;
+        if (m > n) return false;
+        const auto *p = text.GetData();
+        const auto *q = needle.GetData();
+        const auto count = n - m + 1;
+        const auto front = _mm512_set1_epi8(q[0]);
+        const auto back = _mm512_set1_epi8(q[m - 1]);
+        for (idx_t i = 0; i < count; i += 64) {
+            const auto remaining = count - i;
+            __m512i a, b;
+            uint64_t valid;
+            if (remaining >= 64) {
+                a = _mm512_loadu_si512(p + i);
+                b = _mm512_loadu_si512(p + i + m - 1);
+                valid = ~uint64_t(0);
+            } else {
+                // Masked lanes must neither read outside the string nor
+                // create false candidates for needles containing zero bytes.
+                valid = (uint64_t(1) << remaining) - 1;
+                a = _mm512_maskz_loadu_epi8(valid, p + i);
+                b = _mm512_maskz_loadu_epi8(valid, p + i + m - 1);
+            }
+            auto candidates = valid & _mm512_cmpeq_epi8_mask(a, front) & _mm512_cmpeq_epi8_mask(b, back);
+            while (candidates) {
+                const auto offset = __builtin_ctzll(candidates);
+                if (std::memcmp(p + i + offset, q, m) == 0) return true;
+                candidates &= candidates - 1;
+            }
+        }
+        return false;
+    }
+};
+
 static void AccelerateStorageContains(TableFilter &filter, const LogicalType &type) {
     if (type != LogicalType::VARCHAR || !StringType::GetCollation(type).empty() ||
         filter.filter_type != TableFilterType::EXPRESSION_FILTER || !__builtin_cpu_supports("avx2")) return;
@@ -3704,8 +3741,13 @@ static void AccelerateStorageContains(TableFilter &filter, const LogicalType &ty
     const auto registered = builtin.function.target<Callback>();
     const auto actual = bound.function.function.target<Callback>();
     if (!registered || !actual || *registered != *actual) return;
-    bound.function.function = ScalarFunction::BinaryFunction<string_t, string_t, bool, NativeStorageContains>;
-    if (std::getenv("TQEX_BOUND_PROFILE")) std::fprintf(stderr, "window storage_contains=avx2\n");
+    const bool wide = __builtin_cpu_supports("avx512bw");
+    if (wide) {
+        bound.function.function = ScalarFunction::BinaryFunction<string_t, string_t, bool, NativeStorageContainsWide>;
+    } else {
+        bound.function.function = ScalarFunction::BinaryFunction<string_t, string_t, bool, NativeStorageContains>;
+    }
+    if (std::getenv("TQEX_BOUND_PROFILE")) std::fprintf(stderr, "window storage_contains=%s\n", wide ? "avx512bw" : "avx2");
 }
 #endif
 
