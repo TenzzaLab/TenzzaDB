@@ -6712,6 +6712,55 @@ void FetchLateMaterializedRows(ExecutionContext &context, DataChunk &output,
         all_persistent &= rowid_data[row] < MAX_ROW_ID;
     }
     if (all_persistent) {
+        // Wide, sparse projections can block on independent storage pages. Fetch
+        // disjoint column ranges with private pin state in the same snapshot.
+        const idx_t workers = std::min<idx_t>({8, storage_columns.size() / 12,
+            idx_t(TaskScheduler::GetScheduler(context.client).NumberOfThreads())});
+        if (workers > 1 && !ordered_rowids.empty() && ordered_rowids.size() <= 64) {
+            struct Part {
+                vector<StorageIndex> columns;
+                DataChunk chunk;
+                std::exception_ptr error;
+            };
+            std::vector<Part> parts(workers);
+            for (idx_t w = 0; w < workers; ++w) {
+                vector<LogicalType> types;
+                for (idx_t c = w * storage_columns.size() / workers;
+                     c < (w + 1) * storage_columns.size() / workers; ++c) {
+                    parts[w].columns.push_back(std::move(storage_columns[c]));
+                    types.push_back(plan.types[c]);
+                }
+                parts[w].chunk.Initialize(context.client, types);
+            }
+            auto fetch = [&](idx_t w) {
+                try {
+                    ColumnFetchState pins;
+                    auto &p = parts[w];
+                    storage.Fetch(transaction, p.chunk, p.columns, rowid_vector,
+                                  ordered_rowids.size(), pins);
+                    if (p.chunk.size() != ordered_rowids.size())
+                        throw InternalException("late-materialized rowid was not visible in the query transaction");
+                } catch (...) {
+                    parts[w].error = std::current_exception();
+                }
+            };
+            std::vector<std::thread> threads;
+            try {
+                for (idx_t w = 1; w < workers; ++w) threads.emplace_back(fetch, w);
+                fetch(0);
+            } catch (...) {
+                for (auto &t : threads) t.join();
+                throw;
+            }
+            for (auto &t : threads) t.join();
+            idx_t col = 0;
+            for (auto &p : parts) {
+                if (p.error) std::rethrow_exception(p.error);
+                for (auto &v : p.chunk.data) output.data[col++].Reference(v);
+            }
+            output.SetCardinality(ordered_rowids.size());
+            return;
+        }
         storage.Fetch(transaction, output, storage_columns, rowid_vector,
                       ordered_rowids.size(), persistent_fetch_state);
         if (output.size() != ordered_rowids.size()) {

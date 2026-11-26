@@ -104,6 +104,11 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "strict first execution"):
                 benchmark.run_benchmark(**{**args, **invalid})
 
+        for invalid in (dict(first_execution_leader="oracle"),
+                        dict(strict_first_execution=False, first_execution_leader="native")):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "first-execution leader"):
+                benchmark.run_benchmark(**{**args, **invalid})
+
     def test_aggregate_and_graph_evidence_merge_conservatively(self):
         first = {
             "aggregate_batch_cache_bytes": 4096,
@@ -602,6 +607,19 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
                 "SELECT 1": ([("answer", None)], [(1,)]),
             }
         )
+        order = []
+        for name, executor in (("duckdb", duckdb_baseline), ("native", native)):
+            measure = executor.measure
+            def record(qid, sql, name=name, measure=measure):
+                order.append(name)
+                return measure(qid, sql)
+            executor.measure = record
+        execute = oracle.execute
+        def reference(sql):
+            if sql == query.sql:
+                order.append("oracle")
+            return execute(sql)
+        oracle.execute = reference
 
         with (
             patch.object(benchmark, "_load_clickbench_queries", return_value=[query]),
@@ -634,6 +652,8 @@ class BenchmarkNativeVsDuckDBTests(unittest.TestCase):
             )
 
         self.assertTrue(report.passed)
+        self.assertEqual(order, ["duckdb", "native", "native", "duckdb", "duckdb", "native", "oracle"])
+        self.assertEqual(report.oracle_timing, "after_measurement")
         result = report.results[0]
         self.assertEqual(result.duckdb.samples, [0.5, 0.5])
         self.assertEqual(result.native.samples, [0.2, 0.2])

@@ -6,6 +6,32 @@ import duckdb.duckdb
 import pytest
 
 
+def test_wide_persistent_fetch(tmp_path):
+    if os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE') != 'cuda:0':
+        pytest.skip('requires the ROCm window backend')
+    ctypes.CDLL(duckdb.duckdb.__file__, mode=ctypes.RTLD_GLOBAL)
+    from test_workloads.TPCH.benchmark_native_vs_duckdb import _TqexSqlExecutor
+
+    db = tmp_path / 'wide.duckdb'
+    columns = [f'case when i%7={j%7} then null else i+{j} end c{j}' for j in range(40)]
+    with duckdb.connect(str(db)) as con:
+        con.execute("create table t as select i, case when i%101=0 then 'match' else 'no' end tag, "
+                    "repeat(i::varchar, 5) long_text, " + ','.join(columns) + ' from range(350000) r(i)')
+        con.execute('delete from t where i%17=0')
+    # Unique ordering; the ten selected rows span distinct values, NULLs and strings.
+    sql = "select * from t where tag like '%match%' order by i desc limit 10 offset 3"
+    with duckdb.connect(str(db), read_only=True) as con:
+        expected = con.execute(sql).fetchall()
+    ex = _TqexSqlExecutor(database_path=db, mode='tqex-gpu', device='cuda:0', require_native=True)
+    try:
+        ex.configure_first_execution()
+        _, _, rows, status = ex.measure(0, sql)
+        assert list(rows) == expected and len(rows) == 10
+        assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
+    finally:
+        ex.close()
+
+
 def test_late_fetch_storage_window(tmp_path, capfd, monkeypatch):
     if os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE') != 'cuda:0':
         pytest.skip('requires the ROCm window backend')

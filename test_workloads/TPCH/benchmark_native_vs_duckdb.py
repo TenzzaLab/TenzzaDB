@@ -205,7 +205,7 @@ class QueryOutcome:
     duckdb_ms: float | None
     native_ms: float | None
     speedup_vs_duckdb: float | None
-    passes_duckdb_gate: bool
+    passes_duckdb_gate: bool | None
     status: str
     detail: str
 
@@ -239,6 +239,8 @@ class BenchmarkReport:
     residency_policy: str
     results: list[QueryOutcome]
     first_execution_cache_evidence: dict[str, Any] | None = None
+    first_execution_leader: str | None = None
+    oracle_timing: str = "after_measurement"
 
     @property
     def passed(self) -> bool:
@@ -247,7 +249,8 @@ class BenchmarkReport:
         if self.acceptance:
             if len(self.results) != CLICKBENCH_CANONICAL_QUERY_COUNT:
                 return False
-        return all(result.status == "PASS" for result in self.results)
+        expected = "VALID_SAMPLE" if self.residency_policy == "strict_first_execution" else "PASS"
+        return all(result.status == expected for result in self.results)
 
 
 def _quote_sql_literal(value: str) -> str:
@@ -1201,9 +1204,14 @@ def run_benchmark(
     rebuild: bool,
     require_native: bool,
     strict_first_execution: bool = False,
+    first_execution_leader: str | None = None,
 ) -> BenchmarkReport:
     if strict_first_execution and (warmups != 0 or runs != 1 or acceptance or not require_native):
         raise ValueError("strict first execution requires --warmups 0 --runs 1 and required native diagnostic mode")
+    if first_execution_leader is not None and (
+        not strict_first_execution or first_execution_leader not in ("duckdb", "native")
+    ):
+        raise ValueError("first-execution leader requires strict first execution and must be duckdb or native")
     if warmups < 0:
         raise ValueError("warmups must be >= 0")
     if runs < 1:
@@ -1328,23 +1336,12 @@ def run_benchmark(
         raise
 
     results: list[QueryOutcome] = []
+    measured_leader = None
     try:
         for query in selected_queries:
-            oracle_description: tuple[tuple[Any, ...], ...] = tuple()
-            oracle_rows: tuple[tuple[Any, ...], ...] = tuple()
-            oracle_error = ""
-            try:
-                oracle_cursor = oracle.execute(query.sql)
-                oracle_description = tuple(oracle_cursor.description)
-                oracle_rows = tuple(oracle_cursor.fetchall())
-            except Exception as exception:  # noqa: BLE001 - isolate one query
-                oracle_error = f"{type(exception).__name__}: {exception}"
-
-            runner_order = (
-                ("duckdb", "native")
-                if query.qid % 2
-                else ("native", "duckdb")
-            )
+            leader = first_execution_leader or ("duckdb" if query.qid % 2 else "native")
+            if strict_first_execution:
+                measured_leader = leader
             executors = {
                 "duckdb": duckdb_executor,
                 "native": native_executor,
@@ -1359,8 +1356,20 @@ def run_benchmark(
                 sql=query.sql,
                 warmups=warmups,
                 runs=runs,
-                leader=runner_order[0],
+                leader=leader,
             )
+
+            # Running the reference query first can warm shared file pages.
+            # Neither timed engine receives the oracle's result or pre-read.
+            oracle_description: tuple[tuple[Any, ...], ...] = tuple()
+            oracle_rows: tuple[tuple[Any, ...], ...] = tuple()
+            oracle_error = ""
+            try:
+                oracle_cursor = oracle.execute(query.sql)
+                oracle_description = tuple(oracle_cursor.description)
+                oracle_rows = tuple(oracle_cursor.fetchall())
+            except Exception as exception:  # noqa: BLE001 - isolate one query
+                oracle_error = f"{type(exception).__name__}: {exception}"
 
             duckdb_samples, duckdb_columns, duckdb_rows, duckdb_status, duckdb_error = runner_outputs["duckdb"]
             native_samples, native_columns, native_rows, native_status, native_error = runner_outputs["native"]
@@ -1421,6 +1430,7 @@ def run_benchmark(
             native_ms = native_summary.median * 1000.0 if native_summary.median is not None else None
             speedup_vs_duckdb = None
             passes_duckdb_gate = False
+            valid_strict_sample = False
             detail_parts: list[str] = []
             if oracle_error:
                 detail_parts.append(f"oracle failed: {oracle_error}")
@@ -1454,6 +1464,9 @@ def run_benchmark(
                         or not math.isfinite(duckdb_summary.median)
                     ):
                         detail_parts.append("DuckDB median is missing or non-finite")
+                    elif duckdb_ok and strict_first_execution:
+                        valid_strict_sample = duckdb_summary.median > 0
+                        detail_parts.append("compare against an opposite-leader sample at the same position")
                     elif duckdb_ok:
                         speedup_vs_duckdb = duckdb_summary.median / native_summary.median
                         passes_duckdb_gate = speedup_vs_duckdb >= threshold
@@ -1463,6 +1476,9 @@ def run_benchmark(
                         )
 
             status = "PASS" if passes_duckdb_gate else "FAIL"
+            if strict_first_execution:
+                status = "VALID_SAMPLE" if valid_strict_sample else "FAIL"
+                passes_duckdb_gate = None
             oracle_ok = duckdb_ok and native_ok
 
             results.append(
@@ -1518,6 +1534,7 @@ def run_benchmark(
         database_access="read_only",
         residency_policy="strict_first_execution" if strict_first_execution else "native_workload_resident_before_timing",
         first_execution_cache_evidence=native_executor.cache_evidence if strict_first_execution else None,
+        first_execution_leader=measured_leader,
         results=results,
     )
 
@@ -1560,7 +1577,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--acceptance", action="store_true")
     parser.add_argument("--strict-first-execution", action="store_true",
-                        help="Single-query cold diagnostic; use a fresh process, --warmups 0 --runs 1")
+                        help="Single-query first-execution diagnostic (not OS-cold); use a fresh process, --warmups 0 --runs 1")
+    parser.add_argument("--first-execution-leader", choices=("duckdb", "native"),
+                        help="Which engine runs first in a strict first-execution sample")
     parser.add_argument("--rebuild", action="store_true")
     parser.add_argument("--require-native", action="store_true", default=True)
     parser.add_argument("--results-json")
@@ -1589,6 +1608,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         rebuild=arguments.rebuild,
         require_native=arguments.require_native,
         strict_first_execution=arguments.strict_first_execution,
+        first_execution_leader=arguments.first_execution_leader,
     )
 
     print(
