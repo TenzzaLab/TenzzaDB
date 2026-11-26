@@ -9241,6 +9241,12 @@ int32_t NativeAggregateBackend::DeviceIndex() const {
     return device_index;
 }
 
+const tqex_compact_count_api *NativeAggregateBackend::CompactTextCountAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_rocm_compact_text_count_v1)>(handle,
+        "tqex_rocm_compact_text_count_v1");
+    return get ? get() : nullptr;
+}
+
 const tqex_compact_count_api *NativeAggregateBackend::CompactCountAPI(bool large_input, bool minute_key, bool case_key, bool distinct) const {
     const auto get = LoadSymbol<decltype(&tqex_rocm_compact_count_v1)>(handle,
         distinct ? "tqex_rocm_compact_distinct_v1" : case_key ? "tqex_rocm_compact_case_count_v1" : minute_key ? "tqex_rocm_compact_minute_count_v1" : large_input ? "tqex_rocm_compact_count_v2" : "tqex_rocm_compact_count_v1");
@@ -9262,6 +9268,11 @@ const tqex_text_contains_api *NativeAggregateBackend::TextContainsAPI() const {
 
 const tqex_length_avg::API *NativeAggregateBackend::LengthAvgAPI() const {
     const auto get = LoadSymbol<decltype(&tqex_rocm_length_avg_v1)>(handle, "tqex_rocm_length_avg_v1");
+    return get ? get() : nullptr;
+}
+
+const tqex_pair_stats::API *NativeAggregateBackend::PairStatsAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_rocm_pair_stats_v1)>(handle, "tqex_rocm_pair_stats_v1");
     return get ? get() : nullptr;
 }
 

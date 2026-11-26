@@ -5895,6 +5895,58 @@ NativeScanRuntimeState CreateNativeScanRuntimeState(ExecutionContext &context,
 // scan order inside its own chunk stream while leaving aggregation commutative.
 static void FoldRepeatedString(DataChunk &chunk, idx_t slot, SelectionVector &keep);
 
+// Only used when the ordering key is the complete SQL output. A full
+// window already holds enough indistinguishable copies of its boundary.
+static idx_t SelectNonemptyPrefix(DataChunk &chunk, const string_t *bound,
+                                  SelectionVector &keep) {
+    UnifiedVectorFormat format;
+    chunk.data[0].ToUnifiedFormat(chunk.size(), format);
+    const auto *values = UnifiedVectorFormat::GetData<string_t>(format);
+    idx_t result = 0;
+    for (idx_t i = 0; i < chunk.size(); ++i) {
+        const auto index = format.sel->get_index(i);
+        const auto &value = values[index];
+        if (format.validity.RowIsValid(index) && value.GetSize() && (!bound || value < *bound))
+            keep.set_index(result++, i);
+    }
+    return result;
+}
+
+static bool IsSingleBinaryNonemptyWindow(const NativePlan &plan) {
+    const auto &scan = *plan.scan;
+    if (plan.ordered_late_materialized || plan.ordered_sort_keys.size() != 1 ||
+        plan.ordered_output_sources.size() != 1 || plan.ordered_output_sources[0] != 0 ||
+        scan.output_types.empty() || scan.output_types[0] != LogicalType::VARCHAR ||
+        !StringType::GetCollation(scan.output_types[0]).empty() ||
+        !scan.projection_ids.empty() || scan.function.name != "seq_scan" ||
+        !scan.table_filters || scan.table_filters->filters.size() != 1 ||
+        plan.string_filters.size() != 1) return false;
+    const auto &key = plan.ordered_sort_keys[0];
+    const auto &filter = plan.string_filters[0];
+    const auto &entry = *scan.table_filters->filters.begin();
+    if (key.source_index != 0 || key.order_type || key.null_order ||
+        filter.input_index != 0 || filter.negate || !filter.literal.empty() ||
+        filter.kind != TQEX_STRING_PREDICATE_NE || entry.first != 0) return false;
+    const auto is_nonempty = [](const TableFilter &candidate) {
+        if (candidate.filter_type != TableFilterType::CONSTANT_COMPARISON) return false;
+        const auto &cmp = candidate.Cast<ConstantFilter>();
+        return cmp.comparison_type == ExpressionType::COMPARE_NOTEQUAL &&
+               cmp.constant.type() == LogicalType::VARCHAR && !cmp.constant.IsNull() &&
+               cmp.constant.GetValue<string>().empty();
+    };
+    if (entry.second->filter_type != TableFilterType::CONJUNCTION_AND)
+        return is_nonempty(*entry.second);
+    bool saw_comparison = false;
+    for (const auto &child : entry.second->Cast<ConjunctionAndFilter>().child_filters) {
+        // DuckDB can attach its own optional Top-N bound. This executor
+        // sources its bound from the native window.
+        if (child->filter_type == TableFilterType::OPTIONAL_FILTER) continue;
+        if (!is_nonempty(*child)) return false;
+        saw_comparison = true;
+    }
+    return saw_comparison;
+}
+
 class ParallelChunkScan {
 public:
     ParallelChunkScan(ExecutionContext &context, const NativeScanSpec &scan,
@@ -5904,10 +5956,12 @@ public:
                       bool own_raw_strings,
                       const NativeOrderedSortKeySpec *prune_key = nullptr,
                       const Value *prune_bound = nullptr, TableFilterSet *scan_filters = nullptr,
-                      idx_t fold_slot = DConstants::INVALID_INDEX, bool batch_filtered_strings = false)
+                      idx_t fold_slot = DConstants::INVALID_INDEX, bool batch_filtered_strings = false,
+                      bool binary_nonempty_window = false)
         : context_(context), scan_(scan), global_state_(global_state),
           seed_local_state_(seed_local_state), scan_filters_(scan_filters ? scan_filters : scan.table_filters.get()), prune_key_(prune_key), prune_bound_(prune_bound ? *prune_bound : Value()) {
         fold_slot_ = fold_slot;
+        binary_nonempty_window_ = binary_nonempty_window;
         bound_version_.store(prune_bound ? 1 : 0);
         if (!global_state_ || !scan_.function.function || thread_count < 2) {
             thread_count = 1;
@@ -6099,6 +6153,8 @@ private:
             }
             DataChunk scratch;
             unique_ptr<Vector> bound;
+            string binary_bound_storage;
+            string_t binary_bound;
             idx_t seen_bound = 0;
             SelectionVector keep(prune_key_ || fold_slot_ != DConstants::INVALID_INDEX ? STANDARD_VECTOR_SIZE : 0);
             if (own_strings_) {
@@ -6176,8 +6232,19 @@ private:
                         if (!scratch.size()) break;
                         if (prune_key_ && bound_version_.load(std::memory_order_acquire) != seen_bound) {
                             std::lock_guard<std::mutex> lock(bound_mutex_);
-                            bound = make_uniq<Vector>(prune_bound_);
+                            if (binary_nonempty_window_) {
+                                binary_bound_storage = StringValue::Get(prune_bound_);
+                                binary_bound = string_t(binary_bound_storage.data(), binary_bound_storage.size());
+                            } else {
+                                bound = make_uniq<Vector>(prune_bound_);
+                            }
                             seen_bound = bound_version_.load(std::memory_order_relaxed);
+                        }
+                        if (binary_nonempty_window_) {
+                            const auto selected = SelectNonemptyPrefix(scratch, seen_bound ? &binary_bound : nullptr, keep);
+                            if (!selected) continue;
+                            scratch.Copy(*chunk, keep, selected);
+                            break;
                         }
                         if (!bound) {
                             if (fold_slot_ != DConstants::INVALID_INDEX)
@@ -6257,6 +6324,7 @@ private:
     bool own_strings_ = false;
     bool batch_strings_ = false;
     idx_t fold_slot_ = DConstants::INVALID_INDEX;
+    bool binary_nonempty_window_ = false;
     bool batch_mode_ = false;
     bool skip_batch_varchar_ = false;
     bool stop_ = false;
@@ -6916,9 +6984,10 @@ static void FoldRepeatedString(DataChunk &chunk, idx_t slot, SelectionVector &ke
 class NativeScanMorsel {
 public:
     NativeScanMorsel(const NativePlan &plan_p,
-                     const TqexExecutionSourceState &state)
+                     const TqexExecutionSourceState &state, bool keep_binary_window_raw = false)
         : plan(plan_p), row_count(0),
           target_rows(ResidentUngroupedScanTargetRows(plan)),
+          keep_binary_window_raw(keep_binary_window_raw),
           columns(plan.scan->output_types.size()),
           omit_raw_varchar(plan.scan->output_types.size(), false) {
         for (auto &aggregate : plan.aggregates) {
@@ -7005,7 +7074,7 @@ public:
                                                           TQEX_BATCH_SCALAR_STRING);
         }
         for (const auto &request : plan.varchar_dictionary_requests) {
-            if (state.CanOmitVarcharRaw(plan, request)) {
+            if (!keep_binary_window_raw && state.CanOmitVarcharRaw(plan, request)) {
                 omit_raw_varchar[request.output_source] = true;
             }
         }
@@ -7343,7 +7412,7 @@ public:
     bool CanUseHostWindow(const TqexExecutionSourceState &state) const {
         if ((!CanUseOrderedPersistentTopN(plan) && !CanUseLateFetchWindow(plan)) || !ScanFiltersPushed(plan) || state.resident_cache_hit ||
             state.resident_cache_build || plan.aggregate_backend->DeviceIndex()<0 ||
-            !state.CanReadRawVarchar(plan) ||
+            (!keep_binary_window_raw && !state.CanReadRawVarchar(plan)) ||
             plan.filter_program || !plan.filter_clauses.empty() || plan.expression_program || plan.fused_expression_program ||
             !plan.expression_instructions.empty() || plan.string_case || !plan.string_transforms.empty() ||
             plan.ordered_sort_keys.empty() || plan.ordered_sort_keys.size()>2 || OrderedWindowLimit(plan)>32)
@@ -7404,6 +7473,7 @@ private:
     const NativePlan &plan;
     idx_t row_count;
     idx_t target_rows;
+    bool keep_binary_window_raw;
     vector<NativeHostColumnBuffer> columns;
     vector<bool> omit_raw_varchar;
 };
@@ -8201,6 +8271,7 @@ static bool CanDeferCompactDistinctState(const NativePlan &plan, const TqexExecu
 #include "execution/fused_length_avg_scan.inc"
 #include "execution/numeric_count_scan.inc"
 #include "execution/int_distinct_scan.inc"
+#include "execution/pair_stats_scan.inc"
 Value GroupedKeyValue(const LogicalType &type, int64_t group_id) {
     switch (type.id()) {
     case LogicalTypeId::TINYINT:
@@ -15324,7 +15395,21 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 if (parallel_threads > 1) {
                     auto &local_state =
                         input.local_state.Cast<TqexExecutionLocalSourceState>();
-                    NativeScanMorsel morsel(*native_plan, state);
+                    // A single raw binary column can use the bounded scan
+                    // even when a cached dictionary exists. Other windows
+                    // retain their current dictionary selection.
+                    const bool keep_binary_raw =
+                        state.varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::AUTO &&
+                        !state.resident_cache_hit && !state.resident_cache_build &&
+                        !native_plan->filter_program && native_plan->filter_clauses.empty() &&
+                        !native_plan->expression_program && !native_plan->fused_expression_program &&
+                        native_plan->expression_instructions.empty() && !native_plan->string_case &&
+                        native_plan->string_transforms.empty() && CanUseOrderedPersistentTopN(*native_plan) &&
+                        OrderedWindowLimit(*native_plan) <= 32 &&
+                        native_plan->aggregate_backend->DeviceIndex() == 0 &&
+                        IsSingleBinaryNonemptyWindow(*native_plan) &&
+                        native_plan->aggregate_backend->HostWindowAPI();
+                    NativeScanMorsel morsel(*native_plan, state, keep_binary_raw);
                     Value bound;
                     const auto &lead = native_plan->ordered_sort_keys.front();
                     const bool feedback = morsel.CanUseHostWindow(state) && !lead.null_order &&
@@ -15339,17 +15424,33 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         phase = now;
                     };
                     const bool parallel_seed = feedback && native_plan->ordered_late_materialized;
+                    TableFilterSet nonempty_scan_filters;
+                    NativeScanRuntimeState nonempty_runtime;
+                    if (feedback && IsSingleBinaryNonemptyWindow(*native_plan)) {
+                        nonempty_runtime = CreateNativeScanRuntimeState(context, scan, &nonempty_scan_filters);
+                    }
+                    const bool binary_nonempty = nonempty_runtime.local_state && nonempty_runtime.global_state;
+                    if (profile_window && binary_nonempty) std::fprintf(stderr, "window fused_nonempty=1\n");
+                    auto *parallel_global = binary_nonempty ? nonempty_runtime.global_state.get() :
+                                                              state.scan_global_state.get();
+                    auto *parallel_local = binary_nonempty ? nonempty_runtime.local_state.get() :
+                                                             local_state.scan_local_state.get();
                     if (feedback && !parallel_seed) {
                         DataChunk seed;
                         seed.Initialize(context.client, scan.output_types);
                         idx_t seed_rows = 0;
+                        SelectionVector seed_selection(binary_nonempty ? STANDARD_VECTOR_SIZE : 0);
                         const auto seed_target = native_plan->ordered_late_materialized ? OrderedWindowLimit(*native_plan) : 4096;
                         while (seed_rows < seed_target) {
                             seed.Reset();
-                            TableFunctionInput args(scan.bind_data.get(), local_state.scan_local_state.get(),
-                                                    state.scan_global_state.get());
+                            TableFunctionInput args(scan.bind_data.get(), parallel_local, parallel_global);
                             scan.function.function(context.client, args, seed);
                             if (!seed.size()) break;
+                            if (binary_nonempty) {
+                                const auto selected = SelectNonemptyPrefix(seed, nullptr, seed_selection);
+                                if (!selected) continue;
+                                seed.Slice(seed_selection, selected);
+                            }
                             if (morsel.WouldExceedStringBudget(seed)) morsel.FlushOrdered(state);
                             morsel.Append(seed);
                             seed_rows += seed.size();
@@ -15360,10 +15461,10 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         log_phase("select", seed_rows);
                     }
                     ParallelChunkScan scan_source(
-                        context, scan, state.scan_global_state.get(),
-                        parallel_threads, local_state.scan_local_state.get(),
+                        context, scan, parallel_global, parallel_threads, parallel_local,
                         morsel.RequiresRawStrings(), feedback ? &lead : nullptr, bound.IsNull() ? nullptr : &bound,
-                        state.window_scan_filters.get());
+                        binary_nonempty ? &nonempty_scan_filters : state.window_scan_filters.get(),
+                        DConstants::INVALID_INDEX, false, binary_nonempty);
                     idx_t since_feedback = 0, forwarded = 0, updates = 0;
                     while (auto *scan_chunk = scan_source.Next()) {
                         if (morsel.WouldExceedStringBudget(*scan_chunk)) {
@@ -15592,6 +15693,10 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 return SourceResultType::FINISHED;
             }
             CompactKeyLayout compact_layout;
+            if (!state.grouped_prepared && TryPairStatsScan(context, *native_plan, state, chunk)) {
+                state.grouped_finished = true;
+                return SourceResultType::FINISHED;
+            }
             if (!state.grouped_prepared && TryIntDistinctStream(context, *native_plan, state, chunk)) {
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;

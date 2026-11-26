@@ -58,6 +58,10 @@ class TestCompactCount(unittest.TestCase):
     def test_concurrent_collision_groups_and_budget(self):
         self._check_collision_groups('v1', 10000, 64 << 20)
 
+    def test_filtered_text_word_hash(self):
+        self._check_collision_groups('v1', 10000, 64 << 20,
+                                     symbol='tqex_rocm_compact_text_count_v1')
+
     def test_owned_collision_groups_and_budget(self):
         self._check_collision_groups('v2', (1 << 24) + 1, 2 << 30)
 
@@ -113,12 +117,15 @@ class TestCompactCount(unittest.TestCase):
             self.skipTest('wide owned-key tier requires 8 GiB free')
         self._check_collision_groups('v2', 1 << 26, 8 << 30)
 
-    def _check_collision_groups(self, version, bound, budget):
+    def _check_collision_groups(self, version, bound, budget, symbol=None):
         default = Path(__file__).resolve().parents[2] / 'native/build/libtqex_libtorch.so'
         lib = C.CDLL(os.environ.get('TQEX_LIBTORCH_LIBRARY', str(default)))
         if not hasattr(lib, 'tqex_rocm_compact_count_v1'):
             self.skipTest('ROCm string kernels not built')
-        getter = getattr(lib, 'tqex_rocm_compact_count_' + version)
+        symbol = symbol or 'tqex_rocm_compact_count_' + version
+        if not hasattr(lib, symbol):
+            self.skipTest(f'{symbol} not built')
+        getter = getattr(lib, symbol)
         getter.restype = C.POINTER(API)
         api = getter().contents
         msg = C.create_string_buffer(256)

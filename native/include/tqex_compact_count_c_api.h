@@ -26,6 +26,7 @@ typedef struct {
     int (*finish)(void *, unsigned, tqex_compact_emit, void *, char *);
     void (*destroy)(void *);
 } tqex_compact_count_api;
+const tqex_compact_count_api *tqex_rocm_compact_text_count_v1(void);
 const tqex_compact_count_api *tqex_rocm_compact_count_v1(void);
 /* Same packet ABI; v2 additionally accepts large inputs with bounded owned keys. */
 const tqex_compact_count_api *tqex_rocm_compact_count_v2(void);

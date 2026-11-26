@@ -65,7 +65,41 @@ __device__ bool same(Slice a, Slice b) {
             return false;
     return true;
 }
-template<bool Case> __global__ void update(const tqex_compact_packet *pack, unsigned b, Slot *t, unsigned mask) {
+// Compact filtered text is compared byte-for-byte after hashing. Read exact
+// eight-byte words to reduce the hash dependency chain on long keys.
+__device__ unsigned hash_words(Slice s) {
+    if (s.n == UINT32_MAX) return 0x3e834693U;
+    U h = 0xcbf29ce484222325ULL ^ s.n;
+    unsigned i = 0;
+    for (; s.n - i >= sizeof(U); i += sizeof(U)) {
+        U word;
+        __builtin_memcpy(&word, s.p + i, sizeof(word));
+        h = (h ^ word) * 0x100000001b3ULL;
+    }
+    for (; i < s.n; ++i) h = (h ^ s.p[i]) * 0x100000001b3ULL;
+    h ^= h >> 32;
+    h *= 0xd6e8feb86659fd93ULL;
+    return unsigned(h ^ (h >> 32));
+}
+
+__device__ bool same_words(Slice a, Slice b) {
+    if (a.n != b.n) return false;
+    if (a.n == UINT32_MAX) return true;
+    unsigned i = 0;
+    for (; a.n - i >= sizeof(U); i += sizeof(U)) {
+        U left, right;
+        __builtin_memcpy(&left, a.p + i, sizeof(left));
+        __builtin_memcpy(&right, b.p + i, sizeof(right));
+        if (left != right) return false;
+    }
+    for (; i < a.n; ++i) {
+        if (a.p[i] != b.p[i]) return false;
+    }
+    return true;
+}
+
+template<bool Case, bool WordHash> __global__ void update(const tqex_compact_packet *pack, unsigned b,
+                                                           Slot *t, unsigned mask) {
     unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
     auto &p = pack[b];
     if (r >= p.rows)
@@ -73,14 +107,16 @@ template<bool Case> __global__ void update(const tqex_compact_packet *pack, unsi
     unsigned c = p.codes[r];
     U token = (U(b + 1) << 32) | c;
     auto s = load<Case>(p, c);
-    unsigned slot = hash(s) & mask;
+    unsigned slot = (WordHash ? hash_words(s) : hash(s)) & mask;
     for (;; slot = (slot + 1) & mask) {
         U old = atomicCAS(&t[slot].key, 0ULL, token);
-        if (!old || token == old || same(s, load<Case>(pack[(old >> 32) - 1], unsigned(old)))) {
-            atomicAdd(&t[slot].count, 1ULL);
-            atomicMax(&t[slot].first_inv, ~U(p.positions[r]));
-            return;
+        if (old && token != old) {
+            const auto other = load<Case>(pack[(old >> 32) - 1], unsigned(old));
+            if (!(WordHash ? same_words(s, other) : same(s, other))) continue;
         }
+        atomicAdd(&t[slot].count, 1ULL);
+        atomicMax(&t[slot].first_inv, ~U(p.positions[r]));
+        return;
     }
 }
 constexpr unsigned bins = 2048;
@@ -308,7 +344,7 @@ template<unsigned MaxSlots = (1u << 24), bool Distinct = false> int create(unsig
         return TQEX_COMPACT_ERROR;
     }
 }
-template<bool Minute = false, bool Case = false, bool Distinct = false>
+template<bool Minute = false, bool Case = false, bool Distinct = false, bool WordHash = false>
 int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
     try {
         auto &s = *static_cast<Session *>(opaque);
@@ -405,7 +441,7 @@ int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
         } else {
             s.hp[b] = current;
             send(s.dp + b, s.hp + b, sizeof(current));
-            update<Case><<<(p.rows + 255) / 256, 256, 0, wk.stream>>>(s.dp, b, s.t, s.size - 1);
+            update<Case, WordHash><<<(p.rows + 255) / 256, 256, 0, wk.stream>>>(s.dp, b, s.t, s.size - 1);
         }
         ok(hipGetLastError());
         ok(hipStreamSynchronize(wk.stream));
@@ -554,6 +590,12 @@ extern "C" int tqex_rocm_compact_count_window_v1(void *opaque, unsigned k, unsig
                                                 tqex_compact_emit emit, void *ctx, char *err) {
     return conditional ? streaming::finish_window<true>(opaque, k, skip, emit, ctx, err)
                        : streaming::finish_window<false>(opaque, k, skip, emit, ctx, err);
+}
+extern "C" const tqex_compact_count_api *tqex_rocm_compact_text_count_v1() {
+    static const tqex_compact_count_api api = {
+        streaming::create_v1, streaming::push<false, false, false, true>,
+        streaming::finish<false>, streaming::destroy};
+    return &api;
 }
 extern "C" const tqex_compact_count_api *tqex_rocm_compact_count_v1() {
     static const tqex_compact_count_api api = {streaming::create_v1, streaming::push,

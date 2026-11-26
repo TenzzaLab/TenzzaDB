@@ -4,6 +4,7 @@
 #include "tqex_length_avg_api.hpp"
 #include "tqex_numeric_count_api.hpp"
 #include "tqex_int_distinct_api.hpp"
+#include "tqex_pair_stats_api.hpp"
 
 #include "duckdb/common/common.hpp"
 #include "tqex_aggregate_c_api.h"
@@ -1401,6 +1402,7 @@ public:
     void Destroy(tqex_aggregate_state *state) const;
 
     int32_t DeviceIndex() const;
+    const tqex_compact_count_api *CompactTextCountAPI() const;
     const tqex_compact_count_api *CompactCountAPI(bool large_input, bool minute_key, bool case_key = false, bool distinct = false) const;
     decltype(&tqex_rocm_small_text_min_count_v1) SmallTextMinCountAPI() const;
     const tqex_text_contains_api *TextContainsAPI() const;
@@ -1408,6 +1410,7 @@ public:
     const tqex_length_avg::API *LengthAvgAPI() const;
     const tqex_numeric_count::API *NumericCountAPI() const;
     const tqex_int_distinct::API *IntDistinctAPI() const;
+    const tqex_pair_stats::API *PairStatsAPI() const;
     decltype(&tqex_rocm_host_window_v1) HostWindowAPI() const;
     uintptr_t ModuleIdentity() const;
     const string &Path() const;

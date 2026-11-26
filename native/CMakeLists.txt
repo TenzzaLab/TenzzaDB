@@ -75,6 +75,7 @@ if(TQEX_ROCM_STRING_KERNELS)
         src/tqex_rocm_length_avg.hip
         src/tqex_rocm_numeric_count.hip
         src/tqex_rocm_int_distinct.hip
+        src/tqex_rocm_pair_stats.hip
         src/tqex_rocm_mask_count.hip
         src/tqex_rocm_selection_export.hip
         src/tqex_rocm_string_kernels.cpp

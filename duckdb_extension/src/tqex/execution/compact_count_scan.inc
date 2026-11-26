@@ -7,6 +7,8 @@ struct CompactKeyLayout {
     idx_t text_request = 0, case_key = DConstants::INVALID_INDEX;
     idx_t distinct_slot = DConstants::INVALID_INDEX;
     vector<idx_t> numbers;
+    bool filtered_text = false;
+    bool require_fast_text = false;
 };
 #include "compact_case_scan.inc"
 // A storage hint is not proof of a predicate. Accept only a direct comparison
@@ -31,10 +33,21 @@ bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s
     if (p.string_case) return CompactCaseAdmitted(p, s, layout);
     const bool distinct = p.grouped_aggregates.size() == 1 &&
         p.grouped_aggregates.front().backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT;
+    // Limit the warm path and the alternative text hash to a single
+    // COUNT(*) key filtered by text and multiple storage columns.
+    layout.filtered_text = !distinct && p.grouped_keys.size() == 1 &&
+        p.grouped_aggregates.size() == 1 &&
+        p.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
+        p.scan && ScanFiltersPushed(p) && p.scan->table_filters->filters.size() >= 3 &&
+        p.string_filters.size() == 1 && p.string_filters[0].literal.empty() &&
+        p.string_filters[0].kind == TQEX_STRING_PREDICATE_NE &&
+        p.scan->bind_data && p.scan->function.name == "seq_scan" &&
+        p.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly();
     if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 || !p.scan ||
         !p.scan->bind_data || p.scan->function.name != "seq_scan" || !s.scan_global_state ||
         s.resident_cache_hit || s.resident_cache_build ||
-        s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF ||
+        (s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF &&
+         (!layout.filtered_text || s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::AUTO)) ||
         p.varchar_dictionary_requests.size() != 1 || !p.filter_clauses.empty() ||
         !CompactScanOwnsFilter(p, distinct) || !p.string_transforms.empty() || p.string_case ||
         p.grouped_filtered_topn || !p.grouped_affine_outputs.empty() ||
@@ -42,6 +55,7 @@ bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         (p.grouped_keys.size() != 3 && !p.expression_input_indices.empty()))
         return false;
+    layout.require_fast_text = s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF;
     const auto &req = p.varchar_dictionary_requests[0];
     if (distinct) {
         const auto &agg = p.grouped_aggregates.front();
@@ -270,7 +284,13 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
     } else if (multi_filter) {
         counter_bound = std::min<idx_t>(bound, 1u << 20);
     }
-    const auto *available = p.aggregate_backend->CompactCountAPI(counter_bound > (1u << 24), minute, conditional, distinct);
+    const auto *available = layout.filtered_text ? p.aggregate_backend->CompactTextCountAPI()
+                                                   : nullptr;
+    if (!available) {
+        if (layout.require_fast_text)
+            return false;
+        available = p.aggregate_backend->CompactCountAPI(counter_bound > (1u << 24), minute, conditional, distinct);
+    }
     if (!available) return false;
     const auto &api = *available;
     unsigned workers = std::min<idx_t>(
@@ -368,9 +388,11 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
                     if (found != n) chunk.Slice(keep, found);
                     n = found;
                 }
-                if (rows_read.fetch_add(n) + n > (1u << 27))
+                const auto row_bound = layout.filtered_text ? counter_bound : (1u << 27);
+                if (rows_read.fetch_add(n) + n > row_bound)
                     throw CompactScanLimit{};
-                if (a.codes.size() >= 32768 || a.bytes.size() >= (4u << 20))
+                if (a.codes.size() >= (layout.filtered_text ? 131072u : 32768u) ||
+                    a.bytes.size() >= (layout.filtered_text ? (16u << 20) : (4u << 20)))
                     flush();
                 auto &v = chunk.data[req.output_source];
                 UnifiedVectorFormat f, g;
