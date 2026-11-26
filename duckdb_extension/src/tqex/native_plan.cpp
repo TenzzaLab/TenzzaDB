@@ -10,6 +10,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/function/scalar/string_common.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
@@ -49,6 +50,11 @@
 
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
+
+#if defined(__linux__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 namespace duckdb {
 namespace tqex {
@@ -135,7 +141,7 @@ bool PeelIdentityProjectionChain(const LogicalOperator *&source,
                                  const LogicalProjection *&first_projection,
                                  const LogicalProjection *&last_projection, string &error);
 optional_idx FindScanColumn(const LogicalGet &get, idx_t primary_column);
-unique_ptr<TableFilterSet> CopyNativeScanFilters(const LogicalGet &get);
+unique_ptr<TableFilterSet> CopyNativeScanFilters(const LogicalGet &get, bool accelerate_contains = false);
 bool StorageOwnsGroupedComparison(const TableFilter &filter, const LogicalType &type);
 idx_t NativeScanColumnCount(const LogicalGet &get);
 const LogicalType &NativeScanColumnType(const LogicalGet &get, idx_t scan_index);
@@ -3633,7 +3639,59 @@ optional_idx FindScanColumn(const LogicalGet &get, idx_t primary_column) {
 // that a full rescan dominates; execution then also disables those caches.
 constexpr idx_t NATIVE_FILTER_PUSHDOWN_MIN_ROWS = 10ULL * 1000ULL * 1000ULL;
 
-unique_ptr<TableFilterSet> CopyNativeScanFilters(const LogicalGet &get) {
+#if defined(__linux__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+struct NativeStorageContains {
+    template <class L, class R, class O>
+    __attribute__((target("avx2"))) static O Operation(L text, R needle) {
+        const auto n = text.GetSize(), m = needle.GetSize();
+        if (!m) return true;
+        if (m > n) return false;
+        const auto *p = text.GetData();
+        const auto *q = needle.GetData();
+        const auto count = n - m + 1;
+        auto front = _mm256_set1_epi8(q[0]);
+        auto back = _mm256_set1_epi8(q[m - 1]);
+        idx_t i = 0;
+        for (; i + 32 <= count; i += 32) {
+            auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + i));
+            auto b = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + i + m - 1));
+            auto candidates = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_and_si256(
+                _mm256_cmpeq_epi8(a, front), _mm256_cmpeq_epi8(b, back))));
+            while (candidates) {
+                const auto offset = __builtin_ctz(candidates);
+                if (std::memcmp(p + i + offset, q, m) == 0) return true;
+                candidates &= candidates - 1;
+            }
+        }
+        return FindStrInStr(reinterpret_cast<const unsigned char *>(p + i), n - i,
+                            reinterpret_cast<const unsigned char *>(q), m) != DConstants::INVALID_INDEX;
+    }
+};
+
+static void AccelerateStorageContains(TableFilter &filter, const LogicalType &type) {
+    if (type != LogicalType::VARCHAR || !StringType::GetCollation(type).empty() ||
+        filter.filter_type != TableFilterType::EXPRESSION_FILTER || !__builtin_cpu_supports("avx2")) return;
+    auto *expression = filter.Cast<ExpressionFilter>().expr.get();
+    if (!expression || expression->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return;
+    auto &bound = expression->Cast<BoundFunctionExpression>();
+    if (bound.function.name != "contains" || bound.bind_info || bound.children.size() != 2 ||
+        bound.children[0]->GetExpressionClass() != ExpressionClass::BOUND_REF ||
+        bound.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+        bound.children[0]->return_type != LogicalType::VARCHAR ||
+        bound.children[1]->return_type != LogicalType::VARCHAR ||
+        !StringType::GetCollation(bound.children[0]->return_type).empty() ||
+        !StringType::GetCollation(bound.children[1]->return_type).empty()) return;
+    using Callback = void (*)(DataChunk &, ExpressionState &, Vector &);
+    const auto builtin = GetStringContains();
+    const auto registered = builtin.function.target<Callback>();
+    const auto actual = bound.function.function.target<Callback>();
+    if (!registered || !actual || *registered != *actual) return;
+    bound.function.function = ScalarFunction::BinaryFunction<string_t, string_t, bool, NativeStorageContains>;
+    if (std::getenv("TQEX_BOUND_PROFILE")) std::fprintf(stderr, "window storage_contains=avx2\n");
+}
+#endif
+
+unique_ptr<TableFilterSet> CopyNativeScanFilters(const LogicalGet &get, bool accelerate_contains) {
     auto filters = make_uniq<TableFilterSet>();
     if (get.function.name != "seq_scan" || !get.bind_data) {
         return filters;
@@ -3658,7 +3716,14 @@ unique_ptr<TableFilterSet> CopyNativeScanFilters(const LogicalGet &get) {
             // instead of handing a partially keyed set to the table scan.
             return make_uniq<TableFilterSet>();
         }
-        filters->filters.emplace(column_index.GetIndex(), entry.second->Copy());
+        auto copy = entry.second->Copy();
+#if defined(__linux__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (accelerate_contains)
+            AccelerateStorageContains(*copy, NativeScanColumnType(get, column_index.GetIndex()));
+#else
+        (void)accelerate_contains;
+#endif
+        filters->filters.emplace(column_index.GetIndex(), std::move(copy));
     }
     return filters;
 }
@@ -17674,7 +17739,7 @@ NativePlanCandidate LowerLateMaterializedOrderedScan(const LogicalOperator &root
     scan->output_types = NativeScanOutputTypes(right_get);
     scan->column_ids = right_get.GetColumnIds();
     scan->projection_ids.clear();
-    scan->table_filters = CopyNativeScanFilters(right_get);
+    scan->table_filters = CopyNativeScanFilters(right_get, true);
     native_plan->scan = std::move(scan);
     AddPrimaryScanVarcharDictionaryRequestsForStringFilters(
         *native_plan, right_get);
