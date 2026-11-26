@@ -6,6 +6,35 @@ import duckdb.duckdb
 import pytest
 
 
+def test_streamed_contains_min_count(tmp_path, capfd, monkeypatch):
+    if os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE') != 'cuda:0':
+        pytest.skip('requires ROCm text contains')
+    ctypes.CDLL(duckdb.duckdb.__file__, mode=ctypes.RTLD_GLOBAL)
+    from test_workloads.TPCH.benchmark_native_vs_duckdb import _TqexSqlExecutor
+    db = tmp_path / 'streamed_min.duckdb'
+    with duckdb.connect(str(db), config={'threads': 8}) as con:
+        con.execute("""create table t as select case when i%11=0 then null
+            when i%7=0 then '' else (i%17)::varchar || chr(0) end k,
+            case when i%13=0 then null when i%10019=0 then 'hit'||chr(0)
+            when i%11719=0 then chr(0)||'hit' when i%769=0 then 'dense'||(i%73)::varchar
+            when i%3=0 then 'Hit' else 'hi' end v from range(10000000) r(i)""")
+    monkeypatch.setenv('TQEX_SMALL_GROUP_TRACE', '1')
+    for needle, offset, streamed in [('hit', 2, True), ('absent', 0, True), ('dense', 0, False)]:
+        sql = f"select k, min(v), count(*) n from t where k <> '' and v like '%{needle}%' group by k order by n desc"
+        with duckdb.connect(str(db), config={'threads': 8}) as con:
+            all_rows = con.execute(sql).fetchall()
+        target = _TqexSqlExecutor(database_path=db, mode='tqex-gpu', device='cuda:0', require_native=True)
+        try:
+            target.configure_first_execution()
+            _, _, rows, status = target.measure(0, f'{sql} limit 10 offset {offset}')
+        finally:
+            target.close()
+        assert [r[2] for r in rows] == [r[2] for r in all_rows[offset:offset+10]]
+        assert set(rows) <= set(all_rows) and len(set(rows)) == len(rows)
+        assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
+        assert ('streamed text contains matched=' in capfd.readouterr().err) == streamed
+
+
 def test_small_text_min_count_exact_window(tmp_path, capfd, monkeypatch):
     if os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE') != 'cuda:0':
         pytest.skip('requires ROCm small text group execution')

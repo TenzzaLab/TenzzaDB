@@ -40,6 +40,13 @@ typedef struct { uint32_t first, minimum, count; } tqex_small_group;
 /* Output row references are one-based; zero minimum denotes SQL NULL. */
 int tqex_rocm_small_text_min_count_v1(tqex_small_text keys, tqex_small_text values,
     uint32_t rows, uint32_t limit, tqex_small_group *out, uint32_t *written, char *error);
+/* One synchronous filter packet at a time per worker. Output is one byte per row. */
+typedef struct {
+    int (*match)(void **worker, tqex_small_text, uint32_t rows, const uint8_t *, uint32_t length,
+                 uint8_t *matches, char *error);
+    void (*destroy)(void *worker);
+} tqex_text_contains_api;
+const tqex_text_contains_api *tqex_rocm_text_contains_v1(void);
 /* Keys: validity byte (text=1, integer=2, timestamp=4), int64, int64
  * microsecond TIMESTAMP, then VARCHAR bytes. finish returns the timestamp
  * field normalized to a nullable int64 SQL minute on the device. */

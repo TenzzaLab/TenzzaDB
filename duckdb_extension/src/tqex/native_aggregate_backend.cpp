@@ -9255,6 +9255,11 @@ decltype(&tqex_rocm_small_text_min_count_v1) NativeAggregateBackend::SmallTextMi
     return LoadSymbol<decltype(&tqex_rocm_small_text_min_count_v1)>(handle, "tqex_rocm_small_text_min_count_v1");
 }
 
+const tqex_text_contains_api *NativeAggregateBackend::TextContainsAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_rocm_text_contains_v1)>(handle, "tqex_rocm_text_contains_v1");
+    return get ? get() : nullptr;
+}
+
 const tqex_length_avg::API *NativeAggregateBackend::LengthAvgAPI() const {
     const auto get = LoadSymbol<decltype(&tqex_rocm_length_avg_v1)>(handle, "tqex_rocm_length_avg_v1");
     return get ? get() : nullptr;

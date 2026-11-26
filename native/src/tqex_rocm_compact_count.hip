@@ -658,6 +658,77 @@ extern "C" int tqex_rocm_small_text_min_count_v1(tqex_small_text keys, tqex_smal
     } catch (const Limit &) { return TQEX_COMPACT_RETRY; }
     catch (const std::exception &e) { snprintf(err,256,"%s",e.what()); return TQEX_COMPACT_ERROR; }
 }
+namespace {
+constexpr unsigned contains_rows = 65536, contains_bytes = 8u << 20, contains_literal = 64;
+struct ContainsWorker {
+    Arena arena;
+    uint8_t *bytes, *flags, *valid, *needle;
+    int64_t *ends;
+    ContainsWorker() {
+        arena.cap = 10u << 20;
+        bytes = arena.alloc<uint8_t>(contains_bytes);
+        flags = arena.alloc<uint8_t>(contains_rows);
+        valid = arena.alloc<uint8_t>(contains_rows);
+        needle = arena.alloc<uint8_t>(contains_literal);
+        ends = arena.alloc<int64_t>(contains_rows + 1);
+    }
+};
+
+__global__ void literal_contains(tqex_small_text input, unsigned rows, const uint8_t *needle,
+                                 unsigned length, uint8_t *match) {
+    const unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    match[r] = 0;
+    if (input.valid && !input.valid[r]) return;
+    const auto begin = input.ends[r], end = input.ends[r + 1];
+    for (auto start = begin; start + length <= end; ++start) {
+        if (input.bytes[start] != needle[0] || input.bytes[start + length - 1] != needle[length - 1]) continue;
+        unsigned i = 1;
+        while (i + 1 < length && input.bytes[start + i] == needle[i]) ++i;
+        if (i + 1 >= length) { match[r] = 1; return; }
+    }
+}
+
+int contains_match(void **opaque, tqex_small_text input, unsigned rows, const uint8_t *needle,
+                   unsigned length, uint8_t *match, char *error) {
+    auto stream = hipStreamPerThread;
+    try {
+        if (!rows || rows > contains_rows || input.nbytes > contains_bytes || !length || length > contains_literal)
+            return TQEX_COMPACT_RETRY;
+        if (!opaque || !input.ends || !needle || !match || (input.nbytes && !input.bytes) ||
+            input.ends[0] || input.ends[rows] != input.nbytes || !std::is_sorted(input.ends, input.ends + rows + 1))
+            throw std::invalid_argument("invalid contains packet");
+        ok(hipSetDevice(0));
+        if (!*opaque) *opaque = new ContainsWorker;
+        auto &w = *static_cast<ContainsWorker *>(*opaque);
+        auto send = [&](void *out, const void *in, size_t size) {
+            if (size) ok(hipMemcpyAsync(out, in, size, hipMemcpyHostToDevice, stream));
+        };
+        send(w.bytes, input.bytes, input.nbytes);
+        send(w.ends, input.ends, sizeof(int64_t) * (rows + 1));
+        if (input.valid) send(w.valid, input.valid, rows);
+        send(w.needle, needle, length);
+        tqex_small_text device_input{w.ends, w.bytes, input.valid ? w.valid : nullptr, input.nbytes};
+        literal_contains<<<(rows + 255) / 256, 256, 0, stream>>>(device_input, rows, w.needle, length, w.flags);
+        ok(hipGetLastError());
+        ok(hipMemcpyAsync(match, w.flags, rows, hipMemcpyDeviceToHost, stream));
+        ok(hipStreamSynchronize(stream));
+        return TQEX_COMPACT_OK;
+    } catch (const std::exception &e) {
+        if (hipStreamSynchronize(stream) == hipSuccess && dynamic_cast<const Limit *>(&e)) return TQEX_COMPACT_RETRY;
+        std::snprintf(error, 256, "%s", e.what());
+        return TQEX_COMPACT_ERROR;
+    }
+}
+
+void contains_destroy(void *worker) { delete static_cast<ContainsWorker *>(worker); }
+}
+
+extern "C" const tqex_text_contains_api *tqex_rocm_text_contains_v1() {
+    static const tqex_text_contains_api api{contains_match, contains_destroy};
+    return &api;
+}
+
 extern "C" const tqex_compact_count_api *tqex_rocm_compact_minute_count_v1() {
     static const tqex_compact_count_api api = {streaming::create<(1u << 27)>, streaming::push<true>,
                                                streaming::finish, streaming::destroy};

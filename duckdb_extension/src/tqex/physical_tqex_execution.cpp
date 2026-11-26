@@ -26,6 +26,7 @@
 
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/function/partition_stats.hpp"
+#include "duckdb/function/scalar/string_common.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -42,7 +43,9 @@
 #include "duckdb/planner/filter/null_filter.hpp"
 #include "duckdb/execution/partition_info.hpp"
 #include "duckdb/planner/filter/dynamic_filter.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/optional_filter.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
@@ -8008,8 +8011,14 @@ public:
         row_count = 0;
     }
 
-    bool FinishSmallTextWindow(TqexExecutionSourceState &state, DataChunk &out) {
-        if (already_flushed || !row_count || row_count > 8192 || !plan.aggregate_backend ||
+    void AppendSmallTextMatch(idx_t key, idx_t value, const Value &group, const Value &text) {
+        columns[key].AppendValue(group);
+        columns[value].AppendValue(text);
+        ++row_count;
+    }
+
+    static bool SmallTextWindowEligible(const NativePlan &plan, const TqexExecutionSourceState &state) {
+        if (!plan.scan || !plan.aggregate_backend ||
             plan.aggregate_backend->DeviceIndex() != 0 || state.resident_cache_hit || state.resident_cache_build ||
             state.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF ||
             plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
@@ -8029,15 +8038,24 @@ public:
             count.result_type != LogicalType::BIGINT) return false;
         const auto key = plan.grouped_keys.empty() ? plan.grouped_group_key_input_index : plan.grouped_keys[0].runtime_source_index;
         const auto value = min.runtime_input_index;
-        if (key >= columns.size() || value >= columns.size() || omit_raw_varchar[key] || omit_raw_varchar[value] ||
-            columns[key].RowCount() != row_count || columns[value].RowCount() != row_count ||
+        if (key >= plan.scan->output_types.size() || value >= plan.scan->output_types.size() ||
             plan.scan->output_types[key] != LogicalType::VARCHAR || plan.scan->output_types[value] != LogicalType::VARCHAR ||
             !StringType::GetCollation(plan.scan->output_types[key]).empty() ||
             !StringType::GetCollation(plan.scan->output_types[value]).empty() ||
-            columns[key].StringByteSize() + columns[value].StringByteSize() > (8u<<20) ||
             std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes()) < (32u<<20)) return false;
         for (const auto &req : plan.varchar_dictionary_requests) if (!req.bound_collation.empty()) return false;
         for (auto source : plan.grouped_output_sources) if (source > 2) return false;
+        return true;
+    }
+
+    bool FinishSmallTextWindow(TqexExecutionSourceState &state, DataChunk &out) {
+        if (already_flushed || !row_count || row_count > 8192 || !SmallTextWindowEligible(plan, state)) return false;
+        const idx_t m = plan.grouped_aggregates[0].string_min ? 0 : 1;
+        const auto key = plan.grouped_keys.empty() ? plan.grouped_group_key_input_index : plan.grouped_keys[0].runtime_source_index;
+        const auto value = plan.grouped_aggregates[m].runtime_input_index;
+        if (omit_raw_varchar[key] || omit_raw_varchar[value] ||
+            columns[key].RowCount() != row_count || columns[value].RowCount() != row_count ||
+            columns[key].StringByteSize() + columns[value].StringByteSize() > (8u<<20)) return false;
         auto api = plan.aggregate_backend->SmallTextMinCountAPI();
         if (!api) return false;
         auto text = [&](idx_t i) { auto &c = columns[i]; return tqex_small_text{c.StringOffsets(), c.StringBytes(), c.Validity(), NumericCast<uint32_t>(c.StringByteSize())}; };
@@ -8105,6 +8123,7 @@ const LogicalType &GroupedKeyType(const NativePlan &plan, idx_t key_index) {
 }
 
 #include "execution/compact_count_scan.inc"
+#include "execution/streamed_text_min_scan.inc"
 
 static bool CanDeferCompactDistinctState(const NativePlan &plan, const TqexExecutionSourceState &state) {
     CompactKeyLayout layout;
@@ -15523,6 +15542,10 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     state.grouped_finished = true;
                     return SourceResultType::FINISHED;
                 }
+            }
+            if (!state.grouped_prepared && TryStreamedTextMinScan(context, *native_plan, state, chunk)) {
+                state.grouped_finished = true;
+                return SourceResultType::FINISHED;
             }
             if (state.generic_grouped_deferred) {
                 state.InitializeGenericGroupedState(*native_plan);
