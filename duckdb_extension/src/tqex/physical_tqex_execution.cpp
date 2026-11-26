@@ -38,6 +38,8 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/planner/filter/conjunction_filter.hpp"
+#include "duckdb/planner/filter/null_filter.hpp"
 #include "duckdb/execution/partition_info.hpp"
 #include "duckdb/planner/filter/dynamic_filter.hpp"
 #include "duckdb/planner/filter/optional_filter.hpp"
@@ -5847,16 +5849,18 @@ struct NativeScanRuntimeState {
 };
 
 NativeScanRuntimeState CreateNativeScanRuntimeState(ExecutionContext &context,
-                                                    const NativeScanSpec &scan) {
+                                                    const NativeScanSpec &scan,
+                                                    TableFilterSet *filters = nullptr) {
     NativeScanRuntimeState result;
+    auto *table_filters = filters ? filters : scan.table_filters.get();
     if (scan.function.init_global) {
         TableFunctionInitInput input(scan.bind_data.get(), scan.column_ids, scan.projection_ids,
-                                     scan.table_filters.get());
+                                     table_filters);
         result.global_state = scan.function.init_global(context.client, input);
     }
     if (scan.function.init_local) {
         TableFunctionInitInput input(scan.bind_data.get(), scan.column_ids, scan.projection_ids,
-                                     scan.table_filters.get());
+                                     table_filters);
         result.local_state = scan.function.init_local(context, input, result.global_state.get());
     }
     return result;

@@ -117,7 +117,8 @@ struct CCPayload {
     std::vector<uint32_t> ends{0}, codes;
     std::vector<int64_t> ids;
 };
-bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &output, const CompactKeyLayout &layout) {
+bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &output,
+                        const CompactKeyLayout &layout, bool *frozen_attempt) {
     const auto &scan = *p.scan;
     const auto bound = scan.bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows();
     if (bound > (1u << 27))
@@ -125,19 +126,64 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
     const bool minute = layout.minute != DConstants::INVALID_INDEX;
     const bool conditional = layout.case_key != DConstants::INVALID_INDEX;
     const bool distinct = layout.distinct_slot != DConstants::INVALID_INDEX;
-    const auto *available = p.aggregate_backend->CompactCountAPI(bound > (1u << 24), minute, conditional, distinct);
-    if (!available)
-        return false;
-    const auto &api = *available;
     const auto &req = p.varchar_dictionary_requests[layout.text_request];
     const bool pair = layout.number != DConstants::INVALID_INDEX;
+    unique_ptr<TableFilterSet> frozen_filters;
+    using FrozenPair = std::pair<Value, Value>;
+    vector<FrozenPair> frozen;
     // Leave the ordinary native cursor untouched, even if the fast scan exhausts
     // its budget after claiming row groups. Both cursors share one snapshot.
     auto runtime = CreateNativeScanRuntimeState(ctx, scan);
+    if (!runtime.global_state || !runtime.local_state)
+        return false;
+    const auto number_slot = pair ? p.grouped_keys[layout.number].runtime_source_index : DConstants::INVALID_INDEX;
+    if (frozen_attempt && pair && !minute && !distinct && !conditional && p.grouped_unordered_limit && p.grouped_offset == 0 &&
+        p.grouped_limit <= 16 && !ScanFiltersPushed(p)) {
+        // Unordered LIMIT accepts any K different groups. Seed from one
+        // vector, then count those keys over the entire same snapshot.
+        DataChunk first;
+        first.Initialize(ctx.client, scan.output_types);
+        TableFunctionInput in(scan.bind_data.get(), runtime.local_state.get(), runtime.global_state.get());
+        scan.function.function(ctx.client, in, first);
+        for (idx_t r = 0; r < first.size() && frozen.size() < NumericCast<idx_t>(p.grouped_limit); ++r) {
+            const auto number = first.GetValue(number_slot, r);
+            const auto text = first.GetValue(req.output_source, r);
+            if (std::none_of(frozen.begin(), frozen.end(), [&](const FrozenPair &key) {
+                    return Value::NotDistinctFrom(key.first, number) && Value::NotDistinctFrom(key.second, text);
+                })) frozen.emplace_back(number, text);
+        }
+        if (frozen.size() == NumericCast<idx_t>(p.grouped_limit)) {
+            vector<Value> numbers;
+            auto numeric_filter = make_uniq<ConjunctionOrFilter>();
+            for (const auto &key : frozen) {
+                const auto &number = key.first;
+                if (std::any_of(numbers.begin(), numbers.end(), [&](const Value &v) {
+                        return Value::NotDistinctFrom(v, number);
+                    })) continue;
+                numbers.push_back(number);
+                if (number.IsNull()) numeric_filter->child_filters.push_back(make_uniq<IsNullFilter>());
+                else numeric_filter->child_filters.push_back(
+                    make_uniq<ConstantFilter>(ExpressionType::COMPARE_EQUAL, number));
+            }
+            frozen_filters = make_uniq<TableFilterSet>();
+            frozen_filters->filters.emplace(number_slot, std::move(numeric_filter));
+            *frozen_attempt = true;
+        } else {
+            frozen.clear();
+        }
+        runtime.local_state.reset();
+        runtime = CreateNativeScanRuntimeState(ctx, scan, frozen_filters.get());
+    }
     auto global = runtime.global_state.get();
     auto seed = runtime.local_state.get();
-    if (!global || !seed)
-        return false;
+    if (!global || !seed) return false;
+    auto *scan_filters = frozen_filters ? frozen_filters.get() : scan.table_filters.get();
+    // Reuse the streaming GPU counter. This experiment admits a bounded
+    // number of matching rows; dense input retries the ordinary native plan.
+    const auto counter_bound = frozen_filters ? std::min<idx_t>(bound, 1u << 18) : bound;
+    const auto *available = p.aggregate_backend->CompactCountAPI(counter_bound > (1u << 24), minute, conditional, distinct);
+    if (!available) return false;
+    const auto &api = *available;
     unsigned workers = std::min<idx_t>(
         std::min<idx_t>(8, TaskScheduler::GetScheduler(ctx.client).NumberOfThreads()),
         std::max<idx_t>(1, global->MaxThreads()));
@@ -152,7 +198,7 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
     char msg[256]{};
     gpu.api = &api;
     const auto init =
-        api.create(NumericCast<unsigned>(bound), workers,
+        api.create(NumericCast<unsigned>(counter_bound), workers,
                    std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes()),
                    &gpu.session, msg);
     if (init == TQEX_COMPACT_RETRY)
@@ -169,7 +215,7 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
             unique_ptr<LocalTableFunctionState> owned;
             if (w) {
                 TableFunctionInitInput ti(scan.bind_data.get(), scan.column_ids,
-                                          scan.projection_ids, scan.table_filters.get());
+                                          scan.projection_ids, scan_filters);
                 owned = scan.function.init_local(ctx, ti, global);
             }
             TableFunctionInput in(scan.bind_data.get(), w ? owned.get() : seed, global);
@@ -206,6 +252,20 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
                 idx_t n = chunk.size();
                 if (!n)
                     break;
+                if (frozen_filters) {
+                    SelectionVector keep(n);
+                    idx_t found = 0;
+                    for (idx_t r = 0; r < n; ++r) {
+                        const auto number = chunk.GetValue(number_slot, r);
+                        const auto text = chunk.GetValue(req.output_source, r);
+                        if (std::any_of(frozen.begin(), frozen.end(), [&](const FrozenPair &key) {
+                                return Value::NotDistinctFrom(key.first, number) && Value::NotDistinctFrom(key.second, text);
+                            })) keep.set_index(found++, r);
+                    }
+                    if (!found) continue;
+                    if (found != n) chunk.Slice(keep, found);
+                    n = found;
+                }
                 if (rows_read.fetch_add(n) + n > (1u << 27))
                     throw CompactScanLimit{};
                 if (a.codes.size() >= 32768 || a.bytes.size() >= (4u << 20))
@@ -494,6 +554,13 @@ bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &outp
     }
     if (trace)
         std::fprintf(stderr, "TQEX_COMPACT_COUNT complete rows_read=%llu%s\n",
-                     static_cast<unsigned long long>(rows_read.load()), conditional ? " key=conditional" : "");
+                     static_cast<unsigned long long>(rows_read.load()),
+                     frozen_filters ? " key=frozen_pair" : conditional ? " key=conditional" : "");
     return true;
+}
+
+bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &output, const CompactKeyLayout &layout) {
+    bool frozen_attempt = false;
+    if (TryRunCompactCount(ctx, p, output, layout, &frozen_attempt)) return true;
+    return frozen_attempt && TryRunCompactCount(ctx, p, output, layout, nullptr);
 }

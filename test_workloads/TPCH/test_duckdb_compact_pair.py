@@ -10,6 +10,41 @@ import torch
 
 @unittest.skipUnless(torch.version.hip and torch.cuda.is_available(), 'ROCm device required')
 class CompactPairTest(unittest.TestCase):
+    def test_frozen_unordered_groups(self):
+        import duckdb.duckdb as duckdb_lib
+        ctypes.CDLL(duckdb_lib.__file__, mode=ctypes.RTLD_GLOBAL)
+        from test_workloads.TPCH.benchmark_native_vs_duckdb import _TqexSqlExecutor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'frozen.duckdb'
+            with duckdb.connect(str(path)) as oracle:
+                # This includes repeated seed keys, NULL and embedded-NUL keys,
+                # and enough matching rows to exceed the small counter budget.
+                oracle.execute("""CREATE TABLE dense AS SELECT CASE WHEN i%3=0
+                    THEN NULL ELSE (-9223372036854775808)::BIGINT END a,
+                    CASE i%3 WHEN 0 THEN NULL WHEN 1 THEN '' ELSE 'x'||chr(0)||'y' END b
+                    FROM range(300003) t(i)""")
+                oracle.execute("""CREATE TABLE sparse AS SELECT CASE WHEN i%7=0
+                    THEN NULL ELSE i%13003 END::BIGINT a,
+                    CASE i%3 WHEN 0 THEN NULL WHEN 1 THEN '' ELSE 'x'||chr(0)||'y' END b
+                    FROM range(300003) t(i)""")
+                expected = {table: set(oracle.execute(
+                    f'SELECT a,b,count(*) FROM {table} GROUP BY a,b').fetchall())
+                    for table in ('dense', 'sparse')}
+            for table, limit, offset in [('dense', 3, 0), ('dense', 9, 0),
+                                         ('sparse', 10, 0), ('sparse', 10, 2)]:
+                sql = f'SELECT a,b,count(*) FROM {table} GROUP BY a,b LIMIT {limit} OFFSET {offset}'
+                executor = _TqexSqlExecutor(database_path=path, mode='tqex-gpu', device='cuda:0', require_native=True)
+                try:
+                    executor.configure_first_execution()
+                    _, _, rows, status = executor.measure(0, sql)
+                finally:
+                    executor.close()
+                self.assertEqual(status['native_physical_children'], 0)
+                self.assertEqual(status['cpu_fallback_executions'], 0)
+                self.assertEqual(len(set(rows)), min(limit, len(expected[table]) - offset))
+                self.assertTrue(set(rows).issubset(expected[table]))
+
     def test_timestamp_minute_triplets(self):
         import duckdb.duckdb as duckdb_lib
         ctypes.CDLL(duckdb_lib.__file__, mode=ctypes.RTLD_GLOBAL)
