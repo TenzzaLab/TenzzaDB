@@ -1,6 +1,7 @@
 """Storage-owned comparisons must not discard residual grouped predicates."""
 import ctypes
 import os
+import re
 
 import duckdb.duckdb
 import pytest
@@ -118,6 +119,38 @@ def test_sparse_string_distinct_handoffs(tmp_path):
             assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
         finally:
             ex.close()
+
+
+@pytest.mark.parametrize('repeat_rows', [1, 32])
+def test_compact_distinct_adjacent_runs(tmp_path, capfd, monkeypatch, repeat_rows):
+    if os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE') != 'cuda:0':
+        pytest.skip('requires ROCm compact DISTINCT')
+    ctypes.CDLL(duckdb.duckdb.__file__, mode=ctypes.RTLD_GLOBAL)
+    from test_workloads.TPCH.benchmark_native_vs_duckdb import _TqexSqlExecutor
+    db = tmp_path / 'adjacent.duckdb'
+    with duckdb.connect(str(db), config={'threads': 8}) as con:
+        con.execute(f"""create table t as select case when not active then ''
+            when j%19=0 then 'only null' else 'same-prefix-' || chr(0) || (j%19)::varchar end k,
+            case when j%5=0 then null else (j%5-3)::smallint end g,
+            case when j%19=0 or j%13=0 then null else j%113-56 end v
+            from (select i//{repeat_rows} j, i%4096<1024 and i<2097152 active
+                  from range(10000000) r(i)) s""")
+        sql = "select g,k,count(distinct v) n from t where k<>'' group by g,k order by n desc limit 256"
+        expected = con.execute(sql).fetchall()
+    assert any(n == 0 for _, _, n in expected)
+    monkeypatch.setenv('TQEX_COMPACT_COUNT_TRACE', '1')
+    ex = _TqexSqlExecutor(database_path=db, mode='tqex-gpu', device='cuda:0', require_native=True)
+    try:
+        ex.configure_first_execution()
+        _, _, rows, status = ex.measure(0, sql)
+    finally:
+        ex.close()
+    assert sorted(rows, key=repr) == sorted(expected, key=repr)
+    assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
+    trace = capfd.readouterr().err
+    assert 'TQEX_COMPACT_COUNT complete' in trace
+    folded = int(re.search(r'rows_folded=(\d+)', trace)[1])
+    assert folded > 400000 if repeat_rows > 1 else folded == 0
 
 
 def test_compact_count_storage_string_comparison(tmp_path, capfd, monkeypatch):

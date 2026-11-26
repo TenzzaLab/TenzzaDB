@@ -117,6 +117,84 @@ struct CCPayload {
     std::vector<uint32_t> ends{0}, codes;
     std::vector<int64_t> ids;
 };
+struct CCDistinctRow {
+    const string_t *text;
+    int64_t value, number, rowid;
+    uint8_t flags;
+};
+
+constexpr idx_t COMPACT_DISTINCT_PROBE_ROWS = 256;
+
+template <bool Probe>
+static idx_t AppendCompactDistinctRows(const NativePlan &plan, const CompactKeyLayout &layout,
+                                       DataChunk &chunk, const UnifiedVectorFormat &texts,
+                                       const UnifiedVectorFormat &positions, CCPayload &packet,
+                                       vector<CCDistinctRow> &kept) {
+    const auto n = Probe ? std::min(COMPACT_DISTINCT_PROBE_ROWS, chunk.size()) : chunk.size();
+    const bool pair = layout.number != DConstants::INVALID_INDEX;
+    const idx_t header = pair ? 18 : 9;
+    UnifiedVectorFormat values, keys;
+    chunk.data[layout.distinct_slot].ToUnifiedFormat(chunk.size(), values);
+    const auto key_type = pair ? plan.grouped_keys[layout.number].logical_type.id() : LogicalTypeId::INVALID;
+    if (pair) chunk.data[plan.grouped_keys[layout.number].runtime_source_index].ToUnifiedFormat(chunk.size(), keys);
+    const auto *raw_text = UnifiedVectorFormat::GetData<string_t>(texts);
+    const auto *raw_value = UnifiedVectorFormat::GetData<int64_t>(values);
+    const auto *raw_pos = UnifiedVectorFormat::GetData<int64_t>(positions);
+    kept.clear();
+    auto total = packet.bytes.size();
+    for (idx_t r = 0; r < n; ++r) {
+        const auto t = texts.sel->get_index(r), v = values.sel->get_index(r), p = positions.sel->get_index(r);
+        if (!texts.validity.RowIsValid(t)) throw CompactScanLimit{};
+        if (!positions.validity.RowIsValid(p) || raw_pos[p] < 0)
+            throw ExecutorException("invalid compact row position");
+        const bool vv = values.validity.RowIsValid(v);
+        const auto value = vv ? raw_value[v] : 0;
+        bool kv = false;
+        int64_t number = 0;
+        if (pair) {
+            const auto k = keys.sel->get_index(r);
+            kv = keys.validity.RowIsValid(k);
+            if (kv) switch (key_type) {
+                case LogicalTypeId::TINYINT: number = UnifiedVectorFormat::GetData<int8_t>(keys)[k]; break;
+                case LogicalTypeId::SMALLINT: number = UnifiedVectorFormat::GetData<int16_t>(keys)[k]; break;
+                case LogicalTypeId::INTEGER: number = UnifiedVectorFormat::GetData<int32_t>(keys)[k]; break;
+                default: number = UnifiedVectorFormat::GetData<int64_t>(keys)[k]; break;
+            }
+        }
+        const uint8_t flags = unsigned(vv) | (unsigned(kv) << 1);
+        const auto *text = raw_text + t;
+        if (!kept.empty()) {
+            auto &previous = kept.back();
+            if (flags == previous.flags && value == previous.value && number == previous.number &&
+                (text == previous.text || *text == *previous.text)) {
+                previous.rowid = std::min(previous.rowid, raw_pos[p]);
+                continue;
+            }
+        }
+        kept.push_back({text, value, number, raw_pos[p], flags});
+        total += header + text->GetSize();
+    }
+    if (Probe) return n - kept.size();
+    if (total > (80u << 20)) throw CompactScanLimit{};
+    auto off = packet.bytes.size();
+    packet.bytes.resize(total);
+    for (const auto &row : kept) {
+        packet.codes.push_back(packet.ends.size() - 1);
+        packet.ids.push_back(row.rowid);
+        auto *dest = packet.bytes.data() + off;
+        dest[0] = row.flags & 1;
+        std::memcpy(dest + 1, &row.value, 8);
+        if (pair) {
+            dest[9] = 1 | (row.flags & 2);
+            std::memcpy(dest + 10, &row.number, 8);
+        }
+        const auto size = row.text->GetSize();
+        if (size) std::memcpy(dest + header, row.text->GetData(), size);
+        off += header + size;
+        packet.ends.push_back(off);
+    }
+    return n - kept.size();
+}
 bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &output,
                         const CompactKeyLayout &layout, bool *bounded_attempt) {
     const auto &scan = *p.scan;
@@ -215,6 +293,7 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
     std::vector<std::exception_ptr> errors(workers);
     std::vector<std::thread> threads;
     std::atomic<size_t> bytes_read{0}, rows_read{0};
+    std::atomic<size_t> rows_folded{0};
     const bool trace = std::getenv("TQEX_COMPACT_COUNT_TRACE") != nullptr;
     std::atomic<bool> exhausted{false};
     auto run = [&](unsigned w) {
@@ -231,6 +310,11 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
             std::vector<uint32_t> map;
             std::string id;
             CCPayload a;
+            vector<CCDistinctRow> distinct_rows;
+            size_t folded = 0;
+            size_t distinct_seen = 0;
+            bool try_fold = true;
+            bool probed = false;
             auto flush = [&]() {
                 if (a.codes.empty())
                     return;
@@ -299,6 +383,24 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
                 auto str = reinterpret_cast<const string_t *>(f.data);
                 auto pos = reinterpret_cast<const int64_t *>(g.data);
                 auto initial = a.bytes.size();
+                if (distinct && !probed && n >= COMPACT_DISTINCT_PROBE_ROWS) {
+                    // Probe already-loaded rows to decide whether packing runs
+                    // is worthwhile. This never changes which rows are counted.
+                    const auto duplicates = AppendCompactDistinctRows<true>(p, layout, chunk, f, g, a, distinct_rows);
+                    try_fold = duplicates * 2 >= COMPACT_DISTINCT_PROBE_ROWS;
+                    probed = true;
+                }
+                if (distinct && probed && try_fold) {
+                    folded += AppendCompactDistinctRows<false>(p, layout, chunk, f, g, a, distinct_rows);
+                    distinct_seen += n;
+                    // Probe only on normal input, and drop back to the original
+                    // encoder promptly when folding saves too little work.
+                    if (distinct_seen >= 4096 && folded * 4 < distinct_seen) try_fold = false;
+                    const auto delta = a.bytes.size() - initial;
+                    if (bound <= (1u << 24) && bytes_read.fetch_add(delta) + delta > (1ULL << 30))
+                        throw CompactScanLimit{};
+                    continue;
+                }
                 if (g.validity.AllValid() && !g.sel->IsSet()) {
                     if (*std::min_element(pos, pos + n) < 0)
                         throw ExecutorException("negative row position");
@@ -450,6 +552,7 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
             }
             if (!exhausted.load())
                 flush();
+            if (folded) rows_folded.fetch_add(folded);
         } catch (const CompactScanLimit &) {
             exhausted.store(true);
         } catch (const std::bad_alloc &) {
@@ -563,6 +666,8 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
         std::fprintf(stderr, "TQEX_COMPACT_COUNT complete rows_read=%llu%s\n",
                      static_cast<unsigned long long>(rows_read.load()),
                      frozen_filters ? " key=frozen_pair" : conditional ? " key=conditional" : "");
+    if (trace && distinct) std::fprintf(stderr, "TQEX_COMPACT_COUNT rows_folded=%llu\n",
+        static_cast<unsigned long long>(rows_folded.load()));
     return true;
 }
 
