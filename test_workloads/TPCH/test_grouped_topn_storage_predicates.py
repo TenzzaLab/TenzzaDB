@@ -161,10 +161,11 @@ def test_compact_count_storage_string_comparison(tmp_path, capfd, monkeypatch):
     db = tmp_path / 'filtered.duckdb'
     with duckdb.connect(str(db)) as con:
         con.execute("""create table t as select case i%5 when 0 then NULL when 1 then ''
-                    when 2 then 'x' when 3 then 'x'||chr(0) else 'z' end k
+                    when 2 then 'x' when 3 then 'x'||chr(0) else 'z' end k,
+                    (i%13)::INTEGER AS category
                     from range(10000000) s(i)""")
         queries = [f'select k,count(*) n from t where {pred} group by k order by n desc limit 10'
-                   for pred in ("k <> ''", "k = 'x'")]
+                   for pred in ("k <> ''", "k = 'x'", "k <> '' AND category = 1")]
         expected = [con.execute(q).fetchall() for q in queries]
     monkeypatch.setenv('TQEX_COMPACT_COUNT_TRACE', '1')
     for sql, want in zip(queries, expected):

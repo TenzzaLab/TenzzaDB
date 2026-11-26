@@ -2272,7 +2272,7 @@ public:
                 if (plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN &&
                     (CanUseOrderedPersistentTopN(plan) || CanUseLateFetchWindow(plan)) && ScanFiltersPushed(plan) &&
                     !resident_cache_hit && !resident_cache_build &&
-                    varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::OFF &&
+                    CanReadRawVarchar(plan) &&
                     !plan.ordered_sort_keys.empty() && !plan.ordered_sort_keys[0].null_order &&
                     (plan.ordered_sort_keys[0].type.id() == LogicalTypeId::TIMESTAMP ||
                      plan.ordered_sort_keys[0].type.id() == LogicalTypeId::INTEGER ||
@@ -4181,6 +4181,24 @@ public:
     bool prepared_ungrouped_candidate = false;
     bool prepared_ungrouped_enabled = false;
     NativePreparedUngroupedAggregateShape prepared_ungrouped_shape;
+    bool CanReadRawVarchar(const NativePlan &plan) const {
+        if (varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::OFF) {
+            return true;
+        }
+        // A pushed scan can acquire full-domain dictionaries but cannot build
+        // one. Keep the dictionary path whenever any requested handle is live.
+        if (varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::AUTO ||
+            !ScanFiltersPushed(plan)) {
+            return false;
+        }
+        for (const auto &request : varchar_dictionary_requests) {
+            if (request->handle.Valid()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     void PublishStorageBound(const Value &value, bool descending) {
         if (!window_storage_bound || value.IsNull()) return;
         lock_guard<mutex> guard(window_storage_bound->lock);
@@ -7325,7 +7343,7 @@ public:
     bool CanUseHostWindow(const TqexExecutionSourceState &state) const {
         if ((!CanUseOrderedPersistentTopN(plan) && !CanUseLateFetchWindow(plan)) || !ScanFiltersPushed(plan) || state.resident_cache_hit ||
             state.resident_cache_build || plan.aggregate_backend->DeviceIndex()<0 ||
-            state.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF ||
+            !state.CanReadRawVarchar(plan) ||
             plan.filter_program || !plan.filter_clauses.empty() || plan.expression_program || plan.fused_expression_program ||
             !plan.expression_instructions.empty() || plan.string_case || !plan.string_transforms.empty() ||
             plan.ordered_sort_keys.empty() || plan.ordered_sort_keys.size()>2 || OrderedWindowLimit(plan)>32)

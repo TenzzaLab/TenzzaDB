@@ -13,13 +13,14 @@ struct CompactKeyLayout {
 // copied to the scan on exactly the same slot with the same literal bytes.
 static bool CompactScanOwnsFilter(const NativePlan &p, bool distinct) {
     if (!ScanFiltersPushed(p)) return p.string_filters.empty();
-    if (p.string_filters.size() != 1 || p.scan->table_filters->filters.size() != 1 ||
-        (!distinct && p.grouped_keys.size() > 1) || p.filter_program) return false;
+    const auto &filters = p.scan->table_filters->filters;
+    if (p.string_filters.size() != 1 || p.filter_program ||
+        (distinct && filters.size() != 1) || (!distinct && p.grouped_keys.size() > 1)) return false;
     const auto &spec = p.string_filters[0];
-    const auto &entry = *p.scan->table_filters->filters.begin();
-    if (entry.first != spec.input_index || entry.second->filter_type != TableFilterType::CONSTANT_COMPARISON ||
+    const auto entry = filters.find(spec.input_index);
+    if (entry == filters.end() || entry->second->filter_type != TableFilterType::CONSTANT_COMPARISON ||
         spec.negate || (spec.kind != TQEX_STRING_PREDICATE_EQ && spec.kind != TQEX_STRING_PREDICATE_NE)) return false;
-    const auto &cmp = entry.second->Cast<ConstantFilter>();
+    const auto &cmp = entry->second->Cast<ConstantFilter>();
     if (cmp.comparison_type != (spec.kind == TQEX_STRING_PREDICATE_EQ ? ExpressionType::COMPARE_EQUAL : ExpressionType::COMPARE_NOTEQUAL) ||
         cmp.constant.IsNull() || cmp.constant.type() != LogicalType::VARCHAR) return false;
     const auto value = cmp.constant.GetValue<string>();
@@ -258,7 +259,17 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
     auto *scan_filters = frozen_filters ? frozen_filters.get() : scan.table_filters.get();
     // Reuse the streaming GPU counter. This experiment admits a bounded
     // number of matching rows; dense input retries the ordinary native plan.
-    const auto counter_bound = frozen_filters ? std::min<idx_t>(bound, 1u << 18) : bound;
+    // Predicates on other storage columns can leave a small fraction of
+    // the base table. Bound the speculative counter by matching rows, not by
+    // physical row IDs. Exceeding this cap leaves the ordinary cursor intact.
+    const bool multi_filter = !distinct && ScanFiltersPushed(p) &&
+                              scan.table_filters->filters.size() > 1;
+    auto counter_bound = bound;
+    if (frozen_filters) {
+        counter_bound = std::min<idx_t>(bound, 1u << 18);
+    } else if (multi_filter) {
+        counter_bound = std::min<idx_t>(bound, 1u << 20);
+    }
     const auto *available = p.aggregate_backend->CompactCountAPI(counter_bound > (1u << 24), minute, conditional, distinct);
     if (!available) return false;
     const auto &api = *available;
@@ -397,7 +408,7 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
                     // encoder promptly when folding saves too little work.
                     if (distinct_seen >= 4096 && folded * 4 < distinct_seen) try_fold = false;
                     const auto delta = a.bytes.size() - initial;
-                    if (bound <= (1u << 24) && bytes_read.fetch_add(delta) + delta > (1ULL << 30))
+                    if (counter_bound <= (1u << 24) && bytes_read.fetch_add(delta) + delta > (1ULL << 30))
                         throw CompactScanLimit{};
                     continue;
                 }
@@ -547,7 +558,7 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
                         dst[r] = code;
                     }
                 auto delta = a.bytes.size() - initial;
-                if (bound <= (1u << 24) && bytes_read.fetch_add(delta) + delta > (1ULL << 30))
+                if (counter_bound <= (1u << 24) && bytes_read.fetch_add(delta) + delta > (1ULL << 30))
                     throw CompactScanLimit{};
             }
             if (!exhausted.load())

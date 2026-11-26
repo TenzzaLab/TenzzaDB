@@ -6,7 +6,7 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
     if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 ||
         !TryGetPreparedAvgWindowShape(p, shape) || state.resident_cache_hit ||
         state.resident_cache_build ||
-        state.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF ||
+        !state.CanReadRawVarchar(p) ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         !p.scan->projection_ids.empty() || !p.filter_clauses.empty() || p.filter_program ||
         p.fused_expression_program || p.grouped_keys[0].logical_type != LogicalType::INTEGER ||

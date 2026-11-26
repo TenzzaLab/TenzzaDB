@@ -8,7 +8,8 @@ import torch
 import tqex
 
 
-def test_cutoff_is_local_inclusive_and_offset_aware(tmp_path, monkeypatch, capfd):
+@pytest.mark.parametrize("dictionary_policy", ["off", "auto"])
+def test_cutoff_is_local_inclusive_and_offset_aware(tmp_path, monkeypatch, capfd, dictionary_policy):
     device = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "cpu")
     if not device.startswith("cuda:") or not torch.version.hip:
         pytest.skip("requires the ROCm row-window backend")
@@ -33,7 +34,7 @@ def test_cutoff_is_local_inclusive_and_offset_aware(tmp_path, monkeypatch, capfd
     monkeypatch.setenv("TQEX_BOUND_PROFILE", "1")
     try:
         target.execute("SET threads=4")
-        target.execute("SET tqex_string_dictionary_cache='off'")
+        target.execute(f"SET tqex_string_dictionary_cache='{dictionary_policy}'")
         for i in [0, 1, 2, 3, 4, 0]:
             assert target.execute(queries[i]).fetchall() == expected[i]
             status = target.status()
