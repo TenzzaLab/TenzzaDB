@@ -229,6 +229,7 @@ struct Worker {
     unsigned cap = 0;
 };
 struct Session {
+    static constexpr size_t distinct_staging_bytes = 2u << 20;
     Arena a;
     Worker workers[8];
     tqex_compact_packet hp[maxparts]{};
@@ -240,6 +241,7 @@ struct Session {
     U pool_cap = 0;
     unsigned *overflow = nullptr;
     U *used = nullptr;
+    uint8_t *distinct_staging = nullptr;
 };
 template<unsigned MaxSlots = (1u << 24), bool Distinct = false> int create(unsigned bound, unsigned workers, uint64_t budget, void **out, char *err) {
     try {
@@ -291,6 +293,8 @@ template<unsigned MaxSlots = (1u << 24), bool Distinct = false> int create(unsig
                 s->size *= 2;
         s->t = s->a.alloc<Slot>(s->size);
         s->dp = s->a.alloc<tqex_compact_packet>(maxparts);
+        if (Distinct)
+            s->distinct_staging = s->a.alloc<uint8_t>(workers * Session::distinct_staging_bytes);
         ok(hipMemset(s->t, 0, sizeof(Slot) * s->size));
         ok(hipDeviceSynchronize());
         *out = s.release();
@@ -345,23 +349,36 @@ int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
         auto &wk = s.workers[w];
         size_t aligned = (size_t(p.nbytes) + 7) & ~size_t(7),
                n = (aligned + 4ull * (p.entries + 1) + 7) & ~size_t(7);
-        if (n > wk.remaining) {
-            size_t slab = std::max<size_t>(n, 8u << 20);
-            wk.slab = s.a.alloc<uint8_t>(slab);
-            wk.remaining = slab;
+        const auto ids_offset = (n + 4ull * p.rows + 7) & ~size_t(7);
+        uint8_t *bytes;
+        uint32_t *codes;
+        int64_t *ids;
+        if (Distinct && ids_offset + 8ull * p.rows <= Session::distinct_staging_bytes) {
+            // Each synchronous push has exclusive use of its worker slice.
+            bytes = s.distinct_staging + w * Session::distinct_staging_bytes;
+            codes = reinterpret_cast<uint32_t *>(bytes + n);
+            ids = reinterpret_cast<int64_t *>(bytes + ids_offset);
+        } else {
+            if (n > wk.remaining) {
+                size_t slab = std::max<size_t>(n, 8u << 20);
+                wk.slab = s.a.alloc<uint8_t>(slab);
+                wk.remaining = slab;
+            }
+            bytes = wk.slab;
+            if (!s.pool) {
+                wk.slab += n;
+                wk.remaining -= n;
+            }
+            if (p.rows > wk.cap) {
+                wk.cap = std::max(p.rows, 32768u);
+                wk.codes = s.a.alloc<uint32_t>(wk.cap);
+                wk.ids = s.a.alloc<int64_t>(wk.cap);
+            }
+            codes = wk.codes;
+            ids = wk.ids;
         }
-        uint8_t *bytes = wk.slab;
-        auto ends = reinterpret_cast<uint32_t *>(wk.slab + aligned);
-        if (!s.pool) {
-            wk.slab += n;
-            wk.remaining -= n;
-        }
-        if (p.rows > wk.cap) {
-            wk.cap = std::max(p.rows, 32768u);
-            wk.codes = s.a.alloc<uint32_t>(wk.cap);
-            wk.ids = s.a.alloc<int64_t>(wk.cap);
-        }
-        tqex_compact_packet current = {bytes, ends, wk.codes, wk.ids, p.nbytes, p.entries, p.rows};
+        auto ends = reinterpret_cast<uint32_t *>(bytes + aligned);
+        tqex_compact_packet current = {bytes, ends, codes, ids, p.nbytes, p.entries, p.rows};
         auto send = [&](auto dst, auto src, size_t n) {
             if (n)
                 ok(hipMemcpyAsync(dst, src, n, hipMemcpyHostToDevice, wk.stream));
@@ -376,8 +393,8 @@ int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
             normalize_minutes<<<(p.entries+255)/256,256,0,wk.stream>>>(bytes, ends, p.entries);
             ok(hipGetLastError());
         }
-        send(wk.codes, p.codes, 4ull * p.rows);
-        send(wk.ids, p.positions, 8ull * p.rows);
+        send(codes, p.codes, 4ull * p.rows);
+        send(ids, p.positions, 8ull * p.rows);
         unsigned overflow = 0;
         if (s.pool) {
             update_owned<Case><<<(p.rows + 255) / 256, 256, 0, wk.stream>>>(

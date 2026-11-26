@@ -1,5 +1,6 @@
 import ctypes as C
 import os
+import struct
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -59,6 +60,53 @@ class TestCompactCount(unittest.TestCase):
 
     def test_owned_collision_groups_and_budget(self):
         self._check_collision_groups('v2', (1 << 24) + 1, 2 << 30)
+
+    def test_concurrent_distinct_packets_with_oversized_staging(self):
+        default = Path(__file__).resolve().parents[2] / 'native/build/libtqex_libtorch.so'
+        lib = C.CDLL(os.environ.get('TQEX_LIBTORCH_LIBRARY', str(default)))
+        if not hasattr(lib, 'tqex_rocm_compact_distinct_v1'):
+            self.skipTest('ROCm compact distinct API not built')
+        getter = lib.tqex_rocm_compact_distinct_v1
+        getter.restype = C.POINTER(API)
+        api, session, msg = getter().contents, P(), C.create_string_buffer(256)
+        self.assertEqual(api.create(131072, 2, 128 << 20, C.byref(session), msg), 0, msg.value)
+        group = b'a\0b'
+        large_group = b'z' * 1024
+
+        def push(worker, rows, first):
+            entries = [struct.pack('=Bq', value is not None, value or 0) + key
+                       for key, value in rows]
+            offsets = [0]
+            for entry in entries:
+                offsets.append(offsets[-1] + len(entry))
+            n = len(rows)
+            raw = C.create_string_buffer(b''.join(entries))
+            ends, codes, pos = (U * (n + 1))(*offsets), (U * n)(*range(n)), (C.c_int64 * n)(*range(first, first + n))
+            packet = Packet(*(C.addressof(x) for x in (raw, ends, codes, pos)), offsets[-1], n, n)
+            error = C.create_string_buffer(256)
+            self.assertEqual(api.push(session, worker, C.byref(packet), error), 0, error.value)
+
+        def producer(worker):
+            first = worker * 10000
+            push(worker, [(group, -1), (b'', None)], first)
+            if worker == 0:
+                push(worker, [(large_group, i % 128) for i in range(2200)], first + 2)
+            push(worker, [(group, -1), (group, worker), (b'', None)], first + 5000)
+
+        result = []
+
+        @Emit
+        def capture(_, index, winner, ptr, length):
+            result.append((C.string_at(ptr, length), winner.contents.count, winner.contents.first))
+            return 0
+
+        try:
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(producer, range(2)))
+            self.assertEqual(api.finish(session, 10, capture, None, msg), 0, msg.value)
+            self.assertEqual(result, [(large_group, 128, 2), (group, 3, 0), (b'', 0, 1)])
+        finally:
+            api.destroy(session)
 
     def test_wide_owned_collision_groups_and_budget(self):
         if torch.cuda.mem_get_info()[0] < (8 << 30):
