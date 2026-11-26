@@ -3,6 +3,7 @@
 #include "tqex_compact_count_c_api.h"
 #include "tqex_length_avg_api.hpp"
 #include "tqex_numeric_count_api.hpp"
+#include "tqex_int_distinct_api.hpp"
 
 #include "duckdb/common/common.hpp"
 #include "tqex_aggregate_c_api.h"
@@ -1405,6 +1406,7 @@ public:
     decltype(&tqex_rocm_compact_count_window_v1) CompactCountWindowAPI() const;
     const tqex_length_avg::API *LengthAvgAPI() const;
     const tqex_numeric_count::API *NumericCountAPI() const;
+    const tqex_int_distinct::API *IntDistinctAPI() const;
     decltype(&tqex_rocm_host_window_v1) HostWindowAPI() const;
     uintptr_t ModuleIdentity() const;
     const string &Path() const;

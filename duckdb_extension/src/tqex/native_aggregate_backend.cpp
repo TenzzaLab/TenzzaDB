@@ -9260,6 +9260,11 @@ const tqex_length_avg::API *NativeAggregateBackend::LengthAvgAPI() const {
     return get ? get() : nullptr;
 }
 
+const tqex_int_distinct::API *NativeAggregateBackend::IntDistinctAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_rocm_int_distinct_v1)>(handle, "tqex_rocm_int_distinct_v1");
+    return get ? get() : nullptr;
+}
+
 const tqex_numeric_count::API *NativeAggregateBackend::NumericCountAPI() const {
     const auto get = LoadSymbol<decltype(&tqex_rocm_numeric_count_v1)>(handle, "tqex_rocm_numeric_count_v1");
     return get ? get() : nullptr;

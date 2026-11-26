@@ -8110,6 +8110,7 @@ static bool CanDeferCompactDistinctState(const NativePlan &plan, const TqexExecu
 }
 #include "execution/fused_length_avg_scan.inc"
 #include "execution/numeric_count_scan.inc"
+#include "execution/int_distinct_scan.inc"
 Value GroupedKeyValue(const LogicalType &type, int64_t group_id) {
     switch (type.id()) {
     case LogicalTypeId::TINYINT:
@@ -15501,6 +15502,10 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 return SourceResultType::FINISHED;
             }
             CompactKeyLayout compact_layout;
+            if (!state.grouped_prepared && TryIntDistinctStream(context, *native_plan, state, chunk)) {
+                state.grouped_finished = true;
+                return SourceResultType::FINISHED;
+            }
             if (!state.grouped_prepared && TryNumericStream(context, *native_plan, state, chunk)) {
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
