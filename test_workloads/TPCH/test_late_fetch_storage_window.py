@@ -16,7 +16,7 @@ def test_late_fetch_storage_window(tmp_path, capfd, monkeypatch):
     with duckdb.connect(str(db)) as con:
         con.execute("""create table samples as select i id,
             case when i%3=0 then null else i%67 end rank_key,
-            case when i%1021=0 then repeat('x', 30 + i%32) || chr(0) || 'match' || repeat('x', 40)
+            case when i%1021=0 then repeat('x', 13 + i%64) || chr(0) || 'match' || repeat('x', i%2)
                  when i%1021=1 then repeat('x', 40) || 'matxh' || repeat('x', 40)
                  else 'other' end tag,
             i%101 payload, i%17 extra from range(10000000) r(i)""")
@@ -39,7 +39,7 @@ def test_late_fetch_storage_window(tmp_path, capfd, monkeypatch):
             assert 0 <= i < 10000000 and i % 1021 == 0
             assert (key, marker, payload, extra) == (
                 None if i % 3 == 0 else i % 67,
-                'x' * (30 + i % 32) + '\0match' + 'x' * 40,
+                'x' * (13 + i % 64) + '\0match' + 'x' * (i % 2),
                 i % 101,
                 i % 17,
             )

@@ -3663,6 +3663,24 @@ struct NativeStorageContains {
                 candidates &= candidates - 1;
             }
         }
+        // The final load ends at the last possible start (or end) byte.
+        // Overlapping starts were already rejected by the preceding block.
+        if (i != count && count >= 16) {
+            const auto start = std::min<idx_t>(i, count - 16);
+            const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + start));
+            const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + start + m - 1));
+            auto candidates = static_cast<uint32_t>(_mm_movemask_epi8(_mm_and_si128(
+                _mm_cmpeq_epi8(a, _mm256_castsi256_si128(front)),
+                _mm_cmpeq_epi8(b, _mm256_castsi256_si128(back)))));
+            candidates &= ~uint32_t(0) << (i - start);
+            while (candidates) {
+                const auto offset = __builtin_ctz(candidates);
+                if (std::memcmp(p + start + offset, q, m) == 0) return true;
+                candidates &= candidates - 1;
+            }
+            i = start + 16;
+        }
+        if (i == count) return false;
         return FindStrInStr(reinterpret_cast<const unsigned char *>(p + i), n - i,
                             reinterpret_cast<const unsigned char *>(q), m) != DConstants::INVALID_INDEX;
     }
