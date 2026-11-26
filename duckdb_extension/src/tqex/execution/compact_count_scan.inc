@@ -118,7 +118,7 @@ struct CCPayload {
     std::vector<int64_t> ids;
 };
 bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &output,
-                        const CompactKeyLayout &layout, bool *frozen_attempt) {
+                        const CompactKeyLayout &layout, bool *bounded_attempt) {
     const auto &scan = *p.scan;
     const auto bound = scan.bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows();
     if (bound > (1u << 27))
@@ -137,7 +137,7 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
     if (!runtime.global_state || !runtime.local_state)
         return false;
     const auto number_slot = pair ? p.grouped_keys[layout.number].runtime_source_index : DConstants::INVALID_INDEX;
-    if (frozen_attempt && pair && !minute && !distinct && !conditional && p.grouped_unordered_limit && p.grouped_offset == 0 &&
+    if (bounded_attempt && pair && !minute && !distinct && !conditional && p.grouped_unordered_limit && p.grouped_offset == 0 &&
         p.grouped_limit <= 16 && !ScanFiltersPushed(p)) {
         // Unordered LIMIT accepts any K different groups. Seed from one
         // vector, then count those keys over the entire same snapshot.
@@ -167,7 +167,7 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
             }
             frozen_filters = make_uniq<TableFilterSet>();
             frozen_filters->filters.emplace(number_slot, std::move(numeric_filter));
-            *frozen_attempt = true;
+            *bounded_attempt = true;
         } else {
             frozen.clear();
         }
@@ -197,10 +197,17 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
     } gpu;
     char msg[256]{};
     gpu.api = &api;
+    auto budget = std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes());
+    // Try the smallest owned-key table when storage has already filtered a
+    // single binary text key. A full-size retry preserves dense inputs.
+    constexpr uint64_t filtered_cap = (2ULL << 30) - 1;
+    if (bounded_attempt && !distinct && !conditional && !pair && !minute &&
+        bound > (1u << 24) && ScanFiltersPushed(p) && budget > filtered_cap) {
+        *bounded_attempt = true;
+        budget = filtered_cap;
+    }
     const auto init =
-        api.create(NumericCast<unsigned>(counter_bound), workers,
-                   std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes()),
-                   &gpu.session, msg);
+        api.create(NumericCast<unsigned>(counter_bound), workers, budget, &gpu.session, msg);
     if (init == TQEX_COMPACT_RETRY)
         return false;
     if (init != TQEX_COMPACT_OK)
@@ -560,7 +567,7 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
 }
 
 bool RunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &output, const CompactKeyLayout &layout) {
-    bool frozen_attempt = false;
-    if (TryRunCompactCount(ctx, p, output, layout, &frozen_attempt)) return true;
-    return frozen_attempt && TryRunCompactCount(ctx, p, output, layout, nullptr);
+    bool bounded_attempt = false;
+    if (TryRunCompactCount(ctx, p, output, layout, &bounded_attempt)) return true;
+    return bounded_attempt && TryRunCompactCount(ctx, p, output, layout, nullptr);
 }
