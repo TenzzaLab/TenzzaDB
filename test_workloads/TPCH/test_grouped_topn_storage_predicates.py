@@ -180,34 +180,43 @@ def test_compact_count_storage_string_comparison(tmp_path, capfd, monkeypatch):
             ex.close()
 
 
-def test_conditional_compact_groups(tmp_path, capfd, monkeypatch):
+@pytest.mark.parametrize("storage_filter", [False, True])
+def test_conditional_compact_groups(tmp_path, capfd, monkeypatch, storage_filter):
     device = os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE', '')
     if device != 'cuda:0':
         pytest.skip('requires the ROCm compact-count backend on cuda:0')
     ctypes.CDLL(duckdb.duckdb.__file__, mode=ctypes.RTLD_GLOBAL)
     from test_workloads.TPCH.benchmark_native_vs_duckdb import _TqexSqlExecutor
     database = tmp_path / 'case.duckdb'
-    with duckdb.connect(str(database)) as con:
-        con.execute("""create table events as select (i%3)::smallint z,
+    # The persistent scan only retains storage filters at 10 million rows.
+    z_mod, input_rows = (1000, 10_000_000) if storage_filter else (3, 270003)
+    with duckdb.connect(str(database), config={"threads": 8}) as con:
+        con.execute("""create table events as select (i%?)::smallint z,
             case when i%11=0 then null else (i%2)::smallint end b,
             case when i%7=0 then null else (i%3-1)::smallint end a,
             case i%3 when 0 then null when 1 then '' else 'x'||chr(0) end direct,
             case i%4 when 0 then null when 1 then '' when 2 then 'x' else 'x'||chr(0) end source
-            from range(270003) r(i)""")
-        query = """select direct, b, case when a=0 and b=0 then source else '' end k, z, a, count(*) n
-            from events group by 1,2,3,4,5 order by n desc limit 1024"""
+            from range(?) r(i)""", [z_mod, input_rows])
+        where = " where z < 2" if storage_filter else ""
+        query = f"""select direct, b, case when a=0 and b=0 then source else '' end k, z, a, count(*) n
+            from events{where} group by 1,2,3,4,5 order by n desc limit 1024"""
         expected = con.execute(query).fetchall()
+        filtered_rows = con.execute(f"select count(*) from events{where}").fetchone()[0]
     monkeypatch.setenv('TQEX_COMPACT_COUNT_TRACE', '1')
     executor = _TqexSqlExecutor(database_path=database, mode='tqex-gpu', device=device, require_native=True)
     try:
-        executor.configure_first_execution()
+        if storage_filter:
+            executor.connection.execute("SET tqex_string_dictionary_cache='auto'")
+        else:
+            executor.configure_first_execution()
+        trace = f"complete rows_read={filtered_rows} key=conditional"
         _, _, rows, status = executor.measure(0, query)
         assert sorted(rows, key=repr) == sorted(expected, key=repr)
         assert [r[-1] for r in rows] == [r[-1] for r in expected]
         assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
-        assert 'complete rows_read=270003 key=conditional' in capfd.readouterr().err
+        assert trace in capfd.readouterr().err
         _, _, empty, status = executor.measure(0, query + ' OFFSET 1024')
-        assert not empty and 'complete rows_read=270003 key=conditional' in capfd.readouterr().err
+        assert not empty and trace in capfd.readouterr().err
         assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
     finally:
         executor.close()
@@ -250,3 +259,40 @@ def test_grouped_storage_and_residual_predicates(tmp_path):
             assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
         finally:
             executor.close()
+
+
+def test_large_text_count_prefers_streaming_in_auto(tmp_path, capfd, monkeypatch):
+    import torch
+    import tqex
+
+    device = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE")
+    if device != "cuda:0" or not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires ROCm compact count")
+    database = tmp_path / "large_text_count.duckdb"
+    row_count = (1 << 24) + 1
+    queries = [
+        "SELECT k, COUNT(*) AS n FROM t GROUP BY k ORDER BY n DESC LIMIT 3",
+        "SELECT 1, k, COUNT(*) AS n FROM t GROUP BY 1, k ORDER BY n DESC LIMIT 3",
+    ]
+    with duckdb.connect(str(database), config={"threads": 8}) as oracle:
+        oracle.execute("""
+            CREATE TABLE t AS
+            SELECT CASE WHEN v < 8 THEN NULL
+                        WHEN v < 14 THEN ''
+                        WHEN v < 17 THEN 'x' || chr(0) || chr(233)
+                        ELSE v::VARCHAR END AS k
+            FROM (SELECT i % 1024 AS v FROM range(?) r(i))
+        """, [row_count])
+        expected = [oracle.execute(sql).fetchall() for sql in queries]
+
+    monkeypatch.setenv("TQEX_NATIVE_GROUPED_MAX_GROUPS", str(row_count))
+    monkeypatch.setenv("TQEX_COMPACT_COUNT_TRACE", "1")
+    with tqex.connect(database, mode="tqex-gpu", device=device,
+                      read_only=True, require_native=True) as target:
+        target.execute("SET tqex_string_dictionary_cache='auto'")
+        for sql, rows in zip(queries, expected):
+            assert target.execute(sql).fetchall() == rows
+            status = target.status()
+            assert status["native_physical_children"] == status["cpu_fallback_executions"] == 0
+            assert status["lex_dictionary_cache_builds"] == 0
+            assert f"TQEX_COMPACT_COUNT complete rows_read={row_count}" in capfd.readouterr().err

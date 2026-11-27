@@ -1681,7 +1681,8 @@ string StageGraphResidentCacheKey(const NativePlan &plan) {
 bool TryMapBatchScalarType(const LogicalType &type, int32_t &scalar_type);
 
 class TqexExecutionSourceState;
-static bool CanDeferCompactDistinctState(const NativePlan &, const TqexExecutionSourceState &);
+static bool CanPreferOwnedTextCount(const NativePlan &);
+static bool CanDeferCompactCountState(const NativePlan &, const TqexExecutionSourceState &);
 
 void ApplyPreparedScalarPrograms(const NativePlan &plan,
                                  TqexExecutionSourceState &state,
@@ -2272,7 +2273,7 @@ public:
                 if (plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN &&
                     (CanUseOrderedPersistentTopN(plan) || CanUseLateFetchWindow(plan)) && ScanFiltersPushed(plan) &&
                     !resident_cache_hit && !resident_cache_build &&
-                    CanReadRawVarchar(plan) &&
+                    (CanReadRawVarchar(plan) || CanPreferRawTimestampWindow(plan)) &&
                     !plan.ordered_sort_keys.empty() && !plan.ordered_sort_keys[0].null_order &&
                     (plan.ordered_sort_keys[0].type.id() == LogicalTypeId::TIMESTAMP ||
                      plan.ordered_sort_keys[0].type.id() == LogicalTypeId::INTEGER ||
@@ -2391,7 +2392,7 @@ public:
                 !grouped_temporal_minute_count_enabled &&
                 !grouped_unique_count_enabled &&
                 !grouped_distinct_once_enabled) {
-                generic_grouped_deferred = CanDeferCompactDistinctState(plan, *this);
+                generic_grouped_deferred = CanDeferCompactCountState(plan, *this);
                 if (!generic_grouped_deferred) InitializeGenericGroupedState(plan);
             }
             grouped_filter_program = plan.filter_program;
@@ -2477,6 +2478,19 @@ public:
         }
     }
 
+    static bool VarcharDictionaryHandleMatches(
+        const NativePlan &plan, const ResidentVarcharDictionaryHandle &handle) {
+        const auto domain = handle.Backend()->StringDictionaryDomainInfo(*handle.Program());
+        return handle.Backend()->ModuleIdentity() == plan.aggregate_backend->ModuleIdentity() &&
+               handle.Backend()->Path() == plan.aggregate_backend->Path() &&
+               domain.id == handle.DictionaryId() &&
+               domain.cardinality == handle.Cardinality() &&
+               domain.semantics == handle.Semantics() &&
+               domain.device_index == handle.DeviceIndex() &&
+               domain.semantics == TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
+               domain.device_index == plan.aggregate_backend->DeviceIndex();
+    }
+
     void InitializeVarcharDictionaryRequests(ClientContext &context,
                                               const NativePlan &plan) {
         varchar_dictionary_policy =
@@ -2507,24 +2521,6 @@ public:
         varchar_dictionary_registry->BeginQuery();
 
         auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
-        const auto handle_domain_matches =
-            [&](const ResidentVarcharDictionaryHandle &handle) {
-                const auto domain =
-                    handle.Backend()->StringDictionaryDomainInfo(
-                        *handle.Program());
-                return handle.Backend()->ModuleIdentity() ==
-                           plan.aggregate_backend->ModuleIdentity() &&
-                       handle.Backend()->Path() ==
-                           plan.aggregate_backend->Path() &&
-                       domain.id == handle.DictionaryId() &&
-                       domain.cardinality == handle.Cardinality() &&
-                       domain.semantics == handle.Semantics() &&
-                       domain.device_index == handle.DeviceIndex() &&
-                       domain.semantics ==
-                           TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
-                       domain.device_index ==
-                           plan.aggregate_backend->DeviceIndex();
-            };
         bool all_hit = true;
         for (const auto &request : plan.varchar_dictionary_requests) {
             unique_ptr<NativeVarcharDictionaryExecutionRequest> runtime(
@@ -2595,7 +2591,7 @@ public:
                 varchar_dictionary_registry->Acquire(runtime->key, 0);
             if (!runtime->handle.Valid()) {
                 all_hit = false;
-            } else if (!handle_domain_matches(runtime->handle)) {
+            } else if (!VarcharDictionaryHandleMatches(plan, runtime->handle)) {
                 varchar_dictionary_registry->RecordAdmissionUnavailable(
                     ResidentVarcharDictionaryReason::BUILD_FAILED);
                 if (varchar_dictionary_policy ==
@@ -2627,6 +2623,16 @@ public:
             return;
         }
 
+        if (varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::AUTO &&
+            CanPreferOwnedTextCount(plan)) {
+            prefer_owned_text_count = true;
+            return;
+        }
+        InitializeVarcharDictionaryBuilders(plan);
+    }
+
+    void InitializeVarcharDictionaryBuilders(const NativePlan &plan) {
+        auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
         const auto physical_rows = bind.table.GetStorage().GetTotalRows();
         if (physical_rows >
             NumericCast<idx_t>(NativeVarcharDictionaryMaxRows())) {
@@ -2667,7 +2673,7 @@ public:
                             reason,
                             "single-flight dictionary build did not publish a handle");
                     }
-                    if (!handle_domain_matches(waited)) {
+                    if (!VarcharDictionaryHandleMatches(plan, waited)) {
                         varchar_dictionary_registry->RecordAdmissionUnavailable(
                             ResidentVarcharDictionaryReason::BUILD_FAILED);
                         ThrowResidentVarcharDictionaryAdmissionUnavailable(
@@ -4199,6 +4205,32 @@ public:
         return true;
     }
 
+    bool CanPreferRawTimestampWindow(const NativePlan &plan) const {
+        if (varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::AUTO ||
+            resident_cache_hit || resident_cache_build || !ScanFiltersPushed(plan) ||
+            !CanUseOrderedPersistentTopN(plan) || plan.ordered_late_materialized ||
+            !plan.scan->bind_data || plan.scan->function.name != "seq_scan" ||
+            !plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() ||
+            !plan.aggregate_backend || plan.aggregate_backend->DeviceIndex() != 0 ||
+            !plan.aggregate_backend->HostWindowAPI() ||
+            plan.filter_program || !plan.filter_clauses.empty() || plan.expression_program ||
+            plan.fused_expression_program || !plan.expression_instructions.empty() ||
+            plan.string_case || !plan.string_transforms.empty() ||
+            plan.ordered_sort_keys.empty() || plan.ordered_sort_keys.size() > 2 ||
+            plan.ordered_sort_keys[0].type != LogicalType::TIMESTAMP ||
+            plan.ordered_sort_keys[0].null_order || plan.ordered_output_sources.size() != 1 ||
+            OrderedWindowLimit(plan) > 32)
+            return false;
+        // A small window can prune on the timestamp before copying string
+        // payloads. Keep complete binary keys for the surviving timestamp ties.
+        const auto source = plan.ordered_output_sources[0];
+        const auto &type = plan.scan->output_types[source];
+        return type == LogicalType::VARCHAR && StringType::GetCollation(type).empty() &&
+               (plan.ordered_sort_keys.size() == 1 ||
+                (plan.ordered_sort_keys[1].source_index == source &&
+                 plan.ordered_sort_keys[1].type == type));
+    }
+
     void PublishStorageBound(const Value &value, bool descending) {
         if (!window_storage_bound || value.IsNull()) return;
         lock_guard<mutex> guard(window_storage_bound->lock);
@@ -4217,6 +4249,7 @@ public:
     shared_ptr<TqexClientContextState> hook_state_ref;
     tqex_aggregate_state *aggregate_state;
     shared_ptr<NativeGroupedAggregateProgram> grouped_state;
+    bool prefer_owned_text_count = false;
     bool grouped_dictionary_count_once_enabled = false;
     bool grouped_dictionary_count_once_consumed = false;
     NativeDictionaryGroupedCountView grouped_dictionary_count_once_rows;
@@ -8262,11 +8295,11 @@ const LogicalType &GroupedKeyType(const NativePlan &plan, idx_t key_index) {
 #include "execution/compact_count_scan.inc"
 #include "execution/streamed_text_min_scan.inc"
 
-static bool CanDeferCompactDistinctState(const NativePlan &plan, const TqexExecutionSourceState &state) {
+static bool CanDeferCompactCountState(const NativePlan &plan, const TqexExecutionSourceState &state) {
     CompactKeyLayout layout;
-    return plan.grouped_aggregates.size() == 1 &&
-           plan.grouped_aggregates.front().backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT &&
-           CompactCountAdmitted(plan, state, layout);
+    const bool distinct = plan.grouped_aggregates.size() == 1 &&
+        plan.grouped_aggregates.front().backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT;
+    return (distinct || state.prefer_owned_text_count) && CompactCountAdmitted(plan, state, layout);
 }
 #include "execution/fused_length_avg_scan.inc"
 #include "execution/numeric_count_scan.inc"
@@ -15409,7 +15442,8 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         native_plan->aggregate_backend->DeviceIndex() == 0 &&
                         IsSingleBinaryNonemptyWindow(*native_plan) &&
                         native_plan->aggregate_backend->HostWindowAPI();
-                    NativeScanMorsel morsel(*native_plan, state, keep_binary_raw);
+                    NativeScanMorsel morsel(*native_plan, state,
+                        keep_binary_raw || state.CanPreferRawTimestampWindow(*native_plan));
                     Value bound;
                     const auto &lead = native_plan->ordered_sort_keys.front();
                     const bool feedback = morsel.CanUseHostWindow(state) && !lead.null_order &&
@@ -15714,6 +15748,12 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     state.grouped_finished = true;
                     return SourceResultType::FINISHED;
                 }
+            }
+            if (state.prefer_owned_text_count) {
+                // If compact execution exhausted its capacity, resume the
+                // ordinary native scan and its deferred dictionary build.
+                state.prefer_owned_text_count = false;
+                state.InitializeVarcharDictionaryBuilders(*native_plan);
             }
             if (!state.grouped_prepared && TryStreamedTextMinScan(context, *native_plan, state, chunk)) {
                 state.grouped_finished = true;

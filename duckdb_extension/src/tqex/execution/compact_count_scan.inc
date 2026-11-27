@@ -29,8 +29,7 @@ static bool CompactScanOwnsFilter(const NativePlan &p, bool distinct) {
     return value.size() == spec.literal.size() &&
            (value.empty() || std::memcmp(value.data(), spec.literal.data(), value.size()) == 0);
 }
-bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s, CompactKeyLayout &layout) {
-    if (p.string_case) return CompactCaseAdmitted(p, s, layout);
+static bool GetCompactCountLayout(const NativePlan &p, CompactKeyLayout &layout) {
     const bool distinct = p.grouped_aggregates.size() == 1 &&
         p.grouped_aggregates.front().backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT;
     // Limit the warm path and the alternative text hash to a single
@@ -44,10 +43,7 @@ bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s
         p.scan->bind_data && p.scan->function.name == "seq_scan" &&
         p.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly();
     if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 || !p.scan ||
-        !p.scan->bind_data || p.scan->function.name != "seq_scan" || !s.scan_global_state ||
-        s.resident_cache_hit || s.resident_cache_build ||
-        (s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF &&
-         (!layout.filtered_text || s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::AUTO)) ||
+        !p.scan->bind_data || p.scan->function.name != "seq_scan" ||
         p.varchar_dictionary_requests.size() != 1 || !p.filter_clauses.empty() ||
         !CompactScanOwnsFilter(p, distinct) || !p.string_transforms.empty() || p.string_case ||
         p.grouped_filtered_topn || !p.grouped_affine_outputs.empty() ||
@@ -55,7 +51,6 @@ bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         (p.grouped_keys.size() != 3 && !p.expression_input_indices.empty()))
         return false;
-    layout.require_fast_text = s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF;
     const auto &req = p.varchar_dictionary_requests[0];
     if (distinct) {
         const auto &agg = p.grouped_aggregates.front();
@@ -127,6 +122,44 @@ bool CompactCountAdmitted(const NativePlan &p, const TqexExecutionSourceState &s
            p.grouped_limit > 0 && p.grouped_limit <= 1024 && p.grouped_offset >= 0 &&
            p.grouped_offset <= 1024;
 }
+static bool CanPreferOwnedTextCount(const NativePlan &plan) {
+    if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
+        ScanFiltersPushed(plan) || plan.grouped_keys.size() > 1 ||
+        plan.grouped_aggregates.size() != 1 ||
+        plan.grouped_aggregates[0].backend_spec.kind != TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR)
+        return false;
+
+    CompactKeyLayout layout;
+    if (!GetCompactCountLayout(plan, layout))
+        return false;
+
+    auto &table = plan.scan->bind_data->Cast<TableScanBindData>().table;
+    const auto rows = table.GetStorage().GetTotalRows();
+    const auto budget = std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes());
+    // The owned-key counter can stream large scans without building a full
+    // row-to-dictionary mapping. Leave smaller tables on the resident path.
+    constexpr idx_t owned_count_min_rows = 1U << 24;
+    const auto table_budget = rows >= (1U << 26) ? (4ULL << 30) : (2ULL << 30);
+    return table.ParentCatalog().GetAttached().IsReadOnly() && rows > owned_count_min_rows &&
+           budget >= table_budget && plan.aggregate_backend->CompactCountAPI(true, false, false, false);
+}
+
+bool CompactCountAdmitted(const NativePlan &plan, const TqexExecutionSourceState &state,
+                          CompactKeyLayout &layout) {
+    if (!state.scan_global_state || state.resident_cache_hit || state.resident_cache_build)
+        return false;
+    if (plan.string_case)
+        return CompactCaseAdmitted(plan, state, layout);
+    if (!GetCompactCountLayout(plan, layout))
+        return false;
+    if (state.varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::OFF)
+        return true;
+    if (state.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::AUTO)
+        return false;
+    layout.require_fast_text = layout.filtered_text;
+    return layout.filtered_text || state.prefer_owned_text_count;
+}
+
 struct CCPayload {
     std::vector<uint8_t> bytes;
     std::vector<uint32_t> ends{0}, codes;

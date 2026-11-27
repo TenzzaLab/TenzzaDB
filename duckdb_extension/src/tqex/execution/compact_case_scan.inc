@@ -3,7 +3,7 @@
 bool CompactCaseAdmitted(const NativePlan &p, const TqexExecutionSourceState &s, CompactKeyLayout &layout) {
     if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 || !p.scan || !p.scan->bind_data ||
         p.scan->function.name != "seq_scan" || !p.scan->projection_ids.empty() || !s.scan_global_state ||
-        s.resident_cache_hit || s.resident_cache_build || s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF ||
+        s.resident_cache_hit || s.resident_cache_build ||
         !p.filter_clauses.empty() || p.filter_program || p.fused_expression_program || !p.string_filters.empty() ||
         !p.string_transforms.empty() || p.grouped_filtered_topn || !p.grouped_affine_outputs.empty() ||
         !p.grouped_literal_outputs.empty() || p.grouped_having_count_greater_than >= 0 ||
@@ -17,6 +17,10 @@ bool CompactCaseAdmitted(const NativePlan &p, const TqexExecutionSourceState &s,
     const auto &scan = *p.scan;
     auto &bind = scan.bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable() || bind.table.GetStorage().GetTotalRows() > (1u<<27)) return false;
+    if (s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF &&
+        (s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::AUTO ||
+         s.varchar_dictionary_hit_mode || !ScanFiltersPushed(p) ||
+         !bind.table.ParentCatalog().GetAttached().IsReadOnly())) return false;
     for (auto src : p.grouped_output_sources) if (src > p.grouped_keys.size()) return false;
     const auto &cs = *p.string_case;
     idx_t direct = DConstants::INVALID_INDEX;

@@ -46,3 +46,41 @@ def test_cutoff_is_local_inclusive_and_offset_aware(tmp_path, monkeypatch, capfd
         assert 'window fused_nonempty=1' in trace
     finally:
         target.close()
+
+
+def test_warm_dictionary_keeps_timestamp_window_fast(tmp_path, monkeypatch, capfd):
+    device = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "")
+    if device != "cuda:0" or not torch.version.hip:
+        pytest.skip("requires the ROCm row-window backend")
+    ctypes.CDLL(duckdb.duckdb.__file__, mode=ctypes.RTLD_GLOBAL)
+    database = tmp_path / "warm_timestamp.duckdb"
+    queries = [
+        "SELECT payload FROM t WHERE payload <> '' ORDER BY tkey LIMIT 10 OFFSET 3",
+        "SELECT payload FROM t WHERE payload <> '' ORDER BY tkey, payload LIMIT 10 OFFSET 3",
+    ]
+    with duckdb.connect(str(database), config={"threads": 8}) as oracle:
+        oracle.execute("""
+            CREATE TABLE t AS
+            SELECT TIMESTAMP '2013-07-01' + i * INTERVAL '1 second' AS tkey,
+                   CASE WHEN i % 151 = 0 THEN NULL
+                        WHEN i % 101 = 0 THEN chr(0) || (i % 97)::VARCHAR
+                        ELSE '' END AS payload
+            FROM range(10000000) r(i)
+        """)
+        expected = [oracle.execute(sql).fetchall() for sql in queries]
+    monkeypatch.setenv("TQEX_BOUND_PROFILE", "1")
+    monkeypatch.setenv("TQEX_VARCHAR_DICTIONARY_RESERVATION_BYTES", str(3 << 30))
+    with tqex.connect(database, mode="tqex-gpu", device=device,
+                      read_only=True, require_native=True) as target:
+        target.execute("SET tqex_string_dictionary_cache='required'")
+        target.execute("SELECT count(DISTINCT payload) FROM t").fetchall()
+        assert target.status()["lex_dictionary_cache_builds"] == 1
+        target.execute("SET tqex_string_dictionary_cache='auto'")
+        target.execute("SET late_materialization_max_rows=0")
+        capfd.readouterr()
+        for sql, rows in zip(queries, expected):
+            assert target.execute(sql).fetchall() == rows
+            status = target.status()
+            assert status["native_physical_children"] == status["cpu_fallback_executions"] == 0
+            assert status["lex_dictionary_cache_hits"] > 0
+            assert "feedback forwarded=" in capfd.readouterr().err
