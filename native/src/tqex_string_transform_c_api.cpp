@@ -113,7 +113,8 @@ at::Device ResolveDevice(int32_t device_index) {
 bool IsSupportedKind(int32_t kind) {
     return kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH ||
            kind == TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN ||
-           kind == TQEX_STRING_TRANSFORM_UTF8_SUBSTRING;
+           kind == TQEX_STRING_TRANSFORM_UTF8_SUBSTRING ||
+           kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH;
 }
 
 int64_t CheckedPayloadAdd(int64_t left, int64_t right,
@@ -820,11 +821,17 @@ void AppendPreparedLookupColumn(
     batch->columns.push_back(std::move(output));
 }
 
-void AppendLengthColumn(tqex_batch_state *batch,
-                        const TqexBatchColumn &input, int32_t *output_slot) {
+void AppendLengthColumn(tqex_batch_state *batch, const TqexBatchColumn &input,
+                        int32_t kind, int32_t *output_slot) {
     TqexBatchColumn output;
     output.scalar_type = TQEX_BATCH_SCALAR_INT64;
-    output.values = Utf8CodepointLength(input);
+    if (kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH) {
+        const auto row_count = input.offsets.numel() - 1;
+        output.values = input.offsets.narrow(0, 1, row_count) -
+                        input.offsets.narrow(0, 0, row_count);
+    } else {
+        output.values = Utf8CodepointLength(input);
+    }
     output.validity = input.validity.clone();
     *output_slot = static_cast<int32_t>(batch->columns.size());
     batch->columns.push_back(std::move(output));
@@ -1103,9 +1110,14 @@ extern "C" int32_t tqex_string_transform_state_evaluate_batch(
     }
     try {
         const auto &input = ValidateInput(state, batch, input_slot);
+        if (state->kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH &&
+            !input.string_raw_payload_complete) {
+            throw std::invalid_argument("byte length requires raw VARCHAR offsets");
+        }
         ReserveOutputSlot(batch, output_slot);
-        if (state->kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH) {
-            AppendLengthColumn(batch, input, output_slot);
+        if (state->kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH ||
+            state->kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH) {
+            AppendLengthColumn(batch, input, state->kind, output_slot);
         } else if (state->kind ==
                    TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN) {
             AppendDomainColumn(batch, input, output_slot);
@@ -1202,8 +1214,9 @@ tqex_string_transform_state_evaluate_dictionary_batch(
             throw std::runtime_error(
                 "dictionary transform LUT is unavailable and raw VARCHAR payload is unavailable");
         }
-        if (state->kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH) {
-            AppendLengthColumn(batch, input, output_slot);
+        if (state->kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH ||
+            state->kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH) {
+            AppendLengthColumn(batch, input, state->kind, output_slot);
         } else if (state->kind ==
                    TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN) {
             AppendDomainColumn(batch, input, output_slot);

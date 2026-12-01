@@ -34,6 +34,9 @@ typedef enum tqex_string_transform_kind {
     // start is one-based and positive; length is non-negative. Invalid UTF-8
     // is rejected before an output column is appended.
     TQEX_STRING_TRANSFORM_UTF8_SUBSTRING = 3,
+
+    // SQL strlen(VARCHAR): the number of bytes in the original value.
+    TQEX_STRING_TRANSFORM_BYTE_LENGTH = 4,
 } tqex_string_transform_kind;
 
 typedef struct tqex_string_transform_spec {
@@ -97,7 +100,7 @@ tqex_string_transform_state_create(
     tqex_string_transform_state **state, char *error, size_t error_capacity);
 
 // Evaluates a resident VARCHAR slot and appends one resident result slot:
-// INT64 for UTF8_CODEPOINT_LENGTH, VARCHAR for
+// INT64 for UTF8_CODEPOINT_LENGTH/BYTE_LENGTH, VARCHAR for
 // CLICKBENCH_REFERER_DOMAIN/UTF8_SUBSTRING.
 // SQL validity is cloned from the input and batch selection is left unchanged.
 // String payloads never cross to the host in this call.

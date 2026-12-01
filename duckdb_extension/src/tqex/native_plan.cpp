@@ -880,35 +880,43 @@ bool TryResolveDirectVarcharTransformInput(
     return true;
 }
 
-bool TryResolveUtf8LengthTransformInput(
+bool IsStringLengthFunction(const BoundFunctionExpression &function) {
+    return StringUtil::CIEquals(function.function.name, "length") ||
+           StringUtil::CIEquals(function.function.name, "strlen");
+}
+
+bool TryResolveLengthTransformInput(
     const Expression &expression, const LogicalOperator &scan_source,
-    const LogicalGet &get, idx_t &scan_index, string &error) {
+    const LogicalGet &get, idx_t &scan_index, int32_t &kind, string &error) {
     if (expression.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
         error = "native length transform must be a bound scalar function";
         return false;
     }
     auto &function = expression.Cast<BoundFunctionExpression>();
-    if (!StringUtil::CIEquals(function.function.name, "length") ||
-        function.children.size() != 1 ||
+    if (!IsStringLengthFunction(function) || function.children.size() != 1 ||
         function.return_type.id() != LogicalTypeId::BIGINT) {
-        error = "native length transform requires exact length(direct VARCHAR) returning BIGINT";
+        error = "native length transform requires length or strlen of a direct VARCHAR returning BIGINT";
         return false;
     }
+    kind = StringUtil::CIEquals(function.function.name, "strlen")
+               ? TQEX_STRING_TRANSFORM_BYTE_LENGTH
+               : TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH;
     return TryResolveDirectVarcharTransformInput(
         *function.children[0], scan_source, get, scan_index, error);
 }
 
-bool TryLowerUtf8LengthTransform(
+bool TryLowerLengthTransform(
     const Expression &expression, const LogicalOperator &scan_source,
     const LogicalGet &get, NativePlan &plan, idx_t &output_index,
     string &error) {
     idx_t scan_index = 0;
-    if (!TryResolveUtf8LengthTransformInput(expression, scan_source, get, scan_index, error)) {
+    int32_t kind = 0;
+    if (!TryResolveLengthTransformInput(expression, scan_source, get,
+                                        scan_index, kind, error)) {
         return false;
     }
     output_index = FindOrAddStringTransform(
-        plan, scan_index, TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH,
-        LogicalType::BIGINT, TQEX_BATCH_SCALAR_INT64);
+        plan, scan_index, kind, LogicalType::BIGINT, TQEX_BATCH_SCALAR_INT64);
     return true;
 }
 
@@ -1227,17 +1235,15 @@ bool TryLowerGroupedAggregateSpec(const BoundAggregateExpression &aggregate, con
     const auto *original_child = aggregate.children[0].get();
     if (original_child->GetExpressionClass() ==
             ExpressionClass::BOUND_FUNCTION &&
-        StringUtil::CIEquals(
-            original_child->Cast<BoundFunctionExpression>().function.name,
-            "length")) {
+        IsStringLengthFunction(original_child->Cast<BoundFunctionExpression>())) {
         if (!StringUtil::CIEquals(aggregate.function.name, "avg") ||
             aggregate.IsDistinct() ||
             aggregate.return_type.id() != LogicalTypeId::DOUBLE) {
-            error = "native length transform is admitted only as AVG(length(direct VARCHAR))";
+            error = "native length transforms are admitted only as AVG(length or strlen of a direct VARCHAR)";
             return false;
         }
         idx_t output_index = 0;
-        if (!TryLowerUtf8LengthTransform(*original_child, scan_source, get,
+        if (!TryLowerLengthTransform(*original_child, scan_source, get,
                                          transform_plan, output_index,
                                          error)) {
             return false;
@@ -1645,7 +1651,7 @@ bool TryValidateCanonicalGroupingSet(const LogicalAggregate &aggregate,
     return true;
 }
 
-bool TryValidateFilteredUtf8Average(const NativePlan &plan,
+bool TryValidateFilteredLengthAverage(const NativePlan &plan,
                                     idx_t aggregate_index,
                                     const LogicalGet &get, string &error) {
     if (aggregate_index >= plan.grouped_aggregates.size()) {
@@ -1659,7 +1665,7 @@ bool TryValidateFilteredUtf8Average(const NativePlan &plan,
         backend_spec.input_index < 0 ||
         NumericCast<idx_t>(backend_spec.input_index) !=
             aggregate.runtime_input_index) {
-        error = "native filtered AVG must consume its exact UTF8_LENGTH runtime slot";
+        error = "native filtered AVG must consume its exact string length runtime slot";
         return false;
     }
 
@@ -1675,16 +1681,17 @@ bool TryValidateFilteredUtf8Average(const NativePlan &plan,
         length_transform = &transform;
     }
     if (!length_transform ||
-        length_transform->kind != TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH ||
+        (length_transform->kind != TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH &&
+         length_transform->kind != TQEX_STRING_TRANSFORM_BYTE_LENGTH) ||
         length_transform->output_type.id() != LogicalTypeId::BIGINT ||
         length_transform->output_scalar_type != TQEX_BATCH_SCALAR_INT64) {
-        error = "native filtered AVG requires an exact UTF8_LENGTH transform output";
+        error = "native filtered AVG requires an exact UTF8_LENGTH transform output or BYTE_LENGTH transform output";
         return false;
     }
     if (length_transform->input_index >= NativeScanColumnCount(get) ||
         NativeScanColumnType(get, length_transform->input_index).id() !=
             LogicalTypeId::VARCHAR) {
-        error = "native filtered AVG UTF8_LENGTH source must be a direct VARCHAR scan column";
+        error = "native filtered AVG length source must be a direct VARCHAR scan column";
         return false;
     }
 
@@ -2161,9 +2168,11 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
             aggregate.filter || aggregate.order_bys || aggregate.children.size() != 1 ||
             aggregate.return_type.id() != LogicalTypeId::DOUBLE) continue;
         idx_t source = 0;
+        int32_t kind = 0;
         string transform_error;
-        if (TryResolveUtf8LengthTransformInput(*aggregate.children[0], *aggregate_op.children[0],
-                                               get, source, transform_error) &&
+        if (TryResolveLengthTransformInput(*aggregate.children[0], *aggregate_op.children[0],
+                                           get, source, kind, transform_error) &&
+            kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH &&
             IsEligibleDirectBaseVarcharDictionarySource(get, source) &&
             !ContainsSource(category_transform_sources, source)) {
             category_transform_sources.push_back(source);
@@ -2716,7 +2725,7 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
                 top_n, "native string transform AVG order source is out of range",
                 "TOP_N/ordering[0]");
         }
-        if (!TryValidateFilteredUtf8Average(
+        if (!TryValidateFilteredLengthAverage(
                 *native_plan, order_sql_aggregate_index, get, error)) {
             return UnsupportedExpression(
                 top_n, error,

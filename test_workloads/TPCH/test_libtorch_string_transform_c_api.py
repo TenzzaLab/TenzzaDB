@@ -30,6 +30,7 @@ class TransformKind:
     UTF8_CODEPOINT_LENGTH = 1
     CLICKBENCH_REFERER_DOMAIN = 2
     UTF8_SUBSTRING = 3
+    BYTE_LENGTH = 4
 
 
 class BatchScalarType:
@@ -1129,7 +1130,7 @@ class StringTransformCApiTests(unittest.TestCase):
             selection_after = self._selection(batch, len(values))
             scalar_type = (
                 BatchScalarType.INT64
-                if kind == TransformKind.UTF8_CODEPOINT_LENGTH
+                if kind in (TransformKind.UTF8_CODEPOINT_LENGTH, TransformKind.BYTE_LENGTH)
                 else BatchScalarType.STRING
             )
             categories = self._output_categories(
@@ -1215,6 +1216,26 @@ class StringTransformCApiTests(unittest.TestCase):
             TransformKind.UTF8_CODEPOINT_LENGTH, values, validity=validity
         )
         self.assertEqual(result["categories"], expected)
+
+    def test_byte_length_counts_original_bytes_and_preserves_validity(self):
+        values = [b"", "é", "中", "😀", "e\u0301", b"a\x00b", b"\xff", b"null"]
+        validity = [1] * 7 + [0]
+        selection = [1, 1, 0, 1, 1, 1, 1, 1]
+        lengths = [len(_raw(value)) for value in values]
+        for device in ([-1, 0] if torch.cuda.is_available() else [-1]):
+            with self.subTest(device=device):
+                result = self._run_case(
+                    TransformKind.BYTE_LENGTH, values, validity=validity,
+                    selection=selection, reset_selection=True, device_index=device,
+                )
+                self.assertCountEqual(
+                    result["categories"], _discovery_categories(lengths, validity, selection)
+                )
+                self.assertCountEqual(
+                    result["reset_categories"],
+                    _discovery_categories(lengths, validity, [1] * len(values)),
+                )
+                self.assertEqual(result["selection_before"], result["selection_after"])
 
     def _run_utf8_length_dictionary_lut_case(self, device_index):
         categories = [b"", b"ascii", "é中😀", b"\x80\xc0\x80\xff"]

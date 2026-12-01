@@ -520,6 +520,8 @@ def _validate_ordered_result_bounded(
     qid: int,
     tqex_rows: list[tuple],
     oracle: duckdb.DuckDBPyConnection,
+    *,
+    query_sql: str | None = None,
 ) -> tuple[bool, str]:
     order_column, limit, offset = TIE_POLICIES[qid]
     if order_column is None:
@@ -529,7 +531,7 @@ def _validate_ordered_result_bounded(
         MAX_RESULT_ROWS,
         offset + limit + MAX_TIE_CANDIDATE_ROWS,
     )
-    sql = execution_sql(qid)
+    sql = query_sql if query_sql is not None else execution_sql(qid)
     bounded_sql = _bounded_prefix_sql(sql, candidate_limit)
     oracle_candidate_rows, membership_counts = _fetch_bounded_candidates_with_membership(
         oracle,
@@ -697,6 +699,7 @@ def validate_nondeterministic_result(
     oracle: duckdb.DuckDBPyConnection,
     *,
     oracle_rows: list[tuple] | None = None,
+    query_sql: str | None = None,
 ) -> tuple[bool, str]:
     if qid not in TIE_POLICIES:
         return False, "query has no nondeterministic LIMIT policy"
@@ -713,7 +716,7 @@ def validate_nondeterministic_result(
         return _validate_q32_q33_composite_window_bounded(
             qid, tqex_rows, oracle, oracle_rows=oracle_rows
         )
-    return _validate_ordered_result_bounded(qid, tqex_rows, oracle)
+    return _validate_ordered_result_bounded(qid, tqex_rows, oracle, query_sql=query_sql)
 
 
 def build_oracle(

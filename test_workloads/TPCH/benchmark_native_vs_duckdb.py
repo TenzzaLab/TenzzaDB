@@ -583,6 +583,7 @@ def _compare_with_oracle(
     oracle_rows: Sequence[Sequence[Any]],
     *,
     oracle_connection: duckdb.DuckDBPyConnection,
+    query_sql: str | None = None,
 ) -> tuple[bool, str]:
     oracle_names = [str(column[0]) for column in oracle_description]
     if len(candidate_names) != len(oracle_names):
@@ -606,6 +607,7 @@ def _compare_with_oracle(
             qid,
             validation_rows,
             oracle_connection,
+            query_sql=query_sql,
         )
     except Exception as exception:  # noqa: BLE001 - isolate one baseline query
         matches = False
@@ -1582,6 +1584,14 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Which engine runs first in a strict first-execution sample")
     parser.add_argument("--rebuild", action="store_true")
     parser.add_argument("--require-native", action="store_true", default=True)
+    parser.add_argument(
+        "--hot-run", action="store_true",
+        help="Use ClickBench Hot Run sampling with three fresh embedded invocations per engine",
+    )
+    parser.add_argument(
+        "--hot-cache-reset", choices=("system", "database"), default="system",
+        help="Reset all OS caches or use the advisory database-file approximation",
+    )
     parser.add_argument("--results-json")
     return parser
 
@@ -1593,6 +1603,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         arguments.hits_csv = os.path.join(tpch_config.original_path, "hits.csv")
     if arguments.database is None:
         arguments.database = str(_default_database_path())
+
+    if arguments.hot_run:
+        if (arguments.strict_first_execution or arguments.first_execution_leader is not None
+                or arguments.acceptance or arguments.rebuild):
+            raise ValueError("--hot-run requires an existing database and its own sampling mode")
+        from test_workloads.TPCH.clickbench_hot_run import run_hot_benchmark
+
+        return run_hot_benchmark(arguments, device)
 
     report = run_benchmark(
         database=arguments.database,

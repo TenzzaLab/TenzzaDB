@@ -28,6 +28,18 @@ class FusedLengthAverageTest(unittest.TestCase):
                 queries = [fmt.format('t',cut,offset) for cut,offset in
                            [(0,''), (1,''), (0,'OFFSET 2'), (5,'')]]
                 queries.append(fmt.format('many',0,''))
+                queries.append(fmt.format('t', 0, '').replace('length(s)', 'strlen(s)'))
+                c.execute('CREATE TABLE referers(Referer VARCHAR)')
+                c.executemany('INSERT INTO referers VALUES (?)', [
+                    ('https://www.alpha.example/\u4e2d',), ('https://alpha.example/\U0001f600',),
+                    ('https://beta.example/abcd',), ('https://beta.example/abcde',),
+                    ('',), (None,),
+                ])
+                queries.append(
+                    r"SELECT regexp_replace(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') k, "
+                    "AVG(strlen(Referer)) l, COUNT(*) c, MIN(Referer) FROM referers "
+                    "WHERE Referer<>'' GROUP BY k HAVING COUNT(*)>0 ORDER BY l DESC LIMIT 25"
+                )
                 expected = [c.execute(q).fetchall() for q in queries]
             for q, ref in zip(queries, expected):
                 with self.subTest(q=q):
