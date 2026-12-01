@@ -8298,8 +8298,94 @@ static bool CanDeferCompactCountState(const NativePlan &plan, const TqexExecutio
         plan.grouped_aggregates.front().backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT;
     return (distinct || state.prefer_owned_text_count) && CompactCountAdmitted(plan, state, layout);
 }
+// Probe a narrow inclusive prefix using storage statistics as a hint.
+// K matching rows in that prefix prove the final window is wholly inside it.
+static bool TryTimestampPrefixWindow(ExecutionContext &context, const NativePlan &plan,
+                                     TqexExecutionSourceState &state, idx_t workers) {
+    if (!plan.scan || !plan.scan->bind_data ||
+        plan.ordered_sort_keys.empty() || plan.ordered_sort_keys.size() > 2 || !state.window_storage_bound ||
+        state.resident_cache_hit || state.resident_cache_build ||
+        (!state.ordered_candidate_columns.empty() && state.ordered_candidate_columns.front().RowCount()) ||
+        state.ordered_candidate_runs)
+        return false;
+    if (!plan.ordered_late_materialized) {
+        if (!state.CanPreferRawTimestampWindow(plan) || plan.string_filters.size() != 1)
+            return false;
+        const auto &predicate = plan.string_filters.front();
+        if (predicate.input_index != plan.ordered_output_sources.front() ||
+            predicate.kind != TQEX_STRING_PREDICATE_NE || predicate.negate || !predicate.literal.empty())
+            return false;
+    }
+    const auto &scan = *plan.scan;
+    const auto &lead = plan.ordered_sort_keys.front();
+    const auto window = OrderedWindowLimit(plan);
+    if (!window || window > 32 || lead.null_order || lead.type != LogicalType::TIMESTAMP ||
+        scan.function.name != "seq_scan" || !scan.table_filters || lead.source_index >= scan.column_ids.size())
+        return false;
+    const auto &column = scan.column_ids[lead.source_index];
+    if (column.IsRowIdColumn() || column.IsEmptyColumn())
+        return false;
+    auto &table = scan.bind_data->Cast<TableScanBindData>().table;
+    if (!table.IsDuckTable() || !table.ParentCatalog().GetAttached().IsReadOnly())
+        return false;
+    auto stats = table.Cast<DuckTableEntry>().GetStatistics(
+        context.client, NumericCast<column_t>(column.GetPrimaryIndex()));
+    if (!stats || !NumericStats::HasMinMax(*stats) || !stats->CanHaveNoNull())
+        return false;
+    const auto minimum = NumericStats::Min(*stats).GetValue<timestamp_t>().value;
+    const auto maximum = NumericStats::Max(*stats).GetValue<timestamp_t>().value;
+    if (minimum >= maximum || minimum <= -std::numeric_limits<int64_t>::max() ||
+        maximum == std::numeric_limits<int64_t>::max())
+        return false;
+
+    NativeScanMorsel morsel(plan, state, state.CanPreferRawTimestampWindow(plan));
+    if (!morsel.CanUseHostWindow(state))
+        return false;
+    const idx_t max_probe_rows = plan.ordered_late_materialized ? 32768 : 4096;
+    const unsigned range_divisor = plan.ordered_late_materialized ? 128 : (1u << 21);
+    const int64_t span = (static_cast<__int128>(maximum) - minimum) / range_divisor;
+    const auto boundary = Value::TIMESTAMP(timestamp_t(
+        lead.order_type ? maximum - span : minimum + span));
+    auto filters = scan.table_filters->Copy();
+    filters->PushFilter(ColumnIndex(lead.source_index), make_uniq<ConstantFilter>(
+        lead.order_type ? ExpressionType::COMPARE_GREATERTHANOREQUALTO
+                        : ExpressionType::COMPARE_LESSTHANOREQUALTO, boundary));
+    auto runtime = CreateNativeScanRuntimeState(context, scan, filters.get());
+    if (!runtime.global_state || !runtime.local_state)
+        return false;
+    workers = std::min<idx_t>(workers, std::max<idx_t>(1, runtime.global_state->MaxThreads()));
+    ParallelChunkScan input(context, scan, runtime.global_state.get(), workers,
+                            runtime.local_state.get(), morsel.RequiresRawStrings(), nullptr, nullptr,
+                            filters.get(), DConstants::INVALID_INDEX, true);
+    idx_t rows = 0;
+    while (auto *batch = input.Next()) {
+        rows += batch->size();
+        if (rows > max_probe_rows)
+            break;
+        if (morsel.WouldExceedStringBudget(*batch))
+            morsel.FlushOrdered(state);
+        morsel.Append(*batch);
+        if (morsel.Full())
+            morsel.FlushOrdered(state);
+    }
+    if (rows < window || rows > max_probe_rows) {
+        state.ordered_candidate_columns.clear();
+        state.ordered_candidate_runs = 0;
+        if (!CanUseOrderedPersistentTopN(plan))
+            InitializeOrderedCandidateColumns(state, plan);
+        if (std::getenv("TQEX_BOUND_PROFILE"))
+            std::fprintf(stderr, "window timestamp_prefix_retry rows=%llu\n", static_cast<unsigned long long>(rows));
+        return false;
+    }
+    morsel.FlushOrdered(state);
+    if (std::getenv("TQEX_BOUND_PROFILE"))
+        std::fprintf(stderr, "window timestamp_prefix rows=%llu\n", static_cast<unsigned long long>(rows));
+    return true;
+}
+
 #include "execution/fused_length_avg_scan.inc"
 #include "execution/numeric_count_scan.inc"
+#include "execution/fixed_scan_reduce.inc"
 #include "execution/int_distinct_scan.inc"
 #include "execution/pair_stats_scan.inc"
 Value GroupedKeyValue(const LogicalType &type, int64_t group_id) {
@@ -9177,6 +9263,8 @@ int64_t GroupedSignedIntegerValue(const Value &value,
             "native grouped affine determinant base is not signed integral");
     }
 }
+
+#include "execution/sparse_fixed_count_scan.inc"
 
 Value GroupedOutputSourceValue(const NativePlan &plan, idx_t source, idx_t row_index,
                                const vector<int64_t> &group_values,
@@ -14540,6 +14628,10 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     state.resident_cache_entry->byte_size + cache.reservation.Bytes());
                 return SourceResultType::FINISHED;
             }
+            if (TryFixedIntegerSum(context, *native_plan, state, state.aggregate_results)) {
+                MaterializeUngroupedAggregateResults(*native_plan, state.aggregate_results, chunk);
+                return SourceResultType::FINISHED;
+            }
             idx_t scan_time_ns = 0;
             idx_t append_time_ns = 0;
             idx_t compute_time_ns = 0;
@@ -15422,7 +15514,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 const auto parallel_threads = NativeScanParallelThreads(
                     *native_plan, state.scan_global_state.get(),
                     state.DictionaryCodedGroupKeysAvailable(*native_plan));
-                if (parallel_threads > 1) {
+                const bool timestamp_prefix = parallel_threads > 1 &&
+                    TryTimestampPrefixWindow(context, *native_plan, state, parallel_threads);
+                if (!timestamp_prefix && parallel_threads > 1) {
                     auto &local_state =
                         input.local_state.Cast<TqexExecutionLocalSourceState>();
                     // A single raw binary column can use the bounded scan
@@ -15520,7 +15614,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                     morsel.FlushOrdered(state);
                     log_phase("scan_and_merge", forwarded);
                     if (feedback && std::getenv("TQEX_BOUND_PROFILE")) std::fprintf(stderr, "feedback forwarded=%llu checkpoints=%llu\n", (unsigned long long)forwarded, (unsigned long long)updates);
-                } else {
+                } else if (!timestamp_prefix) {
                     auto &local_state =
                         input.local_state.Cast<TqexExecutionLocalSourceState>();
                     DataChunk scan_chunk;
@@ -15732,7 +15826,15 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
+            if (!state.grouped_prepared && TryFixedTemporalCount(context, *native_plan, state, chunk)) {
+                state.grouped_finished = true;
+                return SourceResultType::FINISHED;
+            }
             if (!state.grouped_prepared && TryNumericStream(context, *native_plan, state, chunk)) {
+                state.grouped_finished = true;
+                return SourceResultType::FINISHED;
+            }
+            if (!state.grouped_prepared && TrySparseFixedKeyCount(context, *native_plan, state, chunk)) {
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }

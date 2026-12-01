@@ -4,7 +4,7 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
     using namespace tqex_length_avg;
     NativePreparedAvgWindowShape shape;
     if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 ||
-        !TryGetPreparedAvgWindowShape(p, shape) || state.resident_cache_hit ||
+        !TryGetPreparedAvgWindowShape(p, shape, true) || state.resident_cache_hit ||
         state.resident_cache_build ||
         !state.CanReadRawVarchar(p) ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
@@ -20,7 +20,8 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
     auto &bind = scan.bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable() || bind.table.GetStorage().GetTotalRows() > (1ULL << 27))
         return false;
-    const auto *api = p.aggregate_backend->LengthAvgAPI();
+    const bool byte_length = p.string_transforms[0].kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH;
+    const auto *api = p.aggregate_backend->LengthAvgAPI(byte_length);
     if (!api)
         return false;
     // A fresh cursor leaves the generic cursor untouched if either bound is exceeded.
@@ -53,7 +54,9 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
             DataChunk chunk;
             chunk.Initialize(ctx.client, scan.output_types);
             std::unique_ptr<FLEntry[]> rows(new FLEntry[FLRows]);
-            std::unique_ptr<uint8_t[]> bytes(new uint8_t[FLBytes]);
+            std::unique_ptr<uint8_t[]> bytes;
+            if (!byte_length)
+                bytes.reset(new uint8_t[FLBytes]);
             unsigned nr = 0, nb = 0;
             auto flush = [&]() {
                 if (nr && api->push(session.get(), w, rows.get(), nr, bytes.get(), nb))
@@ -73,17 +76,19 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                 for (idx_t i = 0; i < chunk.size(); ++i) {
                     auto j = a.sel->get_index(i), k = b.sel->get_index(i);
                     unsigned m = b.validity.RowIsValid(k) ? ss[k].GetSize() : 0;
-                    if (m > FLBytes) {
+                    if (m > (byte_length ? 0x7fffffffu : FLBytes)) {
                         retry.store(true);
                         return;
                     }
-                    if (nr == FLRows || nb + m > FLBytes)
+                    if (nr == FLRows || (!byte_length && nb + m > FLBytes))
                         flush();
-                    if (m)
+                    if (!byte_length && m) {
                         std::memcpy(bytes.get() + nb, ss[k].GetData(), m);
-                    nb += m;
+                        nb += m;
+                    }
+                    const auto length_or_end = byte_length ? m : nb;
                     const bool valid = a.validity.RowIsValid(j);
-                    rows[nr++] = {valid ? uint32_t(ks[j]) : 0u, nb | (valid ? 0u : 0x80000000u)};
+                    rows[nr++] = {valid ? uint32_t(ks[j]) : 0u, length_or_end | (valid ? 0u : 0x80000000u)};
                 }
             }
             if (!retry.load())
@@ -136,6 +141,6 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
         }
     }
     if (std::getenv("TQEX_LENGTH_AVG_TRACE"))
-        std::fprintf(stderr, "TQEX_LENGTH_AVG complete candidates=%u\n", n);
+        std::fprintf(stderr, "TQEX_LENGTH_AVG complete candidates=%u mode=%s\n", n, byte_length ? "bytes" : "utf8");
     return true;
 }

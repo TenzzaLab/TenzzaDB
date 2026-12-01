@@ -29,7 +29,8 @@ struct NativePreparedAvgWindowCache {
 
 // Shape-only: deliberately independent of off/auto policy. Cold input handling
 // may retain the same raw authoritative sidecars before AUTO capture admission.
-bool TryGetPreparedAvgWindowShape(const NativePlan &, NativePreparedAvgWindowShape &);
+bool TryGetPreparedAvgWindowShape(const NativePlan &, NativePreparedAvgWindowShape &,
+                                  bool allow_raw_byte_length = false);
 
 // Caller proves read-only immutable-root/autocommit complete single batch and
 // has attached raw source dictionary sidecars. New native producer semantics

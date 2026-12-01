@@ -9267,8 +9267,9 @@ const tqex_text_contains_api *NativeAggregateBackend::TextContainsAPI() const {
     return get ? get() : nullptr;
 }
 
-const tqex_length_avg::API *NativeAggregateBackend::LengthAvgAPI() const {
-    const auto get = LoadSymbol<decltype(&tqex_rocm_length_avg_v1)>(handle, "tqex_rocm_length_avg_v1");
+const tqex_length_avg::API *NativeAggregateBackend::LengthAvgAPI(bool byte_length) const {
+    const auto get = LoadSymbol<decltype(&tqex_rocm_length_avg_v1)>(
+        handle, byte_length ? "tqex_rocm_byte_length_avg_v1" : "tqex_rocm_length_avg_v1");
     return get ? get() : nullptr;
 }
 
@@ -9284,6 +9285,11 @@ const tqex_int_distinct::API *NativeAggregateBackend::IntDistinctAPI() const {
 
 const tqex_numeric_count::API *NativeAggregateBackend::NumericCountAPI() const {
     const auto get = LoadSymbol<decltype(&tqex_rocm_numeric_count_v1)>(handle, "tqex_rocm_numeric_count_v1");
+    return get ? get() : nullptr;
+}
+
+const tqex_fixed_scan_reduce::API *NativeAggregateBackend::FixedScanReduceAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_rocm_fixed_scan_reduce_v1)>(handle, "tqex_rocm_fixed_scan_reduce_v1");
     return get ? get() : nullptr;
 }
 

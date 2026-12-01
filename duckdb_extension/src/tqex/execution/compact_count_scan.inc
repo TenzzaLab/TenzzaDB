@@ -16,6 +16,12 @@ struct CompactKeyLayout {
 static bool CompactScanOwnsFilter(const NativePlan &p, bool distinct) {
     if (!ScanFiltersPushed(p)) return p.string_filters.empty();
     const auto &filters = p.scan->table_filters->filters;
+    if (p.string_filters.empty()) {
+        // The scan already enforces every predicate. Preserve empty and NULL
+        // grouping keys as well as ordinary strings in the compact counter.
+        return !distinct && p.grouped_keys.size() == 1 && filters.size() >= 3 &&
+               !p.filter_program && !p.fused_expression_program;
+    }
     if (p.string_filters.size() != 1 || p.filter_program ||
         (distinct && filters.size() != 1) || (!distinct && p.grouped_keys.size() > 1)) return false;
     const auto &spec = p.string_filters[0];
@@ -33,13 +39,15 @@ static bool GetCompactCountLayout(const NativePlan &p, CompactKeyLayout &layout)
     const bool distinct = p.grouped_aggregates.size() == 1 &&
         p.grouped_aggregates.front().backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT;
     // Limit the warm path and the alternative text hash to a single
-    // COUNT(*) key filtered by text and multiple storage columns.
+    // COUNT(*) key filtered by multiple storage columns. A raw string key is
+    // also eligible when all predicates belong to other scan columns.
     layout.filtered_text = !distinct && p.grouped_keys.size() == 1 &&
         p.grouped_aggregates.size() == 1 &&
         p.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
         p.scan && ScanFiltersPushed(p) && p.scan->table_filters->filters.size() >= 3 &&
-        p.string_filters.size() == 1 && p.string_filters[0].literal.empty() &&
-        p.string_filters[0].kind == TQEX_STRING_PREDICATE_NE &&
+        (p.string_filters.empty() ||
+         (p.string_filters.size() == 1 && p.string_filters[0].literal.empty() &&
+          p.string_filters[0].kind == TQEX_STRING_PREDICATE_NE)) &&
         p.scan->bind_data && p.scan->function.name == "seq_scan" &&
         p.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly();
     if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 || !p.scan ||
@@ -321,8 +329,18 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
     // physical row IDs. Exceeding this cap leaves the ordinary cursor intact.
     const bool multi_filter = !distinct && ScanFiltersPushed(p) &&
                               scan.table_filters->filters.size() > 1;
+    // A selective offset window with only fixed-width predicates can stage
+    // bounded text packets and size the GPU table from actual survivors.
+    const bool stage_filtered = bounded_attempt && layout.filtered_text && multi_filter &&
+        !pair && !minute && !conditional && p.grouped_offset > 0 && p.string_filters.empty();
+    if (stage_filtered)
+        *bounded_attempt = true;
+    constexpr idx_t staged_rows = 1u << 17;
+    constexpr uint64_t staged_bytes = 16u << 20;
     auto counter_bound = bound;
-    if (frozen_filters) {
+    if (stage_filtered) {
+        counter_bound = std::min<idx_t>(bound, staged_rows);
+    } else if (frozen_filters) {
         counter_bound = std::min<idx_t>(bound, 1u << 18);
     } else if (multi_filter) {
         counter_bound = std::min<idx_t>(bound, 1u << 20);
@@ -358,12 +376,28 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
         *bounded_attempt = true;
         budget = filtered_cap;
     }
-    const auto init =
-        api.create(NumericCast<unsigned>(counter_bound), workers, budget, &gpu.session, msg);
-    if (init == TQEX_COMPACT_RETRY)
+    const auto create = [&](idx_t rows, unsigned producers) {
+        const auto rc = api.create(NumericCast<unsigned>(rows), producers, budget, &gpu.session, msg);
+        if (rc == TQEX_COMPACT_ERROR)
+            throw ExecutorException("compact count create failed: %s", msg);
+        return rc == TQEX_COMPACT_OK;
+    };
+    const auto push = [&](unsigned worker, const CCPayload &a) {
+        tqex_compact_packet packet = {a.bytes.data(), a.ends.data(), a.codes.data(), a.ids.data(),
+                                      NumericCast<uint32_t>(a.bytes.size()), NumericCast<uint32_t>(a.ends.size() - 1),
+                                      NumericCast<uint32_t>(a.codes.size())};
+        char error[256]{};
+        const auto rc = api.push(gpu.session, worker, &packet, error);
+        if (rc == TQEX_COMPACT_RETRY)
+            return false;
+        if (rc)
+            throw ExecutorException("compact count update failed: %s", error);
+        return true;
+    };
+    if (!stage_filtered && !create(counter_bound, workers))
         return false;
-    if (init != TQEX_COMPACT_OK)
-        throw ExecutorException("compact count create failed: %s", msg);
+    std::vector<std::vector<CCPayload>> staged(stage_filtered ? workers : 0);
+    std::atomic<uint64_t> staged_size{0};
     std::vector<std::exception_ptr> errors(workers);
     std::vector<std::thread> threads;
     std::atomic<size_t> bytes_read{0}, rows_read{0};
@@ -392,20 +426,21 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
             auto flush = [&]() {
                 if (a.codes.empty())
                     return;
-                tqex_compact_packet packet = {a.bytes.data(),           a.ends.data(),
-                                              a.codes.data(),           a.ids.data(),
-                                              (uint32_t)a.bytes.size(), (uint32_t)a.ends.size() - 1,
-                                              (uint32_t)a.codes.size()};
-                char error[256]{};
-                int rc = api.push(gpu.session, w, &packet, error);
-                if (rc == TQEX_COMPACT_RETRY)
-                    throw CompactScanLimit{};
-                if (rc)
-                    throw ExecutorException("compact count update failed: %s", error);
-                a.bytes.clear();
-                a.ends.resize(1);
-                a.codes.clear();
-                a.ids.clear();
+                if (stage_filtered) {
+                    const uint64_t packet_bytes = a.bytes.size() +
+                        (a.ends.size() + a.codes.size()) * sizeof(uint32_t) + a.ids.size() * sizeof(int64_t);
+                    if (staged_size.fetch_add(packet_bytes) + packet_bytes > staged_bytes)
+                        throw CompactScanLimit{};
+                    staged[w].push_back(std::move(a));
+                    a = CCPayload{};
+                } else {
+                    if (!push(w, a))
+                        throw CompactScanLimit{};
+                    a.bytes.clear();
+                    a.ends.resize(1);
+                    a.codes.clear();
+                    a.ids.clear();
+                }
                 map.clear();
                 id.clear();
             };
@@ -657,6 +692,45 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
             std::fprintf(stderr, "TQEX_COMPACT_COUNT retry rows_read=%llu\n",
                          static_cast<unsigned long long>(rows_read.load()));
         return false;
+    }
+    if (stage_filtered) {
+        const auto rows = rows_read.load();
+        if (!rows) {
+            output.SetCardinality(0);
+            return true;
+        }
+        CCPayload merged;
+        try {
+            size_t bytes = 0, entries = 0;
+            for (const auto &worker : staged)
+                for (const auto &packet : worker) {
+                    bytes += packet.bytes.size();
+                    entries += packet.ends.size() - 1;
+                }
+            merged.bytes.reserve(bytes);
+            merged.ends.reserve(entries + 1);
+            merged.codes.reserve(rows);
+            merged.ids.reserve(rows);
+            for (const auto &worker : staged)
+                for (const auto &packet : worker) {
+                    const auto byte_base = NumericCast<uint32_t>(merged.bytes.size());
+                    const auto code_base = NumericCast<uint32_t>(merged.ends.size() - 1);
+                    merged.bytes.insert(merged.bytes.end(), packet.bytes.begin(), packet.bytes.end());
+                    for (auto it = packet.ends.begin() + 1; it != packet.ends.end(); ++it)
+                        merged.ends.push_back(byte_base + *it);
+                    for (auto code : packet.codes)
+                        merged.codes.push_back(code == UINT32_MAX ? code : code_base + code);
+                    merged.ids.insert(merged.ids.end(), packet.ids.begin(), packet.ids.end());
+                }
+            if (!create(rows, 1) || !push(0, merged))
+                return false;
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+        if (trace)
+            std::fprintf(stderr, "TQEX_COMPACT_COUNT staged rows=%llu bytes=%llu\n",
+                         static_cast<unsigned long long>(rows),
+                         static_cast<unsigned long long>(merged.bytes.size()));
     }
     struct Result {
         const NativePlan *plan = nullptr;

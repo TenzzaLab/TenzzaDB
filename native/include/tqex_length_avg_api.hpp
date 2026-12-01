@@ -22,3 +22,6 @@ struct API {
 };
 } // namespace tqex_length_avg
 extern "C" const tqex_length_avg::API *tqex_rocm_length_avg_v1();
+
+// The byte-length API receives one length per entry and no byte payload.
+extern "C" const tqex_length_avg::API *tqex_rocm_byte_length_avg_v1();

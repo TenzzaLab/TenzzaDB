@@ -38,7 +38,8 @@ bool MatchingDictionary(const NativePreparedAvgWindowProgram &program,
 }
 } // namespace
 
-bool TryGetPreparedAvgWindowShape(const NativePlan &plan, NativePreparedAvgWindowShape &shape) {
+bool TryGetPreparedAvgWindowShape(const NativePlan &plan, NativePreparedAvgWindowShape &shape,
+                                  bool allow_raw_byte_length) {
     shape = NativePreparedAvgWindowShape {};
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan || !plan.scan->bind_data ||
         plan.scan->function.name != "seq_scan" ||
@@ -68,13 +69,15 @@ bool TryGetPreparedAvgWindowShape(const NativePlan &plan, NativePreparedAvgWindo
     const auto &avg = plan.grouped_aggregates[avg_index];
     const auto &count = plan.grouped_aggregates[count_index];
     const auto &transform = plan.string_transforms[0];
+    const bool raw_byte_length = allow_raw_byte_length &&
+        transform.kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH;
     if (avg.string_min || count.string_min || avg.backend_spec.kind != TQEX_GROUPED_AGGREGATE_KIND_AVG ||
         avg.backend_spec.scalar_type != TQEX_GROUPED_AGGREGATE_SCALAR_INT64 ||
         avg.backend_spec.input_index < 0 || NumericCast<idx_t>(avg.backend_spec.input_index) != avg.runtime_input_index ||
         avg.runtime_input_index != transform.output_index || avg.result_type.id() != LogicalTypeId::DOUBLE ||
         count.backend_spec.kind != TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR || count.backend_spec.input_index != -1 ||
         count.result_type.id() != LogicalTypeId::BIGINT ||
-        transform.kind != TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH ||
+        (!raw_byte_length && transform.kind != TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH) ||
         transform.output_scalar_type != TQEX_BATCH_SCALAR_INT64 || transform.output_type.id() != LogicalTypeId::BIGINT ||
         transform.input_index >= plan.scan->output_types.size() || transform.input_index >= plan.scan->column_ids.size() ||
         plan.scan->output_types[transform.input_index].id() != LogicalTypeId::VARCHAR ||
@@ -86,7 +89,7 @@ bool TryGetPreparedAvgWindowShape(const NativePlan &plan, NativePreparedAvgWindo
                 candidate.output_source == transform.input_index && candidate.category_transform_only &&
                 !candidate.requires_raw_varchar;
         });
-    if (request == plan.varchar_dictionary_requests.end()) return false;
+    if (!raw_byte_length && request == plan.varchar_dictionary_requests.end()) return false;
     const auto minimum = static_cast<__int128>(plan.grouped_having_count_greater_than) + 1;
     if (minimum > std::numeric_limits<int64_t>::max()) return false;
     auto &spec = shape.spec;

@@ -429,7 +429,7 @@ bool TryGetNativeMultiKeyCountOnceShape(
     string &reason);
 bool TryGetNativeTemporalMinuteCountShape(
     const NativePlan &plan, NativeTemporalMinuteCountShape &shape,
-    string &reason);
+    string &reason, bool allow_large_filtered_scan = false);
 TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                                     const string &device,
                                     TqexFusionPolicy fusion_policy);

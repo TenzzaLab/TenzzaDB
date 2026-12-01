@@ -25314,7 +25314,7 @@ bool TryGetNativeNumericPairCountWindowShape(
 
 bool TryGetNativeTemporalMinuteCountShape(
     const NativePlan &plan, NativeTemporalMinuteCountShape &shape,
-    string &reason) {
+    string &reason, bool allow_large_filtered_scan) {
     shape = NativeTemporalMinuteCountShape {};
     auto reject = [&](const char *detail) {
         reason = detail;
@@ -25395,8 +25395,8 @@ bool TryGetNativeTemporalMinuteCountShape(
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable() ||
         bind.table.GetStorage().GetTotalRows() == 0 ||
-        bind.table.GetStorage().GetTotalRows() >
-            TQEX_TEMPORAL_COUNT_ONCE_MAX_INPUT_ROWS) {
+        (!allow_large_filtered_scan && bind.table.GetStorage().GetTotalRows() >
+            TQEX_TEMPORAL_COUNT_ONCE_MAX_INPUT_ROWS)) {
         return reject("ROW_COUNT_OUT_OF_RANGE");
     }
     shape.timestamp_source = timestamp_source;

@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
+Value GroupedKeyValue(const LogicalType &type, int64_t group_id);
+
 bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSourceState &state,
                       DataChunk &out) {
     using namespace tqex_numeric_count;
     const bool small = p.scan && p.scan->output_types.size() == 1 &&
                        p.scan->output_types[0] == LogicalType::SMALLINT;
+    const bool integer = p.scan && p.scan->output_types.size() == 1 &&
+                         p.scan->output_types[0] == LogicalType::INTEGER;
+    const auto count_source = GroupedAggregateSourceOffset(p);
     const bool full = small && p.grouped_limit == -1 && p.grouped_offset == 0;
     constexpr unsigned full_window = 1024;
     const bool unordered_full =
@@ -11,29 +16,37 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
     if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 || !p.scan ||
         !p.scan->bind_data || p.scan->function.name != "seq_scan" ||
         p.scan->output_types.size() != 1 ||
-        (!small && p.scan->output_types[0] != LogicalType::BIGINT) ||
+        (!small && !integer && p.scan->output_types[0] != LogicalType::BIGINT) ||
         p.scan->column_ids.size() != 1 || p.scan->column_ids[0].IsRowIdColumn() ||
         !p.scan->projection_ids.empty() || p.grouped_group_key_input_index != 0 ||
         (small && (p.types.size() != 2 || p.types[0] != LogicalType::SMALLINT ||
                    p.types[1] != LogicalType::BIGINT ||
                    p.grouped_group_key_type != LogicalType::SMALLINT)) ||
-        p.grouped_keys.size() > 1 || !p.grouped_affine_outputs.empty() ||
+        p.grouped_keys.size() > 1 ||
         !p.grouped_literal_outputs.empty() ||
         (!p.grouped_keys.empty() && (p.grouped_keys[0].runtime_source_index != 0 ||
                                      p.grouped_keys[0].logical_type != p.scan->output_types[0])) ||
         p.grouped_aggregates.size() != 1 ||
         p.grouped_aggregates[0].backend_spec.kind != TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
         (!unordered_full &&
-         (p.grouped_order_sources != vector<idx_t>{1} || p.grouped_order_descending.size() != 1 ||
+         (p.grouped_order_sources != vector<idx_t>{count_source} || p.grouped_order_descending.size() != 1 ||
           !p.grouped_order_descending[0])) ||
         p.grouped_having_count_greater_than >= 0 || p.grouped_filtered_topn ||
-        p.grouped_output_sources != vector<idx_t>({0, 1}) || !p.filter_clauses.empty() ||
+        !p.filter_clauses.empty() ||
         p.filter_program || p.fused_expression_program || !p.string_filters.empty() ||
         !p.expression_instructions.empty() || (!full && p.grouped_limit < 1) ||
         p.grouped_limit > 1024 || p.grouped_offset < 0 || p.grouped_offset > 1024 ||
         state.resident_cache_hit || state.resident_cache_build ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
-        state.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF)
+        (!integer && state.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF) ||
+        !p.varchar_dictionary_requests.empty())
+        return false;
+    if (std::any_of(p.grouped_output_sources.begin(), p.grouped_output_sources.end(),
+                    [count_source](idx_t source) { return source > count_source; }) ||
+        std::any_of(p.grouped_affine_outputs.begin(), p.grouped_affine_outputs.end(),
+                    [&](const NativeGroupedAffineOutputSpec &output) {
+                        return output.base_key_index != 0 || output.result_type != p.scan->output_types[0];
+                    }))
         return false;
     auto &scan = *p.scan;
     auto &bind = scan.bind_data->Cast<TableScanBindData>();
@@ -116,7 +129,7 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
                     std::memset(valid.get(), 1, n);
                     nulls = true;
                 }
-                if (!small && all && !a.sel->IsSet()) {
+                if (!small && !integer && all && !a.sel->IsSet()) {
                     std::memcpy(keys.get() + n, ks, rows * 8);
                     if (nulls)
                         std::memset(valid.get() + n, 1, rows);
@@ -125,7 +138,9 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
                         auto j = a.sel->get_index(i);
                         bool v = all || a.validity.RowIsValid(j);
                         keys[n + i] =
-                            v ? (small ? reinterpret_cast<const int16_t *>(a.data)[j] : ks[j]) : 0;
+                            v ? (small ? reinterpret_cast<const int16_t *>(a.data)[j]
+                                       : integer ? reinterpret_cast<const int32_t *>(a.data)[j]
+                                                 : ks[j]) : 0;
                         if (nulls)
                             valid[n + i] = v;
                     }
@@ -190,11 +205,23 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
     unsigned start = std::min<unsigned>(n, p.grouped_offset);
     out.SetCardinality(n - start);
     for (unsigned i = start; i < n; ++i) {
-        out.SetValue(0, i - start,
-                     winners[i].null_key ? Value(p.scan->output_types[0])
-                     : small             ? Value::SMALLINT(int16_t(winners[i].key))
-                                         : Value::BIGINT(winners[i].key));
-        out.SetValue(1, i - start, Value::BIGINT(winners[i].count));
+        const auto &winner = winners[i];
+        const auto &key_type = scan.output_types[0];
+        for (idx_t column = 0; column < p.grouped_output_sources.size(); ++column) {
+            const auto source = p.grouped_output_sources[column];
+            Value value;
+            if (source == count_source) {
+                value = Value::BIGINT(winner.count);
+            } else if (winner.null_key) {
+                value = Value(key_type);
+            } else if (source == 0) {
+                value = GroupedKeyValue(key_type, winner.key);
+            } else {
+                value = GroupedKeyValue(key_type,
+                    CheckedGroupedAffineInteger(p.grouped_affine_outputs[source - 1], winner.key));
+            }
+            out.SetValue(column, i - start, std::move(value));
+        }
     }
     return true;
 }
