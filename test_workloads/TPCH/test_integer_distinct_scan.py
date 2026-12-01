@@ -44,6 +44,20 @@ def test_integer_distinct_scan(tmp_path, capfd, monkeypatch):
         finally:
             ex.close()
 
+    # Numeric aggregates have no VARCHAR dictionary requests. The default
+    # dictionary policy must still allow the same streaming executor.
+    sql = 'SELECT k, COUNT(DISTINCT v) AS n FROM t GROUP BY k ORDER BY n DESC LIMIT 64'
+    with duckdb.connect(str(path), read_only=True, config={'threads': 8}) as db:
+        expected = db.execute(sql).fetchall()
+    executor = _TqexSqlExecutor(database_path=path, mode='tqex-gpu', device='cuda:0', require_native=True)
+    try:
+        _, _, rows, status = executor.measure(0, sql)
+        assert len(rows) == len(expected) and set(rows) == set(expected)
+        assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
+        assert 'TQEX_INT_DISTINCT complete' in capfd.readouterr().err
+    finally:
+        executor.close()
+
     # The extension reads its budget once per process.
     env = dict(os.environ, TQEX_RESIDENT_EXECUTION_HEADROOM_BYTES=str(16 << 20))
     child = subprocess.run([sys.executable, '-m', 'test_workloads.TPCH.test_integer_distinct_scan',

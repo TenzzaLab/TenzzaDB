@@ -2607,7 +2607,9 @@ public:
         }
         varchar_dictionary_hit_mode =
             all_hit && !varchar_dictionary_requests.empty();
-        if (varchar_dictionary_hit_mode) {
+        prefer_owned_text_count = varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::AUTO &&
+                                  CanPreferOwnedTextCount(plan);
+        if (varchar_dictionary_hit_mode || prefer_owned_text_count) {
             return;
         }
         if (ScanFiltersPushed(plan)) {
@@ -2623,11 +2625,6 @@ public:
             return;
         }
 
-        if (varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::AUTO &&
-            CanPreferOwnedTextCount(plan)) {
-            prefer_owned_text_count = true;
-            return;
-        }
         InitializeVarcharDictionaryBuilders(plan);
     }
 
@@ -15753,7 +15750,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 // If compact execution exhausted its capacity, resume the
                 // ordinary native scan and its deferred dictionary build.
                 state.prefer_owned_text_count = false;
-                state.InitializeVarcharDictionaryBuilders(*native_plan);
+                if (!state.varchar_dictionary_hit_mode) {
+                    state.InitializeVarcharDictionaryBuilders(*native_plan);
+                }
             }
             if (!state.grouped_prepared && TryStreamedTextMinScan(context, *native_plan, state, chunk)) {
                 state.grouped_finished = true;

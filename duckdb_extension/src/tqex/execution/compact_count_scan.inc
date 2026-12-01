@@ -124,7 +124,7 @@ static bool GetCompactCountLayout(const NativePlan &p, CompactKeyLayout &layout)
 }
 static bool CanPreferOwnedTextCount(const NativePlan &plan) {
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
-        ScanFiltersPushed(plan) || plan.grouped_keys.size() > 1 ||
+        ScanFiltersPushed(plan) ||
         plan.grouped_aggregates.size() != 1 ||
         plan.grouped_aggregates[0].backend_spec.kind != TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR)
         return false;
@@ -140,8 +140,11 @@ static bool CanPreferOwnedTextCount(const NativePlan &plan) {
     // row-to-dictionary mapping. Leave smaller tables on the resident path.
     constexpr idx_t owned_count_min_rows = 1U << 24;
     const auto table_budget = rows >= (1U << 26) ? (4ULL << 30) : (2ULL << 30);
-    return table.ParentCatalog().GetAttached().IsReadOnly() && rows > owned_count_min_rows &&
-           budget >= table_budget && plan.aggregate_backend->CompactCountAPI(true, false, false, false);
+    const bool has_minute = layout.minute != DConstants::INVALID_INDEX;
+    return table.ParentCatalog().GetAttached().IsReadOnly() &&
+           rows > owned_count_min_rows &&
+           budget >= table_budget &&
+           plan.aggregate_backend->CompactCountAPI(true, has_minute, false, false);
 }
 
 bool CompactCountAdmitted(const NativePlan &plan, const TqexExecutionSourceState &state,
@@ -157,7 +160,14 @@ bool CompactCountAdmitted(const NativePlan &plan, const TqexExecutionSourceState
     if (state.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::AUTO)
         return false;
     layout.require_fast_text = layout.filtered_text;
-    return layout.filtered_text || state.prefer_owned_text_count;
+    // An exact pushed predicate can reduce the input before grouping. For a
+    // large scan, keep that opportunity even if a full dictionary is resident.
+    auto &table = plan.scan->bind_data->Cast<TableScanBindData>().table;
+    const bool single_raw_filter = ScanFiltersPushed(plan) &&
+        plan.scan->table_filters->filters.size() == 1 &&
+        table.ParentCatalog().GetAttached().IsReadOnly() &&
+        (state.CanReadRawVarchar(plan) || table.GetStorage().GetTotalRows() > (1U << 24));
+    return layout.filtered_text || state.prefer_owned_text_count || single_raw_filter;
 }
 
 struct CCPayload {

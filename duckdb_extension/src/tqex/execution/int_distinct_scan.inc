@@ -27,7 +27,6 @@ bool TryIntDistinctStream(ExecutionContext &ctx, const NativePlan &p,
     if (!p.scan || !p.scan->bind_data || p.scan->function.name != "seq_scan" ||
         !p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 ||
         state.resident_cache_hit || state.resident_cache_build ||
-        state.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED || GroupedKeyCount(p) != 1 ||
         GroupedAggregateSourceOffset(p) != 1 || p.grouped_filtered_topn ||
         p.grouped_having_count_greater_than >= 0 || p.grouped_order_sources.size() != 1 ||
