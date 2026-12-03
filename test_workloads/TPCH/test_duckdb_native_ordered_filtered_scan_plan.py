@@ -245,7 +245,7 @@ class DuckdbNativeOrderedFilteredScanPlanTests(unittest.TestCase):
     def test_auto_expected_dictionary_budget_rejection_runs_raw(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             database_path = Path(temporary_directory) / "budget-auto.duckdb"
-            writer = duckdb.connect(str(database_path))
+            writer = duckdb.connect(str(database_path), config={"threads": 1})
             try:
                 writer.execute(
                     "CREATE TABLE bounded_words AS "
@@ -384,7 +384,7 @@ class DuckdbNativeOrderedFilteredScanPlanTests(unittest.TestCase):
     def test_query_agnostic_ordered_ties_are_exact_after_dictionary_warmup(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             database_path = Path(temporary_directory) / "ordered-ties.duckdb"
-            writer = duckdb.connect(str(database_path))
+            writer = duckdb.connect(str(database_path), config={"threads": 1})
             try:
                 writer.execute(
                     "CREATE TABLE ordered_hits("

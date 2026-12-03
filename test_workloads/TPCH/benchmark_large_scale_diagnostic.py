@@ -22,6 +22,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 import duckdb
 
+from src.planner.duckdb_tqex_bridge import _validated_cpu_threads
 from test_workloads.TPCH.benchmark_native_vs_duckdb import (
     DUCKDB_MEMORY_LIMIT,
     MAX_CPU_CORES,
@@ -202,7 +203,7 @@ def _open_oracle(database_path: Path) -> duckdb.DuckDBPyConnection:
         read_only=True,
         config={
             "allow_unsigned_extensions": "true",
-            "threads": str(MAX_CPU_CORES),
+            "threads": _validated_cpu_threads(MAX_CPU_CORES),
             "memory_limit": DUCKDB_MEMORY_LIMIT,
             # DuckDB requires concurrent connections to one file to use the
             # same configuration.  This is still an independent connection;

@@ -47,6 +47,33 @@ const char *TqexRocmWriteProbe(int64_t *value, void *stream) {
     const auto err = hipGetLastError();
     return err == hipSuccess ? nullptr : hipGetErrorString(err);
 }
+#ifdef TQEX_FAST_HIP_ONLY
+extern "C" int tqex_rocm_fast_device_available(int device, char *error, size_t cap) {
+    int64_t *ptr = nullptr, value = 0;
+    if (error && cap) error[0] = '\0';
+    int count = 0;
+    auto rc = hipGetDeviceCount(&count);
+    if (rc == hipSuccess && (device < 0 || device >= count)) {
+        if (error && cap) std::snprintf(error,cap,"invalid device ordinal: %d",device);
+        return 0;
+    }
+    if (rc == hipSuccess) rc = hipSetDevice(device);
+    if (rc == hipSuccess) rc = hipMalloc(&ptr,sizeof(value));
+    if (rc == hipSuccess) rc = hipMemset(ptr,0,sizeof(value));
+    if (rc == hipSuccess) {
+        WriteProbe<<<1,1>>>(ptr);
+        rc = hipGetLastError();
+    }
+    if (rc == hipSuccess) rc = hipMemcpy(&value,ptr,sizeof(value),hipMemcpyDeviceToHost);
+    if (ptr) {
+        auto freed = hipFree(ptr);
+        if (rc == hipSuccess) rc = freed;
+    }
+    if (rc == hipSuccess && value == 1) return 1;
+    if (error && cap) std::snprintf(error,cap,"%s",rc != hipSuccess ? hipGetErrorString(rc) : "GPU probe mismatch");
+    return 0;
+}
+#endif
 
 namespace {
 __device__ int CompareRow(TqexRowKeyView k, int64_t a, int64_t b) {

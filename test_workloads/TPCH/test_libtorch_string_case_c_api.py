@@ -786,7 +786,7 @@ class StringCaseCApiTests(unittest.TestCase):
             )
             rows.append((index, search, adv, referer))
 
-        connection = duckdb.connect()
+        connection = duckdb.connect(config={"threads": 1})
         try:
             connection.execute(
                 "CREATE TABLE q40_input(i INTEGER, search_id INTEGER, "

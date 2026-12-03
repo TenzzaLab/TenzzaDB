@@ -130,7 +130,7 @@ bool TryPreparePreparedAvgWindow(
     ResidentVarcharDictionaryRegistry &registry, ResidentCacheLedger &ledger,
     shared_ptr<NativePreparedAvgWindowCache> &cache, string &reason) {
     reason.clear();
-    if (!plan.aggregate_backend || plan.aggregate_backend->DeviceIndex() < 0 ||
+    if (!plan.aggregate_backend || plan.aggregate_backend.Metadata()->DeviceIndex() < 0 ||
         plan.cuda_graph_policy != TqexFusionPolicy::AUTO || plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         !batch || !snapshot_id || row_count <= 0 || row_count > TQEX_PREPARED_AVG_WINDOW_MAX_ROWS ||
         !plan.scan || !plan.scan->bind_data || plan.scan->function.name != "seq_scan") return false;

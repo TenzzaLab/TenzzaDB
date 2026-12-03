@@ -25640,8 +25640,37 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             multi_key_candidate && device_index >= 0;
         device_requirements.temporal_count_once =
             temporal_minute_candidate && device_index >= 0;
-        auto backend = NativeAggregateBackend::Open(
-            device_index, device_requirements, error);
+        const auto *override_path = std::getenv("TQEX_LIBTORCH_LIBRARY");
+        const string module = override_path ? override_path : "";
+        const bool overlap = (module.empty() || module == "libtqex_libtorch.so" ||
+                              StringUtil::EndsWith(module, "/libtqex_libtorch.so")) &&
+            mode == TqexExecutionMode::TQEX_GPU && device_index == 0 && device_requirements.string_dictionary &&
+            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN && plan.grouped_aggregates.size() == 1 &&
+            plan.grouped_aggregates.front().backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT &&
+            plan.scan && plan.scan->table_filters && !plan.string_filters.empty() && StorageOwnsAllStringPredicates(plan);
+        const bool text_min = device_index == 0 && mode == TqexExecutionMode::TQEX_GPU &&
+            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN && plan.grouped_aggregates.size() == 2 &&
+            plan.grouped_aggregates[0].string_min != plan.grouped_aggregates[1].string_min &&
+            plan.grouped_aggregates[plan.grouped_aggregates[0].string_min ? 1 : 0].backend_spec.kind ==
+                TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
+            plan.grouped_limit > 0 && plan.grouped_limit <= 1024 && plan.grouped_order_sources.size() == 1 &&
+            plan.string_filters.size() == 2 && plan.scan && plan.scan->table_filters &&
+            std::any_of(plan.string_filters.begin(), plan.string_filters.end(), [](const NativeStringFilterSpec &f) {
+                return f.kind == TQEX_STRING_PREDICATE_LIKE && f.like_kind == TQEX_STRING_LIKE_CONTAINS &&
+                    !f.negate && !f.literal.empty() && f.literal.size() <= 64;
+            }) && StorageOwnsAllStringPredicates(plan);
+        if ((overlap || text_min) && plan.filter_clauses.empty() && plan.expression_instructions.empty() &&
+            plan.joined_expression_instructions.empty() && !plan.string_case && plan.string_transforms.empty()) {
+            auto fast = NativeAggregateBackend::OpenFastScan(device_requirements,text_min,plan.aggregate_backend.ready,
+                                                                  plan.aggregate_backend.full);
+            if (fast) {
+                plan.aggregate_backend.owner = std::move(fast);
+                selected_device = "cuda:0";
+                break;
+            }
+        }
+        auto backend = NativeAggregateBackend::Open(device_index, device_requirements, error,
+                                                   overlap ? &plan.aggregate_backend.ready : nullptr);
         auto numeric_pair_capable =
             static_cast<bool>(backend) &&
             device_requirements.numeric_pair_count_window;
@@ -25666,7 +25695,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             temporal_minute_capable = false;
         }
         if (backend) {
-            plan.aggregate_backend = std::move(backend);
+            plan.aggregate_backend.owner = std::move(backend);
             plan.numeric_pair_count_window_capable = numeric_pair_capable;
             plan.multi_key_count_once_capable = multi_key_capable;
             plan.temporal_minute_count_capable = temporal_minute_capable;
@@ -25999,6 +26028,10 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
     }
     for (auto &string_filter : plan.string_filters) {
         try {
+            // These scans keep the original storage predicates for a native retry.
+            if (plan.aggregate_backend.ready.valid() && StorageOwnsAllStringPredicates(plan)) {
+                break;
+            }
             tqex_string_predicate predicate {};
             predicate.kind = string_filter.kind;
             predicate.like_kind = string_filter.like_kind;

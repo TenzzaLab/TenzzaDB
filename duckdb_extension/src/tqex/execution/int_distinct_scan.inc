@@ -25,7 +25,7 @@ bool TryIntDistinctStream(ExecutionContext &ctx, const NativePlan &p,
                           TqexExecutionSourceState &state, DataChunk &out) {
     using namespace tqex_int_distinct;
     if (!p.scan || !p.scan->bind_data || p.scan->function.name != "seq_scan" ||
-        !p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 ||
+        !p.aggregate_backend || p.aggregate_backend.Metadata()->DeviceIndex() != 0 ||
         state.resident_cache_hit || state.resident_cache_build ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED || GroupedKeyCount(p) != 1 ||
         GroupedAggregateSourceOffset(p) != 1 || p.grouped_filtered_topn ||

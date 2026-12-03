@@ -48,6 +48,17 @@ typedef struct {
     void (*destroy)(void *worker);
 } tqex_text_contains_api;
 const tqex_text_contains_api *tqex_rocm_text_contains_v1(void);
+/* Two caller-writable slots, each with byte_cap bytes and row_cap rows.
+ * Wait before reading flags or refilling a submitted slot. destroy drains both. */
+typedef struct { uint8_t *bytes, *valid, *flags; uint32_t *ends; } tqex_contains_slot;
+typedef struct {
+    int (*create)(uint32_t row_cap, uint32_t byte_cap, const uint8_t *literal, uint32_t length,
+                  void **worker, tqex_contains_slot slots[2], char *error);
+    int (*submit)(void *worker, unsigned slot, unsigned rows, char *error);
+    int (*wait)(void *worker, unsigned slot, char *error);
+    void (*destroy)(void *worker);
+} tqex_async_contains_api;
+const tqex_async_contains_api *tqex_rocm_async_contains_v1(void);
 /* Keys: validity byte (text=1, integer=2, timestamp=4), int64, int64
  * microsecond TIMESTAMP, then VARCHAR bytes. finish returns the timestamp
  * field normalized to a nullable int64 SQL minute on the device. */

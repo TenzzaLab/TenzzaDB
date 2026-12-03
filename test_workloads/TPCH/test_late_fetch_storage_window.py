@@ -73,3 +73,32 @@ def test_late_fetch_storage_window(tmp_path, capfd, monkeypatch):
         if expected:
             assert 'feedback forwarded=' in trace
             assert 'window phase=seed' not in trace
+
+
+def test_timestamp_range_window_and_short_range_retry(tmp_path, capfd, monkeypatch):
+    if os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE') != 'cuda:0':
+        pytest.skip('requires the ROCm window backend')
+    ctypes.CDLL(duckdb.duckdb.__file__, mode=ctypes.RTLD_GLOBAL)
+    from test_workloads.TPCH.benchmark_native_vs_duckdb import _TqexSqlExecutor
+
+    db = tmp_path / 'range.duckdb'
+    with duckdb.connect(str(db), config={'threads': 8}) as con:
+        con.execute("""create table t as select i id,
+            case when i=1 then null else make_timestamp(i) end stamp,
+            case when i in (1, 1200000) then 'rare' when i%113=0 then 'dense' else 'other' end tag,
+            i%31 a, i%17 b from range(10000000) r(i)""")
+    monkeypatch.setenv('TQEX_BOUND_PROFILE', '1')
+    for order, tag, offset in [('asc', 'dense', 3), ('desc', 'dense', 4), ('asc', 'rare', 0)]:
+        sql = f"select * from t where tag like '%{tag}%' order by stamp {order} nulls last limit 10 offset {offset}"
+        with duckdb.connect(str(db), read_only=True, config={'threads': 8}) as con:
+            expected = con.execute(sql).fetchall()
+        target = _TqexSqlExecutor(database_path=db, mode='tqex-gpu', device='cuda:0', require_native=True)
+        try:
+            _, _, rows, status = target.measure(0, sql)
+        finally:
+            target.close()
+        assert list(rows) == expected
+        assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
+        trace = capfd.readouterr().err
+        assert 'ordered range matches=' in trace
+        assert ('feedback forwarded=' in trace) == (tag == 'rare')

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "segmented_text_cursor.inc"
 static bool TryStreamedTextMinScan(ExecutionContext &ctx, const NativePlan &plan,
                                   TqexExecutionSourceState &state, DataChunk &output) {
     if (plan.string_filters.size() != 2 || !NativeGroupedScanMorsel::SmallTextWindowEligible(plan, state) ||
         std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes()) < (128u << 20) ||
-        !plan.scan->table_filters || !plan.aggregate_backend->SmallTextMinCountAPI()) return false;
+        !plan.scan->table_filters || !plan.aggregate_backend.Metadata()->SmallTextMinCountAPI()) return false;
     const idx_t m = plan.grouped_aggregates[0].string_min ? 0 : 1;
     const auto &scan = *plan.scan;
     const auto &original = scan.table_filters->filters;
@@ -27,17 +28,39 @@ static bool TryStreamedTextMinScan(ExecutionContext &ctx, const NativePlan &plan
                p.like_kind == TQEX_STRING_LIKE_CONTAINS && !p.negate && !p.literal.empty() && p.literal.size() <= 64;
     });
     if (it == plan.string_filters.end()) return false;
-    auto api = plan.aggregate_backend->TextContainsAPI();
+    auto api = plan.aggregate_backend.Metadata()->TextContainsAPI();
     if (!api) return false;
     TableFilterSet filtered;
     filtered.filters.emplace(key, left.Copy());
-    auto runtime = CreateNativeScanRuntimeState(ctx, scan, &filtered);
+    auto runtime = CreateNativeScanRuntimeState(ctx, scan, &filtered, false);
     auto *global = runtime.global_state.get();
-    if (!global) return false;
+    if (!global || !scan.function.init_local) return false;
     const auto workers = NativeScanParallelThreads(plan, global, false);
     if (workers < 2 || workers > 8) return false;
+    DuckTableEntry *table = nullptr;
+    ParallelTableScanState parallel;
+    if (scan.function.name == "seq_scan" && scan.bind_data && scan.projection_ids.empty() &&
+        key < scan.column_ids.size() && text < scan.column_ids.size() &&
+        !scan.column_ids[key].IsVirtualColumn() && !scan.column_ids[text].IsVirtualColumn()) {
+        auto &entry = scan.bind_data->Cast<TableScanBindData>().table;
+        if (entry.IsDuckTable() && entry.ParentCatalog().GetAttached().IsReadOnly()) {
+            auto &dt = entry.Cast<DuckTableEntry>();
+            auto &manager = entry.ParentCatalog().GetAttached().GetStorageManager();
+            // A read-only attachment can have committed changes from WAL replay. Only
+            // use base segments from a loaded, on-disk checkpoint with no replay.
+            if (dynamic_cast<SingleFileStorageManager *>(&manager) && manager.IsLoaded() && !manager.InMemory() &&
+                manager.GetWALSize() == 0 &&
+                !LocalStorage::Get(DuckTransaction::Get(ctx.client,dt.catalog)).Find(dt.GetStorage())) {
+                table = &dt;
+                dt.GetStorage().InitializeParallelScan(ctx.client,parallel);
+            }
+        }
+    }
 
     constexpr idx_t batch_rows = 32768, byte_target = 4u << 20, text_cap = 8u << 20;
+    const auto async_api = workers * (4 * (text_cap + batch_rows * 6 + 4) + 64) <=
+        std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes()) ?
+        plan.aggregate_backend.Metadata()->AsyncContainsAPI() : nullptr;
     using Match = std::pair<Value, Value>;
     vector<vector<Match>> results(workers);
     vector<std::exception_ptr> errors(workers);
@@ -47,8 +70,8 @@ static bool TryStreamedTextMinScan(ExecutionContext &ctx, const NativePlan &plan
     auto run = [&](idx_t id) {
         try {
             TableFunctionInitInput init(scan.bind_data.get(), scan.column_ids, scan.projection_ids, &filtered);
-            auto local = id ? scan.function.init_local(ctx, init, global) : std::move(runtime.local_state);
-            if (!local) { retry.store(true); return; }
+            auto local = table ? unique_ptr<LocalTableFunctionState>() : scan.function.init_local(ctx, init, global);
+            if (!table && !local) { retry.store(true); return; }
             struct Scope {
                 const tqex_text_contains_api *api;
                 void *worker;
@@ -57,6 +80,14 @@ static bool TryStreamedTextMinScan(ExecutionContext &ctx, const NativePlan &plan
             TableFunctionInput in(scan.bind_data.get(), local.get(), global);
             DataChunk input;
             input.Initialize(ctx.client, scan.output_types);
+            unique_ptr<SegmentedTextCursor> cursor;
+            if (table) cursor = make_uniq<SegmentedTextCursor>(ctx.client,*table,parallel,
+                ResolveLateFetchStorageIndex(*table,scan.column_ids[key]),
+                ResolveLateFetchStorageIndex(*table,scan.column_ids[text]),left);
+            if (async_api) {
+#include "segmented_async_pack.inc"
+                return;
+            }
             NativeHostColumnBuffer groups, texts;
             groups.Initialize(LogicalTypeId::VARCHAR, TQEX_BATCH_SCALAR_STRING, batch_rows);
             texts.Initialize(LogicalTypeId::VARCHAR, TQEX_BATCH_SCALAR_STRING, batch_rows);
@@ -68,6 +99,7 @@ static bool TryStreamedTextMinScan(ExecutionContext &ctx, const NativePlan &plan
                 tqex_small_text packet{texts.StringOffsets(), texts.StringBytes(), texts.Validity(),
                     NumericCast<uint32_t>(texts.StringByteSize())};
                 char err[256]{};
+                plan.aggregate_backend.Wait();
                 const auto rc = api->match(&filter.worker, packet, NumericCast<uint32_t>(matches.size()),
                     it->literal.data(), NumericCast<uint32_t>(it->literal.size()), matches.data(), err);
                 if (rc == TQEX_COMPACT_RETRY) throw CompactScanLimit{};
@@ -83,22 +115,35 @@ static bool TryStreamedTextMinScan(ExecutionContext &ctx, const NativePlan &plan
                 groups.Reset();
                 texts.Reset();
             };
-            while (!retry.load()) {
-                input.Reset();
-                scan.function.function(ctx.client, in, input);
-                if (!input.size()) break;
-                const auto measure = [&](idx_t slot) {
+            const auto measure = [](Vector &column, idx_t count) {
                     UnifiedVectorFormat fmt;
-                    input.data[slot].ToUnifiedFormat(input.size(), fmt);
+                    column.ToUnifiedFormat(count, fmt);
                     const auto *strings = UnifiedVectorFormat::GetData<string_t>(fmt);
                     idx_t bytes = 0;
-                    for (idx_t r = 0; r < input.size(); ++r) {
+                    for (idx_t r = 0; r < count; ++r) {
                         const auto i = fmt.sel->get_index(r);
                         if (fmt.validity.RowIsValid(i)) bytes += strings[i].GetSize();
                     }
                     return bytes;
-                };
-                const auto group_bytes = measure(key), text_bytes = measure(text);
+            };
+            auto pack_fragment = [&](Vector &keys, const string_t *values, idx_t n) {
+                const auto bytes = measure(keys,n);
+                if (bytes > text_cap) throw CompactScanLimit{};
+                if (groups.StringByteSize() + bytes > text_cap) flush();
+                if (!texts.TryAppendFlatText(values, n, text_cap)) {
+                    flush();
+                    if (!texts.TryAppendFlatText(values, n, text_cap)) throw CompactScanLimit{};
+                }
+                groups.Append(keys,n,NumericCast<int64_t>(bytes));
+                if (texts.RowCount() >= batch_rows || texts.StringByteSize() >= byte_target || groups.StringByteSize() >= byte_target) flush();
+            };
+            while (!retry.load()) {
+                input.Reset();
+                if (cursor) {
+                    if (cursor->Read(input,key,text,pack_fragment)) continue;
+                } else scan.function.function(ctx.client, in, input);
+                if (!input.size()) break;
+                const auto group_bytes = measure(input.data[key],input.size()), text_bytes = measure(input.data[text],input.size());
                 if (group_bytes > text_cap || text_bytes > text_cap) throw CompactScanLimit{};
                 if (groups.StringByteSize() + group_bytes > text_cap || texts.StringByteSize() + text_bytes > text_cap)
                     flush();
@@ -117,6 +162,8 @@ static bool TryStreamedTextMinScan(ExecutionContext &ctx, const NativePlan &plan
     };
     try {
         for (idx_t id = 1; id < workers; ++id) threads.emplace_back(run, id);
+        // The caller participates in the same worker budget, including on an empty scan.
+        plan.aggregate_backend.Wait();
         run(0);
     } catch (...) {
         retry.store(true);

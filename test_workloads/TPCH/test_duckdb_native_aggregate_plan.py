@@ -523,7 +523,7 @@ class DuckdbNativeAggregatePlanTests(unittest.TestCase):
     def test_required_cache_warm_string_predicates_use_code_only_lut_cpu(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             database_path = Path(temporary_directory) / "predicate_lut.duckdb"
-            setup = duckdb.connect(str(database_path))
+            setup = duckdb.connect(str(database_path), config={"threads": 1})
             try:
                 setup.execute("CREATE TABLE predicate_values(s VARCHAR)")
                 setup.executemany(

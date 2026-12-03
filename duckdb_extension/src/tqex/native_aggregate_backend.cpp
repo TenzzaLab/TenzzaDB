@@ -1153,16 +1153,56 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(int32_t device_i
     return Open(device_index, requirements, error);
 }
 
+shared_ptr<NativeAggregateBackend> NativeAggregateBackend::OpenFastScan(
+    const NativeAggregateBackendRequirements &requirements, bool text_min, std::shared_future<void> &ready,
+    std::shared_future<shared_ptr<NativeAggregateBackend>> &full) {
+#if defined(__linux__)
+    for (const auto &candidate : BackendCandidates()) {
+        const string name = "libtqex_libtorch.so";
+        if (candidate != name && !StringUtil::EndsWith(candidate, "/" + name)) continue;
+        auto path = candidate.substr(0,candidate.size()-name.size()) + "libtqex_rocm_fast.so";
+        auto handle = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+        if (!handle) continue;
+        auto opened = shared_ptr<NativeAggregateBackend>(new NativeAggregateBackend());
+        opened->handle = handle;
+        opened->path = path;
+        opened->device_index = 0;
+        const auto probe = LoadSymbol<int (*)(int,char *,size_t)>(handle,"tqex_rocm_fast_device_available");
+        const auto count = LoadSymbol<int (*)(int *)>(handle,"hipGetDeviceCount");
+        if (!probe || !count) continue;
+        if (text_min) {
+            const auto *api = opened->TextContainsAPI();
+            if (!api || !api->match || !api->destroy || !opened->SmallTextMinCountAPI()) continue;
+        } else if (!opened->CompactCountAPI(true,false,false,true)) continue;
+        int devices = 0;
+        if (count(&devices) || devices < 1) return nullptr;
+        ready = std::async(std::launch::deferred,[opened,probe] {
+            char err[256]{};
+            if (!probe(0,err,sizeof(err))) throw ExecutorException("GPU backend device check failed: %s",err);
+        }).share();
+        full = std::async(std::launch::deferred,[requirements,candidate] {
+            string error;
+            auto lib = Open(0,requirements,error,nullptr,candidate);
+            if (!lib) throw ExecutorException("GPU backend unavailable: %s",error);
+            return lib;
+        }).share();
+        return opened;
+    }
+#endif
+    return nullptr;
+}
+
 shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
-    int32_t device_index, const NativeAggregateBackendRequirements &requirements, string &error) {
+    int32_t device_index, const NativeAggregateBackendRequirements &requirements, string &error,
+    std::shared_future<void> *query_check, const string &only_path) {
     auto effective_requirements = requirements;
     effective_requirements.decimal_affine_product_sum =
         effective_requirements.decimal_affine_product_sum ||
         effective_requirements.decimal_product_sum;
-    const auto candidates = BackendCandidates();
+    const auto candidates = only_path.empty() ? BackendCandidates() : vector<string>{only_path};
     const auto requirements_mask =
         BackendRequirementsMask(effective_requirements);
-    {
+    if (!query_check) {
         std::lock_guard<std::mutex> guard(native_backend_cache_lock);
         for (auto entry = native_backend_cache.begin();
              entry != native_backend_cache.end();) {
@@ -2215,7 +2255,14 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             reject("unsupported TQEX VARCHAR dictionary C API version " +
                    std::to_string(string_dictionary_version()));
         }
-        if (candidate_ok && string_dictionary_features) {
+        if (candidate_ok && query_check) {
+            auto count_devices = reinterpret_cast<int (*)(int *)>(dlsym(handle, "hipGetDeviceCount"));
+            int devices = 0;
+            if (!count_devices) query_check = nullptr; // Original availability contract, e.g. a mock module.
+            else if (count_devices(&devices) != 0 || device_index < 0 || device_index >= devices)
+                reject("ROCm device index unavailable");
+        }
+        if (candidate_ok && string_dictionary_features && !query_check) {
             std::array<char, TQEX_STRING_DICTIONARY_C_API_ERROR_CAPACITY>
                 dictionary_health_error {};
             if (!string_dictionary_available(
@@ -2670,7 +2717,7 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             sort_version() != TQEX_SORT_C_API_VERSION) {
             reject("unsupported TQEX sort C API version " + std::to_string(sort_version()));
         }
-        if (candidate_ok && requirements.sort) {
+        if (candidate_ok && requirements.sort && !query_check) {
             std::array<char, TQEX_SORT_C_API_ERROR_CAPACITY> sort_health_error {};
             if (!sort_available(device_index, sort_health_error.data(), sort_health_error.size())) {
                 reject(sort_health_error.data());
@@ -2846,6 +2893,20 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(
             numeric_pair_count_window_export;
         opened->multi_key_count_once_export = multi_key_count_once_export;
         opened->temporal_count_once_export = temporal_count_once_export;
+        if (query_check) {
+            // Capture the owner, not just symbols: an abandoned plan can never
+            // dlclose the module while its worker is in flight.
+            const bool sort = requirements.sort;
+            *query_check = std::async(std::launch::deferred, [opened, device_index, string_dictionary_available,
+                                      sort_available, string_dictionary_features, sort] {
+                std::array<char, 1024> message{};
+                if ((string_dictionary_features && !string_dictionary_available(device_index, message.data(), message.size())) ||
+                    (sort && !sort_available(device_index, message.data(), message.size()))) {
+                    throw ExecutorException("GPU backend device check failed: %s", message.data());
+                }
+            }).share();
+            return opened;
+        }
         std::lock_guard<std::mutex> guard(native_backend_cache_lock);
         for (auto entry = native_backend_cache.begin();
              entry != native_backend_cache.end();) {
@@ -9264,6 +9325,11 @@ decltype(&tqex_rocm_small_text_min_count_v1) NativeAggregateBackend::SmallTextMi
 
 const tqex_text_contains_api *NativeAggregateBackend::TextContainsAPI() const {
     const auto get = LoadSymbol<decltype(&tqex_rocm_text_contains_v1)>(handle, "tqex_rocm_text_contains_v1");
+    return get ? get() : nullptr;
+}
+
+const tqex_async_contains_api *NativeAggregateBackend::AsyncContainsAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_rocm_async_contains_v1)>(handle, "tqex_rocm_async_contains_v1");
     return get ? get() : nullptr;
 }
 

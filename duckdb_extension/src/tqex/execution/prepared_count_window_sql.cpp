@@ -100,7 +100,7 @@ bool TryGetPreparedCountWindowShape(const NativePlan &plan, NativePreparedCountW
     };
     CountTrace(plan, "shape_enter", "CHECK", &shape);
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan || !plan.scan->bind_data ||
-        !plan.aggregate_backend || plan.aggregate_backend->DeviceIndex() < 0)
+        !plan.aggregate_backend || plan.aggregate_backend.Metadata()->DeviceIndex() < 0)
         return reject_shape("KIND_SCAN_BACKEND");
     if (plan.cuda_graph_policy != TqexFusionPolicy::AUTO ||
         plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED) return reject_shape("POLICY");

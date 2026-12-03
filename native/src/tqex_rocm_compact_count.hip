@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex_compact_count_c_api.h"
 #include "tqex_compact_case_key.hpp"
+#include "literal_skip.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -8,7 +9,9 @@
 #include <hip/hip_runtime.h>
 #include <memory>
 #include <mutex>
+#ifndef TQEX_FAST_HIP_ONLY
 #include <rocprim/device/device_merge_sort.hpp>
+#endif
 #include <stdexcept>
 #include <vector>
 
@@ -228,12 +231,57 @@ struct Before {
 struct Limit : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+#ifdef TQEX_FAST_HIP_ONLY
+// Real records have positive counts. Zero-filled padding compares after all winners.
+static unsigned padded_count(unsigned n) {
+    if (n > 65536) throw Limit("fast rank capacity");
+    unsigned cap = 1;
+    while (cap < n) cap <<= 1;
+    return cap;
+}
+template<class T, class Less>
+__global__ void sort_tiles(T *data, unsigned n, Less less) {
+    __shared__ T tile[256];
+    unsigned i = threadIdx.x, gid = blockIdx.x * blockDim.x + i;
+    tile[i] = data[gid];
+    __syncthreads();
+    for (unsigned k = 2; k <= blockDim.x; k <<= 1) {
+        for (unsigned j = k >> 1; j; j >>= 1) {
+            unsigned peer = i ^ j;
+            if (peer > i) {
+                auto a = tile[i], b = tile[peer];
+                if ((gid & k) ? less(a,b) : less(b,a)) { tile[i]=b; tile[peer]=a; }
+            }
+            __syncthreads();
+        }
+    }
+    data[gid] = tile[i];
+}
+template<class T, class Less>
+__global__ void merge_pass(T *data, unsigned n, unsigned k, unsigned j, Less less) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x, peer = i ^ j;
+    if (i >= n || peer <= i) return;
+    auto a = data[i], b = data[peer];
+    if ((i & k) ? less(a,b) : less(b,a)) { data[i]=b; data[peer]=a; }
+}
+#endif
 static void ok(hipError_t e) {
     if (e == hipErrorOutOfMemory)
         throw Limit(hipGetErrorString(e));
     if (e != hipSuccess)
         throw std::runtime_error(hipGetErrorString(e));
 }
+#ifdef TQEX_FAST_HIP_ONLY
+template<class T, class Less> static void rank_power_of_two(T *data, unsigned n, Less less) {
+    unsigned width = std::min(256u,n);
+    sort_tiles<<<n/width,width>>>(data,n,less);
+    ok(hipGetLastError());
+    for (unsigned k=2*width; k<=n; k<<=1) for (unsigned j=k/2; j; j>>=1) {
+        merge_pass<<<n/width,width>>>(data,n,k,j,less);
+        ok(hipGetLastError());
+    }
+}
+#endif
 struct Arena {
     std::mutex mutex;
     std::vector<void *> p;
@@ -491,16 +539,26 @@ template<bool Case, bool Distinct = false> int finish_window(void *opaque, unsig
             if (n >= k || threshold == 1)
                 break;
         }
+#ifdef TQEX_FAST_HIP_ONLY
+        const unsigned capacity = padded_count(n);
+        auto c = a.alloc<tqex_compact_winner>(capacity), sorted = c;
+        if (capacity > n) ok(hipMemset(c+n,0,(capacity-n)*sizeof(*c)));
+#else
         auto c = a.alloc<tqex_compact_winner>(n);
         auto sorted = a.alloc<tqex_compact_winner>(n);
+#endif
         auto cursor = a.alloc<unsigned>(1);
         ok(hipMemset(cursor, 0, 4));
         collect<<<std::min(512u, (size + 255) / 256), 256>>>(table, size, threshold, c, cursor);
         ok(hipGetLastError());
+#ifdef TQEX_FAST_HIP_ONLY
+        rank_power_of_two(c,capacity,Before{});
+#else
         size_t sz = 0;
         ok(rocprim::merge_sort(nullptr, sz, c, sorted, n, Before{}));
         auto tmp = a.alloc<uint8_t>(sz);
         ok(rocprim::merge_sort(tmp, sz, c, sorted, n, Before{}));
+#endif
         const unsigned end = std::min(k, n);
         if (skip >= end) return TQEX_COMPACT_OK;
         std::vector<tqex_compact_winner> winners(end - skip);
@@ -681,15 +739,24 @@ extern "C" int tqex_rocm_small_text_min_count_v1(tqex_small_text keys, tqex_smal
         unsigned capacity = 2;
         while (capacity < 2*rows) capacity *= 2;
         auto owners = a.alloc<unsigned>(capacity);
-        auto groups = a.alloc<tqex_small_group>(capacity), sorted = a.alloc<tqex_small_group>(capacity);
+        auto groups = a.alloc<tqex_small_group>(capacity);
+#ifdef TQEX_FAST_HIP_ONLY
+        auto sorted = groups;
+#else
+        auto sorted = a.alloc<tqex_small_group>(capacity);
+#endif
         ok(hipMemset(owners,0,sizeof(unsigned)*capacity));
         ok(hipMemset(groups,0,sizeof(*groups)*capacity));
         small_min_count<<<(rows+255)/256,256>>>(k,v,rows,capacity-1,owners,groups);
         ok(hipGetLastError());
+#ifdef TQEX_FAST_HIP_ONLY
+        rank_power_of_two(groups,capacity,SmallBefore{});
+#else
         size_t size = 0;
         ok(rocprim::merge_sort(nullptr,size,groups,sorted,capacity,SmallBefore{}));
         auto tmp = a.alloc<uint8_t>(size);
         ok(rocprim::merge_sort(tmp,size,groups,sorted,capacity,SmallBefore{}));
+#endif
         const unsigned n = std::min(rows,limit);
         ok(hipMemcpy(out,sorted,n*sizeof(*out),hipMemcpyDeviceToHost));
         while (*written < n && out[*written].count) {
@@ -704,31 +771,25 @@ namespace {
 constexpr unsigned contains_rows = 65536, contains_bytes = 8u << 20, contains_literal = 64;
 struct ContainsWorker {
     Arena arena;
-    uint8_t *bytes, *flags, *valid, *needle;
+    uint8_t *bytes, *flags, *valid;
     int64_t *ends;
     ContainsWorker() {
         arena.cap = 10u << 20;
         bytes = arena.alloc<uint8_t>(contains_bytes);
         flags = arena.alloc<uint8_t>(contains_rows);
         valid = arena.alloc<uint8_t>(contains_rows);
-        needle = arena.alloc<uint8_t>(contains_literal);
         ends = arena.alloc<int64_t>(contains_rows + 1);
     }
 };
 
-__global__ void literal_contains(tqex_small_text input, unsigned rows, const uint8_t *needle,
-                                 unsigned length, uint8_t *match) {
+template<class Input> __global__ void literal_contains(Input input, unsigned rows, tqex_literal::Pattern pattern,
+                                 uint8_t *match) {
     const unsigned r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
     match[r] = 0;
     if (input.valid && !input.valid[r]) return;
     const auto begin = input.ends[r], end = input.ends[r + 1];
-    for (auto start = begin; start + length <= end; ++start) {
-        if (input.bytes[start] != needle[0] || input.bytes[start + length - 1] != needle[length - 1]) continue;
-        unsigned i = 1;
-        while (i + 1 < length && input.bytes[start + i] == needle[i]) ++i;
-        if (i + 1 >= length) { match[r] = 1; return; }
-    }
+    if (end > begin) match[r] = tqex_literal::Contains(pattern, input.bytes + begin, static_cast<unsigned>(end - begin));
 }
 
 int contains_match(void **opaque, tqex_small_text input, unsigned rows, const uint8_t *needle,
@@ -749,9 +810,9 @@ int contains_match(void **opaque, tqex_small_text input, unsigned rows, const ui
         send(w.bytes, input.bytes, input.nbytes);
         send(w.ends, input.ends, sizeof(int64_t) * (rows + 1));
         if (input.valid) send(w.valid, input.valid, rows);
-        send(w.needle, needle, length);
+        const auto pattern = tqex_literal::Prepare(needle, length);
         tqex_small_text device_input{w.ends, w.bytes, input.valid ? w.valid : nullptr, input.nbytes};
-        literal_contains<<<(rows + 255) / 256, 256, 0, stream>>>(device_input, rows, w.needle, length, w.flags);
+        literal_contains<<<(rows + 255) / 256, 256, 0, stream>>>(device_input, rows, pattern, w.flags);
         ok(hipGetLastError());
         ok(hipMemcpyAsync(match, w.flags, rows, hipMemcpyDeviceToHost, stream));
         ok(hipStreamSynchronize(stream));
@@ -770,6 +831,8 @@ extern "C" const tqex_text_contains_api *tqex_rocm_text_contains_v1() {
     static const tqex_text_contains_api api{contains_match, contains_destroy};
     return &api;
 }
+
+#include "tqex_rocm_async_contains.inc"
 
 extern "C" const tqex_compact_count_api *tqex_rocm_compact_minute_count_v1() {
     static const tqex_compact_count_api api = {streaming::create<(1u << 27)>, streaming::push<true>,

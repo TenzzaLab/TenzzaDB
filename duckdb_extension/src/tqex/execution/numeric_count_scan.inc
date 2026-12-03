@@ -8,7 +8,7 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
     constexpr unsigned full_window = 1024;
     const bool unordered_full =
         full && p.grouped_order_sources.empty() && p.grouped_order_descending.empty();
-    if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 || !p.scan ||
+    if (!p.aggregate_backend || p.aggregate_backend.Metadata()->DeviceIndex() != 0 || !p.scan ||
         !p.scan->bind_data || p.scan->function.name != "seq_scan" ||
         p.scan->output_types.size() != 1 ||
         (!small && p.scan->output_types[0] != LogicalType::BIGINT) ||

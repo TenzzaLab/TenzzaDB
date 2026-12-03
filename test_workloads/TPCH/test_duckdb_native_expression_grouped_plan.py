@@ -752,7 +752,7 @@ class DuckdbNativeExpressionGroupedPlanTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory(prefix="tqex-temporal-count-") as root:
             database = Path(root) / "temporal.duckdb"
-            writer = duckdb.connect(str(database))
+            writer = duckdb.connect(str(database), config={"threads": 1})
             try:
                 writer.execute("CREATE TABLE temporal_edges(ts TIMESTAMP)")
                 writer.execute(
@@ -766,7 +766,7 @@ class DuckdbNativeExpressionGroupedPlanTests(unittest.TestCase):
                 )
             finally:
                 writer.close()
-            oracle = duckdb.connect(str(database), read_only=True)
+            oracle = duckdb.connect(str(database), read_only=True, config={"threads": 1})
             try:
                 expected = oracle.execute(query).fetchall()
             finally:

@@ -30,7 +30,7 @@ bool TryExecutePreparedTemporalCountWindowSQL(
     NativeTemporalCountOnceView &output, string &reason) {
     reason.clear();
     if (!warm_resident || !plan.temporal_minute_count_capable || !plan.aggregate_backend ||
-        plan.aggregate_backend->DeviceIndex() < 0 || plan.cuda_graph_policy != TqexFusionPolicy::AUTO ||
+        plan.aggregate_backend.Metadata()->DeviceIndex() < 0 || plan.cuda_graph_policy != TqexFusionPolicy::AUTO ||
         !batch || !snapshot_id || row_count <= 0 || row_count > TQEX_PREPARED_TEMPORAL_COUNT_MAX_ROWS) {
         reason = "PREPARED_TEMPORAL_NOT_ELIGIBLE";
         return false;

@@ -30,6 +30,7 @@ public:
     InsertionOrderPreservingMap<string> ParamsToString() const override;
 
 private:
+    SourceResultType ReadNativeData(ExecutionContext &, DataChunk &, OperatorSourceInput &) const;
     unique_ptr<NativePlan> native_plan;
     shared_ptr<TqexClientContextState> hook_state;
 };

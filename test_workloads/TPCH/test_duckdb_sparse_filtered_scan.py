@@ -17,7 +17,7 @@ class SparseScanTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             db = Path(directory) / 'sparse.duckdb'
-            with duckdb.connect(str(db)) as conn:
+            with duckdb.connect(str(db), config={"threads": 1}) as conn:
                 conn.execute('SET threads=1')
                 conn.execute('''CREATE TABLE t AS SELECT i AS pos,
                     CASE WHEN i % 500003 = 0 THEN -1 WHEN i < 4100 THEN -2

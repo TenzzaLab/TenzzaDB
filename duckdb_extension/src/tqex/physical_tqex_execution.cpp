@@ -51,6 +51,12 @@
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/storage_index.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
+#include "duckdb/storage/table/row_group.hpp"
+#include "duckdb/storage/table/row_group_collection.hpp"
+#include "duckdb/storage/table/column_segment.hpp"
+#include "duckdb/storage/storage_manager.hpp"
+#include "duckdb/storage/table/column_segment_tree.hpp"
+#include "duckdb/function/compression_function.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/local_storage.hpp"
 
@@ -1164,7 +1170,7 @@ void ValidateGroupedAffineOutputRanges(ClientContext &context,
 GroupedTopNPipelineQualification QualifyGroupedTopNPipeline(
     ClientContext &context, const NativePlan &plan) {
     GroupedTopNPipelineQualification result;
-    if (!plan.aggregate_backend || plan.aggregate_backend->DeviceIndex() < 0) {
+    if (!plan.aggregate_backend || plan.aggregate_backend.Metadata()->DeviceIndex() < 0) {
         result.reason = "DEVICE_NOT_CUDA";
         return result;
     }
@@ -1251,7 +1257,7 @@ NumericPairCountWindowQualification QualifyNumericPairCountWindow(
     NumericPairCountWindowQualification result;
     if (!plan.numeric_pair_count_window_capable ||
         !plan.aggregate_backend ||
-        plan.aggregate_backend->DeviceIndex() < 0) {
+        plan.aggregate_backend.Metadata()->DeviceIndex() < 0) {
         result.reason = "CAPABILITY_OR_DEVICE_UNAVAILABLE";
         return result;
     }
@@ -1306,7 +1312,7 @@ MultiKeyCountOnceQualification QualifyMultiKeyCountOnce(
     ClientContext &context, const NativePlan &plan) {
     MultiKeyCountOnceQualification result;
     if (!plan.multi_key_count_once_capable || !plan.aggregate_backend ||
-        plan.aggregate_backend->DeviceIndex() < 0 ||
+        plan.aggregate_backend.Metadata()->DeviceIndex() < 0 ||
         !TryGetNativeMultiKeyCountOnceShape(
             plan, result.shape, result.reason)) {
         result.reason = "CAPABILITY_OR_SHAPE_UNAVAILABLE";
@@ -1342,7 +1348,7 @@ TemporalMinuteCountQualification QualifyTemporalMinuteCount(
     ClientContext &context, const NativePlan &plan) {
     TemporalMinuteCountQualification result;
     if (!plan.temporal_minute_count_capable || !plan.aggregate_backend ||
-        plan.aggregate_backend->DeviceIndex() < 0) {
+        plan.aggregate_backend.Metadata()->DeviceIndex() < 0) {
         result.reason = "CAPABILITY_OR_DEVICE_UNAVAILABLE";
         return result;
     }
@@ -1394,10 +1400,10 @@ string UngroupedResidentCacheKey(
     key += ":timestamp=" + std::to_string(table.timestamp.load());
     key += ":storage=" +
            std::to_string(reinterpret_cast<uintptr_t>(&storage));
-    key += "|device=" + std::to_string(plan.aggregate_backend->DeviceIndex());
+    key += "|device=" + std::to_string(plan.aggregate_backend.Metadata()->DeviceIndex());
     key += "|module=" +
-           std::to_string(plan.aggregate_backend->ModuleIdentity());
-    key += "|library=" + plan.aggregate_backend->Path();
+           std::to_string(plan.aggregate_backend.Metadata()->ModuleIdentity());
+    key += "|library=" + plan.aggregate_backend.Metadata()->Path();
     key += "|kind=" + std::to_string(static_cast<int>(plan.kind));
     key += "|runtime_inputs=" + std::to_string(plan.runtime_input_count);
     for (idx_t index = 0; index < plan.scan->column_ids.size(); index++) {
@@ -1535,8 +1541,8 @@ void AppendJoinedAggregateScanCacheKey(string &key, const char *label,
 string JoinedAggregateResidentCacheKey(const NativePlan &plan) {
     string key = "persistent_joined_aggregate";
     key += "|device=" +
-           std::to_string(plan.aggregate_backend->DeviceIndex());
-    key += "|library=" + plan.aggregate_backend->Path();
+           std::to_string(plan.aggregate_backend.Metadata()->DeviceIndex());
+    key += "|library=" + plan.aggregate_backend.Metadata()->Path();
     AppendJoinedAggregateScanCacheKey(key, "build", *plan.join->build_scan);
     AppendJoinedAggregateScanCacheKey(key, "probe", *plan.join->probe_scan);
     const vector<idx_t> *sources[] = {
@@ -1657,8 +1663,8 @@ string StageGraphResidentCacheKey(const NativePlan &plan) {
         }
     }
     key += "|device=" +
-           std::to_string(plan.aggregate_backend->DeviceIndex());
-    key += "|library=" + plan.aggregate_backend->Path();
+           std::to_string(plan.aggregate_backend.Metadata()->DeviceIndex());
+    key += "|library=" + plan.aggregate_backend.Metadata()->Path();
     for (const auto &runtime : plan.stage_scan_runtime_specs) {
         auto &scan = *runtime.scan;
         auto &bind = scan.bind_data->Cast<TableScanBindData>();
@@ -2278,8 +2284,8 @@ public:
                     (plan.ordered_sort_keys[0].type.id() == LogicalTypeId::TIMESTAMP ||
                      plan.ordered_sort_keys[0].type.id() == LogicalTypeId::INTEGER ||
                      plan.ordered_sort_keys[0].type.id() == LogicalTypeId::BIGINT) &&
-                    OrderedWindowLimit(plan) <= 32 && plan.aggregate_backend->DeviceIndex() >= 0 &&
-                    plan.aggregate_backend->HostWindowAPI()) {
+                    OrderedWindowLimit(plan) <= 32 && plan.aggregate_backend.Metadata()->DeviceIndex() >= 0 &&
+                    plan.aggregate_backend.Metadata()->HostWindowAPI()) {
                     const auto &key = plan.ordered_sort_keys[0];
                     window_storage_bound = make_shared_ptr<DynamicFilterData>();
                     window_scan_filters = scan.table_filters->Copy();
@@ -2392,7 +2398,8 @@ public:
                 !grouped_temporal_minute_count_enabled &&
                 !grouped_unique_count_enabled &&
                 !grouped_distinct_once_enabled) {
-                generic_grouped_deferred = CanDeferCompactCountState(plan, *this);
+                generic_grouped_deferred = (plan.aggregate_backend.full.valid() && plan.grouped_aggregates.size() == 2) ||
+                    CanDeferCompactCountState(plan, *this);
                 if (!generic_grouped_deferred) InitializeGenericGroupedState(plan);
             }
             grouped_filter_program = plan.filter_program;
@@ -2481,14 +2488,14 @@ public:
     static bool VarcharDictionaryHandleMatches(
         const NativePlan &plan, const ResidentVarcharDictionaryHandle &handle) {
         const auto domain = handle.Backend()->StringDictionaryDomainInfo(*handle.Program());
-        return handle.Backend()->ModuleIdentity() == plan.aggregate_backend->ModuleIdentity() &&
-               handle.Backend()->Path() == plan.aggregate_backend->Path() &&
+        return handle.Backend()->ModuleIdentity() == plan.aggregate_backend.Metadata()->ModuleIdentity() &&
+               handle.Backend()->Path() == plan.aggregate_backend.Metadata()->Path() &&
                domain.id == handle.DictionaryId() &&
                domain.cardinality == handle.Cardinality() &&
                domain.semantics == handle.Semantics() &&
                domain.device_index == handle.DeviceIndex() &&
                domain.semantics == TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
-               domain.device_index == plan.aggregate_backend->DeviceIndex();
+               domain.device_index == plan.aggregate_backend.Metadata()->DeviceIndex();
     }
 
     void InitializeVarcharDictionaryRequests(ClientContext &context,
@@ -2557,9 +2564,9 @@ public:
                 plan.scan->output_types[request.output_source],
                 request.bound_collation,
                 plan.scan->function.name == "seq_scan",
-                plan.aggregate_backend->DeviceIndex(),
-                plan.aggregate_backend->ModuleIdentity(),
-                plan.aggregate_backend->Path());
+                plan.aggregate_backend.Metadata()->DeviceIndex(),
+                plan.aggregate_backend.Metadata()->ModuleIdentity(),
+                plan.aggregate_backend.Metadata()->Path());
             if (!key.eligible) {
                 const auto *dictionary_trace =
                     std::getenv("TQEX_VARCHAR_DICTIONARY_TRACE");
@@ -2741,7 +2748,7 @@ public:
             if (aggregate.string_min &&
                 aggregate.runtime_input_index == request.output_source &&
                 (!plan.aggregate_backend ||
-                 !plan.aggregate_backend->SupportsGroupedStringMinDictionary())) {
+                 !plan.aggregate_backend.Metadata()->SupportsGroupedStringMinDictionary())) {
                 return false;
             }
         }
@@ -2755,7 +2762,7 @@ public:
             !plan.grouped_dictionary_count_once_eligible &&
             !plan.grouped_dictionary_distinct_once_eligible &&
             (!plan.aggregate_backend ||
-             !plan.aggregate_backend
+             !plan.aggregate_backend.Metadata()
                   ->SupportsCompositeDictionaryCodeExport())) {
             return false;
         }
@@ -2784,7 +2791,7 @@ public:
 
     bool CanUseDirectGroupedDictionaryKeys(const NativePlan &plan) const {
         if (!plan.aggregate_backend ||
-            !plan.aggregate_backend
+            !plan.aggregate_backend.Metadata()
                  ->SupportsCompositeDictionaryCodeExport()) {
             return false;
         }
@@ -2850,7 +2857,7 @@ public:
                     runtime->handle.Semantics() !=
                         TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
                     runtime->handle.DeviceIndex() !=
-                        plan.aggregate_backend->DeviceIndex() ||
+                        plan.aggregate_backend.Metadata()->DeviceIndex() ||
                     !CanOmitVarcharRaw(plan, runtime->request)) {
                     return false;
                 }
@@ -2865,7 +2872,7 @@ public:
                 if (!runtime || !runtime->eligible || !runtime->handle.Valid() ||
                     runtime->handle.Semantics() !=
                         TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
-                    runtime->handle.DeviceIndex() != plan.aggregate_backend->DeviceIndex()) {
+                    runtime->handle.DeviceIndex() != plan.aggregate_backend.Metadata()->DeviceIndex()) {
                     return false;
                 }
             }
@@ -2874,7 +2881,7 @@ public:
         if (plan.grouped_dictionary_count_once_eligible ||
             plan.grouped_dictionary_distinct_once_eligible) {
             if (!plan.aggregate_backend ||
-                plan.aggregate_backend->DeviceIndex() < 0 ||
+                plan.aggregate_backend.Metadata()->DeviceIndex() < 0 ||
                 !varchar_dictionary_hit_mode ||
                 varchar_dictionary_requests.size() != 1) {
                 return false;
@@ -2887,11 +2894,11 @@ public:
                    runtime->handle.Semantics() ==
                        TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
                    runtime->handle.DeviceIndex() ==
-                       plan.aggregate_backend->DeviceIndex();
+                       plan.aggregate_backend.Metadata()->DeviceIndex();
         }
         if (HasLengthOnlyCategoryTransforms(plan)) {
             if (!plan.aggregate_backend ||
-                plan.aggregate_backend->DeviceIndex() < 0 ||
+                plan.aggregate_backend.Metadata()->DeviceIndex() < 0 ||
                 !varchar_dictionary_hit_mode ||
                 varchar_dictionary_requests.empty()) {
                 return false;
@@ -2911,7 +2918,7 @@ public:
                                runtime->handle.Semantics() ==
                                    TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
                                runtime->handle.DeviceIndex() ==
-                                   plan.aggregate_backend->DeviceIndex();
+                                   plan.aggregate_backend.Metadata()->DeviceIndex();
                     });
                 if (covered == varchar_dictionary_requests.end()) {
                     return false;
@@ -2922,7 +2929,7 @@ public:
             return true;
         }
         if (!plan.aggregate_backend ||
-            plan.aggregate_backend->DeviceIndex() < 0 ||
+            plan.aggregate_backend.Metadata()->DeviceIndex() < 0 ||
             !varchar_dictionary_hit_mode ||
             varchar_dictionary_requests.empty() ||
             varchar_dictionary_requests.size() !=
@@ -2935,7 +2942,7 @@ public:
                 runtime->handle.Semantics() !=
                     TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
                 runtime->handle.DeviceIndex() !=
-                    plan.aggregate_backend->DeviceIndex()) {
+                    plan.aggregate_backend.Metadata()->DeviceIndex()) {
                 return false;
             }
             const auto covered = std::find_if(
@@ -3029,7 +3036,7 @@ public:
                 legacy.push_back(input);
             }
         }
-        if (plan.aggregate_backend->DeviceIndex() >= 0 &&
+        if (plan.aggregate_backend.Metadata()->DeviceIndex() >= 0 &&
             compatible.size() >= 2) {
             plan.aggregate_backend->UpdateManyFromBatch(
                 aggregate_state, batch, compatible);
@@ -3331,7 +3338,7 @@ public:
                     domain.semantics !=
                         TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
                     domain.device_index !=
-                        plan.aggregate_backend->DeviceIndex() ||
+                        plan.aggregate_backend.Metadata()->DeviceIndex() ||
                     metrics.row_count != runtime->scanned_rows ||
                     metrics.current_live_payload_bytes <= 0 ||
                     NumericCast<idx_t>(
@@ -4208,8 +4215,8 @@ public:
             !CanUseOrderedPersistentTopN(plan) || plan.ordered_late_materialized ||
             !plan.scan->bind_data || plan.scan->function.name != "seq_scan" ||
             !plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() ||
-            !plan.aggregate_backend || plan.aggregate_backend->DeviceIndex() != 0 ||
-            !plan.aggregate_backend->HostWindowAPI() ||
+            !plan.aggregate_backend || plan.aggregate_backend.Metadata()->DeviceIndex() != 0 ||
+            !plan.aggregate_backend.Metadata()->HostWindowAPI() ||
             plan.filter_program || !plan.filter_clauses.empty() || plan.expression_program ||
             plan.fused_expression_program || !plan.expression_instructions.empty() ||
             plan.string_case || !plan.string_transforms.empty() ||
@@ -4242,7 +4249,7 @@ public:
     shared_ptr<DynamicFilterData> window_storage_bound;
     unique_ptr<TableFilterSet> window_scan_filters;
     unique_ptr<GlobalTableFunctionState> scan_global_state;
-    shared_ptr<NativeAggregateBackend> aggregate_backend;
+    NativeQueryBackend aggregate_backend;
     shared_ptr<TqexClientContextState> hook_state_ref;
     tqex_aggregate_state *aggregate_state;
     shared_ptr<NativeGroupedAggregateProgram> grouped_state;
@@ -4401,6 +4408,21 @@ public:
     TqexExecutionLocalSourceState(ExecutionContext &context,
                                   TqexExecutionSourceState &global_state,
                                   const NativePlan &plan) {
+        // These operators try a separate snapshot cursor before consuming the primary one.
+        deferred = plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+                   (global_state.generic_grouped_deferred || plan.string_filters.size() == 2);
+        if (!deferred) Initialize(context, global_state, plan);
+    }
+
+    void EnsureInitialized(ExecutionContext &context, TqexExecutionSourceState &global_state, const NativePlan &plan) {
+        if (deferred) Initialize(context, global_state, plan);
+        deferred = false;
+    }
+
+    unique_ptr<LocalTableFunctionState> scan_local_state;
+private:
+    bool deferred = false;
+    void Initialize(ExecutionContext &context, TqexExecutionSourceState &global_state, const NativePlan &plan) {
         if (!global_state.filtered_scan_pruned_empty &&
             !global_state.fast_min_max_from_storage &&
             NeedsPrimaryScanInitialization(plan.kind, global_state.resident_cache_hit)) {
@@ -4414,7 +4436,6 @@ public:
         }
     }
 
-    unique_ptr<LocalTableFunctionState> scan_local_state;
 };
 
 class NativeBatchGuard {
@@ -5249,7 +5270,7 @@ bool HasLengthOnlyCategoryTransforms(const NativePlan &plan) {
 bool CanUseOrderedPersistentResidentCache(const NativePlan &plan) {
     if (ScanFiltersPushed(plan) || !CanUseOrderedPersistentTopN(plan) || !plan.scan ||
         !plan.scan->bind_data || !plan.aggregate_backend ||
-        plan.aggregate_backend->DeviceIndex() < 0 ||
+        plan.aggregate_backend.Metadata()->DeviceIndex() < 0 ||
         !plan.aggregate_backend->SupportsRowTopNDictionaryBinding() ||
         !plan.expression_instructions.empty() || plan.expression_program ||
         plan.fused_expression_program || !plan.string_transforms.empty() ||
@@ -5266,7 +5287,7 @@ bool CanUseFilteredResidentCache(const NativePlan &plan) {
     if (ScanFiltersPushed(plan) ||
         plan.kind != NativePlanKind::FILTERED_SCAN || !plan.scan ||
         !plan.scan->bind_data || !plan.aggregate_backend ||
-        plan.aggregate_backend->DeviceIndex() < 0 ||
+        plan.aggregate_backend.Metadata()->DeviceIndex() < 0 ||
         !plan.expression_instructions.empty() || !plan.string_filters.empty() ||
         !plan.string_transforms.empty() || plan.string_case ||
         !plan.varchar_dictionary_requests.empty() ||
@@ -5294,7 +5315,7 @@ bool CanUseOrderedResidentCache(const NativePlan &plan) {
     }
     if (plan.kind != NativePlanKind::ORDERED_FILTERED_SCAN ||
         !plan.ordered_late_materialized || !plan.scan || !plan.scan->bind_data ||
-        !plan.aggregate_backend || plan.aggregate_backend->DeviceIndex() < 0 ||
+        !plan.aggregate_backend || plan.aggregate_backend.Metadata()->DeviceIndex() < 0 ||
         !plan.expression_instructions.empty() || !plan.string_transforms.empty() ||
         plan.string_case || plan.ordered_sort_keys.size() != 1 ||
         plan.ordered_output_sources.size() != 1 ||
@@ -5313,7 +5334,7 @@ bool CanUseOrderedResidentCache(const NativePlan &plan) {
 bool CanReplayGroupedStringMin(const NativePlan &plan) {
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
         !plan.scan->bind_data || !plan.aggregate_backend ||
-        plan.aggregate_backend->DeviceIndex() < 0 || plan.string_case ||
+        plan.aggregate_backend.Metadata()->DeviceIndex() < 0 || plan.string_case ||
         !plan.expression_instructions.empty() || plan.grouped_keys.size() > 1 ||
         plan.varchar_dictionary_requests.empty()) {
         return false;
@@ -5656,7 +5677,7 @@ idx_t ResidentUngroupedScanTargetRows(const NativePlan &plan) {
         return NATIVE_ORDERED_STRING_MORSEL_ROWS;
     }
     if (!IsUngroupedResidentCacheShape(plan) ||
-        plan.aggregate_backend->DeviceIndex() < 0 ||
+        plan.aggregate_backend.Metadata()->DeviceIndex() < 0 ||
         PlanRequiresStringColumns(plan)) {
         // String columns are bounded by WouldExceedStringBudget(), which
         // flushes on the actual UTF8 byte volume. Returning a fixed 64K-row
@@ -5901,7 +5922,8 @@ struct NativeScanRuntimeState {
 
 NativeScanRuntimeState CreateNativeScanRuntimeState(ExecutionContext &context,
                                                     const NativeScanSpec &scan,
-                                                    TableFilterSet *filters = nullptr) {
+                                                    TableFilterSet *filters = nullptr,
+                                                    bool initialize_local = true) {
     NativeScanRuntimeState result;
     auto *table_filters = filters ? filters : scan.table_filters.get();
     if (scan.function.init_global) {
@@ -5909,7 +5931,7 @@ NativeScanRuntimeState CreateNativeScanRuntimeState(ExecutionContext &context,
                                      table_filters);
         result.global_state = scan.function.init_global(context.client, input);
     }
-    if (scan.function.init_local) {
+    if (initialize_local && scan.function.init_local) {
         TableFunctionInitInput input(scan.bind_data.get(), scan.column_ids, scan.projection_ids,
                                      table_filters);
         result.local_state = scan.function.init_local(context, input, result.global_state.get());
@@ -6976,7 +6998,7 @@ void EnsureOrderedRowTopNProgram(
 // build replayable batches, evaluate predicates, or compute other aggregates.
 static idx_t FoldableStringDistinctSlot(const NativePlan &p, const TqexExecutionSourceState &s) {
     if (p.kind != NativePlanKind::UNGROUPED_AGGREGATE_SCAN || p.aggregates.size() != 1 ||
-        !p.aggregates[0].string_distinct || p.aggregate_backend->DeviceIndex() < 0 ||
+        !p.aggregates[0].string_distinct || p.aggregate_backend.Metadata()->DeviceIndex() < 0 ||
         s.resident_cache_hit || s.resident_cache_build || s.resident_cache_entry ||
         s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF ||
         p.filter_root_index >= 0 || !p.filter_clauses.empty() || !p.string_filters.empty() ||
@@ -7110,7 +7132,7 @@ public:
         }
         OmitPushedStringFilterOnlyColumns(plan, columns, omit_raw_varchar);
         if (plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
-            plan.aggregate_backend->DeviceIndex() >= 0 &&
+            plan.aggregate_backend.Metadata()->DeviceIndex() >= 0 &&
             !plan.varchar_dictionary_requests.empty()) {
             bool raw_strings = false;
             for (idx_t column = 0; column < columns.size(); ++column) {
@@ -7441,7 +7463,7 @@ public:
 
     bool CanUseHostWindow(const TqexExecutionSourceState &state) const {
         if ((!CanUseOrderedPersistentTopN(plan) && !CanUseLateFetchWindow(plan)) || !ScanFiltersPushed(plan) || state.resident_cache_hit ||
-            state.resident_cache_build || plan.aggregate_backend->DeviceIndex()<0 ||
+            state.resident_cache_build || plan.aggregate_backend.Metadata()->DeviceIndex()<0 ||
             (!keep_binary_window_raw && !state.CanReadRawVarchar(plan)) ||
             plan.filter_program || !plan.filter_clauses.empty() || plan.expression_program || plan.fused_expression_program ||
             !plan.expression_instructions.empty() || plan.string_case || !plan.string_transforms.empty() ||
@@ -7453,7 +7475,7 @@ public:
                 id!=LogicalTypeId::TIMESTAMP && id!=LogicalTypeId::VARCHAR)) return false;
         }
         for (auto index:plan.ordered_output_sources) if (omit_raw_varchar[index]) return false;
-        return plan.aggregate_backend->HostWindowAPI()!=nullptr;
+        return plan.aggregate_backend.Metadata()->HostWindowAPI()!=nullptr;
     }
 private:
     bool TryHostWindow(TqexExecutionSourceState &state, Value *bound) {
@@ -7470,7 +7492,7 @@ private:
                     str?col.StringBytes():nullptr,str?col.StringByteLength():0};
             }
             vector<int64_t> rows(std::min(n,window)); char msg[256]{};
-            if (api(keys,plan.ordered_sort_keys.size(),n,window,plan.aggregate_backend->DeviceIndex(),
+            if (api(keys,plan.ordered_sort_keys.size(),n,window,plan.aggregate_backend.Metadata()->DeviceIndex(),
                 rows.data(),rows.size(),msg,sizeof(msg))) throw ExecutorException("ROCm host window failed: %s",msg);
             return rows;
         };
@@ -7507,6 +7529,58 @@ private:
     vector<NativeHostColumnBuffer> columns;
     vector<bool> omit_raw_varchar;
 };
+
+// A range is only a guess about selectivity. It becomes a proof once its
+// inclusive scan has produced a full window: all omitted keys are strictly
+// worse (or NULLS LAST). A short range must leave the ordinary cursor intact.
+static bool TryOrderedRangeWindow(ExecutionContext &ctx, const NativePlan &plan,
+                                  TqexExecutionSourceState &state, idx_t workers) {
+    if (!CanUseLateFetchWindow(plan) || workers < 2 || !state.CanReadRawVarchar(plan) ||
+        state.resident_cache_hit || state.resident_cache_build || !plan.scan->projection_ids.empty()) return false;
+    const auto &scan = *plan.scan;
+    const auto &key = plan.ordered_sort_keys.front();
+    if (key.type != LogicalType::TIMESTAMP || key.source_index >= scan.column_ids.size() ||
+        scan.function.name != "seq_scan" || !scan.bind_data) return false;
+    const auto &column = scan.column_ids[key.source_index];
+    auto &bind = scan.bind_data->Cast<TableScanBindData>();
+    if (column.IsRowIdColumn() || column.IsEmptyColumn() || !bind.table.IsDuckTable() ||
+        !bind.table.ParentCatalog().GetAttached().IsReadOnly()) return false;
+    auto &table = bind.table.Cast<DuckTableEntry>();
+    const auto rows = table.GetStorage().GetTotalRows();
+    if (rows < 1000000) return false;
+    auto stats = table.GetStatistics(ctx.client, NumericCast<column_t>(column.GetPrimaryIndex()));
+    if (!stats || !NumericStats::HasMinMax(*stats)) return false;
+    const auto minimum = NumericStats::Min(*stats), maximum = NumericStats::Max(*stats);
+    if (minimum.IsNull() || maximum.IsNull() || minimum.type() != key.type || maximum.type() != key.type) return false;
+    const auto lo = minimum.GetValue<timestamp_t>().value, hi = maximum.GetValue<timestamp_t>().value;
+    if (lo >= hi) return false;
+    const auto window = OrderedWindowLimit(plan);
+    const auto group_rows = table.GetStorage().GetRowGroupSize();
+    if (!group_rows) return false;
+    const auto divisor = std::max<uint64_t>(2, rows / group_rows / workers);
+    const auto step = int64_t((uint64_t(hi) - uint64_t(lo)) / divisor);
+    const auto pivot = Value::TIMESTAMP(timestamp_t(key.order_type ? hi - step : lo + step));
+    auto filters = scan.table_filters->Copy();
+    filters->PushFilter(ColumnIndex(key.source_index), make_uniq<ConstantFilter>(key.order_type ?
+        ExpressionType::COMPARE_GREATERTHANOREQUALTO : ExpressionType::COMPARE_LESSTHANOREQUALTO, pivot));
+    auto runtime = CreateNativeScanRuntimeState(ctx, scan, filters.get());
+    if (!runtime.global_state || !runtime.local_state) return false;
+    NativeScanMorsel probe(plan, state);
+    if (!probe.CanUseHostWindow(state)) return false;
+    ParallelChunkScan source(ctx, scan, runtime.global_state.get(), workers, runtime.local_state.get(),
+                             probe.RequiresRawStrings(), &key, nullptr, filters.get());
+    idx_t matches = 0;
+    while (auto *chunk = source.Next()) {
+        probe.Append(*chunk);
+        matches += chunk->size();
+        if (matches >= window && probe.Full()) probe.FlushOrdered(state);
+    }
+    if (std::getenv("TQEX_BOUND_PROFILE")) std::fprintf(stderr,"ordered range matches=%llu window=%llu\n",
+        (unsigned long long)matches, (unsigned long long)window);
+    if (matches < window) return false;
+    probe.FlushOrdered(state);
+    return true;
+}
 
 class NativeGroupedScanMorsel {
 public:
@@ -8186,8 +8260,8 @@ public:
 
     static bool SmallTextWindowEligible(const NativePlan &plan, const TqexExecutionSourceState &state) {
         if (!plan.scan || !plan.aggregate_backend ||
-            plan.aggregate_backend->DeviceIndex() != 0 || state.resident_cache_hit || state.resident_cache_build ||
-            state.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF ||
+            plan.aggregate_backend.Metadata()->DeviceIndex() != 0 || state.resident_cache_hit || state.resident_cache_build ||
+            !state.CanReadRawVarchar(plan) ||
             plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
             !plan.grouped_literal_outputs.empty() || !plan.grouped_affine_outputs.empty() ||
             plan.grouped_keys.size() > 1 || plan.grouped_aggregates.size() != 2 ||
@@ -8223,7 +8297,8 @@ public:
         if (omit_raw_varchar[key] || omit_raw_varchar[value] ||
             columns[key].RowCount() != row_count || columns[value].RowCount() != row_count ||
             columns[key].StringByteSize() + columns[value].StringByteSize() > (8u<<20)) return false;
-        auto api = plan.aggregate_backend->SmallTextMinCountAPI();
+        plan.aggregate_backend.Wait();
+        auto api = plan.aggregate_backend.Metadata()->SmallTextMinCountAPI();
         if (!api) return false;
         auto text = [&](idx_t i) { auto &c = columns[i]; return tqex_small_text{c.StringOffsets(), c.StringBytes(), c.Validity(), NumericCast<uint32_t>(c.StringByteSize())}; };
         vector<tqex_small_group> winners(plan.grouped_limit+plan.grouped_offset);
@@ -14318,6 +14393,13 @@ unique_ptr<LocalSourceState> PhysicalTqexExecution::GetLocalSourceState(
 
 SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataChunk &chunk,
                                                 OperatorSourceInput &input) const {
+    const auto result = ReadNativeData(context, chunk, input);
+    native_plan->aggregate_backend.Wait(); // Even empty output must observe a failed device check.
+    return result;
+}
+
+SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context, DataChunk &chunk,
+                                                      OperatorSourceInput &input) const {
     auto &state = input.global_state.Cast<TqexExecutionSourceState>();
     try {
         if (native_plan->kind == NativePlanKind::STAGE_GRAPH &&
@@ -15422,7 +15504,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 const auto parallel_threads = NativeScanParallelThreads(
                     *native_plan, state.scan_global_state.get(),
                     state.DictionaryCodedGroupKeysAvailable(*native_plan));
-                if (parallel_threads > 1) {
+                if (TryOrderedRangeWindow(context, *native_plan, state, parallel_threads)) {
+                    // The same ordinary GPU candidate run feeds sorting and late fetch below.
+                } else if (parallel_threads > 1) {
                     auto &local_state =
                         input.local_state.Cast<TqexExecutionLocalSourceState>();
                     // A single raw binary column can use the bounded scan
@@ -15436,9 +15520,9 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                         native_plan->expression_instructions.empty() && !native_plan->string_case &&
                         native_plan->string_transforms.empty() && CanUseOrderedPersistentTopN(*native_plan) &&
                         OrderedWindowLimit(*native_plan) <= 32 &&
-                        native_plan->aggregate_backend->DeviceIndex() == 0 &&
+                        native_plan->aggregate_backend.Metadata()->DeviceIndex() == 0 &&
                         IsSingleBinaryNonemptyWindow(*native_plan) &&
-                        native_plan->aggregate_backend->HostWindowAPI();
+                        native_plan->aggregate_backend.Metadata()->HostWindowAPI();
                     NativeScanMorsel morsel(*native_plan, state,
                         keep_binary_raw || state.CanPreferRawTimestampWindow(*native_plan));
                     Value bound;
@@ -15758,6 +15842,7 @@ SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataC
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
+            input.local_state.Cast<TqexExecutionLocalSourceState>().EnsureInitialized(context, state, *native_plan);
             if (state.generic_grouped_deferred) {
                 state.InitializeGenericGroupedState(*native_plan);
                 state.generic_grouped_deferred = false;
