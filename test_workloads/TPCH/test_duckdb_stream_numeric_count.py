@@ -17,7 +17,7 @@ class NumericCountTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'small.duckdb'
-            with duckdb.connect(str(path)) as c:
+            with duckdb.connect(str(path), config={"threads": 1}) as c:
                 c.execute('CREATE TABLE t(k SMALLINT)')
                 c.executemany('INSERT INTO t VALUES (?)', [(None,), (None,), (-32768,), (32767,), (0,), (-1,), (1,)])
                 c.execute('CREATE TABLE narrow AS SELECT (i%19)::SMALLINT k FROM range(100003) t(i)')
@@ -59,7 +59,7 @@ class NumericCountTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'keys.duckdb'
-            with duckdb.connect(str(path)) as c:
+            with duckdb.connect(str(path), config={"threads": 1}) as c:
                 c.execute('CREATE TABLE t(k BIGINT)')
                 for n, k in enumerate((None, 0, -(1<<63), (1<<63)-1, -1, 17), 1):
                     c.execute('INSERT INTO t SELECT ?::BIGINT FROM range(?)', [k, n])

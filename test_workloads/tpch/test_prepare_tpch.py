@@ -17,7 +17,7 @@ class PrepareTpchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             database_path = Path(temporary_directory) / "tpch.duckdb"
             prepare_tpch(database_path, scale_factor=0.01)
-            connection = duckdb.connect(str(database_path), read_only=True)
+            connection = duckdb.connect(str(database_path), read_only=True, config={"threads": 1})
             try:
                 install_tpch_primary_keys(connection)
                 self.assertEqual(read_tpch_primary_keys(connection), TPCH_PRIMARY_KEYS)
@@ -25,7 +25,7 @@ class PrepareTpchTests(unittest.TestCase):
                 connection.close()
 
     def test_install_tpch_primary_keys_rejects_conflicting_key_before_mutation(self):
-        connection = duckdb.connect()
+        connection = duckdb.connect(config={"threads": 1})
         try:
             connection.execute("CREATE TABLE region (r_regionkey INTEGER, r_name VARCHAR)")
             connection.execute(

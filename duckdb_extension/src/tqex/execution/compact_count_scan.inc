@@ -50,7 +50,7 @@ static bool GetCompactCountLayout(const NativePlan &p, CompactKeyLayout &layout)
           p.string_filters[0].kind == TQEX_STRING_PREDICATE_NE)) &&
         p.scan->bind_data && p.scan->function.name == "seq_scan" &&
         p.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly();
-    if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 || !p.scan ||
+    if (!p.aggregate_backend || p.aggregate_backend.Metadata()->DeviceIndex() != 0 || !p.scan ||
         !p.scan->bind_data || p.scan->function.name != "seq_scan" ||
         p.varchar_dictionary_requests.size() != 1 || !p.filter_clauses.empty() ||
         !CompactScanOwnsFilter(p, distinct) || !p.string_transforms.empty() || p.string_case ||
@@ -152,7 +152,7 @@ static bool CanPreferOwnedTextCount(const NativePlan &plan) {
     return table.ParentCatalog().GetAttached().IsReadOnly() &&
            rows > owned_count_min_rows &&
            budget >= table_budget &&
-           plan.aggregate_backend->CompactCountAPI(true, has_minute, false, false);
+           plan.aggregate_backend.Metadata()->CompactCountAPI(true, has_minute, false, false);
 }
 
 bool CompactCountAdmitted(const NativePlan &plan, const TqexExecutionSourceState &state,
@@ -243,10 +243,17 @@ static idx_t AppendCompactDistinctRows(const NativePlan &plan, const CompactKeyL
     if (Probe) return n - kept.size();
     if (total > (80u << 20)) throw CompactScanLimit{};
     auto off = packet.bytes.size();
+    const auto entry = packet.ends.size() - 1;
+    const auto first = packet.codes.size();
+    const auto count = kept.size();
     packet.bytes.resize(total);
-    for (const auto &row : kept) {
-        packet.codes.push_back(packet.ends.size() - 1);
-        packet.ids.push_back(row.rowid);
+    packet.ends.resize(entry + count + 1);
+    packet.codes.resize(first + count);
+    packet.ids.resize(first + count);
+    for (size_t i = 0; i < count; ++i) {
+        const auto &row = kept.data()[i];
+        packet.codes[first+i] = entry+i;
+        packet.ids[first+i] = row.rowid;
         auto *dest = packet.bytes.data() + off;
         dest[0] = row.flags & 1;
         std::memcpy(dest + 1, &row.value, 8);
@@ -257,7 +264,7 @@ static idx_t AppendCompactDistinctRows(const NativePlan &plan, const CompactKeyL
         const auto size = row.text->GetSize();
         if (size) std::memcpy(dest + header, row.text->GetData(), size);
         off += header + size;
-        packet.ends.push_back(off);
+        packet.ends[entry+i+1] = off;
     }
     return n - kept.size();
 }
@@ -277,12 +284,13 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
     vector<FrozenPair> frozen;
     // Leave the ordinary native cursor untouched, even if the fast scan exhausts
     // its budget after claiming row groups. Both cursors share one snapshot.
-    auto runtime = CreateNativeScanRuntimeState(ctx, scan);
-    if (!runtime.global_state || !runtime.local_state)
+    const bool need_seed = bounded_attempt && pair && !minute && !distinct && !conditional && p.grouped_unordered_limit &&
+                           p.grouped_offset == 0 && p.grouped_limit <= 16 && !ScanFiltersPushed(p);
+    auto runtime = CreateNativeScanRuntimeState(ctx, scan, nullptr, need_seed);
+    if (!runtime.global_state || !scan.function.init_local || (need_seed && !runtime.local_state))
         return false;
     const auto number_slot = pair ? p.grouped_keys[layout.number].runtime_source_index : DConstants::INVALID_INDEX;
-    if (bounded_attempt && pair && !minute && !distinct && !conditional && p.grouped_unordered_limit && p.grouped_offset == 0 &&
-        p.grouped_limit <= 16 && !ScanFiltersPushed(p)) {
+    if (need_seed) {
         // Unordered LIMIT accepts any K different groups. Seed from one
         // vector, then count those keys over the entire same snapshot.
         DataChunk first;
@@ -316,11 +324,10 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
             frozen.clear();
         }
         runtime.local_state.reset();
-        runtime = CreateNativeScanRuntimeState(ctx, scan, frozen_filters.get());
+        runtime = CreateNativeScanRuntimeState(ctx, scan, frozen_filters.get(), false);
     }
     auto global = runtime.global_state.get();
-    auto seed = runtime.local_state.get();
-    if (!global || !seed) return false;
+    if (!global) return false;
     auto *scan_filters = frozen_filters ? frozen_filters.get() : scan.table_filters.get();
     // Reuse the streaming GPU counter. This experiment admits a bounded
     // number of matching rows; dense input retries the ordinary native plan.
@@ -345,12 +352,12 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
     } else if (multi_filter) {
         counter_bound = std::min<idx_t>(bound, 1u << 20);
     }
-    const auto *available = layout.filtered_text ? p.aggregate_backend->CompactTextCountAPI()
+    const auto *available = layout.filtered_text ? p.aggregate_backend.Metadata()->CompactTextCountAPI()
                                                    : nullptr;
     if (!available) {
         if (layout.require_fast_text)
             return false;
-        available = p.aggregate_backend->CompactCountAPI(counter_bound > (1u << 24), minute, conditional, distinct);
+        available = p.aggregate_backend.Metadata()->CompactCountAPI(counter_bound > (1u << 24), minute, conditional, distinct);
     }
     if (!available) return false;
     const auto &api = *available;
@@ -377,8 +384,9 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
         budget = filtered_cap;
     }
     const auto create = [&](idx_t rows, unsigned producers) {
+        p.aggregate_backend.Wait();
         const auto rc = api.create(NumericCast<unsigned>(rows), producers, budget, &gpu.session, msg);
-        if (rc == TQEX_COMPACT_ERROR)
+        if (rc != TQEX_COMPACT_OK && rc != TQEX_COMPACT_RETRY)
             throw ExecutorException("compact count create failed: %s", msg);
         return rc == TQEX_COMPACT_OK;
     };
@@ -394,7 +402,11 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
             throw ExecutorException("compact count update failed: %s", error);
         return true;
     };
-    if (!stage_filtered && !create(counter_bound, workers))
+    const bool overlap = distinct && p.aggregate_backend.ready.valid() && workers > 1;
+    std::promise<int> session_result;
+    auto session_ready = overlap ? session_result.get_future().share() : std::shared_future<int>();
+    bool published = false;
+    if (!stage_filtered && !overlap && !create(counter_bound, workers))
         return false;
     std::vector<std::vector<CCPayload>> staged(stage_filtered ? workers : 0);
     std::atomic<uint64_t> staged_size{0};
@@ -406,13 +418,10 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
     std::atomic<bool> exhausted{false};
     auto run = [&](unsigned w) {
         try {
-            unique_ptr<LocalTableFunctionState> owned;
-            if (w) {
-                TableFunctionInitInput ti(scan.bind_data.get(), scan.column_ids,
-                                          scan.projection_ids, scan_filters);
-                owned = scan.function.init_local(ctx, ti, global);
-            }
-            TableFunctionInput in(scan.bind_data.get(), w ? owned.get() : seed, global);
+            TableFunctionInitInput ti(scan.bind_data.get(), scan.column_ids, scan.projection_ids, scan_filters);
+            auto owned = scan.function.init_local(ctx, ti, global);
+            if (!owned) throw CompactScanLimit{};
+            TableFunctionInput in(scan.bind_data.get(), owned.get(), global);
             DataChunk chunk;
             chunk.Initialize(ctx.client, scan.output_types);
             std::vector<uint32_t> map;
@@ -434,7 +443,7 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
                     staged[w].push_back(std::move(a));
                     a = CCPayload{};
                 } else {
-                    if (!push(w, a))
+                    if ((session_ready.valid() && session_ready.get() == TQEX_COMPACT_RETRY) || !push(w, a))
                         throw CompactScanLimit{};
                     a.bytes.clear();
                     a.ends.resize(1);
@@ -676,14 +685,21 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
     try {
         for (unsigned w = 1; w < workers; w++)
             threads.emplace_back(run, w);
-        run(0);
+        if (overlap) {
+            session_result.set_value(create(counter_bound, workers) ? TQEX_COMPACT_OK : TQEX_COMPACT_RETRY);
+            published = true;
+        }
+        if (!overlap || session_ready.get() == TQEX_COMPACT_OK) run(0);
     } catch (...) {
+        if (overlap && !published) session_result.set_exception(std::current_exception());
+        exhausted.store(true);
         for (auto &t : threads)
             t.join();
         throw;
     }
     for (auto &t : threads)
         t.join();
+    if (session_ready.valid() && session_ready.get() == TQEX_COMPACT_RETRY) return false;
     for (auto &e : errors)
         if (e)
             std::rethrow_exception(e);

@@ -17,7 +17,7 @@ class CompactPairTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'frozen.duckdb'
-            with duckdb.connect(str(path)) as oracle:
+            with duckdb.connect(str(path), config={"threads": 1}) as oracle:
                 # This includes repeated seed keys, NULL and embedded-NUL keys,
                 # and enough matching rows to exceed the small counter budget.
                 oracle.execute("""CREATE TABLE dense AS SELECT CASE WHEN i%3=0
@@ -52,7 +52,7 @@ class CompactPairTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'triples.duckdb'
-            with duckdb.connect(str(path)) as oracle:
+            with duckdb.connect(str(path), config={"threads": 1}) as oracle:
                 oracle.execute("""CREATE TABLE t AS SELECT CASE WHEN i%3=0 THEN NULL ELSE i%5 END a,
                     CASE i%4 WHEN 0 THEN NULL WHEN 1 THEN '' ELSE 'x'||chr(0)||'y' END b,
                     CASE i%9 WHEN 0 THEN NULL WHEN 1 THEN TIMESTAMP 'infinity'
@@ -83,7 +83,7 @@ class CompactPairTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'pairs.duckdb'
-            with duckdb.connect(str(path)) as oracle:
+            with duckdb.connect(str(path), config={"threads": 1}) as oracle:
                 oracle.execute("""CREATE TABLE t AS SELECT CASE i%11 WHEN 0 THEN NULL
                     WHEN 1 THEN -9223372036854775808::HUGEINT ELSE i%17-8 END::BIGINT a,
                     CASE i%7 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'x'||chr(0)

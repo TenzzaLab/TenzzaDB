@@ -3,7 +3,7 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                      DataChunk &out) {
     using namespace tqex_length_avg;
     NativePreparedAvgWindowShape shape;
-    if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 ||
+    if (!p.aggregate_backend || p.aggregate_backend.Metadata()->DeviceIndex() != 0 ||
         !TryGetPreparedAvgWindowShape(p, shape, true) || state.resident_cache_hit ||
         state.resident_cache_build ||
         !state.CanReadRawVarchar(p) ||

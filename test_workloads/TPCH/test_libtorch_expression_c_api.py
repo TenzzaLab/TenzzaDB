@@ -1903,7 +1903,7 @@ class ExpressionCApiTests(unittest.TestCase):
             59 * 60_000_000,
             60 * 60_000_000,
         ]
-        oracle = duckdb.connect()
+        oracle = duckdb.connect(config={"threads": 1})
         try:
             self.assertEqual(
                 oracle.execute(

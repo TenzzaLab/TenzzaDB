@@ -21,7 +21,7 @@ class _RecordingConnection:
 
 class BoundedTieValidationTests(unittest.TestCase):
     def setUp(self):
-        self.oracle = duckdb.connect(":memory:")
+        self.oracle = duckdb.connect(":memory:", config={"threads": 1})
 
     def tearDown(self):
         self.oracle.close()

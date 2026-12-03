@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <future>
 #include "tqex_compact_count_c_api.h"
 #include "tqex_length_avg_api.hpp"
 #include "tqex_numeric_count_api.hpp"
@@ -794,7 +795,9 @@ public:
     static shared_ptr<NativeAggregateBackend> Open(int32_t device_index, string &error);
     static shared_ptr<NativeAggregateBackend> Open(
         int32_t device_index, const NativeAggregateBackendRequirements &requirements,
-        string &error);
+        string &error, std::shared_future<void> *query_check = nullptr, const string &only_path = {});
+    static shared_ptr<NativeAggregateBackend> OpenFastScan(const NativeAggregateBackendRequirements &requirements, bool text_min,
+        std::shared_future<void> &ready, std::shared_future<shared_ptr<NativeAggregateBackend>> &full);
 
     tqex_aggregate_state *Create(const vector<tqex_aggregate_spec> &specs) const;
     void Update(tqex_aggregate_state *state, int32_t input_index, const void *data,
@@ -1407,6 +1410,7 @@ public:
     const tqex_compact_count_api *CompactCountAPI(bool large_input, bool minute_key, bool case_key = false, bool distinct = false) const;
     decltype(&tqex_rocm_small_text_min_count_v1) SmallTextMinCountAPI() const;
     const tqex_text_contains_api *TextContainsAPI() const;
+    const tqex_async_contains_api *AsyncContainsAPI() const;
     decltype(&tqex_rocm_compact_count_window_v1) CompactCountWindowAPI() const;
     const tqex_length_avg::API *LengthAvgAPI(bool byte_length) const;
     const tqex_numeric_count::API *NumericCountAPI() const;
@@ -1931,6 +1935,7 @@ private:
         tqex_row_topn_state *, int32_t,
         const tqex_string_dictionary_state *, char *, size_t);
 
+    NativeAggregateBackend() = default; // Value-initialized metadata-only handle; full operations go through Full().
     NativeAggregateBackend(void *handle_p, CreateFunction create_p, UpdateFunction update_p,
                            UpdateBatchFunction update_batch_p,
                            UpdateManyBatchFunction update_many_batch_p,

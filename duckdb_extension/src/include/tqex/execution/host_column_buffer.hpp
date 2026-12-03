@@ -61,6 +61,30 @@ public:
         return active;
     }
 
+    // Flat FSST output from a proven non-NULL segment. Build final offsets once;
+    // on a budget miss leave the packet unchanged so the caller can flush and retry.
+    bool TryAppendFlatText(const string_t *values, idx_t count, idx_t byte_limit) {
+        auto end = string_bytes.size();
+        const auto old_offsets = string_offsets.size();
+        ReserveAmortized(string_offsets, count);
+        for (idx_t i = 0; i < count; ++i) {
+            if (end > byte_limit || values[i].GetSize() > byte_limit - end) {
+                string_offsets.resize(old_offsets);
+                return false;
+            }
+            end += values[i].GetSize();
+            string_offsets.push_back(NumericCast<int64_t>(end));
+        }
+        string_bytes.resize(end);
+        for (idx_t i = 0; i < count; ++i) {
+            const auto len = values[i].GetSize();
+            if (len) std::memcpy(string_bytes.data() + string_offsets[old_offsets+i-1], values[i].GetData(), len);
+        }
+        if (!all_valid) validity.insert(validity.end(), count, uint8_t(1));
+        row_count += count;
+        return true;
+    }
+
     void Append(Vector &input, idx_t count, int64_t measured_string_bytes = -1) {
         UnifiedVectorFormat format;
         input.ToUnifiedFormat(count, format);

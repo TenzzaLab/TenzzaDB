@@ -7,7 +7,8 @@ import duckdb.duckdb
 import pytest
 
 
-def test_streamed_contains_min_count(tmp_path, capfd, monkeypatch):
+@pytest.mark.parametrize('strict', [False, True], ids=['default-auto', 'strict-off'])
+def test_streamed_contains_min_count(tmp_path, capfd, monkeypatch, strict):
     if os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE') != 'cuda:0':
         pytest.skip('requires ROCm text contains')
     ctypes.CDLL(duckdb.duckdb.__file__, mode=ctypes.RTLD_GLOBAL)
@@ -26,7 +27,8 @@ def test_streamed_contains_min_count(tmp_path, capfd, monkeypatch):
             all_rows = con.execute(sql).fetchall()
         target = _TqexSqlExecutor(database_path=db, mode='tqex-gpu', device='cuda:0', require_native=True)
         try:
-            target.configure_first_execution()
+            if strict:
+                target.configure_first_execution()
             _, _, rows, status = target.measure(0, f'{sql} limit 10 offset {offset}')
         finally:
             target.close()

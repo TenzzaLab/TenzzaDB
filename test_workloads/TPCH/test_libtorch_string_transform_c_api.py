@@ -1802,7 +1802,7 @@ class StringTransformCApiTests(unittest.TestCase):
             "http://nul\x00host/x",
             "http://host",
         ]
-        connection = duckdb.connect()
+        connection = duckdb.connect(config={"threads": 1})
         try:
             for value in values:
                 with self.subTest(value=repr(value)):

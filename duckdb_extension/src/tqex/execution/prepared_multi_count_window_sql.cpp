@@ -129,7 +129,7 @@ bool TryGetPreparedMultiCountWindowShape(const NativePlan &plan, NativePreparedM
     shape = {};
     const auto count = plan.grouped_keys.size();
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan || !plan.scan->bind_data ||
-        !plan.aggregate_backend || plan.aggregate_backend->DeviceIndex() < 0 ||
+        !plan.aggregate_backend || plan.aggregate_backend.Metadata()->DeviceIndex() < 0 ||
         (require_graph_auto && plan.cuda_graph_policy != TqexFusionPolicy::AUTO) ||
         plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED || count < 2 || count > 8 ||
         plan.grouped_aggregates.size() != 1 || plan.grouped_numeric_aggregate_output_indices != vector<idx_t>({0}) ||
@@ -254,7 +254,7 @@ bool TryPreparePreparedMultiCountWindow(const NativePlan &plan, const NativePrep
     shared_ptr<NativeStringCaseCategoryCache> *case_category_cache,
     bool complete_filtered_input) {
     error.clear();
-    if (!plan.aggregate_backend || plan.aggregate_backend->DeviceIndex() < 0 ||
+    if (!plan.aggregate_backend || plan.aggregate_backend.Metadata()->DeviceIndex() < 0 ||
         plan.cuda_graph_policy != TqexFusionPolicy::AUTO ||
         plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED) {
         error = "PREPARED_MULTI_COUNT_GRAPH_POLICY_DISABLED"; return false;

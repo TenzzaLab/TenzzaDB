@@ -17,7 +17,7 @@ class FusedLengthAverageTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'rows.duckdb'
-            with duckdb.connect(str(path)) as c:
+            with duckdb.connect(str(path), config={"threads": 1}) as c:
                 c.execute('CREATE TABLE t(k INTEGER,s VARCHAR)')
                 c.executemany('INSERT INTO t VALUES (?,?)', [
                     (None, '\u4e2d'), (None, None), (None, ''), (-2**31, 'x\0x'),

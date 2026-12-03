@@ -17,6 +17,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.planner.duckdb_tqex_bridge import _validated_cpu_threads
 from test_workloads.TPCH.info.sqls import sqls
 
 
@@ -90,7 +91,7 @@ def run_benchmark(arguments: argparse.Namespace) -> dict[str, object]:
         read_only=True,
         config={
             "allow_unsigned_extensions": "true",
-            "threads": str(arguments.cpu_threads),
+            "threads": _validated_cpu_threads(arguments.cpu_threads),
             "memory_limit": "6GB",
             "temp_directory": str(PROJECT_ROOT / ".duckdb-tmp"),
         },

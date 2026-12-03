@@ -67,6 +67,12 @@ add_library(tqex_libtorch SHARED
 target_include_directories(tqex_libtorch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tqex_libtorch PRIVATE "${TORCH_LIBRARIES}")
 if(TQEX_ROCM_STRING_KERNELS)
+    add_library(tqex_rocm_fast SHARED
+        src/tqex_rocm_count_topn.hip src/tqex_rocm_compact_count.hip)
+    target_include_directories(tqex_rocm_fast PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(tqex_rocm_fast PRIVATE hip::host)
+    target_compile_definitions(tqex_rocm_fast PRIVATE TQEX_FAST_HIP_ONLY=1)
+    set_target_properties(tqex_rocm_fast PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
     target_sources(tqex_libtorch PRIVATE
         src/tqex_rocm_count_topn.hip
         src/tqex_rocm_distinct_merge.hip

@@ -180,7 +180,7 @@ class RunnerResidencyTests(unittest.TestCase):
         self.assertTrue(verify_clickbench._validate_tie_window(valid, full, None, 2, 0)[0])
 
     def test_q18_bounded_validator_checks_only_candidate_group_counts(self):
-        oracle = duckdb.connect(":memory:")
+        oracle = duckdb.connect(":memory:", config={"threads": 1})
         try:
             oracle.execute("CREATE TABLE hits(UserID BIGINT, SearchPhrase VARCHAR)")
             oracle.executemany(

@@ -18,12 +18,29 @@
 #include "tqex_sort_c_api.h"
 #include "tqex_string_transform_c_api.h"
 #include "tqex_support.hpp"
+#include <future>
 
 namespace duckdb {
 namespace tqex {
 
 
 class NativeAggregateBackend;
+// Query-owned gate. Ordinary ABI calls, including the generic retry path, must
+// observe the device check. Only metadata and symbol lookups may bypass it.
+struct NativeQueryBackend {
+    shared_ptr<NativeAggregateBackend> owner;
+    std::shared_future<shared_ptr<NativeAggregateBackend>> full;
+    std::shared_future<void> ready;
+    void Wait() const { if (ready.valid()) ready.get(); }
+    NativeAggregateBackend *Metadata() const { return owner.get(); }
+    const shared_ptr<NativeAggregateBackend> &Full() const { Wait(); return full.valid() ? full.get() : owner; }
+    NativeAggregateBackend *get() const { return Full().get(); }
+    NativeAggregateBackend *operator->() const { return get(); }
+    NativeAggregateBackend &operator*() const { return *get(); }
+    explicit operator bool() const { return bool(owner); }
+    bool operator!=(std::nullptr_t) const { return bool(owner); }
+    operator const shared_ptr<NativeAggregateBackend> &() const { return Full(); }
+};
 class NativeFilterProgram;
 class NativeExpressionProgram;
 class NativeFusedExpressionProgram;
@@ -391,7 +408,7 @@ struct NativePlan {
     bool expression_cse_enabled = false;
     vector<NativeExpressionCseEntry> expression_cse_entries;
     idx_t runtime_input_count = 0;
-    shared_ptr<NativeAggregateBackend> aggregate_backend;
+    NativeQueryBackend aggregate_backend;
     // Program destroy callbacks live in aggregate_backend's dynamic library.
     // Keep every prepared stage program after the backend so reverse member
     // destruction releases programs before the backend can dlclose it.

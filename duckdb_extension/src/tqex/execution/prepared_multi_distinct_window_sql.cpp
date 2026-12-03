@@ -50,7 +50,7 @@ bool TryGetPreparedMultiDistinctWindowShape(const NativePlan &plan, NativePrepar
     const auto count = plan.grouped_keys.size();
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan || !plan.scan->bind_data ||
         plan.scan->function.name != "seq_scan" ||
-        !plan.aggregate_backend || plan.aggregate_backend->DeviceIndex() < 0 ||
+        !plan.aggregate_backend || plan.aggregate_backend.Metadata()->DeviceIndex() < 0 ||
         (require_graph_auto && plan.cuda_graph_policy != TqexFusionPolicy::AUTO) ||
         plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED || count < 2 || count > 8 ||
         plan.grouped_aggregates.size() != 1 || plan.grouped_numeric_aggregate_output_indices != vector<idx_t>({0}) ||
