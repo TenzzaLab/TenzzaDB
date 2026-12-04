@@ -1154,7 +1154,7 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(int32_t device_i
 }
 
 shared_ptr<NativeAggregateBackend> NativeAggregateBackend::OpenFastScan(
-    const NativeAggregateBackendRequirements &requirements, bool text_min, std::shared_future<void> &ready,
+    const NativeAggregateBackendRequirements &requirements, bool text_min, bool host_window, std::shared_future<void> &ready,
     std::shared_future<shared_ptr<NativeAggregateBackend>> &full) {
 #if defined(__linux__)
     for (const auto &candidate : BackendCandidates()) {
@@ -1170,7 +1170,9 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::OpenFastScan(
         const auto probe = LoadSymbol<int (*)(int,char *,size_t)>(handle,"tqex_rocm_fast_device_available");
         const auto count = LoadSymbol<int (*)(int *)>(handle,"hipGetDeviceCount");
         if (!probe || !count) continue;
-        if (text_min) {
+        if (host_window) {
+            if (!opened->HostWindowAPI()) continue;
+        } else if (text_min) {
             const auto *api = opened->TextContainsAPI();
             if (!api || !api->match || !api->destroy || !opened->SmallTextMinCountAPI()) continue;
         } else if (!opened->CompactCountAPI(true,false,false,true)) continue;

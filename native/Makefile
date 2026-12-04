@@ -4,7 +4,10 @@ CMAKE ?= $(REPO_ROOT)/.venv/bin/cmake
 NINJA ?= $(REPO_ROOT)/.venv/bin/ninja
 CUDA_ARCH_LIST ?= 8.9
 TQEX_CXX_STANDARD ?= 20
-TORCH_CMAKE_PREFIX := $(shell $(PYTHON) -c 'import torch; print(torch.utils.cmake_prefix_path)')
+TORCH_CONFIG := $(shell $(PYTHON) -c 'import sys,torch; print(torch.utils.cmake_prefix_path, "ON" if sys.platform == "linux" and torch.version.hip else "")')
+TORCH_CMAKE_PREFIX := $(firstword $(TORCH_CONFIG))
+TQEX_ROCM_STRING_KERNELS ?= $(word 2,$(TORCH_CONFIG))
+ROCM_OPTION := $(if $(TQEX_ROCM_STRING_KERNELS),-DTQEX_ROCM_STRING_KERNELS:BOOL=$(TQEX_ROCM_STRING_KERNELS))
 BUILD_NINJA := $(CURDIR)/build/build.ninja
 CANARY_BUILD_DIR := $(CURDIR)/build-cxx23
 
@@ -13,12 +16,23 @@ CANARY_BUILD_DIR := $(CURDIR)/build-cxx23
 all: build
 
 configure: $(BUILD_NINJA)
+ifneq ($(ROCM_OPTION),)
+	@if ! grep -Fxq 'TQEX_ROCM_STRING_KERNELS:BOOL=$(TQEX_ROCM_STRING_KERNELS)' build/CMakeCache.txt || \
+	    { test '$(TQEX_ROCM_STRING_KERNELS)' = ON && ! test -f build/libtqex_rocm_fast.so; }; then \
+	    $(CMAKE) -S . -B build $(ROCM_OPTION); \
+	fi
+endif
+	@# An OFF build must not discover a sibling left behind by a previous ON build.
+	@if grep -Fxq 'TQEX_ROCM_STRING_KERNELS:BOOL=OFF' build/CMakeCache.txt && test -e build/libtqex_rocm_fast.so; then \
+	    mv build/libtqex_rocm_fast.so "$$(mktemp -d build/disabled-fast.XXXXXX)/"; \
+	fi
 
 $(BUILD_NINJA): CMakeLists.txt
 	TORCH_CUDA_ARCH_LIST=$(CUDA_ARCH_LIST) $(CMAKE) -S $(CURDIR) -B $(CURDIR)/build -G Ninja \
 		-DCMAKE_MAKE_PROGRAM=$(NINJA) \
 		-DCMAKE_CXX_COMPILER=/usr/bin/c++ \
 		-DCMAKE_PREFIX_PATH=$(TORCH_CMAKE_PREFIX) \
+		$(ROCM_OPTION) \
 		-DTQEX_CXX_STANDARD=$(TQEX_CXX_STANDARD) \
 		-DCMAKE_BUILD_TYPE=Release
 

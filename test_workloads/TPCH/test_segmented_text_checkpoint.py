@@ -19,12 +19,13 @@ def test_segmented_text_checkpoint_and_replay(tmp_path, capfd, monkeypatch):
     with duckdb.connect(str(db), config={'threads': 1}) as con:
         con.execute("SET force_compression='fsst'")
         con.execute('CREATE TABLE t(i BIGINT, k VARCHAR, v VARCHAR)')
-        con.execute("""INSERT INTO t SELECT i, CASE WHEN i%7=0 THEN '' ELSE (i%5)::VARCHAR END,
+        con.execute("""INSERT INTO t SELECT i, CASE WHEN i=2 THEN NULL WHEN i%7=0 OR i BETWEEN 250000 AND 254095 THEN '' WHEN i%10007=0 THEN chr(0)||(i%5)::VARCHAR ELSE (i%5)::VARCHAR END,
             CASE WHEN i=1 THEN NULL WHEN i%10007=0 THEN 'hit'||chr(0)||i::VARCHAR
                  WHEN i<500000 THEN md5(i::VARCHAR)||i::VARCHAR ELSE 'no' END
             FROM range(10000000) r(i)""")
         con.execute('CHECKPOINT')
         con.execute('DELETE FROM t WHERE i=10007')
+        con.execute('CHECKPOINT')
     monkeypatch.setenv('TQEX_SMALL_GROUP_TRACE', '1')
     sql = "SELECT k, min(v), count(*) n FROM t WHERE k<>'' AND v LIKE '%hit%' GROUP BY k ORDER BY n DESC LIMIT 10"
     clean_rows = None
@@ -59,5 +60,37 @@ c.execute('DELETE FROM t WHERE i=20014'); c.execute('COMMIT'); os._exit(0)
         workers = re.findall(r'segmented text groups=(\d+) regular=(\d+) crossed=(\d+)', trace)
         if clean:
             assert workers and all(sum(map(int, counts)) > 0 for counts in zip(*workers))
+            assert sum(map(int, re.findall(r'packed nonempty groups=(\d+)', trace))) > 0
         else:
             assert not workers
+
+
+@pytest.mark.parametrize('compression', ['fsst', 'dictionary'])
+def test_packed_distinct_snapshot(tmp_path, capfd, monkeypatch, compression):
+    if os.environ.get('TQEX_TEST_DUCKDB_NATIVE_DEVICE') != 'cuda:0':
+        pytest.skip('requires ROCm compact distinct')
+    from test_workloads.TPCH.benchmark_native_vs_duckdb import _TqexSqlExecutor
+
+    db = tmp_path / 'distinct.duckdb'
+    with duckdb.connect(str(db), config={'threads': 1}) as con:
+        con.execute(f"SET force_compression='{compression}'")
+        con.execute("""CREATE TABLE t AS SELECT i, CASE WHEN i=1 THEN NULL
+            WHEN i%17<>0 OR i BETWEEN 245760 AND 250000 THEN ''
+            ELSE chr(0)||((i//17)%17)::VARCHAR END k,
+            CASE WHEN i=17 THEN NULL ELSE (i//289)%(((i//17)%17)+5) END v
+            FROM range(10000000) r(i)""")
+        con.execute('CHECKPOINT')
+        con.execute('DELETE FROM t WHERE i=510000')
+        con.execute('CHECKPOINT')
+    sql = "SELECT k,count(DISTINCT v) n FROM t WHERE k<>'' GROUP BY k ORDER BY n DESC LIMIT 10 OFFSET 1"
+    monkeypatch.setenv('TQEX_COMPACT_COUNT_TRACE', '1')
+    with duckdb.connect(str(db), read_only=True, config={'threads': 1}) as con:
+        expected = con.execute(sql).fetchall()
+    ex = _TqexSqlExecutor(database_path=db, mode='tqex-gpu', device='cuda:0', require_native=True)
+    try:
+        _, _, rows, status = ex.measure(0, sql)
+    finally:
+        ex.close()
+    assert list(rows) == expected
+    assert status['native_physical_children'] == status['cpu_fallback_executions'] == 0
+    assert sum(map(int, re.findall(r'packed distinct groups=(\d+)', capfd.readouterr().err))) > 0

@@ -48,6 +48,11 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/storage/data_table.hpp"
+#ifdef TQEX_PACKED_VARCHAR_130
+#include "duckdb/common/bitpacking.hpp"
+#include "duckdb/storage/block_manager.hpp"
+#include "duckdb/storage/table/column_data.hpp"
+#endif
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/storage_index.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
@@ -7480,7 +7485,8 @@ public:
 private:
     bool TryHostWindow(TqexExecutionSourceState &state, Value *bound) {
         if (!CanUseHostWindow(state)) return false;
-        const auto api=plan.aggregate_backend->HostWindowAPI();
+        plan.aggregate_backend.Wait();
+        const auto api=plan.aggregate_backend.Metadata()->HostWindowAPI();
         const auto window=OrderedWindowLimit(plan);
         auto select=[&](const vector<NativeHostColumnBuffer> &inputs, idx_t n, bool merged) {
             tqex_host_window_key keys[2]{};
@@ -7567,8 +7573,10 @@ static bool TryOrderedRangeWindow(ExecutionContext &ctx, const NativePlan &plan,
     if (!runtime.global_state || !runtime.local_state) return false;
     NativeScanMorsel probe(plan, state);
     if (!probe.CanUseHostWindow(state)) return false;
-    ParallelChunkScan source(ctx, scan, runtime.global_state.get(), workers, runtime.local_state.get(),
+    const auto producers = plan.aggregate_backend.ready.valid() ? workers-1 : workers;
+    ParallelChunkScan source(ctx, scan, runtime.global_state.get(), producers, runtime.local_state.get(),
                              probe.RequiresRawStrings(), &key, nullptr, filters.get());
+    plan.aggregate_backend.Wait();
     idx_t matches = 0;
     while (auto *chunk = source.Next()) {
         probe.Append(*chunk);

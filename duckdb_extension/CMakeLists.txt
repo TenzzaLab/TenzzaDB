@@ -5,6 +5,11 @@ set(EXTENSION_NAME ${TARGET_NAME}_extension)
 
 project(${TARGET_NAME})
 
+# The packed VARCHAR headers below are private to this exact DuckDB release.
+if(DUCKDB_MAJOR_VERSION EQUAL 1 AND DUCKDB_MINOR_VERSION EQUAL 3 AND DUCKDB_PATCH_VERSION EQUAL 0)
+  set_property(SOURCE src/tqex/physical_tqex_execution.cpp APPEND PROPERTY COMPILE_DEFINITIONS TQEX_PACKED_VARCHAR_130=1)
+endif()
+
 include_directories(src/include ../native/include)
 
 set(EXTENSION_SOURCES

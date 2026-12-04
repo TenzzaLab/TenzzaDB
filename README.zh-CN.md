@@ -10,7 +10,7 @@
 
 ## 快速开始
 
-当前仓库发布源码包，需要 Linux、Python 3.11+、CMake、Ninja、C++20 编译器；`tqex-gpu` 还需要 CUDA：
+当前仓库发布源码包，需要 Linux、Python 3.11+、CMake、Ninja、C++20 编译器；`tqex-gpu` 还需要与 PyTorch 匹配的 CUDA 或 ROCm 工具链：
 
 ```bash
 python3 -m venv .venv
@@ -21,6 +21,10 @@ git clone --depth 1 --branch v1.3.0 https://github.com/duckdb/extension-ci-tools
 make -C native
 env PATH="$PWD/.venv/bin:$PATH" make -C duckdb_extension
 ```
+
+Linux 上使用 ROCm 版 LibTorch、HIP 工具链和 CMake 3.21+ 时，`make -C native` 默认构建完整库和轻量库，旧目录缓存的 OFF 也会自动升级。两者保留在 `native/build` 即可，不用指定 `.so` 路径。需要关闭时，在 make 命令行或环境中显式设置 `TQEX_ROCM_STRING_KERNELS=OFF`；取消设置后再次普通构建即恢复默认。
+
+Linux 默认扩展使用宿主 DuckDB wheel 的符号；静态嵌入另一份 DuckDB 会让内置函数身份不同，即使结果正确也可能无法进入原生扫描优化。
 
 执行一条 DuckDB CPU SQL：
 

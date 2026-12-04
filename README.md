@@ -15,7 +15,7 @@ TQEX accepts SQL, lets DuckDB parse, bind, catalog, and logically optimize it, t
 
 ## Quickstart
 
-TQEX is currently a source-only Python package. Use Linux, Python 3.11+, CMake, Ninja, a C++20 compiler, and CUDA when running `tqex-gpu`:
+TQEX is currently a source-only Python package. Use Linux, Python 3.11+, CMake, Ninja, a C++20 compiler, and a matching CUDA or ROCm toolchain for `tqex-gpu`:
 
 ```bash
 python3 -m venv .venv
@@ -31,6 +31,10 @@ Build the native backend and DuckDB extension:
 make -C native
 env PATH="$PWD/.venv/bin:$PATH" make -C duckdb_extension
 ```
+
+On Linux with ROCm-enabled LibTorch and the HIP toolchain (CMake 3.21+), `make -C native` builds `libtqex_rocm_fast.so` beside `libtqex_libtorch.so`, including when upgrading an old OFF cache. Keep both in `native/build`; no library path overrides are needed. For a reference build, pass `TQEX_ROCM_STRING_KERNELS=OFF` to make or export it in the environment. A subsequent ordinary ROCm make enables the kernels again.
+
+On Linux the extension resolves DuckDB symbols from the host wheel. Linking a private copy of DuckDB into the extension gives built-in functions a different identity and can disable native scans even when query results still match.
 
 Run SQL through the complete DuckDB CPU plan:
 

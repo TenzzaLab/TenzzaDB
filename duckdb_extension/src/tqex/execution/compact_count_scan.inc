@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Included beside the grouped executor's private scan and result-mapping helpers.
 struct CompactScanLimit {};
+#include "packed_nonempty.inc"
 struct CompactKeyLayout {
     idx_t text = 0, number = DConstants::INVALID_INDEX, minute = DConstants::INVALID_INDEX;
     idx_t timestamp_slot = DConstants::INVALID_INDEX;
@@ -416,11 +417,36 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
     std::atomic<size_t> rows_folded{0};
     const bool trace = std::getenv("TQEX_COMPACT_COUNT_TRACE") != nullptr;
     std::atomic<bool> exhausted{false};
+#ifdef TQEX_PACKED_VARCHAR_130
+    DuckTableEntry *packed_table=nullptr;
+    ParallelTableScanState parallel;
+    idx_t packed_key=req.output_source;
+    if (distinct && scan.function.name=="seq_scan" && scan.bind_data && scan.projection_ids.empty() &&
+        scan.output_types.size()==scan.column_ids.size() && scan_filters && scan_filters->filters.size()==1 &&
+        packed_key<scan.output_types.size() && scan_filters->filters.count(packed_key) &&
+        BinaryNonempty(*scan_filters->filters.at(packed_key),scan.output_types[packed_key]) &&
+        std::none_of(scan.column_ids.begin(),scan.column_ids.end(),[](const ColumnIndex &c){return c.HasChildren() || (c.IsVirtualColumn() && !c.IsRowIdColumn());})) {
+        auto &entry=scan.bind_data->Cast<TableScanBindData>().table;
+        if (entry.IsDuckTable() && entry.ParentCatalog().GetAttached().IsReadOnly()) {
+            auto &dt=entry.Cast<DuckTableEntry>();
+            auto &manager=entry.ParentCatalog().GetAttached().GetStorageManager();
+            if (dynamic_cast<SingleFileStorageManager *>(&manager) && manager.IsLoaded() && !manager.InMemory() &&
+                manager.GetWALSize()==0 && !LocalStorage::Get(DuckTransaction::Get(ctx.client,dt.catalog)).Find(dt.GetStorage())) {
+                packed_table=&dt; dt.GetStorage().InitializeParallelScan(ctx.client,parallel);
+            }
+        }
+    }
+#endif
     auto run = [&](unsigned w) {
         try {
             TableFunctionInitInput ti(scan.bind_data.get(), scan.column_ids, scan.projection_ids, scan_filters);
-            auto owned = scan.function.init_local(ctx, ti, global);
-            if (!owned) throw CompactScanLimit{};
+            unique_ptr<LocalTableFunctionState> owned;
+#ifdef TQEX_PACKED_VARCHAR_130
+            unique_ptr<PackedDistinctCursor> cursor;
+            if (packed_table) cursor=make_uniq<PackedDistinctCursor>(ctx.client,*packed_table,parallel,scan,packed_key);
+            else
+#endif
+            { owned=scan.function.init_local(ctx,ti,global); if (!owned) throw CompactScanLimit{}; }
             TableFunctionInput in(scan.bind_data.get(), owned.get(), global);
             DataChunk chunk;
             chunk.Initialize(ctx.client, scan.output_types);
@@ -457,6 +483,9 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
                 if (exhausted.load())
                     return;
                 chunk.Reset();
+#ifdef TQEX_PACKED_VARCHAR_130
+                if (cursor) cursor->Read(chunk); else
+#endif
                 scan.function.function(ctx.client, in, chunk);
                 idx_t n = chunk.size();
                 if (!n)

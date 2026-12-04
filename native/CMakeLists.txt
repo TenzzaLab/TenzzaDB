@@ -11,7 +11,11 @@ endif()
 
 find_package(Torch REQUIRED)
 
-option(TQEX_ROCM_STRING_KERNELS "Build query-local string kernels for ROCm LibTorch" OFF)
+set(_tqex_rocm_default OFF)
+if(TORCH_HIP_VERSION AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_tqex_rocm_default ON)
+endif()
+option(TQEX_ROCM_STRING_KERNELS "Build query-local string kernels for ROCm LibTorch" ${_tqex_rocm_default})
 if(TQEX_ROCM_STRING_KERNELS)
     if(CMAKE_VERSION VERSION_LESS 3.21)
         message(FATAL_ERROR "TQEX_ROCM_STRING_KERNELS requires CMake 3.21 or later")
@@ -73,6 +77,7 @@ if(TQEX_ROCM_STRING_KERNELS)
     target_link_libraries(tqex_rocm_fast PRIVATE hip::host)
     target_compile_definitions(tqex_rocm_fast PRIVATE TQEX_FAST_HIP_ONLY=1)
     set_target_properties(tqex_rocm_fast PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
+    add_dependencies(tqex_libtorch tqex_rocm_fast)
     target_sources(tqex_libtorch PRIVATE
         src/tqex_rocm_count_topn.hip
         src/tqex_rocm_distinct_merge.hip

@@ -25659,9 +25659,17 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                 return f.kind == TQEX_STRING_PREDICATE_LIKE && f.like_kind == TQEX_STRING_LIKE_CONTAINS &&
                     !f.negate && !f.literal.empty() && f.literal.size() <= 64;
             }) && StorageOwnsAllStringPredicates(plan);
-        if ((overlap || text_min) && plan.filter_clauses.empty() && plan.expression_instructions.empty() &&
+        const bool host_window = mode == TqexExecutionMode::TQEX_GPU && device_index == 0 &&
+            plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN && plan.ordered_late_materialized &&
+            plan.ordered_fetch_scan && plan.scan && plan.scan->table_filters && !plan.string_filters.empty() &&
+            plan.ordered_limit > 0 && plan.ordered_limit <= 32 && plan.ordered_offset >= 0 &&
+            plan.ordered_offset <= 32-plan.ordered_limit && plan.ordered_sort_keys.size() == 1 &&
+            !plan.ordered_sort_keys[0].null_order && plan.ordered_sort_keys[0].type == LogicalType::TIMESTAMP &&
+            plan.ordered_output_sources.size() == 1 && plan.ordered_output_sources[0] < plan.scan->column_ids.size() &&
+            plan.scan->column_ids[plan.ordered_output_sources[0]].IsRowIdColumn() && StorageOwnsAllStringPredicates(plan);
+        if ((overlap || text_min || host_window) && plan.filter_clauses.empty() && plan.expression_instructions.empty() &&
             plan.joined_expression_instructions.empty() && !plan.string_case && plan.string_transforms.empty()) {
-            auto fast = NativeAggregateBackend::OpenFastScan(device_requirements,text_min,plan.aggregate_backend.ready,
+            auto fast = NativeAggregateBackend::OpenFastScan(device_requirements,text_min,host_window,plan.aggregate_backend.ready,
                                                                   plan.aggregate_backend.full);
             if (fast) {
                 plan.aggregate_backend.owner = std::move(fast);

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import re
+import sys
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +57,16 @@ def _extension_path(explicit_path: str | os.PathLike[str] | None) -> Path:
         "TQEX DuckDB extension is missing. "
         f"Tried: {attempted}. Build it with `make -C duckdb_extension` or set TQEX_DUCKDB_EXTENSION."
     )
+
+
+@lru_cache(maxsize=1)
+def _export_duckdb_symbols():
+    # The Linux C++ extension resolves DuckDB symbols against the already loaded
+    # Python wheel. Promote that same module, never a second copy of libduckdb.
+    import ctypes
+    from duckdb import duckdb as native_module
+
+    return ctypes.CDLL(native_module.__file__, mode=os.RTLD_NOLOAD | os.RTLD_GLOBAL)
 
 
 class TqexConnection:
@@ -139,6 +151,8 @@ def connect(
     )
     try:
         quoted_extension = str(_extension_path(extension_path)).replace("'", "''")
+        if sys.platform.startswith("linux"):
+            _export_duckdb_symbols()
         connection.execute(f"LOAD '{quoted_extension}'")
         connection.execute(f"SET tqex_execution_mode='{mode}'")
         connection.execute(f"SET tqex_device='{device}'")
