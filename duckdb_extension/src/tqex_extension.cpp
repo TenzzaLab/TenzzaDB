@@ -4,6 +4,7 @@
 #include "tqex_execution_mode.hpp"
 #include "tqex_plan_generator.hpp"
 #include "tqex_optimizer_hook.hpp"
+#include "tqex/native_aggregate_backend.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/execution/column_binding_resolver.hpp"
@@ -155,6 +156,10 @@ static void LoadTqexPlanner(DatabaseInstance &database) {
     RegisterTqexPlanFunctions(con);
     tqex::RegisterTqexHookStatusFunction(con);
     con.Commit();
+    // Initialize the ROCm fast library before the first query. This only
+    // moves one-time device/module setup; it does not touch query data.
+    string warm_error;
+    (void)tqex::NativeAggregateBackend::WarmFastScan(0, warm_error);
 }
 
 #ifdef TQEX_DUCKDB_EXTENSION_LOADER_API

@@ -205,10 +205,12 @@ bool TryFixedTemporalCount(ExecutionContext &ctx, const NativePlan &plan,
         plan.grouped_limit > STANDARD_VECTOR_SIZE || plan.grouped_having_count_greater_than >= 0 ||
         plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED)
         return false;
-    const auto *api = FixedScanReduce(plan);
     NativeTemporalMinuteCountShape shape;
     string reason;
-    if (!api || !TryGetNativeTemporalMinuteCountShape(plan, shape, reason, true))
+    if (!TryGetNativeTemporalMinuteCountShape(plan, shape, reason, true))
+        return false;
+    const auto *api = FixedScanReduce(plan);
+    if (!api)
         return false;
     const auto &scan = *plan.scan;
     const auto runtime = CreateNativeScanRuntimeState(ctx, scan);

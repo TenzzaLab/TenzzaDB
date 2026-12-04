@@ -1154,7 +1154,7 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(int32_t device_i
 }
 
 shared_ptr<NativeAggregateBackend> NativeAggregateBackend::OpenFastScan(
-    const NativeAggregateBackendRequirements &requirements, bool text_min, bool host_window, std::shared_future<void> &ready,
+    const NativeAggregateBackendRequirements &requirements, FastScanKind kind, std::shared_future<void> &ready,
     std::shared_future<shared_ptr<NativeAggregateBackend>> &full) {
 #if defined(__linux__)
     for (const auto &candidate : BackendCandidates()) {
@@ -1170,15 +1170,21 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::OpenFastScan(
         const auto probe = LoadSymbol<int (*)(int,char *,size_t)>(handle,"tqex_rocm_fast_device_available");
         const auto count = LoadSymbol<int (*)(int *)>(handle,"hipGetDeviceCount");
         if (!probe || !count) continue;
-        if (host_window) {
+        if (kind == FastScanKind::HOST_WINDOW) {
             if (!opened->HostWindowAPI()) continue;
-        } else if (text_min) {
+        } else if (kind == FastScanKind::TEXT_MIN) {
             const auto *api = opened->TextContainsAPI();
             if (!api || !api->match || !api->destroy || !opened->SmallTextMinCountAPI()) continue;
-        } else if (!opened->CompactCountAPI(true,false,false,true)) continue;
+        } else if (kind == FastScanKind::COMPACT_COUNT) {
+            if (!opened->CompactTextCountAPI() || !opened->CompactCountWindowAPI()) continue;
+        } else if (!opened->CompactCountAPI(true, false, false, true)) {
+            continue;
+        }
         int devices = 0;
         if (count(&devices) || devices < 1) return nullptr;
-        ready = std::async(std::launch::deferred,[opened,probe] {
+        // A filtered COUNT can prepare storage packets during the GPU probe.
+        const auto launch = kind == FastScanKind::COMPACT_COUNT ? std::launch::async : std::launch::deferred;
+        ready = std::async(launch, [opened, probe] {
             char err[256]{};
             if (!probe(0,err,sizeof(err))) throw ExecutorException("GPU backend device check failed: %s",err);
         }).share();
@@ -1192,6 +1198,50 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::OpenFastScan(
     }
 #endif
     return nullptr;
+}
+
+bool NativeAggregateBackend::WarmFastScan(int32_t device_index, string &error) {
+#if defined(__linux__)
+    static std::mutex warm_lock;
+    static void *warm_handle = nullptr;
+    static bool warm_ok = false;
+    static string warm_error;
+    std::lock_guard<std::mutex> guard(warm_lock);
+    if (warm_handle) {
+        error = warm_error;
+        return warm_ok;
+    }
+    for (const auto &candidate : BackendCandidates()) {
+        const string name = "libtqex_libtorch.so";
+        if (candidate != name && !StringUtil::EndsWith(candidate, "/" + name)) continue;
+        auto path = candidate.substr(0, candidate.size() - name.size()) + "libtqex_rocm_fast.so";
+        auto handle = dlopen(path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+        if (!handle) continue;
+        const auto probe = LoadSymbol<int (*)(int, char *, size_t)>(handle, "tqex_rocm_fast_device_available");
+        if (!probe) {
+            dlclose(handle);
+            continue;
+        }
+        char message[256] {};
+        if (probe(device_index, message, sizeof(message))) {
+            // Keep the handle resident so the loaded HIP modules stay warm.
+            warm_handle = handle;
+            warm_ok = true;
+            warm_error.clear();
+            return true;
+        }
+        if (message[0]) warm_error = message;
+        dlclose(handle);
+    }
+    warm_ok = false;
+    if (warm_error.empty()) warm_error = "ROCm fast backend is unavailable";
+    error = warm_error;
+    return false;
+#else
+    (void)device_index;
+    error = "ROCm fast warmup is only available on Linux";
+    return false;
+#endif
 }
 
 shared_ptr<NativeAggregateBackend> NativeAggregateBackend::Open(

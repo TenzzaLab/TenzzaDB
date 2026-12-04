@@ -41,7 +41,7 @@ static void PackSparseKeyColumn(const LogicalType &type, const UnifiedVectorForm
 static bool TrySparseFixedKeyCount(ExecutionContext &context, const NativePlan &plan,
                                    const TqexExecutionSourceState &state, DataChunk &out) {
     NativePreparedMultiCountWindowShape shape;
-    if (!plan.aggregate_backend || plan.aggregate_backend->DeviceIndex() != 0 ||
+    if (!plan.aggregate_backend || plan.aggregate_backend.Metadata()->DeviceIndex() != 0 ||
         !ScanFiltersPushed(plan) || !plan.scan->projection_ids.empty() ||
         plan.fused_expression_program || !plan.string_filters.empty() ||
         state.resident_cache_hit || state.resident_cache_build ||
@@ -71,37 +71,17 @@ static bool TrySparseFixedKeyCount(ExecutionContext &context, const NativePlan &
     constexpr uint32_t KEY_BYTES = sizeof(PackedSparseKey);
     const auto budget = std::min<uint64_t>(512ULL << 20,
         std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes()));
-    const auto api = plan.aggregate_backend->CompactTextCountAPI();
-    const auto finish = plan.aggregate_backend->CompactCountWindowAPI();
+    const auto api = plan.aggregate_backend.Metadata()->CompactTextCountAPI();
+    const auto finish = plan.aggregate_backend.Metadata()->CompactCountWindowAPI();
     if (!api || !finish) return false;
     unique_ptr<TableFilterSet> filters;
     if (!plan.filter_clauses.empty() || plan.filter_program || plan.filter_root_index >= 0) {
         // An optional scan hint is insufficient to enforce an IN/OR predicate.
         // Where the only residual is equality-or-equality on one scan column,
         // copy that exact condition into the query-local storage scan.
-        if (plan.filter_clauses.size() != 3 || plan.filter_root_index != 2) return false;
-        const auto &left = plan.filter_clauses[0];
-        const auto &right = plan.filter_clauses[1];
-        const auto &root = plan.filter_clauses[2];
-        if (root.kind != TQEX_FILTER_CLAUSE_OR || root.left_index != 0 || root.right_index != 1 ||
-            left.kind != TQEX_FILTER_CLAUSE_COMPARE || right.kind != TQEX_FILTER_CLAUSE_COMPARE ||
-            left.compare_kind != TQEX_FILTER_COMPARE_EQ || right.compare_kind != TQEX_FILTER_COMPARE_EQ ||
-            left.column_index < 0 || left.column_index != right.column_index ||
-            static_cast<idx_t>(left.column_index) >= plan.filter_input_indices.size()) {
+        filters = CopySparseFixedEqualityFilters(plan);
+        if (!filters)
             return false;
-        }
-        const auto source = plan.filter_input_indices[left.column_index];
-        if (source >= scan.output_types.size() ||
-            !scan.output_types[source].IsIntegral() ||
-            left.scalar_value.IsNull() || left.scalar_value.type() != scan.output_types[source] ||
-            right.scalar_value.IsNull() || right.scalar_value.type() != scan.output_types[source]) {
-            return false;
-        }
-        auto either = make_uniq<ConjunctionOrFilter>();
-        either->child_filters.push_back(make_uniq<ConstantFilter>(ExpressionType::COMPARE_EQUAL, left.scalar_value));
-        either->child_filters.push_back(make_uniq<ConstantFilter>(ExpressionType::COMPARE_EQUAL, right.scalar_value));
-        filters = scan.table_filters->Copy();
-        filters->PushFilter(ColumnIndex(source), std::move(either));
     }
     auto runtime = CreateNativeScanRuntimeState(context, scan, filters.get());
     const auto workers = FixedScanWorkers(context, runtime);
@@ -136,6 +116,7 @@ static bool TrySparseFixedKeyCount(ExecutionContext &context, const NativePlan &
     }
     char error[256] {};
     void *raw = nullptr;
+    plan.aggregate_backend.Wait();
     const auto status = api->create(static_cast<unsigned>(rows), 1, budget, &raw, error);
     if (status == TQEX_COMPACT_RETRY) return false;
     if (status != TQEX_COMPACT_OK) throw ExecutorException("sparse grouped create: %s", error);

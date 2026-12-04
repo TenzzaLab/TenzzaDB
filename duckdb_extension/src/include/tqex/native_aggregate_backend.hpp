@@ -796,8 +796,15 @@ public:
     static shared_ptr<NativeAggregateBackend> Open(
         int32_t device_index, const NativeAggregateBackendRequirements &requirements,
         string &error, std::shared_future<void> *query_check = nullptr, const string &only_path = {});
-    static shared_ptr<NativeAggregateBackend> OpenFastScan(const NativeAggregateBackendRequirements &requirements, bool text_min, bool host_window,
+    enum class FastScanKind { TEXT_DISTINCT, TEXT_MIN, COMPACT_COUNT, HOST_WINDOW };
+    static shared_ptr<NativeAggregateBackend> OpenFastScan(
+        const NativeAggregateBackendRequirements &requirements, FastScanKind kind,
         std::shared_future<void> &ready, std::shared_future<shared_ptr<NativeAggregateBackend>> &full);
+
+    // Run the ROCm fast-library device probe once so that HIP context and
+    // kernel-module setup happen during extension load rather than inside
+    // the first query. Returns false when no fast backend is installed.
+    static bool WarmFastScan(int32_t device_index, string &error);
 
     tqex_aggregate_state *Create(const vector<tqex_aggregate_spec> &specs) const;
     void Update(tqex_aggregate_state *state, int32_t input_index, const void *data,

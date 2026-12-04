@@ -1693,7 +1693,7 @@ bool TryMapBatchScalarType(const LogicalType &type, int32_t &scalar_type);
 
 class TqexExecutionSourceState;
 static bool CanPreferOwnedTextCount(const NativePlan &);
-static bool CanDeferCompactCountState(const NativePlan &, const TqexExecutionSourceState &);
+static bool CanDeferGroupedReductionState(const NativePlan &, const TqexExecutionSourceState &);
 
 void ApplyPreparedScalarPrograms(const NativePlan &plan,
                                  TqexExecutionSourceState &state,
@@ -2404,7 +2404,7 @@ public:
                 !grouped_unique_count_enabled &&
                 !grouped_distinct_once_enabled) {
                 generic_grouped_deferred = (plan.aggregate_backend.full.valid() && plan.grouped_aggregates.size() == 2) ||
-                    CanDeferCompactCountState(plan, *this);
+                    CanDeferGroupedReductionState(plan, *this);
                 if (!generic_grouped_deferred) InitializeGenericGroupedState(plan);
             }
             grouped_filter_program = plan.filter_program;
@@ -8375,11 +8375,28 @@ const LogicalType &GroupedKeyType(const NativePlan &plan, idx_t key_index) {
 #include "execution/compact_count_scan.inc"
 #include "execution/streamed_text_min_scan.inc"
 
-static bool CanDeferCompactCountState(const NativePlan &plan, const TqexExecutionSourceState &state) {
+static bool CanDeferGroupedReductionState(const NativePlan &plan, const TqexExecutionSourceState &state) {
+    if (!state.resident_cache_hit && !state.resident_cache_build && ScanFiltersPushed(plan) &&
+        plan.aggregate_backend.Metadata()->DeviceIndex() == 0 &&
+        plan.aggregate_backend.Metadata()->FixedScanReduceAPI()) {
+        NativeTemporalMinuteCountShape shape;
+        string reason;
+        if (TryGetNativeTemporalMinuteCountShape(plan, shape, reason, true))
+            return true;
+    }
+    if (!state.resident_cache_hit && !state.resident_cache_build && ScanFiltersPushed(plan) &&
+        plan.scan->table_filters->filters.size() >= 3 && plan.aggregate_backend.full.valid() &&
+        plan.grouped_keys.size() == 2 && plan.string_filters.empty()) {
+        NativePreparedMultiCountWindowShape shape;
+        if (TryGetPreparedMultiCountWindowShape(plan, shape, false) &&
+            !shape.has_case_key && !shape.has_key_transforms && shape.spec.window.descending)
+            return true;
+    }
     CompactKeyLayout layout;
     const bool distinct = plan.grouped_aggregates.size() == 1 &&
         plan.grouped_aggregates.front().backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT;
-    return (distinct || state.prefer_owned_text_count) && CompactCountAdmitted(plan, state, layout);
+    return CompactCountAdmitted(plan, state, layout) &&
+           (layout.filtered_text || distinct || state.prefer_owned_text_count);
 }
 // Probe a narrow inclusive prefix using storage statistics as a hint.
 // K matching rows in that prefix prove the final window is wholly inside it.

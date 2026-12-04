@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex/native_plan.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "tqex/native_aggregate_backend.hpp"
 
 #include "duckdb/common/enums/logical_operator_type.hpp"
@@ -24867,6 +24868,10 @@ bool StorageOwnsAllStringPredicates(const NativePlan &plan) {
     string error;
     if (plan.scan && plan.scan->table_filters) {
         for (const auto &entry : plan.scan->table_filters->filters) {
+            if (plan.scan->projection_ids.empty() && entry.first < plan.scan->output_types.size() &&
+                plan.scan->output_types[entry.first] != LogicalType::VARCHAR) {
+                continue;
+            }
             if (!AppendNativeStringFilter(*entry.second, entry.first, parsed, error)) return false;
         }
     }
@@ -25575,6 +25580,36 @@ NativeAggregateBackendRequirements BackendRequirementsForPlan(const NativePlan &
     return requirements;
 }
 
+unique_ptr<TableFilterSet> CopySparseFixedEqualityFilters(const NativePlan &plan) {
+    if (!plan.scan || !plan.scan->table_filters || !plan.scan->projection_ids.empty())
+        return nullptr;
+    const auto &scan = *plan.scan;
+    if (plan.filter_clauses.size() != 3 || plan.filter_root_index != 2) return nullptr;
+    const auto &left = plan.filter_clauses[0];
+    const auto &right = plan.filter_clauses[1];
+    const auto &root = plan.filter_clauses[2];
+    if (root.kind != TQEX_FILTER_CLAUSE_OR || root.left_index != 0 || root.right_index != 1 ||
+        left.kind != TQEX_FILTER_CLAUSE_COMPARE || right.kind != TQEX_FILTER_CLAUSE_COMPARE ||
+        left.compare_kind != TQEX_FILTER_COMPARE_EQ || right.compare_kind != TQEX_FILTER_COMPARE_EQ ||
+        left.column_index < 0 || left.column_index != right.column_index ||
+        static_cast<idx_t>(left.column_index) >= plan.filter_input_indices.size()) {
+        return nullptr;
+    }
+    const auto source = plan.filter_input_indices[left.column_index];
+    if (source >= scan.output_types.size() ||
+        !scan.output_types[source].IsIntegral() ||
+        left.scalar_value.IsNull() || left.scalar_value.type() != scan.output_types[source] ||
+        right.scalar_value.IsNull() || right.scalar_value.type() != scan.output_types[source]) {
+        return nullptr;
+    }
+    auto either = make_uniq<ConjunctionOrFilter>();
+    either->child_filters.push_back(make_uniq<ConstantFilter>(ExpressionType::COMPARE_EQUAL, left.scalar_value));
+    either->child_filters.push_back(make_uniq<ConstantFilter>(ExpressionType::COMPARE_EQUAL, right.scalar_value));
+    auto filters = scan.table_filters->Copy();
+    filters->PushFilter(ColumnIndex(source), std::move(either));
+    return filters;
+}
+
 TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                                     const string &device,
                                     TqexFusionPolicy fusion_policy) {
@@ -25667,10 +25702,68 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             !plan.ordered_sort_keys[0].null_order && plan.ordered_sort_keys[0].type == LogicalType::TIMESTAMP &&
             plan.ordered_output_sources.size() == 1 && plan.ordered_output_sources[0] < plan.scan->column_ids.size() &&
             plan.scan->column_ids[plan.ordered_output_sources[0]].IsRowIdColumn() && StorageOwnsAllStringPredicates(plan);
-        if ((overlap || text_min || host_window) && plan.filter_clauses.empty() && plan.expression_instructions.empty() &&
-            plan.joined_expression_instructions.empty() && !plan.string_case && plan.string_transforms.empty()) {
-            auto fast = NativeAggregateBackend::OpenFastScan(device_requirements,text_min,host_window,plan.aggregate_backend.ready,
-                                                                  plan.aggregate_backend.full);
+        const bool binary_timestamp_ties = mode == TqexExecutionMode::TQEX_GPU && device_index == 0 &&
+            plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN && !plan.ordered_late_materialized &&
+            plan.ordered_persistent_topn_eligible && plan.scan && plan.scan->bind_data &&
+            plan.scan->function.name == "seq_scan" && plan.scan->table_filters &&
+            plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() &&
+            plan.ordered_limit > 0 && plan.ordered_limit <= 32 &&
+            plan.ordered_offset >= 0 && plan.ordered_offset <= 32 - plan.ordered_limit &&
+            plan.ordered_sort_keys.size() == 2 && !plan.ordered_sort_keys[0].null_order &&
+            plan.ordered_sort_keys[0].type == LogicalType::TIMESTAMP &&
+            plan.ordered_sort_keys[1].type == LogicalType::VARCHAR &&
+            StringType::GetCollation(plan.ordered_sort_keys[1].type).empty() &&
+            plan.ordered_output_sources == vector<idx_t>{plan.ordered_sort_keys[1].source_index} &&
+            plan.string_filters.size() == 1 && plan.string_filters[0].input_index == plan.ordered_output_sources[0] &&
+            plan.string_filters[0].kind == TQEX_STRING_PREDICATE_NE && !plan.string_filters[0].negate &&
+            plan.string_filters[0].literal.empty() && StorageOwnsAllStringPredicates(plan);
+        const bool text_count = device_index == 0 && mode == TqexExecutionMode::TQEX_GPU &&
+            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN && plan.grouped_keys.size() == 1 &&
+            plan.grouped_keys[0].logical_type == LogicalType::VARCHAR &&
+            plan.varchar_dictionary_requests.size() == 1 && plan.grouped_aggregates.size() == 1 &&
+            plan.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
+            plan.scan && plan.scan->bind_data && plan.scan->function.name == "seq_scan" &&
+            plan.scan->projection_ids.empty() && plan.scan->table_filters &&
+            plan.scan->table_filters->filters.size() >= 3 &&
+            plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() &&
+            (plan.string_filters.empty() ||
+             (plan.string_filters.size() == 1 && !plan.string_filters[0].negate &&
+              plan.string_filters[0].kind == TQEX_STRING_PREDICATE_NE && plan.string_filters[0].literal.empty())) &&
+            StorageOwnsAllStringPredicates(plan);
+        const bool sparse_count = device_index == 0 && mode == TqexExecutionMode::TQEX_GPU &&
+            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN && plan.grouped_keys.size() == 2 &&
+            plan.grouped_aggregates.size() == 1 &&
+            plan.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
+            plan.scan && plan.scan->bind_data && plan.scan->function.name == "seq_scan" &&
+            plan.scan->projection_ids.empty() && plan.scan->table_filters &&
+            plan.scan->table_filters->filters.size() >= 3 && plan.string_filters.empty() &&
+            plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() &&
+            std::all_of(plan.grouped_keys.begin(), plan.grouped_keys.end(), [](const NativeGroupedKeySpec &key) {
+                return key.logical_type.IsIntegral() || key.logical_type == LogicalType::DATE;
+            });
+        if (sparse_count && !plan.filter_clauses.empty()) {
+            // The fallback uses the same scan, so install the exact predicate
+            // before dropping the redundant residual filter program.
+            auto storage_filters = CopySparseFixedEqualityFilters(plan);
+            if (storage_filters) {
+                plan.scan->table_filters = std::move(storage_filters);
+                plan.filter_clauses.clear();
+                plan.filter_input_indices.clear();
+                plan.filter_input_scalar_types.clear();
+                plan.filter_root_index = -1;
+            }
+        }
+        if ((overlap || text_min || host_window || binary_timestamp_ties || text_count || sparse_count) && plan.filter_clauses.empty() &&
+            plan.expression_instructions.empty() && plan.joined_expression_instructions.empty() &&
+            !plan.string_case && plan.string_transforms.empty()) {
+            using Kind = NativeAggregateBackend::FastScanKind;
+            auto kind = Kind::TEXT_DISTINCT;
+            if (host_window || binary_timestamp_ties) kind = Kind::HOST_WINDOW;
+            if (text_min) kind = Kind::TEXT_MIN;
+            if (text_count || sparse_count) kind = Kind::COMPACT_COUNT;
+            auto fast = NativeAggregateBackend::OpenFastScan(device_requirements, kind,
+                                                             plan.aggregate_backend.ready,
+                                                             plan.aggregate_backend.full);
             if (fast) {
                 plan.aggregate_backend.owner = std::move(fast);
                 selected_device = "cuda:0";

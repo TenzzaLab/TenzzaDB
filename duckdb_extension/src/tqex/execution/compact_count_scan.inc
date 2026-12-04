@@ -403,7 +403,8 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
             throw ExecutorException("compact count update failed: %s", error);
         return true;
     };
-    const bool overlap = distinct && p.aggregate_backend.ready.valid() && workers > 1;
+    const bool overlap = !stage_filtered && (distinct || layout.filtered_text) &&
+                         p.aggregate_backend.ready.valid() && workers > 1;
     std::promise<int> session_result;
     auto session_ready = overlap ? session_result.get_future().share() : std::shared_future<int>();
     bool published = false;
@@ -824,7 +825,8 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
         }
     };
     unsigned k = p.grouped_limit + p.grouped_offset;
-    const auto window = p.grouped_offset && !distinct ? p.aggregate_backend->CompactCountWindowAPI() : nullptr;
+    const auto window = p.grouped_offset && !distinct
+                            ? p.aggregate_backend.Metadata()->CompactCountWindowAPI() : nullptr;
     int rc = window ? window(gpu.session, k, p.grouped_offset, conditional, emit, &result, msg)
                     : api.finish(gpu.session, k, emit, &result, msg);
     if (result.error)

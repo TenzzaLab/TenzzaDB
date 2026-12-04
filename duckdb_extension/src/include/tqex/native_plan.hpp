@@ -452,6 +452,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                                     TqexFusionPolicy fusion_policy);
 
 bool StorageOwnsAllStringPredicates(const NativePlan &plan);
+unique_ptr<TableFilterSet> CopySparseFixedEqualityFilters(const NativePlan &plan);
 
 } // namespace tqex
 } // namespace duckdb
