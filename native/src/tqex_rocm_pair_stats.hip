@@ -3,7 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
-#include <hip/hip_runtime.h>
+#include "tqex_gpu_compat.hpp"
 #include <memory>
 
 namespace {

@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex_fixed_scan_reduce_api.hpp"
-#include <hip/hip_runtime.h>
+#include "tqex_gpu_compat.hpp"
+#ifdef TQEX_GPU_BACKEND_ROCM
 #include <rocprim/block/block_reduce.hpp>
+#else
+#include <cub/block/block_reduce.cuh>
+#endif
 #include <memory>
 
 namespace {
@@ -28,9 +32,15 @@ __global__ void ReducePacket(const T *values, const uint8_t *valid, unsigned row
             ++partial.count;
         }
     }
+#ifdef TQEX_GPU_BACKEND_ROCM
     using Reduce = rocprim::block_reduce<Partial, Threads>;
     __shared__ Reduce::storage_type storage;
     Reduce().reduce(partial, partial, storage, Add{});
+#else
+    using Reduce = cub::BlockReduce<Partial, Threads>;
+    __shared__ typename Reduce::TempStorage storage;
+    partial = Reduce(storage).Reduce(partial, Add{});
+#endif
     if (!threadIdx.x) {
         atomicAdd(&result->sum, partial.sum);
         atomicAdd(&result->count, partial.count);

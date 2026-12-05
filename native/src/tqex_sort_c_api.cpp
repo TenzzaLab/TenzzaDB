@@ -1111,8 +1111,8 @@ at::Tensor TryRocmPristineNumericWindow(const tqex_batch_state &batch,
         return {};
     }
 
-    const c10::hip::HIPGuard guard(batch.device.index());
-    const auto stream = c10::hip::getCurrentHIPStream(batch.device.index());
+    const tqex_gpu::DeviceGuard guard(batch.device.index());
+    const auto stream = tqex_gpu::GetCurrentStream(batch.device.index());
     const TqexRowKeyView view{
         key.values.const_data_ptr(), nullptr,
         reinterpret_cast<const uint8_t *>(key.validity.const_data_ptr<bool>()),

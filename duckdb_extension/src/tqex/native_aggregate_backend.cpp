@@ -1168,7 +1168,9 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::OpenFastScan(
         opened->path = path;
         opened->device_index = 0;
         const auto probe = LoadSymbol<int (*)(int,char *,size_t)>(handle,"tqex_rocm_fast_device_available");
-        const auto count = LoadSymbol<int (*)(int *)>(handle,"hipGetDeviceCount");
+        auto count = LoadSymbol<int (*)(int *)>(handle,"tqex_rocm_fast_device_count");
+        if (!count) count = LoadSymbol<int (*)(int *)>(handle,"hipGetDeviceCount");
+        if (!count) count = LoadSymbol<int (*)(int *)>(handle,"cudaGetDeviceCount");
         if (!probe || !count) continue;
         if (kind == FastScanKind::HOST_WINDOW) {
             if (!opened->HostWindowAPI()) continue;
@@ -1177,6 +1179,26 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::OpenFastScan(
             if (!api || !api->match || !api->destroy || !opened->SmallTextMinCountAPI()) continue;
         } else if (kind == FastScanKind::COMPACT_COUNT) {
             if (!opened->CompactTextCountAPI() || !opened->CompactCountWindowAPI()) continue;
+        } else if (kind == FastScanKind::FIXED_REDUCE) {
+            if (!opened->FixedReduceTLAPI() && !opened->FixedScanReduceAPI()) continue;
+        } else if (kind == FastScanKind::DISTINCT_I64) {
+            if (!opened->DistinctI64TLAPI()) continue;
+        } else if (kind == FastScanKind::PAIR_HEAVY) {
+            if (!opened->PairHeavyTLAPI() && !opened->PairStatsAPI()) continue;
+        } else if (kind == FastScanKind::INT_DISTINCT) {
+            if (!opened->IntDistinctAPI()) continue;
+        } else if (kind == FastScanKind::NUMERIC_COUNT) {
+            if (!opened->NumericCountAPI()) continue;
+        } else if (kind == FastScanKind::LENGTH_AVG) {
+            if (!opened->LengthAvgAPI(true) && !opened->LengthAvgAPI(false)) continue;
+        } else if (kind == FastScanKind::STRING_DISTINCT) {
+            if (!opened->StringDistinctTLAPI()) continue;
+        } else if (kind == FastScanKind::STRING_KEY_AGG) {
+            if (!opened->StringKeyAggTLAPI()) continue;
+        } else if (kind == FastScanKind::STRING_CONTAINS) {
+            if (!opened->StringContainsTLAPI()) continue;
+        } else if (kind == FastScanKind::SMALL_GROUPED_AGG) {
+            if (!opened->StringContainsTLAPI() || !opened->SmallGroupedAggTLAPI()) continue;
         } else if (!opened->CompactCountAPI(true, false, false, true)) {
             continue;
         }
@@ -9393,6 +9415,46 @@ const tqex_length_avg::API *NativeAggregateBackend::LengthAvgAPI(bool byte_lengt
 
 const tqex_pair_stats::API *NativeAggregateBackend::PairStatsAPI() const {
     const auto get = LoadSymbol<decltype(&tqex_rocm_pair_stats_v1)>(handle, "tqex_rocm_pair_stats_v1");
+    return get ? get() : nullptr;
+}
+
+const tqex_tcr_fused::FixedReduceAPI *NativeAggregateBackend::FixedReduceTLAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_tl_fixed_reduce_v1)>(handle, "tqex_tl_fixed_reduce_v1");
+    return get ? get() : nullptr;
+}
+
+const tqex_tcr_fused::DistinctI64API *NativeAggregateBackend::DistinctI64TLAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_tl_distinct_i64_v1)>(handle, "tqex_tl_distinct_i64_v1");
+    return get ? get() : nullptr;
+}
+
+const tqex_tcr_fused::PairHeavyAPI *NativeAggregateBackend::PairHeavyTLAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_tl_pair_heavy_v1)>(handle, "tqex_tl_pair_heavy_v1");
+    return get ? get() : nullptr;
+}
+
+const tqex_tcr_fused::StringDistinctAPI *NativeAggregateBackend::StringDistinctTLAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_tl_string_distinct_v1)>(handle, "tqex_tl_string_distinct_v1");
+    return get ? get() : nullptr;
+}
+
+const tqex_tcr_fused::StringKeyAggAPI *NativeAggregateBackend::StringKeyAggTLAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_tl_string_key_agg_v1)>(handle, "tqex_tl_string_key_agg_v1");
+    return get ? get() : nullptr;
+}
+
+const tqex_tcr_fused::StringContainsAPI *NativeAggregateBackend::StringContainsTLAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_tl_string_contains_v1)>(handle, "tqex_tl_string_contains_v1");
+    return get ? get() : nullptr;
+}
+
+const tqex_tcr_fused::SmallGroupedAggAPI *NativeAggregateBackend::SmallGroupedAggTLAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_tl_small_grouped_agg_v1)>(handle, "tqex_tl_small_grouped_agg_v1");
+    return get ? get() : nullptr;
+}
+
+const tqex_tcr_fused::StringCountTopNAPI *NativeAggregateBackend::StringCountTopNTLAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_tl_string_count_topn_v1)>(handle, "tqex_tl_string_count_topn_v1");
     return get ? get() : nullptr;
 }
 

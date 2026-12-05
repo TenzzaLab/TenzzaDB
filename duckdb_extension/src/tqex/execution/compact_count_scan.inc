@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Included beside the grouped executor's private scan and result-mapping helpers.
+Value GroupedKeyValue(const LogicalType &type, int64_t group_id);
 struct CompactScanLimit {};
 #include "packed_nonempty.inc"
 struct CompactKeyLayout {
@@ -24,7 +25,7 @@ static bool CompactScanOwnsFilter(const NativePlan &p, bool distinct) {
                !p.filter_program && !p.fused_expression_program;
     }
     if (p.string_filters.size() != 1 || p.filter_program ||
-        (distinct && filters.size() != 1) || (!distinct && p.grouped_keys.size() > 1)) return false;
+        (distinct && filters.size() != 1) || (!distinct && p.grouped_keys.size() > 2)) return false;
     const auto &spec = p.string_filters[0];
     const auto entry = filters.find(spec.input_index);
     if (entry == filters.end() || entry->second->filter_type != TableFilterType::CONSTANT_COMPARISON ||
@@ -93,8 +94,10 @@ static bool GetCompactCountLayout(const NativePlan &p, CompactKeyLayout &layout)
         if (layout.number == DConstants::INVALID_INDEX || layout.text == layout.number) return false;
         const auto &number = p.grouped_keys[layout.number];
         if (p.grouped_keys[layout.text].logical_type != LogicalType::VARCHAR ||
-            (number.logical_type != LogicalType::BIGINT && !(distinct && (number.logical_type == LogicalType::SMALLINT ||
-                number.logical_type == LogicalType::INTEGER || number.logical_type == LogicalType::TINYINT))) ||
+            (number.logical_type != LogicalType::BIGINT &&
+             number.logical_type != LogicalType::SMALLINT &&
+             number.logical_type != LogicalType::INTEGER &&
+             number.logical_type != LogicalType::TINYINT) ||
             number.runtime_source_index >= p.scan->output_types.size() ||
             p.scan->output_types[number.runtime_source_index] != number.logical_type ||
             number.runtime_source_index == req.rowid_source ||
@@ -147,7 +150,7 @@ static bool CanPreferOwnedTextCount(const NativePlan &plan) {
     const auto budget = std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes());
     // The owned-key counter can stream large scans without building a full
     // row-to-dictionary mapping. Leave smaller tables on the resident path.
-    constexpr idx_t owned_count_min_rows = 1U << 24;
+    constexpr idx_t owned_count_min_rows = 2097152;
     const auto table_budget = rows >= (1U << 26) ? (4ULL << 30) : (2ULL << 30);
     const bool has_minute = layout.minute != DConstants::INVALID_INDEX;
     return table.ParentCatalog().GetAttached().IsReadOnly() &&
@@ -612,7 +615,7 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
                     UnifiedVectorFormat ints, times;
                     chunk.data[p.grouped_keys[layout.number].runtime_source_index].ToUnifiedFormat(n, ints);
                     if (minute) chunk.data[layout.timestamp_slot].ToUnifiedFormat(n, times);
-                    auto nums = reinterpret_cast<const int64_t *>(ints.data);
+                    const auto num_type_id = p.grouped_keys[layout.number].logical_type.id();
                     const size_t prefix = minute ? 17 : 9;
                     size_t incoming = prefix * n;
                     for (idx_t r = 0; r < n; ++r) {
@@ -635,7 +638,15 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
                         const bool sv = f.validity.RowIsValid(i), iv = ints.validity.RowIsValid(j);
                         const size_t len = sv ? str[i].GetSize() : 0;
                         a.bytes[off] = (sv ? 1 : 0) | (iv ? 2 : 0);
-                        const int64_t value = iv ? nums[j] : 0;
+                        int64_t value = 0;
+                        if (iv) {
+                            switch (num_type_id) {
+                            case LogicalTypeId::TINYINT: value = reinterpret_cast<const int8_t *>(ints.data)[j]; break;
+                            case LogicalTypeId::SMALLINT: value = reinterpret_cast<const int16_t *>(ints.data)[j]; break;
+                            case LogicalTypeId::INTEGER: value = reinterpret_cast<const int32_t *>(ints.data)[j]; break;
+                            default: value = reinterpret_cast<const int64_t *>(ints.data)[j]; break;
+                            }
+                        }
                         std::memcpy(a.bytes.data() + off + 1, &value, sizeof(value));
                         if (minute) {
                             const auto ti = times.sel->get_index(r);
@@ -785,12 +796,14 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
         std::vector<Value> keys;
         std::vector<Value> numbers;
         std::vector<Value> minutes;
+        LogicalType number_type = LogicalType::BIGINT;
         bool minute = false;
         bool pair = false;
         std::vector<tqex_compact_winner> winners;
         std::exception_ptr error;
     } result;
     result.pair = pair;
+    if (pair) result.number_type = p.grouped_keys[layout.number].logical_type;
     if (conditional) { result.plan = &p; result.layout = &layout; }
     result.minute = minute;
     auto emit = [](void *ctx, unsigned, const tqex_compact_winner *v, const uint8_t *ptr,
@@ -809,7 +822,8 @@ bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &o
                 auto flags = *ptr;
                 int64_t value;
                 std::memcpy(&value, ptr + 1, sizeof(value));
-                r.numbers.push_back(flags & 2 ? Value::BIGINT(value) : Value(LogicalType::BIGINT));
+                r.numbers.push_back(flags & 2 ? GroupedKeyValue(r.number_type, value)
+                                              : Value(r.number_type));
                 if (r.minute) r.minutes.push_back(flags & 4 ? Value::BIGINT(ptr[9]) : Value(LogicalType::BIGINT));
                 ptr += prefix;
                 n = flags & 1 ? n - prefix : UINT32_MAX;

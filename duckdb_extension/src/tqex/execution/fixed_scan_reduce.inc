@@ -3,7 +3,7 @@ namespace {
 using namespace tqex_fixed_scan_reduce;
 
 const API *FixedScanReduce(const NativePlan &plan) {
-    if (!plan.aggregate_backend || plan.aggregate_backend->DeviceIndex() != 0 ||
+    if (!plan.aggregate_backend || plan.aggregate_backend.Metadata()->DeviceIndex() != 0 ||
         !plan.scan || !plan.scan->bind_data || plan.scan->function.name != "seq_scan" ||
         plan.filter_program || !plan.filter_clauses.empty() || plan.filter_root_index >= 0 ||
         plan.fused_expression_program || !plan.string_filters.empty() ||
@@ -12,7 +12,7 @@ const API *FixedScanReduce(const NativePlan &plan) {
     auto &table = plan.scan->bind_data->Cast<TableScanBindData>().table;
     if (!table.IsDuckTable() || !table.ParentCatalog().GetAttached().IsReadOnly())
         return nullptr;
-    return plan.aggregate_backend->FixedScanReduceAPI();
+    return plan.aggregate_backend.Metadata()->FixedScanReduceAPI();
 }
 
 unsigned FixedScanWorkers(ExecutionContext &ctx, const NativeScanRuntimeState &runtime) {
@@ -175,6 +175,7 @@ bool TryFixedIntegerSum(ExecutionContext &ctx, const NativePlan &plan,
     if (!workers)
         return false;
     const auto input_bytes = input_type == LogicalType::SMALLINT ? sizeof(int16_t) : sizeof(int32_t);
+    plan.aggregate_backend.Wait();
     std::unique_ptr<void, decltype(api->destroy_sum)> gpu(
         api->create_sum(workers, input_bytes), api->destroy_sum);
     if (!gpu)
@@ -275,6 +276,7 @@ bool TryFixedTemporalCount(ExecutionContext &ctx, const NativePlan &plan,
     for (const auto &minutes : entries)
         for (auto minute : minutes)
             bins.push_back(minute == null_bin ? null_slot : static_cast<uint32_t>(minute - first));
+    plan.aggregate_backend.Wait();
     std::vector<uint32_t> counts(null_slot + 1);
     if (api->histogram(bins.data(), bins.size(), counts.size(), counts.data()))
         return false;

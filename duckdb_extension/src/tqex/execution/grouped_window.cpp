@@ -28,7 +28,7 @@ bool TryGetGroupedWindowShape(const NativePlan &plan, NativeGroupedWindowShape &
     shape = NativeGroupedWindowShape{};
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
         !plan.aggregate_backend || !plan.aggregate_backend->SupportsGroupedWindow() ||
-        plan.aggregate_backend->DeviceIndex() < 0 ||
+        plan.aggregate_backend.Metadata()->DeviceIndex() < 0 ||
         plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         !plan.expression_instructions.empty() || !plan.string_transforms.empty() ||
         plan.string_case || !plan.grouped_affine_outputs.empty() ||

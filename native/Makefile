@@ -4,7 +4,7 @@ CMAKE ?= $(REPO_ROOT)/.venv/bin/cmake
 NINJA ?= $(REPO_ROOT)/.venv/bin/ninja
 CUDA_ARCH_LIST ?= 8.9
 TQEX_CXX_STANDARD ?= 20
-TORCH_CONFIG := $(shell $(PYTHON) -c 'import sys,torch; print(torch.utils.cmake_prefix_path, "ON" if sys.platform == "linux" and torch.version.hip else "")')
+TORCH_CONFIG := $(shell $(PYTHON) -c 'import sys,torch; print(torch.utils.cmake_prefix_path, "ON" if sys.platform == "linux" and (torch.version.hip or torch.version.cuda) else "")')
 TORCH_CMAKE_PREFIX := $(firstword $(TORCH_CONFIG))
 TQEX_ROCM_STRING_KERNELS ?= $(word 2,$(TORCH_CONFIG))
 ROCM_OPTION := $(if $(TQEX_ROCM_STRING_KERNELS),-DTQEX_ROCM_STRING_KERNELS:BOOL=$(TQEX_ROCM_STRING_KERNELS))

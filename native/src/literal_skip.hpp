@@ -22,7 +22,7 @@ inline Pattern Prepare(const uint8_t *bytes, unsigned size) {
     return p;
 }
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
 inline bool Contains(const Pattern &p, const uint8_t *data, unsigned size) {

@@ -42,7 +42,7 @@ bool Qualify(const NativePlan &plan, const CachedResidentBatch &batch, Shape &sh
     };
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
         !plan.scan->bind_data || !plan.aggregate_backend ||
-        plan.aggregate_backend->DeviceIndex() < 0) {
+        plan.aggregate_backend.Metadata()->DeviceIndex() < 0) {
         return reject("SHAPE_NOT_GROUPED_SCAN");
     }
     if (plan.cuda_graph_policy != TqexFusionPolicy::AUTO) return reject("GRAPH_POLICY_NOT_AUTO");

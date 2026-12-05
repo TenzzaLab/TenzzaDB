@@ -60,7 +60,7 @@ bool TryGetPreparedUngroupedAggregateShape(const NativePlan &plan,
     shape = NativePreparedUngroupedAggregateShape {};
     if (plan.kind != NativePlanKind::UNGROUPED_AGGREGATE_SCAN || !plan.scan || !plan.scan->bind_data ||
         plan.scan->function.name != "seq_scan" || !plan.aggregate_backend ||
-        plan.aggregate_backend->DeviceIndex() < 0 ||
+        plan.aggregate_backend.Metadata()->DeviceIndex() < 0 ||
         (require_graph_auto && plan.cuda_graph_policy != TqexFusionPolicy::AUTO) ||
         plan.aggregates.empty() || plan.aggregates.size() > TQEX_PREPARED_UNGROUPED_AGGREGATE_MAX_SPECS ||
         plan.types.empty() || plan.aggregate_output_indices.size() != plan.types.size() ||

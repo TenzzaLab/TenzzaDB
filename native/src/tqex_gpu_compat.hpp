@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+#include <hip/hip_runtime.h>
+#ifndef TQEX_GPU_BACKEND_ROCM
+#define TQEX_GPU_BACKEND_ROCM 1
+#endif
+#else
+#include <cuda_runtime.h>
+#ifdef __CUDACC__
+#include <cuda/atomic>
+#endif
+#ifndef TQEX_GPU_BACKEND_CUDA
+#define TQEX_GPU_BACKEND_CUDA 1
+#endif
+
+#ifdef __CUDACC__
+constexpr int __HIP_MEMORY_SCOPE_AGENT = 0;
+
+template <class T>
+__device__ inline T __hip_atomic_load(const T *ptr, int /*order*/, int /*scope*/) {
+    cuda::atomic_ref<const T, cuda::thread_scope_device> ref(*ptr);
+    return ref.load(cuda::memory_order_acquire);
+}
+
+template <class T>
+__device__ inline bool __hip_atomic_compare_exchange_strong(
+    T *ptr, T *expected, T desired, int /*success_order*/, int /*fail_order*/, int /*scope*/) {
+    cuda::atomic_ref<T, cuda::thread_scope_device> ref(*ptr);
+    return ref.compare_exchange_strong(*expected, desired,
+                                       cuda::memory_order_acq_rel,
+                                       cuda::memory_order_acquire);
+}
+#endif
+
+using hipError_t = cudaError_t;
+using hipStream_t = cudaStream_t;
+using hipEvent_t = cudaEvent_t;
+using hipStreamCaptureStatus = cudaStreamCaptureStatus;
+
+constexpr hipError_t hipSuccess = cudaSuccess;
+constexpr hipError_t hipErrorOutOfMemory = cudaErrorMemoryAllocation;
+constexpr unsigned int hipStreamNonBlocking = cudaStreamNonBlocking;
+constexpr unsigned int hipEventDisableTiming = cudaEventDisableTiming;
+constexpr cudaMemcpyKind hipMemcpyHostToDevice = cudaMemcpyHostToDevice;
+constexpr cudaMemcpyKind hipMemcpyDeviceToHost = cudaMemcpyDeviceToHost;
+constexpr hipStreamCaptureStatus hipStreamCaptureStatusNone = cudaStreamCaptureStatusNone;
+#ifndef hipStreamPerThread
+#define hipStreamPerThread cudaStreamPerThread
+#endif
+
+inline hipError_t hipGetDeviceCount(int *count) { return cudaGetDeviceCount(count); }
+inline hipError_t hipGetDevice(int *device) { return cudaGetDevice(device); }
+inline hipError_t hipSetDevice(int device) { return cudaSetDevice(device); }
+inline hipError_t hipDeviceSynchronize() { return cudaDeviceSynchronize(); }
+inline hipError_t hipGetLastError() { return cudaGetLastError(); }
+inline const char *hipGetErrorString(hipError_t err) { return cudaGetErrorString(err); }
+
+template <class T>
+inline hipError_t hipMalloc(T **ptr, size_t size) {
+    return cudaMalloc(reinterpret_cast<void **>(ptr), size);
+}
+inline hipError_t hipFree(void *ptr) { return cudaFree(ptr); }
+
+template <class T>
+inline hipError_t hipHostMalloc(T **ptr, size_t size) {
+    return cudaHostAlloc(reinterpret_cast<void **>(ptr), size, cudaHostAllocDefault);
+}
+inline hipError_t hipHostFree(void *ptr) { return cudaFreeHost(ptr); }
+
+inline hipError_t hipMemcpy(void *dst, const void *src, size_t count, cudaMemcpyKind kind) {
+    return cudaMemcpy(dst, src, count, kind);
+}
+inline hipError_t hipMemcpyAsync(void *dst, const void *src, size_t count, cudaMemcpyKind kind,
+                                 hipStream_t stream = nullptr) {
+    return cudaMemcpyAsync(dst, src, count, kind, stream);
+}
+inline hipError_t hipMemset(void *dst, int value, size_t count) {
+    return cudaMemset(dst, value, count);
+}
+inline hipError_t hipMemsetAsync(void *dst, int value, size_t count, hipStream_t stream = nullptr) {
+    return cudaMemsetAsync(dst, value, count, stream);
+}
+inline hipError_t hipStreamCreateWithFlags(hipStream_t *stream, unsigned int flags) {
+    return cudaStreamCreateWithFlags(stream, flags);
+}
+inline hipError_t hipStreamDestroy(hipStream_t stream) { return cudaStreamDestroy(stream); }
+inline hipError_t hipStreamSynchronize(hipStream_t stream) { return cudaStreamSynchronize(stream); }
+inline hipError_t hipStreamIsCapturing(hipStream_t stream, hipStreamCaptureStatus *status) {
+    return cudaStreamIsCapturing(stream, status);
+}
+inline hipError_t hipEventCreateWithFlags(hipEvent_t *event, unsigned int flags) {
+    return cudaEventCreateWithFlags(event, flags);
+}
+inline hipError_t hipEventDestroy(hipEvent_t event) { return cudaEventDestroy(event); }
+inline hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream = nullptr) {
+    return cudaEventRecord(event, stream);
+}
+inline hipError_t hipEventSynchronize(hipEvent_t event) { return cudaEventSynchronize(event); }
+#endif

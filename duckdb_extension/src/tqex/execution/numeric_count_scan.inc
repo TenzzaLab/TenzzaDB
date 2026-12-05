@@ -9,7 +9,7 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
     const bool integer = p.scan && p.scan->output_types.size() == 1 &&
                          p.scan->output_types[0] == LogicalType::INTEGER;
     const auto count_source = GroupedAggregateSourceOffset(p);
-    const bool full = small && p.grouped_limit == -1 && p.grouped_offset == 0;
+    const bool full = p.grouped_limit == -1 && p.grouped_offset == 0;
     constexpr unsigned full_window = 1024;
     const bool unordered_full =
         full && p.grouped_order_sources.empty() && p.grouped_order_descending.empty();
@@ -38,7 +38,6 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
         p.grouped_limit > 1024 || p.grouped_offset < 0 || p.grouped_offset > 1024 ||
         state.resident_cache_hit || state.resident_cache_build ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
-        (!integer && state.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF) ||
         !p.varchar_dictionary_requests.empty())
         return false;
     if (std::any_of(p.grouped_output_sources.begin(), p.grouped_output_sources.end(),
@@ -57,9 +56,10 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
         return false;
     if (std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes()) < (1ull << 30))
         return false;
-    const auto *api = p.aggregate_backend->NumericCountAPI();
+    const auto *api = p.aggregate_backend.Metadata()->NumericCountAPI();
     if (!api)
         return false;
+    p.aggregate_backend.Wait();
     // Keep the original cursor untouched in case the hash or ranking bound is exceeded.
     const auto runtime = CreateNativeScanRuntimeState(ctx, scan);
     auto global = runtime.global_state.get();

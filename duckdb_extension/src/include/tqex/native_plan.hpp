@@ -418,12 +418,12 @@ struct NativePlan {
     vector<vector<shared_ptr<NativeStringProgram>>> stage_string_programs;
     vector<shared_ptr<NativeExpressionProgram>> stage_expression_programs;
     shared_ptr<NativeFilterProgram> filter_program;
-    shared_ptr<NativeExpressionProgram> expression_program;
+    mutable shared_ptr<NativeExpressionProgram> expression_program;
     shared_ptr<NativeExpressionProgram> joined_expression_program;
     shared_ptr<NativeFusedExpressionProgram> fused_expression_program;
-    vector<shared_ptr<NativeStringProgram>> string_filter_programs;
-    shared_ptr<NativeStringCaseProgram> string_case_program;
-    vector<shared_ptr<NativeStringTransformProgram>> string_transform_programs;
+    mutable vector<shared_ptr<NativeStringProgram>> string_filter_programs;
+    mutable shared_ptr<NativeStringCaseProgram> string_case_program;
+    mutable vector<shared_ptr<NativeStringTransformProgram>> string_transform_programs;
     bool requires_group_key_encoding = false;
     bool supports_gpu = true;
     bool supports_hybrid = true;

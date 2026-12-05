@@ -1,26 +1,47 @@
 // SPDX-License-Identifier: Apache-2.0
 // Included beside the grouped executor's private scan helpers.
-template <class T>
-static void CopyIntDistinctColumn(Vector &column, idx_t n, T *dst, uint8_t *valid, unsigned bit,
-                                  bool &nulls) {
+static bool IsIntDistinctSupportedInt(const LogicalType &t) {
+    return t == LogicalType::TINYINT || t == LogicalType::SMALLINT ||
+           t == LogicalType::INTEGER || t == LogicalType::BIGINT;
+}
+
+static void CopyIntDistinctAsI64(Vector &column, const LogicalType &type, idx_t n, int64_t *dst,
+                                 uint8_t *valid, unsigned bit, bool &nulls) {
     UnifiedVectorFormat f;
     column.ToUnifiedFormat(n, f);
-    auto src = UnifiedVectorFormat::GetData<T>(f);
-    if (f.validity.AllValid() && !f.sel->IsSet()) {
-        std::memcpy(dst, src, n * sizeof(T));
+    const bool all_valid = f.validity.AllValid();
+    if (type == LogicalType::BIGINT && all_valid && !f.sel->IsSet()) {
+        std::memcpy(dst, UnifiedVectorFormat::GetData<int64_t>(f), n * sizeof(int64_t));
         return;
     }
-    for (idx_t i = 0; i < n; i++) {
-        auto j = f.sel->get_index(i);
-        if (f.validity.RowIsValid(j))
-            dst[i] = src[j];
-        else {
+    auto read_val = [&](idx_t j) -> int64_t {
+        switch (type.id()) {
+        case LogicalTypeId::TINYINT:
+            return UnifiedVectorFormat::GetData<int8_t>(f)[j];
+        case LogicalTypeId::SMALLINT:
+            return UnifiedVectorFormat::GetData<int16_t>(f)[j];
+        case LogicalTypeId::INTEGER:
+            return UnifiedVectorFormat::GetData<int32_t>(f)[j];
+        default:
+            return UnifiedVectorFormat::GetData<int64_t>(f)[j];
+        }
+    };
+    if (all_valid && !f.sel->IsSet()) {
+        for (idx_t i = 0; i < n; ++i) dst[i] = read_val(i);
+        return;
+    }
+    for (idx_t i = 0; i < n; ++i) {
+        const auto j = f.sel->get_index(i);
+        if (all_valid || f.validity.RowIsValid(j)) {
+            dst[i] = read_val(j);
+        } else {
             dst[i] = 0;
-            valid[i] &= ~bit;
+            valid[i] &= static_cast<uint8_t>(~bit);
             nulls = true;
         }
     }
 }
+
 bool TryIntDistinctStream(ExecutionContext &ctx, const NativePlan &p,
                           TqexExecutionSourceState &state, DataChunk &out) {
     using namespace tqex_int_distinct;
@@ -45,11 +66,13 @@ bool TryIntDistinctStream(ExecutionContext &ctx, const NativePlan &p,
         return false;
     auto key = p.grouped_keys.empty() ? p.grouped_group_key_input_index
                                       : p.grouped_keys[0].runtime_source_index;
-    if (key >= scan.output_types.size() || GroupedKeyType(p, 0) != LogicalType::INTEGER ||
-        scan.output_types[key] != LogicalType::INTEGER)
+    const auto key_type = GroupedKeyType(p, 0);
+    if (key >= scan.output_types.size() || !IsIntDistinctSupportedInt(key_type) ||
+        scan.output_types[key] != key_type)
         return false;
     idx_t dis = DConstants::INVALID_INDEX, sum = DConstants::INVALID_INDEX,
           avg = DConstants::INVALID_INDEX;
+    LogicalType sum_type, avg_type;
     bool has_count = false;
     auto order = p.grouped_order_sources[0];
     if (!order || order > p.grouped_aggregates.size())
@@ -69,13 +92,17 @@ bool TryIntDistinctStream(ExecutionContext &ctx, const NativePlan &p,
             a.input_type == LogicalType::BIGINT && a.result_type == LogicalType::BIGINT &&
             dis == DConstants::INVALID_INDEX)
             dis = slot;
-        else if (kind == TQEX_GROUPED_AGGREGATE_KIND_SUM && a.input_type == LogicalType::SMALLINT &&
-                 a.result_type == LogicalType::HUGEINT && sum == DConstants::INVALID_INDEX)
+        else if (kind == TQEX_GROUPED_AGGREGATE_KIND_SUM &&
+                 IsIntDistinctSupportedInt(a.input_type) &&
+                 a.result_type == LogicalType::HUGEINT && sum == DConstants::INVALID_INDEX) {
             sum = slot;
-        else if (kind == TQEX_GROUPED_AGGREGATE_KIND_AVG && a.input_type == LogicalType::SMALLINT &&
-                 a.result_type == LogicalType::DOUBLE && avg == DConstants::INVALID_INDEX)
+            sum_type = a.input_type;
+        } else if (kind == TQEX_GROUPED_AGGREGATE_KIND_AVG &&
+                   IsIntDistinctSupportedInt(a.input_type) &&
+                   a.result_type == LogicalType::DOUBLE && avg == DConstants::INVALID_INDEX) {
             avg = slot;
-        else
+            avg_type = a.input_type;
+        } else
             return false;
     }
     auto order_kind = p.grouped_aggregates[order - 1].backend_spec.kind;
@@ -92,9 +119,10 @@ bool TryIntDistinctStream(ExecutionContext &ctx, const NativePlan &p,
     auto bound = bind.table.GetStorage().GetTotalRows();
     if (bound > (1u << 27))
         return false;
-    auto api = p.aggregate_backend->IntDistinctAPI();
+    auto api = p.aggregate_backend.Metadata()->IntDistinctAPI();
     if (!api)
         return false;
+    p.aggregate_backend.Wait();
     auto runtime = CreateNativeScanRuntimeState(ctx, scan);
     auto global = runtime.global_state.get();
     auto seed = runtime.local_state.get();
@@ -123,9 +151,9 @@ bool TryIntDistinctStream(ExecutionContext &ctx, const NativePlan &p,
             TableFunctionInput input(scan.bind_data.get(), w ? local.get() : seed, global);
             DataChunk c;
             c.Initialize(ctx.client, scan.output_types);
-            std::vector<int32_t> keys(Batch);
+            std::vector<int64_t> keys(Batch);
             std::vector<int64_t> vals(Batch);
-            std::vector<int16_t> sums(sum != DConstants::INVALID_INDEX ? Batch : 0),
+            std::vector<int64_t> sums(sum != DConstants::INVALID_INDEX ? Batch : 0),
                 avgs(avg != DConstants::INVALID_INDEX ? Batch : 0);
             std::vector<uint8_t> mask(Batch);
             unsigned n = 0;
@@ -155,14 +183,16 @@ bool TryIntDistinctStream(ExecutionContext &ctx, const NativePlan &p,
                 if (retry)
                     break;
                 std::memset(mask.data() + n, 15, m);
-                CopyIntDistinctColumn(c.data[key], m, keys.data() + n, mask.data() + n, 1, nulls);
-                CopyIntDistinctColumn(c.data[dis], m, vals.data() + n, mask.data() + n, 2, nulls);
+                CopyIntDistinctAsI64(c.data[key], key_type, m, keys.data() + n, mask.data() + n, 1,
+                                     nulls);
+                CopyIntDistinctAsI64(c.data[dis], LogicalType::BIGINT, m, vals.data() + n,
+                                     mask.data() + n, 2, nulls);
                 if (!sums.empty())
-                    CopyIntDistinctColumn(c.data[sum], m, sums.data() + n, mask.data() + n, 4,
-                                          nulls);
+                    CopyIntDistinctAsI64(c.data[sum], sum_type, m, sums.data() + n,
+                                         mask.data() + n, 4, nulls);
                 if (!avgs.empty())
-                    CopyIntDistinctColumn(c.data[avg], m, avgs.data() + n, mask.data() + n, 8,
-                                          nulls);
+                    CopyIntDistinctAsI64(c.data[avg], avg_type, m, avgs.data() + n,
+                                         mask.data() + n, 8, nulls);
                 n += m;
             }
             if (!retry)
@@ -205,8 +235,7 @@ bool TryIntDistinctStream(ExecutionContext &ctx, const NativePlan &p,
             auto s = p.grouped_output_sources[j];
             Value value;
             if (!s)
-                value = g.key == 0x100000001ULL ? Value(LogicalType::INTEGER)
-                                                : Value::INTEGER(int32_t(uint32_t(g.key - 1)));
+                value = (g.occupied & 2u) ? Value(key_type) : GroupedKeyValue(key_type, g.key);
             else
                 switch (p.grouped_aggregates[s - 1].backend_spec.kind) {
                 case TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR:

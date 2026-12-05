@@ -7,6 +7,7 @@
 #include "tqex_fixed_scan_reduce_api.hpp"
 #include "tqex_int_distinct_api.hpp"
 #include "tqex_pair_stats_api.hpp"
+#include "tqex_tcr_fused_c_api.h"
 
 #include "duckdb/common/common.hpp"
 #include "tqex_aggregate_c_api.h"
@@ -796,7 +797,22 @@ public:
     static shared_ptr<NativeAggregateBackend> Open(
         int32_t device_index, const NativeAggregateBackendRequirements &requirements,
         string &error, std::shared_future<void> *query_check = nullptr, const string &only_path = {});
-    enum class FastScanKind { TEXT_DISTINCT, TEXT_MIN, COMPACT_COUNT, HOST_WINDOW };
+    enum class FastScanKind {
+        TEXT_DISTINCT,
+        TEXT_MIN,
+        COMPACT_COUNT,
+        HOST_WINDOW,
+        FIXED_REDUCE,
+        DISTINCT_I64,
+        PAIR_HEAVY,
+        INT_DISTINCT,
+        NUMERIC_COUNT,
+        LENGTH_AVG,
+        STRING_DISTINCT,
+        STRING_KEY_AGG,
+        STRING_CONTAINS,
+        SMALL_GROUPED_AGG
+    };
     static shared_ptr<NativeAggregateBackend> OpenFastScan(
         const NativeAggregateBackendRequirements &requirements, FastScanKind kind,
         std::shared_future<void> &ready, std::shared_future<shared_ptr<NativeAggregateBackend>> &full);
@@ -1424,6 +1440,14 @@ public:
     const tqex_fixed_scan_reduce::API *FixedScanReduceAPI() const;
     const tqex_int_distinct::API *IntDistinctAPI() const;
     const tqex_pair_stats::API *PairStatsAPI() const;
+    const tqex_tcr_fused::FixedReduceAPI *FixedReduceTLAPI() const;
+    const tqex_tcr_fused::DistinctI64API *DistinctI64TLAPI() const;
+    const tqex_tcr_fused::PairHeavyAPI *PairHeavyTLAPI() const;
+    const tqex_tcr_fused::StringDistinctAPI *StringDistinctTLAPI() const;
+    const tqex_tcr_fused::StringKeyAggAPI *StringKeyAggTLAPI() const;
+    const tqex_tcr_fused::StringContainsAPI *StringContainsTLAPI() const;
+    const tqex_tcr_fused::SmallGroupedAggAPI *SmallGroupedAggTLAPI() const;
+    const tqex_tcr_fused::StringCountTopNAPI *StringCountTopNTLAPI() const;
     decltype(&tqex_rocm_host_window_v1) HostWindowAPI() const;
     uintptr_t ModuleIdentity() const;
     const string &Path() const;

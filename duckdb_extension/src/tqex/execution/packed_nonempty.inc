@@ -110,8 +110,11 @@ public:
                 if (!table.GetStorage().NextParallelScan(ctx,parallel,scan_state)) return;
                 group=s.row_group;
                 packed=group->GetCommittedRowCount()==group->count && PackedNonempty::Supported(s.column_scans[key]);
-                for (const auto &col : s.GetColumnIds()) {
-                    if (packed && !col.IsRowIdColumn() && group->GetStatistics(col.GetPrimaryIndex())->CanHaveNull()) packed=false;
+                for (idx_t c=0; c<s.GetColumnIds().size(); ++c) {
+                    const auto &col = s.GetColumnIds()[c];
+                    // PackedNonempty::Select already excludes both NULL (code/len==0) and '' on `key`.
+                    if (packed && c!=key && !col.IsRowIdColumn() &&
+                        group->GetStatistics(col.GetPrimaryIndex())->CanHaveNull()) packed=false;
                 }
                 if (packed) { reader.Reset(s.column_scans[key]); ++groups; }
             }

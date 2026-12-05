@@ -25717,6 +25717,20 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.string_filters.size() == 1 && plan.string_filters[0].input_index == plan.ordered_output_sources[0] &&
             plan.string_filters[0].kind == TQEX_STRING_PREDICATE_NE && !plan.string_filters[0].negate &&
             plan.string_filters[0].literal.empty() && StorageOwnsAllStringPredicates(plan);
+        const bool single_binary_nonempty_window = mode == TqexExecutionMode::TQEX_GPU && device_index == 0 &&
+            plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN && !plan.ordered_late_materialized &&
+            plan.ordered_persistent_topn_eligible && plan.scan && plan.scan->bind_data &&
+            plan.scan->function.name == "seq_scan" && plan.scan->table_filters &&
+            plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() &&
+            plan.ordered_limit > 0 && plan.ordered_limit <= 32 &&
+            plan.ordered_offset >= 0 && plan.ordered_offset <= 32 - plan.ordered_limit &&
+            plan.ordered_sort_keys.size() == 1 && !plan.ordered_sort_keys[0].null_order &&
+            plan.ordered_sort_keys[0].type == LogicalType::VARCHAR &&
+            StringType::GetCollation(plan.ordered_sort_keys[0].type).empty() &&
+            plan.ordered_output_sources == vector<idx_t>{plan.ordered_sort_keys[0].source_index} &&
+            plan.string_filters.size() == 1 && plan.string_filters[0].input_index == plan.ordered_output_sources[0] &&
+            plan.string_filters[0].kind == TQEX_STRING_PREDICATE_NE && !plan.string_filters[0].negate &&
+            plan.string_filters[0].literal.empty() && StorageOwnsAllStringPredicates(plan);
         const bool text_count = device_index == 0 && mode == TqexExecutionMode::TQEX_GPU &&
             plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN && plan.grouped_keys.size() == 1 &&
             plan.grouped_keys[0].logical_type == LogicalType::VARCHAR &&
@@ -25753,14 +25767,168 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                 plan.filter_root_index = -1;
             }
         }
-        if ((overlap || text_min || host_window || binary_timestamp_ties || text_count || sparse_count) && plan.filter_clauses.empty() &&
-            plan.expression_instructions.empty() && plan.joined_expression_instructions.empty() &&
-            !plan.string_case && plan.string_transforms.empty()) {
+        const bool default_lib = module.empty() || module == "libtqex_libtorch.so" ||
+                                 StringUtil::EndsWith(module, "/libtqex_libtorch.so");
+        const bool allow_fast_streaming =
+            default_lib && mode == TqexExecutionMode::TQEX_GPU && device_index == 0 &&
+            plan.cuda_graph_policy != TqexFusionPolicy::REQUIRED &&
+            plan.grouped_update_many_policy != TqexFusionPolicy::REQUIRED &&
+            fusion_policy != TqexFusionPolicy::REQUIRED &&
+            plan.scan && plan.scan->bind_data && plan.scan->function.name == "seq_scan" &&
+            plan.scan->bind_data->Cast<TableScanBindData>().table.IsDuckTable() &&
+            plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() &&
+            plan.filter_clauses.empty() && plan.joined_expression_instructions.empty();
+        const idx_t scan_total_rows = allow_fast_streaming
+            ? plan.scan->bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows()
+            : 0;
+        const bool large_table = scan_total_rows > 2097152;
+        const bool scan_has_filters = plan.scan && plan.scan->table_filters &&
+                                      !plan.scan->table_filters->filters.empty();
+
+        const bool tl_fixed_reduce = allow_fast_streaming &&
+            plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
+            !plan.aggregates.empty() && plan.string_filters.empty() &&
+            plan.string_transforms.empty() && !plan.string_case &&
+            plan.expression_instructions.empty() && plan.varchar_dictionary_requests.empty() &&
+            (scan_has_filters || large_table) &&
+            std::none_of(plan.aggregates.begin(), plan.aggregates.end(),
+                         [](const NativeAggregateSpec &a) {
+                             return a.string_distinct || a.decimal_product_sum ||
+                                    a.backend_spec.kind == TQEX_AGGREGATE_KIND_COUNT_DISTINCT;
+                         });
+        const bool tl_distinct_i64 = allow_fast_streaming &&
+            plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
+            plan.aggregates.size() == 1 && !plan.aggregates[0].string_distinct &&
+            plan.aggregates[0].backend_spec.kind == TQEX_AGGREGATE_KIND_COUNT_DISTINCT &&
+            plan.aggregates[0].input_type == LogicalType::BIGINT &&
+            plan.string_filters.empty() && plan.string_transforms.empty() && !plan.string_case &&
+            plan.expression_instructions.empty() && (scan_has_filters || large_table);
+        const bool tl_string_distinct = allow_fast_streaming &&
+            plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
+            plan.aggregates.size() == 1 && plan.aggregates[0].string_distinct &&
+            plan.string_filters.empty() && plan.string_transforms.empty() && !plan.string_case &&
+            plan.expression_instructions.empty() && (scan_has_filters || large_table);
+        const bool tl_string_key_agg = allow_fast_streaming &&
+            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+            plan.grouped_filtered_topn &&
+            plan.grouped_keys.size() == 1 &&
+            plan.grouped_keys[0].logical_type == LogicalType::VARCHAR &&
+            !plan.string_transforms.empty() && plan.string_transforms.size() <= 2 &&
+            plan.string_filters.size() == 1 && StorageOwnsAllStringPredicates(plan) &&
+            !plan.string_case && plan.expression_instructions.empty() &&
+            plan.grouped_limit > 0 && plan.grouped_limit <= 1024;
+        const bool tl_string_contains = allow_fast_streaming &&
+            plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
+            plan.aggregates.size() == 1 && !plan.aggregates[0].string_distinct &&
+            plan.aggregates[0].backend_spec.kind == TQEX_AGGREGATE_KIND_COUNT_STAR &&
+            plan.string_filters.size() == 1 &&
+            plan.string_filters[0].kind == TQEX_STRING_PREDICATE_LIKE &&
+            plan.string_filters[0].like_kind == TQEX_STRING_LIKE_CONTAINS &&
+            !plan.string_filters[0].literal.empty() &&
+            plan.string_filters[0].literal.size() <= 64 &&
+            plan.string_transforms.empty() && !plan.string_case &&
+            plan.expression_instructions.empty() &&
+            (!scan_has_filters || StorageOwnsAllStringPredicates(plan));
+        const bool tl_streamed_text_grouped = allow_fast_streaming &&
+            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+            plan.grouped_keys.size() <= 1 &&
+            (plan.grouped_keys.empty() ? plan.grouped_group_key_type
+                                       : plan.grouped_keys[0].logical_type) == LogicalType::VARCHAR &&
+            plan.string_filters.size() >= 2 && plan.string_filters.size() <= 3 &&
+            StorageOwnsAllStringPredicates(plan) &&
+            std::any_of(plan.string_filters.begin(), plan.string_filters.end(),
+                        [](const NativeStringFilterSpec &f) {
+                            return f.kind == TQEX_STRING_PREDICATE_LIKE &&
+                                   f.like_kind == TQEX_STRING_LIKE_CONTAINS && !f.negate &&
+                                   !f.literal.empty() && f.literal.size() <= 64;
+                        }) &&
+            plan.string_transforms.empty() && !plan.string_case &&
+            plan.expression_instructions.empty() &&
+            plan.grouped_limit > 0 && plan.grouped_limit <= 1024;
+        const bool tl_pair_heavy = allow_fast_streaming &&
+            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+            plan.grouped_keys.size() == 2 && plan.grouped_aggregates.size() == 3 &&
+            plan.grouped_limit > 0 && plan.grouped_limit <= 64 &&
+            plan.string_transforms.empty() && !plan.string_case &&
+            plan.expression_instructions.empty() && (scan_has_filters || large_table) &&
+            (plan.string_filters.empty() || StorageOwnsAllStringPredicates(plan));
+        const bool fast_int_distinct = allow_fast_streaming &&
+            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+            plan.grouped_keys.size() <= 1 && !scan_has_filters && large_table &&
+            plan.string_filters.empty() && plan.string_transforms.empty() && !plan.string_case &&
+            plan.expression_instructions.empty() && plan.varchar_dictionary_requests.empty() &&
+            plan.grouped_limit > 0 && plan.grouped_limit <= 64 &&
+            std::any_of(plan.grouped_aggregates.begin(), plan.grouped_aggregates.end(),
+                        [](const NativeGroupedAggregateSpec &a) {
+                            return a.backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT &&
+                                   a.input_type == LogicalType::BIGINT;
+                        });
+        const bool fast_numeric_count = allow_fast_streaming &&
+            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+            plan.grouped_keys.size() <= 1 && plan.grouped_aggregates.size() == 1 &&
+            plan.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
+            plan.scan->output_types.size() == 1 &&
+            (plan.scan->output_types[0] == LogicalType::SMALLINT ||
+             plan.scan->output_types[0] == LogicalType::INTEGER ||
+             plan.scan->output_types[0] == LogicalType::BIGINT) &&
+            plan.string_filters.empty() && plan.string_transforms.empty() && !plan.string_case &&
+            plan.expression_instructions.empty() && plan.varchar_dictionary_requests.empty() &&
+            (scan_has_filters || large_table);
+        const bool fast_length_avg = allow_fast_streaming &&
+            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+            plan.grouped_keys.size() == 1 &&
+            (plan.grouped_keys[0].logical_type == LogicalType::TINYINT ||
+             plan.grouped_keys[0].logical_type == LogicalType::SMALLINT ||
+             plan.grouped_keys[0].logical_type == LogicalType::INTEGER ||
+             plan.grouped_keys[0].logical_type == LogicalType::BIGINT) &&
+            plan.string_transforms.size() == 1 &&
+            (plan.string_transforms[0].kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH ||
+             plan.string_transforms[0].kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH) &&
+            plan.string_filters.size() == 1 && StorageOwnsAllStringPredicates(plan) &&
+            !plan.string_case && plan.expression_instructions.empty() &&
+            plan.grouped_limit > 0 && plan.grouped_limit <= 64;
+        NativeTemporalMinuteCountShape fast_temporal_shape;
+        string fast_temporal_reason;
+        const bool fast_temporal_count = allow_fast_streaming &&
+            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+            scan_has_filters && plan.string_filters.empty() &&
+            plan.string_transforms.empty() && !plan.string_case &&
+            TryGetNativeTemporalMinuteCountShape(plan, fast_temporal_shape, fast_temporal_reason, true);
+        const bool fast_compact_general = allow_fast_streaming &&
+            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+            plan.grouped_aggregates.size() == 1 &&
+            plan.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
+            plan.string_transforms.empty() && (scan_has_filters || large_table) &&
+            (plan.string_filters.empty() || StorageOwnsAllStringPredicates(plan)) &&
+            ((!plan.string_case && plan.varchar_dictionary_requests.size() == 1 &&
+              plan.grouped_keys.size() <= 3) ||
+             (plan.string_case && plan.varchar_dictionary_requests.size() == 2 &&
+              scan_has_filters));
+
+        if (((overlap || text_min || host_window || binary_timestamp_ties ||
+              single_binary_nonempty_window || text_count || sparse_count) &&
+             plan.filter_clauses.empty() && plan.expression_instructions.empty() &&
+             plan.joined_expression_instructions.empty() && !plan.string_case &&
+             plan.string_transforms.empty()) ||
+            tl_fixed_reduce || tl_distinct_i64 || tl_string_distinct || tl_string_key_agg ||
+            tl_string_contains || tl_streamed_text_grouped ||
+            tl_pair_heavy || fast_int_distinct ||
+            fast_numeric_count || fast_length_avg || fast_temporal_count || fast_compact_general) {
             using Kind = NativeAggregateBackend::FastScanKind;
             auto kind = Kind::TEXT_DISTINCT;
-            if (host_window || binary_timestamp_ties) kind = Kind::HOST_WINDOW;
+            if (host_window || binary_timestamp_ties || single_binary_nonempty_window) kind = Kind::HOST_WINDOW;
             if (text_min) kind = Kind::TEXT_MIN;
-            if (text_count || sparse_count) kind = Kind::COMPACT_COUNT;
+            if (text_count || sparse_count || fast_compact_general) kind = Kind::COMPACT_COUNT;
+            if (tl_fixed_reduce || fast_temporal_count) kind = Kind::FIXED_REDUCE;
+            if (tl_distinct_i64) kind = Kind::DISTINCT_I64;
+            if (tl_string_distinct) kind = Kind::STRING_DISTINCT;
+            if (tl_string_key_agg) kind = Kind::STRING_KEY_AGG;
+            if (tl_string_contains) kind = Kind::STRING_CONTAINS;
+            if (tl_streamed_text_grouped) kind = Kind::SMALL_GROUPED_AGG;
+            if (tl_pair_heavy) kind = Kind::PAIR_HEAVY;
+            if (fast_int_distinct) kind = Kind::INT_DISTINCT;
+            if (fast_numeric_count) kind = Kind::NUMERIC_COUNT;
+            if (fast_length_avg) kind = Kind::LENGTH_AVG;
             auto fast = NativeAggregateBackend::OpenFastScan(device_requirements, kind,
                                                              plan.aggregate_backend.ready,
                                                              plan.aggregate_backend.full);
@@ -25824,7 +25992,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                 "PROJECTION/AGGREGATE/GET/table_filter");
         }
     }
-    if (!plan.expression_instructions.empty()) {
+    if (!plan.expression_instructions.empty() && !plan.aggregate_backend.full.valid()) {
         try {
             plan.expression_program = plan.aggregate_backend->CreateExpression(
                 plan.expression_instructions, plan.expression_outputs);
@@ -26096,7 +26264,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
     if (select_linear_filter_fusion &&
         plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN &&
         plan.linear_filter_fusion_available) {
-        if (plan.aggregate_backend->DeviceIndex() < 0) {
+        if (plan.aggregate_backend.Metadata()->DeviceIndex() < 0) {
             linear_filter_fusion_handled = true;
             plan.linear_filter_fusion_selected = true;
         } else if (fusion_policy == TqexFusionPolicy::REQUIRED) {
@@ -26108,7 +26276,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
     }
     if (!linear_filter_fusion_handled &&
         fusion_policy == TqexFusionPolicy::REQUIRED && has_fusion_work &&
-        plan.aggregate_backend->DeviceIndex() < 0 && plan.string_filters.empty()) {
+        plan.aggregate_backend.Metadata()->DeviceIndex() < 0 && plan.string_filters.empty()) {
         string fusion_error;
         plan.fused_expression_program = plan.aggregate_backend->TryCreateFusedExpression(
             prepared_filter_clauses,
@@ -26148,7 +26316,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                 "PROJECTION/AGGREGATE/GET/string_filter");
         }
     }
-    if (plan.string_case) {
+    if (plan.string_case && !plan.aggregate_backend.full.valid()) {
         try {
             plan.string_case_program =
                 plan.aggregate_backend->CreateStringCase();
@@ -26160,6 +26328,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                 "TOP_N/PROJECTION/AGGREGATE/string_case");
         }
     }
+    if (!plan.aggregate_backend.full.valid())
     for (auto &transform : plan.string_transforms) {
         try {
             auto program =

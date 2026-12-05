@@ -2,7 +2,7 @@
 #pragma once
 #include <cstdint>
 
-#ifdef __HIPCC__
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define TQEX_KEY_INLINE __host__ __device__ inline
 #else
 #define TQEX_KEY_INLINE inline

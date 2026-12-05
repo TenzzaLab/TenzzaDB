@@ -6,8 +6,7 @@
 #include "tqex_rocm_count_topn.hpp"
 #include "tqex_rocm_distinct_merge.hpp"
 #include "tqex_rocm_grouped_int128.hpp"
-#include <c10/hip/HIPGuard.h>
-#include <c10/hip/HIPStream.h>
+#include "tqex_torch_gpu_guard.hpp"
 #endif
 
 #include <ATen/ATen.h>
@@ -330,8 +329,8 @@ void NormalizeInt128Limbs(std::array<at::Tensor, 4> &limbs) {
     if (limbs[0].is_cuda() && limbs[0].numel() > 0 &&
         std::all_of(limbs.begin(), limbs.end(),
                     [](const auto &limb) { return limb.is_contiguous(); })) {
-        const c10::hip::HIPGuard guard(limbs[0].get_device());
-        const auto stream = c10::hip::getCurrentHIPStream(limbs[0].get_device()).stream();
+        const tqex_gpu::DeviceGuard guard(limbs[0].get_device());
+        const auto stream = tqex_gpu::GetCurrentStream(limbs[0].get_device()).stream();
         auto overflow = at::zeros({}, limbs[0].options().dtype(at::kInt));
         TqexRocmInt128Output output{{
             limbs[0].data_ptr<int64_t>(), limbs[1].data_ptr<int64_t>(),
@@ -389,8 +388,8 @@ bool CanFuseRocmInt128Add(const std::array<at::Tensor, 4> &limbs) {
 std::array<at::Tensor, 4> RocmInt128Sum(
     const std::array<at::Tensor, 4> &current, TqexRocmInt128Input batch,
     const int64_t *signed_batch = nullptr, const at::Tensor &group_ids = {}) {
-    const c10::hip::HIPGuard guard(current[0].get_device());
-    const auto stream = c10::hip::getCurrentHIPStream(current[0].get_device()).stream();
+    const tqex_gpu::DeviceGuard guard(current[0].get_device());
+    const auto stream = tqex_gpu::GetCurrentStream(current[0].get_device()).stream();
     const auto rows = group_ids.defined() ? group_ids.numel() : current[0].numel();
     std::array<at::Tensor, 4> candidate;
     TqexRocmInt128Input current_input{};
@@ -431,8 +430,8 @@ bool TryUpdateSparseRocmIntegerSum(std::array<at::Tensor, 4> &current,
     sums.scatter_add_(0, inverse, values.to(at::kLong));
     auto updated = RocmInt128Sum(current, {}, sums.const_data_ptr<int64_t>(), touched);
 
-    const c10::hip::HIPGuard guard(current[0].get_device());
-    const auto stream = c10::hip::getCurrentHIPStream(current[0].get_device()).stream();
+    const tqex_gpu::DeviceGuard guard(current[0].get_device());
+    const auto stream = tqex_gpu::GetCurrentStream(current[0].get_device()).stream();
     TqexRocmInt128Input input{};
     TqexRocmInt128Output output{};
     for (size_t limb = 0; limb < current.size(); ++limb) {
@@ -556,8 +555,8 @@ DistinctPairRun MergeDistinctPairRuns(const DistinctPairRun &left,
     const auto rows = left.groups.numel() + right.groups.numel();
     if (left.groups.is_cuda() && rows >= 4096 &&
         rows <= std::numeric_limits<int32_t>::max()) {
-        const c10::hip::HIPGuard guard(left.groups.get_device());
-        const auto stream = c10::hip::getCurrentHIPStream(left.groups.get_device()).stream();
+        const tqex_gpu::DeviceGuard guard(left.groups.get_device());
+        const auto stream = tqex_gpu::GetCurrentStream(left.groups.get_device()).stream();
         hipStreamCaptureStatus capture;
         const auto capture_status = hipStreamIsCapturing(stream, &capture);
         if (capture_status != hipSuccess) {
@@ -605,8 +604,8 @@ DistinctPairRun SortDistinctUpdate(const at::Tensor &groups, const at::Tensor &v
 #ifdef TQEX_ROCM_STRING_KERNELS
     const auto n = groups.numel();
     if (groups.is_cuda() && n >= 4096 && n <= INT32_MAX && groups.is_contiguous() && values.is_contiguous()) {
-        const c10::hip::HIPGuard guard(groups.get_device());
-        auto stream = c10::hip::getCurrentHIPStream(groups.get_device()).stream();
+        const tqex_gpu::DeviceGuard guard(groups.get_device());
+        auto stream = tqex_gpu::GetCurrentStream(groups.get_device()).stream();
         hipStreamCaptureStatus capture;
         auto check = [](hipError_t rc) { if (rc != hipSuccess) throw std::runtime_error(hipGetErrorString(rc)); };
         check(hipStreamIsCapturing(stream, &capture));
@@ -1604,8 +1603,8 @@ at::Tensor SelectResidentTopNGroupIds(tqex_grouped_aggregate_state *state,
     const auto keep = topn.offset + selected_count;
     if (values.is_cuda() && values.is_contiguous() && topn.active_group_count >= kCountTopNBlock &&
         topn.active_group_count <= std::numeric_limits<int32_t>::max() && keep <= kCountTopNMaxWindow) {
-        const c10::hip::HIPGuard guard(values.get_device());
-        const auto stream = c10::hip::getCurrentHIPStream(values.get_device()).stream();
+        const tqex_gpu::DeviceGuard guard(values.get_device());
+        const auto stream = tqex_gpu::GetCurrentStream(values.get_device()).stream();
         at::Tensor ids;
         auto length = topn.active_group_count;
         while (true) {

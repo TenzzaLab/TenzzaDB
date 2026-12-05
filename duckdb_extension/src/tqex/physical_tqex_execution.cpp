@@ -1871,9 +1871,11 @@ public:
         const bool allow_execution_cache = context.TryGetCurrentSetting("tqex_execution_cache", execution_cache_setting) &&
             !execution_cache_setting.IsNull() && execution_cache_setting.GetValue<bool>();
         const bool ungrouped_cache_eligible = allow_execution_cache &&
+            !plan.aggregate_backend.full.valid() &&
             !filtered_scan_pruned_empty && !fast_min_max_from_storage &&
             CanUseUngroupedResidentCache(context, plan);
         const bool resident_dictionary_ready = allow_execution_cache &&
+            !plan.aggregate_backend.full.valid() &&
             !filtered_scan_pruned_empty && !fast_min_max_from_storage &&
             CanUseResidentCacheForCurrentDictionaries(plan);
         if (ungrouped_cache_eligible && resident_dictionary_ready) {
@@ -2325,29 +2327,11 @@ public:
                     int(resident_cache_entry && resident_cache_entry->complete), prepared_ungrouped_reason.c_str());
             }
             if (!prepared_ungrouped_enabled && !fast_min_max_from_storage) {
-                vector<tqex_aggregate_spec> specs;
-                specs.reserve(plan.aggregates.size());
-                for (auto &aggregate : plan.aggregates) {
-                    auto backend_spec = aggregate.backend_spec;
-                    if (aggregate.string_distinct || aggregate.decimal_product_sum) {
-                        // Keep the standard result vector aligned with the SQL
-                        // aggregate list. The placeholder is never updated and is
-                        // replaced by the specialized resident state at finalize.
-                        backend_spec.kind = TQEX_AGGREGATE_KIND_COUNT_STAR;
-                        backend_spec.input_index = -1;
-                    }
-                    string_distinct_programs.push_back(
-                        aggregate.string_distinct
-                            ? plan.aggregate_backend->CreateStringDistinct()
-                            : nullptr);
-                    decimal_product_sum_programs.push_back(
-                        aggregate.decimal_product_sum
-                            ? plan.aggregate_backend->CreateDecimalProductSum(
-                                  aggregate.decimal_spec)
-                            : nullptr);
-                    specs.push_back(backend_spec);
+                if (plan.aggregate_backend.full.valid()) {
+                    ungrouped_aggregate_deferred = true;
+                } else {
+                    InitializeUngroupedAggregateState(plan);
                 }
-                aggregate_state = plan.aggregate_backend->Create(specs);
             }
         } else if (plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN) {
             D_ASSERT(plan.aggregate_backend);
@@ -2403,7 +2387,7 @@ public:
                 !grouped_temporal_minute_count_enabled &&
                 !grouped_unique_count_enabled &&
                 !grouped_distinct_once_enabled) {
-                generic_grouped_deferred = (plan.aggregate_backend.full.valid() && plan.grouped_aggregates.size() == 2) ||
+                generic_grouped_deferred = plan.aggregate_backend.full.valid() ||
                     CanDeferGroupedReductionState(plan, *this);
                 if (!generic_grouped_deferred) InitializeGenericGroupedState(plan);
             }
@@ -2620,7 +2604,7 @@ public:
         varchar_dictionary_hit_mode =
             all_hit && !varchar_dictionary_requests.empty();
         prefer_owned_text_count = varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::AUTO &&
-                                  CanPreferOwnedTextCount(plan);
+                                  (CanPreferOwnedTextCount(plan) || plan.aggregate_backend.full.valid());
         if (varchar_dictionary_hit_mode || prefer_owned_text_count) {
             return;
         }
@@ -3424,7 +3408,65 @@ public:
         }
     }
 
+    void EnsureDeferredProgramsPrepared(const NativePlan &plan) {
+        if (!plan.expression_instructions.empty() && !plan.expression_program) {
+            plan.expression_program = plan.aggregate_backend->CreateExpression(
+                plan.expression_instructions, plan.expression_outputs);
+        }
+        if (plan.string_filter_programs.size() < plan.string_filters.size()) {
+            plan.string_filter_programs.clear();
+            for (const auto &string_filter : plan.string_filters) {
+                tqex_string_predicate predicate {};
+                predicate.kind = string_filter.kind;
+                predicate.like_kind = string_filter.like_kind;
+                predicate.negate = string_filter.negate;
+                predicate.literal.bytes = string_filter.literal.data();
+                predicate.literal.byte_length = NumericCast<int64_t>(string_filter.literal.size());
+                plan.string_filter_programs.push_back(
+                    plan.aggregate_backend->CreateStringFilter(predicate));
+            }
+        }
+        if (plan.string_case && !plan.string_case_program) {
+            plan.string_case_program = plan.aggregate_backend->CreateStringCase();
+        }
+        if (plan.string_transform_programs.size() < plan.string_transforms.size()) {
+            plan.string_transform_programs.clear();
+            for (const auto &transform : plan.string_transforms) {
+                plan.string_transform_programs.push_back(
+                    plan.aggregate_backend->CreateStringTransform(transform.kind));
+            }
+        }
+        if (grouped_string_filter_programs.size() < plan.string_filter_programs.size()) {
+            grouped_string_filter_programs = plan.string_filter_programs;
+        }
+    }
+
+    void InitializeUngroupedAggregateState(const NativePlan &plan) {
+        EnsureDeferredProgramsPrepared(plan);
+        vector<tqex_aggregate_spec> specs;
+        specs.reserve(plan.aggregates.size());
+        for (auto &aggregate : plan.aggregates) {
+            auto backend_spec = aggregate.backend_spec;
+            if (aggregate.string_distinct || aggregate.decimal_product_sum) {
+                backend_spec.kind = TQEX_AGGREGATE_KIND_COUNT_STAR;
+                backend_spec.input_index = -1;
+            }
+            string_distinct_programs.push_back(
+                aggregate.string_distinct
+                    ? plan.aggregate_backend->CreateStringDistinct()
+                    : nullptr);
+            decimal_product_sum_programs.push_back(
+                aggregate.decimal_product_sum
+                    ? plan.aggregate_backend->CreateDecimalProductSum(
+                          aggregate.decimal_spec)
+                    : nullptr);
+            specs.push_back(backend_spec);
+        }
+        aggregate_state = plan.aggregate_backend->Create(specs);
+    }
+
     void InitializeGenericGroupedState(const NativePlan &plan) {
+        EnsureDeferredProgramsPrepared(plan);
         vector<tqex_grouped_aggregate_spec> specs;
         specs.reserve(plan.grouped_numeric_aggregate_output_indices.size());
         for (auto output_index : plan.grouped_numeric_aggregate_output_indices) {
@@ -4327,6 +4369,7 @@ public:
     vector<shared_ptr<NativeStringProgram>> grouped_string_filter_programs;
     bool grouped_prepared = false;
     bool generic_grouped_deferred = false;
+    bool ungrouped_aggregate_deferred = false;
     bool grouped_finished = false;
     idx_t grouped_finalized_group_count = 0;
     vector<int64_t> grouped_group_values;
@@ -4414,8 +4457,10 @@ public:
                                   TqexExecutionSourceState &global_state,
                                   const NativePlan &plan) {
         // These operators try a separate snapshot cursor before consuming the primary one.
-        deferred = plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
-                   (global_state.generic_grouped_deferred || plan.string_filters.size() == 2);
+        deferred = (plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+                    (global_state.generic_grouped_deferred || plan.string_filters.size() == 2)) ||
+                   (plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
+                    global_state.ungrouped_aggregate_deferred);
         if (!deferred) Initialize(context, global_state, plan);
     }
 
@@ -8372,6 +8417,7 @@ const LogicalType &GroupedKeyType(const NativePlan &plan, idx_t key_index) {
     return plan.grouped_group_key_type;
 }
 
+#include "execution/packed_varchar_reader.inc"
 #include "execution/compact_count_scan.inc"
 #include "execution/streamed_text_min_scan.inc"
 
@@ -8488,6 +8534,7 @@ static bool TryTimestampPrefixWindow(ExecutionContext &context, const NativePlan
 #include "execution/fixed_scan_reduce.inc"
 #include "execution/int_distinct_scan.inc"
 #include "execution/pair_stats_scan.inc"
+#include "execution/tl_fused_scan.inc"
 Value GroupedKeyValue(const LogicalType &type, int64_t group_id) {
     switch (type.id()) {
     case LogicalTypeId::TINYINT:
@@ -14735,9 +14782,19 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                     state.resident_cache_entry->byte_size + cache.reservation.Bytes());
                 return SourceResultType::FINISHED;
             }
-            if (TryFixedIntegerSum(context, *native_plan, state, state.aggregate_results)) {
+            if (TryTlFixedScanReduce(context, *native_plan, state, state.aggregate_results) ||
+                TryTlDistinctI64Scan(context, *native_plan, state, state.aggregate_results) ||
+                TryTlStringDistinctScan(context, *native_plan, state, state.aggregate_results) ||
+                TryTlStringContainsCountScan(context, *native_plan, state, state.aggregate_results) ||
+                TryFixedIntegerSum(context, *native_plan, state, state.aggregate_results)) {
                 MaterializeUngroupedAggregateResults(*native_plan, state.aggregate_results, chunk);
                 return SourceResultType::FINISHED;
+            }
+            input.local_state.Cast<TqexExecutionLocalSourceState>().EnsureInitialized(
+                context, state, *native_plan);
+            if (state.ungrouped_aggregate_deferred) {
+                state.InitializeUngroupedAggregateState(*native_plan);
+                state.ungrouped_aggregate_deferred = false;
             }
             idx_t scan_time_ns = 0;
             idx_t append_time_ns = 0;
@@ -15926,6 +15983,10 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                 return SourceResultType::FINISHED;
             }
             CompactKeyLayout compact_layout;
+            if (!state.grouped_prepared && TryTlPairHeavyScan(context, *native_plan, state, chunk)) {
+                state.grouped_finished = true;
+                return SourceResultType::FINISHED;
+            }
             if (!state.grouped_prepared && TryPairStatsScan(context, *native_plan, state, chunk)) {
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
@@ -15946,7 +16007,15 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
+            if (!state.grouped_prepared && TryTlStringKeyAggScan(context, *native_plan, state, chunk)) {
+                state.grouped_finished = true;
+                return SourceResultType::FINISHED;
+            }
             if (!state.grouped_prepared && TryFusedLengths(context, *native_plan, state, chunk)) {
+                state.grouped_finished = true;
+                return SourceResultType::FINISHED;
+            }
+            if (!state.grouped_prepared && TryTlStringCountTopNScan(context, *native_plan, state, chunk)) {
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
@@ -15956,19 +16025,26 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                     return SourceResultType::FINISHED;
                 }
             }
-            if (state.prefer_owned_text_count) {
-                // If compact execution exhausted its capacity, resume the
-                // ordinary native scan and its deferred dictionary build.
-                state.prefer_owned_text_count = false;
-                if (!state.varchar_dictionary_hit_mode) {
-                    state.InitializeVarcharDictionaryBuilders(*native_plan);
-                }
+            if (!state.grouped_prepared && TryTlStreamedTextGroupedScan(context, *native_plan, state, chunk)) {
+                state.grouped_finished = true;
+                return SourceResultType::FINISHED;
             }
             if (!state.grouped_prepared && TryStreamedTextMinScan(context, *native_plan, state, chunk)) {
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
+            if (state.prefer_owned_text_count) {
+                // If fast streaming paths did not complete, resume the ordinary
+                // native scan and its deferred dictionary build (unfiltered only).
+                state.prefer_owned_text_count = false;
+                if (!state.varchar_dictionary_hit_mode && !ScanFiltersPushed(*native_plan)) {
+                    state.InitializeVarcharDictionaryBuilders(*native_plan);
+                }
+            }
             input.local_state.Cast<TqexExecutionLocalSourceState>().EnsureInitialized(context, state, *native_plan);
+            if (native_plan->aggregate_backend.full.valid()) {
+                state.EnsureDeferredProgramsPrepared(*native_plan);
+            }
             if (state.generic_grouped_deferred) {
                 state.InitializeGenericGroupedState(*native_plan);
                 state.generic_grouped_deferred = false;

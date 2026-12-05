@@ -80,8 +80,9 @@ static bool TryPairStatsScan(ExecutionContext &ctx, const NativePlan &p,
     using namespace tqex_pair_stats;
     PairStatsLayout layout;
     if (!GetPairStatsLayout(p, state, layout)) return false;
-    const auto *api = p.aggregate_backend->PairStatsAPI();
+    const auto *api = p.aggregate_backend.Metadata()->PairStatsAPI();
     if (!api) return false;
+    p.aggregate_backend.Wait();
     const auto &scan = *p.scan;
     // Speculate on a separate cursor so a row or device limit can retry with
     // the original execution state, including any DuckDB snapshot filters.

@@ -3,8 +3,7 @@
 
 #include <ATen/ATen.h>
 #ifdef TQEX_ROCM_STRING_KERNELS
-#include <c10/hip/HIPGuard.h>
-#include <c10/hip/HIPStream.h>
+#include "tqex_torch_gpu_guard.hpp"
 hipError_t TqexCountBooleanMask(const bool *, unsigned, int *, unsigned, hipStream_t);
 #endif
 
@@ -824,12 +823,12 @@ int64_t CountSelected(const at::Tensor &mask) {
 #ifdef TQEX_ROCM_STRING_KERNELS
     if (mask.is_cuda() && mask.scalar_type() == at::kBool && mask.is_contiguous() &&
         mask.numel() > 0 && mask.numel() <= std::numeric_limits<int>::max()) {
-        const c10::hip::HIPGuard guard(mask.get_device());
+        const tqex_gpu::DeviceGuard guard(mask.get_device());
         const unsigned n = static_cast<unsigned>(mask.numel());
         const unsigned blocks = std::min(1024u, (n + 255) / 256);
         auto tmp = at::empty({blocks + 1}, mask.options().dtype(at::kInt));
         auto rc = TqexCountBooleanMask(mask.const_data_ptr<bool>(), n, tmp.data_ptr<int>(),
-                                      blocks, c10::hip::getCurrentHIPStream(mask.get_device()).stream());
+                                      blocks, tqex_gpu::GetCurrentStream(mask.get_device()).stream());
         if (rc != hipSuccess)
             throw std::runtime_error(hipGetErrorString(rc));
         return tmp.select(0, blocks).item<int>();

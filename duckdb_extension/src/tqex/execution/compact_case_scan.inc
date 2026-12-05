@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // NativeStringCaseSpec is produced only for CASE WHEN a=0 AND b=0 THEN s ELSE '' END.
 bool CompactCaseAdmitted(const NativePlan &p, const TqexExecutionSourceState &s, CompactKeyLayout &layout) {
-    if (!p.aggregate_backend || p.aggregate_backend->DeviceIndex() != 0 || !p.scan || !p.scan->bind_data ||
+    if (!p.aggregate_backend || p.aggregate_backend.Metadata()->DeviceIndex() != 0 || !p.scan || !p.scan->bind_data ||
         p.scan->function.name != "seq_scan" || !p.scan->projection_ids.empty() || !s.scan_global_state ||
         s.resident_cache_hit || s.resident_cache_build ||
         !p.filter_clauses.empty() || p.filter_program || p.fused_expression_program || !p.string_filters.empty() ||

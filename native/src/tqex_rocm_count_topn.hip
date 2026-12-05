@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex_rocm_count_topn.hpp"
-#include <hip/hip_runtime.h>
+#include "tqex_gpu_compat.hpp"
+#include "tqex_fast_pool.hpp"
+#include <atomic>
 #include "tqex_sort_c_api.h"
 #include <cstdio>
 #include <algorithm>
@@ -48,9 +50,16 @@ const char *TqexRocmWriteProbe(int64_t *value, void *stream) {
     return err == hipSuccess ? nullptr : hipGetErrorString(err);
 }
 #ifdef TQEX_FAST_HIP_ONLY
+extern "C" int tqex_rocm_fast_device_count(int *count) {
+    return hipGetDeviceCount(count) == hipSuccess ? 0 : 1;
+}
 extern "C" int tqex_rocm_fast_device_available(int device, char *error, size_t cap) {
-    int64_t *ptr = nullptr, value = 0;
+    static std::atomic<bool> dev0_verified{false};
     if (error && cap) error[0] = '\0';
+    if (device == 0 && dev0_verified.load(std::memory_order_acquire)) {
+        return 1;
+    }
+    int64_t *ptr = nullptr, value = 0;
     int count = 0;
     auto rc = hipGetDeviceCount(&count);
     if (rc == hipSuccess && (device < 0 || device >= count)) {
@@ -69,7 +78,13 @@ extern "C" int tqex_rocm_fast_device_available(int device, char *error, size_t c
         auto freed = hipFree(ptr);
         if (rc == hipSuccess) rc = freed;
     }
-    if (rc == hipSuccess && value == 1) return 1;
+    if (rc == hipSuccess && value == 1) {
+        if (device == 0) {
+            (void)tqex_fast_pool::WarmPool(0);
+            dev0_verified.store(true, std::memory_order_release);
+        }
+        return 1;
+    }
     if (error && cap) std::snprintf(error,cap,"%s",rc != hipSuccess ? hipGetErrorString(rc) : "GPU probe mismatch");
     return 0;
 }

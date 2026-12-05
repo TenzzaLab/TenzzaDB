@@ -3,7 +3,7 @@ static bool TrySparseParallelScan(ExecutionContext &ctx, const NativePlan &plan,
                                   TqexExecutionSourceState &state) {
     if (!plan.scan || !ScanFiltersPushed(plan) || state.resident_cache_hit || state.resident_cache_build ||
         !plan.varchar_dictionary_requests.empty() || plan.filter_program || !plan.filter_clauses.empty() ||
-        !plan.string_filters.empty() || !plan.aggregate_backend || plan.aggregate_backend->DeviceIndex() < 0)
+        !plan.string_filters.empty() || !plan.aggregate_backend || plan.aggregate_backend.Metadata()->DeviceIndex() < 0)
         return false;
     const auto &scan = *plan.scan;
     if (scan.function.name != "seq_scan" || !scan.bind_data || !scan.function.get_partition_data ||

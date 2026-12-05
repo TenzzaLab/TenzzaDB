@@ -46,7 +46,7 @@ bool Qualify(const NativePlan &plan, const CachedResidentBatch &batch, Shape &sh
     if (plan.kind != NativePlanKind::ORDERED_FILTERED_SCAN ||
         !plan.ordered_persistent_topn_eligible || plan.ordered_late_materialized ||
         !plan.scan || !plan.scan->bind_data || !plan.aggregate_backend ||
-        plan.aggregate_backend->DeviceIndex() < 0 || plan.cuda_graph_policy != TqexFusionPolicy::AUTO ||
+        plan.aggregate_backend.Metadata()->DeviceIndex() < 0 || plan.cuda_graph_policy != TqexFusionPolicy::AUTO ||
         !plan.expression_instructions.empty() || plan.expression_program || plan.fused_expression_program ||
         !plan.string_transforms.empty() || plan.string_case ||
         plan.ordered_sort_keys.empty() || plan.ordered_sort_keys.size() > 2 ||

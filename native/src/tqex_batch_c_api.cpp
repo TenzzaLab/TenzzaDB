@@ -1,8 +1,7 @@
 #include "tqex_batch_c_api.h"
 #ifdef TQEX_ROCM_STRING_KERNELS
 #include "tqex_rocm_selection_export.hpp"
-#include <c10/hip/HIPGuard.h>
-#include <c10/hip/HIPStream.h>
+#include "tqex_torch_gpu_guard.hpp"
 #endif
 #include "tqex_batch_internal.hpp"
 #include "tqex_thread_config_internal.hpp"
@@ -32,15 +31,15 @@ void CheckTransfer(hipError_t result) {
 bool IsSmallDeviceBatch(at::Device device, int64_t rows) {
     if (!device.is_cuda() || rows <= 0 || rows > TQEX_SMALL_SELECTION_ROWS)
         return false;
-    const c10::hip::HIPGuard guard(device.index());
+    const tqex_gpu::DeviceGuard guard(device.index());
     hipStreamCaptureStatus capture;
-    CheckTransfer(hipStreamIsCapturing(c10::hip::getCurrentHIPStream(device.index()).stream(), &capture));
+    CheckTransfer(hipStreamIsCapturing(tqex_gpu::GetCurrentStream(device.index()).stream(), &capture));
     return capture == hipStreamCaptureStatusNone;
 }
 
 at::Tensor NewSmallMask(at::Device device, int64_t rows, const uint8_t *validity = nullptr) {
-    const c10::hip::HIPGuard guard(device.index());
-    auto stream = c10::hip::getCurrentHIPStream(device.index()).stream();
+    const tqex_gpu::DeviceGuard guard(device.index());
+    auto stream = tqex_gpu::GetCurrentStream(device.index()).stream();
     auto mask = at::empty({rows}, at::TensorOptions().dtype(at::kBool).device(device));
     if (!validity) {
         CheckTransfer(hipMemsetAsync(mask.data_ptr<bool>(), 1, rows, stream));
@@ -547,8 +546,8 @@ extern "C" int32_t tqex_batch_add_column(tqex_batch_state *state, const void *da
 #ifdef TQEX_ROCM_STRING_KERNELS
         const bool small_device_batch = IsSmallDeviceBatch(state->device, state->row_count);
         if (small_device_batch) {
-            const c10::hip::HIPGuard guard(state->device.index());
-            auto stream = c10::hip::getCurrentHIPStream(state->device.index()).stream();
+            const tqex_gpu::DeviceGuard guard(state->device.index());
+            auto stream = tqex_gpu::GetCurrentStream(state->device.index()).stream();
             resident_values = at::empty({state->row_count}, at::TensorOptions().dtype(aten_type).device(state->device));
             CheckTransfer(hipMemcpyAsync(resident_values.data_ptr(), data, resident_values.nbytes(), hipMemcpyHostToDevice, stream));
             // The caller may immediately reuse this host buffer after add_column returns.
@@ -1183,10 +1182,10 @@ extern "C" int32_t tqex_batch_export_selection(
         const auto &mask = state->selection;
         if (mask.is_cuda() && mask.scalar_type() == at::kBool && mask.dim() == 1 &&
             mask.is_contiguous() && mask.numel() > 0 && mask.numel() <= TQEX_SMALL_SELECTION_ROWS) {
-            const c10::hip::HIPGuard guard(mask.get_device());
+            const tqex_gpu::DeviceGuard guard(mask.get_device());
             auto packed = at::empty({1 + mask.numel()}, mask.options().dtype(at::kInt));
             auto rc = TqexPackSmallSelection(mask.const_data_ptr<bool>(), static_cast<unsigned>(mask.numel()),
-                                            packed.data_ptr<int>(), c10::hip::getCurrentHIPStream(mask.get_device()).stream());
+                                            packed.data_ptr<int>(), tqex_gpu::GetCurrentStream(mask.get_device()).stream());
             if (rc != hipSuccess)
                 throw std::runtime_error(hipGetErrorString(rc));
             auto host = packed.to(at::kCPU);

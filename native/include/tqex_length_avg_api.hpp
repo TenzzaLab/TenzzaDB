@@ -4,13 +4,18 @@
 
 namespace tqex_length_avg {
 struct FLRow {
-    unsigned long long key, sum, count;
+    int64_t key;
+    unsigned long long sum, count;
+    unsigned occupied; // bit 0: occupied, bit 1: is_null
+    unsigned _pad;
 };
 // The high bit of end denotes a NULL group key. Empty spans do not pass <> ''.
 struct FLEntry {
-    uint32_t key, end;
+    int64_t key;
+    uint32_t end;
+    uint32_t _pad;
 };
-constexpr unsigned FLRows = 65536, FLBytes = 8u << 20, FLWindow = 1024;
+constexpr unsigned FLRows = 1u << 16, FLBytes = 4u << 20, FLWindow = 1024;
 struct API {
     void *(*create)(unsigned slots, unsigned workers);
     // Exactly one caller per worker. Host packets may be reused after return.

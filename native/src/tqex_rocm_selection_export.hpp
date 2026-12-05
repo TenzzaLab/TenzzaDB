@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include <hip/hip_runtime.h>
+#include "tqex_gpu_compat.hpp"
 
 constexpr unsigned TQEX_SMALL_SELECTION_ROWS = 256;
 // Output contains the count, then the selected zero-based indices in order.

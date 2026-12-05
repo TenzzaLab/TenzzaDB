@@ -2,15 +2,20 @@
 #include "tqex_compact_count_c_api.h"
 #include "tqex_compact_case_key.hpp"
 #include "literal_skip.hpp"
+#include "tqex_fast_pool.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
-#include <hip/hip_runtime.h>
+#include "tqex_gpu_compat.hpp"
 #include <memory>
 #include <mutex>
 #ifndef TQEX_FAST_HIP_ONLY
+#ifdef TQEX_GPU_BACKEND_ROCM
 #include <rocprim/device/device_merge_sort.hpp>
+#else
+#include <cub/device/device_merge_sort.cuh>
+#endif
 #endif
 #include <stdexcept>
 #include <vector>
@@ -142,7 +147,7 @@ template<bool Case> __global__ void update_owned(tqex_compact_packet p, Slot *ta
     if (r >= p.rows)
         return;
     auto key = load<Case>(p, p.codes[r]);
-    unsigned slot = hash(key) & mask;
+    unsigned slot = hash_words(key) & mask;
     const unsigned shift = cap > UINT32_MAX;
     U candidate = 0;
     for (unsigned step = 0; step < 512; ++step, slot = (slot + 1) & mask) {
@@ -157,7 +162,13 @@ template<bool Case> __global__ void update_owned(tqex_compact_packet p, Slot *ta
                         return;
                     }
                     off = at;
-                    for (unsigned i = 0; i < key.n; ++i)
+                    unsigned i = 0;
+                    for (; key.n - i >= sizeof(U); i += sizeof(U)) {
+                        U w;
+                        __builtin_memcpy(&w, key.p + i, sizeof(U));
+                        __builtin_memcpy(pool + off + i, &w, sizeof(U));
+                    }
+                    for (; i < key.n; ++i)
                         pool[off + i] = key.p[i];
                 }
                 candidate = owned_token(key.n, off, shift);
@@ -167,7 +178,7 @@ template<bool Case> __global__ void update_owned(tqex_compact_packet p, Slot *ta
                                                      __HIP_MEMORY_SCOPE_AGENT))
                 old = candidate;
         }
-        if (old == candidate || same(key, {pool + owned_offset(old, shift), unsigned(old >> 32)})) {
+        if (old == candidate || same_words(key, {pool + owned_offset(old, shift), unsigned(old >> 32)})) {
             atomicAdd(&table[slot].count, 1ULL);
             atomicMax(&table[slot].first_inv, ~U(p.positions[r]));
             return;
@@ -304,8 +315,14 @@ struct Arena {
 namespace streaming {
 constexpr unsigned maxparts = 4096;
 struct Worker {
-    // push drains the calling thread's stream before the packet can be reused.
+    // push uses TqexFastPool double-buffered async slots when available; falls back to sync stream.
     hipStream_t stream = hipStreamPerThread;
+    hipEvent_t ev[2]{};
+    uint8_t *h_slot[2]{};
+    uint8_t *d_slot[2]{};
+    bool pending[2]{};
+    unsigned next_slot = 0;
+    bool using_pool = false;
     uint8_t *slab = nullptr;
     size_t remaining = 0;
     uint32_t *codes = nullptr;
@@ -314,7 +331,11 @@ struct Worker {
 };
 struct Session {
     static constexpr size_t distinct_staging_bytes = 2u << 20;
+    // IMPORTANT: Arena is declared BEFORE lease so C++ destroys lease FIRST
+    // (synchronizing all async pool streams before Arena frees s.t and s.pool).
     Arena a;
+    tqex_fast_pool::Lease lease;
+    size_t pool_slot_bytes = 0;
     Worker workers[8];
     tqex_compact_packet hp[maxparts]{};
     tqex_compact_packet *dp = nullptr;
@@ -380,6 +401,32 @@ template<unsigned MaxSlots = (1u << 24), bool Distinct = false> int create(unsig
         if (Distinct)
             s->distinct_staging = s->a.alloc<uint8_t>(workers * Session::distinct_staging_bytes);
         ok(hipMemset(s->t, 0, sizeof(Slot) * s->size));
+        if (s->pool) {
+            const size_t per_slot =
+                (std::min<size_t>(6u << 20, tqex_fast_pool::kDefaultPinnedBytes / (size_t(workers) * 2u))) &
+                ~size_t(4095u);
+            if (per_slot >= (1u << 20)) {
+                const size_t total_stage = size_t(workers) * 2u * per_slot;
+                s->lease = tqex_fast_pool::Acquire(workers, total_stage, total_stage);
+                if (s->lease.valid && s->lease.from_pool) {
+                    s->pool_slot_bytes = per_slot;
+                    uint8_t *hp = s->lease.pinned;
+                    uint8_t *dp = s->lease.device;
+                    for (unsigned i = 0; i < workers; ++i) {
+                        auto &wk = s->workers[i];
+                        wk.stream = s->lease.streams[i];
+                        wk.using_pool = true;
+                        for (unsigned sl = 0; sl < 2u; ++sl) {
+                            wk.ev[sl] = s->lease.events[i][sl];
+                            wk.h_slot[sl] = hp; hp += per_slot;
+                            wk.d_slot[sl] = dp; dp += per_slot;
+                        }
+                    }
+                } else if (s->lease.valid) {
+                    s->lease.Release();
+                }
+            }
+        }
         ok(hipDeviceSynchronize());
         *out = s.release();
         return TQEX_COMPACT_OK;
@@ -434,6 +481,41 @@ int push(void *opaque, unsigned w, const tqex_compact_packet *src, char *err) {
         size_t aligned = (size_t(p.nbytes) + 7) & ~size_t(7),
                n = (aligned + 4ull * (p.entries + 1) + 7) & ~size_t(7);
         const auto ids_offset = (n + 4ull * p.rows + 7) & ~size_t(7);
+        const auto total_pkt = ids_offset + 8ull * p.rows;
+        if (s.pool && wk.using_pool && total_pkt <= s.pool_slot_bytes) {
+            const unsigned sl = wk.next_slot;
+            wk.next_slot ^= 1u;
+            if (wk.pending[sl]) {
+                ok(hipEventSynchronize(wk.ev[sl]));
+                wk.pending[sl] = false;
+            }
+            uint8_t *hb = wk.h_slot[sl];
+            if (p.nbytes) std::memcpy(hb, p.bytes, p.nbytes);
+            std::memcpy(hb + aligned, p.ends, 4ull * (p.entries + 1));
+            std::memcpy(hb + n, p.codes, 4ull * p.rows);
+            std::memcpy(hb + ids_offset, p.positions, 8ull * p.rows);
+
+            uint8_t *db = wk.d_slot[sl];
+            ok(hipMemcpyAsync(db, hb, total_pkt, hipMemcpyHostToDevice, wk.stream));
+            auto *d_ends = reinterpret_cast<uint32_t *>(db + aligned);
+            auto *d_codes = reinterpret_cast<uint32_t *>(db + n);
+            auto *d_ids = reinterpret_cast<int64_t *>(db + ids_offset);
+            if (Case) {
+                normalize_case_keys<<<(p.entries + 255) / 256, 256, 0, wk.stream>>>(db, d_ends, p.entries);
+                ok(hipGetLastError());
+            }
+            if (Minute) {
+                normalize_minutes<<<(p.entries + 255) / 256, 256, 0, wk.stream>>>(db, d_ends, p.entries);
+                ok(hipGetLastError());
+            }
+            tqex_compact_packet current = {db, d_ends, d_codes, d_ids, p.nbytes, p.entries, p.rows};
+            update_owned<Case><<<(p.rows + 255) / 256, 256, 0, wk.stream>>>(
+                current, s.t, s.size - 1, s.pool, s.pool_cap, s.used, s.overflow + w);
+            ok(hipGetLastError());
+            ok(hipEventRecord(wk.ev[sl], wk.stream));
+            wk.pending[sl] = true;
+            return TQEX_COMPACT_OK;
+        }
         uint8_t *bytes;
         uint32_t *codes;
         int64_t *ids;
@@ -512,6 +594,19 @@ template<bool Case, bool Distinct = false> int finish_window(void *opaque, unsig
     try {
         auto &s = *static_cast<Session *>(opaque);
         auto &a = s.a;
+        for (unsigned i = 0; i < s.nworkers; ++i) {
+            if (s.workers[i].using_pool) {
+                ok(hipStreamSynchronize(s.workers[i].stream));
+                s.workers[i].pending[0] = s.workers[i].pending[1] = false;
+            }
+        }
+        if (s.pool) {
+            unsigned ov[8]{};
+            ok(hipMemcpy(ov, s.overflow, s.nworkers * sizeof(unsigned), hipMemcpyDeviceToHost));
+            for (unsigned i = 0; i < s.nworkers; ++i) {
+                if (ov[i]) return TQEX_COMPACT_RETRY;
+            }
+        }
         auto size = s.size;
         auto table = s.t;
         if (!s.rows.load() || !k)
@@ -554,10 +649,17 @@ template<bool Case, bool Distinct = false> int finish_window(void *opaque, unsig
 #ifdef TQEX_FAST_HIP_ONLY
         rank_power_of_two(c,capacity,Before{});
 #else
+#ifdef TQEX_GPU_BACKEND_ROCM
         size_t sz = 0;
         ok(rocprim::merge_sort(nullptr, sz, c, sorted, n, Before{}));
         auto tmp = a.alloc<uint8_t>(sz);
         ok(rocprim::merge_sort(tmp, sz, c, sorted, n, Before{}));
+#else
+        size_t sz = 0;
+        ok(cub::DeviceMergeSort::StableSortKeysCopy(nullptr, sz, c, sorted, n, Before{}));
+        auto tmp = a.alloc<uint8_t>(sz);
+        ok(cub::DeviceMergeSort::StableSortKeysCopy(tmp, sz, c, sorted, n, Before{}));
+#endif
 #endif
         const unsigned end = std::min(k, n);
         if (skip >= end) return TQEX_COMPACT_OK;
@@ -752,10 +854,17 @@ extern "C" int tqex_rocm_small_text_min_count_v1(tqex_small_text keys, tqex_smal
 #ifdef TQEX_FAST_HIP_ONLY
         rank_power_of_two(groups,capacity,SmallBefore{});
 #else
+#ifdef TQEX_GPU_BACKEND_ROCM
         size_t size = 0;
         ok(rocprim::merge_sort(nullptr,size,groups,sorted,capacity,SmallBefore{}));
         auto tmp = a.alloc<uint8_t>(size);
         ok(rocprim::merge_sort(tmp,size,groups,sorted,capacity,SmallBefore{}));
+#else
+        size_t size = 0;
+        ok(cub::DeviceMergeSort::StableSortKeysCopy(nullptr,size,groups,sorted,capacity,SmallBefore{}));
+        auto tmp = a.alloc<uint8_t>(size);
+        ok(cub::DeviceMergeSort::StableSortKeysCopy(tmp,size,groups,sorted,capacity,SmallBefore{}));
+#endif
 #endif
         const unsigned n = std::min(rows,limit);
         ok(hipMemcpy(out,sorted,n*sizeof(*out),hipMemcpyDeviceToHost));

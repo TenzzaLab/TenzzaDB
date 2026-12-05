@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <hip/hip_runtime.h>
+#include "tqex_gpu_compat.hpp"
 
 #include <cstdint>
 

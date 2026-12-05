@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex_rocm_string_kernels.hpp"
 
-#include <hip/hip_runtime.h>
+#include "tqex_gpu_compat.hpp"
+#ifdef TQEX_GPU_BACKEND_ROCM
 #include <rocprim/device/device_radix_sort.hpp>
+#else
+#include <cub/device/device_radix_sort.cuh>
+#endif
 
 namespace {
 
@@ -363,8 +367,14 @@ __global__ void TransformRows(const int64_t *offsets, const uint8_t *bytes,
 const char *TqexRocmRadixPairs(void *scratch, std::size_t &size, const int64_t *keys,
                               int64_t *sorted, const int64_t *indices, int64_t *order,
                               int64_t rows, void *stream) {
+#ifdef TQEX_GPU_BACKEND_ROCM
     const auto status = rocprim::radix_sort_pairs(scratch, size, keys, sorted, indices, order,
                                                   rows, 0, 64, static_cast<hipStream_t>(stream));
+#else
+    const auto status = cub::DeviceRadixSort::SortPairs(
+        scratch, size, keys, sorted, indices, order, rows, 0, 64,
+        static_cast<cudaStream_t>(stream));
+#endif
     return status == hipSuccess ? nullptr : hipGetErrorString(status);
 }
 
