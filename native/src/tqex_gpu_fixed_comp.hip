@@ -16,7 +16,7 @@ constexpr uint32_t kFixedCompSketchBits = 23u;
 constexpr uint32_t kFixedCompSketchSize = 1u << kFixedCompSketchBits; // 32 MiB L2-resident sketch
 constexpr uint32_t kFixedCompSketchMask = kFixedCompSketchSize - 1u;
 constexpr uint32_t kFixedCompInlineMaxBatch = 256u;
-constexpr uint64_t kFixedCompMaxSubCapPerGroup = 1ULL << 24;
+constexpr uint64_t kFixedCompMaxSubCapPerGroup = 1ULL << 25;
 constexpr uint64_t kFixedCompMaxSubCapTotal = 1ULL << 26;
 constexpr uint32_t kFixedCompTileRows = 1u << 20; // 1M rows per tight-VRAM streaming tile
 
@@ -341,76 +341,157 @@ static bool EnsureDevice0() {
     return true;
 }
 
-static size_t GetDeviceL2BytesFixedComp() {
-    static const size_t kCached = []() -> size_t {
-        int dev = 0;
-        int l2 = 0;
-        if (hipGetDevice(&dev) == hipSuccess &&
-            hipDeviceGetAttribute(&l2, hipDeviceAttributeL2CacheSize, dev) == hipSuccess &&
-            l2 >= (4 << 20)) {
-            return static_cast<size_t>(l2);
+static uint32_t GetGpuCuCountFixedComp() {
+    static const uint32_t kCached = []() -> uint32_t {
+        int dev = 0, cus = 0;
+        (void)hipGetDevice(&dev);
+#if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+        if (hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
+            cus > 0) {
+            return static_cast<uint32_t>(cus);
         }
-        return 48ULL << 20;
+#else
+        if (hipDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev) == hipSuccess &&
+            cus > 0) {
+            return static_cast<uint32_t>(cus);
+        }
+#endif
+        return 64u;
     }();
     return kCached;
 }
 
-// Helper for streaming pinned H2D chunks through ONE PinnedSlotLease (<= 32 MiB/slot,
-// strictly outside Scratch().mu).
+static size_t GetDeviceL2BytesFixedComp() {
+    static const size_t kCached = []() -> size_t {
+        int dev = 0;
+        int l2 = 0;
+        size_t l2_bytes = 4ULL << 20;
+        if (hipGetDevice(&dev) == hipSuccess &&
+            hipDeviceGetAttribute(&l2, hipDeviceAttributeL2CacheSize, dev) == hipSuccess &&
+            l2 >= (1 << 20)) {
+            l2_bytes = static_cast<size_t>(l2);
+        }
+        const size_t cu_est = static_cast<size_t>(GetGpuCuCountFixedComp()) * (512ULL << 10);
+        return std::min<size_t>(160ULL << 20, std::max<size_t>(l2_bytes, cu_est));
+    }();
+    return kCached;
+}
+
+// Coalesced 2 x 16 MiB ping-pong double-buffered H2D stager inside ONE PinnedSlotLease
+// (<= 32 MiB/slot, strictly outside Scratch().mu). Contiguous segment payloads are coalesced into
+// ONE hipMemcpyAsync per half-buffer; half A transfers over PCIe while CPU stages half B,
+// synchronizing only when reusing an in-flight half.
 struct PinnedStager {
     tqex_fast_pool::PinnedSlotLease &slot;
-    size_t used = 0;
+    hipEvent_t ev_other = nullptr;
+    bool own_ev_other = false;
+    size_t half_bytes = 0u;
+    uint8_t *buf[2]{nullptr, nullptr};
+    hipEvent_t ev[2]{nullptr, nullptr};
+    bool inflight[2]{false, false};
+    int cur = 0;
+    size_t used = 0u;
+    uint8_t *run_d_dst = nullptr;
+    size_t run_stage_off = 0u;
+    size_t run_len = 0u;
 
-    explicit PinnedStager(tqex_fast_pool::PinnedSlotLease &s) : slot(s) {}
+    explicit PinnedStager(tqex_fast_pool::PinnedSlotLease &s) : slot(s) {
+        ev[0] = slot.event;
+        if (slot.bytes >= 65536u &&
+            hipEventCreateWithFlags(&ev_other, hipEventDisableTiming) == hipSuccess) {
+            own_ev_other = true;
+            ev[1] = ev_other;
+            half_bytes = (slot.bytes >> 1u) & ~static_cast<size_t>(255u);
+            buf[0] = slot.pinned;
+            buf[1] = slot.pinned + half_bytes;
+        } else {
+            ev[1] = slot.event;
+            half_bytes = slot.bytes;
+            buf[0] = slot.pinned;
+            buf[1] = slot.pinned;
+        }
+    }
 
-    bool SyncAndReset() {
-        if (used == 0u) return true;
-        if (hipEventRecord(slot.event, slot.stream) != hipSuccess ||
-            hipEventSynchronize(slot.event) != hipSuccess) {
+    ~PinnedStager() {
+        if (own_ev_other && ev_other) {
+            if (inflight[1]) {
+                (void)hipEventSynchronize(ev_other);
+            }
+            (void)hipEventDestroy(ev_other);
+        }
+    }
+
+    bool FlushRun() {
+        if (run_len == 0u) return true;
+        if (hipMemcpyAsync(run_d_dst, buf[cur] + run_stage_off, run_len, hipMemcpyHostToDevice,
+                           slot.stream) != hipSuccess) {
             return false;
         }
-        used = 0u;
+        run_d_dst = nullptr;
+        run_stage_off = 0u;
+        run_len = 0u;
         return true;
     }
+
+    bool FlipHalf() {
+        if (!FlushRun()) return false;
+        if (used > 0u) {
+            if (hipEventRecord(ev[cur], slot.stream) != hipSuccess) return false;
+            inflight[cur] = true;
+        }
+        if (own_ev_other) {
+            cur ^= 1;
+        }
+        if (inflight[cur]) {
+            if (hipEventSynchronize(ev[cur]) != hipSuccess) return false;
+            inflight[cur] = false;
+        }
+        used = 0u;
+        run_d_dst = nullptr;
+        run_stage_off = 0u;
+        run_len = 0u;
+        return true;
+    }
+
+    bool FlushAll() { return FlushRun(); }
 
     bool StageAndCopy(void *d_dst, const void *h_src, size_t copy_bytes, size_t pad_zero_bytes = 0u) {
         const size_t total = copy_bytes + pad_zero_bytes;
         if (total == 0u) return true;
         const uint8_t *src = static_cast<const uint8_t *>(h_src);
         uint8_t *dst = static_cast<uint8_t *>(d_dst);
-        if (total <= slot.bytes) {
-            if (used + total > slot.bytes) {
-                if (!SyncAndReset()) return false;
+        if (total <= half_bytes) {
+            if (used + total > half_bytes) {
+                if (!FlipHalf()) return false;
             }
-            uint8_t *stage = slot.pinned + used;
+            uint8_t *stage = buf[cur] + used;
             if (copy_bytes > 0u) std::memcpy(stage, src, copy_bytes);
             if (pad_zero_bytes > 0u) std::memset(stage + copy_bytes, 0, pad_zero_bytes);
-            if (hipMemcpyAsync(dst, stage, total, hipMemcpyHostToDevice, slot.stream) != hipSuccess) {
-                return false;
+            if (run_len > 0u && run_d_dst + run_len == dst) {
+                run_len += total;
+            } else {
+                if (!FlushRun()) return false;
+                run_d_dst = dst;
+                run_stage_off = used;
+                run_len = total;
             }
             used += total;
             return true;
         }
-        // Oversized single buffer (> 32 MiB): flush current batch, then stream in <= slot.bytes chunks.
-        if (!SyncAndReset()) return false;
+        // Oversized single buffer (> half_bytes): stream through ping-pong halves!
         size_t off = 0u;
         while (off < copy_bytes) {
-            const size_t chunk = std::min<size_t>(slot.bytes, copy_bytes - off);
-            std::memcpy(slot.pinned, src + off, chunk);
-            if (hipMemcpyAsync(dst + off, slot.pinned, chunk, hipMemcpyHostToDevice, slot.stream) !=
-                hipSuccess) {
-                return false;
-            }
-            if (hipEventRecord(slot.event, slot.stream) != hipSuccess ||
-                hipEventSynchronize(slot.event) != hipSuccess) {
-                return false;
-            }
+            const size_t chunk = std::min<size_t>(half_bytes, copy_bytes - off);
+            if (!StageAndCopy(dst + off, src + off, chunk, 0u)) return false;
             off += chunk;
         }
-        if (pad_zero_bytes > 0u) {
-            if (hipMemsetAsync(dst + copy_bytes, 0, pad_zero_bytes, slot.stream) != hipSuccess) {
-                return false;
-            }
+        size_t pad_rem = pad_zero_bytes;
+        size_t pad_off = copy_bytes;
+        while (pad_rem > 0u) {
+            const size_t chunk = std::min<size_t>(half_bytes, pad_rem);
+            if (!StageAndCopy(dst + pad_off, nullptr, 0u, chunk)) return false;
+            pad_off += chunk;
+            pad_rem -= chunk;
         }
         return true;
     }
@@ -654,7 +735,10 @@ static std::shared_ptr<GpuFixedCompCol> BuildFixedCompCol(
         static_cast<size_t>(col->num_segs) * sizeof(FixedCompSegDesc) +
         rle_seg_ids.size() * sizeof(uint32_t);
     const size_t req_slot =
-        std::min<size_t>(std::max<size_t>(total_h2d, 4096u), tqex_fast_pool::kPinnedSlotBytes);
+        (total_h2d >= (1ULL << 20))
+            ? tqex_fast_pool::kPinnedSlotBytes
+            : std::min<size_t>(std::max<size_t>(total_h2d * 2u, 65536u),
+                               tqex_fast_pool::kPinnedSlotBytes);
     tqex_fast_pool::PinnedSlotLease slot = tqex_fast_pool::AcquirePinnedSlot(req_slot, true);
     if (!slot.valid) return nullptr;
 
@@ -706,11 +790,14 @@ static std::shared_ptr<GpuFixedCompCol> BuildFixedCompCol(
                                  rle_seg_ids.size() * sizeof(uint32_t))) {
             return nullptr;
         }
+        if (!stager.FlushAll()) return nullptr;
         const uint32_t nr = static_cast<uint32_t>(rle_seg_ids.size());
         const uint32_t grid = std::min<uint32_t>(nr, 4096u);
         BuildRlePrefixKernel<<<grid, 256, 0, slot.stream>>>(col->d_segs, col->d_payload,
                                                             d_rle_ids_tmp, nr, col->d_rle_prefix);
         if (hipGetLastError() != hipSuccess) return nullptr;
+    } else {
+        if (!stager.FlushAll()) return nullptr;
     }
 
     // Ensure all H2D copies & RLE prefix scans finish before publishing into Store().
@@ -718,6 +805,8 @@ static std::shared_ptr<GpuFixedCompCol> BuildFixedCompCol(
         hipEventSynchronize(slot.event) != hipSuccess) {
         return nullptr;
     }
+    stager.inflight[0] = false;
+    stager.inflight[1] = false;
     slot.Release();
     return col;
 }
@@ -2769,7 +2858,9 @@ __global__ void MergedRleGroupStatsKernel(
 }
 
 // Step 1 (tile fallback for mixed/BitPacking/nullable multi-column intervals)
+// Uses a 256/512-slot LDS hot-slot combiner to eliminate global atomic contention on skewed groups.
 template <bool HasSum, bool HasAvg>
+__launch_bounds__(256)
 __global__ void DenseGroupStatsTileKernel(
     const void *__restrict__ k_data, uint8_t k_w, const uint8_t *__restrict__ k_valid,
     int64_t min_key, uint32_t span,
@@ -2786,39 +2877,120 @@ __global__ void DenseGroupStatsTileKernel(
     if (blk_start >= n) return;
     const uint64_t blk_end = (blk_start + chunk < n) ? (blk_start + chunk) : n;
 
-    uint32_t cur_slot = 0xFFFFFFFFu;
-    uint64_t acc_rows = 0ULL;
-    int64_t acc_sh = 0LL, acc_sl = 0LL, acc_ah = 0LL, acc_al = 0LL;
-    uint64_t acc_sn = 0ULL, acc_an = 0ULL;
+    constexpr uint32_t kCap = (HasSum || HasAvg) ? 256u : 512u;
+    constexpr uint32_t kMask = kCap - 1u;
+    constexpr uint32_t kShift = (HasSum || HasAvg) ? 24u : 23u;
+    constexpr uint32_t kSumCap = HasSum ? kCap : 1u;
+    constexpr uint32_t kAvgCap = HasAvg ? kCap : 1u;
 
-    auto flush = [&]() {
-        if (cur_slot == 0xFFFFFFFFu || acc_rows == 0ULL) return;
-        atomicAdd(reinterpret_cast<U64 *>(d_rows + cur_slot), static_cast<U64>(acc_rows));
+    __shared__ uint32_t s_slot[kCap];
+    __shared__ uint32_t s_rows[kCap];
+    __shared__ int64_t s_sum_hi[kSumCap];
+    __shared__ int64_t s_sum_lo[kSumCap];
+    __shared__ uint32_t s_sum_n[kSumCap];
+    __shared__ int64_t s_avg_hi[kAvgCap];
+    __shared__ int64_t s_avg_lo[kAvgCap];
+    __shared__ uint32_t s_avg_n[kAvgCap];
+
+    const bool direct_map = (span < kCap);
+    #pragma unroll
+    for (uint32_t j = threadIdx.x; j < kCap; j += 256u) {
+        if (!direct_map) s_slot[j] = 0xFFFFFFFFu;
+        s_rows[j] = 0u;
         if constexpr (HasSum) {
-            Normalize128(acc_sh, acc_sl);
-            if (acc_sh != 0LL)
-                atomicAdd(reinterpret_cast<U64 *>(d_sum_hi + cur_slot), static_cast<U64>(acc_sh));
-            if (acc_sl != 0LL)
-                atomicAdd(reinterpret_cast<U64 *>(d_sum_lo + cur_slot), static_cast<U64>(acc_sl));
-            if (d_sum_n && acc_sn != 0ULL)
-                atomicAdd(reinterpret_cast<U64 *>(d_sum_n + cur_slot), static_cast<U64>(acc_sn));
+            s_sum_hi[j] = 0LL;
+            s_sum_lo[j] = 0LL;
+            s_sum_n[j] = 0u;
         }
         if constexpr (HasAvg) {
-            Normalize128(acc_ah, acc_al);
-            if (acc_ah != 0LL)
-                atomicAdd(reinterpret_cast<U64 *>(d_avg_hi + cur_slot), static_cast<U64>(acc_ah));
-            if (acc_al != 0LL)
-                atomicAdd(reinterpret_cast<U64 *>(d_avg_lo + cur_slot), static_cast<U64>(acc_al));
-            if (d_avg_n && acc_an != 0ULL)
-                atomicAdd(reinterpret_cast<U64 *>(d_avg_n + cur_slot), static_cast<U64>(acc_an));
+            s_avg_hi[j] = 0LL;
+            s_avg_lo[j] = 0LL;
+            s_avg_n[j] = 0u;
         }
-        acc_rows = 0ULL;
+    }
+    __syncthreads();
+
+    uint32_t cur_slot = 0xFFFFFFFFu;
+    uint32_t acc_rows = 0u;
+    int64_t acc_sh = 0LL, acc_sl = 0LL, acc_ah = 0LL, acc_al = 0LL;
+    uint32_t acc_sn = 0u, acc_an = 0u;
+
+    auto flush = [&]() {
+        if (cur_slot == 0xFFFFFFFFu || acc_rows == 0u) return;
+        uint32_t idx = 0xFFFFFFFFu;
+        if (direct_map) {
+            idx = cur_slot;
+        } else {
+            const uint32_t base = ((cur_slot ^ (cur_slot >> 11)) * 0x9E3779B1u) >> kShift;
+            #pragma unroll
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                const uint32_t pos = (base + p) & kMask;
+                const uint32_t cur = *static_cast<const volatile uint32_t *>(s_slot + pos);
+                if (cur == cur_slot) {
+                    idx = pos;
+                    break;
+                }
+                if (cur == 0xFFFFFFFFu) {
+                    const uint32_t prev = atomicCAS(s_slot + pos, 0xFFFFFFFFu, cur_slot);
+                    if (prev == 0xFFFFFFFFu || prev == cur_slot) {
+                        idx = pos;
+                        break;
+                    }
+                }
+            }
+        }
+        if (idx != 0xFFFFFFFFu) {
+            atomicAdd(s_rows + idx, acc_rows);
+            if constexpr (HasSum) {
+                Normalize128(acc_sh, acc_sl);
+                if (acc_sh != 0LL)
+                    atomicAdd(reinterpret_cast<U64 *>(s_sum_hi + idx), static_cast<U64>(acc_sh));
+                if (acc_sl != 0LL)
+                    atomicAdd(reinterpret_cast<U64 *>(s_sum_lo + idx), static_cast<U64>(acc_sl));
+                if (d_sum_n && acc_sn != 0u) atomicAdd(s_sum_n + idx, acc_sn);
+            }
+            if constexpr (HasAvg) {
+                Normalize128(acc_ah, acc_al);
+                if (acc_ah != 0LL)
+                    atomicAdd(reinterpret_cast<U64 *>(s_avg_hi + idx), static_cast<U64>(acc_ah));
+                if (acc_al != 0LL)
+                    atomicAdd(reinterpret_cast<U64 *>(s_avg_lo + idx), static_cast<U64>(acc_al));
+                if (d_avg_n && acc_an != 0u) atomicAdd(s_avg_n + idx, acc_an);
+            }
+        } else {
+            atomicAdd(reinterpret_cast<U64 *>(d_rows + cur_slot), static_cast<U64>(acc_rows));
+            if constexpr (HasSum) {
+                Normalize128(acc_sh, acc_sl);
+                if (acc_sh != 0LL)
+                    atomicAdd(reinterpret_cast<U64 *>(d_sum_hi + cur_slot),
+                              static_cast<U64>(acc_sh));
+                if (acc_sl != 0LL)
+                    atomicAdd(reinterpret_cast<U64 *>(d_sum_lo + cur_slot),
+                              static_cast<U64>(acc_sl));
+                if (d_sum_n && acc_sn != 0u)
+                    atomicAdd(reinterpret_cast<U64 *>(d_sum_n + cur_slot),
+                              static_cast<U64>(acc_sn));
+            }
+            if constexpr (HasAvg) {
+                Normalize128(acc_ah, acc_al);
+                if (acc_ah != 0LL)
+                    atomicAdd(reinterpret_cast<U64 *>(d_avg_hi + cur_slot),
+                              static_cast<U64>(acc_ah));
+                if (acc_al != 0LL)
+                    atomicAdd(reinterpret_cast<U64 *>(d_avg_lo + cur_slot),
+                              static_cast<U64>(acc_al));
+                if (d_avg_n && acc_an != 0u)
+                    atomicAdd(reinterpret_cast<U64 *>(d_avg_n + cur_slot),
+                              static_cast<U64>(acc_an));
+            }
+        }
+        acc_rows = 0u;
         acc_sh = 0LL;
         acc_sl = 0LL;
-        acc_sn = 0ULL;
+        acc_sn = 0u;
         acc_ah = 0LL;
         acc_al = 0LL;
-        acc_an = 0ULL;
+        acc_an = 0u;
     };
 
     for (uint64_t i = blk_start + threadIdx.x; i < blk_end; i += 256ULL) {
@@ -2855,6 +3027,33 @@ __global__ void DenseGroupStatsTileKernel(
         }
     }
     flush();
+    __syncthreads();
+
+    #pragma unroll
+    for (uint32_t j = threadIdx.x; j < kCap; j += 256u) {
+        const uint32_t rc = s_rows[j];
+        if (rc == 0u) continue;
+        const uint32_t sl = direct_map ? j : s_slot[j];
+        atomicAdd(reinterpret_cast<U64 *>(d_rows + sl), static_cast<U64>(rc));
+        if constexpr (HasSum) {
+            int64_t hi = s_sum_hi[j];
+            int64_t lo = s_sum_lo[j];
+            Normalize128(hi, lo);
+            if (hi != 0LL) atomicAdd(reinterpret_cast<U64 *>(d_sum_hi + sl), static_cast<U64>(hi));
+            if (lo != 0LL) atomicAdd(reinterpret_cast<U64 *>(d_sum_lo + sl), static_cast<U64>(lo));
+            if (d_sum_n && s_sum_n[j] != 0u)
+                atomicAdd(reinterpret_cast<U64 *>(d_sum_n + sl), static_cast<U64>(s_sum_n[j]));
+        }
+        if constexpr (HasAvg) {
+            int64_t hi = s_avg_hi[j];
+            int64_t lo = s_avg_lo[j];
+            Normalize128(hi, lo);
+            if (hi != 0LL) atomicAdd(reinterpret_cast<U64 *>(d_avg_hi + sl), static_cast<U64>(hi));
+            if (lo != 0LL) atomicAdd(reinterpret_cast<U64 *>(d_avg_lo + sl), static_cast<U64>(lo));
+            if (d_avg_n && s_avg_n[j] != 0u)
+                atomicAdd(reinterpret_cast<U64 *>(d_avg_n + sl), static_cast<U64>(s_avg_n[j]));
+        }
+    }
 }
 
 // Step 2 Kernel A (IV_BOTH_RLE_NONNULL): 2-pointer run-interval merge advancing by min(rem_k, rem_d).
@@ -3338,8 +3537,9 @@ enum class CompSubCapMode : int32_t {
 static inline uint32_t CalcCompInlineSubCap(uint64_t group_rows, CompSubCapMode mode) {
     uint64_t mult = 0ULL;
     if (mode == CompSubCapMode::kOptimistic) {
-        mult = (group_rows <= 8192ULL) ? (group_rows * 2ULL)
-                                       : std::max<uint64_t>(16384ULL, (group_rows + 3ULL) / 4ULL);
+        mult = (group_rows <= 8192ULL)
+                   ? (group_rows * 2ULL)
+                   : std::max<uint64_t>(16384ULL, (group_rows * 9ULL + 19ULL) / 20ULL);
     } else if (mode == CompSubCapMode::kTight) {
         mult = (group_rows * 3ULL + 1ULL) / 2ULL;
     } else {
@@ -4703,6 +4903,25 @@ int FixedCompGroupedDistinctRLE(const std::shared_ptr<GpuColEntry> &ek,
     const GpuFixedCompCol &cd = *ed->fixed_comp;
     const uint64_t row_count = ck.total_rows;
     if (row_count == 0ULL || cd.total_rows != row_count || row_count >= 0xFFFFFFFEULL) return 1;
+    // Delegate to Tier-B cached flat engine (512/256-slot LDS combiner + LLC-budgeted SmallBatch
+    // inline distinct with subgroup adjacent-lane dedup) unless the distinct column has both high
+    // non-null RLE coverage (>= 50%) AND long average run lengths (>= 16 rows/run). Short RLE runs
+    // are collapsed at full coalesced DRAM bandwidth by Tier-B without scalar RLE cursor chasing.
+    if (cd.rle_row_fraction < 0.50f) return 1;
+    {
+        uint64_t rle_runs = 0ULL;
+        uint64_t rle_rows = 0ULL;
+        for (uint32_t s = 0u; s < cd.num_segs; ++s) {
+            const FixedCompSegDesc &ds = cd.h_segs[s];
+            if (IsSegNonNullRleOrConst(ds)) {
+                rle_rows += ds.row_count;
+                rle_runs += (ds.encoding == TQEX_FIXED_SEG_RLE)
+                                ? static_cast<uint64_t>(std::max<uint32_t>(1u, ds.entry_count))
+                                : 1ULL;
+            }
+        }
+        if (rle_runs == 0ULL || rle_rows < rle_runs * 16ULL) return 1;
+    }
 
     const GpuFixedCompCol *cs_comp = nullptr;
     const GpuFixedCol *cs_flat = nullptr;

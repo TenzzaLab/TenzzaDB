@@ -8,7 +8,7 @@
 #include <c10/hip/HIPGuard.h>
 #include <c10/hip/HIPStream.h>
 namespace tqex_gpu {
-using DeviceGuard = c10::hip::HIPGuard;
+using DeviceGuard = c10::cuda::CUDAGuard;
 inline auto GetCurrentStream(c10::DeviceIndex device) {
     return c10::hip::getCurrentHIPStream(device);
 }
