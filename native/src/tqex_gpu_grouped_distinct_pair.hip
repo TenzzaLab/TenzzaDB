@@ -2231,12 +2231,16 @@ int ResFixedGroupedDistinctI64(uint64_t table_hash, uint64_t row_count,
     if (cs) need += (sum_has_valid ? 3u : 2u) * Align256(size_t(S) * sizeof(uint64_t));
     if (ca) need += (avg_has_valid ? 3u : 2u) * Align256(size_t(S) * sizeof(uint64_t));
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    const size_t need_hmeta = std::max<size_t>(
+        2u * Align256(size_t(S) * sizeof(uint64_t)) + 4096u,
+        Align256(size_t(S) * sizeof(uint64_t)) +
+            Align256(size_t(slot_map_elems) * sizeof(int16_t)) +
+            Align256(sizeof(InlineBatchIn)) + Align256(sizeof(InlineBatchOut)) + 4096u);
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, need);
+    if (!sc || !sc.Ensure(need, need_hmeta)) return 1;
+    hipStream_t stream = sc.stream();
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     uint64_t *d_rows = ba.Alloc<uint64_t>(S);
     uint64_t *d_dist = ba.Alloc<uint64_t>(S);
     int64_t *d_sum_hi = cs ? ba.Alloc<int64_t>(S) : nullptr;
@@ -2292,8 +2296,8 @@ int ResFixedGroupedDistinctI64(uint64_t table_hash, uint64_t row_count,
                           row_count, d_rows, d_sum_hi, d_sum_lo, d_sum_n,
                           d_avg_hi, d_avg_lo, d_avg_n);
 
-    // Copy d_rows to pinned sc.h_meta[0 .. S*8) (<= 2.0 MiB)
-    uint64_t *h_rows = reinterpret_cast<uint64_t *>(sc.h_meta);
+    // Copy d_rows to pinned sc.h_meta()[0 .. S*8) (<= 2.0 MiB)
+    uint64_t *h_rows = reinterpret_cast<uint64_t *>(sc.h_meta());
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_rows, d_rows, size_t(S) * sizeof(uint64_t), hipMemcpyDeviceToHost,
                        stream) != hipSuccess ||
@@ -2319,14 +2323,14 @@ int ResFixedGroupedDistinctI64(uint64_t table_hash, uint64_t row_count,
         return a < b;
     };
 
-    // Pinned host staging layout AFTER h_rows in sc.h_meta (total <= 2.6 MiB << 8 MiB)
+    // Pinned host staging layout AFTER h_rows in sc.h_meta() (total <= 2.6 MiB << 8 MiB)
     const size_t off_slot_map = Align256(size_t(S) * sizeof(uint64_t));
     const size_t off_inline_in = off_slot_map + Align256(size_t(slot_map_elems) * sizeof(int16_t));
     const size_t off_inline_out = off_inline_in + Align256(sizeof(InlineBatchIn));
 
-    int16_t *h_slot_to_w = reinterpret_cast<int16_t *>(sc.h_meta + off_slot_map);
-    InlineBatchIn *h_inline_in = reinterpret_cast<InlineBatchIn *>(sc.h_meta + off_inline_in);
-    InlineBatchOut *h_inline_out = reinterpret_cast<InlineBatchOut *>(sc.h_meta + off_inline_out);
+    int16_t *h_slot_to_w = reinterpret_cast<int16_t *>(sc.h_meta() + off_slot_map);
+    InlineBatchIn *h_inline_in = reinterpret_cast<InlineBatchIn *>(sc.h_meta() + off_inline_in);
+    InlineBatchOut *h_inline_out = reinterpret_cast<InlineBatchOut *>(sc.h_meta() + off_inline_out);
 
     const unsigned inline_blks = PersistentGridBlocks(row_count, 8u);
 
@@ -2425,7 +2429,7 @@ int ResFixedGroupedDistinctI64(uint64_t table_hash, uint64_t row_count,
             return 0;
         }
 
-        uint32_t *h_slots = reinterpret_cast<uint32_t *>(sc.h_meta + off_slot_map);
+        uint32_t *h_slots = reinterpret_cast<uint32_t *>(sc.h_meta() + off_slot_map);
         for (uint32_t i = 0u; i < nwin; ++i) h_slots[i] = win_slots[i];
         if (hipMemcpyAsync(d_top_slots, h_slots, size_t(nwin) * sizeof(uint32_t),
                            hipMemcpyHostToDevice, stream) != hipSuccess)
@@ -2559,9 +2563,9 @@ int ResFixedGroupedDistinctI64(uint64_t table_hash, uint64_t row_count,
         const size_t mask_bytes = size_t(in_top_words) * sizeof(uint32_t);
         const size_t off_fb_slots = off_slot_map + Align256(mask_bytes);
         const size_t off_fb_retry = off_fb_slots + Align256(cand_slots.size() * sizeof(uint32_t));
-        uint32_t *h_in_top = reinterpret_cast<uint32_t *>(sc.h_meta + off_slot_map);
-        uint32_t *h_fb_slots = reinterpret_cast<uint32_t *>(sc.h_meta + off_fb_slots);
-        uint32_t *h_fb_retry = reinterpret_cast<uint32_t *>(sc.h_meta + off_fb_retry);
+        uint32_t *h_in_top = reinterpret_cast<uint32_t *>(sc.h_meta() + off_slot_map);
+        uint32_t *h_fb_slots = reinterpret_cast<uint32_t *>(sc.h_meta() + off_fb_slots);
+        uint32_t *h_fb_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + off_fb_retry);
 
         std::memset(h_in_top, 0, mask_bytes);
         for (size_t i = 0; i < cand_slots.size(); ++i) {
@@ -2788,8 +2792,8 @@ int ResFixedGroupedDistinctI64(uint64_t table_hash, uint64_t row_count,
 
     const size_t off_dist = Align256(size_t(S) * sizeof(uint64_t));
     const size_t off_fb_retry = off_dist + Align256(size_t(S) * sizeof(uint64_t));
-    uint64_t *h_dist = reinterpret_cast<uint64_t *>(sc.h_meta + off_dist);
-    uint32_t *h_fb_retry = reinterpret_cast<uint32_t *>(sc.h_meta + off_fb_retry);
+    uint64_t *h_dist = reinterpret_cast<uint64_t *>(sc.h_meta() + off_dist);
+    uint32_t *h_fb_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + off_fb_retry);
 
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_dist, d_dist, size_t(S) * sizeof(uint64_t), hipMemcpyDeviceToHost,
@@ -2826,7 +2830,7 @@ int ResFixedGroupedDistinctI64(uint64_t table_hash, uint64_t row_count,
         return 0;
     }
 
-    uint32_t *h_slots = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_slots = reinterpret_cast<uint32_t *>(sc.h_meta());
     for (unsigned i = 0; i < take; ++i) h_slots[i] = active[i];
     if (hipMemcpyAsync(d_top_slots, h_slots, size_t(take) * sizeof(uint32_t),
                        hipMemcpyHostToDevice, stream) != hipSuccess)
@@ -3024,15 +3028,15 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
         Align256(size_t(kPairMaxCands) * sizeof(ResPairAggRow)) +
         Align256(size_t(kMetaWords) * sizeof(uint32_t)) + 8192u;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, 0u);
+    if (!sc) return 1;
 
     bool use_partition = false;
     if (use_cascade) {
         size_t free_b = 0, total_b = 0;
         bool vram_ok = true;
         if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
-            if (part_need > sc.d_cap && (part_need - sc.d_cap + (256ULL << 20)) > free_b) {
+            if (part_need > sc.d_cap() && (part_need + (256ULL << 20)) > free_b) {
                 vram_ok = false;
             }
         }
@@ -3043,9 +3047,9 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
     if (!use_partition) {
         if (!sc.Ensure(cascade_need)) return 1;
     }
-    hipStream_t stream = sc.stream;
+    hipStream_t stream = sc.stream();
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     if (use_vnative_filter) {
         PairVNativeTile *d_vn_tiles =
             vnative_tiles.empty() ? nullptr : ba.Alloc<PairVNativeTile>(vnative_tiles.size());
@@ -3072,7 +3076,7 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
                 PairVNativeCompactNonEmptyKernel<<<vblks, 256, 0, stream>>>(
                     vview, d_vn_tiles, static_cast<uint32_t>(vnative_tiles.size()),
                     d_vn_rids, vnative_sparse_cap, d_vn_cnt, d_vn_cnt + 1);
-                uint32_t *h_vc = reinterpret_cast<uint32_t *>(sc.h_meta);
+                uint32_t *h_vc = reinterpret_cast<uint32_t *>(sc.h_meta());
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_vc, d_vn_cnt, 2u * sizeof(uint32_t), hipMemcpyDeviceToHost,
                                    stream) != hipSuccess ||
@@ -3178,7 +3182,7 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
             d_bufB, d_sub_off, d_sub_cnt, window,
             d_surv_rids, d_surv_cnt, d_part_ones_rids, d_l1_ones_cnt);
 
-        uint32_t *h_pair_cnts = reinterpret_cast<uint32_t *>(sc.h_meta);
+        uint32_t *h_pair_cnts = reinterpret_cast<uint32_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_pair_cnts, d_surv_cnt, 2u * sizeof(uint32_t),
                            hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -3197,7 +3201,7 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
                 d_part_ones_rids, l1_ones_got,
                 c0.d_data, c0.width, c0.d_valid, c1.d_data, c1.width, c1.d_valid,
                 sd, sw, sv, ad, aw, av, d_cands);
-            ResPairAggRow *h_ones = reinterpret_cast<ResPairAggRow *>(sc.h_meta);
+            ResPairAggRow *h_ones = reinterpret_cast<ResPairAggRow *>(sc.h_meta());
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_ones, d_cands, size_t(l1_ones_got) * sizeof(ResPairAggRow),
                                hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -3248,7 +3252,7 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
                                  d_ne_ids, d_codes, d_rlen, dom_len,
                                  d_bloom_b, bloom_word_mask, window,
                                  d_surv_rids, d_surv_cnt, d_l1_ones, d_l1_ones_cnt);
-        uint32_t *h_pair_cnts = reinterpret_cast<uint32_t *>(sc.h_meta);
+        uint32_t *h_pair_cnts = reinterpret_cast<uint32_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_pair_cnts, d_surv_cnt, 2u * sizeof(uint32_t),
                            hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -3261,7 +3265,7 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
                 *written = 0;
                 return 0;
             }
-            ResPairAggRow *h_ones = reinterpret_cast<ResPairAggRow *>(sc.h_meta);
+            ResPairAggRow *h_ones = reinterpret_cast<ResPairAggRow *>(sc.h_meta());
             if (hipMemcpyAsync(h_ones, d_l1_ones, size_t(l1_ones_got) * sizeof(ResPairAggRow),
                                hipMemcpyDeviceToHost, stream) != hipSuccess ||
                 hipStreamSynchronize(stream) != hipSuccess)
@@ -3326,7 +3330,7 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
         d_htable, hcap, c0.d_data, c0.width, c0.d_valid, c1.d_data, c1.width, c1.d_valid,
         sum_use_count, avg_use_count, min_valid_cnt, d_hist, d_cands, d_cand_cnt);
 
-    uint32_t *h_meta = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_meta = reinterpret_cast<uint32_t *>(sc.h_meta());
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_meta, d_meta, size_t(kMetaWords) * sizeof(uint32_t),
                        hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -3351,7 +3355,7 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
         }
     }
 
-    uint32_t *h_scalar = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_scalar = reinterpret_cast<uint32_t *>(sc.h_meta());
     uint32_t cand_cnt = 0u;
 
     if (filtered_singletons && total_ge_min < window) {
@@ -3512,8 +3516,8 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
         return 0;
     }
 
-    // D2H candidates into pinned sc.h_meta (<= 16384 * 80B = 1.31 MiB <= 8 MiB)
-    ResPairAggRow *h_cands = reinterpret_cast<ResPairAggRow *>(sc.h_meta);
+    // D2H candidates into pinned sc.h_meta() (<= 16384 * 80B = 1.31 MiB <= 8 MiB)
+    ResPairAggRow *h_cands = reinterpret_cast<ResPairAggRow *>(sc.h_meta());
     if (hipMemcpyAsync(h_cands, d_cands, size_t(cand_cnt) * sizeof(ResPairAggRow),
                        hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipStreamSynchronize(stream) != hipSuccess)

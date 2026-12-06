@@ -157,7 +157,7 @@ static bool FetchDictStringsBatch(const GpuVarcharDictCol &col,
                                   const std::vector<uint32_t> &codes,
                                   std::vector<std::vector<uint8_t>> &out_strs,
                                   std::vector<bool> &out_nulls,
-                                  GpuScratchArena &sc) {
+                                  tqex_arena_pool::ExecSlotLease &sc) {
     const size_t n = codes.size();
     out_strs.assign(n, {});
     out_nulls.assign(n, false);
@@ -181,9 +181,9 @@ static bool FetchDictStringsBatch(const GpuVarcharDictCol &col,
     }
     if (need_idx.empty()) return true;
 
-    hipStream_t stream = sc.stream;
-    const bool use_meta_ol = (need_idx.size() * 2u * sizeof(uint32_t) <= sc.h_meta_cap);
-    uint32_t *h_ol = use_meta_ol ? reinterpret_cast<uint32_t *>(sc.h_meta) : nullptr;
+    hipStream_t stream = sc.stream();
+    const bool use_meta_ol = (need_idx.size() * 2u * sizeof(uint32_t) <= sc.h_meta_cap());
+    uint32_t *h_ol = use_meta_ol ? reinterpret_cast<uint32_t *>(sc.h_meta()) : nullptr;
     for (size_t k = 0; k < need_idx.size(); ++k) {
         const size_t i = need_idx[k];
         const uint32_t code = codes[i];
@@ -210,14 +210,14 @@ static bool FetchDictStringsBatch(const GpuVarcharDictCol &col,
     if (total_bytes == 0) return true;
     if (!col.d_dict_bytes) return false;
 
-    const bool stage_meta = (total_bytes <= sc.h_meta_cap);
+    const bool stage_meta = (total_bytes <= sc.h_meta_cap());
     uint64_t pos = 0;
     for (size_t k = 0; k < need_idx.size(); ++k) {
         const size_t i = need_idx[k];
         const uint32_t len = lens[i];
         if (!len) continue;
         if (stage_meta) {
-            if (hipMemcpyAsync(sc.h_meta + pos, col.d_dict_bytes + offs[i], len,
+            if (hipMemcpyAsync(sc.h_meta() + pos, col.d_dict_bytes + offs[i], len,
                                hipMemcpyDeviceToHost, stream) != hipSuccess)
                 return false;
             pos += len;
@@ -236,7 +236,7 @@ static bool FetchDictStringsBatch(const GpuVarcharDictCol &col,
             const size_t i = need_idx[k];
             const uint32_t len = lens[i];
             if (!len) continue;
-            out_strs[i].assign(sc.h_meta + pos, sc.h_meta + pos + len);
+            out_strs[i].assign(sc.h_meta() + pos, sc.h_meta() + pos + len);
             pos += len;
         }
     }
@@ -988,7 +988,8 @@ __global__ void CompPackedCollectKernel(const CompPackedSlot *__restrict__ table
 
 static int EmitCompCntCandsTopN(const GpuVarcharDictCol &scol, uint32_t num_int_keys,
                                 unsigned window, std::vector<CompCntCand> &cands,
-                                GpuScratchArena &sc, ResCompStrEmitFn emit, void *user_ctx) {
+                                tqex_arena_pool::ExecSlotLease &sc, ResCompStrEmitFn emit,
+                                void *user_ctx) {
     const uint32_t cand_cnt = static_cast<uint32_t>(cands.size());
     if (cand_cnt == 0u) return 0;
 
@@ -2778,16 +2779,18 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
         (hidx && (hidx->flags & kVarcharHashFlagFull) && hidx->d_full_hash) ? hidx->d_full_hash
                                                                              : nullptr;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    if (!sc.Ensure(4096u)) return 1;
+    const auto comp_lane = (unordered_limit != 0 && window <= 64u)
+                               ? tqex_arena_pool::ExecLane::FAST
+                               : tqex_arena_pool::ExecLane::HEAVY;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(comp_lane, 4096u);
+    if (!sc) return 1;
 
     // Path 1: Unordered LIMIT 2-pass exact
     if (unordered_limit != 0 && window <= 64u) {
         const size_t need_ul = Align256(tiles.size() * sizeof(FlexTile)) + 4096u;
         if (!sc.Ensure(need_ul)) return 1;
-        hipStream_t stream = sc.stream;
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        hipStream_t stream = sc.stream();
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         FlexTile *d_tiles = ba.Alloc<FlexTile>(tiles.size());
         uint32_t *d_srids = ba.Alloc<uint32_t>(64u);
         uint64_t *d_shashes = ba.Alloc<uint64_t>(64u);
@@ -2799,7 +2802,7 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
         NativeCompSeedKernel<<<1, 1, 0, stream>>>(
             vview, sample_n, filter_str_nonempty ? 1 : 0, num_int_keys, dev_c[0], dev_c[1],
             window, d_srids, d_shashes, d_num);
-        uint32_t *h_num_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+        uint32_t *h_num_p = reinterpret_cast<uint32_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_num_p, d_num, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
                 hipSuccess ||
@@ -2900,8 +2903,8 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
         FlexGroupHistKernel<<<hgrid, 256, 0, stream>>>(d_ht, cur_hcap, 1ULL, d_hist);
         FlexGroupCountGeKernel<<<hgrid, 256, 0, stream>>>(d_ht, cur_hcap, min_valid_thresh,
                                                           d_cand_cnt);
-        uint32_t *h_hist_p = reinterpret_cast<uint32_t *>(sc.h_meta);
-        uint32_t *h_ge_p = reinterpret_cast<uint32_t *>(sc.h_meta + 256u);
+        uint32_t *h_hist_p = reinterpret_cast<uint32_t *>(sc.h_meta());
+        uint32_t *h_ge_p = reinterpret_cast<uint32_t *>(sc.h_meta() + 256u);
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_hist_p, d_hist, 64u * sizeof(uint32_t), hipMemcpyDeviceToHost,
                            stream) != hipSuccess ||
@@ -2947,7 +2950,7 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
             uint64_t lo = min_thresh;
             uint64_t hi = (stop_bin < 63) ? ((2ULL << stop_bin) - 1ULL) : UINT64_MAX;
             uint64_t best_t = min_thresh;
-            uint32_t *h_g = reinterpret_cast<uint32_t *>(sc.h_meta);
+            uint32_t *h_g = reinterpret_cast<uint32_t *>(sc.h_meta());
             while (lo <= hi) {
                 const uint64_t mid = lo + ((hi - lo) >> 1u);
                 if (hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
@@ -2973,7 +2976,7 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
         if (hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
         NativeCompCollectKernel<<<hgrid, 256, 0, stream>>>(
             d_ht, cur_hcap, min_thresh, num_int_keys, dev_c[0], dev_c[1], d_cands, d_cand_cnt);
-        uint32_t *h_cc_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+        uint32_t *h_cc_p = reinterpret_cast<uint32_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_cc_p, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
                 hipSuccess ||
@@ -2985,13 +2988,13 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
         out_cands.resize(ccnt);
         if (ccnt > 0u) {
             const size_t cb = size_t(ccnt) * sizeof(FlexCompCand);
-            if (cb <= sc.h_meta_cap) {
-                if (hipMemcpyAsync(sc.h_meta, d_cands, cb, hipMemcpyDeviceToHost, stream) !=
+            if (cb <= sc.h_meta_cap()) {
+                if (hipMemcpyAsync(sc.h_meta(), d_cands, cb, hipMemcpyDeviceToHost, stream) !=
                         hipSuccess ||
                     hipStreamSynchronize(stream) != hipSuccess) {
                     return -1;
                 }
-                std::memcpy(out_cands.data(), sc.h_meta, cb);
+                std::memcpy(out_cands.data(), sc.h_meta(), cb);
             } else if (hipMemcpyAsync(out_cands.data(), d_cands, cb, hipMemcpyDeviceToHost,
                                       stream) != hipSuccess ||
                        hipStreamSynchronize(stream) != hipSuccess) {
@@ -3016,8 +3019,8 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
                 Align256(size_t(max_hcap) * sizeof(FlexGroupSlot)) +
                 Align256(size_t(kGroupedAggMaxCands) * sizeof(FlexCompCand)) + 16384u;
             if (sc.Ensure(sk_need)) {
-                hipStream_t stream = sc.stream;
-                BumpAlloc ba(sc.d_base, sc.d_cap);
+                hipStream_t stream = sc.stream();
+                BumpAlloc ba(sc.d_base(), sc.d_cap());
                 uint32_t *d_sketch = ba.Alloc<uint32_t>(kNativeCompSketchBuckets);
                 FlexGroupSlot *d_ht = ba.Alloc<FlexGroupSlot>(max_hcap);
                 FlexCompCand *d_cands = ba.Alloc<FlexCompCand>(kGroupedAggMaxCands);
@@ -3047,8 +3050,8 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
                     CompSketchHistKernel<<<1024, 256, 0, stream>>>(
                         d_sketch, kNativeCompSketchBuckets, d_bin_cnt, d_bin_rows);
 
-                    uint32_t *h_bc_p = reinterpret_cast<uint32_t *>(sc.h_meta);
-                    uint64_t *h_br_p = reinterpret_cast<uint64_t *>(sc.h_meta + 1024u);
+                    uint32_t *h_bc_p = reinterpret_cast<uint32_t *>(sc.h_meta());
+                    uint64_t *h_br_p = reinterpret_cast<uint64_t *>(sc.h_meta() + 1024u);
                     if (hipGetLastError() != hipSuccess ||
                         hipMemcpyAsync(h_bc_p, d_bin_cnt,
                                        size_t(kCompSketchHistBins) * sizeof(uint32_t),
@@ -3113,7 +3116,7 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
                                     kNativeCompSketchMask, cur_thresh, d_ht, cur_hcap - 1u, d_retry);
                             }
 
-                            uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+                            uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta());
                             if (hipGetLastError() != hipSuccess ||
                                 hipMemcpyAsync(h_ret_p, d_retry, sizeof(uint32_t),
                                                hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -3162,7 +3165,7 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
     const uint32_t prev_hits = BumpSgaVNativeAccessCount(vn);
     if (!d_precomp_full_h && prev_hits >= 1u &&
         (vn.total_fsst_rows + flat_rows) >= 1000000ULL) {
-        auto built = EnsureVarcharHashIndex(skey, es, kVarcharHashFlagFull, sc.stream);
+        auto built = EnsureVarcharHashIndex(skey, es, kVarcharHashFlagFull, sc.stream());
         if (built && (built->flags & kVarcharHashFlagFull) && built->d_full_hash) {
             hidx = std::move(built);
             d_precomp_full_h = hidx->d_full_hash;
@@ -3181,8 +3184,8 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
             Align256(size_t(max_hcap) * sizeof(FlexGroupSlot)) +
             Align256(size_t(kGroupedAggMaxCands) * sizeof(FlexCompCand)) + 16384u;
         if (sc.Ensure(full_sk_need)) {
-            hipStream_t stream = sc.stream;
-            BumpAlloc ba(sc.d_base, sc.d_cap);
+            hipStream_t stream = sc.stream();
+            BumpAlloc ba(sc.d_base(), sc.d_cap());
             FlexTile *d_tiles = ba.Alloc<FlexTile>(tiles.size());
             uint32_t *d_sketch = ba.Alloc<uint32_t>(kNativeCompSketchBuckets);
             FlexGroupSlot *d_ht = ba.Alloc<FlexGroupSlot>(max_hcap);
@@ -3214,8 +3217,8 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
                 CompSketchHistKernel<<<1024, 256, 0, stream>>>(
                     d_sketch, kNativeCompSketchBuckets, d_bin_cnt, d_bin_rows);
 
-                uint32_t *h_bc_p = reinterpret_cast<uint32_t *>(sc.h_meta);
-                uint64_t *h_br_p = reinterpret_cast<uint64_t *>(sc.h_meta + 1024u);
+                uint32_t *h_bc_p = reinterpret_cast<uint32_t *>(sc.h_meta());
+                uint64_t *h_br_p = reinterpret_cast<uint64_t *>(sc.h_meta() + 1024u);
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_bc_p, d_bin_cnt,
                                    size_t(kCompSketchHistBins) * sizeof(uint32_t),
@@ -3265,7 +3268,7 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
                             filter_str_nonempty ? 1 : 0, num_int_keys, dev_c[0], dev_c[1],
                             d_precomp_full_h, d_sketch, cur_thresh, d_ht, cur_hcap - 1u, d_retry);
 
-                        uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+                        uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta());
                         if (hipGetLastError() != hipSuccess ||
                             hipMemcpyAsync(h_ret_p, d_retry, sizeof(uint32_t),
                                            hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -3319,9 +3322,9 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
                         Align256(size_t(hcap) * sizeof(FlexGroupSlot)) +
                         Align256(size_t(kGroupedAggMaxCands) * sizeof(FlexCompCand)) + 8192u;
     if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    hipStream_t stream = sc.stream();
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     FlexTile *d_tiles = ba.Alloc<FlexTile>(tiles.size());
     FlexGroupSlot *d_ht = ba.Alloc<FlexGroupSlot>(hcap);
     FlexCompCand *d_cands = ba.Alloc<FlexCompCand>(kGroupedAggMaxCands);
@@ -3343,7 +3346,7 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
         filter_str_nonempty ? 1 : 0, num_int_keys, dev_c[0], dev_c[1], d_precomp_full_h, nullptr,
         0u, d_ht, hcap - 1u, d_retry);
 
-    uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta());
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_ret_p, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
             hipSuccess ||
@@ -5315,15 +5318,14 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
         (hidx && (hidx->flags & kVarcharHashFlagFull) && hidx->d_full_hash) ? hidx->d_full_hash
                                                                              : nullptr;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    if (!sc.Ensure(4096u)) return 1;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, 4096u);
+    if (!sc) return 1;
 
     // Lazy repeat-access hash index (0 extra cost on cold r[0]).
     const uint32_t prev_hits = BumpSgaVNativeAccessCount(vn);
     if (!d_precomp_full_h && prev_hits >= 1u &&
         (vn.total_fsst_rows + flat_rows) >= 1000000ULL) {
-        auto built = EnsureVarcharHashIndex(skey, es, kVarcharHashFlagFull, sc.stream);
+        auto built = EnsureVarcharHashIndex(skey, es, kVarcharHashFlagFull, sc.stream());
         if (built && (built->flags & kVarcharHashFlagFull) && built->d_full_hash) {
             hidx = std::move(built);
             d_precomp_full_h = hidx->d_full_hash;
@@ -5392,9 +5394,9 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
         }
 
         if (mem_ok) {
-            hipStream_t stream = sc.stream;
+            hipStream_t stream = sc.stream();
             // Stage 1: Build 16 MiB L2 upper-bound COUNT(*) sketch (ZERO dev_d reads!)
-            BumpAlloc ba1(sc.d_base, sc.d_cap);
+            BumpAlloc ba1(sc.d_base(), sc.d_cap());
             uint64_t *d_heavy_pairs =
                 (max_heavy_pairs > 0u) ? ba1.Alloc<uint64_t>(max_heavy_pairs) : nullptr;
             uint8_t *after_heavy_ptr = ba1.cur;
@@ -5494,8 +5496,8 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
                 CompSketchHistKernel<<<1024, 256, 0, stream>>>(
                     d_sketch, kNativeCompSketchBuckets, d_bin_cnt, d_bin_rows);
 
-                uint32_t *h_bc_p = reinterpret_cast<uint32_t *>(sc.h_meta);
-                uint64_t *h_br_p = reinterpret_cast<uint64_t *>(sc.h_meta + 1024u);
+                uint32_t *h_bc_p = reinterpret_cast<uint32_t *>(sc.h_meta());
+                uint64_t *h_br_p = reinterpret_cast<uint64_t *>(sc.h_meta() + 1024u);
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_bc_p, d_bin_cnt,
                                    size_t(kCompSketchHistBins) * sizeof(uint32_t),
@@ -5559,8 +5561,8 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
                             NativeStrDistFilterHotRowsKernel<<<fg, 256, 0, stream>>>(
                                 vn.total_rows, d_precomp_full_h, d_sk_hot_bits, d_heavy_pairs,
                                 max_heavy_pairs, d_heavy_cnt, d_heavy_ovf);
-                            uint32_t *h_hcnt_p = reinterpret_cast<uint32_t *>(sc.h_meta);
-                            uint32_t *h_hovf_p = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+                            uint32_t *h_hcnt_p = reinterpret_cast<uint32_t *>(sc.h_meta());
+                            uint32_t *h_hovf_p = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
                             if (hipGetLastError() != hipSuccess ||
                                 hipMemcpyAsync(h_hcnt_p, d_heavy_cnt, sizeof(uint32_t),
                                                hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -5642,7 +5644,7 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
                                 cur_gcap - 1u, d_retry);
                         }
 
-                        uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+                        uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta());
                         if (hipGetLastError() != hipSuccess ||
                             hipMemcpyAsync(h_ret_p, d_retry, sizeof(uint32_t),
                                            hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -5666,7 +5668,7 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
                         const unsigned hgrid =
                             std::min<unsigned>(1024u, (cur_gcap + 255u) / 256u);
                         FlexGroupHistKernel<<<hgrid, 256, 0, stream>>>(d_gt, cur_gcap, 1ULL, d_hist);
-                        uint32_t *h_hp = reinterpret_cast<uint32_t *>(sc.h_meta);
+                        uint32_t *h_hp = reinterpret_cast<uint32_t *>(sc.h_meta());
                         if (hipGetLastError() != hipSuccess ||
                             hipMemcpyAsync(h_hp, d_hist, 64u * sizeof(uint32_t),
                                            hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -5696,8 +5698,8 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
                         NativeStrDistCollectRowCandsKernel<<<hgrid, 256, 0, stream>>>(
                             vview, d_gt, cur_gcap, collect_min, has_ikey ? 1 : 0, dev_i, d_rcands,
                             d_cand_cnt, d_uncol_max);
-                        uint32_t *h_cc_p = reinterpret_cast<uint32_t *>(sc.h_meta);
-                        uint32_t *h_um_p = reinterpret_cast<uint32_t *>(sc.h_meta + 256u);
+                        uint32_t *h_cc_p = reinterpret_cast<uint32_t *>(sc.h_meta());
+                        uint32_t *h_um_p = reinterpret_cast<uint32_t *>(sc.h_meta() + 256u);
                         if (hipGetLastError() != hipSuccess ||
                             hipMemcpyAsync(h_cc_p, d_cand_cnt, sizeof(uint32_t),
                                            hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -5711,12 +5713,12 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
                         if (col_n > 0u) {
                             active_cands.resize(col_n);
                             const size_t rcb = size_t(col_n) * sizeof(NativeStrDistRowCand);
-                            if (hipMemcpyAsync(sc.h_meta, d_rcands, rcb, hipMemcpyDeviceToHost,
+                            if (hipMemcpyAsync(sc.h_meta(), d_rcands, rcb, hipMemcpyDeviceToHost,
                                                stream) != hipSuccess ||
                                 hipStreamSynchronize(stream) != hipSuccess) {
                                 return -1;
                             }
-                            std::memcpy(active_cands.data(), sc.h_meta, rcb);
+                            std::memcpy(active_cands.data(), sc.h_meta(), rcb);
                             std::sort(active_cands.begin(), active_cands.end(),
                                       [](const NativeStrDistRowCand &a,
                                          const NativeStrDistRowCand &b) {
@@ -5731,11 +5733,11 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
 
                 // Stage 2: Iterative Batched Inline-Value uint64_t Distinct on top candidates!
                 if (stage1_ok && !active_cands.empty()) {
-                    uint8_t *s2_base = use_compact_s2 ? after_heavy_ptr : sc.d_base;
+                    uint8_t *s2_base = use_compact_s2 ? after_heavy_ptr : sc.d_base();
                     size_t s2_cap =
                         use_compact_s2
-                            ? static_cast<size_t>((sc.d_base + sc.d_cap) - after_heavy_ptr)
-                            : sc.d_cap;
+                            ? static_cast<size_t>((sc.d_base() + sc.d_cap()) - after_heavy_ptr)
+                            : sc.d_cap();
                     BumpAlloc ba2(s2_base, s2_cap);
                     FlexTile *d_t2 = (!use_flat_warm && !tiles.empty())
                                          ? ba2.Alloc<FlexTile>(tiles.size())
@@ -5795,18 +5797,18 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
                                 ? 0u
                                 : std::min<unsigned>(1024u, static_cast<unsigned>(tiles.size()));
 
-                        uint64_t *h_bloom = reinterpret_cast<uint64_t *>(sc.h_meta);
-                        uint64_t *h_cgh = reinterpret_cast<uint64_t *>(sc.h_meta + 512u);
-                        int16_t *h_cw = reinterpret_cast<int16_t *>(sc.h_meta + 8704u);
-                        uint32_t *h_crids = reinterpret_cast<uint32_t *>(sc.h_meta + 10752u);
-                        int64_t *h_cikeys = reinterpret_cast<int64_t *>(sc.h_meta + 11776u);
-                        uint8_t *h_civ = reinterpret_cast<uint8_t *>(sc.h_meta + 13824u);
-                        uint32_t *h_soff = reinterpret_cast<uint32_t *>(sc.h_meta + 14336u);
-                        uint32_t *h_scap = reinterpret_cast<uint32_t *>(sc.h_meta + 15360u);
-                        uint64_t *h_wdist = reinterpret_cast<uint64_t *>(sc.h_meta + 16384u);
-                        uint32_t *h_zseen = reinterpret_cast<uint32_t *>(sc.h_meta + 18432u);
-                        uint32_t *h_wret = reinterpret_cast<uint32_t *>(sc.h_meta + 19456u);
-                        uint32_t *h_cgslots = reinterpret_cast<uint32_t *>(sc.h_meta + 20480u);
+                        uint64_t *h_bloom = reinterpret_cast<uint64_t *>(sc.h_meta());
+                        uint64_t *h_cgh = reinterpret_cast<uint64_t *>(sc.h_meta() + 512u);
+                        int16_t *h_cw = reinterpret_cast<int16_t *>(sc.h_meta() + 8704u);
+                        uint32_t *h_crids = reinterpret_cast<uint32_t *>(sc.h_meta() + 10752u);
+                        int64_t *h_cikeys = reinterpret_cast<int64_t *>(sc.h_meta() + 11776u);
+                        uint8_t *h_civ = reinterpret_cast<uint8_t *>(sc.h_meta() + 13824u);
+                        uint32_t *h_soff = reinterpret_cast<uint32_t *>(sc.h_meta() + 14336u);
+                        uint32_t *h_scap = reinterpret_cast<uint32_t *>(sc.h_meta() + 15360u);
+                        uint64_t *h_wdist = reinterpret_cast<uint64_t *>(sc.h_meta() + 16384u);
+                        uint32_t *h_zseen = reinterpret_cast<uint32_t *>(sc.h_meta() + 18432u);
+                        uint32_t *h_wret = reinterpret_cast<uint32_t *>(sc.h_meta() + 19456u);
+                        uint32_t *h_cgslots = reinterpret_cast<uint32_t *>(sc.h_meta() + 20480u);
 
                         auto run_batch = [&](const std::vector<NativeStrDistRowCand> &batch,
                                              const std::vector<uint32_t> &caps,
@@ -6134,8 +6136,8 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
 
                         if (solved && !computed.empty()) {
                             return EmitNativeStrDistTopN(fcol, has_ikey, window, computed, stream,
-                                                         emit, user_ctx, sc.d_base, sc.d_cap,
-                                                         sc.h_meta, sc.h_meta_cap);
+                                                         emit, user_ctx, sc.d_base(), sc.d_cap(),
+                                                         sc.h_meta(), sc.h_meta_cap());
                         }
                     }
                 }
@@ -6160,9 +6162,9 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
                         Align256(size_t(dcap) * sizeof(uint64_t)) +
                         Align256(size_t(kGroupedAggMaxCands) * sizeof(FlexStrDistCand)) + 8192u;
     if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    hipStream_t stream = sc.stream();
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     FlexTile *d_tiles = ba.Alloc<FlexTile>(tiles.size());
     FlexGroupSlot *d_gt = ba.Alloc<FlexGroupSlot>(gcap);
     uint64_t *d_dt = ba.Alloc<uint64_t>(dcap);
@@ -6189,8 +6191,8 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
     const unsigned hgrid = std::min<unsigned>(2048u, (gcap + 255u) / 256u);
     FlexGroupHistKernel<<<hgrid, 256, 0, stream>>>(d_gt, gcap, 0ULL, d_hist);
 
-    uint32_t *h_hist_p = reinterpret_cast<uint32_t *>(sc.h_meta);
-    uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta + 256u);
+    uint32_t *h_hist_p = reinterpret_cast<uint32_t *>(sc.h_meta());
+    uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta() + 256u);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_hist_p, d_hist, 64u * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
             hipSuccess ||
@@ -6220,7 +6222,7 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
         uint64_t lo = min_thresh;
         uint64_t hi = (stop_bin < 63) ? ((2ULL << stop_bin) - 1ULL) : UINT64_MAX;
         uint64_t best_t = min_thresh;
-        uint32_t *h_ge = reinterpret_cast<uint32_t *>(sc.h_meta);
+        uint32_t *h_ge = reinterpret_cast<uint32_t *>(sc.h_meta());
         while (lo <= hi) {
             const uint64_t mid = lo + ((hi - lo) >> 1u);
             if (hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
@@ -6246,7 +6248,7 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
     if (hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
     NativeStrDistCollectKernel<<<hgrid, 256, 0, stream>>>(
         d_gt, gcap, min_thresh, has_ikey ? 1 : 0, dev_i, d_cands, d_cand_cnt);
-    uint32_t *h_cc_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_cc_p = reinterpret_cast<uint32_t *>(sc.h_meta());
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_cc_p, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
             hipSuccess ||
@@ -7104,8 +7106,8 @@ static int RunContainsGroupedAggFlex(const ResContainsGroupSpec *spec, const Gpu
         }
     }
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, 0u);
+    if (!sc) return 1;
 
     const uint32_t max_surv = 8u << 20;
     const uint32_t max_gcap = (spec->row_count >= 10000000ULL) ? (1u << 21) : (1u << 19);
@@ -7124,10 +7126,10 @@ static int RunContainsGroupedAggFlex(const ResContainsGroupSpec *spec, const Gpu
                   : 0u) +
         Align256(size_t(kGroupedAggMaxCands) * sizeof(FlexContainsCand)) + 65536u;
     if (!sc.Ensure(std::max(filter_need, group_need))) return 1;
-    hipStream_t stream = sc.stream;
+    hipStream_t stream = sc.stream();
 
-    // Stage 1: Filter & compact surviving row_ids at start of sc.d_base (d_surv_rids stays pinned!).
-    BumpAlloc baf(sc.d_base, sc.d_cap);
+    // Stage 1: Filter & compact surviving row_ids at start of sc.d_base() (d_surv_rids stays pinned!).
+    BumpAlloc baf(sc.d_base(), sc.d_cap());
     uint32_t *d_surv_rids = baf.Alloc<uint32_t>(max_surv);
     uint8_t *after_rids_ptr = baf.cur;
     uint64_t *d_m1 = baf.Alloc<uint64_t>(256u);
@@ -7142,10 +7144,10 @@ static int RunContainsGroupedAggFlex(const ResContainsGroupSpec *spec, const Gpu
         !l1_fsst_tiles.empty() ? baf.Alloc<FlexTile>(l1_fsst_tiles.size()) : nullptr;
     if (!d_surv_rids || !d_m1 || !d_m2 || !d_pat1 || !d_shift1 || !d_tcur || !d_fmeta) return 1;
 
-    uint64_t *h_m1_p = reinterpret_cast<uint64_t *>(sc.h_meta);
-    uint64_t *h_m2_p = reinterpret_cast<uint64_t *>(sc.h_meta + 2048u);
-    uint8_t *h_pat1_p = sc.h_meta + 4096u;
-    uint8_t *h_shift1_p = sc.h_meta + 4352u;
+    uint64_t *h_m1_p = reinterpret_cast<uint64_t *>(sc.h_meta());
+    uint64_t *h_m2_p = reinterpret_cast<uint64_t *>(sc.h_meta() + 2048u);
+    uint8_t *h_pat1_p = sc.h_meta() + 4096u;
+    uint8_t *h_shift1_p = sc.h_meta() + 4352u;
     std::memset(h_m1_p, 0, 256u * sizeof(uint64_t));
     BuildShiftAndMask64(spec->like1_lit, spec->like1_len, false, h_m1_p);
     if (e_l2) {
@@ -7171,10 +7173,10 @@ static int RunContainsGroupedAggFlex(const ResContainsGroupSpec *spec, const Gpu
     auto copy_tiles_pinned = [&](FlexTile *dst, const std::vector<FlexTile> &src) -> bool {
         if (src.empty()) return true;
         const size_t nb = src.size() * sizeof(FlexTile);
-        if (sc.h_meta_cap >= pinned_tile_off + nb) {
-            std::memcpy(sc.h_meta + pinned_tile_off, src.data(), nb);
+        if (sc.h_meta_cap() >= pinned_tile_off + nb) {
+            std::memcpy(sc.h_meta() + pinned_tile_off, src.data(), nb);
             const hipError_t e =
-                hipMemcpyAsync(dst, sc.h_meta + pinned_tile_off, nb, hipMemcpyHostToDevice, stream);
+                hipMemcpyAsync(dst, sc.h_meta() + pinned_tile_off, nb, hipMemcpyHostToDevice, stream);
             pinned_tile_off += Align256(nb);
             return e == hipSuccess;
         }
@@ -7223,7 +7225,7 @@ static int RunContainsGroupedAggFlex(const ResContainsGroupSpec *spec, const Gpu
             max_surv, d_fmeta, d_fmeta + 1);
     }
 
-    uint32_t *h_fmeta = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_fmeta = reinterpret_cast<uint32_t *>(sc.h_meta());
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_fmeta, d_fmeta, 2u * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
             hipSuccess ||
@@ -7243,7 +7245,7 @@ static int RunContainsGroupedAggFlex(const ResContainsGroupSpec *spec, const Gpu
         while (dcap < max_dcap && uint64_t(dcap) < uint64_t(surv_cnt) * 4ULL) dcap <<= 1u;
     }
 
-    BumpAlloc ba(after_rids_ptr, static_cast<size_t>((sc.d_base + sc.d_cap) - after_rids_ptr));
+    BumpAlloc ba(after_rids_ptr, static_cast<size_t>((sc.d_base() + sc.d_cap()) - after_rids_ptr));
     uint32_t *d_surv_slot = ba.Alloc<uint32_t>(surv_cnt);
     uint16_t *d_slot_to_win = ba.Alloc<uint16_t>(gcap);
     uint8_t *after_win_ptr = ba.cur;
@@ -7280,8 +7282,8 @@ static int RunContainsGroupedAggFlex(const ResContainsGroupSpec *spec, const Gpu
     const unsigned hgrid = std::min<unsigned>(2048u, (gcap + 255u) / 256u);
     FlexGroupHistKernel<<<hgrid, 256, 0, stream>>>(d_gt, gcap, 1ULL, d_hist);
 
-    uint32_t *h_hist_p = reinterpret_cast<uint32_t *>(sc.h_meta);
-    uint32_t *h_retry_p = reinterpret_cast<uint32_t *>(sc.h_meta + 256u);
+    uint32_t *h_hist_p = reinterpret_cast<uint32_t *>(sc.h_meta());
+    uint32_t *h_retry_p = reinterpret_cast<uint32_t *>(sc.h_meta() + 256u);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_hist_p, d_hist, 64u * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
             hipSuccess ||
@@ -7316,7 +7318,7 @@ static int RunContainsGroupedAggFlex(const ResContainsGroupSpec *spec, const Gpu
             const uint64_t mid = lo + ((hi - lo) >> 1u);
             if (hipMemsetAsync(d_meta + 1, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
             FlexGroupCountGeKernel<<<hgrid, 256, 0, stream>>>(d_gt, gcap, mid, d_meta + 1);
-            uint32_t *h_ge_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+            uint32_t *h_ge_p = reinterpret_cast<uint32_t *>(sc.h_meta());
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_ge_p, d_meta + 1, sizeof(uint32_t), hipMemcpyDeviceToHost,
                                stream) != hipSuccess ||
@@ -7338,7 +7340,7 @@ static int RunContainsGroupedAggFlex(const ResContainsGroupSpec *spec, const Gpu
     if (hipMemsetAsync(d_meta + 1, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
     FlexContainsCollectKernel<<<hgrid, 256, 0, stream>>>(
         d_gt, d_gdist, gcap, min_thresh, d_cands, d_meta + 1);
-    uint32_t *h_cc_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_cc_p = reinterpret_cast<uint32_t *>(sc.h_meta());
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_cc_p, d_meta + 1, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
             hipSuccess ||
@@ -7351,13 +7353,13 @@ static int RunContainsGroupedAggFlex(const ResContainsGroupSpec *spec, const Gpu
 
     std::vector<FlexContainsCand> cands(cand_cnt);
     const size_t cbytes = size_t(cand_cnt) * sizeof(FlexContainsCand);
-    if (cbytes <= sc.h_meta_cap) {
-        if (hipMemcpyAsync(sc.h_meta, d_cands, cbytes, hipMemcpyDeviceToHost, stream) !=
+    if (cbytes <= sc.h_meta_cap()) {
+        if (hipMemcpyAsync(sc.h_meta(), d_cands, cbytes, hipMemcpyDeviceToHost, stream) !=
                 hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess) {
             return -1;
         }
-        std::memcpy(cands.data(), sc.h_meta, cbytes);
+        std::memcpy(cands.data(), sc.h_meta(), cbytes);
     } else if (hipMemcpyAsync(cands.data(), d_cands, cbytes, hipMemcpyDeviceToHost, stream) !=
                    hipSuccess ||
                hipStreamSynchronize(stream) != hipSuccess) {
@@ -7374,13 +7376,13 @@ static int RunContainsGroupedAggFlex(const ResContainsGroupSpec *spec, const Gpu
         if (fetch_n >= 4096u && fetch_n >= window) break;
     }
 
-    const size_t rem_win_cap = static_cast<size_t>((sc.d_base + sc.d_cap) - after_win_ptr);
+    const size_t rem_win_cap = static_cast<size_t>((sc.d_base() + sc.d_cap()) - after_win_ptr);
     std::vector<uint32_t> krids(fetch_n);
     for (uint32_t i = 0u; i < fetch_n; ++i) krids[i] = cands[i].row_id;
     std::vector<std::vector<uint8_t>> kstrs;
     std::vector<bool> knulls;
     if (!FetchFlexStringsByRowIds(key_dev, krids, stream, kstrs, knulls, after_win_ptr, rem_win_cap,
-                                  sc.h_meta, sc.h_meta_cap)) {
+                                  sc.h_meta(), sc.h_meta_cap())) {
         return -1;
     }
 
@@ -7404,7 +7406,7 @@ static int RunContainsGroupedAggFlex(const ResContainsGroupSpec *spec, const Gpu
         BumpAlloc baw(after_win_ptr, rem_win_cap);
         uint32_t *d_wslots = baw.Alloc<uint32_t>(take);
         if (!d_wslots) return 1;
-        uint32_t *h_wslots = reinterpret_cast<uint32_t *>(sc.h_meta);
+        uint32_t *h_wslots = reinterpret_cast<uint32_t *>(sc.h_meta());
         for (unsigned w = 0u; w < take; ++w) {
             h_wslots[w] = cands[order[w]].slot;
         }
@@ -7416,14 +7418,14 @@ static int RunContainsGroupedAggFlex(const ResContainsGroupSpec *spec, const Gpu
         FlexContainsScatterWinSlotsKernel<<<wblks, 256, 0, stream>>>(d_wslots, take, d_slot_to_win);
         if (e_m0 && !ComputeFlexMinForWinners(m0_dev, d_surv_rids, d_surv_slot, surv_cnt,
                                               d_slot_to_win, take, stream, m0strs, m0nulls,
-                                              after_win_ptr, rem_win_cap, sc.h_meta,
-                                              sc.h_meta_cap)) {
+                                              after_win_ptr, rem_win_cap, sc.h_meta(),
+                                              sc.h_meta_cap())) {
             return -1;
         }
         if (e_m1 && !ComputeFlexMinForWinners(m1_dev, d_surv_rids, d_surv_slot, surv_cnt,
                                               d_slot_to_win, take, stream, m1strs, m1nulls,
-                                              after_win_ptr, rem_win_cap, sc.h_meta,
-                                              sc.h_meta_cap)) {
+                                              after_win_ptr, rem_win_cap, sc.h_meta(),
+                                              sc.h_meta_cap())) {
             return -1;
         }
     }
@@ -7504,8 +7506,11 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
     const uint64_t M = use_sparse ? static_cast<uint64_t>(scol.ne_rows) : row_count;
     if (M == 0ULL) return 0;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
+    const auto comp_lane = (unordered_limit != 0 && window <= 64u)
+                               ? tqex_arena_pool::ExecLane::FAST
+                               : tqex_arena_pool::ExecLane::HEAVY;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(comp_lane, 0u);
+    if (!sc) return 1;
 
     // ------------------------------------------------------------------------
     // FAST PATH 1: Unordered LIMIT (2-pass exact)
@@ -7514,8 +7519,8 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
         const size_t need_ul = Align256(64u * sizeof(CompKey)) +
                                Align256(64u * sizeof(uint64_t)) + 4096u;
         if (!sc.Ensure(need_ul)) return 1;
-        hipStream_t stream = sc.stream;
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        hipStream_t stream = sc.stream();
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         CompKey *d_targets = ba.Alloc<CompKey>(64u);
         uint64_t *d_tcounts = ba.Alloc<uint64_t>(64u);
         uint32_t *d_num_t = ba.Alloc<uint32_t>(1u);
@@ -7532,7 +7537,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                 scol.d_row_codes, nullptr, nullptr, sample_n, filter_str_nonempty ? 1 : 0,
                 num_int_keys, dev_c[0], dev_c[1], window, d_targets, d_num_t);
         }
-        uint32_t *h_num_t = reinterpret_cast<uint32_t *>(sc.h_meta);
+        uint32_t *h_num_t = reinterpret_cast<uint32_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_num_t, d_num_t, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess)
@@ -7551,8 +7556,8 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                     scol.d_row_codes, nullptr, nullptr, M, filter_str_nonempty ? 1 : 0,
                     num_int_keys, dev_c[0], dev_c[1], d_targets, window, d_tcounts);
             }
-            CompKey *h_targets = reinterpret_cast<CompKey *>(sc.h_meta);
-            uint64_t *h_tcounts = reinterpret_cast<uint64_t *>(sc.h_meta + Align256(64u * sizeof(CompKey)));
+            CompKey *h_targets = reinterpret_cast<CompKey *>(sc.h_meta());
+            uint64_t *h_tcounts = reinterpret_cast<uint64_t *>(sc.h_meta() + Align256(64u * sizeof(CompKey)));
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_targets, d_targets, size_t(window) * sizeof(CompKey),
                                hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -7561,7 +7566,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                 hipStreamSynchronize(stream) != hipSuccess)
                 return -1;
 
-            // Copy out before FetchDictStringsBatch uses sc.h_meta!
+            // Copy out before FetchDictStringsBatch uses sc.h_meta()!
             std::vector<CompKey> keys_host(h_targets, h_targets + window);
             std::vector<uint64_t> cnts_host(h_tcounts, h_tcounts + window);
             std::vector<uint32_t> codes(window);
@@ -7620,9 +7625,9 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                 sketch_ok = sc.Ensure(calc_sketch_need(max_hcap));
             }
             if (sketch_ok) {
-                hipStream_t stream = sc.stream;
-                // Pre-allocate once so sc.d_base never reallocates and invalidates d_sketch!
-                BumpAlloc ba(sc.d_base, sc.d_cap);
+                hipStream_t stream = sc.stream();
+                // Pre-allocate once so sc.d_base() never reallocates and invalidates d_sketch!
+                BumpAlloc ba(sc.d_base(), sc.d_cap());
                 uint32_t *d_sketch = ba.Alloc<uint32_t>(kCompSketchBuckets);
                 CompSketchSlot *d_htable = ba.Alloc<CompSketchSlot>(max_hcap);
                 CompCntCand *d_cands = ba.Alloc<CompCntCand>(kGroupedAggMaxCands);
@@ -7654,9 +7659,9 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                     CompSketchHistKernel<<<sh_grid, 256, 0, stream>>>(
                         d_sketch, kCompSketchBuckets, d_bin_cnt, d_bin_rows);
 
-                    uint32_t *h_bc = reinterpret_cast<uint32_t *>(sc.h_meta);
+                    uint32_t *h_bc = reinterpret_cast<uint32_t *>(sc.h_meta());
                     uint64_t *h_br = reinterpret_cast<uint64_t *>(
-                        sc.h_meta + Align256(size_t(kCompSketchHistBins) * sizeof(uint32_t)));
+                        sc.h_meta() + Align256(size_t(kCompSketchHistBins) * sizeof(uint32_t)));
                     if (hipGetLastError() != hipSuccess ||
                         hipMemcpyAsync(h_bc, d_bin_cnt,
                                        size_t(kCompSketchHistBins) * sizeof(uint32_t),
@@ -7667,7 +7672,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                         hipStreamSynchronize(stream) != hipSuccess)
                         return -1;
 
-                    // Copy out of sc.h_meta before subsequent D2H calls reuse it!
+                    // Copy out of sc.h_meta() before subsequent D2H calls reuse it!
                     uint32_t bin_cnt[kCompSketchHistBins];
                     uint64_t bin_rows[kCompSketchHistBins];
                     std::memcpy(bin_cnt, h_bc, sizeof(bin_cnt));
@@ -7770,9 +7775,9 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                             CompSketchTblHistKernel<<<th_grid, 256, 0, stream>>>(
                                 d_htable, cur_hcap, cur_thresh, d_shist, d_ge_cnt);
 
-                            uint32_t *h_shist_p = reinterpret_cast<uint32_t *>(sc.h_meta);
-                            uint32_t *h_ge_p = reinterpret_cast<uint32_t *>(sc.h_meta + 256u);
-                            uint32_t *h_rt_p = reinterpret_cast<uint32_t *>(sc.h_meta + 512u);
+                            uint32_t *h_shist_p = reinterpret_cast<uint32_t *>(sc.h_meta());
+                            uint32_t *h_ge_p = reinterpret_cast<uint32_t *>(sc.h_meta() + 256u);
+                            uint32_t *h_rt_p = reinterpret_cast<uint32_t *>(sc.h_meta() + 512u);
                             if (hipGetLastError() != hipSuccess ||
                                 hipMemcpyAsync(h_shist_p, d_shist, 32u * sizeof(uint32_t),
                                                hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -7818,7 +7823,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                                     uint32_t hi =
                                         (stop_bin < 31) ? ((2u << stop_bin) - 1u) : UINT32_MAX;
                                     uint32_t best_t = min_thresh;
-                                    uint32_t *h_tmp = reinterpret_cast<uint32_t *>(sc.h_meta);
+                                    uint32_t *h_tmp = reinterpret_cast<uint32_t *>(sc.h_meta());
                                     while (lo <= hi) {
                                         const uint32_t mid = lo + ((hi - lo) >> 1);
                                         if (hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t),
@@ -7850,7 +7855,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                                 CompSketchTblCollectKernel<<<th_grid, 256, 0, stream>>>(
                                     d_htable, cur_hcap, min_thresh, scol.d_row_codes, num_int_keys,
                                     dev_c[0], dev_c[1], d_cands, d_cand_cnt);
-                                uint32_t *h_cc = reinterpret_cast<uint32_t *>(sc.h_meta);
+                                uint32_t *h_cc = reinterpret_cast<uint32_t *>(sc.h_meta());
                                 if (hipGetLastError() != hipSuccess ||
                                     hipMemcpyAsync(h_cc, d_cand_cnt, sizeof(uint32_t),
                                                    hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -7862,13 +7867,13 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
 
                                 std::vector<CompCntCand> cands(cand_cnt);
                                 const size_t cbytes = size_t(cand_cnt) * sizeof(CompCntCand);
-                                if (cbytes <= sc.h_meta_cap) {
-                                    if (hipMemcpyAsync(sc.h_meta, d_cands, cbytes,
+                                if (cbytes <= sc.h_meta_cap()) {
+                                    if (hipMemcpyAsync(sc.h_meta(), d_cands, cbytes,
                                                        hipMemcpyDeviceToHost, stream) !=
                                             hipSuccess ||
                                         hipStreamSynchronize(stream) != hipSuccess)
                                         return -1;
-                                    std::memcpy(cands.data(), sc.h_meta, cbytes);
+                                    std::memcpy(cands.data(), sc.h_meta(), cbytes);
                                 } else {
                                     if (hipMemcpyAsync(cands.data(), d_cands, cbytes,
                                                        hipMemcpyDeviceToHost, stream) !=
@@ -7904,7 +7909,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                                     uint32_t *d_wcnts = reinterpret_cast<uint32_t *>(d_cands);
                                     CompSketchTblCollectCountsKernel<<<th_grid, 256, 0, stream>>>(
                                         d_htable, cur_hcap, witness_lb, d_wcnts, d_cand_cnt);
-                                    uint32_t *h_wn = reinterpret_cast<uint32_t *>(sc.h_meta);
+                                    uint32_t *h_wn = reinterpret_cast<uint32_t *>(sc.h_meta());
                                     if (hipGetLastError() != hipSuccess ||
                                         hipMemcpyAsync(h_wn, d_cand_cnt, sizeof(uint32_t),
                                                        hipMemcpyDeviceToHost, stream) !=
@@ -7913,8 +7918,8 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                                         return -1;
                                     const uint32_t wcnt = *h_wn;
                                     if (wcnt >= window && wcnt <= kGroupedAggMaxCands &&
-                                        size_t(wcnt) * sizeof(uint32_t) <= sc.h_meta_cap) {
-                                        uint32_t *h_wc = reinterpret_cast<uint32_t *>(sc.h_meta);
+                                        size_t(wcnt) * sizeof(uint32_t) <= sc.h_meta_cap()) {
+                                        uint32_t *h_wc = reinterpret_cast<uint32_t *>(sc.h_meta());
                                         if (hipMemcpyAsync(h_wc, d_wcnts,
                                                            size_t(wcnt) * sizeof(uint32_t),
                                                            hipMemcpyDeviceToHost, stream) !=
@@ -8005,10 +8010,10 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                 }
             }
 
-            hipStream_t stream = sc.stream;
+            hipStream_t stream = sc.stream();
             const uint32_t pgrid =
                 static_cast<uint32_t>(std::min<uint64_t>((M + 255ULL) / 256ULL, 4096ULL));
-            BumpAlloc ba(sc.d_base, sc.d_cap);
+            BumpAlloc ba(sc.d_base(), sc.d_cap());
             CompPackedSlot *d_ptable = ba.Alloc<CompPackedSlot>(pcap);
             CompCntCand *d_pcands = ba.Alloc<CompCntCand>(kGroupedAggMaxCands);
             uint32_t *d_phist = ba.Alloc<uint32_t>(32u);
@@ -8047,8 +8052,8 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
 
             const uint32_t phgrid = std::min<uint32_t>(2048u, (pcap + 255u) / 256u);
             CompPackedHistKernel<<<phgrid, 256, 0, stream>>>(d_ptable, pcap, d_phist);
-            uint32_t *h_phist = reinterpret_cast<uint32_t *>(sc.h_meta);
-            uint32_t *h_pretry = reinterpret_cast<uint32_t *>(sc.h_meta + 256u);
+            uint32_t *h_phist = reinterpret_cast<uint32_t *>(sc.h_meta());
+            uint32_t *h_pretry = reinterpret_cast<uint32_t *>(sc.h_meta() + 256u);
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_phist, d_phist, 32u * sizeof(uint32_t), hipMemcpyDeviceToHost,
                                stream) != hipSuccess ||
@@ -8081,7 +8086,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                 uint32_t lo = min_thresh;
                 uint32_t hi = (stop_bin < 31) ? ((2u << stop_bin) - 1u) : UINT32_MAX;
                 uint32_t best_t = min_thresh;
-                uint32_t *h_tmp = reinterpret_cast<uint32_t *>(sc.h_meta);
+                uint32_t *h_tmp = reinterpret_cast<uint32_t *>(sc.h_meta());
                 while (lo <= hi) {
                     const uint32_t mid = lo + ((hi - lo) >> 1);
                     if (hipMemsetAsync(d_pcand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess)
@@ -8109,7 +8114,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
             CompPackedCollectKernel<<<phgrid, 256, 0, stream>>>(
                 d_ptable, pcap, min_thresh, (num_int_keys == 1u) ? 1 : 0, pack_base_min, d_pcands,
                 d_pcand_cnt);
-            uint32_t *h_cc = reinterpret_cast<uint32_t *>(sc.h_meta);
+            uint32_t *h_cc = reinterpret_cast<uint32_t *>(sc.h_meta());
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_cc, d_pcand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost,
                                stream) != hipSuccess ||
@@ -8121,12 +8126,12 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
 
             std::vector<CompCntCand> cands(cand_cnt);
             const size_t cbytes = size_t(cand_cnt) * sizeof(CompCntCand);
-            if (cbytes <= sc.h_meta_cap) {
-                if (hipMemcpyAsync(sc.h_meta, d_pcands, cbytes, hipMemcpyDeviceToHost, stream) !=
+            if (cbytes <= sc.h_meta_cap()) {
+                if (hipMemcpyAsync(sc.h_meta(), d_pcands, cbytes, hipMemcpyDeviceToHost, stream) !=
                         hipSuccess ||
                     hipStreamSynchronize(stream) != hipSuccess)
                     return -1;
-                std::memcpy(cands.data(), sc.h_meta, cbytes);
+                std::memcpy(cands.data(), sc.h_meta(), cbytes);
             } else {
                 if (hipMemcpyAsync(cands.data(), d_pcands, cbytes, hipMemcpyDeviceToHost, stream) !=
                         hipSuccess ||
@@ -8173,7 +8178,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
         }
     }
 
-    hipStream_t stream = sc.stream;
+    hipStream_t stream = sc.stream();
     const uint32_t grid = static_cast<uint32_t>(std::min<uint64_t>((M + 255ULL) / 256ULL, 4096ULL));
     uint32_t *d_bloomB = nullptr;
     CompCntSlot *d_table = nullptr;
@@ -8184,8 +8189,8 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
 
     if (use_bloom) {
         const size_t b_bytes = Align256(size_t(kBloomWords) * sizeof(uint32_t));
-        d_bloomB = reinterpret_cast<uint32_t *>(sc.d_base);
-        uint32_t *d_bloomA = reinterpret_cast<uint32_t *>(sc.d_base + b_bytes);
+        d_bloomB = reinterpret_cast<uint32_t *>(sc.d_base());
+        uint32_t *d_bloomA = reinterpret_cast<uint32_t *>(sc.d_base() + b_bytes);
         if (hipMemsetAsync(d_bloomB, 0, b_bytes * 2u, stream) != hipSuccess) return -1;
 
         if (use_sparse) {
@@ -8199,14 +8204,14 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
         }
 
         // Stage 2 reuses d_bloomA's memory right after d_bloomB!
-        BumpAlloc ba(sc.d_base + b_bytes, sc.d_cap - b_bytes);
+        BumpAlloc ba(sc.d_base() + b_bytes, sc.d_cap() - b_bytes);
         d_table = ba.Alloc<CompCntSlot>(cap);
         d_cands = ba.Alloc<CompCntCand>(kGroupedAggMaxCands);
         d_hist = ba.Alloc<uint32_t>(64u);
         d_retry = ba.Alloc<uint32_t>(1u);
         d_cand_cnt = ba.Alloc<uint32_t>(1u);
     } else {
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         d_table = ba.Alloc<CompCntSlot>(cap);
         d_cands = ba.Alloc<CompCntCand>(kGroupedAggMaxCands);
         d_hist = ba.Alloc<uint32_t>(64u);
@@ -8245,8 +8250,8 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
 
     const uint32_t hgrid = std::min<uint32_t>(1024u, (cap + 255u) / 256u);
     CompCntHistKernel<<<hgrid, 256, 0, stream>>>(d_table, cap, d_hist);
-    uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta);
-    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 512u);
+    uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta());
+    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + 512u);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_hist, d_hist, 64u * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -8274,7 +8279,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
         uint64_t lo = min_thresh;
         uint64_t hi = (stop_bin < 63) ? ((2ULL << stop_bin) - 1ULL) : UINT64_MAX;
         uint64_t best_t = min_thresh;
-        uint32_t *h_tmp = reinterpret_cast<uint32_t *>(sc.h_meta);
+        uint32_t *h_tmp = reinterpret_cast<uint32_t *>(sc.h_meta());
         while (lo <= hi) {
             const uint64_t mid = lo + ((hi - lo) >> 1);
             if (hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
@@ -8373,8 +8378,8 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
     uint32_t dcap = 4096u;
     while (dcap < max_dcap && static_cast<uint64_t>(dcap) < M * 2ULL) dcap <<= 1u;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, 0u);
+    if (!sc) return 1;
     const uint32_t grid = static_cast<uint32_t>(std::min<uint64_t>((M + 255ULL) / 256ULL, 4096ULL));
 
     std::vector<StrDistCand> cands;
@@ -8389,9 +8394,9 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
                             Align256(size_t(num_slots) * sizeof(uint32_t)) +
                             Align256(size_t(kGroupedAggMaxCands) * sizeof(StrDistCand)) + 8192u;
         if (!sc.Ensure(need)) return 1;
-        hipStream_t stream = sc.stream;
+        hipStream_t stream = sc.stream();
 
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         uint32_t *d_seen = ba.Alloc<uint32_t>(dcap);
         uint32_t *d_gdist = ba.Alloc<uint32_t>(num_slots);
         StrDistCand *d_cands = ba.Alloc<StrDistCand>(kGroupedAggMaxCands);
@@ -8419,8 +8424,8 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
 
         const uint32_t hgrid = std::min<uint32_t>(1024u, (num_slots + 255u) / 256u);
         StrDistDenseHistKernel<<<hgrid, 256, 0, stream>>>(d_gdist, num_slots, d_hist);
-        uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta);
-        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 256u);
+        uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta());
+        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + 256u);
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_hist, d_hist, 33u * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -8445,7 +8450,7 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
             uint64_t lo = min_thresh;
             uint64_t hi = (1ULL << stop_bin) - 1ULL;
             uint64_t best_t = min_thresh;
-            uint32_t *h_tmp = reinterpret_cast<uint32_t *>(sc.h_meta);
+            uint32_t *h_tmp = reinterpret_cast<uint32_t *>(sc.h_meta());
             while (lo <= hi) {
                 const uint64_t mid = lo + ((hi - lo) >> 1);
                 if (hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
@@ -8502,9 +8507,9 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
                             Align256(size_t(gcap) * sizeof(StrDistGrpSlot)) +
                             Align256(size_t(kGroupedAggMaxCands) * sizeof(StrDistCand)) + 8192u;
         if (!sc.Ensure(need)) return 1;
-        hipStream_t stream = sc.stream;
+        hipStream_t stream = sc.stream();
 
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         uint32_t *d_seen = ba.Alloc<uint32_t>(dcap);
         StrDistGrpSlot *d_gtable = ba.Alloc<StrDistGrpSlot>(gcap);
         StrDistCand *d_cands = ba.Alloc<StrDistCand>(kGroupedAggMaxCands);
@@ -8532,8 +8537,8 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
 
         const uint32_t hgrid = std::min<uint32_t>(1024u, (gcap + 255u) / 256u);
         StrDistPairHistKernel<<<hgrid, 256, 0, stream>>>(d_gtable, gcap, d_hist);
-        uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta);
-        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 512u);
+        uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta());
+        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + 512u);
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_hist, d_hist, 65u * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -8558,7 +8563,7 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
             uint64_t lo = min_thresh;
             uint64_t hi = (stop_bin < 64) ? ((1ULL << stop_bin) - 1ULL) : UINT64_MAX;
             uint64_t best_t = min_thresh;
-            uint32_t *h_tmp = reinterpret_cast<uint32_t *>(sc.h_meta);
+            uint32_t *h_tmp = reinterpret_cast<uint32_t *>(sc.h_meta());
             while (lo <= hi) {
                 const uint64_t mid = lo + ((hi - lo) >> 1);
                 if (hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
@@ -8743,8 +8748,8 @@ int ResContainsGroupedAgg(const ResContainsGroupSpec *spec,
     const uint32_t nw1_raw = (l1_col->num_unique + 32u) / 32u;
     const uint32_t nw1 = std::max<uint32_t>(8u, (nw1_raw + 7u) & ~7u);
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, 0u);
+    if (!sc) return 1;
 
     // Pre-size scratch ONCE so Phase 2 NEVER reallocates and invalidates d_surv_rids!
     uint32_t max_surv = 8u << 20;  // 8M surviving rows (32 MiB)
@@ -8771,8 +8776,8 @@ int ResContainsGroupedAgg(const ResContainsGroupSpec *spec,
         if (!sc.Ensure(calc_need(max_surv, max_gcap, max_dcap))) return 1;
     }
 
-    hipStream_t stream = sc.stream;
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    hipStream_t stream = sc.stream();
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     uint8_t *d_pat1 = ba.Alloc<uint8_t>(64u);
     uint8_t *d_shift1 = ba.Alloc<uint8_t>(256u);
     uint8_t *d_pat2 = ba.Alloc<uint8_t>(64u);
@@ -8794,11 +8799,11 @@ int ResContainsGroupedAgg(const ResContainsGroupSpec *spec,
         !d_grp || !d_cands || !d_surv_cnt || !d_hist || !d_retry || !d_cand_cnt)
         return 1;
 
-    // Stage Horspool256 tables in pinned sc.h_meta and upload async
-    uint8_t *h_pat1 = sc.h_meta;
-    uint8_t *h_shift1 = sc.h_meta + 64u;
-    uint8_t *h_pat2 = sc.h_meta + 320u;
-    uint8_t *h_shift2 = sc.h_meta + 384u;
+    // Stage Horspool256 tables in pinned sc.h_meta() and upload async
+    uint8_t *h_pat1 = sc.h_meta();
+    uint8_t *h_shift1 = sc.h_meta() + 64u;
+    uint8_t *h_pat2 = sc.h_meta() + 320u;
+    uint8_t *h_shift2 = sc.h_meta() + 384u;
     PrepareHorspool256(spec->like1_lit, spec->like1_len, h_pat1, h_shift1);
     if (hipMemcpyAsync(d_pat1, h_pat1, 64u, hipMemcpyHostToDevice, stream) != hipSuccess ||
         hipMemcpyAsync(d_shift1, h_shift1, 256u, hipMemcpyHostToDevice, stream) != hipSuccess)
@@ -8863,7 +8868,7 @@ int ResContainsGroupedAgg(const ResContainsGroupSpec *spec,
             d_surv1, max_surv, d_surv_cnt);
     }
 
-    uint32_t *h_scnt = reinterpret_cast<uint32_t *>(sc.h_meta + 1024u);
+    uint32_t *h_scnt = reinterpret_cast<uint32_t *>(sc.h_meta() + 1024u);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_scnt, d_surv_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipStreamSynchronize(stream) != hipSuccess)
@@ -8933,8 +8938,8 @@ int ResContainsGroupedAgg(const ResContainsGroupSpec *spec,
     // Step 5: Histogram + Collect Top-window + D2H ONLY winning strings!
     // ------------------------------------------------------------------------
     ContainsGrpHistKernel<<<igrid, 256, 0, stream>>>(d_grp, gcap, d_hist);
-    uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta);
-    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 512u);
+    uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta());
+    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + 512u);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_hist, d_hist, 64u * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -8960,7 +8965,7 @@ int ResContainsGroupedAgg(const ResContainsGroupSpec *spec,
         uint64_t lo = min_thresh;
         uint64_t hi = (stop_bin < 63) ? ((2ULL << stop_bin) - 1ULL) : UINT64_MAX;
         uint64_t best_t = min_thresh;
-        uint32_t *h_tmp = reinterpret_cast<uint32_t *>(sc.h_meta);
+        uint32_t *h_tmp = reinterpret_cast<uint32_t *>(sc.h_meta());
         while (lo <= hi) {
             const uint64_t mid = lo + ((hi - lo) >> 1);
             if (hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
