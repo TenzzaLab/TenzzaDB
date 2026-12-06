@@ -2459,7 +2459,7 @@ __global__ void NativeCompFullSketchBuildKernel(
             } else if (rc1 == 0u) {
                 rb1 = b;
                 rc1 = 1u;
-            } else if (rc0 < rc1 || (rc0 == rc1 && (rr++ & 1u) == 0u)) {
+            } else if ((rc0 < rc1) | ((rc0 == rc1) & (((rr++) & 1u) == 0u))) {
                 flush_lds(rb0, rc0);
                 rb0 = b;
                 rc0 = 1u;
@@ -3489,7 +3489,7 @@ __global__ void NativeStrDistFlatSketchKernel(const uint64_t *__restrict__ preco
         } else if (rc1 == 0u) {
             rb1 = b;
             rc1 = 1u;
-        } else if (rc0 < rc1 || (rc0 == rc1 && (rr++ & 1u) == 0u)) {
+        } else if ((rc0 < rc1) | ((rc0 == rc1) & (((rr++) & 1u) == 0u))) {
             flush_lds(rb0, rc0);
             rb0 = b;
             rc0 = 1u;

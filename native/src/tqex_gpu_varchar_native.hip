@@ -2003,7 +2003,7 @@ __global__ void LenAvgDenseKeyCountKernel(const void *__restrict__ key_data, uin
         } else if (rc1 == 0u) {
             rs1 = slot;
             rc1 = 1u;
-        } else if (rc0 < rc1 || (rc0 == rc1 && (rr++ & 1u) == 0u)) {
+        } else if ((rc0 < rc1) | ((rc0 == rc1) & (((rr++) & 1u) == 0u))) {
             flush_smem(rs0, rc0);
             rs0 = slot;
             rc0 = 1u;
@@ -2097,7 +2097,7 @@ __global__ void NativeLenAvgDenseHotKernel(VNativeDevView v,
             rh1 = hid;
             rc1 = 1u;
             rl1 = static_cast<uint64_t>(slen_val);
-        } else if (rc0 < rc1 || (rc0 == rc1 && (rr++ & 1u) == 0u)) {
+        } else if ((rc0 < rc1) | ((rc0 == rc1) & (((rr++) & 1u) == 0u))) {
             atomicAdd(&s_cnt[rh0], rc0);
             atomicAdd(reinterpret_cast<U64 *>(&s_lsum[rh0]), static_cast<U64>(rl0));
             rh0 = hid;
@@ -2368,7 +2368,7 @@ __global__ void NativeLenAvgDenseKernel(VNativeDevView v,
                 rs1 = slot;
                 rc1 = 1u;
                 rl1 = static_cast<uint64_t>(slen_val);
-            } else if (rc0 < rc1 || (rc0 == rc1 && (rr++ & 1u) == 0u)) {
+            } else if ((rc0 < rc1) | ((rc0 == rc1) & (((rr++) & 1u) == 0u))) {
                 flush_smem(rs0, rc0, rl0);
                 rs0 = slot;
                 rc0 = 1u;
@@ -3347,7 +3347,7 @@ __global__ void NativeHavingSketchFlatHashKernel(const uint64_t *__restrict__ pr
         } else if (rc1 == 0u) {
             rb1 = b;
             rc1 = 1u;
-        } else if (rc0 < rc1 || (rc0 == rc1 && (rr++ & 1u) == 0u)) {
+        } else if ((rc0 < rc1) | ((rc0 == rc1) & (((rr++) & 1u) == 0u))) {
             flush_lds(rb0, rc0);
             rb0 = b;
             rc0 = 1u;
@@ -3561,7 +3561,7 @@ __global__ void NativeKeyAggHavingSketchKernel(VNativeDevView v,
             } else if (rc1 == 0u) {
                 rb1 = b;
                 rc1 = wt;
-            } else if (rc0 < rc1 || (rc0 == rc1 && (rr++ & 1u) == 0u)) {
+            } else if ((rc0 < rc1) | ((rc0 == rc1) & (((rr++) & 1u) == 0u))) {
                 flush_lds(rb0, rc0);
                 rb0 = b;
                 rc0 = wt;
@@ -5463,7 +5463,7 @@ __global__ void NativeCountSketchBuildKernel(VNativeDevView v,
         } else if (rc1 == 0u) {
             rb1 = b;
             rc1 = wt;
-        } else if (rc0 < rc1 || (rc0 == rc1 && (rr++ & 1u) == 0u)) {
+        } else if ((rc0 < rc1) | ((rc0 == rc1) & (((rr++) & 1u) == 0u))) {
             flush_lds(rb0, rc0);
             rb0 = b;
             rc0 = wt;
@@ -5646,7 +5646,7 @@ __global__ void NativeCountSketchBuildFlatHashKernel(const uint64_t *__restrict_
         } else if (rc1 == 0u) {
             rb1 = b;
             rc1 = 1u;
-        } else if (rc0 < rc1 || (rc0 == rc1 && (rr++ & 1u) == 0u)) {
+        } else if ((rc0 < rc1) | ((rc0 == rc1) & (((rr++) & 1u) == 0u))) {
             flush_lds(rb0, rc0);
             rb0 = b;
             rc0 = 1u;

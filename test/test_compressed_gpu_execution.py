@@ -387,6 +387,37 @@ def test_item1_all_seven_encodings_and_anti_fallback(tmp_path: Path):
                     expect_zero_fallback=True,
                 )
 
+            # Exercise dense HAVING > 1024 hot-key length-avg combiner on both Dictionary and FSST
+            # segments (guards against ROCm/CUDA compiler CFG codegen regressions on tie evictions).
+            for sql in (
+                "SELECT c_bp_const_mode, AVG(STRLEN(c_dict)) AS l, COUNT(*) AS c "
+                "FROM synth_all7 WHERE c_dict <> '' GROUP BY c_bp_const_mode "
+                "HAVING COUNT(*) > 1024 ORDER BY l DESC LIMIT 200",
+                "SELECT c_bp_const_mode, AVG(STRLEN(c_fsst)) AS l, COUNT(*) AS c "
+                "FROM synth_all7 WHERE c_fsst <> '' GROUP BY c_bp_const_mode "
+                "HAVING COUNT(*) > 1024 ORDER BY l DESC LIMIT 200",
+            ):
+                act_rows, _, _ = _run_checked(
+                    gpu_conn,
+                    cpu_conn,
+                    sql,
+                    ordered=False,
+                    db_path=db_path,
+                    expect_tier="fused",
+                    expect_layouts=("COL_VARCHAR_NATIVE_COMP", "COL_FIXED_COMP"),
+                    expect_zero_fallback=True,
+                )
+                exp_rows = cpu_conn.execute(sql).fetchall()
+                assert len(act_rows) == len(exp_rows) and len(act_rows) >= 90
+                exp_map = {r[0]: (float(r[1]), int(r[2])) for r in exp_rows}
+                for key, avg_v, cnt_v in act_rows:
+                    assert key in exp_map
+                    e_avg, e_cnt = exp_map[key]
+                    assert int(cnt_v) == e_cnt, f"COUNT mismatch for key={key}: {cnt_v} vs {e_cnt}"
+                    assert math.isclose(float(avg_v), e_avg, rel_tol=1e-9, abs_tol=1e-9), (
+                        f"AVG mismatch for key={key}: {avg_v} vs {e_avg}"
+                    )
+
             # > 4 KB overflow string segment must fail closed per-segment with
             # rg_scan_fallback_count > 0 while keeping non-overflow segments compressed!
             ov_rows, _, ov_stats = _run_checked(
