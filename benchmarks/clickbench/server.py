@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""Python stdlib ThreadingHTTPServer wrapper for ClickBench TQEX runs.
+
+Conforms strictly to ClickHouse/ClickBench/lib/benchmark-common.sh and
+ClickBench/random/ participation contracts:
+- Zero third-party web server dependencies (stdlib http.server only).
+- Zero custom TQEX_* capacity tuning env vars (true "tuned": "no").
+- GET /health returns HTTP 200 immediately even before hits.db exists.
+- Lazy read-only DB open on POST /load or POST /query.
+- Thread-safe reusable DuckDB cursor pool supporting concurrent POST /query
+  workers (e.g. RANDOM_PARALLEL_QUERIES=4) while reusing a hot primary session
+  for sequential runs with zero extra overhead.
+- Executes arbitrary SQL (zero query-ID lookup) and times full execution
+  including fetching and formatting/serializing all returned rows.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import datetime
+import decimal
+import json
+import math
+import os
+import pathlib
+import queue
+import re
+import signal
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+
+def _bootstrap_tqex_import() -> None:
+    here = pathlib.Path(__file__).resolve()
+    candidates: list[pathlib.Path] = []
+    configured_root = os.environ.get("TQEX_PROJECT_ROOT")
+    if configured_root:
+        candidates.append(pathlib.Path(configured_root).expanduser())
+    if len(here.parents) >= 3:
+        candidates.append(here.parents[2])
+    candidates.append(here.parent / "tqex_repo")
+    for root in candidates:
+        if (root / "tqex" / "__init__.py").is_file():
+            root_str = str(root)
+            if root_str not in sys.path:
+                sys.path.insert(0, root_str)
+            break
+
+
+_bootstrap_tqex_import()
+import tqex  # noqa: E402
+
+
+MEMORY_LIMIT_RE = re.compile(r"^[1-9]\d*(?:KB|MB|GB|TB)$")
+
+
+def detect_cuda_available() -> bool:
+    """Detect whether at least one CUDA GPU is available without importing PyTorch."""
+    for lib_name in ("libcuda.so.1", "libcuda.so"):
+        try:
+            lib = ctypes.CDLL(lib_name)
+        except OSError:
+            continue
+        try:
+            if lib.cuInit(0) != 0:
+                return False
+            count = ctypes.c_int(0)
+            if lib.cuDeviceGetCount(ctypes.byref(count)) != 0:
+                return False
+            return count.value > 0
+        except Exception:
+            return False
+    return False
+
+
+def compute_default_memory_limit() -> str:
+    """Return integer ~75% of host physical RAM (min 6GB) formatted as '<N>GB'."""
+    override = os.environ.get("BENCH_TQEX_MEMORY_LIMIT", "").strip().upper()
+    if override and MEMORY_LIMIT_RE.fullmatch(override):
+        return override
+
+    host_bytes = 0
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    host_bytes = int(line.split()[1]) * 1024
+                    break
+    except (OSError, ValueError):
+        host_bytes = 0
+
+    if host_bytes <= 0:
+        try:
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            phys_pages = os.sysconf("SC_PHYS_PAGES")
+            if page_size > 0 and phys_pages > 0:
+                host_bytes = page_size * phys_pages
+        except (AttributeError, OSError, ValueError):
+            host_bytes = 0
+
+    gb = max(6, int(host_bytes * 0.75 // (1024**3))) if host_bytes > 0 else 6
+    return f"{gb}GB"
+
+
+def detect_runtime_mode() -> str:
+    """Inspect /proc/self/maps to report whether libtqex_libtorch.so was loaded."""
+    try:
+        maps = pathlib.Path("/proc/self/maps").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return "FAST_ONLY"
+    return "LIBTORCH" if "libtqex_libtorch.so" in maps else "FAST_ONLY"
+
+
+def _escape_tsv_text(text: str) -> str:
+    return (
+        text.replace("\\", "\\\\")
+        .replace("\t", "\\t")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+    )
+
+
+def format_tsv_cell(value: Any) -> str:
+    """Format one result cell for TSV output compatible with ClickBench validate.py."""
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "inf" if value > 0 else "-inf"
+        return repr(value)
+    if isinstance(value, decimal.Decimal):
+        return str(value)
+    if isinstance(value, datetime.datetime):
+        return value.isoformat(sep=" ")
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return _escape_tsv_text(bytes(value).decode("utf-8", errors="replace"))
+    return _escape_tsv_text(str(value))
+
+
+def format_rows_tsv(rows: list[tuple[Any, ...]]) -> str:
+    """Serialize all rows untruncated as tab-separated lines."""
+    if not rows:
+        return ""
+    return "\n".join("\t".join(format_tsv_cell(cell) for cell in row) for row in rows)
+
+
+def serialize_json_cell(value: Any) -> Any:
+    """Convert one result cell into a JSON-serializable value preserving exact types."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return str(value)
+        return value
+    if isinstance(value, decimal.Decimal):
+        return float(value) if not value.is_nan() else "NaN"
+    if isinstance(value, datetime.datetime):
+        return value.isoformat(sep=" ")
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
+
+
+class TqexServerState:
+    """Manages lazy read-only TQEX DB open and a thread-safe reusable cursor pool."""
+
+    def __init__(
+        self,
+        *,
+        db_path: str | os.PathLike[str],
+        device: str | None = None,
+        mode: str = "auto",
+        require_native: bool = False,
+        memory_limit: str | None = None,
+        temp_directory: str | os.PathLike[str] | None = None,
+        trace_status: bool = False,
+    ) -> None:
+        self.db_path = pathlib.Path(db_path)
+        self._explicit_device = bool(device)
+        self.device = device.strip().lower() if device else ("cuda:0" if detect_cuda_available() else "cpu")
+        self.mode = mode.strip().lower()
+        self.require_native = bool(require_native)
+        self.memory_limit = memory_limit or compute_default_memory_limit()
+        if temp_directory is not None:
+            self.temp_directory = pathlib.Path(temp_directory)
+        else:
+            self.temp_directory = self.db_path.resolve().parent / ".tqex-tmp"
+        self.trace_status = bool(trace_status)
+
+        self._init_lock = threading.Lock()
+        self._cursor_create_lock = threading.Lock()
+        self._conn: tqex.TqexConnection | None = None
+        self._primary_cursor: Any = None
+        self._cursor_pool: queue.LifoQueue[Any] = queue.LifoQueue()
+        self._extra_cursors: set[Any] = set()
+        self._closed = False
+
+    def _configure_cursor(self, cursor: Any) -> None:
+        cursor.execute(f"SET tqex_execution_mode='{self.mode}'")
+        cursor.execute(f"SET tqex_device='{self.device}'")
+        cursor.execute(f"SET tqex_required={'true' if self.require_native else 'false'}")
+        cursor.execute("SET tqex_expression_fusion='auto'")
+
+    def _ensure_open(self) -> None:
+        if self._conn is not None:
+            return
+        with self._init_lock:
+            if self._conn is not None:
+                return
+            if self._closed:
+                raise RuntimeError("TQEX server is shutting down")
+            if not self.db_path.is_file():
+                raise FileNotFoundError(f"database not found: {self.db_path}")
+
+            chosen_device = self.device
+            try:
+                conn = tqex.connect(
+                    self.db_path,
+                    mode=self.mode,
+                    device=chosen_device,
+                    read_only=True,
+                    require_native=self.require_native,
+                    cpu_threads=8,
+                    memory_limit=self.memory_limit,
+                    temp_directory=self.temp_directory,
+                )
+            except Exception:
+                if self._explicit_device or chosen_device == "cpu":
+                    raise
+                chosen_device = "cpu"
+                conn = tqex.connect(
+                    self.db_path,
+                    mode=self.mode,
+                    device=chosen_device,
+                    read_only=True,
+                    require_native=self.require_native,
+                    cpu_threads=8,
+                    memory_limit=self.memory_limit,
+                    temp_directory=self.temp_directory,
+                )
+
+            self.device = chosen_device
+            self._conn = conn
+            self._primary_cursor = conn._connection
+            self._cursor_pool.put(self._primary_cursor)
+
+    def _acquire_cursor(self) -> Any:
+        self._ensure_open()
+        try:
+            return self._cursor_pool.get_nowait()
+        except queue.Empty:
+            pass
+        with self._cursor_create_lock:
+            assert self._conn is not None
+            cur = self._conn.cursor()
+            self._configure_cursor(cur)
+            self._extra_cursors.add(cur)
+            return cur
+
+    def _release_cursor(self, cursor: Any, *, healthy: bool) -> None:
+        if self._closed:
+            if cursor is not self._primary_cursor:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
+                with self._cursor_create_lock:
+                    self._extra_cursors.discard(cursor)
+            return
+        if healthy or cursor is self._primary_cursor:
+            self._cursor_pool.put(cursor)
+            return
+        with self._cursor_create_lock:
+            self._extra_cursors.discard(cursor)
+        try:
+            cursor.close()
+        except Exception:
+            pass
+
+    def load(self) -> dict[str, Any]:
+        """Lazily open hits.db read-only and warm runtime without touching hits data."""
+        t0 = time.perf_counter()
+        cur = self._acquire_cursor()
+        healthy = True
+        try:
+            cur.execute("SELECT 1").fetchall()
+        except Exception:
+            healthy = False
+            raise
+        finally:
+            self._release_cursor(cur, healthy=healthy)
+        elapsed = time.perf_counter() - t0
+        return {"status": "ok", "elapsed": elapsed}
+
+    def query(self, sql: str) -> dict[str, Any]:
+        """Execute arbitrary SQL and return untruncated TSV output, rows, columns, and elapsed."""
+        cur = self._acquire_cursor()
+        healthy = True
+        try:
+            t0 = time.perf_counter()
+            rel = cur.execute(sql)
+            description = cur.description or ()
+            columns = [str(item[0]) for item in description]
+            raw_rows = rel.fetchall() if description else []
+            output = format_rows_tsv(raw_rows)
+            json_rows = [[serialize_json_cell(cell) for cell in row] for row in raw_rows]
+            elapsed = time.perf_counter() - t0
+
+            payload: dict[str, Any] = {
+                "elapsed": elapsed,
+                "output": output,
+                "rows": json_rows,
+                "columns": columns,
+            }
+            if self.trace_status:
+                srow = cur.execute("SELECT * FROM tqex_hook_status()").fetchone()
+                scols = [str(item[0]) for item in (cur.description or ())]
+                status_map = dict(zip(scols, srow)) if srow is not None else {}
+                payload["status"] = {k: serialize_json_cell(v) for k, v in status_map.items()}
+                payload["runtime_mode"] = detect_runtime_mode()
+            return payload
+        except Exception:
+            healthy = False
+            raise
+        finally:
+            self._release_cursor(cur, healthy=healthy)
+
+    def data_size(self) -> int:
+        try:
+            return int(self.db_path.stat().st_size)
+        except OSError:
+            return 0
+
+    def status_summary(self) -> dict[str, Any]:
+        return {
+            "db_path": str(self.db_path),
+            "db_open": self._conn is not None,
+            "device": self.device,
+            "mode": self.mode,
+            "require_native": self.require_native,
+            "memory_limit": self.memory_limit,
+            "runtime_mode": detect_runtime_mode(),
+        }
+
+    def close(self) -> None:
+        with self._init_lock:
+            self._closed = True
+            with self._cursor_create_lock:
+                extra = list(self._extra_cursors)
+                self._extra_cursors.clear()
+            for cur in extra:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+                self._primary_cursor = None
+
+
+class ClickBenchHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address: tuple[str, int], state: TqexServerState) -> None:
+        self.state = state
+        super().__init__(server_address, ClickBenchRequestHandler)
+
+
+class ClickBenchRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    _log_http = os.environ.get("BENCH_TQEX_HTTP_LOG", "0").strip() == "1"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        if self._log_http:
+            super().log_message(format, *args)
+
+    def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_body(self) -> bytes:
+        length_header = self.headers.get("Content-Length")
+        if length_header is not None:
+            length = int(length_header)
+            return self.rfile.read(length) if length > 0 else b""
+        if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
+            chunks: list[bytes] = []
+            while True:
+                line = self.rfile.readline()
+                if not line:
+                    break
+                size = int(line.split(b";", 1)[0].strip(), 16)
+                if size == 0:
+                    self.rfile.readline()
+                    break
+                chunks.append(self.rfile.read(size))
+                self.rfile.read(2)
+            return b"".join(chunks)
+        return b""
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        state: TqexServerState = self.server.state  # type: ignore[attr-defined]
+        if path == "/health":
+            self._send_json(200, {"status": "ok"})
+            return
+        if path == "/data-size":
+            self._send_json(200, {"bytes": state.data_size()})
+            return
+        if path == "/status":
+            self._send_json(200, state.status_summary())
+            return
+        self._send_json(404, {"error": f"unknown endpoint: {path}"})
+
+    def do_POST(self) -> None:
+        path = self.path.split("?", 1)[0]
+        state: TqexServerState = self.server.state  # type: ignore[attr-defined]
+        if path == "/load":
+            try:
+                _ = self._read_body()
+                result = state.load()
+                self._send_json(200, result)
+            except Exception as exc:
+                self._send_json(500, {"error": f"load failed: {exc}"})
+            return
+
+        if path == "/query":
+            try:
+                raw_body = self._read_body()
+                sql = raw_body.decode("utf-8", errors="replace").strip()
+                if not sql:
+                    self._send_json(400, {"error": "empty SQL query"})
+                    return
+                result = state.query(sql)
+                self._send_json(200, result)
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+            return
+
+        self._send_json(404, {"error": f"unknown endpoint: {path}"})
+
+
+def create_server() -> ClickBenchHTTPServer:
+    host = os.environ.get("BENCH_TQEX_HOST", "127.0.0.1")
+    port = int(os.environ.get("BENCH_TQEX_PORT", "8000"))
+    db_path = os.environ.get("BENCH_TQEX_DB", "hits.db")
+    device = os.environ.get("BENCH_TQEX_DEVICE") or None
+    mode = os.environ.get("BENCH_TQEX_MODE", "auto")
+    require_native = os.environ.get("TQEX_CLICKBENCH_REQUIRE_NATIVE", "0").strip() == "1"
+    trace_status = os.environ.get("TQEX_CLICKBENCH_TRACE_STATUS", "0").strip() == "1"
+    temp_dir = os.environ.get("BENCH_TQEX_TEMP_DIR") or None
+
+    state = TqexServerState(
+        db_path=db_path,
+        device=device,
+        mode=mode,
+        require_native=require_native,
+        temp_directory=temp_dir,
+        trace_status=trace_status,
+    )
+    return ClickBenchHTTPServer((host, port), state)
+
+
+def main() -> int:
+    server = create_server()
+
+    def _handle_signal(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    try:
+        server.serve_forever(poll_interval=0.1)
+    finally:
+        server.server_close()
+        server.state.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

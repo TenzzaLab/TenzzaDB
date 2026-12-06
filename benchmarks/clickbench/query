@@ -1,0 +1,62 @@
+#!/bin/bash
+# Reads SQL from stdin, sends POST /query to the running TQEX HTTP server,
+# prints the full untruncated TSV result to stdout, and prints %.6f elapsed
+# seconds to stderr. Exits non-zero on HTTP or SQL error.
+set -euo pipefail
+
+HOST="${BENCH_TQEX_HOST:-127.0.0.1}"
+PORT="${BENCH_TQEX_PORT:-8000}"
+
+exec python3 -c '
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+host, port = sys.argv[1], sys.argv[2]
+sql_bytes = sys.stdin.buffer.read()
+if not sql_bytes.strip():
+    print("query: empty SQL on stdin", file=sys.stderr)
+    raise SystemExit(1)
+
+url = f"http://{host}:{port}/query"
+req = urllib.request.Request(
+    url,
+    data=sql_bytes,
+    method="POST",
+    headers={"Content-Type": "text/plain; charset=utf-8"},
+)
+try:
+    with urllib.request.urlopen(req, timeout=None) as resp:
+        raw = resp.read()
+except urllib.error.HTTPError as exc:
+    body = exc.read().decode("utf-8", errors="replace")
+    print(f"query failed: HTTP {exc.code}: {body}", file=sys.stderr)
+    raise SystemExit(1)
+except Exception as exc:
+    print(f"query failed: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+
+try:
+    payload = json.loads(raw.decode("utf-8"))
+    elapsed = float(payload["elapsed"])
+    output = payload.get("output", "")
+except Exception as exc:
+    print(f"query failed: invalid JSON response: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+
+dump_path = os.environ.get("TQEX_QUERY_DUMP_JSON")
+if dump_path:
+    with open(dump_path, "wb") as fh:
+        fh.write(raw)
+
+if output:
+    sys.stdout.write(output)
+    if not output.endswith("\n"):
+        sys.stdout.write("\n")
+sys.stdout.flush()
+
+sys.stderr.write(f"{elapsed:.6f}\n")
+sys.stderr.flush()
+' "${HOST}" "${PORT}"

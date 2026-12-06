@@ -1,0 +1,14 @@
+{
+  "system": "TQEX",
+  "proprietary": "no",
+  "hardware": "gpu",
+  "tuned": "no",
+  "category": "enthusiast",
+  "tags": [
+    "C++",
+    "column-oriented",
+    "DuckDB derivative",
+    "embedded",
+    "in-memory"
+  ]
+}
