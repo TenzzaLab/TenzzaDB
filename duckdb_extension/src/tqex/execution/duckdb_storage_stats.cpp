@@ -169,13 +169,15 @@ StorageStatsSnapshot GetStorageStatsSnapshot() {
             if (api->get_storage_stats(&gpu_stats) == 0) {
                 snap.eviction_count = static_cast<int64_t>(gpu_stats.eviction_count);
                 snap.resident_bytes = static_cast<int64_t>(gpu_stats.resident_bytes);
-                if (snap.col_layout.empty() &&
-                    gpu_stats.last_col_layout != tqex_gpu_store::COL_ABSENT) {
-                    snap.col_layout = ColLayoutToName(gpu_stats.last_col_layout);
-                }
-                if (snap.compressed_segs_loaded == 0 && gpu_stats.compressed_segs_loaded > 0u) {
-                    snap.compressed_segs_loaded =
-                        static_cast<int64_t>(gpu_stats.compressed_segs_loaded);
+                if (snap.rg_scan_fallback_count == 0) {
+                    if (snap.col_layout.empty() &&
+                        gpu_stats.last_col_layout != tqex_gpu_store::COL_ABSENT) {
+                        snap.col_layout = ColLayoutToName(gpu_stats.last_col_layout);
+                    }
+                    if (snap.compressed_segs_loaded == 0 && gpu_stats.compressed_segs_loaded > 0u) {
+                        snap.compressed_segs_loaded =
+                            static_cast<int64_t>(gpu_stats.compressed_segs_loaded);
+                    }
                 }
             }
         } else if (api->resident_bytes) {

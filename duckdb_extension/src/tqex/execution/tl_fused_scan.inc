@@ -380,6 +380,26 @@ static bool TryTlFixedScanReduce(ExecutionContext &ctx, const NativePlan &plan,
     }
 
     if (mode < 0) {
+#ifdef TQEX_PACKED_VARCHAR_130
+        if (total_table_rows > 0 && TqexGpuStoreEnabled() &&
+            plan.aggregate_backend.Metadata()->GpuColumnStoreAPI() != nullptr) {
+            bool has_float_col = false;
+            for (idx_t i = 0; i < scan.output_types.size(); ++i) {
+                const LogicalTypeId tid = scan.output_types[i].id();
+                if (tid == LogicalTypeId::FLOAT || tid == LogicalTypeId::DOUBLE) {
+                    has_float_col = true;
+                    break;
+                }
+            }
+            if (has_float_col) {
+                auto &table_entry = scan.bind_data->Cast<TableScanBindData>().table;
+                if (table_entry.IsDuckTable() &&
+                    TqexIsReadOnlyCheckpointedTable(ctx.client, table_entry.Cast<DuckTableEntry>())) {
+                    tqex::AddStorageRgScanFallback(1);
+                }
+            }
+        }
+#endif
         return false;
     }
 

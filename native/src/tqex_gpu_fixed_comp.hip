@@ -391,6 +391,7 @@ struct PinnedStager {
     bool inflight[2]{false, false};
     int cur = 0;
     size_t used = 0u;
+    const void *run_alloc_base = nullptr;
     uint8_t *run_d_dst = nullptr;
     size_t run_stage_off = 0u;
     size_t run_len = 0u;
@@ -427,6 +428,7 @@ struct PinnedStager {
                            slot.stream) != hipSuccess) {
             return false;
         }
+        run_alloc_base = nullptr;
         run_d_dst = nullptr;
         run_stage_off = 0u;
         run_len = 0u;
@@ -447,6 +449,7 @@ struct PinnedStager {
             inflight[cur] = false;
         }
         used = 0u;
+        run_alloc_base = nullptr;
         run_d_dst = nullptr;
         run_stage_off = 0u;
         run_len = 0u;
@@ -455,7 +458,10 @@ struct PinnedStager {
 
     bool FlushAll() { return FlushRun(); }
 
-    bool StageAndCopy(void *d_dst, const void *h_src, size_t copy_bytes, size_t pad_zero_bytes = 0u) {
+    // Coalesces contiguous H2D copies strictly within the same hipMalloc allocation (`alloc_base`).
+    // Never merges across distinct device allocations even when their virtual addresses are adjacent.
+    bool StageAndCopy(const void *alloc_base, void *d_dst, const void *h_src, size_t copy_bytes,
+                      size_t pad_zero_bytes = 0u) {
         const size_t total = copy_bytes + pad_zero_bytes;
         if (total == 0u) return true;
         const uint8_t *src = static_cast<const uint8_t *>(h_src);
@@ -467,10 +473,11 @@ struct PinnedStager {
             uint8_t *stage = buf[cur] + used;
             if (copy_bytes > 0u) std::memcpy(stage, src, copy_bytes);
             if (pad_zero_bytes > 0u) std::memset(stage + copy_bytes, 0, pad_zero_bytes);
-            if (run_len > 0u && run_d_dst + run_len == dst) {
+            if (run_len > 0u && run_alloc_base == alloc_base && run_d_dst + run_len == dst) {
                 run_len += total;
             } else {
                 if (!FlushRun()) return false;
+                run_alloc_base = alloc_base;
                 run_d_dst = dst;
                 run_stage_off = used;
                 run_len = total;
@@ -482,14 +489,14 @@ struct PinnedStager {
         size_t off = 0u;
         while (off < copy_bytes) {
             const size_t chunk = std::min<size_t>(half_bytes, copy_bytes - off);
-            if (!StageAndCopy(dst + off, src + off, chunk, 0u)) return false;
+            if (!StageAndCopy(alloc_base, dst + off, src + off, chunk, 0u)) return false;
             off += chunk;
         }
         size_t pad_rem = pad_zero_bytes;
         size_t pad_off = copy_bytes;
         while (pad_rem > 0u) {
             const size_t chunk = std::min<size_t>(half_bytes, pad_rem);
-            if (!StageAndCopy(dst + pad_off, nullptr, 0u, chunk)) return false;
+            if (!StageAndCopy(alloc_base, dst + pad_off, nullptr, 0u, chunk)) return false;
             pad_off += chunk;
             pad_rem -= chunk;
         }
@@ -756,7 +763,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildFixedCompCol(
             const TqexFixedCompSegInput &in = segs[src_indices[s]];
             const size_t aligned = Align256(static_cast<size_t>(d.payload_bytes));
             const size_t pad = aligned - static_cast<size_t>(d.payload_bytes);
-            if (!stager.StageAndCopy(col->d_payload + d.payload_off, in.payload_ptr,
+            if (!stager.StageAndCopy(col->d_payload, col->d_payload + d.payload_off, in.payload_ptr,
                                      static_cast<size_t>(d.payload_bytes), pad)) {
                 return nullptr;
             }
@@ -771,7 +778,8 @@ static std::shared_ptr<GpuFixedCompCol> BuildFixedCompCol(
             const TqexFixedCompSegInput &in = segs[src_indices[s]];
             const size_t aligned = (static_cast<size_t>(d.valid_bytes) + 7u) & ~7u;
             const size_t pad = aligned - static_cast<size_t>(d.valid_bytes);
-            if (!stager.StageAndCopy(reinterpret_cast<uint8_t *>(col->d_valid_bits) + d.valid_off,
+            if (!stager.StageAndCopy(col->d_valid_bits,
+                                     reinterpret_cast<uint8_t *>(col->d_valid_bits) + d.valid_off,
                                      in.valid_bits_ptr, static_cast<size_t>(d.valid_bytes), pad)) {
                 return nullptr;
             }
@@ -779,14 +787,14 @@ static std::shared_ptr<GpuFixedCompCol> BuildFixedCompCol(
     }
 
     // 3. Upload FixedCompSegDesc array
-    if (!stager.StageAndCopy(col->d_segs, col->h_segs.data(),
+    if (!stager.StageAndCopy(col->d_segs, col->d_segs, col->h_segs.data(),
                              static_cast<size_t>(col->num_segs) * sizeof(FixedCompSegDesc))) {
         return nullptr;
     }
 
     // 4. Compute GPU RLE prefix sums on slot.stream
     if (!rle_seg_ids.empty()) {
-        if (!stager.StageAndCopy(d_rle_ids_tmp, rle_seg_ids.data(),
+        if (!stager.StageAndCopy(d_rle_ids_tmp, d_rle_ids_tmp, rle_seg_ids.data(),
                                  rle_seg_ids.size() * sizeof(uint32_t))) {
             return nullptr;
         }
