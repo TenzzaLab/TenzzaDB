@@ -305,7 +305,7 @@ class TqexServerState:
         elapsed = time.perf_counter() - t0
         return {"status": "ok", "elapsed": elapsed}
 
-    def query(self, sql: str) -> dict[str, Any]:
+    def query(self, sql: str, *, include_json_rows: bool = True) -> dict[str, Any]:
         """Execute arbitrary SQL and return untruncated TSV output, rows, columns, and elapsed."""
         cur = self._acquire_cursor()
         healthy = True
@@ -313,18 +313,17 @@ class TqexServerState:
             t0 = time.perf_counter()
             rel = cur.execute(sql)
             description = cur.description or ()
-            columns = [str(item[0]) for item in description]
             raw_rows = rel.fetchall() if description else []
             output = format_rows_tsv(raw_rows)
-            json_rows = [[serialize_json_cell(cell) for cell in row] for row in raw_rows]
             elapsed = time.perf_counter() - t0
 
             payload: dict[str, Any] = {
                 "elapsed": elapsed,
                 "output": output,
-                "rows": json_rows,
-                "columns": columns,
             }
+            if include_json_rows:
+                payload["columns"] = [str(item[0]) for item in description]
+                payload["rows"] = [[serialize_json_cell(cell) for cell in row] for row in raw_rows]
             if self.trace_status:
                 srow = cur.execute("SELECT * FROM tqex_hook_status()").fetchone()
                 scols = [str(item[0]) for item in (cur.description or ())]
@@ -401,6 +400,18 @@ class ClickBenchRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_tsv(self, code: int, text: str, elapsed: float) -> None:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        body = text.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/tab-separated-values; charset=utf-8")
+        self.send_header("X-TQEX-Elapsed", f"{elapsed:.6f}")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _read_body(self) -> bytes:
         length_header = self.headers.get("Content-Length")
         if length_header is not None:
@@ -454,8 +465,13 @@ class ClickBenchRequestHandler(BaseHTTPRequestHandler):
                 if not sql:
                     self._send_json(400, {"error": "empty SQL query"})
                     return
-                result = state.query(sql)
-                self._send_json(200, result)
+                accept = self.headers.get("Accept", "")
+                want_tsv = "text/tab-separated-values" in accept and not state.trace_status
+                result = state.query(sql, include_json_rows=not want_tsv)
+                if want_tsv:
+                    self._send_tsv(200, result["output"], float(result["elapsed"]))
+                else:
+                    self._send_json(200, result)
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
             return

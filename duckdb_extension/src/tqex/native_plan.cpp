@@ -26195,13 +26195,15 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             temporal_minute_candidate && device_index >= 0;
         const auto *override_path = std::getenv("TQEX_LIBTORCH_LIBRARY");
         const string module = override_path ? override_path : "";
+        const bool gpu_fast_mode =
+            (mode == TqexExecutionMode::TQEX_GPU || mode == TqexExecutionMode::AUTO);
         const bool overlap = (module.empty() || module == "libtqex_libtorch.so" ||
                               StringUtil::EndsWith(module, "/libtqex_libtorch.so")) &&
-            mode == TqexExecutionMode::TQEX_GPU && device_index == 0 && device_requirements.string_dictionary &&
+            gpu_fast_mode && device_index == 0 && device_requirements.string_dictionary &&
             plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN && plan.grouped_aggregates.size() == 1 &&
             plan.grouped_aggregates.front().backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT &&
             plan.scan && plan.scan->table_filters && !plan.string_filters.empty() && StorageOwnsAllStringPredicates(plan);
-        const bool text_min = device_index == 0 && mode == TqexExecutionMode::TQEX_GPU &&
+        const bool text_min = device_index == 0 && gpu_fast_mode &&
             plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN && plan.grouped_aggregates.size() == 2 &&
             plan.grouped_aggregates[0].string_min != plan.grouped_aggregates[1].string_min &&
             plan.grouped_aggregates[plan.grouped_aggregates[0].string_min ? 1 : 0].backend_spec.kind ==
@@ -26212,7 +26214,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                 return f.kind == TQEX_STRING_PREDICATE_LIKE && f.like_kind == TQEX_STRING_LIKE_CONTAINS &&
                     !f.negate && !f.literal.empty() && f.literal.size() <= 64;
             }) && StorageOwnsAllStringPredicates(plan);
-        const bool host_window = mode == TqexExecutionMode::TQEX_GPU && device_index == 0 &&
+        const bool host_window = gpu_fast_mode && device_index == 0 &&
             plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN && plan.ordered_late_materialized &&
             plan.ordered_fetch_scan && plan.scan && plan.scan->table_filters && !plan.string_filters.empty() &&
             plan.ordered_limit > 0 && plan.ordered_limit <= 32 && plan.ordered_offset >= 0 &&
@@ -26220,7 +26222,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             !plan.ordered_sort_keys[0].null_order && plan.ordered_sort_keys[0].type == LogicalType::TIMESTAMP &&
             plan.ordered_output_sources.size() == 1 && plan.ordered_output_sources[0] < plan.scan->column_ids.size() &&
             plan.scan->column_ids[plan.ordered_output_sources[0]].IsRowIdColumn() && StorageOwnsAllStringPredicates(plan);
-        const bool binary_timestamp_ties = mode == TqexExecutionMode::TQEX_GPU && device_index == 0 &&
+        const bool binary_timestamp_ties = gpu_fast_mode && device_index == 0 &&
             plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN && !plan.ordered_late_materialized &&
             plan.ordered_persistent_topn_eligible && plan.scan && plan.scan->bind_data &&
             plan.scan->function.name == "seq_scan" && plan.scan->table_filters &&
@@ -26235,7 +26237,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.string_filters.size() == 1 && plan.string_filters[0].input_index == plan.ordered_output_sources[0] &&
             plan.string_filters[0].kind == TQEX_STRING_PREDICATE_NE && !plan.string_filters[0].negate &&
             plan.string_filters[0].literal.empty() && StorageOwnsAllStringPredicates(plan);
-        const bool single_binary_nonempty_window = mode == TqexExecutionMode::TQEX_GPU && device_index == 0 &&
+        const bool single_binary_nonempty_window = gpu_fast_mode && device_index == 0 &&
             plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN && !plan.ordered_late_materialized &&
             plan.ordered_persistent_topn_eligible && plan.scan && plan.scan->bind_data &&
             plan.scan->function.name == "seq_scan" && plan.scan->table_filters &&
@@ -26249,7 +26251,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.string_filters.size() == 1 && plan.string_filters[0].input_index == plan.ordered_output_sources[0] &&
             plan.string_filters[0].kind == TQEX_STRING_PREDICATE_NE && !plan.string_filters[0].negate &&
             plan.string_filters[0].literal.empty() && StorageOwnsAllStringPredicates(plan);
-        const bool text_count = device_index == 0 && mode == TqexExecutionMode::TQEX_GPU &&
+        const bool text_count = device_index == 0 && gpu_fast_mode &&
             plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN && plan.grouped_keys.size() == 1 &&
             plan.grouped_keys[0].logical_type == LogicalType::VARCHAR &&
             plan.varchar_dictionary_requests.size() == 1 && plan.grouped_aggregates.size() == 1 &&
@@ -26262,7 +26264,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
              (plan.string_filters.size() == 1 && !plan.string_filters[0].negate &&
               plan.string_filters[0].kind == TQEX_STRING_PREDICATE_NE && plan.string_filters[0].literal.empty())) &&
             StorageOwnsAllStringPredicates(plan);
-        const bool sparse_count = device_index == 0 && mode == TqexExecutionMode::TQEX_GPU &&
+        const bool sparse_count = device_index == 0 && gpu_fast_mode &&
             plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN && plan.grouped_keys.size() == 2 &&
             plan.grouped_aggregates.size() == 1 &&
             plan.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
@@ -26288,7 +26290,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
         const bool default_lib = module.empty() || module == "libtqex_libtorch.so" ||
                                  StringUtil::EndsWith(module, "/libtqex_libtorch.so");
         const bool allow_fast_streaming =
-            default_lib && mode == TqexExecutionMode::TQEX_GPU && device_index == 0 &&
+            default_lib && gpu_fast_mode && device_index == 0 &&
             plan.cuda_graph_policy != TqexFusionPolicy::REQUIRED &&
             plan.grouped_update_many_policy != TqexFusionPolicy::REQUIRED &&
             fusion_policy != TqexFusionPolicy::REQUIRED &&

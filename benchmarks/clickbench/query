@@ -7,6 +7,33 @@ set -euo pipefail
 HOST="${BENCH_TQEX_HOST:-127.0.0.1}"
 PORT="${BENCH_TQEX_PORT:-8000}"
 
+if [ -z "${TQEX_QUERY_DUMP_JSON:-}" ] && [ "${TQEX_CLICKBENCH_TRACE_STATUS:-0}" != "1" ] && command -v curl >/dev/null 2>&1; then
+    hdr_tmp="$(mktemp)"
+    body_tmp="$(mktemp)"
+    trap 'rm -f "${hdr_tmp}" "${body_tmp}"' EXIT
+    http_code="$(curl -sS -o "${body_tmp}" -D "${hdr_tmp}" -w '%{http_code}' \
+        -X POST \
+        -H "Content-Type: text/plain; charset=utf-8" \
+        -H "Accept: text/tab-separated-values" \
+        --data-binary @- \
+        "http://${HOST}:${PORT}/query")" || {
+        echo "query failed: curl transport error" >&2
+        exit 1
+    }
+    if [ "${http_code}" -ne 200 ]; then
+        echo "query failed: HTTP ${http_code}: $(cat "${body_tmp}")" >&2
+        exit 1
+    fi
+    elapsed="$(awk 'BEGIN{IGNORECASE=1} /^X-TQEX-Elapsed:/ {gsub(/\r/,"",$2); print $2; exit}' "${hdr_tmp}")"
+    if [ -z "${elapsed}" ]; then
+        echo "query failed: missing X-TQEX-Elapsed header" >&2
+        exit 1
+    fi
+    cat "${body_tmp}"
+    printf '%s\n' "${elapsed}" >&2
+    exit 0
+fi
+
 exec python3 -c '
 import json
 import os
