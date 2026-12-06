@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
-// Wave 4 Resident GPU Column Store Dispatchers (strict C++11 compatible!):
-//   - TryResWave4PointSelect    (Q20 & general point-equality FILTERED_SCAN)
-//   - TryResWave4FilteredTopN   (Q24, Q25, Q26, Q27 & general filtered ORDER BY LIMIT)
-//   - TryResWave4SelectiveGrouped (Q37-Q43 & general selective multi-predicate grouped COUNT(*))
+// Resident GPU Filtered Point-Lookup, Top-N & Selective Grouped Dispatchers (strict C++11 compatible!):
+//   - TryGpuPointSelect         (selective point-equality FILTERED_SCAN)
+//   - TryGpuFilteredTopN        (filtered ORDER BY LIMIT Top-N scan)
+//   - TryGpuSelectiveGrouped    (selective multi-predicate grouped COUNT(*))
 // Zero benchmark hacks; fail-closed on any unsupported filter/expression/order/type.
 
 #ifdef TQEX_PACKED_VARCHAR_130
 
 namespace {
 
-static bool ResWave4TraceEnabled() {
-    const char *v = std::getenv("TQEX_RES_WAVE4_TRACE");
+static bool GpuFiltTopNTraceEnabled() {
+    const char *v = std::getenv("TQEX_RES_FILTERED_TOPN_TRACE");
     return v && std::strcmp(v, "1") == 0;
 }
 
-static bool ResWave4IsFixedType(const LogicalType &t) {
+static bool GpuFiltTopNIsFixedType(const LogicalType &t) {
     switch (t.id()) {
     case LogicalTypeId::TINYINT:
     case LogicalTypeId::SMALLINT:
@@ -29,7 +29,7 @@ static bool ResWave4IsFixedType(const LogicalType &t) {
     }
 }
 
-static bool ResWave4ExtractConstForType(const Value &val, const LogicalType &col_type,
+static bool GpuFiltTopNExtractConstForType(const Value &val, const LogicalType &col_type,
                                         int64_t &out) {
     if (val.IsNull()) return false;
     try {
@@ -40,7 +40,7 @@ static bool ResWave4ExtractConstForType(const Value &val, const LogicalType &col
     }
 }
 
-static Value ResWave4FixedValue(const LogicalType &type, int64_t v) {
+static Value GpuFiltTopNFixedValue(const LogicalType &type, int64_t v) {
     switch (type.id()) {
     case LogicalTypeId::TINYINT:
         return Value::TINYINT(NumericCast<int8_t>(v));
@@ -57,25 +57,25 @@ static Value ResWave4FixedValue(const LogicalType &type, int64_t v) {
     case LogicalTypeId::TIMESTAMP_TZ:
         return Value::TIMESTAMPTZ(timestamp_tz_t(v));
     default:
-        throw InternalException("unsupported Wave 4 fixed output type");
+        throw InternalException("unsupported resident GPU fixed output type");
     }
 }
 
 // Self-contained streaming DuckDB -> GPU Global Dictionary (COL_VARCHAR_DICT) loader.
 // Fast-paths in O(1) if the column is already resident as COL_VARCHAR_DICT.
-struct ResWave4DictBuilderGuard {
+struct GpuFiltTopNDictBuilderGuard {
     void *builder;
     const tqex_gpu_store::GpuColumnStoreAPI *store;
-    ResWave4DictBuilderGuard(void *b, const tqex_gpu_store::GpuColumnStoreAPI *s)
+    GpuFiltTopNDictBuilderGuard(void *b, const tqex_gpu_store::GpuColumnStoreAPI *s)
         : builder(b), store(s) {}
-    ~ResWave4DictBuilderGuard() {
+    ~GpuFiltTopNDictBuilderGuard() {
         if (builder && store && store->dict_builder_destroy) {
             store->dict_builder_destroy(builder);
         }
     }
 };
 
-static bool EnsureResWave4VarcharDict(ClientContext &ctx, DuckTableEntry &dt,
+static bool EnsureGpuFiltTopNVarcharDict(ClientContext &ctx, DuckTableEntry &dt,
                                       StorageIndex col_idx, unsigned workers,
                                       const tqex_gpu_store::GpuColumnStoreAPI *store) {
     if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
@@ -104,7 +104,7 @@ static bool EnsureResWave4VarcharDict(ClientContext &ctx, DuckTableEntry &dt,
 
     void *builder = store->dict_builder_create(key, total_rows);
     if (!builder) return false;
-    ResWave4DictBuilderGuard guard(builder, store);
+    GpuFiltTopNDictBuilderGuard guard(builder, store);
 
     ParallelTableScanState parallel;
     dt.GetStorage().InitializeParallelScan(ctx, parallel);
@@ -401,15 +401,15 @@ static bool EnsureResWave4VarcharDict(ClientContext &ctx, DuckTableEntry &dt,
 // ============================================================================
 // Unified Fail-Closed Predicate Extraction (table_filters + filter_clauses + string_filters)
 // ============================================================================
-struct ResWave4PredItem {
+struct GpuFiltTopNPredItem {
     idx_t scan_slot;
     int32_t op;       // tqex_gpu_store::ResPredOp
     int32_t in_count; // 1..8
     int64_t vals[8];
 };
 
-struct ResWave4PredSet {
-    std::vector<ResWave4PredItem> fixed_preds;
+struct GpuFiltTopNPredSet {
+    std::vector<GpuFiltTopNPredItem> fixed_preds;
     bool has_nonempty_str;
     idx_t nonempty_str_slot;
     bool has_like;
@@ -417,12 +417,12 @@ struct ResWave4PredSet {
     int32_t like_negate;
     std::vector<uint8_t> like_lit;
 
-    ResWave4PredSet()
+    GpuFiltTopNPredSet()
         : has_nonempty_str(false), nonempty_str_slot(DConstants::INVALID_INDEX),
           has_like(false), like_slot(DConstants::INVALID_INDEX), like_negate(0) {}
 };
 
-static bool ResWave4MapExprCmp(ExpressionType et, int32_t &op_out) {
+static bool GpuFiltTopNMapExprCmp(ExpressionType et, int32_t &op_out) {
     switch (et) {
     case ExpressionType::COMPARE_EQUAL: op_out = tqex_gpu_store::RP_EQ; return true;
     case ExpressionType::COMPARE_NOTEQUAL: op_out = tqex_gpu_store::RP_NE; return true;
@@ -434,7 +434,7 @@ static bool ResWave4MapExprCmp(ExpressionType et, int32_t &op_out) {
     }
 }
 
-static bool ResWave4MapClauseCmp(int32_t ck, int32_t &op_out) {
+static bool GpuFiltTopNMapClauseCmp(int32_t ck, int32_t &op_out) {
     switch (ck) {
     case TQEX_FILTER_COMPARE_EQ: op_out = tqex_gpu_store::RP_EQ; return true;
     case TQEX_FILTER_COMPARE_NE: op_out = tqex_gpu_store::RP_NE; return true;
@@ -446,7 +446,7 @@ static bool ResWave4MapClauseCmp(int32_t ck, int32_t &op_out) {
     }
 }
 
-static void ResWave4AddPredDedup(std::vector<ResWave4PredItem> &preds, ResWave4PredItem item) {
+static void GpuFiltTopNAddPredDedup(std::vector<GpuFiltTopNPredItem> &preds, GpuFiltTopNPredItem item) {
     if (item.op == tqex_gpu_store::RP_IN && item.in_count > 1) {
         std::sort(item.vals, item.vals + item.in_count);
         int32_t uniq = 1;
@@ -461,7 +461,7 @@ static void ResWave4AddPredDedup(std::vector<ResWave4PredItem> &preds, ResWave4P
         item.op = tqex_gpu_store::RP_EQ;
     }
     for (size_t i = 0; i < preds.size(); ++i) {
-        const ResWave4PredItem &ex = preds[i];
+        const GpuFiltTopNPredItem &ex = preds[i];
         if (ex.scan_slot == item.scan_slot && ex.op == item.op && ex.in_count == item.in_count) {
             bool same = true;
             for (int32_t k = 0; k < item.in_count; ++k) {
@@ -476,7 +476,7 @@ static void ResWave4AddPredDedup(std::vector<ResWave4PredItem> &preds, ResWave4P
     preds.push_back(item);
 }
 
-static bool ResWave4CollectTableOrEq(const TableFilter &tf, const LogicalType &col_type,
+static bool GpuFiltTopNCollectTableOrEq(const TableFilter &tf, const LogicalType &col_type,
                                      std::vector<int64_t> &vals, int depth) {
     if (depth > 16) return false;
     if (tf.filter_type == TableFilterType::CONJUNCTION_OR) {
@@ -484,7 +484,7 @@ static bool ResWave4CollectTableOrEq(const TableFilter &tf, const LogicalType &c
         if (or_f.child_filters.empty()) return false;
         for (size_t i = 0; i < or_f.child_filters.size(); ++i) {
             if (!or_f.child_filters[i] ||
-                !ResWave4CollectTableOrEq(*or_f.child_filters[i], col_type, vals, depth + 1)) {
+                !GpuFiltTopNCollectTableOrEq(*or_f.child_filters[i], col_type, vals, depth + 1)) {
                 return false;
             }
         }
@@ -494,13 +494,13 @@ static bool ResWave4CollectTableOrEq(const TableFilter &tf, const LogicalType &c
     const auto &cmp = tf.Cast<ConstantFilter>();
     if (cmp.comparison_type != ExpressionType::COMPARE_EQUAL) return false;
     int64_t v = 0;
-    if (!ResWave4ExtractConstForType(cmp.constant, col_type, v)) return false;
+    if (!GpuFiltTopNExtractConstForType(cmp.constant, col_type, v)) return false;
     if (vals.size() >= 8u) return false;
     vals.push_back(v);
     return true;
 }
 
-static bool ResWave4HasInClauseForSlot(const NativePlan &plan, idx_t slot) {
+static bool GpuFiltTopNHasInClauseForSlot(const NativePlan &plan, idx_t slot) {
     for (size_t i = 0; i < plan.filter_clauses.size(); ++i) {
         const NativeFilterClauseSpec &c = plan.filter_clauses[i];
         if (c.kind == TQEX_FILTER_CLAUSE_IN && c.column_index >= 0 &&
@@ -512,9 +512,9 @@ static bool ResWave4HasInClauseForSlot(const NativePlan &plan, idx_t slot) {
     return false;
 }
 
-static bool ResWave4ExtractFixedTableFilter(const NativePlan &plan, const TableFilter &tf,
+static bool GpuFiltTopNExtractFixedTableFilter(const NativePlan &plan, const TableFilter &tf,
                                             idx_t slot, const LogicalType &col_type,
-                                            std::vector<ResWave4PredItem> &out_preds,
+                                            std::vector<GpuFiltTopNPredItem> &out_preds,
                                             bool &saw_value_pred, int depth) {
     if (depth > 16) return false;
     if (tf.filter_type == TableFilterType::OPTIONAL_FILTER) {
@@ -532,7 +532,7 @@ static bool ResWave4ExtractFixedTableFilter(const NativePlan &plan, const TableF
                 saw_not_null = true;
                 continue;
             }
-            if (!ResWave4ExtractFixedTableFilter(plan, *and_f.child_filters[i], slot, col_type,
+            if (!GpuFiltTopNExtractFixedTableFilter(plan, *and_f.child_filters[i], slot, col_type,
                                                  out_preds, local_val_pred, depth + 1)) {
                 return false;
             }
@@ -545,43 +545,43 @@ static bool ResWave4ExtractFixedTableFilter(const NativePlan &plan, const TableF
     if (tf.filter_type == TableFilterType::CONSTANT_COMPARISON) {
         const auto &cmp = tf.Cast<ConstantFilter>();
         int32_t op = 0;
-        if (!ResWave4MapExprCmp(cmp.comparison_type, op)) return false;
+        if (!GpuFiltTopNMapExprCmp(cmp.comparison_type, op)) return false;
         int64_t v = 0;
-        if (!ResWave4ExtractConstForType(cmp.constant, col_type, v)) return false;
-        ResWave4PredItem item;
+        if (!GpuFiltTopNExtractConstForType(cmp.constant, col_type, v)) return false;
+        GpuFiltTopNPredItem item;
         item.scan_slot = slot;
         item.op = op;
         item.in_count = 1;
         for (int k = 0; k < 8; ++k) item.vals[k] = 0;
         item.vals[0] = v;
-        ResWave4AddPredDedup(out_preds, item);
+        GpuFiltTopNAddPredDedup(out_preds, item);
         saw_value_pred = true;
         return true;
     }
     if (tf.filter_type == TableFilterType::CONJUNCTION_OR) {
         std::vector<int64_t> vals;
-        if (!ResWave4CollectTableOrEq(tf, col_type, vals, 0) || vals.empty()) return false;
-        ResWave4PredItem item;
+        if (!GpuFiltTopNCollectTableOrEq(tf, col_type, vals, 0) || vals.empty()) return false;
+        GpuFiltTopNPredItem item;
         item.scan_slot = slot;
         item.op = tqex_gpu_store::RP_IN;
         item.in_count = static_cast<int32_t>(vals.size());
         for (int k = 0; k < 8; ++k) item.vals[k] = 0;
         for (size_t k = 0; k < vals.size(); ++k) item.vals[k] = vals[k];
-        ResWave4AddPredDedup(out_preds, item);
+        GpuFiltTopNAddPredDedup(out_preds, item);
         saw_value_pred = true;
         return true;
     }
     if (tf.filter_type == TableFilterType::IN_FILTER) {
         // StorageOwnsGroupedComparison & NativeScanOwnsIntegerComparison never skip IN_FILTER,
         // so native_plan.cpp ALWAYS lowers IN_FILTER into plan.filter_clauses (TQEX_FILTER_CLAUSE_IN).
-        if (!ResWave4HasInClauseForSlot(plan, slot)) return false;
+        if (!GpuFiltTopNHasInClauseForSlot(plan, slot)) return false;
         saw_value_pred = true;
         return true;
     }
     return false;
 }
 
-static bool ResWave4VerifyVarcharTableFilter(const NativePlan &plan, const TableFilter &tf,
+static bool GpuFiltTopNVerifyVarcharTableFilter(const NativePlan &plan, const TableFilter &tf,
                                              idx_t slot, int depth) {
     if (depth > 16) return false;
     if (tf.filter_type == TableFilterType::OPTIONAL_FILTER) return true;
@@ -589,7 +589,7 @@ static bool ResWave4VerifyVarcharTableFilter(const NativePlan &plan, const Table
         const auto &and_f = tf.Cast<ConjunctionAndFilter>();
         for (size_t i = 0; i < and_f.child_filters.size(); ++i) {
             if (!and_f.child_filters[i]) continue;
-            if (!ResWave4VerifyVarcharTableFilter(plan, *and_f.child_filters[i], slot, depth + 1)) {
+            if (!GpuFiltTopNVerifyVarcharTableFilter(plan, *and_f.child_filters[i], slot, depth + 1)) {
                 return false;
             }
         }
@@ -631,7 +631,7 @@ static bool ResWave4VerifyVarcharTableFilter(const NativePlan &plan, const Table
     return false;
 }
 
-static bool ResWave4CollectClauseOrEq(const NativePlan &plan, int32_t clause_idx,
+static bool GpuFiltTopNCollectClauseOrEq(const NativePlan &plan, int32_t clause_idx,
                                       int32_t &col_idx_out, std::vector<int64_t> &vals,
                                       int depth) {
     if (depth > 32 || clause_idx < 0 ||
@@ -640,8 +640,8 @@ static bool ResWave4CollectClauseOrEq(const NativePlan &plan, int32_t clause_idx
     }
     const NativeFilterClauseSpec &c = plan.filter_clauses[static_cast<size_t>(clause_idx)];
     if (c.kind == TQEX_FILTER_CLAUSE_OR) {
-        return ResWave4CollectClauseOrEq(plan, c.left_index, col_idx_out, vals, depth + 1) &&
-               ResWave4CollectClauseOrEq(plan, c.right_index, col_idx_out, vals, depth + 1);
+        return GpuFiltTopNCollectClauseOrEq(plan, c.left_index, col_idx_out, vals, depth + 1) &&
+               GpuFiltTopNCollectClauseOrEq(plan, c.right_index, col_idx_out, vals, depth + 1);
     }
     if (c.kind != TQEX_FILTER_CLAUSE_COMPARE || c.compare_kind != TQEX_FILTER_COMPARE_EQ) {
         return false;
@@ -658,24 +658,24 @@ static bool ResWave4CollectClauseOrEq(const NativePlan &plan, int32_t clause_idx
     const idx_t slot = plan.filter_input_indices[static_cast<size_t>(c.column_index)];
     if (slot >= plan.scan->output_types.size()) return false;
     const LogicalType &col_type = plan.scan->output_types[slot];
-    if (!ResWave4IsFixedType(col_type)) return false;
+    if (!GpuFiltTopNIsFixedType(col_type)) return false;
     int64_t v = 0;
-    if (!ResWave4ExtractConstForType(c.scalar_value, col_type, v)) return false;
+    if (!GpuFiltTopNExtractConstForType(c.scalar_value, col_type, v)) return false;
     if (vals.size() >= 8u) return false;
     vals.push_back(v);
     return true;
 }
 
-static bool ResWave4ExtractClauseTree(const NativePlan &plan, int32_t clause_idx,
-                                      std::vector<ResWave4PredItem> &out_preds, int depth) {
+static bool GpuFiltTopNExtractClauseTree(const NativePlan &plan, int32_t clause_idx,
+                                      std::vector<GpuFiltTopNPredItem> &out_preds, int depth) {
     if (depth > 64 || clause_idx < 0 ||
         static_cast<size_t>(clause_idx) >= plan.filter_clauses.size()) {
         return false;
     }
     const NativeFilterClauseSpec &c = plan.filter_clauses[static_cast<size_t>(clause_idx)];
     if (c.kind == TQEX_FILTER_CLAUSE_AND) {
-        return ResWave4ExtractClauseTree(plan, c.left_index, out_preds, depth + 1) &&
-               ResWave4ExtractClauseTree(plan, c.right_index, out_preds, depth + 1);
+        return GpuFiltTopNExtractClauseTree(plan, c.left_index, out_preds, depth + 1) &&
+               GpuFiltTopNExtractClauseTree(plan, c.right_index, out_preds, depth + 1);
     }
     if (c.kind == TQEX_FILTER_CLAUSE_COMPARE) {
         if (c.column_index < 0 ||
@@ -688,18 +688,18 @@ static bool ResWave4ExtractClauseTree(const NativePlan &plan, int32_t clause_idx
             return false;
         }
         const LogicalType &col_type = plan.scan->output_types[slot];
-        if (!ResWave4IsFixedType(col_type)) return false;
+        if (!GpuFiltTopNIsFixedType(col_type)) return false;
         int32_t op = 0;
-        if (!ResWave4MapClauseCmp(c.compare_kind, op)) return false;
+        if (!GpuFiltTopNMapClauseCmp(c.compare_kind, op)) return false;
         int64_t v = 0;
-        if (!ResWave4ExtractConstForType(c.scalar_value, col_type, v)) return false;
-        ResWave4PredItem item;
+        if (!GpuFiltTopNExtractConstForType(c.scalar_value, col_type, v)) return false;
+        GpuFiltTopNPredItem item;
         item.scan_slot = slot;
         item.op = op;
         item.in_count = 1;
         for (int k = 0; k < 8; ++k) item.vals[k] = 0;
         item.vals[0] = v;
-        ResWave4AddPredDedup(out_preds, item);
+        GpuFiltTopNAddPredDedup(out_preds, item);
         return true;
     }
     if (c.kind == TQEX_FILTER_CLAUSE_IN) {
@@ -714,24 +714,24 @@ static bool ResWave4ExtractClauseTree(const NativePlan &plan, int32_t clause_idx
             return false;
         }
         const LogicalType &col_type = plan.scan->output_types[slot];
-        if (!ResWave4IsFixedType(col_type)) return false;
-        ResWave4PredItem item;
+        if (!GpuFiltTopNIsFixedType(col_type)) return false;
+        GpuFiltTopNPredItem item;
         item.scan_slot = slot;
         item.op = tqex_gpu_store::RP_IN;
         item.in_count = static_cast<int32_t>(c.in_values.size());
         for (int k = 0; k < 8; ++k) item.vals[k] = 0;
         for (size_t k = 0; k < c.in_values.size(); ++k) {
-            if (!ResWave4ExtractConstForType(c.in_values[k], col_type, item.vals[k])) {
+            if (!GpuFiltTopNExtractConstForType(c.in_values[k], col_type, item.vals[k])) {
                 return false;
             }
         }
-        ResWave4AddPredDedup(out_preds, item);
+        GpuFiltTopNAddPredDedup(out_preds, item);
         return true;
     }
     if (c.kind == TQEX_FILTER_CLAUSE_OR) {
         int32_t col_idx = -1;
         std::vector<int64_t> vals;
-        if (!ResWave4CollectClauseOrEq(plan, clause_idx, col_idx, vals, 0) ||
+        if (!GpuFiltTopNCollectClauseOrEq(plan, clause_idx, col_idx, vals, 0) ||
             col_idx < 0 || vals.empty()) {
             return false;
         }
@@ -739,20 +739,20 @@ static bool ResWave4ExtractClauseTree(const NativePlan &plan, int32_t clause_idx
         if (slot >= plan.scan->column_ids.size() || plan.scan->column_ids[slot].IsVirtualColumn()) {
             return false;
         }
-        ResWave4PredItem item;
+        GpuFiltTopNPredItem item;
         item.scan_slot = slot;
         item.op = tqex_gpu_store::RP_IN;
         item.in_count = static_cast<int32_t>(vals.size());
         for (int k = 0; k < 8; ++k) item.vals[k] = 0;
         for (size_t k = 0; k < vals.size(); ++k) item.vals[k] = vals[k];
-        ResWave4AddPredDedup(out_preds, item);
+        GpuFiltTopNAddPredDedup(out_preds, item);
         return true;
     }
     return false;
 }
 
-static bool ResWave4ExtractAllPredicates(const NativePlan &plan, bool allow_like,
-                                         size_t max_fixed_preds, ResWave4PredSet &out) {
+static bool GpuFiltTopNExtractAllPredicates(const NativePlan &plan, bool allow_like,
+                                         size_t max_fixed_preds, GpuFiltTopNPredSet &out) {
     if (!plan.scan) return false;
     const NativeScanSpec &scan = *plan.scan;
 
@@ -771,10 +771,10 @@ static bool ResWave4ExtractAllPredicates(const NativePlan &plan, bool allow_like
             const LogicalType &col_type = scan.output_types[slot];
             if (col_type.id() == LogicalTypeId::VARCHAR) {
                 if (!StringType::GetCollation(col_type).empty()) return false;
-                if (!ResWave4VerifyVarcharTableFilter(plan, *tf, slot, 0)) return false;
-            } else if (ResWave4IsFixedType(col_type)) {
+                if (!GpuFiltTopNVerifyVarcharTableFilter(plan, *tf, slot, 0)) return false;
+            } else if (GpuFiltTopNIsFixedType(col_type)) {
                 bool saw_val = false;
-                if (!ResWave4ExtractFixedTableFilter(plan, *tf, slot, col_type,
+                if (!GpuFiltTopNExtractFixedTableFilter(plan, *tf, slot, col_type,
                                                      out.fixed_preds, saw_val, 0)) {
                     return false;
                 }
@@ -790,7 +790,7 @@ static bool ResWave4ExtractAllPredicates(const NativePlan &plan, bool allow_like
             static_cast<size_t>(plan.filter_root_index) >= plan.filter_clauses.size()) {
             return false;
         }
-        if (!ResWave4ExtractClauseTree(plan, plan.filter_root_index, out.fixed_preds, 0)) {
+        if (!GpuFiltTopNExtractClauseTree(plan, plan.filter_root_index, out.fixed_preds, 0)) {
             return false;
         }
     } else if (plan.filter_root_index >= 0) {
@@ -832,9 +832,9 @@ static bool ResWave4ExtractAllPredicates(const NativePlan &plan, bool allow_like
 } // namespace
 
 // ============================================================================
-// Wave 4 Entry Point 1: TryResWave4PointSelect (Q20 & Selective Point Lookup)
+// Entry Point 1: TryGpuPointSelect (Selective Point Lookup)
 // ============================================================================
-static bool TryResWave4PointSelect(ExecutionContext &ctx, const NativePlan &plan,
+static bool TryGpuPointSelect(ExecutionContext &ctx, const NativePlan &plan,
                                    TqexExecutionSourceState &state, DataChunk &out) {
     if (plan.kind != NativePlanKind::FILTERED_SCAN || !plan.scan || !plan.scan->bind_data ||
         plan.scan->function.name != "seq_scan" || !plan.scan->projection_ids.empty() ||
@@ -860,10 +860,10 @@ static bool TryResWave4PointSelect(ExecutionContext &ctx, const NativePlan &plan
     const uint64_t total_rows = dt.GetStorage().GetTotalRows();
     if (!total_rows || total_rows > (1ULL << 30)) return false;
 
-    ResWave4PredSet pset;
-    if (!ResWave4ExtractAllPredicates(plan, false, 1u, pset)) return false;
+    GpuFiltTopNPredSet pset;
+    if (!GpuFiltTopNExtractAllPredicates(plan, false, 1u, pset)) return false;
     if (pset.has_nonempty_str || pset.has_like || pset.fixed_preds.size() != 1u) return false;
-    const ResWave4PredItem &pred = pset.fixed_preds[0];
+    const GpuFiltTopNPredItem &pred = pset.fixed_preds[0];
     if (pred.op != tqex_gpu_store::RP_EQ) return false;
 
     // Validate all output projections upfront
@@ -890,8 +890,8 @@ static bool TryResWave4PointSelect(ExecutionContext &ctx, const NativePlan &plan
         TqexGpuTableHash(dt), total_rows,
         static_cast<uint32_t>(filter_si.GetPrimaryIndex()), pred.vals[0],
         static_cast<uint32_t>(STANDARD_VECTOR_SIZE), row_ids.data(), &match_cnt);
-    if (ResWave4TraceEnabled()) {
-        std::fprintf(stderr, "TQEX_RES_WAVE4_TRACE op=point_select rc=%d matches=%u\n",
+    if (GpuFiltTopNTraceEnabled()) {
+        std::fprintf(stderr, "TQEX_RES_FILTERED_TOPN_TRACE op=point_select rc=%d matches=%u\n",
                      rc, static_cast<unsigned>(match_cnt));
     }
     if (rc != 0) return false;
@@ -904,7 +904,7 @@ static bool TryResWave4PointSelect(ExecutionContext &ctx, const NativePlan &plan
     if (all_output_is_filter_col) {
         out.SetCardinality(match_cnt);
         for (idx_t c = 0; c < plan.filtered_output_sources.size(); ++c) {
-            const Value v = ResWave4FixedValue(plan.types[c], pred.vals[0]);
+            const Value v = GpuFiltTopNFixedValue(plan.types[c], pred.vals[0]);
             for (uint32_t r = 0u; r < match_cnt; ++r) {
                 out.SetValue(c, r, v);
             }
@@ -927,7 +927,7 @@ static bool TryResWave4PointSelect(ExecutionContext &ctx, const NativePlan &plan
     fetched.Initialize(ctx.client, plan.types);
     dt.GetStorage().Fetch(tx, fetched, storage_cols, rowid_vec, match_cnt, fetch_state);
     if (fetched.size() != match_cnt) {
-        throw InternalException("Wave 4 point select rowid was not visible in query transaction");
+        throw InternalException("resident GPU point select rowid was not visible in query transaction");
     }
     for (idx_t col = 0; col < fetched.ColumnCount(); ++col) {
         VectorOperations::Copy(fetched.data[col], out.data[col], match_cnt, 0, 0);
@@ -937,9 +937,9 @@ static bool TryResWave4PointSelect(ExecutionContext &ctx, const NativePlan &plan
 }
 
 // ============================================================================
-// Wave 4 Entry Point 2: TryResWave4FilteredTopN (Q24, Q25, Q26, Q27)
+// Entry Point 2: TryGpuFilteredTopN (Filtered ORDER BY LIMIT)
 // ============================================================================
-static bool TryResWave4FilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
+static bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
                                     TqexExecutionSourceState &state, DataChunk &out) {
     if (plan.kind != NativePlanKind::ORDERED_FILTERED_SCAN || !plan.scan || !plan.scan->bind_data ||
         plan.scan->function.name != "seq_scan" || !plan.scan->projection_ids.empty() ||
@@ -988,11 +988,11 @@ static bool TryResWave4FilteredTopN(ExecutionContext &ctx, const NativePlan &pla
         }
         const bool is_str = (key.type.id() == LogicalTypeId::VARCHAR &&
                              StringType::GetCollation(key.type).empty());
-        if (!is_str && !ResWave4IsFixedType(key.type)) return false;
+        if (!is_str && !GpuFiltTopNIsFixedType(key.type)) return false;
     }
 
-    ResWave4PredSet pset;
-    if (!ResWave4ExtractAllPredicates(plan, true, 4u, pset)) return false;
+    GpuFiltTopNPredSet pset;
+    if (!GpuFiltTopNExtractAllPredicates(plan, true, 4u, pset)) return false;
 
     // Validate output projection & check single-VARCHAR direct VRAM emission
     bool direct_single_str = false;
@@ -1054,7 +1054,7 @@ static bool TryResWave4FilteredTopN(ExecutionContext &ctx, const NativePlan &pla
 
     if (pset.has_like) {
         const StorageIndex like_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[pset.like_slot]);
-        if (!EnsureResWave4VarcharDict(ctx.client, dt, like_si, sw, store)) return false;
+        if (!EnsureGpuFiltTopNVarcharDict(ctx.client, dt, like_si, sw, store)) return false;
         spec.like_col_idx = static_cast<uint32_t>(like_si.GetPrimaryIndex());
         spec.like_lit = pset.like_lit.empty() ? nullptr : pset.like_lit.data();
         spec.like_len = static_cast<uint32_t>(pset.like_lit.size());
@@ -1063,12 +1063,12 @@ static bool TryResWave4FilteredTopN(ExecutionContext &ctx, const NativePlan &pla
 
     if (pset.has_nonempty_str) {
         const StorageIndex ne_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[pset.nonempty_str_slot]);
-        if (!EnsureResWave4VarcharDict(ctx.client, dt, ne_si, sw, store)) return false;
+        if (!EnsureGpuFiltTopNVarcharDict(ctx.client, dt, ne_si, sw, store)) return false;
         spec.nonempty_str_col_idx = static_cast<uint32_t>(ne_si.GetPrimaryIndex());
     }
 
     for (size_t p = 0; p < pset.fixed_preds.size(); ++p) {
-        const ResWave4PredItem &pr = pset.fixed_preds[p];
+        const GpuFiltTopNPredItem &pr = pset.fixed_preds[p];
         const StorageIndex psi = ResolveLateFetchStorageIndex(dt, scan.column_ids[pr.scan_slot]);
         if (!EnsureGpuFixedColumn(ctx.client, dt, psi, scan.output_types[pr.scan_slot], sw, store)) {
             return false;
@@ -1084,7 +1084,7 @@ static bool TryResWave4FilteredTopN(ExecutionContext &ctx, const NativePlan &pla
         const StorageIndex ksi = ResolveLateFetchStorageIndex(dt, scan.column_ids[key.source_index]);
         const bool is_str = (key.type.id() == LogicalTypeId::VARCHAR);
         if (is_str) {
-            if (!EnsureResWave4VarcharDict(ctx.client, dt, ksi, sw, store)) return false;
+            if (!EnsureGpuFiltTopNVarcharDict(ctx.client, dt, ksi, sw, store)) return false;
         } else {
             if (!EnsureGpuFixedColumn(ctx.client, dt, ksi, key.type, sw, store)) return false;
         }
@@ -1095,7 +1095,7 @@ static bool TryResWave4FilteredTopN(ExecutionContext &ctx, const NativePlan &pla
 
     uint32_t emit_col_idx = tqex_gpu_store::kNoCol;
     if (direct_single_str) {
-        if (!EnsureResWave4VarcharDict(ctx.client, dt, emit_str_si, sw, store)) return false;
+        if (!EnsureGpuFiltTopNVarcharDict(ctx.client, dt, emit_str_si, sw, store)) return false;
         emit_col_idx = static_cast<uint32_t>(emit_str_si.GetPrimaryIndex());
     }
 
@@ -1128,9 +1128,9 @@ static bool TryResWave4FilteredTopN(ExecutionContext &ctx, const NativePlan &pla
         direct_single_str ? emit_col_idx : tqex_gpu_store::kNoCol,
         direct_single_str ? static_cast<tqex_gpu_store::ResTopNStrEmitFn>(str_cb) : nullptr,
         direct_single_str ? static_cast<void *>(&emitted_strs) : nullptr);
-    if (ResWave4TraceEnabled()) {
+    if (GpuFiltTopNTraceEnabled()) {
         std::fprintf(stderr,
-                     "TQEX_RES_WAVE4_TRACE op=filtered_topn rc=%d got=%u ord0_str=%d nkeys=%u "
+                     "TQEX_RES_FILTERED_TOPN_TRACE op=filtered_topn rc=%d got=%u ord0_str=%d nkeys=%u "
                      "like=%d ne=%d skip_rids=%d\n",
                      rc, static_cast<unsigned>(got_count), static_cast<int>(spec.order_is_str[0]),
                      static_cast<unsigned>(spec.num_order_keys),
@@ -1188,7 +1188,7 @@ static bool TryResWave4FilteredTopN(ExecutionContext &ctx, const NativePlan &pla
     fetched.Initialize(ctx.client, plan.types);
     dt.GetStorage().Fetch(tx, fetched, storage_cols, rowid_vec, out_n, fetch_state);
     if (fetched.size() != out_n) {
-        throw InternalException("Wave 4 Top-N rowid was not visible in query transaction");
+        throw InternalException("resident GPU Top-N rowid was not visible in query transaction");
     }
     for (idx_t col = 0; col < fetched.ColumnCount(); ++col) {
         VectorOperations::Copy(fetched.data[col], out.data[col], out_n, 0, 0);
@@ -1198,9 +1198,9 @@ static bool TryResWave4FilteredTopN(ExecutionContext &ctx, const NativePlan &pla
 }
 
 // ============================================================================
-// Wave 4 Entry Point 3: TryResWave4SelectiveGrouped (Q37-Q43)
+// Entry Point 3: TryGpuSelectiveGrouped (Selective Multi-Predicate Grouped COUNT(*))
 // ============================================================================
-static bool TryResWave4SelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
+static bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
                                         TqexExecutionSourceState &state, DataChunk &out) {
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan || !plan.scan->bind_data ||
         plan.scan->function.name != "seq_scan" || !plan.scan->projection_ids.empty() ||
@@ -1240,8 +1240,8 @@ static bool TryResWave4SelectiveGrouped(ExecutionContext &ctx, const NativePlan 
     if (!total_rows || total_rows > (1ULL << 30)) return false;
 
     // Require >= 1 selective fixed predicate (and no LIKE predicates)
-    ResWave4PredSet pset;
-    if (!ResWave4ExtractAllPredicates(plan, false, 8u, pset)) return false;
+    GpuFiltTopNPredSet pset;
+    if (!GpuFiltTopNExtractAllPredicates(plan, false, 8u, pset)) return false;
     if (pset.fixed_preds.empty() || pset.has_like) return false;
 
     // Inspect optional expressions:
@@ -1292,14 +1292,14 @@ static bool TryResWave4SelectiveGrouped(ExecutionContext &ctx, const NativePlan 
         case_c1_slot = plan.expression_input_indices[static_cast<size_t>(i3.input_index)];
         case_val0 = i1.int64_value;
         case_val1 = i4.int64_value;
-        case_ref_slot = plan.string_case->referer_input_index;
+        case_ref_slot = plan.string_case->source_input_index;
         case_out_slot = plan.string_case->output_index;
         if (case_c0_slot >= scan.output_types.size() || case_c0_slot >= scan.column_ids.size() ||
             scan.column_ids[case_c0_slot].IsVirtualColumn() ||
-            !ResWave4IsFixedType(scan.output_types[case_c0_slot]) ||
+            !GpuFiltTopNIsFixedType(scan.output_types[case_c0_slot]) ||
             case_c1_slot >= scan.output_types.size() || case_c1_slot >= scan.column_ids.size() ||
             scan.column_ids[case_c1_slot].IsVirtualColumn() ||
-            !ResWave4IsFixedType(scan.output_types[case_c1_slot]) ||
+            !GpuFiltTopNIsFixedType(scan.output_types[case_c1_slot]) ||
             case_ref_slot >= scan.output_types.size() || case_ref_slot >= scan.column_ids.size() ||
             scan.column_ids[case_ref_slot].IsVirtualColumn() ||
             scan.output_types[case_ref_slot].id() != LogicalTypeId::VARCHAR ||
@@ -1410,7 +1410,7 @@ static bool TryResWave4SelectiveGrouped(ExecutionContext &ctx, const NativePlan 
             scan.column_ids[src].IsVirtualColumn() || scan.output_types[src] != kt) {
             return false;
         }
-        if (ResWave4IsFixedType(kt)) {
+        if (GpuFiltTopNIsFixedType(kt)) {
             if (num_int_keys >= 3u) return false;
             int_key_slots[num_int_keys] = src;
             int_key_tr[num_int_keys] = tqex_gpu_store::RES_TR_IDENTITY;
@@ -1483,7 +1483,7 @@ static bool TryResWave4SelectiveGrouped(ExecutionContext &ctx, const NativePlan 
     spec.offset = static_cast<uint32_t>(plan.grouped_offset);
 
     for (size_t p = 0; p < pset.fixed_preds.size(); ++p) {
-        const ResWave4PredItem &pr = pset.fixed_preds[p];
+        const GpuFiltTopNPredItem &pr = pset.fixed_preds[p];
         const StorageIndex psi = ResolveLateFetchStorageIndex(dt, scan.column_ids[pr.scan_slot]);
         if (!EnsureGpuFixedColumn(ctx.client, dt, psi, scan.output_types[pr.scan_slot], sw, store)) {
             return false;
@@ -1496,7 +1496,7 @@ static bool TryResWave4SelectiveGrouped(ExecutionContext &ctx, const NativePlan 
 
     if (pset.has_nonempty_str) {
         const StorageIndex ne_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[pset.nonempty_str_slot]);
-        if (!EnsureResWave4VarcharDict(ctx.client, dt, ne_si, sw, store)) return false;
+        if (!EnsureGpuFiltTopNVarcharDict(ctx.client, dt, ne_si, sw, store)) return false;
         spec.nonempty_str_col_idx = static_cast<uint32_t>(ne_si.GetPrimaryIndex());
     }
 
@@ -1511,7 +1511,7 @@ static bool TryResWave4SelectiveGrouped(ExecutionContext &ctx, const NativePlan 
 
     for (uint32_t k = 0u; k < num_str_keys; ++k) {
         const StorageIndex ksi = ResolveLateFetchStorageIndex(dt, scan.column_ids[str_key_slots[k]]);
-        if (!EnsureResWave4VarcharDict(ctx.client, dt, ksi, sw, store)) return false;
+        if (!EnsureGpuFiltTopNVarcharDict(ctx.client, dt, ksi, sw, store)) return false;
         spec.str_key_col_idx[k] = static_cast<uint32_t>(ksi.GetPrimaryIndex());
     }
 
@@ -1565,9 +1565,9 @@ static bool TryResWave4SelectiveGrouped(ExecutionContext &ctx, const NativePlan 
     };
 
     const int rc = store->res_selective_grouped_topn(&spec, emit_cb, &rows);
-    if (ResWave4TraceEnabled()) {
+    if (GpuFiltTopNTraceEnabled()) {
         std::fprintf(stderr,
-                     "TQEX_RES_WAVE4_TRACE op=selective_grouped rc=%d rows=%llu npreds=%u "
+                     "TQEX_RES_FILTERED_TOPN_TRACE op=selective_grouped rc=%d rows=%llu npreds=%u "
                      "nint=%u nstr=%u\n",
                      rc, static_cast<unsigned long long>(rows.size()),
                      static_cast<unsigned>(spec.num_preds),
@@ -1593,7 +1593,7 @@ static bool TryResWave4SelectiveGrouped(ExecutionContext &ctx, const NativePlan 
             } else {
                 const uint32_t ii = key_sub_idx[src];
                 const bool valid = ((row.ivmask & (1u << ii)) != 0u);
-                out.SetValue(col, r, valid ? ResWave4FixedValue(plan.types[col], row.ik[ii])
+                out.SetValue(col, r, valid ? GpuFiltTopNFixedValue(plan.types[col], row.ik[ii])
                                            : Value(plan.types[col]));
             }
         }
@@ -1603,17 +1603,17 @@ static bool TryResWave4SelectiveGrouped(ExecutionContext &ctx, const NativePlan 
 
 #else
 
-static bool TryResWave4PointSelect(ExecutionContext &, const NativePlan &,
+static bool TryGpuPointSelect(ExecutionContext &, const NativePlan &,
                                    TqexExecutionSourceState &, DataChunk &) {
     return false;
 }
 
-static bool TryResWave4FilteredTopN(ExecutionContext &, const NativePlan &,
+static bool TryGpuFilteredTopN(ExecutionContext &, const NativePlan &,
                                     TqexExecutionSourceState &, DataChunk &) {
     return false;
 }
 
-static bool TryResWave4SelectiveGrouped(ExecutionContext &, const NativePlan &,
+static bool TryGpuSelectiveGrouped(ExecutionContext &, const NativePlan &,
                                         TqexExecutionSourceState &, DataChunk &) {
     return false;
 }

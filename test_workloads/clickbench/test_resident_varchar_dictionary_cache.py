@@ -175,8 +175,8 @@ def test_resident_dictionary_status_defaults_are_stable():
     assert status["lex_dictionary_cache_hits"] == 0
     assert status["lex_dictionary_cache_misses"] == 0
     assert status["lex_dictionary_cache_resident_bytes"] == 0
-    assert status["lex_dictionary_cache_available_bytes"] == 4 * 1024**3
-    assert status["lex_dictionary_cache_reserved_headroom_bytes"] == 2 * 1024**3
+    assert status["lex_dictionary_cache_available_bytes"] == 64 * 1024**3
+    assert status["lex_dictionary_cache_reserved_headroom_bytes"] == 8 * 1024**3
     assert status["lex_dictionary_cache_policy"] == "off"
     assert auto_status["lex_dictionary_cache_policy"] == "auto"
     assert required_status["lex_dictionary_cache_policy"] == "required"

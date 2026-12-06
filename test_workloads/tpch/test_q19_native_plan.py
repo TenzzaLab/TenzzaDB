@@ -5,6 +5,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
+import torch
 
 from test_workloads.tpch.prepare_tpch import TPCH_EXTENSION_PATH
 from test_workloads.tpch.queries import load_tpch_queries
@@ -45,6 +46,10 @@ def _require_fixtures():
 def _connect():
     _require_fixtures()
     os.environ["TQEX_LIBTORCH_LIBRARY"] = str(LIBTORCH_LIBRARY)
+    if sys.platform.startswith("linux"):
+        from tqex.connection import _export_duckdb_symbols
+
+        _export_duckdb_symbols()
     connection = duckdb.connect(
         str(SF1_DATABASE),
         read_only=True,
@@ -53,6 +58,28 @@ def _connect():
             "threads": "4",
             "memory_limit": "6GB",
             "temp_directory": str(PROJECT_ROOT / ".duckdb-tmp"),
+        },
+    )
+    extension = str(TQEX_EXTENSION).replace("'", "''")
+    connection.execute(f"LOAD '{extension}'")
+    return connection
+
+
+def _connect_memory():
+    for required in (TQEX_EXTENSION, LIBTORCH_LIBRARY):
+        if not Path(required).is_file():
+            pytest.skip(f"required native runtime is missing: {required}")
+    os.environ["TQEX_LIBTORCH_LIBRARY"] = str(LIBTORCH_LIBRARY)
+    if sys.platform.startswith("linux"):
+        from tqex.connection import _export_duckdb_symbols
+
+        _export_duckdb_symbols()
+    connection = duckdb.connect(
+        ":memory:",
+        config={
+            "allow_unsigned_extensions": "true",
+            "threads": "4",
+            "memory_limit": "2GB",
         },
     )
     extension = str(TQEX_EXTENSION).replace("'", "''")
@@ -127,10 +154,46 @@ def test_canonical_q19_prepares_as_childless_required_native_cpu_plan():
         lambda sql: sql.replace("Brand#12", "Brand#13", 1),
         lambda sql: sql.replace("'SM CASE'", "'SM CAN'", 1),
         lambda sql: sql.replace("l_quantity <= 1 + 10", "l_quantity <= 1 + 9", 1),
-        lambda sql: sql.replace("p_partkey = l_partkey", "p_partkey < l_partkey"),
-        lambda sql: sql.replace("p_size BETWEEN 1 AND 5", "CAST(p_size AS DOUBLE) BETWEEN 1 AND 5", 1),
         lambda sql: sql.replace("AND l_quantity >= 10", "", 1),
         lambda sql: sql.replace("AND l_quantity >= 20", "", 1),
+    ],
+    ids=[
+        "brand",
+        "container",
+        "quantity_range",
+        "visible_quantity_lower_10",
+        "visible_quantity_lower_20",
+    ],
+)
+def test_constant_mutated_q19_executes_natively_and_matches_duckdb_oracle(mutator):
+    query = mutator(_canonical_q19())
+    connection = _connect()
+    try:
+        connection.execute("SET tqex_execution_mode='duckdb'")
+        connection.execute("SET tqex_required=false")
+        oracle = connection.execute(query).fetchone()
+
+        connection.execute("SET tqex_execution_mode='tqex-hybrid'")
+        connection.execute("SET tqex_device='cpu'")
+        connection.execute("SET tqex_required=true")
+        native = connection.execute(query).fetchone()
+        status = _status(connection)
+    finally:
+        connection.close()
+
+    assert native == oracle
+    assert status["selected_engine"] == "tqex"
+    assert status["support_code"] == "SUPPORTED"
+    assert status["native_physical_children"] == 0
+    assert status["cpu_fallback_executions"] == 0
+    assert "persistent native specs" in status["support_message"]
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        lambda sql: sql.replace("p_partkey = l_partkey", "p_partkey < l_partkey"),
+        lambda sql: sql.replace("p_size BETWEEN 1 AND 5", "CAST(p_size AS DOUBLE) BETWEEN 1 AND 5", 1),
         lambda sql: sql.replace(
             "sum(l_extendedprice * (1 - l_discount)) AS revenue",
             "CAST(sum(l_extendedprice * (1 - l_discount)) AS DOUBLE) AS revenue",
@@ -138,13 +201,8 @@ def test_canonical_q19_prepares_as_childless_required_native_cpu_plan():
         ),
     ],
     ids=[
-        "brand",
-        "container",
-        "quantity_range",
         "join",
         "input_cast",
-        "visible_quantity_lower_10",
-        "visible_quantity_lower_20",
         "aggregate_output_cast",
     ],
 )
@@ -207,3 +265,134 @@ def test_optimizer_elided_lower_bound_near_miss_uses_the_same_bound_plan(mutator
     assert status["selected_engine"] == "tqex"
     assert status["native_physical_children"] == 0
     assert status["cpu_fallback_executions"] == 0
+
+
+def test_generalized_join_aggregates_on_renamed_tables_and_reordered_columns():
+    connection = _connect_memory()
+    try:
+        # Completely renamed tables and reordered column layouts compared to TPC-H.
+        connection.execute(
+            """
+            CREATE TABLE catalog_items (
+                packaging VARCHAR,
+                weight_band INTEGER,
+                category VARCHAR,
+                maker VARCHAR,
+                item_id BIGINT
+            );
+            CREATE TABLE sales_lines (
+                disc DECIMAL(15, 2),
+                delivery_note VARCHAR,
+                ship_dt DATE,
+                amount DECIMAL(15, 2),
+                units DECIMAL(15, 2),
+                carrier VARCHAR,
+                item_id BIGINT
+            );
+            INSERT INTO catalog_items VALUES
+                ('CRATE', 0,  'LOW WEIGHT',    'Maker#A', 100),
+                ('CRATE', 4,  'VIP STANDARD',  'Maker#A', 101),
+                ('DRUM',  7,  'REGULAR STEEL', 'Maker#A', 102),
+                ('POUCH', 12, 'VIP PREMIUM',   'Maker#B', 103),
+                ('TUBE',  25, 'ECONOMY BRASS', 'Maker#B', 104),
+                ('BOX',   3,  'VIP MINI',      'Maker#C', 105);
+            INSERT INTO sales_lines VALUES
+                (0.01, 'HANDOFF', DATE '2024-03-02', 50.00,  1.00,  'EXPRESS', 100),
+                (0.05, 'HANDOFF', DATE '2024-03-05', 100.00, 6.00,  'EXPRESS', 101),
+                (0.10, 'HANDOFF', DATE '2024-03-15', 200.00, 8.00,  'COURIER', 102),
+                (0.02, 'HANDOFF', DATE '2024-03-20', 300.00, 16.00, 'EXPRESS', 103),
+                (0.04, 'DROP',    DATE '2024-03-22', 400.00, 5.00,  'EXPRESS', 101),
+                (0.00, 'HANDOFF', DATE '2024-04-02', 500.00, 18.00, 'COURIER', 103),
+                (0.08, 'HANDOFF', DATE '2024-03-28', 150.00, 22.00, 'MAIL',    104),
+                (0.03, 'HANDOFF', DATE '2024-03-10', 250.00, 4.00,  'EXPRESS', 105);
+            """
+        )
+
+        ratio_sql = """
+            SELECT
+                250.00 * SUM(
+                    CASE WHEN ci.category LIKE 'VIP%'
+                         THEN sl.amount * (1 - sl.disc)
+                         ELSE 0 END
+                ) / SUM(sl.amount * (1 - sl.disc)) AS vip_index
+            FROM sales_lines sl
+            JOIN catalog_items ci ON sl.item_id = ci.item_id
+            WHERE sl.ship_dt >= DATE '2024-03-01'
+              AND sl.ship_dt < DATE '2024-04-01'
+        """
+
+        filtered_sql = """
+            SELECT SUM(sl.amount * (1 - sl.disc)) AS net_sales
+            FROM sales_lines sl, catalog_items ci
+            WHERE (
+                ci.item_id = sl.item_id
+                AND ci.maker = 'Maker#A'
+                AND ci.packaging IN ('CRATE', 'DRUM')
+                AND sl.units >= 2 AND sl.units <= 10
+                AND ci.weight_band BETWEEN 1 AND 8
+                AND sl.carrier IN ('EXPRESS', 'COURIER')
+                AND sl.delivery_note = 'HANDOFF'
+            ) OR (
+                ci.item_id = sl.item_id
+                AND ci.maker = 'Maker#B'
+                AND ci.packaging IN ('POUCH', 'TUBE')
+                AND sl.units >= 12 AND sl.units <= 20
+                AND ci.weight_band BETWEEN 1 AND 15
+                AND sl.carrier IN ('EXPRESS', 'COURIER')
+                AND sl.delivery_note = 'HANDOFF'
+            )
+        """
+
+        filtered_ansi_sql = """
+            SELECT SUM(sl.amount * (1 - sl.disc)) AS net_sales
+            FROM sales_lines sl
+            JOIN catalog_items ci ON ci.item_id = sl.item_id
+            WHERE ci.maker = 'Maker#A'
+              AND ci.packaging IN ('CRATE', 'DRUM')
+              AND sl.units >= 2 AND sl.units <= 10
+              AND ci.weight_band >= 1 AND ci.weight_band <= 8
+              AND sl.carrier IN ('EXPRESS', 'COURIER')
+              AND sl.delivery_note = 'HANDOFF'
+        """
+
+        connection.execute("SET tqex_execution_mode='duckdb'")
+        connection.execute("SET tqex_required=false")
+        ratio_oracle = connection.execute(ratio_sql).fetchone()
+        filtered_oracle = connection.execute(filtered_sql).fetchone()
+        filtered_ansi_oracle = connection.execute(filtered_ansi_sql).fetchone()
+        assert ratio_oracle is not None and ratio_oracle[0] is not None
+        assert filtered_oracle is not None and filtered_oracle[0] is not None
+        assert filtered_ansi_oracle is not None and filtered_ansi_oracle[0] is not None
+
+        modes = [("tqex-hybrid", "cpu")]
+        if torch.cuda.is_available():
+            modes.append(("tqex-gpu", "cuda:0"))
+
+        for mode, device in modes:
+            connection.execute(f"SET tqex_execution_mode='{mode}'")
+            connection.execute(f"SET tqex_device='{device}'")
+            connection.execute("SET tqex_required=true")
+
+            ratio_native = connection.execute(ratio_sql).fetchone()
+            ratio_status = _status(connection)
+            assert ratio_native[0] == pytest.approx(ratio_oracle[0], rel=1e-12, abs=1e-12)
+            assert ratio_status["selected_engine"] == "tqex"
+            assert ratio_status["support_code"] == "SUPPORTED"
+            assert ratio_status["native_physical_children"] == 0
+            assert ratio_status["cpu_fallback_executions"] == 0
+            assert "persistent native ATen" in ratio_status["support_message"]
+
+            for sql, expected in (
+                (filtered_sql, filtered_oracle),
+                (filtered_ansi_sql, filtered_ansi_oracle),
+            ):
+                filtered_native = connection.execute(sql).fetchone()
+                filtered_status = _status(connection)
+                assert filtered_native == expected
+                assert filtered_status["selected_engine"] == "tqex"
+                assert filtered_status["support_code"] == "SUPPORTED"
+                assert filtered_status["native_physical_children"] == 0
+                assert filtered_status["cpu_fallback_executions"] == 0
+                assert "persistent native specs" in filtered_status["support_message"]
+    finally:
+        connection.close()

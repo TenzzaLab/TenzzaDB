@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import sys
 import tempfile
 from pathlib import Path
 from typing import Sequence
@@ -78,6 +79,10 @@ def prepare_tpch(
                 "temp_directory": str(DUCKDB_TEMP_DIRECTORY.resolve()),
             },
         )
+        if sys.platform.startswith("linux"):
+            from tqex.connection import _export_duckdb_symbols
+
+            _export_duckdb_symbols()
         quoted_extension = str(extension).replace("'", "''")
         connection.execute(f"LOAD '{quoted_extension}'")
         connection.execute(f"CALL dbgen(sf={scale_factor_sql}, overwrite=true)")

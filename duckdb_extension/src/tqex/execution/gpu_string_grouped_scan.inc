@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// Wave 3 GPU Resident Column Store Execution Dispatchers (C++11 compatible):
-//   1. ResCompositeStrCountTopN  (ClickBench Q15, Q17, Q18, Q19 & general)
-//   2. ResStrDistinctGroupAgg    (ClickBench Q11, Q12, Q14 & general)
-//   3. ResContainsGroupedAgg     (ClickBench Q22, Q23 & general)
+// Resident GPU String & Composite Group-By Dispatchers (C++11 compatible):
+//   1. ResCompositeStrCountTopN  (composite string + integer/timestamp COUNT(*) Top-N / LIMIT)
+//   2. ResStrDistinctGroupAgg    (string + optional integer key COUNT(DISTINCT))
+//   3. ResContainsGroupedAgg     (substring LIKE/NOT LIKE filtered string-key grouped agg)
 // Included inside physical_tqex_execution.cpp after gpu_column_store_loader.inc and GroupedKeyValue.
 
 #ifndef TQEX_PACKED_VARCHAR_130
 
-static bool TryResWave3GroupedScan(ExecutionContext &ctx, const NativePlan &p,
+static bool TryGpuStringGroupedScan(ExecutionContext &ctx, const NativePlan &p,
                                    TqexExecutionSourceState &state, DataChunk &out) {
     (void)ctx;
     (void)p;
@@ -20,7 +20,7 @@ static bool TryResWave3GroupedScan(ExecutionContext &ctx, const NativePlan &p,
 
 namespace {
 
-static bool ResWave3IsFixedIntType(const LogicalType &t) {
+static bool GpuStrGroupIsFixedIntType(const LogicalType &t) {
     switch (t.id()) {
     case LogicalTypeId::TINYINT:
     case LogicalTypeId::SMALLINT:
@@ -35,7 +35,7 @@ static bool ResWave3IsFixedIntType(const LogicalType &t) {
     }
 }
 
-static bool ResWave3EnsureVarcharDict(ClientContext &ctx, DuckTableEntry &dt, StorageIndex col_si,
+static bool GpuStrGroupEnsureVarcharDict(ClientContext &ctx, DuckTableEntry &dt, StorageIndex col_si,
                                       uint64_t total_rows, unsigned workers,
                                       const tqex_gpu_store::GpuColumnStoreAPI *store) {
     const tqex_gpu_store::ColKey key = {
@@ -45,10 +45,10 @@ static bool ResWave3EnsureVarcharDict(ClientContext &ctx, DuckTableEntry &dt, St
     return store->has_col(key) == tqex_gpu_store::COL_VARCHAR_DICT;
 }
 
-static bool ResWave3TableFilterIsNonEmptyStr(const TableFilter &tf) {
+static bool GpuStrGroupTableFilterIsNonEmptyStr(const TableFilter &tf) {
     if (tf.filter_type == TableFilterType::OPTIONAL_FILTER) {
         const auto &opt = tf.Cast<OptionalFilter>();
-        return opt.child_filter && ResWave3TableFilterIsNonEmptyStr(*opt.child_filter);
+        return opt.child_filter && GpuStrGroupTableFilterIsNonEmptyStr(*opt.child_filter);
     }
     if (tf.filter_type == TableFilterType::CONJUNCTION_AND) {
         const auto &conj = tf.Cast<ConjunctionAndFilter>();
@@ -60,7 +60,7 @@ static bool ResWave3TableFilterIsNonEmptyStr(const TableFilter &tf) {
             if (found) return false;
             found = ch.get();
         }
-        return found && ResWave3TableFilterIsNonEmptyStr(*found);
+        return found && GpuStrGroupTableFilterIsNonEmptyStr(*found);
     }
     if (tf.filter_type != TableFilterType::CONSTANT_COMPARISON) return false;
     const auto &cmp = tf.Cast<ConstantFilter>();
@@ -69,7 +69,7 @@ static bool ResWave3TableFilterIsNonEmptyStr(const TableFilter &tf) {
            cmp.constant.GetValue<string>().empty();
 }
 
-static bool ResWave3CheckOptionalNonEmptyFilter(const NativePlan &p, idx_t str_scan_idx,
+static bool GpuStrGroupCheckOptionalNonEmptyFilter(const NativePlan &p, idx_t str_scan_idx,
                                                 bool &filter_nonempty_out) {
     filter_nonempty_out = false;
     if (ScanFiltersPushed(p)) {
@@ -79,7 +79,7 @@ static bool ResWave3CheckOptionalNonEmptyFilter(const NativePlan &p, idx_t str_s
         const auto &sf = p.string_filters[0];
         if (tf_entry.first != str_scan_idx || sf.input_index != str_scan_idx ||
             sf.kind != TQEX_STRING_PREDICATE_NE || sf.negate || !sf.literal.empty() ||
-            !tf_entry.second || !ResWave3TableFilterIsNonEmptyStr(*tf_entry.second)) {
+            !tf_entry.second || !GpuStrGroupTableFilterIsNonEmptyStr(*tf_entry.second)) {
             return false;
         }
         filter_nonempty_out = true;
@@ -101,9 +101,9 @@ static bool ResWave3CheckOptionalNonEmptyFilter(const NativePlan &p, idx_t str_s
 }
 
 // ============================================================================
-// Dispatcher 1: ResCompositeStrCountTopN (ClickBench Q15, Q17, Q18, Q19 & general)
+// Dispatcher 1: ResCompositeStrCountTopN (composite string + integer COUNT(*) Top-N / LIMIT)
 // ============================================================================
-struct ResWave3CompStrRow {
+struct GpuStrGroupCompStrRow {
     int64_t k0;
     int64_t k1;
     uint8_t int_valid_mask;
@@ -112,13 +112,13 @@ struct ResWave3CompStrRow {
     uint64_t count;
 };
 
-static int ResWave3CompStrEmitCb(void *u, int64_t k0, int64_t k1, uint8_t int_valid_mask,
+static int GpuStrGroupCompStrEmitCb(void *u, int64_t k0, int64_t k1, uint8_t int_valid_mask,
                                  const uint8_t *str_bytes, uint32_t str_len, int32_t str_is_null,
                                  uint64_t count) {
     try {
-        std::vector<ResWave3CompStrRow> &rows =
-            *static_cast<std::vector<ResWave3CompStrRow> *>(u);
-        ResWave3CompStrRow r;
+        std::vector<GpuStrGroupCompStrRow> &rows =
+            *static_cast<std::vector<GpuStrGroupCompStrRow> *>(u);
+        GpuStrGroupCompStrRow r;
         r.k0 = k0;
         r.k1 = k1;
         r.int_valid_mask = int_valid_mask;
@@ -134,7 +134,7 @@ static int ResWave3CompStrEmitCb(void *u, int64_t k0, int64_t k1, uint8_t int_va
     }
 }
 
-static bool TryResWave3CompositeStrCount(ExecutionContext &ctx, const NativePlan &p,
+static bool TryGpuCompositeStrCount(ExecutionContext &ctx, const NativePlan &p,
                                          TqexExecutionSourceState &state, DataChunk &out,
                                          DuckTableEntry &dt, uint64_t total_rows,
                                          const tqex_gpu_store::GpuColumnStoreAPI *store) {
@@ -168,7 +168,7 @@ static bool TryResWave3CompositeStrCount(ExecutionContext &ctx, const NativePlan
 
     const auto &scan = *p.scan;
 
-    // Parse optional timestamp minute extract / date_trunc expressions (e.g. Q19!)
+    // Parse optional timestamp minute extract / date_trunc expressions
     struct ExprKeyMap {
         idx_t out_runtime_idx;
         idx_t src_scan_col;
@@ -268,7 +268,7 @@ static bool TryResWave3CompositeStrCount(ExecutionContext &ctx, const NativePlan
                 }
             }
             if (!matched_expr) {
-                if (!ResWave3IsFixedIntType(kt) || src >= scan.output_types.size() ||
+                if (!GpuStrGroupIsFixedIntType(kt) || src >= scan.output_types.size() ||
                     src >= scan.column_ids.size() || scan.column_ids[src].IsVirtualColumn() ||
                     scan.output_types[src] != kt) {
                     return false;
@@ -283,11 +283,11 @@ static bool TryResWave3CompositeStrCount(ExecutionContext &ctx, const NativePlan
     }
 
     if (str_key_pos == DConstants::INVALID_INDEX) return false;
-    // Leave 1-key ordered string COUNT(*) (Q13/Q34/Q35) to Wave 1 dense dict count.
+    // Leave 1-key ordered string COUNT(*) to dense single-column dictionary count.
     if (num_int_keys == 0u && !unordered_lim) return false;
 
     bool filter_nonempty = false;
-    if (!ResWave3CheckOptionalNonEmptyFilter(p, str_scan_idx, filter_nonempty)) return false;
+    if (!GpuStrGroupCheckOptionalNonEmptyFilter(p, str_scan_idx, filter_nonempty)) return false;
 
     if (p.grouped_output_sources.size() != p.types.size()) return false;
     for (idx_t c = 0; c < p.grouped_output_sources.size(); ++c) {
@@ -304,26 +304,26 @@ static bool TryResWave3CompositeStrCount(ExecutionContext &ctx, const NativePlan
     }
 
     p.aggregate_backend.Wait();
-    if (!ResWave3EnsureVarcharDict(ctx.client, dt, str_si, total_rows, sw, store)) return false;
+    if (!GpuStrGroupEnsureVarcharDict(ctx.client, dt, str_si, total_rows, sw, store)) return false;
     for (uint32_t i = 0u; i < num_int_keys; ++i) {
         if (!EnsureGpuFixedColumn(ctx.client, dt, int_si[i], scan.output_types[int_scan_idx[i]], sw, store)) {
             return false;
         }
     }
 
-    std::vector<ResWave3CompStrRow> emitted;
+    std::vector<GpuStrGroupCompStrRow> emitted;
     const unsigned window = static_cast<unsigned>(p.grouped_limit + p.grouped_offset);
     const int rc = store->res_composite_str_count_topn(
         TqexGpuTableHash(dt), total_rows, static_cast<uint32_t>(str_si.GetPrimaryIndex()),
         filter_nonempty ? 1 : 0, num_int_keys, int_col_idx, int_tr,
-        unordered_lim ? 1 : 0, window, ResWave3CompStrEmitCb, &emitted);
+        unordered_lim ? 1 : 0, window, GpuStrGroupCompStrEmitCb, &emitted);
     if (rc != 0) return false;
 
     const idx_t begin = std::min<idx_t>(static_cast<idx_t>(p.grouped_offset), emitted.size());
     const idx_t end = std::min<idx_t>(begin + static_cast<idx_t>(p.grouped_limit), emitted.size());
     out.SetCardinality(end - begin);
     for (idx_t i = begin; i < end; ++i) {
-        const ResWave3CompStrRow &r = emitted[i];
+        const GpuStrGroupCompStrRow &r = emitted[i];
         const Value str_val = r.str_null ? Value(LogicalType::VARCHAR) : Value(r.str);
         for (idx_t col = 0; col < p.grouped_output_sources.size(); ++col) {
             const idx_t src = p.grouped_output_sources[col];
@@ -344,8 +344,8 @@ static bool TryResWave3CompositeStrCount(ExecutionContext &ctx, const NativePlan
             out.SetValue(col, i - begin, std::move(val));
         }
     }
-    if (std::getenv("TQEX_RES_WAVE3_TRACE")) {
-        std::fprintf(stderr, "TQEX_RES_WAVE3_COMP_STR rows=%llu nint=%u ne=%d unord=%d\n",
+    if (std::getenv("TQEX_RES_STRING_GROUPED_TRACE")) {
+        std::fprintf(stderr, "TQEX_RES_STRING_GROUPED_COMP_STR rows=%llu nint=%u ne=%d unord=%d\n",
                      static_cast<unsigned long long>(end - begin), num_int_keys,
                      filter_nonempty ? 1 : 0, unordered_lim ? 1 : 0);
     }
@@ -354,9 +354,9 @@ static bool TryResWave3CompositeStrCount(ExecutionContext &ctx, const NativePlan
 }
 
 // ============================================================================
-// Dispatcher 2: ResStrDistinctGroupAgg (ClickBench Q11, Q12, Q14 & general)
+// Dispatcher 2: ResStrDistinctGroupAgg (string + optional integer COUNT(DISTINCT))
 // ============================================================================
-struct ResWave3StrDistRow {
+struct GpuStrGroupStrDistRow {
     int64_t ikey;
     bool ikey_null;
     bool str_null;
@@ -364,13 +364,13 @@ struct ResWave3StrDistRow {
     uint64_t distinct_cnt;
 };
 
-static int ResWave3StrDistEmitCb(void *u, int64_t ikey, int32_t ikey_is_null,
+static int GpuStrGroupStrDistEmitCb(void *u, int64_t ikey, int32_t ikey_is_null,
                                  const uint8_t *str_bytes, uint32_t str_len, int32_t str_is_null,
                                  uint64_t distinct_cnt) {
     try {
-        std::vector<ResWave3StrDistRow> &rows =
-            *static_cast<std::vector<ResWave3StrDistRow> *>(u);
-        ResWave3StrDistRow r;
+        std::vector<GpuStrGroupStrDistRow> &rows =
+            *static_cast<std::vector<GpuStrGroupStrDistRow> *>(u);
+        GpuStrGroupStrDistRow r;
         r.ikey = ikey;
         r.ikey_null = (ikey_is_null != 0);
         r.str_null = (str_is_null != 0);
@@ -385,7 +385,7 @@ static int ResWave3StrDistEmitCb(void *u, int64_t ikey, int32_t ikey_is_null,
     }
 }
 
-static bool TryResWave3StrDistinctGroup(ExecutionContext &ctx, const NativePlan &p,
+static bool TryGpuStrDistinctGroup(ExecutionContext &ctx, const NativePlan &p,
                                         TqexExecutionSourceState &state, DataChunk &out,
                                         DuckTableEntry &dt, uint64_t total_rows,
                                         const tqex_gpu_store::GpuColumnStoreAPI *store) {
@@ -419,7 +419,7 @@ static bool TryResWave3StrDistinctGroup(ExecutionContext &ctx, const NativePlan 
     const idx_t dist_scan_idx = agg.runtime_input_index;
     if (dist_scan_idx >= scan.output_types.size() || dist_scan_idx >= scan.column_ids.size() ||
         scan.column_ids[dist_scan_idx].IsVirtualColumn() ||
-        !ResWave3IsFixedIntType(agg.input_type) ||
+        !GpuStrGroupIsFixedIntType(agg.input_type) ||
         scan.output_types[dist_scan_idx] != agg.input_type) {
         return false;
     }
@@ -448,7 +448,7 @@ static bool TryResWave3StrDistinctGroup(ExecutionContext &ctx, const NativePlan 
             }
             str_key_pos = k;
             str_scan_idx = src;
-        } else if (ResWave3IsFixedIntType(kt)) {
+        } else if (GpuStrGroupIsFixedIntType(kt)) {
             if (int_key_pos != DConstants::INVALID_INDEX) return false;
             int_key_pos = k;
             int_scan_idx = src;
@@ -461,7 +461,7 @@ static bool TryResWave3StrDistinctGroup(ExecutionContext &ctx, const NativePlan 
     if (key_count == 2 && int_key_pos == DConstants::INVALID_INDEX) return false;
 
     bool filter_nonempty = false;
-    if (!ResWave3CheckOptionalNonEmptyFilter(p, str_scan_idx, filter_nonempty)) return false;
+    if (!GpuStrGroupCheckOptionalNonEmptyFilter(p, str_scan_idx, filter_nonempty)) return false;
 
     if (p.grouped_output_sources.size() != p.types.size()) return false;
     for (idx_t c = 0; c < p.grouped_output_sources.size(); ++c) {
@@ -479,25 +479,25 @@ static bool TryResWave3StrDistinctGroup(ExecutionContext &ctx, const NativePlan 
     }
 
     p.aggregate_backend.Wait();
-    if (!ResWave3EnsureVarcharDict(ctx.client, dt, str_si, total_rows, sw, store)) return false;
+    if (!GpuStrGroupEnsureVarcharDict(ctx.client, dt, str_si, total_rows, sw, store)) return false;
     if (!EnsureGpuFixedColumn(ctx.client, dt, dist_si, agg.input_type, sw, store)) return false;
     if (int_key_pos != DConstants::INVALID_INDEX) {
         if (!EnsureGpuFixedColumn(ctx.client, dt, int_si, int_key_type, sw, store)) return false;
     }
 
-    std::vector<ResWave3StrDistRow> emitted;
+    std::vector<GpuStrGroupStrDistRow> emitted;
     const unsigned window = static_cast<unsigned>(p.grouped_limit + p.grouped_offset);
     const int rc = store->res_str_distinct_group_agg(
         TqexGpuTableHash(dt), total_rows, static_cast<uint32_t>(str_si.GetPrimaryIndex()),
         filter_nonempty ? 1 : 0, int_col_idx, static_cast<uint32_t>(dist_si.GetPrimaryIndex()),
-        window, ResWave3StrDistEmitCb, &emitted);
+        window, GpuStrGroupStrDistEmitCb, &emitted);
     if (rc != 0) return false;
 
     const idx_t begin = std::min<idx_t>(static_cast<idx_t>(p.grouped_offset), emitted.size());
     const idx_t end = std::min<idx_t>(begin + static_cast<idx_t>(p.grouped_limit), emitted.size());
     out.SetCardinality(end - begin);
     for (idx_t i = begin; i < end; ++i) {
-        const ResWave3StrDistRow &r = emitted[i];
+        const GpuStrGroupStrDistRow &r = emitted[i];
         const Value str_val = r.str_null ? Value(LogicalType::VARCHAR) : Value(r.str);
         for (idx_t col = 0; col < p.grouped_output_sources.size(); ++col) {
             const idx_t src = p.grouped_output_sources[col];
@@ -514,8 +514,8 @@ static bool TryResWave3StrDistinctGroup(ExecutionContext &ctx, const NativePlan 
             out.SetValue(col, i - begin, std::move(val));
         }
     }
-    if (std::getenv("TQEX_RES_WAVE3_TRACE")) {
-        std::fprintf(stderr, "TQEX_RES_WAVE3_STR_DIST rows=%llu has_ikey=%d ne=%d\n",
+    if (std::getenv("TQEX_RES_STRING_GROUPED_TRACE")) {
+        std::fprintf(stderr, "TQEX_RES_STRING_GROUPED_STR_DIST rows=%llu has_ikey=%d ne=%d\n",
                      static_cast<unsigned long long>(end - begin),
                      int_key_pos != DConstants::INVALID_INDEX ? 1 : 0,
                      filter_nonempty ? 1 : 0);
@@ -525,9 +525,9 @@ static bool TryResWave3StrDistinctGroup(ExecutionContext &ctx, const NativePlan 
 }
 
 // ============================================================================
-// Dispatcher 3: ResContainsGroupedAgg (ClickBench Q22, Q23 & general)
+// Dispatcher 3: ResContainsGroupedAgg (LIKE/NOT LIKE filtered string-key grouped agg)
 // ============================================================================
-struct ResWave3ContainsRow {
+struct GpuStrGroupContainsRow {
     bool key_null;
     string key;
     bool min0_null;
@@ -538,15 +538,15 @@ struct ResWave3ContainsRow {
     uint64_t distinct_cnt;
 };
 
-static int ResWave3ContainsEmitCb(void *u,
+static int GpuStrGroupContainsEmitCb(void *u,
                                   const uint8_t *key_bytes, uint32_t key_len, int32_t key_is_null,
                                   const uint8_t *min0_bytes, uint32_t min0_len, int32_t min0_is_null,
                                   const uint8_t *min1_bytes, uint32_t min1_len, int32_t min1_is_null,
                                   uint64_t count, uint64_t distinct_cnt) {
     try {
-        std::vector<ResWave3ContainsRow> &rows =
-            *static_cast<std::vector<ResWave3ContainsRow> *>(u);
-        ResWave3ContainsRow r;
+        std::vector<GpuStrGroupContainsRow> &rows =
+            *static_cast<std::vector<GpuStrGroupContainsRow> *>(u);
+        GpuStrGroupContainsRow r;
         r.key_null = (key_is_null != 0);
         if (!r.key_null && key_bytes && key_len > 0u) {
             r.key.assign(reinterpret_cast<const char *>(key_bytes), key_len);
@@ -568,7 +568,7 @@ static int ResWave3ContainsEmitCb(void *u,
     }
 }
 
-static bool TryResWave3ContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
+static bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
                                        TqexExecutionSourceState &state, DataChunk &out,
                                        DuckTableEntry &dt, uint64_t total_rows,
                                        const tqex_gpu_store::GpuColumnStoreAPI *store) {
@@ -614,7 +614,7 @@ static bool TryResWave3ContainsGrouped(ExecutionContext &ctx, const NativePlan &
     }
 
     // Partition p.string_filters into optional (key <> ''), required like1, optional like2.
-    // Prefer placing a positive LIKE in like1 so sparse-first filtering shrinks fastest (Q23!).
+    // Prefer placing a positive LIKE in like1 so sparse-first filtering shrinks fastest.
     const NativeStringFilterSpec *sf_key = nullptr;
     const NativeStringFilterSpec *sf_like1 = nullptr;
     const NativeStringFilterSpec *sf_like2 = nullptr;
@@ -685,7 +685,7 @@ static bool TryResWave3ContainsGrouped(ExecutionContext &ctx, const NativePlan &
                 a.runtime_input_index >= scan.output_types.size() ||
                 a.runtime_input_index >= scan.column_ids.size() ||
                 scan.column_ids[a.runtime_input_index].IsVirtualColumn() ||
-                !ResWave3IsFixedIntType(a.input_type) ||
+                !GpuStrGroupIsFixedIntType(a.input_type) ||
                 scan.output_types[a.runtime_input_index] != a.input_type) {
                 return false;
             }
@@ -716,11 +716,11 @@ static bool TryResWave3ContainsGrouped(ExecutionContext &ctx, const NativePlan &
     }
 
     p.aggregate_backend.Wait();
-    if (!ResWave3EnsureVarcharDict(ctx.client, dt, key_si, total_rows, sw, store)) return false;
-    if (!ResWave3EnsureVarcharDict(ctx.client, dt, l1_si, total_rows, sw, store)) return false;
-    if (sf_like2 && !ResWave3EnsureVarcharDict(ctx.client, dt, l2_si, total_rows, sw, store)) return false;
-    if (num_min >= 1 && !ResWave3EnsureVarcharDict(ctx.client, dt, m0_si, total_rows, sw, store)) return false;
-    if (num_min >= 2 && !ResWave3EnsureVarcharDict(ctx.client, dt, m1_si, total_rows, sw, store)) return false;
+    if (!GpuStrGroupEnsureVarcharDict(ctx.client, dt, key_si, total_rows, sw, store)) return false;
+    if (!GpuStrGroupEnsureVarcharDict(ctx.client, dt, l1_si, total_rows, sw, store)) return false;
+    if (sf_like2 && !GpuStrGroupEnsureVarcharDict(ctx.client, dt, l2_si, total_rows, sw, store)) return false;
+    if (num_min >= 1 && !GpuStrGroupEnsureVarcharDict(ctx.client, dt, m0_si, total_rows, sw, store)) return false;
+    if (num_min >= 2 && !GpuStrGroupEnsureVarcharDict(ctx.client, dt, m1_si, total_rows, sw, store)) return false;
     if (dist_idx != DConstants::INVALID_INDEX &&
         !EnsureGpuFixedColumn(ctx.client, dt, dist_si, dist_type, sw, store)) {
         return false;
@@ -747,15 +747,15 @@ static bool TryResWave3ContainsGrouped(ExecutionContext &ctx, const NativePlan &
                                 : tqex_gpu_store::kNoCol;
     spec.window = static_cast<uint32_t>(p.grouped_limit + p.grouped_offset);
 
-    std::vector<ResWave3ContainsRow> emitted;
-    const int rc = store->res_contains_grouped_agg(&spec, ResWave3ContainsEmitCb, &emitted);
+    std::vector<GpuStrGroupContainsRow> emitted;
+    const int rc = store->res_contains_grouped_agg(&spec, GpuStrGroupContainsEmitCb, &emitted);
     if (rc != 0) return false;
 
     const idx_t begin = std::min<idx_t>(static_cast<idx_t>(p.grouped_offset), emitted.size());
     const idx_t end = std::min<idx_t>(begin + static_cast<idx_t>(p.grouped_limit), emitted.size());
     out.SetCardinality(end - begin);
     for (idx_t i = begin; i < end; ++i) {
-        const ResWave3ContainsRow &r = emitted[i];
+        const GpuStrGroupContainsRow &r = emitted[i];
         for (idx_t col = 0; col < p.grouped_output_sources.size(); ++col) {
             const idx_t src = p.grouped_output_sources[col];
             Value val;
@@ -773,8 +773,8 @@ static bool TryResWave3ContainsGrouped(ExecutionContext &ctx, const NativePlan &
             out.SetValue(col, i - begin, std::move(val));
         }
     }
-    if (std::getenv("TQEX_RES_WAVE3_TRACE")) {
-        std::fprintf(stderr, "TQEX_RES_WAVE3_CONTAINS rows=%llu l2=%d nmin=%d dist=%d ne=%d\n",
+    if (std::getenv("TQEX_RES_STRING_GROUPED_TRACE")) {
+        std::fprintf(stderr, "TQEX_RES_STRING_GROUPED_CONTAINS rows=%llu l2=%d nmin=%d dist=%d ne=%d\n",
                      static_cast<unsigned long long>(end - begin), sf_like2 ? 1 : 0, num_min,
                      dist_idx != DConstants::INVALID_INDEX ? 1 : 0, sf_key ? 1 : 0);
     }
@@ -785,9 +785,9 @@ static bool TryResWave3ContainsGrouped(ExecutionContext &ctx, const NativePlan &
 } // namespace
 
 // ============================================================================
-// Unified Wave 3 Resident String & Composite Group-By Entry Point
+// Unified Resident String & Composite Group-By Entry Point
 // ============================================================================
-static bool TryResWave3GroupedScan(ExecutionContext &ctx, const NativePlan &p,
+static bool TryGpuStringGroupedScan(ExecutionContext &ctx, const NativePlan &p,
                                    TqexExecutionSourceState &state, DataChunk &out) {
     if (p.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN ||
         !p.aggregate_backend || p.aggregate_backend.Metadata()->DeviceIndex() != 0 ||
@@ -810,12 +810,12 @@ static bool TryResWave3GroupedScan(ExecutionContext &ctx, const NativePlan &p,
     const uint64_t total_rows = dt.GetStorage().GetTotalRows();
     if (total_rows == 0ULL || total_rows > 0xFFFFFFFEULL) return false;
 
-    // 1. Q22, Q23 & general LIKE/NOT LIKE filtered string-key grouped agg
-    if (TryResWave3ContainsGrouped(ctx, p, state, out, dt, total_rows, store)) return true;
-    // 2. Q11, Q12, Q14 & general string (+ optional int) COUNT(DISTINCT)
-    if (TryResWave3StrDistinctGroup(ctx, p, state, out, dt, total_rows, store)) return true;
-    // 3. Q15, Q17, Q18, Q19 & general composite (str + 0..2 int/minute) COUNT(*) Top-N / unordered LIMIT
-    if (TryResWave3CompositeStrCount(ctx, p, state, out, dt, total_rows, store)) return true;
+    // 1. LIKE/NOT LIKE filtered string-key grouped aggregation
+    if (TryGpuContainsGrouped(ctx, p, state, out, dt, total_rows, store)) return true;
+    // 2. String (+ optional integer) grouped COUNT(DISTINCT)
+    if (TryGpuStrDistinctGroup(ctx, p, state, out, dt, total_rows, store)) return true;
+    // 3. Composite (string + 0..2 int/minute) COUNT(*) Top-N / unordered LIMIT
+    if (TryGpuCompositeStrCount(ctx, p, state, out, dt, total_rows, store)) return true;
     return false;
 }
 

@@ -184,8 +184,8 @@ def test_column_page_status_defaults_and_policy_validation():
     assert initial["column_page_cache_hits"] == 0
     assert initial["column_page_cache_misses"] == 0
     assert initial["column_page_cache_resident_bytes"] == 0
-    assert initial["column_page_cache_available_bytes"] == 4 * 1024**3
-    assert initial["column_page_cache_reserved_headroom_bytes"] == 2 * 1024**3
+    assert initial["column_page_cache_available_bytes"] == 64 * 1024**3
+    assert initial["column_page_cache_reserved_headroom_bytes"] == 8 * 1024**3
     assert initial["column_page_cache_policy"] == "gpu"
     assert off["column_page_cache_policy"] == "off"
     assert all_modes["column_page_cache_policy"] == "all"

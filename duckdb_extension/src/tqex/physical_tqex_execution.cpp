@@ -105,31 +105,31 @@ int64_t NativeEnvPositiveInt64(const char *name, int64_t fallback,
 
 int64_t NativeVarcharDictionaryMaxRows() {
     static const auto value = NativeEnvPositiveInt64(
-        "TQEX_VARCHAR_DICTIONARY_MAX_ROWS", 10000000, 268435456);
+        "TQEX_VARCHAR_DICTIONARY_MAX_ROWS", 268435456, 268435456);
     return value;
 }
 int64_t NativeVarcharDictionaryMaxStringBytes() {
     static const auto value = NativeEnvPositiveInt64(
         "TQEX_VARCHAR_DICTIONARY_MAX_STRING_BYTES",
-        512LL * 1024LL * 1024LL, 64LL * 1024LL * 1024LL * 1024LL);
+        40LL * 1024LL * 1024LL * 1024LL, 64LL * 1024LL * 1024LL * 1024LL);
     return value;
 }
 idx_t NativeVarcharDictionaryReservationBytes() {
     static const auto value = static_cast<idx_t>(NativeEnvPositiveInt64(
         "TQEX_VARCHAR_DICTIONARY_RESERVATION_BYTES",
-        512LL * 1024LL * 1024LL, 64LL * 1024LL * 1024LL * 1024LL));
+        40LL * 1024LL * 1024LL * 1024LL, 64LL * 1024LL * 1024LL * 1024LL));
     return value;
 }
 idx_t NativeVarcharDictionaryResidentCapBytes() {
     static const auto value = static_cast<idx_t>(NativeEnvPositiveInt64(
         "TQEX_VARCHAR_DICTIONARY_RESIDENT_CAP_BYTES",
-        512LL * 1024LL * 1024LL, 64LL * 1024LL * 1024LL * 1024LL));
+        48LL * 1024LL * 1024LL * 1024LL, 64LL * 1024LL * 1024LL * 1024LL));
     return value;
 }
 idx_t NativeResidentCacheBytes() {
     static const auto value = static_cast<idx_t>(NativeEnvPositiveInt64(
         "TQEX_NATIVE_RESIDENT_CACHE_BYTES",
-        4LL * 1024LL * 1024LL * 1024LL,
+        64LL * 1024LL * 1024LL * 1024LL,
         64LL * 1024LL * 1024LL * 1024LL));
     return value;
 }
@@ -147,7 +147,7 @@ int64_t NativeVarcharTransformLutCacheBytes() {
 }
 int64_t NativeStringCaseDictionaryResultBytes() {
     static const auto value = NativeEnvPositiveInt64(
-        "TQEX_STRING_CASE_DICTIONARY_RESULT_BYTES", 64LL * 1024LL * 1024LL,
+        "TQEX_STRING_CASE_DICTIONARY_RESULT_BYTES", 1024LL * 1024LL * 1024LL,
         16LL * 1024LL * 1024LL * 1024LL);
     return value;
 }
@@ -2614,10 +2614,9 @@ public:
             // new one here would publish a partial domain and corrupt later
             // queries, so stop after the cache lookup.
             //
-            // This hit-only rule is what lets a filtered ClickBench query use
-            // the dictionary warmed by an earlier full scan: Q13/Q14/Q15/
-            // Q31/Q32 reuse Q6's SearchPhrase domain, and Q37/Q39 reuse
-            // Q34's URL domain. Without a hit they keep the raw scan path.
+            // This hit-only rule lets a filtered query reuse a VARCHAR
+            // dictionary warmed by an earlier full scan without publishing a
+            // partial domain. Without a hit it keeps the raw scan path.
             return;
         }
 
@@ -2773,7 +2772,7 @@ public:
             return false;
         }
         const auto *runtime = WarmVarcharDictionaryRequest(
-            plan.string_case->referer_input_index);
+            plan.string_case->source_input_index);
         return runtime && runtime->request.category_case_only &&
                CanOmitVarcharRaw(plan, runtime->request);
     }
@@ -4982,8 +4981,8 @@ void ApplyPreparedStringTransforms(const NativePlan &plan,
         // from raw bytes; later runs attach the finished dictionary and can
         // use its category LUT.
         //
-        // Q28/Q29 style AVG(length(...)) transforms hit this on their first
-        // warmup: calling the dictionary LUT evaluator with an unfinished
+        // AVG(length(...)) and URL host-extract transforms hit this on their
+        // first warmup: calling the dictionary LUT evaluator with an unfinished
         // handle failed with "LUT unavailable and raw payload unavailable".
         // The handle check keeps the build run on raw bytes and lets later
         // runs switch to the category LUT.
@@ -4997,7 +4996,7 @@ void ApplyPreparedStringTransforms(const NativePlan &plan,
             !warm_dictionary->request.requires_raw_varchar;
         const auto dictionary_transform = dictionary_ready &&
             (transform.kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH ||
-             transform.kind == TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN);
+             transform.kind == TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT);
         if (dictionary_transform) {
             auto evaluated =
                 plan.aggregate_backend
@@ -5038,9 +5037,9 @@ void ApplyPreparedStringCase(const NativePlan &plan,
         return;
     }
     const auto &spec = *plan.string_case;
-    const idx_t inputs[] = {spec.search_engine_input_index,
-                            spec.adv_engine_input_index,
-                            spec.referer_input_index,
+    const idx_t inputs[] = {spec.cond_left_input_index,
+                            spec.cond_right_input_index,
+                            spec.source_input_index,
                             spec.condition_output_index};
     for (auto input : inputs) {
         if (input >= resident_slots.size() || resident_slots[input] < 0) {
@@ -5056,7 +5055,7 @@ void ApplyPreparedStringCase(const NativePlan &plan,
     }
     if (state.grouped_string_case_dictionary_enabled) {
         const auto *runtime = state.WarmVarcharDictionaryRequest(
-            spec.referer_input_index);
+            spec.source_input_index);
         if (!runtime || !runtime->handle.Valid() ||
             !runtime->request.category_case_only ||
             !state.CanOmitVarcharRaw(plan, runtime->request)) {
@@ -5073,7 +5072,7 @@ void ApplyPreparedStringCase(const NativePlan &plan,
                 state.grouped_string_case_dictionary_result = TryGetCachedStringCaseCategoryPayload(
                     plan.aggregate_backend, *plan.string_case_program, runtime->handle,
                     state.resident_cache_entry->pinned_dictionaries, batch,
-                    resident_slots[spec.referer_input_index], *state.varchar_dictionary_ledger,
+                    resident_slots[spec.source_input_index], *state.varchar_dictionary_ledger,
                     cached->string_case_category_cache, category_cache_reason);
             }
             if (!state.grouped_string_case_dictionary_result) {
@@ -5082,7 +5081,7 @@ void ApplyPreparedStringCase(const NativePlan &plan,
                 state.grouped_string_case_dictionary_result =
                     plan.aggregate_backend->PrepareStringCaseDictionaryResult(
                         *plan.string_case_program, runtime->handle.Program(),
-                        batch, resident_slots[spec.referer_input_index], "",
+                        batch, resident_slots[spec.source_input_index], "",
                         NativeStringCaseDictionaryResultBytes());
             }
         }
@@ -5090,7 +5089,7 @@ void ApplyPreparedStringCase(const NativePlan &plan,
             plan.aggregate_backend->ApplyStringCaseDictionaryCodes(
                 *state.grouped_string_case_dictionary_result, batch,
                 resident_slots[spec.condition_output_index],
-                resident_slots[spec.referer_input_index],
+                resident_slots[spec.source_input_index],
                 state.grouped_multi_key_count_once_enabled && !plan.grouped_unordered_limit &&
                     state.multi_key_count_once_qualification.shape.distinct_value_source == DConstants::INVALID_INDEX
                     ? order_domain : nullptr);
@@ -5101,9 +5100,9 @@ void ApplyPreparedStringCase(const NativePlan &plan,
     resident_slots[spec.output_index] =
         plan.aggregate_backend->EvaluateStringCaseBatch(
             *plan.string_case_program, batch,
-            resident_slots[spec.search_engine_input_index],
-            resident_slots[spec.adv_engine_input_index],
-            resident_slots[spec.referer_input_index]);
+            resident_slots[spec.cond_left_input_index],
+            resident_slots[spec.cond_right_input_index],
+            resident_slots[spec.source_input_index]);
 }
 
 NativeMultiKeyCountOnceView ExecuteMultiKeyCountWindow(
@@ -5395,7 +5394,7 @@ bool CanReplayGroupedStringMin(const NativePlan &plan) {
     }
     for (const auto &transform : plan.string_transforms) {
         if (transform.kind != TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH &&
-            transform.kind != TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN) {
+            transform.kind != TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT) {
             return false;
         }
     }
@@ -5630,9 +5629,9 @@ bool ColumnNeededOutsidePushedStringFilters(const NativePlan &plan,
     }
     if (plan.string_case) {
         const auto &string_case = *plan.string_case;
-        if (string_case.search_engine_input_index == column ||
-            string_case.adv_engine_input_index == column ||
-            string_case.referer_input_index == column) {
+        if (string_case.cond_left_input_index == column ||
+            string_case.cond_right_input_index == column ||
+            string_case.source_input_index == column) {
             return true;
         }
     }
@@ -5705,9 +5704,9 @@ idx_t GroupedScanTargetRows(const NativePlan &plan) {
         // persistent sorted domain. A larger morsel cuts the number of merges
         // (and the total elements copied through the merge) without growing
         // the per-morsel payload beyond the numeric key and aggregate state.
-        // ClickBench Q16's high-cardinality UserID grouping is the motivating
-        // shape: the 2M-row morsel re-copied a growing 100M-element domain
-        // fifty times.
+        // High-cardinality 64-bit integer grouping motivates this sizing:
+        // smaller morsels re-copied a growing 100M-element domain dozens of
+        // times.
         return NATIVE_GROUPED_NUMERIC_MORSEL_ROWS;
     }
     return NATIVE_SCAN_MORSEL_ROWS;
@@ -5723,7 +5722,7 @@ idx_t ResidentUngroupedScanTargetRows(const NativePlan &plan) {
         PlanRequiresStringColumns(plan)) {
         // Ordered VARCHAR plans retain only a bounded result window. Let the
         // existing 64 MiB string-byte guard decide whether a 2M-row morsel is
-        // admissible instead of forcing sixteen 64K sorts for ClickBench 1M.
+        // admissible instead of forcing sixteen 64K sorts on a 1M-row table.
         return NATIVE_ORDERED_STRING_MORSEL_ROWS;
     }
     if (!IsUngroupedResidentCacheShape(plan) ||
@@ -6085,10 +6084,9 @@ public:
         // coded or filter-only: the morsel never reads those raw vectors, so
         // the batch copies only the fixed-width columns and leaves the string
         // vectors empty. Raw-string scans keep their zero-copy hand-off.
-        // This batching is what lets a selective filtered grouped scan such as
-        // ClickBench Q8 use the parallel schedule without losing to the serial
-        // path, and it removes the same per-block cost from ordered scans such
-        // as Q25-Q27 and dictionary-coded grouping such as Q13/Q34.
+        // This batching lets selective filtered grouped scans use the parallel
+        // schedule without losing to the serial path, and removes the same
+        // per-block cost from ordered scans and dictionary-coded grouping.
         batch_mode_ = !own_strings_;
         batch_strings_ = own_strings_ && batch_filtered_strings && !prune_key_ && fold_slot_ == DConstants::INVALID_INDEX;
         skip_batch_varchar_ = has_varchar_output;
@@ -6290,14 +6288,12 @@ private:
                 // chunk so the consumer always sees immutable bytes. Numeric
                 // scans keep the zero-copy path.
                 //
-                // ClickBench Q28 is the regression this guards: after the
-                // Q1-Q27 prefix, parallel URL scans let AVG(length(URL)) read
-                // recycled/truncated string bytes. COUNT(*) stayed exact, but
-                // the averages drifted (e.g. 453.16 -> 452.72) and the oracle
-                // tie window failed. Q29 has the same raw Referer shape.
-                // `own_raw_strings` is false for dictionary-coded or
-                // filter-only VARCHAR columns, so Q13/Q15/Q25-Q27/Q31/Q32
-                // keep the zero-copy path.
+                // This guards parallel raw-string transforms (e.g.
+                // AVG(length(col)) and URL host extraction): without copying
+                // scan-owned string buffers, recycled buffers corrupt averages
+                // while leaving COUNT(*) intact. `own_raw_strings` stays false
+                // for dictionary-coded or filter-only VARCHAR columns so those
+                // queries keep the zero-copy path.
                 DataChunk *scanned = chunk.get();
                 if (batch_strings_) {
                     constexpr idx_t byte_limit = 2 * 1024 * 1024;
@@ -6451,11 +6447,10 @@ idx_t NativeScanParallelThreads(const NativePlan &plan,
     // discovery may permute equal keys at an ORDER BY ... LIMIT boundary,
     // which SQL leaves unspecified.
     //
-    // ClickBench Q31/Q32 (AVG(ResolutionWidth) as a payload, ORDER BY COUNT)
-    // are the intended beneficiaries: their integer sums are exact, while
-    // Q28's AVG(length(URL)) mismatch came from raw string ownership in the
-    // parallel scan, fixed in ParallelChunkScan rather than by serializing
-    // this path again.
+    // Grouped queries with integer AVG payloads benefit directly because their
+    // integer sums are exact; raw string transform correctness under parallel
+    // scans is preserved via buffer ownership in ParallelChunkScan rather than
+    // by serializing this path.
     const auto floating_type = [](const LogicalType &type) {
         return type.id() == LogicalTypeId::FLOAT ||
                type.id() == LogicalTypeId::DOUBLE;
@@ -6472,8 +6467,8 @@ idx_t NativeScanParallelThreads(const NativePlan &plan,
     }
     // A selective numeric predicate used to force this scan serial because the
     // per-2048-row hand-off cost dominated. ParallelChunkScan now batches
-    // numeric rows into 32K-row hand-offs, so ClickBench Q8 (AdvEngineID<>0,
-    // 0.6% selective) runs 10.4 ms on eight workers instead of 31 ms serial.
+    // numeric rows into 32K-row hand-offs, keeping selective filters fast on
+    // parallel workers.
     const bool filtered = ScanFiltersPushed(plan);
     // The raw VARCHAR group-key encoder's all-selected fast path is
     // discovery-order sensitive: an unfiltered parallel scan can shift group
@@ -7022,9 +7017,9 @@ void EnsureOrderedRowTopNProgram(
         // A scan chunk is appended whole, so a morsel that reaches its row
         // target can overshoot by up to one standard vector. Keep the
         // persistent-state cap above the morsel target instead of equal to it.
-        // ClickBench Q25/Q26/Q27 failed with "persistent Top-N batch exceeds
-        // max_input_rows" once a warm SearchPhrase dictionary let the morsel
-        // reach exactly the 2M-row target without the string-byte guard.
+        // Ordered scans with a warm VARCHAR dictionary can reach the full
+        // 2M-row target without tripping the string-byte guard, so leave
+        // headroom above the target to avoid overshooting max_input_rows.
         NATIVE_ORDERED_STRING_MORSEL_ROWS +
             NATIVE_PARALLEL_SCAN_BATCH_ROWS + STANDARD_VECTOR_SIZE,
         256ULL * 1024ULL * 1024ULL);
@@ -7716,11 +7711,11 @@ public:
         }
         if (plan.string_case) {
             const auto &string_case = *plan.string_case;
-            int32_t search_scalar_type = -1;
-            int32_t adv_scalar_type = -1;
-            if (string_case.search_engine_input_index >= columns.size() ||
-                string_case.adv_engine_input_index >= columns.size() ||
-                string_case.referer_input_index >= columns.size() ||
+            int32_t cond_left_scalar_type = -1;
+            int32_t cond_right_scalar_type = -1;
+            if (string_case.cond_left_input_index >= columns.size() ||
+                string_case.cond_right_input_index >= columns.size() ||
+                string_case.source_input_index >= columns.size() ||
                 string_case.condition_output_index < columns.size() ||
                 string_case.condition_output_index >=
                     plan.runtime_input_count ||
@@ -7728,29 +7723,29 @@ public:
                 string_case.output_index >= plan.runtime_input_count ||
                 !TryMapBatchScalarType(
                     plan.scan
-                        ->output_types[string_case.search_engine_input_index],
-                    search_scalar_type) ||
-                (search_scalar_type != TQEX_BATCH_SCALAR_INT32 &&
-                 search_scalar_type != TQEX_BATCH_SCALAR_INT64) ||
+                        ->output_types[string_case.cond_left_input_index],
+                    cond_left_scalar_type) ||
+                (cond_left_scalar_type != TQEX_BATCH_SCALAR_INT32 &&
+                 cond_left_scalar_type != TQEX_BATCH_SCALAR_INT64) ||
                 !TryMapBatchScalarType(
                     plan.scan
-                        ->output_types[string_case.adv_engine_input_index],
-                    adv_scalar_type) ||
-                (adv_scalar_type != TQEX_BATCH_SCALAR_INT32 &&
-                 adv_scalar_type != TQEX_BATCH_SCALAR_INT64) ||
-                plan.scan->output_types[string_case.referer_input_index]
+                        ->output_types[string_case.cond_right_input_index],
+                    cond_right_scalar_type) ||
+                (cond_right_scalar_type != TQEX_BATCH_SCALAR_INT32 &&
+                 cond_right_scalar_type != TQEX_BATCH_SCALAR_INT64) ||
+                plan.scan->output_types[string_case.source_input_index]
                         .id() != LogicalTypeId::VARCHAR) {
                 throw InternalException(
                     "native grouped string CASE runtime mapping is invalid");
             }
-            columns[string_case.search_engine_input_index].Initialize(
-                plan.scan->output_types[string_case.search_engine_input_index]
+            columns[string_case.cond_left_input_index].Initialize(
+                plan.scan->output_types[string_case.cond_left_input_index]
                     .id(),
-                search_scalar_type);
-            columns[string_case.adv_engine_input_index].Initialize(
-                plan.scan->output_types[string_case.adv_engine_input_index].id(),
-                adv_scalar_type);
-            columns[string_case.referer_input_index].Initialize(
+                cond_left_scalar_type);
+            columns[string_case.cond_right_input_index].Initialize(
+                plan.scan->output_types[string_case.cond_right_input_index].id(),
+                cond_right_scalar_type);
+            columns[string_case.source_input_index].Initialize(
                 LogicalTypeId::VARCHAR, TQEX_BATCH_SCALAR_STRING);
         }
         for (const auto &request : plan.varchar_dictionary_requests) {
@@ -7840,8 +7835,8 @@ public:
         return row_count == 0;
     }
 
-    // Grouped Q28/Q29 style transforms need real URL/Referer bytes; direct
-    // dictionary-coded group keys (Q13/Q15/Q34) do not and stay zero-copy.
+    // Grouped string transforms need real raw VARCHAR bytes; direct
+    // dictionary-coded group keys do not and stay zero-copy.
     bool RequiresRawStrings() const {
         for (idx_t column = 0; column < columns.size(); column++) {
             if (columns[column].Active() && !omit_raw_varchar[column] &&
@@ -8542,7 +8537,7 @@ static bool TryTimestampPrefixWindow(ExecutionContext &context, const NativePlan
 #include "execution/fused_length_avg_scan.inc"
 #include "execution/numeric_count_scan.inc"
 #include "execution/fixed_scan_reduce.inc"
-#include "execution/res_wave2_scan.inc"
+#include "execution/gpu_grouped_distinct_pair_scan.inc"
 #include "execution/int_distinct_scan.inc"
 #include "execution/pair_stats_scan.inc"
 #include "execution/tl_fused_scan.inc"
@@ -9673,7 +9668,7 @@ Value PostAggregateRatioValue(const NativePostAggregateRatioSpec &spec,
                           numerator_raw) ||
         !Hugeint::TryCast(hugeint_t(denominator.int128_upper, denominator.int128_lower),
                           denominator_raw)) {
-        throw InternalException("native Q14 ratio cannot convert its DECIMAL carrier");
+        throw InternalException("native post-aggregate ratio cannot convert its DECIMAL carrier");
     }
     if (denominator_raw == 0.0L) {
         return Value(spec.result_type);
@@ -14561,8 +14556,8 @@ unique_ptr<LocalSourceState> PhysicalTqexExecution::GetLocalSourceState(
 }
 
 #include "execution/sparse_filtered_scan.inc"
-#include "execution/res_wave3_scan.inc"
-#include "execution/res_wave4_scan.inc"
+#include "execution/gpu_string_grouped_scan.inc"
+#include "execution/gpu_filtered_topn_grouped_scan.inc"
 
 SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataChunk &chunk,
                                                 OperatorSourceInput &input) const {
@@ -14636,7 +14631,7 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                 return SourceResultType::FINISHED;
             }
             if (!state.tried_sparse_parallel_scan) {
-                if (TryResWave4PointSelect(context, *native_plan, state, chunk)) {
+                if (TryGpuPointSelect(context, *native_plan, state, chunk)) {
                     state.tried_sparse_parallel_scan = true;
                     state.filtered_scan_exhausted = true;
                     return SourceResultType::FINISHED;
@@ -15451,7 +15446,7 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                 slots.reserve(sources.size());
                 for (auto source : sources) {
                     if (source >= resident_slots.size() || resident_slots[source] < 0) {
-                        throw InternalException("native Q14 %s source is not resident", label);
+                        throw InternalException("native join aggregate %s source is not resident", label);
                     }
                     slots.push_back(resident_slots[source]);
                 }
@@ -15478,13 +15473,13 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                 }
                 if (build_morsel.RowCount() > NATIVE_JOIN_BUILD_MAX_ROWS - build_chunk.size()) {
                     throw OutOfMemoryException(
-                        "native Q14 build side exceeds the %llu-row safety cap",
+                        "native join aggregate build side exceeds the %llu-row safety cap",
                         NATIVE_JOIN_BUILD_MAX_ROWS);
                 }
                 if (build_morsel.WouldExceedStringBudget(build_chunk) &&
                     !build_morsel.Empty()) {
                     throw OutOfMemoryException(
-                        "native Q14 build side exceeds the %llu-byte string safety cap",
+                        "native join aggregate build side exceeds the %llu-byte string safety cap",
                         NATIVE_STRING_MORSEL_BYTES);
                 }
                 build_morsel.Append(build_chunk);
@@ -15554,7 +15549,7 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                             NumericCast<idx_t>(aggregate.predicate_bool_index);
                         if (predicate_index >= predicate_slots.size()) {
                             throw InternalException(
-                                "native Q14 aggregate predicate slot is out of range");
+                                "native join aggregate predicate slot is out of range");
                         }
                         predicate_slot = predicate_slots[predicate_index];
                     }
@@ -15601,7 +15596,7 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
             }
             if (native_plan->post_aggregate_ratios.size() != chunk.ColumnCount()) {
                 throw InternalException(
-                    "native Q14 ratio output arity differs from the physical output");
+                    "native join aggregate ratio output arity differs from the physical output");
             }
             chunk.SetCardinality(1);
             for (idx_t output_index = 0;
@@ -15618,7 +15613,7 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                 return SourceResultType::FINISHED;
             }
             if (!state.ordered_scan_prepared &&
-                TryResWave4FilteredTopN(context, *native_plan, state, chunk)) {
+                TryGpuFilteredTopN(context, *native_plan, state, chunk)) {
                 state.ordered_scan_prepared = true;
                 state.ordered_scan_exhausted = true;
                 return SourceResultType::FINISHED;
@@ -16031,11 +16026,11 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
-            if (!state.grouped_prepared && TryResWave4SelectiveGrouped(context, *native_plan, state, chunk)) {
+            if (!state.grouped_prepared && TryGpuSelectiveGrouped(context, *native_plan, state, chunk)) {
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
-            if (!state.grouped_prepared && TryResWave3GroupedScan(context, *native_plan, state, chunk)) {
+            if (!state.grouped_prepared && TryGpuStringGroupedScan(context, *native_plan, state, chunk)) {
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }

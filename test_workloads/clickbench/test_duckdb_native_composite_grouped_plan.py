@@ -58,7 +58,7 @@ class DuckdbNativeCompositeGroupedPlanTests(unittest.TestCase):
             "NativeGroupedScanMorsel(const NativePlan &plan_p"
         )
         constructor_end = physical_source.index(
-            "    void Append(DataChunk &chunk)", constructor_start
+            "    void AppendBudgeted(DataChunk &chunk", constructor_start
         )
         constructor = physical_source[constructor_start:constructor_end]
 
@@ -126,7 +126,7 @@ class DuckdbNativeCompositeGroupedPlanTests(unittest.TestCase):
         self.assertLess(scalar_stage, case_stage)
         self.assertLess(case_stage, transform_stage)
         self.assertIn(
-            "resident_slots[spec.search_engine_input_index]",
+            "resident_slots[spec.cond_left_input_index]",
             physical_source,
         )
         self.assertIn(
@@ -200,6 +200,10 @@ class DuckdbNativeCompositeGroupedPlanTests(unittest.TestCase):
             os.environ["TQEX_LIBTORCH_LIBRARY"] = self.previous_library
 
     def _open_connection(self, database=":memory:", *, read_only=False):
+        if sys.platform.startswith("linux"):
+            from tqex.connection import _export_duckdb_symbols
+
+            _export_duckdb_symbols()
         connection = duckdb.connect(
             str(database),
             read_only=read_only,

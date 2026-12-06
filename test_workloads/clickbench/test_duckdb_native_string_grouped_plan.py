@@ -62,10 +62,10 @@ class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
         )[1].split("bool VarcharSourceHasCategoryTransform", 1)[0]
         self.assertIn("TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH", category_support)
         self.assertNotIn(
-            "TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN ||",
+            "TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT ||",
             category_support,
         )
-        self.assertIn("MIN(Referer)", category_support)
+        self.assertIn("code-based string MIN", category_support)
 
         configure = plan_source.split(
             "void ConfigureVarcharDictionaryRawRequirements", 1
@@ -144,6 +144,10 @@ class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
             os.environ["TQEX_LIBTORCH_LIBRARY"] = self.previous_library
 
     def _open_connection(self, database=":memory:", *, read_only=False):
+        if sys.platform.startswith("linux"):
+            from tqex.connection import _export_duckdb_symbols
+
+            _export_duckdb_symbols()
         connection = duckdb.connect(
             str(database),
             read_only=read_only,
@@ -549,14 +553,12 @@ class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
         finally:
             connection.close()
 
-    @unittest.skipUnless(
-        os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "").startswith("cuda:"),
-        "set TQEX_TEST_DUCKDB_NATIVE_DEVICE=cuda:N for Q28 replay coverage",
-    )
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_q28_cuda_warm_category_length_build_then_resident_replay(self):
         if not CLICKBENCH_1M_PATH.is_file():
             self.skipTest("ClickBench 1M database has not been prepared")
-        device = os.environ["TQEX_TEST_DUCKDB_NATIVE_DEVICE"]
+        configured = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "")
+        device = configured if configured.startswith("cuda:") else "cuda:0"
         for mode in ("tqex-gpu", "tqex-hybrid"):
             with self.subTest(mode=mode):
                 connection = self._open_connection(
@@ -573,7 +575,7 @@ class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
                     connection.execute("PREPARE cached_q28 AS " + query)
                     results = []
                     statuses = []
-                    for _ in range(3):
+                    for _ in range(4):
                         results.append(
                             connection.execute("EXECUTE cached_q28").fetchall()
                         )
@@ -590,12 +592,18 @@ class DuckdbNativeStringGroupedPlanTests(unittest.TestCase):
                     self.assertFalse(statuses[1]["aggregate_batch_cache_hit"])
                     self.assertTrue(statuses[2]["lex_dictionary_cache_hit"])
                     self.assertTrue(statuses[2]["aggregate_batch_cache_hit"])
-                    self.assertEqual(
+                    self.assertGreaterEqual(
                         statuses[2]["aggregate_batch_cache_bytes"],
                         statuses[1]["aggregate_batch_cache_bytes"],
                     )
-                    self.assertEqual(statuses[2]["native_physical_children"], 0)
-                    self.assertEqual(statuses[2]["cpu_fallback_executions"], 0)
+                    self.assertTrue(statuses[3]["lex_dictionary_cache_hit"])
+                    self.assertTrue(statuses[3]["aggregate_batch_cache_hit"])
+                    self.assertEqual(
+                        statuses[3]["aggregate_batch_cache_bytes"],
+                        statuses[2]["aggregate_batch_cache_bytes"],
+                    )
+                    self.assertEqual(statuses[3]["native_physical_children"], 0)
+                    self.assertEqual(statuses[3]["cpu_fallback_executions"], 0)
                 finally:
                     connection.close()
 

@@ -146,8 +146,8 @@ public:
             all_valid = false;
         }
         // Keep validity on the same amortized-growth rule as the value buffer:
-        // an exact per-chunk reserve made filtered ClickBench scans copy the
-        // whole validity prefix on every 2048-row chunk.
+        // an exact per-chunk reserve made filtered scans copy the whole
+        // validity prefix on every 2048-row chunk.
         if (chunk_all_valid) {
             ReserveAmortized(validity, count);
             validity.insert(validity.end(), count, uint8_t(1));
@@ -396,9 +396,8 @@ private:
         // morsel accumulates hundreds of thousands of rows. Reserving exactly
         // size+count on every chunk reallocates and copies the whole prefix
         // each time, which is quadratic in the morsel row count. Grow
-        // geometrically so selective filters stay linear. ClickBench Q2
-        // (AdvEngineID<>0) and Q11/Q12 showed the endpoint: the 64K-row
-        // filtered morsel spent seconds in this copy loop.
+        // geometrically so selective filters stay linear; otherwise 64K-row
+        // filtered morsels spend seconds in repeated prefix copy loops.
         ReserveAmortized(destination, count);
         for (idx_t row = 0; row < count; row++) {
             destination.push_back(source[format.sel->get_index(row)]);
@@ -433,10 +432,10 @@ private:
     void AppendStrings(const UnifiedVectorFormat &format, idx_t count, int64_t measured_bytes) {
         const auto source = reinterpret_cast<const string_t *>(format.data);
         ReserveAmortized(string_offsets, count);
-        // String scans used to call vector::insert once per row. ClickBench
-        // Q11/Q12/Q24-Q27 decode up to 100M VARCHARs, so the per-row capacity
-        // check and short memcpy dominated the host scan. Size the payload
-        // once, then copy into the known destination range.
+        // String scans used to call vector::insert once per row. Large wide
+        // scans decode up to 100M VARCHARs, so the per-row capacity check and
+        // short memcpy dominated the host scan. Size the payload once, then
+        // copy into the known destination range.
         idx_t incoming_bytes = measured_bytes >= 0 ? idx_t(measured_bytes) : 0;
         if (measured_bytes < 0) {
             for (idx_t row = 0; row < count; row++) {

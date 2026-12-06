@@ -44,9 +44,9 @@ bool CompactCaseAdmitted(const NativePlan &p, const TqexExecutionSourceState &s,
             layout.numbers.push_back(i);
         }
     }
-    if (direct == DConstants::INVALID_INDEX || direct == cs.referer_input_index || layout.case_key == DConstants::INVALID_INDEX ||
-        layout.numbers.size()+2 != p.grouped_keys.size() || cs.adv_engine_input_index == cs.search_engine_input_index) return false;
-    const idx_t predicates[] = {cs.search_engine_input_index, cs.adv_engine_input_index};
+    if (direct == DConstants::INVALID_INDEX || direct == cs.source_input_index || layout.case_key == DConstants::INVALID_INDEX ||
+        layout.numbers.size()+2 != p.grouped_keys.size() || cs.cond_right_input_index == cs.cond_left_input_index) return false;
+    const idx_t predicates[] = {cs.cond_left_input_index, cs.cond_right_input_index};
     for (idx_t i=0; i<2; ++i) {
         auto it = std::find_if(layout.numbers.begin()+i, layout.numbers.end(), [&](idx_t k) {
             return p.grouped_keys[k].runtime_source_index == predicates[i]; });
@@ -62,7 +62,7 @@ bool CompactCaseAdmitted(const NativePlan &p, const TqexExecutionSourceState &s,
             r.rowid_source >= scan.column_ids.size() || r.rowid_source >= scan.output_types.size() ||
             !scan.column_ids[r.rowid_source].IsRowIdColumn() || scan.output_types[r.rowid_source] != LogicalType::BIGINT) return false;
         if (r.output_source == direct && r.grouped_dictionary_key) { layout.text_request=i; found_direct=true; }
-        else if (r.output_source == cs.referer_input_index) found_source=true;
+        else if (r.output_source == cs.source_input_index) found_source=true;
     }
     return found_direct && found_source;
 }
@@ -74,7 +74,7 @@ void AppendCompactCase(const NativePlan &p, const CompactKeyLayout &layout, Data
     UnifiedVectorFormat ints[max_integers], source;
     const auto k = layout.numbers.size();
     for (idx_t i=0; i<k; ++i) chunk.data[p.grouped_keys[layout.numbers[i]].runtime_source_index].ToUnifiedFormat(chunk.size(), ints[i]);
-    chunk.data[p.string_case->referer_input_index].ToUnifiedFormat(chunk.size(), source);
+    chunk.data[p.string_case->source_input_index].ToUnifiedFormat(chunk.size(), source);
     for (idx_t r=0; r<chunk.size(); ++r) {
         auto a=direct.sel->get_index(r), b=source.sel->get_index(r);
         bool av=direct.validity.RowIsValid(a), bv=source.validity.RowIsValid(b);

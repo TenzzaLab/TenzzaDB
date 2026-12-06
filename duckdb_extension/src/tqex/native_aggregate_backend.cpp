@@ -188,7 +188,7 @@ int32_t StringTransformOutputScalarType(int32_t kind) {
     case TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH:
     case TQEX_STRING_TRANSFORM_BYTE_LENGTH:
         return TQEX_BATCH_SCALAR_INT64;
-    case TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN:
+    case TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT:
     case TQEX_STRING_TRANSFORM_UTF8_SUBSTRING:
         return TQEX_BATCH_SCALAR_STRING;
     default:
@@ -7432,9 +7432,9 @@ NativeAggregateBackend::PrepareStringTransformDictionaryResult(
         "batch device validation");
     if (!program.state ||
         program.kind !=
-            TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN) {
+            TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT) {
         throw InvalidInputException(
-            "TQEX dictionary result requires a ClickBench referer-domain transform program");
+            "TQEX dictionary result requires a URL host-extract transform program");
     }
     if (program.device_index != device_index) {
         throw InvalidInputException(
@@ -8159,8 +8159,8 @@ NativeAggregateBackend::CreateStringCase() const {
 
 int32_t NativeAggregateBackend::EvaluateStringCaseBatch(
     const NativeStringCaseProgram &program, tqex_batch_state *batch,
-    int32_t search_engine_slot, int32_t adv_engine_slot,
-    int32_t referer_slot) const {
+    int32_t cond_left_slot, int32_t cond_right_slot,
+    int32_t source_slot) const {
     auto evaluate_fn =
         RequireFeature(string_case_evaluate_batch, "string CASE", "evaluation");
     auto column_count_fn = RequireFeature(
@@ -8196,14 +8196,14 @@ int32_t NativeAggregateBackend::EvaluateStringCaseBatch(
                                         " slot is outside the resident batch");
         }
     };
-    validate_input_slot(search_engine_slot, "SearchEngineID");
-    validate_input_slot(adv_engine_slot, "AdvEngineID");
-    validate_input_slot(referer_slot, "Referer");
+    validate_input_slot(cond_left_slot, "cond_left");
+    validate_input_slot(cond_right_slot, "cond_right");
+    validate_input_slot(source_slot, "source");
 
     int32_t output_slot = -1;
     std::array<char, TQEX_STRING_CASE_C_API_ERROR_CAPACITY> error {};
-    if (evaluate_fn(program.state, batch, search_engine_slot, adv_engine_slot,
-                    referer_slot, &output_slot, error.data(), error.size()) != 0) {
+    if (evaluate_fn(program.state, batch, cond_left_slot, cond_right_slot,
+                    source_slot, &output_slot, error.data(), error.size()) != 0) {
         const string detail = error[0]
                                   ? string(error.data())
                                   : "unknown string CASE evaluation failure";

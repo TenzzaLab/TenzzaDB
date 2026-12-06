@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// Wave 2 Resident GPU TCR Executors (DuckDB C++11 extension side):
-// Fixed Grouped Distinct (Q09, Q10) + Pair Heavy-Hitter Agg (Q31, Q32, Q33).
+// Resident GPU Grouped Distinct & Pair Heavy-Hitter TCR Executors (DuckDB C++11 extension side):
+// Fixed Grouped Distinct + Pair Heavy-Hitter Aggregation.
 #ifdef TQEX_PACKED_VARCHAR_130
 
 Value GroupedKeyValue(const LogicalType &type, int64_t group_id);
 
-static Value TqexWave2HugeintFromSplit128(int64_t hi, int64_t lo) {
+static Value TqexResHugeintFromSplit128(int64_t hi, int64_t lo) {
     const __int128 sum128 =
         (static_cast<__int128>(hi) << 32) + static_cast<__int128>(lo);
     const int64_t upper = static_cast<int64_t>(sum128 >> 64);
@@ -13,7 +13,7 @@ static Value TqexWave2HugeintFromSplit128(int64_t hi, int64_t lo) {
     return Value::HUGEINT(hugeint_t(upper, lower));
 }
 
-static Value TqexWave2AvgFromSplit128(int64_t hi, int64_t lo, uint64_t n) {
+static Value TqexResAvgFromSplit128(int64_t hi, int64_t lo, uint64_t n) {
     const __int128 sum128 =
         (static_cast<__int128>(hi) << 32) + static_cast<__int128>(lo);
     return Value::DOUBLE(static_cast<double>(sum128) / static_cast<double>(n));
@@ -142,12 +142,12 @@ static bool TryResIntDistinctScan(ExecutionContext &ctx, const NativePlan &p,
                     value = Value::BIGINT(static_cast<int64_t>(g.distinct));
                     break;
                 case TQEX_GROUPED_AGGREGATE_KIND_SUM:
-                    value = g.sum_n ? TqexWave2HugeintFromSplit128(g.sum_hi, g.sum_lo)
+                    value = g.sum_n ? TqexResHugeintFromSplit128(g.sum_hi, g.sum_lo)
                                     : Value(LogicalType::HUGEINT);
                     break;
                 default:
                     value = g.avg_n
-                                ? TqexWave2AvgFromSplit128(g.avg_sum_hi, g.avg_sum_lo, g.avg_n)
+                                ? TqexResAvgFromSplit128(g.avg_sum_hi, g.avg_sum_lo, g.avg_n)
                                 : Value(LogicalType::DOUBLE);
                     break;
                 }
@@ -284,9 +284,9 @@ static bool TryResPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
             !(r.key_valid_mask & 2u) ? Value(layout.key1_type)
                                      : GroupedKeyValue(layout.key1_type, r.key1),
             Value::BIGINT(static_cast<int64_t>(r.count)),
-            r.sum_n ? TqexWave2HugeintFromSplit128(r.sum_hi, r.sum_lo)
+            r.sum_n ? TqexResHugeintFromSplit128(r.sum_hi, r.sum_lo)
                     : Value(LogicalType::HUGEINT),
-            r.avg_n ? TqexWave2AvgFromSplit128(r.avg_sum_hi, r.avg_sum_lo, r.avg_n)
+            r.avg_n ? TqexResAvgFromSplit128(r.avg_sum_hi, r.avg_sum_lo, r.avg_n)
                     : Value(LogicalType::DOUBLE),
         };
         for (idx_t col = 0; col < p.grouped_output_sources.size(); ++col) {

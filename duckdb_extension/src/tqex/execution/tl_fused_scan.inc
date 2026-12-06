@@ -1363,7 +1363,7 @@ static bool TryTlStringKeyAggScan(ExecutionContext &ctx, const NativePlan &p,
             tr.kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH) {
             if (len_tr) return false;
             len_tr = &tr;
-        } else if (tr.kind == TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN) {
+        } else if (tr.kind == TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT) {
             if (host_tr) return false;
             host_tr = &tr;
         } else {

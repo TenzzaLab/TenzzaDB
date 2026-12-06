@@ -14,6 +14,7 @@
 #include "duckdb/function/scalar/string_common.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -50,6 +51,7 @@
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -67,7 +69,7 @@ constexpr int32_t NATIVE_FILTER_IGNORED = -2;
 constexpr int64_t NATIVE_ORDERED_MAX_WINDOW = 100000;
 
 int64_t NativeGroupedMaxGroups() {
-    constexpr int64_t kDefault = 10000000;
+    constexpr int64_t kDefault = 268435456;
     constexpr int64_t kMaximum = 268435456;
     const auto *raw = std::getenv("TQEX_NATIVE_GROUPED_MAX_GROUPS");
     if (!raw || !*raw) {
@@ -359,10 +361,9 @@ bool ContainsSource(const vector<idx_t> &sources, idx_t source) {
 
 bool StringTransformSupportsDictionaryCategories(
     const NativeStringTransformSpec &transform) {
-    // Q28-first boundary: referer-domain grouping also needs selected derived
-    // key decode and an exact code-based MIN(Referer) path before raw bytes can
-    // be omitted. Keep it on the old exact path until that whole contract is
-    // available.
+    // URL host-extract grouping also needs selected derived key decode and an
+    // exact code-based string MIN path before raw bytes can be omitted. Keep
+    // it on the raw exact path until that whole contract is available.
     return transform.kind ==
            TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH;
 }
@@ -715,7 +716,7 @@ void ConfigureVarcharDictionaryRawRequirements(NativePlan &plan) {
                                          request.output_source);
         request.category_case_only =
             plan.string_case &&
-            plan.string_case->referer_input_index ==
+            plan.string_case->source_input_index ==
                 request.output_source &&
             !VarcharSourceRequiresRawBytes(
                 plan, request.output_source);
@@ -928,7 +929,7 @@ bool TryLowerRefererDomainTransform(
     if (!StringUtil::CIEquals(function.function.name, "regexp_replace") ||
         function.children.size() != 3 ||
         function.return_type.id() != LogicalTypeId::VARCHAR) {
-        error = "native Referer transform requires the exact three-argument REGEXP_REPLACE shape";
+        error = "native URL host-extract transform requires the exact three-argument REGEXP_REPLACE shape";
         return false;
     }
     idx_t scan_index = 0;
@@ -941,14 +942,14 @@ bool TryLowerRefererDomainTransform(
                 ExpressionClass::BOUND_CONSTANT ||
             function.children[constant_index]->return_type.id() !=
                 LogicalTypeId::VARCHAR) {
-            error = "native Referer transform pattern and replacement must be non-null VARCHAR constants";
+            error = "native URL host-extract transform pattern and replacement must be non-null VARCHAR constants";
             return false;
         }
         auto &constant =
             function.children[constant_index]->Cast<BoundConstantExpression>();
         if (constant.value.IsNull() ||
             constant.value.type().id() != LogicalTypeId::VARCHAR) {
-            error = "native Referer transform pattern and replacement must be non-null VARCHAR constants";
+            error = "native URL host-extract transform pattern and replacement must be non-null VARCHAR constants";
             return false;
         }
     }
@@ -960,12 +961,12 @@ bool TryLowerRefererDomainTransform(
                                  .value.GetValue<string>();
     if (pattern != "^https?://(?:www\\.)?([^/]+)/.*$" ||
         replacement != "\\1") {
-        error = "native Referer transform supports only the exact ClickBench REGEXP_REPLACE pattern and \\1 replacement";
+        error = "native URL host-extract transform supports only the standard URL host REGEXP_REPLACE pattern and \\1 replacement";
         return false;
     }
     output_index = FindOrAddStringTransform(
         plan, scan_index,
-        TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN,
+        TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT,
         LogicalType::VARCHAR, TQEX_BATCH_SCALAR_STRING);
     return true;
 }
@@ -1128,9 +1129,9 @@ bool TryLowerStringCaseKey(
     }
 
     auto case_spec = make_uniq<NativeStringCaseSpec>();
-    case_spec->search_engine_input_index = first_condition_index;
-    case_spec->adv_engine_input_index = second_condition_index;
-    case_spec->referer_input_index = referer_index;
+    case_spec->cond_left_input_index = first_condition_index;
+    case_spec->cond_right_input_index = second_condition_index;
+    case_spec->source_input_index = referer_index;
     const auto instruction_offset =
         expression_plan.expression_instructions.size();
     const auto find_or_add_input = [&](idx_t scan_index) -> idx_t {
@@ -1698,9 +1699,9 @@ bool TryValidateFilteredLengthAverage(const NativePlan &plan,
 
     for (const auto &transform : plan.string_transforms) {
         if (transform.kind ==
-                TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN &&
+                TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT &&
             transform.input_index != length_transform->input_index) {
-            error = "native filtered AVG and Referer-domain key must use the same direct VARCHAR column";
+            error = "native filtered AVG and URL host-extract key must use the same direct VARCHAR column";
             return false;
         }
     }
@@ -2544,7 +2545,7 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     if (grouped_expression_plan.string_case) {
         (void)AddPrimaryScanVarcharDictionaryRequest(
             *native_plan, get,
-            grouped_expression_plan.string_case->referer_input_index);
+            grouped_expression_plan.string_case->source_input_index);
     }
     if ((!direct_varchar_group_sources.empty() ||
          !category_transform_sources.empty() ||
@@ -15093,15 +15094,6 @@ NativePlanCandidate LowerGroupedAggregateScan(const LogicalOperator &root) {
     return result;
 }
 
-bool IsDirectBinding(const Expression &expression, const ColumnBinding &binding) {
-    const auto *stripped = StripNativeCasts(&expression);
-    if (!stripped || stripped->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-        return false;
-    }
-    auto &reference = stripped->Cast<BoundColumnRefExpression>();
-    return reference.depth == 0 && reference.binding == binding;
-}
-
 bool TryGetNumericConstant(const Expression &expression, double &value) {
     const auto *stripped = StripNativeCasts(&expression);
     if (!stripped || stripped->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
@@ -15136,55 +15128,16 @@ bool TryGetStringConstant(const Expression &expression, string &value) {
     }
 }
 
-bool ValidateQ14DateFilter(const TableFilter &filter, bool &saw_lower, bool &saw_upper) {
-    if (filter.filter_type == TableFilterType::CONJUNCTION_AND) {
-        auto &conjunction = filter.Cast<ConjunctionAndFilter>();
-        if (conjunction.child_filters.empty()) {
-            return false;
-        }
-        for (auto &child : conjunction.child_filters) {
-            if (!ValidateQ14DateFilter(*child, saw_lower, saw_upper)) {
-                return false;
-            }
-        }
-        return true;
-    }
-    if (filter.filter_type != TableFilterType::CONSTANT_COMPARISON) {
-        return false;
-    }
-    auto &comparison = filter.Cast<ConstantFilter>();
-    if (comparison.constant.IsNull()) {
-        return false;
-    }
-    date_t date_value;
-    try {
-        date_value = comparison.constant.DefaultCastAs(LogicalType::DATE).GetValue<date_t>();
-    } catch (...) {
-        return false;
-    }
-    if (comparison.comparison_type == ExpressionType::COMPARE_GREATERTHANOREQUALTO &&
-        date_value == Date::FromString("1995-09-01")) {
-        saw_lower = true;
-        return true;
-    }
-    if (comparison.comparison_type == ExpressionType::COMPARE_LESSTHAN &&
-        date_value == Date::FromString("1995-10-01")) {
-        saw_upper = true;
-        return true;
-    }
-    return false;
-}
-
-bool ValidateNativeJoinScan(const LogicalGet &get, const string &table_name, string &error) {
+bool ValidateNativeJoinScan(const LogicalGet &get, string &error) {
     auto table = get.GetTable();
-    if (!table || !StringUtil::CIEquals(table->name, table_name)) {
-        error = "native Q14 join requires table " + table_name;
+    if (!table) {
+        error = "persistent native join scans must resolve to base tables";
         return false;
     }
     if (get.function.name != "seq_scan" || !get.function.function || !get.bind_data ||
         get.extra_info.sample_options ||
         !get.extra_info.file_filters.empty()) {
-        error = "native Q14 requires base-table sequential scans without sampling";
+        error = "persistent native join requires base-table sequential scans without sampling";
         return false;
     }
     return true;
@@ -15201,334 +15154,9 @@ unique_ptr<NativeScanSpec> CopyNativeJoinScan(const LogicalGet &get) {
     return scan;
 }
 
-bool ParseQ14RevenueExpression(const Expression &expression,
-                               const ColumnBinding &extended_price_binding,
-                               const ColumnBinding &discount_binding,
-                               const LogicalType &extended_price_type,
-                               const LogicalType &discount_type,
-                               const LogicalType &aggregate_type,
-                               NativeDecimalAffineProductSumSpec &spec,
-                               string &error) {
-    const auto *stripped = StripNativeCasts(&expression);
-    if (!stripped || stripped->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-        error = "native Q14 revenue expression must be a DECIMAL product";
-        return false;
-    }
-    auto &product = stripped->Cast<BoundFunctionExpression>();
-    if (product.function.name != "*" || product.children.size() != 2 ||
-        !IsDirectBinding(*product.children[0], extended_price_binding)) {
-        error = "native Q14 revenue expression must start with l_extendedprice";
-        return false;
-    }
-    const auto *discount_factor = StripNativeCasts(product.children[1].get());
-    if (!discount_factor ||
-        discount_factor->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-        error = "native Q14 revenue expression must contain 1.00 - l_discount";
-        return false;
-    }
-    auto &subtract = discount_factor->Cast<BoundFunctionExpression>();
-    double one = 0;
-    if (subtract.function.name != "-" || subtract.children.size() != 2 ||
-        !TryGetNumericConstant(*subtract.children[0], one) || one != 1.0 ||
-        !IsDirectBinding(*subtract.children[1], discount_binding)) {
-        error = "native Q14 revenue expression must contain exact 1.00 - l_discount";
-        return false;
-    }
-    if (extended_price_type.id() != LogicalTypeId::DECIMAL ||
-        extended_price_type.InternalType() != PhysicalType::INT64 ||
-        discount_type.id() != LogicalTypeId::DECIMAL ||
-        discount_type.InternalType() != PhysicalType::INT64 ||
-        stripped->return_type.id() != LogicalTypeId::DECIMAL ||
-        aggregate_type.id() != LogicalTypeId::DECIMAL ||
-        aggregate_type.InternalType() != PhysicalType::INT128) {
-        error = "native Q14 requires INT64 DECIMAL inputs and an INT128 DECIMAL SUM";
-        return false;
-    }
-    int64_t scale_one = 1;
-    for (idx_t scale = 0; scale < DecimalType::GetScale(discount_type); scale++) {
-        scale_one *= 10;
-    }
-    spec.lhs_input_index = 1;
-    spec.rhs_input_index = 2;
-    spec.lhs_multiplier = 1;
-    spec.lhs_offset = 0;
-    spec.rhs_multiplier = -1;
-    spec.rhs_offset = scale_one;
-    spec.decimal_spec.lhs_width = DecimalType::GetWidth(extended_price_type);
-    spec.decimal_spec.lhs_scale = DecimalType::GetScale(extended_price_type);
-    spec.decimal_spec.rhs_width = DecimalType::GetWidth(discount_type);
-    spec.decimal_spec.rhs_scale = DecimalType::GetScale(discount_type);
-    spec.decimal_spec.product_width = DecimalType::GetWidth(stripped->return_type);
-    spec.decimal_spec.product_scale = DecimalType::GetScale(stripped->return_type);
-    spec.decimal_spec.aggregate_width = DecimalType::GetWidth(aggregate_type);
-    spec.decimal_spec.aggregate_scale = DecimalType::GetScale(aggregate_type);
-    spec.result_type = aggregate_type;
-    return true;
-}
+enum class PersistentJoinSide : uint8_t { PROBE, BUILD };
 
-bool ValidateQ14RatioProjection(const LogicalProjection &projection,
-                                const LogicalAggregate &aggregate, string &error) {
-    if (projection.expressions.size() != 1 || projection.types.size() != 1 ||
-        projection.types[0].id() != LogicalTypeId::DOUBLE) {
-        error = "native Q14 requires one DOUBLE ratio output";
-        return false;
-    }
-    const auto *ratio_expression = StripNativeCasts(projection.expressions[0].get());
-    if (!ratio_expression ||
-        ratio_expression->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-        error = "native Q14 output must be a division";
-        return false;
-    }
-    auto &divide = ratio_expression->Cast<BoundFunctionExpression>();
-    if (divide.function.name != "/" || divide.children.size() != 2 ||
-        !IsAggregateColumnReference(divide.children[1].get(), aggregate.aggregate_index, 1)) {
-        error = "native Q14 denominator must reference the total revenue aggregate";
-        return false;
-    }
-    const auto *numerator = StripNativeCasts(divide.children[0].get());
-    if (!numerator || numerator->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-        error = "native Q14 numerator must multiply promo revenue by 100";
-        return false;
-    }
-    auto &multiply = numerator->Cast<BoundFunctionExpression>();
-    if (multiply.function.name != "*" || multiply.children.size() != 2) {
-        error = "native Q14 numerator must multiply promo revenue by 100";
-        return false;
-    }
-    double multiplier = 0;
-    const bool left_constant = TryGetNumericConstant(*multiply.children[0], multiplier);
-    const auto *aggregate_child = left_constant ? multiply.children[1].get()
-                                                : multiply.children[0].get();
-    if ((!left_constant && !TryGetNumericConstant(*multiply.children[1], multiplier)) ||
-        multiplier != 100.0 ||
-        !IsAggregateColumnReference(aggregate_child, aggregate.aggregate_index, 0)) {
-        error = "native Q14 numerator must be exactly 100 * promo revenue";
-        return false;
-    }
-    return true;
-}
-
-NativePlanCandidate LowerPromoRevenueJoinAggregate(const LogicalOperator &root) {
-    NativePlanCandidate result;
-    if (root.type != LogicalOperatorType::LOGICAL_PROJECTION || root.children.size() != 1 ||
-        root.children[0]->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
-        return Unsupported(root, "native join aggregate requires projection over aggregate");
-    }
-    auto &projection = root.Cast<LogicalProjection>();
-    auto &aggregate = root.children[0]->Cast<LogicalAggregate>();
-    string error;
-    if (!aggregate.groups.empty() || aggregate.expressions.size() != 2 ||
-        aggregate.children.size() != 1 ||
-        aggregate.children[0]->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
-        !ValidateQ14RatioProjection(projection, aggregate, error)) {
-        return UnsupportedExpression(root, error.empty() ?
-            "native Q14 requires two ungrouped SUM aggregates over an inner join" : error,
-            "PROJECTION/AGGREGATE/JOIN");
-    }
-    auto &join = aggregate.children[0]->Cast<LogicalComparisonJoin>();
-    if (join.join_type != JoinType::INNER || join.conditions.size() != 1 ||
-        join.conditions[0].comparison != ExpressionType::COMPARE_EQUAL ||
-        join.children.size() != 2 ||
-        join.children[0]->type != LogicalOperatorType::LOGICAL_GET ||
-        join.children[1]->type != LogicalOperatorType::LOGICAL_GET || join.predicate) {
-        return Unsupported(join, "native Q14 requires one predicate-free inner equality join");
-    }
-    auto &left_get = join.children[0]->Cast<LogicalGet>();
-    auto &right_get = join.children[1]->Cast<LogicalGet>();
-    auto left_table = left_get.GetTable();
-    auto right_table = right_get.GetTable();
-    if (!left_table || !right_table) {
-        return Unsupported(join, "native Q14 join scans must resolve to base tables");
-    }
-    LogicalGet *lineitem = nullptr;
-    LogicalGet *part = nullptr;
-    bool left_is_lineitem = false;
-    if (StringUtil::CIEquals(left_table->name, "lineitem") &&
-        StringUtil::CIEquals(right_table->name, "part")) {
-        lineitem = &left_get;
-        part = &right_get;
-        left_is_lineitem = true;
-    } else if (StringUtil::CIEquals(left_table->name, "part") &&
-               StringUtil::CIEquals(right_table->name, "lineitem")) {
-        lineitem = &right_get;
-        part = &left_get;
-    } else {
-        return Unsupported(join, "native Q14 requires lineitem joined with part");
-    }
-    if (!ValidateNativeJoinScan(*lineitem, "lineitem", error) ||
-        !ValidateNativeJoinScan(*part, "part", error)) {
-        return Unsupported(join, error);
-    }
-
-    const auto lineitem_partkey = FindScanColumn(*lineitem, 1);
-    const auto lineitem_shipdate = FindScanColumn(*lineitem, 10);
-    const auto lineitem_extendedprice = FindScanColumn(*lineitem, 5);
-    const auto lineitem_discount = FindScanColumn(*lineitem, 6);
-    const auto part_partkey = FindScanColumn(*part, 0);
-    const auto part_type = FindScanColumn(*part, 4);
-    if (!lineitem_partkey.IsValid() || !lineitem_shipdate.IsValid() ||
-        !lineitem_extendedprice.IsValid() || !lineitem_discount.IsValid() ||
-        !part_partkey.IsValid() || !part_type.IsValid()) {
-        return Unsupported(join, "native Q14 scans do not expose the canonical columns");
-    }
-    if (NativeScanColumnType(*lineitem, lineitem_partkey.GetIndex()).id() !=
-            LogicalTypeId::BIGINT ||
-        NativeScanColumnType(*part, part_partkey.GetIndex()).id() !=
-            LogicalTypeId::BIGINT) {
-        return UnsupportedExpression(
-            join, "native Q14 persistent join requires BIGINT partkey inputs");
-    }
-    if (!IsDirectBinding(*join.conditions[0].left,
-                         ColumnBinding(left_get.table_index,
-                                       left_is_lineitem
-                                           ? lineitem_partkey.GetIndex()
-                                           : part_partkey.GetIndex())) ||
-        !IsDirectBinding(*join.conditions[0].right,
-                         ColumnBinding(right_get.table_index,
-                                       left_is_lineitem
-                                           ? part_partkey.GetIndex()
-                                           : lineitem_partkey.GetIndex()))) {
-        return UnsupportedExpression(join, "native Q14 join condition must be partkey equality");
-    }
-    if (!part->table_filters.filters.empty() || lineitem->table_filters.filters.size() != 1) {
-        return Unsupported(*lineitem, "native Q14 requires only the canonical shipdate filter");
-    }
-    auto &date_entry = *lineitem->table_filters.filters.begin();
-    auto date_scan_index = FindScanColumn(*lineitem, date_entry.first);
-    bool saw_lower = false;
-    bool saw_upper = false;
-    if (!date_scan_index.IsValid() ||
-        date_scan_index.GetIndex() != lineitem_shipdate.GetIndex() ||
-        !ValidateQ14DateFilter(*date_entry.second, saw_lower, saw_upper) ||
-        !saw_lower || !saw_upper) {
-        return Unsupported(*lineitem, "native Q14 requires the September 1995 shipdate window");
-    }
-
-    const ColumnBinding extended_price_binding(lineitem->table_index,
-                                                lineitem_extendedprice.GetIndex());
-    const ColumnBinding discount_binding(lineitem->table_index,
-                                         lineitem_discount.GetIndex());
-    const ColumnBinding part_type_binding(part->table_index, part_type.GetIndex());
-    if (aggregate.expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE ||
-        aggregate.expressions[1]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
-        return UnsupportedExpression(aggregate, "native Q14 requires bound SUM aggregates");
-    }
-    auto &promo_aggregate = aggregate.expressions[0]->Cast<BoundAggregateExpression>();
-    auto &total_aggregate = aggregate.expressions[1]->Cast<BoundAggregateExpression>();
-    if ((!StringUtil::CIEquals(promo_aggregate.function.name, "sum") &&
-         !StringUtil::CIEquals(promo_aggregate.function.name, "sum_no_overflow")) ||
-        (!StringUtil::CIEquals(total_aggregate.function.name, "sum") &&
-         !StringUtil::CIEquals(total_aggregate.function.name, "sum_no_overflow")) ||
-        promo_aggregate.IsDistinct() || total_aggregate.IsDistinct() ||
-        promo_aggregate.filter || total_aggregate.filter || promo_aggregate.order_bys ||
-        total_aggregate.order_bys || promo_aggregate.children.size() != 1 ||
-        total_aggregate.children.size() != 1 ||
-        promo_aggregate.children[0]->GetExpressionClass() != ExpressionClass::BOUND_CASE) {
-        return UnsupportedExpression(aggregate, "native Q14 requires two plain SUM aggregates");
-    }
-    auto &promo_case = promo_aggregate.children[0]->Cast<BoundCaseExpression>();
-    if (promo_case.case_checks.size() != 1 || !promo_case.else_expr) {
-        return UnsupportedExpression(aggregate, "native Q14 promo SUM requires one CASE branch");
-    }
-    auto &promo_check = promo_case.case_checks[0];
-    const auto *prefix_expression = StripNativeCasts(promo_check.when_expr.get());
-    string prefix_literal;
-    double else_value = 0;
-    if (!prefix_expression ||
-        prefix_expression->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-        return UnsupportedExpression(aggregate, "native Q14 promo CASE requires prefix(p_type, 'PROMO')");
-    }
-    auto &prefix = prefix_expression->Cast<BoundFunctionExpression>();
-    if (prefix.function.name != "prefix" || prefix.children.size() != 2 ||
-        !IsDirectBinding(*prefix.children[0], part_type_binding) ||
-        !TryGetStringConstant(*prefix.children[1], prefix_literal) ||
-        prefix_literal != "PROMO" || !TryGetNumericConstant(*promo_case.else_expr, else_value) ||
-        else_value != 0.0) {
-        return UnsupportedExpression(aggregate, "native Q14 promo CASE shape is not canonical");
-    }
-
-    NativeDecimalAffineProductSumSpec promo_spec;
-    NativeDecimalAffineProductSumSpec total_spec;
-    const auto extended_price_type =
-        NativeScanColumnType(*lineitem, lineitem_extendedprice.GetIndex());
-    const auto discount_type = NativeScanColumnType(*lineitem, lineitem_discount.GetIndex());
-    if (!ParseQ14RevenueExpression(*promo_check.then_expr, extended_price_binding,
-                                   discount_binding, extended_price_type, discount_type,
-                                   promo_aggregate.return_type, promo_spec, error) ||
-        !ParseQ14RevenueExpression(*total_aggregate.children[0], extended_price_binding,
-                                   discount_binding, extended_price_type, discount_type,
-                                   total_aggregate.return_type, total_spec, error)) {
-        return UnsupportedExpression(aggregate, error);
-    }
-    promo_spec.predicate_bool_index = 0;
-    total_spec.predicate_bool_index = -1;
-
-    auto native_plan = make_uniq<NativePlan>();
-    native_plan->kind =
-        NativePlanKind::PERSISTENT_JOIN_UNGROUPED_DECIMAL_AGGREGATE;
-    native_plan->types = root.types;
-    native_plan->runtime_input_count = NativeScanColumnCount(*lineitem);
-    native_plan->join = make_uniq<NativeJoinSpec>();
-    native_plan->join->kind = NativeJoinKind::INNER;
-    native_plan->join->strategy = NativeJoinStrategy::PERSISTENT;
-    native_plan->join->build_scan = CopyNativeJoinScan(*part);
-    native_plan->join->probe_scan = CopyNativeJoinScan(*lineitem);
-    native_plan->join->build_key_sources = {part_partkey.GetIndex()};
-    native_plan->join->probe_key_sources = {lineitem_partkey.GetIndex()};
-    native_plan->join->build_payload_sources = {part_type.GetIndex()};
-    native_plan->join->probe_payload_sources = {lineitem_extendedprice.GetIndex(),
-                                                lineitem_discount.GetIndex()};
-    native_plan->join->key_scalar_types = {TQEX_HASH_JOIN_SCALAR_INT64};
-    native_plan->join->initial_build_capacity = 262144;
-    native_plan->join->max_build_rows = 4LL * 1024LL * 1024LL;
-    // Persistent join projection is probe payloads followed by build payloads.
-    // Q14 therefore consumes [extendedprice, discount, p_type].
-    promo_spec.lhs_input_index = 0;
-    promo_spec.rhs_input_index = 1;
-    total_spec.lhs_input_index = 0;
-    total_spec.rhs_input_index = 1;
-    NativeStringBoolSpec promo_bool;
-    promo_bool.joined_input_index = 2;
-    promo_bool.predicate.input_index = 2;
-    promo_bool.predicate.kind = TQEX_STRING_PREDICATE_LIKE;
-    promo_bool.predicate.like_kind = TQEX_STRING_LIKE_PREFIX;
-    promo_bool.predicate.literal.assign(prefix_literal.begin(), prefix_literal.end());
-    native_plan->joined_string_bools.push_back(std::move(promo_bool));
-    native_plan->joined_decimal_aggregates.push_back(std::move(promo_spec));
-    native_plan->joined_decimal_aggregates.push_back(std::move(total_spec));
-    NativePostAggregateRatioSpec ratio;
-    ratio.numerator_index = 0;
-    ratio.denominator_index = 1;
-    ratio.multiplier = 100.0;
-    ratio.result_type = LogicalType::DOUBLE;
-    native_plan->post_aggregate_ratios.push_back(std::move(ratio));
-
-    int32_t filter_root = -1;
-    const auto next = AppendNativeFilter(*date_entry.second, lineitem_shipdate.GetIndex(),
-                                         NativeScanColumnType(*lineitem,
-                                                              lineitem_shipdate.GetIndex()),
-                                         *native_plan, error);
-    if (next < 0) {
-        return UnsupportedExpression(*lineitem, error);
-    }
-    filter_root = next;
-    native_plan->filter_root_index = filter_root;
-    native_plan->supports_gpu = true;
-    native_plan->supports_hybrid = true;
-
-    result.plan = std::move(native_plan);
-    result.decision = TqexSupportDecision(
-        true, TqexSupportCode::SUPPORTED,
-        "canonical TPC-H Q14 join aggregate lowered to persistent native ATen specs",
-        "PROJECTION/AGGREGATE/JOIN");
-    return result;
-}
-
-struct PersistentFilteredJoinShape {
-    const LogicalProjection *projection = nullptr;
-    const LogicalAggregate *aggregate = nullptr;
-    const LogicalFilter *post_join_filter = nullptr;
-    const LogicalComparisonJoin *join = nullptr;
+struct PersistentJoinEndpoints {
     const LogicalOperator *probe_source = nullptr;
     const LogicalGet *probe_get = nullptr;
     const LogicalOperator *build_source = nullptr;
@@ -15549,6 +15177,799 @@ const LogicalGet *FindUnaryBaseGet(const LogicalOperator &source) {
                : nullptr;
 }
 
+bool SideHasActiveFilters(const LogicalOperator &source, const LogicalGet &get) {
+    for (const auto &entry : get.table_filters.filters) {
+        if (entry.second && entry.second->filter_type != TableFilterType::OPTIONAL_FILTER) {
+            return true;
+        }
+    }
+    const LogicalOperator *current = &source;
+    while (current != &get) {
+        if (current->type == LogicalOperatorType::LOGICAL_FILTER &&
+            !current->Cast<LogicalFilter>().expressions.empty()) {
+            return true;
+        }
+        if (current->children.size() != 1) {
+            return true;
+        }
+        current = current->children[0].get();
+    }
+    return false;
+}
+
+bool TryMapPersistentJoinKeyType(const LogicalType &type, int32_t &scalar_type) {
+    if (type.id() == LogicalTypeId::BIGINT) {
+        scalar_type = TQEX_HASH_JOIN_SCALAR_INT64;
+        return true;
+    }
+    if (type.id() == LogicalTypeId::INTEGER) {
+        scalar_type = TQEX_HASH_JOIN_SCALAR_INT32;
+        return true;
+    }
+    return false;
+}
+
+bool ResolvePersistentJoinColumn(const BoundColumnRefExpression &reference,
+                                 const PersistentJoinEndpoints &endpoints,
+                                 PersistentJoinSide &side, idx_t &scan_index,
+                                 string &error) {
+    if (reference.depth != 0) {
+        error = "persistent join column binding has non-zero depth";
+        return false;
+    }
+    string probe_error;
+    idx_t probe_index = 0;
+    bool probe = TryResolveGroupedScanBinding(
+        *endpoints.probe_source, reference, *endpoints.probe_get, probe_index,
+        probe_error);
+    if (!probe) {
+        probe = TryResolveGroupedScanBinding(
+            *endpoints.probe_get, reference, *endpoints.probe_get, probe_index,
+            probe_error);
+    }
+    string build_error;
+    idx_t build_index = 0;
+    bool build = TryResolveGroupedScanBinding(
+        *endpoints.build_source, reference, *endpoints.build_get, build_index,
+        build_error);
+    if (!build) {
+        build = TryResolveGroupedScanBinding(
+            *endpoints.build_get, reference, *endpoints.build_get, build_index,
+            build_error);
+    }
+    if (probe == build) {
+        error = probe ? "persistent join column resolves to both inputs"
+                      : "persistent join column is outside both inputs";
+        return false;
+    }
+    side = probe ? PersistentJoinSide::PROBE : PersistentJoinSide::BUILD;
+    scan_index = probe ? probe_index : build_index;
+    const auto &resolved_get =
+        side == PersistentJoinSide::PROBE ? *endpoints.probe_get : *endpoints.build_get;
+    if (scan_index >= NativeScanColumnCount(resolved_get) ||
+        reference.return_type != NativeScanColumnType(resolved_get, scan_index)) {
+        error = "persistent join column binding type does not match base scan column";
+        return false;
+    }
+    return true;
+}
+
+bool ResolveDirectPersistentJoinColumn(const Expression &expression,
+                                       const PersistentJoinEndpoints &endpoints,
+                                       PersistentJoinSide &side,
+                                       idx_t &scan_index, string &error) {
+    if (expression.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+        error = "persistent join operand must be an uncast direct column reference";
+        return false;
+    }
+    return ResolvePersistentJoinColumn(
+        expression.Cast<BoundColumnRefExpression>(), endpoints, side,
+        scan_index, error);
+}
+
+bool TryExactNumericConstant(const Expression &expression, double &value) {
+    if (expression.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    auto &constant = expression.Cast<BoundConstantExpression>().value;
+    if (constant.IsNull()) {
+        return false;
+    }
+    try {
+        value = constant.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+        return std::isfinite(value);
+    } catch (...) {
+        return false;
+    }
+}
+
+bool TryDecimalScaleUnit(const LogicalType &decimal_type, int64_t &scale_one) {
+    if (decimal_type.id() != LogicalTypeId::DECIMAL) {
+        return false;
+    }
+    const auto scale = DecimalType::GetScale(decimal_type);
+    if (scale > 18) {
+        return false;
+    }
+    scale_one = 1;
+    for (idx_t index = 0; index < scale; ++index) {
+        scale_one *= 10;
+    }
+    return true;
+}
+
+struct ParsedDecimalAffineProduct {
+    PersistentJoinSide lhs_side = PersistentJoinSide::PROBE;
+    idx_t lhs_scan_index = 0;
+    PersistentJoinSide rhs_side = PersistentJoinSide::PROBE;
+    idx_t rhs_scan_index = 0;
+    NativeDecimalAffineProductSumSpec spec;
+};
+
+bool ParseDecimalAffineTerm(const Expression &term,
+                            const PersistentJoinEndpoints &endpoints,
+                            bool allow_wrapper_casts,
+                            PersistentJoinSide &side_out,
+                            idx_t &scan_index_out,
+                            int64_t &multiplier_out,
+                            int64_t &offset_units_out,
+                            string &error) {
+    const Expression *node = allow_wrapper_casts ? StripNativeCasts(&term) : &term;
+    if (!node || node->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+        error = "decimal affine factor must be an exact additive expression";
+        return false;
+    }
+    auto &fn = node->Cast<BoundFunctionExpression>();
+    if ((fn.function.name != "-" && fn.function.name != "+") ||
+        fn.children.size() != 2) {
+        error = "decimal affine factor must be 1 +/- column";
+        return false;
+    }
+    double one = 0.0;
+    const bool left_is_one =
+        (allow_wrapper_casts ? TryGetNumericConstant(*fn.children[0], one)
+                             : TryExactNumericConstant(*fn.children[0], one)) &&
+        one == 1.0;
+    if (left_is_one) {
+        if (!ResolveDirectPersistentJoinColumn(*fn.children[1], endpoints,
+                                               side_out, scan_index_out, error)) {
+            return false;
+        }
+        multiplier_out = fn.function.name == "-" ? -1 : 1;
+        offset_units_out = 1;
+        return true;
+    }
+    if (fn.function.name == "+") {
+        const bool right_is_one =
+            (allow_wrapper_casts ? TryGetNumericConstant(*fn.children[1], one)
+                                 : TryExactNumericConstant(*fn.children[1], one)) &&
+            one == 1.0;
+        if (right_is_one &&
+            ResolveDirectPersistentJoinColumn(*fn.children[0], endpoints,
+                                              side_out, scan_index_out, error)) {
+            multiplier_out = 1;
+            offset_units_out = 1;
+            return true;
+        }
+    }
+    error = "decimal affine factor must contain exact 1.00 +/- column";
+    return false;
+}
+
+bool ParseJoinDecimalAffineProduct(const Expression &expression,
+                                   const PersistentJoinEndpoints &endpoints,
+                                   const LogicalType &aggregate_type,
+                                   bool allow_wrapper_casts,
+                                   ParsedDecimalAffineProduct &parsed,
+                                   string &error) {
+    const Expression *node =
+        allow_wrapper_casts ? StripNativeCasts(&expression) : &expression;
+    if (!node || node->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+        error = "persistent join aggregate expression must be an exact DECIMAL product";
+        return false;
+    }
+    auto &product = node->Cast<BoundFunctionExpression>();
+    if (product.function.name != "*" || product.children.size() != 2) {
+        error = "persistent join aggregate expression must be a binary DECIMAL product";
+        return false;
+    }
+    PersistentJoinSide lhs_side = PersistentJoinSide::PROBE;
+    idx_t lhs_scan_index = 0;
+    PersistentJoinSide rhs_side = PersistentJoinSide::PROBE;
+    idx_t rhs_scan_index = 0;
+    int64_t rhs_multiplier = 0;
+    int64_t rhs_offset_units = 0;
+    string lhs_error;
+    string rhs_error;
+    const bool direct_left = ResolveDirectPersistentJoinColumn(
+        *product.children[0], endpoints, lhs_side, lhs_scan_index, lhs_error);
+    if (direct_left &&
+        ParseDecimalAffineTerm(*product.children[1], endpoints,
+                               allow_wrapper_casts, rhs_side, rhs_scan_index,
+                               rhs_multiplier, rhs_offset_units, rhs_error)) {
+        // lhs * (1 +/- rhs)
+    } else if (ResolveDirectPersistentJoinColumn(*product.children[1], endpoints,
+                                                 lhs_side, lhs_scan_index,
+                                                 lhs_error) &&
+               ParseDecimalAffineTerm(*product.children[0], endpoints,
+                                      allow_wrapper_casts, rhs_side,
+                                      rhs_scan_index, rhs_multiplier,
+                                      rhs_offset_units, rhs_error)) {
+        // (1 +/- rhs) * lhs
+    } else {
+        error = !rhs_error.empty() ? rhs_error : lhs_error;
+        return false;
+    }
+
+    const auto &lhs_get =
+        lhs_side == PersistentJoinSide::PROBE ? *endpoints.probe_get : *endpoints.build_get;
+    const auto &rhs_get =
+        rhs_side == PersistentJoinSide::PROBE ? *endpoints.probe_get : *endpoints.build_get;
+    const auto &lhs_type = NativeScanColumnType(lhs_get, lhs_scan_index);
+    const auto &rhs_type = NativeScanColumnType(rhs_get, rhs_scan_index);
+    if (lhs_type.id() != LogicalTypeId::DECIMAL ||
+        lhs_type.InternalType() != PhysicalType::INT64 ||
+        rhs_type.id() != LogicalTypeId::DECIMAL ||
+        rhs_type.InternalType() != PhysicalType::INT64 ||
+        node->return_type.id() != LogicalTypeId::DECIMAL ||
+        aggregate_type.id() != LogicalTypeId::DECIMAL ||
+        aggregate_type.InternalType() != PhysicalType::INT128) {
+        error = "persistent join aggregate requires INT64 DECIMAL inputs and INT128 DECIMAL SUM";
+        return false;
+    }
+    int64_t scale_one = 1;
+    if (!TryDecimalScaleUnit(rhs_type, scale_one)) {
+        error = "persistent join aggregate DECIMAL scale exceeds supported precision";
+        return false;
+    }
+
+    parsed.lhs_side = lhs_side;
+    parsed.lhs_scan_index = lhs_scan_index;
+    parsed.rhs_side = rhs_side;
+    parsed.rhs_scan_index = rhs_scan_index;
+    parsed.spec = {};
+    parsed.spec.lhs_multiplier = 1;
+    parsed.spec.lhs_offset = 0;
+    parsed.spec.rhs_multiplier = rhs_multiplier;
+    parsed.spec.rhs_offset = rhs_offset_units * scale_one;
+    parsed.spec.decimal_spec.lhs_width = DecimalType::GetWidth(lhs_type);
+    parsed.spec.decimal_spec.lhs_scale = DecimalType::GetScale(lhs_type);
+    parsed.spec.decimal_spec.rhs_width = DecimalType::GetWidth(rhs_type);
+    parsed.spec.decimal_spec.rhs_scale = DecimalType::GetScale(rhs_type);
+    parsed.spec.decimal_spec.product_width = DecimalType::GetWidth(node->return_type);
+    parsed.spec.decimal_spec.product_scale = DecimalType::GetScale(node->return_type);
+    parsed.spec.decimal_spec.aggregate_width = DecimalType::GetWidth(aggregate_type);
+    parsed.spec.decimal_spec.aggregate_scale = DecimalType::GetScale(aggregate_type);
+    parsed.spec.result_type = aggregate_type;
+    return true;
+}
+
+bool ValidateJoinRatioProjection(const LogicalProjection &projection,
+                                 const LogicalAggregate &aggregate,
+                                 idx_t &numerator_agg_index,
+                                 idx_t &denominator_agg_index,
+                                 double &multiplier, string &error) {
+    if (projection.expressions.size() != 1 || projection.types.size() != 1 ||
+        projection.types[0].id() != LogicalTypeId::DOUBLE) {
+        error = "persistent join ratio requires one DOUBLE output";
+        return false;
+    }
+    const auto *ratio_expression = StripNativeCasts(projection.expressions[0].get());
+    if (!ratio_expression ||
+        ratio_expression->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+        error = "persistent join ratio output must be a division";
+        return false;
+    }
+    auto &divide = ratio_expression->Cast<BoundFunctionExpression>();
+    if (divide.function.name != "/" || divide.children.size() != 2) {
+        error = "persistent join ratio output must be a division";
+        return false;
+    }
+    if (IsAggregateColumnReference(divide.children[1].get(),
+                                   aggregate.aggregate_index, 1)) {
+        denominator_agg_index = 1;
+        numerator_agg_index = 0;
+    } else if (IsAggregateColumnReference(divide.children[1].get(),
+                                          aggregate.aggregate_index, 0)) {
+        denominator_agg_index = 0;
+        numerator_agg_index = 1;
+    } else {
+        error = "persistent join ratio denominator must reference one of the two aggregates";
+        return false;
+    }
+
+    if (IsAggregateColumnReference(divide.children[0].get(),
+                                   aggregate.aggregate_index,
+                                   numerator_agg_index)) {
+        multiplier = 1.0;
+        return true;
+    }
+    const auto *numerator = StripNativeCasts(divide.children[0].get());
+    if (!numerator || numerator->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+        error = "persistent join ratio numerator must reference the numerator aggregate";
+        return false;
+    }
+    auto &multiply = numerator->Cast<BoundFunctionExpression>();
+    if (multiply.function.name != "*" || multiply.children.size() != 2) {
+        error = "persistent join ratio numerator must multiply the numerator aggregate by a constant";
+        return false;
+    }
+    multiplier = 0.0;
+    const bool left_constant = TryGetNumericConstant(*multiply.children[0], multiplier);
+    const auto *aggregate_child =
+        left_constant ? multiply.children[1].get() : multiply.children[0].get();
+    if ((!left_constant && !TryGetNumericConstant(*multiply.children[1], multiplier)) ||
+        !std::isfinite(multiplier) ||
+        !IsAggregateColumnReference(aggregate_child, aggregate.aggregate_index,
+                                    numerator_agg_index)) {
+        error = "persistent join ratio numerator must be a finite constant times the numerator aggregate";
+        return false;
+    }
+    return true;
+}
+
+struct ParsedJoinStringPredicate {
+    PersistentJoinSide side = PersistentJoinSide::BUILD;
+    idx_t scan_index = 0;
+    int32_t kind = 0;
+    int32_t like_kind = 0;
+    int32_t negate = 0;
+    string literal;
+};
+
+bool ParseJoinStringPredicateExpression(
+    const Expression &expression, const PersistentJoinEndpoints &endpoints,
+    bool allow_wrapper_casts, ParsedJoinStringPredicate &out, string &error) {
+    const Expression *node =
+        allow_wrapper_casts ? StripNativeCasts(&expression) : &expression;
+    if (!node) {
+        error = "persistent join string predicate is null";
+        return false;
+    }
+    if (node->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        auto &fn = node->Cast<BoundFunctionExpression>();
+        int32_t like_kind = 0;
+        if (StringUtil::CIEquals(fn.function.name, "prefix")) {
+            like_kind = TQEX_STRING_LIKE_PREFIX;
+        } else if (StringUtil::CIEquals(fn.function.name, "suffix")) {
+            like_kind = TQEX_STRING_LIKE_SUFFIX;
+        } else if (StringUtil::CIEquals(fn.function.name, "contains")) {
+            like_kind = TQEX_STRING_LIKE_CONTAINS;
+        } else {
+            error = "persistent join string predicate function is unsupported";
+            return false;
+        }
+        if (fn.children.size() != 2) {
+            error = "persistent join string predicate requires two arguments";
+            return false;
+        }
+        if (!ResolveDirectPersistentJoinColumn(*fn.children[0], endpoints,
+                                               out.side, out.scan_index, error)) {
+            return false;
+        }
+        const auto &resolved_get =
+            out.side == PersistentJoinSide::PROBE ? *endpoints.probe_get : *endpoints.build_get;
+        if (NativeScanColumnType(resolved_get, out.scan_index).id() !=
+            LogicalTypeId::VARCHAR) {
+            error = "persistent join string predicate requires a VARCHAR column";
+            return false;
+        }
+        string literal;
+        if (allow_wrapper_casts) {
+            if (!TryGetStringConstant(*fn.children[1], literal)) {
+                error = "persistent join string predicate requires a non-null VARCHAR constant";
+                return false;
+            }
+        } else {
+            if (fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+                fn.children[1]->return_type.id() != LogicalTypeId::VARCHAR) {
+                error = "persistent join string predicate requires a non-null VARCHAR constant";
+                return false;
+            }
+            auto &val = fn.children[1]->Cast<BoundConstantExpression>().value;
+            if (val.IsNull() || val.type().id() != LogicalTypeId::VARCHAR) {
+                error = "persistent join string predicate requires a non-null VARCHAR constant";
+                return false;
+            }
+            literal = val.GetValue<string>();
+        }
+        out.kind = TQEX_STRING_PREDICATE_LIKE;
+        out.like_kind = like_kind;
+        out.negate = 0;
+        out.literal = std::move(literal);
+        return true;
+    }
+    if (node->GetExpressionClass() == ExpressionClass::BOUND_COMPARISON) {
+        auto &cmp = node->Cast<BoundComparisonExpression>();
+        if (cmp.GetExpressionType() != ExpressionType::COMPARE_EQUAL &&
+            cmp.GetExpressionType() != ExpressionType::COMPARE_NOTEQUAL) {
+            error = "persistent join string comparison supports only equality or inequality";
+            return false;
+        }
+        const Expression *col_expr = nullptr;
+        const Expression *lit_expr = nullptr;
+        if (cmp.left->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+            cmp.right->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+            col_expr = cmp.left.get();
+            lit_expr = cmp.right.get();
+        } else if (cmp.right->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+                   cmp.left->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+            col_expr = cmp.right.get();
+            lit_expr = cmp.left.get();
+        } else {
+            error = "persistent join string comparison requires column and constant";
+            return false;
+        }
+        if (!ResolveDirectPersistentJoinColumn(*col_expr, endpoints, out.side,
+                                               out.scan_index, error)) {
+            return false;
+        }
+        const auto &resolved_get =
+            out.side == PersistentJoinSide::PROBE ? *endpoints.probe_get : *endpoints.build_get;
+        if (NativeScanColumnType(resolved_get, out.scan_index).id() !=
+                LogicalTypeId::VARCHAR ||
+            lit_expr->return_type.id() != LogicalTypeId::VARCHAR) {
+            error = "persistent join string comparison requires VARCHAR operands";
+            return false;
+        }
+        auto &val = lit_expr->Cast<BoundConstantExpression>().value;
+        if (val.IsNull() || val.type().id() != LogicalTypeId::VARCHAR) {
+            error = "persistent join string comparison requires a non-null VARCHAR constant";
+            return false;
+        }
+        out.kind = TQEX_STRING_PREDICATE_EQ;
+        out.like_kind = TQEX_STRING_LIKE_EXACT;
+        out.negate = cmp.GetExpressionType() == ExpressionType::COMPARE_NOTEQUAL ? 1 : 0;
+        out.literal = val.GetValue<string>();
+        return true;
+    }
+    error = "persistent join CASE predicate must be a supported string comparison or LIKE predicate";
+    return false;
+}
+
+class JoinedPayloadLayout {
+public:
+    idx_t Register(PersistentJoinSide side, idx_t scan_index) {
+        auto &target = side == PersistentJoinSide::PROBE ? probe_sources : build_sources;
+        for (idx_t index = 0; index < target.size(); ++index) {
+            if (target[index] == scan_index) {
+                return index;
+            }
+        }
+        target.push_back(scan_index);
+        return target.size() - 1;
+    }
+
+    void EnsureNonEmpty(idx_t fallback_probe_key, idx_t fallback_build_key) {
+        if (probe_sources.empty()) {
+            probe_sources.push_back(fallback_probe_key);
+        }
+        if (build_sources.empty()) {
+            build_sources.push_back(fallback_build_key);
+        }
+    }
+
+    idx_t JoinedSlot(PersistentJoinSide side, idx_t scan_index) const {
+        if (side == PersistentJoinSide::PROBE) {
+            for (idx_t index = 0; index < probe_sources.size(); ++index) {
+                if (probe_sources[index] == scan_index) {
+                    return index;
+                }
+            }
+        } else {
+            for (idx_t index = 0; index < build_sources.size(); ++index) {
+                if (build_sources[index] == scan_index) {
+                    return probe_sources.size() + index;
+                }
+            }
+        }
+        throw InternalException("joined payload column was not registered");
+    }
+
+    vector<idx_t> probe_sources;
+    vector<idx_t> build_sources;
+};
+
+bool ResolveJoinEquiCondition(const LogicalComparisonJoin &join,
+                              const PersistentJoinEndpoints &endpoints,
+                              idx_t &probe_key_index, idx_t &build_key_index,
+                              int32_t &key_scalar_type, string &error) {
+    if (join.join_type != JoinType::INNER || join.conditions.size() != 1 ||
+        join.conditions[0].comparison != ExpressionType::COMPARE_EQUAL ||
+        join.predicate) {
+        error = "persistent native join requires one predicate-free inner equality condition";
+        return false;
+    }
+    PersistentJoinSide left_side = PersistentJoinSide::PROBE;
+    idx_t left_index = 0;
+    PersistentJoinSide right_side = PersistentJoinSide::BUILD;
+    idx_t right_index = 0;
+    if (!ResolveDirectPersistentJoinColumn(*join.conditions[0].left, endpoints,
+                                           left_side, left_index, error) ||
+        !ResolveDirectPersistentJoinColumn(*join.conditions[0].right, endpoints,
+                                           right_side, right_index, error)) {
+        return false;
+    }
+    if (left_side == right_side) {
+        error = "persistent native join condition must compare columns from both inputs";
+        return false;
+    }
+    probe_key_index = left_side == PersistentJoinSide::PROBE ? left_index : right_index;
+    build_key_index = left_side == PersistentJoinSide::BUILD ? left_index : right_index;
+    const auto &probe_key_type = NativeScanColumnType(*endpoints.probe_get, probe_key_index);
+    const auto &build_key_type = NativeScanColumnType(*endpoints.build_get, build_key_index);
+    int32_t probe_scalar = 0;
+    int32_t build_scalar = 0;
+    if (probe_key_type != build_key_type ||
+        !TryMapPersistentJoinKeyType(probe_key_type, probe_scalar) ||
+        !TryMapPersistentJoinKeyType(build_key_type, build_scalar)) {
+        error = "persistent native join requires matching INT32 or BIGINT equality keys";
+        return false;
+    }
+    key_scalar_type = probe_scalar;
+    return true;
+}
+
+NativePlanCandidate LowerPromoRevenueJoinAggregate(const LogicalOperator &root) {
+    NativePlanCandidate result;
+    if (root.type != LogicalOperatorType::LOGICAL_PROJECTION || root.children.size() != 1 ||
+        root.children[0]->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+        return Unsupported(root, "native join aggregate requires projection over aggregate");
+    }
+    auto &projection = root.Cast<LogicalProjection>();
+    auto &aggregate = root.children[0]->Cast<LogicalAggregate>();
+    string error;
+    idx_t num_agg_index = 0;
+    idx_t den_agg_index = 1;
+    double ratio_multiplier = 1.0;
+    if (!aggregate.groups.empty() || aggregate.expressions.size() != 2 ||
+        aggregate.children.size() != 1 ||
+        aggregate.children[0]->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+        !ValidateJoinRatioProjection(projection, aggregate, num_agg_index,
+                                     den_agg_index, ratio_multiplier, error)) {
+        return UnsupportedExpression(
+            root,
+            error.empty()
+                ? "persistent join ratio requires two ungrouped SUM aggregates over an inner join"
+                : error,
+            "PROJECTION/AGGREGATE/JOIN");
+    }
+    auto &join = aggregate.children[0]->Cast<LogicalComparisonJoin>();
+    if (join.join_type != JoinType::INNER || join.conditions.size() != 1 ||
+        join.conditions[0].comparison != ExpressionType::COMPARE_EQUAL ||
+        join.children.size() != 2 || join.predicate) {
+        return Unsupported(join, "persistent join ratio requires one predicate-free inner equality join");
+    }
+    const auto *left_source = join.children[0].get();
+    const auto *right_source = join.children[1].get();
+    const auto *left_get = FindUnaryBaseGet(*left_source);
+    const auto *right_get = FindUnaryBaseGet(*right_source);
+    if (!left_get || !right_get) {
+        return Unsupported(join, "persistent join ratio inputs must resolve to base scans");
+    }
+    if (!ValidateNativeJoinScan(*left_get, error) ||
+        !ValidateNativeJoinScan(*right_get, error)) {
+        return Unsupported(join, error);
+    }
+
+    const bool left_filtered = SideHasActiveFilters(*left_source, *left_get);
+    const bool right_filtered = SideHasActiveFilters(*right_source, *right_get);
+    if (left_filtered && right_filtered) {
+        return Unsupported(join, "persistent join ratio supports pre-join filters on at most one side");
+    }
+
+    // Initially assign endpoints so the filtered side (if any) is PROBE and the
+    // unfiltered side is BUILD. When neither side has filters, refine probe/build
+    // after inspecting which side supplies the arithmetic vs predicate columns.
+    PersistentJoinEndpoints endpoints;
+    if (right_filtered) {
+        endpoints.probe_source = right_source;
+        endpoints.probe_get = right_get;
+        endpoints.build_source = left_source;
+        endpoints.build_get = left_get;
+    } else {
+        endpoints.probe_source = left_source;
+        endpoints.probe_get = left_get;
+        endpoints.build_source = right_source;
+        endpoints.build_get = right_get;
+    }
+
+    if (aggregate.expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE ||
+        aggregate.expressions[1]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+        return UnsupportedExpression(aggregate, "persistent join ratio requires bound SUM aggregates");
+    }
+    auto &num_aggregate = aggregate.expressions[num_agg_index]->Cast<BoundAggregateExpression>();
+    auto &den_aggregate = aggregate.expressions[den_agg_index]->Cast<BoundAggregateExpression>();
+    if ((!StringUtil::CIEquals(num_aggregate.function.name, "sum") &&
+         !StringUtil::CIEquals(num_aggregate.function.name, "sum_no_overflow")) ||
+        (!StringUtil::CIEquals(den_aggregate.function.name, "sum") &&
+         !StringUtil::CIEquals(den_aggregate.function.name, "sum_no_overflow")) ||
+        num_aggregate.IsDistinct() || den_aggregate.IsDistinct() ||
+        num_aggregate.filter || den_aggregate.filter || num_aggregate.order_bys ||
+        den_aggregate.order_bys || num_aggregate.children.size() != 1 ||
+        den_aggregate.children.size() != 1 ||
+        num_aggregate.children[0]->GetExpressionClass() != ExpressionClass::BOUND_CASE) {
+        return UnsupportedExpression(aggregate, "persistent join ratio requires two plain SUM aggregates with a CASE numerator");
+    }
+    auto &cond_case = num_aggregate.children[0]->Cast<BoundCaseExpression>();
+    if (cond_case.case_checks.size() != 1 || !cond_case.else_expr) {
+        return UnsupportedExpression(aggregate, "persistent join ratio numerator SUM requires one CASE branch");
+    }
+    double else_value = 0.0;
+    if (!TryGetNumericConstant(*cond_case.else_expr, else_value) || else_value != 0.0) {
+        return UnsupportedExpression(aggregate, "persistent join ratio CASE ELSE must be 0");
+    }
+
+    ParsedJoinStringPredicate cond_pred;
+    if (!ParseJoinStringPredicateExpression(*cond_case.case_checks[0].when_expr,
+                                            endpoints, true, cond_pred, error)) {
+        return UnsupportedExpression(aggregate, error);
+    }
+    ParsedDecimalAffineProduct cond_product;
+    ParsedDecimalAffineProduct total_product;
+    if (!ParseJoinDecimalAffineProduct(*cond_case.case_checks[0].then_expr,
+                                       endpoints, num_aggregate.return_type,
+                                       true, cond_product, error) ||
+        !ParseJoinDecimalAffineProduct(*den_aggregate.children[0], endpoints,
+                                       den_aggregate.return_type, true,
+                                       total_product, error)) {
+        return UnsupportedExpression(aggregate, error);
+    }
+
+    // If neither side had filters and the arithmetic payload sits on BUILD while
+    // the CASE string predicate sits on PROBE, swap endpoints so the fact side
+    // stays PROBE and the dimension side stays BUILD.
+    if (!left_filtered && !right_filtered &&
+        total_product.lhs_side == PersistentJoinSide::BUILD &&
+        cond_pred.side == PersistentJoinSide::PROBE) {
+        std::swap(endpoints.probe_source, endpoints.build_source);
+        std::swap(endpoints.probe_get, endpoints.build_get);
+        auto flip_side = [](PersistentJoinSide s) {
+            return s == PersistentJoinSide::PROBE ? PersistentJoinSide::BUILD
+                                                  : PersistentJoinSide::PROBE;
+        };
+        cond_pred.side = flip_side(cond_pred.side);
+        cond_product.lhs_side = flip_side(cond_product.lhs_side);
+        cond_product.rhs_side = flip_side(cond_product.rhs_side);
+        total_product.lhs_side = flip_side(total_product.lhs_side);
+        total_product.rhs_side = flip_side(total_product.rhs_side);
+    }
+
+    idx_t probe_key_index = 0;
+    idx_t build_key_index = 0;
+    int32_t key_scalar_type = TQEX_HASH_JOIN_SCALAR_INT64;
+    if (!ResolveJoinEquiCondition(join, endpoints, probe_key_index,
+                                  build_key_index, key_scalar_type, error)) {
+        return UnsupportedExpression(join, error);
+    }
+
+    JoinedPayloadLayout layout;
+    layout.Register(cond_product.lhs_side, cond_product.lhs_scan_index);
+    layout.Register(cond_product.rhs_side, cond_product.rhs_scan_index);
+    layout.Register(total_product.lhs_side, total_product.lhs_scan_index);
+    layout.Register(total_product.rhs_side, total_product.rhs_scan_index);
+    layout.Register(cond_pred.side, cond_pred.scan_index);
+    layout.EnsureNonEmpty(probe_key_index, build_key_index);
+
+    cond_product.spec.lhs_input_index =
+        layout.JoinedSlot(cond_product.lhs_side, cond_product.lhs_scan_index);
+    cond_product.spec.rhs_input_index =
+        layout.JoinedSlot(cond_product.rhs_side, cond_product.rhs_scan_index);
+    cond_product.spec.predicate_bool_index = 0;
+    total_product.spec.lhs_input_index =
+        layout.JoinedSlot(total_product.lhs_side, total_product.lhs_scan_index);
+    total_product.spec.rhs_input_index =
+        layout.JoinedSlot(total_product.rhs_side, total_product.rhs_scan_index);
+    total_product.spec.predicate_bool_index = -1;
+
+    auto native_plan = make_uniq<NativePlan>();
+    native_plan->kind =
+        NativePlanKind::PERSISTENT_JOIN_UNGROUPED_DECIMAL_AGGREGATE;
+    native_plan->types = root.types;
+    native_plan->runtime_input_count = NativeScanColumnCount(*endpoints.probe_get);
+    native_plan->join = make_uniq<NativeJoinSpec>();
+    native_plan->join->kind = NativeJoinKind::INNER;
+    native_plan->join->strategy = NativeJoinStrategy::PERSISTENT;
+    native_plan->join->build_scan = CopyNativeJoinScan(*endpoints.build_get);
+    native_plan->join->probe_scan = CopyNativeJoinScan(*endpoints.probe_get);
+    native_plan->join->build_key_sources = {build_key_index};
+    native_plan->join->probe_key_sources = {probe_key_index};
+    native_plan->join->build_payload_sources = layout.build_sources;
+    native_plan->join->probe_payload_sources = layout.probe_sources;
+    native_plan->join->key_scalar_types = {key_scalar_type};
+    native_plan->join->initial_build_capacity = 262144;
+    native_plan->join->max_build_rows = 4LL * 1024LL * 1024LL;
+
+    const auto pred_joined_slot =
+        layout.JoinedSlot(cond_pred.side, cond_pred.scan_index);
+    NativeStringBoolSpec cond_bool;
+    cond_bool.joined_input_index = pred_joined_slot;
+    cond_bool.predicate.input_index = pred_joined_slot;
+    cond_bool.predicate.kind = cond_pred.kind;
+    cond_bool.predicate.like_kind = cond_pred.like_kind;
+    cond_bool.predicate.negate = cond_pred.negate;
+    cond_bool.predicate.literal.assign(cond_pred.literal.begin(),
+                                       cond_pred.literal.end());
+    native_plan->joined_string_bools.push_back(std::move(cond_bool));
+    native_plan->joined_decimal_aggregates.push_back(std::move(cond_product.spec));
+    native_plan->joined_decimal_aggregates.push_back(std::move(total_product.spec));
+
+    NativePostAggregateRatioSpec ratio;
+    ratio.numerator_index = 0;
+    ratio.denominator_index = 1;
+    ratio.multiplier = ratio_multiplier;
+    ratio.result_type = LogicalType::DOUBLE;
+    native_plan->post_aggregate_ratios.push_back(std::move(ratio));
+
+    int32_t filter_root = -1;
+    for (const auto &entry : endpoints.probe_get->table_filters.filters) {
+        if (!entry.second) {
+            continue;
+        }
+        const auto scan_index = FindScanColumn(*endpoints.probe_get, entry.first);
+        if (!scan_index.IsValid()) {
+            return UnsupportedExpression(
+                *endpoints.probe_get,
+                "persistent join ratio probe filter column is unavailable");
+        }
+        const auto next = AppendNativeFilter(
+            *entry.second, scan_index.GetIndex(),
+            NativeScanColumnType(*endpoints.probe_get, scan_index.GetIndex()),
+            *native_plan, error);
+        if (next == NATIVE_FILTER_ERROR) {
+            return UnsupportedExpression(*endpoints.probe_get, error);
+        }
+        if (next != NATIVE_FILTER_IGNORED &&
+            !ConjoinNativeFilterRoot(*native_plan, next, filter_root, error)) {
+            return UnsupportedExpression(*endpoints.probe_get, error);
+        }
+    }
+    const LogicalOperator *probe_walk = endpoints.probe_source;
+    while (probe_walk != endpoints.probe_get) {
+        if (probe_walk->type == LogicalOperatorType::LOGICAL_FILTER) {
+            const auto &filter_op = probe_walk->Cast<LogicalFilter>();
+            for (const auto &expr : filter_op.expressions) {
+                const auto next = AppendNativeResidualFilter(
+                    *expr, *endpoints.probe_get, *native_plan, error);
+                if (next == NATIVE_FILTER_ERROR) {
+                    return UnsupportedExpression(*probe_walk, error);
+                }
+                if (next != NATIVE_FILTER_IGNORED &&
+                    !ConjoinNativeFilterRoot(*native_plan, next, filter_root, error)) {
+                    return UnsupportedExpression(*probe_walk, error);
+                }
+            }
+        } else if (probe_walk->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+            return UnsupportedExpression(
+                *probe_walk,
+                "persistent join ratio probe contains an unsupported wrapper");
+        }
+        if (probe_walk->children.size() != 1) {
+            return UnsupportedExpression(
+                *probe_walk, "persistent join ratio probe wrapper must be unary");
+        }
+        probe_walk = probe_walk->children[0].get();
+    }
+    native_plan->filter_root_index = filter_root;
+    native_plan->supports_gpu = true;
+    native_plan->supports_hybrid = true;
+
+    result.plan = std::move(native_plan);
+    result.decision = TqexSupportDecision(
+        true, TqexSupportCode::SUPPORTED,
+        "inner-join ratio decimal aggregate lowered to persistent native ATen specs",
+        "PROJECTION/AGGREGATE/JOIN");
+    return result;
+}
+
+struct PersistentFilteredJoinShape {
+    const LogicalProjection *projection = nullptr;
+    const LogicalAggregate *aggregate = nullptr;
+    vector<const Expression *> post_join_filters;
+    const LogicalComparisonJoin *join = nullptr;
+    PersistentJoinEndpoints endpoints;
+};
+
 bool TryParsePersistentFilteredJoinShape(const LogicalOperator &root,
                                          PersistentFilteredJoinShape &shape,
                                          string &error) {
@@ -15568,12 +15989,8 @@ bool TryParsePersistentFilteredJoinShape(const LogicalOperator &root,
     const LogicalOperator *current = shape.aggregate->children[0].get();
     while (current->type == LogicalOperatorType::LOGICAL_FILTER) {
         auto &filter = current->Cast<LogicalFilter>();
-        if (!filter.expressions.empty()) {
-            if (shape.post_join_filter || filter.expressions.size() != 1) {
-                error = "persistent native join aggregate requires one post-join predicate";
-                return false;
-            }
-            shape.post_join_filter = &filter;
+        for (const auto &expr : filter.expressions) {
+            shape.post_join_filters.push_back(expr.get());
         }
         if (current->children.size() != 1) {
             error = "persistent native join filter must be unary";
@@ -15581,9 +15998,8 @@ bool TryParsePersistentFilteredJoinShape(const LogicalOperator &root,
         }
         current = current->children[0].get();
     }
-    if (!shape.post_join_filter ||
-        current->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
-        error = "persistent native join aggregate requires a filtered comparison join";
+    if (current->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+        error = "persistent native join aggregate requires a comparison join";
         return false;
     }
     shape.join = &current->Cast<LogicalComparisonJoin>();
@@ -15591,590 +16007,788 @@ bool TryParsePersistentFilteredJoinShape(const LogicalOperator &root,
         error = "persistent native join aggregate requires two join inputs";
         return false;
     }
-    shape.probe_source = shape.join->children[0].get();
-    shape.build_source = shape.join->children[1].get();
-    shape.probe_get = FindUnaryBaseGet(*shape.probe_source);
-    shape.build_get = FindUnaryBaseGet(*shape.build_source);
-    if (!shape.probe_get || !shape.build_get) {
+    shape.endpoints.probe_source = shape.join->children[0].get();
+    shape.endpoints.build_source = shape.join->children[1].get();
+    shape.endpoints.probe_get = FindUnaryBaseGet(*shape.endpoints.probe_source);
+    shape.endpoints.build_get = FindUnaryBaseGet(*shape.endpoints.build_source);
+    if (!shape.endpoints.probe_get || !shape.endpoints.build_get) {
         error = "persistent native join inputs must resolve to base scans";
         return false;
     }
     return true;
 }
 
-bool IsExactStringConstant(const Expression &expression, const string &expected) {
-    if (expression.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
-        expression.return_type.id() != LogicalTypeId::VARCHAR) {
-        return false;
-    }
-    auto &value = expression.Cast<BoundConstantExpression>().value;
-    return !value.IsNull() && value.type().id() == LogicalTypeId::VARCHAR &&
-           value.GetValue<string>() == expected;
-}
-
-bool TryExactNumericConstant(const Expression &expression, double &value) {
-    if (expression.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-        return false;
-    }
-    auto &constant = expression.Cast<BoundConstantExpression>().value;
-    if (constant.IsNull()) {
-        return false;
-    }
-    try {
-        value = constant.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+bool TryMapJoinedFixedScalarType(const LogicalType &type, int32_t &expr_type) {
+    switch (type.id()) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+        expr_type = TQEX_EXPRESSION_SCALAR_INT32;
         return true;
+    case LogicalTypeId::BIGINT:
+        expr_type = TQEX_EXPRESSION_SCALAR_INT64;
+        return true;
+    case LogicalTypeId::DECIMAL:
+        if (type.InternalType() == PhysicalType::INT32) {
+            expr_type = TQEX_EXPRESSION_SCALAR_INT32;
+            return true;
+        }
+        if (type.InternalType() == PhysicalType::INT64) {
+            expr_type = TQEX_EXPRESSION_SCALAR_INT64;
+            return true;
+        }
+        return false;
+    case LogicalTypeId::DATE:
+        expr_type = TQEX_EXPRESSION_SCALAR_DATE;
+        return true;
+    case LogicalTypeId::TIMESTAMP:
+        expr_type = TQEX_EXPRESSION_SCALAR_TIMESTAMP;
+        return true;
+    case LogicalTypeId::FLOAT:
+        expr_type = TQEX_EXPRESSION_SCALAR_FLOAT32;
+        return true;
+    case LogicalTypeId::DOUBLE:
+        expr_type = TQEX_EXPRESSION_SCALAR_FLOAT64;
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool TryMapJoinedComparisonOpcode(ExpressionType cmp_type, int32_t &opcode) {
+    switch (cmp_type) {
+    case ExpressionType::COMPARE_EQUAL:
+        opcode = TQEX_EXPRESSION_OPCODE_EQUAL;
+        return true;
+    case ExpressionType::COMPARE_NOTEQUAL:
+        opcode = TQEX_EXPRESSION_OPCODE_NOT_EQUAL;
+        return true;
+    case ExpressionType::COMPARE_LESSTHAN:
+        opcode = TQEX_EXPRESSION_OPCODE_LESS_THAN;
+        return true;
+    case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+        opcode = TQEX_EXPRESSION_OPCODE_LESS_THAN_OR_EQUAL;
+        return true;
+    case ExpressionType::COMPARE_GREATERTHAN:
+        opcode = TQEX_EXPRESSION_OPCODE_GREATER_THAN;
+        return true;
+    case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+        opcode = TQEX_EXPRESSION_OPCODE_GREATER_THAN_OR_EQUAL;
+        return true;
+    default:
+        return false;
+    }
+}
+
+ExpressionType FlipJoinedComparisonType(ExpressionType cmp_type) {
+    switch (cmp_type) {
+    case ExpressionType::COMPARE_LESSTHAN:
+        return ExpressionType::COMPARE_GREATERTHAN;
+    case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+        return ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+    case ExpressionType::COMPARE_GREATERTHAN:
+        return ExpressionType::COMPARE_LESSTHAN;
+    case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+        return ExpressionType::COMPARE_LESSTHANOREQUALTO;
+    default:
+        return cmp_type;
+    }
+}
+
+bool TryMakeJoinedConstantInstruction(const Value &raw_value,
+                                      const LogicalType &col_type,
+                                      int32_t expr_type,
+                                      tqex_expression_instruction &inst,
+                                      string &error) {
+    if (raw_value.IsNull()) {
+        error = "persistent joined predicate constant must be non-null";
+        return false;
+    }
+    Value casted;
+    try {
+        casted = raw_value.type() == col_type ? raw_value : raw_value.DefaultCastAs(col_type);
     } catch (...) {
+        error = "persistent joined predicate constant cannot convert to column type";
+        return false;
+    }
+    if (casted.IsNull()) {
+        error = "persistent joined predicate constant cast produced NULL";
+        return false;
+    }
+    inst = {};
+    inst.opcode = TQEX_EXPRESSION_OPCODE_CONSTANT;
+    inst.result_type = expr_type;
+    inst.input_index = -1;
+    inst.is_null = 0;
+    switch (expr_type) {
+    case TQEX_EXPRESSION_SCALAR_INT32:
+        inst.int64_value = col_type.id() == LogicalTypeId::DECIMAL
+                               ? static_cast<int64_t>(casted.GetValueUnsafe<int32_t>())
+                               : static_cast<int64_t>(
+                                     casted.DefaultCastAs(LogicalType::INTEGER)
+                                         .GetValue<int32_t>());
+        return true;
+    case TQEX_EXPRESSION_SCALAR_INT64:
+        inst.int64_value = col_type.id() == LogicalTypeId::DECIMAL
+                               ? casted.GetValueUnsafe<int64_t>()
+                               : casted.DefaultCastAs(LogicalType::BIGINT)
+                                     .GetValue<int64_t>();
+        return true;
+    case TQEX_EXPRESSION_SCALAR_DATE:
+        inst.int64_value = casted.DefaultCastAs(LogicalType::DATE).GetValue<date_t>().days;
+        return true;
+    case TQEX_EXPRESSION_SCALAR_TIMESTAMP:
+        inst.int64_value =
+            casted.DefaultCastAs(LogicalType::TIMESTAMP).GetValue<timestamp_t>().value;
+        return true;
+    case TQEX_EXPRESSION_SCALAR_FLOAT32:
+        inst.double_value = casted.DefaultCastAs(LogicalType::FLOAT).GetValue<float>();
+        return true;
+    case TQEX_EXPRESSION_SCALAR_FLOAT64:
+        inst.double_value = casted.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+        return true;
+    default:
+        error = "persistent joined predicate constant scalar type is unsupported";
         return false;
     }
 }
 
-enum class PersistentJoinSide : uint8_t { PROBE, BUILD };
+class JoinedPredicateCompiler {
+public:
+    struct StringBoolEntry {
+        PersistentJoinSide side = PersistentJoinSide::PROBE;
+        idx_t scan_index = 0;
+        int32_t kind = 0;
+        int32_t like_kind = 0;
+        int32_t negate = 0;
+        string literal;
+    };
 
-bool ResolvePersistentJoinColumn(const BoundColumnRefExpression &reference,
-                                 const PersistentFilteredJoinShape &shape,
-                                 PersistentJoinSide &side, idx_t &scan_index,
-                                 string &error) {
-    string probe_error;
-    idx_t probe_index = 0;
-    bool probe = TryResolveGroupedScanBinding(
-        *shape.probe_source, reference, *shape.probe_get, probe_index,
-        probe_error);
-    if (!probe) {
-        probe = TryResolveGroupedScanBinding(
-            *shape.probe_get, reference, *shape.probe_get, probe_index,
-            probe_error);
-    }
-    string build_error;
-    idx_t build_index = 0;
-    bool build = TryResolveGroupedScanBinding(
-        *shape.build_source, reference, *shape.build_get, build_index,
-        build_error);
-    if (!build) {
-        build = TryResolveGroupedScanBinding(
-            *shape.build_get, reference, *shape.build_get, build_index,
-            build_error);
-    }
-    if (probe == build) {
-        error = probe ? "persistent join column resolves to both inputs"
-                      : "persistent join column is outside both inputs";
-        return false;
-    }
-    side = probe ? PersistentJoinSide::PROBE : PersistentJoinSide::BUILD;
-    scan_index = probe ? probe_index : build_index;
-    return true;
-}
+    struct ColRefTarget {
+        PersistentJoinSide side = PersistentJoinSide::PROBE;
+        idx_t scan_index = 0;
+    };
 
-bool IsPersistentJoinColumn(const Expression &expression,
-                            const PersistentFilteredJoinShape &shape,
-                            PersistentJoinSide expected_side,
-                            idx_t expected_scan_index) {
-    if (expression.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-        return false;
+    explicit JoinedPredicateCompiler(const PersistentJoinEndpoints &endpoints_p)
+        : endpoints(endpoints_p) {
     }
-    auto &reference = expression.Cast<BoundColumnRefExpression>();
-    if (reference.depth != 0) {
-        return false;
-    }
-    PersistentJoinSide side;
-    idx_t scan_index = 0;
-    string error;
-    return ResolvePersistentJoinColumn(reference, shape, side, scan_index, error) &&
-           side == expected_side && scan_index == expected_scan_index;
-}
 
-bool IsExactStringIn(const Expression &expression,
-                     const PersistentFilteredJoinShape &shape,
-                     PersistentJoinSide expected_side,
-                     idx_t expected_scan_index,
-                     const vector<string> &expected) {
-    vector<string> actual;
-    if (expression.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
-        auto &in = expression.Cast<BoundOperatorExpression>();
-        if (in.GetExpressionType() != ExpressionType::COMPARE_IN ||
-            in.children.size() != expected.size() + 1 ||
-            !IsPersistentJoinColumn(*in.children[0], shape, expected_side,
-                                    expected_scan_index)) {
+    const LogicalType &ColumnType(PersistentJoinSide side, idx_t scan_index) const {
+        const auto &get =
+            side == PersistentJoinSide::PROBE ? *endpoints.probe_get : *endpoints.build_get;
+        return NativeScanColumnType(get, scan_index);
+    }
+
+    bool CompileTopLevelTableFilter(PersistentJoinSide side, idx_t scan_index,
+                                    const TableFilter &filter, string &error) {
+        bool emitted = false;
+        if (!CompileTableFilterNode(side, scan_index, filter, emitted, error)) {
             return false;
         }
-        for (idx_t index = 1; index < in.children.size(); ++index) {
-            if (in.children[index]->GetExpressionClass() !=
-                    ExpressionClass::BOUND_CONSTANT ||
-                in.children[index]->return_type.id() !=
-                    LogicalTypeId::VARCHAR) {
-                return false;
-            }
-            auto &value =
-                in.children[index]->Cast<BoundConstantExpression>().value;
-            if (value.IsNull() ||
-                value.type().id() != LogicalTypeId::VARCHAR) {
-                return false;
-            }
-            actual.push_back(value.GetValue<string>());
+        if (emitted) {
+            ConjoinTopLevel();
         }
-    } else if (expression.GetExpressionClass() ==
-               ExpressionClass::BOUND_CONJUNCTION) {
-        auto &or_expression = expression.Cast<BoundConjunctionExpression>();
-        if (or_expression.GetExpressionType() !=
-                ExpressionType::CONJUNCTION_OR ||
-            or_expression.children.size() != expected.size()) {
-            return false;
-        }
-        for (auto &child : or_expression.children) {
-            if (child->GetExpressionClass() !=
-                ExpressionClass::BOUND_COMPARISON) {
-                return false;
-            }
-            auto &comparison = child->Cast<BoundComparisonExpression>();
-            if (comparison.GetExpressionType() !=
-                    ExpressionType::COMPARE_EQUAL ||
-                !IsPersistentJoinColumn(*comparison.left, shape,
-                                        expected_side,
-                                        expected_scan_index) ||
-                comparison.right->GetExpressionClass() !=
-                    ExpressionClass::BOUND_CONSTANT ||
-                comparison.right->return_type.id() !=
-                    LogicalTypeId::VARCHAR) {
-                return false;
-            }
-            auto &value =
-                comparison.right->Cast<BoundConstantExpression>().value;
-            if (value.IsNull() ||
-                value.type().id() != LogicalTypeId::VARCHAR) {
-                return false;
-            }
-            actual.push_back(value.GetValue<string>());
-        }
-    } else {
-        return false;
+        return true;
     }
-    auto sorted_expected = expected;
-    std::sort(actual.begin(), actual.end());
-    std::sort(sorted_expected.begin(), sorted_expected.end());
-    return actual == sorted_expected;
-}
 
-bool IsExactStringTableFilter(const TableFilter &filter,
-                              const vector<string> &expected,
-                              bool require_optional) {
-    const TableFilter *current = &filter;
-    if (require_optional) {
-        if (current->filter_type != TableFilterType::OPTIONAL_FILTER) {
+    bool CompileTopLevelExpression(const Expression &expr,
+                                   const LogicalOperator *scope_child,
+                                   bool has_scope_side,
+                                   PersistentJoinSide scope_side,
+                                   string &error) {
+        if (!CompileExpressionNode(expr, scope_child, has_scope_side, scope_side,
+                                   nullptr, error)) {
             return false;
         }
-        auto &optional = current->Cast<OptionalFilter>();
-        if (!optional.child_filter) {
-            return false;
-        }
-        current = optional.child_filter.get();
-    } else if (current->filter_type == TableFilterType::OPTIONAL_FILTER) {
-        return false;
+        ConjoinTopLevel();
+        return true;
     }
-    if (expected.size() == 1 &&
-        current->filter_type == TableFilterType::CONSTANT_COMPARISON) {
-        auto &constant = current->Cast<ConstantFilter>();
-        return constant.comparison_type == ExpressionType::COMPARE_EQUAL &&
-               !constant.constant.IsNull() &&
-               constant.constant.type().id() == LogicalTypeId::VARCHAR &&
-               constant.constant.GetValue<string>() == expected[0];
-    }
-    if (current->filter_type != TableFilterType::IN_FILTER) {
-        return false;
-    }
-    auto &in = current->Cast<InFilter>();
-    vector<string> actual;
-    for (auto &value : in.values) {
-        if (value.IsNull() || value.type().id() != LogicalTypeId::VARCHAR) {
-            return false;
-        }
-        actual.push_back(value.GetValue<string>());
-    }
-    auto sorted_expected = expected;
-    std::sort(actual.begin(), actual.end());
-    std::sort(sorted_expected.begin(), sorted_expected.end());
-    return actual == sorted_expected;
-}
 
-bool ValidatePersistentProbeFilters(const PersistentFilteredJoinShape &shape,
-                                    idx_t shipmode_index,
-                                    idx_t shipinstruct_index,
-                                    string &error) {
-    idx_t expression_count = 0;
-    const LogicalOperator *current = shape.probe_source;
-    while (current != shape.probe_get) {
+    bool FinalizeIntoPlan(NativePlan &plan, JoinedPayloadLayout &layout,
+                          idx_t fallback_probe_key, idx_t fallback_build_key,
+                          int32_t &predicate_bool_index_out, string &error) {
+        if (top_level_terms == 0) {
+            layout.EnsureNonEmpty(fallback_probe_key, fallback_build_key);
+            predicate_bool_index_out = -1;
+            return true;
+        }
+        if (string_bools.size() > 256 || instructions.size() > 4096) {
+            error = "persistent joined predicate exceeds native instruction safety cap";
+            return false;
+        }
+        for (const auto &entry : value_inputs) {
+            layout.Register(entry.side, entry.scan_index);
+        }
+        for (const auto &entry : string_bools) {
+            layout.Register(entry.side, entry.scan_index);
+        }
+        layout.EnsureNonEmpty(fallback_probe_key, fallback_build_key);
+
+        const auto value_count = value_inputs.size();
+        for (auto pos : bool_col_instruction_positions) {
+            instructions[pos].input_index += NumericCast<int32_t>(value_count);
+        }
+
+        plan.joined_expression_value_inputs.clear();
+        plan.joined_expression_value_inputs.reserve(value_count);
+        for (const auto &entry : value_inputs) {
+            plan.joined_expression_value_inputs.push_back(
+                layout.JoinedSlot(entry.side, entry.scan_index));
+        }
+        plan.joined_string_bools.clear();
+        plan.joined_string_bools.reserve(string_bools.size());
+        plan.joined_expression_bool_inputs.resize(string_bools.size());
+        for (idx_t index = 0; index < string_bools.size(); ++index) {
+            const auto &entry = string_bools[index];
+            const auto joined_slot = layout.JoinedSlot(entry.side, entry.scan_index);
+            NativeStringBoolSpec spec;
+            spec.joined_input_index = joined_slot;
+            spec.predicate.input_index = joined_slot;
+            spec.predicate.kind = entry.kind;
+            spec.predicate.like_kind = entry.like_kind;
+            spec.predicate.negate = entry.negate;
+            spec.predicate.literal.assign(entry.literal.begin(), entry.literal.end());
+            plan.joined_string_bools.push_back(std::move(spec));
+            plan.joined_expression_bool_inputs[index] = index;
+        }
+        plan.joined_expression_instructions = instructions;
+        tqex_expression_output_spec output {};
+        output.instruction_offset = 0;
+        output.instruction_count = NumericCast<int64_t>(instructions.size());
+        output.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
+        plan.joined_expression_outputs.push_back(output);
+        predicate_bool_index_out = NumericCast<int32_t>(plan.joined_string_bools.size());
+        return true;
+    }
+
+private:
+    void ConjoinTopLevel() {
+        top_level_terms++;
+        if (top_level_terms > 1) {
+            EmitBoolOp(TQEX_EXPRESSION_OPCODE_AND);
+        }
+    }
+
+    void EmitBoolOp(int32_t opcode) {
+        tqex_expression_instruction inst {};
+        inst.opcode = opcode;
+        inst.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
+        inst.input_index = -1;
+        instructions.push_back(inst);
+    }
+
+    int32_t RegisterValueInput(PersistentJoinSide side, idx_t scan_index) {
+        for (idx_t index = 0; index < value_inputs.size(); ++index) {
+            if (value_inputs[index].side == side &&
+                value_inputs[index].scan_index == scan_index) {
+                return NumericCast<int32_t>(index);
+            }
+        }
+        ColRefTarget entry;
+        entry.side = side;
+        entry.scan_index = scan_index;
+        value_inputs.push_back(entry);
+        return NumericCast<int32_t>(value_inputs.size() - 1);
+    }
+
+    void EmitValueColumn(PersistentJoinSide side, idx_t scan_index,
+                         int32_t expr_type) {
+        tqex_expression_instruction inst {};
+        inst.opcode = TQEX_EXPRESSION_OPCODE_COLUMN;
+        inst.result_type = expr_type;
+        inst.input_index = RegisterValueInput(side, scan_index);
+        instructions.push_back(inst);
+    }
+
+    void EmitStringBool(PersistentJoinSide side, idx_t scan_index,
+                        int32_t kind, int32_t like_kind, int32_t negate,
+                        const string &literal) {
+        idx_t bool_index = string_bools.size();
+        for (idx_t index = 0; index < string_bools.size(); ++index) {
+            const auto &ex = string_bools[index];
+            if (ex.side == side && ex.scan_index == scan_index &&
+                ex.kind == kind && ex.like_kind == like_kind &&
+                ex.negate == negate && ex.literal == literal) {
+                bool_index = index;
+                break;
+            }
+        }
+        if (bool_index == string_bools.size()) {
+            StringBoolEntry entry;
+            entry.side = side;
+            entry.scan_index = scan_index;
+            entry.kind = kind;
+            entry.like_kind = like_kind;
+            entry.negate = negate;
+            entry.literal = literal;
+            string_bools.push_back(std::move(entry));
+        }
+        tqex_expression_instruction inst {};
+        inst.opcode = TQEX_EXPRESSION_OPCODE_COLUMN;
+        inst.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
+        inst.input_index = NumericCast<int32_t>(bool_index);
+        bool_col_instruction_positions.push_back(instructions.size());
+        instructions.push_back(inst);
+    }
+
+    bool ResolveColumnExpr(const Expression &expr,
+                           const LogicalOperator *scope_child,
+                           bool has_scope_side, PersistentJoinSide scope_side,
+                           const ColRefTarget *bound_ref_target,
+                           PersistentJoinSide &side_out, idx_t &scan_index_out,
+                           string &error) const {
+        if (bound_ref_target &&
+            expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+            const auto &ref = expr.Cast<BoundReferenceExpression>();
+            if (ref.index != 0) {
+                error = "persistent joined expression filter bound reference index is non-zero";
+                return false;
+            }
+            const auto &col_type =
+                ColumnType(bound_ref_target->side, bound_ref_target->scan_index);
+            if (expr.return_type != col_type) {
+                error = "persistent joined expression filter bound reference type mismatch";
+                return false;
+            }
+            side_out = bound_ref_target->side;
+            scan_index_out = bound_ref_target->scan_index;
+            return true;
+        }
+        if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+            error = "persistent joined predicate requires uncast direct column references";
+            return false;
+        }
+        const auto &col_ref = expr.Cast<BoundColumnRefExpression>();
+        if (col_ref.depth != 0) {
+            error = "persistent joined predicate column has non-zero depth";
+            return false;
+        }
+        if (has_scope_side && scope_child) {
+            const auto &scope_get =
+                scope_side == PersistentJoinSide::PROBE ? *endpoints.probe_get
+                                                        : *endpoints.build_get;
+            string scope_error;
+            idx_t resolved = 0;
+            if (TryResolveGroupedScanBinding(*scope_child, col_ref, scope_get,
+                                             resolved, scope_error) ||
+                TryResolveGroupedScanBinding(scope_get, col_ref, scope_get,
+                                             resolved, scope_error)) {
+                if (resolved >= NativeScanColumnCount(scope_get) ||
+                    col_ref.return_type != NativeScanColumnType(scope_get, resolved)) {
+                    error = "persistent joined predicate column type mismatch";
+                    return false;
+                }
+                side_out = scope_side;
+                scan_index_out = resolved;
+                return true;
+            }
+        }
+        return ResolvePersistentJoinColumn(col_ref, endpoints, side_out,
+                                           scan_index_out, error);
+    }
+
+    bool EmitColConstComparison(PersistentJoinSide side, idx_t scan_index,
+                                ExpressionType cmp_type, const Value &val,
+                                bool require_exact_value_type, string &error) {
+        const auto &col_type = ColumnType(side, scan_index);
+        if (col_type.id() == LogicalTypeId::VARCHAR) {
+            if (cmp_type != ExpressionType::COMPARE_EQUAL &&
+                cmp_type != ExpressionType::COMPARE_NOTEQUAL) {
+                error = "persistent joined VARCHAR comparison supports only equality or inequality";
+                return false;
+            }
+            if (val.IsNull() || val.type().id() != LogicalTypeId::VARCHAR) {
+                error = "persistent joined VARCHAR comparison requires non-null VARCHAR constant";
+                return false;
+            }
+            EmitStringBool(side, scan_index, TQEX_STRING_PREDICATE_EQ,
+                           TQEX_STRING_LIKE_EXACT,
+                           cmp_type == ExpressionType::COMPARE_NOTEQUAL ? 1 : 0,
+                           val.GetValue<string>());
+            return true;
+        }
+        if (require_exact_value_type && val.type() != col_type) {
+            error = "persistent joined comparison constant type does not match column type";
+            return false;
+        }
+        int32_t expr_type = 0;
+        int32_t opcode = 0;
+        if (!TryMapJoinedFixedScalarType(col_type, expr_type) ||
+            !TryMapJoinedComparisonOpcode(cmp_type, opcode)) {
+            error = "persistent joined comparison type or operator is unsupported";
+            return false;
+        }
+        tqex_expression_instruction const_inst {};
+        if (!TryMakeJoinedConstantInstruction(val, col_type, expr_type,
+                                              const_inst, error)) {
+            return false;
+        }
+        EmitValueColumn(side, scan_index, expr_type);
+        instructions.push_back(const_inst);
+        EmitBoolOp(opcode);
+        return true;
+    }
+
+    bool CompileTableFilterNode(PersistentJoinSide side, idx_t scan_index,
+                                const TableFilter &filter, bool &emitted,
+                                string &error) {
+        emitted = false;
+        if (filter.filter_type == TableFilterType::OPTIONAL_FILTER) {
+            return true;
+        }
+        switch (filter.filter_type) {
+        case TableFilterType::CONSTANT_COMPARISON: {
+            const auto &cf = filter.Cast<ConstantFilter>();
+            if (!EmitColConstComparison(side, scan_index, cf.comparison_type,
+                                        cf.constant, false, error)) {
+                return false;
+            }
+            emitted = true;
+            return true;
+        }
+        case TableFilterType::IN_FILTER: {
+            const auto &inf = filter.Cast<InFilter>();
+            if (inf.values.empty()) {
+                error = "persistent joined IN table filter is empty";
+                return false;
+            }
+            for (idx_t i = 0; i < inf.values.size(); ++i) {
+                if (!EmitColConstComparison(side, scan_index,
+                                            ExpressionType::COMPARE_EQUAL,
+                                            inf.values[i], false, error)) {
+                    return false;
+                }
+                if (i > 0) {
+                    EmitBoolOp(TQEX_EXPRESSION_OPCODE_OR);
+                }
+            }
+            emitted = true;
+            return true;
+        }
+        case TableFilterType::CONJUNCTION_AND:
+        case TableFilterType::CONJUNCTION_OR: {
+            const bool is_and =
+                filter.filter_type == TableFilterType::CONJUNCTION_AND;
+            const auto &children =
+                is_and ? filter.Cast<ConjunctionAndFilter>().child_filters
+                       : filter.Cast<ConjunctionOrFilter>().child_filters;
+            if (children.empty()) {
+                error = "persistent joined table filter conjunction is empty";
+                return false;
+            }
+            idx_t active = 0;
+            for (const auto &child : children) {
+                bool child_emitted = false;
+                if (!CompileTableFilterNode(side, scan_index, *child,
+                                            child_emitted, error)) {
+                    return false;
+                }
+                if (!child_emitted) {
+                    if (!is_and) {
+                        error = "persistent joined OR table filter cannot contain optional filter";
+                        return false;
+                    }
+                    continue;
+                }
+                active++;
+                if (active > 1) {
+                    EmitBoolOp(is_and ? TQEX_EXPRESSION_OPCODE_AND
+                                      : TQEX_EXPRESSION_OPCODE_OR);
+                }
+            }
+            emitted = active > 0;
+            return true;
+        }
+        case TableFilterType::EXPRESSION_FILTER: {
+            const auto &ef = filter.Cast<ExpressionFilter>();
+            if (!ef.expr) {
+                error = "persistent joined expression table filter is empty";
+                return false;
+            }
+            ColRefTarget target;
+            target.side = side;
+            target.scan_index = scan_index;
+            if (!CompileExpressionNode(*ef.expr, nullptr, false, side, &target,
+                                       error)) {
+                return false;
+            }
+            emitted = true;
+            return true;
+        }
+        default:
+            error = "persistent joined scan table filter kind is unsupported";
+            return false;
+        }
+    }
+
+    bool CompileExpressionNode(const Expression &expr,
+                               const LogicalOperator *scope_child,
+                               bool has_scope_side,
+                               PersistentJoinSide scope_side,
+                               const ColRefTarget *bound_ref_target,
+                               string &error) {
+        switch (expr.GetExpressionClass()) {
+        case ExpressionClass::BOUND_CONJUNCTION: {
+            const auto &conj = expr.Cast<BoundConjunctionExpression>();
+            const auto et = conj.GetExpressionType();
+            if ((et != ExpressionType::CONJUNCTION_AND &&
+                 et != ExpressionType::CONJUNCTION_OR) ||
+                conj.children.empty()) {
+                error = "persistent joined conjunction must be non-empty AND/OR";
+                return false;
+            }
+            const int32_t op = et == ExpressionType::CONJUNCTION_AND
+                                   ? TQEX_EXPRESSION_OPCODE_AND
+                                   : TQEX_EXPRESSION_OPCODE_OR;
+            for (idx_t i = 0; i < conj.children.size(); ++i) {
+                if (!CompileExpressionNode(*conj.children[i], scope_child,
+                                           has_scope_side, scope_side,
+                                           bound_ref_target, error)) {
+                    return false;
+                }
+                if (i > 0) {
+                    EmitBoolOp(op);
+                }
+            }
+            return true;
+        }
+        case ExpressionClass::BOUND_COMPARISON: {
+            const auto &cmp = expr.Cast<BoundComparisonExpression>();
+            const bool left_const =
+                cmp.left->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT;
+            const bool right_const =
+                cmp.right->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT;
+            if (!left_const && right_const) {
+                PersistentJoinSide side = PersistentJoinSide::PROBE;
+                idx_t scan_index = 0;
+                if (!ResolveColumnExpr(*cmp.left, scope_child, has_scope_side,
+                                       scope_side, bound_ref_target, side,
+                                       scan_index, error)) {
+                    return false;
+                }
+                const auto &val = cmp.right->Cast<BoundConstantExpression>().value;
+                return EmitColConstComparison(side, scan_index,
+                                              cmp.GetExpressionType(), val,
+                                              true, error);
+            }
+            if (left_const && !right_const) {
+                PersistentJoinSide side = PersistentJoinSide::PROBE;
+                idx_t scan_index = 0;
+                if (!ResolveColumnExpr(*cmp.right, scope_child, has_scope_side,
+                                       scope_side, bound_ref_target, side,
+                                       scan_index, error)) {
+                    return false;
+                }
+                const auto &val = cmp.left->Cast<BoundConstantExpression>().value;
+                return EmitColConstComparison(
+                    side, scan_index,
+                    FlipJoinedComparisonType(cmp.GetExpressionType()), val,
+                    true, error);
+            }
+            if (!left_const && !right_const) {
+                PersistentJoinSide left_side = PersistentJoinSide::PROBE;
+                idx_t left_scan = 0;
+                PersistentJoinSide right_side = PersistentJoinSide::PROBE;
+                idx_t right_scan = 0;
+                if (!ResolveColumnExpr(*cmp.left, scope_child, has_scope_side,
+                                       scope_side, bound_ref_target, left_side,
+                                       left_scan, error) ||
+                    !ResolveColumnExpr(*cmp.right, scope_child, has_scope_side,
+                                       scope_side, bound_ref_target, right_side,
+                                       right_scan, error)) {
+                    return false;
+                }
+                const auto &left_type = ColumnType(left_side, left_scan);
+                const auto &right_type = ColumnType(right_side, right_scan);
+                int32_t expr_type = 0;
+                int32_t opcode = 0;
+                if (left_type != right_type ||
+                    !TryMapJoinedFixedScalarType(left_type, expr_type) ||
+                    !TryMapJoinedComparisonOpcode(cmp.GetExpressionType(), opcode)) {
+                    error = "persistent joined column-to-column comparison is unsupported";
+                    return false;
+                }
+                EmitValueColumn(left_side, left_scan, expr_type);
+                EmitValueColumn(right_side, right_scan, expr_type);
+                EmitBoolOp(opcode);
+                return true;
+            }
+            error = "persistent joined constant-only comparison is unsupported";
+            return false;
+        }
+        case ExpressionClass::BOUND_BETWEEN: {
+            const auto &btw = expr.Cast<BoundBetweenExpression>();
+            PersistentJoinSide side = PersistentJoinSide::PROBE;
+            idx_t scan_index = 0;
+            if (!ResolveColumnExpr(*btw.input, scope_child, has_scope_side,
+                                   scope_side, bound_ref_target, side,
+                                   scan_index, error)) {
+                return false;
+            }
+            if (btw.lower->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+                btw.upper->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+                error = "persistent joined BETWEEN bounds must be constants";
+                return false;
+            }
+            const auto lower_cmp = btw.lower_inclusive
+                                       ? ExpressionType::COMPARE_GREATERTHANOREQUALTO
+                                       : ExpressionType::COMPARE_GREATERTHAN;
+            const auto upper_cmp = btw.upper_inclusive
+                                       ? ExpressionType::COMPARE_LESSTHANOREQUALTO
+                                       : ExpressionType::COMPARE_LESSTHAN;
+            if (!EmitColConstComparison(
+                    side, scan_index, lower_cmp,
+                    btw.lower->Cast<BoundConstantExpression>().value, true, error) ||
+                !EmitColConstComparison(
+                    side, scan_index, upper_cmp,
+                    btw.upper->Cast<BoundConstantExpression>().value, true, error)) {
+                return false;
+            }
+            EmitBoolOp(TQEX_EXPRESSION_OPCODE_AND);
+            return true;
+        }
+        case ExpressionClass::BOUND_OPERATOR: {
+            const auto &op_expr = expr.Cast<BoundOperatorExpression>();
+            const auto et = op_expr.GetExpressionType();
+            if (et == ExpressionType::OPERATOR_NOT && op_expr.children.size() == 1) {
+                if (!CompileExpressionNode(*op_expr.children[0], scope_child,
+                                           has_scope_side, scope_side,
+                                           bound_ref_target, error)) {
+                    return false;
+                }
+                EmitBoolOp(TQEX_EXPRESSION_OPCODE_NOT);
+                return true;
+            }
+            if ((et == ExpressionType::COMPARE_IN ||
+                 et == ExpressionType::COMPARE_NOT_IN) &&
+                op_expr.children.size() >= 2) {
+                PersistentJoinSide side = PersistentJoinSide::PROBE;
+                idx_t scan_index = 0;
+                if (!ResolveColumnExpr(*op_expr.children[0], scope_child,
+                                       has_scope_side, scope_side,
+                                       bound_ref_target, side, scan_index, error)) {
+                    return false;
+                }
+                for (idx_t i = 1; i < op_expr.children.size(); ++i) {
+                    if (op_expr.children[i]->GetExpressionClass() !=
+                        ExpressionClass::BOUND_CONSTANT) {
+                        error = "persistent joined IN values must be constants";
+                        return false;
+                    }
+                    const auto &val =
+                        op_expr.children[i]->Cast<BoundConstantExpression>().value;
+                    if (!EmitColConstComparison(side, scan_index,
+                                                ExpressionType::COMPARE_EQUAL,
+                                                val, true, error)) {
+                        return false;
+                    }
+                    if (i > 1) {
+                        EmitBoolOp(TQEX_EXPRESSION_OPCODE_OR);
+                    }
+                }
+                if (et == ExpressionType::COMPARE_NOT_IN) {
+                    EmitBoolOp(TQEX_EXPRESSION_OPCODE_NOT);
+                }
+                return true;
+            }
+            error = "persistent joined operator expression is unsupported";
+            return false;
+        }
+        case ExpressionClass::BOUND_FUNCTION: {
+            const auto &fn = expr.Cast<BoundFunctionExpression>();
+            int32_t like_kind = 0;
+            if (StringUtil::CIEquals(fn.function.name, "prefix")) {
+                like_kind = TQEX_STRING_LIKE_PREFIX;
+            } else if (StringUtil::CIEquals(fn.function.name, "suffix")) {
+                like_kind = TQEX_STRING_LIKE_SUFFIX;
+            } else if (StringUtil::CIEquals(fn.function.name, "contains")) {
+                like_kind = TQEX_STRING_LIKE_CONTAINS;
+            } else {
+                error = "persistent joined predicate function is unsupported";
+                return false;
+            }
+            if (fn.children.size() != 2 ||
+                fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+                fn.children[1]->return_type.id() != LogicalTypeId::VARCHAR) {
+                error = "persistent joined string function requires column and VARCHAR constant";
+                return false;
+            }
+            PersistentJoinSide side = PersistentJoinSide::PROBE;
+            idx_t scan_index = 0;
+            if (!ResolveColumnExpr(*fn.children[0], scope_child, has_scope_side,
+                                   scope_side, bound_ref_target, side,
+                                   scan_index, error)) {
+                return false;
+            }
+            if (ColumnType(side, scan_index).id() != LogicalTypeId::VARCHAR) {
+                error = "persistent joined string function requires VARCHAR column";
+                return false;
+            }
+            const auto &val = fn.children[1]->Cast<BoundConstantExpression>().value;
+            if (val.IsNull() || val.type().id() != LogicalTypeId::VARCHAR) {
+                error = "persistent joined string function requires non-null VARCHAR constant";
+                return false;
+            }
+            EmitStringBool(side, scan_index, TQEX_STRING_PREDICATE_LIKE,
+                           like_kind, 0, val.GetValue<string>());
+            return true;
+        }
+        default:
+            error = "persistent joined predicate contains an unsupported expression class";
+            return false;
+        }
+    }
+
+    const PersistentJoinEndpoints &endpoints;
+    vector<ColRefTarget> value_inputs;
+    vector<StringBoolEntry> string_bools;
+    vector<tqex_expression_instruction> instructions;
+    vector<idx_t> bool_col_instruction_positions;
+    idx_t top_level_terms = 0;
+};
+
+bool CompileSideJoinFilters(const LogicalOperator *source,
+                            const LogicalGet *get, PersistentJoinSide side,
+                            JoinedPredicateCompiler &compiler, string &error) {
+    // Compile unary LOGICAL_FILTER wrappers on this side.
+    const LogicalOperator *current = source;
+    while (current != get) {
+        if (current->children.size() != 1) {
+            error = "persistent native join side wrapper must be unary";
+            return false;
+        }
         if (current->type == LogicalOperatorType::LOGICAL_FILTER) {
-            auto &filter = current->Cast<LogicalFilter>();
-            for (auto &expression : filter.expressions) {
-                expression_count++;
-                if (!IsExactStringIn(*expression, shape,
-                                     PersistentJoinSide::PROBE,
-                                     shipmode_index,
-                                     {"AIR", "AIR REG"})) {
-                    error = "persistent join probe filter must be exact shipmode IN ('AIR','AIR REG')";
+            const auto &filter = current->Cast<LogicalFilter>();
+            const auto *scope_child = current->children[0].get();
+            for (const auto &expr : filter.expressions) {
+                if (!compiler.CompileTopLevelExpression(*expr, scope_child, true,
+                                                        side, error)) {
                     return false;
                 }
             }
         } else if (current->type != LogicalOperatorType::LOGICAL_PROJECTION) {
-            error = "persistent join probe contains an unsupported wrapper";
-            return false;
-        }
-        if (current->children.size() != 1) {
-            error = "persistent join probe wrapper must be unary";
+            error = "persistent native join side contains an unsupported wrapper";
             return false;
         }
         current = current->children[0].get();
     }
-    if (expression_count != 1) {
-        error = "persistent join probe requires one exact shipmode residual filter";
-        return false;
-    }
 
-    bool saw_shipmode = false;
-    bool saw_shipinstruct = false;
-    if (shape.probe_get->table_filters.filters.size() != 2) {
-        error = "persistent join probe requires only shipmode and shipinstruct scan filters";
-        return false;
-    }
-    for (auto &entry : shape.probe_get->table_filters.filters) {
-        auto scan_index = FindScanColumn(*shape.probe_get, entry.first);
+    // Compile mandatory (non-optional) pushed table filters on the base scan.
+    for (const auto &entry : get->table_filters.filters) {
+        if (!entry.second ||
+            entry.second->filter_type == TableFilterType::OPTIONAL_FILTER) {
+            continue;
+        }
+        const auto scan_index = FindScanColumn(*get, entry.first);
         if (!scan_index.IsValid()) {
-            error = "persistent join probe scan filter column is unavailable";
+            error = "persistent native join scan filter column is unavailable";
             return false;
         }
-        if (scan_index.GetIndex() == shipmode_index &&
-            IsExactStringTableFilter(*entry.second, {"AIR", "AIR REG"}, true)) {
-            saw_shipmode = true;
-        } else if (scan_index.GetIndex() == shipinstruct_index &&
-                   IsExactStringTableFilter(*entry.second,
-                                            {"DELIVER IN PERSON"}, false)) {
-            saw_shipinstruct = true;
-        } else {
-            error = "persistent join probe scan filter is not canonical";
+        if (!compiler.CompileTopLevelTableFilter(side, scan_index.GetIndex(),
+                                                 *entry.second, error)) {
             return false;
         }
     }
-    return saw_shipmode && saw_shipinstruct;
-}
-
-struct PersistentRevenueBranch {
-    PersistentRevenueBranch(string brand_p, vector<string> containers_p,
-                            double quantity_lower_p,
-                            double quantity_upper_p, double size_upper_p,
-                            bool optimizer_removed_quantity_lower_p)
-        : brand(std::move(brand_p)), containers(std::move(containers_p)),
-          quantity_lower(quantity_lower_p), quantity_upper(quantity_upper_p),
-          size_upper(size_upper_p),
-          optimizer_removed_quantity_lower(
-              optimizer_removed_quantity_lower_p) {
-    }
-
-    string brand;
-    vector<string> containers;
-    double quantity_lower = 0;
-    double quantity_upper = 0;
-    double size_upper = 0;
-    bool optimizer_removed_quantity_lower = false;
-};
-
-bool TryParsePersistentRevenueBranch(
-    const Expression &expression, const PersistentFilteredJoinShape &shape,
-    idx_t quantity_index, idx_t brand_index, idx_t container_index,
-    idx_t size_index, const PersistentRevenueBranch &expected,
-    bool &quantity_lower_present, bool &size_lower_present, string &error) {
-    if (expression.GetExpressionClass() != ExpressionClass::BOUND_CONJUNCTION) {
-        error = "persistent joined predicate branch must be an AND";
-        return false;
-    }
-    auto &and_expression = expression.Cast<BoundConjunctionExpression>();
-    if (and_expression.GetExpressionType() != ExpressionType::CONJUNCTION_AND) {
-        error = "persistent joined predicate branch must be a positive AND";
-        return false;
-    }
-    bool saw_brand = false;
-    bool saw_container = false;
-    bool saw_quantity_lower = false;
-    bool saw_quantity_upper = false;
-    bool saw_size_lower = false;
-    bool saw_size_upper = false;
-    for (auto &child : and_expression.children) {
-        if (IsExactStringIn(*child, shape, PersistentJoinSide::BUILD,
-                            container_index, expected.containers)) {
-            if (saw_container) {
-                return false;
-            }
-            saw_container = true;
-            continue;
-        }
-        if (child->GetExpressionClass() != ExpressionClass::BOUND_COMPARISON) {
-            error = "persistent joined predicate branch contains an unsupported term";
-            return false;
-        }
-        auto &comparison = child->Cast<BoundComparisonExpression>();
-        if (comparison.left->GetExpressionClass() !=
-                ExpressionClass::BOUND_COLUMN_REF ||
-            comparison.right->GetExpressionClass() !=
-                ExpressionClass::BOUND_CONSTANT) {
-            error = "persistent joined predicate comparisons require direct columns and constants";
-            return false;
-        }
-        if (IsPersistentJoinColumn(*comparison.left, shape,
-                                   PersistentJoinSide::BUILD, brand_index)) {
-            if (saw_brand || comparison.GetExpressionType() !=
-                                 ExpressionType::COMPARE_EQUAL ||
-                !IsExactStringConstant(*comparison.right, expected.brand)) {
-                error = "persistent joined predicate brand is not canonical";
-                return false;
-            }
-            saw_brand = true;
-            continue;
-        }
-        double constant = 0;
-        if (!TryExactNumericConstant(*comparison.right, constant)) {
-            error = "persistent joined predicate numeric constant is invalid";
-            return false;
-        }
-        if (IsPersistentJoinColumn(*comparison.left, shape,
-                                   PersistentJoinSide::PROBE, quantity_index)) {
-            if (comparison.GetExpressionType() ==
-                    ExpressionType::COMPARE_GREATERTHANOREQUALTO &&
-                constant == expected.quantity_lower && !saw_quantity_lower) {
-                saw_quantity_lower = true;
-            } else if (comparison.GetExpressionType() ==
-                           ExpressionType::COMPARE_LESSTHANOREQUALTO &&
-                       constant == expected.quantity_upper &&
-                       !saw_quantity_upper) {
-                saw_quantity_upper = true;
-            } else {
-                error = "persistent joined predicate quantity range is not canonical";
-                return false;
-            }
-            continue;
-        }
-        if (IsPersistentJoinColumn(*comparison.left, shape,
-                                   PersistentJoinSide::BUILD, size_index)) {
-            if (comparison.GetExpressionType() ==
-                    ExpressionType::COMPARE_GREATERTHANOREQUALTO &&
-                constant == 1.0 && !saw_size_lower) {
-                saw_size_lower = true;
-                continue;
-            }
-            if (comparison.GetExpressionType() ==
-                    ExpressionType::COMPARE_LESSTHANOREQUALTO &&
-                constant == expected.size_upper && !saw_size_upper) {
-                saw_size_upper = true;
-                continue;
-            }
-        }
-        error = "persistent joined predicate comparison references an unexpected column";
-        return false;
-    }
-    const bool lower_ok = saw_quantity_lower ||
-                          expected.optimizer_removed_quantity_lower;
-    const bool result = saw_brand && saw_container && lower_ok &&
-                        saw_quantity_upper && saw_size_upper;
-    if (result) {
-        quantity_lower_present = saw_quantity_lower;
-        size_lower_present = saw_size_lower;
-    }
-    return result;
-}
-
-void AddJoinedStringEquality(NativePlan &plan, idx_t joined_input_index,
-                             const string &literal) {
-    NativeStringBoolSpec spec;
-    spec.joined_input_index = joined_input_index;
-    spec.predicate.input_index = joined_input_index;
-    spec.predicate.kind = TQEX_STRING_PREDICATE_EQ;
-    spec.predicate.like_kind = TQEX_STRING_LIKE_EXACT;
-    spec.predicate.negate = 0;
-    spec.predicate.literal.assign(literal.begin(), literal.end());
-    plan.joined_string_bools.push_back(std::move(spec));
-}
-
-void AddJoinedExpressionColumn(vector<tqex_expression_instruction> &instructions,
-                               int32_t input_index, int32_t scalar_type) {
-    tqex_expression_instruction instruction {};
-    instruction.opcode = TQEX_EXPRESSION_OPCODE_COLUMN;
-    instruction.result_type = scalar_type;
-    instruction.input_index = input_index;
-    instructions.push_back(instruction);
-}
-
-void AddJoinedExpressionConstant(vector<tqex_expression_instruction> &instructions,
-                                 int32_t scalar_type, int64_t value) {
-    tqex_expression_instruction instruction {};
-    instruction.opcode = TQEX_EXPRESSION_OPCODE_CONSTANT;
-    instruction.result_type = scalar_type;
-    instruction.input_index = -1;
-    instruction.int64_value = value;
-    instructions.push_back(instruction);
-}
-
-void AddJoinedExpressionOp(vector<tqex_expression_instruction> &instructions,
-                           int32_t opcode) {
-    tqex_expression_instruction instruction {};
-    instruction.opcode = opcode;
-    instruction.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
-    instruction.input_index = -1;
-    instructions.push_back(instruction);
-}
-
-void BuildPersistentRevenuePredicateProgram(
-    NativePlan &plan, int64_t quantity_scale_one,
-    const vector<bool> &quantity_lower_present,
-    const vector<bool> &size_lower_present) {
-    if (quantity_lower_present.size() != 3 || size_lower_present.size() != 3) {
-        throw InternalException(
-            "persistent joined predicate bound metadata must contain three branches");
-    }
-    plan.joined_expression_value_inputs = {0, 7};
-    plan.joined_expression_bool_inputs.resize(plan.joined_string_bools.size());
-    for (idx_t index = 0; index < plan.joined_expression_bool_inputs.size(); ++index) {
-        plan.joined_expression_bool_inputs[index] = index;
-    }
-    auto &instructions = plan.joined_expression_instructions;
-    const auto bool_input = [](idx_t predicate_index) {
-        return NumericCast<int32_t>(2 + predicate_index);
-    };
-    auto add_bool = [&](idx_t predicate_index) {
-        AddJoinedExpressionColumn(instructions, bool_input(predicate_index),
-                                  TQEX_EXPRESSION_SCALAR_BOOL);
-    };
-    auto add_quantity_comparison = [&](int32_t opcode, int64_t value) {
-        AddJoinedExpressionColumn(instructions, 0, TQEX_EXPRESSION_SCALAR_INT64);
-        AddJoinedExpressionConstant(instructions, TQEX_EXPRESSION_SCALAR_INT64,
-                                    value * quantity_scale_one);
-        AddJoinedExpressionOp(instructions, opcode);
-    };
-    auto add_size_comparison = [&](int32_t opcode, int64_t value) {
-        AddJoinedExpressionColumn(instructions, 1, TQEX_EXPRESSION_SCALAR_INT32);
-        AddJoinedExpressionConstant(instructions, TQEX_EXPRESSION_SCALAR_INT32,
-                                    value);
-        AddJoinedExpressionOp(instructions, opcode);
-    };
-    auto add_branch = [&](idx_t branch_index, int64_t quantity_lower,
-                          int64_t quantity_upper, int64_t size_upper,
-                          idx_t predicate_base) {
-        bool has_term = false;
-        if (quantity_lower_present[branch_index]) {
-            add_quantity_comparison(
-                TQEX_EXPRESSION_OPCODE_GREATER_THAN_OR_EQUAL,
-                quantity_lower);
-            has_term = true;
-        }
-        add_quantity_comparison(TQEX_EXPRESSION_OPCODE_LESS_THAN_OR_EQUAL,
-                                quantity_upper);
-        if (has_term) {
-            AddJoinedExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_AND);
-        }
-        has_term = true;
-        if (size_lower_present[branch_index]) {
-            add_size_comparison(
-                TQEX_EXPRESSION_OPCODE_GREATER_THAN_OR_EQUAL, 1);
-            AddJoinedExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_AND);
-        }
-        add_size_comparison(TQEX_EXPRESSION_OPCODE_LESS_THAN_OR_EQUAL, size_upper);
-        AddJoinedExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_AND);
-        add_bool(predicate_base);
-        AddJoinedExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_AND);
-        add_bool(predicate_base + 1);
-        add_bool(predicate_base + 2);
-        AddJoinedExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_OR);
-        add_bool(predicate_base + 3);
-        AddJoinedExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_OR);
-        add_bool(predicate_base + 4);
-        AddJoinedExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_OR);
-        AddJoinedExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_AND);
-    };
-
-    add_bool(0);
-    add_bool(1);
-    AddJoinedExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_OR);
-    add_bool(2);
-    AddJoinedExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_AND);
-    add_branch(0, 1, 11, 5, 3);
-    add_branch(1, 10, 20, 10, 8);
-    AddJoinedExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_OR);
-    add_branch(2, 20, 30, 15, 13);
-    AddJoinedExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_OR);
-    AddJoinedExpressionOp(instructions, TQEX_EXPRESSION_OPCODE_AND);
-
-    tqex_expression_output_spec output {};
-    output.instruction_offset = 0;
-    output.instruction_count = NumericCast<int64_t>(instructions.size());
-    output.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
-    plan.joined_expression_outputs.push_back(output);
-}
-
-bool ParsePersistentRevenueAggregate(
-    const BoundAggregateExpression &aggregate,
-    const PersistentFilteredJoinShape &shape, idx_t extended_price_index,
-    idx_t discount_index, NativeDecimalAffineProductSumSpec &spec,
-    string &error) {
-    if ((!StringUtil::CIEquals(aggregate.function.name, "sum") &&
-         !StringUtil::CIEquals(aggregate.function.name, "sum_no_overflow")) ||
-        aggregate.IsDistinct() || aggregate.filter || aggregate.order_bys ||
-        aggregate.children.size() != 1) {
-        error = "persistent native join requires one plain SUM";
-        return false;
-    }
-    auto &expression = *aggregate.children[0];
-    if (expression.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-        error = "persistent native join SUM input must be an exact DECIMAL product";
-        return false;
-    }
-    auto &product = expression.Cast<BoundFunctionExpression>();
-    if (product.function.name != "*" || product.children.size() != 2 ||
-        !IsPersistentJoinColumn(*product.children[0], shape,
-                                PersistentJoinSide::PROBE,
-                                extended_price_index) ||
-        product.children[1]->GetExpressionClass() !=
-            ExpressionClass::BOUND_FUNCTION) {
-        error = "persistent native join revenue product is not canonical";
-        return false;
-    }
-    auto &subtract = product.children[1]->Cast<BoundFunctionExpression>();
-    double one = 0;
-    if (subtract.function.name != "-" || subtract.children.size() != 2 ||
-        !TryExactNumericConstant(*subtract.children[0], one) || one != 1.0 ||
-        !IsPersistentJoinColumn(*subtract.children[1], shape,
-                                PersistentJoinSide::PROBE, discount_index)) {
-        error = "persistent native join revenue discount factor is not canonical";
-        return false;
-    }
-    const auto &extended_type =
-        NativeScanColumnType(*shape.probe_get, extended_price_index);
-    const auto &discount_type =
-        NativeScanColumnType(*shape.probe_get, discount_index);
-    if (extended_type.id() != LogicalTypeId::DECIMAL ||
-        extended_type.InternalType() != PhysicalType::INT64 ||
-        discount_type.id() != LogicalTypeId::DECIMAL ||
-        discount_type.InternalType() != PhysicalType::INT64 ||
-        expression.return_type.id() != LogicalTypeId::DECIMAL ||
-        aggregate.return_type.id() != LogicalTypeId::DECIMAL ||
-        aggregate.return_type.InternalType() != PhysicalType::INT128) {
-        error = "persistent native join revenue requires INT64 DECIMAL inputs and INT128 SUM";
-        return false;
-    }
-    int64_t discount_scale_one = 1;
-    for (idx_t scale = 0; scale < DecimalType::GetScale(discount_type); ++scale) {
-        discount_scale_one *= 10;
-    }
-    spec.lhs_input_index = 1;
-    spec.rhs_input_index = 2;
-    spec.lhs_multiplier = 1;
-    spec.lhs_offset = 0;
-    spec.rhs_multiplier = -1;
-    spec.rhs_offset = discount_scale_one;
-    spec.predicate_bool_index = 18;
-    spec.decimal_spec.lhs_width = DecimalType::GetWidth(extended_type);
-    spec.decimal_spec.lhs_scale = DecimalType::GetScale(extended_type);
-    spec.decimal_spec.rhs_width = DecimalType::GetWidth(discount_type);
-    spec.decimal_spec.rhs_scale = DecimalType::GetScale(discount_type);
-    spec.decimal_spec.product_width = DecimalType::GetWidth(expression.return_type);
-    spec.decimal_spec.product_scale = DecimalType::GetScale(expression.return_type);
-    spec.decimal_spec.aggregate_width = DecimalType::GetWidth(aggregate.return_type);
-    spec.decimal_spec.aggregate_scale = DecimalType::GetScale(aggregate.return_type);
-    spec.result_type = aggregate.return_type;
     return true;
 }
 
@@ -16185,139 +16799,17 @@ NativePlanCandidate LowerPersistentFilteredRevenueJoinAggregate(
     if (!TryParsePersistentFilteredJoinShape(root, shape, error)) {
         return UnsupportedExpression(root, error, "PROJECTION/AGGREGATE/FILTER/JOIN");
     }
-    auto probe_table = shape.probe_get->GetTable();
-    auto build_table = shape.build_get->GetTable();
-    if (!probe_table || !build_table ||
-        !StringUtil::CIEquals(probe_table->name, "lineitem") ||
-        !StringUtil::CIEquals(build_table->name, "part")) {
-        return Unsupported(*shape.join,
-                           "persistent native revenue join requires lineitem probe and part build scans");
-    }
-    if (!ValidateNativeJoinScan(*shape.probe_get, "lineitem", error) ||
-        !ValidateNativeJoinScan(*shape.build_get, "part", error)) {
+    if (!ValidateNativeJoinScan(*shape.endpoints.probe_get, error) ||
+        !ValidateNativeJoinScan(*shape.endpoints.build_get, error)) {
         return Unsupported(*shape.join, error);
     }
-    if (shape.build_source != shape.build_get ||
-        !shape.build_get->table_filters.filters.empty()) {
-        return Unsupported(*shape.build_source,
-                           "persistent native revenue join requires an unfiltered part build scan");
-    }
 
-    const auto probe_partkey = FindScanColumn(*shape.probe_get, 1);
-    const auto probe_quantity = FindScanColumn(*shape.probe_get, 4);
-    const auto probe_extendedprice = FindScanColumn(*shape.probe_get, 5);
-    const auto probe_discount = FindScanColumn(*shape.probe_get, 6);
-    const auto probe_shipinstruct = FindScanColumn(*shape.probe_get, 13);
-    const auto probe_shipmode = FindScanColumn(*shape.probe_get, 14);
-    const auto build_partkey = FindScanColumn(*shape.build_get, 0);
-    const auto build_brand = FindScanColumn(*shape.build_get, 3);
-    const auto build_size = FindScanColumn(*shape.build_get, 5);
-    const auto build_container = FindScanColumn(*shape.build_get, 6);
-    if (!probe_partkey.IsValid() || !probe_quantity.IsValid() ||
-        !probe_extendedprice.IsValid() || !probe_discount.IsValid() ||
-        !probe_shipinstruct.IsValid() || !probe_shipmode.IsValid() ||
-        !build_partkey.IsValid() || !build_brand.IsValid() ||
-        !build_size.IsValid() || !build_container.IsValid() ||
-        NativeScanColumnCount(*shape.probe_get) != 6 ||
-        NativeScanColumnCount(*shape.build_get) != 4) {
-        return Unsupported(*shape.join,
-                           "persistent native revenue join scans do not expose exactly the canonical columns");
-    }
-    if (NativeScanColumnType(*shape.probe_get, probe_partkey.GetIndex()).id() !=
-            LogicalTypeId::BIGINT ||
-        NativeScanColumnType(*shape.build_get, build_partkey.GetIndex()).id() !=
-            LogicalTypeId::BIGINT ||
-        NativeScanColumnType(*shape.probe_get, probe_quantity.GetIndex()).id() !=
-            LogicalTypeId::DECIMAL ||
-        NativeScanColumnType(*shape.probe_get, probe_quantity.GetIndex()).InternalType() !=
-            PhysicalType::INT64 ||
-        NativeScanColumnType(*shape.build_get, build_size.GetIndex()).id() !=
-            LogicalTypeId::INTEGER ||
-        NativeScanColumnType(*shape.probe_get, probe_shipmode.GetIndex()).id() !=
-            LogicalTypeId::VARCHAR ||
-        NativeScanColumnType(*shape.probe_get, probe_shipinstruct.GetIndex()).id() !=
-            LogicalTypeId::VARCHAR ||
-        NativeScanColumnType(*shape.build_get, build_brand.GetIndex()).id() !=
-            LogicalTypeId::VARCHAR ||
-        NativeScanColumnType(*shape.build_get, build_container.GetIndex()).id() !=
-            LogicalTypeId::VARCHAR) {
-        return UnsupportedExpression(*shape.join,
-                                     "persistent native revenue join column types are not canonical");
-    }
-
-    if (shape.join->join_type != JoinType::INNER ||
-        shape.join->conditions.size() != 1 || shape.join->predicate ||
-        shape.join->conditions[0].comparison != ExpressionType::COMPARE_EQUAL ||
-        !IsPersistentJoinColumn(*shape.join->conditions[0].left, shape,
-                                PersistentJoinSide::PROBE,
-                                probe_partkey.GetIndex()) ||
-        !IsPersistentJoinColumn(*shape.join->conditions[0].right, shape,
-                                PersistentJoinSide::BUILD,
-                                build_partkey.GetIndex())) {
-        return UnsupportedExpression(*shape.join,
-                                     "persistent native revenue join requires direct partkey equality");
-    }
-    if (!ValidatePersistentProbeFilters(shape, probe_shipmode.GetIndex(),
-                                        probe_shipinstruct.GetIndex(), error)) {
-        return UnsupportedExpression(*shape.probe_source, error);
-    }
-
-    const auto &post_expression = *shape.post_join_filter->expressions[0];
-    if (post_expression.GetExpressionClass() !=
-        ExpressionClass::BOUND_CONJUNCTION) {
-        return UnsupportedExpression(*shape.post_join_filter,
-                                     "persistent joined predicate must be a three-branch OR");
-    }
-    auto &post_or = post_expression.Cast<BoundConjunctionExpression>();
-    if (post_or.GetExpressionType() != ExpressionType::CONJUNCTION_OR ||
-        post_or.children.size() != 3) {
-        return UnsupportedExpression(*shape.post_join_filter,
-                                     "persistent joined predicate must contain exactly three OR branches");
-    }
-    const vector<PersistentRevenueBranch> expected_branches = {
-        {"Brand#12", {"SM CASE", "SM BOX", "SM PACK", "SM PKG"},
-         1, 11, 5, true},
-        {"Brand#23", {"MED BAG", "MED BOX", "MED PKG", "MED PACK"},
-         10, 20, 10, false},
-        {"Brand#34", {"LG CASE", "LG BOX", "LG PACK", "LG PKG"},
-         20, 30, 15, false},
-    };
-    vector<bool> matched(expected_branches.size(), false);
-    vector<bool> quantity_lower_present(expected_branches.size(), false);
-    vector<bool> size_lower_present(expected_branches.size(), false);
-    for (auto &branch_expression : post_or.children) {
-        idx_t match_count = 0;
-        idx_t match_index = 0;
-        bool matched_quantity_lower = false;
-        bool matched_size_lower = false;
-        for (idx_t expected_index = 0;
-             expected_index < expected_branches.size(); ++expected_index) {
-            string branch_error;
-            bool candidate_quantity_lower = false;
-            bool candidate_size_lower = false;
-            if (TryParsePersistentRevenueBranch(
-                    *branch_expression, shape, probe_quantity.GetIndex(),
-                    build_brand.GetIndex(), build_container.GetIndex(),
-                    build_size.GetIndex(), expected_branches[expected_index],
-                    candidate_quantity_lower, candidate_size_lower,
-                    branch_error)) {
-                match_count++;
-                match_index = expected_index;
-                matched_quantity_lower = candidate_quantity_lower;
-                matched_size_lower = candidate_size_lower;
-            }
-        }
-        if (match_count != 1 || matched[match_index]) {
-            return UnsupportedExpression(*shape.post_join_filter,
-                                         "persistent joined predicate branch constants are not canonical");
-        }
-        matched[match_index] = true;
-        quantity_lower_present[match_index] = matched_quantity_lower;
-        size_lower_present[match_index] = matched_size_lower;
-    }
-    if (std::find(matched.begin(), matched.end(), false) != matched.end()) {
-        return UnsupportedExpression(*shape.post_join_filter,
-                                     "persistent joined predicate is missing a canonical branch");
+    idx_t probe_key_index = 0;
+    idx_t build_key_index = 0;
+    int32_t key_scalar_type = TQEX_HASH_JOIN_SCALAR_INT64;
+    if (!ResolveJoinEquiCondition(*shape.join, shape.endpoints, probe_key_index,
+                                  build_key_index, key_scalar_type, error)) {
+        return UnsupportedExpression(*shape.join, error);
     }
 
     if (!shape.aggregate->groups.empty() ||
@@ -16326,11 +16818,20 @@ NativePlanCandidate LowerPersistentFilteredRevenueJoinAggregate(
             ExpressionClass::BOUND_AGGREGATE ||
         shape.projection->expressions.size() != 1 ||
         shape.projection->types.size() != 1) {
-        return UnsupportedExpression(*shape.aggregate,
-                                     "persistent native revenue join requires one projected ungrouped aggregate");
+        return UnsupportedExpression(
+            *shape.aggregate,
+            "persistent native join requires one projected ungrouped aggregate");
     }
     auto &aggregate =
         shape.aggregate->expressions[0]->Cast<BoundAggregateExpression>();
+    if ((!StringUtil::CIEquals(aggregate.function.name, "sum") &&
+         !StringUtil::CIEquals(aggregate.function.name, "sum_no_overflow")) ||
+        aggregate.IsDistinct() || aggregate.filter || aggregate.order_bys ||
+        aggregate.children.size() != 1) {
+        return UnsupportedExpression(
+            *shape.aggregate,
+            "persistent native join requires one plain SUM aggregate");
+    }
     auto &projected_expression = *shape.projection->expressions[0];
     if (projected_expression.GetExpressionClass() !=
             ExpressionClass::BOUND_COLUMN_REF ||
@@ -16339,7 +16840,7 @@ NativePlanCandidate LowerPersistentFilteredRevenueJoinAggregate(
         root.types.size() != 1 || root.types[0] != aggregate.return_type) {
         return UnsupportedExpression(
             *shape.projection,
-            "persistent native revenue projection must be an exact uncast aggregate reference");
+            "persistent native join projection must be an exact uncast aggregate reference");
     }
     auto &projected_reference =
         projected_expression.Cast<BoundColumnRefExpression>();
@@ -16349,56 +16850,72 @@ NativePlanCandidate LowerPersistentFilteredRevenueJoinAggregate(
         projected_reference.binding.column_index != 0) {
         return UnsupportedExpression(
             *shape.projection,
-            "persistent native revenue projection must reference the exact aggregate output");
+            "persistent native join projection must reference the exact aggregate output");
     }
-    NativeDecimalAffineProductSumSpec aggregate_spec;
-    if (!ParsePersistentRevenueAggregate(
-            aggregate, shape, probe_extendedprice.GetIndex(),
-            probe_discount.GetIndex(), aggregate_spec, error)) {
+
+    ParsedDecimalAffineProduct parsed_agg;
+    if (!ParseJoinDecimalAffineProduct(*aggregate.children[0], shape.endpoints,
+                                       aggregate.return_type, false, parsed_agg,
+                                       error)) {
         return UnsupportedExpression(*shape.aggregate, error);
     }
 
+    JoinedPredicateCompiler compiler(shape.endpoints);
+    if (!CompileSideJoinFilters(shape.endpoints.probe_source,
+                                shape.endpoints.probe_get,
+                                PersistentJoinSide::PROBE, compiler, error)) {
+        return UnsupportedExpression(*shape.endpoints.probe_source, error);
+    }
+    if (!CompileSideJoinFilters(shape.endpoints.build_source,
+                                shape.endpoints.build_get,
+                                PersistentJoinSide::BUILD, compiler, error)) {
+        return UnsupportedExpression(*shape.endpoints.build_source, error);
+    }
+    for (const auto *post_expr : shape.post_join_filters) {
+        if (!compiler.CompileTopLevelExpression(*post_expr, nullptr, false,
+                                                PersistentJoinSide::PROBE,
+                                                error)) {
+            return UnsupportedExpression(*shape.aggregate, error);
+        }
+    }
+
+    JoinedPayloadLayout layout;
+    layout.Register(parsed_agg.lhs_side, parsed_agg.lhs_scan_index);
+    layout.Register(parsed_agg.rhs_side, parsed_agg.rhs_scan_index);
+
     auto native_plan = make_uniq<NativePlan>();
+    int32_t predicate_bool_index = -1;
+    if (!compiler.FinalizeIntoPlan(*native_plan, layout, probe_key_index,
+                                   build_key_index, predicate_bool_index,
+                                   error)) {
+        return UnsupportedExpression(*shape.aggregate, error);
+    }
+
+    parsed_agg.spec.lhs_input_index =
+        layout.JoinedSlot(parsed_agg.lhs_side, parsed_agg.lhs_scan_index);
+    parsed_agg.spec.rhs_input_index =
+        layout.JoinedSlot(parsed_agg.rhs_side, parsed_agg.rhs_scan_index);
+    parsed_agg.spec.predicate_bool_index = predicate_bool_index;
+
     native_plan->kind =
         NativePlanKind::PERSISTENT_JOIN_UNGROUPED_DECIMAL_AGGREGATE;
     native_plan->types = root.types;
-    native_plan->runtime_input_count = NativeScanColumnCount(*shape.probe_get);
+    native_plan->runtime_input_count =
+        NativeScanColumnCount(*shape.endpoints.probe_get);
     native_plan->join = make_uniq<NativeJoinSpec>();
     native_plan->join->kind = NativeJoinKind::INNER;
     native_plan->join->strategy = NativeJoinStrategy::PERSISTENT;
-    native_plan->join->build_scan = CopyNativeJoinScan(*shape.build_get);
-    native_plan->join->probe_scan = CopyNativeJoinScan(*shape.probe_get);
-    native_plan->join->build_key_sources = {build_partkey.GetIndex()};
-    native_plan->join->probe_key_sources = {probe_partkey.GetIndex()};
-    native_plan->join->build_payload_sources = {
-        build_brand.GetIndex(), build_container.GetIndex(), build_size.GetIndex()};
-    native_plan->join->probe_payload_sources = {
-        probe_quantity.GetIndex(), probe_extendedprice.GetIndex(),
-        probe_discount.GetIndex(), probe_shipmode.GetIndex(),
-        probe_shipinstruct.GetIndex()};
-    native_plan->join->key_scalar_types = {TQEX_HASH_JOIN_SCALAR_INT64};
+    native_plan->join->build_scan = CopyNativeJoinScan(*shape.endpoints.build_get);
+    native_plan->join->probe_scan = CopyNativeJoinScan(*shape.endpoints.probe_get);
+    native_plan->join->build_key_sources = {build_key_index};
+    native_plan->join->probe_key_sources = {probe_key_index};
+    native_plan->join->build_payload_sources = layout.build_sources;
+    native_plan->join->probe_payload_sources = layout.probe_sources;
+    native_plan->join->key_scalar_types = {key_scalar_type};
     native_plan->join->initial_build_capacity = 262144;
     native_plan->join->max_build_rows = 4000000;
 
-    AddJoinedStringEquality(*native_plan, 3, "AIR");
-    AddJoinedStringEquality(*native_plan, 3, "AIR REG");
-    AddJoinedStringEquality(*native_plan, 4, "DELIVER IN PERSON");
-    for (auto &branch : expected_branches) {
-        AddJoinedStringEquality(*native_plan, 5, branch.brand);
-        for (auto &container : branch.containers) {
-            AddJoinedStringEquality(*native_plan, 6, container);
-        }
-    }
-    int64_t quantity_scale_one = 1;
-    const auto &quantity_type =
-        NativeScanColumnType(*shape.probe_get, probe_quantity.GetIndex());
-    for (idx_t scale = 0; scale < DecimalType::GetScale(quantity_type); ++scale) {
-        quantity_scale_one *= 10;
-    }
-    BuildPersistentRevenuePredicateProgram(
-        *native_plan, quantity_scale_one, quantity_lower_present,
-        size_lower_present);
-    native_plan->joined_decimal_aggregates.push_back(std::move(aggregate_spec));
+    native_plan->joined_decimal_aggregates.push_back(std::move(parsed_agg.spec));
     native_plan->supports_gpu = true;
     native_plan->supports_hybrid = true;
 
@@ -16406,14 +16923,15 @@ NativePlanCandidate LowerPersistentFilteredRevenueJoinAggregate(
     result.plan = std::move(native_plan);
     result.decision = TqexSupportDecision(
         true, TqexSupportCode::SUPPORTED,
-        "canonical filtered part/lineitem revenue join lowered to persistent native specs",
+        "filtered inner-join decimal aggregate lowered to persistent native specs",
         "PROJECTION/AGGREGATE/FILTER/JOIN");
     return result;
 }
 
 NativePlanCandidate LowerJoinUngroupedAggregate(const LogicalOperator &root) {
     auto &aggregate = root.children[0]->Cast<LogicalAggregate>();
-    if (aggregate.children.size() == 1 &&
+    if (aggregate.expressions.size() == 2 &&
+        aggregate.children.size() == 1 &&
         aggregate.children[0]->type ==
             LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
         return LowerPromoRevenueJoinAggregate(root);
@@ -25904,12 +26422,12 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
               plan.grouped_keys.size() <= 3) ||
              (plan.string_case && plan.varchar_dictionary_requests.size() == 2 &&
               scan_has_filters));
-        const bool fast_wave4_filtered = allow_fast_streaming &&
+        const bool fast_filtered_point_select = allow_fast_streaming &&
             plan.kind == NativePlanKind::FILTERED_SCAN &&
             scan_has_filters && plan.string_filters.empty() &&
             plan.string_transforms.empty() && !plan.string_case &&
             plan.expression_instructions.empty() && !plan.filtered_output_sources.empty();
-        const bool fast_wave4_ordered = allow_fast_streaming &&
+        const bool fast_filtered_topn_ordered = allow_fast_streaming &&
             plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN &&
             plan.ordered_limit >= 0 && plan.ordered_offset >= 0 &&
             plan.ordered_offset <= 1024 && plan.ordered_limit <= 1024 - plan.ordered_offset &&
@@ -25927,11 +26445,11 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             tl_string_contains || tl_streamed_text_grouped ||
             tl_pair_heavy || fast_int_distinct ||
             fast_numeric_count || fast_length_avg || fast_temporal_count || fast_compact_general ||
-            fast_wave4_filtered || fast_wave4_ordered) {
+            fast_filtered_point_select || fast_filtered_topn_ordered) {
             using Kind = NativeAggregateBackend::FastScanKind;
             auto kind = Kind::TEXT_DISTINCT;
             if (host_window || binary_timestamp_ties || single_binary_nonempty_window ||
-                fast_wave4_filtered || fast_wave4_ordered) kind = Kind::HOST_WINDOW;
+                fast_filtered_point_select || fast_filtered_topn_ordered) kind = Kind::HOST_WINDOW;
             if (text_min) kind = Kind::TEXT_MIN;
             if (text_count || sparse_count || fast_compact_general) kind = Kind::COMPACT_COUNT;
             if (tl_fixed_reduce || fast_temporal_count) kind = Kind::FIXED_REDUCE;
