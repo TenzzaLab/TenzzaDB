@@ -789,3 +789,252 @@ def test_gpu_fused_operator_families_and_adhoc_parquet_cli_journey(tmp_path):
     assert cli_status["operator_family"] == "filtered_string_contains_grouped_agg"
     assert cli_status["native_physical_children"] == 0
     assert cli_status["cpu_fallback_executions"] == 0
+
+
+def _create_telemetry_spans_db(tmp_path: Path, row_count: int = 204_800) -> Path:
+    import duckdb
+
+    db_path = tmp_path / "telemetry_spans.duckdb"
+    conn = duckdb.connect(str(db_path), config={"threads": "4"})
+    try:
+        conn.execute(
+            f"""
+            CREATE TABLE telemetry_spans AS
+            SELECT
+                CAST(5000000000000000 + (i % 15000) AS BIGINT) AS span_uid,
+                CAST((i * 7) % 250 AS INTEGER) AS service_id,
+                CAST((i * 13) % 40 AS SMALLINT) AS node_code,
+                CAST(CASE WHEN i % 3 = 0 THEN 1 ELSE 0 END AS TINYINT) AS is_mobile,
+                CAST(CASE WHEN i % 11 = 0 THEN NULL WHEN i % 2 = 0 THEN 1 ELSE 0 END AS TINYINT) AS nullable_flag,
+                CAST(CASE WHEN i % 5 < 2 THEN 1 ELSE 0 END AS TINYINT) AS engaged,
+                CAST((i * 29) % 5000 + 1 AS INTEGER) AS latency_ms,
+                CAST(((i * 53) % 100000) - 25000 AS BIGINT) AS payload_bytes,
+                DATE '2024-03-01' + CAST(i % 28 AS INTEGER) AS span_date,
+                TIMESTAMP '2024-03-01 00:00:00' + to_seconds(CAST(i % 86400 AS BIGINT)) AS span_ts,
+                CASE WHEN i % 4 = 0 THEN 'edge' WHEN i % 4 = 1 THEN 'core' ELSE 'api' END AS tag
+            FROM range({row_count}) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        conn.close()
+    return db_path
+
+
+def test_gpu_subtree_pushdown_complex_analytical_sql(tmp_path, monkeypatch):
+    gpu_device = _resolve_gpu_device()
+    if gpu_device is None:
+        pytest.skip("CUDA GPU is not available")
+
+    import duckdb
+    import tqex
+    from benchmarks.clickbench.verify_oracle import compare_query_results
+
+    db_path = _create_telemetry_spans_db(tmp_path, row_count=204_800)
+    subtree_queries = [
+        (
+            "window_case_str_distinct",
+            "SELECT dev, node_code, u FROM ("
+            "  SELECT dev, node_code, u, "
+            "         ROW_NUMBER() OVER (PARTITION BY dev ORDER BY u DESC, node_code ASC) AS rn "
+            "  FROM ("
+            "    SELECT CASE WHEN is_mobile <> 0 THEN 'mobile' ELSE 'desktop' END AS dev, "
+            "           node_code, COUNT(DISTINCT span_uid) AS u "
+            "    FROM telemetry_spans GROUP BY 1, node_code"
+            "  ) g"
+            ") r WHERE rn <= 3 ORDER BY dev, rn",
+        ),
+        (
+            "union_all_3_branches",
+            "SELECT branch, grp, u, cnt FROM ("
+            "  SELECT 'b1' AS branch, node_code AS grp, COUNT(DISTINCT span_uid) AS u, COUNT(*) AS cnt "
+            "  FROM telemetry_spans WHERE node_code > 0 GROUP BY node_code HAVING COUNT(DISTINCT span_uid) >= 100 "
+            "  UNION ALL "
+            "  SELECT 'b2' AS branch, service_id AS grp, COUNT(DISTINCT span_uid) AS u, COUNT(*) AS cnt "
+            "  FROM telemetry_spans WHERE service_id > 10 AND service_id < 30 GROUP BY service_id HAVING COUNT(DISTINCT span_uid) >= 50 "
+            "  UNION ALL "
+            "  SELECT 'b3' AS branch, engaged AS grp, COUNT(DISTINCT span_uid) AS u, COUNT(*) AS cnt "
+            "  FROM telemetry_spans WHERE is_mobile <> 0 GROUP BY engaged HAVING COUNT(*) >= 100"
+            ") uq ORDER BY branch, u DESC, grp LIMIT 40",
+        ),
+        (
+            "having_gt_scalar_avg",
+            "SELECT service_id, COUNT(*) AS c, COUNT(DISTINCT span_uid) AS u, AVG(engaged) AS eng "
+            "FROM telemetry_spans GROUP BY service_id "
+            "HAVING COUNT(*) >= 200 AND AVG(engaged) > (SELECT AVG(engaged) FROM telemetry_spans) "
+            "ORDER BY u DESC, service_id LIMIT 20",
+        ),
+        (
+            "cte_union_funnel",
+            "WITH per_u AS ("
+            "  SELECT span_uid, COUNT(DISTINCT span_date) AS active_days, MAX(engaged) AS is_eng "
+            "  FROM telemetry_spans GROUP BY span_uid"
+            ") "
+            "SELECT 1 AS step, COUNT(*) AS cnt FROM per_u "
+            "UNION ALL SELECT 2 AS step, COUNT(*) AS cnt FROM per_u WHERE is_eng = 1 "
+            "UNION ALL SELECT 3 AS step, COUNT(*) AS cnt FROM per_u WHERE is_eng = 1 AND active_days >= 3 "
+            "ORDER BY step",
+        ),
+        (
+            "left_join_two_grouped_ctes",
+            "WITH a AS ("
+            "  SELECT service_id, COUNT(*) AS c_all, SUM(payload_bytes) AS s_all "
+            "  FROM telemetry_spans GROUP BY service_id"
+            "), b AS ("
+            "  SELECT service_id, COUNT(*) AS c_mob, AVG(latency_ms) AS avg_lat "
+            "  FROM telemetry_spans WHERE is_mobile <> 0 GROUP BY service_id"
+            ") "
+            "SELECT a.service_id, a.c_all, a.s_all, COALESCE(b.c_mob, 0) AS c_mob, b.avg_lat "
+            "FROM a LEFT JOIN b ON a.service_id = b.service_id "
+            "ORDER BY a.service_id LIMIT 25",
+        ),
+        (
+            "cond_sum_and_window",
+            "SELECT span_date, service_id, mob_cnt, desk_cnt FROM ("
+            "  SELECT span_date, service_id, mob_cnt, desk_cnt, "
+            "         ROW_NUMBER() OVER (PARTITION BY span_date ORDER BY mob_cnt DESC, service_id ASC) AS rn "
+            "  FROM ("
+            "    SELECT span_date, service_id, "
+            "           SUM(CASE WHEN is_mobile <> 0 THEN 1 ELSE 0 END) AS mob_cnt, "
+            "           SUM(CASE WHEN is_mobile = 0 THEN 1 ELSE 0 END) AS desk_cnt "
+            "    FROM telemetry_spans GROUP BY span_date, service_id"
+            "  ) g"
+            ") r WHERE rn = 1 ORDER BY span_date",
+        ),
+        (
+            "extract_hour_day_and_scalar_distinct",
+            "SELECT EXTRACT(HOUR FROM span_ts) AS hr, COUNT(DISTINCT span_uid) AS u, "
+            "       MIN(EXTRACT(DAY FROM span_date)) AS min_day, "
+            "       CAST(COUNT(DISTINCT span_uid) AS DOUBLE) / NULLIF((SELECT COUNT(DISTINCT span_uid) FROM telemetry_spans), 0) AS share "
+            "FROM telemetry_spans GROUP BY hr ORDER BY hr",
+        ),
+        (
+            "in_topn_subquery",
+            "SELECT tag, COUNT(*) AS hits, COUNT(DISTINCT span_uid) AS u "
+            "FROM telemetry_spans "
+            "WHERE span_uid IN ("
+            "  SELECT span_uid FROM ("
+            "    SELECT span_uid, COUNT(*) AS c FROM telemetry_spans GROUP BY span_uid ORDER BY c DESC, span_uid ASC LIMIT 100"
+            "  ) top_u"
+            ") GROUP BY tag ORDER BY hits DESC, tag ASC",
+        ),
+        (
+            "intersect_two_date_windows",
+            "SELECT is_mobile, COUNT(*) AS retained FROM ("
+            "  SELECT span_uid, is_mobile FROM telemetry_spans "
+            "  WHERE span_date >= DATE '2024-03-01' AND span_date <= DATE '2024-03-10' "
+            "  GROUP BY span_uid, is_mobile "
+            "  INTERSECT "
+            "  SELECT span_uid, is_mobile FROM telemetry_spans "
+            "  WHERE span_date >= DATE '2024-03-15' AND span_date <= DATE '2024-03-28' "
+            "  GROUP BY span_uid, is_mobile"
+            ") r GROUP BY is_mobile ORDER BY is_mobile",
+        ),
+        (
+            "nullable_case_key_merge",
+            "SELECT grp, c, s FROM ("
+            "  SELECT CASE WHEN nullable_flag <> 0 THEN 'mobile' ELSE 'desktop' END AS grp, "
+            "         COUNT(*) AS c, SUM(latency_ms) AS s "
+            "  FROM telemetry_spans GROUP BY 1"
+            ") t ORDER BY grp",
+        ),
+    ]
+    nullable_case_distinct_sql = (
+        "SELECT grp, u FROM ("
+        "  SELECT CASE WHEN nullable_flag <> 0 THEN 'mobile' ELSE 'desktop' END AS grp, "
+        "         COUNT(DISTINCT span_uid) AS u "
+        "  FROM telemetry_spans GROUP BY 1"
+        ") t ORDER BY grp"
+    )
+
+    oracle_conn = duckdb.connect(str(db_path), read_only=True, config={"threads": "4"})
+    try:
+        oracle_conn.execute("SET TimeZone='UTC'")
+        oracle_results = {name: oracle_conn.execute(sql).fetchall() for name, sql in subtree_queries}
+        oracle_nullable_distinct = oracle_conn.execute(nullable_case_distinct_sql).fetchall()
+    finally:
+        oracle_conn.close()
+
+    with tqex.connect(db_path, mode="auto", device=gpu_device, read_only=True) as conn:
+        conn.execute("SET TimeZone='UTC'")
+        for name, sql in subtree_queries:
+            actual = conn.execute(sql).fetchall()
+            ok, reason = compare_query_results(actual, oracle_results[name], sql, db_path=db_path)
+            assert ok, f"Subtree oracle mismatch on [{name}]: {reason}"
+            status = conn.status()
+            assert status == conn.status()
+            assert status["selected_engine"] == "tqex", f"[{name}] status={status}"
+            assert status["kernel_tier"] == "fused", f"[{name}] status={status}"
+            assert status["operator_family"] == "subtree_grouped_fixed_multi_agg", (
+                f"[{name}] status={status}"
+            )
+            assert status["cpu_fallback_executions"] == 0, f"[{name}] status={status}"
+
+        # Nullable CASE key + COUNT(DISTINCT) must fall back cleanly with 100% exact parity
+        actual_nd = conn.execute(nullable_case_distinct_sql).fetchall()
+        ok, reason = compare_query_results(
+            actual_nd, oracle_nullable_distinct, nullable_case_distinct_sql, db_path=db_path
+        )
+        assert ok, f"Nullable CASE+DISTINCT mismatch: {reason}"
+
+        # Prepared statement execution & mode switch to duckdb
+        prep_name, prep_sql = subtree_queries[0]
+        conn.execute(f"PREPARE p_sub AS {prep_sql}")
+        prep_status = conn.status()
+        assert prep_status["selected_engine"] == "tqex"
+        assert prep_status["kernel_tier"] == "none"
+
+        exec_rows = conn.execute("EXECUTE p_sub").fetchall()
+        ok, reason = compare_query_results(exec_rows, oracle_results[prep_name], prep_sql)
+        assert ok, reason
+        exec_status = conn.status()
+        assert exec_status["selected_engine"] == "tqex"
+        assert exec_status["kernel_tier"] == "fused"
+        assert exec_status["operator_family"] == "subtree_grouped_fixed_multi_agg"
+
+        # Fail-safe CPU fallback path inside PhysicalTqexSubtree produces identical results
+        monkeypatch.setenv("TQEX_GPU_SUBTREE_FORCE_CPU_FALLBACK", "1")
+        for idx in (0, 2, 7):
+            cname, csql = subtree_queries[idx]
+            fb_rows = conn.execute(csql).fetchall()
+            ok, reason = compare_query_results(fb_rows, oracle_results[cname], csql)
+            assert ok, f"CPU fallback mismatch on [{cname}]: {reason}"
+            fb_st = conn.status()
+            assert fb_st["operator_family"] == "subtree_cpu_fallback", f"[{cname}] {fb_st}"
+        monkeypatch.delenv("TQEX_GPU_SUBTREE_FORCE_CPU_FALLBACK", raising=False)
+
+        # Kill-switch disables GPU subtree pushdown cleanly
+        monkeypatch.setenv("TQEX_GPU_SUBTREE_PUSHDOWN", "0")
+        ks_name, ks_sql = subtree_queries[0]
+        ks_rows = conn.execute(ks_sql).fetchall()
+        ok, reason = compare_query_results(ks_rows, oracle_results[ks_name], ks_sql)
+        assert ok, reason
+        ks_st = conn.status()
+        assert ks_st["selected_engine"] == "duckdb"
+        assert ks_st["kernel_tier"] == "duckdb_fallback"
+        assert ks_st["operator_family"] == "duckdb"
+        monkeypatch.delenv("TQEX_GPU_SUBTREE_PUSHDOWN", raising=False)
+
+    # Confirm zero libtqex_libtorch.so load (FAST_ONLY) in a clean subprocess CLI run
+    probe_sql = subtree_queries[0][1]
+    cli_res = run_cli(
+        "sql",
+        "--database",
+        str(db_path),
+        "--mode",
+        "auto",
+        "--device",
+        gpu_device,
+        "--read-only",
+        "--show-status",
+        "--format",
+        "json",
+        "--query",
+        probe_sql,
+    )
+    assert cli_res.returncode == 0, cli_res.stderr
+    cli_st = _parse_status_stderr(cli_res.stderr)
+    assert cli_st["selected_engine"] == "tqex"
+    assert cli_st["kernel_tier"] == "fused"
+    assert cli_st["operator_family"] == "subtree_grouped_fixed_multi_agg"
+

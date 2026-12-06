@@ -1,6 +1,7 @@
 #include "tqex_optimizer_hook.hpp"
 
 #include "tqex_execution_mode.hpp"
+#include "tqex/logical_tqex_subtree.hpp"
 #include "tqex/physical_tqex_execution.hpp"
 #include "tqex/resident_column_page_cache.hpp"
 #include "tqex/resident_varchar_dictionary_cache.hpp"
@@ -1226,6 +1227,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
         state->InvalidateOptimizerPlanning();
         return;
     }
+    bool allow_subtree_pushdown = false;
     try {
         PreserveSemanticFilters(*plan, semantic_filters);
         if (!VerifyIncompleteSemanticFiltersSurvive(
@@ -1239,7 +1241,11 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
             if (semantic_filters.complete) {
                 MarkOptimizerDerivedJoinRangeFilters(*plan, semantic_filters);
             }
-            state->CaptureNativeCandidate(epoch, LowerTqexPlan(*plan));
+            auto candidate = LowerTqexPlan(*plan);
+            const bool whole_query_claimed =
+                static_cast<bool>(candidate.plan) && candidate.decision.supported;
+            state->CaptureNativeCandidate(epoch, std::move(candidate));
+            allow_subtree_pushdown = !whole_query_claimed;
         }
     } catch (const std::exception &exception) {
         NativePlanCandidate candidate;
@@ -1255,6 +1261,11 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
         state->CaptureNativeCandidate(epoch, std::move(candidate));
     }
     state->CapturePlan(*plan);
+    if (allow_subtree_pushdown &&
+        GetTqexExecutionMode(input.context) == TqexExecutionMode::AUTO &&
+        !IsTqexRequired(input.context)) {
+        TryPushDownGpuSubtrees(input.context, plan, state);
+    }
 }
 
 unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctionBindInput &input,
@@ -1595,6 +1606,13 @@ RebindQueryInfo TqexClientContextState::GuardPreparedPolicy(ClientContext &conte
     if (!prepared.physical_plan) return current_rebind;
     vector<const PhysicalTqexExecution *> owners;
     CollectPreparedNativeOwners(prepared.physical_plan->Root(), owners);
+    if (owners.empty() && PhysicalPlanContainsGpuSubtree(prepared.physical_plan->Root())) {
+        if (GetTqexExecutionMode(context) == TqexExecutionMode::DUCKDB ||
+            !TqexHookEnabledForConnection(context)) {
+            return RebindQueryInfo::ATTEMPT_TO_REBIND;
+        }
+        return current_rebind;
+    }
     for (const auto *owner : owners) {
         uint64_t policy_epoch;
         {
@@ -1647,7 +1665,7 @@ RebindQueryInfo TqexClientContextState::OnExecutePrepared(ClientContext &context
         if (executes_select && !PhysicalPlanContainsStatusFunction(root)) {
             vector<const PhysicalTqexExecution *> owners;
             CollectPreparedNativeOwners(root, owners);
-            if (owners.empty()) {
+            if (owners.empty() && !PhysicalPlanContainsGpuSubtree(root)) {
                 RecordPreparedDuckDbFallback();
             }
         }
@@ -1826,6 +1844,21 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
     }
 
     if (select_plan) {
+        if (PhysicalPlanContainsGpuSubtree(select_plan->Root())) {
+            RecordSupportDecision(
+                execution_mode, "tqex",
+                TqexSupportDecision(true, TqexSupportCode::SUPPORTED,
+                                    "GPU subtree pushdown"),
+                0);
+            const bool is_prepare_only = prepare_mode == PreparedStatementMode::PREPARE_ONLY ||
+                                         outer_root.type == PhysicalOperatorType::PREPARE;
+            if (is_prepare_only) {
+                RecordExecutionPath("none", "");
+            } else {
+                RecordExecutionPath("fused", "subtree_grouped_fixed_multi_agg");
+            }
+            return RebindQueryInfo::DO_NOT_REBIND;
+        }
         auto fallback_code = candidate.decision.code == TqexSupportCode::NOT_EVALUATED
                                  ? TqexSupportCode::NATIVE_PLAN_UNAVAILABLE
                                  : candidate.decision.code;
@@ -1856,7 +1889,7 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
                outer_root.type == PhysicalOperatorType::EXECUTE) {
         vector<const PhysicalTqexExecution *> owners;
         CollectPreparedNativeOwners(outer_root, owners);
-        if (owners.empty()) {
+        if (owners.empty() && !PhysicalPlanContainsGpuSubtree(outer_root)) {
             RecordPreparedDuckDbFallback();
         }
     }

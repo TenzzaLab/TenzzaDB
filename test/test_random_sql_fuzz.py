@@ -920,3 +920,139 @@ def test_random_sql_auto_mode_unsupported_queries_fall_back_cleanly(tmp_path: Pa
         assert status["operator_family"] == "duckdb", (
             f"Expected operator_family='duckdb' on [{query.family_tag}], got {status}"
         )
+
+
+def test_random_sql_gpu_subtree_pushdown_200k(tmp_path: Path):
+    """Verify general GPU subtree pushdown on a randomized 200K-row non-benchmark schema."""
+
+    device = _resolve_target_device()
+    if not device.startswith("cuda:"):
+        import pytest
+
+        pytest.skip("GPU subtree pushdown test requires CUDA device")
+
+    seed = _resolve_fuzz_seed() + 202
+    rng = random.Random(seed)
+    spec = generate_random_schema(rng, schema_index=77, row_count=204_800)
+    assert spec.table_name.lower() not in FORBIDDEN_BENCHMARK_TABLE_NAMES
+
+    db_path = tmp_path / "fuzz_gpu_subtree_200k.duckdb"
+    populate_random_table(db_path, spec, rng)
+
+    t = spec.table_name
+    queries = [
+        FuzzQuery(
+            "subtree_window_case_distinct",
+            f"SELECT dev, {spec.col_tier}, u FROM ("
+            f"  SELECT dev, {spec.col_tier}, u, "
+            f"         ROW_NUMBER() OVER (PARTITION BY dev ORDER BY u DESC, {spec.col_tier} ASC) AS rn "
+            f"  FROM ("
+            f"    SELECT CASE WHEN {spec.col_flag1} <> 0 THEN 'mobile' ELSE 'desktop' END AS dev, "
+            f"           {spec.col_tier}, COUNT(DISTINCT {spec.col_id}) AS u "
+            f"    FROM {t} GROUP BY 1, {spec.col_tier}"
+            f"  ) g"
+            f") r WHERE rn <= 3 ORDER BY dev, rn",
+        ),
+        FuzzQuery(
+            "subtree_union_all_3",
+            f"SELECT tag, k, u, c FROM ("
+            f"  SELECT 'a' AS tag, {spec.col_grp} AS k, COUNT(DISTINCT {spec.col_id}) AS u, COUNT(*) AS c "
+            f"  FROM {t} WHERE {spec.col_grp} > 0 GROUP BY {spec.col_grp} HAVING COUNT(*) >= 100 "
+            f"  UNION ALL "
+            f"  SELECT 'b' AS tag, {spec.col_tier} AS k, COUNT(DISTINCT {spec.col_id}) AS u, COUNT(*) AS c "
+            f"  FROM {t} WHERE {spec.col_tier} > 0 GROUP BY {spec.col_tier} HAVING COUNT(*) >= 100 "
+            f"  UNION ALL "
+            f"  SELECT 'c' AS tag, {spec.col_flag2} AS k, COUNT(DISTINCT {spec.col_id}) AS u, COUNT(*) AS c "
+            f"  FROM {t} WHERE {spec.col_flag1} <> 0 GROUP BY {spec.col_flag2} HAVING COUNT(*) >= 50"
+            f") x ORDER BY tag, u DESC, k LIMIT 40",
+        ),
+        FuzzQuery(
+            "subtree_having_scalar_avg",
+            f"SELECT {spec.col_grp}, COUNT(*) AS c, AVG({spec.col_val}) AS a "
+            f"FROM {t} GROUP BY {spec.col_grp} "
+            f"HAVING COUNT(*) >= 100 AND AVG({spec.col_val}) > (SELECT AVG({spec.col_val}) FROM {t}) "
+            f"ORDER BY a DESC, {spec.col_grp} ASC LIMIT 20",
+        ),
+        FuzzQuery(
+            "subtree_cte_distinct_max",
+            f"WITH per_id AS ("
+            f"  SELECT {spec.col_id}, COUNT(DISTINCT {spec.col_dt}) AS d_cnt, MAX({spec.col_flag2}) AS max_f "
+            f"  FROM {t} GROUP BY {spec.col_id}"
+            f") "
+            f"SELECT max_f, COUNT(*) AS n, SUM(d_cnt) AS sum_d "
+            f"FROM per_id GROUP BY max_f ORDER BY max_f",
+        ),
+        FuzzQuery(
+            "subtree_left_join_two_ctes",
+            f"WITH lhs AS ("
+            f"  SELECT {spec.col_grp}, COUNT(*) AS c1, SUM({spec.col_val}) AS s1 "
+            f"  FROM {t} GROUP BY {spec.col_grp}"
+            f"), rhs AS ("
+            f"  SELECT {spec.col_grp}, COUNT(*) AS c2, AVG({spec.col_val}) AS a2 "
+            f"  FROM {t} WHERE {spec.col_flag1} <> 0 GROUP BY {spec.col_grp}"
+            f") "
+            f"SELECT lhs.{spec.col_grp}, lhs.c1, lhs.s1, COALESCE(rhs.c2, 0) AS c2, rhs.a2 "
+            f"FROM lhs LEFT JOIN rhs ON lhs.{spec.col_grp} = rhs.{spec.col_grp} "
+            f"ORDER BY lhs.{spec.col_grp}",
+        ),
+        FuzzQuery(
+            "subtree_cond_sum_and_extract",
+            f"SELECT EXTRACT(HOUR FROM {spec.col_ts}) AS hr, "
+            f"       EXTRACT(DAY FROM {spec.col_dt}) AS dy, "
+            f"       SUM(CASE WHEN {spec.col_flag1} <> 0 THEN 1 ELSE 0 END) AS f1_cnt, "
+            f"       MIN(EXTRACT(DAY FROM {spec.col_dt})) AS min_dy, "
+            f"       COUNT(*) AS total "
+            f"FROM {t} GROUP BY 1, 2 "
+            f"HAVING COUNT(*) > (SELECT COUNT(*) / 1000 FROM {t}) "
+            f"ORDER BY hr, dy LIMIT 30",
+        ),
+        FuzzQuery(
+            "subtree_in_topn_100",
+            f"SELECT {spec.col_grp}, COUNT(*) AS hits "
+            f"FROM {t} "
+            f"WHERE {spec.col_id} IN ("
+            f"  SELECT {spec.col_id} FROM ("
+            f"    SELECT {spec.col_id}, COUNT(*) AS c FROM {t} "
+            f"    GROUP BY {spec.col_id} ORDER BY c DESC, {spec.col_id} ASC LIMIT 100"
+            f"  ) top_k"
+            f") GROUP BY {spec.col_grp} ORDER BY hits DESC, {spec.col_grp} ASC LIMIT 20",
+        ),
+        FuzzQuery(
+            "subtree_intersect_date_range",
+            f"SELECT {spec.col_flag1}, COUNT(*) AS n FROM ("
+            f"  SELECT {spec.col_id}, {spec.col_flag1} FROM {t} "
+            f"  WHERE {spec.col_dt} >= DATE '{spec.date_start}' AND {spec.col_dt} <= DATE '{spec.date_mid_lo}' "
+            f"  GROUP BY {spec.col_id}, {spec.col_flag1} "
+            f"  INTERSECT "
+            f"  SELECT {spec.col_id}, {spec.col_flag1} FROM {t} "
+            f"  WHERE {spec.col_dt} >= DATE '{spec.date_mid_lo}' AND {spec.col_dt} <= DATE '{spec.date_mid_hi}' "
+            f"  GROUP BY {spec.col_id}, {spec.col_flag1}"
+            f") x GROUP BY {spec.col_flag1} ORDER BY {spec.col_flag1}",
+        ),
+    ]
+
+    ref_results = _run_reference_oracle(db_path, queries)
+    cand_results: list[tuple[list[tuple[Any, ...]], dict[str, Any]]] = []
+    with tqex.connect(
+        db_path,
+        mode="auto",
+        device=device,
+        read_only=True,
+        require_native=False,
+    ) as conn:
+        conn.execute("SET TimeZone='UTC'")
+        for q in queries:
+            rows = conn.execute(q.sql).fetchall()
+            status = conn.status()
+            cand_results.append((rows, status))
+
+    for query, ref_rows, (cand_rows, status) in zip(queries, ref_results, cand_results):
+        ok, reason = compare_query_results(cand_rows, ref_rows, query.sql, db_path=db_path)
+        assert ok, f"GPU subtree fuzz oracle mismatch on [{query.family_tag}]: {reason}"
+        assert status["selected_engine"] == "tqex", f"[{query.family_tag}] {status}"
+        assert status["kernel_tier"] == "fused", f"[{query.family_tag}] {status}"
+        assert status["operator_family"] == "subtree_grouped_fixed_multi_agg", (
+            f"[{query.family_tag}] {status}"
+        )
+        assert status["cpu_fallback_executions"] == 0, f"[{query.family_tag}] {status}"
+
