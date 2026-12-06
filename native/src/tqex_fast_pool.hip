@@ -13,12 +13,23 @@ namespace {
 constexpr uint8_t kAllRingSlotsMask = static_cast<uint8_t>((1u << kPinnedRingSlots) - 1u);
 
 struct GlobalPool {
-    std::mutex init_mu;
-    std::atomic<bool> ready{false};
-
     std::mutex slot_mu;
     std::condition_variable slot_cv;
     uint8_t pinned_slot_mask = 0; // bits 0..(kPinnedRingSlots-1): 1 = leased
+
+    // Lazy per-slot 32 MiB pinned ring storage (allocated on first claim of each slot).
+    std::mutex ring_init_mu[kPinnedRingSlots];
+    std::atomic<bool> ring_ready[kPinnedRingSlots]{};
+    uint8_t *ring_pinned[kPinnedRingSlots]{};
+    hipStream_t ring_streams[kPinnedRingSlots]{};
+    hipEvent_t ring_events[kPinnedRingSlots]{};
+
+    // Lazy legacy Acquire() slabs, streams & events (allocated only if Acquire() is called).
+    std::mutex legacy_init_mu;
+    std::atomic<bool> legacy_streams_ready{false};
+    std::atomic<bool> legacy_pinned_ready{false};
+    std::atomic<bool> legacy_device_ready{false};
+    bool legacy_pinned_in_use = false;
     bool device_slab_in_use = false;
     bool legacy_streams_in_use = false;
 
@@ -31,72 +42,108 @@ struct GlobalPool {
     hipStream_t streams[kMaxPoolWorkers]{};
     hipEvent_t events[kMaxPoolWorkers][kPoolSlotsPerWorker]{};
 
-    // Dedicated PinnedSlotLease streams & events (disjoint from streams/events).
-    hipStream_t ring_streams[kPinnedRingSlots]{};
-    hipEvent_t ring_events[kPinnedRingSlots]{};
-
-    bool EnsureInitialized(int dev) {
-        if (ready.load(std::memory_order_acquire)) return true;
-        std::lock_guard<std::mutex> lock(init_mu);
-        if (ready.load(std::memory_order_relaxed)) return true;
+    static bool EnsureDevice(int dev) {
         int cur = -1;
         if (hipGetDevice(&cur) != hipSuccess || cur != dev) {
-            if (hipSetDevice(dev) != hipSuccess) return false;
+            if (hipSetDevice(dev) != hipSuccess) {
+                (void)hipGetLastError();
+                return false;
+            }
         }
+        return true;
+    }
+
+    bool EnsureRingSlot(unsigned slot, int dev) {
+        if (slot >= kPinnedRingSlots) return false;
+        if (ring_ready[slot].load(std::memory_order_acquire)) return true;
+        std::lock_guard<std::mutex> lock(ring_init_mu[slot]);
+        if (ring_ready[slot].load(std::memory_order_relaxed)) return true;
+        if (!EnsureDevice(dev)) return false;
+
         uint8_t *h = nullptr;
-        uint8_t *d = nullptr;
-        if (hipHostMalloc(&h, kDefaultPinnedBytes) != hipSuccess) return false;
-        if (hipMalloc(&d, kDefaultDeviceBytes) != hipSuccess) {
+        hipStream_t st = nullptr;
+        hipEvent_t ev = nullptr;
+        if (hipHostMalloc(&h, kPinnedSlotBytes) != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+        }
+        if (hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess) {
+            (void)hipGetLastError();
             (void)hipHostFree(h);
             return false;
         }
-        hipStream_t st[kMaxPoolWorkers]{};
-        hipEvent_t ev[kMaxPoolWorkers][kPoolSlotsPerWorker]{};
-        hipStream_t rst[kPinnedRingSlots]{};
-        hipEvent_t rev[kPinnedRingSlots]{};
-        bool ok = true;
-        for (unsigned w = 0; w < kMaxPoolWorkers && ok; ++w) {
-            ok = hipStreamCreateWithFlags(&st[w], hipStreamNonBlocking) == hipSuccess;
-            for (unsigned s = 0; s < kPoolSlotsPerWorker && ok; ++s) {
-                ok = hipEventCreateWithFlags(&ev[w][s], hipEventDisableTiming) == hipSuccess;
-            }
+        if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess) {
+            (void)hipGetLastError();
+            (void)hipStreamDestroy(st);
+            (void)hipHostFree(h);
+            return false;
         }
-        for (unsigned r = 0; r < kPinnedRingSlots && ok; ++r) {
-            ok = hipStreamCreateWithFlags(&rst[r], hipStreamNonBlocking) == hipSuccess;
-            if (ok) {
-                ok = hipEventCreateWithFlags(&rev[r], hipEventDisableTiming) == hipSuccess;
-            }
+        ring_pinned[slot] = h;
+        ring_streams[slot] = st;
+        ring_events[slot] = ev;
+        ring_ready[slot].store(true, std::memory_order_release);
+        return true;
+    }
+
+    bool EnsureLegacyResources(int dev, bool need_pinned, bool need_device) {
+        if (legacy_streams_ready.load(std::memory_order_acquire) &&
+            (!need_pinned || legacy_pinned_ready.load(std::memory_order_acquire)) &&
+            (!need_device || legacy_device_ready.load(std::memory_order_acquire))) {
+            return true;
         }
-        if (!ok) {
-            for (unsigned r = 0; r < kPinnedRingSlots; ++r) {
-                if (rev[r]) (void)hipEventDestroy(rev[r]);
-                if (rst[r]) (void)hipStreamDestroy(rst[r]);
+        std::lock_guard<std::mutex> lock(legacy_init_mu);
+        if (!EnsureDevice(dev)) return false;
+
+        if (!legacy_streams_ready.load(std::memory_order_relaxed)) {
+            hipStream_t st[kMaxPoolWorkers]{};
+            hipEvent_t ev[kMaxPoolWorkers][kPoolSlotsPerWorker]{};
+            bool ok = true;
+            for (unsigned w = 0; w < kMaxPoolWorkers && ok; ++w) {
+                ok = hipStreamCreateWithFlags(&st[w], hipStreamNonBlocking) == hipSuccess;
+                for (unsigned s = 0; s < kPoolSlotsPerWorker && ok; ++s) {
+                    ok = hipEventCreateWithFlags(&ev[w][s], hipEventDisableTiming) == hipSuccess;
+                }
+            }
+            if (!ok) {
+                (void)hipGetLastError();
+                for (unsigned w = 0; w < kMaxPoolWorkers; ++w) {
+                    for (unsigned s = 0; s < kPoolSlotsPerWorker; ++s) {
+                        if (ev[w][s]) (void)hipEventDestroy(ev[w][s]);
+                    }
+                    if (st[w]) (void)hipStreamDestroy(st[w]);
+                }
+                return false;
             }
             for (unsigned w = 0; w < kMaxPoolWorkers; ++w) {
+                streams[w] = st[w];
                 for (unsigned s = 0; s < kPoolSlotsPerWorker; ++s) {
-                    if (ev[w][s]) (void)hipEventDestroy(ev[w][s]);
+                    events[w][s] = ev[w][s];
                 }
-                if (st[w]) (void)hipStreamDestroy(st[w]);
             }
-            (void)hipFree(d);
-            (void)hipHostFree(h);
-            return false;
+            legacy_streams_ready.store(true, std::memory_order_release);
         }
-        pinned = h;
-        pinned_bytes = kDefaultPinnedBytes;
-        device = d;
-        device_bytes = kDefaultDeviceBytes;
-        for (unsigned w = 0; w < kMaxPoolWorkers; ++w) {
-            streams[w] = st[w];
-            for (unsigned s = 0; s < kPoolSlotsPerWorker; ++s) {
-                events[w][s] = ev[w][s];
+
+        if (need_pinned && !legacy_pinned_ready.load(std::memory_order_relaxed)) {
+            uint8_t *h = nullptr;
+            if (hipHostMalloc(&h, kDefaultPinnedBytes) != hipSuccess) {
+                (void)hipGetLastError();
+                return false;
             }
+            pinned = h;
+            pinned_bytes = kDefaultPinnedBytes;
+            legacy_pinned_ready.store(true, std::memory_order_release);
         }
-        for (unsigned r = 0; r < kPinnedRingSlots; ++r) {
-            ring_streams[r] = rst[r];
-            ring_events[r] = rev[r];
+
+        if (need_device && !legacy_device_ready.load(std::memory_order_relaxed)) {
+            uint8_t *d = nullptr;
+            if (hipMalloc(&d, kDefaultDeviceBytes) != hipSuccess) {
+                (void)hipGetLastError();
+                return false;
+            }
+            device = d;
+            device_bytes = kDefaultDeviceBytes;
+            legacy_device_ready.store(true, std::memory_order_release);
         }
-        ready.store(true, std::memory_order_release);
         return true;
     }
 };
@@ -208,7 +255,7 @@ void Lease::Release() {
         auto &pool = Pool();
         {
             std::lock_guard<std::mutex> lk(pool.slot_mu);
-            pool.pinned_slot_mask &= static_cast<uint8_t>(~claimed_slot_mask);
+            if (claimed_slot_mask != 0u) pool.legacy_pinned_in_use = false;
             if (claimed_device) pool.device_slab_in_use = false;
             pool.legacy_streams_in_use = false;
         }
@@ -234,7 +281,7 @@ void Lease::Release() {
     valid = false;
 }
 
-bool WarmPool(int device) { return Pool().EnsureInitialized(device); }
+bool WarmPool(int device) { return Pool().EnsureRingSlot(0u, device); }
 
 PinnedSlotLease AcquirePinnedSlot(size_t min_bytes, bool block_if_busy) {
     PinnedSlotLease lease;
@@ -245,33 +292,53 @@ PinnedSlotLease AcquirePinnedSlot(size_t min_bytes, bool block_if_busy) {
 
     auto &pool = Pool();
     // Never block on slot_cv if min_bytes exceeds a single 32 MiB ring slot.
-    if (min_bytes <= kPinnedSlotBytes && pool.EnsureInitialized(0)) {
-        std::unique_lock<std::mutex> lk(pool.slot_mu);
-        auto find_free_slot = [&]() -> int {
-            for (unsigned s = 0; s < kPinnedRingSlots; ++s) {
-                if ((pool.pinned_slot_mask & (1u << s)) == 0u) {
-                    return static_cast<int>(s);
+    if (min_bytes <= kPinnedSlotBytes) {
+        int free_slot = -1;
+        {
+            std::unique_lock<std::mutex> lk(pool.slot_mu);
+            auto find_free_slot = [&]() -> int {
+                // Prefer an already-allocated free slot to avoid unnecessary hipHostMalloc latency.
+                for (unsigned s = 0; s < kPinnedRingSlots; ++s) {
+                    if ((pool.pinned_slot_mask & (1u << s)) == 0u &&
+                        pool.ring_ready[s].load(std::memory_order_relaxed)) {
+                        return static_cast<int>(s);
+                    }
                 }
-            }
-            return -1;
-        };
-        int free_slot = find_free_slot();
-        if (free_slot < 0 && block_if_busy) {
-            pool.slot_cv.wait(lk, [&]() {
-                return (pool.pinned_slot_mask & kAllRingSlotsMask) != kAllRingSlotsMask;
-            });
+                for (unsigned s = 0; s < kPinnedRingSlots; ++s) {
+                    if ((pool.pinned_slot_mask & (1u << s)) == 0u) {
+                        return static_cast<int>(s);
+                    }
+                }
+                return -1;
+            };
             free_slot = find_free_slot();
+            if (free_slot < 0 && block_if_busy) {
+                pool.slot_cv.wait(lk, [&]() {
+                    return (pool.pinned_slot_mask & kAllRingSlotsMask) != kAllRingSlotsMask;
+                });
+                free_slot = find_free_slot();
+            }
+            if (free_slot >= 0) {
+                pool.pinned_slot_mask |= static_cast<uint8_t>(1u << free_slot);
+            }
         }
+
         if (free_slot >= 0) {
-            pool.pinned_slot_mask |= static_cast<uint8_t>(1u << free_slot);
-            lease.pinned = pool.pinned + static_cast<size_t>(free_slot) * kPinnedSlotBytes;
-            lease.bytes = kPinnedSlotBytes;
-            lease.stream = pool.ring_streams[free_slot];
-            lease.event = pool.ring_events[free_slot];
-            lease.slot_idx = free_slot;
-            lease.from_pool = true;
-            lease.valid = true;
-            return lease;
+            if (pool.EnsureRingSlot(static_cast<unsigned>(free_slot), 0)) {
+                lease.pinned = pool.ring_pinned[free_slot];
+                lease.bytes = kPinnedSlotBytes;
+                lease.stream = pool.ring_streams[free_slot];
+                lease.event = pool.ring_events[free_slot];
+                lease.slot_idx = free_slot;
+                lease.from_pool = true;
+                lease.valid = true;
+                return lease;
+            }
+            {
+                std::lock_guard<std::mutex> lk(pool.slot_mu);
+                pool.pinned_slot_mask &= static_cast<uint8_t>(~(1u << free_slot));
+            }
+            pool.slot_cv.notify_one();
         }
     }
 
@@ -307,41 +374,26 @@ Lease Acquire(unsigned workers, size_t pinned_bytes, size_t device_bytes) {
     if (hipGetDevice(&dev) != hipSuccess || dev != 0) return lease;
 
     auto &pool = Pool();
-    if (pinned_bytes <= kDefaultPinnedBytes && device_bytes <= kDefaultDeviceBytes &&
-        pool.EnsureInitialized(0)) {
-        const unsigned slots_needed =
-            pinned_bytes == 0u ? 0u
-                               : static_cast<unsigned>(
-                                     (pinned_bytes + kPinnedSlotBytes - 1u) / kPinnedSlotBytes);
-        std::lock_guard<std::mutex> lk(pool.slot_mu);
-        if (!pool.legacy_streams_in_use && (device_bytes == 0u || !pool.device_slab_in_use)) {
-            int start_slot = -1;
-            uint8_t claim_mask = 0;
-            if (slots_needed == 0u) {
-                start_slot = 0;
-                claim_mask = 0;
-            } else {
-                const uint8_t width_mask = static_cast<uint8_t>((1u << slots_needed) - 1u);
-                for (unsigned s = 0; s + slots_needed <= kPinnedRingSlots; ++s) {
-                    const uint8_t cand = static_cast<uint8_t>(width_mask << s);
-                    if ((pool.pinned_slot_mask & cand) == 0u) {
-                        start_slot = static_cast<int>(s);
-                        claim_mask = cand;
-                        break;
-                    }
-                }
-            }
-            if (start_slot >= 0) {
-                pool.pinned_slot_mask |= claim_mask;
-                if (device_bytes > 0u) pool.device_slab_in_use = true;
+    if (pinned_bytes <= kDefaultPinnedBytes && device_bytes <= kDefaultDeviceBytes) {
+        const bool need_pinned = (pinned_bytes > 0u);
+        const bool need_device = (device_bytes > 0u);
+        bool reserved = false;
+        {
+            std::lock_guard<std::mutex> lk(pool.slot_mu);
+            if (!pool.legacy_streams_in_use && (!need_pinned || !pool.legacy_pinned_in_use) &&
+                (!need_device || !pool.device_slab_in_use)) {
                 pool.legacy_streams_in_use = true;
-
-                lease.pinned =
-                    slots_needed > 0u ? (pool.pinned + static_cast<size_t>(start_slot) * kPinnedSlotBytes)
-                                      : nullptr;
-                lease.pinned_bytes = static_cast<size_t>(slots_needed) * kPinnedSlotBytes;
-                lease.device = device_bytes > 0u ? pool.device : nullptr;
-                lease.device_bytes = device_bytes > 0u ? pool.device_bytes : 0u;
+                if (need_pinned) pool.legacy_pinned_in_use = true;
+                if (need_device) pool.device_slab_in_use = true;
+                reserved = true;
+            }
+        }
+        if (reserved) {
+            if (pool.EnsureLegacyResources(0, need_pinned, need_device)) {
+                lease.pinned = need_pinned ? pool.pinned : nullptr;
+                lease.pinned_bytes = need_pinned ? pool.pinned_bytes : 0u;
+                lease.device = need_device ? pool.device : nullptr;
+                lease.device_bytes = need_device ? pool.device_bytes : 0u;
                 lease.workers = workers;
                 for (unsigned w = 0; w < workers; ++w) {
                     lease.streams[w] = pool.streams[w];
@@ -349,12 +401,19 @@ Lease Acquire(unsigned workers, size_t pinned_bytes, size_t device_bytes) {
                         lease.events[w][s] = pool.events[w][s];
                     }
                 }
-                lease.claimed_slot_mask = claim_mask;
-                lease.claimed_device = (device_bytes > 0u);
+                lease.claimed_slot_mask = need_pinned ? 1u : 0u;
+                lease.claimed_device = need_device;
                 lease.from_pool = true;
                 lease.valid = true;
                 return lease;
             }
+            {
+                std::lock_guard<std::mutex> lk(pool.slot_mu);
+                if (need_pinned) pool.legacy_pinned_in_use = false;
+                if (need_device) pool.device_slab_in_use = false;
+                pool.legacy_streams_in_use = false;
+            }
+            pool.slot_cv.notify_all();
         }
     }
 
