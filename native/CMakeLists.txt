@@ -97,6 +97,7 @@ if(TQEX_ROCM_STRING_KERNELS)
         src/tqex_gpu_grouped_distinct_pair.hip
         src/tqex_gpu_string_grouped_agg.hip
         src/tqex_gpu_filtered_topn_grouped.hip
+        src/tqex_gpu_grouped_multi_agg.hip
         ${_tqex_tl_generated_src})
     set(_tqex_full_gpu_sources
         src/tqex_fast_pool.hip
@@ -118,6 +119,7 @@ if(TQEX_ROCM_STRING_KERNELS)
         src/tqex_gpu_grouped_distinct_pair.hip
         src/tqex_gpu_string_grouped_agg.hip
         src/tqex_gpu_filtered_topn_grouped.hip
+        src/tqex_gpu_grouped_multi_agg.hip
         ${_tqex_tl_generated_src})
     if(_tqex_gpu_is_cuda)
         set(_tqex_hip_as_cuda_sources
@@ -139,7 +141,8 @@ if(TQEX_ROCM_STRING_KERNELS)
             src/tqex_gpu_column_store.hip
             src/tqex_gpu_grouped_distinct_pair.hip
             src/tqex_gpu_string_grouped_agg.hip
-            src/tqex_gpu_filtered_topn_grouped.hip)
+            src/tqex_gpu_filtered_topn_grouped.hip
+            src/tqex_gpu_grouped_multi_agg.hip)
         set_source_files_properties(${_tqex_hip_as_cuda_sources} PROPERTIES
             LANGUAGE CUDA
             COMPILE_OPTIONS "-x;cu")

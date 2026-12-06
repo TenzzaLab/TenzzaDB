@@ -464,4 +464,14 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
 int ResSelectiveGroupedTopN(const ResSelectiveGroupSpec *spec,
                             ResSelectiveGroupEmitFn emit, void *user_ctx);
 
+// General grouped fixed multi-agg implementation (native/src/tqex_gpu_grouped_multi_agg.hip)
+int ResGroupedFixedMultiAgg(
+    uint64_t table_hash, uint64_t row_count,
+    const TqexGpuMultiAggFilter *filters, int num_filters,
+    const TqexGpuMultiAggKey *keys, int num_keys,
+    const TqexGpuMultiAggSpec *aggs, int num_aggs,
+    int64_t *out_keys, uint8_t *out_key_nulls,
+    uint64_t *out_agg_lo, int64_t *out_agg_hi, int64_t *out_agg_cnt,
+    int max_out, int *out_num_groups);
+
 } // namespace tqex_gpu_store_internal

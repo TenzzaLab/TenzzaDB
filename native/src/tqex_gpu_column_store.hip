@@ -4577,6 +4577,8 @@ extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1() {
         tqex_gpu_store_internal::ResPointSelectI64,
         tqex_gpu_store_internal::ResFilteredTopN,
         tqex_gpu_store_internal::ResSelectiveGroupedTopN,
+        // General Resident GPU Grouped Fixed Multi-Agg Operator
+        tqex_gpu_store_internal::ResGroupedFixedMultiAgg,
     };
     return &api;
 }
