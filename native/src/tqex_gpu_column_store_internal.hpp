@@ -150,10 +150,10 @@ struct GpuScratchArena {
     size_t h_meta_cap = 0;
     hipStream_t stream = nullptr;
 
-    bool Ensure(size_t need_bytes) {
+    bool Ensure(size_t need_bytes, int device_id = 0) {
         int dev = -1;
-        if (hipGetDevice(&dev) != hipSuccess || dev != 0) {
-            if (hipSetDevice(0) != hipSuccess) return false;
+        if (hipGetDevice(&dev) != hipSuccess || dev != device_id) {
+            if (hipSetDevice(device_id) != hipSuccess) return false;
         }
         if (!stream) {
             if (hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) != hipSuccess) return false;
@@ -340,6 +340,190 @@ struct GpuVarcharDictCol {
     }
 };
 
+struct FixedCompSegDesc {
+    uint64_t row_start = 0;
+    uint32_t row_count = 0;
+    int32_t encoding = TQEX_FIXED_SEG_UNCOMPRESSED;
+    uint8_t src_width = 8;
+    uint8_t is_signed = 1;
+    uint8_t seg_has_null = 0; // gates RLE run-weight shortcuts
+    uint8_t valid_kind = TQEX_VALID_ALL_VALID;
+    int64_t const_val = 0;
+    int64_t min_val = 0;
+    int64_t max_val = 0;
+    uint64_t payload_off = 0; // byte offset in d_payload (256B aligned)
+    uint32_t payload_bytes = 0;
+    uint32_t aux_off = 0;     // RLE run_lengths offset or BitPacking meta_end_off
+    uint32_t entry_count = 0; // RLE entry count or BitPacking group count
+    uint32_t rle_prefix_off = 0;
+    uint64_t valid_off = 0;   // byte offset in d_valid_bits (8B aligned)
+    uint32_t valid_bytes = 0;
+    uint32_t has_minmax = 0;
+};
+
+struct GpuFixedCompCol {
+    uint64_t total_rows = 0;
+    uint8_t src_width = 8;
+    bool is_signed = true;
+    bool has_null = false;
+    bool has_minmax = false;
+    int64_t min_val = 0;
+    int64_t max_val = 0;
+    float rle_row_fraction = 0.0f;
+
+    uint32_t num_segs = 0;
+    uint8_t *d_payload = nullptr;
+    size_t payload_bytes = 0;
+    uint64_t *d_valid_bits = nullptr;
+    size_t valid_bytes = 0;
+    FixedCompSegDesc *d_segs = nullptr;
+    uint32_t *d_rle_prefix = nullptr;
+    size_t rle_prefix_count = 0;
+
+    std::vector<FixedCompSegDesc> h_segs;
+    std::vector<int64_t> h_seg_min;
+    std::vector<int64_t> h_seg_max;
+
+    // Tier-B lazy flat cache: ALL reads, writes, and resets MUST occur under Store().mu!
+    // Accounted in both Store().used_bytes and parent GpuColEntry::vram_bytes.
+    std::shared_ptr<GpuFixedCol> lazy_flat;
+    size_t vram_bytes = 0;
+
+    ~GpuFixedCompCol() {
+        if (d_payload) (void)hipFree(d_payload);
+        if (d_valid_bits) (void)hipFree(d_valid_bits);
+        if (d_segs) (void)hipFree(d_segs);
+        if (d_rle_prefix) (void)hipFree(d_rle_prefix);
+    }
+};
+
+struct VarcharNativeSegDesc {
+    uint64_t row_start = 0;
+    uint32_t row_count = 0;
+    int32_t encoding = TQEX_VNATIVE_SEG_LOCAL_DICT;
+    uint8_t bit_width = 0;
+    uint8_t has_symtable = 0;
+    uint8_t seg_has_null = 0;
+    uint8_t valid_kind = TQEX_VALID_ALL_VALID;
+    uint32_t num_entries = 0;
+    uint32_t empty_code = 0xFFFFFFFFu;
+    uint32_t fsst_seg_id = 0xFFFFFFFFu;
+    uint32_t _pad0 = 0;
+    uint64_t packed_off = 0;
+    uint32_t packed_bytes = 0;
+    uint32_t _pad1 = 0;
+    uint64_t idx_off = 0;     // element offset in d_idx (uint32_t)
+    uint32_t idx_count = 0;
+    uint32_t _pad2 = 0;
+    uint64_t bytes_off = 0;   // byte offset in d_bytes (backwards for LOCAL_DICT/FSST/UNCOMP, forward for FLAT)
+    uint32_t bytes_len = 0;
+    uint32_t _pad3 = 0;
+    uint64_t weights_off = 0; // element offset in d_local_weights (uint32_t[num_entries])
+    uint64_t fsst_row_off = 0;// element offset in d_fsst_coffs / d_fsst_clens
+    uint64_t valid_off = 0;   // byte offset in d_valid_bits (8B aligned)
+    uint32_t valid_bytes = 0;
+    uint32_t _pad4 = 0;
+};
+
+struct GpuVarcharHashIndex {
+    uint64_t total_rows = 0;
+    uint64_t *d_full_hash = nullptr;
+    uint64_t *d_host_hash = nullptr;
+    uint16_t *d_row_len = nullptr;
+    uint32_t flags = 0; // bit 0 = full_hash, bit 1 = host_hash, bit 2 = row_len
+    size_t vram_bytes = 0;
+
+    ~GpuVarcharHashIndex() {
+        if (d_full_hash) (void)hipFree(d_full_hash);
+        if (d_host_hash) (void)hipFree(d_host_hash);
+        if (d_row_len) (void)hipFree(d_row_len);
+    }
+};
+
+struct GpuVarcharNativeCompCol {
+    uint64_t total_rows = 0;
+    uint64_t empty_rows = 0;
+    uint64_t null_rows = 0;
+    bool has_null = false;
+
+    uint32_t num_segs = 0;
+    uint32_t num_fsst_segs = 0;
+    uint64_t total_local_entries = 0;
+    uint64_t total_fsst_rows = 0;
+
+    VarcharNativeSegDesc *d_segs = nullptr;
+    uint8_t *d_packed = nullptr;
+    size_t packed_bytes = 0;
+    uint32_t *d_idx = nullptr;
+    size_t idx_count = 0;
+    uint8_t *d_bytes = nullptr;
+    size_t bytes_len = 0;
+    uint32_t *d_local_weights = nullptr;
+    uint32_t *d_fsst_coffs = nullptr;
+    uint32_t *d_fsst_clens = nullptr;
+    uint64_t *d_fsst_syms = nullptr;      // [num_fsst_segs * 256]
+    uint8_t *d_fsst_slens = nullptr;      // [num_fsst_segs * 256]
+    uint8_t *d_fsst_utf8_lens = nullptr;  // [num_fsst_segs * 256]
+    uint64_t *d_fsst_has_nl = nullptr;    // [num_fsst_segs * 4]
+    uint64_t *d_valid_bits = nullptr;
+    size_t valid_bytes = 0;
+
+    std::vector<VarcharNativeSegDesc> h_segs;
+
+    // Optional lazy GPU 64-bit string/host hash side-index:
+    // ALL reads, writes, and resets MUST occur under Store().mu!
+    // Accounted in both Store().used_bytes and parent GpuColEntry::vram_bytes.
+    std::shared_ptr<GpuVarcharHashIndex> lazy_hash_idx;
+    size_t vram_bytes = 0;
+
+    ~GpuVarcharNativeCompCol() {
+        for (void *p : {static_cast<void *>(d_segs), static_cast<void *>(d_packed),
+                        static_cast<void *>(d_idx), static_cast<void *>(d_bytes),
+                        static_cast<void *>(d_local_weights), static_cast<void *>(d_fsst_coffs),
+                        static_cast<void *>(d_fsst_clens), static_cast<void *>(d_fsst_syms),
+                        static_cast<void *>(d_fsst_slens), static_cast<void *>(d_fsst_utf8_lens),
+                        static_cast<void *>(d_fsst_has_nl), static_cast<void *>(d_valid_bits)}) {
+            if (p) (void)hipFree(p);
+        }
+    }
+};
+
+struct SparseRgKey {
+    uint64_t table_hash = 0;
+    uint64_t row_count = 0;
+    uint32_t col_idx = 0;
+    uint32_t rg_idx = 0;
+};
+
+struct SparseRgKeyHash {
+    size_t operator()(const SparseRgKey &k) const noexcept {
+        uint64_t h = k.table_hash ^ (k.row_count * 0x9E3779B97F4A7C15ULL) ^
+                     (uint64_t(k.col_idx) * 0xBF58476D1CE4E5B9ULL) ^
+                     (uint64_t(k.rg_idx) * 0x94D049BB133111EBULL);
+        h ^= h >> 30;
+        h *= 0xBF58476D1CE4E5B9ULL;
+        return static_cast<size_t>(h ^ (h >> 31));
+    }
+};
+
+struct SparseRgKeyEq {
+    bool operator()(const SparseRgKey &a, const SparseRgKey &b) const noexcept {
+        return a.table_hash == b.table_hash && a.row_count == b.row_count &&
+               a.col_idx == b.col_idx && a.rg_idx == b.rg_idx;
+    }
+};
+
+struct GpuSparseRgSlice {
+    ColLayout layout = COL_ABSENT;
+    uint64_t rg_start = 0;
+    uint32_t rg_count = 0;
+    uint32_t _pad = 0;
+    uint64_t last_use = 0;
+    size_t vram_bytes = 0;
+    std::shared_ptr<GpuFixedCompCol> fixed_comp;
+    std::shared_ptr<GpuVarcharNativeCompCol> vnative;
+};
+
 struct GpuColEntry {
     ColLayout layout = COL_ABSENT;
     uint64_t last_use = 0;
@@ -348,14 +532,24 @@ struct GpuColEntry {
     std::shared_ptr<GpuVarcharFlatCol> vflat;
     std::shared_ptr<GpuVarcharCompCol> vcomp;
     std::shared_ptr<GpuVarcharDictCol> vdict;
+    std::shared_ptr<GpuFixedCompCol> fixed_comp;
+    std::shared_ptr<GpuVarcharNativeCompCol> vnative;
 };
 
+// Store().mu is strictly metadata-only: ZERO hipFree / hipMalloc / DMA inside the lock.
+// All evicted shared_ptr handles are moved into caller-owned `garbage` vectors and
+// destroyed strictly AFTER releasing Store().mu.
 struct GpuStoreManager {
     std::mutex mu;
     std::unordered_map<ColKey, std::shared_ptr<GpuColEntry>, ColKeyHash, ColKeyEq> cols;
+    std::unordered_map<SparseRgKey, std::shared_ptr<GpuSparseRgSlice>, SparseRgKeyHash, SparseRgKeyEq>
+        sparse_rgs;
     uint64_t tick = 0;
     size_t used_bytes = 0;
     size_t budget_bytes = 0;
+    uint64_t eviction_count = 0;
+    int32_t last_col_layout = COL_ABSENT;
+    uint64_t compressed_segs_loaded = 0;
 
     size_t Budget() {
         if (budget_bytes > 0) return budget_bytes;
@@ -376,20 +570,73 @@ struct GpuStoreManager {
         return budget_bytes;
     }
 
-    void EvictFor(size_t need) {
-        const size_t limit = Budget();
-        while (used_bytes + need > limit && !cols.empty()) {
-            auto oldest = cols.end();
-            for (auto it = cols.begin(); it != cols.end(); ++it) {
-                if (oldest == cols.end() || it->second->last_use < oldest->second->last_use) {
-                    oldest = it;
-                }
+    // Evicts one LRU item (or detachable lazy sub-artifact) across cols + sparse_rgs.
+    // Caller MUST hold mu and MUST destroy `garbage` strictly AFTER unlocking mu.
+    bool EvictOneOldestLocked(std::vector<std::shared_ptr<void>> &garbage,
+                              const void *protect = nullptr) {
+        auto oldest_col = cols.end();
+        for (auto it = cols.begin(); it != cols.end(); ++it) {
+            if (it->second.get() == protect) continue;
+            if (oldest_col == cols.end() || it->second->last_use < oldest_col->second->last_use) {
+                oldest_col = it;
             }
-            if (oldest == cols.end()) break;
-            used_bytes = (used_bytes >= oldest->second->vram_bytes)
-                             ? (used_bytes - oldest->second->vram_bytes)
-                             : 0u;
-            cols.erase(oldest);
+        }
+        auto oldest_rg = sparse_rgs.end();
+        for (auto it = sparse_rgs.begin(); it != sparse_rgs.end(); ++it) {
+            if (it->second.get() == protect) continue;
+            if (oldest_rg == sparse_rgs.end() ||
+                it->second->last_use < oldest_rg->second->last_use) {
+                oldest_rg = it;
+            }
+        }
+        if (oldest_col == cols.end() && oldest_rg == sparse_rgs.end()) {
+            return false;
+        }
+        const bool pick_col =
+            (oldest_rg == sparse_rgs.end()) ||
+            (oldest_col != cols.end() && oldest_col->second->last_use <= oldest_rg->second->last_use);
+        if (pick_col) {
+            auto &entry = oldest_col->second;
+            // Evict detachable lazy sub-artifacts before evicting the compressed base column.
+            if (entry->fixed_comp && entry->fixed_comp->lazy_flat) {
+                const size_t sub_bytes = entry->fixed_comp->lazy_flat->vram_bytes;
+                used_bytes = (used_bytes >= sub_bytes) ? (used_bytes - sub_bytes) : 0u;
+                entry->vram_bytes =
+                    (entry->vram_bytes >= sub_bytes) ? (entry->vram_bytes - sub_bytes) : 0u;
+                garbage.push_back(std::move(entry->fixed_comp->lazy_flat));
+                ++eviction_count;
+                return true;
+            }
+            if (entry->vnative && entry->vnative->lazy_hash_idx) {
+                const size_t sub_bytes = entry->vnative->lazy_hash_idx->vram_bytes;
+                used_bytes = (used_bytes >= sub_bytes) ? (used_bytes - sub_bytes) : 0u;
+                entry->vram_bytes =
+                    (entry->vram_bytes >= sub_bytes) ? (entry->vram_bytes - sub_bytes) : 0u;
+                garbage.push_back(std::move(entry->vnative->lazy_hash_idx));
+                ++eviction_count;
+                return true;
+            }
+            used_bytes = (used_bytes >= entry->vram_bytes) ? (used_bytes - entry->vram_bytes) : 0u;
+            garbage.push_back(std::move(entry));
+            cols.erase(oldest_col);
+            ++eviction_count;
+            return true;
+        }
+        auto &slice = oldest_rg->second;
+        used_bytes = (used_bytes >= slice->vram_bytes) ? (used_bytes - slice->vram_bytes) : 0u;
+        garbage.push_back(std::move(slice));
+        sparse_rgs.erase(oldest_rg);
+        ++eviction_count;
+        return true;
+    }
+
+    // Evicts entries until used_bytes + need <= Budget() (or nothing evictable remains).
+    // Caller MUST hold mu and MUST destroy `garbage` strictly AFTER unlocking mu.
+    void EvictForLocked(size_t need, std::vector<std::shared_ptr<void>> &garbage,
+                        const void *protect = nullptr) {
+        const size_t limit = Budget();
+        while (need > limit || used_bytes > limit - need) {
+            if (!EvictOneOldestLocked(garbage, protect)) break;
         }
     }
 
@@ -401,33 +648,205 @@ struct GpuStoreManager {
         return it->second;
     }
 
-    void Insert(const ColKey &key, std::shared_ptr<GpuColEntry> entry) {
-        std::lock_guard<std::mutex> lk(mu);
-        auto it = cols.find(key);
-        if (it != cols.end()) {
-            used_bytes = (used_bytes >= it->second->vram_bytes)
-                             ? (used_bytes - it->second->vram_bytes)
-                             : 0u;
-            cols.erase(it);
+    void Insert(const ColKey &key, std::shared_ptr<GpuColEntry> entry,
+                uint64_t compressed_segs_delta = 0) {
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = cols.find(key);
+            if (it != cols.end()) {
+                used_bytes = (used_bytes >= it->second->vram_bytes)
+                                 ? (used_bytes - it->second->vram_bytes)
+                                 : 0u;
+                garbage.push_back(std::move(it->second));
+                cols.erase(it);
+            }
+            EvictForLocked(entry->vram_bytes, garbage);
+            entry->last_use = ++tick;
+            used_bytes += entry->vram_bytes;
+            last_col_layout = static_cast<int32_t>(entry->layout);
+            compressed_segs_loaded += compressed_segs_delta;
+            cols.emplace(key, std::move(entry));
         }
-        EvictFor(entry->vram_bytes);
+        // Evicted allocations are freed strictly outside Store().mu.
+        garbage.clear();
+    }
+
+    std::shared_ptr<GpuSparseRgSlice> FindSparseRg(const SparseRgKey &key) {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = sparse_rgs.find(key);
+        if (it == sparse_rgs.end()) return nullptr;
+        it->second->last_use = ++tick;
+        return it->second;
+    }
+
+    void InsertSparseRg(const SparseRgKey &key, std::shared_ptr<GpuSparseRgSlice> slice,
+                        uint64_t compressed_segs_delta = 0) {
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = sparse_rgs.find(key);
+            if (it != sparse_rgs.end()) {
+                used_bytes = (used_bytes >= it->second->vram_bytes)
+                                 ? (used_bytes - it->second->vram_bytes)
+                                 : 0u;
+                garbage.push_back(std::move(it->second));
+                sparse_rgs.erase(it);
+            }
+            EvictForLocked(slice->vram_bytes, garbage);
+            slice->last_use = ++tick;
+            used_bytes += slice->vram_bytes;
+            last_col_layout = static_cast<int32_t>(slice->layout);
+            compressed_segs_loaded += compressed_segs_delta;
+            sparse_rgs.emplace(key, std::move(slice));
+        }
+        // Evicted allocations are freed strictly outside Store().mu.
+        garbage.clear();
+    }
+
+    std::shared_ptr<GpuFixedCol> GetLazyFlat(const std::shared_ptr<GpuColEntry> &entry) {
+        if (!entry) return nullptr;
+        std::lock_guard<std::mutex> lk(mu);
+        if (!entry->fixed_comp || !entry->fixed_comp->lazy_flat) return nullptr;
         entry->last_use = ++tick;
-        used_bytes += entry->vram_bytes;
-        cols.emplace(key, std::move(entry));
+        return entry->fixed_comp->lazy_flat;
+    }
+
+    std::shared_ptr<GpuFixedCol> AttachLazyFlat(const ColKey &key,
+                                                const std::shared_ptr<GpuColEntry> &entry,
+                                                std::shared_ptr<GpuFixedCol> flat_ptr) {
+        if (!entry || !entry->fixed_comp || !flat_ptr) return flat_ptr;
+        const size_t flat_bytes = flat_ptr->vram_bytes;
+        std::vector<std::shared_ptr<void>> garbage;
+        std::shared_ptr<GpuFixedCol> result;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = cols.find(key);
+            if (it == cols.end() || it->second != entry) {
+                return flat_ptr; // Orphan guard: return ephemerally, zero VRAM leak.
+            }
+            if (entry->fixed_comp->lazy_flat) {
+                result = entry->fixed_comp->lazy_flat;
+                entry->last_use = ++tick;
+                garbage.push_back(std::move(flat_ptr));
+            } else {
+                const size_t limit = Budget();
+                if (flat_bytes > limit / 3u || entry->vram_bytes + flat_bytes > limit) {
+                    return flat_ptr; // Budget guard: return ephemerally.
+                }
+                EvictForLocked(flat_bytes, garbage, /*protect=*/entry.get());
+                if (flat_bytes > limit || used_bytes > limit - flat_bytes) {
+                    return flat_ptr;
+                }
+                used_bytes += flat_bytes;
+                entry->vram_bytes += flat_bytes;
+                entry->last_use = ++tick;
+                entry->fixed_comp->lazy_flat = std::move(flat_ptr);
+                result = entry->fixed_comp->lazy_flat;
+            }
+        }
+        garbage.clear();
+        return result;
+    }
+
+    std::shared_ptr<GpuVarcharHashIndex> GetLazyHashIndex(
+        const std::shared_ptr<GpuColEntry> &entry) {
+        if (!entry) return nullptr;
+        std::lock_guard<std::mutex> lk(mu);
+        if (!entry->vnative || !entry->vnative->lazy_hash_idx) return nullptr;
+        entry->last_use = ++tick;
+        return entry->vnative->lazy_hash_idx;
+    }
+
+    std::shared_ptr<GpuVarcharHashIndex> AttachLazyHashIndex(
+        const ColKey &key, const std::shared_ptr<GpuColEntry> &entry,
+        std::shared_ptr<GpuVarcharHashIndex> hash_ptr) {
+        if (!entry || !entry->vnative || !hash_ptr) return hash_ptr;
+        const size_t sub_bytes = hash_ptr->vram_bytes;
+        std::vector<std::shared_ptr<void>> garbage;
+        std::shared_ptr<GpuVarcharHashIndex> result;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = cols.find(key);
+            if (it == cols.end() || it->second != entry) {
+                return hash_ptr; // Orphan guard: return ephemerally, zero VRAM leak.
+            }
+            if (entry->vnative->lazy_hash_idx) {
+                result = entry->vnative->lazy_hash_idx;
+                entry->last_use = ++tick;
+                garbage.push_back(std::move(hash_ptr));
+            } else {
+                const size_t limit = Budget();
+                if (sub_bytes > limit / 3u || entry->vram_bytes + sub_bytes > limit) {
+                    return hash_ptr; // Budget guard: return ephemerally.
+                }
+                EvictForLocked(sub_bytes, garbage, /*protect=*/entry.get());
+                if (sub_bytes > limit || used_bytes > limit - sub_bytes) {
+                    return hash_ptr;
+                }
+                used_bytes += sub_bytes;
+                entry->vram_bytes += sub_bytes;
+                entry->last_use = ++tick;
+                entry->vnative->lazy_hash_idx = std::move(hash_ptr);
+                result = entry->vnative->lazy_hash_idx;
+            }
+        }
+        garbage.clear();
+        return result;
+    }
+
+    void GetStorageStats(TqexGpuStorageStats *out) {
+        if (!out) return;
+        std::lock_guard<std::mutex> lk(mu);
+        out->eviction_count = eviction_count;
+        out->resident_bytes = static_cast<uint64_t>(used_bytes);
+        out->last_col_layout = last_col_layout;
+        out->_pad = 0;
+        out->compressed_segs_loaded = compressed_segs_loaded;
     }
 
     void Clear() {
-        std::lock_guard<std::mutex> lk(mu);
-        cols.clear();
-        used_bytes = 0;
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            garbage.reserve(cols.size() + sparse_rgs.size());
+            for (auto &kv : cols) garbage.push_back(std::move(kv.second));
+            for (auto &kv : sparse_rgs) garbage.push_back(std::move(kv.second));
+            cols.clear();
+            sparse_rgs.clear();
+            used_bytes = 0;
+            last_col_layout = COL_ABSENT;
+            compressed_segs_loaded = 0;
+        }
+        // Destroy GPU allocations strictly outside Store().mu.
+        garbage.clear();
     }
 };
 
 // Shared singleton accessors & primitives implemented in tqex_gpu_column_store.hip
 GpuScratchArena &Scratch();
 GpuStoreManager &Store();
+bool WarmScratchArena(int device_id = 0);
 void LaunchExclusiveScanU32(const uint32_t *d_lens, uint32_t *d_ends,
                             uint32_t *d_tmp, uint32_t n, hipStream_t stream);
+
+// Allocates device memory with lock-free LRU eviction (hipFree runs strictly outside Store().mu).
+template <class T>
+inline bool StoreAllocWithEvict(T **dst, size_t bytes, const void *protect = nullptr) {
+    if (hipMalloc(dst, bytes) == hipSuccess) return true;
+    (void)hipGetLastError();
+    for (;;) {
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> lk(Store().mu);
+            if (!Store().EvictOneOldestLocked(garbage, protect)) break;
+        }
+        garbage.clear();
+        if (hipMalloc(dst, bytes) == hipSuccess) return true;
+        (void)hipGetLastError();
+    }
+    return false;
+}
 
 // Grouped distinct & pair heavy-hitter implementations (native/src/tqex_gpu_grouped_distinct_pair.hip)
 int ResFixedGroupedDistinctI64(uint64_t table_hash, uint64_t row_count,
@@ -473,5 +892,36 @@ int ResGroupedFixedMultiAgg(
     int64_t *out_keys, uint8_t *out_key_nulls,
     uint64_t *out_agg_lo, int64_t *out_agg_hi, int64_t *out_agg_cnt,
     int max_out, int *out_num_groups);
+
+// Native compressed fixed column engine (native/src/tqex_gpu_fixed_comp.hip)
+int StoreUploadFixedComp(ColKey key, const TqexFixedCompSegInput *segs, uint32_t num_segs,
+                         uint64_t total_rows, int32_t src_width_bytes, int32_t is_signed,
+                         int32_t has_null);
+int StoreUploadSparseRgFixed(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
+                             uint32_t rg_idx, uint64_t rg_start, uint32_t rg_count,
+                             const TqexFixedCompSegInput *segs, uint32_t num_segs,
+                             int32_t src_width_bytes, int32_t is_signed, int32_t has_null);
+
+// Native compressed VARCHAR engine (native/src/tqex_gpu_varchar_native.hip)
+int StoreUploadVarcharNativeComp(ColKey key, const TqexVarcharNativeSegInput *segs,
+                                 uint32_t num_segs, uint64_t total_rows, int32_t has_null);
+
+// Sparse per-RowGroup cache & mixed compressed operators (native/src/tqex_gpu_sparse_rg.hip)
+int32_t StoreHasSparseRg(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
+                         uint32_t rg_idx);
+int StoreUploadSparseRgVarchar(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
+                               uint32_t rg_idx, uint64_t rg_start, uint32_t rg_count,
+                               const TqexVarcharNativeSegInput *segs, uint32_t num_segs,
+                               int32_t has_null);
+int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
+                              const uint32_t *rg_ids, uint32_t num_rgs,
+                              ResSelectiveGroupEmitFn emit, void *user_ctx);
+int ResSparseContainsGrouped(const ResContainsGroupSpec *spec,
+                             const uint32_t *rg_ids, uint32_t num_rgs,
+                             ResContainsGroupEmitFn emit, void *user_ctx);
+int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
+                          const uint32_t *rg_ids, uint32_t num_rgs,
+                          uint32_t *out_row_ids, uint32_t *out_count,
+                          uint32_t emit_str_col_idx, ResTopNStrEmitFn str_emit, void *str_ctx);
 
 } // namespace tqex_gpu_store_internal

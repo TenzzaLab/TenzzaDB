@@ -11,8 +11,35 @@ namespace tqex_fast_pool {
 
 constexpr unsigned kMaxPoolWorkers = 8;
 constexpr unsigned kPoolSlotsPerWorker = 2;
-constexpr size_t kDefaultPinnedBytes = 128ULL << 20; // 128 MiB reusable pinned host slab
-constexpr size_t kDefaultDeviceBytes = 256ULL << 20; // 256 MiB reusable device staging slab
+constexpr unsigned kPinnedRingSlots = 4;
+constexpr size_t kPinnedSlotBytes = 32ULL << 20;                    // 32 MiB per ring slot
+constexpr size_t kDefaultPinnedBytes = kPinnedRingSlots * kPinnedSlotBytes; // 128 MiB reusable pinned host slab
+constexpr size_t kDefaultDeviceBytes = 256ULL << 20;                // 256 MiB reusable device staging slab
+
+// Independent 32 MiB pinned host staging slot with its own dedicated non-blocking stream/event
+// (100% disjoint from legacy Lease streams/events).
+// Global anti-deadlock rules:
+//   1. Never call AcquirePinnedSlot() while holding Scratch().mu.
+//   2. Any thread holds at most ONE PinnedSlotLease at a time.
+//   3. Release() always synchronizes event/stream outside slot_mu.
+struct PinnedSlotLease {
+    uint8_t *pinned = nullptr;
+    size_t bytes = 0;
+    hipStream_t stream = nullptr;
+    hipEvent_t event = nullptr;
+    int slot_idx = -1;
+    bool from_pool = false;
+    bool valid = false;
+
+    PinnedSlotLease() = default;
+    PinnedSlotLease(const PinnedSlotLease &) = delete;
+    PinnedSlotLease &operator=(const PinnedSlotLease &) = delete;
+    PinnedSlotLease(PinnedSlotLease &&other) noexcept;
+    PinnedSlotLease &operator=(PinnedSlotLease &&other) noexcept;
+    ~PinnedSlotLease();
+
+    void Release();
+};
 
 struct Lease {
     uint8_t *pinned = nullptr;
@@ -22,6 +49,8 @@ struct Lease {
     hipStream_t streams[kMaxPoolWorkers]{};
     hipEvent_t events[kMaxPoolWorkers][kPoolSlotsPerWorker]{};
     unsigned workers = 0;
+    uint8_t claimed_slot_mask = 0;
+    bool claimed_device = false;
     bool from_pool = false;
     bool valid = false;
 
@@ -38,8 +67,14 @@ struct Lease {
 // Pre-warms device 0 staging pool (safe to call repeatedly; no-op after first success).
 bool WarmPool(int device = 0);
 
-// Acquires streams, events, and pinned/device slabs of at least the requested byte sizes.
-// Uses the pre-warmed pool in O(1) when available, falling back to private allocation if busy.
+// Acquires one pinned ring slot (<= 32 MiB) paired with a dedicated non-blocking stream/event.
+// If min_bytes > kPinnedSlotBytes, NEVER blocks on slot_cv and falls back cleanly to a private
+// pinned allocation + private stream/event freed on Release().
+PinnedSlotLease AcquirePinnedSlot(size_t min_bytes = kPinnedSlotBytes, bool block_if_busy = true);
+
+// Acquires legacy multi-worker streams, events, and pinned/device slabs of at least the requested
+// byte sizes. Uses contiguous free slots from the pre-warmed pool when available, falling back to
+// private allocation if busy or oversized.
 Lease Acquire(unsigned workers, size_t pinned_bytes, size_t device_bytes);
 
 } // namespace tqex_fast_pool

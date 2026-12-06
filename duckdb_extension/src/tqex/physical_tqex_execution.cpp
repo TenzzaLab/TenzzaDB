@@ -23,6 +23,8 @@
 #include "tqex/execution/scan_lifecycle.hpp"
 #include "tqex/resident_varchar_dictionary_cache.hpp"
 #include "tqex_optimizer_hook.hpp"
+#include "execution/gpu_upload_lock.hpp"
+#include "execution/duckdb_storage_stats.hpp"
 
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/function/partition_stats.hpp"
@@ -1797,6 +1799,7 @@ public:
         }
         varchar_dictionary_ledger =
             hook_state_ref->GetOrCreateResidentCacheLedger();
+        ResetStorageStats();
         hook_state->RecordNativeQueryExecution(plan.kind);
         hook_state->RecordCudaGraph(
             plan.cuda_graph_policy,
@@ -14559,6 +14562,21 @@ unique_ptr<LocalSourceState> PhysicalTqexExecution::GetLocalSourceState(
 #include "execution/gpu_string_grouped_scan.inc"
 #include "execution/gpu_filtered_topn_grouped_scan.inc"
 
+namespace {
+
+bool TryGpuLinearAggregateScan(ExecutionContext &context, DataChunk &chunk,
+                               const NativePlan &plan,
+                               TqexClientContextState *hook_state) {
+    // Fail-closed stub hook for resident compressed GPU linear-aggregate fast path.
+    (void)context;
+    (void)chunk;
+    (void)plan;
+    (void)hook_state;
+    return false;
+}
+
+} // namespace
+
 SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataChunk &chunk,
                                                 OperatorSourceInput &input) const {
     const auto result = ReadNativeData(context, chunk, input);
@@ -15013,6 +15031,9 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
             return SourceResultType::FINISHED;
         }
         if (native_plan->kind == NativePlanKind::LINEAR_AGGREGATE_SCAN) {
+            if (TryGpuLinearAggregateScan(context, chunk, *native_plan, hook_state.get())) {
+                return SourceResultType::FINISHED;
+            }
             auto &scan = *native_plan->scan;
             const auto parallel_threads = NativeScanParallelThreads(
                 *native_plan, state.scan_global_state.get(),

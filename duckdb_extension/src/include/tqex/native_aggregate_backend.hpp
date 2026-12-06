@@ -823,6 +823,10 @@ public:
     // the first query. Returns false when no fast backend is installed.
     static bool WarmFastScan(int32_t device_index, string &error);
 
+    // Process-wide single-instance GPU column store API backed by libtqex_rocm_fast.so
+    // (reuses WarmFastScan's persistent handle to avoid RTLD_LOCAL split-brain).
+    static const tqex_gpu_store::GpuColumnStoreAPI *FastGpuColumnStoreAPI();
+
     tqex_aggregate_state *Create(const vector<tqex_aggregate_spec> &specs) const;
     void Update(tqex_aggregate_state *state, int32_t input_index, const void *data,
                 idx_t count, const uint8_t *validity) const;

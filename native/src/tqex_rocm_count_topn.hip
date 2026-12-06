@@ -7,6 +7,10 @@
 #include <cstdio>
 #include <algorithm>
 
+namespace tqex_gpu_store_internal {
+bool WarmScratchArena(int device_id);
+} // namespace tqex_gpu_store_internal
+
 namespace {
 __global__ void WriteProbe(int64_t *value) { *value = 1; }
 
@@ -81,6 +85,7 @@ extern "C" int tqex_rocm_fast_device_available(int device, char *error, size_t c
     if (rc == hipSuccess && value == 1) {
         if (device == 0) {
             (void)tqex_fast_pool::WarmPool(0);
+            (void)tqex_gpu_store_internal::WarmScratchArena(0);
             dev0_verified.store(true, std::memory_order_release);
         }
         return 1;

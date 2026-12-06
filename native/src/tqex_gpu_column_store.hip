@@ -68,6 +68,13 @@ GpuStoreManager &Store() {
     return *inst;
 }
 
+bool WarmScratchArena(int device_id) {
+    auto &sc = Scratch();
+    std::lock_guard<std::mutex> lk(sc.mu);
+    // Pre-allocates non-blocking stream, 8 MiB pinned h_meta, and 64 MiB d_base.
+    return sc.Ensure(64ULL << 20, device_id);
+}
+
 // Exclusive scan of d_lens[0..n-1] into d_ends[0..n], using scratch d_tmp (>= 196608 u32s).
 // Supports up to 256 * 256 * 256 = 16,777,216 rows in 4 tiny kernel launches!
 void LaunchExclusiveScanU32(const uint32_t *d_lens, uint32_t *d_ends,
@@ -201,8 +208,11 @@ static int StoreUploadFixed(ColKey key, const void *data, int32_t src_width,
 
     // Evict stale columns before allocating so we never transiently exceed VRAM
     {
-        std::lock_guard<std::mutex> lk(Store().mu);
-        Store().EvictFor(col->vram_bytes);
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> lk(Store().mu);
+            Store().EvictForLocked(col->vram_bytes, garbage);
+        }
     }
 
     if (hipMalloc(&col->d_data, data_bytes) != hipSuccess) return -1;
@@ -270,8 +280,11 @@ static int StoreUploadVarcharFlat(ColKey key, const uint8_t *bytes, uint64_t nby
     col->vram_bytes = b_bytes + b_ends + b_ids + b_rlen;
 
     {
-        std::lock_guard<std::mutex> lk(Store().mu);
-        Store().EvictFor(col->vram_bytes);
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> lk(Store().mu);
+            Store().EvictForLocked(col->vram_bytes, garbage);
+        }
     }
 
     if (hipMalloc(&col->d_bytes, b_bytes) != hipSuccess ||
@@ -332,8 +345,11 @@ static int StoreUploadVarcharComp(ColKey key, const VarcharCompUpload *in) {
                       b_rlen + b_rref;
 
     {
-        std::lock_guard<std::mutex> lk(Store().mu);
-        Store().EvictFor(col->vram_bytes);
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> lk(Store().mu);
+            Store().EvictForLocked(col->vram_bytes, garbage);
+        }
     }
 
     auto alloc_copy = [](auto **dst, const void *src, size_t alloc_sz, size_t copy_sz) -> bool {
@@ -403,6 +419,22 @@ static void StoreClearAll() { Store().Clear(); }
 static uint64_t StoreResidentBytes() {
     std::lock_guard<std::mutex> lk(Store().mu);
     return static_cast<uint64_t>(Store().used_bytes);
+}
+
+static int StoreGetStorageStats(TqexGpuStorageStats *out) {
+    if (!out) return -1;
+    Store().GetStorageStats(out);
+    return 0;
+}
+
+static int ResFixedLenAvgTopNV2(uint64_t /*table_hash*/, uint64_t /*row_count*/,
+                                uint32_t /*key_col_idx*/, uint32_t /*str_col_idx*/,
+                                int32_t /*byte_length*/, int32_t /*filter_nonempty*/,
+                                uint64_t /*min_count_excl*/, int32_t /*descending*/,
+                                unsigned /*window*/, FixedLenAvgRow * /*out*/,
+                                unsigned * /*written*/) {
+    // Fail-closed stub until native compressed VARCHAR length-avg v2 dispatch is wired.
+    return -1;
 }
 
 // ============================================================================
@@ -742,33 +774,6 @@ struct GpuDictBuilder {
     }
 };
 
-// Helper: hipMalloc with automatic LRU eviction from Store() on transient VRAM pressure
-template <class T>
-static bool StoreAllocWithEvict(T **dst, size_t bytes) {
-    if (hipMalloc(dst, bytes) == hipSuccess) return true;
-    (void)hipGetLastError();
-    for (;;) {
-        {
-            std::lock_guard<std::mutex> lk(Store().mu);
-            if (Store().cols.empty()) break;
-            auto oldest = Store().cols.end();
-            for (auto it = Store().cols.begin(); it != Store().cols.end(); ++it) {
-                if (oldest == Store().cols.end() || it->second->last_use < oldest->second->last_use) {
-                    oldest = it;
-                }
-            }
-            if (oldest == Store().cols.end()) break;
-            Store().used_bytes = (Store().used_bytes >= oldest->second->vram_bytes)
-                                     ? (Store().used_bytes - oldest->second->vram_bytes)
-                                     : 0u;
-            Store().cols.erase(oldest);
-        }
-        if (hipMalloc(dst, bytes) == hipSuccess) return true;
-        (void)hipGetLastError();
-    }
-    return false;
-}
-
 static void *DictBuilderCreate(ColKey key, uint64_t total_rows) {
     if (!total_rows || total_rows > (1ULL << 30)) return nullptr;
     int dev = -1;
@@ -787,8 +792,11 @@ static void *DictBuilderCreate(ColKey key, uint64_t total_rows) {
 
     const size_t row_codes_bytes = size_t(total_rows) * sizeof(uint32_t);
     {
-        std::lock_guard<std::mutex> slk(Store().mu);
-        Store().EvictFor(row_codes_bytes);
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> slk(Store().mu);
+            Store().EvictForLocked(row_codes_bytes, garbage);
+        }
     }
     if (!StoreAllocWithEvict(&b->d_row_codes, row_codes_bytes)) return nullptr;
 
@@ -1167,8 +1175,11 @@ static int DictBuilderFinish(void *raw) {
     const size_t base_vram   = b_row_codes + b_row_len + b_dbytes + b_doff + b_dlen;
 
     {
-        std::lock_guard<std::mutex> slk(Store().mu);
-        Store().EvictFor(base_vram);
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> slk(Store().mu);
+            Store().EvictForLocked(base_vram, garbage);
+        }
     }
 
     auto col = std::make_shared<GpuVarcharDictCol>();
@@ -1194,8 +1205,11 @@ static int DictBuilderFinish(void *raw) {
     const size_t final_vram = base_vram + b_sparse;
 
     {
-        std::lock_guard<std::mutex> slk(Store().mu);
-        Store().EvictFor(final_vram);
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> slk(Store().mu);
+            Store().EvictForLocked(final_vram, garbage);
+        }
     }
 
     if (!StoreAllocWithEvict(&col->d_dict_bytes, b_dbytes) ||
@@ -4579,6 +4593,17 @@ extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1() {
         tqex_gpu_store_internal::ResSelectiveGroupedTopN,
         // General Resident GPU Grouped Fixed Multi-Agg Operator
         tqex_gpu_store_internal::ResGroupedFixedMultiAgg,
+        // Compressed Native Storage Uploads, Sparse RowGroup Operators, Length-Avg v2 & Diagnostics
+        tqex_gpu_store_internal::StoreUploadFixedComp,
+        tqex_gpu_store_internal::StoreUploadVarcharNativeComp,
+        tqex_gpu_store_internal::StoreHasSparseRg,
+        tqex_gpu_store_internal::StoreUploadSparseRgFixed,
+        tqex_gpu_store_internal::StoreUploadSparseRgVarchar,
+        tqex_gpu_store_internal::ResSparseSelectiveGrouped,
+        tqex_gpu_store_internal::ResSparseContainsGrouped,
+        tqex_gpu_store_internal::ResSparseFilteredTopN,
+        ResFixedLenAvgTopNV2,
+        StoreGetStorageStats,
     };
     return &api;
 }

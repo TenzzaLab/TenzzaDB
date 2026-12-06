@@ -61,6 +61,7 @@ namespace {
 
 constexpr const char *TQEX_STATE_KEY = "tqex_optimizer_hook";
 constexpr const char *TQEX_STATUS_FUNCTION = "tqex_hook_status";
+constexpr const char *TQEX_STORAGE_STATS_FUNCTION = "tqex_storage_stats";
 
 string NativePlanKindDefaultOperatorFamily(NativePlanKind kind) {
     switch (kind) {
@@ -1145,7 +1146,8 @@ bool PlanContainsStatusFunction(const LogicalOperator &op) {
     }
     if (op.type == LogicalOperatorType::LOGICAL_GET) {
         auto &get = op.Cast<LogicalGet>();
-        if (get.function.name == TQEX_STATUS_FUNCTION) {
+        if (get.function.name == TQEX_STATUS_FUNCTION ||
+            get.function.name == TQEX_STORAGE_STATS_FUNCTION) {
             return true;
         }
     }
@@ -1173,7 +1175,8 @@ bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op) {
     }
     if (op.type == PhysicalOperatorType::TABLE_SCAN) {
         auto &scan = op.Cast<PhysicalTableScan>();
-        if (scan.function.name == TQEX_STATUS_FUNCTION) {
+        if (scan.function.name == TQEX_STATUS_FUNCTION ||
+            scan.function.name == TQEX_STORAGE_STATS_FUNCTION) {
             return true;
         }
     }

@@ -24,6 +24,90 @@ enum ColLayout : int32_t {
     COL_VARCHAR_FLAT = 2,
     COL_VARCHAR_COMP = 3,
     COL_VARCHAR_DICT = 4,
+    COL_VARCHAR_NATIVE_COMP = 5,
+    COL_FIXED_COMP = 6,
+};
+
+enum TqexValidityKind : int32_t {
+    TQEX_VALID_ALL_VALID = 0,
+    TQEX_VALID_ALL_NULL = 1,
+    TQEX_VALID_BITMASK = 2, // LSB-first uint64_t bitmask words (1 bit/row, 1=valid)
+};
+
+enum TqexFixedCompEncoding : int32_t {
+    TQEX_FIXED_SEG_CONST_VAL = 0,      // 0 payload bytes; scalar value in const_val
+    TQEX_FIXED_SEG_CONST_ALL_NULL = 1, // 0 payload bytes; all rows NULL
+    TQEX_FIXED_SEG_RLE = 2,            // raw persistent RLE segment (values at +8, uint16_t run_lengths at +aux_off)
+    TQEX_FIXED_SEG_BITPACKING = 3,     // raw persistent BitPacking segment (downwards metadata ending at +aux_off)
+    TQEX_FIXED_SEG_UNCOMPRESSED = 4,   // raw src_width values[row_count]
+};
+
+enum TqexBitpackingMode : uint8_t {
+    TQEX_BP_CONSTANT = 2,
+    TQEX_BP_CONSTANT_DELTA = 3,
+    TQEX_BP_DELTA_FOR = 4,
+    TQEX_BP_FOR = 5,
+};
+
+enum TqexVarcharNativeEncoding : int32_t {
+    TQEX_VNATIVE_SEG_LOCAL_DICT = 0,           // raw bitpacked codes + idx_buf + backwards dict bytes + empty_code
+    TQEX_VNATIVE_SEG_FSST = 1,                 // raw bitpacked clens + backwards cbytes + 256-entry symbol tables + validity
+    TQEX_VNATIVE_SEG_UNCOMPRESSED_INBLOCK = 2, // int32_t offsets[row_count] + backwards bytes (bytes_ptr + bytes_len - offsets[i]) + validity
+    TQEX_VNATIVE_SEG_FALLBACK_FLAT = 3,        // forward uint32_t ends[row_count+1] + forward bytes + validity
+};
+
+struct TqexFixedCompSegInput {
+    uint64_t row_start;             // row offset relative to column (or RowGroup for sparse slice)
+    uint32_t row_count;             // number of rows in this segment
+    int32_t encoding;               // TqexFixedCompEncoding
+    uint8_t src_width;              // 1, 2, 4, or 8 bytes
+    uint8_t is_signed;              // 1 = signed integer, 0 = unsigned integer
+    uint8_t seg_has_null;           // 1 iff segment can contain NULLs (gates RLE run-weight shortcut)
+    uint8_t valid_kind;             // TqexValidityKind
+    int64_t const_val;              // value for TQEX_FIXED_SEG_CONST_VAL
+    int64_t min_val;                // exact segment min from storage statistics (when has_minmax != 0)
+    int64_t max_val;                // exact segment max from storage statistics (when has_minmax != 0)
+    int32_t has_minmax;             // 1 if min_val/max_val are valid storage bounds
+    uint32_t entry_count;           // RLE entry count, or BitPacking group count
+    uint32_t aux_off;               // RLE run_lengths byte offset, or BitPacking meta_end_off
+    uint32_t payload_bytes;         // byte length of payload_ptr
+    const uint8_t *payload_ptr;     // pinned block / host buffer pointer (nullptr for CONST_*)
+    uint32_t valid_bytes;           // byte length of valid_bits_ptr (for TQEX_VALID_BITMASK)
+    uint32_t _pad;
+    const uint64_t *valid_bits_ptr; // LSB-first packed validity words (nullptr unless TQEX_VALID_BITMASK)
+};
+
+struct TqexVarcharNativeSegInput {
+    uint64_t row_start;             // row offset relative to column (or RowGroup for sparse slice)
+    uint32_t row_count;             // number of rows in this segment
+    int32_t encoding;               // TqexVarcharNativeEncoding
+    uint8_t bit_width;              // bitpacking width (0..32) for LOCAL_DICT codes or FSST compressed lengths
+    uint8_t has_symtable;           // FSST: 1 if symbol table present, 0 if all empty/NULL
+    uint8_t seg_has_null;           // 1 iff segment can contain NULLs
+    uint8_t valid_kind;             // TqexValidityKind
+    uint32_t num_entries;           // LOCAL_DICT: total dictionary entries (code 0 = NULL)
+    uint32_t empty_code;            // LOCAL_DICT: unique empty-string code, or 0xFFFFFFFFu if none
+    uint32_t packed_bytes;          // byte length of packed_ptr
+    const uint8_t *packed_ptr;      // raw bitpacked codes (LOCAL_DICT) or compressed lengths (FSST)
+    uint32_t idx_count;             // LOCAL_DICT: num_entries; UNCOMPRESSED_INBLOCK: row_count; FALLBACK_FLAT: row_count+1
+    uint32_t bytes_len;             // byte length of bytes_ptr
+    const uint32_t *idx_ptr;        // LOCAL_DICT idx_buf; UNCOMPRESSED_INBLOCK int32 offsets; FALLBACK_FLAT forward ends
+    const uint8_t *bytes_ptr;       // backwards pool for LOCAL_DICT/FSST/UNCOMPRESSED_INBLOCK; forward for FALLBACK_FLAT
+    const uint64_t *fsst_sym_table; // [256] FSST symbols (when encoding == FSST && has_symtable != 0)
+    const uint8_t *fsst_sym_len;    // [256] byte length per FSST symbol
+    const uint8_t *fsst_sym_utf8_len; // [256] UTF-8 codepoint count (non-continuation bytes) per FSST symbol
+    const uint64_t *fsst_sym_has_nl;  // [4] 256-bit mask: bit c set iff FSST symbol c contains '\n'
+    uint32_t valid_bytes;           // byte length of valid_bits_ptr (for TQEX_VALID_BITMASK)
+    uint32_t _pad;
+    const uint64_t *valid_bits_ptr; // LSB-first packed validity words (nullptr unless TQEX_VALID_BITMASK)
+};
+
+struct TqexGpuStorageStats {
+    uint64_t eviction_count;
+    uint64_t resident_bytes;
+    int32_t last_col_layout;        // ColLayout of most recently uploaded column or sparse slice
+    uint32_t _pad;
+    uint64_t compressed_segs_loaded;
 };
 
 enum ResFixedReduceOp : int32_t {
@@ -405,6 +489,41 @@ struct GpuColumnStoreAPI {
         int64_t *out_keys, uint8_t *out_key_nulls,
         uint64_t *out_agg_lo, int64_t *out_agg_hi, int64_t *out_agg_cnt,
         int max_out, int *out_num_groups);
+
+    // Compressed Native Storage Uploads, Sparse RowGroup Operators, Length-Avg v2 & Diagnostics
+    // (strictly appended after res_grouped_fixed_multi_agg to preserve existing ABI offsets).
+    int (*upload_fixed_comp)(ColKey key, const TqexFixedCompSegInput *segs, uint32_t num_segs,
+                             uint64_t total_rows, int32_t src_width_bytes, int32_t is_signed,
+                             int32_t has_null);
+    int (*upload_varchar_native_comp)(ColKey key, const TqexVarcharNativeSegInput *segs,
+                                      uint32_t num_segs, uint64_t total_rows, int32_t has_null);
+    int32_t (*has_sparse_rg)(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
+                             uint32_t rg_idx);
+    int (*upload_sparse_rg_fixed)(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
+                                  uint32_t rg_idx, uint64_t rg_start, uint32_t rg_count,
+                                  const TqexFixedCompSegInput *segs, uint32_t num_segs,
+                                  int32_t src_width_bytes, int32_t is_signed, int32_t has_null);
+    int (*upload_sparse_rg_varchar)(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
+                                    uint32_t rg_idx, uint64_t rg_start, uint32_t rg_count,
+                                    const TqexVarcharNativeSegInput *segs, uint32_t num_segs,
+                                    int32_t has_null);
+    int (*res_sparse_selective_grouped)(const ResSelectiveGroupSpec *spec,
+                                        const uint32_t *rg_ids, uint32_t num_rgs,
+                                        ResSelectiveGroupEmitFn emit, void *user_ctx);
+    int (*res_sparse_contains_grouped)(const ResContainsGroupSpec *spec,
+                                       const uint32_t *rg_ids, uint32_t num_rgs,
+                                       ResContainsGroupEmitFn emit, void *user_ctx);
+    int (*res_sparse_filtered_topn)(const ResFilteredTopNSpec *spec,
+                                    const uint32_t *rg_ids, uint32_t num_rgs,
+                                    uint32_t *out_row_ids, uint32_t *out_count,
+                                    uint32_t emit_str_col_idx, ResTopNStrEmitFn str_emit,
+                                    void *str_ctx);
+    int (*res_fixed_len_avg_topn_v2)(uint64_t table_hash, uint64_t row_count,
+                                     uint32_t key_col_idx, uint32_t str_col_idx,
+                                     int32_t byte_length, int32_t filter_nonempty,
+                                     uint64_t min_count_excl, int32_t descending, unsigned window,
+                                     FixedLenAvgRow *out, unsigned *written);
+    int (*get_storage_stats)(TqexGpuStorageStats *out);
 };
 
 } // namespace tqex_gpu_store

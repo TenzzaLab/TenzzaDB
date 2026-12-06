@@ -343,6 +343,7 @@ struct NativePlan {
     vector<int32_t> grouped_order_descending;
     vector<int32_t> grouped_order_nulls_first;
     bool grouped_unordered_limit = false;
+    bool grouped_aggregate_free = false;
     bool grouped_ordered_full = false;
     bool grouped_filtered_topn = false;
     idx_t grouped_having_count_aggregate_index = 0;

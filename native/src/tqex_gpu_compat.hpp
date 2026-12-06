@@ -42,6 +42,7 @@ using hipDeviceAttribute_t = cudaDeviceAttr;
 
 constexpr hipError_t hipSuccess = cudaSuccess;
 constexpr hipError_t hipErrorOutOfMemory = cudaErrorMemoryAllocation;
+constexpr hipError_t hipErrorNotReady = cudaErrorNotReady;
 constexpr hipDeviceAttribute_t hipDeviceAttributeL2CacheSize = cudaDevAttrL2CacheSize;
 constexpr unsigned int hipStreamNonBlocking = cudaStreamNonBlocking;
 constexpr unsigned int hipEventDisableTiming = cudaEventDisableTiming;
@@ -94,6 +95,9 @@ inline hipError_t hipStreamCreateWithFlags(hipStream_t *stream, unsigned int fla
 }
 inline hipError_t hipStreamDestroy(hipStream_t stream) { return cudaStreamDestroy(stream); }
 inline hipError_t hipStreamSynchronize(hipStream_t stream) { return cudaStreamSynchronize(stream); }
+inline hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned int flags = 0) {
+    return cudaStreamWaitEvent(stream, event, flags);
+}
 inline hipError_t hipStreamIsCapturing(hipStream_t stream, hipStreamCaptureStatus *status) {
     return cudaStreamIsCapturing(stream, status);
 }
@@ -105,4 +109,5 @@ inline hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream = nullptr)
     return cudaEventRecord(event, stream);
 }
 inline hipError_t hipEventSynchronize(hipEvent_t event) { return cudaEventSynchronize(event); }
+inline hipError_t hipEventQuery(hipEvent_t event) { return cudaEventQuery(event); }
 #endif
