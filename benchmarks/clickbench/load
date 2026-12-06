@@ -66,6 +66,7 @@ load_sql = load_sql.replace("'hits.parquet'", f"'{resolved_parquet}'")
 conn = duckdb.connect(os.fspath(tmp_db), config={"threads": "8"})
 try:
     conn.execute(create_sql)
+    conn.execute("SET preserve_insertion_order=false")
     conn.execute(load_sql)
     conn.execute("CHECKPOINT")
 except Exception:
@@ -77,6 +78,10 @@ except Exception:
 conn.close()
 os.replace(tmp_db, db_file)
 PY
+
+    if [ -z "${RANDOM_SKIP_SYNC:-}" ]; then
+        sync
+    fi
 
     "${SCRIPT_DIR}/start"
     ready=0
@@ -110,13 +115,12 @@ if [ "${http_code}" != "200" ]; then
     exit 1
 fi
 
-elapsed="$("${PY}" -c 'import json,sys; d=json.load(sys.stdin); print(d["elapsed"])' < "${tmp_resp}")" || {
+elapsed="$(sed -nE 's/.*"elapsed"[[:space:]]*:[[:space:]]*([0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?).*/\1/p' "${tmp_resp}")"
+elapsed="${elapsed%%$'\n'*}"
+if [ -z "${elapsed}" ]; then
     echo "load: /load returned invalid JSON:" >&2
     cat "${tmp_resp}" >&2
     exit 1
-}
+fi
 
 echo "Load (server-reported): ${elapsed}s"
-if [ -z "${RANDOM_SKIP_SYNC:-}" ]; then
-    sync
-fi

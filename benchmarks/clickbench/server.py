@@ -58,21 +58,32 @@ MEMORY_LIMIT_RE = re.compile(r"^[1-9]\d*(?:KB|MB|GB|TB)$")
 
 
 def detect_cuda_available() -> bool:
-    """Detect whether at least one CUDA GPU is available without importing PyTorch."""
+    """Detect whether at least one CUDA or AMD ROCm HIP GPU is available without importing PyTorch."""
     for lib_name in ("libcuda.so.1", "libcuda.so"):
         try:
             lib = ctypes.CDLL(lib_name)
         except OSError:
             continue
         try:
-            if lib.cuInit(0) != 0:
-                return False
-            count = ctypes.c_int(0)
-            if lib.cuDeviceGetCount(ctypes.byref(count)) != 0:
-                return False
-            return count.value > 0
+            if lib.cuInit(0) == 0:
+                count = ctypes.c_int(0)
+                if lib.cuDeviceGetCount(ctypes.byref(count)) == 0 and count.value > 0:
+                    return True
         except Exception:
-            return False
+            pass
+        break
+    for lib_name in ("libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so"):
+        try:
+            lib = ctypes.CDLL(lib_name)
+        except OSError:
+            continue
+        try:
+            count = ctypes.c_int(0)
+            if lib.hipGetDeviceCount(ctypes.byref(count)) == 0 and count.value > 0:
+                return True
+        except Exception:
+            pass
+        break
     return False
 
 
