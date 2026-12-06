@@ -9,12 +9,112 @@ static bool TlIsIntegralType(const LogicalType &t) {
            t == LogicalType::INTEGER || t == LogicalType::BIGINT;
 }
 
+static bool TlTableFilterIsNonEmptyString(const TableFilter &tf) {
+    if (tf.filter_type == TableFilterType::OPTIONAL_FILTER) {
+        const auto &opt = tf.Cast<OptionalFilter>();
+        return opt.child_filter && TlTableFilterIsNonEmptyString(*opt.child_filter);
+    }
+    if (tf.filter_type == TableFilterType::CONJUNCTION_AND) {
+        const auto &conj = tf.Cast<ConjunctionAndFilter>();
+        const TableFilter *found = nullptr;
+        for (idx_t i = 0; i < conj.child_filters.size(); ++i) {
+            const auto &ch = conj.child_filters[i];
+            if (!ch) continue;
+            if (ch->filter_type == TableFilterType::IS_NOT_NULL) continue;
+            if (found) return false;
+            found = ch.get();
+        }
+        return found && TlTableFilterIsNonEmptyString(*found);
+    }
+    if (tf.filter_type != TableFilterType::CONSTANT_COMPARISON) return false;
+    const auto &cmp = tf.Cast<ConstantFilter>();
+    return cmp.comparison_type == ExpressionType::COMPARE_NOTEQUAL &&
+           !cmp.constant.IsNull() && cmp.constant.type() == LogicalType::VARCHAR &&
+           cmp.constant.GetValue<string>().empty();
+}
+
+#ifdef TQEX_PACKED_VARCHAR_130
+static bool TlExtractSinglePlanIntFilter(const NativePlan &plan, idx_t &scan_col_out,
+                                         int32_t &pred_op_out, int64_t &val_out) {
+    using namespace tqex_tcr_fused;
+    if (plan.filter_clauses.empty() || plan.filter_root_index < 0 ||
+        static_cast<idx_t>(plan.filter_root_index) >= plan.filter_clauses.size()) {
+        return false;
+    }
+    const NativeFilterClauseSpec *cmp_clause = nullptr;
+    const NativeFilterClauseSpec &root =
+        plan.filter_clauses[static_cast<idx_t>(plan.filter_root_index)];
+    if (root.kind == TQEX_FILTER_CLAUSE_COMPARE) {
+        cmp_clause = &root;
+    } else if (root.kind == TQEX_FILTER_CLAUSE_AND &&
+               root.left_index >= 0 && root.right_index >= 0 &&
+               static_cast<idx_t>(root.left_index) < plan.filter_clauses.size() &&
+               static_cast<idx_t>(root.right_index) < plan.filter_clauses.size()) {
+        const NativeFilterClauseSpec &lhs =
+            plan.filter_clauses[static_cast<idx_t>(root.left_index)];
+        const NativeFilterClauseSpec &rhs =
+            plan.filter_clauses[static_cast<idx_t>(root.right_index)];
+        if (lhs.kind == TQEX_FILTER_CLAUSE_IS_NOT_NULL &&
+            rhs.kind == TQEX_FILTER_CLAUSE_COMPARE &&
+            lhs.column_index == rhs.column_index) {
+            cmp_clause = &rhs;
+        } else if (rhs.kind == TQEX_FILTER_CLAUSE_IS_NOT_NULL &&
+                   lhs.kind == TQEX_FILTER_CLAUSE_COMPARE &&
+                   lhs.column_index == rhs.column_index) {
+            cmp_clause = &lhs;
+        }
+    }
+    if (!cmp_clause || cmp_clause->column_index < 0 ||
+        static_cast<idx_t>(cmp_clause->column_index) >= plan.filter_input_indices.size()) {
+        return false;
+    }
+    int64_t c = 0;
+    if (!TqexExtractIntConstant(cmp_clause->scalar_value, c)) {
+        return false;
+    }
+    switch (cmp_clause->compare_kind) {
+    case TQEX_FILTER_COMPARE_NE:
+        pred_op_out = PRED_NE;
+        val_out = c;
+        break;
+    case TQEX_FILTER_COMPARE_EQ:
+        pred_op_out = PRED_EQ;
+        val_out = c;
+        break;
+    case TQEX_FILTER_COMPARE_GT:
+        pred_op_out = PRED_GT;
+        val_out = c;
+        break;
+    case TQEX_FILTER_COMPARE_LT:
+        pred_op_out = PRED_LT;
+        val_out = c;
+        break;
+    case TQEX_FILTER_COMPARE_GE:
+        if (c == std::numeric_limits<int64_t>::min()) return false;
+        pred_op_out = PRED_GT;
+        val_out = c - 1LL;
+        break;
+    case TQEX_FILTER_COMPARE_LE:
+        if (c == std::numeric_limits<int64_t>::max()) return false;
+        pred_op_out = PRED_LT;
+        val_out = c + 1LL;
+        break;
+    default:
+        return false;
+    }
+    scan_col_out = plan.filter_input_indices[static_cast<idx_t>(cmp_clause->column_index)];
+    return true;
+}
+#endif
+
 static bool TlFixedScanCommonEligible(const NativePlan &plan,
-                                      const TqexExecutionSourceState &state) {
+                                      const TqexExecutionSourceState &state,
+                                      bool allow_plan_filter = false) {
     if (state.resident_cache_hit || plan.cuda_graph_policy == TqexFusionPolicy::REQUIRED ||
         !plan.aggregate_backend || plan.aggregate_backend.Metadata()->DeviceIndex() != 0 ||
         !plan.scan || !plan.scan->bind_data || plan.scan->function.name != "seq_scan" ||
-        plan.filter_program || !plan.filter_clauses.empty() || plan.filter_root_index >= 0 ||
+        (!allow_plan_filter &&
+         (plan.filter_program || !plan.filter_clauses.empty() || plan.filter_root_index >= 0)) ||
         plan.fused_expression_program || !plan.string_filters.empty() ||
         !plan.string_transforms.empty() || plan.string_case ||
         !plan.expression_instructions.empty() || !plan.expression_outputs.empty() ||
@@ -23,10 +123,6 @@ static bool TlFixedScanCommonEligible(const NativePlan &plan,
     }
     auto &table = plan.scan->bind_data->Cast<TableScanBindData>().table;
     if (!table.IsDuckTable() || !table.ParentCatalog().GetAttached().IsReadOnly()) {
-        return false;
-    }
-    const auto rows = table.GetStorage().GetTotalRows();
-    if (state.resident_cache_build && rows <= TQEX_PREPARED_UNGROUPED_AGGREGATE_MAX_ROWS) {
         return false;
     }
     return true;
@@ -119,9 +215,12 @@ static bool TryTlFixedScanReduce(ExecutionContext &ctx, const NativePlan &plan,
                                  const TqexExecutionSourceState &state,
                                  vector<tqex_aggregate_result> &results) {
     using namespace tqex_tcr_fused;
-    if (!TlFixedScanCommonEligible(plan, state) || plan.aggregates.empty()) {
+    if (!TlFixedScanCommonEligible(plan, state, /*allow_plan_filter=*/true) ||
+        plan.aggregates.empty()) {
         return false;
     }
+    const bool has_plan_filter =
+        plan.filter_program || !plan.filter_clauses.empty() || plan.filter_root_index >= 0;
     const auto *api = plan.aggregate_backend.Metadata()->FixedReduceTLAPI();
     if (!api) {
         return false;
@@ -141,11 +240,14 @@ static bool TryTlFixedScanReduce(ExecutionContext &ctx, const NativePlan &plan,
     if (plan.aggregates.size() == 1 &&
         plan.aggregates[0].backend_spec.kind == TQEX_AGGREGATE_KIND_COUNT_STAR &&
         plan.aggregates[0].result_type == LogicalType::BIGINT &&
-        plan.ungrouped_affine_outputs.empty() && ScanFiltersPushed(plan)) {
+        plan.ungrouped_affine_outputs.empty() &&
+        (ScanFiltersPushed(plan) || has_plan_filter)) {
         mode = FIXED_FILTER_COUNT_I16;
         pred_op = PRED_NE;
         cmp_val = 0;
         filtered_count_star_only = true;
+    } else if (has_plan_filter) {
+        return false;
     } else if (scan.projection_ids.empty() && scan.output_types.size() == 1 &&
                scan.output_types[0] == LogicalType::SMALLINT) {
         bool ok = true;
@@ -243,10 +345,14 @@ static bool TryTlFixedScanReduce(ExecutionContext &ctx, const NativePlan &plan,
         if (ok) {
             mode = FIXED_REDUCE_2COL_I64_128;
         }
-    } else if (scan.projection_ids.empty() && scan.output_types.size() == 1 &&
-               (scan.output_types[0] == LogicalType::INTEGER ||
-                scan.output_types[0] == LogicalType::DATE) &&
-               plan.ungrouped_affine_outputs.empty()) {
+    }
+    bool minmax_stream_unsupported = false;
+    if (mode < 0 && scan.projection_ids.empty() && scan.output_types.size() == 1 &&
+        (TlIsIntegralType(scan.output_types[0]) ||
+         scan.output_types[0] == LogicalType::DATE ||
+         scan.output_types[0] == LogicalType::TIMESTAMP ||
+         scan.output_types[0] == LogicalType::TIMESTAMP_TZ) &&
+        plan.ungrouped_affine_outputs.empty()) {
         bool ok = true;
         for (const auto &agg : plan.aggregates) {
             const auto k = agg.backend_spec.kind;
@@ -267,6 +373,9 @@ static bool TryTlFixedScanReduce(ExecutionContext &ctx, const NativePlan &plan,
         }
         if (ok) {
             mode = FIXED_MINMAX_I32;
+            minmax_stream_unsupported =
+                (scan.output_types[0] != LogicalType::INTEGER &&
+                 scan.output_types[0] != LogicalType::DATE);
         }
     }
 
@@ -289,21 +398,37 @@ static bool TryTlFixedScanReduce(ExecutionContext &ctx, const NativePlan &plan,
                 bool res_ok = false;
 
                 if (filtered_count_star_only) {
-                    if (ScanFiltersPushed(plan) && scan.table_filters->filters.size() == 1) {
+                    if (ScanFiltersPushed(plan) && !has_plan_filter &&
+                        scan.table_filters->filters.size() == 1) {
                         const auto &tf_entry = *scan.table_filters->filters.begin();
                         if (tf_entry.first < scan.column_ids.size() &&
                             !scan.column_ids[tf_entry.first].IsVirtualColumn() &&
                             TqexExtractSingleIntFilter(*tf_entry.second, res_pred, res_cmp)) {
                             const auto &cid = scan.column_ids[tf_entry.first];
                             t0 = dt.GetColumn(cid.ToLogical()).GetType();
-                            if (TlIsIntegralType(t0) || t0 == LogicalType::DATE) {
+                            if (TlIsIntegralType(t0) || t0 == LogicalType::DATE ||
+                                t0 == LogicalType::TIMESTAMP || t0 == LogicalType::TIMESTAMP_TZ) {
+                                si0 = ResolveLateFetchStorageIndex(dt, cid);
+                                res_op = tqex_gpu_store::RES_OP_FILTER_COUNT;
+                                res_ok = true;
+                            }
+                        }
+                    } else if (!ScanFiltersPushed(plan) && has_plan_filter) {
+                        idx_t fcol = 0;
+                        if (TlExtractSinglePlanIntFilter(plan, fcol, res_pred, res_cmp) &&
+                            fcol < scan.column_ids.size() &&
+                            !scan.column_ids[fcol].IsVirtualColumn()) {
+                            const auto &cid = scan.column_ids[fcol];
+                            t0 = dt.GetColumn(cid.ToLogical()).GetType();
+                            if (TlIsIntegralType(t0) || t0 == LogicalType::DATE ||
+                                t0 == LogicalType::TIMESTAMP || t0 == LogicalType::TIMESTAMP_TZ) {
                                 si0 = ResolveLateFetchStorageIndex(dt, cid);
                                 res_op = tqex_gpu_store::RES_OP_FILTER_COUNT;
                                 res_ok = true;
                             }
                         }
                     }
-                } else if (!ScanFiltersPushed(plan)) {
+                } else if (!ScanFiltersPushed(plan) && !has_plan_filter) {
                     if ((mode == FIXED_REDUCE_1COL_I16 || mode == FIXED_REDUCE_1COL_I64_128 ||
                          mode == FIXED_MINMAX_I32) &&
                         !scan.column_ids.empty() && !scan.column_ids[0].IsVirtualColumn()) {
@@ -326,16 +451,65 @@ static bool TryTlFixedScanReduce(ExecutionContext &ctx, const NativePlan &plan,
                 }
 
                 if (res_ok) {
-                    const unsigned sw = TqexGpuStoreWorkers(ctx.client, total_table_rows);
+                    if (res_op == tqex_gpu_store::RES_OP_MINMAX) {
+                        bool need_nonnull_count = false;
+                        for (idx_t i = 0; i < plan.aggregates.size(); ++i) {
+                            if (plan.aggregates[i].backend_spec.kind == TQEX_AGGREGATE_KIND_COUNT_VALUE) {
+                                need_nonnull_count = true;
+                                break;
+                            }
+                        }
+                        tqex::RowGroupCollectionView rg_view;
+                        std::vector<StorageIndex> empty_cols;
+                        tqex::TableZoneMapSummary summary;
+                        if (rg_view.Init(ctx.client, dt, empty_cols) &&
+                            tqex::RowGroupPruner::ComputeTableZoneMapSummary(
+                                *rg_view.Collection(), si0.GetPrimaryIndex(), t0, summary) &&
+                            summary.valid && summary.has_minmax &&
+                            (!need_nonnull_count || !summary.can_have_null)) {
+                            tqex::AddStorageRgPruned(static_cast<int64_t>(summary.total_rgs));
+                            results.assign(plan.aggregates.size(), {});
+                            for (idx_t i = 0; i < plan.aggregates.size(); ++i) {
+                                const auto &agg = plan.aggregates[i];
+                                auto &out_res = results[i];
+                                const auto k = agg.backend_spec.kind;
+                                out_res.value_kind = TQEX_AGGREGATE_VALUE_KIND_INT64;
+                                if (k == TQEX_AGGREGATE_KIND_COUNT_STAR ||
+                                    k == TQEX_AGGREGATE_KIND_COUNT_VALUE) {
+                                    out_res.int64_value = static_cast<int64_t>(summary.total_rows);
+                                } else if (k == TQEX_AGGREGATE_KIND_MIN) {
+                                    out_res.int64_value = summary.min_val;
+                                    out_res.is_null = false;
+                                } else if (k == TQEX_AGGREGATE_KIND_MAX) {
+                                    out_res.int64_value = summary.max_val;
+                                    out_res.is_null = false;
+                                }
+                            }
+                            TraceFixedScanReduce("tl_res_minmax_zonemap", summary.total_rows);
+                            return true;
+                        }
+                    }
+
+                    const uint64_t th = TqexGpuTableHash(dt);
                     plan.aggregate_backend.Wait();
-                    bool loaded = EnsureGpuFixedColumn(ctx.client, dt, si0, t0, sw, store);
-                    if (loaded && res_op == tqex_gpu_store::RES_OP_REDUCE_2COL) {
-                        loaded = EnsureGpuFixedColumn(ctx.client, dt, si1, t1, sw, store);
+                    bool loaded = false;
+                    if (store->res_fixed_reduce) {
+                        if (res_op == tqex_gpu_store::RES_OP_REDUCE_2COL) {
+                            std::vector<GpuFixedCompColSpec> cols;
+                            cols.reserve(2u);
+                            cols.push_back(GpuFixedCompColSpec(si0, t0));
+                            cols.push_back(GpuFixedCompColSpec(si1, t1));
+                            loaded = EnsureGpuFixedCompColumns(ctx.client, dt, th, total_table_rows,
+                                                               cols, store);
+                        } else {
+                            loaded = EnsureGpuFixedCompColumn(ctx.client, dt, th, total_table_rows,
+                                                              si0, t0, store);
+                        }
                     }
                     if (loaded) {
                         FixedReduceResult reduced{};
                         const int rc = store->res_fixed_reduce(
-                            TqexGpuTableHash(dt), total_table_rows,
+                            th, total_table_rows,
                             static_cast<uint32_t>(si0.GetPrimaryIndex()),
                             res_op == tqex_gpu_store::RES_OP_REDUCE_2COL
                                 ? static_cast<uint32_t>(si1.GetPrimaryIndex())
@@ -398,6 +572,14 @@ static bool TryTlFixedScanReduce(ExecutionContext &ctx, const NativePlan &plan,
         }
     }
 #endif
+
+    if (minmax_stream_unsupported || has_plan_filter) {
+        return false;
+    }
+    if (state.resident_cache_build &&
+        total_table_rows <= TQEX_PREPARED_UNGROUPED_AGGREGATE_MAX_ROWS) {
+        return false;
+    }
 
     const auto runtime = CreateNativeScanRuntimeState(ctx, scan);
     const auto workers = FixedScanWorkers(ctx, runtime);
@@ -593,11 +775,14 @@ static bool TryTlDistinctI64Scan(ExecutionContext &ctx, const NativePlan &plan,
     }
     const auto &agg = plan.aggregates[0];
     const auto &scan = *plan.scan;
+    const bool supported_distinct_type =
+        TlIsIntegralType(agg.input_type) || agg.input_type == LogicalType::DATE ||
+        agg.input_type == LogicalType::TIMESTAMP || agg.input_type == LogicalType::TIMESTAMP_TZ;
     if (agg.string_distinct || agg.decimal_product_sum ||
         agg.backend_spec.kind != TQEX_AGGREGATE_KIND_COUNT_DISTINCT ||
-        agg.backend_spec.input_index != 0 || agg.input_type != LogicalType::BIGINT ||
+        agg.backend_spec.input_index != 0 || !supported_distinct_type ||
         agg.result_type != LogicalType::BIGINT || !scan.projection_ids.empty() ||
-        scan.output_types.size() != 1 || scan.output_types[0] != LogicalType::BIGINT) {
+        scan.output_types.size() != 1 || scan.output_types[0] != agg.input_type) {
         return false;
     }
     const auto *api = plan.aggregate_backend.Metadata()->DistinctI64TLAPI();
@@ -614,15 +799,17 @@ static bool TryTlDistinctI64Scan(ExecutionContext &ctx, const NativePlan &plan,
         !scan.column_ids[0].IsVirtualColumn()) {
         auto &table_entry = scan.bind_data->Cast<TableScanBindData>().table;
         const auto *store = plan.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-        if (store && TqexGpuStoreEnabled() && table_entry.IsDuckTable()) {
+        if (store && store->res_distinct_i64 && TqexGpuStoreEnabled() &&
+            table_entry.IsDuckTable()) {
             auto &dt = table_entry.Cast<DuckTableEntry>();
             if (TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
                 const StorageIndex col_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[0]);
-                const unsigned sw = TqexGpuStoreWorkers(ctx.client, total_rows);
+                const uint64_t th = TqexGpuTableHash(dt);
                 plan.aggregate_backend.Wait();
-                if (EnsureGpuFixedColumn(ctx.client, dt, col_si, scan.output_types[0], sw, store)) {
+                if (EnsureGpuFixedCompColumn(ctx.client, dt, th, total_rows, col_si,
+                                             scan.output_types[0], store)) {
                     uint64_t distinct_count = 0;
-                    if (store->res_distinct_i64(TqexGpuTableHash(dt), total_rows,
+                    if (store->res_distinct_i64(th, total_rows,
                                                 static_cast<uint32_t>(col_si.GetPrimaryIndex()),
                                                 &distinct_count) == 0) {
                         results.assign(1, {});
@@ -636,6 +823,12 @@ static bool TryTlDistinctI64Scan(ExecutionContext &ctx, const NativePlan &plan,
         }
     }
 #endif
+    if (agg.input_type != LogicalType::BIGINT) {
+        return false;
+    }
+    if (state.resident_cache_build && total_rows <= TQEX_PREPARED_UNGROUPED_AGGREGATE_MAX_ROWS) {
+        return false;
+    }
     const auto runtime = CreateNativeScanRuntimeState(ctx, scan);
     const auto workers = FixedScanWorkers(ctx, runtime);
     if (!workers) {
@@ -716,7 +909,7 @@ static bool GetTlPairHeavyLayout(const NativePlan &p, const TqexExecutionSourceS
     if (p.grouped_keys.size() != 2 || p.grouped_aggregates.size() != 3 ||
         !p.scan || !p.scan->bind_data || p.scan->function.name != "seq_scan" ||
         !p.aggregate_backend || p.aggregate_backend.Metadata()->DeviceIndex() != 0 ||
-        s.resident_cache_hit || s.resident_cache_build ||
+        s.resident_cache_hit || p.cuda_graph_policy == TqexFusionPolicy::REQUIRED ||
         s.varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::REQUIRED ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         !p.scan->projection_ids.empty() ||
@@ -739,17 +932,20 @@ static bool GetTlPairHeavyLayout(const NativePlan &p, const TqexExecutionSourceS
         const auto &storage = *p.scan->table_filters->filters.begin();
         if (storage.first != filter.input_index || filter.negate || !filter.literal.empty() ||
             filter.kind != TQEX_STRING_PREDICATE_NE ||
-            storage.second->filter_type != TableFilterType::CONSTANT_COMPARISON) {
-            return false;
-        }
-        const auto &cmp = storage.second->Cast<ConstantFilter>();
-        if (cmp.comparison_type != ExpressionType::COMPARE_NOTEQUAL || cmp.constant.IsNull() ||
-            cmp.constant.type() != LogicalType::VARCHAR ||
-            !cmp.constant.GetValue<string>().empty()) {
+            !TlTableFilterIsNonEmptyString(*storage.second)) {
             return false;
         }
     } else if (!p.string_filters.empty()) {
-        return false;
+        if (p.string_filters.size() != 1) {
+            return false;
+        }
+        const auto &filter = p.string_filters[0];
+        if (filter.negate || !filter.literal.empty() ||
+            filter.kind != TQEX_STRING_PREDICATE_NE ||
+            filter.input_index >= p.scan->output_types.size() ||
+            p.scan->output_types[filter.input_index] != LogicalType::VARCHAR) {
+            return false;
+        }
     }
 
     const auto &types = p.scan->output_types;
@@ -817,6 +1013,9 @@ static bool TryTlPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
         return true;
     }
 #endif
+    if (state.resident_cache_build || (!p.string_filters.empty() && !ScanFiltersPushed(p))) {
+        return false;
+    }
     const auto *api = p.aggregate_backend.Metadata()->PairHeavyTLAPI();
     if (!api) {
         return false;
@@ -1096,9 +1295,6 @@ static bool TryTlStringDistinctScan(ExecutionContext &ctx, const NativePlan &pla
     if (total_rows == 0 || total_rows > (1ull << 27)) {
         return false;
     }
-    if (state.resident_cache_build && total_rows <= TQEX_PREPARED_UNGROUPED_AGGREGATE_MAX_ROWS) {
-        return false;
-    }
     const auto *api = plan.aggregate_backend.Metadata()->StringDistinctTLAPI();
     if (!api) {
         return false;
@@ -1108,13 +1304,14 @@ static bool TryTlStringDistinctScan(ExecutionContext &ctx, const NativePlan &pla
     if (!scan.column_ids[src_col_pre].IsVirtualColumn() && !ScanFiltersPushed(plan)) {
         auto &dt = table.Cast<DuckTableEntry>();
         const auto *store = plan.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-        if (store && TqexGpuStoreEnabled() && TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
+        if (store && store->res_string_distinct && TqexGpuStoreEnabled() &&
+            TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
             const StorageIndex col_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[src_col_pre]);
-            const unsigned sw = TqexGpuStoreWorkers(ctx.client, total_rows);
+            const uint64_t th = TqexGpuTableHash(dt);
             plan.aggregate_backend.Wait();
-            if (EnsureGpuVarcharColumn(ctx.client, dt, col_si, sw, store)) {
+            if (EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, col_si, store)) {
                 uint64_t distinct_count = 0;
-                if (store->res_string_distinct(TqexGpuTableHash(dt), total_rows,
+                if (store->res_string_distinct(th, total_rows,
                                                static_cast<uint32_t>(col_si.GetPrimaryIndex()),
                                                &distinct_count) == 0) {
                     results.assign(1, {});
@@ -1127,6 +1324,9 @@ static bool TryTlStringDistinctScan(ExecutionContext &ctx, const NativePlan &pla
         }
     }
 #endif
+    if (state.resident_cache_build && total_rows <= TQEX_PREPARED_UNGROUPED_AGGREGATE_MAX_ROWS) {
+        return false;
+    }
     const auto runtime = CreateNativeScanRuntimeState(ctx, scan);
     const auto workers = FixedScanWorkers(ctx, runtime);
     if (!workers) {
@@ -1338,7 +1538,7 @@ static bool TryTlStringKeyAggScan(ExecutionContext &ctx, const NativePlan &p,
     using namespace tqex_tcr_fused;
     if (!p.aggregate_backend || p.aggregate_backend.Metadata()->DeviceIndex() != 0 ||
         !p.scan || !p.scan->bind_data || p.scan->function.name != "seq_scan" ||
-        state.resident_cache_hit || state.resident_cache_build ||
+        state.resident_cache_hit || p.cuda_graph_policy == TqexFusionPolicy::REQUIRED ||
         state.varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::REQUIRED ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         !p.grouped_filtered_topn || p.grouped_unordered_limit || p.grouped_ordered_full ||
@@ -1385,19 +1585,18 @@ static bool TryTlStringKeyAggScan(ExecutionContext &ctx, const NativePlan &p,
         if (key_src != src_col) return false;
     }
 
-    // Validate pushed VARCHAR <> '' filter on src_col.
-    if (!ScanFiltersPushed(p) || p.scan->table_filters->filters.size() != 1) return false;
+    // Validate VARCHAR <> '' filter on src_col (pushed or unpushed single string filter).
     const auto &sf = p.string_filters[0];
-    const auto &tf_entry = *p.scan->table_filters->filters.begin();
-    if (sf.input_index != src_col || tf_entry.first != src_col || sf.negate ||
-        sf.kind != TQEX_STRING_PREDICATE_NE || !sf.literal.empty() ||
-        tf_entry.second->filter_type != TableFilterType::CONSTANT_COMPARISON) {
+    if (sf.input_index != src_col || sf.negate ||
+        sf.kind != TQEX_STRING_PREDICATE_NE || !sf.literal.empty()) {
         return false;
     }
-    const auto &cmp = tf_entry.second->Cast<ConstantFilter>();
-    if (cmp.comparison_type != ExpressionType::COMPARE_NOTEQUAL || cmp.constant.IsNull() ||
-        cmp.constant.type() != LogicalType::VARCHAR || !cmp.constant.GetValue<string>().empty()) {
-        return false;
+    if (ScanFiltersPushed(p)) {
+        if (p.scan->table_filters->filters.size() != 1) return false;
+        const auto &tf_entry = *p.scan->table_filters->filters.begin();
+        if (tf_entry.first != src_col || !TlTableFilterIsNonEmptyString(*tf_entry.second)) {
+            return false;
+        }
     }
 
     // Validate aggregates: AVG(len), COUNT(*), optional MIN(src_col).
@@ -1448,11 +1647,12 @@ static bool TryTlStringKeyAggScan(ExecutionContext &ctx, const NativePlan &p,
     if (!scan.column_ids[src_col].IsVirtualColumn()) {
         auto &dt = table.Cast<DuckTableEntry>();
         const auto *store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-        if (store && TqexGpuStoreEnabled() && TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
+        if (store && store->res_string_key_agg && TqexGpuStoreEnabled() &&
+            TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
             const StorageIndex col_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[src_col]);
-            const unsigned sw = TqexGpuStoreWorkers(ctx.client, total_rows);
+            const uint64_t th = TqexGpuTableHash(dt);
             p.aggregate_backend.Wait();
-            if (EnsureGpuVarcharColumn(ctx.client, dt, col_si, sw, store)) {
+            if (EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, col_si, store)) {
                 struct ResEmitRow {
                     string key;
                     uint64_t count = 0;
@@ -1478,7 +1678,7 @@ static bool TryTlStringKeyAggScan(ExecutionContext &ctx, const NativePlan &p,
                 const int32_t want_min_r = (min_idx != DConstants::INVALID_INDEX) ? 1 : 0;
                 const unsigned window_r = static_cast<unsigned>(p.grouped_limit + p.grouped_offset);
                 const int res_rc = store->res_string_key_agg(
-                    TqexGpuTableHash(dt), total_rows, static_cast<uint32_t>(col_si.GetPrimaryIndex()),
+                    th, total_rows, static_cast<uint32_t>(col_si.GetPrimaryIndex()),
                     do_host_r, byte_len_r, want_min_r, /*filter_nonempty=*/1,
                     static_cast<uint64_t>(p.grouped_having_count_greater_than),
                     p.grouped_order_descending[0] ? 1 : 0, window_r, res_emit_cb, &res_emitted);
@@ -1504,8 +1704,8 @@ static bool TryTlStringKeyAggScan(ExecutionContext &ctx, const NativePlan &p,
                         }
                     }
                     if (std::getenv("TQEX_LENGTH_AVG_TRACE")) {
-                        std::fprintf(stderr, "TQEX_RES_STRING_KEY_AGG rows_out=%llu host=%d\n",
-                                     static_cast<unsigned long long>(end - begin), do_host_r);
+                        std::fprintf(stderr, "TQEX_RES_STRING_KEY_AGG rows_out=%llu host=%d byte_len=%d\n",
+                                     static_cast<unsigned long long>(end - begin), do_host_r, byte_len_r);
                     }
                     return true;
                 }
@@ -1513,6 +1713,9 @@ static bool TryTlStringKeyAggScan(ExecutionContext &ctx, const NativePlan &p,
         }
     }
 #endif
+    if (state.resident_cache_build || !ScanFiltersPushed(p)) {
+        return false;
+    }
 
     const auto runtime = CreateNativeScanRuntimeState(ctx, scan);
     const auto workers = FixedScanWorkers(ctx, runtime);
@@ -1862,11 +2065,6 @@ static bool TryTlStringContainsCountScan(ExecutionContext &ctx, const NativePlan
     if (total_rows == 0 || total_rows > (1ull << 27)) {
         return false;
     }
-    if (state.resident_cache_build && total_rows <= TQEX_PREPARED_UNGROUPED_AGGREGATE_MAX_ROWS) {
-        if (tr) std::fprintf(stderr, "tl_contains_count reject=cache_build rows=%llu\n",
-                             (unsigned long long)total_rows);
-        return false;
-    }
     const auto *api = plan.aggregate_backend.Metadata()->StringContainsTLAPI();
     if (!api) {
         if (tr) std::fprintf(stderr, "tl_contains_count reject=no_api\n");
@@ -1876,14 +2074,15 @@ static bool TryTlStringContainsCountScan(ExecutionContext &ctx, const NativePlan
     if (!scan.column_ids[sf.input_index].IsVirtualColumn()) {
         auto &dt = table.Cast<DuckTableEntry>();
         const auto *store = plan.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-        if (store && TqexGpuStoreEnabled() && TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
+        if (store && store->res_string_contains_count && TqexGpuStoreEnabled() &&
+            TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
             const StorageIndex col_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[sf.input_index]);
-            const unsigned sw = TqexGpuStoreWorkers(ctx.client, total_rows);
+            const uint64_t th = TqexGpuTableHash(dt);
             plan.aggregate_backend.Wait();
-            if (EnsureGpuVarcharColumn(ctx.client, dt, col_si, sw, store)) {
+            if (EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, col_si, store)) {
                 uint64_t matched = 0;
                 if (store->res_string_contains_count(
-                        TqexGpuTableHash(dt), total_rows, static_cast<uint32_t>(col_si.GetPrimaryIndex()),
+                        th, total_rows, static_cast<uint32_t>(col_si.GetPrimaryIndex()),
                         reinterpret_cast<const uint8_t *>(sf.literal.data()),
                         static_cast<uint32_t>(sf.literal.size()),
                         sf.negate ? 1 : 0, &matched) == 0) {
@@ -1897,6 +2096,11 @@ static bool TryTlStringContainsCountScan(ExecutionContext &ctx, const NativePlan
         }
     }
 #endif
+    if (state.resident_cache_build && total_rows <= TQEX_PREPARED_UNGROUPED_AGGREGATE_MAX_ROWS) {
+        if (tr) std::fprintf(stderr, "tl_contains_count reject=cache_build rows=%llu\n",
+                             (unsigned long long)total_rows);
+        return false;
+    }
 
     // Scan ONLY the single filter column with empty table_filters (no ROW_ID, no CPU contains()).
     NativeScanSpec slim_scan;
@@ -2902,7 +3106,7 @@ static bool TryTlStringCountTopNScan(ExecutionContext &ctx, const NativePlan &p,
     if (!p.aggregate_backend || p.aggregate_backend.Metadata()->DeviceIndex() != 0 ||
         !p.scan || !p.scan->bind_data || p.scan->function.name != "seq_scan" ||
         !p.scan->projection_ids.empty() ||
-        state.resident_cache_hit || state.resident_cache_build ||
+        state.resident_cache_hit || p.cuda_graph_policy == TqexFusionPolicy::REQUIRED ||
         state.varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::REQUIRED ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         p.grouped_filtered_topn || p.grouped_unordered_limit || p.grouped_ordered_full ||
@@ -2942,17 +3146,20 @@ static bool TryTlStringCountTopNScan(ExecutionContext &ctx, const NativePlan &p,
         const auto &tf_entry = *scan.table_filters->filters.begin();
         if (sf.input_index != key_col || tf_entry.first != key_col || sf.negate ||
             sf.kind != TQEX_STRING_PREDICATE_NE || !sf.literal.empty() ||
-            tf_entry.second->filter_type != TableFilterType::CONSTANT_COMPARISON) {
-            return false;
-        }
-        const auto &cmp = tf_entry.second->Cast<ConstantFilter>();
-        if (cmp.comparison_type != ExpressionType::COMPARE_NOTEQUAL || cmp.constant.IsNull() ||
-            cmp.constant.type() != LogicalType::VARCHAR || !cmp.constant.GetValue<string>().empty()) {
+            !TlTableFilterIsNonEmptyString(*tf_entry.second)) {
             return false;
         }
         filter_nonempty = true;
     } else if (!p.string_filters.empty()) {
-        return false;
+        if (p.string_filters.size() != 1) {
+            return false;
+        }
+        const auto &sf = p.string_filters[0];
+        if (sf.input_index != key_col || sf.negate ||
+            sf.kind != TQEX_STRING_PREDICATE_NE || !sf.literal.empty()) {
+            return false;
+        }
+        filter_nonempty = true;
     }
 
     const idx_t agg_offset = GroupedAggregateSourceOffset(p);
@@ -2972,11 +3179,11 @@ static bool TryTlStringCountTopNScan(ExecutionContext &ctx, const NativePlan &p,
 
     {
         const auto *store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-        if (store && TqexGpuStoreEnabled()) {
+        if (store && store->res_string_count_topn && TqexGpuStoreEnabled()) {
             const StorageIndex col_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[key_col]);
-            const unsigned sw = TqexGpuStoreWorkers(ctx.client, total_rows);
+            const uint64_t th = TqexGpuTableHash(dt);
             p.aggregate_backend.Wait();
-            if (EnsureGpuVarcharColumn(ctx.client, dt, col_si, sw, store)) {
+            if (EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, col_si, store)) {
                 struct ResEmitRow {
                     string key;
                     bool is_null = false;
@@ -2995,7 +3202,7 @@ static bool TryTlStringCountTopNScan(ExecutionContext &ctx, const NativePlan &p,
                 };
                 const unsigned window_r = static_cast<unsigned>(p.grouped_limit + p.grouped_offset);
                 const int res_rc = store->res_string_count_topn(
-                    TqexGpuTableHash(dt), total_rows, static_cast<uint32_t>(col_si.GetPrimaryIndex()),
+                    th, total_rows, static_cast<uint32_t>(col_si.GetPrimaryIndex()),
                     filter_nonempty ? 1 : 0, window_r, res_emit_cb, &res_emitted);
                 if (res_rc == 0) {
                     const idx_t begin = std::min<idx_t>(static_cast<idx_t>(p.grouped_offset), res_emitted.size());
@@ -3020,6 +3227,10 @@ static bool TryTlStringCountTopNScan(ExecutionContext &ctx, const NativePlan &p,
                 }
             }
         }
+    }
+
+    if (state.resident_cache_build) {
+        return false;
     }
 
     const unsigned workers = std::min<idx_t>(

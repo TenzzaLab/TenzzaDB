@@ -1,6 +1,45 @@
 // SPDX-License-Identifier: Apache-2.0
 Value GroupedKeyValue(const LogicalType &type, int64_t group_id);
 
+#ifdef TQEX_PACKED_VARCHAR_130
+static bool NumericCountExtractPlanNeFilter(const NativePlan &p, int64_t &ne_val_out) {
+    if (p.filter_clauses.empty() || p.filter_root_index < 0 ||
+        static_cast<idx_t>(p.filter_root_index) >= p.filter_clauses.size()) {
+        return false;
+    }
+    const NativeFilterClauseSpec *cmp_clause = nullptr;
+    const NativeFilterClauseSpec &root =
+        p.filter_clauses[static_cast<idx_t>(p.filter_root_index)];
+    if (root.kind == TQEX_FILTER_CLAUSE_COMPARE) {
+        cmp_clause = &root;
+    } else if (root.kind == TQEX_FILTER_CLAUSE_AND &&
+               root.left_index >= 0 && root.right_index >= 0 &&
+               static_cast<idx_t>(root.left_index) < p.filter_clauses.size() &&
+               static_cast<idx_t>(root.right_index) < p.filter_clauses.size()) {
+        const NativeFilterClauseSpec &lhs =
+            p.filter_clauses[static_cast<idx_t>(root.left_index)];
+        const NativeFilterClauseSpec &rhs =
+            p.filter_clauses[static_cast<idx_t>(root.right_index)];
+        if (lhs.kind == TQEX_FILTER_CLAUSE_IS_NOT_NULL &&
+            rhs.kind == TQEX_FILTER_CLAUSE_COMPARE &&
+            lhs.column_index == rhs.column_index) {
+            cmp_clause = &rhs;
+        } else if (rhs.kind == TQEX_FILTER_CLAUSE_IS_NOT_NULL &&
+                   lhs.kind == TQEX_FILTER_CLAUSE_COMPARE &&
+                   lhs.column_index == rhs.column_index) {
+            cmp_clause = &lhs;
+        }
+    }
+    if (!cmp_clause || cmp_clause->compare_kind != TQEX_FILTER_COMPARE_NE ||
+        cmp_clause->column_index < 0 ||
+        static_cast<idx_t>(cmp_clause->column_index) >= p.filter_input_indices.size() ||
+        p.filter_input_indices[static_cast<idx_t>(cmp_clause->column_index)] != 0) {
+        return false;
+    }
+    return TqexExtractIntConstant(cmp_clause->scalar_value, ne_val_out);
+}
+#endif
+
 bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSourceState &state,
                       DataChunk &out) {
     using namespace tqex_numeric_count;
@@ -32,11 +71,10 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
          (p.grouped_order_sources != vector<idx_t>{count_source} || p.grouped_order_descending.size() != 1 ||
           !p.grouped_order_descending[0])) ||
         p.grouped_having_count_greater_than >= 0 || p.grouped_filtered_topn ||
-        !p.filter_clauses.empty() ||
-        p.filter_program || p.fused_expression_program || !p.string_filters.empty() ||
+        p.fused_expression_program || !p.string_filters.empty() ||
         !p.expression_instructions.empty() || (!full && p.grouped_limit < 1) ||
         p.grouped_limit > 1024 || p.grouped_offset < 0 || p.grouped_offset > 1024 ||
-        state.resident_cache_hit || state.resident_cache_build ||
+        state.resident_cache_hit || p.cuda_graph_policy == TqexFusionPolicy::REQUIRED ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         !p.varchar_dictionary_requests.empty())
         return false;
@@ -54,12 +92,15 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
     auto bound = bind.table.GetStorage().GetTotalRows();
     if (bound > MaxRows)
         return false;
+    const bool has_plan_filter =
+        !p.filter_clauses.empty() || p.filter_program || p.filter_root_index >= 0;
 #ifdef TQEX_PACKED_VARCHAR_130
     if (bound > 0 && !scan.column_ids[0].IsVirtualColumn()) {
         int32_t has_ne = 0;
         int64_t ne_val = 0;
-        bool filters_ok = !ScanFiltersPushed(p);
-        if (!filters_ok && scan.table_filters->filters.size() == 1) {
+        bool filters_ok = !ScanFiltersPushed(p) && !has_plan_filter;
+        if (!filters_ok && ScanFiltersPushed(p) && !has_plan_filter &&
+            scan.table_filters->filters.size() == 1) {
             const auto &tf_entry = *scan.table_filters->filters.begin();
             int32_t pred_op = -1;
             if (tf_entry.first == 0 && TqexExtractSingleIntFilter(*tf_entry.second, pred_op, ne_val) &&
@@ -67,21 +108,27 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
                 has_ne = 1;
                 filters_ok = true;
             }
+        } else if (!filters_ok && !ScanFiltersPushed(p) && has_plan_filter &&
+                   NumericCountExtractPlanNeFilter(p, ne_val)) {
+            has_ne = 1;
+            filters_ok = true;
         }
         if (filters_ok) {
             auto &dt = bind.table.Cast<DuckTableEntry>();
             const auto *store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-            if (store && TqexGpuStoreEnabled() && TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
+            if (store && store->res_fixed_count_topn && TqexGpuStoreEnabled() &&
+                TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
                 const StorageIndex col_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[0]);
-                const unsigned sw = TqexGpuStoreWorkers(ctx.client, bound);
+                const uint64_t th = TqexGpuTableHash(dt);
                 p.aggregate_backend.Wait();
-                if (EnsureGpuFixedColumn(ctx.client, dt, col_si, scan.output_types[0], sw, store)) {
+                if (EnsureGpuFixedCompColumn(ctx.client, dt, th, bound, col_si,
+                                             scan.output_types[0], store)) {
                     const unsigned req_win = full ? (full_window + 1u)
                                                   : static_cast<unsigned>(p.grouped_limit + p.grouped_offset);
                     std::vector<tqex_gpu_store::FixedCountRow> res_rows(req_win);
                     unsigned res_n = 0;
                     const int res_rc = store->res_fixed_count_topn(
-                        TqexGpuTableHash(dt), bound, static_cast<uint32_t>(col_si.GetPrimaryIndex()),
+                        th, bound, static_cast<uint32_t>(col_si.GetPrimaryIndex()),
                         has_ne, ne_val, req_win, res_rows.data(), &res_n);
                     if (res_rc == 0 && !(full && res_n > full_window)) {
                         const unsigned start = std::min<unsigned>(res_n, static_cast<unsigned>(p.grouped_offset));
@@ -118,6 +165,9 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
         }
     }
 #endif
+    if (state.resident_cache_build || has_plan_filter) {
+        return false;
+    }
     if (std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes()) < (1ull << 30))
         return false;
     const auto *api = p.aggregate_backend.Metadata()->NumericCountAPI();
