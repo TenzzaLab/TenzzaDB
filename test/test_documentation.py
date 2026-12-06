@@ -7,6 +7,11 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
+DOCUMENTED_PUBLIC_C_API_HEADERS: tuple[str, ...] = (
+    "native/include/tqex_gpu_column_store_c_api.h",
+    "native/include/tqex_gpu_codec_c_api.h",
+)
+
 
 def test_required_community_files_exist():
     required = [
@@ -166,20 +171,28 @@ def test_english_readme_is_source_of_truth_and_links_chinese_option():
 def test_operator_support_matrix_covers_resident_c_abi_and_fused_families():
     matrix = (PROJECT_ROOT / "docs/operator-support-matrix.md").read_text(encoding="utf-8")
 
-    # 1. Every function pointer in native/include/tqex_gpu_column_store_c_api.h
-    c_api = (PROJECT_ROOT / "native/include/tqex_gpu_column_store_c_api.h").read_text(
-        encoding="utf-8"
-    )
-    abi_members = re.findall(r"\(\*([A-Za-z0-9_]+)\)\s*\(", c_api)
-    assert abi_members, "expected GpuColumnStoreAPI function pointers"
-    missing_abi = [sym for sym in abi_members if sym not in matrix]
-    assert not missing_abi, f"GpuColumnStoreAPI symbols missing from support matrix: {missing_abi}"
+    # 1. Every function pointer and exported tqex_*_v1 declaration across public C ABI headers
+    for rel_header in DOCUMENTED_PUBLIC_C_API_HEADERS:
+        header_path = PROJECT_ROOT / rel_header
+        assert header_path.is_file(), f"missing public C ABI header: {rel_header}"
+        c_api = header_path.read_text(encoding="utf-8")
+        c_api_no_comments = re.sub(r"//[^\n]*|/\*.*?\*/", "", c_api, flags=re.S)
+        abi_members = re.findall(r"\(\*([A-Za-z0-9_]+)\)\s*\(", c_api_no_comments)
+        exported_v1_fns = re.findall(r"\b(tqex_[A-Za-z0-9_]+_v1)\s*\(", c_api_no_comments)
+        discovered = sorted(set(abi_members) | set(exported_v1_fns))
+        assert discovered, f"expected public C ABI symbols in {rel_header}"
+        missing_abi = [sym for sym in discovered if sym not in matrix]
+        assert not missing_abi, (
+            f"Public C ABI symbols from {rel_header} missing from support matrix: {missing_abi}"
+        )
     assert "tqex_gpu_column_store_v1" in matrix
+    assert "tqex_gpu_codec_probe_v1" in matrix
+    assert "tqex_gpu_decompress_batch_v1" in matrix
 
     # 2. Every literal RecordExecutionPath("fused", "...") and ungrouped_fused_family string
     fused_families: set[str] = set()
-    for path in sorted((PROJECT_ROOT / "duckdb_extension/src/tqex").rglob("*")):
-        if not path.is_file() or path.suffix not in {".cpp", ".hpp", ".inc"}:
+    for path in sorted((PROJECT_ROOT / "duckdb_extension/src").rglob("*")):
+        if not path.is_file() or path.suffix not in {".cpp", ".hpp", ".inc", ".h"}:
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for match in re.finditer(
@@ -194,7 +207,7 @@ def test_operator_support_matrix_covers_resident_c_abi_and_fused_families():
             fused_families.add(match.group(1))
             fused_families.add(match.group(2))
 
-    assert fused_families, "expected fused operator_family strings in duckdb_extension/src/tqex"
+    assert fused_families, "expected fused operator_family strings in duckdb_extension/src"
     missing_families = sorted(fam for fam in fused_families if fam not in matrix)
     assert not missing_families, f"fused operator_family strings missing from support matrix: {missing_families}"
 
