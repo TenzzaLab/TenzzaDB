@@ -3,23 +3,24 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-SOURCE_ROOTS = ("tqex", "src", "test", "test_workloads")
+SOURCE_ROOTS = ("tqex", "test", "test_workloads", "benchmarks")
 IGNORED_PARTS = {".venv", "__pycache__", "build", "metadata", "storage", "third_party"}
 TRUSTED_VALIDATED_THREAD_EXPRESSIONS = {
     ("tqex/connection.py", "thread_text"),
-    ("test_workloads/tpch/prepare_legacy_tpch.py", "max_cpu_cores"),
 }
 TRUSTED_VALIDATED_CONFIG_EXPRESSIONS = {
     ("tqex/connection.py", "connection_config"),
 }
 TRUSTED_VALIDATED_CONFIG_BUILDERS = {
-    ("test_workloads/TPCH/verify_clickbench.py", "_duckdb_config"),
+    ("test_workloads/clickbench/verify_clickbench.py", "_duckdb_config"),
 }
 
 
 def _python_sources():
     for root_name in SOURCE_ROOTS:
         root = PROJECT_ROOT / root_name
+        if not root.exists():
+            continue
         for path in root.rglob("*.py"):
             if not IGNORED_PARTS.intersection(path.relative_to(PROJECT_ROOT).parts):
                 yield path

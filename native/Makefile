@@ -41,44 +41,44 @@ build: configure
 
 test: build
 	cd $(REPO_ROOT) && TQEX_TEST_LIBTORCH_REQUIRED=1 $(PYTHON) -m unittest -v \
-		test_workloads.TPCH.test_libtorch_backend \
-		test_workloads.TPCH.test_libtorch_decimal_c_api \
-		test_workloads.TPCH.test_libtorch_dense_dictionary_grouped_window_c_api \
-		test_workloads.TPCH.test_libtorch_dictionary_count_once_c_api \
-		test_workloads.TPCH.test_libtorch_filter_c_api \
-		test_workloads.TPCH.test_libtorch_expression_c_api \
-		test_workloads.TPCH.test_libtorch_fused_expression_c_api \
-		test_workloads.TPCH.test_libtorch_grouped_aggregate_c_api \
-		test_workloads.TPCH.test_libtorch_grouped_topn_pipeline_c_api \
-		test_workloads.TPCH.test_libtorch_dense_dictionary_grouped_distinct_c_api \
-		test_workloads.TPCH.test_libtorch_hash_join_c_api \
-		test_workloads.TPCH.test_libtorch_sort_c_api \
-		test_workloads.TPCH.test_libtorch_string_c_api \
-		test_workloads.TPCH.test_libtorch_string_case_c_api \
-		test_workloads.TPCH.test_libtorch_string_case_dictionary_c_api \
-		test_workloads.TPCH.test_libtorch_string_distinct_c_api \
-		test_workloads.TPCH.test_libtorch_string_dictionary_c_api \
-		test_workloads.TPCH.test_libtorch_string_transform_c_api \
-		test_workloads.TPCH.test_libtorch_c_api \
-		test_workloads.TPCH.test_libtorch_batch_c_api \
-		test_workloads.TPCH.test_libtorch_aggregate_c_api \
-		test_workloads.TPCH.test_libtorch_linear_aggregate_c_api \
-		test_workloads.TPCH.test_libtorch_multi_key_count_once_c_api \
-		test_workloads.TPCH.test_libtorch_grouped_window_c_api \
-		test_workloads.TPCH.test_libtorch_small_grouped_window_c_api \
-		test_workloads.TPCH.test_libtorch_numeric_pair_count_window_c_api \
-		test_workloads.TPCH.test_libtorch_numeric_order_rank_c_api \
-		test_workloads.TPCH.test_libtorch_row_topn_pipeline_c_api \
-		test_workloads.TPCH.test_libtorch_filter_graph_c_api \
-		test_workloads.TPCH.test_libtorch_temporal_count_once_c_api \
-		test_workloads.TPCH.test_libtorch_prepared_temporal_count_window_c_api
-	cd $(REPO_ROOT) && $(PYTHON) -m pytest -q \
-		test_workloads/TPCH/test_libtorch_grouped_topn_v2_c_api.py \
-		test_workloads/TPCH/test_libtorch_prepared_count_window_c_api.py \
-		test_workloads/TPCH/test_libtorch_prepared_multi_count_window_c_api.py \
-		test_workloads/TPCH/test_libtorch_prepared_multi_distinct_window_c_api.py \
-		test_workloads/TPCH/test_libtorch_prepared_avg_window_c_api.py \
-		test_workloads/TPCH/test_libtorch_prepared_ungrouped_aggregate_c_api.py
+		test_workloads.clickbench.test_libtorch_decimal_c_api \
+		test_workloads.clickbench.test_libtorch_dense_dictionary_grouped_window_c_api \
+		test_workloads.clickbench.test_libtorch_dictionary_count_once_c_api \
+		test_workloads.clickbench.test_libtorch_filter_c_api \
+		test_workloads.clickbench.test_libtorch_expression_c_api \
+		test_workloads.clickbench.test_libtorch_fused_expression_c_api \
+		test_workloads.clickbench.test_libtorch_grouped_aggregate_c_api \
+		test_workloads.clickbench.test_libtorch_grouped_topn_pipeline_c_api \
+		test_workloads.clickbench.test_libtorch_dense_dictionary_grouped_distinct_c_api \
+		test_workloads.clickbench.test_libtorch_hash_join_c_api \
+		test_workloads.clickbench.test_libtorch_sort_c_api \
+		test_workloads.clickbench.test_libtorch_string_c_api \
+		test_workloads.clickbench.test_libtorch_string_case_c_api \
+		test_workloads.clickbench.test_libtorch_string_case_dictionary_c_api \
+		test_workloads.clickbench.test_libtorch_string_distinct_c_api \
+		test_workloads.clickbench.test_libtorch_string_dictionary_c_api \
+		test_workloads.clickbench.test_libtorch_string_transform_c_api \
+		test_workloads.clickbench.test_libtorch_c_api \
+		test_workloads.clickbench.test_libtorch_batch_c_api \
+		test_workloads.clickbench.test_libtorch_aggregate_c_api \
+		test_workloads.clickbench.test_libtorch_linear_aggregate_c_api \
+		test_workloads.clickbench.test_libtorch_multi_key_count_once_c_api \
+		test_workloads.clickbench.test_libtorch_grouped_window_c_api \
+		test_workloads.clickbench.test_libtorch_small_grouped_window_c_api \
+		test_workloads.clickbench.test_libtorch_numeric_pair_count_window_c_api \
+		test_workloads.clickbench.test_libtorch_numeric_order_rank_c_api \
+		test_workloads.clickbench.test_libtorch_row_topn_pipeline_c_api \
+		test_workloads.clickbench.test_libtorch_filter_graph_c_api \
+		test_workloads.clickbench.test_libtorch_temporal_count_once_c_api \
+		test_workloads.clickbench.test_libtorch_prepared_temporal_count_window_c_api
+	cd $(REPO_ROOT) && TQEX_TEST_LIBTORCH_REQUIRED=1 $(PYTHON) -m pytest -q \
+		test/test_native_library_smoke.py \
+		test_workloads/clickbench/test_libtorch_grouped_topn_v2_c_api.py \
+		test_workloads/clickbench/test_libtorch_prepared_count_window_c_api.py \
+		test_workloads/clickbench/test_libtorch_prepared_multi_count_window_c_api.py \
+		test_workloads/clickbench/test_libtorch_prepared_multi_distinct_window_c_api.py \
+		test_workloads/clickbench/test_libtorch_prepared_avg_window_c_api.py \
+		test_workloads/clickbench/test_libtorch_prepared_ungrouped_aggregate_c_api.py
 
 canary-cxx23:
 	TORCH_CUDA_ARCH_LIST=$(CUDA_ARCH_LIST) $(CMAKE) -S $(CURDIR) -B $(CANARY_BUILD_DIR) -G Ninja \
