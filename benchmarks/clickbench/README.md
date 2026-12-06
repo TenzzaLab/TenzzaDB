@@ -1,6 +1,6 @@
-# TQEX ClickBench Suite
+# TenzzaDB ClickBench Suite
 
-Drop-in [`ClickHouse/ClickBench`](https://github.com/ClickHouse/ClickBench)-compatible benchmark suite for **TQEX**, plus the 3-stage tie-aware SQL oracle verifier (`verify_oracle.py`) and the `ClickBench/random/` vs ClickHouse widening harness (`run_random_vs_clickhouse.py`).
+Drop-in [`ClickHouse/ClickBench`](https://github.com/ClickHouse/ClickBench)-compatible benchmark suite for **TenzzaDB *(formerly TQEX)***, plus the 3-stage tie-aware SQL oracle verifier (`verify_oracle.py`) and the `ClickBench/random/` vs ClickHouse widening harness (`run_random_vs_clickhouse.py`). *(Internal environment variables, directory names, and DuckDB mode flags retain the `tqex` / `TQEX_*` prefix for compatibility.)*
 
 ## Design & Protocol Compliance
 
@@ -11,7 +11,7 @@ Drop-in [`ClickHouse/ClickBench`](https://github.com/ClickHouse/ClickBench)-comp
   - `./load` is idempotent and row-count-agnostic: on the first call (when `hits.db` does not exist), it ingests `hits.parquet` into `hits.db` via `create.sql` + `load.sql` (explicitly casting `EventTime`, `ClientEventTime`, and `LocalEventTime` to `BIGINT` before multiplying by `1000` to avoid INT32 overflow), restarts the server, and invokes `POST /load`. On subsequent per-query restarts (when `hits.db` already exists), `./load` skips rebuilding `hits.db` and only initializes the fresh server session via `POST /load`.
 - **Arbitrary SQL & Concurrent Workers (`ClickBench/random/`)**:
   - `POST /query` executes any arbitrary SQL sent on stdin with zero query-ID lookup, times full execution **including fetching and serializing all returned rows** (untruncated TSV on stdout, `%.6f` seconds on stderr), and uses a thread-safe reusable DuckDB cursor pool so `RANDOM_PARALLEL_QUERIES=4` concurrent `./query` workers execute safely in parallel.
-  - Defaults to `mode="auto"`, `device="cuda:0"` (falling back cleanly to `cpu` when no CUDA GPU is available), `read_only=True`. Supported analytical queries run natively on GPU, while arbitrary SQL shapes (e.g. CTEs, window functions, correlated subqueries) fall back cleanly to DuckDB 1.3.0.
+  - Defaults to `mode="auto"`, `device="cuda:0"` (falling back cleanly to `cpu` when no CUDA GPU is available), `read_only=True`. Whole-query supported analytical queries run natively on GPU (`PhysicalTqexExecution`), while complex arbitrary SQL shapes (e.g. CTEs, window functions, `UNION ALL`, `INTERSECT`, joins, `HAVING`) automatically offload eligible `>= 100K`-row read-only leaf aggregations and single-key `COUNT(*)` Top-N onto the GPU column store via childless `LogicalTqexSubtree` / `PhysicalTqexSubtree` (`subtree_grouped_fixed_multi_agg`, fail-safe CPU fallback), with remaining operators running cleanly on DuckDB 1.3.0.
   - Set `TQEX_CLICKBENCH_REQUIRE_NATIVE=1` to fail closed on any fallback, or `TQEX_CLICKBENCH_TRACE_STATUS=1` to include `tqex_hook_status()` and `runtime_mode` (`FAST_ONLY` / `LIBTORCH`) diagnostics in `/query` JSON responses (recorded outside query timing).
 
 ## Environment Variables
@@ -23,7 +23,7 @@ Drop-in [`ClickHouse/ClickBench`](https://github.com/ClickHouse/ClickBench)-comp
 | `BENCH_TQEX_DB` | `hits.db` | Path to DuckDB database file |
 | `BENCH_TQEX_PARQUET` | `hits.parquet` | Source Parquet file for initial `./load` |
 | `BENCH_TQEX_DEVICE` | auto (`cuda:0` or `cpu`) | Execution device override |
-| `BENCH_TQEX_MODE` | `auto` | TQEX execution mode (`auto`, `tqex-gpu`, `tqex-hybrid`, `duckdb`) |
+| `BENCH_TQEX_MODE` | `auto` | TenzzaDB execution mode (`auto`, `tqex-gpu`, `tqex-hybrid`, `duckdb`) |
 | `BENCH_TQEX_PIDFILE` | `server.pid` | PID file managed by `./start` and `./stop` |
 | `BENCH_TQEX_LOGFILE` | `server.log` | Server log path |
 | `TQEX_PYTHON` | `.venv/bin/python` or `python3` | Python interpreter used by `./start` and `./load` |
@@ -94,4 +94,22 @@ python3 benchmarks/clickbench/run_random_vs_clickhouse.py \
 
 ## Measured Results
 
-Measured official-protocol RTX 4090 100M, Colab A100 100M, and `ClickBench/random/` vs ClickHouse widening results will be recorded under `benchmarks/clickbench/results/<YYYYMMDD>/` and summarized here once the full benchmark runs complete.
+All committed official-protocol artifacts under `results/20261206/` were executed with default `mode="auto"`, zero custom `TQEX_*` tuning environment variables (`"tuned": "no"`), and full HTTP/TSV row serialization:
+
+### 1. ClickBench 100M Official Protocol (43 / 43 Queries, 99,997,497 Rows)
+
+- **Local NVIDIA RTX 4090 24 GB** ([`results/20261206/local-rtx4090-24gb.json`](results/20261206/local-rtx4090-24gb.json), validated via `verify_oracle.py --validate-43q` / upstream `ClickBench/validate-results.py`):
+  - **Hot Total**: **`0.251 s`** (`4.88 ms` shifted geomean), **Cold Total**: **`97.88 s`**, **43/43 DuckDB Oracle PASS**, **43/43 `FAST_ONLY`** (zero LibTorch), `0` cache hits, `0` fallbacks, `0` DuckDB physical children, `data_size = 24.64 GB` (`24,635,256,832` bytes).
+  - **Same-machine `ClickHouse 26.12.1.1868`** (recorded in `results/20261206/random-vs-clickhouse-local-rtx4090.json`): **`7.055 s`** (`50.15 ms` geomean, default 32 cores -> **TenzzaDB `28.1x` faster hot total**) / **`8.798 s`** (`61.47 ms` geomean, diagnostic `max_threads=8` -> **TenzzaDB `35.0x` faster hot total**).
+  - **Upstream ClickBench references**: ClickBench #1 (`intent-gizmosql`, `0.519 s` -> **2.07x faster**), SiriusDB GH200 (`1.075 s` / `1.453 s` -> **4.28x–5.79x faster**), SiriusDB H100 (`1.499 s` -> **5.97x faster**).
+  - **`drop_caches` note**: `drop_caches` is unavailable (`writable=false`) on unprivileged WSL2, so cold timings reflect OS pagecache state; hot timings reflect warm GPU-resident execution after per-query server restarts.
+- **Colab NVIDIA A100-SXM4-80GB**:
+  - Verified 43/43 live-oracle baseline on official `hits.parquet` ([SOTA report](../../docs/benchmarks/2026-12-06-clickbench-100m-gpu-sota-hot-run.md) / [JSON](../../docs/benchmarks/2026-12-06-clickbench-100m-gpu-sota-hot-run.json)): **`0.308 s`** hot / **`5.56 ms`** shifted geomean, 43/43 Oracle PASS, 43/43 `FAST_ONLY`.
+  - Post-refactor auto-SM-8.0 build run via `benchmarks/clickbench/`: **`0.3298 s`** (`0.330 s`) hot / **`6.02 ms`** shifted geomean, 43/43 `FAST_ONLY`, `load_time = 164.99 s`, `data_size = 26.89 GB`, `drop_caches` read-only in the Colab container (full 43/43 live-oracle JSON archival pending Colab A100 capacity recovery after HTTP 503).
+
+### 2. Upstream `ClickBench/random/` (`20261112`, 100M Rows) Head-to-Head vs ClickHouse
+
+- **Validated report**: [`results/20261206/random-vs-clickhouse-local-rtx4090.json`](results/20261206/random-vs-clickhouse-local-rtx4090.json) (`run_random_vs_clickhouse.py --validate-report` exit `0`), 30 unseen LLM SQL queries × 3 repeats × 4 concurrent workers = 90 executions:
+  - **TenzzaDB (RTX 4090 + 8-thread DuckDB fallback + `LogicalTqexSubtree`)**: **`36.474 s`** wall time, **`90/90 ok`** (`0` wrong, `0` error, `0` timeout, `0` restarts, `0` crashes), **`22/30`** random queries accelerated on GPU via `subtree_grouped_fixed_multi_agg` (`FAST_ONLY`, `0` fallbacks).
+  - **ClickHouse `26.12.1.1868` (default 32 logical cores)**: **`52.268 s`** wall time, `90/90 ok` -> TenzzaDB **`1.43x` faster wall time**, **`standard_gap = 0.2474`**, **`random_gap = 0.5634`** (**`1.77x` faster shifted geomean**, winning **22/30 queries**, up to **17.2x** on `q015` and **15.5x** on `q022`), **`widening = 2.28x`** (**Challenger PASS `<= 10.0x`**, down from `4.78x` before GPU subtree pushdown; Production gate `<= 2.0x` remains open).
+  - **ClickHouse `26.12.1.1868` (diagnostic `max_threads=8`)**: **`49.377 s`** wall time, `90/90 ok` -> TenzzaDB **`1.35x` faster wall time**, **`standard_gap = 0.2082`**, **`random_gap = 0.7305`** (**`1.37x` faster shifted geomean**), **`widening = 3.51x`** (**Challenger PASS `<= 10.0x`**, down from `7.19x` before GPU subtree pushdown).

@@ -60,6 +60,7 @@ def test_english_readme_is_source_of_truth_and_links_chinese_option():
     contributing = (PROJECT_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
 
     # Authoritative README & Chinese translation
+    assert "TenzzaDB" in readme
     assert "README.zh-CN.md" in readme
     assert "authoritative source of truth" in readme
     assert "source-only Python package" in readme
@@ -79,6 +80,7 @@ def test_english_readme_is_source_of_truth_and_links_chinese_option():
     assert "test_workloads/TPCH/" not in readme
 
     assert "[English source / authoritative README](README.md)" in chinese
+    assert "TenzzaDB" in chinese
     assert "中文译文" in chinese
     assert "docs/operator-support-matrix.md" in chinese
     assert "docs/extending-kernels.md" in chinese
@@ -140,8 +142,9 @@ def test_english_readme_is_source_of_truth_and_links_chinese_option():
         assert "check_tilelang_codegen.py" in gov_doc
         assert "test_workloads/TPCH/" not in gov_doc
 
-    # Package metadata & console entrypoint
+    # Package metadata & console entrypoints
     assert "[project.scripts]" in pyproject
+    assert 'tenzza = "tqex.cli:main"' in pyproject
     assert 'tqex = "tqex.cli:main"' in pyproject
     assert 'authors = [{name = "TenzzaLab"}]' in pyproject
     assert 'maintainers = [{name = "TenzzaLab"}]' in pyproject

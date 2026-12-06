@@ -1,6 +1,6 @@
 # Architecture
 
-TQEX is a general-purpose GPU analytical SQL engine combining **DuckDB 1.3.0** (SQL frontend, catalog, logical optimization, and transparent CPU fallback) with **Oracle-verified Two-Tier Kernel Fusion**, a **Kernel Selection Optimizer**, and an **Adaptive GPU Column Store** supporting both **NVIDIA CUDA** and **AMD ROCm HIP**.
+**TenzzaDB *(formerly TQEX)*** is a general-purpose GPU analytical SQL engine combining **DuckDB 1.3.0** (SQL frontend, catalog, logical optimization, and transparent CPU fallback) with **Oracle-verified Two-Tier Kernel Fusion**, a **Kernel Selection Optimizer**, and an **Adaptive GPU Column Store** supporting both **NVIDIA CUDA** and **AMD ROCm HIP**. *(Internal extension, C ABI, and telemetry symbols retain the `tqex` prefix.)*
 
 For the complete 1-to-1 list of supported C ABI operators, dispatchers, encodings, and `operator_family` telemetry names, see the [Operator Support Matrix](operator-support-matrix.md). To add a new fused GPU kernel, see [Extending Kernels](extending-kernels.md).
 
@@ -12,9 +12,11 @@ For the complete 1-to-1 list of supported C ABI operators, dispatchers, encoding
 flowchart TD
     SQL["Standard SQL (CLI / Python API / SQL File)"]
     DUCK_FE["DuckDB 1.3.0 Frontend (Parser, Binder, Catalog, Logical Optimizer)"]
-    HOOK["TQEX Optimizer Hook & Kernel Selection Optimizer (tqex_optimizer_hook.cpp, native_plan.cpp)"]
+    HOOK["TenzzaDB Optimizer Hook & Kernel Selection Optimizer (tqex_optimizer_hook.cpp, native_plan.cpp)"]
     DECISION{"Whole-Query Native Support?"}
+    SUBTREE{"mode=auto & >=100K-row Eligible Leaf Subtree?"}
     FALLBACK["DuckDB 1.3.0 CPU Plan (kernel_tier: duckdb_fallback, operator_family: duckdb)"]
+    LEAF_GPU["DuckDB Plan + Childless PhysicalTqexSubtree Leaf (kernel_tier: fused, subtree_grouped_fixed_multi_agg)"]
     ROOT["Childless PhysicalTqexExecution (0 DuckDB physical children)"]
     TIER1["Tier 1: fused (AOT TileLang .cu/.hip + Resident GPU Column Store + Streaming GPU/Storage Fast Paths)"]
     TIER2["Tier 2: tcr_pipeline (Composable TCR/ATen Ops, AST-Driven Joins & Multi-Hash Stage Graphs)"]
@@ -25,12 +27,16 @@ flowchart TD
     SQL --> DUCK_FE
     DUCK_FE --> HOOK
     HOOK --> DECISION
-    DECISION -->|"--mode duckdb or unsupported under --mode auto"| FALLBACK
+    DECISION -->|"--mode duckdb or unsupported under --mode auto"| SUBTREE
+    SUBTREE -->|"No (or --mode duckdb / <100K rows)"| FALLBACK
+    SUBTREE -->|"Yes (CTE/Window/UNION/INTERSECT/JOIN/HAVING leaves)"| LEAF_GPU
     DECISION -->|"Supported (or fail closed under --require-native)"| ROOT
     ROOT -->|"Matching topology, types, encodings & --read-only residency"| TIER1
     ROOT -->|"General multi-stage / CPU / writable / fallback-free native"| TIER2
     TIER1 <--> STORE
+    LEAF_GPU <--> STORE
     FALLBACK --> OUT
+    LEAF_GPU --> OUT
     TIER1 --> OUT
     TIER2 --> OUT
     OUT -.->|"Continuous Oracle Differential Verification"| ORACLE
@@ -40,25 +46,30 @@ flowchart TD
 
 ## Core Architectural Contracts
 
-### 1. Whole-Query Engine Ownership (Zero Operator Splicing)
+### 1. Whole-Query Engine Ownership & `--mode auto` GPU Subtree Pushdown
 
 DuckDB 1.3.0 parses, binds, resolves catalog metadata, and runs logical optimization. `duckdb_extension/src/tqex_optimizer_hook.cpp` inspects the optimized `LogicalOperator` tree and lowers it into either:
 
 - an immutable, fully supported `NativePlan` installed behind a single **childless** `PhysicalTqexExecution` (`native_physical_children == 0`); or
 - a structured `TqexSupportDecision` (`TqexSupportCode` + reason + plan path).
 
-TQEX never splices DuckDB physical operators underneath `PhysicalTqexExecution`. Under `--mode auto`, unsupported plans execute untouched in DuckDB (`kernel_tier = "duckdb_fallback"`, `operator_family = "duckdb"`). Under `--require-native`, unsupported plans fail closed before execution with a stable support code (such as `NATIVE_PLAN_UNAVAILABLE`, `UNSUPPORTED_EXPRESSION`, or `GPU_IMPLEMENTATION_UNAVAILABLE`) and zero silent fallback.
+TenzzaDB never splices DuckDB physical operators underneath `PhysicalTqexExecution`. Under `--mode tqex-gpu`, `--mode tqex-hybrid`, and `--require-native`, strict whole-query ownership is enforced: unsupported plans fail closed before execution with a stable support code (such as `NATIVE_PLAN_UNAVAILABLE`, `UNSUPPORTED_EXPRESSION`, or `GPU_IMPLEMENTATION_UNAVAILABLE`) and zero silent fallback.
 
-Prepared statements store their immutable `NativePlan` directly on their physical root. Execution telemetry (`selected_engine`, `kernel_tier`, `operator_family`) is refreshed cleanly across both TQEX-native and DuckDB-fallback `EXECUTE` calls without leaking stale state or self-wiping on `SELECT * FROM tqex_hook_status()`.
+Under `--mode auto` (when `!require_native` and whole-query lowering declines a complex top-level topology such as CTEs, analytical Window functions, `UNION ALL`, `INTERSECT`, multi-way `JOIN`, or complex `HAVING`), `TryPushDownGpuSubtrees` (`duckdb_extension/src/tqex/logical_tqex_subtree.cpp`) walks the post-optimizer logical plan and replaces eligible `>= 100K`-row read-only DuckDB leaf aggregations and single-key `COUNT(*)` Top-N subtrees with **childless** `LogicalTqexSubtree` / `PhysicalTqexSubtree` leaf sources:
+
+- **Zero LibTorch (`FAST_ONLY`) & Shared VRAM**: `PhysicalTqexSubtree` shares the exact same `ComputeGpuTableHash` and resident `COL_FIXED` GPU column store as whole-query fused operators, dispatching Pattern A leaf multi-aggregations to `res_grouped_fixed_multi_agg`, ungrouped `COUNT(DISTINCT)` to `res_distinct_i64`, and Pattern B single-key `TOP_N` over `GROUP BY k -> COUNT(*)` to `res_fixed_count_topn`.
+- **Fail-safe & Observable**: Successful GPU subtree execution reports `kernel_tier = "fused"`, `operator_family = "subtree_grouped_fixed_multi_agg"`. If VRAM or cardinality caps (`rc == -2`) are exceeded, `PhysicalTqexSubtree` falls back cleanly to an exact in-process CPU scan (`subtree_cpu_fallback`). Plans without eligible leaf subtrees run untouched in DuckDB (`kernel_tier = "duckdb_fallback"`, `operator_family = "duckdb"`). Controlled via `TQEX_GPU_SUBTREE_PUSHDOWN` (default `1`) and `TQEX_GPU_SUBTREE_MIN_ROWS` (default `100000`).
+
+Prepared statements store their immutable `NativePlan` (or `PhysicalTqexSubtree` leaves) directly on their physical plan. Execution telemetry (`selected_engine`, `kernel_tier`, `operator_family`) is refreshed cleanly across TenzzaDB-native, GPU-subtree, and DuckDB-fallback `EXECUTE` calls without leaking stale state or self-wiping on `SELECT * FROM tqex_hook_status()`.
 
 ### 2. Oracle-Verified Two-Tier Kernel Fusion (M:N Over SQL Operators)
 
-Analytical SQL queries span a spectrum from memory-bandwidth-bound scans/aggregations over 100M+ rows to multi-way joins, subqueries, and decimal arithmetic. Rather than forcing every query into either a rigid monolithic kernel or dozens of small per-operator tensor launches, TQEX maps SQL operators **M:N** across two complementary native tiers inside `PhysicalTqexExecution`:
+Analytical SQL queries span a spectrum from memory-bandwidth-bound scans/aggregations over 100M+ rows to multi-way joins, subqueries, and decimal arithmetic. Rather than forcing every query into either a rigid monolithic kernel or dozens of small per-operator tensor launches, TenzzaDB maps SQL operators **M:N** across two complementary native tiers inside `PhysicalTqexExecution`:
 
 #### Tier 1 (`kernel_tier = "fused"`): Coarse-Grained AOT TileLang & GPU Column-Store Kernels
 
 - **25 AOT-compiled TileLang kernels** authored once in `native/tilelang/tcr_fused_ops.py` and lowered ahead-of-time via `native/tilelang/generate_kernels.py` into both `native/src/tqex_tl_tcr_generated_cuda.cu` (NVIDIA CUDA) and `native/src/tqex_tl_tcr_generated_hip.hip` (AMD ROCm HIP). There is **zero** runtime Python, TVM, or TileLang dependency in the compiled C++ libraries.
-- **16 resident GPU column-store operators** (`native/include/tqex_gpu_column_store_c_api.h`, organized strictly by general SQL operator family across `tqex_gpu_column_store.hip`, `tqex_gpu_grouped_distinct_pair.hip`, `tqex_gpu_string_grouped_agg.hip`, and `tqex_gpu_filtered_topn_grouped.hip`) plus **8 streaming pinned-async TileLang APIs** (`native/include/tqex_tcr_fused_c_api.h`) and **streaming GPU / storage metadata fast paths** (`duckdb_extension/src/tqex/execution/*.inc`).
+- **17 resident GPU column-store operators** (`native/include/tqex_gpu_column_store_c_api.h`, organized strictly by general SQL operator family across `tqex_gpu_column_store.hip`, `tqex_gpu_grouped_distinct_pair.hip`, `tqex_gpu_string_grouped_agg.hip`, `tqex_gpu_filtered_topn_grouped.hip`, and `tqex_gpu_grouped_multi_agg.hip`) plus **8 streaming pinned-async TileLang APIs** (`native/include/tqex_tcr_fused_c_api.h`) and **streaming GPU / storage metadata fast paths** (`duckdb_extension/src/tqex/execution/*.inc`).
 - **Zero-LibTorch fast library**: All TileLang and resident GPU column-store kernels compile into both `libtqex_rocm_fast.so` (zero LibTorch linkage) and `libtqex_libtorch.so`. Queries executing purely through Tier 1 run in `FAST_ONLY` mode without loading LibTorch.
 - **Strict AMD ROCm & CUDA portability**: All hand-written `.hip` sources compile for both CUDA and AMD ROCm through `native/src/tqex_gpu_compat.hpp`, avoid CUDA-only warp-sync intrinsics and 32-bit warp masks (wave32/wave64 safe), avoid device spin-wait locks, and are guarded by `scripts/ci/check_rocm_portability.py`.
 
@@ -91,9 +102,9 @@ When a supported query uses multi-table joins, complex expressions, exact `DECIM
 | Mode | Current Scope |
 |---|---|
 | `duckdb` | Complete DuckDB 1.3.0 CPU execution and independent SQL correctness oracle. |
-| `auto` | Whole-query selection at prepare time: childless TQEX (`fused` or `tcr_pipeline`) when supported, untouched DuckDB CPU (`duckdb_fallback`) otherwise. |
-| `tqex-gpu` | Required-native GPU execution across CUDA / AMD ROCm (`cuda:N`); never silently downgrades to CPU. |
-| `tqex-hybrid` | Childless native execution placed on the selected GPU or CPU device. Multi-fragment CPU-GPU placement and bounded `NativeExchange` queues remain on the [Roadmap](roadmap.md). |
+| `auto` *(default)* | Whole-query ownership first (childless `PhysicalTqexExecution` in `fused` or `tcr_pipeline`); when whole-query lowering declines a complex query (CTE, Window, `UNION ALL`, `INTERSECT`, `JOIN`, `HAVING`), offloads eligible `>= 100K`-row read-only leaf aggregations/Top-N onto GPU via childless `PhysicalTqexSubtree` (`subtree_grouped_fixed_multi_agg`), falling back cleanly to DuckDB CPU (`duckdb_fallback`) otherwise. |
+| `tqex-gpu` | Required-native whole-query GPU execution across CUDA / AMD ROCm (`cuda:N`); preserves childless `PhysicalTqexExecution` and never silently downgrades to CPU. |
+| `tqex-hybrid` | Childless whole-query native execution placed on the selected GPU or CPU device. General multi-fragment GPU-to-GPU / CPU-GPU join & window exchange remains on the [Roadmap](roadmap.md). |
 
 ---
 
@@ -101,11 +112,12 @@ When a supported query uses multi-table joins, complex expressions, exact `DECIM
 
 | Path | Responsibility |
 |---|---|
-| `tqex/connection.py`, `tqex/cli.py` | Thin DuckDB 1.3.0 connection driver, Linux `RTLD_GLOBAL` symbol export, `tqex` console CLI, recovery hints |
+| `tqex/connection.py`, `tqex/cli.py` | Thin DuckDB 1.3.0 connection driver, Linux `RTLD_GLOBAL` symbol export, `tenzza` / `tqex` console CLI, recovery hints |
 | `duckdb_extension/src/tqex_optimizer_hook.cpp` | Whole-query engine selection, prepare/execute hooks, 72-column `tqex_hook_status()` (`kernel_tier`, `operator_family`) |
 | `duckdb_extension/src/tqex/native_plan.cpp` | General AST-driven DuckDB logical-plan lowering |
 | `duckdb_extension/src/tqex/native_stage_graph.cpp` | Typed multi-stage DAG validator and descriptor model |
-| `duckdb_extension/src/tqex/physical_tqex_execution.cpp` | Childless physical execution root and Kernel Selection Optimizer dispatch |
+| `duckdb_extension/src/tqex/physical_tqex_execution.cpp` | Childless whole-query physical execution root and Kernel Selection Optimizer dispatch |
+| `duckdb_extension/src/tqex/logical_tqex_subtree.cpp` | Post-optimizer `--mode auto` leaf GPU subtree pushdown (`LogicalTqexSubtree` / childless `PhysicalTqexSubtree`) |
 | `duckdb_extension/src/tqex/execution/` | Resident GPU loaders (`gpu_column_store_loader.inc`), fused fast paths (`*.inc`), prepared window/cache helpers |
 | `native/include/` | Device-neutral C ABI declarations (zero LibTorch/DuckDB C++ objects across the boundary) |
 | `native/src/` | Portable CUDA/ROCm GPU column store & fused operators (`*.hip`), AOT TileLang kernels (`tqex_tl_tcr_generated*`), C++20 TCR/ATen operators |

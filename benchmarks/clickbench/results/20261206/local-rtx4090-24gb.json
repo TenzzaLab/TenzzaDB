@@ -1,5 +1,5 @@
 {
-  "system": "TQEX",
+  "system": "TenzzaDB",
   "date": "2026-12-06",
   "machine": "local-rtx4090-24gb",
   "cluster_size": 1,

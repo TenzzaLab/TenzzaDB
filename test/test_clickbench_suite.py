@@ -97,7 +97,7 @@ def test_dropin_files_permissions_and_contracts():
     # template.json exact Spec v2.1 metadata.
     tpl = json.loads((CLICKBENCH_DIR / "template.json").read_text(encoding="utf-8"))
     assert tpl == {
-        "system": "TQEX",
+        "system": "TenzzaDB",
         "proprietary": "no",
         "hardware": "gpu",
         "tuned": "no",

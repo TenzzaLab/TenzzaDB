@@ -1,8 +1,10 @@
 # Troubleshooting
 
+Troubleshooting guide for **TenzzaDB *(formerly TQEX)***. *(Internal package, DuckDB extension, and environment variable names retain the `tqex` prefix.)*
+
 ## TQEX DuckDB extension is missing
 
-TQEX is distributed as a source-only package and does not bundle `tqex_planner.duckdb_extension` or the native GPU/CPU libraries. If you see:
+TenzzaDB is distributed as a source-only package (`tqex`) and does not bundle `tqex_planner.duckdb_extension` or the native GPU/CPU libraries. If you see:
 
 ```text
 TQEX DuckDB extension (tqex_planner.duckdb_extension) is missing.
@@ -17,7 +19,7 @@ make build
 env PATH="$PWD/.venv/bin:$PATH" make -C duckdb_extension
 ```
 
-The build writes `duckdb_extension/build/release/extension/tqex_planner/tqex_planner.duckdb_extension`. If you run `tqex` from outside the repository checkout, either use the editable install created by `make setup` or set `TQEX_DUCKDB_EXTENSION=/path/to/tqex_planner.duckdb_extension`.
+The build writes `duckdb_extension/build/release/extension/tqex_planner/tqex_planner.duckdb_extension`. If you run `tenzza` / `tqex` from outside the repository checkout, either use the editable install created by `make setup` or set `TQEX_DUCKDB_EXTENSION=/path/to/tqex_planner.duckdb_extension`.
 
 ---
 
@@ -78,7 +80,7 @@ On Linux with ROCm-enabled PyTorch and the HIP toolchain (CMake 3.21+), `make -C
 
 ## `--mode tqex-gpu` fails on CPU-only host or unavailable GPU
 
-`--mode tqex-gpu` never silently downgrades to CPU. If no CUDA/ROCm GPU is visible (`CUDA_VISIBLE_DEVICES=""`, invalid `--device cuda:99`, or CPU-only wheel), `tqex sql` exits with code `1` and suggests:
+`--mode tqex-gpu` never silently downgrades to CPU. If no CUDA/ROCm GPU is visible (`CUDA_VISIBLE_DEVICES=""`, invalid `--device cuda:99`, or CPU-only wheel), `tenzza sql` / `tqex sql` exits with code `1` and suggests:
 
 - Native CPU execution: `--mode tqex-hybrid --device cpu`
 - Automatic whole-query engine selection with DuckDB fallback: `--mode auto`

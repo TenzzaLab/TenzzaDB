@@ -27,6 +27,7 @@ dependencies = [
 ]
 
 [project.scripts]
+tenzza = "tqex.cli:main"
 tqex = "tqex.cli:main"
 
 [project.urls]

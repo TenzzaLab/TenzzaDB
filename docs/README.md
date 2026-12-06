@@ -1,14 +1,14 @@
-# TQEX Documentation
+# TenzzaDB Documentation
 
-The top-level [README](../README.md) is the authoritative project overview and shortest path from zero to a verified GPU SQL query. Use this index to jump directly to the guide you need.
+The top-level [README](../README.md) is the authoritative project overview for **TenzzaDB *(formerly TQEX)*** and the shortest path from zero to a verified GPU SQL query. Use this index to jump directly to the guide you need.
 
-## Use TQEX
+## Use TenzzaDB
 
 | Goal | Guide |
 |---|---|
 | Build from source and run your first SQL query | [Quickstart](../README.md#quickstart-zero-to-query) |
-| Run TQEX on a Google Colab GPU with zero local setup | [Colab Quickstart Notebook](../notebooks/tqex_gpu_quickstart.ipynb) |
-| Use the `tqex` CLI, Python API, modes, defaults, and 72-column status snapshot | [SQL Interface](sql-interface.md) |
+| Run TenzzaDB on a Google Colab GPU with zero local setup | [Colab Quickstart Notebook](../notebooks/tqex_gpu_quickstart.ipynb) |
+| Use the `tenzza` / `tqex` CLI, Python API, modes, defaults, and 72-column status snapshot | [SQL Interface](sql-interface.md) |
 | Check every supported GPU/CPU operator, encoding, `kernel_tier`, and `operator_family` | [Operator Support Matrix](operator-support-matrix.md) |
 | Resolve build, CUDA/ROCm, `--read-only`, or `--require-native` issues | [Troubleshooting](troubleshooting.md) |
 
@@ -23,7 +23,7 @@ SQL is the only public query interface. Benchmark query IDs only select bundled 
 
 ## Extend & Contribute
 
-- [Extending TQEX with a New Fused GPU Kernel](extending-kernels.md) gives the step-by-step workflow to author a TileLang PrimFunc or portable HIP kernel, regenerate dual-backend CUDA/ROCm sources, register general topology/encoding matching + telemetry, and pass all verification gates.
+- [Extending TenzzaDB with a New Fused GPU Kernel](extending-kernels.md) gives the step-by-step workflow to author a TileLang PrimFunc or portable HIP kernel, regenerate dual-backend CUDA/ROCm sources, register general topology/encoding matching + telemetry, and pass all verification gates.
 - [Contributing](../CONTRIBUTING.md) covers repository conventions, root `Makefile` targets, CI lint guards (`check_anti_hack.py`, `check_rocm_portability.py`, `check_tilelang_codegen.py`), verification expectations, and commit/data hygiene.
 - [Repository Guidelines](../AGENTS.md) provide concise constraints for automated engineering agents working in this repository.
 - [Implementation Notes](implementation-notes/) retain focused engineering notes (e.g., [2026-08-31-fused-where-select.md](implementation-notes/2026-08-31-fused-where-select.md)).
@@ -32,7 +32,7 @@ SQL is the only public query interface. Benchmark query IDs only select bundled 
 
 - [Benchmark Methodology & Multi-Workload Verification](benchmarks.md) covers Random Schema/SQL Differential Fuzzing, Ad-hoc Parquet SQL, TPC-H SF1 22/22, ClickBench 100M, and `ClickBench/random/` vs ClickHouse widening verification.
 - [Drop-In ClickBench Suite](../benchmarks/clickbench/README.md) documents the `ClickHouse/ClickBench`-compatible runner, 3-stage tie-aware SQL oracle (`verify_oracle.py`), and `run_random_vs_clickhouse.py`.
-- [ClickBench 100M GPU SOTA Hot Run Report](benchmarks/2026-12-06-clickbench-100m-gpu-sota-hot-run.md) records the verified RTX 4090 (`0.225 s`) and Colab A100-80GB (`0.308 s`) baseline; historical pre-schema JSON dumps are archived under `docs/benchmarks/archive/`.
+- [ClickBench 100M GPU SOTA Hot Run Report](benchmarks/2026-12-06-clickbench-100m-gpu-sota-hot-run.md) records the verified baseline (`0.225 s` RTX 4090 / `0.308 s` Colab A100-80GB); post-refactor official-protocol (`0.251 s` RTX 4090) and `ClickBench/random/` vs ClickHouse (`36.474 s` vs `52.268 s`) artifacts live under `benchmarks/clickbench/results/20261206/`, while historical pre-schema JSON dumps are archived under `docs/benchmarks/archive/`.
 
 ## Project & Community
 

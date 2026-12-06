@@ -1,15 +1,15 @@
 # Contributing
 
-Thanks for contributing to TQEX. By submitting a contribution, you agree that it is licensed under the [Apache License 2.0](LICENSE).
+Thanks for contributing to **TenzzaDB *(formerly TQEX)***. By submitting a contribution, you agree that it is licensed under the [Apache License 2.0](LICENSE). *(Internal package, extension, C ABI, and file prefixes retain `tqex` for compatibility.)*
 
 ---
 
 ## Core Design Boundaries
 
-TQEX accepts arbitrary standard SQL and assigns each complete query to one engine. Keep these boundaries intact:
+TenzzaDB accepts arbitrary standard SQL and preserves clear engine ownership boundaries:
 
 - **SQL is the only public input**: Never add production hand-written query pipelines or query-ID / schema-name specialization.
-- **Childless native execution**: Native plans run inside one childless `PhysicalTqexExecution` (`native_physical_children == 0`); never splice DuckDB physical operators underneath TQEX execution.
+- **Childless native execution**: Whole-query native plans run inside one childless `PhysicalTqexExecution` (`native_physical_children == 0`); never splice DuckDB physical operators underneath `PhysicalTqexExecution`. Leaf GPU subtree pushdown (`LogicalTqexSubtree` / childless `PhysicalTqexSubtree`) is strictly scoped to `--mode auto` (`!require_native`) with fail-safe CPU fallback.
 - **Fail-closed `--require-native`**: Unsupported plans under `--require-native` must fail with a stable `TqexSupportCode` (`NATIVE_PLAN_UNAVAILABLE`, `UNSUPPORTED_EXPRESSION`, etc.) instead of silently falling back to DuckDB.
 - **Oracle-verified Two-Tier Kernel Fusion**: Coarse-grained fused GPU kernels (`kernel_tier = "fused"`) and composable TCR pipelines (`kernel_tier = "tcr_pipeline"`) must match DuckDB 1.3.0 row-for-row across NULLs, empty strings, duplicates, overflow boundaries, and ties.
 - **Clean C ABI & Dual-Backend Portability**: Keep public ABI declarations in `native/include/` free of LibTorch/DuckDB C++ objects, keep GPU `.hip` files portable across NVIDIA CUDA and AMD ROCm HIP via `native/src/tqex_gpu_compat.hpp`, and keep TileLang generated files byte-exact with `native/tilelang/tcr_fused_ops.py`.
@@ -20,11 +20,11 @@ TQEX accepts arbitrary standard SQL and assigns each complete query to one engin
 
 | Area | Path | Responsibility |
 |---|---|---|
-| Build & workflow | `Makefile`, `pyproject.toml` | One-command `setup`, `build`, `lint`, `test`, `bench-clickbench`, `clean`, and `tqex` CLI entrypoint |
+| Build & workflow | `Makefile`, `pyproject.toml` | One-command `setup`, `build`, `lint`, `test`, `bench-clickbench`, `clean`, and `tenzza` / `tqex` CLI entrypoints |
 | Public SQL API & CLI | `tqex/connection.py`, `tqex/cli.py` | Connection configuration, Linux `RTLD_GLOBAL` symbol bridge, CLI formatting & error hints |
 | DuckDB integration | `duckdb_extension/src/tqex_optimizer_hook.cpp` | Whole-query engine selection, prepare/execute hooks, 72-column `tqex_hook_status()` (`kernel_tier`, `operator_family`) |
 | Native AST lowering | `duckdb_extension/src/tqex/native_plan.cpp`, `native_stage_graph.cpp` | General topology/type/encoding lowering and typed stage-graph validation |
-| Physical execution | `duckdb_extension/src/tqex/physical_tqex_execution.cpp`, `execution/*.inc` | Childless execution root, Kernel Selection Optimizer, GPU column-store loader, fused fast paths |
+| Physical execution | `duckdb_extension/src/tqex/physical_tqex_execution.cpp`, `logical_tqex_subtree.cpp`, `execution/*.inc` | Childless execution root, `--mode auto` GPU leaf subtree pushdown, Kernel Selection Optimizer, GPU column-store loader, fused fast paths |
 | Native GPU & TCR kernels | `native/include/`, `native/src/`, `native/tilelang/` | Resident GPU column store, portable CUDA/ROCm kernels (`*.hip`), AOT TileLang PrimFuncs, C++20 TCR/ATen operators |
 | ClickBench official suite | `benchmarks/clickbench/` | Drop-in `ClickHouse/ClickBench` suite, 3-stage tie-aware SQL oracle (`verify_oracle.py`), `ClickBench/random/` harness |
 | CI purity & sync guards | `scripts/ci/` | `check_anti_hack.py`, `check_rocm_portability.py`, `check_tilelang_codegen.py` |
@@ -41,7 +41,7 @@ Start with [docs/README.md](docs/README.md), [docs/architecture.md](docs/archite
 Use Linux, Python 3.11+, a C++20 compiler, and CUDA or AMD ROCm for GPU builds:
 
 ```bash
-# Idempotently create .venv, install deps + editable `tqex` CLI, and clone pinned DuckDB v1.3.0
+# Idempotently create .venv, install deps + editable `tenzza` / `tqex` CLIs, and clone pinned DuckDB v1.3.0
 make setup
 # (For CPU-only hosts: `make setup CPU=1`)
 

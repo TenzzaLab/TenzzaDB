@@ -1,6 +1,6 @@
 # SQL Interface
 
-Standard SQL is the only public query language in TQEX. The `tqex` Python package is a thin DuckDB 1.3.0 connection driver and CLI; it never parses SQL itself or dispatches query-ID-specific pipelines.
+Standard SQL is the only public query language in **TenzzaDB *(formerly TQEX)***. The `tqex` Python package is a thin DuckDB 1.3.0 connection driver and CLI (`tenzza` / `tqex`); it never parses SQL itself or dispatches query-ID-specific pipelines. *(Internal Python package, DuckDB extension, mode flags, environment variables, and telemetry columns retain the `tqex` prefix for compatibility.)*
 
 The wheel is currently source-only and does not bundle `tqex_planner.duckdb_extension` or the native GPU/CPU shared libraries (`libtqex_rocm_fast.so`, `libtqex_libtorch.so`). Build them with `make setup && make build`; `tqex.connect()` automatically discovers the repository build at `duckdb_extension/build/release/extension/tqex_planner/tqex_planner.duckdb_extension`, or you can override the path with `TQEX_DUCKDB_EXTENSION` or `extension_path=`.
 
@@ -8,14 +8,14 @@ On AMD ROCm systems, PyTorch names HIP devices `cuda:N` (e.g., `--device cuda:0`
 
 ---
 
-## CLI (`tqex sql` & `python -m tqex sql`)
+## CLI (`tenzza sql`, `tqex sql` & `python -m tqex sql`)
 
-`make setup` installs the editable `tqex` console entrypoint at `.venv/bin/tqex` (via `[project.scripts] tqex = "tqex.cli:main"` in `pyproject.toml`). Both `.venv/bin/tqex sql` and `.venv/bin/python -m tqex sql` execute the identical CLI.
+`make setup` installs both editable console entrypoints at `.venv/bin/tenzza` and `.venv/bin/tqex` (via `[project.scripts]` `tenzza = "tqex.cli:main"` and `tqex = "tqex.cli:main"` in `pyproject.toml`). `.venv/bin/tenzza sql`, `.venv/bin/tqex sql`, and `.venv/bin/python -m tqex sql` execute the identical CLI.
 
 Run an inline query on GPU and inspect white-box telemetry:
 
 ```bash
-.venv/bin/tqex sql \
+.venv/bin/tenzza sql \
   --database analytics.duckdb \
   --mode tqex-gpu \
   --device cuda:0 \
@@ -87,12 +87,12 @@ with tqex.connect(
 
 | Mode | Owner | Behavior |
 |---|---|---|
-| `auto` | TQEX or DuckDB | Lowers supported queries to childless `PhysicalTqexExecution` (`fused` or `tcr_pipeline`); unsupported queries run untouched on DuckDB CPU (`duckdb_fallback`). |
-| `tqex-gpu` | TQEX (GPU) | Executes all relational compute on CUDA / AMD ROCm (`cuda:N`); never silently downgrades to CPU. |
-| `tqex-hybrid` | TQEX (GPU or CPU) | Runs a complete childless native plan on the selected GPU or CPU backend (`--device cpu` or `--device cuda:N`). |
+| `auto` | TenzzaDB or DuckDB | Lowers whole-query supported SQL to childless `PhysicalTqexExecution` (`fused` or `tcr_pipeline`); for complex queries declined by whole-query lowering (CTEs, Windows, `UNION ALL`, `INTERSECT`, `JOIN`, `HAVING`), offloads eligible `>= 100K`-row read-only leaf aggregations/Top-N onto GPU via childless `PhysicalTqexSubtree` (`subtree_grouped_fixed_multi_agg`, fail-safe CPU fallback), otherwise runs untouched on DuckDB CPU (`duckdb_fallback`). |
+| `tqex-gpu` | TenzzaDB (GPU) | Enforces strict whole-query ownership on CUDA / AMD ROCm (`cuda:N`, childless `PhysicalTqexExecution`); never silently downgrades to CPU. |
+| `tqex-hybrid` | TenzzaDB (GPU or CPU) | Runs a complete childless whole-query native plan on the selected GPU or CPU backend (`--device cpu` or `--device cuda:N`). |
 | `duckdb` | DuckDB 1.3.0 | Runs the untouched DuckDB CPU plan (independent baseline and correctness oracle). |
 
-There is no partial-offload operator splicing: every query finishes with `native_physical_children == 0` in TQEX or runs completely in DuckDB.
+Whole-query native plans never splice DuckDB physical children underneath `PhysicalTqexExecution` (`native_physical_children == 0`); `--mode auto` leaf GPU subtree pushdown (`PhysicalTqexSubtree`) is itself childless and strictly disabled under `tqex-gpu`, `tqex-hybrid`, and `--require-native`.
 
 ---
 
@@ -128,15 +128,15 @@ The CLI renders concise, actionable errors on `stderr` without raw Python traceb
 Key fields include:
 
 - **Execution tier & operator identity (columns 70–71)**:
-  - `kernel_tier`: `"fused"` (AOT TileLang / resident GPU column store / streaming GPU or storage fast path), `"tcr_pipeline"` (composable TCR/ATen operator or stage graph), `"duckdb_fallback"` (DuckDB CPU), or `"none"` (pre-execution or `PREPARE`-only).
-  - `operator_family`: exact general SQL operator family name (e.g., `ungrouped_fixed_aggregate`, `grouped_fixed_count_topn`, `filtered_string_contains_grouped_agg`, `filtered_order_topn`, `tcr_stage_graph`, `duckdb`, or `""` when `"none"`). See the [Operator Support Matrix](operator-support-matrix.md) for every possible value.
+  - `kernel_tier`: `"fused"` (AOT TileLang / resident GPU column store / streaming GPU or storage fast path / `--mode auto` `PhysicalTqexSubtree` leaf pushdown), `"tcr_pipeline"` (composable TCR/ATen operator or stage graph), `"duckdb_fallback"` (DuckDB CPU or `subtree_cpu_fallback`), or `"none"` (pre-execution or `PREPARE`-only).
+  - `operator_family`: exact general SQL operator family name (e.g., `ungrouped_fixed_aggregate`, `grouped_fixed_count_topn`, `filtered_string_contains_grouped_agg`, `filtered_order_topn`, `subtree_grouped_fixed_multi_agg`, `tcr_stage_graph`, `duckdb`, or `""` when `"none"`). See the [Operator Support Matrix](operator-support-matrix.md) for every possible value.
 - **Whole-query ownership & support diagnostics**: `requested_mode`, `selected_engine`, `support_code`, `support_message`, `support_plan_path`, `native_physical_children`, `native_query_plans`, `native_query_executions`, `cpu_fallback_executions`, `last_error`, `last_native_error`.
 - **Resource & timing telemetry**: `max_cpu_cores` (8), `native_scan_time_ns`, `native_append_time_ns`, `native_compute_time_ns`, `expression_fusion_policy`, `expression_fusion_selected`.
 - **Residency & replay cache counters**: `stage_scan_cache_*`, `joined_result_cache_*`, `aggregate_batch_cache_*`, `lex_dictionary_cache_*`, `column_page_cache_*`, and `cuda_graph_*`.
 
 **Telemetry invariants**:
 - Calling `connection.status()` repeatedly returns identical snapshots (zero self-wipe).
-- Interleaving `PREPARE` and `EXECUTE` across TQEX-native and DuckDB-fallback statements updates `selected_engine`, `kernel_tier`, and `operator_family` cleanly on every `EXECUTE` with zero stale-state bleed-over.
+- Interleaving `PREPARE` and `EXECUTE` across TenzzaDB-native and DuckDB-fallback statements updates `selected_engine`, `kernel_tier`, and `operator_family` cleanly on every `EXECUTE` with zero stale-state bleed-over.
 
 ---
 
@@ -155,4 +155,4 @@ All 10 native admission/reservation ceilings default to full-scale values so 100
 - `TQEX_RESIDENT_CACHE_CAP_BYTES`: default `64 GiB` (max `64 GiB`)
 - `TQEX_RESIDENT_EXECUTION_HEADROOM_BYTES`: default `8 GiB` (max `16 GiB`)
 
-Set `TQEX_GPU_COLUMN_STORE=0` only when explicitly benchmarking or debugging without persistent VRAM column residency.
+Set `TQEX_GPU_COLUMN_STORE=0` only when explicitly benchmarking or debugging without persistent VRAM column residency; for `--mode auto` leaf GPU subtree pushdown, optional controls are `TQEX_GPU_SUBTREE_PUSHDOWN=0` (disable) and `TQEX_GPU_SUBTREE_MIN_ROWS` (default `100000`).

@@ -1,10 +1,12 @@
 # Repository Guidelines
 
+Repository engineering guidelines for **TenzzaDB *(formerly TQEX)***. *(Internal package, extension, C ABI, and file prefixes retain `tqex` for compatibility.)*
+
 ## Project Layout
 
 - `Makefile`: top-level workflow targets (`setup`, `build`, `lint`, `test`, `bench-clickbench`, `clean`).
-- `tqex/`: public Python SQL driver (`tqex.connect`), Linux `RTLD_GLOBAL` symbol bridge, and `tqex` console CLI (`tqex sql` / `python -m tqex sql`).
-- `duckdb_extension/`: DuckDB 1.3.0 optimizer hook (`tqex_optimizer_hook.cpp`), AST-driven native lowerer (`native_plan.cpp`, `native_stage_graph.cpp`), childless physical execution root (`physical_tqex_execution.cpp`), and fused/resident execution dispatchers (`src/tqex/execution/*.inc`).
+- `tqex/`: public Python SQL driver (`tqex.connect`), Linux `RTLD_GLOBAL` symbol bridge, and `tenzza` / `tqex` console CLI (`tenzza sql` / `tqex sql` / `python -m tqex sql`).
+- `duckdb_extension/`: DuckDB 1.3.0 optimizer hook (`tqex_optimizer_hook.cpp`), AST-driven native lowerer (`native_plan.cpp`, `native_stage_graph.cpp`), childless physical execution root (`physical_tqex_execution.cpp`), `--mode auto` GPU leaf subtree pushdown (`logical_tqex_subtree.cpp`), and fused/resident execution dispatchers (`src/tqex/execution/*.inc`).
 - `native/`: C++20 / CUDA / AMD ROCm HIP operators and C ABI:
   - `native/include/`: device-neutral C ABI headers (zero LibTorch or DuckDB C++ objects).
   - `native/src/`: resident GPU column store & portable HIP/CUDA operators (`tqex_gpu_*.hip`, `tqex_rocm_*.hip`, `tqex_tcr_*`), AOT-generated TileLang kernels (`tqex_tl_tcr_generated*`), and composable C++20 TCR/ATen operators.
@@ -29,11 +31,11 @@ make lint             # anti-hack, ROCm portability, TileLang codegen sync
 make test             # native C ABI tests + core Python suites
 ```
 
-Exercise the public interface with `.venv/bin/tqex sql` (or `.venv/bin/python -m tqex sql`); never add production hand-written query pipelines.
+Exercise the public interface with `.venv/bin/tenzza sql` / `.venv/bin/tqex sql` (or `.venv/bin/python -m tqex sql`); never add production hand-written query pipelines.
 
 ## Architecture, Purity, and Coding Rules
 
-- Keep standard SQL as the only public query language and preserve whole-query engine ownership (`auto`, `tqex-gpu`, `tqex-hybrid`, `duckdb`). Native plans must be childless (`native_physical_children == 0`) and never splice DuckDB physical operators underneath `PhysicalTqexExecution`. Unsupported `--require-native` plans must fail closed with a stable `TqexSupportCode`.
+- Keep standard SQL as the only public query language and preserve whole-query engine ownership (`auto`, `tqex-gpu`, `tqex-hybrid`, `duckdb`). Whole-query native plans must be childless (`native_physical_children == 0`) and never splice DuckDB physical operators underneath `PhysicalTqexExecution` (leaf GPU subtree pushdown via childless `PhysicalTqexSubtree` is strictly scoped to `--mode auto` when `!require_native`). Unsupported `--require-native` plans must fail closed with a stable `TqexSupportCode`.
 - **Anti-hack purity (`scripts/ci/check_anti_hack.py`)**: Never introduce benchmark names (`ClickBench`), wave campaign labels (`res_wave`, `Wave 1..9`), query IDs (`Q01..Q43`, `Q6_SCAN`), or hardcoded benchmark table/column/literal checks (`"lineitem"`, `"part"`, `SearchEngineID`, `UserID`, `Referer`, `Brand#12`, etc.) into production trees (`native/include/`, `native/src/`, `native/tilelang/tcr_fused_ops.py`, `duckdb_extension/src/`, `tqex/`). AMD hardware wavefront terms (`wave32`, `wave64`, `warpSize`) are permitted.
 - **AMD ROCm portability (`scripts/ci/check_rocm_portability.py`)**: All GPU `.hip` files and GPU headers must use `hip*` APIs via `native/src/tqex_gpu_compat.hpp`, avoid raw `cuda*` APIs, avoid CUDA-only warp-sync intrinsics (`__shfl*_sync`, `__ballot_sync`, `__syncwarp`) and hardcoded `0xffffffffu` 32-bit warp masks, and avoid device spin-wait locks.
 - **TileLang codegen sync (`scripts/ci/check_tilelang_codegen.py`)**: Whenever `native/tilelang/tcr_fused_ops.py` changes, regenerate `native/src/tqex_tl_tcr_generated_{cuda.cu,hip.hip}` and `tqex_tl_tcr_generated.hpp` via `.venv/bin/python native/tilelang/generate_kernels.py` and verify with `--verify-codegen`.

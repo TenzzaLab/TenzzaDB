@@ -1,8 +1,8 @@
-# Extending TQEX with a New Fused GPU Kernel
+# Extending TenzzaDB with a New Fused GPU Kernel
 
-This guide is the end-to-end engineering workflow for authoring, compiling, registering, instrumenting, and verifying a new coarse-grained fused GPU operator in TQEX — whether written by a human contributor or an automated kernel-research loop.
+This guide is the end-to-end engineering workflow for authoring, compiling, registering, instrumenting, and verifying a new coarse-grained fused GPU operator in **TenzzaDB *(formerly TQEX)*** — whether written by a human contributor or an automated kernel-research loop. *(Internal C ABI, file, and extension symbols retain the `tqex` prefix.)*
 
-TQEX uses **Oracle-verified Two-Tier Kernel Fusion** across both **NVIDIA CUDA** and **AMD ROCm HIP**:
+TenzzaDB uses **Oracle-verified Two-Tier Kernel Fusion** across both **NVIDIA CUDA** and **AMD ROCm HIP**:
 
 - **Zero benchmark specialization**: Every operator must match **general SQL topology, column types, and encodings** — never table names, column names, query IDs, or hardcoded benchmark literals. This is enforced mechanically by `scripts/ci/check_anti_hack.py`.
 - **Dual-backend portability (CUDA + AMD ROCm HIP)**: All hand-written GPU sources use `hip*` APIs through `native/src/tqex_gpu_compat.hpp`, and all TileLang PrimFuncs lower ahead-of-time (AOT) into both `.cu` and `.hip` with zero runtime Python/TVM/TileLang dependency in C++. Enforced by `scripts/ci/check_rocm_portability.py` and `scripts/ci/check_tilelang_codegen.py`.
@@ -41,7 +41,7 @@ ALL_KERNELS = [
 ```
 
 4. Add a host-side launcher wrapper and export it through the appropriate C ABI table:
-   - Resident GPU column-store operator: declare in `native/include/tqex_gpu_column_store_c_api.h` (`struct GpuColumnStoreAPI`), implement in `native/src/tqex_gpu_column_store.hip` or one of the operator-family `.hip` files (`tqex_gpu_grouped_distinct_pair.hip`, `tqex_gpu_string_grouped_agg.hip`, `tqex_gpu_filtered_topn_grouped.hip`), and share internal helpers via `native/src/tqex_gpu_column_store_internal.hpp`.
+   - Resident GPU column-store operator: declare in `native/include/tqex_gpu_column_store_c_api.h` (`struct GpuColumnStoreAPI`), implement in `native/src/tqex_gpu_column_store.hip` or one of the operator-family `.hip` files (`tqex_gpu_grouped_distinct_pair.hip`, `tqex_gpu_string_grouped_agg.hip`, `tqex_gpu_filtered_topn_grouped.hip`, `tqex_gpu_grouped_multi_agg.hip`), and share internal helpers via `native/src/tqex_gpu_column_store_internal.hpp`.
    - Streaming pinned-async TileLang operator: declare in `native/include/tqex_tcr_fused_c_api.h` and implement in `native/src/tqex_tcr_fused_api.hip` or `native/src/tqex_tcr_string_fused_api.hip`.
 
 ### Option B: Author a Portable HIP Operator (`native/src/`)
@@ -148,5 +148,5 @@ TQEX_TEST_DUCKDB_NATIVE_DEVICE=cuda:0 .venv/bin/python -m pytest -q test/test_sq
 - [ ] `make -C native canary-cxx23` exits `0` with zero warnings.
 - [ ] `make test` and `.venv/bin/python native/tilelang/test_tcr_fused_ops.py` exit `0`.
 - [ ] `TQEX_TEST_DUCKDB_NATIVE_DEVICE=cuda:0 .venv/bin/python -m pytest -q test/test_random_sql_fuzz.py` exits `0` with zero oracle mismatches and zero fallbacks.
-- [ ] `tqex sql --show-status` reports `"kernel_tier": "fused"` and the documented `"operator_family"` for your new operator without breaking `tqex_hook_status()` double-read or interleaved `PREPARE`/`EXECUTE` invariants.
+- [ ] `tenzza sql --show-status` (or `tqex sql --show-status`) reports `"kernel_tier": "fused"` and the documented `"operator_family"` for your new operator without breaking `tqex_hook_status()` double-read or interleaved `PREPARE`/`EXECUTE` invariants.
 - [ ] `docs/operator-support-matrix.md` documents the new C ABI symbol, dispatcher, and `operator_family`, and `.venv/bin/python -m pytest -rs test/test_documentation.py` exits `0`.
