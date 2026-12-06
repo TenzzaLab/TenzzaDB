@@ -32,8 +32,7 @@ constexpr uint32_t kVNativeUploadTileRows = 4096u;
 constexpr uint32_t kVNativeMaxCands = 16384u;
 constexpr uint32_t kVNativeKeyAggMaxCands = 4096u;
 constexpr uint32_t kVNativeHostSmemCap = 64u;
-constexpr uint32_t kVNativeBloomWords = 1u << 21; // 16 MiB per 64-bit bitset (L2 resident)
-constexpr uint32_t kVNativeBloomWordMask = kVNativeBloomWords - 1u;
+constexpr uint32_t kVNativeHostSmemStride = 68u; // 17x4B banks: gcd(17,32)=1 => zero bank conflicts
 
 struct VNativeDevView {
     const VarcharNativeSegDesc *d_segs = nullptr;
@@ -115,11 +114,87 @@ __device__ __forceinline__ uint64_t MixHash64Dev(uint64_t x) {
     return x ^ (x >> 31u);
 }
 
-__device__ __forceinline__ uint64_t MixHash64IndepDev(uint64_t x) {
-    x = (x ^ 0xA0761D6478BD642FULL) * 0xE7037ED1A0B428DBULL;
-    x ^= x >> 31u;
-    x *= 0x589965CC75374CC3ULL;
-    return x ^ (x >> 29u);
+// Portable Wave32 (CUDA / RDNA) + Wave64 (CDNA) device primitives (file-local).
+#if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+using VNativeSubgroupMask = unsigned long long;
+__device__ __forceinline__ unsigned VNativeLaneId() {
+    return threadIdx.x & static_cast<unsigned>(warpSize - 1);
+}
+template <class T>
+__device__ __forceinline__ T VNativeSubgroupShflUp(T val, unsigned delta) {
+    return __shfl_up(val, delta);
+}
+template <class T>
+__device__ __forceinline__ T VNativeSubgroupShflDown(T val, unsigned delta) {
+    return __shfl_down(val, delta);
+}
+template <class T>
+__device__ __forceinline__ T VNativeAtomicLoadRelaxed(const T *ptr) {
+    return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+#else
+using VNativeSubgroupMask = unsigned int;
+__device__ __forceinline__ unsigned VNativeLaneId() {
+    return threadIdx.x & 31u;
+}
+template <class T>
+__device__ __forceinline__ T VNativeSubgroupShflUp(T val, unsigned delta) {
+    return __shfl_up_sync(0xFFFFFFFFu, val, delta);
+}
+template <class T>
+__device__ __forceinline__ T VNativeSubgroupShflDown(T val, unsigned delta) {
+    return __shfl_down_sync(0xFFFFFFFFu, val, delta);
+}
+template <class T>
+__device__ __forceinline__ T VNativeAtomicLoadRelaxed(const T *ptr) {
+    cuda::atomic_ref<const T, cuda::thread_scope_device> ref(*ptr);
+    return ref.load(cuda::memory_order_relaxed);
+}
+#endif
+
+__device__ __forceinline__ uint64_t VNativeBlockReduceSum256U64(uint64_t val) {
+    __shared__ uint64_t s_wave_sums[8];
+    const unsigned tx = threadIdx.x;
+    const unsigned ws = static_cast<unsigned>(warpSize);
+    const unsigned lane = tx & (ws - 1u);
+    const unsigned wid = tx / ws;
+    const unsigned nwaves = 256u / ws;
+    for (unsigned off = ws >> 1; off > 0u; off >>= 1) {
+        val += VNativeSubgroupShflDown(val, off);
+    }
+    if (lane == 0u) s_wave_sums[wid] = val;
+    __syncthreads();
+    uint64_t total = 0ULL;
+    if (tx == 0u) {
+        for (unsigned w = 0u; w < nwaves; ++w) total += s_wave_sums[w];
+    }
+    return total;
+}
+
+// Lightweight per-column repeat-access counter so cold (first) runs skip lazy index build
+// while warm repeat runs lazily materialize hash side-indexes once.
+static uint32_t BumpVNativeColAccessCount(const GpuVarcharNativeCompCol &col, uint32_t tag) {
+    struct AccessEntry {
+        uint64_t sig = 0ULL;
+        uint32_t count = 0u;
+    };
+    static std::mutex mu;
+    static AccessEntry ring[64];
+    static uint32_t cursor = 0u;
+    const uint64_t sig =
+        (reinterpret_cast<uintptr_t>(&col) ^ (col.total_rows * 0x9E3779B97F4A7C15ULL) ^
+         (static_cast<uint64_t>(col.vram_bytes) * 0xBF58476D1CE4E5B9ULL) ^
+         (static_cast<uint64_t>(tag) << 56u)) |
+        1ULL;
+    std::lock_guard<std::mutex> lk(mu);
+    for (auto &ent : ring) {
+        if (ent.sig == sig) {
+            return ent.count++;
+        }
+    }
+    ring[cursor & 63u] = {sig, 1u};
+    ++cursor;
+    return 0u;
 }
 
 // 8-byte aligned SWAR UTF-8 codepoint counter (exact match to CountUtf8Codepoints).
@@ -233,7 +308,31 @@ __device__ __forceinline__ bool VNativeRefsEqualDev(const VNativeDevView &v, uin
     if (!a.is_fsst && b.is_fsst) {
         return FsstEqualsFlat(b.ptr, 0u, b.len, sym_b, slen_b, a.ptr, a.len);
     }
+    if (sym_a == sym_b && a.len == b.len &&
+        (a.len == 0u || BytesEqUnaligned(a.ptr, b.ptr, a.len))) {
+        return true;
+    }
     return FsstCompareFsst(a.ptr, 0u, a.len, sym_a, slen_a, b.ptr, 0u, b.len, sym_b, slen_b) == 0;
+}
+
+__device__ __forceinline__ bool VNativeFsstEqualsRefDev(
+    const VNativeDevView &v, const uint8_t *seg_a_bytes, uint32_t co_a, uint32_t cl_a,
+    const uint64_t *sym_a, const uint8_t *slen_a, uint32_t seg_a, uint32_t id_a,
+    uint32_t seg_b, uint32_t id_b) {
+    if (seg_a == seg_b && id_a == id_b) return true;
+    const uint64_t *sym_b = nullptr;
+    const uint8_t *slen_b = nullptr;
+    const VarcharNativeRowSpan b = ReadVNativeRefDev(v, seg_b, id_b, sym_b, slen_b);
+    if (b.is_null) return false;
+    if (!b.is_fsst) {
+        return FsstEqualsFlat(seg_a_bytes, co_a, cl_a, sym_a, slen_a, b.ptr, b.len);
+    }
+    if (seg_a == seg_b && cl_a == b.len &&
+        (cl_a == 0u || BytesEqUnaligned(seg_a_bytes + co_a, b.ptr, cl_a))) {
+        return true;
+    }
+    return FsstCompareFsst(seg_a_bytes, co_a, cl_a, sym_a, slen_a, b.ptr, 0u, b.len, sym_b,
+                           slen_b) == 0;
 }
 
 __device__ __forceinline__ int VNativeRefsCompareDev(const VNativeDevView &v, uint32_t seg_a,
@@ -276,10 +375,40 @@ struct TempGpuBuf {
     }
 };
 
-// Batched <= 32 MiB chunked pinned H2D uploader holding strictly ONE PinnedSlotLease.
+// Ping-pong 2 x 16 MiB double-buffered pinned H2D uploader holding strictly ONE PinnedSlotLease.
+// Overlaps CPU memcpy into half (cur ^ 1) concurrently with PCIe DMA of half (cur).
 class PinnedStreamUploader {
 public:
-    explicit PinnedStreamUploader(tqex_fast_pool::PinnedSlotLease &lease) : lease_(lease) {}
+    explicit PinnedStreamUploader(tqex_fast_pool::PinnedSlotLease &lease) : lease_(lease) {
+        buf_[0] = lease_.pinned;
+        buf_[1] = lease_.pinned;
+        ev_[0] = lease_.event;
+        ev_[1] = nullptr;
+        half_bytes_ = lease_.bytes;
+        if (lease_.bytes >= 131072u) {
+            hipEvent_t e1 = nullptr;
+            if (hipEventCreateWithFlags(&e1, hipEventDisableTiming) == hipSuccess && e1) {
+                ev1_owned_ = e1;
+                ev_[1] = e1;
+                half_bytes_ = (lease_.bytes / 2u) & ~size_t(255u);
+                buf_[1] = lease_.pinned + half_bytes_;
+                double_buf_ = true;
+            } else {
+                (void)hipGetLastError();
+            }
+        }
+    }
+
+    ~PinnedStreamUploader() {
+        (void)SyncAll();
+        if (ev1_owned_) {
+            (void)hipEventDestroy(ev1_owned_);
+            ev1_owned_ = nullptr;
+        }
+    }
+
+    PinnedStreamUploader(const PinnedStreamUploader &) = delete;
+    PinnedStreamUploader &operator=(const PinnedStreamUploader &) = delete;
 
     bool BeginTarget(void *d_target) {
         if (!Flush()) return false;
@@ -295,8 +424,9 @@ public:
         if (dst_offset != expected) {
             if (dst_offset > expected) {
                 const size_t gap = dst_offset - expected;
-                if (gap <= 256u && buf_used_ + gap <= lease_.bytes) {
-                    std::memset(lease_.pinned + buf_used_, 0, gap);
+                if (gap <= 256u && buf_used_ + gap <= half_bytes_) {
+                    if (buf_used_ == 0u && !WaitCurrentHalf()) return false;
+                    std::memset(buf_[cur_] + buf_used_, 0, gap);
                     buf_used_ += gap;
                 } else {
                     if (!Flush()) return false;
@@ -309,12 +439,13 @@ public:
         }
         const uint8_t *p = static_cast<const uint8_t *>(src);
         while (len > 0u) {
-            if (buf_used_ == lease_.bytes) {
+            if (buf_used_ == half_bytes_) {
                 if (!Flush()) return false;
             }
-            const size_t space = lease_.bytes - buf_used_;
+            if (buf_used_ == 0u && !WaitCurrentHalf()) return false;
+            const size_t space = half_bytes_ - buf_used_;
             const size_t take = std::min(len, space);
-            std::memcpy(lease_.pinned + buf_used_, p, take);
+            std::memcpy(buf_[cur_] + buf_used_, p, take);
             buf_used_ += take;
             p += take;
             len -= take;
@@ -324,19 +455,54 @@ public:
 
     bool Flush() {
         if (buf_used_ == 0u) return true;
-        if (hipMemcpyAsync(dst_base_ + dst_cursor_, lease_.pinned, buf_used_,
+        if (hipMemcpyAsync(dst_base_ + dst_cursor_, buf_[cur_], buf_used_,
                            hipMemcpyHostToDevice, lease_.stream) != hipSuccess ||
-            hipEventRecord(lease_.event, lease_.stream) != hipSuccess ||
-            hipEventSynchronize(lease_.event) != hipSuccess) {
+            hipEventRecord(ev_[cur_], lease_.stream) != hipSuccess) {
             return false;
         }
+        in_flight_[cur_] = true;
         dst_cursor_ += buf_used_;
         buf_used_ = 0u;
-        return true;
+        if (double_buf_) {
+            cur_ ^= 1u;
+            return true;
+        }
+        return WaitCurrentHalf();
+    }
+
+    bool SyncAll() {
+        bool ok = true;
+        for (int i = 0; i < 2; ++i) {
+            if (in_flight_[i]) {
+                if (hipEventSynchronize(ev_[i]) != hipSuccess) ok = false;
+                in_flight_[i] = false;
+            }
+        }
+        return ok;
+    }
+
+    void MarkStreamSynced() {
+        in_flight_[0] = false;
+        in_flight_[1] = false;
     }
 
 private:
+    bool WaitCurrentHalf() {
+        if (in_flight_[cur_]) {
+            if (hipEventSynchronize(ev_[cur_]) != hipSuccess) return false;
+            in_flight_[cur_] = false;
+        }
+        return true;
+    }
+
     tqex_fast_pool::PinnedSlotLease &lease_;
+    uint8_t *buf_[2]{nullptr, nullptr};
+    hipEvent_t ev_[2]{nullptr, nullptr};
+    hipEvent_t ev1_owned_ = nullptr;
+    bool in_flight_[2]{false, false};
+    bool double_buf_ = false;
+    uint32_t cur_ = 0u;
+    size_t half_bytes_ = 0u;
     uint8_t *dst_base_ = nullptr;
     size_t dst_cursor_ = 0u;
     size_t buf_used_ = 0u;
@@ -836,26 +1002,27 @@ static void BuildAllRowTiles(const GpuVarcharNativeCompCol &col, uint32_t row_ti
 }
 
 // ============================================================================
-// 3. NativeVarcharContainsCount Kernels (LocalDict Weighted + Register-Only FSST)
+// 3. NativeVarcharContainsCount Kernels (BMH 320B-SMEM Dict/Flat + 3KB-SMEM Fast16 FSST)
 // ============================================================================
+template <bool CaseInsensitive>
+__launch_bounds__(256)
 __global__ void NativeDictContainsCountKernel(VNativeDevView v,
                                               const VNativeSegTile *__restrict__ tiles,
                                               const uint8_t *__restrict__ d_pat,
                                               const uint8_t *__restrict__ d_shift256,
                                               const uint64_t *__restrict__ d_char_mask,
-                                              int pat_len, int negate, int case_insensitive,
+                                              int pat_len, int negate,
                                               uint64_t *__restrict__ out_count) {
-    __shared__ uint8_t s_pat[64];
-    __shared__ uint8_t s_shift[256];
-    __shared__ uint64_t s_mask[256];
-    __shared__ uint64_t s_cnt[256];
+    __shared__ uint8_t s_pat[CaseInsensitive ? 1 : 64];
+    __shared__ uint8_t s_shift[CaseInsensitive ? 1 : 256];
+    __shared__ uint64_t s_mask[CaseInsensitive ? 256 : 1];
 
     const uint32_t tx = threadIdx.x;
-    if (case_insensitive) {
+    if constexpr (CaseInsensitive) {
         s_mask[tx] = d_char_mask[tx];
     } else {
-        s_shift[tx] = d_shift256[tx];
         if (tx < 64u) s_pat[tx] = d_pat[tx];
+        s_shift[tx] = d_shift256[tx];
     }
     __syncthreads();
 
@@ -875,25 +1042,109 @@ __global__ void NativeDictContainsCountKernel(VNativeDevView v,
         if (sp.is_null) continue;
         uint32_t hit = 0u;
         if (sp.len > 0u) {
-            hit = case_insensitive ? ContainsShiftAndSpan(sp.ptr, sp.len, s_mask, pat_len)
-                                   : DictContains256(sp.ptr, 0u, sp.len, s_pat, s_shift, pat_len);
+            if constexpr (CaseInsensitive) {
+                hit = ContainsShiftAndSpan(sp.ptr, sp.len, s_mask, pat_len);
+            } else {
+                hit = DictContains256(sp.ptr, 0u, sp.len, s_pat, s_shift, pat_len);
+            }
         }
         if (negate ? (hit == 0u) : (hit != 0u)) {
             acc += static_cast<uint64_t>(wt);
         }
     }
 
-    s_cnt[tx] = acc;
-    __syncthreads();
-    for (uint32_t off = 128u; off > 0u; off >>= 1u) {
-        if (tx < off) s_cnt[tx] += s_cnt[tx + off];
-        __syncthreads();
-    }
-    if (tx == 0u && s_cnt[0] > 0ULL) {
-        atomicAdd(reinterpret_cast<U64 *>(out_count), static_cast<U64>(s_cnt[0]));
+    const uint64_t blk = VNativeBlockReduceSum256U64(acc);
+    if (tx == 0u && blk > 0ULL) {
+        atomicAdd(reinterpret_cast<U64 *>(out_count), static_cast<U64>(blk));
     }
 }
 
+// Fast compressed-domain FSST Shift-And for pat_len <= 16: packs (B:16, A:16, H:16, L:4, self:1)
+// into ONE uint64_t SMEM entry per symbol (3 KB total SMEM, 1 SMEM load per compressed byte!).
+__launch_bounds__(256)
+__global__ void NativeFsstContainsCountFast16Kernel(VNativeDevView v,
+                                                    const VNativeSegTile *__restrict__ tiles,
+                                                    const uint64_t *__restrict__ d_char_mask,
+                                                    int pat_len, int negate,
+                                                    uint64_t *__restrict__ out_count) {
+    __shared__ uint64_t s_packed[256];  // 2 KB
+    __shared__ uint32_t s_cmask32[256]; // 1 KB
+
+    const uint32_t tx = threadIdx.x;
+    const VNativeSegTile tile = tiles[blockIdx.x];
+    const VarcharNativeSegDesc seg = v.d_segs[tile.seg_idx];
+
+    s_cmask32[tx] = static_cast<uint32_t>(d_char_mask[tx] & 0xFFFFULL);
+    if (seg.has_symtable) {
+        const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+        const uint64_t sw = v.d_fsst_syms[fbase + tx];
+        const uint8_t sl = v.d_fsst_slens[fbase + tx];
+        if (sl == 0u) {
+            s_packed[tx] = static_cast<uint64_t>(0xFFFFu) << 16u;
+        } else {
+            uint64_t A = 0ULL, B = 0ULL, H = 0ULL;
+            uint32_t sh = 0u;
+            FsstBuildShiftAndSymEntry(sw, static_cast<uint32_t>(sl), d_char_mask, pat_len, A, B, H,
+                                      sh);
+            s_packed[tx] = (B & 0xFFFFULL) | ((A & 0xFFFFULL) << 16u) | ((H & 0xFFFFULL) << 32u) |
+                           ((static_cast<uint64_t>(sl) & 0xFULL) << 48u) |
+                           (sh ? (1ULL << 52u) : 0ULL);
+        }
+    }
+    __syncthreads();
+
+    const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
+    const uint32_t *coffs = v.d_fsst_coffs + seg.fsst_row_off;
+    const uint32_t *clens = v.d_fsst_clens + seg.fsst_row_off;
+    const uint64_t *vwords =
+        (seg.valid_kind == TQEX_VALID_BITMASK) ? (v.d_valid_bits + (seg.valid_off >> 3u)) : nullptr;
+    const uint32_t accept = 1u << static_cast<uint32_t>(pat_len - 1);
+
+    uint64_t acc = 0ULL;
+    const uint32_t r_end = tile.start + tile.count;
+    for (uint32_t r = tile.start + tx; r < r_end; r += 256u) {
+        if (!ValidityBitIsValid(seg.valid_kind, vwords, r)) continue;
+        uint32_t hit = 0u;
+        if (seg.has_symtable) {
+            const uint32_t cl = clens[r];
+            if (cl > 0u) {
+                const uint8_t *p = seg_bytes + coffs[r];
+                uint32_t state = 0u;
+                for (uint32_t i = 0u; i < cl;) {
+                    const uint8_t c = p[i];
+                    if (c == 255u) {
+                        if (i + 1u < cl) {
+                            state = ((state << 1u) | 1u) & s_cmask32[p[i + 1u]];
+                            if ((state & accept) != 0u) {
+                                hit = 1u;
+                                break;
+                            }
+                        }
+                        i += 2u;
+                    } else {
+                        const uint64_t ent = s_packed[c];
+                        const uint32_t hi = static_cast<uint32_t>(ent >> 32u);
+                        if (((hi & (1u << 20u)) | (state & (hi & 0xFFFFu))) != 0u) {
+                            hit = 1u;
+                            break;
+                        }
+                        const uint32_t lo = static_cast<uint32_t>(ent);
+                        state = ((state << ((hi >> 16u) & 0xFu)) & (lo >> 16u)) | (lo & 0xFFFFu);
+                        i += 1u;
+                    }
+                }
+            }
+        }
+        if (negate ? (hit == 0u) : (hit != 0u)) ++acc;
+    }
+
+    const uint64_t blk = VNativeBlockReduceSum256U64(acc);
+    if (tx == 0u && blk > 0ULL) {
+        atomicAdd(reinterpret_cast<U64 *>(out_count), static_cast<U64>(blk));
+    }
+}
+
+__launch_bounds__(256)
 __global__ void NativeFsstContainsCountKernel(VNativeDevView v,
                                               const VNativeSegTile *__restrict__ tiles,
                                               const uint64_t *__restrict__ d_char_mask,
@@ -905,7 +1156,6 @@ __global__ void NativeFsstContainsCountKernel(VNativeDevView v,
     __shared__ uint64_t s_sym_H[256];
     __shared__ uint8_t s_slen[256];
     __shared__ uint64_t s_self_bits[4];
-    __shared__ uint64_t s_cnt[256];
 
     const uint32_t tx = threadIdx.x;
     const VNativeSegTile tile = tiles[blockIdx.x];
@@ -951,40 +1201,34 @@ __global__ void NativeFsstContainsCountKernel(VNativeDevView v,
                                                  s_sym_H, s_self_bits, s_char_mask, pat_len);
             }
         }
-        if (negate ? (hit == 0u) : (hit != 0u)) {
-            ++acc;
-        }
+        if (negate ? (hit == 0u) : (hit != 0u)) ++acc;
     }
 
-    s_cnt[tx] = acc;
-    __syncthreads();
-    for (uint32_t off = 128u; off > 0u; off >>= 1u) {
-        if (tx < off) s_cnt[tx] += s_cnt[tx + off];
-        __syncthreads();
-    }
-    if (tx == 0u && s_cnt[0] > 0ULL) {
-        atomicAdd(reinterpret_cast<U64 *>(out_count), static_cast<U64>(s_cnt[0]));
+    const uint64_t blk = VNativeBlockReduceSum256U64(acc);
+    if (tx == 0u && blk > 0ULL) {
+        atomicAdd(reinterpret_cast<U64 *>(out_count), static_cast<U64>(blk));
     }
 }
 
+template <bool CaseInsensitive>
+__launch_bounds__(256)
 __global__ void NativeFlatContainsCountKernel(VNativeDevView v,
                                               const VNativeSegTile *__restrict__ tiles,
                                               const uint8_t *__restrict__ d_pat,
                                               const uint8_t *__restrict__ d_shift256,
                                               const uint64_t *__restrict__ d_char_mask,
-                                              int pat_len, int negate, int case_insensitive,
+                                              int pat_len, int negate,
                                               uint64_t *__restrict__ out_count) {
-    __shared__ uint8_t s_pat[64];
-    __shared__ uint8_t s_shift[256];
-    __shared__ uint64_t s_mask[256];
-    __shared__ uint64_t s_cnt[256];
+    __shared__ uint8_t s_pat[CaseInsensitive ? 1 : 64];
+    __shared__ uint8_t s_shift[CaseInsensitive ? 1 : 256];
+    __shared__ uint64_t s_mask[CaseInsensitive ? 256 : 1];
 
     const uint32_t tx = threadIdx.x;
-    if (case_insensitive) {
+    if constexpr (CaseInsensitive) {
         s_mask[tx] = d_char_mask[tx];
     } else {
-        s_shift[tx] = d_shift256[tx];
         if (tx < 64u) s_pat[tx] = d_pat[tx];
+        s_shift[tx] = d_shift256[tx];
     }
     __syncthreads();
 
@@ -1004,22 +1248,18 @@ __global__ void NativeFlatContainsCountKernel(VNativeDevView v,
         if (sp.is_null) continue;
         uint32_t hit = 0u;
         if (sp.len > 0u) {
-            hit = case_insensitive ? ContainsShiftAndSpan(sp.ptr, sp.len, s_mask, pat_len)
-                                   : DictContains256(sp.ptr, 0u, sp.len, s_pat, s_shift, pat_len);
+            if constexpr (CaseInsensitive) {
+                hit = ContainsShiftAndSpan(sp.ptr, sp.len, s_mask, pat_len);
+            } else {
+                hit = DictContains256(sp.ptr, 0u, sp.len, s_pat, s_shift, pat_len);
+            }
         }
-        if (negate ? (hit == 0u) : (hit != 0u)) {
-            ++acc;
-        }
+        if (negate ? (hit == 0u) : (hit != 0u)) ++acc;
     }
 
-    s_cnt[tx] = acc;
-    __syncthreads();
-    for (uint32_t off = 128u; off > 0u; off >>= 1u) {
-        if (tx < off) s_cnt[tx] += s_cnt[tx + off];
-        __syncthreads();
-    }
-    if (tx == 0u && s_cnt[0] > 0ULL) {
-        atomicAdd(reinterpret_cast<U64 *>(out_count), static_cast<U64>(s_cnt[0]));
+    const uint64_t blk = VNativeBlockReduceSum256U64(acc);
+    if (tx == 0u && blk > 0ULL) {
+        atomicAdd(reinterpret_cast<U64 *>(out_count), static_cast<U64>(blk));
     }
 }
 
@@ -1382,6 +1622,198 @@ __global__ void ScatterLocalDictHashKernel(VNativeDevView v,
     }
 }
 
+// Zero-buffer, register-only 2-mini-pass streaming FSST host extractor & hasher.
+// Exact bit-for-bit match to ExtractHostSpan + HashBytes64 for arbitrarily long hostnames
+// (> 64 bytes) with zero stack arrays and zero local memory spill.
+__device__ __forceinline__ void FsstHashHostStreamingDev(
+    const uint8_t *cbytes, uint32_t coff, uint32_t clen,
+    const uint64_t *sym, const uint8_t *slen, const uint8_t *len_lut,
+    const uint64_t *sym_has_nl, int byte_length,
+    int &out_matched, uint32_t &out_str_len, uint64_t &out_str_pfx64,
+    uint32_t &out_dec_bytes, uint64_t &out_hash) {
+    out_matched = 0;
+    out_str_len = 0u;
+    out_str_pfx64 = 0ULL;
+    out_dec_bytes = 0u;
+    out_hash = 0ULL;
+    if (clen == 0u) return;
+
+    uint32_t phase = 0u; // 0=scheme, 1=host, 2=path(matched), 3=failed
+    uint32_t scheme_pos = 0u;
+    uint32_t scheme_len = 0u;
+    uint32_t host_len = 0u;
+    uint32_t www_word = 0u;
+    uint32_t out_pos = 0u;
+    uint32_t total_len = 0u;
+    uint32_t dec_bytes = 0u;
+    uint64_t pfx64 = 0ULL;
+
+    auto adv_byte = [&](uint8_t b) {
+        if (out_pos < 8u) {
+            pfx64 |= static_cast<uint64_t>(b) << (56u - (out_pos << 3u));
+        }
+        ++out_pos;
+        if (phase == 0u) {
+            switch (scheme_pos) {
+            case 0u: phase = (b == 'h') ? 0u : 3u; scheme_pos = 1u; break;
+            case 1u: phase = (b == 't') ? 0u : 3u; scheme_pos = 2u; break;
+            case 2u: phase = (b == 't') ? 0u : 3u; scheme_pos = 3u; break;
+            case 3u: phase = (b == 'p') ? 0u : 3u; scheme_pos = 4u; break;
+            case 4u:
+                if (b == 's') scheme_pos = 5u;
+                else if (b == ':') scheme_pos = 6u;
+                else phase = 3u;
+                break;
+            case 5u:
+                if (b == ':') scheme_pos = 6u;
+                else phase = 3u;
+                break;
+            case 6u:
+                if (b == '/') scheme_pos = 7u;
+                else phase = 3u;
+                break;
+            default:
+                if (b == '/') {
+                    phase = 1u;
+                    scheme_len = out_pos;
+                } else {
+                    phase = 3u;
+                }
+                break;
+            }
+        } else if (phase == 1u) {
+            if (b == '/') {
+                phase = (host_len > 0u) ? 2u : 3u;
+            } else {
+                if (host_len < 4u) {
+                    www_word |= static_cast<uint32_t>(b) << (host_len << 3u);
+                }
+                ++host_len;
+            }
+        } else if (phase == 2u) {
+            if (b == '\n') phase = 3u;
+        }
+    };
+
+    const uint8_t *p = cbytes + coff;
+    uint32_t i = 0u;
+    while (i < clen) {
+        const uint8_t c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                const uint8_t x = p[i + 1u];
+                total_len += byte_length ? 1u : (((x & 0xC0u) != 0x80u) ? 1u : 0u);
+                ++dec_bytes;
+                adv_byte(x);
+            }
+            i += 2u;
+        } else {
+            uint64_t w = sym[c];
+            const uint32_t L = static_cast<uint32_t>(slen[c]);
+            total_len += static_cast<uint32_t>(len_lut[c]);
+            dec_bytes += L;
+            for (uint32_t k = 0u; k < L; ++k) {
+                adv_byte(static_cast<uint8_t>(w & 0xFFu));
+                w >>= 8u;
+            }
+            i += 1u;
+        }
+        if (phase == 2u || (phase == 3u && out_pos >= 8u)) {
+            break;
+        }
+    }
+    while (i < clen) {
+        const uint8_t c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                const uint8_t x = p[i + 1u];
+                if (phase == 2u && x == '\n') phase = 3u;
+                total_len += byte_length ? 1u : (((x & 0xC0u) != 0x80u) ? 1u : 0u);
+                ++dec_bytes;
+            }
+            i += 2u;
+        } else {
+            if (phase == 2u && ((sym_has_nl[c >> 6u] >> (c & 63u)) & 1ULL) != 0ULL) {
+                phase = 3u;
+            }
+            total_len += static_cast<uint32_t>(len_lut[c]);
+            dec_bytes += static_cast<uint32_t>(slen[c]);
+            i += 1u;
+        }
+    }
+
+    out_str_len = total_len;
+    out_str_pfx64 = pfx64;
+    out_dec_bytes = dec_bytes;
+    if (phase != 2u) {
+        out_matched = 0;
+        out_hash = FsstHashBytes64WithLen(cbytes, coff, clen, sym, slen, dec_bytes);
+        return;
+    }
+
+    const bool strip_www = (host_len > 4u && www_word == 0x2E777777u);
+    const uint32_t h_begin = scheme_len + (strip_www ? 4u : 0u);
+    const uint32_t h_end = scheme_len + host_len;
+    const uint32_t h_len = h_end - h_begin;
+
+    uint64_t h = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(h_len) * 0xBF58476D1CE4E5B9ULL);
+    uint64_t acc = 0ULL;
+    uint32_t acc_cnt = 0u;
+    uint32_t pos = 0u;
+    for (uint32_t j = 0u; j < clen && pos < h_end;) {
+        const uint8_t c = p[j];
+        if (c == 255u) {
+            if (j + 1u < clen) {
+                if (pos >= h_begin) {
+                    acc |= static_cast<uint64_t>(p[j + 1u]) << (acc_cnt << 3u);
+                    ++acc_cnt;
+                    if (acc_cnt == 8u) {
+                        h ^= acc;
+                        h *= 0x9E3779B185EBCA87ULL;
+                        h ^= h >> 31u;
+                        acc = 0ULL;
+                        acc_cnt = 0u;
+                    }
+                }
+                ++pos;
+            }
+            j += 2u;
+        } else {
+            const uint32_t L = static_cast<uint32_t>(slen[c]);
+            if (pos + L <= h_begin) {
+                pos += L;
+            } else {
+                uint64_t w = sym[c];
+                for (uint32_t k = 0u; k < L && pos < h_end; ++k) {
+                    const uint8_t b = static_cast<uint8_t>(w & 0xFFu);
+                    w >>= 8u;
+                    if (pos >= h_begin) {
+                        acc |= static_cast<uint64_t>(b) << (acc_cnt << 3u);
+                        ++acc_cnt;
+                        if (acc_cnt == 8u) {
+                            h ^= acc;
+                            h *= 0x9E3779B185EBCA87ULL;
+                            h ^= h >> 31u;
+                            acc = 0ULL;
+                            acc_cnt = 0u;
+                        }
+                    }
+                    ++pos;
+                }
+            }
+            j += 1u;
+        }
+    }
+    h ^= acc;
+    h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33u;
+    h *= 0xC4CEB9FE1A85EC53ULL;
+    h ^= h >> 33u;
+    out_matched = 1;
+    out_hash = h ? h : 1ULL;
+}
+
+__launch_bounds__(256)
 __global__ void BuildFsstHashIndexKernel(VNativeDevView v,
                                          const VNativeSegTile *__restrict__ tiles,
                                          uint32_t flags,
@@ -1392,7 +1824,7 @@ __global__ void BuildFsstHashIndexKernel(VNativeDevView v,
     __shared__ uint64_t s_sym[256];
     __shared__ uint8_t s_slen[256];
     __shared__ uint64_t s_has_nl[4];
-    __shared__ uint8_t s_hbuf[256u * kVNativeHostSmemCap];
+    __shared__ uint8_t s_hbuf[256u * kVNativeHostSmemStride];
 
     const uint32_t tx = threadIdx.x;
     const VNativeSegTile tile = tiles[blockIdx.x];
@@ -1410,7 +1842,7 @@ __global__ void BuildFsstHashIndexKernel(VNativeDevView v,
     const uint32_t *clens = v.d_fsst_clens + seg.fsst_row_off;
     const uint64_t *vwords =
         (seg.valid_kind == TQEX_VALID_BITMASK) ? (v.d_valid_bits + (seg.valid_off >> 3u)) : nullptr;
-    uint8_t *my_hbuf = s_hbuf + tx * kVNativeHostSmemCap;
+    uint8_t *my_hbuf = s_hbuf + tx * kVNativeHostSmemStride;
 
     const uint32_t r_end = tile.start + tile.count;
     for (uint32_t r = tile.start + tx; r < r_end; r += 256u) {
@@ -1443,8 +1875,16 @@ __global__ void BuildFsstHashIndexKernel(VNativeDevView v,
                 full_h = FsstHashBytes64WithLen(seg_bytes, co, cl, s_sym, s_slen, dec_len);
                 if (out_host_h) out_host_h[abs_row] = full_h;
             } else {
-                atomicOr(host_ovf_flag, 1u);
-                if (out_host_h) out_host_h[abs_row] = 0ULL;
+                // Arbitrarily long > 64B host/non-matching URL: exact streaming register-only hash!
+                (void)host_ovf_flag;
+                int st_m = 0;
+                uint32_t dlen_s = 0u, dbytes_s = 0u;
+                uint64_t pfx_s = 0ULL, sh = 0ULL;
+                FsstHashHostStreamingDev(seg_bytes, co, cl, s_sym, s_slen, s_slen, s_has_nl, 1,
+                                         st_m, dlen_s, pfx_s, dbytes_s, sh);
+                dec_len = dbytes_s;
+                if (out_host_h) out_host_h[abs_row] = sh;
+                if (st_m == 0) full_h = sh;
             }
         } else {
             dec_len = FsstMeasureLen(seg_bytes, co, cl, s_slen);
@@ -1507,7 +1947,7 @@ __global__ void BuildFlatHashIndexKernel(VNativeDevView v,
 }
 
 // ============================================================================
-// 6. NativeVarcharKeyAgg Kernels (Spin-Free Host Extract + AVG(LEN) + MIN(str))
+// 6. NativeVarcharKeyAgg Kernels (8K LDS HAVING Sketch + 512 Combiner + Relaxed Min)
 // ============================================================================
 struct NativeKeyAggSlot {
     // 0 = empty; else (uint64_t(key_len) << 39) | (tag6 << 33) | (uint64_t(key_off) + 1ULL)
@@ -1516,7 +1956,7 @@ struct NativeKeyAggSlot {
     uint64_t len_sum;
     uint64_t min_pfx; // initialized to UINT64_MAX
     uint64_t min_ref; // 0 = unset; else PackVNativeRefTag(seg_idx, local_id, 1)
-    uint64_t _pad;
+    uint64_t min_ord; // initialized to UINT64_MAX; exact 64-bit post-key order bound
 };
 static_assert(sizeof(NativeKeyAggSlot) == 48u, "NativeKeyAggSlot must be 48B");
 
@@ -1528,6 +1968,359 @@ struct NativeKeyAggCand {
     uint64_t min_ref;
 };
 
+constexpr uint32_t kVNativeHavingSketchBits = 20u;
+constexpr uint32_t kVNativeHavingSketchSize = 1u << kVNativeHavingSketchBits; // 1M * 4B = 4 MiB L2
+constexpr uint32_t kVNativeHavingSketchMask = kVNativeHavingSketchSize - 1u;
+constexpr uint64_t kVNativeHostOvfHash = 0xFFFFFFFFFFFFFFFFULL;
+
+__device__ __forceinline__ uint32_t VNativeHavingBktDev(uint64_t h) {
+    return static_cast<uint32_t>(h ^ (h >> 32u)) & kVNativeHavingSketchMask;
+}
+
+// Fast Pass 1 (Warm): Single sequential scan of precomputed d_host_hash[0..total_rows)
+// into 4 MiB L2 sketch with 2-slot register + 512-slot packed atomic LDS combiner!
+__launch_bounds__(256)
+__global__ void NativeHavingSketchFlatHashKernel(const uint64_t *__restrict__ precomp_h,
+                                                 uint64_t total_rows,
+                                                 uint32_t *__restrict__ d_sketch,
+                                                 uint32_t *__restrict__ d_ovf_cnt) {
+    constexpr uint64_t kEmptyEnt = 0xFFFFFFFF00000000ULL;
+    __shared__ uint64_t s_ent[512]; // 4 KB LDS
+    const uint32_t tx = threadIdx.x;
+    s_ent[tx] = kEmptyEnt;
+    s_ent[tx + 256u] = kEmptyEnt;
+    __syncthreads();
+
+    auto flush_lds = [&](uint32_t bkt, uint32_t add_n) {
+        const uint32_t slot = bkt & 511u;
+        uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(&s_ent[slot]);
+        uint32_t cur_b = static_cast<uint32_t>(cur >> 32u);
+        uint32_t cur_c = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+        if (cur_b == bkt && cur_c >= 2u) {
+            atomicAdd(reinterpret_cast<U64 *>(&s_ent[slot]), static_cast<U64>(add_n));
+            return;
+        }
+        if (cur_b == 0xFFFFFFFFu) {
+            const uint64_t des = (static_cast<uint64_t>(bkt) << 32u) | static_cast<uint64_t>(add_n);
+            const uint64_t prev = atomicCAS(reinterpret_cast<U64 *>(&s_ent[slot]),
+                                            static_cast<U64>(cur), static_cast<U64>(des));
+            if (prev == cur) return;
+            cur = prev;
+            cur_b = static_cast<uint32_t>(cur >> 32u);
+            cur_c = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+        }
+        if (cur_b == bkt) {
+            if (cur_c >= 2u) {
+                atomicAdd(reinterpret_cast<U64 *>(&s_ent[slot]), static_cast<U64>(add_n));
+                return;
+            }
+            const uint64_t des =
+                (static_cast<uint64_t>(bkt) << 32u) | static_cast<uint64_t>(cur_c + add_n);
+            const uint64_t prev = atomicCAS(reinterpret_cast<U64 *>(&s_ent[slot]),
+                                            static_cast<U64>(cur), static_cast<U64>(des));
+            if (prev == cur) return;
+            if (static_cast<uint32_t>(prev >> 32u) == bkt &&
+                static_cast<uint32_t>(prev & 0xFFFFFFFFULL) >= 2u) {
+                atomicAdd(reinterpret_cast<U64 *>(&s_ent[slot]), static_cast<U64>(add_n));
+                return;
+            }
+            atomicAdd(d_sketch + bkt, add_n);
+            return;
+        }
+        if (cur_c == 1u) {
+            const uint64_t des = (static_cast<uint64_t>(bkt) << 32u) | static_cast<uint64_t>(add_n);
+            const uint64_t prev = atomicCAS(reinterpret_cast<U64 *>(&s_ent[slot]),
+                                            static_cast<U64>(cur), static_cast<U64>(des));
+            if (prev == cur) {
+                atomicAdd(d_sketch + cur_b, 1u);
+                return;
+            }
+        }
+        atomicAdd(d_sketch + bkt, add_n);
+    };
+
+    const uint64_t nb = static_cast<uint64_t>(gridDim.x);
+    const uint64_t raw_chunk = (total_rows + nb - 1ULL) / nb;
+    const uint64_t chunk = (raw_chunk + 255ULL) & ~255ULL;
+    const uint64_t blk_start = static_cast<uint64_t>(blockIdx.x) * chunk;
+    if (blk_start >= total_rows) return;
+    const uint64_t blk_end = (blk_start + chunk < total_rows) ? (blk_start + chunk) : total_rows;
+
+    uint32_t rb0 = 0xFFFFFFFFu, rc0 = 0u;
+    uint32_t rb1 = 0xFFFFFFFFu, rc1 = 0u;
+    uint32_t rr = 0u;
+    uint64_t loc_ovf = 0ULL;
+
+    for (uint64_t i = blk_start + tx; i < blk_end; i += 256ULL) {
+        const uint64_t h = precomp_h[i];
+        if (h == 0ULL) continue;
+        if (h == kVNativeHostOvfHash) {
+            ++loc_ovf;
+            continue;
+        }
+        const uint32_t b = VNativeHavingBktDev(h);
+        if (b == rb0) {
+            ++rc0;
+        } else if (b == rb1) {
+            ++rc1;
+        } else if (rc0 == 0u) {
+            rb0 = b;
+            rc0 = 1u;
+        } else if (rc1 == 0u) {
+            rb1 = b;
+            rc1 = 1u;
+        } else if (rc0 < rc1 || (rc0 == rc1 && (rr++ & 1u) == 0u)) {
+            flush_lds(rb0, rc0);
+            rb0 = b;
+            rc0 = 1u;
+        } else {
+            flush_lds(rb1, rc1);
+            rb1 = b;
+            rc1 = 1u;
+        }
+    }
+
+    if (rc0 > 0u) flush_lds(rb0, rc0);
+    if (rc1 > 0u) flush_lds(rb1, rc1);
+    __syncthreads();
+    for (uint32_t k = tx; k < 512u; k += 256u) {
+        const uint64_t ent = s_ent[k];
+        const uint32_t fb = static_cast<uint32_t>(ent >> 32u);
+        const uint32_t fc = static_cast<uint32_t>(ent & 0xFFFFFFFFULL);
+        if (fb != 0xFFFFFFFFu && fc > 0u) atomicAdd(d_sketch + fb, fc);
+    }
+    const uint64_t blk_ovf = VNativeBlockReduceSum256U64(loc_ovf);
+    if (tx == 0u && blk_ovf > 0ULL) atomicAdd(d_ovf_cnt, static_cast<uint32_t>(blk_ovf));
+}
+
+// Pass 1 (Cold): 1M-bucket L2-resident HAVING sketch with 4 KB packed LDS combiner + SMEM host buffer
+// (ZERO local memory spill! Eliminates 99.99% of cold groups before Pass 2!).
+template <int SegKind, bool DoHostExtract>
+__launch_bounds__(256)
+__global__ void NativeKeyAggHavingSketchKernel(VNativeDevView v,
+                                               const VNativeSegTile *__restrict__ tiles,
+                                               uint32_t num_tiles,
+                                               uint32_t *__restrict__ d_sketch,
+                                               uint32_t *__restrict__ d_ovf_cnt) {
+    constexpr uint64_t kEmptyEnt = 0xFFFFFFFF00000000ULL;
+    __shared__ uint64_t s_ent[512]; // 4 KB LDS combiner
+    __shared__ uint64_t s_sym[SegKind == TQEX_VNATIVE_SEG_FSST ? 256 : 1];
+    __shared__ uint8_t s_slen[SegKind == TQEX_VNATIVE_SEG_FSST ? 256 : 1];
+    __shared__ uint64_t s_has_nl[SegKind == TQEX_VNATIVE_SEG_FSST ? 4 : 1];
+    __shared__ uint8_t
+        s_hbuf[(SegKind == TQEX_VNATIVE_SEG_FSST && DoHostExtract) ? (256u * kVNativeHostSmemStride)
+                                                                   : 1u]; // bank-conflict-free
+
+    const uint32_t tx = threadIdx.x;
+    s_ent[tx] = kEmptyEnt;
+    s_ent[tx + 256u] = kEmptyEnt;
+    __syncthreads();
+
+    auto flush_lds = [&](uint32_t bkt, uint32_t add_n) {
+        const uint32_t slot = bkt & 511u;
+        uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(&s_ent[slot]);
+        uint32_t cur_b = static_cast<uint32_t>(cur >> 32u);
+        uint32_t cur_c = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+        if (cur_b == bkt && cur_c >= 2u) {
+            atomicAdd(reinterpret_cast<U64 *>(&s_ent[slot]), static_cast<U64>(add_n));
+            return;
+        }
+        if (cur_b == 0xFFFFFFFFu) {
+            const uint64_t des = (static_cast<uint64_t>(bkt) << 32u) | static_cast<uint64_t>(add_n);
+            const uint64_t prev = atomicCAS(reinterpret_cast<U64 *>(&s_ent[slot]),
+                                            static_cast<U64>(cur), static_cast<U64>(des));
+            if (prev == cur) return;
+            cur = prev;
+            cur_b = static_cast<uint32_t>(cur >> 32u);
+            cur_c = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+        }
+        if (cur_b == bkt) {
+            if (cur_c >= 2u) {
+                atomicAdd(reinterpret_cast<U64 *>(&s_ent[slot]), static_cast<U64>(add_n));
+                return;
+            }
+            const uint64_t des =
+                (static_cast<uint64_t>(bkt) << 32u) | static_cast<uint64_t>(cur_c + add_n);
+            const uint64_t prev = atomicCAS(reinterpret_cast<U64 *>(&s_ent[slot]),
+                                            static_cast<U64>(cur), static_cast<U64>(des));
+            if (prev == cur) return;
+            if (static_cast<uint32_t>(prev >> 32u) == bkt &&
+                static_cast<uint32_t>(prev & 0xFFFFFFFFULL) >= 2u) {
+                atomicAdd(reinterpret_cast<U64 *>(&s_ent[slot]), static_cast<U64>(add_n));
+                return;
+            }
+            atomicAdd(d_sketch + bkt, add_n);
+            return;
+        }
+        if (cur_c == 1u) {
+            const uint64_t des = (static_cast<uint64_t>(bkt) << 32u) | static_cast<uint64_t>(add_n);
+            const uint64_t prev = atomicCAS(reinterpret_cast<U64 *>(&s_ent[slot]),
+                                            static_cast<U64>(cur), static_cast<U64>(des));
+            if (prev == cur) {
+                atomicAdd(d_sketch + cur_b, 1u);
+                return;
+            }
+        }
+        atomicAdd(d_sketch + bkt, add_n);
+    };
+
+    const uint32_t tiles_per_blk = (num_tiles + gridDim.x - 1u) / gridDim.x;
+    const uint32_t t_start = blockIdx.x * tiles_per_blk;
+    const uint32_t t_end = (t_start < num_tiles)
+                               ? ((t_start + tiles_per_blk < num_tiles) ? (t_start + tiles_per_blk)
+                                                                        : num_tiles)
+                               : t_start;
+    uint32_t cached_fsst_id = 0xFFFFFFFFu;
+    uint32_t rb0 = 0xFFFFFFFFu, rc0 = 0u;
+    uint32_t rb1 = 0xFFFFFFFFu, rc1 = 0u;
+    uint32_t rr = 0u;
+    uint64_t loc_ovf = 0ULL;
+    uint8_t *my_hbuf = (SegKind == TQEX_VNATIVE_SEG_FSST && DoHostExtract)
+                           ? (s_hbuf + tx * kVNativeHostSmemStride)
+                           : nullptr;
+
+    for (uint32_t t = t_start; t < t_end; ++t) {
+        const VNativeSegTile tile = tiles[t];
+        const VarcharNativeSegDesc seg = v.d_segs[tile.seg_idx];
+
+        if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
+            if (!seg.has_symtable) continue;
+            if (seg.fsst_seg_id != cached_fsst_id) {
+                __syncthreads();
+                const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+                s_sym[tx] = v.d_fsst_syms[fbase + tx];
+                s_slen[tx] = v.d_fsst_slens[fbase + tx];
+                if (tx < 4u) {
+                    s_has_nl[tx] =
+                        v.d_fsst_has_nl[static_cast<size_t>(seg.fsst_seg_id) * 4u + tx];
+                }
+                cached_fsst_id = seg.fsst_seg_id;
+                __syncthreads();
+            }
+        }
+
+        const uint32_t *idx_buf = v.d_idx + seg.idx_off;
+        const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
+        const uint32_t *weights = (SegKind == TQEX_VNATIVE_SEG_LOCAL_DICT)
+                                      ? (v.d_local_weights + seg.weights_off)
+                                      : nullptr;
+        const uint32_t *coffs = (SegKind == TQEX_VNATIVE_SEG_FSST)
+                                    ? (v.d_fsst_coffs + seg.fsst_row_off)
+                                    : nullptr;
+        const uint32_t *clens = (SegKind == TQEX_VNATIVE_SEG_FSST)
+                                    ? (v.d_fsst_clens + seg.fsst_row_off)
+                                    : nullptr;
+        const uint64_t *vwords =
+            (SegKind != TQEX_VNATIVE_SEG_LOCAL_DICT && seg.valid_kind == TQEX_VALID_BITMASK)
+                ? (v.d_valid_bits + (seg.valid_off >> 3u))
+                : nullptr;
+
+        const uint32_t end_i = tile.start + tile.count;
+        for (uint32_t id = tile.start + tx; id < end_i; id += 256u) {
+            uint64_t h = 0ULL;
+            uint32_t wt = 1u;
+            if constexpr (SegKind == TQEX_VNATIVE_SEG_LOCAL_DICT) {
+                wt = weights[id];
+                if (wt == 0u) continue;
+                const VarcharNativeRowSpan sp = VarcharNativeReadLocalDictEntry(
+                    id, seg.num_entries, seg.empty_code, seg.bytes_len, idx_buf, seg_bytes);
+                if (sp.is_null || sp.len == 0u) continue;
+                uint32_t k0 = 0u, k1 = sp.len;
+                if constexpr (DoHostExtract) {
+                    const uint64_t hspan = ExtractHostSpan(sp.ptr, 0u, sp.len);
+                    k0 = static_cast<uint32_t>(hspan >> 32u);
+                    k1 = static_cast<uint32_t>(hspan & 0xFFFFFFFFULL);
+                }
+                h = HashBytes64(sp.ptr, k0, k1);
+            } else if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
+                if (!ValidityBitIsValid(seg.valid_kind, vwords, id)) continue;
+                const uint32_t cl = clens[id];
+                if (cl == 0u) continue;
+                const uint32_t co = coffs[id];
+                if constexpr (DoHostExtract) {
+                    uint32_t hoff = 0u, hlen = 0u, dlen = 0u;
+                    uint64_t pfx = 0ULL;
+                    const int st = FsstExtractHostEarlyExit(seg_bytes, co, cl, s_sym, s_slen,
+                                                            s_slen, s_has_nl, 1, my_hbuf,
+                                                            kVNativeHostSmemCap, hoff, hlen, dlen,
+                                                            pfx);
+                    if (st == 1) {
+                        h = HashBytes64(my_hbuf, hoff, hoff + hlen);
+                    } else if (st == 0) {
+                        h = FsstHashBytes64WithLen(seg_bytes, co, cl, s_sym, s_slen, dlen);
+                    } else {
+                        int st_m = 0;
+                        uint32_t dlen_s = 0u, dbytes_s = 0u;
+                        uint64_t pfx_s = 0ULL;
+                        FsstHashHostStreamingDev(seg_bytes, co, cl, s_sym, s_slen, s_slen,
+                                                 s_has_nl, 1, st_m, dlen_s, pfx_s, dbytes_s, h);
+                    }
+                } else {
+                    h = FsstHashBytes64(seg_bytes, co, cl, s_sym, s_slen);
+                }
+            } else {
+                const VarcharNativeRowSpan sp = VarcharNativeReadBackwards(
+                    seg.encoding, seg.bit_width, seg.has_symtable, seg.valid_kind, seg.num_entries,
+                    seg.empty_code, seg.bytes_len, nullptr, idx_buf, seg_bytes, nullptr, nullptr,
+                    vwords, id);
+                if (sp.is_null || sp.len == 0u) continue;
+                uint32_t k0 = 0u, k1 = sp.len;
+                if constexpr (DoHostExtract) {
+                    const uint64_t hspan = ExtractHostSpan(sp.ptr, 0u, sp.len);
+                    k0 = static_cast<uint32_t>(hspan >> 32u);
+                    k1 = static_cast<uint32_t>(hspan & 0xFFFFFFFFULL);
+                }
+                h = HashBytes64(sp.ptr, k0, k1);
+            }
+            const uint32_t b = VNativeHavingBktDev(h);
+            if (b == rb0) {
+                rc0 += wt;
+            } else if (b == rb1) {
+                rc1 += wt;
+            } else if (rc0 == 0u) {
+                rb0 = b;
+                rc0 = wt;
+            } else if (rc1 == 0u) {
+                rb1 = b;
+                rc1 = wt;
+            } else if (rc0 < rc1 || (rc0 == rc1 && (rr++ & 1u) == 0u)) {
+                flush_lds(rb0, rc0);
+                rb0 = b;
+                rc0 = wt;
+            } else {
+                flush_lds(rb1, rc1);
+                rb1 = b;
+                rc1 = wt;
+            }
+        }
+    }
+
+    if (rc0 > 0u) flush_lds(rb0, rc0);
+    if (rc1 > 0u) flush_lds(rb1, rc1);
+    __syncthreads();
+    for (uint32_t k = tx; k < 512u; k += 256u) {
+        const uint64_t ent = s_ent[k];
+        const uint32_t fb = static_cast<uint32_t>(ent >> 32u);
+        const uint32_t fc = static_cast<uint32_t>(ent & 0xFFFFFFFFULL);
+        if (fb != 0xFFFFFFFFu && fc > 0u) atomicAdd(d_sketch + fb, fc);
+    }
+    const uint64_t blk_ovf = VNativeBlockReduceSum256U64(loc_ovf);
+    if (tx == 0u && blk_ovf > 0ULL) atomicAdd(d_ovf_cnt, static_cast<uint32_t>(blk_ovf));
+}
+
+__launch_bounds__(256)
+__global__ void CountHavingSketchHotKernel(const uint32_t *__restrict__ d_sketch, uint32_t n,
+                                           uint64_t min_count_excl, uint32_t *__restrict__ out_cnt) {
+    uint64_t loc = 0ULL;
+    const uint32_t stride = gridDim.x * 256u;
+    for (uint32_t i = blockIdx.x * 256u + threadIdx.x; i < n; i += stride) {
+        if (static_cast<uint64_t>(d_sketch[i]) > min_count_excl) ++loc;
+    }
+    const uint64_t blk = VNativeBlockReduceSum256U64(loc);
+    if (threadIdx.x == 0u && blk > 0ULL) atomicAdd(out_cnt, static_cast<uint32_t>(blk));
+}
+
+__launch_bounds__(256)
 __global__ void InitNativeKeyAggTableKernel(NativeKeyAggSlot *table, uint32_t cap) {
     const uint32_t stride = gridDim.x * 256u;
     for (uint32_t i = blockIdx.x * 256u + threadIdx.x; i < cap; i += stride) {
@@ -1536,24 +2329,289 @@ __global__ void InitNativeKeyAggTableKernel(NativeKeyAggSlot *table, uint32_t ca
         table[i].len_sum = 0ULL;
         table[i].min_pfx = 0xFFFFFFFFFFFFFFFFULL;
         table[i].min_ref = 0ULL;
-        table[i]._pad = 0ULL;
+        table[i].min_ord = 0xFFFFFFFFFFFFFFFFULL;
     }
+}
+
+// Exact 64-bit order-preserving rank key for matched host-extracted strings sharing the same
+// group key H: strictly preserves lexicographical order across (scheme, www-prefix, first 7
+// path bytes after '/') for every host H not starting with "www." (falls back safely otherwise).
+// Exact bit-for-bit match to ExtractHostSpan using 8-byte aligned SWAR scan for '/' and '\n'.
+__device__ __forceinline__ uint64_t ExtractHostSpanFastDev(const uint8_t *bytes, uint32_t begin,
+                                                           uint32_t end) {
+    uint32_t host = begin;
+    uint32_t host_end = end;
+    if (end - begin >= 7u && bytes[begin] == 'h' && bytes[begin + 1u] == 't' &&
+        bytes[begin + 2u] == 't' && bytes[begin + 3u] == 'p') {
+        uint32_t colon = begin + 4u;
+        if (bytes[colon] == 's') ++colon;
+        if (end - colon >= 3u && bytes[colon] == ':' && bytes[colon + 1u] == '/' &&
+            bytes[colon + 2u] == '/') {
+            const uint32_t first = colon + 3u;
+            uint32_t slash = first;
+            while (slash < end && bytes[slash] != '/') ++slash;
+            if (slash > first && slash < end) {
+                uint32_t path = slash + 1u;
+                bool has_nl = false;
+                while (path < end && (reinterpret_cast<uintptr_t>(bytes + path) & 7u) != 0u) {
+                    if (bytes[path] == '\n') {
+                        has_nl = true;
+                        break;
+                    }
+                    ++path;
+                }
+                if (!has_nl) {
+                    while (path + 8u <= end) {
+                        const uint64_t w = *reinterpret_cast<const uint64_t *>(bytes + path);
+                        const uint64_t x = w ^ 0x0A0A0A0A0A0A0A0AULL;
+                        if (((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL) != 0ULL) {
+                            has_nl = true;
+                            break;
+                        }
+                        path += 8u;
+                    }
+                }
+                if (!has_nl) {
+                    while (path < end) {
+                        if (bytes[path] == '\n') {
+                            has_nl = true;
+                            break;
+                        }
+                        ++path;
+                    }
+                }
+                if (!has_nl) {
+                    host = first;
+                    host_end = slash;
+                    if (slash - first > 4u && bytes[first] == 'w' && bytes[first + 1u] == 'w' &&
+                        bytes[first + 2u] == 'w' && bytes[first + 3u] == '.') {
+                        host += 4u;
+                    }
+                }
+            }
+        }
+    }
+    return (static_cast<uint64_t>(host) << 32u) | static_cast<uint64_t>(host_end);
+}
+
+__device__ __forceinline__ uint64_t ComputeHostMinOrdKeyDev(
+    const uint8_t *host_ptr, uint32_t hlen, bool is_https, bool has_www,
+    uint64_t path_pfx56, bool &out_valid) {
+    if (hlen >= 4u && host_ptr[0] == 'w' && host_ptr[1] == 'w' &&
+        host_ptr[2] == 'w' && host_ptr[3] == '.') {
+        out_valid = false;
+        return 0ULL;
+    }
+    const uint8_t h0 = (hlen > 0u) ? host_ptr[0] : '/';
+    const uint8_t h1 = (hlen > 1u) ? host_ptr[1] : '/';
+    const uint8_t h2 = (hlen > 2u) ? host_ptr[2] : '/';
+    const uint8_t h3 = (hlen > 3u) ? host_ptr[3] : '/';
+    const uint32_t h_be = (static_cast<uint32_t>(h0) << 24u) |
+                          (static_cast<uint32_t>(h1) << 16u) |
+                          (static_cast<uint32_t>(h2) << 8u) |
+                          static_cast<uint32_t>(h3);
+    constexpr uint32_t kWwwBe = 0x7777772Eu; // "www." big-endian
+    const bool bare_lt_www = (h_be < kWwwBe);
+    const uint64_t subrank =
+        (is_https ? 2ULL : 0ULL) | ((has_www == bare_lt_www) ? 1ULL : 0ULL);
+    out_valid = true;
+    return (subrank << 56u) | (path_pfx56 & 0x00FFFFFFFFFFFFFFULL);
+}
+
+// Early-exit FSST host extractor that also captures the first 7 decoded path bytes after '/'
+// (big-endian in out_path_pfx56) and scheme flag (out_is_https) before compressed-only tail scan.
+__device__ __forceinline__ int FsstExtractHostAndPathPfxDev(
+    const uint8_t *cbytes, uint32_t coff, uint32_t clen,
+    const uint64_t *sym, const uint8_t *slen, const uint8_t *len_lut,
+    const uint64_t *sym_has_nl, bool seg_has_nl, int byte_length,
+    uint8_t *host_buf, uint32_t host_cap,
+    uint32_t &out_host_off, uint32_t &out_host_len,
+    uint32_t &out_str_len, uint64_t &out_str_pfx64,
+    uint64_t &out_path_pfx56, bool &out_is_https) {
+    out_host_off = 0u;
+    out_host_len = 0u;
+    out_str_len = 0u;
+    out_str_pfx64 = 0ULL;
+    out_path_pfx56 = 0ULL;
+    out_is_https = false;
+    if (clen == 0u) return 0;
+
+    uint32_t phase = 0u; // 0=scheme, 1=host, 2=path, 3=failed, 4=overflow
+    uint32_t scheme_pos = 0u;
+    uint32_t host_len = 0u;
+    uint32_t out_pos = 0u;
+    uint32_t path_pos = 0u;
+    uint32_t total_len = 0u;
+    uint64_t pfx64 = 0ULL;
+    uint64_t path_pfx56 = 0ULL;
+    bool is_https = false;
+
+    auto adv = [&](uint8_t b) {
+        if (out_pos < 8u) {
+            pfx64 |= static_cast<uint64_t>(b) << (56u - (out_pos << 3u));
+        }
+        ++out_pos;
+        if (phase == 0u) {
+            switch (scheme_pos) {
+            case 0u: phase = (b == 'h') ? 0u : 3u; scheme_pos = 1u; break;
+            case 1u: phase = (b == 't') ? 0u : 3u; scheme_pos = 2u; break;
+            case 2u: phase = (b == 't') ? 0u : 3u; scheme_pos = 3u; break;
+            case 3u: phase = (b == 'p') ? 0u : 3u; scheme_pos = 4u; break;
+            case 4u:
+                if (b == 's') {
+                    is_https = true;
+                    scheme_pos = 5u;
+                } else if (b == ':') {
+                    scheme_pos = 6u;
+                } else {
+                    phase = 3u;
+                }
+                break;
+            case 5u:
+                if (b == ':') scheme_pos = 6u;
+                else phase = 3u;
+                break;
+            case 6u:
+                if (b == '/') scheme_pos = 7u;
+                else phase = 3u;
+                break;
+            default:
+                if (b == '/') phase = 1u;
+                else phase = 3u;
+                break;
+            }
+        } else if (phase == 1u) {
+            if (b == '/') {
+                phase = (host_len > 0u) ? 2u : 3u;
+            } else if (host_len < host_cap) {
+                host_buf[host_len++] = b;
+            } else {
+                phase = 4u;
+            }
+        } else if (phase == 2u) {
+            if (b == '\n') {
+                phase = 3u;
+            } else if (path_pos < 7u) {
+                path_pfx56 |= static_cast<uint64_t>(b) << (48u - (path_pos << 3u));
+                ++path_pos;
+            }
+        }
+    };
+
+    const uint8_t *p = cbytes + coff;
+    uint32_t i = 0u;
+    while (i < clen) {
+        const uint8_t c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                const uint8_t x = p[i + 1u];
+                total_len += byte_length ? 1u : (((x & 0xC0u) != 0x80u) ? 1u : 0u);
+                adv(x);
+            }
+            i += 2u;
+        } else {
+            uint64_t w = sym[c];
+            const uint32_t L = static_cast<uint32_t>(slen[c]);
+            total_len += static_cast<uint32_t>(len_lut[c]);
+            for (uint32_t k = 0u; k < L; ++k) {
+                adv(static_cast<uint8_t>(w & 0xFFu));
+                w >>= 8u;
+            }
+            i += 1u;
+        }
+        if ((phase == 2u && path_pos >= 7u) || (phase >= 3u && out_pos >= 8u)) {
+            break;
+        }
+    }
+    if (!seg_has_nl) {
+        // Fast 4-byte aligned SWAR tail scan: zero sym_has_nl bit lookups, 4x fewer global loads!
+        while (i < clen) {
+            if (i + 4u <= clen && ((reinterpret_cast<uintptr_t>(p + i) & 3u) == 0u)) {
+                const uint32_t w4 = *reinterpret_cast<const uint32_t *>(p + i);
+                const uint32_t inv = ~w4;
+                if (((inv - 0x01010101u) & w4 & 0x80808080u) == 0u) {
+                    total_len += static_cast<uint32_t>(len_lut[w4 & 0xFFu]) +
+                                 static_cast<uint32_t>(len_lut[(w4 >> 8u) & 0xFFu]) +
+                                 static_cast<uint32_t>(len_lut[(w4 >> 16u) & 0xFFu]) +
+                                 static_cast<uint32_t>(len_lut[w4 >> 24u]);
+                    i += 4u;
+                    continue;
+                }
+            }
+            const uint8_t c = p[i];
+            if (c == 255u) {
+                if (i + 1u < clen) {
+                    const uint8_t x = p[i + 1u];
+                    if (phase == 2u && x == '\n') phase = 3u;
+                    total_len += byte_length ? 1u : (((x & 0xC0u) != 0x80u) ? 1u : 0u);
+                }
+                i += 2u;
+            } else {
+                total_len += static_cast<uint32_t>(len_lut[c]);
+                i += 1u;
+            }
+        }
+    } else {
+        while (i < clen) {
+            const uint8_t c = p[i];
+            if (c == 255u) {
+                if (i + 1u < clen) {
+                    const uint8_t x = p[i + 1u];
+                    if (phase == 2u && x == '\n') phase = 3u;
+                    total_len += byte_length ? 1u : (((x & 0xC0u) != 0x80u) ? 1u : 0u);
+                }
+                i += 2u;
+            } else {
+                if (phase == 2u && ((sym_has_nl[c >> 6u] >> (c & 63u)) & 1ULL) != 0ULL) {
+                    phase = 3u;
+                }
+                total_len += static_cast<uint32_t>(len_lut[c]);
+                i += 1u;
+            }
+        }
+    }
+
+    out_str_len = total_len;
+    out_str_pfx64 = pfx64;
+    if (phase == 4u) return -1;
+    if (phase != 2u) return 0;
+
+    out_path_pfx56 = path_pfx56;
+    out_is_https = is_https;
+    if (host_len > 4u && host_buf[0] == 'w' && host_buf[1] == 'w' &&
+        host_buf[2] == 'w' && host_buf[3] == '.') {
+        out_host_off = 4u;
+        out_host_len = host_len - 4u;
+    } else {
+        out_host_off = 0u;
+        out_host_len = host_len;
+    }
+    return 1;
 }
 
 __device__ __forceinline__ void UpdateSlotMinRefDev(const VNativeDevView &v,
                                                     NativeKeyAggSlot &slot,
-                                                    uint64_t row_pfx, uint32_t seg_idx,
+                                                    uint64_t row_pfx, bool has_ord,
+                                                    uint64_t row_ord, uint32_t seg_idx,
                                                     uint32_t local_id) {
-    const uint64_t cur_pfx =
-        __hip_atomic_load(&slot.min_pfx, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    const uint64_t cur_pfx = VNativeAtomicLoadRelaxed(&slot.min_pfx);
     if (row_pfx > cur_pfx) return;
+    if (has_ord) {
+        const uint64_t cur_ord = VNativeAtomicLoadRelaxed(&slot.min_ord);
+        if (row_ord > cur_ord) return;
+        if (row_ord < cur_ord) {
+            const uint64_t prev_ord =
+                atomicMin(reinterpret_cast<U64 *>(&slot.min_ord), static_cast<U64>(row_ord));
+            if (row_ord > prev_ord) return;
+        }
+    }
     if (row_pfx < cur_pfx) {
         const uint64_t prev_pfx =
             atomicMin(reinterpret_cast<U64 *>(&slot.min_pfx), static_cast<U64>(row_pfx));
         if (row_pfx > prev_pfx) return;
     }
     const uint64_t my_ref = PackVNativeRefTag(seg_idx, local_id, 1ULL);
-    uint64_t cur_ref = __hip_atomic_load(&slot.min_ref, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    uint64_t cur_ref = VNativeAtomicLoadRelaxed(&slot.min_ref);
     while (true) {
         if (cur_ref != 0ULL) {
             if (VNativeRefsCompareDev(v, seg_idx, local_id, UnpackRefSeg(cur_ref),
@@ -1657,7 +2715,7 @@ __device__ __forceinline__ uint32_t FindOrInsertFsstFullKeyDev(
                         atomicOr(retry, 1u);
                         return 0xFFFFFFFFu;
                     }
-                    FsstDecompressTo(cbytes, coff, clen, sym, slen, key_arena, pos);
+                    (void)FsstDecompressTo(cbytes, coff, clen, sym, slen, key_arena, pos);
                     __threadfence();
                 }
                 my_ol = (cand_hi << 33u) | (static_cast<uint64_t>(pos) + 1ULL);
@@ -1680,18 +2738,24 @@ __device__ __forceinline__ uint32_t FindOrInsertFsstFullKeyDev(
 }
 
 template <bool IsLocalDict, bool ComputeMin>
+__launch_bounds__(256)
 __global__ void NativeKeyAggFlatOrDictKernel(VNativeDevView v,
                                              const VNativeSegTile *__restrict__ tiles,
+                                             uint32_t num_tiles,
                                              int do_host_extract, int byte_length,
+                                             const uint32_t *__restrict__ having_sketch,
+                                             uint64_t min_count_excl,
                                              NativeKeyAggSlot *__restrict__ table,
                                              uint32_t table_mask,
                                              uint8_t *__restrict__ key_arena,
                                              uint32_t key_arena_cap,
                                              uint32_t *__restrict__ key_pos,
+                                             uint32_t *__restrict__ tile_cursor,
                                              uint32_t *__restrict__ retry) {
     __shared__ uint32_t s_slot[256];
     __shared__ uint64_t s_cnt[256];
     __shared__ uint64_t s_lsum[256];
+    __shared__ uint32_t s_tbase;
 
     const uint32_t tx = threadIdx.x;
     s_slot[tx] = 0xFFFFFFFFu;
@@ -1699,206 +2763,413 @@ __global__ void NativeKeyAggFlatOrDictKernel(VNativeDevView v,
     s_lsum[tx] = 0ULL;
     __syncthreads();
 
-    const VNativeSegTile tile = tiles[blockIdx.x];
-    const VarcharNativeSegDesc seg = v.d_segs[tile.seg_idx];
-    const uint32_t *idx_buf = v.d_idx + seg.idx_off;
-    const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
-    const uint32_t *weights = IsLocalDict ? (v.d_local_weights + seg.weights_off) : nullptr;
-    const uint64_t *vwords =
-        (!IsLocalDict && seg.valid_kind == TQEX_VALID_BITMASK)
-            ? (v.d_valid_bits + (seg.valid_off >> 3u))
-            : nullptr;
-
-    const uint32_t end_i = tile.start + tile.count;
-    for (uint32_t id = tile.start + tx; id < end_i; id += 256u) {
-        uint64_t wt = 1ULL;
-        VarcharNativeRowSpan sp{};
-        if constexpr (IsLocalDict) {
-            const uint32_t w32 = weights[id];
-            if (w32 == 0u) continue;
-            wt = static_cast<uint64_t>(w32);
-            sp = VarcharNativeReadLocalDictEntry(id, seg.num_entries, seg.empty_code,
-                                                 seg.bytes_len, idx_buf, seg_bytes);
+    uint32_t reg_slot = 0xFFFFFFFFu;
+    uint32_t reg_b = 0u;
+    uint64_t reg_cnt = 0ULL;
+    uint64_t reg_lsum = 0ULL;
+    auto flush_reg = [&]() {
+        if (reg_slot == 0xFFFFFFFFu || reg_cnt == 0ULL) return;
+        const uint32_t cur_s = *static_cast<const volatile uint32_t *>(&s_slot[reg_b]);
+        if (cur_s == reg_slot) {
+            atomicAdd(reinterpret_cast<U64 *>(&s_cnt[reg_b]), static_cast<U64>(reg_cnt));
+            atomicAdd(reinterpret_cast<U64 *>(&s_lsum[reg_b]), static_cast<U64>(reg_lsum));
         } else {
-            sp = VarcharNativeReadBackwards(seg.encoding, seg.bit_width, seg.has_symtable,
-                                            seg.valid_kind, seg.num_entries, seg.empty_code,
-                                            seg.bytes_len, nullptr, idx_buf, seg_bytes, nullptr,
-                                            nullptr, vwords, id);
+            atomicAdd(reinterpret_cast<U64 *>(&table[reg_slot].count), static_cast<U64>(reg_cnt));
+            atomicAdd(reinterpret_cast<U64 *>(&table[reg_slot].len_sum),
+                      static_cast<U64>(reg_lsum));
         }
-        if (sp.is_null || sp.len == 0u) continue;
+        reg_slot = 0xFFFFFFFFu;
+        reg_cnt = 0ULL;
+        reg_lsum = 0ULL;
+    };
 
-        uint32_t k0 = 0u, k1 = sp.len;
-        if (do_host_extract) {
-            const uint64_t hspan = ExtractHostSpan(sp.ptr, 0u, sp.len);
-            k0 = static_cast<uint32_t>(hspan >> 32u);
-            k1 = static_cast<uint32_t>(hspan & 0xFFFFFFFFULL);
-        }
-        const uint32_t rlen = byte_length ? sp.len : CountUtf8SwarDev(sp.ptr, sp.len);
-        const uint32_t klen = k1 - k0;
-        const uint64_t h = HashBytes64(sp.ptr, k0, k1);
+    while (true) {
+        __syncthreads();
+        if (tx == 0u) s_tbase = atomicAdd(tile_cursor, 4u);
+        __syncthreads();
+        const uint32_t t_start = s_tbase;
+        if (t_start >= num_tiles) break;
+        const uint32_t t_end = (t_start + 4u < num_tiles) ? (t_start + 4u) : num_tiles;
+        for (uint32_t t = t_start; t < t_end; ++t) {
+        const VNativeSegTile tile = tiles[t];
+        const VarcharNativeSegDesc seg = v.d_segs[tile.seg_idx];
+        const uint32_t *idx_buf = v.d_idx + seg.idx_off;
+        const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
+        const uint32_t *weights = IsLocalDict ? (v.d_local_weights + seg.weights_off) : nullptr;
+        const uint64_t *vwords =
+            (!IsLocalDict && seg.valid_kind == TQEX_VALID_BITMASK)
+                ? (v.d_valid_bits + (seg.valid_off >> 3u))
+                : nullptr;
 
-        const uint32_t slot_idx = FindOrInsertFlatKeyDev(
-            sp.ptr + k0, klen, h, table, table_mask, key_arena, key_arena_cap, key_pos, retry);
-        if (slot_idx == 0xFFFFFFFFu) continue;
+        const uint32_t end_i = tile.start + tile.count;
+        for (uint32_t id = tile.start + tx; id < end_i; id += 256u) {
+            uint64_t wt = 1ULL;
+            VarcharNativeRowSpan sp{};
+            if constexpr (IsLocalDict) {
+                const uint32_t w32 = weights[id];
+                if (w32 == 0u) continue;
+                wt = static_cast<uint64_t>(w32);
+                sp = VarcharNativeReadLocalDictEntry(id, seg.num_entries, seg.empty_code,
+                                                     seg.bytes_len, idx_buf, seg_bytes);
+            } else {
+                sp = VarcharNativeReadBackwards(seg.encoding, seg.bit_width, seg.has_symtable,
+                                                seg.valid_kind, seg.num_entries, seg.empty_code,
+                                                seg.bytes_len, nullptr, idx_buf, seg_bytes, nullptr,
+                                                nullptr, vwords, id);
+            }
+            if (sp.is_null || sp.len == 0u) continue;
 
-        const uint64_t lsum_add = static_cast<uint64_t>(rlen) * wt;
-        const uint32_t b = slot_idx & 255u;
-        uint32_t cur_s = *static_cast<const volatile uint32_t *>(&s_slot[b]);
-        if (cur_s == 0xFFFFFFFFu) {
-            const uint32_t old = atomicCAS(&s_slot[b], 0xFFFFFFFFu, slot_idx);
-            cur_s = (old == 0xFFFFFFFFu) ? slot_idx : old;
+            uint32_t k0 = 0u, k1 = sp.len;
+            if (do_host_extract) {
+                const uint64_t hspan = ExtractHostSpanFastDev(sp.ptr, 0u, sp.len);
+                k0 = static_cast<uint32_t>(hspan >> 32u);
+                k1 = static_cast<uint32_t>(hspan & 0xFFFFFFFFULL);
+            }
+            const uint32_t klen = k1 - k0;
+            const uint64_t h = HashBytes64(sp.ptr, k0, k1);
+            if (having_sketch &&
+                static_cast<uint64_t>(having_sketch[VNativeHavingBktDev(h)]) <= min_count_excl) {
+                continue;
+            }
+
+            // Wait-free SM-local L1-safe key cache: skips ld.acquire.gpu L1 flush & volatile loads!
+            const uint32_t b = static_cast<uint32_t>(h ^ (h >> 32u)) & 255u;
+            const uint64_t cand_hi =
+                (static_cast<uint64_t>(klen) << 6u) | ((h >> 58u) & 0x3FULL);
+            uint32_t slot_idx = 0xFFFFFFFFu;
+            const uint32_t cs = *static_cast<const volatile uint32_t *>(&s_slot[b]);
+            if (cs != 0xFFFFFFFFu) {
+                const uint64_t col_v = VNativeAtomicLoadRelaxed(&table[cs].key_ol);
+                if ((col_v >> 33u) == cand_hi) {
+                    const uint32_t soff = static_cast<uint32_t>((col_v & 0x1FFFFFFFFULL) - 1ULL);
+                    if (klen == 0u || BytesEqUnaligned(sp.ptr + k0, key_arena + soff, klen)) {
+                        slot_idx = cs;
+                    }
+                }
+            }
+            if (slot_idx == 0xFFFFFFFFu) {
+                slot_idx = FindOrInsertFlatKeyDev(sp.ptr + k0, klen, h, table, table_mask,
+                                                  key_arena, key_arena_cap, key_pos, retry);
+                if (slot_idx == 0xFFFFFFFFu) continue;
+                if (cs == 0xFFFFFFFFu) {
+                    (void)atomicCAS(&s_slot[b], 0xFFFFFFFFu, slot_idx);
+                }
+            }
+
+            const uint32_t rlen = byte_length ? sp.len : CountUtf8SwarDev(sp.ptr, sp.len);
+            const uint64_t lsum_add = static_cast<uint64_t>(rlen) * wt;
+            if (slot_idx == reg_slot) {
+                reg_cnt += wt;
+                reg_lsum += lsum_add;
+            } else {
+                flush_reg();
+                reg_slot = slot_idx;
+                reg_b = b;
+                reg_cnt = wt;
+                reg_lsum = lsum_add;
+            }
+            if constexpr (ComputeMin) {
+                const uint64_t row_pfx = LoadBigEndianPrefix64(sp.ptr, 0u, sp.len);
+                bool has_ord = false;
+                uint64_t row_ord = 0ULL;
+                if (do_host_extract && k0 >= 7u && k1 < sp.len && sp.ptr[k1] == '/') {
+                    uint64_t path_pfx56 = 0ULL;
+                    const uint32_t pstart = k1 + 1u;
+                    const uint32_t ptake =
+                        (sp.len - pstart < 7u) ? (sp.len - pstart) : 7u;
+                    for (uint32_t pj = 0u; pj < ptake; ++pj) {
+                        path_pfx56 |= static_cast<uint64_t>(sp.ptr[pstart + pj])
+                                      << (48u - (pj << 3u));
+                    }
+                    const bool is_https = (sp.ptr[4] == 's');
+                    const bool has_www = (k0 >= 11u);
+                    row_ord = ComputeHostMinOrdKeyDev(sp.ptr + k0, klen, is_https, has_www,
+                                                      path_pfx56, has_ord);
+                }
+                UpdateSlotMinRefDev(v, table[slot_idx], row_pfx, has_ord, row_ord, tile.seg_idx,
+                                    id);
+            }
         }
-        if (cur_s == slot_idx) {
-            atomicAdd(reinterpret_cast<U64 *>(&s_cnt[b]), static_cast<U64>(wt));
-            atomicAdd(reinterpret_cast<U64 *>(&s_lsum[b]), static_cast<U64>(lsum_add));
-        } else {
-            atomicAdd(reinterpret_cast<U64 *>(&table[slot_idx].count), static_cast<U64>(wt));
-            atomicAdd(reinterpret_cast<U64 *>(&table[slot_idx].len_sum),
-                      static_cast<U64>(lsum_add));
-        }
-        if constexpr (ComputeMin) {
-            const uint64_t row_pfx = LoadBigEndianPrefix64(sp.ptr, 0u, sp.len);
-            UpdateSlotMinRefDev(v, table[slot_idx], row_pfx, tile.seg_idx, id);
         }
     }
 
+    flush_reg();
     __syncthreads();
-    if (s_slot[tx] != 0xFFFFFFFFu && s_cnt[tx] > 0ULL) {
-        const uint32_t fs = s_slot[tx];
+    const uint32_t fs = s_slot[tx];
+    if (fs != 0xFFFFFFFFu && s_cnt[tx] > 0ULL) {
         atomicAdd(reinterpret_cast<U64 *>(&table[fs].count), static_cast<U64>(s_cnt[tx]));
         atomicAdd(reinterpret_cast<U64 *>(&table[fs].len_sum), static_cast<U64>(s_lsum[tx]));
     }
 }
 
 template <bool DoHostExtract, bool ComputeMin>
+__launch_bounds__(256)
 __global__ void NativeKeyAggFsstKernel(VNativeDevView v,
                                        const VNativeSegTile *__restrict__ tiles,
+                                       uint32_t num_tiles,
                                        int byte_length,
+                                       const uint64_t *__restrict__ precomp_h,
+                                       const uint32_t *__restrict__ having_sketch,
+                                       uint64_t min_count_excl,
                                        NativeKeyAggSlot *__restrict__ table, uint32_t table_mask,
                                        uint8_t *__restrict__ key_arena, uint32_t key_arena_cap,
                                        uint32_t *__restrict__ key_pos,
                                        VNativeRefItem *__restrict__ ovf_refs,
                                        uint32_t max_ovf_refs,
                                        uint32_t *__restrict__ ovf_cnt,
+                                       uint32_t *__restrict__ tile_cursor,
                                        uint32_t *__restrict__ retry) {
     __shared__ uint64_t s_sym[256];
     __shared__ uint8_t s_slen[256];
     __shared__ uint8_t s_len_lut[256];
     __shared__ uint64_t s_has_nl[4];
-    __shared__ uint8_t s_hbuf[DoHostExtract ? (256u * kVNativeHostSmemCap) : 1u];
+    __shared__ uint8_t s_hbuf[DoHostExtract ? (256u * kVNativeHostSmemStride) : 1u];
     __shared__ uint32_t s_slot[256];
     __shared__ uint64_t s_cnt[256];
     __shared__ uint64_t s_lsum[256];
+    __shared__ uint32_t s_tbase;
 
     const uint32_t tx = threadIdx.x;
-    const VNativeSegTile tile = tiles[blockIdx.x];
-    const VarcharNativeSegDesc seg = v.d_segs[tile.seg_idx];
-
     s_slot[tx] = 0xFFFFFFFFu;
     s_cnt[tx] = 0ULL;
     s_lsum[tx] = 0ULL;
-    if (seg.has_symtable) {
-        const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
-        s_sym[tx] = v.d_fsst_syms[fbase + tx];
-        s_slen[tx] = v.d_fsst_slens[fbase + tx];
-        s_len_lut[tx] = byte_length ? s_slen[tx] : v.d_fsst_utf8_lens[fbase + tx];
-        if (tx < 4u) s_has_nl[tx] = v.d_fsst_has_nl[static_cast<size_t>(seg.fsst_seg_id) * 4u + tx];
-    }
     __syncthreads();
 
-    if (!seg.has_symtable) return;
+    uint8_t *my_hbuf = DoHostExtract ? (s_hbuf + tx * kVNativeHostSmemStride) : nullptr;
+    uint32_t cached_fsst_id = 0xFFFFFFFFu;
+    bool seg_has_nl = true;
+    uint32_t reg_slot = 0xFFFFFFFFu;
+    uint32_t reg_b = 0u;
+    uint64_t reg_cnt = 0ULL;
+    uint64_t reg_lsum = 0ULL;
 
-    const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
-    const uint32_t *coffs = v.d_fsst_coffs + seg.fsst_row_off;
-    const uint32_t *clens = v.d_fsst_clens + seg.fsst_row_off;
-    const uint64_t *vwords =
-        (seg.valid_kind == TQEX_VALID_BITMASK) ? (v.d_valid_bits + (seg.valid_off >> 3u)) : nullptr;
-    uint8_t *my_hbuf = DoHostExtract ? (s_hbuf + tx * kVNativeHostSmemCap) : nullptr;
+    auto flush_reg = [&]() {
+        if (reg_slot == 0xFFFFFFFFu || reg_cnt == 0ULL) return;
+        const uint32_t cur_s = *static_cast<const volatile uint32_t *>(&s_slot[reg_b]);
+        if (cur_s == reg_slot) {
+            atomicAdd(reinterpret_cast<U64 *>(&s_cnt[reg_b]), static_cast<U64>(reg_cnt));
+            atomicAdd(reinterpret_cast<U64 *>(&s_lsum[reg_b]), static_cast<U64>(reg_lsum));
+        } else {
+            atomicAdd(reinterpret_cast<U64 *>(&table[reg_slot].count), static_cast<U64>(reg_cnt));
+            atomicAdd(reinterpret_cast<U64 *>(&table[reg_slot].len_sum),
+                      static_cast<U64>(reg_lsum));
+        }
+        reg_slot = 0xFFFFFFFFu;
+        reg_cnt = 0ULL;
+        reg_lsum = 0ULL;
+    };
 
-    const uint32_t r_end = tile.start + tile.count;
-    for (uint32_t r = tile.start + tx; r < r_end; r += 256u) {
-        if (!ValidityBitIsValid(seg.valid_kind, vwords, r)) continue;
-        const uint32_t cl = clens[r];
-        if (cl == 0u) continue;
-        const uint32_t co = coffs[r];
+    while (true) {
+        __syncthreads();
+        if (tx == 0u) s_tbase = atomicAdd(tile_cursor, 4u);
+        __syncthreads();
+        const uint32_t t_start = s_tbase;
+        if (t_start >= num_tiles) break;
+        const uint32_t t_end = (t_start + 4u < num_tiles) ? (t_start + 4u) : num_tiles;
+        for (uint32_t t = t_start; t < t_end; ++t) {
+        const VNativeSegTile tile = tiles[t];
+        const VarcharNativeSegDesc seg = v.d_segs[tile.seg_idx];
+        if (!seg.has_symtable) continue;
+        if (seg.fsst_seg_id != cached_fsst_id) {
+            __syncthreads();
+            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+            s_sym[tx] = v.d_fsst_syms[fbase + tx];
+            s_slen[tx] = v.d_fsst_slens[fbase + tx];
+            s_len_lut[tx] = byte_length ? s_slen[tx] : v.d_fsst_utf8_lens[fbase + tx];
+            if (tx < 4u) {
+                s_has_nl[tx] = v.d_fsst_has_nl[static_cast<size_t>(seg.fsst_seg_id) * 4u + tx];
+            }
+            cached_fsst_id = seg.fsst_seg_id;
+            __syncthreads();
+            seg_has_nl = ((s_has_nl[0] | s_has_nl[1] | s_has_nl[2] | s_has_nl[3]) != 0ULL);
+        }
 
-        uint32_t rlen = 0u;
-        uint64_t row_pfx = 0ULL;
-        uint32_t slot_idx = 0xFFFFFFFFu;
+        const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
+        const uint32_t *coffs = v.d_fsst_coffs + seg.fsst_row_off;
+        const uint32_t *clens = v.d_fsst_clens + seg.fsst_row_off;
+        const uint64_t *vwords = (seg.valid_kind == TQEX_VALID_BITMASK)
+                                     ? (v.d_valid_bits + (seg.valid_off >> 3u))
+                                     : nullptr;
 
-        if constexpr (DoHostExtract) {
-            uint32_t hoff = 0u, hlen = 0u;
-            const int st = FsstExtractHostEarlyExit(seg_bytes, co, cl, s_sym, s_slen, s_len_lut,
-                                                    s_has_nl, byte_length, my_hbuf,
-                                                    kVNativeHostSmemCap, hoff, hlen, rlen, row_pfx);
-            if (st == 1) {
-                const uint64_t h = HashBytes64(my_hbuf, hoff, hoff + hlen);
-                slot_idx = FindOrInsertFlatKeyDev(my_hbuf + hoff, hlen, h, table, table_mask,
-                                                  key_arena, key_arena_cap, key_pos, retry);
-            } else if (st == 0) {
-                const uint32_t dec_bytes =
-                    byte_length ? rlen : FsstMeasureLen(seg_bytes, co, cl, s_slen);
-                const uint64_t h = FsstHashBytes64WithLen(seg_bytes, co, cl, s_sym, s_slen,
-                                                          dec_bytes);
+        const uint32_t r_end = tile.start + tile.count;
+        for (uint32_t r = tile.start + tx; r < r_end; r += 256u) {
+            uint64_t ph = 0ULL;
+            if (precomp_h) {
+                ph = precomp_h[seg.row_start + static_cast<uint64_t>(r)];
+                if (ph == 0ULL) continue;
+                if (having_sketch && ph != kVNativeHostOvfHash &&
+                    static_cast<uint64_t>(having_sketch[VNativeHavingBktDev(ph)]) <=
+                        min_count_excl) {
+                    continue;
+                }
+            }
+            if (!precomp_h && !ValidityBitIsValid(seg.valid_kind, vwords, r)) continue;
+            const uint32_t cl = clens[r];
+            if (cl == 0u) continue;
+            const uint32_t co = coffs[r];
+
+            uint32_t rlen = 0u;
+            uint64_t row_pfx = 0ULL;
+            bool has_ord = false;
+            uint64_t row_ord = 0ULL;
+            uint32_t slot_idx = 0xFFFFFFFFu;
+            uint32_t slot_b = 0u;
+
+            if constexpr (DoHostExtract) {
+                uint32_t hoff = 0u, hlen = 0u;
+                uint64_t path_pfx56 = 0ULL;
+                bool is_https = false;
+                int st = 0;
+                if constexpr (ComputeMin) {
+                    st = FsstExtractHostAndPathPfxDev(seg_bytes, co, cl, s_sym, s_slen, s_len_lut,
+                                                      s_has_nl, seg_has_nl, byte_length, my_hbuf,
+                                                      kVNativeHostSmemCap, hoff, hlen, rlen,
+                                                      row_pfx, path_pfx56, is_https);
+                } else {
+                    st = FsstExtractHostEarlyExit(seg_bytes, co, cl, s_sym, s_slen, s_len_lut,
+                                                  s_has_nl, byte_length, my_hbuf,
+                                                  kVNativeHostSmemCap, hoff, hlen, rlen, row_pfx);
+                }
+                if (st == 1) {
+                    const uint64_t h = (ph != 0ULL && ph != kVNativeHostOvfHash)
+                                           ? ph
+                                           : HashBytes64(my_hbuf, hoff, hoff + hlen);
+                    if (!precomp_h && having_sketch &&
+                        static_cast<uint64_t>(having_sketch[VNativeHavingBktDev(h)]) <=
+                            min_count_excl) {
+                        continue;
+                    }
+                    // Wait-free SM-local L1-safe key cache: eliminates ld.acquire.gpu L1 flushes!
+                    slot_b = static_cast<uint32_t>(h ^ (h >> 32u)) & 255u;
+                    const uint64_t cand_hi =
+                        (static_cast<uint64_t>(hlen) << 6u) | ((h >> 58u) & 0x3FULL);
+                    const uint32_t cs = *static_cast<const volatile uint32_t *>(&s_slot[slot_b]);
+                    if (cs != 0xFFFFFFFFu) {
+                        const uint64_t col_v = VNativeAtomicLoadRelaxed(&table[cs].key_ol);
+                        if ((col_v >> 33u) == cand_hi) {
+                            const uint32_t soff =
+                                static_cast<uint32_t>((col_v & 0x1FFFFFFFFULL) - 1ULL);
+                            if (hlen == 0u ||
+                                BytesEqUnaligned(my_hbuf + hoff, key_arena + soff, hlen)) {
+                                slot_idx = cs;
+                            }
+                        }
+                    }
+                    if (slot_idx == 0xFFFFFFFFu) {
+                        slot_idx = FindOrInsertFlatKeyDev(my_hbuf + hoff, hlen, h, table,
+                                                          table_mask, key_arena, key_arena_cap,
+                                                          key_pos, retry);
+                        if (slot_idx != 0xFFFFFFFFu && cs == 0xFFFFFFFFu) {
+                            (void)atomicCAS(&s_slot[slot_b], 0xFFFFFFFFu, slot_idx);
+                        }
+                    }
+                    if constexpr (ComputeMin) {
+                        if (slot_idx != 0xFFFFFFFFu) {
+                            row_ord = ComputeHostMinOrdKeyDev(my_hbuf + hoff, hlen, is_https,
+                                                              hoff == 4u, path_pfx56, has_ord);
+                        }
+                    }
+                } else if (st == 0) {
+                    const uint32_t dec_bytes =
+                        byte_length ? rlen : FsstMeasureLen(seg_bytes, co, cl, s_slen);
+                    const uint64_t h =
+                        (ph != 0ULL && ph != kVNativeHostOvfHash)
+                            ? ph
+                            : FsstHashBytes64WithLen(seg_bytes, co, cl, s_sym, s_slen, dec_bytes);
+                    if (!precomp_h && having_sketch &&
+                        static_cast<uint64_t>(having_sketch[VNativeHavingBktDev(h)]) <=
+                            min_count_excl) {
+                        continue;
+                    }
+                    slot_b = static_cast<uint32_t>(h ^ (h >> 32u)) & 255u;
+                    slot_idx = FindOrInsertFsstFullKeyDev(seg_bytes, co, cl, s_sym, s_slen,
+                                                          dec_bytes, h, table, table_mask,
+                                                          key_arena, key_arena_cap, key_pos, retry);
+                } else {
+                    int st_m = 0;
+                    uint32_t dec_bytes = 0u;
+                    uint64_t sh = 0ULL;
+                    FsstHashHostStreamingDev(seg_bytes, co, cl, s_sym, s_slen, s_len_lut, s_has_nl,
+                                             byte_length, st_m, rlen, row_pfx, dec_bytes, sh);
+                    if (having_sketch &&
+                        static_cast<uint64_t>(having_sketch[VNativeHavingBktDev(sh)]) <=
+                            min_count_excl) {
+                        continue;
+                    }
+                    if (st_m == 0) {
+                        slot_b = static_cast<uint32_t>(sh ^ (sh >> 32u)) & 255u;
+                        slot_idx = FindOrInsertFsstFullKeyDev(seg_bytes, co, cl, s_sym, s_slen,
+                                                              dec_bytes, sh, table, table_mask,
+                                                              key_arena, key_arena_cap, key_pos,
+                                                              retry);
+                    } else {
+                        const uint32_t pos = atomicAdd(ovf_cnt, 1u);
+                        if (pos < max_ovf_refs) {
+                            ovf_refs[pos] = {tile.seg_idx, r};
+                        } else {
+                            atomicOr(retry, 4u);
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                const uint32_t dec_bytes = FsstMeasureLen(seg_bytes, co, cl, s_slen);
+                const uint64_t h =
+                    (ph != 0ULL)
+                        ? ph
+                        : FsstHashBytes64WithLen(seg_bytes, co, cl, s_sym, s_slen, dec_bytes);
+                if (!precomp_h && having_sketch &&
+                    static_cast<uint64_t>(having_sketch[VNativeHavingBktDev(h)]) <=
+                        min_count_excl) {
+                    continue;
+                }
+                rlen = byte_length ? dec_bytes : FsstMeasureUtf8Len(seg_bytes, co, cl, s_len_lut);
+                if constexpr (ComputeMin) {
+                    row_pfx = FsstPrefix64(seg_bytes, co, cl, s_sym, s_slen);
+                }
+                slot_b = static_cast<uint32_t>(h ^ (h >> 32u)) & 255u;
                 slot_idx = FindOrInsertFsstFullKeyDev(seg_bytes, co, cl, s_sym, s_slen, dec_bytes,
                                                       h, table, table_mask, key_arena,
                                                       key_arena_cap, key_pos, retry);
-            } else {
-                // Rare > 64B hostname: enqueue for exact full-decode fallback pass.
-                const uint32_t pos = atomicAdd(ovf_cnt, 1u);
-                if (pos < max_ovf_refs) {
-                    ovf_refs[pos] = {tile.seg_idx, r};
-                } else {
-                    atomicOr(retry, 4u);
-                }
-                continue;
             }
-        } else {
-            const uint32_t dec_bytes = FsstMeasureLen(seg_bytes, co, cl, s_slen);
-            rlen = byte_length ? dec_bytes : FsstMeasureUtf8Len(seg_bytes, co, cl, s_len_lut);
-            if constexpr (ComputeMin) {
-                row_pfx = FsstPrefix64(seg_bytes, co, cl, s_sym, s_slen);
-            }
-            const uint64_t h = FsstHashBytes64WithLen(seg_bytes, co, cl, s_sym, s_slen, dec_bytes);
-            slot_idx = FindOrInsertFsstFullKeyDev(seg_bytes, co, cl, s_sym, s_slen, dec_bytes, h,
-                                                  table, table_mask, key_arena, key_arena_cap,
-                                                  key_pos, retry);
-        }
 
-        if (slot_idx == 0xFFFFFFFFu) continue;
-        const uint32_t b = slot_idx & 255u;
-        uint32_t cur_s = *static_cast<const volatile uint32_t *>(&s_slot[b]);
-        if (cur_s == 0xFFFFFFFFu) {
-            const uint32_t old = atomicCAS(&s_slot[b], 0xFFFFFFFFu, slot_idx);
-            cur_s = (old == 0xFFFFFFFFu) ? slot_idx : old;
+            if (slot_idx == 0xFFFFFFFFu) continue;
+            if (slot_idx == reg_slot) {
+                reg_cnt += 1ULL;
+                reg_lsum += static_cast<uint64_t>(rlen);
+            } else {
+                flush_reg();
+                reg_slot = slot_idx;
+                reg_b = slot_b;
+                reg_cnt = 1ULL;
+                reg_lsum = static_cast<uint64_t>(rlen);
+            }
+            if constexpr (ComputeMin) {
+                UpdateSlotMinRefDev(v, table[slot_idx], row_pfx, has_ord, row_ord, tile.seg_idx, r);
+            }
         }
-        if (cur_s == slot_idx) {
-            atomicAdd(reinterpret_cast<U64 *>(&s_cnt[b]), 1ULL);
-            atomicAdd(reinterpret_cast<U64 *>(&s_lsum[b]), static_cast<U64>(rlen));
-        } else {
-            atomicAdd(reinterpret_cast<U64 *>(&table[slot_idx].count), 1ULL);
-            atomicAdd(reinterpret_cast<U64 *>(&table[slot_idx].len_sum), static_cast<U64>(rlen));
-        }
-        if constexpr (ComputeMin) {
-            UpdateSlotMinRefDev(v, table[slot_idx], row_pfx, tile.seg_idx, r);
         }
     }
 
+    flush_reg();
     __syncthreads();
-    if (s_slot[tx] != 0xFFFFFFFFu && s_cnt[tx] > 0ULL) {
-        const uint32_t fs = s_slot[tx];
+    const uint32_t fs = s_slot[tx];
+    if (fs != 0xFFFFFFFFu && s_cnt[tx] > 0ULL) {
         atomicAdd(reinterpret_cast<U64 *>(&table[fs].count), static_cast<U64>(s_cnt[tx]));
         atomicAdd(reinterpret_cast<U64 *>(&table[fs].len_sum), static_cast<U64>(s_lsum[tx]));
     }
 }
 
 template <bool ComputeMin>
+__launch_bounds__(256)
 __global__ void NativeKeyAggOvfDecodedKernel(VNativeDevView v,
                                              const VNativeRefItem *__restrict__ refs,
                                              const uint8_t *__restrict__ dec_bytes,
                                              const uint32_t *__restrict__ dec_offs,
                                              const uint32_t *__restrict__ dec_lens,
                                              uint32_t n, int byte_length,
+                                             const uint32_t *__restrict__ having_sketch,
+                                             uint64_t min_count_excl,
                                              NativeKeyAggSlot *__restrict__ table,
                                              uint32_t table_mask,
                                              uint8_t *__restrict__ key_arena,
@@ -1913,8 +3184,12 @@ __global__ void NativeKeyAggOvfDecodedKernel(VNativeDevView v,
     const uint64_t hspan = ExtractHostSpan(ptr, 0u, len);
     const uint32_t k0 = static_cast<uint32_t>(hspan >> 32u);
     const uint32_t k1 = static_cast<uint32_t>(hspan & 0xFFFFFFFFULL);
-    const uint32_t rlen = byte_length ? len : CountUtf8SwarDev(ptr, len);
     const uint64_t h = HashBytes64(ptr, k0, k1);
+    if (having_sketch &&
+        static_cast<uint64_t>(having_sketch[VNativeHavingBktDev(h)]) <= min_count_excl) {
+        return;
+    }
+    const uint32_t rlen = byte_length ? len : CountUtf8SwarDev(ptr, len);
     const uint32_t slot_idx = FindOrInsertFlatKeyDev(ptr + k0, k1 - k0, h, table, table_mask,
                                                      key_arena, key_arena_cap, key_pos, retry);
     if (slot_idx == 0xFFFFFFFFu) return;
@@ -1922,10 +3197,12 @@ __global__ void NativeKeyAggOvfDecodedKernel(VNativeDevView v,
     atomicAdd(reinterpret_cast<U64 *>(&table[slot_idx].len_sum), static_cast<U64>(rlen));
     if constexpr (ComputeMin) {
         const uint64_t row_pfx = LoadBigEndianPrefix64(ptr, 0u, len);
-        UpdateSlotMinRefDev(v, table[slot_idx], row_pfx, refs[i].seg_idx, refs[i].local_id);
+        UpdateSlotMinRefDev(v, table[slot_idx], row_pfx, false, 0ULL, refs[i].seg_idx,
+                            refs[i].local_id);
     }
 }
 
+__launch_bounds__(256)
 __global__ void CollectNativeKeyAggKernel(const NativeKeyAggSlot *__restrict__ table, uint32_t cap,
                                           uint64_t min_cnt_excl,
                                           NativeKeyAggCand *__restrict__ out,
@@ -1944,7 +3221,7 @@ __global__ void CollectNativeKeyAggKernel(const NativeKeyAggSlot *__restrict__ t
 }
 
 // ============================================================================
-// 7. NativeVarcharCountTopN Kernels (Cascaded 2-Level L2 Blocked Bloom + Exact Table)
+// 7. NativeVarcharCountTopN Kernels (2-Pass Exact Upper-Bound Heavy-Hitter Sketch)
 // ============================================================================
 struct NativeStrCntSlot {
     uint64_t packed_ref_tag; // 0 = empty; else PackVNativeRefTag(seg_idx, local_id, h)
@@ -1957,74 +3234,661 @@ struct NativeStrCntCand {
     uint64_t count;
 };
 
-template <int Level>
-__device__ __forceinline__ void CalcStrBloomSlotDev(uint64_t h, uint32_t &widx, uint64_t &mask) {
-    if constexpr (Level == 1) {
-        widx = static_cast<uint32_t>(h) & kVNativeBloomWordMask;
-        const uint32_t b1 = static_cast<uint32_t>(h >> 32u) & 63u;
-        uint32_t d = static_cast<uint32_t>(h >> 38u) & 63u;
-        if (d == 0u) d = 1u;
-        const uint32_t b2 = (b1 + d) & 63u;
-        mask = (1ULL << b1) | (1ULL << b2);
-    } else {
-        const uint64_t h2 = MixHash64IndepDev(h);
-        widx = static_cast<uint32_t>(h2) & kVNativeBloomWordMask;
-        const uint32_t b1 = static_cast<uint32_t>(h2 >> 32u) & 63u;
-        const uint32_t d1 = (static_cast<uint32_t>(h2 >> 38u) & 15u) + 1u;
-        const uint32_t d2 = (static_cast<uint32_t>(h2 >> 42u) & 31u) + 1u;
-        const uint32_t b2 = (b1 + d1) & 63u;
-        const uint32_t b3 = (b2 + d2) & 63u;
-        mask = (1ULL << b1) | (1ULL << b2) | (1ULL << b3);
+constexpr uint32_t kVNativeSketchBits = 22u;
+constexpr uint32_t kVNativeSketchSize = 1u << kVNativeSketchBits; // 4M buckets = 16 MiB (L2-resident)
+constexpr uint32_t kVNativeSketchMask = kVNativeSketchSize - 1u;
+constexpr uint32_t kVNativeSketchHistBins = 128u;
+constexpr uint32_t kVNativeScanTileRows = 4096u;
+
+__device__ __forceinline__ uint32_t VNativeSketchBktDev(uint64_t h) {
+    return static_cast<uint32_t>(h ^ (h >> 32u)) & kVNativeSketchMask;
+}
+
+__device__ __forceinline__ uint32_t VNativeQuarterLog2BinDev(uint32_t c) {
+    if (c < 4u) return c;
+    const uint32_t b = 31u - static_cast<uint32_t>(__clz(c));
+    const uint32_t sub = (c >> (b - 2u)) & 3u;
+    return (b << 2u) | sub;
+}
+
+static inline uint32_t VNativeQuarterLog2BinLoHost(int k) {
+    if (k < 4) return static_cast<uint32_t>(k);
+    const uint32_t b = static_cast<uint32_t>(k >> 2);
+    const uint32_t sub = static_cast<uint32_t>(k & 3);
+    return (4u + sub) << (b - 2u);
+}
+
+// Pass 1: Persistent-grid 16 MiB L2-resident upper-bound heavy-hitter sketch with
+// 2-slot register combiner + 512-slot race-free packed atomic evicting LDS combiner.
+template <int SegKind>
+__launch_bounds__(256)
+__global__ void NativeCountSketchBuildKernel(VNativeDevView v,
+                                             const VNativeSegTile *__restrict__ tiles,
+                                             uint32_t num_tiles,
+                                             const uint64_t *__restrict__ precomp_full_h,
+                                             uint32_t *__restrict__ sketch) {
+    constexpr uint64_t kEmptyEnt = 0xFFFFFFFF00000000ULL;
+    __shared__ uint64_t s_ent[512]; // 4 KB LDS combiner
+    __shared__ uint64_t s_sym[SegKind == TQEX_VNATIVE_SEG_FSST ? 256 : 1];
+    __shared__ uint8_t s_slen[SegKind == TQEX_VNATIVE_SEG_FSST ? 256 : 1];
+
+    const uint32_t tx = threadIdx.x;
+    s_ent[tx] = kEmptyEnt;
+    s_ent[tx + 256u] = kEmptyEnt;
+    __syncthreads();
+
+    auto flush_lds = [&](uint32_t bkt, uint32_t add_n) {
+        const uint32_t slot = bkt & 511u;
+        uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(&s_ent[slot]);
+        uint32_t cur_b = static_cast<uint32_t>(cur >> 32u);
+        uint32_t cur_c = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+        if (cur_b == bkt && cur_c >= 2u) {
+            atomicAdd(reinterpret_cast<U64 *>(&s_ent[slot]), static_cast<U64>(add_n));
+            return;
+        }
+        if (cur_b == 0xFFFFFFFFu) {
+            const uint64_t desired =
+                (static_cast<uint64_t>(bkt) << 32u) | static_cast<uint64_t>(add_n);
+            const uint64_t prev =
+                atomicCAS(reinterpret_cast<U64 *>(&s_ent[slot]), static_cast<U64>(cur),
+                          static_cast<U64>(desired));
+            if (prev == cur) return;
+            cur = prev;
+            cur_b = static_cast<uint32_t>(cur >> 32u);
+            cur_c = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+        }
+        if (cur_b == bkt) {
+            if (cur_c >= 2u) {
+                atomicAdd(reinterpret_cast<U64 *>(&s_ent[slot]), static_cast<U64>(add_n));
+                return;
+            }
+            const uint64_t desired =
+                (static_cast<uint64_t>(bkt) << 32u) | static_cast<uint64_t>(cur_c + add_n);
+            const uint64_t prev =
+                atomicCAS(reinterpret_cast<U64 *>(&s_ent[slot]), static_cast<U64>(cur),
+                          static_cast<U64>(desired));
+            if (prev == cur) return;
+            if (static_cast<uint32_t>(prev >> 32u) == bkt &&
+                static_cast<uint32_t>(prev & 0xFFFFFFFFULL) >= 2u) {
+                atomicAdd(reinterpret_cast<U64 *>(&s_ent[slot]), static_cast<U64>(add_n));
+                return;
+            }
+            atomicAdd(sketch + bkt, add_n);
+            return;
+        }
+        if (cur_c == 1u) {
+            const uint64_t desired =
+                (static_cast<uint64_t>(bkt) << 32u) | static_cast<uint64_t>(add_n);
+            const uint64_t prev =
+                atomicCAS(reinterpret_cast<U64 *>(&s_ent[slot]), static_cast<U64>(cur),
+                          static_cast<U64>(desired));
+            if (prev == cur) {
+                atomicAdd(sketch + cur_b, 1u);
+                return;
+            }
+        }
+        atomicAdd(sketch + bkt, add_n);
+    };
+
+    const uint32_t tiles_per_blk = (num_tiles + gridDim.x - 1u) / gridDim.x;
+    const uint32_t t_start = blockIdx.x * tiles_per_blk;
+    const uint32_t t_end = (t_start < num_tiles)
+                               ? ((t_start + tiles_per_blk < num_tiles) ? (t_start + tiles_per_blk)
+                                                                        : num_tiles)
+                               : t_start;
+
+    uint32_t rb0 = 0xFFFFFFFFu, rc0 = 0u;
+    uint32_t rb1 = 0xFFFFFFFFu, rc1 = 0u;
+    uint32_t rr = 0u;
+    uint32_t cached_fsst_id = 0xFFFFFFFFu;
+
+    auto emit_bkt = [&](uint32_t b, uint32_t wt) {
+        if (b == rb0) {
+            rc0 += wt;
+        } else if (b == rb1) {
+            rc1 += wt;
+        } else if (rc0 == 0u) {
+            rb0 = b;
+            rc0 = wt;
+        } else if (rc1 == 0u) {
+            rb1 = b;
+            rc1 = wt;
+        } else if (rc0 < rc1 || (rc0 == rc1 && (rr++ & 1u) == 0u)) {
+            flush_lds(rb0, rc0);
+            rb0 = b;
+            rc0 = wt;
+        } else {
+            flush_lds(rb1, rc1);
+            rb1 = b;
+            rc1 = wt;
+        }
+    };
+
+    for (uint32_t t = t_start; t < t_end; ++t) {
+        const VNativeSegTile tile = tiles[t];
+        const VarcharNativeSegDesc seg = v.d_segs[tile.seg_idx];
+
+        if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
+            if (!precomp_full_h) {
+                if (!seg.has_symtable) continue;
+                if (seg.fsst_seg_id != cached_fsst_id) {
+                    __syncthreads();
+                    const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+                    s_sym[tx] = v.d_fsst_syms[fbase + tx];
+                    s_slen[tx] = v.d_fsst_slens[fbase + tx];
+                    cached_fsst_id = seg.fsst_seg_id;
+                    __syncthreads();
+                }
+            }
+        }
+
+        const uint32_t *idx_buf = v.d_idx + seg.idx_off;
+        const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
+        const uint32_t *weights = (SegKind == TQEX_VNATIVE_SEG_LOCAL_DICT)
+                                      ? (v.d_local_weights + seg.weights_off)
+                                      : nullptr;
+        const uint32_t *coffs = (SegKind == TQEX_VNATIVE_SEG_FSST)
+                                    ? (v.d_fsst_coffs + seg.fsst_row_off)
+                                    : nullptr;
+        const uint32_t *clens = (SegKind == TQEX_VNATIVE_SEG_FSST)
+                                    ? (v.d_fsst_clens + seg.fsst_row_off)
+                                    : nullptr;
+        const uint64_t *vwords =
+            (SegKind != TQEX_VNATIVE_SEG_LOCAL_DICT && seg.valid_kind == TQEX_VALID_BITMASK)
+                ? (v.d_valid_bits + (seg.valid_off >> 3u))
+                : nullptr;
+
+        const uint32_t end_i = tile.start + tile.count;
+        for (uint32_t id = tile.start + tx; id < end_i; id += 256u) {
+            uint64_t h = 0ULL;
+            uint32_t wt = 1u;
+            if constexpr (SegKind == TQEX_VNATIVE_SEG_LOCAL_DICT) {
+                wt = weights[id];
+                if (wt == 0u) continue;
+                const VarcharNativeRowSpan sp = VarcharNativeReadLocalDictEntry(
+                    id, seg.num_entries, seg.empty_code, seg.bytes_len, idx_buf, seg_bytes);
+                if (sp.is_null || sp.len == 0u) continue;
+                h = HashBytes64(sp.ptr, 0u, sp.len);
+            } else if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
+                if (precomp_full_h) {
+                    h = precomp_full_h[seg.row_start + static_cast<uint64_t>(id)];
+                    if (h == 0ULL) continue;
+                } else {
+                    if (!ValidityBitIsValid(seg.valid_kind, vwords, id)) continue;
+                    const uint32_t cl = clens[id];
+                    if (cl == 0u) continue;
+                    h = FsstHashBytes64(seg_bytes, coffs[id], cl, s_sym, s_slen);
+                }
+            } else {
+                if (precomp_full_h) {
+                    h = precomp_full_h[seg.row_start + static_cast<uint64_t>(id)];
+                    if (h == 0ULL) continue;
+                } else {
+                    const VarcharNativeRowSpan sp = VarcharNativeReadBackwards(
+                        seg.encoding, seg.bit_width, seg.has_symtable, seg.valid_kind,
+                        seg.num_entries, seg.empty_code, seg.bytes_len, nullptr, idx_buf,
+                        seg_bytes, nullptr, nullptr, vwords, id);
+                    if (sp.is_null || sp.len == 0u) continue;
+                    h = HashBytes64(sp.ptr, 0u, sp.len);
+                }
+            }
+            emit_bkt(VNativeSketchBktDev(h), wt);
+        }
+    }
+
+    if (rc0 > 0u) flush_lds(rb0, rc0);
+    if (rc1 > 0u) flush_lds(rb1, rc1);
+    __syncthreads();
+
+    for (uint32_t k = tx; k < 512u; k += 256u) {
+        const uint64_t ent = s_ent[k];
+        const uint32_t fb = static_cast<uint32_t>(ent >> 32u);
+        const uint32_t fc = static_cast<uint32_t>(ent & 0xFFFFFFFFULL);
+        if (fb != 0xFFFFFFFFu && fc > 0u) {
+            atomicAdd(sketch + fb, fc);
+        }
     }
 }
 
-__device__ __forceinline__ void BloomMarkTwoStageDev(uint32_t widx, uint64_t mask, uint32_t wt,
-                                                     uint64_t *bloom_a, uint64_t *bloom_b) {
-    if (wt >= 2u) {
-        if ((bloom_a[widx] & mask) != mask) {
-            atomicOr(reinterpret_cast<U64 *>(bloom_a + widx), static_cast<U64>(mask));
+// Warm Pass 1: Single flat coalesced scan of d_precomp_full_h[0..total_rows)
+// into 16 MiB L2 sketch (skips 100% of LocalDict & FSST string hashing!).
+__launch_bounds__(256)
+__global__ void NativeCountSketchBuildFlatHashKernel(const uint64_t *__restrict__ precomp_full_h,
+                                                     uint64_t total_rows,
+                                                     uint32_t *__restrict__ sketch) {
+    constexpr uint64_t kEmptyEnt = 0xFFFFFFFF00000000ULL;
+    __shared__ uint64_t s_ent[512]; // 4 KB LDS combiner
+    const uint32_t tx = threadIdx.x;
+    s_ent[tx] = kEmptyEnt;
+    s_ent[tx + 256u] = kEmptyEnt;
+    __syncthreads();
+
+    auto flush_lds = [&](uint32_t bkt, uint32_t add_n) {
+        const uint32_t slot = bkt & 511u;
+        uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(&s_ent[slot]);
+        uint32_t cur_b = static_cast<uint32_t>(cur >> 32u);
+        uint32_t cur_c = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+        if (cur_b == bkt && cur_c >= 2u) {
+            atomicAdd(reinterpret_cast<U64 *>(&s_ent[slot]), static_cast<U64>(add_n));
+            return;
         }
-        if ((bloom_b[widx] & mask) != mask) {
-            atomicOr(reinterpret_cast<U64 *>(bloom_b + widx), static_cast<U64>(mask));
+        if (cur_b == 0xFFFFFFFFu) {
+            const uint64_t des = (static_cast<uint64_t>(bkt) << 32u) | static_cast<uint64_t>(add_n);
+            const uint64_t prev = atomicCAS(reinterpret_cast<U64 *>(&s_ent[slot]),
+                                            static_cast<U64>(cur), static_cast<U64>(des));
+            if (prev == cur) return;
+            cur = prev;
+            cur_b = static_cast<uint32_t>(cur >> 32u);
+            cur_c = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
         }
-        return;
+        if (cur_b == bkt) {
+            if (cur_c >= 2u) {
+                atomicAdd(reinterpret_cast<U64 *>(&s_ent[slot]), static_cast<U64>(add_n));
+                return;
+            }
+            const uint64_t des =
+                (static_cast<uint64_t>(bkt) << 32u) | static_cast<uint64_t>(cur_c + add_n);
+            const uint64_t prev = atomicCAS(reinterpret_cast<U64 *>(&s_ent[slot]),
+                                            static_cast<U64>(cur), static_cast<U64>(des));
+            if (prev == cur) return;
+            if (static_cast<uint32_t>(prev >> 32u) == bkt &&
+                static_cast<uint32_t>(prev & 0xFFFFFFFFULL) >= 2u) {
+                atomicAdd(reinterpret_cast<U64 *>(&s_ent[slot]), static_cast<U64>(add_n));
+                return;
+            }
+            atomicAdd(sketch + bkt, add_n);
+            return;
+        }
+        if (cur_c == 1u) {
+            const uint64_t des = (static_cast<uint64_t>(bkt) << 32u) | static_cast<uint64_t>(add_n);
+            const uint64_t prev = atomicCAS(reinterpret_cast<U64 *>(&s_ent[slot]),
+                                            static_cast<U64>(cur), static_cast<U64>(des));
+            if (prev == cur) {
+                atomicAdd(sketch + cur_b, 1u);
+                return;
+            }
+        }
+        atomicAdd(sketch + bkt, add_n);
+    };
+
+    const uint64_t nb = static_cast<uint64_t>(gridDim.x);
+    const uint64_t raw_chunk = (total_rows + nb - 1ULL) / nb;
+    const uint64_t chunk = (raw_chunk + 255ULL) & ~255ULL;
+    const uint64_t blk_start = static_cast<uint64_t>(blockIdx.x) * chunk;
+    if (blk_start >= total_rows) return;
+    const uint64_t blk_end = (blk_start + chunk < total_rows) ? (blk_start + chunk) : total_rows;
+
+    uint32_t rb0 = 0xFFFFFFFFu, rc0 = 0u;
+    uint32_t rb1 = 0xFFFFFFFFu, rc1 = 0u;
+    uint32_t rr = 0u;
+
+    for (uint64_t i = blk_start + tx; i < blk_end; i += 256ULL) {
+        const uint64_t h = precomp_full_h[i];
+        if (h == 0ULL) continue;
+        const uint32_t b = VNativeSketchBktDev(h);
+        if (b == rb0) {
+            ++rc0;
+        } else if (b == rb1) {
+            ++rc1;
+        } else if (rc0 == 0u) {
+            rb0 = b;
+            rc0 = 1u;
+        } else if (rc1 == 0u) {
+            rb1 = b;
+            rc1 = 1u;
+        } else if (rc0 < rc1 || (rc0 == rc1 && (rr++ & 1u) == 0u)) {
+            flush_lds(rb0, rc0);
+            rb0 = b;
+            rc0 = 1u;
+        } else {
+            flush_lds(rb1, rc1);
+            rb1 = b;
+            rc1 = 1u;
+        }
     }
-    const uint64_t cur_a = bloom_a[widx];
-    if ((cur_a & mask) == mask) {
-        if ((bloom_b[widx] & mask) != mask) {
-            atomicOr(reinterpret_cast<U64 *>(bloom_b + widx), static_cast<U64>(mask));
+
+    if (rc0 > 0u) flush_lds(rb0, rc0);
+    if (rc1 > 0u) flush_lds(rb1, rc1);
+    __syncthreads();
+    for (uint32_t k = tx; k < 512u; k += 256u) {
+        const uint64_t ent = s_ent[k];
+        const uint32_t fb = static_cast<uint32_t>(ent >> 32u);
+        const uint32_t fc = static_cast<uint32_t>(ent & 0xFFFFFFFFULL);
+        if (fb != 0xFFFFFFFFu && fc > 0u) atomicAdd(sketch + fb, fc);
+    }
+}
+
+__launch_bounds__(256)
+__global__ void NativeCountSketchHistKernel(const uint32_t *__restrict__ sketch,
+                                            uint32_t sketch_size,
+                                            uint32_t *__restrict__ bin_cnt,
+                                            uint64_t *__restrict__ bin_rows) {
+    __shared__ uint32_t s_cnt[kVNativeSketchHistBins];
+    __shared__ uint64_t s_rows[kVNativeSketchHistBins];
+    const uint32_t tx = threadIdx.x;
+    if (tx < kVNativeSketchHistBins) {
+        s_cnt[tx] = 0u;
+        s_rows[tx] = 0ULL;
+    }
+    __syncthreads();
+
+    const uint32_t stride = gridDim.x * 256u;
+    for (uint32_t i = blockIdx.x * 256u + tx; i < sketch_size; i += stride) {
+        const uint32_t c = sketch[i];
+        if (c > 0u) {
+            const uint32_t b = VNativeQuarterLog2BinDev(c);
+            atomicAdd(s_cnt + b, 1u);
+            atomicAdd(reinterpret_cast<U64 *>(s_rows + b), static_cast<U64>(c));
         }
-    } else {
-        const uint64_t prev_a = static_cast<uint64_t>(
-            atomicOr(reinterpret_cast<U64 *>(bloom_a + widx), static_cast<U64>(mask)));
-        const uint64_t dup = prev_a & mask;
-        if (dup != 0ULL && (bloom_b[widx] & dup) != dup) {
-            atomicOr(reinterpret_cast<U64 *>(bloom_b + widx), static_cast<U64>(dup));
+    }
+    __syncthreads();
+
+    if (tx < kVNativeSketchHistBins && s_cnt[tx] > 0u) {
+        atomicAdd(bin_cnt + tx, s_cnt[tx]);
+        atomicAdd(reinterpret_cast<U64 *>(bin_rows + tx), static_cast<U64>(s_rows[tx]));
+    }
+}
+
+__device__ __forceinline__ uint32_t InsertCountSlotExactDev(
+    const VNativeDevView &v, uint32_t seg_idx, uint32_t local_id, uint64_t h,
+    uint64_t packed_ref_tag, NativeStrCntSlot *table, uint32_t table_mask, uint32_t *retry) {
+    // Decorrelate hash table bucket from sketch bucket bits.
+    const uint64_t h_tab = MixHash64Dev(h ^ 0x9E3779B97F4A7C15ULL);
+    const uint32_t base = static_cast<uint32_t>(h_tab ^ (h_tab >> 32u)) & table_mask;
+    const uint64_t my_tag = packed_ref_tag >> 48u;
+
+    for (uint32_t p = 0u; p < 1024u; ++p) {
+        const uint32_t s = (base + p) & table_mask;
+        uint64_t cur = VNativeAtomicLoadRelaxed(&table[s].packed_ref_tag);
+        if (cur == 0ULL) {
+            const uint64_t prev = atomicCAS(reinterpret_cast<U64 *>(&table[s].packed_ref_tag),
+                                            static_cast<U64>(0ULL),
+                                            static_cast<U64>(packed_ref_tag));
+            if (prev == 0ULL) return s;
+            cur = prev;
+        }
+        if ((cur >> 48u) == my_tag &&
+            VNativeRefsEqualDev(v, seg_idx, local_id, UnpackRefSeg(cur), UnpackRefLocal(cur))) {
+            return s;
+        }
+    }
+    atomicOr(retry, 1u);
+    return 0xFFFFFFFFu;
+}
+
+// Pass 2: Sketch-pruned exact byte-verified table insert with 512-slot SMEM slot combiner.
+// Every item with sketch[bkt(h)] < thresh is mathematically guaranteed to have exact_count < thresh.
+template <int SegKind>
+__launch_bounds__(256)
+__global__ void NativeSketchFilteredInsertKernel(VNativeDevView v,
+                                                 const VNativeSegTile *__restrict__ tiles,
+                                                 uint32_t num_tiles,
+                                                 const uint64_t *__restrict__ precomp_full_h,
+                                                 const uint32_t *__restrict__ sketch,
+                                                 uint32_t thresh,
+                                                 NativeStrCntSlot *__restrict__ table,
+                                                 uint32_t table_mask,
+                                                 uint32_t *__restrict__ retry) {
+    __shared__ uint32_t s_slot[512];
+    __shared__ uint64_t s_cnt[512];
+    __shared__ uint64_t s_sym[SegKind == TQEX_VNATIVE_SEG_FSST ? 256 : 1];
+    __shared__ uint8_t s_slen[SegKind == TQEX_VNATIVE_SEG_FSST ? 256 : 1];
+
+    const uint32_t tx = threadIdx.x;
+    s_slot[tx] = 0xFFFFFFFFu;
+    s_slot[tx + 256u] = 0xFFFFFFFFu;
+    s_cnt[tx] = 0ULL;
+    s_cnt[tx + 256u] = 0ULL;
+    __syncthreads();
+
+    const uint32_t tiles_per_blk = (num_tiles + gridDim.x - 1u) / gridDim.x;
+    const uint32_t t_start = blockIdx.x * tiles_per_blk;
+    const uint32_t t_end = (t_start < num_tiles)
+                               ? ((t_start + tiles_per_blk < num_tiles) ? (t_start + tiles_per_blk)
+                                                                        : num_tiles)
+                               : t_start;
+    uint32_t cached_fsst_id = 0xFFFFFFFFu;
+
+    for (uint32_t t = t_start; t < t_end; ++t) {
+        const VNativeSegTile tile = tiles[t];
+        const VarcharNativeSegDesc seg = v.d_segs[tile.seg_idx];
+
+        if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
+            if (!precomp_full_h) {
+                if (!seg.has_symtable) continue;
+                if (seg.fsst_seg_id != cached_fsst_id) {
+                    __syncthreads();
+                    const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+                    s_sym[tx] = v.d_fsst_syms[fbase + tx];
+                    s_slen[tx] = v.d_fsst_slens[fbase + tx];
+                    cached_fsst_id = seg.fsst_seg_id;
+                    __syncthreads();
+                }
+            }
+        }
+
+        const uint32_t *idx_buf = v.d_idx + seg.idx_off;
+        const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
+        const uint32_t *weights = (SegKind == TQEX_VNATIVE_SEG_LOCAL_DICT)
+                                      ? (v.d_local_weights + seg.weights_off)
+                                      : nullptr;
+        const uint32_t *coffs = (SegKind == TQEX_VNATIVE_SEG_FSST)
+                                    ? (v.d_fsst_coffs + seg.fsst_row_off)
+                                    : nullptr;
+        const uint32_t *clens = (SegKind == TQEX_VNATIVE_SEG_FSST)
+                                    ? (v.d_fsst_clens + seg.fsst_row_off)
+                                    : nullptr;
+        const uint64_t *vwords =
+            (SegKind != TQEX_VNATIVE_SEG_LOCAL_DICT && seg.valid_kind == TQEX_VALID_BITMASK)
+                ? (v.d_valid_bits + (seg.valid_off >> 3u))
+                : nullptr;
+
+        const uint32_t end_i = tile.start + tile.count;
+        for (uint32_t id = tile.start + tx; id < end_i; id += 256u) {
+            uint64_t h = 0ULL;
+            uint32_t wt = 1u;
+            if constexpr (SegKind == TQEX_VNATIVE_SEG_LOCAL_DICT) {
+                wt = weights[id];
+                if (wt == 0u) continue;
+                const VarcharNativeRowSpan sp = VarcharNativeReadLocalDictEntry(
+                    id, seg.num_entries, seg.empty_code, seg.bytes_len, idx_buf, seg_bytes);
+                if (sp.is_null || sp.len == 0u) continue;
+                h = HashBytes64(sp.ptr, 0u, sp.len);
+            } else if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
+                if (precomp_full_h) {
+                    h = precomp_full_h[seg.row_start + static_cast<uint64_t>(id)];
+                    if (h == 0ULL) continue;
+                } else {
+                    if (!ValidityBitIsValid(seg.valid_kind, vwords, id)) continue;
+                    const uint32_t cl = clens[id];
+                    if (cl == 0u) continue;
+                    h = FsstHashBytes64(seg_bytes, coffs[id], cl, s_sym, s_slen);
+                }
+            } else {
+                if (precomp_full_h) {
+                    h = precomp_full_h[seg.row_start + static_cast<uint64_t>(id)];
+                    if (h == 0ULL) continue;
+                } else {
+                    const VarcharNativeRowSpan sp = VarcharNativeReadBackwards(
+                        seg.encoding, seg.bit_width, seg.has_symtable, seg.valid_kind,
+                        seg.num_entries, seg.empty_code, seg.bytes_len, nullptr, idx_buf,
+                        seg_bytes, nullptr, nullptr, vwords, id);
+                    if (sp.is_null || sp.len == 0u) continue;
+                    h = HashBytes64(sp.ptr, 0u, sp.len);
+                }
+            }
+
+            if (sketch[VNativeSketchBktDev(h)] < thresh) continue;
+
+            const uint64_t pref = PackVNativeRefTag(tile.seg_idx, id, h);
+            const uint32_t slot_idx =
+                InsertCountSlotExactDev(v, tile.seg_idx, id, h, pref, table, table_mask, retry);
+            if (slot_idx == 0xFFFFFFFFu) continue;
+
+            const uint32_t b = slot_idx & 511u;
+            uint32_t cur_s = *static_cast<const volatile uint32_t *>(&s_slot[b]);
+            if (cur_s == 0xFFFFFFFFu) {
+                const uint32_t old = atomicCAS(&s_slot[b], 0xFFFFFFFFu, slot_idx);
+                cur_s = (old == 0xFFFFFFFFu) ? slot_idx : old;
+            }
+            if (cur_s == slot_idx) {
+                atomicAdd(reinterpret_cast<U64 *>(&s_cnt[b]), static_cast<U64>(wt));
+            } else {
+                atomicAdd(reinterpret_cast<U64 *>(&table[slot_idx].count), static_cast<U64>(wt));
+            }
+        }
+    }
+
+    __syncthreads();
+    for (uint32_t k = tx; k < 512u; k += 256u) {
+        const uint32_t fs = s_slot[k];
+        if (fs != 0xFFFFFFFFu && s_cnt[k] > 0ULL) {
+            atomicAdd(reinterpret_cast<U64 *>(&table[fs].count), static_cast<U64>(s_cnt[k]));
+        }
+    }
+}
+
+// Warm Pass 2: Single flat sequential scan of d_precomp_full_h[0..total_rows).
+// Prunes 99.5%+ of all rows in 1 coalesced 8B load + 1 L2-hit sketch load!
+// Survivors resolve exact (seg_idx, local_id) with register-cached segment bounds and insert
+// with 100% exact byte-by-byte verification + 512-slot SMEM combiner.
+__launch_bounds__(256)
+__global__ void NativeSketchFilteredFlatHashKernel(
+    VNativeDevView v, uint64_t total_rows,
+    const uint64_t *__restrict__ precomp_full_h,
+    const uint32_t *__restrict__ sketch, uint32_t thresh,
+    NativeStrCntSlot *__restrict__ table, uint32_t table_mask,
+    uint32_t *__restrict__ retry) {
+    __shared__ uint32_t s_slot[512];
+    __shared__ uint64_t s_cnt[512];
+    const uint32_t tx = threadIdx.x;
+    s_slot[tx] = 0xFFFFFFFFu;
+    s_slot[tx + 256u] = 0xFFFFFFFFu;
+    s_cnt[tx] = 0ULL;
+    s_cnt[tx + 256u] = 0ULL;
+    __syncthreads();
+
+    const uint64_t nb = static_cast<uint64_t>(gridDim.x);
+    const uint64_t raw_chunk = (total_rows + nb - 1ULL) / nb;
+    const uint64_t chunk = (raw_chunk + 255ULL) & ~255ULL;
+    const uint64_t blk_start = static_cast<uint64_t>(blockIdx.x) * chunk;
+    if (blk_start >= total_rows) return;
+    const uint64_t blk_end = (blk_start + chunk < total_rows) ? (blk_start + chunk) : total_rows;
+
+    uint32_t c_seg = 0xFFFFFFFFu;
+    uint64_t c_rs = 0ULL;
+    uint64_t c_re = 0ULL;
+    int32_t c_enc = -1;
+    uint8_t c_bw = 0u;
+    uint64_t c_poff = 0ULL;
+
+    uint32_t reg_slot = 0xFFFFFFFFu;
+    uint64_t reg_cnt = 0ULL;
+    uint32_t reg_ld_seg = 0xFFFFFFFFu;
+    uint32_t reg_ld_id = 0xFFFFFFFFu;
+
+    auto flush_reg = [&]() {
+        if (reg_slot == 0xFFFFFFFFu || reg_cnt == 0ULL) return;
+        const uint32_t b = reg_slot & 511u;
+        uint32_t cur_s = *static_cast<const volatile uint32_t *>(&s_slot[b]);
+        if (cur_s == 0xFFFFFFFFu) {
+            const uint32_t old = atomicCAS(&s_slot[b], 0xFFFFFFFFu, reg_slot);
+            cur_s = (old == 0xFFFFFFFFu) ? reg_slot : old;
+        }
+        if (cur_s == reg_slot) {
+            atomicAdd(reinterpret_cast<U64 *>(&s_cnt[b]), static_cast<U64>(reg_cnt));
+        } else {
+            atomicAdd(reinterpret_cast<U64 *>(&table[reg_slot].count), static_cast<U64>(reg_cnt));
+        }
+        reg_slot = 0xFFFFFFFFu;
+        reg_cnt = 0ULL;
+    };
+
+    for (uint64_t i = blk_start + tx; i < blk_end; i += 256ULL) {
+        const uint64_t h = precomp_full_h[i];
+        if (h == 0ULL) continue;
+        if (sketch[VNativeSketchBktDev(h)] < thresh) continue;
+
+        uint32_t r_in_seg = 0u;
+        if (c_seg == 0xFFFFFFFFu || i < c_rs || i >= c_re) {
+            c_seg = ResolveSegForAbsRow(v.d_segs, v.num_segs, i, r_in_seg);
+            if (c_seg == 0xFFFFFFFFu) continue;
+            const VarcharNativeSegDesc seg = v.d_segs[c_seg];
+            c_rs = seg.row_start;
+            c_re = c_rs + static_cast<uint64_t>(seg.row_count);
+            c_enc = seg.encoding;
+            c_bw = seg.bit_width;
+            c_poff = seg.packed_off;
+        } else {
+            r_in_seg = static_cast<uint32_t>(i - c_rs);
+        }
+
+        uint32_t local_id = r_in_seg;
+        if (c_enc == TQEX_VNATIVE_SEG_LOCAL_DICT) {
+            local_id = UnpackBitpackedU32(v.d_packed + c_poff, r_in_seg, c_bw);
+            if (local_id == 0u) continue;
+            if (c_seg == reg_ld_seg && local_id == reg_ld_id && reg_slot != 0xFFFFFFFFu) {
+                ++reg_cnt;
+                continue;
+            }
+        }
+
+        const uint64_t pref = PackVNativeRefTag(c_seg, local_id, h);
+        const uint32_t slot_idx =
+            InsertCountSlotExactDev(v, c_seg, local_id, h, pref, table, table_mask, retry);
+        if (slot_idx == 0xFFFFFFFFu) continue;
+
+        if (slot_idx == reg_slot) {
+            ++reg_cnt;
+        } else {
+            flush_reg();
+            reg_slot = slot_idx;
+            reg_cnt = 1ULL;
+        }
+        if (c_enc == TQEX_VNATIVE_SEG_LOCAL_DICT) {
+            reg_ld_seg = c_seg;
+            reg_ld_id = local_id;
+        }
+    }
+
+    flush_reg();
+    __syncthreads();
+    for (uint32_t k = tx; k < 512u; k += 256u) {
+        const uint32_t fs = s_slot[k];
+        if (fs != 0xFFFFFFFFu && s_cnt[k] > 0ULL) {
+            atomicAdd(reinterpret_cast<U64 *>(&table[fs].count), static_cast<U64>(s_cnt[k]));
         }
     }
 }
 
 template <int SegKind>
-__global__ void NativeBloomL1MarkKernel(VNativeDevView v,
-                                        const VNativeSegTile *__restrict__ tiles,
-                                        const uint64_t *__restrict__ precomp_full_h,
-                                        uint64_t *__restrict__ bloom_a1,
-                                        uint64_t *__restrict__ bloom_b1) {
+__launch_bounds__(256)
+__global__ void NativeDirectCountInsertKernel(VNativeDevView v,
+                                              const VNativeSegTile *__restrict__ tiles,
+                                              const uint64_t *__restrict__ precomp_full_h,
+                                              NativeStrCntSlot *__restrict__ table,
+                                              uint32_t table_mask,
+                                              uint32_t *__restrict__ retry) {
     __shared__ uint64_t s_sym[256];
     __shared__ uint8_t s_slen[256];
+    __shared__ uint32_t s_slot[256];
+    __shared__ uint64_t s_cnt[256];
 
     const uint32_t tx = threadIdx.x;
     const VNativeSegTile tile = tiles[blockIdx.x];
     const VarcharNativeSegDesc seg = v.d_segs[tile.seg_idx];
-
+    s_slot[tx] = 0xFFFFFFFFu;
+    s_cnt[tx] = 0ULL;
     if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
         if (!precomp_full_h && seg.has_symtable) {
             const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
             s_sym[tx] = v.d_fsst_syms[fbase + tx];
             s_slen[tx] = v.d_fsst_slens[fbase + tx];
         }
-        __syncthreads();
-        if (!seg.has_symtable) return;
+    }
+    __syncthreads();
+    if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
+        if (!precomp_full_h && !seg.has_symtable) return;
     }
 
     const uint32_t *idx_buf = v.d_idx + seg.idx_off;
@@ -2074,292 +3938,6 @@ __global__ void NativeBloomL1MarkKernel(VNativeDevView v,
                 h = HashBytes64(sp.ptr, 0u, sp.len);
             }
         }
-        uint32_t widx = 0u;
-        uint64_t mask = 0ULL;
-        CalcStrBloomSlotDev<1>(h, widx, mask);
-        BloomMarkTwoStageDev(widx, mask, wt, bloom_a1, bloom_b1);
-    }
-}
-
-template <int SegKind>
-__global__ void NativeBloomL1CompactKernel(VNativeDevView v,
-                                           const VNativeSegTile *__restrict__ tiles,
-                                           const uint64_t *__restrict__ precomp_full_h,
-                                           const uint64_t *__restrict__ bloom_b1,
-                                           uint32_t max_surv,
-                                           uint64_t *__restrict__ out_refs,
-                                           uint64_t *__restrict__ out_hashes,
-                                           uint32_t *__restrict__ out_wts,
-                                           uint32_t *__restrict__ d_surv_cnt) {
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
-    __shared__ uint64_t s_ref[256];
-    __shared__ uint64_t s_hash[256];
-    __shared__ uint32_t s_wt[256];
-    __shared__ uint32_t s_cnt;
-    __shared__ uint32_t s_base;
-
-    const uint32_t tx = threadIdx.x;
-    const VNativeSegTile tile = tiles[blockIdx.x];
-    const VarcharNativeSegDesc seg = v.d_segs[tile.seg_idx];
-
-    if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
-        if (!precomp_full_h && seg.has_symtable) {
-            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
-            s_sym[tx] = v.d_fsst_syms[fbase + tx];
-            s_slen[tx] = v.d_fsst_slens[fbase + tx];
-        }
-        __syncthreads();
-        if (!seg.has_symtable) return;
-    }
-
-    const uint32_t *idx_buf = v.d_idx + seg.idx_off;
-    const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
-    const uint32_t *weights =
-        (SegKind == TQEX_VNATIVE_SEG_LOCAL_DICT) ? (v.d_local_weights + seg.weights_off) : nullptr;
-    const uint32_t *coffs =
-        (SegKind == TQEX_VNATIVE_SEG_FSST) ? (v.d_fsst_coffs + seg.fsst_row_off) : nullptr;
-    const uint32_t *clens =
-        (SegKind == TQEX_VNATIVE_SEG_FSST) ? (v.d_fsst_clens + seg.fsst_row_off) : nullptr;
-    const uint64_t *vwords =
-        (SegKind != TQEX_VNATIVE_SEG_LOCAL_DICT && seg.valid_kind == TQEX_VALID_BITMASK)
-            ? (v.d_valid_bits + (seg.valid_off >> 3u))
-            : nullptr;
-
-    const uint32_t end_i = tile.start + tile.count;
-    for (uint32_t base_id = tile.start; base_id < end_i; base_id += 256u) {
-        if (tx == 0u) s_cnt = 0u;
-        __syncthreads();
-
-        const uint32_t id = base_id + tx;
-        if (id < end_i) {
-            uint64_t h = 0ULL;
-            uint32_t wt = 1u;
-            bool ok = false;
-            if constexpr (SegKind == TQEX_VNATIVE_SEG_LOCAL_DICT) {
-                wt = weights[id];
-                if (wt > 0u) {
-                    const VarcharNativeRowSpan sp = VarcharNativeReadLocalDictEntry(
-                        id, seg.num_entries, seg.empty_code, seg.bytes_len, idx_buf, seg_bytes);
-                    if (!sp.is_null && sp.len > 0u) {
-                        h = HashBytes64(sp.ptr, 0u, sp.len);
-                        ok = true;
-                    }
-                }
-            } else if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
-                if (precomp_full_h) {
-                    h = precomp_full_h[seg.row_start + static_cast<uint64_t>(id)];
-                    ok = (h != 0ULL);
-                } else if (ValidityBitIsValid(seg.valid_kind, vwords, id)) {
-                    const uint32_t cl = clens[id];
-                    if (cl > 0u) {
-                        h = FsstHashBytes64(seg_bytes, coffs[id], cl, s_sym, s_slen);
-                        ok = true;
-                    }
-                }
-            } else {
-                if (precomp_full_h) {
-                    h = precomp_full_h[seg.row_start + static_cast<uint64_t>(id)];
-                    ok = (h != 0ULL);
-                } else {
-                    const VarcharNativeRowSpan sp = VarcharNativeReadBackwards(
-                        seg.encoding, seg.bit_width, seg.has_symtable, seg.valid_kind,
-                        seg.num_entries, seg.empty_code, seg.bytes_len, nullptr, idx_buf,
-                        seg_bytes, nullptr, nullptr, vwords, id);
-                    if (!sp.is_null && sp.len > 0u) {
-                        h = HashBytes64(sp.ptr, 0u, sp.len);
-                        ok = true;
-                    }
-                }
-            }
-            if (ok) {
-                bool pass = (wt >= 2u);
-                if (!pass) {
-                    uint32_t widx = 0u;
-                    uint64_t mask = 0ULL;
-                    CalcStrBloomSlotDev<1>(h, widx, mask);
-                    pass = ((bloom_b1[widx] & mask) == mask);
-                }
-                if (pass) {
-                    const uint32_t lp = atomicAdd(&s_cnt, 1u);
-                    s_ref[lp] = PackVNativeRefTag(tile.seg_idx, id, h);
-                    s_hash[lp] = h;
-                    s_wt[lp] = wt;
-                }
-            }
-        }
-        __syncthreads();
-        const uint32_t cnt = s_cnt;
-        if (cnt > 0u) {
-            if (tx == 0u) s_base = atomicAdd(d_surv_cnt, cnt);
-            __syncthreads();
-            if (tx < cnt && s_base + tx < max_surv) {
-                out_refs[s_base + tx] = s_ref[tx];
-                out_hashes[s_base + tx] = s_hash[tx];
-                out_wts[s_base + tx] = s_wt[tx];
-            }
-        }
-        __syncthreads();
-    }
-}
-
-__global__ void NativeBloomL2MarkKernel(const uint64_t *__restrict__ surv_hashes,
-                                        const uint32_t *__restrict__ surv_wts,
-                                        uint32_t surv_cnt,
-                                        uint64_t *__restrict__ bloom_a2,
-                                        uint64_t *__restrict__ bloom_b2) {
-    const uint32_t stride = gridDim.x * 256u;
-    for (uint32_t i = blockIdx.x * 256u + threadIdx.x; i < surv_cnt; i += stride) {
-        uint32_t widx = 0u;
-        uint64_t mask = 0ULL;
-        CalcStrBloomSlotDev<2>(surv_hashes[i], widx, mask);
-        BloomMarkTwoStageDev(widx, mask, surv_wts[i], bloom_a2, bloom_b2);
-    }
-}
-
-__device__ __forceinline__ uint32_t InsertCountSlotExactDev(
-    const VNativeDevView &v, uint32_t seg_idx, uint32_t local_id, uint64_t h,
-    uint64_t packed_ref_tag, NativeStrCntSlot *table, uint32_t table_mask, uint32_t *retry) {
-    // Decorrelate hash table bucket from Bloom L1/L2 word bits.
-    const uint64_t h_tab = MixHash64Dev(h ^ 0x9E3779B97F4A7C15ULL);
-    const uint32_t base = static_cast<uint32_t>(h_tab ^ (h_tab >> 32u)) & table_mask;
-    const uint64_t my_tag = packed_ref_tag >> 48u;
-
-    for (uint32_t p = 0u; p < 1024u; ++p) {
-        const uint32_t s = (base + p) & table_mask;
-        uint64_t cur =
-            __hip_atomic_load(&table[s].packed_ref_tag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        if (cur == 0ULL) {
-            const uint64_t prev = atomicCAS(reinterpret_cast<U64 *>(&table[s].packed_ref_tag),
-                                            static_cast<U64>(0ULL),
-                                            static_cast<U64>(packed_ref_tag));
-            if (prev == 0ULL) return s;
-            cur = prev;
-        }
-        if ((cur >> 48u) == my_tag &&
-            VNativeRefsEqualDev(v, seg_idx, local_id, UnpackRefSeg(cur), UnpackRefLocal(cur))) {
-            return s;
-        }
-    }
-    atomicOr(retry, 1u);
-    return 0xFFFFFFFFu;
-}
-
-__global__ void NativeBloomL2InsertTableKernel(VNativeDevView v,
-                                               const uint64_t *__restrict__ surv_refs,
-                                               const uint64_t *__restrict__ surv_hashes,
-                                               const uint32_t *__restrict__ surv_wts,
-                                               uint32_t surv_cnt,
-                                               const uint64_t *__restrict__ bloom_b2,
-                                               NativeStrCntSlot *__restrict__ table,
-                                               uint32_t table_mask,
-                                               uint32_t *__restrict__ retry) {
-    __shared__ uint32_t s_slot[256];
-    __shared__ uint64_t s_cnt[256];
-    const uint32_t tx = threadIdx.x;
-    s_slot[tx] = 0xFFFFFFFFu;
-    s_cnt[tx] = 0ULL;
-    __syncthreads();
-
-    const uint32_t stride = gridDim.x * 256u;
-    for (uint32_t i = blockIdx.x * 256u + tx; i < surv_cnt; i += stride) {
-        const uint64_t h = surv_hashes[i];
-        const uint32_t wt = surv_wts[i];
-        if (wt < 2u) {
-            uint32_t widx = 0u;
-            uint64_t mask = 0ULL;
-            CalcStrBloomSlotDev<2>(h, widx, mask);
-            if ((bloom_b2[widx] & mask) != mask) continue;
-        }
-        const uint64_t pref = surv_refs[i];
-        const uint32_t slot_idx = InsertCountSlotExactDev(
-            v, UnpackRefSeg(pref), UnpackRefLocal(pref), h, pref, table, table_mask, retry);
-        if (slot_idx == 0xFFFFFFFFu) continue;
-
-        const uint32_t b = slot_idx & 255u;
-        uint32_t cur_s = *static_cast<const volatile uint32_t *>(&s_slot[b]);
-        if (cur_s == 0xFFFFFFFFu) {
-            const uint32_t old = atomicCAS(&s_slot[b], 0xFFFFFFFFu, slot_idx);
-            cur_s = (old == 0xFFFFFFFFu) ? slot_idx : old;
-        }
-        if (cur_s == slot_idx) {
-            atomicAdd(reinterpret_cast<U64 *>(&s_cnt[b]), static_cast<U64>(wt));
-        } else {
-            atomicAdd(reinterpret_cast<U64 *>(&table[slot_idx].count), static_cast<U64>(wt));
-        }
-    }
-
-    __syncthreads();
-    if (s_slot[tx] != 0xFFFFFFFFu && s_cnt[tx] > 0ULL) {
-        atomicAdd(reinterpret_cast<U64 *>(&table[s_slot[tx]].count), static_cast<U64>(s_cnt[tx]));
-    }
-}
-
-template <int SegKind>
-__global__ void NativeDirectCountInsertKernel(VNativeDevView v,
-                                              const VNativeSegTile *__restrict__ tiles,
-                                              NativeStrCntSlot *__restrict__ table,
-                                              uint32_t table_mask,
-                                              uint32_t *__restrict__ retry) {
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
-    __shared__ uint32_t s_slot[256];
-    __shared__ uint64_t s_cnt[256];
-
-    const uint32_t tx = threadIdx.x;
-    const VNativeSegTile tile = tiles[blockIdx.x];
-    const VarcharNativeSegDesc seg = v.d_segs[tile.seg_idx];
-    s_slot[tx] = 0xFFFFFFFFu;
-    s_cnt[tx] = 0ULL;
-    if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
-        if (seg.has_symtable) {
-            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
-            s_sym[tx] = v.d_fsst_syms[fbase + tx];
-            s_slen[tx] = v.d_fsst_slens[fbase + tx];
-        }
-    }
-    __syncthreads();
-    if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
-        if (!seg.has_symtable) return;
-    }
-
-    const uint32_t *idx_buf = v.d_idx + seg.idx_off;
-    const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
-    const uint32_t *weights =
-        (SegKind == TQEX_VNATIVE_SEG_LOCAL_DICT) ? (v.d_local_weights + seg.weights_off) : nullptr;
-    const uint32_t *coffs =
-        (SegKind == TQEX_VNATIVE_SEG_FSST) ? (v.d_fsst_coffs + seg.fsst_row_off) : nullptr;
-    const uint32_t *clens =
-        (SegKind == TQEX_VNATIVE_SEG_FSST) ? (v.d_fsst_clens + seg.fsst_row_off) : nullptr;
-    const uint64_t *vwords =
-        (SegKind != TQEX_VNATIVE_SEG_LOCAL_DICT && seg.valid_kind == TQEX_VALID_BITMASK)
-            ? (v.d_valid_bits + (seg.valid_off >> 3u))
-            : nullptr;
-
-    const uint32_t end_i = tile.start + tile.count;
-    for (uint32_t id = tile.start + tx; id < end_i; id += 256u) {
-        uint64_t h = 0ULL;
-        uint32_t wt = 1u;
-        if constexpr (SegKind == TQEX_VNATIVE_SEG_LOCAL_DICT) {
-            wt = weights[id];
-            if (wt == 0u) continue;
-            const VarcharNativeRowSpan sp = VarcharNativeReadLocalDictEntry(
-                id, seg.num_entries, seg.empty_code, seg.bytes_len, idx_buf, seg_bytes);
-            if (sp.is_null || sp.len == 0u) continue;
-            h = HashBytes64(sp.ptr, 0u, sp.len);
-        } else if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
-            if (!ValidityBitIsValid(seg.valid_kind, vwords, id)) continue;
-            const uint32_t cl = clens[id];
-            if (cl == 0u) continue;
-            h = FsstHashBytes64(seg_bytes, coffs[id], cl, s_sym, s_slen);
-        } else {
-            const VarcharNativeRowSpan sp = VarcharNativeReadBackwards(
-                seg.encoding, seg.bit_width, seg.has_symtable, seg.valid_kind, seg.num_entries,
-                seg.empty_code, seg.bytes_len, nullptr, idx_buf, seg_bytes, nullptr, nullptr,
-                vwords, id);
-            if (sp.is_null || sp.len == 0u) continue;
-            h = HashBytes64(sp.ptr, 0u, sp.len);
-        }
         const uint64_t pref = PackVNativeRefTag(tile.seg_idx, id, h);
         const uint32_t slot_idx =
             InsertCountSlotExactDev(v, tile.seg_idx, id, h, pref, table, table_mask, retry);
@@ -2384,24 +3962,33 @@ __global__ void NativeDirectCountInsertKernel(VNativeDevView v,
     }
 }
 
+__launch_bounds__(256)
 __global__ void NativeStrCntHistKernel(const NativeStrCntSlot *__restrict__ table, uint32_t cap,
-                                       uint32_t *__restrict__ hist) {
+                                       uint64_t ge_thresh, uint32_t *__restrict__ hist,
+                                       uint32_t *__restrict__ ge_cnt) {
     __shared__ uint32_t sh[64];
     const uint32_t tx = threadIdx.x;
     if (tx < 64u) sh[tx] = 0u;
     __syncthreads();
+    uint64_t local_ge = 0ULL;
     const uint32_t stride = gridDim.x * 256u;
     for (uint32_t i = blockIdx.x * 256u + tx; i < cap; i += stride) {
         const uint64_t c = table[i].count;
         if (c > 0ULL && table[i].packed_ref_tag != 0ULL) {
-            const uint32_t bin = 63u - static_cast<uint32_t>(__clzll(static_cast<long long>(c)));
-            atomicAdd(sh + bin, 1u);
+            const uint32_t b = 63u - static_cast<uint32_t>(__clzll(static_cast<long long>(c)));
+            atomicAdd(sh + b, 1u);
+            if (c >= ge_thresh) ++local_ge;
         }
     }
     __syncthreads();
     if (tx < 64u && sh[tx] > 0u) atomicAdd(hist + tx, sh[tx]);
+    const uint64_t blk_ge = VNativeBlockReduceSum256U64(local_ge);
+    if (tx == 0u && blk_ge > 0ULL && ge_cnt) {
+        atomicAdd(ge_cnt, static_cast<uint32_t>(blk_ge));
+    }
 }
 
+__launch_bounds__(256)
 __global__ void NativeStrCntCollectKernel(const NativeStrCntSlot *__restrict__ table, uint32_t cap,
                                           uint64_t min_cnt, NativeStrCntCand *__restrict__ out,
                                           uint32_t *__restrict__ out_cnt) {
@@ -2421,99 +4008,155 @@ __global__ void NativeStrCntCollectKernel(const NativeStrCntSlot *__restrict__ t
 // 8. NativeVarcharDistinct Kernel (Spin-Free 8B-Slot Set with Exact Byte Verification)
 // ============================================================================
 template <int SegKind>
+__launch_bounds__(256)
 __global__ void NativeDistinctInsertKernel(VNativeDevView v,
                                            const VNativeSegTile *__restrict__ tiles,
+                                           const uint64_t *__restrict__ precomp_full_h,
                                            uint64_t *__restrict__ table, uint32_t table_mask,
                                            uint64_t *__restrict__ out_cnt,
                                            uint32_t *__restrict__ retry) {
-    __shared__ uint64_t s_sym[256];
-    __shared__ uint8_t s_slen[256];
-    __shared__ uint64_t s_cnt[256];
+    __shared__ uint64_t s_sym[SegKind == TQEX_VNATIVE_SEG_FSST ? 256 : 1];
+    __shared__ uint8_t s_slen[SegKind == TQEX_VNATIVE_SEG_FSST ? 256 : 1];
 
     const uint32_t tx = threadIdx.x;
+    const unsigned lane = VNativeLaneId();
     const VNativeSegTile tile = tiles[blockIdx.x];
     const VarcharNativeSegDesc seg = v.d_segs[tile.seg_idx];
     if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
-        if (seg.has_symtable) {
-            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
-            s_sym[tx] = v.d_fsst_syms[fbase + tx];
-            s_slen[tx] = v.d_fsst_slens[fbase + tx];
-        }
-        __syncthreads();
         if (!seg.has_symtable) return;
+        const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+        s_sym[tx] = v.d_fsst_syms[fbase + tx];
+        s_slen[tx] = v.d_fsst_slens[fbase + tx];
+        __syncthreads();
     }
-
-    const uint32_t *idx_buf = v.d_idx + seg.idx_off;
-    const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
-    const uint32_t *weights =
-        (SegKind == TQEX_VNATIVE_SEG_LOCAL_DICT) ? (v.d_local_weights + seg.weights_off) : nullptr;
-    const uint32_t *coffs =
-        (SegKind == TQEX_VNATIVE_SEG_FSST) ? (v.d_fsst_coffs + seg.fsst_row_off) : nullptr;
-    const uint32_t *clens =
-        (SegKind == TQEX_VNATIVE_SEG_FSST) ? (v.d_fsst_clens + seg.fsst_row_off) : nullptr;
-    const uint64_t *vwords =
-        (SegKind != TQEX_VNATIVE_SEG_LOCAL_DICT && seg.valid_kind == TQEX_VALID_BITMASK)
-            ? (v.d_valid_bits + (seg.valid_off >> 3u))
-            : nullptr;
 
     uint64_t loc_new = 0ULL;
-    const uint32_t end_i = tile.start + tile.count;
-    for (uint32_t id = tile.start + tx; id < end_i; id += 256u) {
-        uint64_t h = 0ULL;
-        if constexpr (SegKind == TQEX_VNATIVE_SEG_LOCAL_DICT) {
-            if (weights[id] == 0u) continue;
-            const VarcharNativeRowSpan sp = VarcharNativeReadLocalDictEntry(
-                id, seg.num_entries, seg.empty_code, seg.bytes_len, idx_buf, seg_bytes);
-            if (sp.is_null || sp.len == 0u) continue;
-            h = HashBytes64(sp.ptr, 0u, sp.len);
-        } else if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
-            if (!ValidityBitIsValid(seg.valid_kind, vwords, id)) continue;
-            const uint32_t cl = clens[id];
-            if (cl == 0u) continue;
-            h = FsstHashBytes64(seg_bytes, coffs[id], cl, s_sym, s_slen);
-        } else {
-            const VarcharNativeRowSpan sp = VarcharNativeReadBackwards(
-                seg.encoding, seg.bit_width, seg.has_symtable, seg.valid_kind, seg.num_entries,
-                seg.empty_code, seg.bytes_len, nullptr, idx_buf, seg_bytes, nullptr, nullptr,
-                vwords, id);
-            if (sp.is_null || sp.len == 0u) continue;
-            h = HashBytes64(sp.ptr, 0u, sp.len);
-        }
+    uint32_t last_seg = 0xFFFFFFFFu;
+    uint64_t last_h = 0ULL;
+    uint32_t last_co = 0u;
+    uint32_t last_cl = 0u;
+    {
 
-        const uint64_t pref = PackVNativeRefTag(tile.seg_idx, id, h);
-        const uint64_t my_tag = pref >> 48u;
-        const uint32_t base = static_cast<uint32_t>(h ^ (h >> 32u)) & table_mask;
-        bool done = false;
-        for (uint32_t p = 0u; p < 512u; ++p) {
-            const uint32_t s = (base + p) & table_mask;
-            uint64_t cur = __hip_atomic_load(table + s, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            if (cur == 0ULL) {
-                const uint64_t prev = atomicCAS(reinterpret_cast<U64 *>(table + s),
-                                                static_cast<U64>(0ULL), static_cast<U64>(pref));
-                if (prev == 0ULL) {
-                    ++loc_new;
-                    done = true;
-                    break;
+        const uint32_t *idx_buf = v.d_idx + seg.idx_off;
+        const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
+        const uint32_t *weights = (SegKind == TQEX_VNATIVE_SEG_LOCAL_DICT)
+                                      ? (v.d_local_weights + seg.weights_off)
+                                      : nullptr;
+        const uint32_t *coffs =
+            (SegKind == TQEX_VNATIVE_SEG_FSST) ? (v.d_fsst_coffs + seg.fsst_row_off) : nullptr;
+        const uint32_t *clens =
+            (SegKind == TQEX_VNATIVE_SEG_FSST) ? (v.d_fsst_clens + seg.fsst_row_off) : nullptr;
+        const uint64_t *vwords =
+            (SegKind != TQEX_VNATIVE_SEG_LOCAL_DICT && seg.valid_kind == TQEX_VALID_BITMASK)
+                ? (v.d_valid_bits + (seg.valid_off >> 3u))
+                : nullptr;
+
+        const uint32_t end_i = tile.start + tile.count;
+        for (uint32_t base_id = tile.start; base_id < end_i; base_id += 256u) {
+            const uint32_t id = base_id + tx;
+            uint64_t h = 0ULL;
+            uint32_t my_co = 0u;
+            uint32_t my_cl = 0u;
+            if (id < end_i) {
+                if constexpr (SegKind == TQEX_VNATIVE_SEG_LOCAL_DICT) {
+                    if (weights[id] != 0u) {
+                        const VarcharNativeRowSpan sp = VarcharNativeReadLocalDictEntry(
+                            id, seg.num_entries, seg.empty_code, seg.bytes_len, idx_buf, seg_bytes);
+                        if (!sp.is_null && sp.len > 0u) {
+                            h = HashBytes64(sp.ptr, 0u, sp.len);
+                        }
+                    }
+                } else if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
+                    if (precomp_full_h) {
+                        h = precomp_full_h[seg.row_start + static_cast<uint64_t>(id)];
+                        if (h != 0ULL) {
+                            my_co = coffs[id];
+                            my_cl = clens[id];
+                        }
+                    } else if (ValidityBitIsValid(seg.valid_kind, vwords, id)) {
+                        const uint32_t cl = clens[id];
+                        if (cl > 0u) {
+                            my_co = coffs[id];
+                            my_cl = cl;
+                            h = FsstHashBytes64(seg_bytes, my_co, cl, s_sym, s_slen);
+                        }
+                    }
+                } else {
+                    if (precomp_full_h) {
+                        h = precomp_full_h[seg.row_start + static_cast<uint64_t>(id)];
+                    } else {
+                        const VarcharNativeRowSpan sp = VarcharNativeReadBackwards(
+                            seg.encoding, seg.bit_width, seg.has_symtable, seg.valid_kind,
+                            seg.num_entries, seg.empty_code, seg.bytes_len, nullptr, idx_buf,
+                            seg_bytes, nullptr, nullptr, vwords, id);
+                        if (!sp.is_null && sp.len > 0u) {
+                            h = HashBytes64(sp.ptr, 0u, sp.len);
+                        }
+                    }
                 }
-                cur = prev;
             }
-            if ((cur >> 48u) == my_tag &&
-                VNativeRefsEqualDev(v, tile.seg_idx, id, UnpackRefSeg(cur), UnpackRefLocal(cur))) {
-                done = true;
-                break;
+
+            if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
+                const uint64_t prev_h = VNativeSubgroupShflUp(h, 1u);
+                const uint32_t prev_co = VNativeSubgroupShflUp(my_co, 1u);
+                const uint32_t prev_cl = VNativeSubgroupShflUp(my_cl, 1u);
+                if (h == 0ULL) continue;
+                if (lane > 0u && h == prev_h && my_cl == prev_cl &&
+                    BytesEqUnaligned(seg_bytes + my_co, seg_bytes + prev_co, my_cl)) {
+                    continue;
+                }
+                if (tile.seg_idx == last_seg && h == last_h && my_cl == last_cl &&
+                    BytesEqUnaligned(seg_bytes + my_co, seg_bytes + last_co, my_cl)) {
+                    continue;
+                }
+                last_seg = tile.seg_idx;
+                last_h = h;
+                last_co = my_co;
+                last_cl = my_cl;
+            } else {
+                if (h == 0ULL) continue;
             }
+
+            const uint64_t pref = PackVNativeRefTag(tile.seg_idx, id, h);
+            const uint64_t my_tag = pref >> 48u;
+            const uint32_t base = static_cast<uint32_t>(h ^ (h >> 32u)) & table_mask;
+            bool done = false;
+            for (uint32_t p = 0u; p < 512u; ++p) {
+                const uint32_t s = (base + p) & table_mask;
+                uint64_t cur = VNativeAtomicLoadRelaxed(table + s);
+                if (cur == 0ULL) {
+                    const uint64_t prev = atomicCAS(reinterpret_cast<U64 *>(table + s),
+                                                    static_cast<U64>(0ULL), static_cast<U64>(pref));
+                    if (prev == 0ULL) {
+                        ++loc_new;
+                        done = true;
+                        break;
+                    }
+                    cur = prev;
+                }
+                if ((cur >> 48u) == my_tag) {
+                    bool eq = false;
+                    if constexpr (SegKind == TQEX_VNATIVE_SEG_FSST) {
+                        eq = VNativeFsstEqualsRefDev(v, seg_bytes, my_co, my_cl, s_sym, s_slen,
+                                                     tile.seg_idx, id, UnpackRefSeg(cur),
+                                                     UnpackRefLocal(cur));
+                    } else {
+                        eq = VNativeRefsEqualDev(v, tile.seg_idx, id, UnpackRefSeg(cur),
+                                                 UnpackRefLocal(cur));
+                    }
+                    if (eq) {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            if (!done) atomicOr(retry, 1u);
         }
-        if (!done) atomicOr(retry, 1u);
     }
 
-    s_cnt[tx] = loc_new;
-    __syncthreads();
-    for (uint32_t off = 128u; off > 0u; off >>= 1u) {
-        if (tx < off) s_cnt[tx] += s_cnt[tx + off];
-        __syncthreads();
-    }
-    if (tx == 0u && s_cnt[0] > 0ULL) {
-        atomicAdd(reinterpret_cast<U64 *>(out_cnt), static_cast<U64>(s_cnt[0]));
+    const uint64_t blk = VNativeBlockReduceSum256U64(loc_new);
+    if (tx == 0u && blk > 0ULL) {
+        atomicAdd(reinterpret_cast<U64 *>(out_cnt), static_cast<U64>(blk));
     }
 }
 
@@ -3648,6 +5291,7 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildVarcharNativeCompCol(
     col->empty_rows = h_stats[0];
     col->null_rows = h_stats[1];
     aux.sync_stream = nullptr; // stream already synchronized
+    up.MarkStreamSynced();
     lease.Release();
     if (err_val != 0u) return nullptr;
 
@@ -3715,11 +5359,11 @@ std::shared_ptr<GpuVarcharHashIndex> EnsureVarcharHashIndex(
     if (b_len > 0u && !StoreAllocWithEvict(&idx->d_row_len, b_len, entry.get())) return nullptr;
 
     std::vector<VNativeSegTile> dict_entry_tiles, dict_row_tiles, fsst_tiles, flat_tiles;
-    BuildSegmentWorkTiles(col, kVNativeTileRows, dict_entry_tiles, fsst_tiles, flat_tiles);
+    BuildSegmentWorkTiles(col, kVNativeScanTileRows, dict_entry_tiles, fsst_tiles, flat_tiles);
     for (uint32_t s = 0u; s < col.num_segs; ++s) {
         if (col.h_segs[s].encoding == TQEX_VNATIVE_SEG_LOCAL_DICT) {
-            for (uint32_t off = 0u; off < col.h_segs[s].row_count; off += kVNativeTileRows) {
-                const uint32_t cnt = std::min(kVNativeTileRows, col.h_segs[s].row_count - off);
+            for (uint32_t off = 0u; off < col.h_segs[s].row_count; off += kVNativeScanTileRows) {
+                const uint32_t cnt = std::min(kVNativeScanTileRows, col.h_segs[s].row_count - off);
                 dict_row_tiles.push_back({s, off, cnt, 0u});
             }
         }
@@ -3834,7 +5478,25 @@ int NativeVarcharContainsCount(uint64_t table_hash, uint64_t row_count, uint32_t
     }
 
     std::vector<VNativeSegTile> dict_tiles, fsst_tiles, flat_tiles;
-    BuildSegmentWorkTiles(col, kVNativeTileRows, dict_tiles, fsst_tiles, flat_tiles);
+    for (uint32_t s = 0u; s < col.num_segs; ++s) {
+        const auto &seg = col.h_segs[s];
+        if (seg.encoding == TQEX_VNATIVE_SEG_LOCAL_DICT) {
+            if (seg.num_entries > 1u) {
+                const uint32_t n_ent = seg.num_entries - 1u;
+                for (uint32_t off = 0u; off < n_ent; off += 8192u) {
+                    dict_tiles.push_back({s, 1u + off, std::min(8192u, n_ent - off), 0u});
+                }
+            }
+        } else if (seg.encoding == TQEX_VNATIVE_SEG_FSST) {
+            for (uint32_t off = 0u; off < seg.row_count; off += 16384u) {
+                fsst_tiles.push_back({s, off, std::min(16384u, seg.row_count - off), 0u});
+            }
+        } else {
+            for (uint32_t off = 0u; off < seg.row_count; off += 8192u) {
+                flat_tiles.push_back({s, off, std::min(8192u, seg.row_count - off), 0u});
+            }
+        }
+    }
     if (dict_tiles.empty() && fsst_tiles.empty() && flat_tiles.empty()) {
         *count_out = 0ULL;
         return 0;
@@ -3882,10 +5544,17 @@ int NativeVarcharContainsCount(uint64_t table_hash, uint64_t row_count, uint32_t
                            hipMemcpyHostToDevice, stream) != hipSuccess) {
             return -1;
         }
-        NativeDictContainsCountKernel<<<static_cast<unsigned>(dict_tiles.size()), 256, 0,
-                                        stream>>>(
-            view, d_dict_t, d_pat, d_shift, d_mask, static_cast<int>(lit_len), negate ? 1 : 0,
-            case_insensitive ? 1 : 0, d_out);
+        if (case_insensitive) {
+            NativeDictContainsCountKernel<true>
+                <<<static_cast<unsigned>(dict_tiles.size()), 256, 0, stream>>>(
+                    view, d_dict_t, d_pat, d_shift, d_mask, static_cast<int>(lit_len),
+                    negate ? 1 : 0, d_out);
+        } else {
+            NativeDictContainsCountKernel<false>
+                <<<static_cast<unsigned>(dict_tiles.size()), 256, 0, stream>>>(
+                    view, d_dict_t, d_pat, d_shift, d_mask, static_cast<int>(lit_len),
+                    negate ? 1 : 0, d_out);
+        }
     }
     if (!fsst_tiles.empty()) {
         if (hipMemcpyAsync(d_fsst_t, fsst_tiles.data(),
@@ -3893,9 +5562,15 @@ int NativeVarcharContainsCount(uint64_t table_hash, uint64_t row_count, uint32_t
                            hipMemcpyHostToDevice, stream) != hipSuccess) {
             return -1;
         }
-        NativeFsstContainsCountKernel<<<static_cast<unsigned>(fsst_tiles.size()), 256, 0,
-                                        stream>>>(
-            view, d_fsst_t, d_mask, static_cast<int>(lit_len), negate ? 1 : 0, d_out);
+        if (lit_len <= 16u) {
+            NativeFsstContainsCountFast16Kernel<<<static_cast<unsigned>(fsst_tiles.size()), 256, 0,
+                                                  stream>>>(
+                view, d_fsst_t, d_mask, static_cast<int>(lit_len), negate ? 1 : 0, d_out);
+        } else {
+            NativeFsstContainsCountKernel<<<static_cast<unsigned>(fsst_tiles.size()), 256, 0,
+                                            stream>>>(
+                view, d_fsst_t, d_mask, static_cast<int>(lit_len), negate ? 1 : 0, d_out);
+        }
     }
     if (!flat_tiles.empty()) {
         if (hipMemcpyAsync(d_flat_t, flat_tiles.data(),
@@ -3903,10 +5578,17 @@ int NativeVarcharContainsCount(uint64_t table_hash, uint64_t row_count, uint32_t
                            hipMemcpyHostToDevice, stream) != hipSuccess) {
             return -1;
         }
-        NativeFlatContainsCountKernel<<<static_cast<unsigned>(flat_tiles.size()), 256, 0,
-                                        stream>>>(
-            view, d_flat_t, d_pat, d_shift, d_mask, static_cast<int>(lit_len), negate ? 1 : 0,
-            case_insensitive ? 1 : 0, d_out);
+        if (case_insensitive) {
+            NativeFlatContainsCountKernel<true>
+                <<<static_cast<unsigned>(flat_tiles.size()), 256, 0, stream>>>(
+                    view, d_flat_t, d_pat, d_shift, d_mask, static_cast<int>(lit_len),
+                    negate ? 1 : 0, d_out);
+        } else {
+            NativeFlatContainsCountKernel<false>
+                <<<static_cast<unsigned>(flat_tiles.size()), 256, 0, stream>>>(
+                    view, d_flat_t, d_pat, d_shift, d_mask, static_cast<int>(lit_len),
+                    negate ? 1 : 0, d_out);
+        }
     }
 
     uint64_t *h_out = reinterpret_cast<uint64_t *>(sc.h_meta + 4096u);
@@ -4236,218 +5918,437 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
                         int32_t filter_nonempty, uint64_t min_count_excl, int32_t descending,
                         unsigned window, StringKeyAggEmitFn emit, void *user_ctx) {
     if (!emit || !window || !row_count || !filter_nonempty) return 1;
-    auto e = Store().Find({table_hash, row_count, col_idx, 0});
+    const ColKey col_key{table_hash, row_count, col_idx, 0u};
+    auto e = Store().Find(col_key);
     if (!e || e->layout != COL_VARCHAR_NATIVE_COMP || !e->vnative) return 1;
     const GpuVarcharNativeCompCol &col = *e->vnative;
     if (!CheckVNativeRefBounds(col)) return 1;
     if (col.total_rows == col.empty_rows + col.null_rows) return 0;
 
     std::vector<VNativeSegTile> dict_tiles, fsst_tiles, flat_tiles;
-    BuildSegmentWorkTiles(col, kVNativeTileRows, dict_tiles, fsst_tiles, flat_tiles);
+    BuildSegmentWorkTiles(col, kVNativeScanTileRows, dict_tiles, fsst_tiles, flat_tiles);
     const size_t total_tiles = dict_tiles.size() + fsst_tiles.size() + flat_tiles.size();
     if (total_tiles == 0u) return 0;
 
-    const uint32_t cap = (row_count >= 25000000ULL) ? (1u << 23) : (1u << 21);
-    const uint32_t key_cap =
-        do_host_extract ? ((row_count >= 25000000ULL) ? (256u << 20) : (64u << 20))
-                        : ((row_count >= 25000000ULL) ? (512u << 20) : (64u << 20));
-    constexpr uint32_t kMaxOvfRefs = 262144u;
+    uint64_t flat_rows = 0ULL;
+    for (const auto &t : flat_tiles) flat_rows += t.count;
+
+    const uint32_t req_hflag = do_host_extract ? kVarcharHashFlagHost : kVarcharHashFlagFull;
+    auto hidx = Store().GetLazyHashIndex(e);
+    const uint64_t *d_precomp_h = nullptr;
+    if (hidx && (hidx->flags & req_hflag) == req_hflag) {
+        d_precomp_h = do_host_extract ? hidx->d_host_hash : hidx->d_full_hash;
+    }
 
     auto &sc = Scratch();
     std::lock_guard<std::mutex> lk(sc.mu);
-    const size_t need =
-        Align256(size_t(cap) * sizeof(NativeKeyAggSlot)) + Align256(key_cap) +
-        Align256(total_tiles * sizeof(VNativeSegTile)) +
-        Align256(kVNativeKeyAggMaxCands * sizeof(NativeKeyAggCand)) +
-        Align256(size_t(kMaxOvfRefs) * sizeof(VNativeRefItem)) + (16ULL << 20);
-    if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    if (!sc.Ensure(4096u)) return 1;
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
-    NativeKeyAggSlot *d_table = ba.Alloc<NativeKeyAggSlot>(cap);
-    uint8_t *d_karena = ba.Alloc<uint8_t>(key_cap);
-    NativeKeyAggCand *d_cands = ba.Alloc<NativeKeyAggCand>(kVNativeKeyAggMaxCands);
-    VNativeRefItem *d_ovf_refs = ba.Alloc<VNativeRefItem>(kMaxOvfRefs);
-    uint32_t *d_key_pos = ba.Alloc<uint32_t>(1u);
-    uint32_t *d_ovf_cnt = ba.Alloc<uint32_t>(1u);
-    uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
-    uint32_t *d_cand_cnt = ba.Alloc<uint32_t>(1u);
-    VNativeSegTile *d_dict_t =
-        !dict_tiles.empty() ? ba.Alloc<VNativeSegTile>(dict_tiles.size()) : nullptr;
-    VNativeSegTile *d_fsst_t =
-        !fsst_tiles.empty() ? ba.Alloc<VNativeSegTile>(fsst_tiles.size()) : nullptr;
-    VNativeSegTile *d_flat_t =
-        !flat_tiles.empty() ? ba.Alloc<VNativeSegTile>(flat_tiles.size()) : nullptr;
-    if (!d_table || !d_karena || !d_cands || !d_ovf_refs || !d_key_pos || !d_ovf_cnt || !d_retry ||
-        !d_cand_cnt) {
-        return 1;
-    }
-
-    InitNativeKeyAggTableKernel<<<std::min<unsigned>(4096u, (cap + 255u) / 256u), 256, 0, stream>>>(
-        d_table, cap);
-    if (hipMemsetAsync(d_key_pos, 0, sizeof(uint32_t), stream) != hipSuccess ||
-        hipMemsetAsync(d_ovf_cnt, 0, sizeof(uint32_t), stream) != hipSuccess ||
-        hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess ||
-        hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) {
-        return -1;
+    // Lazy repeat-access hash index: 0 extra cost on cold r[0]; built once on r[1] for warm runs.
+    const uint32_t prev_hits = BumpVNativeColAccessCount(col, req_hflag);
+    if (!d_precomp_h && prev_hits >= 1u && min_count_excl > 0ULL &&
+        (col.total_fsst_rows + flat_rows) >= 1000000ULL) {
+        auto built = EnsureVarcharHashIndex(col_key, e, req_hflag, sc.stream);
+        if (built && (built->flags & req_hflag) == req_hflag) {
+            hidx = std::move(built);
+            d_precomp_h = do_host_extract ? hidx->d_host_hash : hidx->d_full_hash;
+        }
     }
 
     const VNativeDevView view = MakeVNativeDevView(col);
+    constexpr uint32_t kMaxOvfRefs = 262144u;
 
-    if (!dict_tiles.empty()) {
-        if (hipMemcpyAsync(d_dict_t, dict_tiles.data(), dict_tiles.size() * sizeof(VNativeSegTile),
-                           hipMemcpyHostToDevice, stream) != hipSuccess) {
-            return -1;
-        }
-        const unsigned blks = static_cast<unsigned>(dict_tiles.size());
-        if (compute_min) {
-            NativeKeyAggFlatOrDictKernel<true, true><<<blks, 256, 0, stream>>>(
-                view, d_dict_t, do_host_extract ? 1 : 0, byte_length ? 1 : 0, d_table, cap - 1u,
-                d_karena, key_cap, d_key_pos, d_retry);
-        } else {
-            NativeKeyAggFlatOrDictKernel<true, false><<<blks, 256, 0, stream>>>(
-                view, d_dict_t, do_host_extract ? 1 : 0, byte_length ? 1 : 0, d_table, cap - 1u,
-                d_karena, key_cap, d_key_pos, d_retry);
-        }
-    }
+    // Optional Pass 1: 1M-bucket (4 MiB L2) HAVING upper-bound sketch kept in-place at sc.d_base!
+    // Pre-allocates Pass 1 + Pass 2 scratch together so d_sk stays GPU-resident (ZERO D2H/H2D copy!).
+    bool use_having_sketch = false;
+    uint32_t sk_hot_bkts = 0u;
+    uint32_t *d_sk_pinned = nullptr;
+    uint8_t *after_sk_ptr = nullptr;
 
-    if (!fsst_tiles.empty()) {
-        if (hipMemcpyAsync(d_fsst_t, fsst_tiles.data(), fsst_tiles.size() * sizeof(VNativeSegTile),
-                           hipMemcpyHostToDevice, stream) != hipSuccess) {
-            return -1;
-        }
-        const unsigned blks = static_cast<unsigned>(fsst_tiles.size());
-        if (do_host_extract) {
-            if (compute_min) {
-                NativeKeyAggFsstKernel<true, true><<<blks, 256, 0, stream>>>(
-                    view, d_fsst_t, byte_length ? 1 : 0, d_table, cap - 1u, d_karena, key_cap,
-                    d_key_pos, d_ovf_refs, kMaxOvfRefs, d_ovf_cnt, d_retry);
-            } else {
-                NativeKeyAggFsstKernel<true, false><<<blks, 256, 0, stream>>>(
-                    view, d_fsst_t, byte_length ? 1 : 0, d_table, cap - 1u, d_karena, key_cap,
-                    d_key_pos, d_ovf_refs, kMaxOvfRefs, d_ovf_cnt, d_retry);
+    if (min_count_excl > 0ULL) {
+        const size_t sk_plus_p2_need =
+            Align256(size_t(kVNativeHavingSketchSize) * sizeof(uint32_t)) +
+            Align256(total_tiles * sizeof(VNativeSegTile)) +
+            Align256(size_t(1u << 18) * sizeof(NativeKeyAggSlot)) + (24ULL << 20);
+        if (sc.Ensure(sk_plus_p2_need)) {
+            hipStream_t stream = sc.stream;
+            BumpAlloc sba(sc.d_base, sc.d_cap);
+            uint32_t *d_sk = sba.Alloc<uint32_t>(kVNativeHavingSketchSize);
+            after_sk_ptr = sba.cur;
+            uint32_t *d_sk_ovf = sba.Alloc<uint32_t>(1u);
+            uint32_t *d_hot_cnt = sba.Alloc<uint32_t>(1u);
+            VNativeSegTile *d_dt =
+                !dict_tiles.empty() ? sba.Alloc<VNativeSegTile>(dict_tiles.size()) : nullptr;
+            VNativeSegTile *d_ft =
+                !fsst_tiles.empty() ? sba.Alloc<VNativeSegTile>(fsst_tiles.size()) : nullptr;
+            VNativeSegTile *d_lt =
+                !flat_tiles.empty() ? sba.Alloc<VNativeSegTile>(flat_tiles.size()) : nullptr;
+
+            if (d_sk && d_sk_ovf && d_hot_cnt) {
+                if (hipMemsetAsync(d_sk, 0, size_t(kVNativeHavingSketchSize) * sizeof(uint32_t),
+                                   stream) != hipSuccess ||
+                    hipMemsetAsync(d_sk_ovf, 0, sizeof(uint32_t), stream) != hipSuccess ||
+                    hipMemsetAsync(d_hot_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) {
+                    return -1;
+                }
+
+                if (d_precomp_h) {
+                    // Warm Pass 1: single flat sequential scan of precomputed d_host_hash!
+                    const unsigned fg = static_cast<unsigned>(
+                        std::min<uint64_t>(1024ULL, (col.total_rows + 255ULL) / 256ULL));
+                    NativeHavingSketchFlatHashKernel<<<fg, 256, 0, stream>>>(
+                        d_precomp_h, col.total_rows, d_sk, d_sk_ovf);
+                } else {
+                    if (!dict_tiles.empty() &&
+                        hipMemcpyAsync(d_dt, dict_tiles.data(),
+                                       dict_tiles.size() * sizeof(VNativeSegTile),
+                                       hipMemcpyHostToDevice, stream) != hipSuccess) {
+                        return -1;
+                    }
+                    if (!fsst_tiles.empty() &&
+                        hipMemcpyAsync(d_ft, fsst_tiles.data(),
+                                       fsst_tiles.size() * sizeof(VNativeSegTile),
+                                       hipMemcpyHostToDevice, stream) != hipSuccess) {
+                        return -1;
+                    }
+                    if (!flat_tiles.empty() &&
+                        hipMemcpyAsync(d_lt, flat_tiles.data(),
+                                       flat_tiles.size() * sizeof(VNativeSegTile),
+                                       hipMemcpyHostToDevice, stream) != hipSuccess) {
+                        return -1;
+                    }
+                    auto launch_sk = [&](auto host_tag) {
+                        constexpr bool kHE = decltype(host_tag)::value;
+                        if (!dict_tiles.empty()) {
+                            const unsigned g =
+                                std::min<unsigned>(1024u, static_cast<unsigned>(dict_tiles.size()));
+                            NativeKeyAggHavingSketchKernel<TQEX_VNATIVE_SEG_LOCAL_DICT, kHE>
+                                <<<g, 256, 0, stream>>>(view, d_dt,
+                                                        static_cast<uint32_t>(dict_tiles.size()),
+                                                        d_sk, d_sk_ovf);
+                        }
+                        if (!fsst_tiles.empty()) {
+                            const unsigned g =
+                                std::min<unsigned>(1024u, static_cast<unsigned>(fsst_tiles.size()));
+                            NativeKeyAggHavingSketchKernel<TQEX_VNATIVE_SEG_FSST, kHE>
+                                <<<g, 256, 0, stream>>>(view, d_ft,
+                                                        static_cast<uint32_t>(fsst_tiles.size()),
+                                                        d_sk, d_sk_ovf);
+                        }
+                        if (!flat_tiles.empty()) {
+                            const unsigned g =
+                                std::min<unsigned>(1024u, static_cast<unsigned>(flat_tiles.size()));
+                            NativeKeyAggHavingSketchKernel<TQEX_VNATIVE_SEG_UNCOMPRESSED_INBLOCK, kHE>
+                                <<<g, 256, 0, stream>>>(view, d_lt,
+                                                        static_cast<uint32_t>(flat_tiles.size()),
+                                                        d_sk, d_sk_ovf);
+                        }
+                    };
+                    if (do_host_extract) launch_sk(std::true_type{});
+                    else launch_sk(std::false_type{});
+                }
+
+                CountHavingSketchHotKernel<<<512, 256, 0, stream>>>(
+                    d_sk, kVNativeHavingSketchSize, min_count_excl, d_hot_cnt);
+
+                uint32_t *h_hot_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+                uint32_t *h_ovf_p = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+                if (hipGetLastError() != hipSuccess ||
+                    hipMemcpyAsync(h_hot_p, d_hot_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                                   stream) != hipSuccess ||
+                    hipMemcpyAsync(h_ovf_p, d_sk_ovf, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                                   stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return -1;
+                }
+                const uint32_t h_hot = *h_hot_p;
+                const uint32_t h_ovf_n = *h_ovf_p;
+                if (static_cast<uint64_t>(h_ovf_n) <= min_count_excl) {
+                    // Mathematically proven: NO >64B hostname can exceed min_count_excl!
+                    if (h_hot == 0u) return 0;
+                    if (h_hot <= 8192u) {
+                        sk_hot_bkts = h_hot;
+                        d_sk_pinned = d_sk;
+                        use_having_sketch = true;
+                    }
+                }
             }
-        } else {
-            if (compute_min) {
-                NativeKeyAggFsstKernel<false, true><<<blks, 256, 0, stream>>>(
-                    view, d_fsst_t, byte_length ? 1 : 0, d_table, cap - 1u, d_karena, key_cap,
-                    d_key_pos, d_ovf_refs, kMaxOvfRefs, d_ovf_cnt, d_retry);
-            } else {
-                NativeKeyAggFsstKernel<false, false><<<blks, 256, 0, stream>>>(
-                    view, d_fsst_t, byte_length ? 1 : 0, d_table, cap - 1u, d_karena, key_cap,
-                    d_key_pos, d_ovf_refs, kMaxOvfRefs, d_ovf_cnt, d_retry);
-            }
         }
     }
 
-    if (!flat_tiles.empty()) {
-        if (hipMemcpyAsync(d_flat_t, flat_tiles.data(), flat_tiles.size() * sizeof(VNativeSegTile),
-                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+    uint32_t cap = (row_count >= 25000000ULL) ? (1u << 23) : (1u << 21);
+    uint32_t key_cap =
+        do_host_extract ? ((row_count >= 25000000ULL) ? (256u << 20) : (64u << 20))
+                        : ((row_count >= 25000000ULL) ? (512u << 20) : (64u << 20));
+    if (use_having_sketch) {
+        uint32_t sk_cap = 1u << 12; // 4K slots * 48B = 192 KiB (L1/L2-resident!)
+        while (sk_cap < (1u << 18) && uint64_t(sk_cap) < uint64_t(sk_hot_bkts) * 32ULL) {
+            sk_cap <<= 1u;
+        }
+        cap = sk_cap;
+        key_cap = 4u << 20;
+    }
+
+    auto run_key_agg = [&](uint32_t cur_cap, uint32_t cur_key_cap, bool use_sk,
+                           uint8_t *&out_karena, std::vector<NativeKeyAggCand> &out_cands) -> int {
+        const size_t p2_need =
+            Align256(size_t(cur_cap) * sizeof(NativeKeyAggSlot)) + Align256(cur_key_cap) +
+            Align256(total_tiles * sizeof(VNativeSegTile)) +
+            Align256(kVNativeKeyAggMaxCands * sizeof(NativeKeyAggCand)) +
+            Align256(size_t(kMaxOvfRefs) * sizeof(VNativeRefItem)) + (8ULL << 20);
+        uint8_t *arena_start = sc.d_base;
+        size_t arena_cap = sc.d_cap;
+        uint32_t *d_sk = nullptr;
+        if (use_sk && d_sk_pinned && after_sk_ptr &&
+            size_t((sc.d_base + sc.d_cap) - after_sk_ptr) >= p2_need) {
+            arena_start = after_sk_ptr;
+            arena_cap = static_cast<size_t>((sc.d_base + sc.d_cap) - after_sk_ptr);
+            d_sk = d_sk_pinned;
+        } else {
+            if (use_sk) return 2; // Should not happen; cleanly triggers full path
+            if (!sc.Ensure(p2_need)) return 1;
+            arena_start = sc.d_base;
+            arena_cap = sc.d_cap;
+        }
+        hipStream_t stream = sc.stream;
+
+        BumpAlloc ba(arena_start, arena_cap);
+        NativeKeyAggSlot *d_table = ba.Alloc<NativeKeyAggSlot>(cur_cap);
+        uint8_t *d_karena = ba.Alloc<uint8_t>(cur_key_cap);
+        NativeKeyAggCand *d_cands = ba.Alloc<NativeKeyAggCand>(kVNativeKeyAggMaxCands);
+        VNativeRefItem *d_ovf_refs = ba.Alloc<VNativeRefItem>(kMaxOvfRefs);
+        uint32_t *d_key_pos = ba.Alloc<uint32_t>(1u);
+        uint32_t *d_ovf_cnt = ba.Alloc<uint32_t>(1u);
+        uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
+        uint32_t *d_cand_cnt = ba.Alloc<uint32_t>(1u);
+        uint32_t *d_tcur = ba.Alloc<uint32_t>(3u);
+        VNativeSegTile *d_dict_t =
+            !dict_tiles.empty() ? ba.Alloc<VNativeSegTile>(dict_tiles.size()) : nullptr;
+        VNativeSegTile *d_fsst_t =
+            !fsst_tiles.empty() ? ba.Alloc<VNativeSegTile>(fsst_tiles.size()) : nullptr;
+        VNativeSegTile *d_flat_t =
+            !flat_tiles.empty() ? ba.Alloc<VNativeSegTile>(flat_tiles.size()) : nullptr;
+        if (!d_table || !d_karena || !d_cands || !d_ovf_refs || !d_key_pos || !d_ovf_cnt ||
+            !d_retry || !d_cand_cnt || !d_tcur) {
+            return 1;
+        }
+
+        if (hipMemsetAsync(d_key_pos, 0, sizeof(uint32_t), stream) != hipSuccess ||
+            hipMemsetAsync(d_ovf_cnt, 0, sizeof(uint32_t), stream) != hipSuccess ||
+            hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess ||
+            hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess ||
+            hipMemsetAsync(d_tcur, 0, 3u * sizeof(uint32_t), stream) != hipSuccess) {
             return -1;
         }
-        const unsigned blks = static_cast<unsigned>(flat_tiles.size());
-        if (compute_min) {
-            NativeKeyAggFlatOrDictKernel<false, true><<<blks, 256, 0, stream>>>(
-                view, d_flat_t, do_host_extract ? 1 : 0, byte_length ? 1 : 0, d_table, cap - 1u,
-                d_karena, key_cap, d_key_pos, d_retry);
-        } else {
-            NativeKeyAggFlatOrDictKernel<false, false><<<blks, 256, 0, stream>>>(
-                view, d_flat_t, do_host_extract ? 1 : 0, byte_length ? 1 : 0, d_table, cap - 1u,
-                d_karena, key_cap, d_key_pos, d_retry);
-        }
-    }
+        const unsigned init_blks = std::min<unsigned>(1024u, (cur_cap + 255u) / 256u);
+        InitNativeKeyAggTableKernel<<<init_blks, 256, 0, stream>>>(d_table, cur_cap);
 
-    // Handle rare > 64B hostname overflow rows (if any) with exact full-decode pass.
-    uint32_t h_ovf = 0u;
-    if (do_host_extract && !fsst_tiles.empty()) {
+        if (!dict_tiles.empty()) {
+            if (hipMemcpyAsync(d_dict_t, dict_tiles.data(),
+                               dict_tiles.size() * sizeof(VNativeSegTile),
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return -1;
+            }
+            const unsigned g =
+                std::min<unsigned>(512u, static_cast<unsigned>(dict_tiles.size()));
+            if (compute_min) {
+                NativeKeyAggFlatOrDictKernel<true, true><<<g, 256, 0, stream>>>(
+                    view, d_dict_t, static_cast<uint32_t>(dict_tiles.size()),
+                    do_host_extract ? 1 : 0, byte_length ? 1 : 0, d_sk, min_count_excl, d_table,
+                    cur_cap - 1u, d_karena, cur_key_cap, d_key_pos, d_tcur + 0, d_retry);
+            } else {
+                NativeKeyAggFlatOrDictKernel<true, false><<<g, 256, 0, stream>>>(
+                    view, d_dict_t, static_cast<uint32_t>(dict_tiles.size()),
+                    do_host_extract ? 1 : 0, byte_length ? 1 : 0, d_sk, min_count_excl, d_table,
+                    cur_cap - 1u, d_karena, cur_key_cap, d_key_pos, d_tcur + 0, d_retry);
+            }
+        }
+        if (!fsst_tiles.empty()) {
+            if (hipMemcpyAsync(d_fsst_t, fsst_tiles.data(),
+                               fsst_tiles.size() * sizeof(VNativeSegTile),
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return -1;
+            }
+            const unsigned g =
+                std::min<unsigned>(512u, static_cast<unsigned>(fsst_tiles.size()));
+            if (do_host_extract && compute_min) {
+                NativeKeyAggFsstKernel<true, true><<<g, 256, 0, stream>>>(
+                    view, d_fsst_t, static_cast<uint32_t>(fsst_tiles.size()),
+                    byte_length ? 1 : 0, d_precomp_h, d_sk, min_count_excl, d_table, cur_cap - 1u,
+                    d_karena, cur_key_cap, d_key_pos, d_ovf_refs, kMaxOvfRefs, d_ovf_cnt,
+                    d_tcur + 1, d_retry);
+            } else if (do_host_extract) {
+                NativeKeyAggFsstKernel<true, false><<<g, 256, 0, stream>>>(
+                    view, d_fsst_t, static_cast<uint32_t>(fsst_tiles.size()),
+                    byte_length ? 1 : 0, d_precomp_h, d_sk, min_count_excl, d_table, cur_cap - 1u,
+                    d_karena, cur_key_cap, d_key_pos, d_ovf_refs, kMaxOvfRefs, d_ovf_cnt,
+                    d_tcur + 1, d_retry);
+            } else if (compute_min) {
+                NativeKeyAggFsstKernel<false, true><<<g, 256, 0, stream>>>(
+                    view, d_fsst_t, static_cast<uint32_t>(fsst_tiles.size()),
+                    byte_length ? 1 : 0, d_precomp_h, d_sk, min_count_excl, d_table, cur_cap - 1u,
+                    d_karena, cur_key_cap, d_key_pos, d_ovf_refs, kMaxOvfRefs, d_ovf_cnt,
+                    d_tcur + 1, d_retry);
+            } else {
+                NativeKeyAggFsstKernel<false, false><<<g, 256, 0, stream>>>(
+                    view, d_fsst_t, static_cast<uint32_t>(fsst_tiles.size()),
+                    byte_length ? 1 : 0, d_precomp_h, d_sk, min_count_excl, d_table, cur_cap - 1u,
+                    d_karena, cur_key_cap, d_key_pos, d_ovf_refs, kMaxOvfRefs, d_ovf_cnt,
+                    d_tcur + 1, d_retry);
+            }
+        }
+        if (!flat_tiles.empty()) {
+            if (hipMemcpyAsync(d_flat_t, flat_tiles.data(),
+                               flat_tiles.size() * sizeof(VNativeSegTile),
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return -1;
+            }
+            const unsigned g =
+                std::min<unsigned>(512u, static_cast<unsigned>(flat_tiles.size()));
+            if (compute_min) {
+                NativeKeyAggFlatOrDictKernel<false, true><<<g, 256, 0, stream>>>(
+                    view, d_flat_t, static_cast<uint32_t>(flat_tiles.size()),
+                    do_host_extract ? 1 : 0, byte_length ? 1 : 0, d_sk, min_count_excl, d_table,
+                    cur_cap - 1u, d_karena, cur_key_cap, d_key_pos, d_tcur + 2, d_retry);
+            } else {
+                NativeKeyAggFlatOrDictKernel<false, false><<<g, 256, 0, stream>>>(
+                    view, d_flat_t, static_cast<uint32_t>(flat_tiles.size()),
+                    do_host_extract ? 1 : 0, byte_length ? 1 : 0, d_sk, min_count_excl, d_table,
+                    cur_cap - 1u, d_karena, cur_key_cap, d_key_pos, d_tcur + 2, d_retry);
+            }
+        }
+
+        // Exact fallback pass for rare FSST hostnames > 64 bytes (zero data loss!).
+        if (do_host_extract && !fsst_tiles.empty()) {
+            uint32_t *h_ovf_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+            if (hipGetLastError() != hipSuccess ||
+                hipMemcpyAsync(h_ovf_p, d_ovf_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                               stream) != hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess) {
+                return -1;
+            }
+            const uint32_t h_ovf = *h_ovf_p;
+            if (h_ovf > kMaxOvfRefs) return 1;
+            if (h_ovf > 0u) {
+                const size_t rem = static_cast<size_t>((sc.d_base + sc.d_cap) - ba.cur);
+                BumpAlloc oba(ba.cur, rem);
+                uint32_t *d_olens = oba.Alloc<uint32_t>(h_ovf);
+                uint8_t *d_onulls = oba.Alloc<uint8_t>(h_ovf);
+                if (!d_olens || !d_onulls) return 1;
+
+                const unsigned oblks = (h_ovf + 255u) / 256u;
+                MeasureVNativeRefsKernel<<<oblks, 256, 0, stream>>>(view, d_ovf_refs, h_ovf,
+                                                                    d_olens, d_onulls);
+                std::vector<uint32_t> holens(h_ovf);
+                if (hipGetLastError() != hipSuccess ||
+                    hipMemcpyAsync(holens.data(), d_olens, size_t(h_ovf) * sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return -1;
+                }
+                const size_t dec_budget =
+                    (size_t((sc.d_base + sc.d_cap) - oba.cur) > (1ULL << 20))
+                        ? (size_t((sc.d_base + sc.d_cap) - oba.cur) - (512ULL << 10))
+                        : 0u;
+                if (dec_budget < 65536u) return 1;
+
+                uint32_t pos = 0u;
+                while (pos < h_ovf) {
+                    uint32_t end = pos;
+                    size_t batch_bytes = 0u;
+                    while (end < h_ovf && (end - pos) < 32768u) {
+                        const size_t need_b = batch_bytes + holens[end];
+                        if (end > pos && need_b > dec_budget) break;
+                        batch_bytes = need_b;
+                        ++end;
+                    }
+                    const uint32_t m = end - pos;
+                    if (batch_bytes > dec_budget) return 1;
+
+                    std::vector<uint32_t> hoffs(m);
+                    uint32_t off = 0u;
+                    for (uint32_t i = 0u; i < m; ++i) {
+                        hoffs[i] = off;
+                        off += holens[pos + i];
+                    }
+                    BumpAlloc bba(oba.cur, static_cast<size_t>((sc.d_base + sc.d_cap) - oba.cur));
+                    uint32_t *d_ooffs = bba.Alloc<uint32_t>(m);
+                    uint8_t *d_odec = bba.Alloc<uint8_t>(std::max<size_t>(16u, batch_bytes));
+                    if (!d_ooffs || !d_odec) return 1;
+                    if (hipMemcpyAsync(d_ooffs, hoffs.data(), size_t(m) * sizeof(uint32_t),
+                                       hipMemcpyHostToDevice, stream) != hipSuccess) {
+                        return -1;
+                    }
+                    const unsigned mblks = (m + 255u) / 256u;
+                    MaterializeVNativeRefsKernel<<<mblks, 256, 0, stream>>>(
+                        view, d_ovf_refs + pos, d_ooffs, m, d_odec);
+                    if (compute_min) {
+                        NativeKeyAggOvfDecodedKernel<true><<<mblks, 256, 0, stream>>>(
+                            view, d_ovf_refs + pos, d_odec, d_ooffs, d_olens + pos, m,
+                            byte_length ? 1 : 0, d_sk, min_count_excl, d_table, cur_cap - 1u,
+                            d_karena, cur_key_cap, d_key_pos, d_retry);
+                    } else {
+                        NativeKeyAggOvfDecodedKernel<false><<<mblks, 256, 0, stream>>>(
+                            view, d_ovf_refs + pos, d_odec, d_ooffs, d_olens + pos, m,
+                            byte_length ? 1 : 0, d_sk, min_count_excl, d_table, cur_cap - 1u,
+                            d_karena, cur_key_cap, d_key_pos, d_retry);
+                    }
+                    pos = end;
+                }
+            }
+        }
+
+        CollectNativeKeyAggKernel<<<init_blks, 256, 0, stream>>>(d_table, cur_cap, min_count_excl,
+                                                                 d_cands, d_cand_cnt);
+
+        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta);
+        uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
         if (hipGetLastError() != hipSuccess ||
-            hipMemcpyAsync(&h_ovf, d_ovf_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
+            hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
+                hipSuccess ||
+            hipMemcpyAsync(h_cnt, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
                 hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess) {
             return -1;
         }
-        if (h_ovf > kMaxOvfRefs) return 1;
-        if (h_ovf > 0u) {
-            uint8_t *tail_base = ba.cur;
-            const size_t tail_cap = static_cast<size_t>(ba.end - ba.cur);
-            BumpAlloc oba(tail_base, tail_cap);
-            uint32_t *d_olens = oba.Alloc<uint32_t>(h_ovf);
-            uint8_t *d_onulls = oba.Alloc<uint8_t>(h_ovf);
-            uint32_t *d_ooffs = oba.Alloc<uint32_t>(h_ovf);
-            if (!d_olens || !d_onulls || !d_ooffs) return 1;
-            const unsigned oblks = (h_ovf + 255u) / 256u;
-            MeasureVNativeRefsKernel<<<oblks, 256, 0, stream>>>(view, d_ovf_refs, h_ovf, d_olens,
-                                                                d_onulls);
-            std::vector<uint32_t> h_olens(h_ovf, 0u);
-            if (hipGetLastError() != hipSuccess ||
-                hipMemcpyAsync(h_olens.data(), d_olens, size_t(h_ovf) * sizeof(uint32_t),
-                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                hipStreamSynchronize(stream) != hipSuccess) {
-                return -1;
-            }
-            const size_t dec_cap = static_cast<size_t>(oba.end - oba.cur);
-            uint8_t *d_odec = oba.cur;
-            uint32_t pos = 0u;
-            std::vector<uint32_t> coffs_chunk;
-            while (pos < h_ovf) {
-                uint32_t end = pos;
-                size_t cb = 0u;
-                coffs_chunk.clear();
-                while (end < h_ovf) {
-                    const uint32_t l = h_olens[end];
-                    if (l > dec_cap) return 1;
-                    if (end > pos && cb + l > dec_cap) break;
-                    coffs_chunk.push_back(static_cast<uint32_t>(cb));
-                    cb += l;
-                    ++end;
-                }
-                const uint32_t m = end - pos;
-                if (hipMemcpyAsync(d_ooffs, coffs_chunk.data(), size_t(m) * sizeof(uint32_t),
-                                   hipMemcpyHostToDevice, stream) != hipSuccess) {
+        if (*h_retry != 0u) return 2; // Signal caller to retry with larger table
+        if (*h_cnt > kVNativeKeyAggMaxCands) return 1;
+        const uint32_t cand_cnt = *h_cnt;
+        out_karena = d_karena;
+        out_cands.resize(cand_cnt);
+        if (cand_cnt > 0u) {
+            const size_t cbytes = size_t(cand_cnt) * sizeof(NativeKeyAggCand);
+            if (cbytes <= sc.h_meta_cap) {
+                if (hipMemcpyAsync(sc.h_meta, d_cands, cbytes, hipMemcpyDeviceToHost, stream) !=
+                        hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
                     return -1;
                 }
-                const unsigned mblks = (m + 255u) / 256u;
-                MaterializeVNativeRefsKernel<<<mblks, 256, 0, stream>>>(view, d_ovf_refs + pos,
-                                                                        d_ooffs, m, d_odec);
-                if (compute_min) {
-                    NativeKeyAggOvfDecodedKernel<true><<<mblks, 256, 0, stream>>>(
-                        view, d_ovf_refs + pos, d_odec, d_ooffs, d_olens + pos, m,
-                        byte_length ? 1 : 0, d_table, cap - 1u, d_karena, key_cap, d_key_pos,
-                        d_retry);
-                } else {
-                    NativeKeyAggOvfDecodedKernel<false><<<mblks, 256, 0, stream>>>(
-                        view, d_ovf_refs + pos, d_odec, d_ooffs, d_olens + pos, m,
-                        byte_length ? 1 : 0, d_table, cap - 1u, d_karena, key_cap, d_key_pos,
-                        d_retry);
-                }
-                pos = end;
+                std::memcpy(out_cands.data(), sc.h_meta, cbytes);
+            } else if (hipMemcpyAsync(out_cands.data(), d_cands, cbytes, hipMemcpyDeviceToHost,
+                                      stream) != hipSuccess ||
+                       hipStreamSynchronize(stream) != hipSuccess) {
+                return -1;
             }
         }
-    }
+        return 0;
+    };
 
-    CollectNativeKeyAggKernel<<<1024, 256, 0, stream>>>(d_table, cap, min_count_excl, d_cands,
-                                                        d_cand_cnt);
-
-    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta);
-    uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
-    if (hipGetLastError() != hipSuccess ||
-        hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
-            hipSuccess ||
-        hipMemcpyAsync(h_cnt, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
-            hipSuccess ||
-        hipStreamSynchronize(stream) != hipSuccess) {
-        return -1;
+    uint8_t *d_karena = nullptr;
+    std::vector<NativeKeyAggCand> cands;
+    int rc = run_key_agg(cap, key_cap, use_having_sketch, d_karena, cands);
+    if (rc == 2 && use_having_sketch) {
+        // Fallback to full table if sketch-sized table overflowed under heavy bucket collision.
+        const uint32_t full_cap = (row_count >= 25000000ULL) ? (1u << 23) : (1u << 21);
+        const uint32_t full_key_cap =
+            do_host_extract ? ((row_count >= 25000000ULL) ? (256u << 20) : (64u << 20))
+                            : ((row_count >= 25000000ULL) ? (512u << 20) : (64u << 20));
+        rc = run_key_agg(full_cap, full_key_cap, false, d_karena, cands);
     }
-    if (*h_retry != 0u || *h_cnt > kVNativeKeyAggMaxCands) return 1;
-    const uint32_t cand_cnt = *h_cnt;
+    if (rc != 0) return rc < 0 ? -1 : 1;
+
+    const uint32_t cand_cnt = static_cast<uint32_t>(cands.size());
     if (cand_cnt == 0u) return 0;
-
-    std::vector<NativeKeyAggCand> cands(cand_cnt);
-    if (hipMemcpyAsync(cands.data(), d_cands, size_t(cand_cnt) * sizeof(NativeKeyAggCand),
-                       hipMemcpyDeviceToHost, stream) != hipSuccess ||
-        hipStreamSynchronize(stream) != hipSuccess) {
-        return -1;
-    }
 
     std::sort(cands.begin(), cands.end(), [&](const NativeKeyAggCand &a, const NativeKeyAggCand &b) {
         const double aa = double(a.len_sum) / double(a.count);
@@ -4464,6 +6365,7 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
         }
     }
 
+    hipStream_t stream = sc.stream;
     struct HostRow {
         std::vector<uint8_t> key;
         std::vector<uint8_t> min_val;
@@ -4530,13 +6432,14 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
 
 // ============================================================================
 // Public Internal API 6: NativeVarcharCountTopN
-// (LocalDict Weighted + Cascaded 2-Level L2 Blocked Bloom + Exact Byte Verification)
+// (LocalDict Weighted + 2-Pass Exact Upper-Bound Heavy-Hitter Sketch + Lazy Hash Index)
 // ============================================================================
 int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
                            int32_t filter_nonempty, unsigned window,
                            StringCountEmitFn emit, void *user_ctx) {
     if (!emit || !window || !row_count) return -1;
-    auto e = Store().Find({table_hash, row_count, col_idx, 0});
+    const ColKey col_key{table_hash, row_count, col_idx, 0u};
+    auto e = Store().Find(col_key);
     if (!e || e->layout != COL_VARCHAR_NATIVE_COMP || !e->vnative) return 1;
     const GpuVarcharNativeCompCol &col = *e->vnative;
     if (!CheckVNativeRefBounds(col)) return 1;
@@ -4566,13 +6469,16 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
     }
 
     std::vector<VNativeSegTile> dict_tiles, fsst_tiles, flat_tiles;
-    BuildSegmentWorkTiles(col, kVNativeTileRows, dict_tiles, fsst_tiles, flat_tiles);
+    BuildSegmentWorkTiles(col, kVNativeScanTileRows, dict_tiles, fsst_tiles, flat_tiles);
     uint64_t n_items = 0ULL;
+    uint64_t flat_rows = 0ULL;
     for (const auto &t : dict_tiles) n_items += t.count;
     for (const auto &t : fsst_tiles) n_items += t.count;
-    for (const auto &t : flat_tiles) n_items += t.count;
+    for (const auto &t : flat_tiles) {
+        n_items += t.count;
+        flat_rows += t.count;
+    }
 
-    // Optional already-attached lazy hash index (mandatory exact byte verification in table insert!).
     auto hidx = Store().GetLazyHashIndex(e);
     const uint64_t *d_precomp_full_h =
         (hidx && (hidx->flags & kVarcharHashFlagFull) && hidx->d_full_hash) ? hidx->d_full_hash
@@ -4580,37 +6486,78 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
 
     auto &sc = Scratch();
     std::lock_guard<std::mutex> lk(sc.mu);
+    if (!sc.Ensure(4096u)) return 1;
+
+    // Lazy repeat-access hash index: 0 extra cost on cold r[0]; built once on r[1] for warm runs.
+    const uint32_t prev_hits = BumpVNativeColAccessCount(col, kVarcharHashFlagFull);
+    if (!d_precomp_full_h && prev_hits >= 1u &&
+        (col.total_fsst_rows + flat_rows) >= 1000000ULL) {
+        auto built = EnsureVarcharHashIndex(col_key, e, kVarcharHashFlagFull, sc.stream);
+        if (built && (built->flags & kVarcharHashFlagFull) && built->d_full_hash) {
+            hidx = std::move(built);
+            d_precomp_full_h = hidx->d_full_hash;
+        }
+    }
+
     const VNativeDevView view = MakeVNativeDevView(col);
     const size_t total_tiles = dict_tiles.size() + fsst_tiles.size() + flat_tiles.size();
 
     auto finalize_table = [&](NativeStrCntSlot *d_table, uint32_t cap, NativeStrCntCand *d_cands,
-                              uint32_t *d_hist, uint32_t *d_cand_cnt, bool bloom_mode,
-                              hipStream_t stream, std::vector<HostRow> &out_rows) -> int {
+                              uint32_t *d_hist, uint32_t *d_ge_cnt, uint32_t *d_cand_cnt,
+                              uint64_t min_valid_thresh, hipStream_t stream,
+                              std::vector<HostRow> &out_rows) -> int {
         if (hipMemsetAsync(d_hist, 0, 64u * sizeof(uint32_t), stream) != hipSuccess ||
+            hipMemsetAsync(d_ge_cnt, 0, sizeof(uint32_t), stream) != hipSuccess ||
             hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) {
             return -1;
         }
-        NativeStrCntHistKernel<<<1024, 256, 0, stream>>>(d_table, cap, d_hist);
+        const unsigned hgrid = std::min<unsigned>(1024u, (cap + 255u) / 256u);
+        NativeStrCntHistKernel<<<hgrid, 256, 0, stream>>>(d_table, cap, min_valid_thresh, d_hist,
+                                                          d_ge_cnt);
         uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta);
+        uint32_t *h_ge_p = reinterpret_cast<uint32_t *>(sc.h_meta + 256u);
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_hist, d_hist, 64u * sizeof(uint32_t), hipMemcpyDeviceToHost,
+                           stream) != hipSuccess ||
+            hipMemcpyAsync(h_ge_p, d_ge_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost,
                            stream) != hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess) {
             return -1;
         }
 
-        const int min_bin = bloom_mode ? 1 : 0; // Bloom guarantees exactness for count >= 2
-        uint64_t total_valid_groups = 0ULL;
-        uint64_t min_thresh = bloom_mode ? 2ULL : 1ULL;
+        uint64_t exact_ge = *h_ge_p;
         if (!filter_nonempty) {
-            if (col.empty_rows >= min_thresh) ++total_valid_groups;
-            if (col.null_rows >= min_thresh) ++total_valid_groups;
+            if (col.empty_rows >= min_valid_thresh) ++exact_ge;
+            if (col.null_rows >= min_valid_thresh) ++exact_ge;
         }
+        if (min_valid_thresh > 1ULL && exact_ge < window) {
+            // Find exact lower bound of window-th group in table (if enough groups exist).
+            uint64_t cum_all = 0ULL;
+            for (int b = 63; b >= 0; --b) {
+                cum_all += h_hist[b];
+                const uint64_t lo_b = (b == 0) ? 1ULL : (1ULL << b);
+                uint64_t extra = 0ULL;
+                if (!filter_nonempty) {
+                    if (col.empty_rows >= lo_b) ++extra;
+                    if (col.null_rows >= lo_b) ++extra;
+                }
+                if (cum_all + extra >= window) {
+                    return static_cast<int>(std::min<uint64_t>(lo_b, 0x3FFFFFFFULL)) + 1000;
+                }
+            }
+            return 2; // Fewer than window groups exist in d_table
+        }
+
         uint64_t cum = 0ULL;
+        uint64_t min_thresh = min_valid_thresh;
         bool reached = false;
+        const int min_bin =
+            (min_valid_thresh <= 1ULL)
+                ? 0
+                : (63 - __builtin_clzll(min_valid_thresh));
         for (int b = 63; b >= min_bin; --b) {
             cum += h_hist[b];
-            const uint64_t lo_b = (b == 0) ? 1ULL : (1ULL << b);
+            const uint64_t lo_b = std::max<uint64_t>(min_valid_thresh, (b == 0) ? 1ULL : (1ULL << b));
             uint64_t extra = 0ULL;
             if (!filter_nonempty) {
                 if (col.empty_rows >= lo_b) ++extra;
@@ -4621,93 +6568,66 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
                 reached = true;
             }
         }
-        total_valid_groups += cum;
-        if (bloom_mode && total_valid_groups < window) {
-            return 2; // Signal caller: fewer than window groups have count >= 2
-        }
 
         uint32_t cand_cnt = 0u;
         if (cum > 0ULL) {
-            NativeStrCntCollectKernel<<<1024, 256, 0, stream>>>(d_table, cap, min_thresh, d_cands,
-                                                                d_cand_cnt);
+            NativeStrCntCollectKernel<<<hgrid, 256, 0, stream>>>(d_table, cap, min_thresh, d_cands,
+                                                                 d_cand_cnt);
+            uint32_t *h_cc_p = reinterpret_cast<uint32_t *>(sc.h_meta);
             if (hipGetLastError() != hipSuccess ||
-                hipMemcpyAsync(&cand_cnt, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                hipMemcpyAsync(h_cc_p, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost,
                                stream) != hipSuccess ||
                 hipStreamSynchronize(stream) != hipSuccess) {
                 return -1;
             }
-            if (cand_cnt > kVNativeMaxCands) {
-                uint64_t lo = min_thresh;
-                uint64_t hi = (min_thresh < (1ULL << 62)) ? (min_thresh * 2ULL) : UINT64_MAX;
-                bool ok = false;
-                for (int iter = 0; iter < 16 && lo < hi; ++iter) {
-                    const uint64_t mid = (iter == 0) ? (lo + 1ULL) : (lo + (hi - lo) / 2ULL);
-                    if (mid <= lo) break;
-                    if (hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) {
-                        return -1;
-                    }
-                    NativeStrCntCollectKernel<<<1024, 256, 0, stream>>>(d_table, cap, mid, d_cands,
-                                                                        d_cand_cnt);
-                    uint32_t mc = 0u;
-                    if (hipGetLastError() != hipSuccess ||
-                        hipMemcpyAsync(&mc, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost,
-                                       stream) != hipSuccess ||
-                        hipStreamSynchronize(stream) != hipSuccess) {
-                        return -1;
-                    }
-                    uint64_t extra = 0ULL;
-                    if (!filter_nonempty) {
-                        if (col.empty_rows >= mid) ++extra;
-                        if (col.null_rows >= mid) ++extra;
-                    }
-                    if (mc + extra >= window && mc <= kVNativeMaxCands) {
-                        cand_cnt = mc;
-                        ok = true;
-                        break;
-                    }
-                    if (mc > kVNativeMaxCands) {
-                        lo = mid;
-                    } else {
-                        if (iter == 0) break;
-                        hi = mid;
-                    }
+            cand_cnt = *h_cc_p;
+            if (cand_cnt > kVNativeMaxCands) return 1;
+        }
+
+        std::vector<NativeStrCntCand> cands(cand_cnt);
+        if (cand_cnt > 0u) {
+            const size_t cbytes = size_t(cand_cnt) * sizeof(NativeStrCntCand);
+            if (cbytes <= sc.h_meta_cap) {
+                if (hipMemcpyAsync(sc.h_meta, d_cands, cbytes, hipMemcpyDeviceToHost, stream) !=
+                        hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return -1;
                 }
-                if (!ok) return 1;
+                std::memcpy(cands.data(), sc.h_meta, cbytes);
+            } else {
+                if (hipMemcpyAsync(cands.data(), d_cands, cbytes, hipMemcpyDeviceToHost, stream) !=
+                        hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return -1;
+                }
             }
         }
 
+        std::sort(cands.begin(), cands.end(), [](const NativeStrCntCand &a, const NativeStrCntCand &b) {
+            return a.count > b.count;
+        });
+
+        uint32_t fetch_n = std::min<uint32_t>(cand_cnt, window);
+        if (cand_cnt > window) {
+            const uint64_t cutoff = cands[window - 1u].count;
+            while (fetch_n < cand_cnt && cands[fetch_n].count == cutoff) ++fetch_n;
+        }
+
+        std::vector<VNativeRefItem> refs(fetch_n);
+        for (uint32_t i = 0u; i < fetch_n; ++i) {
+            refs[i] = {UnpackRefSeg(cands[i].packed_ref_tag), UnpackRefLocal(cands[i].packed_ref_tag)};
+        }
+
+        std::vector<std::vector<uint8_t>> strs;
+        std::vector<uint8_t> nulls;
+        if (fetch_n > 0u &&
+            !FetchVNativeRefsToHost(col, refs, stream, sc.d_base, sc.d_cap, strs, nulls)) {
+            return -1;
+        }
         out_rows.clear();
-        if (cand_cnt > 0u) {
-            std::vector<NativeStrCntCand> cands(cand_cnt);
-            if (hipMemcpyAsync(cands.data(), d_cands, size_t(cand_cnt) * sizeof(NativeStrCntCand),
-                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                hipStreamSynchronize(stream) != hipSuccess) {
-                return -1;
-            }
-            std::sort(cands.begin(), cands.end(),
-                      [](const NativeStrCntCand &a, const NativeStrCntCand &b) {
-                          return a.count > b.count;
-                      });
-            const uint64_t cutoff = (cand_cnt > window) ? cands[window - 1u].count : 0ULL;
-            uint32_t fetch_n = 0u;
-            while (fetch_n < cand_cnt && (fetch_n < window || cands[fetch_n].count == cutoff)) {
-                ++fetch_n;
-            }
-            std::vector<VNativeRefItem> win_refs(fetch_n);
-            for (uint32_t i = 0u; i < fetch_n; ++i) {
-                win_refs[i] = {UnpackRefSeg(cands[i].packed_ref_tag),
-                               UnpackRefLocal(cands[i].packed_ref_tag)};
-            }
-            std::vector<std::vector<uint8_t>> win_strs;
-            std::vector<uint8_t> win_nulls;
-            if (!FetchVNativeRefsToHost(col, win_refs, stream, sc.d_base, sc.d_cap, win_strs,
-                                        win_nulls)) {
-                return -1;
-            }
-            out_rows.reserve(fetch_n + 2u);
-            for (uint32_t i = 0u; i < fetch_n; ++i) {
-                out_rows.push_back({std::move(win_strs[i]), cands[i].count, win_nulls[i] != 0u});
-            }
+        out_rows.reserve(fetch_n + 2u);
+        for (uint32_t i = 0u; i < fetch_n; ++i) {
+            out_rows.push_back({std::move(strs[i]), cands[i].count, nulls[i] != 0u});
         }
         return 0;
     };
@@ -4715,154 +6635,235 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
     std::vector<HostRow> final_rows;
     bool solved = false;
 
-    // Fast Path A: Cascaded 2-Level L2 Blocked Bloom for high-volume columns (>= 4M items)
-    if (n_items >= 4000000ULL) {
-        const size_t b_bloom = Align256(size_t(kVNativeBloomWords) * sizeof(uint64_t)); // 16 MiB
-        const uint32_t max_surv = static_cast<uint32_t>(std::min<uint64_t>(n_items, 32000000ULL));
-        const size_t s1_need = 2u * b_bloom + Align256(total_tiles * sizeof(VNativeSegTile)) +
-                               Align256(size_t(max_surv) * sizeof(uint64_t)) * 2u +
-                               Align256(size_t(max_surv) * sizeof(uint32_t)) + 4096u;
-        const uint32_t bloom_tbl_cap = 1u << 23; // 8M slots * 16B = 128 MiB
-        const size_t s2_need = Align256(size_t(max_surv) * sizeof(uint64_t)) * 2u +
-                               Align256(size_t(max_surv) * sizeof(uint32_t)) +
-                               2u * b_bloom + Align256(size_t(bloom_tbl_cap) * sizeof(NativeStrCntSlot)) +
-                               Align256(kVNativeMaxCands * sizeof(NativeStrCntCand)) + 8192u;
-        if (sc.Ensure(std::max(s1_need, s2_need))) {
+    // Fast Path A: 2-Pass Exact Upper-Bound Heavy-Hitter Sketch (16 MiB L2-resident)
+    if (n_items >= 262144ULL) {
+        const uint32_t max_hcap = 1u << 23; // 8M slots ceiling (128 MiB); typical pass uses 64K-256K (1-4 MiB)
+        const size_t sketch_need =
+            Align256(size_t(kVNativeSketchSize) * sizeof(uint32_t)) +
+            Align256(total_tiles * sizeof(VNativeSegTile)) +
+            Align256(size_t(max_hcap) * sizeof(NativeStrCntSlot)) +
+            Align256(kVNativeMaxCands * sizeof(NativeStrCntCand)) + 16384u;
+        uint32_t eff_max_hcap = max_hcap;
+        bool mem_ok = sc.Ensure(sketch_need);
+        if (!mem_ok) {
+            eff_max_hcap = 1u << 21;
+            const size_t small_need =
+                Align256(size_t(kVNativeSketchSize) * sizeof(uint32_t)) +
+                Align256(total_tiles * sizeof(VNativeSegTile)) +
+                Align256(size_t(eff_max_hcap) * sizeof(NativeStrCntSlot)) +
+                Align256(kVNativeMaxCands * sizeof(NativeStrCntCand)) + 16384u;
+            mem_ok = sc.Ensure(small_need);
+        }
+
+        if (mem_ok) {
             hipStream_t stream = sc.stream;
-            // Layout keeps surv arrays at base so Stage 2 reuses Bloom L1 memory for Bloom L2 + Table!
-            BumpAlloc ba1(sc.d_base, sc.d_cap);
-            uint64_t *d_surv_refs = ba1.Alloc<uint64_t>(max_surv);
-            uint64_t *d_surv_hashes = ba1.Alloc<uint64_t>(max_surv);
-            uint32_t *d_surv_wts = ba1.Alloc<uint32_t>(max_surv);
-            uint8_t *after_surv = ba1.cur;
-            uint64_t *d_bloom_a1 = ba1.Alloc<uint64_t>(kVNativeBloomWords);
-            uint64_t *d_bloom_b1 = ba1.Alloc<uint64_t>(kVNativeBloomWords);
-            uint32_t *d_surv_cnt = ba1.Alloc<uint32_t>(1u);
+            BumpAlloc ba(sc.d_base, sc.d_cap);
+            uint32_t *d_sketch = ba.Alloc<uint32_t>(kVNativeSketchSize);
             VNativeSegTile *d_dict_t =
-                !dict_tiles.empty() ? ba1.Alloc<VNativeSegTile>(dict_tiles.size()) : nullptr;
+                !dict_tiles.empty() ? ba.Alloc<VNativeSegTile>(dict_tiles.size()) : nullptr;
             VNativeSegTile *d_fsst_t =
-                !fsst_tiles.empty() ? ba1.Alloc<VNativeSegTile>(fsst_tiles.size()) : nullptr;
+                !fsst_tiles.empty() ? ba.Alloc<VNativeSegTile>(fsst_tiles.size()) : nullptr;
             VNativeSegTile *d_flat_t =
-                !flat_tiles.empty() ? ba1.Alloc<VNativeSegTile>(flat_tiles.size()) : nullptr;
+                !flat_tiles.empty() ? ba.Alloc<VNativeSegTile>(flat_tiles.size()) : nullptr;
+            uint32_t *d_bin_cnt = ba.Alloc<uint32_t>(kVNativeSketchHistBins);
+            uint64_t *d_bin_rows = ba.Alloc<uint64_t>(kVNativeSketchHistBins);
+            uint32_t *d_hist = ba.Alloc<uint32_t>(64u);
+            uint32_t *d_ge_cnt = ba.Alloc<uint32_t>(1u);
+            uint32_t *d_cand_cnt = ba.Alloc<uint32_t>(1u);
+            uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
+            NativeStrCntCand *d_cands = ba.Alloc<NativeStrCntCand>(kVNativeMaxCands);
+            NativeStrCntSlot *d_table = ba.Alloc<NativeStrCntSlot>(eff_max_hcap);
 
-            if (d_surv_refs && d_surv_hashes && d_surv_wts && d_bloom_a1 && d_bloom_b1 &&
-                d_surv_cnt) {
-                if (hipMemsetAsync(d_bloom_a1, 0, b_bloom, stream) != hipSuccess ||
-                    hipMemsetAsync(d_bloom_b1, 0, b_bloom, stream) != hipSuccess ||
-                    hipMemsetAsync(d_surv_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) {
-                    return -1;
-                }
-                if (!dict_tiles.empty() &&
-                    hipMemcpyAsync(d_dict_t, dict_tiles.data(),
-                                   dict_tiles.size() * sizeof(VNativeSegTile),
-                                   hipMemcpyHostToDevice, stream) != hipSuccess) {
-                    return -1;
-                }
-                if (!fsst_tiles.empty() &&
-                    hipMemcpyAsync(d_fsst_t, fsst_tiles.data(),
-                                   fsst_tiles.size() * sizeof(VNativeSegTile),
-                                   hipMemcpyHostToDevice, stream) != hipSuccess) {
-                    return -1;
-                }
-                if (!flat_tiles.empty() &&
-                    hipMemcpyAsync(d_flat_t, flat_tiles.data(),
-                                   flat_tiles.size() * sizeof(VNativeSegTile),
-                                   hipMemcpyHostToDevice, stream) != hipSuccess) {
-                    return -1;
-                }
-
-                // Level-1 Mark
-                if (!dict_tiles.empty()) {
-                    NativeBloomL1MarkKernel<TQEX_VNATIVE_SEG_LOCAL_DICT>
-                        <<<static_cast<unsigned>(dict_tiles.size()), 256, 0, stream>>>(
-                            view, d_dict_t, nullptr, d_bloom_a1, d_bloom_b1);
-                }
-                if (!fsst_tiles.empty()) {
-                    NativeBloomL1MarkKernel<TQEX_VNATIVE_SEG_FSST>
-                        <<<static_cast<unsigned>(fsst_tiles.size()), 256, 0, stream>>>(
-                            view, d_fsst_t, d_precomp_full_h, d_bloom_a1, d_bloom_b1);
-                }
-                if (!flat_tiles.empty()) {
-                    NativeBloomL1MarkKernel<TQEX_VNATIVE_SEG_UNCOMPRESSED_INBLOCK>
-                        <<<static_cast<unsigned>(flat_tiles.size()), 256, 0, stream>>>(
-                            view, d_flat_t, d_precomp_full_h, d_bloom_a1, d_bloom_b1);
-                }
-
-                // Level-1 Compact
-                if (!dict_tiles.empty()) {
-                    NativeBloomL1CompactKernel<TQEX_VNATIVE_SEG_LOCAL_DICT>
-                        <<<static_cast<unsigned>(dict_tiles.size()), 256, 0, stream>>>(
-                            view, d_dict_t, nullptr, d_bloom_b1, max_surv, d_surv_refs,
-                            d_surv_hashes, d_surv_wts, d_surv_cnt);
-                }
-                if (!fsst_tiles.empty()) {
-                    NativeBloomL1CompactKernel<TQEX_VNATIVE_SEG_FSST>
-                        <<<static_cast<unsigned>(fsst_tiles.size()), 256, 0, stream>>>(
-                            view, d_fsst_t, d_precomp_full_h, d_bloom_b1, max_surv, d_surv_refs,
-                            d_surv_hashes, d_surv_wts, d_surv_cnt);
-                }
-                if (!flat_tiles.empty()) {
-                    NativeBloomL1CompactKernel<TQEX_VNATIVE_SEG_UNCOMPRESSED_INBLOCK>
-                        <<<static_cast<unsigned>(flat_tiles.size()), 256, 0, stream>>>(
-                            view, d_flat_t, d_precomp_full_h, d_bloom_b1, max_surv, d_surv_refs,
-                            d_surv_hashes, d_surv_wts, d_surv_cnt);
-                }
-
-                uint32_t surv_cnt = 0u;
-                if (hipGetLastError() != hipSuccess ||
-                    hipMemcpyAsync(&surv_cnt, d_surv_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost,
+            if (d_sketch && d_bin_cnt && d_bin_rows && d_hist && d_ge_cnt && d_cand_cnt &&
+                d_retry && d_cands && d_table) {
+                if (hipMemsetAsync(d_sketch, 0, size_t(kVNativeSketchSize) * sizeof(uint32_t),
                                    stream) != hipSuccess ||
+                    hipMemsetAsync(d_bin_cnt, 0, size_t(kVNativeSketchHistBins) * sizeof(uint32_t),
+                                   stream) != hipSuccess ||
+                    hipMemsetAsync(d_bin_rows, 0, size_t(kVNativeSketchHistBins) * sizeof(uint64_t),
+                                   stream) != hipSuccess) {
+                    return -1;
+                }
+                if (!d_precomp_full_h) {
+                    if (!dict_tiles.empty() &&
+                        hipMemcpyAsync(d_dict_t, dict_tiles.data(),
+                                       dict_tiles.size() * sizeof(VNativeSegTile),
+                                       hipMemcpyHostToDevice, stream) != hipSuccess) {
+                        return -1;
+                    }
+                    if (!fsst_tiles.empty() &&
+                        hipMemcpyAsync(d_fsst_t, fsst_tiles.data(),
+                                       fsst_tiles.size() * sizeof(VNativeSegTile),
+                                       hipMemcpyHostToDevice, stream) != hipSuccess) {
+                        return -1;
+                    }
+                    if (!flat_tiles.empty() &&
+                        hipMemcpyAsync(d_flat_t, flat_tiles.data(),
+                                       flat_tiles.size() * sizeof(VNativeSegTile),
+                                       hipMemcpyHostToDevice, stream) != hipSuccess) {
+                        return -1;
+                    }
+                }
+
+                // Pass 1: Build 16 MiB L2-resident upper-bound sketch
+                if (d_precomp_full_h) {
+                    const unsigned fg = static_cast<unsigned>(
+                        std::min<uint64_t>(1024ULL, (col.total_rows + 255ULL) / 256ULL));
+                    NativeCountSketchBuildFlatHashKernel<<<fg, 256, 0, stream>>>(
+                        d_precomp_full_h, col.total_rows, d_sketch);
+                } else {
+                    if (!dict_tiles.empty()) {
+                        const unsigned g =
+                            std::min<unsigned>(1024u, static_cast<unsigned>(dict_tiles.size()));
+                        NativeCountSketchBuildKernel<TQEX_VNATIVE_SEG_LOCAL_DICT>
+                            <<<g, 256, 0, stream>>>(view, d_dict_t,
+                                                    static_cast<uint32_t>(dict_tiles.size()),
+                                                    nullptr, d_sketch);
+                    }
+                    if (!fsst_tiles.empty()) {
+                        const unsigned g =
+                            std::min<unsigned>(1024u, static_cast<unsigned>(fsst_tiles.size()));
+                        NativeCountSketchBuildKernel<TQEX_VNATIVE_SEG_FSST>
+                            <<<g, 256, 0, stream>>>(view, d_fsst_t,
+                                                    static_cast<uint32_t>(fsst_tiles.size()),
+                                                    nullptr, d_sketch);
+                    }
+                    if (!flat_tiles.empty()) {
+                        const unsigned g =
+                            std::min<unsigned>(1024u, static_cast<unsigned>(flat_tiles.size()));
+                        NativeCountSketchBuildKernel<TQEX_VNATIVE_SEG_UNCOMPRESSED_INBLOCK>
+                            <<<g, 256, 0, stream>>>(view, d_flat_t,
+                                                    static_cast<uint32_t>(flat_tiles.size()),
+                                                    nullptr, d_sketch);
+                    }
+                }
+
+                NativeCountSketchHistKernel<<<1024, 256, 0, stream>>>(
+                    d_sketch, kVNativeSketchSize, d_bin_cnt, d_bin_rows);
+
+                uint32_t *h_bc_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+                uint64_t *h_br_p = reinterpret_cast<uint64_t *>(sc.h_meta + 1024u);
+                if (hipGetLastError() != hipSuccess ||
+                    hipMemcpyAsync(h_bc_p, d_bin_cnt,
+                                   size_t(kVNativeSketchHistBins) * sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipMemcpyAsync(h_br_p, d_bin_rows,
+                                   size_t(kVNativeSketchHistBins) * sizeof(uint64_t),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
                     hipStreamSynchronize(stream) != hipSuccess) {
                     return -1;
                 }
+                uint32_t h_bc[kVNativeSketchHistBins];
+                uint64_t h_br[kVNativeSketchHistBins];
+                std::memcpy(h_bc, h_bc_p, sizeof(h_bc));
+                std::memcpy(h_br, h_br_p, sizeof(h_br));
 
-                if (surv_cnt <= max_surv) {
-                    if (surv_cnt == 0u) {
-                        // Zero count >= 2 items; handle via direct path if small, else fail closed.
-                    } else {
-                        // Level-2 Blocked Bloom + Exact Byte-Verified Table Insert
-                        BumpAlloc ba2(after_surv,
-                                      static_cast<size_t>((sc.d_base + sc.d_cap) - after_surv));
-                        uint64_t *d_bloom_b2 = ba2.Alloc<uint64_t>(kVNativeBloomWords);
-                        uint64_t *d_bloom_a2 = ba2.Alloc<uint64_t>(kVNativeBloomWords);
-                        NativeStrCntSlot *d_table = ba2.Alloc<NativeStrCntSlot>(bloom_tbl_cap);
-                        NativeStrCntCand *d_cands = ba2.Alloc<NativeStrCntCand>(kVNativeMaxCands);
-                        uint32_t *d_hist = ba2.Alloc<uint32_t>(64u);
-                        uint32_t *d_cand_cnt = ba2.Alloc<uint32_t>(1u);
-                        uint32_t *d_retry = ba2.Alloc<uint32_t>(1u);
-                        if (d_bloom_b2 && d_bloom_a2 && d_table && d_cands && d_hist &&
-                            d_cand_cnt && d_retry) {
-                            if (hipMemsetAsync(d_bloom_b2, 0, b_bloom, stream) != hipSuccess ||
-                                hipMemsetAsync(d_bloom_a2, 0, b_bloom, stream) != hipSuccess ||
-                                hipMemsetAsync(d_table, 0,
-                                               size_t(bloom_tbl_cap) * sizeof(NativeStrCntSlot),
-                                               stream) != hipSuccess ||
-                                hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) !=
-                                    hipSuccess) {
-                                return -1;
-                            }
-                            const unsigned sblks =
-                                std::min<unsigned>(4096u, (surv_cnt + 255u) / 256u);
-                            NativeBloomL2MarkKernel<<<sblks, 256, 0, stream>>>(
-                                d_surv_hashes, d_surv_wts, surv_cnt, d_bloom_a2, d_bloom_b2);
-                            NativeBloomL2InsertTableKernel<<<sblks, 256, 0, stream>>>(
-                                view, d_surv_refs, d_surv_hashes, d_surv_wts, surv_cnt, d_bloom_b2,
-                                d_table, bloom_tbl_cap - 1u, d_retry);
+                const uint64_t target_bkts = std::max<uint64_t>(uint64_t(window) * 4ULL, 64ULL);
+                uint64_t cum_bkts = 0ULL;
+                uint64_t cum_rows = 0ULL;
+                int chosen_bin = -1;
+                uint64_t sel_bkts = 0ULL;
+                for (int k = static_cast<int>(kVNativeSketchHistBins) - 1; k >= 2; --k) {
+                    if (h_bc[k] == 0u) continue;
+                    const uint64_t next_b = cum_bkts + h_bc[k];
+                    const uint64_t next_r = cum_rows + h_br[k];
+                    if (cum_bkts > 0ULL && (next_b > 262144ULL || next_r > 35000000ULL)) break;
+                    cum_bkts = next_b;
+                    cum_rows = next_r;
+                    chosen_bin = k;
+                    sel_bkts = cum_bkts;
+                    if (cum_bkts >= target_bkts) break;
+                }
 
-                            uint32_t h_retry = 0u;
-                            if (hipGetLastError() != hipSuccess ||
-                                hipMemcpyAsync(&h_retry, d_retry, sizeof(uint32_t),
-                                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                                hipStreamSynchronize(stream) != hipSuccess) {
-                                return -1;
+                if (chosen_bin >= 2) {
+                    uint32_t cur_thresh = std::max<uint32_t>(2u, VNativeQuarterLog2BinLoHost(chosen_bin));
+                    uint32_t cur_hcap = 1u << 16; // 64K slots = 1 MiB (L2-resident!)
+                    while (cur_hcap < eff_max_hcap && uint64_t(cur_hcap) < sel_bkts * 8ULL) {
+                        cur_hcap <<= 1u;
+                    }
+
+                    for (int attempt = 0; attempt < 3; ++attempt) {
+                        if (hipMemsetAsync(d_table, 0, size_t(cur_hcap) * sizeof(NativeStrCntSlot),
+                                           stream) != hipSuccess ||
+                            hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess) {
+                            return -1;
+                        }
+                        if (d_precomp_full_h) {
+                            const unsigned fg = static_cast<unsigned>(
+                                std::min<uint64_t>(1024ULL, (col.total_rows + 255ULL) / 256ULL));
+                            NativeSketchFilteredFlatHashKernel<<<fg, 256, 0, stream>>>(
+                                view, col.total_rows, d_precomp_full_h, d_sketch, cur_thresh,
+                                d_table, cur_hcap - 1u, d_retry);
+                        } else {
+                            if (!dict_tiles.empty()) {
+                                const unsigned g = std::min<unsigned>(
+                                    1024u, static_cast<unsigned>(dict_tiles.size()));
+                                NativeSketchFilteredInsertKernel<TQEX_VNATIVE_SEG_LOCAL_DICT>
+                                    <<<g, 256, 0, stream>>>(
+                                        view, d_dict_t, static_cast<uint32_t>(dict_tiles.size()),
+                                        nullptr, d_sketch, cur_thresh, d_table, cur_hcap - 1u,
+                                        d_retry);
                             }
-                            if (h_retry == 0u) {
-                                const int frc = finalize_table(d_table, bloom_tbl_cap, d_cands,
-                                                               d_hist, d_cand_cnt, true, stream,
-                                                               final_rows);
-                                if (frc < 0) return -1;
-                                if (frc == 0) solved = true;
+                            if (!fsst_tiles.empty()) {
+                                const unsigned g = std::min<unsigned>(
+                                    1024u, static_cast<unsigned>(fsst_tiles.size()));
+                                NativeSketchFilteredInsertKernel<TQEX_VNATIVE_SEG_FSST>
+                                    <<<g, 256, 0, stream>>>(
+                                        view, d_fsst_t, static_cast<uint32_t>(fsst_tiles.size()),
+                                        nullptr, d_sketch, cur_thresh, d_table, cur_hcap - 1u,
+                                        d_retry);
                             }
+                            if (!flat_tiles.empty()) {
+                                const unsigned g = std::min<unsigned>(
+                                    1024u, static_cast<unsigned>(flat_tiles.size()));
+                                NativeSketchFilteredInsertKernel<TQEX_VNATIVE_SEG_UNCOMPRESSED_INBLOCK>
+                                    <<<g, 256, 0, stream>>>(
+                                        view, d_flat_t, static_cast<uint32_t>(flat_tiles.size()),
+                                        nullptr, d_sketch, cur_thresh, d_table, cur_hcap - 1u,
+                                        d_retry);
+                            }
+                        }
+
+                        uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+                        if (hipGetLastError() != hipSuccess ||
+                            hipMemcpyAsync(h_ret_p, d_retry, sizeof(uint32_t),
+                                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                            hipStreamSynchronize(stream) != hipSuccess) {
+                            return -1;
+                        }
+                        if (*h_ret_p != 0u) {
+                            if (cur_hcap < eff_max_hcap) {
+                                cur_hcap = std::min<uint32_t>(eff_max_hcap, cur_hcap << 2u);
+                                continue;
+                            }
+                            break;
+                        }
+
+                        const int frc = finalize_table(d_table, cur_hcap, d_cands, d_hist, d_ge_cnt,
+                                                       d_cand_cnt, cur_thresh, stream, final_rows);
+                        if (frc < 0) return -1;
+                        if (frc == 0) {
+                            solved = true;
+                            break;
+                        }
+                        if (cur_thresh <= 2u) break; // Top-N includes count == 1 singletons
+                        uint32_t next_thresh = std::max<uint32_t>(2u, cur_thresh >> 2u);
+                        if (frc >= 1000) {
+                            const uint32_t exact_lo = static_cast<uint32_t>(frc - 1000);
+                            if (exact_lo >= 2u && exact_lo < cur_thresh) {
+                                next_thresh = exact_lo;
+                            }
+                        }
+                        cur_thresh = next_thresh;
+                        // Estimate buckets >= cur_thresh to size table generously for cleanup pass.
+                        uint64_t est_b = 0ULL;
+                        for (int k = static_cast<int>(kVNativeSketchHistBins) - 1; k >= 2; --k) {
+                            if (h_bc[k] > 0u && VNativeQuarterLog2BinLoHost(k) >= (cur_thresh >> 1u)) {
+                                est_b += h_bc[k];
+                            }
+                        }
+                        while (cur_hcap < eff_max_hcap && uint64_t(cur_hcap) < est_b * 8ULL) {
+                            cur_hcap <<= 1u;
                         }
                     }
                 }
@@ -4887,6 +6888,7 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
         NativeStrCntSlot *d_table = ba.Alloc<NativeStrCntSlot>(cap);
         NativeStrCntCand *d_cands = ba.Alloc<NativeStrCntCand>(kVNativeMaxCands);
         uint32_t *d_hist = ba.Alloc<uint32_t>(64u);
+        uint32_t *d_ge_cnt = ba.Alloc<uint32_t>(1u);
         uint32_t *d_cand_cnt = ba.Alloc<uint32_t>(1u);
         uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
         VNativeSegTile *d_dict_t =
@@ -4895,7 +6897,7 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
             !fsst_tiles.empty() ? ba.Alloc<VNativeSegTile>(fsst_tiles.size()) : nullptr;
         VNativeSegTile *d_flat_t =
             !flat_tiles.empty() ? ba.Alloc<VNativeSegTile>(flat_tiles.size()) : nullptr;
-        if (!d_table || !d_cands || !d_hist || !d_cand_cnt || !d_retry) return 1;
+        if (!d_table || !d_cands || !d_hist || !d_ge_cnt || !d_cand_cnt || !d_retry) return 1;
 
         if (hipMemsetAsync(d_table, 0, size_t(cap) * sizeof(NativeStrCntSlot), stream) !=
                 hipSuccess ||
@@ -4910,7 +6912,7 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
             }
             NativeDirectCountInsertKernel<TQEX_VNATIVE_SEG_LOCAL_DICT>
                 <<<static_cast<unsigned>(dict_tiles.size()), 256, 0, stream>>>(
-                    view, d_dict_t, d_table, cap - 1u, d_retry);
+                    view, d_dict_t, nullptr, d_table, cap - 1u, d_retry);
         }
         if (!fsst_tiles.empty()) {
             if (hipMemcpyAsync(d_fsst_t, fsst_tiles.data(),
@@ -4920,7 +6922,7 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
             }
             NativeDirectCountInsertKernel<TQEX_VNATIVE_SEG_FSST>
                 <<<static_cast<unsigned>(fsst_tiles.size()), 256, 0, stream>>>(
-                    view, d_fsst_t, d_table, cap - 1u, d_retry);
+                    view, d_fsst_t, d_precomp_full_h, d_table, cap - 1u, d_retry);
         }
         if (!flat_tiles.empty()) {
             if (hipMemcpyAsync(d_flat_t, flat_tiles.data(),
@@ -4930,19 +6932,19 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
             }
             NativeDirectCountInsertKernel<TQEX_VNATIVE_SEG_UNCOMPRESSED_INBLOCK>
                 <<<static_cast<unsigned>(flat_tiles.size()), 256, 0, stream>>>(
-                    view, d_flat_t, d_table, cap - 1u, d_retry);
+                    view, d_flat_t, d_precomp_full_h, d_table, cap - 1u, d_retry);
         }
 
-        uint32_t h_retry = 0u;
+        uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta);
         if (hipGetLastError() != hipSuccess ||
-            hipMemcpyAsync(&h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
+            hipMemcpyAsync(h_ret_p, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
                 hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess) {
             return -1;
         }
-        if (h_retry != 0u) return 1;
-        const int frc = finalize_table(d_table, cap, d_cands, d_hist, d_cand_cnt, false, stream,
-                                       final_rows);
+        if (*h_ret_p != 0u) return 1;
+        const int frc = finalize_table(d_table, cap, d_cands, d_hist, d_ge_cnt, d_cand_cnt, 1ULL,
+                                       stream, final_rows);
         if (frc != 0) return frc < 0 ? -1 : 1;
     }
 
@@ -4972,7 +6974,8 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
 int NativeVarcharDistinct(uint64_t table_hash, uint64_t row_count,
                           uint32_t col_idx, uint64_t *distinct_out) {
     if (!distinct_out || !row_count) return -1;
-    auto e = Store().Find({table_hash, row_count, col_idx, 0});
+    const ColKey col_key{table_hash, row_count, col_idx, 0u};
+    auto e = Store().Find(col_key);
     if (!e || e->layout != COL_VARCHAR_NATIVE_COMP || !e->vnative) return 1;
     const GpuVarcharNativeCompCol &col = *e->vnative;
     if (!CheckVNativeRefBounds(col)) return 1;
@@ -4983,88 +6986,123 @@ int NativeVarcharDistinct(uint64_t table_hash, uint64_t row_count,
     }
 
     std::vector<VNativeSegTile> dict_tiles, fsst_tiles, flat_tiles;
-    BuildSegmentWorkTiles(col, kVNativeTileRows, dict_tiles, fsst_tiles, flat_tiles);
+    BuildSegmentWorkTiles(col, kVNativeScanTileRows, dict_tiles, fsst_tiles, flat_tiles);
     uint64_t n_items = 0ULL;
+    uint64_t flat_rows = 0ULL;
     for (const auto &t : dict_tiles) n_items += t.count;
     for (const auto &t : fsst_tiles) n_items += t.count;
-    for (const auto &t : flat_tiles) n_items += t.count;
+    for (const auto &t : flat_tiles) {
+        n_items += t.count;
+        flat_rows += t.count;
+    }
     if (n_items == 0ULL) {
         *distinct_out = (col.empty_rows > 0ULL) ? 1ULL : 0ULL;
         return 0;
     }
 
-    uint32_t cap = 4096u;
-    const uint64_t max_cap = (n_items >= (1ULL << 24)) ? (1ULL << 26) : (1ULL << 25);
-    while (cap < n_items * 2ULL && cap < max_cap) cap <<= 1u;
+    auto hidx = Store().GetLazyHashIndex(e);
+    const uint64_t *d_precomp_full_h =
+        (hidx && (hidx->flags & kVarcharHashFlagFull) && hidx->d_full_hash) ? hidx->d_full_hash
+                                                                             : nullptr;
 
     const size_t total_tiles = dict_tiles.size() + fsst_tiles.size() + flat_tiles.size();
     auto &sc = Scratch();
     std::lock_guard<std::mutex> lk(sc.mu);
-    const size_t need = Align256(size_t(cap) * sizeof(uint64_t)) +
-                        Align256(total_tiles * sizeof(VNativeSegTile)) + 4096u;
-    if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    if (!sc.Ensure(4096u)) return 1;
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
-    uint64_t *d_table = ba.Alloc<uint64_t>(cap);
-    uint64_t *d_cnt = ba.Alloc<uint64_t>(1u);
-    uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
-    VNativeSegTile *d_dict_t =
-        !dict_tiles.empty() ? ba.Alloc<VNativeSegTile>(dict_tiles.size()) : nullptr;
-    VNativeSegTile *d_fsst_t =
-        !fsst_tiles.empty() ? ba.Alloc<VNativeSegTile>(fsst_tiles.size()) : nullptr;
-    VNativeSegTile *d_flat_t =
-        !flat_tiles.empty() ? ba.Alloc<VNativeSegTile>(flat_tiles.size()) : nullptr;
-    if (!d_table || !d_cnt || !d_retry) return 1;
-
-    if (hipMemsetAsync(d_table, 0, size_t(cap) * sizeof(uint64_t), stream) != hipSuccess ||
-        hipMemsetAsync(d_cnt, 0, sizeof(uint64_t), stream) != hipSuccess ||
-        hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess) {
-        return -1;
+    // Lazy repeat-access hash index for warm runs.
+    const uint32_t prev_hits = BumpVNativeColAccessCount(col, kVarcharHashFlagFull);
+    if (!d_precomp_full_h && prev_hits >= 1u &&
+        (col.total_fsst_rows + flat_rows) >= 1000000ULL) {
+        auto built = EnsureVarcharHashIndex(col_key, e, kVarcharHashFlagFull, sc.stream);
+        if (built && (built->flags & kVarcharHashFlagFull) && built->d_full_hash) {
+            hidx = std::move(built);
+            d_precomp_full_h = hidx->d_full_hash;
+        }
     }
+
+    // Start L2-resident (64 MiB cap on attempt 0) using non-empty row upper bound,
+    // doubling cleanly on retry up to 512 MiB for ultra-high-cardinality columns.
+    const uint64_t nonempty_rows = col.total_rows - col.empty_rows - col.null_rows;
+    const uint64_t est_items = std::min(n_items, nonempty_rows);
+    uint32_t cap = 4096u;
+    constexpr uint32_t kInitMaxCap = 1u << 24; // 16M slots = 128 MiB (low linear probe factor)
+    while (cap < kInitMaxCap && static_cast<uint64_t>(cap) < est_items) cap <<= 1u;
 
     const VNativeDevView view = MakeVNativeDevView(col);
-    if (!dict_tiles.empty()) {
-        if (hipMemcpyAsync(d_dict_t, dict_tiles.data(), dict_tiles.size() * sizeof(VNativeSegTile),
-                           hipMemcpyHostToDevice, stream) != hipSuccess) {
-            return -1;
-        }
-        NativeDistinctInsertKernel<TQEX_VNATIVE_SEG_LOCAL_DICT>
-            <<<static_cast<unsigned>(dict_tiles.size()), 256, 0, stream>>>(
-                view, d_dict_t, d_table, cap - 1u, d_cnt, d_retry);
-    }
-    if (!fsst_tiles.empty()) {
-        if (hipMemcpyAsync(d_fsst_t, fsst_tiles.data(), fsst_tiles.size() * sizeof(VNativeSegTile),
-                           hipMemcpyHostToDevice, stream) != hipSuccess) {
-            return -1;
-        }
-        NativeDistinctInsertKernel<TQEX_VNATIVE_SEG_FSST>
-            <<<static_cast<unsigned>(fsst_tiles.size()), 256, 0, stream>>>(
-                view, d_fsst_t, d_table, cap - 1u, d_cnt, d_retry);
-    }
-    if (!flat_tiles.empty()) {
-        if (hipMemcpyAsync(d_flat_t, flat_tiles.data(), flat_tiles.size() * sizeof(VNativeSegTile),
-                           hipMemcpyHostToDevice, stream) != hipSuccess) {
-            return -1;
-        }
-        NativeDistinctInsertKernel<TQEX_VNATIVE_SEG_UNCOMPRESSED_INBLOCK>
-            <<<static_cast<unsigned>(flat_tiles.size()), 256, 0, stream>>>(
-                view, d_flat_t, d_table, cap - 1u, d_cnt, d_retry);
-    }
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const size_t need = Align256(size_t(cap) * sizeof(uint64_t)) +
+                            Align256(total_tiles * sizeof(VNativeSegTile)) + 4096u;
+        if (!sc.Ensure(need)) return 1;
+        hipStream_t stream = sc.stream;
 
-    uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
-    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
-    if (hipGetLastError() != hipSuccess ||
-        hipMemcpyAsync(h_cnt, d_cnt, sizeof(uint64_t), hipMemcpyDeviceToHost, stream) !=
-            hipSuccess ||
-        hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
-            hipSuccess ||
-        hipStreamSynchronize(stream) != hipSuccess) {
-        return -1;
+        BumpAlloc ba(sc.d_base, sc.d_cap);
+        uint64_t *d_table = ba.Alloc<uint64_t>(cap);
+        uint64_t *d_cnt = ba.Alloc<uint64_t>(1u);
+        uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
+        VNativeSegTile *d_dict_t =
+            !dict_tiles.empty() ? ba.Alloc<VNativeSegTile>(dict_tiles.size()) : nullptr;
+        VNativeSegTile *d_fsst_t =
+            !fsst_tiles.empty() ? ba.Alloc<VNativeSegTile>(fsst_tiles.size()) : nullptr;
+        VNativeSegTile *d_flat_t =
+            !flat_tiles.empty() ? ba.Alloc<VNativeSegTile>(flat_tiles.size()) : nullptr;
+        if (!d_table || !d_cnt || !d_retry) return 1;
+
+        if (hipMemsetAsync(d_table, 0, size_t(cap) * sizeof(uint64_t), stream) != hipSuccess ||
+            hipMemsetAsync(d_cnt, 0, sizeof(uint64_t), stream) != hipSuccess ||
+            hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess) {
+            return -1;
+        }
+
+        if (!dict_tiles.empty()) {
+            if (hipMemcpyAsync(d_dict_t, dict_tiles.data(),
+                               dict_tiles.size() * sizeof(VNativeSegTile),
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return -1;
+            }
+            NativeDistinctInsertKernel<TQEX_VNATIVE_SEG_LOCAL_DICT>
+                <<<static_cast<unsigned>(dict_tiles.size()), 256, 0, stream>>>(
+                    view, d_dict_t, nullptr, d_table, cap - 1u, d_cnt, d_retry);
+        }
+        if (!fsst_tiles.empty()) {
+            if (hipMemcpyAsync(d_fsst_t, fsst_tiles.data(),
+                               fsst_tiles.size() * sizeof(VNativeSegTile),
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return -1;
+            }
+            NativeDistinctInsertKernel<TQEX_VNATIVE_SEG_FSST>
+                <<<static_cast<unsigned>(fsst_tiles.size()), 256, 0, stream>>>(
+                    view, d_fsst_t, d_precomp_full_h, d_table, cap - 1u, d_cnt, d_retry);
+        }
+        if (!flat_tiles.empty()) {
+            if (hipMemcpyAsync(d_flat_t, flat_tiles.data(),
+                               flat_tiles.size() * sizeof(VNativeSegTile),
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return -1;
+            }
+            NativeDistinctInsertKernel<TQEX_VNATIVE_SEG_UNCOMPRESSED_INBLOCK>
+                <<<static_cast<unsigned>(flat_tiles.size()), 256, 0, stream>>>(
+                    view, d_flat_t, d_precomp_full_h, d_table, cap - 1u, d_cnt, d_retry);
+        }
+
+        uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
+        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(h_cnt, d_cnt, sizeof(uint64_t), hipMemcpyDeviceToHost, stream) !=
+                hipSuccess ||
+            hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
+                hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) {
+            return -1;
+        }
+        if (*h_retry == 0u) {
+            *distinct_out = *h_cnt + ((col.empty_rows > 0ULL) ? 1ULL : 0ULL);
+            return 0;
+        }
+        if (cap >= (1u << 26)) return 1;
+        cap <<= 1u;
     }
-    if (*h_retry != 0u) return 1;
-    *distinct_out = *h_cnt + ((col.empty_rows > 0ULL) ? 1ULL : 0ULL);
-    return 0;
+    return 1;
 }
 
 // ============================================================================
