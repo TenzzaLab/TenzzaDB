@@ -1,132 +1,125 @@
 # Contributing
 
-Thanks for improving TQEX. By submitting a contribution, you agree that it is licensed under Apache-2.0.
+Thanks for contributing to TQEX. By submitting a contribution, you agree that it is licensed under the [Apache License 2.0](LICENSE).
 
-## Start here
+---
 
-TQEX accepts SQL and gives each complete query to exactly one engine. Keep these boundaries intact:
+## Core Design Boundaries
 
-- SQL is the public input; do not add production hand-written query pipelines.
-- A native query has one childless `PhysicalTqexExecution`; never splice DuckDB physical operators into TQEX execution.
-- Unsupported `--require-native` plans fail with a stable support reason instead of silently falling back.
-- Native relational execution uses C++20 LibTorch/ATen. Do not expose LibTorch objects through the C ABI.
-- Keep changes small, update the relevant documentation, and do not add a dependency without a concrete need.
+TQEX accepts arbitrary standard SQL and assigns each complete query to one engine. Keep these boundaries intact:
 
-The main components are:
+- **SQL is the only public input**: Never add production hand-written query pipelines or query-ID / schema-name specialization.
+- **Childless native execution**: Native plans run inside one childless `PhysicalTqexExecution` (`native_physical_children == 0`); never splice DuckDB physical operators underneath TQEX execution.
+- **Fail-closed `--require-native`**: Unsupported plans under `--require-native` must fail with a stable `TqexSupportCode` (`NATIVE_PLAN_UNAVAILABLE`, `UNSUPPORTED_EXPRESSION`, etc.) instead of silently falling back to DuckDB.
+- **Oracle-verified Two-Tier Kernel Fusion**: Coarse-grained fused GPU kernels (`kernel_tier = "fused"`) and composable TCR pipelines (`kernel_tier = "tcr_pipeline"`) must match DuckDB 1.3.0 row-for-row across NULLs, empty strings, duplicates, overflow boundaries, and ties.
+- **Clean C ABI & Dual-Backend Portability**: Keep public ABI declarations in `native/include/` free of LibTorch/DuckDB C++ objects, keep GPU `.hip` files portable across NVIDIA CUDA and AMD ROCm HIP via `native/src/tqex_gpu_compat.hpp`, and keep TileLang generated files byte-exact with `native/tilelang/tcr_fused_ops.py`.
 
-| Area | Start with | Responsibility |
+---
+
+## Repository Component Map
+
+| Area | Path | Responsibility |
 |---|---|---|
-| Public SQL API | `tqex/connection.py`, `tqex/cli.py` | Connection settings, CLI, result/status delivery |
-| DuckDB integration | `duckdb_extension/src/tqex_optimizer_hook.cpp` | Capture the optimized plan and choose one whole-query engine |
-| Native lowering | `duckdb_extension/src/tqex/native_plan.cpp`, `native_stage_graph.cpp` | Validate generic plan shapes and create immutable native plans |
-| Physical execution | `duckdb_extension/src/tqex/physical_tqex_execution.cpp` | Execute childless plans, manage morsels/residency, stream results |
-| Tensor operators | `native/include/`, `native/src/` | Device-neutral C ABI plus CPU/CUDA LibTorch/ATen implementation |
-| Legacy baseline | `src/` | Master-era Python engine retained for migration and comparison |
-| ClickBench | `test_workloads/TPCH/` | Historical path for ClickBench data, SQL, native tests, and benchmark tools |
-| TPC-H | `test_workloads/tpch/` | Canonical data generation, 22 SQL statements, oracle, and query tests |
+| Build & workflow | `Makefile`, `pyproject.toml` | One-command `setup`, `build`, `lint`, `test`, `bench-clickbench`, `clean`, and `tqex` CLI entrypoint |
+| Public SQL API & CLI | `tqex/connection.py`, `tqex/cli.py` | Connection configuration, Linux `RTLD_GLOBAL` symbol bridge, CLI formatting & error hints |
+| DuckDB integration | `duckdb_extension/src/tqex_optimizer_hook.cpp` | Whole-query engine selection, prepare/execute hooks, 72-column `tqex_hook_status()` (`kernel_tier`, `operator_family`) |
+| Native AST lowering | `duckdb_extension/src/tqex/native_plan.cpp`, `native_stage_graph.cpp` | General topology/type/encoding lowering and typed stage-graph validation |
+| Physical execution | `duckdb_extension/src/tqex/physical_tqex_execution.cpp`, `execution/*.inc` | Childless execution root, Kernel Selection Optimizer, GPU column-store loader, fused fast paths |
+| Native GPU & TCR kernels | `native/include/`, `native/src/`, `native/tilelang/` | Resident GPU column store, portable CUDA/ROCm kernels (`*.hip`), AOT TileLang PrimFuncs, C++20 TCR/ATen operators |
+| ClickBench official suite | `benchmarks/clickbench/` | Drop-in `ClickHouse/ClickBench` suite, 3-stage tie-aware SQL oracle (`verify_oracle.py`), `ClickBench/random/` harness |
+| CI purity & sync guards | `scripts/ci/` | `check_anti_hack.py`, `check_rocm_portability.py`, `check_tilelang_codegen.py` |
+| Core tests | `test/` | Documentation, CPU thread cap, CLI, CI guards, native library smoke, ClickBench suite, random SQL differential fuzzer |
+| Workload test suites | `test_workloads/clickbench/`, `test_workloads/tpch/` | ClickBench SQL/C ABI suites and canonical TPC-H dbgen, 22 SQL queries, oracle & stage-graph tests |
+| Archived legacy engine | `legacy/` | Retired pre-native Python prototype (zero active imports; see [legacy/README.md](legacy/README.md)) |
 
-Read the [documentation index](docs/README.md), [architecture](docs/architecture.md), and [SQL interface](docs/sql-interface.md) before changing an execution boundary.
+Start with [docs/README.md](docs/README.md), [docs/architecture.md](docs/architecture.md), [docs/operator-support-matrix.md](docs/operator-support-matrix.md), and [docs/extending-kernels.md](docs/extending-kernels.md).
 
-## Set up and build
+---
 
-Use Python 3.11+ and the pinned versions in `requirements.txt`:
+## Setup & Build
 
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -m pip install cmake ninja pytest
-```
-
-The DuckDB extension uses version-matched source checkouts:
+Use Linux, Python 3.11+, a C++20 compiler, and CUDA or AMD ROCm for GPU builds:
 
 ```bash
-git clone --depth 1 --branch v1.3.0 https://github.com/duckdb/duckdb.git third_party/duckdb
-git clone --depth 1 --branch v1.3.0 https://github.com/duckdb/extension-ci-tools.git third_party/extension-ci-tools
-```
+# Idempotently create .venv, install deps + editable `tqex` CLI, and clone pinned DuckDB v1.3.0
+make setup
+# (For CPU-only hosts: `make setup CPU=1`)
 
-Build both native layers:
+# Build native library (auto-detects local GPU SM arch) and DuckDB extension
+make build
 
-```bash
-make -C native
-env PATH="$PWD/.venv/bin:$PATH" make -C duckdb_extension
-```
-
-The production backend uses C++20. Run the warning-clean C++23 canary for language-level or toolchain-sensitive changes:
-
-```bash
+# Run C++23 forward-compatibility canary (must remain warning-clean)
 make -C native canary-cxx23
 ```
 
-## Native operator workflow
+To target a specific CUDA SM architecture, pass `CUDA_ARCH_LIST=8.0` (or `"8.0;8.9;9.0"`) to `make build` / `make -C native`.
 
-When adding or optimizing an operator:
+---
 
-1. Start from the optimized DuckDB plan shape, not a query ID, SQL string, table name, or fixed benchmark literal.
-2. Reuse the original TQEX tensor algorithm where it already defines exact semantics, especially for VARCHAR/group-key code, then express the production path in LibTorch/ATen.
-3. Prefer batched tensor operations, masks, gather/scatter, sorting, reductions, and segmented state over host row loops or per-row branches. A host loop or scalar branch in a hot path needs measured justification.
-4. Keep the C ABI device-neutral and put public declarations in `native/include/` with implementations in `native/src/`.
-5. Add or update the matching `test_libtorch_*_c_api.py` test, then exercise the generic lowering with required-native, exact DuckDB oracle comparison, and zero fallback.
-6. For fusion or a new fast path, retain an equivalent unfused path for A/B validation and enable the optimization automatically only after it wins on the intended plan shape.
-7. Use Nsight Systems/NVTX when kernel launches, synchronizations, transfers, or tiny morsels are suspected; record the exact SQL, data scale, mode, device, hotness, and result materialization scope.
+## Adding a Fused GPU Kernel or Native Operator
 
-Avoid overfitting synthetic edge cases before the canonical query works, but do test the semantic boundaries needed to keep a generic operator exact: NULL behavior, duplicates, empty results, ordering/ties, and hash/fingerprint collisions when applicable.
+Follow the step-by-step workflow in **[docs/extending-kernels.md](docs/extending-kernels.md)**:
 
-## Verification
+1. Author a TileLang PrimFunc in `native/tilelang/tcr_fused_ops.py` or a portable HIP operator in `native/src/` using `native/src/tqex_gpu_compat.hpp`.
+2. If touching TileLang, regenerate dual-backend CUDA (`.cu`), AMD ROCm HIP (`.hip`), and header (`.hpp`) via `.venv/bin/python native/tilelang/generate_kernels.py`.
+3. Register general topology/type/encoding matching in `duckdb_extension/src/tqex/` with **zero** table/column/query-ID/literal hardcoding, instrument `RecordExecutionPath("fused", "<operator_family>")`, and document the operator in [docs/operator-support-matrix.md](docs/operator-support-matrix.md).
+4. Add C ABI tests (`native/tilelang/test_tcr_fused_ops.py` or `test_workloads/clickbench/test_libtorch_*_c_api.py`) and end-to-end SQL oracle tests (`test/test_sql_cli.py`, `test/test_random_sql_fuzz.py`).
 
-Run the smallest relevant test first. Native changes should include the matching C API test; lowering changes should include a required-native plan/execution test.
+---
+
+## Mandatory Lint & Verification Gates
+
+Run all three CI guards locally via `make lint`:
+
+- **`scripts/ci/check_anti_hack.py`**: Enforces zero benchmark-specific identifiers (`ClickBench`, `res_wave`, `Wave 1..9`, `Q01..Q43`, `Q6_SCAN`, hardcoded `"lineitem"`/`"part"`/`SearchEngineID`/`Referer`/`UserID`/`Brand#12`/etc.) across production source trees. AMD ROCm wavefront terms (`wave32`, `wave64`, `warpSize`) are allowed; there are zero allowlist bypasses.
+- **`scripts/ci/check_rocm_portability.py`**: Enforces zero unguarded `cuda*` runtime APIs, CUDA warp-sync intrinsics (`__shfl*_sync`, `__ballot_sync`, `__syncwarp`), direct `<cuda_runtime.h>` includes, or hardcoded `0xffffffffu` warp-32 masks in `.hip` and GPU header files.
+- **`scripts/ci/check_tilelang_codegen.py`**: Validates 1-to-1 structural sync across `tcr_fused_ops.py` and the generated `.hpp`/`.cu`/`.hip` files in CPU CI mode, and asserts byte-exact live TileLang lowering under `--verify-codegen` (`make lint REQUIRE_CODEGEN=1`).
+
+Run the test suites:
 
 ```bash
-make -C native test
-.venv/bin/python -m pytest -q \
+# Static purity, ROCm portability, and TileLang codegen sync
+make lint
+
+# Native C ABI tests + core Python contracts, CLI, fuzz, ClickBench suite, and TPC-H harness
+make test
+
+# Direct TileLang + resident GPU column-store unit tests (requires GPU)
+.venv/bin/python native/tilelang/test_tcr_fused_ops.py
+
+# GPU Differential Fuzzer and CLI observability checks (requires GPU)
+TQEX_TEST_DUCKDB_NATIVE_DEVICE=cuda:0 .venv/bin/python -m pytest -q \
   test/test_sql_cli.py \
-  test/test_duckdb_tqex_bridge.py
-.venv/bin/python -m pytest -q \
-  test_workloads/TPCH/test_duckdb_execution_modes.py \
-  test_workloads/TPCH/test_duckdb_whole_query_execution.py
-```
+  test/test_random_sql_fuzz.py
 
-For TPC-H frontend or stage-graph work, also run the focused query test and the harness contracts:
-
-```bash
+# Focused DuckDB execution mode & whole-query tests
 .venv/bin/python -m pytest -q \
+  test_workloads/clickbench/test_duckdb_execution_modes.py \
+  test_workloads/clickbench/test_duckdb_whole_query_execution.py \
   test_workloads/tpch/test_prepare_tpch.py \
   test_workloads/tpch/test_tpch_harness.py
 ```
 
-For repository-facing changes:
+---
 
-```bash
-.venv/bin/python -m pytest -q \
-  test/test_documentation.py \
-  test/test_sql_cli.py \
-  test/test_duckdb_tqex_bridge.py
-```
+## Benchmark & Evidence Rules
 
-GPU-required tests set `TQEX_TEST_DUCKDB_NATIVE_DEVICE=cuda:0` and must run with real GPU access.
+- Always verify correctness against DuckDB 1.3.0 (`benchmarks/clickbench/verify_oracle.py` or `test_workloads/tpch/verify_tpch.py`) before recording timings.
+- Always report hardware/VRAM, OS, dataset row count, cold/hot protocol, `drop_caches` status, `kernel_tier`, `operator_family`, `native_physical_children`, and `cpu_fallback_executions`.
+- Keep all local verification/DuckDB connections within the 8-core CPU thread cap enforced by `test/test_cpu_thread_contract.py`.
+- Official ClickBench timings must run with zero custom `TQEX_*` tuning environment variables (`"tuned": "no"`) and include full row serialization.
 
-## Workload evidence
+---
 
-The current acceptance datasets are ClickBench 1M (all 43 queries) and TPC-H SF1 (all 22 queries). Pure GPU and hybrid are gated separately. Every query must:
+## Data Safety & Commit Style
 
-- match an independent DuckDB oracle with zero native fallback;
-- be at least 2x faster than the master-era Python TQEX baseline when that baseline is available;
-- be at least 2x faster than an independently timed DuckDB CPU connection;
-- use at most 8 CPU cores, with every DuckDB connection limited to 6 GB and an explicit `.duckdb-tmp/` spill directory.
+Never commit `.venv/`, `native/build*`, `duckdb_extension/build/`, `website/`, generated CSV/Parquet/DuckDB datasets, `.duckdb-tmp/`, profiler captures, or `.pyc` files.
 
-Use identical SQL, source rows, warm-ups, timed runs, residency/hotness, and result materialization for all runners. Pure-GPU timings assume input is resident before the timed region and must report zero scan admission or host-to-device append time. Report query IDs, mode, device, scale, selected engine, support reason, oracle result, fallback count, and memory/transfer observations.
-
-ClickBench 10M and TPC-H SF10 are deferred scaling studies, not the current acceptance gate. Run larger studies in bounded batches only. Never run the all-query ClickBench 100M verifier or TPC-H above SF10 through repository verifiers.
-
-## Data and change safety
-
-Do not commit `.venv/`, `native/build/`, extension builds, generated CSV files, DuckDB databases, benchmark storage, `.duckdb-tmp/`, profiler captures, or machine-specific paths. Preserve legacy mixed-case paths unless a dedicated migration accounts for imports, documentation, and compatibility.
-
-Use intent-first commit subjects and useful trailers when they add evidence:
+Use intent-first commit subjects with descriptive Lore trailers:
 
 ```text
-Keep SQL-only benchmark docs aligned with the current execution path
+docs(kernels): document new resident grouped-agg operator in support matrix
 
-Tested: documentation and SQL contract tests
+Tested: make lint && .venv/bin/python -m pytest -rs test/test_documentation.py
 Scope-risk: narrow
-Not-tested: GPU runtime, documentation-only change
 ```

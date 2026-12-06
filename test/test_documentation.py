@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -13,12 +14,25 @@ def test_required_community_files_exist():
         "README.zh-CN.md",
         "LICENSE",
         "NOTICE",
+        "Makefile",
         "CONTRIBUTING.md",
+        "AGENTS.md",
         "CODE_OF_CONDUCT.md",
         "SECURITY.md",
         "SUPPORT.md",
         "CITATION.cff",
         "CHANGELOG.md",
+        "docs/README.md",
+        "docs/architecture.md",
+        "docs/operator-support-matrix.md",
+        "docs/extending-kernels.md",
+        "docs/sql-interface.md",
+        "docs/benchmarks.md",
+        "docs/roadmap.md",
+        "docs/troubleshooting.md",
+        "notebooks/tqex_gpu_quickstart.ipynb",
+        "benchmarks/clickbench/README.md",
+        "legacy/README.md",
         ".github/PULL_REQUEST_TEMPLATE.md",
         ".github/ISSUE_TEMPLATE/bug_report.yml",
         ".github/ISSUE_TEMPLATE/feature_request.yml",
@@ -26,7 +40,8 @@ def test_required_community_files_exist():
         ".github/ISSUE_TEMPLATE/config.yml",
         ".github/workflows/ci.yml",
     ]
-    assert all((PROJECT_ROOT / path).is_file() for path in required)
+    missing = [path for path in required if not (PROJECT_ROOT / path).is_file()]
+    assert not missing, f"missing required files: {missing}"
 
 
 def test_english_readme_is_source_of_truth_and_links_chinese_option():
@@ -34,38 +49,165 @@ def test_english_readme_is_source_of_truth_and_links_chinese_option():
     citation = (PROJECT_ROOT / "CITATION.cff").read_text(encoding="utf-8")
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     chinese = (PROJECT_ROOT / "README.zh-CN.md").read_text(encoding="utf-8")
+    docs_index = (PROJECT_ROOT / "docs/README.md").read_text(encoding="utf-8")
     sql_interface = (PROJECT_ROOT / "docs/sql-interface.md").read_text(encoding="utf-8")
     troubleshooting = (PROJECT_ROOT / "docs/troubleshooting.md").read_text(encoding="utf-8")
     architecture = (PROJECT_ROOT / "docs/architecture.md").read_text(encoding="utf-8")
+    benchmarks = (PROJECT_ROOT / "docs/benchmarks.md").read_text(encoding="utf-8")
     roadmap = (PROJECT_ROOT / "docs/roadmap.md").read_text(encoding="utf-8")
-    spec = (PROJECT_ROOT / "docs/superpowers/specs/2026-08-30-sql-native-dual-workload-engine-design.md").read_text(encoding="utf-8")
+    extending = (PROJECT_ROOT / "docs/extending-kernels.md").read_text(encoding="utf-8")
+    agents = (PROJECT_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    contributing = (PROJECT_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+
+    # Authoritative README & Chinese translation
     assert "README.zh-CN.md" in readme
     assert "authoritative source of truth" in readme
     assert "source-only Python package" in readme
-    assert "legacy Python migration path" in readme
+    assert "Two-Tier Kernel Fusion" in readme
+    assert "Adaptive GPU Column Store" in readme
     assert "TQEX_DUCKDB_EXTENSION" in readme
+    assert "docs/operator-support-matrix.md" in readme
+    assert "docs/extending-kernels.md" in readme
+    assert "docs/architecture.md" in readme
+    assert "docs/sql-interface.md" in readme
+    assert "docs/benchmarks.md" in readme
+    assert "benchmarks/clickbench/README.md" in readme
+    assert "notebooks/tqex_gpu_quickstart.ipynb" in readme
+    assert "legacy/README.md" in readme
+    assert "ClickBench 100M" in readme
+    assert "known-unsafe all-query ClickBench 100M" not in readme
+    assert "test_workloads/TPCH/" not in readme
+
     assert "[English source / authoritative README](README.md)" in chinese
     assert "中文译文" in chinese
-    assert "旧的 Python 迁移路径证据" in chinese
+    assert "docs/operator-support-matrix.md" in chinese
+    assert "docs/extending-kernels.md" in chinese
+    assert "notebooks/tqex_gpu_quickstart.ipynb" in chinese
+    assert "benchmarks/clickbench/README.md" in chinese
+    assert "test_workloads/TPCH/" not in chinese
+
+    # Core documentation cross-links & no dead superpower/src links
+    assert "operator-support-matrix.md" in docs_index
+    assert "extending-kernels.md" in docs_index
+    assert "../benchmarks/clickbench/README.md" in docs_index
+    assert "../legacy/README.md" in docs_index
+    assert "superpowers/" not in docs_index
+    assert "../src/README.md" not in docs_index
+
+    assert "flowchart TD" in architecture
+    assert "operator-support-matrix.md" in architecture
+    assert "extending-kernels.md" in architecture
+    assert "superpowers/" not in architecture
+
     assert "TQEX_DUCKDB_EXTENSION" in sql_interface
+    assert "tqex sql" in sql_interface
     assert "python -m tqex sql" in sql_interface
+    assert "kernel_tier" in sql_interface
+    assert "operator_family" in sql_interface
+    assert "--read-only" in sql_interface
+    assert "--require-native" in sql_interface
+
     assert "TQEX DuckDB extension is missing" in troubleshooting
-    assert "loaded through the source-built Python driver" in architecture
-    assert "legacy Python migration path" in roadmap
-    assert "python -m tqex sql" in spec
-    assert "at most 8 CPU cores" in spec
-    assert "8-core CPU cap" in (PROJECT_ROOT / "docs/benchmarks.md").read_text(
-        encoding="utf-8"
-    )
-    assert "[project.scripts]" not in pyproject
+    assert "CUDA_ARCH_LIST" in troubleshooting
+    assert "--mode tqex-hybrid --device cpu" in troubleshooting
+    assert "--read-only" in troubleshooting
+
+    assert "8-core CPU cap" in benchmarks
+    assert "2026-12-06-clickbench-100m-gpu-sota-hot-run.md" in benchmarks
+    assert "benchmarks/clickbench/README.md" in benchmarks
+    assert "docs/benchmarks/archive/" in benchmarks
+    assert "test_workloads/TPCH/" not in benchmarks
+
+    assert "aarch64" in roadmap
+    assert "Multi-Fragment Hybrid CPU-GPU" in roadmap
+
+    assert "native/tilelang/tcr_fused_ops.py" in extending
+    assert "native/tilelang/generate_kernels.py" in extending
+    assert "RecordExecutionPath" in extending
+    assert "operator-support-matrix.md" in extending
+    assert "check_anti_hack.py" in extending
+    assert "check_rocm_portability.py" in extending
+    assert "check_tilelang_codegen.py" in extending
+
+    for gov_doc in (agents, contributing):
+        assert "Makefile" in gov_doc
+        assert "docs/extending-kernels.md" in gov_doc
+        assert "docs/operator-support-matrix.md" in gov_doc
+        assert "test_workloads/clickbench/" in gov_doc
+        assert "legacy/" in gov_doc
+        assert "check_anti_hack.py" in gov_doc
+        assert "check_rocm_portability.py" in gov_doc
+        assert "check_tilelang_codegen.py" in gov_doc
+        assert "test_workloads/TPCH/" not in gov_doc
+
+    # Package metadata & console entrypoint
+    assert "[project.scripts]" in pyproject
+    assert 'tqex = "tqex.cli:main"' in pyproject
     assert 'authors = [{name = "TenzzaLab"}]' in pyproject
     assert 'maintainers = [{name = "TenzzaLab"}]' in pyproject
     assert "  - name: TenzzaLab" in citation
     assert 'version = "0.1.0.dev0"' in pyproject
     assert "version: 0.1.0.dev0" in citation
     assert "date-released:" not in citation
-    assert "ClickBench 100M" in readme
-    assert "not yet claimed as implemented" in readme
+
+    # Colab notebook validity
+    notebook = json.loads(
+        (PROJECT_ROOT / "notebooks/tqex_gpu_quickstart.ipynb").read_text(encoding="utf-8")
+    )
+    assert notebook.get("nbformat", 0) >= 4
+    cells = notebook.get("cells", [])
+    assert any(cell.get("cell_type") == "markdown" and cell.get("source") for cell in cells)
+    assert any(cell.get("cell_type") == "code" and cell.get("source") for cell in cells)
+
+
+def test_operator_support_matrix_covers_resident_c_abi_and_fused_families():
+    matrix = (PROJECT_ROOT / "docs/operator-support-matrix.md").read_text(encoding="utf-8")
+
+    # 1. Every function pointer in native/include/tqex_gpu_column_store_c_api.h
+    c_api = (PROJECT_ROOT / "native/include/tqex_gpu_column_store_c_api.h").read_text(
+        encoding="utf-8"
+    )
+    abi_members = re.findall(r"\(\*([A-Za-z0-9_]+)\)\s*\(", c_api)
+    assert abi_members, "expected GpuColumnStoreAPI function pointers"
+    missing_abi = [sym for sym in abi_members if sym not in matrix]
+    assert not missing_abi, f"GpuColumnStoreAPI symbols missing from support matrix: {missing_abi}"
+    assert "tqex_gpu_column_store_v1" in matrix
+
+    # 2. Every literal RecordExecutionPath("fused", "...") and ungrouped_fused_family string
+    fused_families: set[str] = set()
+    for path in sorted((PROJECT_ROOT / "duckdb_extension/src/tqex").rglob("*")):
+        if not path.is_file() or path.suffix not in {".cpp", ".hpp", ".inc"}:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for match in re.finditer(
+            r'RecordExecutionPath\s*\(\s*"fused"\s*,\s*"([a-z0-9_]+)"\s*\)', text
+        ):
+            fused_families.add(match.group(1))
+        for match in re.finditer(r'ungrouped_fused_family\s*=\s*"([a-z0-9_]+)"', text):
+            fused_families.add(match.group(1))
+        for match in re.finditer(
+            r'\?\s*"(streaming_compact_case)"\s*:\s*"(streaming_compact_count)"', text
+        ):
+            fused_families.add(match.group(1))
+            fused_families.add(match.group(2))
+
+    assert fused_families, "expected fused operator_family strings in duckdb_extension/src/tqex"
+    missing_families = sorted(fam for fam in fused_families if fam not in matrix)
+    assert not missing_families, f"fused operator_family strings missing from support matrix: {missing_families}"
+
+    # 3. Every NativePlanKindDefaultOperatorFamily value + duckdb_fallback
+    hook_cpp = (PROJECT_ROOT / "duckdb_extension/src/tqex_optimizer_hook.cpp").read_text(
+        encoding="utf-8"
+    )
+    fn_match = re.search(
+        r"NativePlanKindDefaultOperatorFamily\([^)]*\)\s*\{(.*?)\n\}", hook_cpp, re.S
+    )
+    assert fn_match, "NativePlanKindDefaultOperatorFamily not found in tqex_optimizer_hook.cpp"
+    tcr_families = sorted(set(re.findall(r'return\s+"([a-z0-9_]+)"', fn_match.group(1))))
+    assert tcr_families
+    missing_tcr = [fam for fam in tcr_families if fam not in matrix]
+    assert not missing_tcr, f"tcr_pipeline operator_family strings missing from support matrix: {missing_tcr}"
+    assert "duckdb_fallback" in matrix
 
 
 def test_release_security_and_ci_metadata_are_consistent():
@@ -85,6 +227,7 @@ def test_release_security_and_ci_metadata_are_consistent():
     assert "Do not open a public issue" in security
     assert "do not use the vulnerability channel for conduct reports" in conduct
     assert "Copyright 2026 TenzzaLab" in notice
+    # Preserved baseline CI workflow invariants (new CI guard assertions live in test_ci_workflow.py)
     assert "permissions:\n  contents: read" in workflow
     assert "test/test_documentation.py" in workflow
     assert "test_libtorch_hash_join_c_api.py" in workflow
@@ -111,15 +254,23 @@ def test_documented_local_cli_entrypoints_have_working_help():
         [sys.executable, "-m", "test_workloads.tpch.prepare_tpch", "--help"],
         [sys.executable, "-m", "test_workloads.tpch.verify_tpch", "--help"],
         [sys.executable, "-m", "test_workloads.tpch.run_tpch", "--help"],
-        [sys.executable, "-m", "test_workloads.tpch.prepare_legacy_tpch", "--help"],
-        [sys.executable, "test_workloads/TPCH/main.py", "--help"],
-        [sys.executable, "test_workloads/TPCH/verify_clickbench.py", "--help"],
-        [sys.executable, "test_workloads/TPCH/benchmark_native_vs_duckdb.py", "--help"],
-        [sys.executable, "test_workloads/TPCH/benchmark_fused_where_select.py", "--help"],
+        [sys.executable, "test_workloads/clickbench/verify_clickbench.py", "--help"],
+        [sys.executable, "test_workloads/clickbench/benchmark_native_vs_duckdb.py", "--help"],
+        [sys.executable, "test_workloads/clickbench/benchmark_fused_where_select.py", "--help"],
+        [sys.executable, "benchmarks/clickbench/verify_oracle.py", "--help"],
+        [sys.executable, "benchmarks/clickbench/run_random_vs_clickhouse.py", "--help"],
     ]
+    for candidate in (
+        Path(sys.executable).parent / "tqex",
+        PROJECT_ROOT / ".venv" / "bin" / "tqex",
+    ):
+        if candidate.is_file():
+            commands.insert(0, [str(candidate), "sql", "--help"])
+            break
+
     for command in commands:
         result = subprocess.run(command, cwd=PROJECT_ROOT, capture_output=True, text=True)
-        assert result.returncode == 0, result.stderr
+        assert result.returncode == 0, f"{command}: {result.stderr}"
         assert "usage:" in result.stdout.lower()
 
 

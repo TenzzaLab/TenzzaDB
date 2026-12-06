@@ -1,106 +1,158 @@
 # SQL Interface
 
-SQL text is the only public query language. The Python package is a thin connection driver; it does not parse SQL or construct query-specific pipelines.
+Standard SQL is the only public query language in TQEX. The `tqex` Python package is a thin DuckDB 1.3.0 connection driver and CLI; it never parses SQL itself or dispatches query-ID-specific pipelines.
 
-The published package is source-only. It does not bundle the DuckDB extension or the native LibTorch library. Build them locally, then either let the repo-local default search path find `duckdb_extension/build/release/extension/tqex_planner/tqex_planner.duckdb_extension` or point `TQEX_DUCKDB_EXTENSION` / `extension_path=` at a built extension file.
+The wheel is currently source-only and does not bundle `tqex_planner.duckdb_extension` or the native GPU/CPU shared libraries (`libtqex_rocm_fast.so`, `libtqex_libtorch.so`). Build them with `make setup && make build`; `tqex.connect()` automatically discovers the repository build at `duckdb_extension/build/release/extension/tqex_planner/tqex_planner.duckdb_extension`, or you can override the path with `TQEX_DUCKDB_EXTENSION` or `extension_path=`.
 
-For an AMD GPU with ROCm LibTorch, see the [opt-in HIP build instructions](benchmarks/2026-11-18-clickbench-rocm-first-execution.md#build-and-enable). The device is still named `cuda:N` by PyTorch on ROCm.
+On AMD ROCm systems, PyTorch names HIP devices `cuda:N` (e.g., `--device cuda:0`). See [2026-11-18 ROCm execution notes](benchmarks/2026-11-18-clickbench-rocm-first-execution.md) and [Troubleshooting](troubleshooting.md#amd-rocm-hip-builds) for ROCm build details.
 
-## CLI
+---
 
-Execute inline SQL through the module entrypoint:
+## CLI (`tqex sql` & `python -m tqex sql`)
+
+`make setup` installs the editable `tqex` console entrypoint at `.venv/bin/tqex` (via `[project.scripts] tqex = "tqex.cli:main"` in `pyproject.toml`). Both `.venv/bin/tqex sql` and `.venv/bin/python -m tqex sql` execute the identical CLI.
+
+Run an inline query on GPU and inspect white-box telemetry:
 
 ```bash
-.venv/bin/python -m tqex sql \
-  --database benchmark.duckdb \
-  --mode duckdb \
-  --cpu-threads 8 \
-  --query "SELECT count(*) FROM hits"
+.venv/bin/tqex sql \
+  --database analytics.duckdb \
+  --mode tqex-gpu \
+  --device cuda:0 \
+  --read-only \
+  --require-native \
+  --show-status \
+  --query "SELECT url, COUNT(*) AS hits FROM events WHERE url LIKE '%checkout%' GROUP BY url ORDER BY hits DESC LIMIT 5"
 ```
 
-Execute a UTF-8 SQL file and emit JSON:
+Run a UTF-8 SQL file (or `--file -` for stdin) and emit machine-readable JSON:
 
 ```bash
 .venv/bin/python -m tqex sql \
-  --database benchmark.duckdb \
+  --database analytics.duckdb \
   --mode auto \
-  --fusion auto \
+  --read-only \
   --format json \
+  --show-status \
   --file query.sql
 ```
 
-Use `--file -` for stdin. Output formats are `table`, `csv`, and `json`. `--show-status` writes the TQEX support/execution snapshot to stderr so result output stays machine-readable.
+Output formats are `table` (default), `csv`, and `json` on `stdout`. `--show-status` prints the 72-column JSON status snapshot to `stderr` so `stdout` stays clean and parseable.
 
-## Python API
+### Consequential Defaults
+
+| Flag / Argument | Default | Effect & Important Semantics |
+|---|---|---|
+| `--database` / `database` | `:memory:` | Target DuckDB file or in-memory database. |
+| `--mode` / `mode` | `auto` | Whole-query engine selection: `auto`, `tqex-gpu`, `tqex-hybrid`, or `duckdb`. |
+| `--device` / `device` | `auto` | Target device: `auto`, `cpu`, or `cuda:N` (covers both NVIDIA CUDA and AMD ROCm HIP). |
+| `--cpu-threads` / `cpu_threads` | `8` | Per-connection DuckDB thread cap and LibTorch intra-op thread refresh (`1..8`; values outside `1..8` are rejected). |
+| `--memory-limit` / `memory_limit` | `6GB` | Per-connection DuckDB memory limit (`<positive int>(KB\|MB\|GB\|TB)`). |
+| `--temp-directory` / `temp_directory` | `None` | Optional explicit DuckDB disk spill directory. |
+| `--read-only` / `read_only` | `False` | **Important**: Passing `--read-only` (`read_only=True`) on a checkpointed DuckDB database enables **persistent GPU column-store residency** (`COL_FIXED` + 64K-row ZoneMaps, `COL_VARCHAR_DICT`, raw GPU FSST) and read-only storage fast paths (`storage_minmax`, `storage_pruned_empty`) across queries. Writable connections (`read_only=False`) bypass persistent VRAM caching to prevent stale reads after DML writes. |
+| `--require-native` / `require_native` | `False` | Sets `tqex_required=true`; unsupported SQL fails closed with exit code `1` instead of falling back to DuckDB. |
+| `--fusion` / `fusion` | `auto` | Fixed-width CPU expression fusion policy: `off`, `auto`, or `required`. |
+| `--extension` / `extension_path` | `None` | Explicit path to `tqex_planner.duckdb_extension` (overrides `TQEX_DUCKDB_EXTENSION` and repo discovery). |
+| `--format` | `table` | `stdout` result rendering: `table`, `csv`, or `json`. |
+| `--show-status` | `False` | Emit the `tqex_hook_status()` JSON snapshot to `stderr`. |
+
+---
+
+## Python API (`tqex.connect`)
 
 ```python
 import tqex
 
 with tqex.connect(
-    "benchmark.duckdb", mode="duckdb", device="auto", fusion="auto", cpu_threads=8
+    "analytics.duckdb",
+    mode="tqex-gpu",
+    device="cuda:0",
+    read_only=True,
+    require_native=True,
+    cpu_threads=8,
+    memory_limit="6GB",
 ) as con:
-    rows = con.execute("SELECT 40 + 2").fetchall()
+    rows = con.execute(
+        "SELECT region_id, COUNT(*) AS cnt FROM events GROUP BY region_id ORDER BY cnt DESC LIMIT 5"
+    ).fetchall()
     status = con.status()
+    print(status["kernel_tier"], status["operator_family"])
 ```
 
-`connect()` loads the pinned local extension and sets connection-local execution options.
-`device` accepts `auto`, `cpu`, or `cuda:N`; the same values are exposed by CLI `--device` and DuckDB `SET tqex_device`. Hybrid `auto` can fall back from unavailable CUDA to LibTorch CPU. `tqex-gpu` never silently downgrades to CPU.
-`cpu_threads` and CLI `--cpu-threads` accept 1 through 8 and default to 8.
-DuckDB applies the value per connection. LibTorch's intra-op pool is
-process-global; TQEX refreshes it from the active driver setting whenever it
-creates a native batch. Larger values are rejected before opening the database,
-so concurrent connections can change the value but can never exceed 8 cores.
+`tqex.connect()` promotes the loaded Python `duckdb` wheel symbols with `RTLD_GLOBAL` on Linux (so the C++ extension shares the exact DuckDB built-in function registry rather than linking a duplicate copy), loads `tqex_planner.duckdb_extension`, and configures connection-local settings (`tqex_execution_mode`, `tqex_device`, `tqex_required`, `tqex_expression_fusion`).
 
-`fusion` and CLI `--fusion` accept `off`, `auto`, or `required` and set the connection-local `tqex_expression_fusion` option. `off` always uses the separate filter/expression ATen path. `auto` selects the production-qualified CPU filtered-linear provider for a same-column INT32 comparison plus affine SUM/COUNT plan and otherwise keeps the mature ATen path. `required` also exposes other numeric types and the slower generic CPU scalar provider or fails during prepare when no provider is available. CUDA and ROCm currently remain on the device-neutral unfused path.
+---
 
-## Modes and fallback
+## Execution Modes & Fallback Semantics
 
-- `duckdb`: always keep the complete DuckDB CPU plan.
-- `tqex-gpu`: require a complete TQEX plan and CUDA-capable native operators.
-- `tqex-hybrid`: require a complete TQEX plan; placement occurs only inside the TQEX runtime.
-- `auto`: select one complete engine at prepare time.
+| Mode | Owner | Behavior |
+|---|---|---|
+| `auto` | TQEX or DuckDB | Lowers supported queries to childless `PhysicalTqexExecution` (`fused` or `tcr_pipeline`); unsupported queries run untouched on DuckDB CPU (`duckdb_fallback`). |
+| `tqex-gpu` | TQEX (GPU) | Executes all relational compute on CUDA / AMD ROCm (`cuda:N`); never silently downgrades to CPU. |
+| `tqex-hybrid` | TQEX (GPU or CPU) | Runs a complete childless native plan on the selected GPU or CPU backend (`--device cpu` or `--device cuda:N`). |
+| `duckdb` | DuckDB 1.3.0 | Runs the untouched DuckDB CPU plan (independent baseline and correctness oracle). |
 
-`--require-native` sets `tqex_required=true`. Unsupported lowering fails before execution with `NATIVE_PLAN_UNAVAILABLE` plus a stable support code/path. This flag is mandatory for workload migration claims.
+There is no partial-offload operator splicing: every query finishes with `native_physical_children == 0` in TQEX or runs completely in DuckDB.
 
-## Status fields
+---
 
-`connection.status()` reads `tqex_hook_status()` without changing its counters. Key fields include:
+## Representative CLI Failure & Recovery States
 
-- requested mode and selected engine;
-- support code, message, and plan path;
-- native physical child count;
-- native plan/execution counters;
-- DuckDB fallback counters;
-- native backend errors.
-- maximum CPU core cap (`max_cpu_cores`, currently 8).
-- expression fusion policy and whether a fused provider was selected.
+The CLI renders concise, actionable errors on `stderr` without raw Python tracebacks:
 
-There is no partial-offload mode. `auto` reports either `selected_engine=tqex` for a complete childless plan or `selected_engine=duckdb` for the untouched DuckDB plan.
+| Scenario | Exit Code | Observable Output & Recovery Guidance |
+|---|---:|---|
+| Missing `tqex_planner.duckdb_extension` | `1` | Prints the attempted extension path(s) and recovery command: `Build it with make build (or make -C duckdb_extension), or set TQEX_DUCKDB_EXTENSION to an existing build.` |
+| `--mode tqex-gpu` on CPU-only host / `--device cpu` / unavailable GPU | `1` | Reports the unavailable GPU device and suggests `--mode tqex-hybrid --device cpu` for native CPU execution or `--mode auto` to allow DuckDB fallback. |
+| `--require-native` on unsupported SQL pattern | `1` | Exits `1` with zero `stdout` rows, printing `NATIVE_PLAN_UNAVAILABLE` and the exact support reason (e.g., `UNSUPPORTED_EXPRESSION`), with zero silent fallback. |
+| `--mode auto` on unsupported SQL pattern | `0` | Emits valid query rows on `stdout`; `--show-status` reports `"selected_engine": "duckdb"`, `"kernel_tier": "duckdb_fallback"`, `"operator_family": "duckdb"`. |
 
-## Benchmark selectors
+---
 
-ClickBench and TPC-H runners accept query IDs only to select bundled canonical SQL. The selected SQL goes through the same connection API as user-provided SQL.
+## White-Box Observability: 72-Column `tqex_hook_status()`
 
-## Large-scale diagnostics
+`connection.status()` (and `--show-status`) reads `SELECT * FROM tqex_hook_status()`, returning a 72-column snapshot without mutating execution telemetry:
 
-The native safety defaults remain the bounded acceptance profile. The ClickBench
-benchmark runner detects a full hits table (at least 10M rows) and opts into
-wider capacities for that process unless the caller already set them. TPC-H SF1
-and the ClickBench 1M slice continue to use the smaller defaults. These
-environment variables are read once per process and are clamped to the hard
-safety limits in the extension:
+```json
+{
+  "requested_mode": "tqex-gpu",
+  "selected_engine": "tqex",
+  "support_code": "SUPPORTED",
+  "kernel_tier": "fused",
+  "operator_family": "filtered_string_contains_grouped_agg",
+  "native_physical_children": 0,
+  "cpu_fallback_executions": 0
+}
+```
 
-- `TQEX_NATIVE_GROUPED_MAX_GROUPS` (default 10,000,000)
-- `TQEX_VARCHAR_DICTIONARY_MAX_ROWS` (default 10,000,000)
-- `TQEX_VARCHAR_DICTIONARY_MAX_STRING_BYTES` (default 512 MiB)
-- `TQEX_VARCHAR_DICTIONARY_RESERVATION_BYTES` (default 512 MiB)
-- `TQEX_VARCHAR_DICTIONARY_RESIDENT_CAP_BYTES` (default 512 MiB)
-- `TQEX_NATIVE_RESIDENT_CACHE_BYTES` (default 4 GiB)
-- `TQEX_RESIDENT_CACHE_CAP_BYTES`, `TQEX_RESIDENT_EXECUTION_HEADROOM_BYTES`,
-  and `TQEX_RESIDENT_TOTAL_LIVE_BYTES` (defaults 4 GiB, 2 GiB, and 6 GiB)
-- `TQEX_STRING_CASE_DICTIONARY_RESULT_BYTES`,
-  `TQEX_VARCHAR_PREDICATE_LUT_CACHE_BYTES`, and
-  `TQEX_VARCHAR_TRANSFORM_LUT_CACHE_BYTES` (default 64 MiB each)
+Key fields include:
 
-The persistent ordered VARCHAR Top-N path is limited to one 2M-row morsel; larger
-base tables use the bounded sort fallback instead of failing at update time.
+- **Execution tier & operator identity (columns 70–71)**:
+  - `kernel_tier`: `"fused"` (AOT TileLang / resident GPU column store / streaming GPU or storage fast path), `"tcr_pipeline"` (composable TCR/ATen operator or stage graph), `"duckdb_fallback"` (DuckDB CPU), or `"none"` (pre-execution or `PREPARE`-only).
+  - `operator_family`: exact general SQL operator family name (e.g., `ungrouped_fixed_aggregate`, `grouped_fixed_count_topn`, `filtered_string_contains_grouped_agg`, `filtered_order_topn`, `tcr_stage_graph`, `duckdb`, or `""` when `"none"`). See the [Operator Support Matrix](operator-support-matrix.md) for every possible value.
+- **Whole-query ownership & support diagnostics**: `requested_mode`, `selected_engine`, `support_code`, `support_message`, `support_plan_path`, `native_physical_children`, `native_query_plans`, `native_query_executions`, `cpu_fallback_executions`, `last_error`, `last_native_error`.
+- **Resource & timing telemetry**: `max_cpu_cores` (8), `native_scan_time_ns`, `native_append_time_ns`, `native_compute_time_ns`, `expression_fusion_policy`, `expression_fusion_selected`.
+- **Residency & replay cache counters**: `stage_scan_cache_*`, `joined_result_cache_*`, `aggregate_batch_cache_*`, `lex_dictionary_cache_*`, `column_page_cache_*`, and `cuda_graph_*`.
+
+**Telemetry invariants**:
+- Calling `connection.status()` repeatedly returns identical snapshots (zero self-wipe).
+- Interleaving `PREPARE` and `EXECUTE` across TQEX-native and DuckDB-fallback statements updates `selected_engine`, `kernel_tier`, and `operator_family` cleanly on every `EXECUTE` with zero stale-state bleed-over.
+
+---
+
+## Out-of-Box Full-Scale Capacity Defaults (`"tuned": "no"`)
+
+All 10 native admission/reservation ceilings default to full-scale values so 100M-row queries run out-of-the-box with **zero** custom `TQEX_*` tuning environment variables. All ceilings are virtual admission limits (never eagerly allocated RAM) and remain overridable via environment variables:
+
+- `TQEX_NATIVE_GROUPED_MAX_GROUPS`: default `268,435,456` (max `268,435,456`)
+- `TQEX_VARCHAR_DICTIONARY_MAX_ROWS`: default `268,435,456` (max `268,435,456`)
+- `TQEX_VARCHAR_DICTIONARY_MAX_STRING_BYTES`: default `40 GiB` (max `64 GiB`)
+- `TQEX_VARCHAR_DICTIONARY_RESERVATION_BYTES`: default `40 GiB` (max `64 GiB`)
+- `TQEX_VARCHAR_DICTIONARY_RESIDENT_CAP_BYTES`: default `48 GiB` (max `64 GiB`)
+- `TQEX_NATIVE_RESIDENT_CACHE_BYTES`: default `64 GiB` (max `64 GiB`)
+- `TQEX_STRING_CASE_DICTIONARY_RESULT_BYTES`: default `1 GiB` (max `16 GiB`)
+- `TQEX_RESIDENT_TOTAL_LIVE_BYTES`: default `128 GiB` (max `128 GiB`)
+- `TQEX_RESIDENT_CACHE_CAP_BYTES`: default `64 GiB` (max `64 GiB`)
+- `TQEX_RESIDENT_EXECUTION_HEADROOM_BYTES`: default `8 GiB` (max `16 GiB`)
+
+Set `TQEX_GPU_COLUMN_STORE=0` only when explicitly benchmarking or debugging without persistent VRAM column residency.
