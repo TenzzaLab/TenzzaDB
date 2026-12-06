@@ -1,14 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0
 Value GroupedKeyValue(const LogicalType &type, int64_t group_id);
 
+static bool FusedLenTableFilterIsNonEmptyString(const TableFilter &tf) {
+    if (tf.filter_type == TableFilterType::OPTIONAL_FILTER) {
+        const auto &opt = tf.Cast<OptionalFilter>();
+        return opt.child_filter && FusedLenTableFilterIsNonEmptyString(*opt.child_filter);
+    }
+    if (tf.filter_type == TableFilterType::CONJUNCTION_AND) {
+        const auto &conj = tf.Cast<ConjunctionAndFilter>();
+        const TableFilter *found = nullptr;
+        for (idx_t i = 0; i < conj.child_filters.size(); ++i) {
+            const auto &ch = conj.child_filters[i];
+            if (!ch) continue;
+            if (ch->filter_type == TableFilterType::IS_NOT_NULL) continue;
+            if (found) return false;
+            found = ch.get();
+        }
+        return found && FusedLenTableFilterIsNonEmptyString(*found);
+    }
+    if (tf.filter_type != TableFilterType::CONSTANT_COMPARISON) return false;
+    const auto &cmp = tf.Cast<ConstantFilter>();
+    return cmp.comparison_type == ExpressionType::COMPARE_NOTEQUAL &&
+           !cmp.constant.IsNull() && cmp.constant.type() == LogicalType::VARCHAR &&
+           cmp.constant.GetValue<string>().empty();
+}
+
 bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSourceState &state,
                      DataChunk &out) {
     using namespace tqex_length_avg;
     NativePreparedAvgWindowShape shape;
     if (!p.aggregate_backend || p.aggregate_backend.Metadata()->DeviceIndex() != 0 ||
         !TryGetPreparedAvgWindowShape(p, shape, true) || state.resident_cache_hit ||
-        state.resident_cache_build ||
-        !state.CanReadRawVarchar(p) ||
+        p.cuda_graph_policy == TqexFusionPolicy::REQUIRED ||
+        state.varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::REQUIRED ||
         p.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
         !p.scan->projection_ids.empty() || !p.filter_clauses.empty() || p.filter_program ||
         p.fused_expression_program || p.string_filters.size() != 1 || p.grouped_limit > FLWindow)
@@ -27,40 +51,47 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
         return false;
     const bool byte_length = p.string_transforms[0].kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH;
 #ifdef TQEX_PACKED_VARCHAR_130
-    if (byte_length && !scan.column_ids[shape.spec.key_slot].IsVirtualColumn() &&
+    if (!scan.column_ids[shape.spec.key_slot].IsVirtualColumn() &&
         !scan.column_ids[shape.spec.value_slot].IsVirtualColumn()) {
         bool filters_ok = !ScanFiltersPushed(p);
         if (!filters_ok && scan.table_filters->filters.size() == 1) {
             const auto &tf_entry = *scan.table_filters->filters.begin();
-            if (tf_entry.first == shape.spec.value_slot &&
-                tf_entry.second->filter_type == TableFilterType::CONSTANT_COMPARISON) {
-                const auto &cmp = tf_entry.second->Cast<ConstantFilter>();
-                filters_ok = (cmp.comparison_type == ExpressionType::COMPARE_NOTEQUAL &&
-                              !cmp.constant.IsNull() && cmp.constant.type() == LogicalType::VARCHAR &&
-                              cmp.constant.GetValue<string>().empty());
+            if (tf_entry.first == shape.spec.value_slot) {
+                filters_ok = FusedLenTableFilterIsNonEmptyString(*tf_entry.second);
             }
         }
         if (filters_ok) {
             auto &dt = bind.table.Cast<DuckTableEntry>();
             const auto *store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
             const uint64_t total_rows = dt.GetStorage().GetTotalRows();
-            if (store && total_rows > 0 && TqexGpuStoreEnabled() &&
+            const unsigned win = static_cast<unsigned>(p.grouped_limit + p.grouped_offset);
+            const bool has_len_avg_op =
+                store && (store->res_fixed_len_avg_topn_v2 != nullptr ||
+                          (byte_length && store->res_fixed_len_avg_topn != nullptr));
+            if (has_len_avg_op && win > 0u && total_rows > 0 && TqexGpuStoreEnabled() &&
                 TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
                 const StorageIndex key_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[shape.spec.key_slot]);
                 const StorageIndex str_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[shape.spec.value_slot]);
-                const unsigned sw = TqexGpuStoreWorkers(ctx.client, total_rows);
+                const uint64_t th = TqexGpuTableHash(dt);
                 p.aggregate_backend.Wait();
-                if (EnsureGpuFixedColumn(ctx.client, dt, key_si, key_type, sw, store) &&
-                    EnsureGpuVarcharColumn(ctx.client, dt, str_si, sw, store)) {
-                    const unsigned win = static_cast<unsigned>(p.grouped_limit + p.grouped_offset);
+                if (EnsureGpuFixedCompColumn(ctx.client, dt, th, total_rows, key_si, key_type, store) &&
+                    EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, str_si, store)) {
                     std::vector<tqex_gpu_store::FixedLenAvgRow> res_rows(win);
                     unsigned res_n = 0;
-                    const int res_rc = store->res_fixed_len_avg_topn(
-                        TqexGpuTableHash(dt), total_rows,
-                        static_cast<uint32_t>(key_si.GetPrimaryIndex()),
-                        static_cast<uint32_t>(str_si.GetPrimaryIndex()),
-                        /*filter_nonempty=*/1, shape.spec.min_activity_count,
-                        shape.spec.descending ? 1 : 0, win, res_rows.data(), &res_n);
+                    const int res_rc = store->res_fixed_len_avg_topn_v2
+                        ? store->res_fixed_len_avg_topn_v2(
+                              th, total_rows,
+                              static_cast<uint32_t>(key_si.GetPrimaryIndex()),
+                              static_cast<uint32_t>(str_si.GetPrimaryIndex()),
+                              byte_length ? 1 : 0, /*filter_nonempty=*/1,
+                              shape.spec.min_activity_count,
+                              shape.spec.descending ? 1 : 0, win, res_rows.data(), &res_n)
+                        : store->res_fixed_len_avg_topn(
+                              th, total_rows,
+                              static_cast<uint32_t>(key_si.GetPrimaryIndex()),
+                              static_cast<uint32_t>(str_si.GetPrimaryIndex()),
+                              /*filter_nonempty=*/1, shape.spec.min_activity_count,
+                              shape.spec.descending ? 1 : 0, win, res_rows.data(), &res_n);
                     if (res_rc == 0) {
                         const unsigned begin = std::min<unsigned>(static_cast<unsigned>(p.grouped_offset), res_n);
                         const unsigned end = std::min<unsigned>(begin + static_cast<unsigned>(p.grouped_limit), res_n);
@@ -78,7 +109,8 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                             }
                         }
                         if (std::getenv("TQEX_LENGTH_AVG_TRACE")) {
-                            std::fprintf(stderr, "TQEX_RES_FIXED_LEN_AVG rows=%u\n", end - begin);
+                            std::fprintf(stderr, "TQEX_RES_FIXED_LEN_AVG rows=%u mode=%s\n",
+                                         end - begin, byte_length ? "bytes" : "utf8");
                         }
                         if (state.hook_state_ref) {
                             state.hook_state_ref->RecordExecutionPath("fused", "grouped_fixed_length_avg_topn");
@@ -90,6 +122,9 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
         }
     }
 #endif
+    if (state.resident_cache_build || !state.CanReadRawVarchar(p)) {
+        return false;
+    }
     const auto *api = p.aggregate_backend.Metadata()->LengthAvgAPI(byte_length);
     if (!api)
         return false;
