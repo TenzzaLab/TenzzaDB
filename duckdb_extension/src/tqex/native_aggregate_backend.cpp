@@ -9458,6 +9458,11 @@ const tqex_tcr_fused::StringCountTopNAPI *NativeAggregateBackend::StringCountTop
     return get ? get() : nullptr;
 }
 
+const tqex_gpu_store::GpuColumnStoreAPI *NativeAggregateBackend::GpuColumnStoreAPI() const {
+    const auto get = LoadSymbol<decltype(&tqex_gpu_column_store_v1)>(handle, "tqex_gpu_column_store_v1");
+    return get ? get() : nullptr;
+}
+
 const tqex_int_distinct::API *NativeAggregateBackend::IntDistinctAPI() const {
     const auto get = LoadSymbol<decltype(&tqex_rocm_int_distinct_v1)>(handle, "tqex_rocm_int_distinct_v1");
     return get ? get() : nullptr;

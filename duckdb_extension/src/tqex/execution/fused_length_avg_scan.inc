@@ -26,6 +26,67 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
     if (!bind.table.IsDuckTable() || bind.table.GetStorage().GetTotalRows() > (1ULL << 27))
         return false;
     const bool byte_length = p.string_transforms[0].kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH;
+#ifdef TQEX_PACKED_VARCHAR_130
+    if (byte_length && !scan.column_ids[shape.spec.key_slot].IsVirtualColumn() &&
+        !scan.column_ids[shape.spec.value_slot].IsVirtualColumn()) {
+        bool filters_ok = !ScanFiltersPushed(p);
+        if (!filters_ok && scan.table_filters->filters.size() == 1) {
+            const auto &tf_entry = *scan.table_filters->filters.begin();
+            if (tf_entry.first == shape.spec.value_slot &&
+                tf_entry.second->filter_type == TableFilterType::CONSTANT_COMPARISON) {
+                const auto &cmp = tf_entry.second->Cast<ConstantFilter>();
+                filters_ok = (cmp.comparison_type == ExpressionType::COMPARE_NOTEQUAL &&
+                              !cmp.constant.IsNull() && cmp.constant.type() == LogicalType::VARCHAR &&
+                              cmp.constant.GetValue<string>().empty());
+            }
+        }
+        if (filters_ok) {
+            auto &dt = bind.table.Cast<DuckTableEntry>();
+            const auto *store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
+            const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+            if (store && total_rows > 0 && TqexGpuStoreEnabled() &&
+                TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
+                const StorageIndex key_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[shape.spec.key_slot]);
+                const StorageIndex str_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[shape.spec.value_slot]);
+                const unsigned sw = TqexGpuStoreWorkers(ctx.client, total_rows);
+                p.aggregate_backend.Wait();
+                if (EnsureGpuFixedColumn(ctx.client, dt, key_si, key_type, sw, store) &&
+                    EnsureGpuVarcharColumn(ctx.client, dt, str_si, sw, store)) {
+                    const unsigned win = static_cast<unsigned>(p.grouped_limit + p.grouped_offset);
+                    std::vector<tqex_gpu_store::FixedLenAvgRow> res_rows(win);
+                    unsigned res_n = 0;
+                    const int res_rc = store->res_fixed_len_avg_topn(
+                        TqexGpuTableHash(dt), total_rows,
+                        static_cast<uint32_t>(key_si.GetPrimaryIndex()),
+                        static_cast<uint32_t>(str_si.GetPrimaryIndex()),
+                        /*filter_nonempty=*/1, shape.spec.min_activity_count,
+                        shape.spec.descending ? 1 : 0, win, res_rows.data(), &res_n);
+                    if (res_rc == 0) {
+                        const unsigned begin = std::min<unsigned>(static_cast<unsigned>(p.grouped_offset), res_n);
+                        const unsigned end = std::min<unsigned>(begin + static_cast<unsigned>(p.grouped_limit), res_n);
+                        out.SetCardinality(end - begin);
+                        for (unsigned i = begin; i < end; ++i) {
+                            const auto &r = res_rows[i];
+                            for (idx_t c = 0; c < p.types.size(); ++c) {
+                                const auto src = p.grouped_output_sources[c];
+                                out.SetValue(c, i - begin,
+                                             src == 0 ? (r.is_null ? Value(key_type)
+                                                                   : GroupedKeyValue(key_type, r.key))
+                                             : src == 1 + shape.avg_aggregate_index
+                                                 ? Value::DOUBLE(double(r.len_sum) / double(r.count))
+                                                 : Value::BIGINT(static_cast<int64_t>(r.count)));
+                            }
+                        }
+                        if (std::getenv("TQEX_LENGTH_AVG_TRACE")) {
+                            std::fprintf(stderr, "TQEX_RES_FIXED_LEN_AVG rows=%u\n", end - begin);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+#endif
     const auto *api = p.aggregate_backend.Metadata()->LengthAvgAPI(byte_length);
     if (!api)
         return false;

@@ -864,6 +864,557 @@ def make_tcr_fused_fsst_decode_batch(block_threads: int = 256):
     return tcr_fused_fsst_decode_batch
 
 
+def make_tcr_res_filter_count_i8(block_threads: int = 256, num_blocks: int = 512):
+    """Resident int8_t filtered COUNT(*) with grid-stride loop (512 blocks, wave32/wave64 safe)."""
+    N = T.symbolic("N")
+
+    @T.prim_func
+    def tcr_res_filter_count_i8(
+        Values: T.Tensor((N,), "int8"),
+        Valid: T.Tensor((N,), "uint8"),
+        HasValid: T.int32,
+        PredMode: T.int32,  # 0:!=, 1:==, 2:>, 3:<
+        CmpVal: T.int32,
+        OutCount: T.Tensor((1,), "int64"),
+    ):
+        with T.Kernel(num_blocks, threads=block_threads) as bx:
+            tx = T.get_thread_binding(0)
+            smem = T.alloc_shared((block_threads,), "int64")
+            acc = T.alloc_local((1,), "int64")
+            acc[0] = T.int64(0)
+            stride = num_blocks * block_threads
+            iters = (N + stride - 1) // stride
+            for k in T.serial(iters):
+                idx = k * stride + bx * block_threads + tx
+                if idx < N:
+                    ok = T.if_then_else(HasValid == 0, 1, T.cast(Valid[idx] != T.uint8(0), "int32"))
+                    if ok != 0:
+                        v = T.cast(Values[idx], "int32")
+                        hit = T.if_then_else(
+                            PredMode == 0,
+                            T.cast(v != CmpVal, "int64"),
+                            T.if_then_else(
+                                PredMode == 1,
+                                T.cast(v == CmpVal, "int64"),
+                                T.if_then_else(
+                                    PredMode == 2,
+                                    T.cast(v > CmpVal, "int64"),
+                                    T.cast(v < CmpVal, "int64"),
+                                ),
+                            ),
+                        )
+                        acc[0] = acc[0] + hit
+            smem[tx] = acc[0]
+            T.sync_threads()
+            for stage in T.unroll(8):
+                s = block_threads >> (stage + 1)
+                if tx < s:
+                    smem[tx] = smem[tx] + smem[tx + s]
+                T.sync_threads()
+            if tx == 0:
+                if smem[0] != T.int64(0):
+                    T.atomic_add(OutCount[0], smem[0])
+
+    return tcr_res_filter_count_i8
+
+
+def make_tcr_res_reduce_1col_i8(block_threads: int = 256, num_blocks: int = 512):
+    """Resident int8_t ungrouped SUM + COUNT."""
+    N = T.symbolic("N")
+
+    @T.prim_func
+    def tcr_res_reduce_1col_i8(
+        Values: T.Tensor((N,), "int8"),
+        Valid: T.Tensor((N,), "uint8"),
+        HasValid: T.int32,
+        Out: T.Tensor((2,), "int64"),
+    ):
+        with T.Kernel(num_blocks, threads=block_threads) as bx:
+            tx = T.get_thread_binding(0)
+            s_sum = T.alloc_shared((block_threads,), "int64")
+            s_cnt = T.alloc_shared((block_threads,), "int64")
+            ls = T.alloc_local((1,), "int64")
+            lc = T.alloc_local((1,), "int64")
+            ls[0] = T.int64(0)
+            lc[0] = T.int64(0)
+            stride = num_blocks * block_threads
+            iters = (N + stride - 1) // stride
+            if HasValid == 0:
+                for k in T.serial(iters):
+                    idx = k * stride + bx * block_threads + tx
+                    if idx < N:
+                        ls[0] = ls[0] + T.cast(Values[idx], "int64")
+                        lc[0] = lc[0] + T.int64(1)
+            else:
+                for k in T.serial(iters):
+                    idx = k * stride + bx * block_threads + tx
+                    if idx < N:
+                        if Valid[idx] != T.uint8(0):
+                            ls[0] = ls[0] + T.cast(Values[idx], "int64")
+                            lc[0] = lc[0] + T.int64(1)
+            s_sum[tx] = ls[0]
+            s_cnt[tx] = lc[0]
+            T.sync_threads()
+            for stage in T.unroll(8):
+                s = block_threads >> (stage + 1)
+                if tx < s:
+                    s_sum[tx] = s_sum[tx] + s_sum[tx + s]
+                    s_cnt[tx] = s_cnt[tx] + s_cnt[tx + s]
+                T.sync_threads()
+            if tx == 0:
+                T.atomic_add(Out[0], s_sum[0])
+                T.atomic_add(Out[1], s_cnt[0])
+
+    return tcr_res_reduce_1col_i8
+
+
+def make_tcr_res_reduce_2col_i8_i16(block_threads: int = 256, num_blocks: int = 512):
+    """Fused resident (int8_t, int16_t) 2-column SUM + COUNT in a single VRAM pass."""
+    N = T.symbolic("N")
+
+    @T.prim_func
+    def tcr_res_reduce_2col_i8_i16(
+        Col0: T.Tensor((N,), "int8"),
+        Col1: T.Tensor((N,), "int16"),
+        Valid0: T.Tensor((N,), "uint8"),
+        Valid1: T.Tensor((N,), "uint8"),
+        HasValid0: T.int32,
+        HasValid1: T.int32,
+        Out: T.Tensor((4,), "int64"),
+    ):
+        with T.Kernel(num_blocks, threads=block_threads) as bx:
+            tx = T.get_thread_binding(0)
+            s0 = T.alloc_shared((block_threads,), "int64")
+            c0 = T.alloc_shared((block_threads,), "int64")
+            s1 = T.alloc_shared((block_threads,), "int64")
+            c1 = T.alloc_shared((block_threads,), "int64")
+            ls0 = T.alloc_local((1,), "int64")
+            lc0 = T.alloc_local((1,), "int64")
+            ls1 = T.alloc_local((1,), "int64")
+            lc1 = T.alloc_local((1,), "int64")
+            ls0[0] = T.int64(0)
+            lc0[0] = T.int64(0)
+            ls1[0] = T.int64(0)
+            lc1[0] = T.int64(0)
+            stride = num_blocks * block_threads
+            iters = (N + stride - 1) // stride
+            if HasValid0 == 0 and HasValid1 == 0:
+                for k in T.serial(iters):
+                    idx = k * stride + bx * block_threads + tx
+                    if idx < N:
+                        ls0[0] = ls0[0] + T.cast(Col0[idx], "int64")
+                        lc0[0] = lc0[0] + T.int64(1)
+                        ls1[0] = ls1[0] + T.cast(Col1[idx], "int64")
+                        lc1[0] = lc1[0] + T.int64(1)
+            else:
+                for k in T.serial(iters):
+                    idx = k * stride + bx * block_threads + tx
+                    if idx < N:
+                        ok0 = T.if_then_else(HasValid0 == 0, 1, T.cast(Valid0[idx] != T.uint8(0), "int32"))
+                        ok1 = T.if_then_else(HasValid1 == 0, 1, T.cast(Valid1[idx] != T.uint8(0), "int32"))
+                        if ok0 != 0:
+                            ls0[0] = ls0[0] + T.cast(Col0[idx], "int64")
+                            lc0[0] = lc0[0] + T.int64(1)
+                        if ok1 != 0:
+                            ls1[0] = ls1[0] + T.cast(Col1[idx], "int64")
+                            lc1[0] = lc1[0] + T.int64(1)
+            s0[tx] = ls0[0]
+            c0[tx] = lc0[0]
+            s1[tx] = ls1[0]
+            c1[tx] = lc1[0]
+            T.sync_threads()
+            for stage in T.unroll(8):
+                s = block_threads >> (stage + 1)
+                if tx < s:
+                    s0[tx] = s0[tx] + s0[tx + s]
+                    c0[tx] = c0[tx] + c0[tx + s]
+                    s1[tx] = s1[tx] + s1[tx + s]
+                    c1[tx] = c1[tx] + c1[tx + s]
+                T.sync_threads()
+            if tx == 0:
+                T.atomic_add(Out[0], s0[0])
+                T.atomic_add(Out[1], c0[0])
+                T.atomic_add(Out[2], s1[0])
+                T.atomic_add(Out[3], c1[0])
+
+    return tcr_res_reduce_2col_i8_i16
+
+
+def make_tcr_res_reduce_1col_i32(block_threads: int = 256, num_blocks: int = 512):
+    """Resident int32_t ungrouped SUM + COUNT (exact int64 accumulation)."""
+    N = T.symbolic("N")
+
+    @T.prim_func
+    def tcr_res_reduce_1col_i32(
+        Values: T.Tensor((N,), "int32"),
+        Valid: T.Tensor((N,), "uint8"),
+        HasValid: T.int32,
+        Out: T.Tensor((2,), "int64"),
+    ):
+        with T.Kernel(num_blocks, threads=block_threads) as bx:
+            tx = T.get_thread_binding(0)
+            s_sum = T.alloc_shared((block_threads,), "int64")
+            s_cnt = T.alloc_shared((block_threads,), "int64")
+            ls = T.alloc_local((1,), "int64")
+            lc = T.alloc_local((1,), "int64")
+            ls[0] = T.int64(0)
+            lc[0] = T.int64(0)
+            stride = num_blocks * block_threads
+            iters = (N + stride - 1) // stride
+            if HasValid == 0:
+                for k in T.serial(iters):
+                    idx = k * stride + bx * block_threads + tx
+                    if idx < N:
+                        ls[0] = ls[0] + T.cast(Values[idx], "int64")
+                        lc[0] = lc[0] + T.int64(1)
+            else:
+                for k in T.serial(iters):
+                    idx = k * stride + bx * block_threads + tx
+                    if idx < N:
+                        if Valid[idx] != T.uint8(0):
+                            ls[0] = ls[0] + T.cast(Values[idx], "int64")
+                            lc[0] = lc[0] + T.int64(1)
+            s_sum[tx] = ls[0]
+            s_cnt[tx] = lc[0]
+            T.sync_threads()
+            for stage in T.unroll(8):
+                s = block_threads >> (stage + 1)
+                if tx < s:
+                    s_sum[tx] = s_sum[tx] + s_sum[tx + s]
+                    s_cnt[tx] = s_cnt[tx] + s_cnt[tx + s]
+                T.sync_threads()
+            if tx == 0:
+                T.atomic_add(Out[0], s_sum[0])
+                T.atomic_add(Out[1], s_cnt[0])
+
+    return tcr_res_reduce_1col_i32
+
+
+def make_tcr_res_dense_count_i8(block_threads: int = 256, num_blocks: int = 512):
+    """Shared-memory 256-bin histogram for resident int8_t GROUP BY with optional != CmpVal filter."""
+    N = T.symbolic("N")
+
+    @T.prim_func
+    def tcr_res_dense_count_i8(
+        Values: T.Tensor((N,), "int8"),
+        Valid: T.Tensor((N,), "uint8"),
+        HasValid: T.int32,
+        FilterNe: T.int32,
+        CmpVal: T.int32,
+        OutHist: T.Tensor((256,), "uint64"),
+    ):
+        with T.Kernel(num_blocks, threads=block_threads) as bx:
+            tx = T.get_thread_binding(0)
+            sh = T.alloc_shared((256,), "uint32")
+            sh[tx] = T.uint32(0)
+            T.sync_threads()
+
+            stride = num_blocks * block_threads
+            iters = (N + stride - 1) // stride
+            for k in T.serial(iters):
+                idx = k * stride + bx * block_threads + tx
+                if idx < N:
+                    ok = T.if_then_else(HasValid == 0, 1, T.cast(Valid[idx] != T.uint8(0), "int32"))
+                    if ok != 0:
+                        v = T.cast(Values[idx], "int32")
+                        keep = T.if_then_else(FilterNe == 0, 1, T.cast(v != CmpVal, "int32"))
+                        if keep != 0:
+                            bin_idx = v + 128
+                            T.atomic_add(sh[bin_idx], T.uint32(1))
+            T.sync_threads()
+            c = sh[tx]
+            if c != T.uint32(0):
+                T.atomic_add(OutHist[tx], T.cast(c, "uint64"))
+
+    return tcr_res_dense_count_i8
+
+
+def make_tcr_res_dense_len_avg_i32(block_threads: int = 256, num_blocks: int = 1024):
+    """Fused resident GROUP BY bounded-span int32_t -> SUM(u16_len), COUNT(*) [WHERE u16_len > 0].
+
+    Uses contiguous-per-block coalesced traversal with a per-thread register run-length combiner
+    so clustered or skewed keys eliminate ~100x global HBM atomic contention (wave32/wave64 safe).
+    """
+    N = T.symbolic("N")
+    S = T.symbolic("S")
+
+    @T.prim_func
+    def tcr_res_dense_len_avg_i32(
+        Keys: T.Tensor((N,), "int32"),
+        Lens: T.Tensor((N,), "uint16"),
+        MinKey: T.int32,
+        FilterNonEmpty: T.int32,
+        OutLenSum: T.Tensor((S,), "uint64"),
+        OutCount: T.Tensor((S,), "uint64"),
+    ):
+        with T.Kernel(num_blocks, threads=block_threads) as bx:
+            tx = T.get_thread_binding(0)
+            chunk = ((N + num_blocks - 1) // num_blocks + block_threads - 1) // block_threads * block_threads
+            b_start = bx * chunk
+            b_end = T.min(N, b_start + chunk)
+            iters = (b_end - b_start + block_threads - 1) // block_threads
+
+            cur_slot = T.alloc_local((1,), "uint32")
+            cur_cnt = T.alloc_local((1,), "uint64")
+            cur_lsum = T.alloc_local((1,), "uint64")
+            cur_slot[0] = T.uint32(0xFFFFFFFF)
+            cur_cnt[0] = T.uint64(0)
+            cur_lsum[0] = T.uint64(0)
+
+            for k in T.serial(iters):
+                idx = b_start + k * block_threads + tx
+                if idx < b_end:
+                    l16 = Lens[idx]
+                    # 0xFFFF sentinel marks NULL; 0 marks empty string
+                    if l16 != T.uint16(65535):
+                        keep = T.if_then_else(
+                            FilterNonEmpty == 0, 1, T.cast(l16 != T.uint16(0), "int32")
+                        )
+                        if keep != 0:
+                            slot = T.cast(Keys[idx] - MinKey, "uint32")
+                            if slot == cur_slot[0]:
+                                cur_cnt[0] = cur_cnt[0] + T.uint64(1)
+                                cur_lsum[0] = cur_lsum[0] + T.cast(l16, "uint64")
+                            else:
+                                if cur_cnt[0] != T.uint64(0):
+                                    T.atomic_add(OutCount[cur_slot[0]], cur_cnt[0])
+                                    T.atomic_add(OutLenSum[cur_slot[0]], cur_lsum[0])
+                                cur_slot[0] = slot
+                                cur_cnt[0] = T.uint64(1)
+                                cur_lsum[0] = T.cast(l16, "uint64")
+            if cur_cnt[0] != T.uint64(0):
+                T.atomic_add(OutCount[cur_slot[0]], cur_cnt[0])
+                T.atomic_add(OutLenSum[cur_slot[0]], cur_lsum[0])
+
+    return tcr_res_dense_len_avg_i32
+
+
+def make_tcr_res_dict_count_u32(block_threads: int = 256, num_blocks: int = 1024):
+    """Resident GPU dictionary code frequency counter with per-thread run-length combining.
+
+    Scans uint32 Codes[N] (0=empty, 0xFFFFFFFF=NULL, 1..U=unique non-empty code) and
+    accumulates exact frequencies into OutCount[1..U]. Powers Q13, Q29, Q34, Q35!
+    """
+    N = T.symbolic("N")
+    U1 = T.symbolic("U1")
+
+    @T.prim_func
+    def tcr_res_dict_count_u32(
+        Codes: T.Tensor((N,), "uint32"),
+        OutCount: T.Tensor((U1,), "uint32"),
+    ):
+        with T.Kernel(num_blocks, threads=block_threads) as bx:
+            tx = T.get_thread_binding(0)
+            chunk = ((N + num_blocks - 1) // num_blocks + block_threads - 1) // block_threads * block_threads
+            b_start = bx * chunk
+            b_end = T.min(N, b_start + chunk)
+            iters = (b_end - b_start + block_threads - 1) // block_threads
+
+            cur_code = T.alloc_local((1,), "uint32")
+            cur_cnt = T.alloc_local((1,), "uint32")
+            cur_code[0] = T.uint32(0)
+            cur_cnt[0] = T.uint32(0)
+
+            for k in T.serial(iters):
+                idx = b_start + k * block_threads + tx
+                if idx < b_end:
+                    c = Codes[idx]
+                    if c != T.uint32(0) and c != T.uint32(0xFFFFFFFF):
+                        if c == cur_code[0]:
+                            cur_cnt[0] = cur_cnt[0] + T.uint32(1)
+                        else:
+                            if cur_cnt[0] != T.uint32(0):
+                                T.atomic_add(OutCount[cur_code[0]], cur_cnt[0])
+                            cur_code[0] = c
+                            cur_cnt[0] = T.uint32(1)
+            if cur_cnt[0] != T.uint32(0):
+                T.atomic_add(OutCount[cur_code[0]], cur_cnt[0])
+
+    return tcr_res_dict_count_u32
+
+
+def make_tcr_res_dict_contains_bits(block_threads: int = 256):
+    """Full 256-entry Boyer-Moore-Horspool LIKE '%lit%' over U unique flat dictionary strings.
+
+    Packs 256 match bits per block into 8 shared-mem uint32 words -> 8 coalesced global stores
+    with ZERO global atomics (100% wave32/wave64 safe).
+    """
+    B = T.symbolic("B")
+    U1 = T.symbolic("U1")
+    NW = T.symbolic("NW")
+
+    @T.prim_func
+    def tcr_res_dict_contains_bits(
+        DictBytes: T.Tensor((B,), "uint8"),
+        DictOff: T.Tensor((U1,), "uint32"),
+        DictLen: T.Tensor((U1,), "uint32"),
+        PatBytes: T.Tensor((64,), "uint8"),
+        Shift256: T.Tensor((256,), "uint8"),
+        PatLen: T.int32,
+        NumUnique: T.int32,
+        OutBits: T.Tensor((NW,), "uint32"),
+    ):
+        with T.Kernel(T.ceildiv(U1, block_threads), threads=block_threads) as bx:
+            tx = T.get_thread_binding(0)
+            s_pat = T.alloc_shared((64,), "uint8")
+            s_shift = T.alloc_shared((256,), "uint8")
+            s_words = T.alloc_shared((8,), "uint32")
+            s_shift[tx] = Shift256[tx]
+            if tx < 64:
+                s_pat[tx] = PatBytes[tx]
+            if tx < 8:
+                s_words[tx] = T.uint32(0)
+            T.sync_threads()
+
+            u = bx * block_threads + tx
+            if u >= 1 and u <= NumUnique:
+                hit = T.call_pure_extern(
+                    "uint32",
+                    "DictContains256",
+                    DictBytes.access_ptr("r"),
+                    DictOff[u],
+                    DictLen[u],
+                    s_pat.access_ptr("r"),
+                    s_shift.access_ptr("r"),
+                    PatLen,
+                )
+                if hit != T.uint32(0):
+                    T.call_extern(
+                        "uint32",
+                        "AtomicOrAt",
+                        s_words.access_ptr("rw"),
+                        T.cast(tx >> 5, "uint32"),
+                        T.uint32(1) << T.cast(tx & 31, "uint32"),
+                    )
+            T.sync_threads()
+            if tx < 8:
+                widx = bx * 8 + tx
+                if widx < NW:
+                    OutBits[widx] = s_words[tx]
+
+    return tcr_res_dict_contains_bits
+
+
+def make_tcr_res_dict_bitmask_count(block_threads: int = 256, num_blocks: int = 512):
+    """Count rows in Codes[N] whose dictionary code matches an L2-resident 1-bit predicate bitmap."""
+    N = T.symbolic("N")
+    NW = T.symbolic("NW")
+
+    @T.prim_func
+    def tcr_res_dict_bitmask_count(
+        Codes: T.Tensor((N,), "uint32"),
+        MatchBits: T.Tensor((NW,), "uint32"),
+        Negate: T.int32,
+        OutCount: T.Tensor((1,), "int64"),
+    ):
+        with T.Kernel(num_blocks, threads=block_threads) as bx:
+            tx = T.get_thread_binding(0)
+            smem = T.alloc_shared((block_threads,), "int64")
+            acc = T.alloc_local((1,), "int64")
+            acc[0] = T.int64(0)
+            stride = num_blocks * block_threads
+            iters = (N + stride - 1) // stride
+            if Negate == 0:
+                for k in T.serial(iters):
+                    idx = k * stride + bx * block_threads + tx
+                    if idx < N:
+                        c = Codes[idx]
+                        if c != T.uint32(0) and c != T.uint32(0xFFFFFFFF):
+                            bit = (MatchBits[c >> T.uint32(5)] >> (c & T.uint32(31))) & T.uint32(1)
+                            acc[0] = acc[0] + T.cast(bit, "int64")
+            else:
+                for k in T.serial(iters):
+                    idx = k * stride + bx * block_threads + tx
+                    if idx < N:
+                        c = Codes[idx]
+                        if c != T.uint32(0xFFFFFFFF):
+                            if c == T.uint32(0):
+                                acc[0] = acc[0] + T.int64(1)
+                            else:
+                                bit = (MatchBits[c >> T.uint32(5)] >> (c & T.uint32(31))) & T.uint32(1)
+                                acc[0] = acc[0] + T.cast(T.uint32(1) - bit, "int64")
+            smem[tx] = acc[0]
+            T.sync_threads()
+            for stage in T.unroll(8):
+                s = block_threads >> (stage + 1)
+                if tx < s:
+                    smem[tx] = smem[tx] + smem[tx + s]
+                T.sync_threads()
+            if tx == 0:
+                if smem[0] != T.int64(0):
+                    T.atomic_add(OutCount[0], smem[0])
+
+    return tcr_res_dict_bitmask_count
+
+
+def make_tcr_res_fsst_contains_mask(block_threads: int = 256):
+    """Fused GPU FSST decompression (shared-mem symbol table) + Horspool LIKE '%lit%' -> compact row_ids."""
+    N = T.symbolic("N")
+    CB = T.symbolic("CB")
+    S = T.symbolic("S")
+    B = T.symbolic("B")
+    MO = T.symbolic("MO")
+
+    @T.prim_func
+    def tcr_res_fsst_contains_mask(
+        CBytes: T.Tensor((CB,), "uint8"),
+        COffs: T.Tensor((N,), "uint32"),
+        CLens: T.Tensor((N,), "uint32"),
+        RowIds: T.Tensor((N,), "uint32"),
+        SymTable: T.Tensor((S, 256), "uint64"),
+        SymLen: T.Tensor((S, 256), "uint8"),
+        BlkSeg: T.Tensor((B,), "uint32"),
+        BlkRowStart: T.Tensor((B,), "uint32"),
+        BlkRowEnd: T.Tensor((B,), "uint32"),
+        PatBytes: T.Tensor((64,), "uint8"),
+        PatShift: T.Tensor((16,), "uint8"),
+        PatLen: T.int32,
+        Negate: T.int32,
+        MaxOut: T.uint32,
+        OutRowIds: T.Tensor((MO,), "uint32"),
+        OutCount: T.Tensor((1,), "uint32"),
+    ):
+        with T.Kernel(B, threads=block_threads) as bx:
+            tx = T.get_thread_binding(0)
+            s_sym = T.alloc_shared((256,), "uint64")
+            s_slen = T.alloc_shared((256,), "uint8")
+            s_pat = T.alloc_shared((64,), "uint8")
+            s_shift = T.alloc_shared((16,), "uint8")
+
+            seg = BlkSeg[bx]
+            s_sym[tx] = SymTable[seg, tx]
+            s_slen[tx] = SymLen[seg, tx]
+            if tx < 64:
+                s_pat[tx] = PatBytes[tx]
+            if tx < 16:
+                s_shift[tx] = PatShift[tx]
+            T.sync_threads()
+
+            row = BlkRowStart[bx] + T.cast(tx, "uint32")
+            if row < BlkRowEnd[bx]:
+                hit = T.call_pure_extern(
+                    "uint32",
+                    "FsstContainsLiteral",
+                    CBytes.access_ptr("r"),
+                    COffs[row],
+                    CLens[row],
+                    s_sym.access_ptr("r"),
+                    s_slen.access_ptr("r"),
+                    s_pat.access_ptr("r"),
+                    s_shift.access_ptr("r"),
+                    PatLen,
+                )
+                matched = T.if_then_else(Negate != 0, T.uint32(1) - hit, hit)
+                if matched != T.uint32(0):
+                    pos = T.call_extern(
+                        "uint32", "AtomicAddAt32", OutCount.access_ptr("rw"), T.uint32(0), T.uint32(1)
+                    )
+                    if pos < MaxOut:
+                        OutRowIds[pos] = RowIds[row]
+
+    return tcr_res_fsst_contains_mask
+
+
 ALL_KERNELS = [
     ("tcr_fused_filter_count_i16", make_tcr_fused_filter_count_i16, 2048),
     ("tcr_fused_reduce_1col_i16", make_tcr_fused_reduce_1col_i16, 4096),
@@ -880,4 +1431,14 @@ ALL_KERNELS = [
     ("tcr_fused_fsst_contains_count", make_tcr_fused_fsst_contains_count, 4608),
     ("tcr_fused_fsst_strlen_batch", make_tcr_fused_fsst_strlen_batch, 512),
     ("tcr_fused_fsst_decode_batch", make_tcr_fused_fsst_decode_batch, 2560),
+    ("tcr_res_filter_count_i8", make_tcr_res_filter_count_i8, 2048),
+    ("tcr_res_reduce_1col_i8", make_tcr_res_reduce_1col_i8, 4096),
+    ("tcr_res_reduce_2col_i8_i16", make_tcr_res_reduce_2col_i8_i16, 8192),
+    ("tcr_res_reduce_1col_i32", make_tcr_res_reduce_1col_i32, 4096),
+    ("tcr_res_dense_count_i8", make_tcr_res_dense_count_i8, 1024),
+    ("tcr_res_dense_len_avg_i32", make_tcr_res_dense_len_avg_i32, 0),
+    ("tcr_res_dict_count_u32", make_tcr_res_dict_count_u32, 0),
+    ("tcr_res_dict_contains_bits", make_tcr_res_dict_contains_bits, 352),
+    ("tcr_res_dict_bitmask_count", make_tcr_res_dict_bitmask_count, 2048),
+    ("tcr_res_fsst_contains_mask", make_tcr_res_fsst_contains_mask, 2432),
 ]

@@ -20,6 +20,16 @@ constexpr size_t kSmem_tcr_fused_contains_mask = 1104;
 constexpr size_t kSmem_tcr_fused_fsst_contains_count = 4608;
 constexpr size_t kSmem_tcr_fused_fsst_strlen_batch = 512;
 constexpr size_t kSmem_tcr_fused_fsst_decode_batch = 2560;
+constexpr size_t kSmem_tcr_res_filter_count_i8 = 2048;
+constexpr size_t kSmem_tcr_res_reduce_1col_i8 = 4096;
+constexpr size_t kSmem_tcr_res_reduce_2col_i8_i16 = 8192;
+constexpr size_t kSmem_tcr_res_reduce_1col_i32 = 4096;
+constexpr size_t kSmem_tcr_res_dense_count_i8 = 1024;
+constexpr size_t kSmem_tcr_res_dense_len_avg_i32 = 0;
+constexpr size_t kSmem_tcr_res_dict_count_u32 = 0;
+constexpr size_t kSmem_tcr_res_dict_contains_bits = 352;
+constexpr size_t kSmem_tcr_res_dict_bitmask_count = 2048;
+constexpr size_t kSmem_tcr_res_fsst_contains_mask = 2432;
 
 #ifdef TQEX_GPU_BACKEND_ROCM
 extern "C" __global__ void tcr_fused_filter_count_i16_kernel(int64_t* __restrict__ OutCount, uchar* __restrict__ Valid, short* __restrict__ Values, int CmpVal, int HasValid, int N, int PredMode);
@@ -37,6 +47,16 @@ extern "C" __global__ void tcr_fused_contains_mask_kernel(uchar* __restrict__ By
 extern "C" __global__ void tcr_fused_fsst_contains_count_kernel(uint* __restrict__ BlkRowEnd, uint* __restrict__ BlkRowStart, uint* __restrict__ BlkSeg, uchar* __restrict__ CBytes, uint* __restrict__ CLens, uint* __restrict__ COffs, int64_t* __restrict__ OutCount, uchar* __restrict__ PatBytes, uchar* __restrict__ PatShift, uchar* __restrict__ SymLen, uint64_t* __restrict__ SymTable, uint* __restrict__ Weights, int B, int CB, int N, int Negate, int PatLen, int S);
 extern "C" __global__ void tcr_fused_fsst_strlen_batch_kernel(uint* __restrict__ BlkRowEnd, uint* __restrict__ BlkRowStart, uint* __restrict__ BlkSeg, uchar* __restrict__ CBytes, uint* __restrict__ CLens, uint* __restrict__ COffs, uint* __restrict__ OutLens, uchar* __restrict__ SymLen, int B, int CB, int N, int S);
 extern "C" __global__ void tcr_fused_fsst_decode_batch_kernel(uint* __restrict__ BlkRowEnd, uint* __restrict__ BlkRowStart, uint* __restrict__ BlkSeg, uchar* __restrict__ CBytes, uint* __restrict__ CLens, uint* __restrict__ COffs, uchar* __restrict__ OutBytes, uint* __restrict__ OutEnds, uchar* __restrict__ SymLen, uint64_t* __restrict__ SymTable, int B, int CB, int N, int OB, int S);
+extern "C" __global__ void tcr_res_filter_count_i8_kernel(int64_t* __restrict__ OutCount, uchar* __restrict__ Valid, signed char* __restrict__ Values, int CmpVal, int HasValid, int N, int PredMode);
+extern "C" __global__ void tcr_res_reduce_1col_i8_kernel(int64_t* __restrict__ Out, uchar* __restrict__ Valid, signed char* __restrict__ Values, int HasValid, int N);
+extern "C" __global__ void tcr_res_reduce_2col_i8_i16_kernel(signed char* __restrict__ Col0, short* __restrict__ Col1, int64_t* __restrict__ Out, uchar* __restrict__ Valid0, uchar* __restrict__ Valid1, int HasValid0, int HasValid1, int N);
+extern "C" __global__ void tcr_res_reduce_1col_i32_kernel(int64_t* __restrict__ Out, uchar* __restrict__ Valid, int* __restrict__ Values, int HasValid, int N);
+extern "C" __global__ void tcr_res_dense_count_i8_kernel(uint64_t* __restrict__ OutHist, uchar* __restrict__ Valid, signed char* __restrict__ Values, int CmpVal, int FilterNe, int HasValid, int N);
+extern "C" __global__ void tcr_res_dense_len_avg_i32_kernel(int* __restrict__ Keys, ushort* __restrict__ Lens, uint64_t* __restrict__ OutCount, uint64_t* __restrict__ OutLenSum, int FilterNonEmpty, int MinKey, int N, int S);
+extern "C" __global__ void tcr_res_dict_count_u32_kernel(uint* __restrict__ Codes, uint* __restrict__ OutCount, int N, int U1);
+extern "C" __global__ void tcr_res_dict_contains_bits_kernel(uchar* __restrict__ DictBytes, uint* __restrict__ DictLen, uint* __restrict__ DictOff, uint* __restrict__ OutBits, uchar* __restrict__ PatBytes, uchar* __restrict__ Shift256, int B, int NW, int NumUnique, int PatLen, int U1);
+extern "C" __global__ void tcr_res_dict_bitmask_count_kernel(uint* __restrict__ Codes, uint* __restrict__ MatchBits, int64_t* __restrict__ OutCount, int N, int NW, int Negate);
+extern "C" __global__ void tcr_res_fsst_contains_mask_kernel(uint* __restrict__ BlkRowEnd, uint* __restrict__ BlkRowStart, uint* __restrict__ BlkSeg, uchar* __restrict__ CBytes, uint* __restrict__ CLens, uint* __restrict__ COffs, uint* __restrict__ OutCount, uint* __restrict__ OutRowIds, uchar* __restrict__ PatBytes, uchar* __restrict__ PatShift, uint* __restrict__ RowIds, uchar* __restrict__ SymLen, uint64_t* __restrict__ SymTable, int B, int CB, int MO, uint MaxOut, int N, int Negate, int PatLen, int S);
 #else
 extern "C" __global__ void tcr_fused_filter_count_i16_kernel(int64_t* __restrict__ OutCount, const uchar* __restrict__ Valid, const short* __restrict__ Values, int CmpVal, int HasValid, int N, int PredMode);
 extern "C" __global__ void tcr_fused_reduce_1col_i16_kernel(int64_t* __restrict__ Out, const uchar* __restrict__ Valid, const short* __restrict__ Values, int HasValid, int N);
@@ -53,4 +73,14 @@ extern "C" __global__ void tcr_fused_contains_mask_kernel(const uchar* __restric
 extern "C" __global__ void tcr_fused_fsst_contains_count_kernel(const uint* __restrict__ BlkRowEnd, const uint* __restrict__ BlkRowStart, const uint* __restrict__ BlkSeg, const uchar* __restrict__ CBytes, const uint* __restrict__ CLens, const uint* __restrict__ COffs, int64_t* __restrict__ OutCount, const uchar* __restrict__ PatBytes, const uchar* __restrict__ PatShift, const uchar* __restrict__ SymLen, const uint64_t* __restrict__ SymTable, const uint* __restrict__ Weights, int B, int CB, int N, int Negate, int PatLen, int S);
 extern "C" __global__ void tcr_fused_fsst_strlen_batch_kernel(const uint* __restrict__ BlkRowEnd, const uint* __restrict__ BlkRowStart, const uint* __restrict__ BlkSeg, const uchar* __restrict__ CBytes, const uint* __restrict__ CLens, const uint* __restrict__ COffs, uint* __restrict__ OutLens, const uchar* __restrict__ SymLen, int B, int CB, int N, int S);
 extern "C" __global__ void tcr_fused_fsst_decode_batch_kernel(const uint* __restrict__ BlkRowEnd, const uint* __restrict__ BlkRowStart, const uint* __restrict__ BlkSeg, const uchar* __restrict__ CBytes, const uint* __restrict__ CLens, const uint* __restrict__ COffs, uchar* __restrict__ OutBytes, const uint* __restrict__ OutEnds, const uchar* __restrict__ SymLen, const uint64_t* __restrict__ SymTable, int B, int CB, int N, int OB, int S);
+extern "C" __global__ void tcr_res_filter_count_i8_kernel(int64_t* __restrict__ OutCount, const uchar* __restrict__ Valid, const signed char* __restrict__ Values, int CmpVal, int HasValid, int N, int PredMode);
+extern "C" __global__ void tcr_res_reduce_1col_i8_kernel(int64_t* __restrict__ Out, const uchar* __restrict__ Valid, const signed char* __restrict__ Values, int HasValid, int N);
+extern "C" __global__ void tcr_res_reduce_2col_i8_i16_kernel(const signed char* __restrict__ Col0, const short* __restrict__ Col1, int64_t* __restrict__ Out, const uchar* __restrict__ Valid0, const uchar* __restrict__ Valid1, int HasValid0, int HasValid1, int N);
+extern "C" __global__ void tcr_res_reduce_1col_i32_kernel(int64_t* __restrict__ Out, const uchar* __restrict__ Valid, const int* __restrict__ Values, int HasValid, int N);
+extern "C" __global__ void tcr_res_dense_count_i8_kernel(uint64_t* __restrict__ OutHist, const uchar* __restrict__ Valid, const signed char* __restrict__ Values, int CmpVal, int FilterNe, int HasValid, int N);
+extern "C" __global__ void tcr_res_dense_len_avg_i32_kernel(const int* __restrict__ Keys, const ushort* __restrict__ Lens, uint64_t* __restrict__ OutCount, uint64_t* __restrict__ OutLenSum, int FilterNonEmpty, int MinKey, int N, int S);
+extern "C" __global__ void tcr_res_dict_count_u32_kernel(const uint* __restrict__ Codes, uint* __restrict__ OutCount, int N, int U1);
+extern "C" __global__ void tcr_res_dict_contains_bits_kernel(const uchar* __restrict__ DictBytes, const uint* __restrict__ DictLen, const uint* __restrict__ DictOff, uint* __restrict__ OutBits, const uchar* __restrict__ PatBytes, const uchar* __restrict__ Shift256, int B, int NW, int NumUnique, int PatLen, int U1);
+extern "C" __global__ void tcr_res_dict_bitmask_count_kernel(const uint* __restrict__ Codes, const uint* __restrict__ MatchBits, int64_t* __restrict__ OutCount, int N, int NW, int Negate);
+extern "C" __global__ void tcr_res_fsst_contains_mask_kernel(const uint* __restrict__ BlkRowEnd, const uint* __restrict__ BlkRowStart, const uint* __restrict__ BlkSeg, const uchar* __restrict__ CBytes, const uint* __restrict__ CLens, const uint* __restrict__ COffs, uint* __restrict__ OutCount, uint* __restrict__ OutRowIds, const uchar* __restrict__ PatBytes, const uchar* __restrict__ PatShift, const uint* __restrict__ RowIds, const uchar* __restrict__ SymLen, const uint64_t* __restrict__ SymTable, int B, int CB, int MO, uint MaxOut, int N, int Negate, int PatLen, int S);
 #endif

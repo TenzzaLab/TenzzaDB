@@ -25904,6 +25904,19 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
               plan.grouped_keys.size() <= 3) ||
              (plan.string_case && plan.varchar_dictionary_requests.size() == 2 &&
               scan_has_filters));
+        const bool fast_wave4_filtered = allow_fast_streaming &&
+            plan.kind == NativePlanKind::FILTERED_SCAN &&
+            scan_has_filters && plan.string_filters.empty() &&
+            plan.string_transforms.empty() && !plan.string_case &&
+            plan.expression_instructions.empty() && !plan.filtered_output_sources.empty();
+        const bool fast_wave4_ordered = allow_fast_streaming &&
+            plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN &&
+            plan.ordered_limit >= 0 && plan.ordered_offset >= 0 &&
+            plan.ordered_offset <= 1024 && plan.ordered_limit <= 1024 - plan.ordered_offset &&
+            !plan.ordered_sort_keys.empty() && plan.ordered_sort_keys.size() <= 2 &&
+            plan.string_transforms.empty() && !plan.string_case &&
+            plan.expression_instructions.empty() &&
+            (plan.string_filters.empty() || StorageOwnsAllStringPredicates(plan));
 
         if (((overlap || text_min || host_window || binary_timestamp_ties ||
               single_binary_nonempty_window || text_count || sparse_count) &&
@@ -25913,10 +25926,12 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             tl_fixed_reduce || tl_distinct_i64 || tl_string_distinct || tl_string_key_agg ||
             tl_string_contains || tl_streamed_text_grouped ||
             tl_pair_heavy || fast_int_distinct ||
-            fast_numeric_count || fast_length_avg || fast_temporal_count || fast_compact_general) {
+            fast_numeric_count || fast_length_avg || fast_temporal_count || fast_compact_general ||
+            fast_wave4_filtered || fast_wave4_ordered) {
             using Kind = NativeAggregateBackend::FastScanKind;
             auto kind = Kind::TEXT_DISTINCT;
-            if (host_window || binary_timestamp_ties || single_binary_nonempty_window) kind = Kind::HOST_WINDOW;
+            if (host_window || binary_timestamp_ties || single_binary_nonempty_window ||
+                fast_wave4_filtered || fast_wave4_ordered) kind = Kind::HOST_WINDOW;
             if (text_min) kind = Kind::TEXT_MIN;
             if (text_count || sparse_count || fast_compact_general) kind = Kind::COMPACT_COUNT;
             if (tl_fixed_reduce || fast_temporal_count) kind = Kind::FIXED_REDUCE;

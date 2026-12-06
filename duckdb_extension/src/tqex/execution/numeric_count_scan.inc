@@ -54,6 +54,67 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
     auto bound = bind.table.GetStorage().GetTotalRows();
     if (bound > MaxRows)
         return false;
+#ifdef TQEX_PACKED_VARCHAR_130
+    if (bound > 0 && !scan.column_ids[0].IsVirtualColumn()) {
+        int32_t has_ne = 0;
+        int64_t ne_val = 0;
+        bool filters_ok = !ScanFiltersPushed(p);
+        if (!filters_ok && scan.table_filters->filters.size() == 1) {
+            const auto &tf_entry = *scan.table_filters->filters.begin();
+            int32_t pred_op = -1;
+            if (tf_entry.first == 0 && TqexExtractSingleIntFilter(*tf_entry.second, pred_op, ne_val) &&
+                pred_op == tqex_tcr_fused::PRED_NE) {
+                has_ne = 1;
+                filters_ok = true;
+            }
+        }
+        if (filters_ok) {
+            auto &dt = bind.table.Cast<DuckTableEntry>();
+            const auto *store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
+            if (store && TqexGpuStoreEnabled() && TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
+                const StorageIndex col_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[0]);
+                const unsigned sw = TqexGpuStoreWorkers(ctx.client, bound);
+                p.aggregate_backend.Wait();
+                if (EnsureGpuFixedColumn(ctx.client, dt, col_si, scan.output_types[0], sw, store)) {
+                    const unsigned req_win = full ? (full_window + 1u)
+                                                  : static_cast<unsigned>(p.grouped_limit + p.grouped_offset);
+                    std::vector<tqex_gpu_store::FixedCountRow> res_rows(req_win);
+                    unsigned res_n = 0;
+                    const int res_rc = store->res_fixed_count_topn(
+                        TqexGpuTableHash(dt), bound, static_cast<uint32_t>(col_si.GetPrimaryIndex()),
+                        has_ne, ne_val, req_win, res_rows.data(), &res_n);
+                    if (res_rc == 0 && !(full && res_n > full_window)) {
+                        const unsigned start = std::min<unsigned>(res_n, static_cast<unsigned>(p.grouped_offset));
+                        out.SetCardinality(res_n - start);
+                        const auto &kt = scan.output_types[0];
+                        for (unsigned i = start; i < res_n; ++i) {
+                            const auto &wrow = res_rows[i];
+                            for (idx_t column = 0; column < p.grouped_output_sources.size(); ++column) {
+                                const auto source = p.grouped_output_sources[column];
+                                Value value;
+                                if (source == count_source) {
+                                    value = Value::BIGINT(static_cast<int64_t>(wrow.count));
+                                } else if (wrow.is_null) {
+                                    value = Value(kt);
+                                } else if (source == 0) {
+                                    value = GroupedKeyValue(kt, wrow.key);
+                                } else {
+                                    value = GroupedKeyValue(kt,
+                                        CheckedGroupedAffineInteger(p.grouped_affine_outputs[source - 1], wrow.key));
+                                }
+                                out.SetValue(column, i - start, std::move(value));
+                            }
+                        }
+                        if (std::getenv("TQEX_NUMERIC_COUNT_TRACE")) {
+                            std::fprintf(stderr, "TQEX_RES_FIXED_COUNT rows=%u has_ne=%d\n", res_n - start, has_ne);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+#endif
     if (std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes()) < (1ull << 30))
         return false;
     const auto *api = p.aggregate_backend.Metadata()->NumericCountAPI();

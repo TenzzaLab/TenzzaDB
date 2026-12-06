@@ -1047,6 +1047,472 @@ def test_fsst_gpu_pipeline(lib):
     print("PASS: test_fsst_gpu_pipeline (FSST contains/distinct/key_agg + StringCountTopN + sliding window + NULLs)")
 
 
+class ColKey(ctypes.Structure):
+    _fields_ = [
+        ("table_hash", ctypes.c_uint64),
+        ("row_count", ctypes.c_uint64),
+        ("col_idx", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+    ]
+
+
+class FixedCountRow(ctypes.Structure):
+    _fields_ = [
+        ("key", ctypes.c_int64),
+        ("count", ctypes.c_uint64),
+        ("is_null", ctypes.c_int32),
+        ("_pad", ctypes.c_int32),
+    ]
+
+
+class FixedLenAvgRow(ctypes.Structure):
+    _fields_ = [
+        ("key", ctypes.c_int64),
+        ("count", ctypes.c_uint64),
+        ("len_sum", ctypes.c_uint64),
+        ("is_null", ctypes.c_int32),
+        ("_pad", ctypes.c_int32),
+    ]
+
+
+class ResIntDistinctRow(ctypes.Structure):
+    _fields_ = [
+        ("key", ctypes.c_int64),
+        ("rows", ctypes.c_uint64),
+        ("distinct", ctypes.c_uint64),
+        ("sum_hi", ctypes.c_int64),
+        ("sum_lo", ctypes.c_int64),
+        ("sum_n", ctypes.c_uint64),
+        ("avg_sum_hi", ctypes.c_int64),
+        ("avg_sum_lo", ctypes.c_int64),
+        ("avg_n", ctypes.c_uint64),
+        ("key_is_null", ctypes.c_int32),
+        ("_pad", ctypes.c_int32),
+    ]
+
+
+class ResPairAggRow(ctypes.Structure):
+    _fields_ = [
+        ("key0", ctypes.c_int64),
+        ("key1", ctypes.c_int64),
+        ("count", ctypes.c_uint64),
+        ("sum_hi", ctypes.c_int64),
+        ("sum_lo", ctypes.c_int64),
+        ("sum_n", ctypes.c_uint64),
+        ("avg_sum_hi", ctypes.c_int64),
+        ("avg_sum_lo", ctypes.c_int64),
+        ("avg_n", ctypes.c_uint64),
+        ("key_valid_mask", ctypes.c_uint8),
+        ("_pad", ctypes.c_uint8 * 7),
+    ]
+
+
+ResCompStrEmitFn = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint8,
+    ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint64,
+)
+ResStrDistEmitFn = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint64,
+)
+ResContainsGroupEmitFn = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32, ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32, ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32, ctypes.c_int32,
+    ctypes.c_uint64, ctypes.c_uint64,
+)
+ResTopNStrEmitFn = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+    ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32, ctypes.c_int32,
+)
+ResSelectiveGroupEmitFn = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64), ctypes.c_uint8,
+    ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32, ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32, ctypes.c_int32,
+    ctypes.c_uint64,
+)
+
+
+class ResContainsGroupSpec(ctypes.Structure):
+    _fields_ = [
+        ("table_hash", ctypes.c_uint64),
+        ("row_count", ctypes.c_uint64),
+        ("key_str_col_idx", ctypes.c_uint32),
+        ("filter_key_nonempty", ctypes.c_int32),
+        ("like1_col_idx", ctypes.c_uint32),
+        ("like1_lit", ctypes.POINTER(ctypes.c_uint8)),
+        ("like1_len", ctypes.c_uint32),
+        ("like1_negate", ctypes.c_int32),
+        ("like2_col_idx", ctypes.c_uint32),
+        ("like2_lit", ctypes.POINTER(ctypes.c_uint8)),
+        ("like2_len", ctypes.c_uint32),
+        ("like2_negate", ctypes.c_int32),
+        ("min0_str_col_idx", ctypes.c_uint32),
+        ("min1_str_col_idx", ctypes.c_uint32),
+        ("distinct_col_idx", ctypes.c_uint32),
+        ("window", ctypes.c_uint32),
+    ]
+
+
+class ResFixedPred(ctypes.Structure):
+    _fields_ = [
+        ("col_idx", ctypes.c_uint32),
+        ("op", ctypes.c_int32),
+        ("in_count", ctypes.c_int32),
+        ("_pad", ctypes.c_int32),
+        ("vals", ctypes.c_int64 * 8),
+    ]
+
+
+class ResFilteredTopNSpec(ctypes.Structure):
+    _fields_ = [
+        ("table_hash", ctypes.c_uint64),
+        ("row_count", ctypes.c_uint64),
+        ("like_col_idx", ctypes.c_uint32),
+        ("like_lit", ctypes.POINTER(ctypes.c_uint8)),
+        ("like_len", ctypes.c_uint32),
+        ("like_negate", ctypes.c_int32),
+        ("nonempty_str_col_idx", ctypes.c_uint32),
+        ("num_preds", ctypes.c_uint32),
+        ("preds", ResFixedPred * 4),
+        ("num_order_keys", ctypes.c_uint32),
+        ("order_col_idx", ctypes.c_uint32 * 2),
+        ("order_is_str", ctypes.c_int32 * 2),
+        ("order_desc", ctypes.c_int32 * 2),
+        ("window", ctypes.c_uint32),
+    ]
+
+
+class ResSelectiveGroupSpec(ctypes.Structure):
+    _fields_ = [
+        ("table_hash", ctypes.c_uint64),
+        ("row_count", ctypes.c_uint64),
+        ("num_preds", ctypes.c_uint32),
+        ("preds", ResFixedPred * 8),
+        ("nonempty_str_col_idx", ctypes.c_uint32),
+        ("num_int_keys", ctypes.c_uint32),
+        ("int_key_col_idx", ctypes.c_uint32 * 3),
+        ("int_key_transform", ctypes.c_int32 * 3),
+        ("num_str_keys", ctypes.c_uint32),
+        ("str_key_col_idx", ctypes.c_uint32 * 2),
+        ("has_case_str0", ctypes.c_int32),
+        ("case_col0", ctypes.c_uint32),
+        ("case_val0", ctypes.c_int64),
+        ("case_col1", ctypes.c_uint32),
+        ("case_val1", ctypes.c_int64),
+        ("order_by_key0_asc", ctypes.c_int32),
+        ("limit", ctypes.c_uint32),
+        ("offset", ctypes.c_uint32),
+    ]
+
+
+class GpuColumnStoreAPI(ctypes.Structure):
+    _fields_ = [
+        ("has_col", ctypes.CFUNCTYPE(ctypes.c_int32, ColKey)),
+        ("upload_fixed", ctypes.CFUNCTYPE(ctypes.c_int, ColKey, ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint64, ctypes.c_int32)),
+        ("upload_varchar_flat", ctypes.CFUNCTYPE(ctypes.c_int, ColKey, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint16), ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64)),
+        ("upload_varchar_comp", ctypes.CFUNCTYPE(ctypes.c_int, ColKey, ctypes.c_void_p)),
+        ("clear_all", ctypes.CFUNCTYPE(None)),
+        ("resident_bytes", ctypes.CFUNCTYPE(ctypes.c_uint64)),
+        ("dict_builder_create", ctypes.CFUNCTYPE(ctypes.c_void_p, ColKey, ctypes.c_uint64)),
+        ("dict_builder_push_dict_seg", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32)),
+        ("dict_builder_push_fsst_seg", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint8))),
+        ("dict_builder_push_flat_rows", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32)),
+        ("dict_builder_mark_nulls", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ctypes.c_uint64)),
+        ("dict_builder_finish", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)),
+        ("dict_builder_destroy", ctypes.CFUNCTYPE(None, ctypes.c_void_p)),
+        ("res_fixed_reduce", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int64, ctypes.POINTER(FixedReduceResult))),
+        ("res_distinct_i64", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64))),
+        ("res_string_distinct", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64))),
+        ("res_string_contains_count", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64))),
+        ("res_fixed_count_topn", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int64, ctypes.c_uint, ctypes.POINTER(FixedCountRow), ctypes.POINTER(ctypes.c_uint))),
+        ("res_fixed_len_avg_topn", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint64, ctypes.c_int32, ctypes.c_uint, ctypes.POINTER(FixedLenAvgRow), ctypes.POINTER(ctypes.c_uint))),
+        ("res_string_key_agg", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint64, ctypes.c_int32, ctypes.c_uint, StringKeyAggEmitFn, ctypes.c_void_p)),
+        ("res_string_count_topn", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint, StringCountEmitFn, ctypes.c_void_p)),
+        ("res_fixed_grouped_distinct_i64", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint, ctypes.POINTER(ResIntDistinctRow), ctypes.POINTER(ctypes.c_uint))),
+        ("res_pair_heavy_agg", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint, ctypes.POINTER(ResPairAggRow), ctypes.POINTER(ctypes.c_uint))),
+        ("res_composite_str_count_topn", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_uint, ResCompStrEmitFn, ctypes.c_void_p)),
+        ("res_str_distinct_group_agg", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint, ResStrDistEmitFn, ctypes.c_void_p)),
+        ("res_contains_grouped_agg", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ResContainsGroupSpec), ResContainsGroupEmitFn, ctypes.c_void_p)),
+        ("res_point_select_i64", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32))),
+        ("res_filtered_topn", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ResFilteredTopNSpec), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ResTopNStrEmitFn, ctypes.c_void_p)),
+        ("res_selective_grouped_topn", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ResSelectiveGroupSpec), ResSelectiveGroupEmitFn, ctypes.c_void_p)),
+    ]
+
+
+def _upload_dict_col(api, th, N, col_idx, strings):
+    """Upload a Python list of bytes/None into COL_VARCHAR_DICT via streaming DictBuilder."""
+    key = ColKey(th, N, col_idx, 0)
+    b = api.dict_builder_create(key, N)
+    assert b
+    # Split into a dict segment (first half, entry 0 reserved for NULL per DuckDB dict format)
+    # + flat rows (second half) + NULL marks
+    mid = N // 2
+    seg_dict = [b""]  # index 0 = DuckDB dictionary NULL sentinel
+    seg_map = {}
+    seg_codes = np.empty(mid, dtype=np.uint32)
+    null_ids = []
+    empty_delta = 0
+    for i in range(mid):
+        s = strings[i]
+        if s is None:
+            seg_codes[i] = 0
+            null_ids.append(i)
+        else:
+            if s not in seg_map:
+                seg_map[s] = len(seg_dict)
+                seg_dict.append(s)
+            seg_codes[i] = seg_map[s]
+    empty_code = seg_map.get(b"", 0xFFFFFFFF)
+    dbuf = bytearray()
+    dends = [0]
+    for s in seg_dict:
+        dbuf.extend(s)
+        dends.append(len(dbuf))
+    dbytes_arr = (ctypes.c_uint8 * max(1, len(dbuf))).from_buffer(dbuf) if dbuf else (ctypes.c_uint8 * 1)(0)
+    dends_arr = (ctypes.c_uint32 * len(dends))(*dends)
+    rc = api.dict_builder_push_dict_seg(
+        b, dbytes_arr, len(dbuf), dends_arr, len(seg_dict),
+        seg_codes.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)), 0, mid, empty_code,
+    )
+    assert rc == 0
+
+    # Second half via push_flat_rows (non-empty) + mark_nulls
+    fbuf = bytearray()
+    fends = [0]
+    fids = []
+    for i in range(mid, N):
+        s = strings[i]
+        if s is None:
+            null_ids.append(i)
+        elif len(s) == 0:
+            empty_delta += 1
+        else:
+            fbuf.extend(s)
+            fends.append(len(fbuf))
+            fids.append(i)
+    if fids:
+        fbytes_arr = (ctypes.c_uint8 * len(fbuf)).from_buffer(fbuf)
+        fends_arr = (ctypes.c_uint32 * len(fends))(*fends)
+        fids_arr = (ctypes.c_uint32 * len(fids))(*fids)
+        assert api.dict_builder_push_flat_rows(b, fbytes_arr, len(fbuf), fends_arr, fids_arr, len(fids)) == 0
+    if null_ids or empty_delta:
+        nids_arr = (ctypes.c_uint32 * max(1, len(null_ids)))(*null_ids) if null_ids else (ctypes.c_uint32 * 1)(0)
+        assert api.dict_builder_mark_nulls(b, nids_arr, len(null_ids), empty_delta) == 0
+    assert api.dict_builder_finish(b) == 0
+    api.dict_builder_destroy(b)
+    assert api.has_col(key) == 4  # COL_VARCHAR_DICT
+
+
+def test_gpu_column_store_waves1_to_4(lib):
+    lib.tqex_gpu_column_store_v1.restype = ctypes.POINTER(GpuColumnStoreAPI)
+    api = lib.tqex_gpu_column_store_v1().contents
+    api.clear_all()
+    assert api.resident_bytes() == 0
+
+    rng = np.random.default_rng(2026)
+    th = 0xCAFEBABE12345678
+    N = 4096
+    kNoCol = 0xFFFFFFFF
+
+    # Fixed columns: col0=RegionID(i32), col1=UserID(i64, spans full signed range!), col2=AdvEngineID(i16), col3=EventTime(i64 us)
+    region = rng.integers(0, 20, size=N, dtype=np.int32)
+    # Include INT64_MIN/MAX extremes to guard against signed range overflow UB!
+    user_pool = np.array([-(1 << 62), (1 << 62) + 7, 0, 42, 1001, 2002, 3003, 4004, 5005, 6006], dtype=np.int64)
+    userid = user_pool[rng.integers(0, len(user_pool), size=N)]
+    adv = rng.integers(0, 4, size=N, dtype=np.int16)
+    evtime = (np.int64(1373000000) + rng.integers(0, 3600, size=N, dtype=np.int64)) * np.int64(1_000_000)
+
+    for cidx, arr, w in [(0, region, 4), (1, userid, 8), (2, adv, 2), (3, evtime, 8)]:
+        assert api.upload_fixed(ColKey(th, N, cidx, 0), arr.ctypes.data, w, None, N, 0) == 0
+        assert api.has_col(ColKey(th, N, cidx, 0)) == 1
+    assert api.resident_bytes() > 0
+
+    # Dict-encoded VARCHAR columns: col4=URL, col5=SearchPhrase
+    url_pool = [
+        b"http://www.google.com/search?q=1",
+        b"https://www.google.org/a",
+        b"http://example.com/page",
+        b"https://yandex.ru/search/\xd1\x82\xd0\xb5\xd1\x81\xd1\x82",
+        b"",
+        None,
+    ]
+    sp_pool = [b"alpha", b"beta", b"gamma", b"", None]
+    urls = [url_pool[int(i)] for i in rng.integers(0, len(url_pool), size=N)]
+    sps = [sp_pool[int(i)] for i in rng.integers(0, len(sp_pool), size=N)]
+    _upload_dict_col(api, th, N, 4, urls)
+    _upload_dict_col(api, th, N, 5, sps)
+
+    # Wave 1: ResFixedReduce, ResDistinctI64, ResStringDistinct, ResStringContainsCount, ResFixedCountTopN, ResFixedLenAvgTopN, ResStringKeyAgg, ResStringCountTopN
+    fr = FixedReduceResult()
+    assert api.res_fixed_reduce(th, N, 2, kNoCol, 0, 0, 0, ctypes.byref(fr)) == 0
+    assert fr.count0 == int(np.sum(adv != 0))
+
+    d_u = ctypes.c_uint64(0)
+    assert api.res_distinct_i64(th, N, 1, ctypes.byref(d_u)) == 0
+    assert d_u.value == len(set(userid.tolist()))
+
+    d_s = ctypes.c_uint64(0)
+    assert api.res_string_distinct(th, N, 5, ctypes.byref(d_s)) == 0
+    assert d_s.value == len({s for s in sps if s is not None})
+
+    lit = b"google"
+    lit_arr = (ctypes.c_uint8 * len(lit))(*lit)
+    for neg in (0, 1):
+        cnt = ctypes.c_uint64(0)
+        assert api.res_string_contains_count(th, N, 4, lit_arr, len(lit), neg, ctypes.byref(cnt)) == 0
+        want = sum(1 for s in urls if s is not None and ((lit in s) != bool(neg)))
+        assert cnt.value == want, f"res_string_contains_count(neg={neg}) got {cnt.value} want {want}"
+
+    fc_out = (FixedCountRow * 5)()
+    fc_n = ctypes.c_uint(0)
+    assert api.res_fixed_count_topn(th, N, 1, 0, 0, 5, fc_out, ctypes.byref(fc_n)) == 0
+    u_counts = {}
+    for v in userid.tolist():
+        u_counts[v] = u_counts.get(v, 0) + 1
+    want_fc = sorted(u_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+    assert [(fc_out[i].key, fc_out[i].count) for i in range(fc_n.value)] == want_fc
+
+    la_out = (FixedLenAvgRow * 10)()
+    la_n = ctypes.c_uint(0)
+    assert api.res_fixed_len_avg_topn(th, N, 0, 4, 1, 10, 1, 10, la_out, ctypes.byref(la_n)) == 0
+    assert la_n.value > 0
+
+    ska_got = []
+    def on_ska(_u, kb, kl, cnt, lsum, mb, ml, mnull):
+        ska_got.append((ctypes.string_at(kb, kl) if kl else b"", int(cnt), int(lsum),
+                        None if mnull else (ctypes.string_at(mb, ml) if ml else b"")))
+        return 0
+    assert api.res_string_key_agg(th, N, 4, 1, 0, 1, 1, 10, 1, 10, StringKeyAggEmitFn(on_ska), None) == 0
+    assert len(ska_got) >= 3
+
+    sct_got = []
+    def on_sct(_u, kb, kl, is_null, cnt):
+        sct_got.append((None if is_null else (ctypes.string_at(kb, kl) if kl else b""), int(cnt)))
+        return 0
+    assert api.res_string_count_topn(th, N, 5, 1, 5, StringCountEmitFn(on_sct), None) == 0
+    sp_cnt = {}
+    for s in sps:
+        if s:
+            sp_cnt[s] = sp_cnt.get(s, 0) + 1
+    want_sct = sorted(sp_cnt.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+    assert sct_got == want_sct
+
+    # Wave 2: ResFixedGroupedDistinctI64 (Q09 & Q10) + ResPairHeavyAgg (Q31-Q33)
+    for by_cnt in (0, 1):
+        w2_out = (ResIntDistinctRow * 5)()
+        w2_n = ctypes.c_uint(0)
+        assert api.res_fixed_grouped_distinct_i64(th, N, 0, 1, 2, 2, by_cnt, 5, w2_out, ctypes.byref(w2_n)) == 0
+        assert w2_n.value == 5
+        grp = {}
+        for r_v, u_v, a_v in zip(region.tolist(), userid.tolist(), adv.tolist()):
+            g = grp.setdefault(r_v, [0, set(), 0])
+            g[0] += 1
+            g[1].add(u_v)
+            g[2] += a_v
+        want_w2 = sorted(
+            [(k, v[0], len(v[1]), v[2]) for k, v in grp.items()],
+            key=lambda x: (-x[1], x[0]) if by_cnt else (-x[2], x[0]),
+        )[:5]
+        got_w2 = [(w2_out[i].key, w2_out[i].rows, w2_out[i].distinct, (w2_out[i].sum_hi << 32) + w2_out[i].sum_lo) for i in range(w2_n.value)]
+        assert got_w2 == want_w2, f"Wave2 grouped distinct (by_cnt={by_cnt}) mismatch: {got_w2} vs {want_w2}"
+
+    p_out = (ResPairAggRow * 5)()
+    p_n = ctypes.c_uint(0)
+    assert api.res_pair_heavy_agg(th, N, 0, 2, 2, 2, 5, 5, p_out, ctypes.byref(p_n)) == 0
+    assert p_n.value == 5
+
+    # Wave 3: ResCompositeStrCountTopN, ResStrDistinctGroupAgg, ResContainsGroupedAgg
+    c_got = []
+    def on_comp(_u, k0, k1, mask, sb, sl, snull, cnt):
+        c_got.append((int(k0), None if snull else (ctypes.string_at(sb, sl) if sl else b""), int(cnt)))
+        return 0
+    int_cols = (ctypes.c_uint32 * 2)(2, 0)
+    int_trs = (ctypes.c_int32 * 2)(0, 0)
+    assert api.res_composite_str_count_topn(th, N, 5, 1, 1, int_cols, int_trs, 0, 5, ResCompStrEmitFn(on_comp), None) == 0
+    assert len(c_got) == 5
+
+    sd_got = []
+    def on_sd(_u, ik, inull, sb, sl, snull, dcnt):
+        sd_got.append((None if snull else (ctypes.string_at(sb, sl) if sl else b""), int(dcnt)))
+        return 0
+    assert api.res_str_distinct_group_agg(th, N, 5, 1, kNoCol, 1, 5, ResStrDistEmitFn(on_sd), None) == 0
+    assert len(sd_got) == 3
+
+    cg_spec = ResContainsGroupSpec()
+    cg_spec.table_hash = th
+    cg_spec.row_count = N
+    cg_spec.key_str_col_idx = 5
+    cg_spec.filter_key_nonempty = 1
+    cg_spec.like1_col_idx = 4
+    cg_spec.like1_lit = lit_arr
+    cg_spec.like1_len = len(lit)
+    cg_spec.like1_negate = 0
+    cg_spec.like2_col_idx = kNoCol
+    cg_spec.min0_str_col_idx = 4
+    cg_spec.min1_str_col_idx = kNoCol
+    cg_spec.distinct_col_idx = 1
+    cg_spec.window = 5
+    cg_got = []
+    def on_cg(_u, kb, kl, kn, m0b, m0l, m0n, m1b, m1l, m1n, cnt, dcnt):
+        cg_got.append((ctypes.string_at(kb, kl) if kl else b"", int(cnt), int(dcnt)))
+        return 0
+    assert api.res_contains_grouped_agg(ctypes.byref(cg_spec), ResContainsGroupEmitFn(on_cg), None) == 0
+    assert len(cg_got) == 3
+
+    # Wave 4: ResPointSelectI64, ResFilteredTopN, ResSelectiveGroupedTopN
+    pt_ids = (ctypes.c_uint32 * N)()
+    pt_n = ctypes.c_uint32(0)
+    target_u = int(user_pool[0])
+    assert api.res_point_select_i64(th, N, 1, target_u, N, pt_ids, ctypes.byref(pt_n)) == 0
+    assert pt_n.value == int(np.sum(userid == target_u))
+
+    ft_spec = ResFilteredTopNSpec()
+    ft_spec.table_hash = th
+    ft_spec.row_count = N
+    ft_spec.like_col_idx = kNoCol
+    ft_spec.nonempty_str_col_idx = 5
+    ft_spec.num_preds = 0
+    ft_spec.num_order_keys = 1
+    ft_spec.order_col_idx[0] = 3
+    ft_spec.order_is_str[0] = 0
+    ft_spec.order_desc[0] = 0
+    ft_spec.window = 5
+    ft_ids = (ctypes.c_uint32 * 5)()
+    ft_n = ctypes.c_uint32(0)
+    assert api.res_filtered_topn(ctypes.byref(ft_spec), ft_ids, ctypes.byref(ft_n), kNoCol, ResTopNStrEmitFn(0), None) == 0
+    assert ft_n.value == 5
+
+    sg_spec = ResSelectiveGroupSpec()
+    sg_spec.table_hash = th
+    sg_spec.row_count = N
+    sg_spec.num_preds = 1
+    sg_spec.preds[0].col_idx = 2
+    sg_spec.preds[0].op = 0  # RP_EQ
+    sg_spec.preds[0].in_count = 1
+    sg_spec.preds[0].vals[0] = 0
+    sg_spec.nonempty_str_col_idx = 5
+    sg_spec.num_int_keys = 1
+    sg_spec.int_key_col_idx[0] = 3
+    sg_spec.int_key_transform[0] = 2  # RES_TR_DATE_TRUNC_MINUTE_US
+    sg_spec.num_str_keys = 1
+    sg_spec.str_key_col_idx[0] = 5
+    sg_spec.order_by_key0_asc = 0
+    sg_spec.limit = 5
+    sg_spec.offset = 0
+    sg_got = []
+    def on_sg(_u, iks, imask, s0b, s0l, s0n, s1b, s1l, s1n, cnt):
+        sg_got.append((int(iks[0]), ctypes.string_at(s0b, s0l) if s0l else b"", int(cnt)))
+        return 0
+    assert api.res_selective_grouped_topn(ctypes.byref(sg_spec), ResSelectiveGroupEmitFn(on_sg), None) == 0
+    assert len(sg_got) == 5
+
+    api.clear_all()
+    assert api.resident_bytes() == 0
+    print("PASS: test_gpu_column_store_waves1_to_4 (DictBuilder + Waves 1-4 resident GPU TCR operators)")
+
+
 if __name__ == "__main__":
     lib = load_lib()
     test_fixed_reduce(lib)
@@ -1057,4 +1523,5 @@ if __name__ == "__main__":
     test_string_contains(lib)
     test_small_grouped_agg(lib)
     test_fsst_gpu_pipeline(lib)
-    print("ALL WAVE 1-5 TILELANG TCR OPERATOR TESTS PASSED!")
+    test_gpu_column_store_waves1_to_4(lib)
+    print("ALL WAVE 1-5 TILELANG TCR OPERATOR & RESIDENT COLUMN STORE TESTS PASSED!")

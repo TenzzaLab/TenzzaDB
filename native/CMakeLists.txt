@@ -93,6 +93,10 @@ if(TQEX_ROCM_STRING_KERNELS)
         src/tqex_rocm_pair_stats.hip
         src/tqex_tcr_fused_api.hip
         src/tqex_tcr_string_fused_api.hip
+        src/tqex_gpu_column_store.hip
+        src/tqex_gpu_res_wave2.hip
+        src/tqex_gpu_res_wave3.hip
+        src/tqex_gpu_res_wave4.hip
         ${_tqex_tl_generated_src})
     set(_tqex_full_gpu_sources
         src/tqex_fast_pool.hip
@@ -110,6 +114,10 @@ if(TQEX_ROCM_STRING_KERNELS)
         src/tqex_rocm_string_kernels.hip
         src/tqex_tcr_fused_api.hip
         src/tqex_tcr_string_fused_api.hip
+        src/tqex_gpu_column_store.hip
+        src/tqex_gpu_res_wave2.hip
+        src/tqex_gpu_res_wave3.hip
+        src/tqex_gpu_res_wave4.hip
         ${_tqex_tl_generated_src})
     if(_tqex_gpu_is_cuda)
         set(_tqex_hip_as_cuda_sources
@@ -127,7 +135,11 @@ if(TQEX_ROCM_STRING_KERNELS)
             src/tqex_rocm_selection_export.hip
             src/tqex_rocm_string_kernels.hip
             src/tqex_tcr_fused_api.hip
-        src/tqex_tcr_string_fused_api.hip)
+            src/tqex_tcr_string_fused_api.hip
+            src/tqex_gpu_column_store.hip
+            src/tqex_gpu_res_wave2.hip
+            src/tqex_gpu_res_wave3.hip
+            src/tqex_gpu_res_wave4.hip)
         set_source_files_properties(${_tqex_hip_as_cuda_sources} PROPERTIES
             LANGUAGE CUDA
             COMPILE_OPTIONS "-x;cu")

@@ -8,6 +8,7 @@
 #include "tqex_int_distinct_api.hpp"
 #include "tqex_pair_stats_api.hpp"
 #include "tqex_tcr_fused_c_api.h"
+#include "tqex_gpu_column_store_c_api.h"
 
 #include "duckdb/common/common.hpp"
 #include "tqex_aggregate_c_api.h"
@@ -1448,6 +1449,7 @@ public:
     const tqex_tcr_fused::StringContainsAPI *StringContainsTLAPI() const;
     const tqex_tcr_fused::SmallGroupedAggAPI *SmallGroupedAggTLAPI() const;
     const tqex_tcr_fused::StringCountTopNAPI *StringCountTopNTLAPI() const;
+    const tqex_gpu_store::GpuColumnStoreAPI *GpuColumnStoreAPI() const;
     decltype(&tqex_rocm_host_window_v1) HostWindowAPI() const;
     uintptr_t ModuleIdentity() const;
     const string &Path() const;

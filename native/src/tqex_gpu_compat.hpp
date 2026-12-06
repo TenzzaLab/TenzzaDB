@@ -38,13 +38,16 @@ using hipError_t = cudaError_t;
 using hipStream_t = cudaStream_t;
 using hipEvent_t = cudaEvent_t;
 using hipStreamCaptureStatus = cudaStreamCaptureStatus;
+using hipDeviceAttribute_t = cudaDeviceAttr;
 
 constexpr hipError_t hipSuccess = cudaSuccess;
 constexpr hipError_t hipErrorOutOfMemory = cudaErrorMemoryAllocation;
+constexpr hipDeviceAttribute_t hipDeviceAttributeL2CacheSize = cudaDevAttrL2CacheSize;
 constexpr unsigned int hipStreamNonBlocking = cudaStreamNonBlocking;
 constexpr unsigned int hipEventDisableTiming = cudaEventDisableTiming;
 constexpr cudaMemcpyKind hipMemcpyHostToDevice = cudaMemcpyHostToDevice;
 constexpr cudaMemcpyKind hipMemcpyDeviceToHost = cudaMemcpyDeviceToHost;
+constexpr cudaMemcpyKind hipMemcpyDeviceToDevice = cudaMemcpyDeviceToDevice;
 constexpr hipStreamCaptureStatus hipStreamCaptureStatusNone = cudaStreamCaptureStatusNone;
 #ifndef hipStreamPerThread
 #define hipStreamPerThread cudaStreamPerThread
@@ -53,6 +56,9 @@ constexpr hipStreamCaptureStatus hipStreamCaptureStatusNone = cudaStreamCaptureS
 inline hipError_t hipGetDeviceCount(int *count) { return cudaGetDeviceCount(count); }
 inline hipError_t hipGetDevice(int *device) { return cudaGetDevice(device); }
 inline hipError_t hipSetDevice(int device) { return cudaSetDevice(device); }
+inline hipError_t hipDeviceGetAttribute(int *value, hipDeviceAttribute_t attr, int device) {
+    return cudaDeviceGetAttribute(value, attr, device);
+}
 inline hipError_t hipDeviceSynchronize() { return cudaDeviceSynchronize(); }
 inline hipError_t hipGetLastError() { return cudaGetLastError(); }
 inline const char *hipGetErrorString(hipError_t err) { return cudaGetErrorString(err); }
@@ -62,6 +68,7 @@ inline hipError_t hipMalloc(T **ptr, size_t size) {
     return cudaMalloc(reinterpret_cast<void **>(ptr), size);
 }
 inline hipError_t hipFree(void *ptr) { return cudaFree(ptr); }
+inline hipError_t hipMemGetInfo(size_t *free, size_t *total) { return cudaMemGetInfo(free, total); }
 
 template <class T>
 inline hipError_t hipHostMalloc(T **ptr, size_t size) {

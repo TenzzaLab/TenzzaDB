@@ -8418,6 +8418,7 @@ const LogicalType &GroupedKeyType(const NativePlan &plan, idx_t key_index) {
 }
 
 #include "execution/packed_varchar_reader.inc"
+#include "execution/gpu_column_store_loader.inc"
 #include "execution/compact_count_scan.inc"
 #include "execution/streamed_text_min_scan.inc"
 
@@ -8532,6 +8533,7 @@ static bool TryTimestampPrefixWindow(ExecutionContext &context, const NativePlan
 #include "execution/fused_length_avg_scan.inc"
 #include "execution/numeric_count_scan.inc"
 #include "execution/fixed_scan_reduce.inc"
+#include "execution/res_wave2_scan.inc"
 #include "execution/int_distinct_scan.inc"
 #include "execution/pair_stats_scan.inc"
 #include "execution/tl_fused_scan.inc"
@@ -14550,6 +14552,8 @@ unique_ptr<LocalSourceState> PhysicalTqexExecution::GetLocalSourceState(
 }
 
 #include "execution/sparse_filtered_scan.inc"
+#include "execution/res_wave3_scan.inc"
+#include "execution/res_wave4_scan.inc"
 
 SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataChunk &chunk,
                                                 OperatorSourceInput &input) const {
@@ -14623,6 +14627,11 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                 return SourceResultType::FINISHED;
             }
             if (!state.tried_sparse_parallel_scan) {
+                if (TryResWave4PointSelect(context, *native_plan, state, chunk)) {
+                    state.tried_sparse_parallel_scan = true;
+                    state.filtered_scan_exhausted = true;
+                    return SourceResultType::FINISHED;
+                }
                 state.tried_sparse_parallel_scan = true;
                 if (TrySparseParallelScan(context, *native_plan, state))
                     state.filtered_scan_exhausted = true;
@@ -15599,6 +15608,12 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
             if (state.ordered_scan_exhausted) {
                 return SourceResultType::FINISHED;
             }
+            if (!state.ordered_scan_prepared &&
+                TryResWave4FilteredTopN(context, *native_plan, state, chunk)) {
+                state.ordered_scan_prepared = true;
+                state.ordered_scan_exhausted = true;
+                return SourceResultType::FINISHED;
+            }
             if (!CanUseOrderedPersistentTopN(*native_plan)) {
                 InitializeOrderedCandidateColumns(state, *native_plan);
             }
@@ -15987,23 +16002,11 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
-            if (!state.grouped_prepared && TryPairStatsScan(context, *native_plan, state, chunk)) {
-                state.grouped_finished = true;
-                return SourceResultType::FINISHED;
-            }
             if (!state.grouped_prepared && TryIntDistinctStream(context, *native_plan, state, chunk)) {
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
-            if (!state.grouped_prepared && TryFixedTemporalCount(context, *native_plan, state, chunk)) {
-                state.grouped_finished = true;
-                return SourceResultType::FINISHED;
-            }
             if (!state.grouped_prepared && TryNumericStream(context, *native_plan, state, chunk)) {
-                state.grouped_finished = true;
-                return SourceResultType::FINISHED;
-            }
-            if (!state.grouped_prepared && TrySparseFixedKeyCount(context, *native_plan, state, chunk)) {
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
@@ -16016,6 +16019,26 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                 return SourceResultType::FINISHED;
             }
             if (!state.grouped_prepared && TryTlStringCountTopNScan(context, *native_plan, state, chunk)) {
+                state.grouped_finished = true;
+                return SourceResultType::FINISHED;
+            }
+            if (!state.grouped_prepared && TryResWave4SelectiveGrouped(context, *native_plan, state, chunk)) {
+                state.grouped_finished = true;
+                return SourceResultType::FINISHED;
+            }
+            if (!state.grouped_prepared && TryResWave3GroupedScan(context, *native_plan, state, chunk)) {
+                state.grouped_finished = true;
+                return SourceResultType::FINISHED;
+            }
+            if (!state.grouped_prepared && TryPairStatsScan(context, *native_plan, state, chunk)) {
+                state.grouped_finished = true;
+                return SourceResultType::FINISHED;
+            }
+            if (!state.grouped_prepared && TryFixedTemporalCount(context, *native_plan, state, chunk)) {
+                state.grouped_finished = true;
+                return SourceResultType::FINISHED;
+            }
+            if (!state.grouped_prepared && TrySparseFixedKeyCount(context, *native_plan, state, chunk)) {
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }

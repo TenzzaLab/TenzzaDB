@@ -8,6 +8,7 @@
 #include <limits>
 
 using uchar = unsigned char;
+using ushort = unsigned short;
 using uint = unsigned int;
 
 namespace tqex_tl {
@@ -130,6 +131,10 @@ __device__ __forceinline__ uint32_t AtomicOrAt(uint32_t *base, uint32_t idx, uin
 
 __device__ __forceinline__ uint32_t AtomicExchAt(uint32_t *base, uint32_t idx, uint32_t val) {
     return AtomicExch(base + idx, val);
+}
+
+__device__ __forceinline__ uint32_t AtomicAddAt32(uint32_t *base, uint32_t idx, uint32_t val) {
+    return AtomicAdd(base + idx, val);
 }
 
 __device__ __forceinline__ uint64_t HashBytes64(const uchar *bytes, uint32_t begin, uint32_t end) {
@@ -321,10 +326,40 @@ __device__ __forceinline__ uint32_t FsstContainsLiteral(const uchar *cbytes, uin
     return 0u;
 }
 
+// Full 256-entry Boyer-Moore-Horspool substring search on flat dictionary bytes (zero hash collision).
+__device__ __forceinline__ uint32_t DictContains256(const uchar *bytes, uint32_t off, uint32_t len,
+                                                    const uchar *pat, const uchar *shift256,
+                                                    int pat_len) {
+    const uint32_t m = static_cast<uint32_t>(pat_len);
+    if (m == 0u) return 1u;
+    if (len < m) return 0u;
+    const uchar *s = bytes + off;
+    const uchar last = pat[m - 1u];
+    const uchar first = pat[0];
+    uint32_t i = 0u;
+    const uint32_t limit = len - m;
+    while (i <= limit) {
+        const uchar c = s[i + m - 1u];
+        if (c == last && s[i] == first) {
+            bool ok = true;
+            for (uint32_t j = 1u; j + 1u < m; ++j) {
+                if (s[i + j] != pat[j]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return 1u;
+        }
+        i += static_cast<uint32_t>(shift256[c]);
+    }
+    return 0u;
+}
+
 } // namespace tqex_tl
 
 // TileLang generated code calls unqualified AtomicAdd / AtomicMin / AtomicMax
 using tqex_tl::AtomicAdd;
+using tqex_tl::AtomicAddAt32;
 using tqex_tl::AtomicCAS;
 using tqex_tl::AtomicCASAt;
 using tqex_tl::AtomicCASAt32;
@@ -336,6 +371,7 @@ using tqex_tl::AtomicOr;
 using tqex_tl::AtomicOrAt;
 using tqex_tl::ContainsLiteralSpan;
 using tqex_tl::CountUtf8Codepoints;
+using tqex_tl::DictContains256;
 using tqex_tl::ExtractHostSpan;
 using tqex_tl::FsstContainsLiteral;
 using tqex_tl::FsstDecompressTo;

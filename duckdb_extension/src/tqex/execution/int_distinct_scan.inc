@@ -116,6 +116,11 @@ bool TryIntDistinctStream(ExecutionContext &ctx, const NativePlan &p,
     auto &bind = scan.bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable())
         return false;
+#ifdef TQEX_PACKED_VARCHAR_130
+    if (TryResIntDistinctScan(ctx, p, state, key, key_type, dis, sum, sum_type, avg, avg_type,
+                              order_kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR, out))
+        return true;
+#endif
     auto bound = bind.table.GetStorage().GetTotalRows();
     if (bound > (1u << 27))
         return false;
