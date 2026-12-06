@@ -1133,7 +1133,7 @@ static bool EnsureGpuFixedCompColumnUnlocked(ClientContext &ctx, DuckTableEntry 
                                              StorageIndex col_idx, const LogicalType &col_type,
                                              const tqex_gpu_store::GpuColumnStoreAPI *store,
                                              bool allow_fallback, unsigned fallback_workers,
-                                             size_t read_threads = 8u) {
+                                             size_t read_threads = 12u) {
     const uint32_t cidx = static_cast<uint32_t>(col_idx.GetPrimaryIndex());
     const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0};
     const int32_t cur = store->has_col(key);
@@ -1252,7 +1252,7 @@ static bool EnsureGpuFixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, ui
     tqex::ScopedGpuUploadStripes stripe_lock(table_hash, missing_cidxs);
     const size_t num_workers = std::min<size_t>(4u, missing.size());
     const size_t read_threads =
-        std::max<size_t>(1u, (8u + num_workers - 1u) / num_workers);
+        (num_workers <= 1u) ? 12u : std::max<size_t>(3u, (12u + num_workers - 1u) / num_workers);
     const unsigned fb_workers = std::max<unsigned>(
         1u, TqexGpuStoreWorkers(ctx, total_rows) / static_cast<unsigned>(num_workers));
 
@@ -1327,7 +1327,7 @@ static bool EnsureGpuVarcharNativeCompColumnUnlocked(ClientContext &ctx, DuckTab
                                                      StorageIndex col_idx,
                                                      const tqex_gpu_store::GpuColumnStoreAPI *store,
                                                      bool allow_fallback, unsigned fallback_workers,
-                                                     size_t read_threads = 8u) {
+                                                     size_t read_threads = 12u) {
     const uint32_t cidx = static_cast<uint32_t>(col_idx.GetPrimaryIndex());
     const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0};
     const int32_t cur_locked = store->has_col(key);
@@ -1401,7 +1401,7 @@ static bool EnsureGpuVarcharNativeCompColumn(ClientContext &ctx, DuckTableEntry 
     tqex::ScopedGpuUploadStripes stripe_lock(table_hash, cidx);
     const unsigned fb_workers = TqexGpuStoreWorkers(ctx, total_rows);
     return EnsureGpuVarcharNativeCompColumnUnlocked(ctx, dt, table_hash, total_rows, col_idx, store,
-                                                    allow_fallback, fb_workers, 8u);
+                                                    allow_fallback, fb_workers, 12u);
 }
 
 static bool EnsureGpuVarcharNativeCompColumn(ClientContext &ctx, DuckTableEntry &dt,
@@ -1419,8 +1419,14 @@ static bool EnsureGpuVarcharNativeCompColumn(ClientContext &ctx, DuckTableEntry 
                                             store, allow_fallback);
 }
 
-static size_t GpuVarcharConcurrentMemCap(ClientContext &ctx, uint64_t total_rows, size_t max_cols) {
+static size_t GpuVarcharConcurrentMemCap(ClientContext &ctx, DuckTableEntry &dt,
+                                         uint64_t total_rows, size_t max_cols) {
     size_t cap = std::min<size_t>(4u, max_cols);
+    if (tqex::CanUseDirectReadOnlyFileView(dt)) {
+        // DirectReadOnlyFileView maps persistent blocks read-only via POSIX mmap with 0 bytes
+        // pinned in DuckDB BufferManager, so up to 4 concurrent column loaders are safe.
+        return cap;
+    }
     if (total_rows >= 20000000ULL) {
         const idx_t max_mem = BufferManager::GetBufferManager(ctx).GetMaxMemory();
         if (max_mem > 0) {
@@ -1485,17 +1491,17 @@ static bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry
     // Acquire all required stripes once in ascending global order, then upload up to 4 string
     // columns concurrently (bounded by PinnedRingPool slots and BufferManager memory limit).
     tqex::ScopedGpuUploadStripes stripe_lock(table_hash, missing_cidxs);
-    const size_t num_workers = GpuVarcharConcurrentMemCap(ctx, total_rows, missing.size());
+    const size_t num_workers = GpuVarcharConcurrentMemCap(ctx, dt, total_rows, missing.size());
     const unsigned fb_workers = std::max<unsigned>(
         1u, TqexGpuStoreWorkers(ctx, total_rows) / static_cast<unsigned>(num_workers));
     const size_t read_threads =
-        (num_workers <= 2u) ? 8u : std::max<size_t>(2u, (16u + num_workers - 1u) / num_workers);
+        (num_workers <= 1u) ? 12u : std::max<size_t>(4u, (16u + num_workers - 1u) / num_workers);
 
     if (num_workers <= 1u) {
         for (size_t i = 0; i < missing.size(); ++i) {
             if (!EnsureGpuVarcharNativeCompColumnUnlocked(ctx, dt, table_hash, total_rows,
                                                           missing[i], store, allow_fallback,
-                                                          fb_workers, 8u)) {
+                                                          fb_workers, 12u)) {
                 return false;
             }
         }
@@ -1591,6 +1597,20 @@ static bool EnsureGpuMixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, ui
     std::unordered_set<uint32_t> seen_fixed;
     std::unordered_set<uint32_t> seen_str;
 
+    for (size_t i = 0; i < fixed_cols.size(); ++i) {
+        const uint32_t cidx = static_cast<uint32_t>(fixed_cols[i].col_idx.GetPrimaryIndex());
+        if (!seen_fixed.insert(cidx).second) {
+            continue;
+        }
+        const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0};
+        const int32_t cur = store->has_col(key);
+        if (cur == tqex_gpu_store::COL_FIXED_COMP || cur == tqex_gpu_store::COL_FIXED) {
+            tqex::SetStorageColLayout(cur);
+            continue;
+        }
+        missing_fixed.push_back(fixed_cols[i]);
+        all_cidxs.push_back(cidx);
+    }
     for (size_t i = 0; i < str_cols.size(); ++i) {
         const uint32_t cidx = static_cast<uint32_t>(str_cols[i].GetPrimaryIndex());
         if (!seen_str.insert(cidx).second) {
@@ -1611,27 +1631,22 @@ static bool EnsureGpuMixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, ui
         missing_str.push_back(str_cols[i]);
         all_cidxs.push_back(cidx);
     }
-    for (size_t i = 0; i < fixed_cols.size(); ++i) {
-        const uint32_t cidx = static_cast<uint32_t>(fixed_cols[i].col_idx.GetPrimaryIndex());
-        if (!seen_fixed.insert(cidx).second) {
-            continue;
-        }
-        const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0};
-        const int32_t cur = store->has_col(key);
-        if (cur == tqex_gpu_store::COL_FIXED_COMP || cur == tqex_gpu_store::COL_FIXED) {
-            tqex::SetStorageColLayout(cur);
-            continue;
-        }
-        missing_fixed.push_back(fixed_cols[i]);
-        all_cidxs.push_back(cidx);
-    }
 
     if (missing_str.empty() && missing_fixed.empty()) {
         return true;
     }
     if (missing_str.empty()) {
-        return EnsureGpuFixedCompColumns(ctx, dt, table_hash, total_rows, missing_fixed, store,
-                                         allow_fallback);
+        const bool ok = EnsureGpuFixedCompColumns(ctx, dt, table_hash, total_rows, missing_fixed,
+                                                  store, allow_fallback);
+        if (ok && !str_cols.empty()) {
+            const uint32_t last_scidx = static_cast<uint32_t>(str_cols.back().GetPrimaryIndex());
+            const tqex_gpu_store::ColKey skey{table_hash, total_rows, last_scidx, 0};
+            const int32_t slayout = store->has_col(skey);
+            if (slayout != tqex_gpu_store::COL_ABSENT) {
+                tqex::SetStorageColLayout(slayout);
+            }
+        }
+        return ok;
     }
     if (missing_fixed.empty()) {
         return EnsureGpuVarcharNativeCompColumns(ctx, dt, table_hash, total_rows, missing_str,
@@ -1662,12 +1677,12 @@ static bool EnsureGpuMixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, ui
 
     tqex::ScopedGpuUploadStripes stripe_lock(table_hash, all_cidxs);
     const size_t num_workers = std::min<size_t>(4u, tasks.size());
-    const size_t str_mem_cap = GpuVarcharConcurrentMemCap(ctx, total_rows, missing_str.size());
+    const size_t str_mem_cap = GpuVarcharConcurrentMemCap(ctx, dt, total_rows, missing_str.size());
     const bool serialize_str = (missing_str.size() > 1u && str_mem_cap <= 1u);
     const unsigned fb_workers = std::max<unsigned>(
         1u, TqexGpuStoreWorkers(ctx, total_rows) / static_cast<unsigned>(num_workers));
     const size_t read_threads =
-        (num_workers <= 2u) ? 8u : std::max<size_t>(2u, (16u + num_workers - 1u) / num_workers);
+        (num_workers <= 1u) ? 12u : std::max<size_t>(4u, (16u + num_workers - 1u) / num_workers);
 
     std::mutex str_serial_mu;
     std::atomic<size_t> next_idx(0u);
@@ -1730,7 +1745,18 @@ static bool EnsureGpuMixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, ui
             threads[w].join();
         }
     }
-    return !failed.load(std::memory_order_acquire);
+    if (failed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!missing_str.empty()) {
+        const uint32_t last_scidx = static_cast<uint32_t>(missing_str.back().GetPrimaryIndex());
+        const tqex_gpu_store::ColKey skey{table_hash, total_rows, last_scidx, 0};
+        const int32_t slayout = store->has_col(skey);
+        if (slayout != tqex_gpu_store::COL_ABSENT) {
+            tqex::SetStorageColLayout(slayout);
+        }
+    }
+    return true;
 }
 
 static bool EnsureGpuSparseRgFixed(ClientContext &ctx, RowGroupCollection &coll,

@@ -9,6 +9,7 @@
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/bitpacking.hpp"
+#include "duckdb/common/checksum.hpp"
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/enums/compression_type.hpp"
 #include "duckdb/common/types/vector.hpp"
@@ -21,6 +22,7 @@
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/storage_index.hpp"
+#include "duckdb/storage/storage_info.hpp"
 #include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/storage/string_uncompressed.hpp"
 #include "duckdb/storage/table/column_segment.hpp"
@@ -40,9 +42,18 @@
 #include <deque>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <vector>
+
+#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace duckdb {
 namespace tqex {
@@ -146,36 +157,428 @@ inline size_t ImportFsstDecoder(const uint8_t *buf, size_t max_bytes,
 }
 
 // ============================================================================
+// Zero-Copy Read-Only Persistent File Block View (POSIX mmap, Fail-Closed)
+// ============================================================================
+
+class DirectReadOnlyFileView {
+public:
+    static inline bool IsEnabledByEnv() {
+        const char *env = std::getenv("TQEX_DIRECT_FILE_VIEW");
+        if (env && env[0] == '0' && env[1] == '\0') {
+            return false;
+        }
+        return true;
+    }
+
+    ~DirectReadOnlyFileView() {
+#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+        if (mapped_base_ && mapped_size_ > 0u) {
+            ::munmap(const_cast<uint8_t *>(mapped_base_), mapped_size_);
+            mapped_base_ = nullptr;
+            mapped_size_ = 0u;
+        }
+#endif
+    }
+
+    // Returns pointer to user block bytes (after the 8-byte checksum header) for persistent
+    // `block_id`, or nullptr if ineligible, out of bounds, or checksum/layout probe fails.
+    // Callers MUST fall back transparently to DuckDB's BufferManager::Pin(seg->block) on nullptr.
+    inline const uint8_t *GetBlockDataPtr(block_id_t block_id) const {
+#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+        const int st = probe_state_.load(std::memory_order_acquire);
+        if (st < 0 || !mapped_base_) {
+            return nullptr;
+        }
+        if (block_id < 0 || block_id >= MAXIMUM_BLOCK) {
+            return nullptr;
+        }
+        static const uint64_t kBlockStart = static_cast<uint64_t>(Storage::FILE_HEADER_SIZE) * 3ULL;
+        const uint64_t u_bid = static_cast<uint64_t>(block_id);
+        if (block_alloc_size_ == 0ULL ||
+            u_bid > (std::numeric_limits<uint64_t>::max() - kBlockStart) / block_alloc_size_) {
+            return nullptr;
+        }
+        const uint64_t file_off = kBlockStart + u_bid * block_alloc_size_;
+        if (file_off > file_size_ || block_alloc_size_ > file_size_ - file_off) {
+            return nullptr;
+        }
+        const uint8_t *block_ptr = mapped_base_ + static_cast<size_t>(file_off);
+        if (st == 0) {
+            if (!VerifyFirstBlock(block_ptr)) {
+                return nullptr;
+            }
+        }
+        return block_ptr + static_cast<size_t>(block_header_size_);
+#else
+        (void)block_id;
+        return nullptr;
+#endif
+    }
+
+    inline bool IsIneligible() const {
+        return probe_state_.load(std::memory_order_acquire) < 0 || mapped_base_ == nullptr;
+    }
+
+    // Prefaults mapped segment pages on worker threads so downstream single-threaded
+    // pinned staging memcpy avoids serial minor page faults (parallel per-VMA faults on Linux).
+    static inline void PrefaultRange(const uint8_t *ptr, size_t len) {
+        if (!ptr || len < 8192u) {
+            return;
+        }
+        uint64_t acc = 0u;
+        for (size_t off = 4096u; off < len; off += 4096u) {
+            acc += ptr[off];
+        }
+        acc += ptr[len - 1u];
+        volatile uint8_t sink = static_cast<uint8_t>(acc);
+        (void)sink;
+    }
+
+    // Process-cached POSIX mmap acquisition for read-only checkpointed local
+    // SingleFileStorageManager files. Fails closed (returns nullptr) on any mismatch or error.
+    static inline std::shared_ptr<DirectReadOnlyFileView> AcquireForAttached(
+        AttachedDatabase &attached, BlockManager **expected_bm_out = nullptr) {
+        if (expected_bm_out) {
+            *expected_bm_out = nullptr;
+        }
+#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+        if (!IsEnabledByEnv()) {
+            return std::shared_ptr<DirectReadOnlyFileView>();
+        }
+        if (!attached.IsReadOnly()) {
+            return std::shared_ptr<DirectReadOnlyFileView>();
+        }
+        StorageManager &manager = attached.GetStorageManager();
+        if (!dynamic_cast<SingleFileStorageManager *>(&manager) || !manager.IsLoaded() ||
+            manager.InMemory() || manager.GetWALSize() != 0) {
+            return std::shared_ptr<DirectReadOnlyFileView>();
+        }
+        BlockManager &bm = manager.GetBlockManager();
+        if (bm.InMemory() || bm.IsRemote()) {
+            return std::shared_ptr<DirectReadOnlyFileView>();
+        }
+        const uint64_t alloc_size = static_cast<uint64_t>(bm.GetBlockAllocSize());
+        const uint64_t hdr_size = static_cast<uint64_t>(bm.GetBlockHeaderSize());
+        const uint64_t blk_size = static_cast<uint64_t>(bm.GetBlockSize());
+        if (hdr_size != sizeof(uint64_t) || alloc_size <= hdr_size ||
+            blk_size != alloc_size - hdr_size) {
+            return std::shared_ptr<DirectReadOnlyFileView>();
+        }
+        const std::string db_path = manager.GetDBPath();
+        if (db_path.empty()) {
+            return std::shared_ptr<DirectReadOnlyFileView>();
+        }
+
+        struct stat st;
+        if (::stat(db_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+            return std::shared_ptr<DirectReadOnlyFileView>();
+        }
+        const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+        static const uint64_t kBlockStart = static_cast<uint64_t>(Storage::FILE_HEADER_SIZE) * 3ULL;
+        if (file_size < kBlockStart + alloc_size ||
+            file_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            return std::shared_ptr<DirectReadOnlyFileView>();
+        }
+
+        CacheKey key;
+        key.dev = static_cast<uint64_t>(st.st_dev);
+        key.ino = static_cast<uint64_t>(st.st_ino);
+        key.size = file_size;
+        ExtractMtime(st, key.mtime_sec, key.mtime_nsec);
+        key.block_alloc_size = alloc_size;
+        key.block_header_size = hdr_size;
+
+        Cache &cache = GetCache();
+        {
+            std::lock_guard<std::mutex> lk(cache.mu);
+            for (size_t i = 0; i < cache.entries.size(); ++i) {
+                if (cache.entries[i].key == key) {
+                    if (cache.entries[i].ineligible ||
+                        (cache.entries[i].view && cache.entries[i].view->IsIneligible())) {
+                        cache.entries[i].ineligible = true;
+                        cache.entries[i].view.reset();
+                        return std::shared_ptr<DirectReadOnlyFileView>();
+                    }
+                    if (expected_bm_out) {
+                        *expected_bm_out = &bm;
+                    }
+                    return cache.entries[i].view;
+                }
+            }
+        }
+
+        int open_flags = O_RDONLY;
+#ifdef O_CLOEXEC
+        open_flags |= O_CLOEXEC;
+#endif
+        const int fd = ::open(db_path.c_str(), open_flags);
+        if (fd < 0) {
+            return std::shared_ptr<DirectReadOnlyFileView>();
+        }
+        struct stat fst;
+        if (::fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size <= 0) {
+            ::close(fd);
+            return std::shared_ptr<DirectReadOnlyFileView>();
+        }
+        CacheKey fkey;
+        fkey.dev = static_cast<uint64_t>(fst.st_dev);
+        fkey.ino = static_cast<uint64_t>(fst.st_ino);
+        fkey.size = static_cast<uint64_t>(fst.st_size);
+        ExtractMtime(fst, fkey.mtime_sec, fkey.mtime_nsec);
+        fkey.block_alloc_size = alloc_size;
+        fkey.block_header_size = hdr_size;
+        if (!(fkey == key)) {
+            ::close(fd);
+            return std::shared_ptr<DirectReadOnlyFileView>();
+        }
+
+        const size_t map_len = static_cast<size_t>(file_size);
+        void *mapped = ::mmap(nullptr, map_len, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (mapped == MAP_FAILED || !mapped) {
+            return std::shared_ptr<DirectReadOnlyFileView>();
+        }
+
+        const uint8_t *base = static_cast<const uint8_t *>(mapped);
+        // Header magic and unencrypted guard: DuckDB main header has "DUCK" at offset 8,
+        // 8B version_number at offset 12, and 8B flags[0] at offset 20.
+        static const char kMagic[4] = {'D', 'U', 'C', 'K'};
+        const size_t magic_off = static_cast<size_t>(MainHeader::MAGIC_BYTE_OFFSET);
+        if (map_len < magic_off + 20u || std::memcmp(base + magic_off, kMagic, 4u) != 0) {
+            ::munmap(mapped, map_len);
+            MarkIneligible(cache, key);
+            return std::shared_ptr<DirectReadOnlyFileView>();
+        }
+        uint64_t flag0 = 0;
+        std::memcpy(&flag0, base + magic_off + 12u, sizeof(uint64_t));
+        if (flag0 == MainHeader::ENCRYPTED_DATABASE_FLAG) {
+            ::munmap(mapped, map_len);
+            MarkIneligible(cache, key);
+            return std::shared_ptr<DirectReadOnlyFileView>();
+        }
+
+        std::shared_ptr<DirectReadOnlyFileView> created(new DirectReadOnlyFileView(
+            base, map_len, file_size, alloc_size, hdr_size, blk_size));
+
+        std::lock_guard<std::mutex> lk(cache.mu);
+        for (size_t i = 0; i < cache.entries.size(); ++i) {
+            if (cache.entries[i].key == key) {
+                if (cache.entries[i].ineligible ||
+                    (cache.entries[i].view && cache.entries[i].view->IsIneligible())) {
+                    cache.entries[i].ineligible = true;
+                    cache.entries[i].view.reset();
+                    return std::shared_ptr<DirectReadOnlyFileView>();
+                }
+                if (expected_bm_out) {
+                    *expected_bm_out = &bm;
+                }
+                return cache.entries[i].view;
+            }
+        }
+        static const size_t kMaxCachedFiles = 16u;
+        if (cache.entries.size() >= kMaxCachedFiles) {
+            cache.entries.pop_front();
+        }
+        CacheEntry ent;
+        ent.key = key;
+        ent.view = created;
+        ent.ineligible = false;
+        cache.entries.push_back(std::move(ent));
+        if (expected_bm_out) {
+            *expected_bm_out = &bm;
+        }
+        return created;
+#else
+        (void)attached;
+        return std::shared_ptr<DirectReadOnlyFileView>();
+#endif
+    }
+
+private:
+#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+    struct CacheKey {
+        uint64_t dev;
+        uint64_t ino;
+        uint64_t size;
+        int64_t mtime_sec;
+        int64_t mtime_nsec;
+        uint64_t block_alloc_size;
+        uint64_t block_header_size;
+
+        bool operator==(const CacheKey &o) const {
+            return dev == o.dev && ino == o.ino && size == o.size && mtime_sec == o.mtime_sec &&
+                   mtime_nsec == o.mtime_nsec && block_alloc_size == o.block_alloc_size &&
+                   block_header_size == o.block_header_size;
+        }
+    };
+
+    struct CacheEntry {
+        CacheKey key;
+        std::shared_ptr<DirectReadOnlyFileView> view;
+        bool ineligible;
+    };
+
+    struct Cache {
+        std::mutex mu;
+        std::deque<CacheEntry> entries;
+    };
+
+    static inline Cache &GetCache() {
+        // Immortal singleton avoids static teardown races while in-flight scans unwind.
+        static Cache *inst = new Cache();
+        return *inst;
+    }
+
+    static inline void MarkIneligible(Cache &cache, const CacheKey &key) {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        for (size_t i = 0; i < cache.entries.size(); ++i) {
+            if (cache.entries[i].key == key) {
+                cache.entries[i].ineligible = true;
+                cache.entries[i].view.reset();
+                return;
+            }
+        }
+        static const size_t kMaxCachedFiles = 16u;
+        if (cache.entries.size() >= kMaxCachedFiles) {
+            cache.entries.pop_front();
+        }
+        CacheEntry ent;
+        ent.key = key;
+        ent.ineligible = true;
+        cache.entries.push_back(std::move(ent));
+    }
+
+    static inline void ExtractMtime(const struct stat &st, int64_t &sec_out, int64_t &nsec_out) {
+#if defined(__linux__)
+        sec_out = static_cast<int64_t>(st.st_mtim.tv_sec);
+        nsec_out = static_cast<int64_t>(st.st_mtim.tv_nsec);
+#elif defined(__APPLE__)
+        sec_out = static_cast<int64_t>(st.st_mtimespec.tv_sec);
+        nsec_out = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+        sec_out = static_cast<int64_t>(st.st_mtime);
+        nsec_out = 0;
+#endif
+    }
+
+    bool VerifyFirstBlock(const uint8_t *block_ptr) const {
+        std::lock_guard<std::mutex> lk(probe_mu_);
+        const int cur = probe_state_.load(std::memory_order_relaxed);
+        if (cur != 0) {
+            return cur > 0;
+        }
+        if (block_header_size_ != sizeof(uint64_t) ||
+            block_alloc_size_ != block_header_size_ + block_size_) {
+            probe_state_.store(-1, std::memory_order_release);
+            return false;
+        }
+        uint64_t stored_checksum = 0;
+        std::memcpy(&stored_checksum, block_ptr, sizeof(uint64_t));
+        const uint64_t computed_checksum = Checksum(
+            const_cast<uint8_t *>(block_ptr + static_cast<size_t>(block_header_size_)),
+            static_cast<size_t>(block_size_));
+        if (stored_checksum != computed_checksum) {
+            probe_state_.store(-1, std::memory_order_release);
+            return false;
+        }
+        probe_state_.store(1, std::memory_order_release);
+        return true;
+    }
+#endif
+
+    DirectReadOnlyFileView(const uint8_t *base, size_t map_len, uint64_t file_size,
+                           uint64_t alloc_size, uint64_t hdr_size, uint64_t blk_size)
+        : mapped_base_(base),
+          mapped_size_(map_len),
+          file_size_(file_size),
+          block_alloc_size_(alloc_size),
+          block_header_size_(hdr_size),
+          block_size_(blk_size),
+          probe_state_(0) {}
+
+    DirectReadOnlyFileView(const DirectReadOnlyFileView &) = delete;
+    DirectReadOnlyFileView &operator=(const DirectReadOnlyFileView &) = delete;
+
+    const uint8_t *mapped_base_;
+    size_t mapped_size_;
+    uint64_t file_size_;
+    uint64_t block_alloc_size_;
+    uint64_t block_header_size_;
+    uint64_t block_size_;
+    mutable std::atomic<int> probe_state_;
+    mutable std::mutex probe_mu_;
+};
+
+// ============================================================================
 // Buffer Pin & Owned Auxiliary Buffer Holder (Pointer-Stable Across Appends)
 // ============================================================================
 
 struct SegmentPinOwner {
+    std::shared_ptr<DirectReadOnlyFileView> direct_view;
+    BlockManager *direct_block_manager;
+    bool direct_view_resolved;
     std::deque<BufferHandle> pins;
     std::deque<std::vector<uint64_t> > owned_valid_words;
     std::deque<std::vector<uint32_t> > owned_u32_bufs;
 
+    SegmentPinOwner()
+        : direct_view(), direct_block_manager(nullptr), direct_view_resolved(false) {}
+
     void Clear() {
         owned_u32_bufs.clear();
         owned_valid_words.clear();
-        pins.clear();
+        if (!pins.empty()) {
+            pins.clear();
+        }
+        direct_view.reset();
+        direct_block_manager = nullptr;
+        direct_view_resolved = false;
     }
 
     // Transfers ownership of all pins and owned buffers while preserving raw data pointers.
     void AppendFrom(SegmentPinOwner &src) {
-        for (size_t i = 0; i < src.pins.size(); ++i) {
-            pins.push_back(std::move(src.pins[i]));
+        if (!direct_view && src.direct_view) {
+            direct_view = src.direct_view;
+            direct_block_manager = src.direct_block_manager;
+            direct_view_resolved = true;
         }
-        src.pins.clear();
-        for (size_t i = 0; i < src.owned_valid_words.size(); ++i) {
-            owned_valid_words.push_back(std::move(src.owned_valid_words[i]));
+        if (!src.pins.empty()) {
+            for (size_t i = 0; i < src.pins.size(); ++i) {
+                pins.push_back(std::move(src.pins[i]));
+            }
+            src.pins.clear();
         }
-        src.owned_valid_words.clear();
-        for (size_t i = 0; i < src.owned_u32_bufs.size(); ++i) {
-            owned_u32_bufs.push_back(std::move(src.owned_u32_bufs[i]));
+        if (!src.owned_valid_words.empty()) {
+            for (size_t i = 0; i < src.owned_valid_words.size(); ++i) {
+                owned_valid_words.push_back(std::move(src.owned_valid_words[i]));
+            }
+            src.owned_valid_words.clear();
         }
-        src.owned_u32_bufs.clear();
+        if (!src.owned_u32_bufs.empty()) {
+            for (size_t i = 0; i < src.owned_u32_bufs.size(); ++i) {
+                owned_u32_bufs.push_back(std::move(src.owned_u32_bufs[i]));
+            }
+            src.owned_u32_bufs.clear();
+        }
+        src.direct_view.reset();
+        src.direct_block_manager = nullptr;
+        src.direct_view_resolved = false;
     }
 };
+
+inline void AttachDirectReadOnlyFileView(AttachedDatabase &attached, SegmentPinOwner &owner) {
+    owner.direct_view_resolved = true;
+    owner.direct_block_manager = nullptr;
+    owner.direct_view =
+        DirectReadOnlyFileView::AcquireForAttached(attached, &owner.direct_block_manager);
+}
+
+inline bool CanUseDirectReadOnlyFileView(DuckTableEntry &dt) {
+    BlockManager *bm = nullptr;
+    std::shared_ptr<DirectReadOnlyFileView> view =
+        DirectReadOnlyFileView::AcquireForAttached(dt.ParentCatalog().GetAttached(), &bm);
+    return view != nullptr && bm != nullptr && !view->IsIneligible();
+}
 
 // ============================================================================
 // Per-Segment Validity Reader (ValiditySegmentView)
@@ -208,6 +611,47 @@ struct ValiditySegmentView {
 };
 
 namespace detail {
+
+struct ResolvedSegmentBlock {
+    const uint8_t *block_data;
+    BufferHandle pin;
+    bool used_direct;
+
+    ResolvedSegmentBlock() : block_data(nullptr), pin(), used_direct(false) {}
+
+    inline void CommitTo(SegmentPinOwner &owner) {
+        if (!used_direct && pin.IsValid()) {
+            owner.pins.push_back(std::move(pin));
+        }
+    }
+};
+
+inline bool ResolveSegmentBlockData(ColumnSegment *seg, SegmentPinOwner &owner,
+                                    ResolvedSegmentBlock &out) {
+    out.block_data = nullptr;
+    out.used_direct = false;
+    if (!seg || !seg->block || seg->segment_type != ColumnSegmentType::PERSISTENT) {
+        return false;
+    }
+    if (owner.direct_view && owner.direct_block_manager == &seg->GetBlockManager()) {
+        const block_id_t bid = seg->block->BlockId();
+        if (bid == seg->GetBlockId()) {
+            const uint8_t *direct_ptr = owner.direct_view->GetBlockDataPtr(bid);
+            if (direct_ptr) {
+                out.block_data = direct_ptr;
+                out.used_direct = true;
+                return true;
+            }
+        }
+    }
+    out.pin = BufferManager::GetBufferManager(seg->db).Pin(seg->block);
+    if (!out.pin.IsValid()) {
+        return false;
+    }
+    out.block_data = out.pin.Ptr();
+    out.used_direct = false;
+    return out.block_data != nullptr;
+}
 
 inline void SetBitRange(uint64_t *dst, idx_t dst_bit0, idx_t nbits) {
     idx_t pos = dst_bit0;
@@ -601,15 +1045,18 @@ inline bool ReadValiditySegmentView(ColumnSegment *data_seg, const BaseStatistic
         ColumnSegment *s = overlap[0];
         const idx_t bit_off = seg_start - s->start;
         if ((bit_off & 63u) == 0u) {
-            BufferHandle pin = BufferManager::GetBufferManager(s->db).Pin(s->block);
+            detail::ResolvedSegmentBlock blk;
+            if (!detail::ResolveSegmentBlockData(s, owner, blk)) {
+                return false;
+            }
             const idx_t voff = s->GetBlockOffset();
             const idx_t vblk_sz = s->GetBlockManager().GetBlockSize();
             const idx_t vseg_sz = std::min<idx_t>(s->SegmentSize(), vblk_sz - voff);
             const idx_t byte_off = (bit_off >> 6u) * sizeof(uint64_t);
             if (byte_off <= vseg_sz && out_bytes <= vseg_sz - byte_off) {
-                const uint8_t *ptr = pin.Ptr() + voff + byte_off;
+                const uint8_t *ptr = blk.block_data + voff + byte_off;
                 if ((reinterpret_cast<uintptr_t>(ptr) & 7u) == 0u) {
-                    owner.pins.push_back(std::move(pin));
+                    blk.CommitTo(owner);
                     out.valid_kind = static_cast<uint8_t>(tqex_gpu_store::TQEX_VALID_BITMASK);
                     out.valid_bytes = static_cast<uint32_t>(out_bytes);
                     out.valid_bits_ptr = reinterpret_cast<const uint64_t *>(ptr);
@@ -634,11 +1081,15 @@ inline bool ReadValiditySegmentView(ColumnSegment *data_seg, const BaseStatistic
                 detail::SetBitRange(dst.data(), dst_bit0, nbits);
             }
         } else {
-            BufferHandle pin = BufferManager::GetBufferManager(s->db).Pin(s->block);
+            detail::ResolvedSegmentBlock blk;
+            if (!detail::ResolveSegmentBlockData(s, owner, blk)) {
+                owner.owned_valid_words.pop_back();
+                return false;
+            }
             const idx_t voff = s->GetBlockOffset();
             const idx_t vblk_sz = s->GetBlockManager().GetBlockSize();
             const idx_t vseg_sz = std::min<idx_t>(s->SegmentSize(), vblk_sz - voff);
-            const uint8_t *vbase = pin.Ptr() + voff;
+            const uint8_t *vbase = blk.block_data + voff;
             detail::CopyBitRange(dst.data(), dst_bit0, vbase, vseg_sz, lo - s->start, nbits);
         }
     }
@@ -812,7 +1263,10 @@ inline bool ReadPersistentFixedSegment(ColumnSegment *seg, uint64_t row_start_ou
         if (!seg->block) {
             return false;
         }
-        BufferHandle pin = BufferManager::GetBufferManager(seg->db).Pin(seg->block);
+        detail::ResolvedSegmentBlock blk;
+        if (!detail::ResolveSegmentBlockData(seg, owner, blk)) {
+            return false;
+        }
         const idx_t offset = seg->GetBlockOffset();
         const idx_t block_size = seg->GetBlockManager().GetBlockSize();
         if (offset >= block_size) {
@@ -823,7 +1277,7 @@ inline bool ReadPersistentFixedSegment(ColumnSegment *seg, uint64_t row_start_ou
             seg_size > static_cast<idx_t>(std::numeric_limits<uint32_t>::max())) {
             return false;
         }
-        const uint8_t *base = pin.Ptr() + offset;
+        const uint8_t *base = blk.block_data + offset;
         uint64_t rle_count_offset = 0;
         std::memcpy(&rle_count_offset, base, sizeof(uint64_t));
         if (rle_count_offset < 8u || rle_count_offset > static_cast<uint64_t>(seg_size)) {
@@ -866,7 +1320,10 @@ inline bool ReadPersistentFixedSegment(ColumnSegment *seg, uint64_t row_start_ou
             return false;
         }
 
-        owner.pins.push_back(std::move(pin));
+        blk.CommitTo(owner);
+        if (blk.used_direct) {
+            DirectReadOnlyFileView::PrefaultRange(base, static_cast<size_t>(seg_size));
+        }
         out.encoding = tqex_gpu_store::TQEX_FIXED_SEG_RLE;
         // Critical NULL invariant: RLE absorbs SQL NULLs into last_seen_count; gate GPU
         // run-weight shortcuts strictly on !seg_has_null.
@@ -891,7 +1348,10 @@ inline bool ReadPersistentFixedSegment(ColumnSegment *seg, uint64_t row_start_ou
         if (kBpMetaGroupSize != 2048u || !seg->block) {
             return false;
         }
-        BufferHandle pin = BufferManager::GetBufferManager(seg->db).Pin(seg->block);
+        detail::ResolvedSegmentBlock blk;
+        if (!detail::ResolveSegmentBlockData(seg, owner, blk)) {
+            return false;
+        }
         const idx_t offset = seg->GetBlockOffset();
         const idx_t block_size = seg->GetBlockManager().GetBlockSize();
         if (offset >= block_size) {
@@ -902,7 +1362,7 @@ inline bool ReadPersistentFixedSegment(ColumnSegment *seg, uint64_t row_start_ou
             seg_size > static_cast<idx_t>(std::numeric_limits<uint32_t>::max())) {
             return false;
         }
-        const uint8_t *base = pin.Ptr() + offset;
+        const uint8_t *base = blk.block_data + offset;
         uint64_t meta_end_off = 0;
         std::memcpy(&meta_end_off, base, sizeof(uint64_t));
         if (meta_end_off < 8u || meta_end_off > static_cast<uint64_t>(seg_size)) {
@@ -964,7 +1424,10 @@ inline bool ReadPersistentFixedSegment(ColumnSegment *seg, uint64_t row_start_ou
             return false;
         }
 
-        owner.pins.push_back(std::move(pin));
+        blk.CommitTo(owner);
+        if (blk.used_direct) {
+            DirectReadOnlyFileView::PrefaultRange(base, static_cast<size_t>(seg_size));
+        }
         out.encoding = tqex_gpu_store::TQEX_FIXED_SEG_BITPACKING;
         out.seg_has_null =
             (vview.valid_kind != static_cast<uint8_t>(tqex_gpu_store::TQEX_VALID_ALL_VALID)) ? 1u
@@ -983,7 +1446,10 @@ inline bool ReadPersistentFixedSegment(ColumnSegment *seg, uint64_t row_start_ou
         if (!seg->block) {
             return false;
         }
-        BufferHandle pin = BufferManager::GetBufferManager(seg->db).Pin(seg->block);
+        detail::ResolvedSegmentBlock blk;
+        if (!detail::ResolveSegmentBlockData(seg, owner, blk)) {
+            return false;
+        }
         const idx_t offset = seg->GetBlockOffset();
         const idx_t block_size = seg->GetBlockManager().GetBlockSize();
         if (offset >= block_size) {
@@ -995,14 +1461,17 @@ inline bool ReadPersistentFixedSegment(ColumnSegment *seg, uint64_t row_start_ou
             raw_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
             return false;
         }
-        const uint8_t *base = pin.Ptr() + offset;
+        const uint8_t *base = blk.block_data + offset;
 
         ValiditySegmentView vview;
         if (!ReadValiditySegmentView(seg, rg_stats, col_scan, owner, vview)) {
             return false;
         }
 
-        owner.pins.push_back(std::move(pin));
+        blk.CommitTo(owner);
+        if (blk.used_direct) {
+            DirectReadOnlyFileView::PrefaultRange(base, static_cast<size_t>(raw_bytes));
+        }
         out.encoding = tqex_gpu_store::TQEX_FIXED_SEG_UNCOMPRESSED;
         out.seg_has_null =
             (vview.valid_kind != static_cast<uint8_t>(tqex_gpu_store::TQEX_VALID_ALL_VALID)) ? 1u
@@ -1073,6 +1542,10 @@ inline bool ReadPersistentFixedRowGroupSegments(RowGroup *rg, idx_t col_primary_
         out.is_signed = orig_signed;
         out.has_null = orig_has_null;
     };
+
+    if (!out.owner.direct_view_resolved) {
+        AttachDirectReadOnlyFileView(rg->GetCollection().GetAttached(), out.owner);
+    }
 
     unique_ptr<BaseStatistics> rg_stats = rg->GetStatistics(col_primary_idx);
     const idx_t rg_start = rg->start;
@@ -1201,14 +1674,23 @@ inline bool ReadPersistentFixedColumnSegmentsParallel(ClientContext &ctx, DuckTa
         return false;
     }
 
+    BlockManager *direct_bm = nullptr;
+    std::shared_ptr<DirectReadOnlyFileView> direct_view =
+        DirectReadOnlyFileView::AcquireForAttached(dt.ParentCatalog().GetAttached(), &direct_bm);
+
     const size_t num_rgs = rgs.size();
-    const size_t capped_threads = std::max<size_t>(1u, std::min<size_t>(8u, max_threads));
+    const size_t thread_upper_cap = (direct_view && num_rgs >= 32u) ? 12u : 8u;
+    const size_t capped_threads =
+        std::max<size_t>(1u, std::min<size_t>(thread_upper_cap, max_threads));
     const size_t num_threads =
         (num_rgs >= 16u && capped_threads > 1u)
             ? std::min<size_t>(capped_threads, std::max<size_t>(1u, num_rgs / 8u))
             : 1u;
 
     if (num_threads <= 1u) {
+        out.owner.direct_view = direct_view;
+        out.owner.direct_block_manager = direct_bm;
+        out.owner.direct_view_resolved = true;
         out.segs.reserve(num_rgs * 2u);
         try {
             for (size_t i = 0; i < num_rgs; ++i) {
@@ -1238,6 +1720,11 @@ inline bool ReadPersistentFixedColumnSegmentsParallel(ClientContext &ctx, DuckTa
     }
 
     std::deque<FixedCompSegmentBatch> worker_batches(num_threads);
+    for (size_t t = 0; t < num_threads; ++t) {
+        worker_batches[t].owner.direct_view = direct_view;
+        worker_batches[t].owner.direct_block_manager = direct_bm;
+        worker_batches[t].owner.direct_view_resolved = true;
+    }
     std::atomic<bool> failed(false);
 
     auto worker_fn = [&](size_t t) {
@@ -1325,7 +1812,7 @@ template <class T>
 inline bool ReadPersistentFixedColumnSegments(ClientContext &ctx, DuckTableEntry &dt,
                                               StorageIndex col_idx,
                                               FixedCompSegmentBatch &out) {
-    return ReadPersistentFixedColumnSegmentsParallel<T>(ctx, dt, col_idx, out, 8u);
+    return ReadPersistentFixedColumnSegmentsParallel<T>(ctx, dt, col_idx, out, 12u);
 }
 
 inline bool ReadPersistentFixedColumnSegmentsParallel(ClientContext &ctx, DuckTableEntry &dt,
@@ -1374,7 +1861,7 @@ inline bool ReadPersistentFixedColumnSegmentsParallel(ClientContext &ctx, DuckTa
 inline bool ReadPersistentFixedColumnSegments(ClientContext &ctx, DuckTableEntry &dt,
                                               StorageIndex col_idx, const LogicalType &col_type,
                                               FixedCompSegmentBatch &out) {
-    return ReadPersistentFixedColumnSegmentsParallel(ctx, dt, col_idx, col_type, out, 8u);
+    return ReadPersistentFixedColumnSegmentsParallel(ctx, dt, col_idx, col_type, out, 12u);
 }
 
 // Convenience helper for sparse-RG loading: initializes a scan in a specific RowGroup of `coll`
@@ -1395,6 +1882,7 @@ inline bool ReadPersistentFixedRowGroupByIdx(ClientContext &ctx, RowGroupCollect
     if (rg_count == 0) {
         return ResolveFixedLogicalType(col_type, out.src_width, out.is_signed);
     }
+    AttachDirectReadOnlyFileView(coll.GetAttached(), out.owner);
     vector<StorageIndex> col_ids;
     col_ids.push_back(col_idx);
     TableScanState st;
@@ -1559,7 +2047,10 @@ inline bool ReadPersistentVarcharSegment(
     const CompressionType ct = seg->GetCompressionFunction().type;
 
     if (ct == CompressionType::COMPRESSION_DICTIONARY) {
-        BufferHandle pin = BufferManager::GetBufferManager(seg->db).Pin(seg->block);
+        detail::ResolvedSegmentBlock blk;
+        if (!detail::ResolveSegmentBlockData(seg, owner, blk)) {
+            return false;
+        }
         const idx_t offset = seg->GetBlockOffset();
         const idx_t block_size = seg->GetBlockManager().GetBlockSize();
         if (offset >= block_size) {
@@ -1570,7 +2061,7 @@ inline bool ReadPersistentVarcharSegment(
             seg_size > static_cast<idx_t>(std::numeric_limits<uint32_t>::max())) {
             return false;
         }
-        const uint8_t *base = pin.Ptr() + offset;
+        const uint8_t *base = blk.block_data + offset;
         uint32_t dict_size = 0;
         uint32_t dict_end = 0;
         uint32_t idx_off = 0;
@@ -1647,7 +2138,10 @@ inline bool ReadPersistentVarcharSegment(
             return false;
         }
 
-        owner.pins.push_back(std::move(pin));
+        blk.CommitTo(owner);
+        if (blk.used_direct) {
+            DirectReadOnlyFileView::PrefaultRange(base, static_cast<size_t>(dict_end));
+        }
         out.encoding = tqex_gpu_store::TQEX_VNATIVE_SEG_LOCAL_DICT;
         out.bit_width = static_cast<uint8_t>(bits);
         out.has_symtable = 0u;
@@ -1671,7 +2165,10 @@ inline bool ReadPersistentVarcharSegment(
     }
 
     if (ct == CompressionType::COMPRESSION_FSST) {
-        BufferHandle pin = BufferManager::GetBufferManager(seg->db).Pin(seg->block);
+        detail::ResolvedSegmentBlock blk;
+        if (!detail::ResolveSegmentBlockData(seg, owner, blk)) {
+            return false;
+        }
         const idx_t offset = seg->GetBlockOffset();
         const idx_t block_size = seg->GetBlockManager().GetBlockSize();
         if (offset >= block_size) {
@@ -1682,7 +2179,7 @@ inline bool ReadPersistentVarcharSegment(
             seg_size > static_cast<idx_t>(std::numeric_limits<uint32_t>::max())) {
             return false;
         }
-        const uint8_t *base = pin.Ptr() + offset;
+        const uint8_t *base = blk.block_data + offset;
         // Note: DuckDB FSSTCompressionState::Finalize leaves header->dict_size == 0 on uncompacted
         // full blocks while dict_end == block_size; the backwards compressed payload always sits in
         // [base + sym_off + sym_bytes .. base + dict_end) in both compacted and uncompacted blocks.
@@ -1736,7 +2233,10 @@ inline bool ReadPersistentVarcharSegment(
             return false;
         }
 
-        owner.pins.push_back(std::move(pin));
+        blk.CommitTo(owner);
+        if (blk.used_direct) {
+            DirectReadOnlyFileView::PrefaultRange(base, static_cast<size_t>(dict_end));
+        }
         out.encoding = tqex_gpu_store::TQEX_VNATIVE_SEG_FSST;
         out.bit_width = static_cast<uint8_t>(bits);
         out.has_symtable = has_symtable ? 1u : 0u;
@@ -1776,7 +2276,10 @@ inline bool ReadPersistentVarcharSegment(
             }
         }
 
-        BufferHandle pin = BufferManager::GetBufferManager(seg->db).Pin(seg->block);
+        detail::ResolvedSegmentBlock blk;
+        if (!detail::ResolveSegmentBlockData(seg, owner, blk)) {
+            return false;
+        }
         const idx_t offset = seg->GetBlockOffset();
         const idx_t block_size = seg->GetBlockManager().GetBlockSize();
         if (offset >= block_size) {
@@ -1787,7 +2290,7 @@ inline bool ReadPersistentVarcharSegment(
             seg_size > static_cast<idx_t>(std::numeric_limits<uint32_t>::max())) {
             return false;
         }
-        const uint8_t *base = pin.Ptr() + offset;
+        const uint8_t *base = blk.block_data + offset;
         uint32_t dict_size = 0;
         uint32_t dict_end = 0;
         std::memcpy(&dict_size, base, 4u);
@@ -1838,7 +2341,10 @@ inline bool ReadPersistentVarcharSegment(
             idx_ptr = owner.owned_u32_bufs.back().data();
         }
 
-        owner.pins.push_back(std::move(pin));
+        blk.CommitTo(owner);
+        if (blk.used_direct) {
+            DirectReadOnlyFileView::PrefaultRange(base, static_cast<size_t>(dict_end));
+        }
         out.encoding = tqex_gpu_store::TQEX_VNATIVE_SEG_UNCOMPRESSED_INBLOCK;
         out.bit_width = 0u;
         out.has_symtable = 0u;
@@ -2075,6 +2581,10 @@ inline bool ReadPersistentVarcharRowGroupSegments(RowGroup *rg, idx_t col_primar
         out.fallback_segments = orig_fb;
     };
 
+    if (!out.owner.direct_view_resolved) {
+        AttachDirectReadOnlyFileView(rg->GetCollection().GetAttached(), out.owner);
+    }
+
     unique_ptr<BaseStatistics> rg_stats = rg->GetStatistics(col_primary_idx);
     const idx_t rg_start = rg->start;
     idx_t rg_rows_read = 0;
@@ -2161,14 +2671,23 @@ inline bool ReadPersistentVarcharColumnSegmentsParallel(ClientContext &ctx, Duck
         return false;
     }
 
+    BlockManager *direct_bm = nullptr;
+    std::shared_ptr<DirectReadOnlyFileView> direct_view =
+        DirectReadOnlyFileView::AcquireForAttached(dt.ParentCatalog().GetAttached(), &direct_bm);
+
     const size_t num_rgs = rgs.size();
-    const size_t capped_threads = std::max<size_t>(1u, std::min<size_t>(8u, max_threads));
+    const size_t thread_upper_cap = (direct_view && num_rgs >= 32u) ? 12u : 8u;
+    const size_t capped_threads =
+        std::max<size_t>(1u, std::min<size_t>(thread_upper_cap, max_threads));
     const size_t num_threads =
         (num_rgs >= 16u && capped_threads > 1u)
             ? std::min<size_t>(capped_threads, std::max<size_t>(1u, num_rgs / 8u))
             : 1u;
 
     if (num_threads <= 1u) {
+        out.owner.direct_view = direct_view;
+        out.owner.direct_block_manager = direct_bm;
+        out.owner.direct_view_resolved = true;
         out.segs.reserve(num_rgs * 8u);
         try {
             for (size_t i = 0; i < num_rgs; ++i) {
@@ -2198,6 +2717,11 @@ inline bool ReadPersistentVarcharColumnSegmentsParallel(ClientContext &ctx, Duck
     }
 
     std::deque<VarcharNativeSegmentBatch> worker_batches(num_threads);
+    for (size_t t = 0; t < num_threads; ++t) {
+        worker_batches[t].owner.direct_view = direct_view;
+        worker_batches[t].owner.direct_block_manager = direct_bm;
+        worker_batches[t].owner.direct_view_resolved = true;
+    }
     std::atomic<bool> failed(false);
 
     auto worker_fn = [&](size_t t) {
@@ -2286,7 +2810,7 @@ inline bool ReadPersistentVarcharColumnSegments(ClientContext &ctx, DuckTableEnt
                                                 VarcharNativeSegmentBatch &out,
                                                 bool allow_overflow_seg_fallback = true) {
     return ReadPersistentVarcharColumnSegmentsParallel(ctx, dt, col_idx, out,
-                                                       allow_overflow_seg_fallback, 8u);
+                                                       allow_overflow_seg_fallback, 12u);
 }
 
 inline bool ReadPersistentVarcharRowGroupByIdx(ClientContext &ctx, RowGroupCollection &coll,
@@ -2305,6 +2829,7 @@ inline bool ReadPersistentVarcharRowGroupByIdx(ClientContext &ctx, RowGroupColle
     if (rg_count == 0) {
         return true;
     }
+    AttachDirectReadOnlyFileView(coll.GetAttached(), out.owner);
     vector<StorageIndex> col_ids;
     col_ids.push_back(col_idx);
     TableScanState st;

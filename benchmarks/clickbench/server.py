@@ -116,6 +116,93 @@ def compute_default_memory_limit() -> str:
     return f"{gb}GB"
 
 
+_WARMED_FAST_GPU_LIBS: dict[str, ctypes.CDLL] = {}
+
+
+def _find_fast_gpu_library() -> pathlib.Path | None:
+    """Resolve libtqex_rocm_fast.so using the same search order as the DuckDB extension."""
+    candidates: list[pathlib.Path] = []
+    override = os.environ.get("TQEX_LIBTORCH_LIBRARY", "").strip()
+    if override:
+        ov_path = pathlib.Path(override).expanduser()
+        if ov_path.name == "libtqex_libtorch.so":
+            candidates.append(ov_path.with_name("libtqex_rocm_fast.so"))
+        elif ov_path.name == "libtqex_rocm_fast.so":
+            candidates.append(ov_path)
+
+    ext_env = os.environ.get("TQEX_DUCKDB_EXTENSION", "").strip()
+    if ext_env:
+        ext_dir = pathlib.Path(ext_env).expanduser().resolve().parent
+        candidates.append(ext_dir / "libtqex_rocm_fast.so")
+        if len(ext_dir.parents) >= 5:
+            candidates.append(ext_dir.parents[4] / "native" / "build" / "libtqex_rocm_fast.so")
+        if len(ext_dir.parents) >= 3:
+            candidates.append(ext_dir.parents[2] / "native" / "build" / "libtqex_rocm_fast.so")
+
+    here = pathlib.Path(__file__).resolve()
+    roots: list[pathlib.Path] = []
+    configured_root = os.environ.get("TQEX_PROJECT_ROOT", "").strip()
+    if configured_root:
+        roots.append(pathlib.Path(configured_root).expanduser())
+    if len(here.parents) >= 3:
+        roots.append(here.parents[2])
+    roots.append(here.parent / "tqex_repo")
+    roots.append(pathlib.Path.cwd())
+    for root in roots:
+        candidates.append(root / "native" / "build" / "libtqex_rocm_fast.so")
+
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def _warm_fast_gpu_runtime(device: str) -> ctypes.CDLL | None:
+    """Pre-warm CUDA/HIP runtime and libtqex_rocm_fast.so pinned ring pool without opening any DB.
+
+    Never loads libtqex_libtorch.so (keeps runtime_mode == FAST_ONLY).
+    """
+    dev_idx: int | None = None
+    if device.startswith("cuda:"):
+        try:
+            dev_idx = int(device.split(":", 1)[1])
+        except ValueError:
+            return None
+    elif device == "auto":
+        if detect_cuda_available():
+            dev_idx = 0
+    if dev_idx is None or dev_idx < 0:
+        return None
+
+    lib_path = _find_fast_gpu_library()
+    if lib_path is None:
+        return None
+    key = str(lib_path)
+    try:
+        lib = _WARMED_FAST_GPU_LIBS.get(key)
+        if lib is None:
+            lib = ctypes.CDLL(key)
+            _WARMED_FAST_GPU_LIBS[key] = lib
+        probe = getattr(lib, "tqex_rocm_fast_device_available", None)
+        if probe is not None:
+            probe.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
+            probe.restype = ctypes.c_int
+            err_buf = ctypes.create_string_buffer(256)
+            probe(dev_idx, err_buf, len(err_buf))
+        get_store = getattr(lib, "tqex_gpu_column_store_v1", None)
+        if get_store is not None:
+            get_store.argtypes = []
+            get_store.restype = ctypes.c_void_p
+            get_store()
+        return lib
+    except Exception:
+        return None
+
+
 def detect_runtime_mode() -> str:
     """Inspect /proc/self/maps to report whether libtqex_libtorch.so was loaded."""
     try:
@@ -218,6 +305,9 @@ class TqexServerState:
         self._cursor_pool: queue.LifoQueue[Any] = queue.LifoQueue()
         self._extra_cursors: set[Any] = set()
         self._closed = False
+        self._fast_gpu_lib: ctypes.CDLL | None = None
+        if self.mode != "duckdb" and self.device != "cpu":
+            self._fast_gpu_lib = _warm_fast_gpu_runtime(self.device)
 
     def _configure_cursor(self, cursor: Any) -> None:
         cursor.execute(f"SET tqex_execution_mode='{self.mode}'")

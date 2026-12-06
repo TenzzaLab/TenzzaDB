@@ -74,8 +74,12 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                 const StorageIndex str_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[shape.spec.value_slot]);
                 const uint64_t th = TqexGpuTableHash(dt);
                 p.aggregate_backend.Wait();
-                if (EnsureGpuFixedCompColumn(ctx.client, dt, th, total_rows, key_si, key_type, store) &&
-                    EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, str_si, store)) {
+                std::vector<GpuFixedCompColSpec> fixed_cols;
+                fixed_cols.push_back(GpuFixedCompColSpec(key_si, key_type));
+                std::vector<StorageIndex> str_cols;
+                str_cols.push_back(str_si);
+                if (EnsureGpuMixedCompColumns(ctx.client, dt, th, total_rows, fixed_cols, str_cols,
+                                              store)) {
                     std::vector<tqex_gpu_store::FixedLenAvgRow> res_rows(win);
                     unsigned res_n = 0;
                     const int res_rc = store->res_fixed_len_avg_topn_v2
