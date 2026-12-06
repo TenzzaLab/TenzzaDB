@@ -250,14 +250,18 @@ static bool TryResPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
     fixed_cols.push_back(GpuFixedCompColSpec(k1_si, layout.key1_type));
     fixed_cols.push_back(GpuFixedCompColSpec(sum_si, layout.sum_type));
     fixed_cols.push_back(GpuFixedCompColSpec(avg_si, layout.avg_type));
-    if (!EnsureGpuFixedCompColumns(ctx.client, dt, th, total_rows, fixed_cols, store)) {
-        return false;
-    }
 
     uint32_t filter_col = tqex_gpu_store::kNoCol;
     if (has_str_filter) {
         filter_col = static_cast<uint32_t>(filter_si.GetPrimaryIndex());
-        if (!EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, filter_si, store)) {
+        std::vector<StorageIndex> str_cols;
+        str_cols.push_back(filter_si);
+        if (!EnsureGpuMixedCompColumns(ctx.client, dt, th, total_rows, fixed_cols, str_cols,
+                                       store)) {
+            return false;
+        }
+    } else {
+        if (!EnsureGpuFixedCompColumns(ctx.client, dt, th, total_rows, fixed_cols, store)) {
             return false;
         }
     }
