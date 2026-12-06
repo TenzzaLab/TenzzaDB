@@ -4,6 +4,11 @@
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero spin-waits, zero LibTorch).
 #include "tqex_fast_pool.hpp"
 #include "tqex_gpu_column_store_internal.hpp"
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 
 namespace tqex_gpu_store_internal {
 
@@ -43,6 +48,67 @@ __device__ __forceinline__ uint64_t ReadUnalignedRawU(const uint8_t *p, uint8_t 
     if (width == 2u) return static_cast<uint64_t>(ReadUnalignedU16(p));
     if (width == 4u) return static_cast<uint64_t>(ReadUnalignedU32(p));
     return ReadUnalignedU64(p);
+}
+
+// Aligned fixed-width load for payloads guaranteed aligned to `width` bytes
+// (e.g., 256B-aligned uncompressed segments or 8B-aligned RLE value arrays at payload_off + 8).
+__device__ __forceinline__ uint64_t ReadAlignedRawU(const uint8_t *p, uint8_t width) {
+    if (width == 1u) return static_cast<uint64_t>(p[0]);
+    if (width == 2u) return static_cast<uint64_t>(*reinterpret_cast<const uint16_t *>(p));
+    if (width == 4u) return static_cast<uint64_t>(*reinterpret_cast<const uint32_t *>(p));
+    return *reinterpret_cast<const uint64_t *>(p);
+}
+
+#if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ unsigned FcLaneId() {
+    return threadIdx.x & static_cast<unsigned>(warpSize - 1);
+}
+template <class T>
+__device__ __forceinline__ T FcSubgroupShflUp(T val, unsigned delta) {
+    return __shfl_up(val, delta);
+}
+template <class T>
+__device__ __forceinline__ T FcSubgroupShflDown(T val, unsigned delta) {
+    return __shfl_down(val, delta);
+}
+template <class T>
+__device__ __forceinline__ T FcAtomicLoadRelaxed(const T *ptr) {
+    return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+#else
+__device__ __forceinline__ unsigned FcLaneId() { return threadIdx.x & 31u; }
+template <class T>
+__device__ __forceinline__ T FcSubgroupShflUp(T val, unsigned delta) {
+    return __shfl_up_sync(0xFFFFFFFFu, val, delta);
+}
+template <class T>
+__device__ __forceinline__ T FcSubgroupShflDown(T val, unsigned delta) {
+    return __shfl_down_sync(0xFFFFFFFFu, val, delta);
+}
+template <class T>
+__device__ __forceinline__ T FcAtomicLoadRelaxed(const T *ptr) {
+    cuda::atomic_ref<const T, cuda::thread_scope_device> ref(*ptr);
+    return ref.load(cuda::memory_order_relaxed);
+}
+#endif
+
+__device__ __forceinline__ unsigned FcBlockReduceSum256(unsigned val) {
+    __shared__ unsigned s_wave_sums[8];
+    const unsigned tx = threadIdx.x;
+    const unsigned ws = static_cast<unsigned>(warpSize);
+    const unsigned lane = tx & (ws - 1u);
+    const unsigned wid = tx / ws;
+    const unsigned nwaves = 256u / ws;
+    for (unsigned off = ws >> 1; off > 0u; off >>= 1) {
+        val += FcSubgroupShflDown(val, off);
+    }
+    if (lane == 0u) s_wave_sums[wid] = val;
+    __syncthreads();
+    unsigned total = 0u;
+    if (tx == 0u) {
+        for (unsigned w = 0u; w < nwaves; ++w) total += s_wave_sums[w];
+    }
+    return total;
 }
 
 __host__ __device__ __forceinline__ int64_t ExtendFixedRaw(uint64_t raw, uint8_t width,
@@ -377,6 +443,190 @@ static size_t GetDeviceL2BytesFixedComp() {
     return kCached;
 }
 
+// Lightweight reusable host memcpy worker pool (up to 5 background threads + caller = 6 threads)
+// used strictly for pure CPU staging of large (>= 16 MiB) segment payloads into ping-pong pinned
+// half-buffers so PCIe DMA is never starved by single-thread memcpy throughput.
+// Workers perform zero GPU/HIP calls and support concurrent callers safely without deadlock.
+class StagingCopyPool {
+public:
+    StagingCopyPool() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const unsigned nw = std::min<unsigned>(5u, (hw > 1u) ? (hw - 1u) : 1u);
+        workers_.reserve(nw);
+        for (unsigned i = 0u; i < nw; ++i) {
+            workers_.emplace_back([this]() { WorkerLoop(); });
+        }
+    }
+
+    ~StagingCopyPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        for (auto &t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    uint32_t TotalThreads() const { return static_cast<uint32_t>(workers_.size() + 1u); }
+
+    void Run(uint32_t total_tasks, void (*fn)(const void *, uint32_t), const void *ctx) {
+        if (total_tasks == 0u) return;
+        if (total_tasks == 1u) {
+            fn(ctx, 0u);
+            return;
+        }
+        Job job;
+        job.fn = fn;
+        job.ctx = ctx;
+        job.total = total_tasks;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            jobs_.push_back(&job);
+        }
+        cv_work_.notify_all();
+
+        uint32_t local_done = 0u;
+        for (;;) {
+            const uint32_t idx = job.next.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= total_tasks) break;
+            fn(ctx, idx);
+            ++local_done;
+        }
+
+        std::unique_lock<std::mutex> lk(mu_);
+        job.done += local_done;
+        auto it = std::find(jobs_.begin(), jobs_.end(), &job);
+        if (it != jobs_.end()) jobs_.erase(it);
+        cv_done_.wait(lk, [&]() { return job.done == job.total && job.active_workers == 0u; });
+    }
+
+private:
+    struct Job {
+        void (*fn)(const void *, uint32_t) = nullptr;
+        const void *ctx = nullptr;
+        uint32_t total = 0u;
+        std::atomic<uint32_t> next{0u};
+        uint32_t done = 0u;
+        uint32_t active_workers = 0u;
+    };
+
+    void WorkerLoop() {
+        std::unique_lock<std::mutex> lk(mu_);
+        for (;;) {
+            Job *picked = nullptr;
+            cv_work_.wait(lk, [&]() {
+                if (stop_) return true;
+                for (Job *j : jobs_) {
+                    if (j->next.load(std::memory_order_relaxed) < j->total) {
+                        picked = j;
+                        return true;
+                    }
+                }
+                return false;
+            });
+            if (stop_ && !picked) return;
+            if (!picked) continue;
+            picked->active_workers += 1u;
+            lk.unlock();
+
+            uint32_t local_done = 0u;
+            for (;;) {
+                const uint32_t idx = picked->next.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= picked->total) break;
+                picked->fn(picked->ctx, idx);
+                ++local_done;
+            }
+
+            lk.lock();
+            picked->done += local_done;
+            picked->active_workers -= 1u;
+            if (picked->done == picked->total && picked->active_workers == 0u) {
+                cv_done_.notify_all();
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::deque<Job *> jobs_;
+    std::vector<std::thread> workers_;
+    bool stop_ = false;
+};
+
+static StagingCopyPool &GetStagingCopyPool() {
+    static StagingCopyPool pool;
+    return pool;
+}
+
+struct PayloadStageSpan {
+    uint64_t off = 0ULL;
+    const uint8_t *src = nullptr;
+    uint32_t copy_bytes = 0u;
+    uint32_t pad_bytes = 0u;
+};
+
+struct ParallelWindowCtx {
+    const PayloadStageSpan *spans = nullptr;
+    size_t num_spans = 0u;
+    uint8_t *dst_half = nullptr;
+    uint64_t win_start = 0ULL;
+    size_t win_len = 0u;
+    uint32_t num_chunks = 1u;
+};
+
+static void StageWindowChunkWorker(const void *vctx, uint32_t chunk_idx) {
+    const auto &c = *static_cast<const ParallelWindowCtx *>(vctx);
+    const uint64_t win_end = c.win_start + static_cast<uint64_t>(c.win_len);
+    const uint64_t raw_lo =
+        c.win_start + (static_cast<uint64_t>(c.win_len) * static_cast<uint64_t>(chunk_idx)) /
+                          static_cast<uint64_t>(c.num_chunks);
+    const uint64_t raw_hi =
+        c.win_start + (static_cast<uint64_t>(c.win_len) * static_cast<uint64_t>(chunk_idx + 1u)) /
+                          static_cast<uint64_t>(c.num_chunks);
+    const uint64_t c_lo =
+        (chunk_idx == 0u) ? c.win_start : std::max<uint64_t>(c.win_start, raw_lo & ~63ULL);
+    const uint64_t c_hi = (chunk_idx + 1u == c.num_chunks)
+                              ? win_end
+                              : std::max<uint64_t>(c.win_start, raw_hi & ~63ULL);
+    if (c_lo >= c_hi || c.num_spans == 0u) return;
+
+    // Locate first span whose range can overlap c_lo (spans are sorted and contiguous).
+    size_t lo = 0u;
+    size_t hi = c.num_spans;
+    while (lo < hi) {
+        const size_t mid = lo + ((hi - lo) >> 1u);
+        if (c.spans[mid].off <= c_lo) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    size_t idx = (lo > 0u) ? (lo - 1u) : 0u;
+    while (idx < c.num_spans && c.spans[idx].off < c_hi) {
+        const PayloadStageSpan &sp = c.spans[idx];
+        const uint64_t s_off = sp.off;
+        const uint64_t s_copy_end = s_off + static_cast<uint64_t>(sp.copy_bytes);
+        const uint64_t s_pad_end = s_copy_end + static_cast<uint64_t>(sp.pad_bytes);
+        const uint64_t cp_lo = std::max<uint64_t>(c_lo, s_off);
+        const uint64_t cp_hi = std::min<uint64_t>(c_hi, s_copy_end);
+        if (cp_lo < cp_hi) {
+            std::memcpy(c.dst_half + static_cast<size_t>(cp_lo - c.win_start),
+                        sp.src + static_cast<size_t>(cp_lo - s_off),
+                        static_cast<size_t>(cp_hi - cp_lo));
+        }
+        const uint64_t pd_lo = std::max<uint64_t>(c_lo, s_copy_end);
+        const uint64_t pd_hi = std::min<uint64_t>(c_hi, s_pad_end);
+        if (pd_lo < pd_hi) {
+            std::memset(c.dst_half + static_cast<size_t>(pd_lo - c.win_start), 0,
+                        static_cast<size_t>(pd_hi - pd_lo));
+        }
+        ++idx;
+    }
+}
+
 // Coalesced 2 x 16 MiB ping-pong double-buffered H2D stager inside ONE PinnedSlotLease
 // (<= 32 MiB/slot, strictly outside Scratch().mu). Contiguous segment payloads are coalesced into
 // ONE hipMemcpyAsync per half-buffer; half A transfers over PCIe while CPU stages half B,
@@ -457,6 +707,46 @@ struct PinnedStager {
     }
 
     bool FlushAll() { return FlushRun(); }
+
+    // Parallelizes contiguous segment staging into each ping-pong half-buffer across reusable
+    // CPU workers while preserving strict single-allocation (`alloc_base`) H2D coalescing safety.
+    bool StageParallelContiguous(const void *alloc_base, uint8_t *d_base,
+                                 const PayloadStageSpan *spans, size_t num_spans,
+                                 uint64_t total_bytes) {
+        if (total_bytes == 0ULL || num_spans == 0u) return true;
+        if (used > 0u) {
+            if (!FlipHalf()) return false;
+        }
+        auto &pool = GetStagingCopyPool();
+        const uint32_t max_chunks = pool.TotalThreads();
+        uint64_t win_start = 0ULL;
+        while (win_start < total_bytes) {
+            const size_t win_len =
+                static_cast<size_t>(std::min<uint64_t>(half_bytes, total_bytes - win_start));
+            ParallelWindowCtx ctx;
+            ctx.spans = spans;
+            ctx.num_spans = num_spans;
+            ctx.dst_half = buf[cur];
+            ctx.win_start = win_start;
+            ctx.win_len = win_len;
+            ctx.num_chunks = (win_len >= (1ULL << 20)) ? max_chunks : 1u;
+            if (ctx.num_chunks > 1u) {
+                pool.Run(ctx.num_chunks, StageWindowChunkWorker, &ctx);
+            } else {
+                StageWindowChunkWorker(&ctx, 0u);
+            }
+            run_alloc_base = alloc_base;
+            run_d_dst = d_base + win_start;
+            run_stage_off = 0u;
+            run_len = win_len;
+            used = win_len;
+            win_start += static_cast<uint64_t>(win_len);
+            if (win_start < total_bytes) {
+                if (!FlipHalf()) return false;
+            }
+        }
+        return true;
+    }
 
     // Coalesces contiguous H2D copies strictly within the same hipMalloc allocation (`alloc_base`).
     // Never merges across distinct device allocations even when their virtual addresses are adjacent.
@@ -754,6 +1044,22 @@ static std::shared_ptr<GpuFixedCompCol> BuildFixedCompCol(
     // 1. Upload segment payloads (each padded to 256B boundary so payload_off is 256B aligned)
     if (payload_cursor == 0ULL) {
         if (hipMemsetAsync(col->d_payload, 0, alloc_payload, slot.stream) != hipSuccess) {
+            return nullptr;
+        }
+    } else if (payload_cursor >= (16ULL << 20) && stager.half_bytes >= (1ULL << 20)) {
+        std::vector<PayloadStageSpan> spans;
+        spans.reserve(col->num_segs);
+        for (uint32_t s = 0u; s < col->num_segs; ++s) {
+            const FixedCompSegDesc &d = col->h_segs[s];
+            if (d.payload_bytes == 0u) continue;
+            const TqexFixedCompSegInput &in = segs[src_indices[s]];
+            const size_t aligned = Align256(static_cast<size_t>(d.payload_bytes));
+            const size_t pad = aligned - static_cast<size_t>(d.payload_bytes);
+            spans.push_back({d.payload_off, static_cast<const uint8_t *>(in.payload_ptr),
+                             d.payload_bytes, static_cast<uint32_t>(pad)});
+        }
+        if (!stager.StageParallelContiguous(col->d_payload, col->d_payload, spans.data(),
+                                            spans.size(), payload_cursor)) {
             return nullptr;
         }
     } else {
@@ -1793,24 +2099,24 @@ static int RunFixedCompReduceSingleLocked(const GpuFixedCompCol &c, int32_t op_k
 __device__ __forceinline__ void DistinctInsertHashDev(uint64_t uv,
                                                       uint64_t *__restrict__ d_table,
                                                       uint32_t mask,
-                                                      uint64_t *__restrict__ d_cnt,
+                                                      uint32_t &local_new,
+                                                      uint32_t &local_zero,
                                                       uint32_t *__restrict__ d_retry) {
     if (uv == 0ULL) {
-        atomicCAS(reinterpret_cast<U64 *>(d_cnt + 1), static_cast<U64>(0ULL),
-                  static_cast<U64>(1ULL));
+        local_zero = 1u;
         return;
     }
     const uint32_t base = MixU64To32(uv);
     for (uint32_t p = 0u; p < 512u; ++p) {
         const uint32_t s = (base + p) & mask;
-        const uint64_t cur = d_table[s];
+        const uint64_t cur = FcAtomicLoadRelaxed(d_table + s);
         if (cur == uv) return;
         if (cur == 0ULL) {
             const uint64_t prev = static_cast<uint64_t>(
                 atomicCAS(reinterpret_cast<U64 *>(d_table + s), static_cast<U64>(0ULL),
                           static_cast<U64>(uv)));
             if (prev == 0ULL) {
-                atomicAdd(reinterpret_cast<U64 *>(d_cnt), static_cast<U64>(1ULL));
+                ++local_new;
                 return;
             }
             if (prev == uv) return;
@@ -1825,12 +2131,13 @@ __device__ __forceinline__ void DistinctMarkBitDev(int64_t v, int64_t min_val,
         static_cast<uint32_t>(static_cast<uint64_t>(v) - static_cast<uint64_t>(min_val));
     const uint32_t w = idx >> 5;
     const uint32_t b = 1u << (idx & 31u);
-    if ((d_bits[w] & b) == 0u) {
+    if ((FcAtomicLoadRelaxed(d_bits + w) & b) == 0u) {
         atomicOr(d_bits + w, b);
     }
 }
 
 template <bool UseBitset>
+__launch_bounds__(256)
 __global__ void FixedCompDistinctRleKernel(const FixedCompSegDesc *__restrict__ d_segs,
                                            const uint8_t *__restrict__ d_payload,
                                            const uint64_t *__restrict__ d_valid_bits,
@@ -1841,7 +2148,30 @@ __global__ void FixedCompDistinctRleKernel(const FixedCompSegDesc *__restrict__ 
                                            uint64_t *__restrict__ d_table, uint32_t mask,
                                            uint64_t *__restrict__ d_cnt,
                                            uint32_t *__restrict__ d_retry) {
+    __shared__ uint32_t s_zero;
+    __shared__ uint32_t s_abort;
+    const uint32_t tx = threadIdx.x;
+    const unsigned lane = FcLaneId();
+    if (tx == 0u) {
+        s_zero = 0u;
+        s_abort = 0u;
+    }
+    __syncthreads();
+
+    uint32_t local_new = 0u;
+    uint32_t local_zero = 0u;
+    bool has_last = false;
+    uint64_t last_uv = 0ULL;
+
     for (uint32_t wi = blockIdx.x; wi < num_items; wi += gridDim.x) {
+        if constexpr (!UseBitset) {
+            if (wi != blockIdx.x) {
+                __syncthreads();
+                if (tx == 0u) s_abort = FcAtomicLoadRelaxed(d_retry);
+                __syncthreads();
+                if (s_abort != 0u) break;
+            }
+        }
         const ReduceWorkItem it = items[wi];
         const FixedCompSegDesc seg = d_segs[it.seg_idx];
         const uint8_t *vals_ptr = d_payload + seg.payload_off + 8u;
@@ -1851,22 +2181,55 @@ __global__ void FixedCompDistinctRleKernel(const FixedCompSegDesc *__restrict__ 
         const uint8_t sgn = seg.is_signed;
         const bool nonnull = (seg.seg_has_null == 0u && seg.valid_kind == TQEX_VALID_ALL_VALID);
 
-        for (uint32_t k = it.start + threadIdx.x; k < it.end; k += 256u) {
-            const uint32_t rl = static_cast<uint32_t>(ReadUnalignedU16(counts_ptr + k * 2u));
-            if (rl == 0u) continue;
-            if (!nonnull && !HasAnyValidInRangeDev(seg, d_valid_bits, prefix[k], rl)) continue;
-            const int64_t v =
-                ExtendFixedRaw(ReadUnalignedRawU(vals_ptr + static_cast<size_t>(k) * w, w), w, sgn);
+        for (uint32_t k_base = it.start; k_base < it.end; k_base += 256u) {
+            const uint32_t k = k_base + tx;
+            bool ok = (k < it.end);
+            int64_t v = 0LL;
+            if (ok) {
+                const uint32_t rl = static_cast<uint32_t>(ReadUnalignedU16(counts_ptr + k * 2u));
+                if (rl == 0u || (!nonnull && !HasAnyValidInRangeDev(seg, d_valid_bits, prefix[k], rl))) {
+                    ok = false;
+                } else {
+                    v = ExtendFixedRaw(
+                        ReadAlignedRawU(vals_ptr + static_cast<size_t>(k) * w, w), w, sgn);
+                }
+            }
+            const U64 uv = ok ? static_cast<U64>(v) : 0ULL;
+            const U64 prev_uv = FcSubgroupShflUp(uv, 1u);
+            const uint32_t prev_ok = FcSubgroupShflUp(ok ? 1u : 0u, 1u);
+            if (!ok) continue;
+            const bool dup_lane = (lane > 0u) && (prev_ok != 0u) && (prev_uv == uv);
+            const bool dup_self = has_last && (static_cast<uint64_t>(uv) == last_uv);
+            has_last = true;
+            last_uv = static_cast<uint64_t>(uv);
+            if (dup_lane || dup_self) continue;
+
             if constexpr (UseBitset) {
                 DistinctMarkBitDev(v, min_val, d_bits);
             } else {
-                DistinctInsertHashDev(static_cast<uint64_t>(v), d_table, mask, d_cnt, d_retry);
+                DistinctInsertHashDev(static_cast<uint64_t>(uv), d_table, mask, local_new,
+                                      local_zero, d_retry);
+            }
+        }
+    }
+
+    if constexpr (!UseBitset) {
+        if (local_zero != 0u) atomicOr(&s_zero, 1u);
+        const unsigned blk_new = FcBlockReduceSum256(local_new);
+        if (tx == 0u) {
+            if (blk_new > 0u) {
+                atomicAdd(reinterpret_cast<U64 *>(d_cnt), static_cast<U64>(blk_new));
+            }
+            if (s_zero != 0u) {
+                atomicCAS(reinterpret_cast<U64 *>(d_cnt + 1), static_cast<U64>(0ULL),
+                          static_cast<U64>(1ULL));
             }
         }
     }
 }
 
 template <bool UseBitset>
+__launch_bounds__(256)
 __global__ void FixedCompDistinctBpKernel(const FixedCompSegDesc *__restrict__ d_segs,
                                           const uint8_t *__restrict__ d_payload,
                                           const uint64_t *__restrict__ d_valid_bits,
@@ -1879,8 +2242,18 @@ __global__ void FixedCompDistinctBpKernel(const FixedCompSegDesc *__restrict__ d
                                           uint32_t *__restrict__ d_retry) {
     __shared__ uint32_t s_bp[512];
     __shared__ uint64_t s_scan[256];
+    __shared__ uint32_t s_zero;
+    __shared__ uint32_t s_abort;
     const uint32_t tx = threadIdx.x;
+    const unsigned lane = FcLaneId();
+    if (tx == 0u) {
+        s_zero = 0u;
+        s_abort = 0u;
+    }
+    __syncthreads();
 
+    uint32_t local_new = 0u;
+    uint32_t local_zero = 0u;
     bool has_last = false;
     int64_t last_v = 0LL;
 
@@ -1891,11 +2264,19 @@ __global__ void FixedCompDistinctBpKernel(const FixedCompSegDesc *__restrict__ d
         if constexpr (UseBitset) {
             DistinctMarkBitDev(v, min_val, d_bits);
         } else {
-            DistinctInsertHashDev(static_cast<uint64_t>(v), d_table, mask, d_cnt, d_retry);
+            DistinctInsertHashDev(static_cast<uint64_t>(v), d_table, mask, local_new, local_zero,
+                                  d_retry);
         }
     };
 
     for (uint32_t gid = blockIdx.x; gid < total_groups; gid += gridDim.x) {
+        if constexpr (!UseBitset) {
+            if (gid != blockIdx.x) {
+                if (tx == 0u) s_abort = FcAtomicLoadRelaxed(d_retry);
+                __syncthreads();
+                if (s_abort != 0u) break;
+            }
+        }
         uint32_t lo = 0u, hi = num_bp_segs;
         while (lo + 1u < hi) {
             const uint32_t mid = lo + ((hi - lo) >> 1);
@@ -1920,10 +2301,19 @@ __global__ void FixedCompDistinctBpKernel(const FixedCompSegDesc *__restrict__ d
                 }
             }
         } else if (gh.mode == TQEX_BP_CONSTANT_DELTA) {
-            for (uint32_t i = tx; i < g_rows; i += 256u) {
-                if (!has_valid || SegRowValidDev(seg, d_valid_bits, g_row0 + i)) {
-                    emit(ExtendFixedRaw(gh.const_raw * static_cast<uint64_t>(i) + gh.frame_raw, w,
-                                        sgn));
+            for (uint32_t i_base = 0u; i_base < g_rows; i_base += 256u) {
+                const uint32_t i = i_base + tx;
+                const bool ok = (i < g_rows) &&
+                                (!has_valid || SegRowValidDev(seg, d_valid_bits, g_row0 + i));
+                const int64_t v = ok ? ExtendFixedRaw(
+                                           gh.const_raw * static_cast<uint64_t>(i) + gh.frame_raw,
+                                           w, sgn)
+                                     : 0LL;
+                const U64 uv = static_cast<U64>(v);
+                const U64 prev_uv = FcSubgroupShflUp(uv, 1u);
+                const uint32_t prev_ok = FcSubgroupShflUp(ok ? 1u : 0u, 1u);
+                if (ok && !((lane > 0u) && (prev_ok != 0u) && (prev_uv == uv))) {
+                    emit(v);
                 }
             }
         } else if (gh.mode == TQEX_BP_FOR) {
@@ -1933,12 +2323,19 @@ __global__ void FixedCompDistinctBpKernel(const FixedCompSegDesc *__restrict__ d
                 const uint32_t t_rows = (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
                 LoadBpSliceToSmem(packed, t0 >> 5, (t_rows + 31u) >> 5, bw, s_bp, tx);
                 __syncthreads();
-                if (tx < t_rows) {
-                    const uint32_t lr = g_row0 + t0 + tx;
-                    if (!has_valid || SegRowValidDev(seg, d_valid_bits, lr)) {
-                        const uint64_t u = ExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw);
-                        emit(ExtendFixedRaw(u + gh.frame_raw, w, sgn));
-                    }
+                const uint32_t lr = g_row0 + t0 + tx;
+                const bool ok = (tx < t_rows) &&
+                                (!has_valid || SegRowValidDev(seg, d_valid_bits, lr));
+                const int64_t v =
+                    ok ? ExtendFixedRaw(ExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw) +
+                                            gh.frame_raw,
+                                        w, sgn)
+                       : 0LL;
+                const U64 uv = static_cast<U64>(v);
+                const U64 prev_uv = FcSubgroupShflUp(uv, 1u);
+                const uint32_t prev_ok = FcSubgroupShflUp(ok ? 1u : 0u, 1u);
+                if (ok && !((lane > 0u) && (prev_ok != 0u) && (prev_uv == uv))) {
+                    emit(v);
                 }
                 __syncthreads();
             }
@@ -1956,11 +2353,15 @@ __global__ void FixedCompDistinctBpKernel(const FixedCompSegDesc *__restrict__ d
                 }
                 s_scan[tx] = delta_u;
                 BlockInclusiveScanU64(s_scan, tx);
-                if (tx < t_rows) {
-                    const uint32_t lr = g_row0 + t0 + tx;
-                    if (!has_valid || SegRowValidDev(seg, d_valid_bits, lr)) {
-                        emit(ExtendFixedRaw(carry + s_scan[tx], w, sgn));
-                    }
+                const uint32_t lr = g_row0 + t0 + tx;
+                const bool ok = (tx < t_rows) &&
+                                (!has_valid || SegRowValidDev(seg, d_valid_bits, lr));
+                const int64_t v = ok ? ExtendFixedRaw(carry + s_scan[tx], w, sgn) : 0LL;
+                const U64 uv = static_cast<U64>(v);
+                const U64 prev_uv = FcSubgroupShflUp(uv, 1u);
+                const uint32_t prev_ok = FcSubgroupShflUp(ok ? 1u : 0u, 1u);
+                if (ok && !((lane > 0u) && (prev_ok != 0u) && (prev_uv == uv))) {
+                    emit(v);
                 }
                 carry += s_scan[255u];
                 __syncthreads();
@@ -1968,9 +2369,24 @@ __global__ void FixedCompDistinctBpKernel(const FixedCompSegDesc *__restrict__ d
         }
         __syncthreads();
     }
+
+    if constexpr (!UseBitset) {
+        if (local_zero != 0u) atomicOr(&s_zero, 1u);
+        const unsigned blk_new = FcBlockReduceSum256(local_new);
+        if (tx == 0u) {
+            if (blk_new > 0u) {
+                atomicAdd(reinterpret_cast<U64 *>(d_cnt), static_cast<U64>(blk_new));
+            }
+            if (s_zero != 0u) {
+                atomicCAS(reinterpret_cast<U64 *>(d_cnt + 1), static_cast<U64>(0ULL),
+                          static_cast<U64>(1ULL));
+            }
+        }
+    }
 }
 
 template <bool UseBitset>
+__launch_bounds__(256)
 __global__ void FixedCompDistinctUncompKernel(const FixedCompSegDesc *__restrict__ d_segs,
                                               const uint8_t *__restrict__ d_payload,
                                               const uint64_t *__restrict__ d_valid_bits,
@@ -1980,6 +2396,18 @@ __global__ void FixedCompDistinctUncompKernel(const FixedCompSegDesc *__restrict
                                               uint64_t *__restrict__ d_table, uint32_t mask,
                                               uint64_t *__restrict__ d_cnt,
                                               uint32_t *__restrict__ d_retry) {
+    __shared__ uint32_t s_zero;
+    __shared__ uint32_t s_abort;
+    const uint32_t tx = threadIdx.x;
+    const unsigned lane = FcLaneId();
+    if (tx == 0u) {
+        s_zero = 0u;
+        s_abort = 0u;
+    }
+    __syncthreads();
+
+    uint32_t local_new = 0u;
+    uint32_t local_zero = 0u;
     bool has_last = false;
     int64_t last_v = 0LL;
 
@@ -1990,15 +2418,24 @@ __global__ void FixedCompDistinctUncompKernel(const FixedCompSegDesc *__restrict
         if constexpr (UseBitset) {
             DistinctMarkBitDev(v, min_val, d_bits);
         } else {
-            DistinctInsertHashDev(static_cast<uint64_t>(v), d_table, mask, d_cnt, d_retry);
+            DistinctInsertHashDev(static_cast<uint64_t>(v), d_table, mask, local_new, local_zero,
+                                  d_retry);
         }
     };
 
     for (uint32_t wi = blockIdx.x; wi < num_items; wi += gridDim.x) {
+        if constexpr (!UseBitset) {
+            if (wi != blockIdx.x) {
+                __syncthreads();
+                if (tx == 0u) s_abort = FcAtomicLoadRelaxed(d_retry);
+                __syncthreads();
+                if (s_abort != 0u) break;
+            }
+        }
         const ReduceWorkItem it = items[wi];
         const FixedCompSegDesc seg = d_segs[it.seg_idx];
         if (seg.encoding == TQEX_FIXED_SEG_CONST_VAL) {
-            if (threadIdx.x == 0u) {
+            if (tx == 0u) {
                 if (HasAnyValidInRangeDev(seg, d_valid_bits, it.start, it.end - it.start)) {
                     emit(seg.const_val);
                 }
@@ -2009,9 +2446,33 @@ __global__ void FixedCompDistinctUncompKernel(const FixedCompSegDesc *__restrict
         const uint8_t w = seg.src_width;
         const uint8_t sgn = seg.is_signed;
         const bool has_valid = (seg.valid_kind == TQEX_VALID_BITMASK);
-        for (uint32_t lr = it.start + threadIdx.x; lr < it.end; lr += 256u) {
-            if (has_valid && !SegRowValidDev(seg, d_valid_bits, lr)) continue;
-            emit(ExtendFixedRaw(ReadUnalignedRawU(base + static_cast<size_t>(lr) * w, w), w, sgn));
+        for (uint32_t lr_base = it.start; lr_base < it.end; lr_base += 256u) {
+            const uint32_t lr = lr_base + tx;
+            const bool ok =
+                (lr < it.end) && (!has_valid || SegRowValidDev(seg, d_valid_bits, lr));
+            const int64_t v =
+                ok ? ExtendFixedRaw(ReadAlignedRawU(base + static_cast<size_t>(lr) * w, w), w, sgn)
+                   : 0LL;
+            const U64 uv = static_cast<U64>(v);
+            const U64 prev_uv = FcSubgroupShflUp(uv, 1u);
+            const uint32_t prev_ok = FcSubgroupShflUp(ok ? 1u : 0u, 1u);
+            if (ok && !((lane > 0u) && (prev_ok != 0u) && (prev_uv == uv))) {
+                emit(v);
+            }
+        }
+    }
+
+    if constexpr (!UseBitset) {
+        if (local_zero != 0u) atomicOr(&s_zero, 1u);
+        const unsigned blk_new = FcBlockReduceSum256(local_new);
+        if (tx == 0u) {
+            if (blk_new > 0u) {
+                atomicAdd(reinterpret_cast<U64 *>(d_cnt), static_cast<U64>(blk_new));
+            }
+            if (s_zero != 0u) {
+                atomicCAS(reinterpret_cast<U64 *>(d_cnt + 1), static_cast<U64>(0ULL),
+                          static_cast<U64>(1ULL));
+            }
         }
     }
 }
@@ -2032,6 +2493,213 @@ __global__ void FixedCompBitsetPopcountKernel(const uint32_t *__restrict__ bits,
     }
     if (tx == 0u && s[0] != 0ULL) {
         atomicAdd(reinterpret_cast<U64 *>(out_cnt), static_cast<U64>(s[0]));
+    }
+}
+
+// L2-Resident 16-Way Radix-Partitioned Distinct Kernels for high-cardinality compressed columns.
+// Eliminates DRAM random-access cache misses when the full distinct hash table exceeds GPU L2.
+constexpr uint32_t kDistParts = 16u;
+constexpr uint32_t kDistPartShift = 28u;
+constexpr uint32_t kDistPartBlks = 256u;
+
+__launch_bounds__(256)
+__global__ void FixedCompDistinctPartHistRleKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                                   const uint8_t *__restrict__ d_payload,
+                                                   const uint64_t *__restrict__ d_valid_bits,
+                                                   const uint32_t *__restrict__ d_rle_prefix,
+                                                   const ReduceWorkItem *__restrict__ items,
+                                                   uint32_t num_items,
+                                                   uint32_t *__restrict__ d_blk_hist,
+                                                   uint64_t *__restrict__ d_cnt) {
+    __shared__ uint32_t s_hist[kDistParts];
+    __shared__ uint32_t s_zero;
+    const uint32_t tx = threadIdx.x;
+    const unsigned lane = FcLaneId();
+    if (tx < kDistParts) s_hist[tx] = 0u;
+    if (tx == 0u) s_zero = 0u;
+    __syncthreads();
+
+    const uint32_t per_blk = (num_items + kDistPartBlks - 1u) / kDistPartBlks;
+    const uint32_t wi_lo = blockIdx.x * per_blk;
+    const uint32_t wi_hi = (wi_lo + per_blk < num_items) ? (wi_lo + per_blk) : num_items;
+
+    uint32_t local_zero = 0u;
+    bool has_last = false;
+    uint64_t last_uv = 0ULL;
+
+    for (uint32_t wi = wi_lo; wi < wi_hi; ++wi) {
+        const ReduceWorkItem it = items[wi];
+        const FixedCompSegDesc seg = d_segs[it.seg_idx];
+        const uint8_t *vals_ptr = d_payload + seg.payload_off + 8u;
+        const uint8_t *counts_ptr = d_payload + seg.payload_off + seg.aux_off;
+        const uint32_t *prefix = d_rle_prefix + seg.rle_prefix_off;
+        const uint8_t w = seg.src_width;
+        const uint8_t sgn = seg.is_signed;
+        const bool nonnull = (seg.seg_has_null == 0u && seg.valid_kind == TQEX_VALID_ALL_VALID);
+
+        for (uint32_t k_base = it.start; k_base < it.end; k_base += 256u) {
+            const uint32_t k = k_base + tx;
+            bool ok = (k < it.end);
+            int64_t v = 0LL;
+            if (ok) {
+                const uint32_t rl = static_cast<uint32_t>(ReadUnalignedU16(counts_ptr + k * 2u));
+                if (rl == 0u || (!nonnull && !HasAnyValidInRangeDev(seg, d_valid_bits, prefix[k], rl))) {
+                    ok = false;
+                } else {
+                    v = ExtendFixedRaw(
+                        ReadAlignedRawU(vals_ptr + static_cast<size_t>(k) * w, w), w, sgn);
+                }
+            }
+            const U64 uv = ok ? static_cast<U64>(v) : 0ULL;
+            const U64 prev_uv = FcSubgroupShflUp(uv, 1u);
+            const uint32_t prev_ok = FcSubgroupShflUp(ok ? 1u : 0u, 1u);
+            if (!ok) continue;
+            const bool dup_lane = (lane > 0u) && (prev_ok != 0u) && (prev_uv == uv);
+            const bool dup_self = has_last && (static_cast<uint64_t>(uv) == last_uv);
+            has_last = true;
+            last_uv = static_cast<uint64_t>(uv);
+            if (dup_lane || dup_self) continue;
+
+            if (uv == 0ULL) {
+                local_zero = 1u;
+            } else {
+                const uint32_t p = MixU64To32(static_cast<uint64_t>(uv)) >> kDistPartShift;
+                atomicAdd(s_hist + p, 1u);
+            }
+        }
+    }
+
+    if (local_zero != 0u) atomicOr(&s_zero, 1u);
+    __syncthreads();
+    if (tx < kDistParts) {
+        d_blk_hist[tx * kDistPartBlks + blockIdx.x] = s_hist[tx];
+    }
+    if (tx == 0u && s_zero != 0u) {
+        atomicCAS(reinterpret_cast<U64 *>(d_cnt + 1), static_cast<U64>(0ULL),
+                  static_cast<U64>(1ULL));
+    }
+}
+
+__launch_bounds__(256)
+__global__ void FixedCompDistinctPartScanKernel(const uint32_t *__restrict__ d_blk_hist,
+                                                uint32_t *__restrict__ d_blk_off,
+                                                uint32_t *__restrict__ d_part_off) {
+    __shared__ uint32_t s[256];
+    const uint32_t tx = threadIdx.x;
+    uint32_t running = 0u;
+    if (tx == 0u) d_part_off[0] = 0u;
+    for (uint32_t p = 0u; p < kDistParts; ++p) {
+        const uint32_t v = d_blk_hist[p * kDistPartBlks + tx];
+        s[tx] = v;
+        __syncthreads();
+        for (uint32_t off = 1u; off < 256u; off <<= 1u) {
+            const uint32_t add = (tx >= off) ? s[tx - off] : 0u;
+            __syncthreads();
+            s[tx] += add;
+            __syncthreads();
+        }
+        d_blk_off[p * kDistPartBlks + tx] = running + (s[tx] - v);
+        running += s[255u];
+        if (tx == 0u) d_part_off[p + 1u] = running;
+        __syncthreads();
+    }
+}
+
+__launch_bounds__(256)
+__global__ void FixedCompDistinctPartScatterRleKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                                      const uint8_t *__restrict__ d_payload,
+                                                      const uint64_t *__restrict__ d_valid_bits,
+                                                      const uint32_t *__restrict__ d_rle_prefix,
+                                                      const ReduceWorkItem *__restrict__ items,
+                                                      uint32_t num_items,
+                                                      const uint32_t *__restrict__ d_blk_off,
+                                                      uint64_t *__restrict__ d_part_vals) {
+    __shared__ uint32_t s_off[kDistParts];
+    const uint32_t tx = threadIdx.x;
+    const unsigned lane = FcLaneId();
+    if (tx < kDistParts) {
+        s_off[tx] = d_blk_off[tx * kDistPartBlks + blockIdx.x];
+    }
+    __syncthreads();
+
+    const uint32_t per_blk = (num_items + kDistPartBlks - 1u) / kDistPartBlks;
+    const uint32_t wi_lo = blockIdx.x * per_blk;
+    const uint32_t wi_hi = (wi_lo + per_blk < num_items) ? (wi_lo + per_blk) : num_items;
+
+    bool has_last = false;
+    uint64_t last_uv = 0ULL;
+
+    for (uint32_t wi = wi_lo; wi < wi_hi; ++wi) {
+        const ReduceWorkItem it = items[wi];
+        const FixedCompSegDesc seg = d_segs[it.seg_idx];
+        const uint8_t *vals_ptr = d_payload + seg.payload_off + 8u;
+        const uint8_t *counts_ptr = d_payload + seg.payload_off + seg.aux_off;
+        const uint32_t *prefix = d_rle_prefix + seg.rle_prefix_off;
+        const uint8_t w = seg.src_width;
+        const uint8_t sgn = seg.is_signed;
+        const bool nonnull = (seg.seg_has_null == 0u && seg.valid_kind == TQEX_VALID_ALL_VALID);
+
+        for (uint32_t k_base = it.start; k_base < it.end; k_base += 256u) {
+            const uint32_t k = k_base + tx;
+            bool ok = (k < it.end);
+            int64_t v = 0LL;
+            if (ok) {
+                const uint32_t rl = static_cast<uint32_t>(ReadUnalignedU16(counts_ptr + k * 2u));
+                if (rl == 0u || (!nonnull && !HasAnyValidInRangeDev(seg, d_valid_bits, prefix[k], rl))) {
+                    ok = false;
+                } else {
+                    v = ExtendFixedRaw(
+                        ReadAlignedRawU(vals_ptr + static_cast<size_t>(k) * w, w), w, sgn);
+                }
+            }
+            const U64 uv = ok ? static_cast<U64>(v) : 0ULL;
+            const U64 prev_uv = FcSubgroupShflUp(uv, 1u);
+            const uint32_t prev_ok = FcSubgroupShflUp(ok ? 1u : 0u, 1u);
+            if (!ok) continue;
+            const bool dup_lane = (lane > 0u) && (prev_ok != 0u) && (prev_uv == uv);
+            const bool dup_self = has_last && (static_cast<uint64_t>(uv) == last_uv);
+            has_last = true;
+            last_uv = static_cast<uint64_t>(uv);
+            if (dup_lane || dup_self || uv == 0ULL) continue;
+
+            const uint32_t p = MixU64To32(static_cast<uint64_t>(uv)) >> kDistPartShift;
+            const uint32_t dst = atomicAdd(s_off + p, 1u);
+            d_part_vals[dst] = static_cast<uint64_t>(uv);
+        }
+    }
+}
+
+__launch_bounds__(256)
+__global__ void ClearU64L2IfNonEmptyKernel(const uint32_t *__restrict__ d_part_off, uint32_t part,
+                                           uint64_t *__restrict__ d_ht, uint32_t ht_cap,
+                                           const uint32_t *__restrict__ d_retry) {
+    if (d_part_off[part] >= d_part_off[part + 1u] || FcAtomicLoadRelaxed(d_retry) != 0u) return;
+    uint4 *__restrict__ dst4 = reinterpret_cast<uint4 *>(d_ht);
+    const uint32_t n4 = ht_cap >> 1u;
+    const uint4 z4{0u, 0u, 0u, 0u};
+    for (uint32_t i = blockIdx.x * 256u + threadIdx.x; i < n4; i += gridDim.x * 256u) {
+        dst4[i] = z4;
+    }
+}
+
+__launch_bounds__(256)
+__global__ void ProbePartitionL2Kernel(const uint64_t *__restrict__ d_part_vals,
+                                       const uint32_t *__restrict__ d_part_off, uint32_t part,
+                                       uint64_t *__restrict__ d_ht, uint32_t ht_mask,
+                                       uint64_t *__restrict__ d_cnt,
+                                       uint32_t *__restrict__ d_retry) {
+    const uint32_t p_lo = d_part_off[part];
+    const uint32_t p_hi = d_part_off[part + 1u];
+    if (p_lo >= p_hi || FcAtomicLoadRelaxed(d_retry) != 0u) return;
+
+    uint32_t local_new = 0u;
+    uint32_t local_zero = 0u;
+    for (uint32_t i = p_lo + blockIdx.x * 256u + threadIdx.x; i < p_hi; i += gridDim.x * 256u) {
+        DistinctInsertHashDev(d_part_vals[i], d_ht, ht_mask, local_new, local_zero, d_retry);
+    }
+    const unsigned blk_new = FcBlockReduceSum256(local_new);
+    if (threadIdx.x == 0u && blk_new > 0u) {
+        atomicAdd(reinterpret_cast<U64 *>(d_cnt), static_cast<U64>(blk_new));
     }
 }
 
@@ -3998,133 +4666,228 @@ int FixedCompDistinctI64(const std::shared_ptr<GpuColEntry> &entry, uint64_t *di
 
     uint32_t cap = 4096u;
     if (!use_bitset) {
-        const uint64_t max_cap = (c.total_rows >= (1ULL << 25)) ? (1ULL << 26) : (1ULL << 24);
-        const uint64_t goal = std::min<uint64_t>(item_upper_bound * 2ULL, max_cap);
-        while (cap < goal && cap < max_cap) cap <<= 1u;
+        const uint32_t max_init_cap =
+            (c.src_width == 1u) ? 4096u : ((c.src_width == 2u) ? (1u << 17) : (1u << 25));
+        const uint64_t goal = std::min<uint64_t>(item_upper_bound * 2ULL,
+                                                 static_cast<uint64_t>(max_init_cap));
+        while (static_cast<uint64_t>(cap) < goal && cap < max_init_cap) cap <<= 1u;
     }
 
     const size_t work_bytes = Align256(rle_items.size() * sizeof(ReduceWorkItem)) +
                               Align256(uncomp_items.size() * sizeof(ReduceWorkItem)) +
                               2u * Align256(bp_segs.size() * sizeof(uint32_t));
-    const size_t state_bytes =
-        use_bitset ? Align256(static_cast<size_t>(nw) * sizeof(uint32_t))
-                   : Align256(static_cast<size_t>(cap) * sizeof(uint64_t));
-    const size_t need = work_bytes + state_bytes + 4096u;
 
     auto &sc = Scratch();
     std::lock_guard<std::mutex> lk(sc.mu);
-    if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
-    uint32_t *d_bits = use_bitset ? ba.Alloc<uint32_t>(nw) : nullptr;
-    uint64_t *d_table = use_bitset ? nullptr : ba.Alloc<uint64_t>(cap);
-    uint64_t *d_cnt = ba.Alloc<uint64_t>(2u);
-    uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
-    ReduceWorkItem *d_rle_items =
-        rle_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(rle_items.size());
-    ReduceWorkItem *d_uncomp_items =
-        uncomp_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(uncomp_items.size());
-    uint32_t *d_bp_segs = bp_segs.empty() ? nullptr : ba.Alloc<uint32_t>(bp_segs.size());
-    uint32_t *d_bp_pref = bp_prefix.empty() ? nullptr : ba.Alloc<uint32_t>(bp_prefix.size());
-
-    if (use_bitset) {
-        if (hipMemsetAsync(d_bits, 0, static_cast<size_t>(nw) * sizeof(uint32_t), stream) !=
-            hipSuccess) {
-            return -1;
+    // Fast Path P0: L2-Resident 16-Way Radix-Partitioned Distinct for high-cardinality RLE columns.
+    // Replaces DRAM-bound random probes into a 256-512 MiB table with sequential scatter + 16
+    // L2-resident (8-16 MiB) per-partition hash probes; transparently falls back on retry/budget.
+    if (!use_bitset && !rle_items.empty() && bp_segs.empty() && uncomp_items.empty() &&
+        item_upper_bound >= 4000000ULL && item_upper_bound <= 48000000ULL) {
+        const size_t l2_bytes = GetDeviceL2BytesFixedComp();
+        const uint32_t max_l2_cap = (l2_bytes >= (32ULL << 20)) ? (1u << 21) : (1u << 20);
+        const uint64_t est_per_part = (item_upper_bound + kDistParts - 1ULL) / kDistParts;
+        uint32_t ht_cap = 65536u;
+        while (static_cast<uint64_t>(ht_cap) < est_per_part * 2ULL && ht_cap < max_l2_cap) {
+            ht_cap <<= 1u;
         }
-    } else {
-        if (hipMemsetAsync(d_table, 0, static_cast<size_t>(cap) * sizeof(uint64_t), stream) !=
-            hipSuccess) {
-            return -1;
+        const size_t part_need =
+            Align256(rle_items.size() * sizeof(ReduceWorkItem)) +
+            Align256(static_cast<size_t>(item_upper_bound) * sizeof(uint64_t)) +
+            Align256(static_cast<size_t>(ht_cap) * sizeof(uint64_t)) +
+            2u * Align256(static_cast<size_t>(kDistParts) * kDistPartBlks * sizeof(uint32_t)) +
+            8192u;
+        if (sc.Ensure(part_need)) {
+            hipStream_t stream = sc.stream;
+            BumpAlloc ba(sc.d_base, sc.d_cap);
+            ReduceWorkItem *d_rle_items = ba.Alloc<ReduceWorkItem>(rle_items.size());
+            uint64_t *d_part_vals = ba.Alloc<uint64_t>(static_cast<size_t>(item_upper_bound));
+            uint64_t *d_ht = ba.Alloc<uint64_t>(ht_cap);
+            uint32_t *d_blk_hist = ba.Alloc<uint32_t>(kDistParts * kDistPartBlks);
+            uint32_t *d_blk_off = ba.Alloc<uint32_t>(kDistParts * kDistPartBlks);
+            uint32_t *d_part_off = ba.Alloc<uint32_t>(kDistParts + 1u);
+            uint64_t *d_cnt = ba.Alloc<uint64_t>(2u);
+            uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
+            if (d_rle_items && d_part_vals && d_ht && d_blk_hist && d_blk_off && d_part_off &&
+                d_cnt && d_retry) {
+                const size_t rle_bytes = rle_items.size() * sizeof(ReduceWorkItem);
+                const void *rle_src = rle_items.data();
+                if (128u + rle_bytes <= sc.h_meta_cap) {
+                    std::memcpy(sc.h_meta + 128u, rle_items.data(), rle_bytes);
+                    rle_src = sc.h_meta + 128u;
+                }
+                if (hipMemcpyAsync(d_rle_items, rle_src, rle_bytes, hipMemcpyHostToDevice,
+                                   stream) != hipSuccess ||
+                    hipMemsetAsync(d_cnt, 0, 2u * sizeof(uint64_t), stream) != hipSuccess ||
+                    hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess) {
+                    return -1;
+                }
+                const uint32_t nrle = static_cast<uint32_t>(rle_items.size());
+                FixedCompDistinctPartHistRleKernel<<<kDistPartBlks, 256, 0, stream>>>(
+                    c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items, nrle,
+                    d_blk_hist, d_cnt);
+                FixedCompDistinctPartScanKernel<<<1, 256, 0, stream>>>(d_blk_hist, d_blk_off,
+                                                                       d_part_off);
+                FixedCompDistinctPartScatterRleKernel<<<kDistPartBlks, 256, 0, stream>>>(
+                    c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items, nrle,
+                    d_blk_off, d_part_vals);
+
+                const uint32_t pgrid = std::max<uint32_t>(256u, GetGpuCuCountFixedComp() * 4u);
+                const uint32_t ht_mask = ht_cap - 1u;
+                for (uint32_t p = 0u; p < kDistParts; ++p) {
+                    ClearU64L2IfNonEmptyKernel<<<pgrid, 256, 0, stream>>>(
+                        d_part_off, p, d_ht, ht_cap, d_retry);
+                    ProbePartitionL2Kernel<<<pgrid, 256, 0, stream>>>(
+                        d_part_vals, d_part_off, p, d_ht, ht_mask, d_cnt, d_retry);
+                }
+
+                uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
+                uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+                if (hipGetLastError() != hipSuccess ||
+                    hipMemcpyAsync(h_cnt, d_cnt, 2u * sizeof(uint64_t), hipMemcpyDeviceToHost,
+                                   stream) != hipSuccess ||
+                    hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                                   stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return -1;
+                }
+                if (*h_retry == 0u) {
+                    *distinct_out = h_cnt[0] + h_cnt[1];
+                    return 0;
+                }
+            }
         }
     }
-    if (hipMemsetAsync(d_cnt, 0, 2u * sizeof(uint64_t), stream) != hipSuccess ||
-        hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess) {
-        return -1;
-    }
 
-    const uint32_t mask = use_bitset ? 0u : (cap - 1u);
+    const int max_attempts = use_bitset ? 1 : 3;
 
-    if (!rle_items.empty()) {
-        if (hipMemcpyAsync(d_rle_items, rle_items.data(),
-                           rle_items.size() * sizeof(ReduceWorkItem), hipMemcpyHostToDevice,
-                           stream) != hipSuccess) {
-            return -1;
-        }
-        const uint32_t grid = std::min<uint32_t>(static_cast<uint32_t>(rle_items.size()), 2048u);
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        const size_t state_bytes =
+            use_bitset ? Align256(static_cast<size_t>(nw) * sizeof(uint32_t))
+                       : Align256(static_cast<size_t>(cap) * sizeof(uint64_t));
+        const size_t need = work_bytes + state_bytes + 4096u;
+        if (!sc.Ensure(need)) return 1;
+        hipStream_t stream = sc.stream;
+
+        BumpAlloc ba(sc.d_base, sc.d_cap);
+        uint32_t *d_bits = use_bitset ? ba.Alloc<uint32_t>(nw) : nullptr;
+        uint64_t *d_table = use_bitset ? nullptr : ba.Alloc<uint64_t>(cap);
+        uint64_t *d_cnt = ba.Alloc<uint64_t>(2u);
+        uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
+        ReduceWorkItem *d_rle_items =
+            rle_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(rle_items.size());
+        ReduceWorkItem *d_uncomp_items =
+            uncomp_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(uncomp_items.size());
+        uint32_t *d_bp_segs = bp_segs.empty() ? nullptr : ba.Alloc<uint32_t>(bp_segs.size());
+        uint32_t *d_bp_pref = bp_prefix.empty() ? nullptr : ba.Alloc<uint32_t>(bp_prefix.size());
+
         if (use_bitset) {
-            FixedCompDistinctRleKernel<true><<<grid, 256, 0, stream>>>(
-                c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items,
-                static_cast<uint32_t>(rle_items.size()), c.min_val, d_bits, d_table, mask, d_cnt,
-                d_retry);
+            if (hipMemsetAsync(d_bits, 0, static_cast<size_t>(nw) * sizeof(uint32_t), stream) !=
+                hipSuccess) {
+                return -1;
+            }
         } else {
-            FixedCompDistinctRleKernel<false><<<grid, 256, 0, stream>>>(
-                c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items,
-                static_cast<uint32_t>(rle_items.size()), c.min_val, d_bits, d_table, mask, d_cnt,
-                d_retry);
+            if (hipMemsetAsync(d_table, 0, static_cast<size_t>(cap) * sizeof(uint64_t), stream) !=
+                hipSuccess) {
+                return -1;
+            }
         }
-    }
-
-    if (!bp_segs.empty()) {
-        if (hipMemcpyAsync(d_bp_segs, bp_segs.data(), bp_segs.size() * sizeof(uint32_t),
-                           hipMemcpyHostToDevice, stream) != hipSuccess ||
-            hipMemcpyAsync(d_bp_pref, bp_prefix.data(), bp_prefix.size() * sizeof(uint32_t),
-                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+        if (hipMemsetAsync(d_cnt, 0, 2u * sizeof(uint64_t), stream) != hipSuccess ||
+            hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess) {
             return -1;
         }
-        const uint32_t grid = std::min<uint32_t>(total_bp_groups, 4096u);
-        if (use_bitset) {
-            FixedCompDistinctBpKernel<true><<<grid, 256, 0, stream>>>(
-                c.d_segs, c.d_payload, c.d_valid_bits, d_bp_segs, d_bp_pref,
-                static_cast<uint32_t>(bp_segs.size()), total_bp_groups, c.min_val, d_bits, d_table,
-                mask, d_cnt, d_retry);
-        } else {
-            FixedCompDistinctBpKernel<false><<<grid, 256, 0, stream>>>(
-                c.d_segs, c.d_payload, c.d_valid_bits, d_bp_segs, d_bp_pref,
-                static_cast<uint32_t>(bp_segs.size()), total_bp_groups, c.min_val, d_bits, d_table,
-                mask, d_cnt, d_retry);
-        }
-    }
 
-    if (!uncomp_items.empty()) {
-        if (hipMemcpyAsync(d_uncomp_items, uncomp_items.data(),
-                           uncomp_items.size() * sizeof(ReduceWorkItem), hipMemcpyHostToDevice,
-                           stream) != hipSuccess) {
+        const uint32_t mask = use_bitset ? 0u : (cap - 1u);
+
+        if (!rle_items.empty()) {
+            if (hipMemcpyAsync(d_rle_items, rle_items.data(),
+                               rle_items.size() * sizeof(ReduceWorkItem), hipMemcpyHostToDevice,
+                               stream) != hipSuccess) {
+                return -1;
+            }
+            const uint32_t grid =
+                std::min<uint32_t>(static_cast<uint32_t>(rle_items.size()),
+                                   std::max<uint32_t>(256u, GetGpuCuCountFixedComp() * 8u));
+            if (use_bitset) {
+                FixedCompDistinctRleKernel<true><<<grid, 256, 0, stream>>>(
+                    c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items,
+                    static_cast<uint32_t>(rle_items.size()), c.min_val, d_bits, d_table, mask,
+                    d_cnt, d_retry);
+            } else {
+                FixedCompDistinctRleKernel<false><<<grid, 256, 0, stream>>>(
+                    c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items,
+                    static_cast<uint32_t>(rle_items.size()), c.min_val, d_bits, d_table, mask,
+                    d_cnt, d_retry);
+            }
+        }
+
+        if (!bp_segs.empty()) {
+            if (hipMemcpyAsync(d_bp_segs, bp_segs.data(), bp_segs.size() * sizeof(uint32_t),
+                               hipMemcpyHostToDevice, stream) != hipSuccess ||
+                hipMemcpyAsync(d_bp_pref, bp_prefix.data(), bp_prefix.size() * sizeof(uint32_t),
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return -1;
+            }
+            const uint32_t grid = std::min<uint32_t>(total_bp_groups, 4096u);
+            if (use_bitset) {
+                FixedCompDistinctBpKernel<true><<<grid, 256, 0, stream>>>(
+                    c.d_segs, c.d_payload, c.d_valid_bits, d_bp_segs, d_bp_pref,
+                    static_cast<uint32_t>(bp_segs.size()), total_bp_groups, c.min_val, d_bits,
+                    d_table, mask, d_cnt, d_retry);
+            } else {
+                FixedCompDistinctBpKernel<false><<<grid, 256, 0, stream>>>(
+                    c.d_segs, c.d_payload, c.d_valid_bits, d_bp_segs, d_bp_pref,
+                    static_cast<uint32_t>(bp_segs.size()), total_bp_groups, c.min_val, d_bits,
+                    d_table, mask, d_cnt, d_retry);
+            }
+        }
+
+        if (!uncomp_items.empty()) {
+            if (hipMemcpyAsync(d_uncomp_items, uncomp_items.data(),
+                               uncomp_items.size() * sizeof(ReduceWorkItem), hipMemcpyHostToDevice,
+                               stream) != hipSuccess) {
+                return -1;
+            }
+            const uint32_t grid =
+                std::min<uint32_t>(static_cast<uint32_t>(uncomp_items.size()),
+                                   std::max<uint32_t>(256u, GetGpuCuCountFixedComp() * 8u));
+            if (use_bitset) {
+                FixedCompDistinctUncompKernel<true><<<grid, 256, 0, stream>>>(
+                    c.d_segs, c.d_payload, c.d_valid_bits, d_uncomp_items,
+                    static_cast<uint32_t>(uncomp_items.size()), c.min_val, d_bits, d_table, mask,
+                    d_cnt, d_retry);
+            } else {
+                FixedCompDistinctUncompKernel<false><<<grid, 256, 0, stream>>>(
+                    c.d_segs, c.d_payload, c.d_valid_bits, d_uncomp_items,
+                    static_cast<uint32_t>(uncomp_items.size()), c.min_val, d_bits, d_table, mask,
+                    d_cnt, d_retry);
+            }
+        }
+
+        if (use_bitset) {
+            const uint32_t pgrid = std::min<uint32_t>((nw + 255u) / 256u, 512u);
+            FixedCompBitsetPopcountKernel<<<pgrid, 256, 0, stream>>>(d_bits, nw, d_cnt);
+        }
+
+        uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
+        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(h_cnt, d_cnt, 2u * sizeof(uint64_t), hipMemcpyDeviceToHost, stream) !=
+                hipSuccess ||
+            hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
+                hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) {
             return -1;
         }
-        const uint32_t grid = std::min<uint32_t>(static_cast<uint32_t>(uncomp_items.size()), 2048u);
-        if (use_bitset) {
-            FixedCompDistinctUncompKernel<true><<<grid, 256, 0, stream>>>(
-                c.d_segs, c.d_payload, c.d_valid_bits, d_uncomp_items,
-                static_cast<uint32_t>(uncomp_items.size()), c.min_val, d_bits, d_table, mask, d_cnt,
-                d_retry);
-        } else {
-            FixedCompDistinctUncompKernel<false><<<grid, 256, 0, stream>>>(
-                c.d_segs, c.d_payload, c.d_valid_bits, d_uncomp_items,
-                static_cast<uint32_t>(uncomp_items.size()), c.min_val, d_bits, d_table, mask, d_cnt,
-                d_retry);
+        if (use_bitset || *h_retry == 0u) {
+            *distinct_out = use_bitset ? h_cnt[0] : (h_cnt[0] + h_cnt[1]);
+            return 0;
         }
+        if (cap >= (1u << 27)) return 1;
+        cap <<= 1u;
     }
-
-    if (use_bitset) {
-        const uint32_t pgrid = std::min<uint32_t>((nw + 255u) / 256u, 512u);
-        FixedCompBitsetPopcountKernel<<<pgrid, 256, 0, stream>>>(d_bits, nw, d_cnt);
-    }
-
-    uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
-    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
-    if (hipGetLastError() != hipSuccess ||
-        hipMemcpyAsync(h_cnt, d_cnt, 2u * sizeof(uint64_t), hipMemcpyDeviceToHost, stream) !=
-            hipSuccess ||
-        hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
-            hipSuccess ||
-        hipStreamSynchronize(stream) != hipSuccess) {
-        return -1;
-    }
-    if (!use_bitset && *h_retry != 0u) return 1;
-    *distinct_out = use_bitset ? h_cnt[0] : (h_cnt[0] + h_cnt[1]);
-    return 0;
+    return 1;
 }
 
 int FixedCompCountTopN(const std::shared_ptr<GpuColEntry> &entry, int32_t has_filter_ne,

@@ -151,13 +151,494 @@ struct SparsePredDev {
 struct SparseStrDev {
     FlexStrColDev col{};
     uint64_t row_base = 0ULL; // 0 for RG-local sparse slice, rg_start for full-column fallback
+    uint32_t seg_lo = 0u;     // narrowed VNative segment range [seg_lo, seg_hi) for this RG
+    uint32_t seg_hi = 0u;
 };
 
 __device__ __forceinline__ VarcharNativeRowSpan ReadSparseStrDev(
     const SparseStrDev &s, uint32_t local_row,
     const uint64_t *&sym_out, const uint8_t *&slen_out) {
-    return ReadFlexStrRowDev(s.col, s.row_base + static_cast<uint64_t>(local_row), sym_out,
-                             slen_out);
+    const uint64_t abs_row = s.row_base + static_cast<uint64_t>(local_row);
+    if (s.col.kind == 1 && s.seg_lo < s.seg_hi) {
+        const VNativeColView &v = s.col.vn;
+        uint32_t lo = s.seg_lo;
+        uint32_t hi = s.seg_hi;
+        while (lo < hi) {
+            const uint32_t mid = lo + ((hi - lo) >> 1u);
+            const uint64_t rs = v.d_segs[mid].row_start;
+            if (abs_row < rs) {
+                hi = mid;
+            } else if (abs_row >= rs + static_cast<uint64_t>(v.d_segs[mid].row_count)) {
+                lo = mid + 1u;
+            } else {
+                return ReadVNativeSegRowDev(v, mid, static_cast<uint32_t>(abs_row - rs), sym_out,
+                                            slen_out);
+            }
+        }
+        sym_out = nullptr;
+        slen_out = nullptr;
+        VarcharNativeRowSpan nul{};
+        nul.is_null = 1u;
+        return nul;
+    }
+    return ReadFlexStrRowDev(s.col, abs_row, sym_out, slen_out);
+}
+
+// ============================================================================
+// 1b. Batched Multi-RG Compressed Fixed-Column Unpacker (1 Launch for All RGs)
+// ============================================================================
+constexpr uint32_t kSparseBpGroupSize = 2048u;
+
+__device__ __forceinline__ uint16_t SpReadU16(const uint8_t *p) {
+    return static_cast<uint16_t>(p[0]) | static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8);
+}
+
+__device__ __forceinline__ uint32_t SpReadU32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+__device__ __forceinline__ uint64_t SpReadU64(const uint8_t *p) {
+    return static_cast<uint64_t>(SpReadU32(p)) | (static_cast<uint64_t>(SpReadU32(p + 4)) << 32);
+}
+
+__device__ __forceinline__ uint64_t SpReadRawU(const uint8_t *p, uint8_t width) {
+    if (width == 1u) return static_cast<uint64_t>(p[0]);
+    if (width == 2u) return static_cast<uint64_t>(SpReadU16(p));
+    if (width == 4u) return static_cast<uint64_t>(SpReadU32(p));
+    return SpReadU64(p);
+}
+
+__device__ __forceinline__ int64_t SpExtendFixedRaw(uint64_t raw, uint8_t width,
+                                                    uint8_t is_signed) {
+    if (width == 1u) {
+        return is_signed ? static_cast<int64_t>(static_cast<int8_t>(raw))
+                         : static_cast<int64_t>(static_cast<uint8_t>(raw));
+    }
+    if (width == 2u) {
+        return is_signed ? static_cast<int64_t>(static_cast<int16_t>(raw))
+                         : static_cast<int64_t>(static_cast<uint16_t>(raw));
+    }
+    if (width == 4u) {
+        return is_signed ? static_cast<int64_t>(static_cast<int32_t>(raw))
+                         : static_cast<int64_t>(static_cast<uint32_t>(raw));
+    }
+    return static_cast<int64_t>(raw);
+}
+
+__device__ __forceinline__ bool SpSegRowValidDev(const FixedCompSegDesc &seg,
+                                                 const uint64_t *__restrict__ d_valid_bits,
+                                                 uint32_t local_row) {
+    if (seg.valid_kind == TQEX_VALID_ALL_VALID) return true;
+    if (seg.valid_kind == TQEX_VALID_ALL_NULL) return false;
+    const uint64_t *words = d_valid_bits + (seg.valid_off >> 3);
+    return ((words[local_row >> 6] >> (local_row & 63u)) & 1ULL) != 0ULL;
+}
+
+__device__ __forceinline__ uint32_t SpFindRleRunDev(const uint32_t *__restrict__ prefix,
+                                                    uint32_t entry_count, uint32_t local_row) {
+    uint32_t lo = 1u;
+    uint32_t hi = entry_count;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        if (prefix[mid] <= local_row) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return (lo > 0u) ? (lo - 1u) : 0u;
+}
+
+__device__ __forceinline__ uint32_t SpFindRleRunBoundedDev(const uint32_t *__restrict__ prefix,
+                                                           uint32_t r_lo, uint32_t r_hi,
+                                                           uint32_t local_row) {
+    uint32_t lo = r_lo + 1u;
+    uint32_t hi = r_hi + 1u;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        if (prefix[mid] <= local_row) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return (lo > 0u) ? (lo - 1u) : r_lo;
+}
+
+__device__ __forceinline__ uint32_t SpFindSegForRowDev(const FixedCompSegDesc *__restrict__ d_segs,
+                                                       uint32_t seg_lo, uint32_t seg_hi,
+                                                       uint64_t row) {
+    uint32_t lo = seg_lo;
+    uint32_t hi = seg_hi;
+    while (lo + 1u < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        if (d_segs[mid].row_start <= row) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+struct SpBpGroupHeader {
+    uint8_t mode;
+    uint8_t bit_width;
+    uint32_t payload_off;
+    uint64_t frame_raw;
+    uint64_t const_raw;
+    uint64_t delta_raw;
+};
+
+__device__ __forceinline__ SpBpGroupHeader SpDecodeBpGroupHeaderDev(const uint8_t *seg_base,
+                                                                    const FixedCompSegDesc &seg,
+                                                                    uint32_t group_idx) {
+    SpBpGroupHeader h{};
+    const uint32_t meta_pos = seg.aux_off - (group_idx + 1u) * 4u;
+    const uint32_t enc = SpReadU32(seg_base + meta_pos);
+    h.mode = static_cast<uint8_t>(enc >> 24);
+    const uint32_t off = enc & 0x00FFFFFFu;
+    const uint8_t *gptr = seg_base + off;
+    const uint8_t w = seg.src_width;
+    const uint8_t max_bits = static_cast<uint8_t>(w * 8u);
+
+    if (h.mode == TQEX_BP_CONSTANT) {
+        h.const_raw = SpReadRawU(gptr, w);
+        h.payload_off = off + w;
+    } else if (h.mode == TQEX_BP_CONSTANT_DELTA) {
+        h.frame_raw = SpReadRawU(gptr, w);
+        h.const_raw = SpReadRawU(gptr + w, w);
+        h.payload_off = off + 2u * w;
+    } else if (h.mode == TQEX_BP_FOR) {
+        h.frame_raw = SpReadRawU(gptr, w);
+        uint32_t bw = static_cast<uint32_t>(SpReadRawU(gptr + w, w));
+        if (bw > max_bits) bw = max_bits;
+        h.bit_width = static_cast<uint8_t>(bw);
+        h.payload_off = off + 2u * w;
+    } else if (h.mode == TQEX_BP_DELTA_FOR) {
+        h.frame_raw = SpReadRawU(gptr, w);
+        uint32_t bw = static_cast<uint32_t>(SpReadRawU(gptr + w, w));
+        if (bw > max_bits) bw = max_bits;
+        h.bit_width = static_cast<uint8_t>(bw);
+        h.delta_raw = SpReadRawU(gptr + 2u * w, w);
+        h.payload_off = off + 3u * w;
+    }
+    return h;
+}
+
+__device__ __forceinline__ void SpLoadBpSliceToSmem(const uint8_t *__restrict__ src_packed,
+                                                    uint32_t sub0, uint32_t slice_subblocks,
+                                                    uint32_t bw, uint32_t *__restrict__ s_bp,
+                                                    uint32_t tx) {
+    const uint32_t nbytes = slice_subblocks * 4u * bw;
+    if (nbytes == 0u) return;
+    const uint8_t *__restrict__ in = src_packed + static_cast<size_t>(sub0) * 4u * bw;
+    uint8_t *__restrict__ out = reinterpret_cast<uint8_t *>(s_bp);
+    for (uint32_t b = tx; b < nbytes; b += 256u) {
+        out[b] = in[b];
+    }
+}
+
+__device__ __forceinline__ uint64_t SpExtractBpU64FromSmem(const uint32_t *__restrict__ s_bp,
+                                                           uint32_t sb, uint32_t lane,
+                                                           uint32_t bw) {
+    if (bw == 0u) return 0ULL;
+    const uint32_t *__restrict__ words = s_bp + sb * bw;
+    const uint32_t bit_pos = lane * bw;
+    const uint32_t widx = bit_pos >> 5;
+    const uint32_t shift = bit_pos & 31u;
+    uint64_t val = static_cast<uint64_t>(words[widx]) >> shift;
+    if (shift + bw > 32u) {
+        val |= static_cast<uint64_t>(words[widx + 1u]) << (32u - shift);
+    }
+    if (shift + bw > 64u) {
+        val |= static_cast<uint64_t>(words[widx + 2u]) << (64u - shift);
+    }
+    if (bw < 64u) {
+        val &= (1ULL << bw) - 1ULL;
+    }
+    return val;
+}
+
+__device__ __forceinline__ void SpBlockInclusiveScanU64(uint64_t *__restrict__ s_scan,
+                                                        uint32_t tx) {
+    __syncthreads();
+    for (uint32_t off = 1u; off < 256u; off <<= 1u) {
+        const uint64_t add = (tx >= off) ? s_scan[tx - off] : 0ULL;
+        __syncthreads();
+        s_scan[tx] += add;
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ void SpWriteUnpackedValDev(void *__restrict__ d_out, uint8_t dst_w,
+                                                      uint32_t idx, int64_t v) {
+    if (dst_w == 8u) {
+        static_cast<int64_t *>(d_out)[idx] = v;
+    } else if (dst_w == 4u) {
+        static_cast<int32_t *>(d_out)[idx] = static_cast<int32_t>(v);
+    } else if (dst_w == 2u) {
+        static_cast<int16_t *>(d_out)[idx] = static_cast<int16_t>(v);
+    } else {
+        static_cast<int8_t *>(d_out)[idx] = static_cast<int8_t>(v);
+    }
+}
+
+struct SparseUnpackJobDev {
+    const FixedCompSegDesc *d_segs = nullptr;
+    const uint8_t *d_payload = nullptr;
+    const uint64_t *d_valid_bits = nullptr;
+    const uint32_t *d_rle_prefix = nullptr;
+    void *d_out_data = nullptr;
+    uint8_t *d_out_valid = nullptr;
+    uint64_t tile_start = 0ULL;
+    uint32_t seg_lo = 0u;
+    uint32_t seg_hi = 0u;
+    uint32_t tile_rows = 0u;
+    uint32_t chunk_prefix = 0u;
+    uint8_t dst_w = 8u;
+    uint8_t _pad[3]{};
+};
+
+__launch_bounds__(256)
+__global__ void BatchUnpackSparseFixedKernel(const SparseUnpackJobDev *__restrict__ jobs,
+                                             uint32_t num_jobs, uint32_t total_chunks) {
+    __shared__ uint32_t s_bp[512];
+    __shared__ uint64_t s_scan[256];
+    __shared__ uint32_t s_meta[4];
+
+    const uint32_t tx = threadIdx.x;
+    for (uint32_t gchunk = blockIdx.x; gchunk < total_chunks; gchunk += gridDim.x) {
+        if (tx == 0u) {
+            uint32_t lo = 0u, hi = num_jobs;
+            while (lo + 1u < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (jobs[mid].chunk_prefix <= gchunk) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            s_meta[3] = lo;
+        }
+        __syncthreads();
+
+        const SparseUnpackJobDev job = jobs[s_meta[3]];
+        const uint32_t local_chunk = gchunk - job.chunk_prefix;
+        const uint64_t tile_end = job.tile_start + static_cast<uint64_t>(job.tile_rows);
+        const uint64_t c_start = job.tile_start + static_cast<uint64_t>(local_chunk) * 2048ULL;
+        const uint64_t c_end = (c_start + 2048ULL < tile_end) ? (c_start + 2048ULL) : tile_end;
+        if (c_start >= c_end) continue;
+
+        if (tx == 0u) {
+            s_meta[0] = SpFindSegForRowDev(job.d_segs, job.seg_lo, job.seg_hi, c_start);
+        }
+        __syncthreads();
+        uint32_t s_idx = s_meta[0];
+
+        uint64_t cur = c_start;
+        while (cur < c_end && s_idx < job.seg_hi) {
+            const FixedCompSegDesc seg = job.d_segs[s_idx];
+            const uint64_t seg_end = seg.row_start + static_cast<uint64_t>(seg.row_count);
+            if (seg_end <= cur) {
+                ++s_idx;
+                continue;
+            }
+            const uint64_t sub_start = cur;
+            const uint64_t sub_end = (seg_end < c_end) ? seg_end : c_end;
+            const uint32_t loc_start = static_cast<uint32_t>(sub_start - seg.row_start);
+            const uint32_t loc_end = static_cast<uint32_t>(sub_end - seg.row_start);
+            const uint32_t sub_n = loc_end - loc_start;
+            const uint32_t out_base = static_cast<uint32_t>(sub_start - job.tile_start);
+
+            if (seg.encoding == TQEX_FIXED_SEG_CONST_ALL_NULL ||
+                seg.valid_kind == TQEX_VALID_ALL_NULL) {
+                for (uint32_t i = tx; i < sub_n; i += 256u) {
+                    SpWriteUnpackedValDev(job.d_out_data, job.dst_w, out_base + i, 0LL);
+                    if (job.d_out_valid) job.d_out_valid[out_base + i] = 0u;
+                }
+            } else if (seg.encoding == TQEX_FIXED_SEG_CONST_VAL) {
+                const int64_t cv = seg.const_val;
+                if (!job.d_out_valid) {
+                    for (uint32_t i = tx; i < sub_n; i += 256u) {
+                        SpWriteUnpackedValDev(job.d_out_data, job.dst_w, out_base + i, cv);
+                    }
+                } else {
+                    for (uint32_t i = tx; i < sub_n; i += 256u) {
+                        SpWriteUnpackedValDev(job.d_out_data, job.dst_w, out_base + i, cv);
+                        job.d_out_valid[out_base + i] =
+                            SpSegRowValidDev(seg, job.d_valid_bits, loc_start + i) ? 1u : 0u;
+                    }
+                }
+            } else if (seg.encoding == TQEX_FIXED_SEG_UNCOMPRESSED) {
+                const uint8_t *base = job.d_payload + seg.payload_off;
+                const uint8_t w = seg.src_width;
+                const uint8_t sgn = seg.is_signed;
+                for (uint32_t i = tx; i < sub_n; i += 256u) {
+                    const uint32_t lr = loc_start + i;
+                    const uint64_t raw = SpReadRawU(base + static_cast<size_t>(lr) * w, w);
+                    SpWriteUnpackedValDev(job.d_out_data, job.dst_w, out_base + i,
+                                          SpExtendFixedRaw(raw, w, sgn));
+                    if (job.d_out_valid) {
+                        job.d_out_valid[out_base + i] =
+                            SpSegRowValidDev(seg, job.d_valid_bits, lr) ? 1u : 0u;
+                    }
+                }
+            } else if (seg.encoding == TQEX_FIXED_SEG_RLE) {
+                const uint32_t *prefix = job.d_rle_prefix + seg.rle_prefix_off;
+                const uint8_t *vals_ptr = job.d_payload + seg.payload_off + 8u;
+                const uint8_t w = seg.src_width;
+                const uint8_t sgn = seg.is_signed;
+                if (tx == 0u) {
+                    s_meta[1] = SpFindRleRunDev(prefix, seg.entry_count, loc_start);
+                    s_meta[2] = SpFindRleRunDev(prefix, seg.entry_count, loc_end - 1u);
+                }
+                __syncthreads();
+                const uint32_t r_lo = s_meta[1];
+                const uint32_t r_hi = s_meta[2];
+                if (r_lo == r_hi) {
+                    const int64_t v = SpExtendFixedRaw(
+                        SpReadRawU(vals_ptr + static_cast<size_t>(r_lo) * w, w), w, sgn);
+                    for (uint32_t i = tx; i < sub_n; i += 256u) {
+                        SpWriteUnpackedValDev(job.d_out_data, job.dst_w, out_base + i, v);
+                        if (job.d_out_valid) {
+                            job.d_out_valid[out_base + i] =
+                                SpSegRowValidDev(seg, job.d_valid_bits, loc_start + i) ? 1u : 0u;
+                        }
+                    }
+                } else {
+                    for (uint32_t i = tx; i < sub_n; i += 256u) {
+                        const uint32_t lr = loc_start + i;
+                        const uint32_t rk = SpFindRleRunBoundedDev(prefix, r_lo, r_hi, lr);
+                        const uint64_t raw = SpReadRawU(vals_ptr + static_cast<size_t>(rk) * w, w);
+                        SpWriteUnpackedValDev(job.d_out_data, job.dst_w, out_base + i,
+                                              SpExtendFixedRaw(raw, w, sgn));
+                        if (job.d_out_valid) {
+                            job.d_out_valid[out_base + i] =
+                                SpSegRowValidDev(seg, job.d_valid_bits, lr) ? 1u : 0u;
+                        }
+                    }
+                }
+            } else if (seg.encoding == TQEX_FIXED_SEG_BITPACKING) {
+                const uint8_t *seg_base = job.d_payload + seg.payload_off;
+                const uint8_t w = seg.src_width;
+                const uint8_t sgn = seg.is_signed;
+                const uint32_t g_lo = loc_start / kSparseBpGroupSize;
+                const uint32_t g_hi = (loc_end - 1u) / kSparseBpGroupSize;
+
+                for (uint32_t g = g_lo; g <= g_hi; ++g) {
+                    const uint32_t g_row0 = g * kSparseBpGroupSize;
+                    const uint32_t g_rows = (g_row0 + kSparseBpGroupSize < seg.row_count)
+                                                ? kSparseBpGroupSize
+                                                : (seg.row_count - g_row0);
+                    const uint32_t g_row1 = g_row0 + g_rows;
+                    const uint32_t emit0 = (loc_start > g_row0) ? loc_start : g_row0;
+                    const uint32_t emit1 = (loc_end < g_row1) ? loc_end : g_row1;
+
+                    const SpBpGroupHeader gh = SpDecodeBpGroupHeaderDev(seg_base, seg, g);
+                    if (gh.mode == TQEX_BP_CONSTANT) {
+                        const int64_t v = SpExtendFixedRaw(gh.const_raw, w, sgn);
+                        for (uint32_t lr = emit0 + tx; lr < emit1; lr += 256u) {
+                            const uint32_t oi = out_base + (lr - loc_start);
+                            SpWriteUnpackedValDev(job.d_out_data, job.dst_w, oi, v);
+                            if (job.d_out_valid) {
+                                job.d_out_valid[oi] =
+                                    SpSegRowValidDev(seg, job.d_valid_bits, lr) ? 1u : 0u;
+                            }
+                        }
+                    } else if (gh.mode == TQEX_BP_CONSTANT_DELTA) {
+                        for (uint32_t lr = emit0 + tx; lr < emit1; lr += 256u) {
+                            const uint32_t gi = lr - g_row0;
+                            const uint64_t raw =
+                                gh.const_raw * static_cast<uint64_t>(gi) + gh.frame_raw;
+                            const uint32_t oi = out_base + (lr - loc_start);
+                            SpWriteUnpackedValDev(job.d_out_data, job.dst_w, oi,
+                                                  SpExtendFixedRaw(raw, w, sgn));
+                            if (job.d_out_valid) {
+                                job.d_out_valid[oi] =
+                                    SpSegRowValidDev(seg, job.d_valid_bits, lr) ? 1u : 0u;
+                            }
+                        }
+                    } else if (gh.mode == TQEX_BP_FOR) {
+                        const uint8_t *packed = seg_base + gh.payload_off;
+                        const uint32_t bw = gh.bit_width;
+                        const uint32_t first_tile = (emit0 - g_row0) & ~255u;
+                        const uint32_t last_end = emit1 - g_row0;
+                        for (uint32_t t0 = first_tile; t0 < last_end; t0 += 256u) {
+                            const uint32_t t_rows =
+                                (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                            const uint32_t sub0 = t0 >> 5;
+                            const uint32_t nsubs = (t_rows + 31u) >> 5;
+                            SpLoadBpSliceToSmem(packed, sub0, nsubs, bw, s_bp, tx);
+                            __syncthreads();
+                            if (tx < t_rows) {
+                                const uint32_t lr = g_row0 + t0 + tx;
+                                if (lr >= emit0 && lr < emit1) {
+                                    const uint64_t u =
+                                        SpExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw);
+                                    const uint32_t oi = out_base + (lr - loc_start);
+                                    SpWriteUnpackedValDev(
+                                        job.d_out_data, job.dst_w, oi,
+                                        SpExtendFixedRaw(u + gh.frame_raw, w, sgn));
+                                    if (job.d_out_valid) {
+                                        job.d_out_valid[oi] =
+                                            SpSegRowValidDev(seg, job.d_valid_bits, lr) ? 1u : 0u;
+                                    }
+                                }
+                            }
+                            __syncthreads();
+                        }
+                    } else if (gh.mode == TQEX_BP_DELTA_FOR) {
+                        const uint8_t *packed = seg_base + gh.payload_off;
+                        const uint32_t bw = gh.bit_width;
+                        const uint32_t stop_gi = emit1 - g_row0;
+                        uint64_t carry = gh.delta_raw;
+                        for (uint32_t t0 = 0u; t0 < stop_gi; t0 += 256u) {
+                            const uint32_t t_rows =
+                                (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                            const uint32_t sub0 = t0 >> 5;
+                            const uint32_t nsubs = (t_rows + 31u) >> 5;
+                            SpLoadBpSliceToSmem(packed, sub0, nsubs, bw, s_bp, tx);
+                            __syncthreads();
+                            uint64_t delta_u = 0ULL;
+                            if (tx < t_rows) {
+                                const uint64_t u =
+                                    SpExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw);
+                                delta_u = u + gh.frame_raw;
+                            }
+                            s_scan[tx] = delta_u;
+                            SpBlockInclusiveScanU64(s_scan, tx);
+                            if (tx < t_rows) {
+                                const uint32_t lr = g_row0 + t0 + tx;
+                                if (lr >= emit0 && lr < emit1) {
+                                    const uint64_t pref = carry + s_scan[tx];
+                                    const uint32_t oi = out_base + (lr - loc_start);
+                                    SpWriteUnpackedValDev(job.d_out_data, job.dst_w, oi,
+                                                          SpExtendFixedRaw(pref, w, sgn));
+                                    if (job.d_out_valid) {
+                                        job.d_out_valid[oi] =
+                                            SpSegRowValidDev(seg, job.d_valid_bits, lr) ? 1u : 0u;
+                                    }
+                                }
+                            }
+                            carry += s_scan[255u];
+                            __syncthreads();
+                        }
+                    }
+                }
+            }
+
+            __syncthreads();
+            cur = sub_end;
+            if (cur >= seg_end) ++s_idx;
+        }
+    }
+}
+
+inline uint64_t EncodeSignedOrderU64Host(int64_t v, int32_t desc) {
+    const uint64_t u = static_cast<uint64_t>(v) ^ (1ULL << 63u);
+    return desc ? ~u : u;
 }
 
 // Lightweight per-RG filter pack for selective grouped (no LIKE predicates).
@@ -192,9 +673,17 @@ struct RgBatchResolver {
     std::unordered_map<uint32_t, std::shared_ptr<GpuFixedCol>> full_flats;
     std::unordered_map<uint64_t, std::shared_ptr<GpuSparseRgSlice>> slice_cache;
     std::unordered_map<uint64_t, SparseFixedDev> bound_fixed_cache;
+    std::vector<SparseUnpackJobDev> pending_unpacks;
+    std::vector<const GpuFixedCompCol *> pending_unpack_cols;
+    uint32_t pending_unpack_chunks = 0u;
 
     RgBatchResolver(uint64_t table_hash, uint64_t row_count) : th(table_hash), rc(row_count) {}
-    void ClearBoundFixedCache() { bound_fixed_cache.clear(); }
+    void ClearBoundFixedCache() {
+        bound_fixed_cache.clear();
+        pending_unpacks.clear();
+        pending_unpack_cols.clear();
+        pending_unpack_chunks = 0u;
+    }
 
     static uint64_t SliceKey(uint32_t col_idx, uint32_t rg_idx) {
         return (static_cast<uint64_t>(col_idx) << 32u) | static_cast<uint64_t>(rg_idx);
@@ -260,8 +749,140 @@ struct RgBatchResolver {
         return 0u;
     }
 
+    static void ComputeFixedCompSegBounds(const GpuFixedCompCol &fc, uint64_t tile_start,
+                                          uint32_t tile_rows, uint32_t &seg_lo, uint32_t &seg_hi) {
+        const uint64_t tile_end = tile_start + static_cast<uint64_t>(tile_rows);
+        auto it_lo = std::upper_bound(
+            fc.h_segs.begin(), fc.h_segs.end(), tile_start,
+            [](uint64_t r, const FixedCompSegDesc &s) { return r < s.row_start; });
+        seg_lo = (it_lo == fc.h_segs.begin())
+                     ? 0u
+                     : static_cast<uint32_t>((it_lo - fc.h_segs.begin()) - 1);
+        auto it_hi = std::lower_bound(
+            fc.h_segs.begin() + seg_lo, fc.h_segs.end(), tile_end,
+            [](const FixedCompSegDesc &s, uint64_t r) { return s.row_start < r; });
+        seg_hi = static_cast<uint32_t>(it_hi - fc.h_segs.begin());
+        if (seg_hi <= seg_lo) seg_hi = std::min<uint32_t>(fc.num_segs, seg_lo + 1u);
+    }
+
+    // Returns [min_u0, max_u0] encoded order key range for (col_idx, rg_idx) from ZoneMap metadata.
+    bool TryGetFixedRgMinMaxU0(uint32_t col_idx, uint32_t rg_idx, uint64_t rg_start,
+                               uint32_t rg_count, int32_t desc, uint64_t &min_u0_out,
+                               uint64_t &max_u0_out) {
+        auto sl = FindSlice(col_idx, rg_idx);
+        if (sl && sl->layout == COL_FIXED_COMP && sl->fixed_comp && sl->rg_count == rg_count) {
+            const auto &fc = *sl->fixed_comp;
+            if (!fc.has_minmax) return false;
+            const int64_t best_v = desc ? fc.max_val : fc.min_val;
+            const int64_t worst_v = desc ? fc.min_val : fc.max_val;
+            min_u0_out = EncodeSignedOrderU64Host(best_v, desc);
+            max_u0_out = EncodeSignedOrderU64Host(worst_v, desc);
+            return true;
+        }
+        auto e = FindFull(col_idx);
+        if (e && e->layout == COL_FIXED_COMP && e->fixed_comp &&
+            rg_start + rg_count <= e->fixed_comp->total_rows) {
+            const auto &fc = *e->fixed_comp;
+            uint32_t s_lo = 0u, s_hi = 0u;
+            ComputeFixedCompSegBounds(fc, rg_start, rg_count, s_lo, s_hi);
+            bool any_nn = false;
+            int64_t rmin = INT64_MAX;
+            int64_t rmax = INT64_MIN;
+            for (uint32_t s = s_lo; s < s_hi; ++s) {
+                const auto &sd = fc.h_segs[s];
+                if (sd.encoding == TQEX_FIXED_SEG_CONST_ALL_NULL ||
+                    sd.valid_kind == TQEX_VALID_ALL_NULL) {
+                    continue;
+                }
+                if (sd.has_minmax == 0u) return false;
+                any_nn = true;
+                if (sd.min_val < rmin) rmin = sd.min_val;
+                if (sd.max_val > rmax) rmax = sd.max_val;
+            }
+            if (!any_nn) return false;
+            const int64_t best_v = desc ? rmax : rmin;
+            const int64_t worst_v = desc ? rmin : rmax;
+            min_u0_out = EncodeSignedOrderU64Host(best_v, desc);
+            max_u0_out = EncodeSignedOrderU64Host(worst_v, desc);
+            return true;
+        }
+        return false;
+    }
+
+    void QueueUnpack(const GpuFixedCompCol &fc, uint64_t tile_start, uint32_t tile_rows,
+                     uint8_t dst_w, void *d_data, uint8_t *d_valid) {
+        uint32_t seg_lo = 0u, seg_hi = 0u;
+        ComputeFixedCompSegBounds(fc, tile_start, tile_rows, seg_lo, seg_hi);
+        const uint32_t chunks = (tile_rows + 2047u) / 2048u;
+        SparseUnpackJobDev job{};
+        job.d_segs = fc.d_segs;
+        job.d_payload = fc.d_payload;
+        job.d_valid_bits = fc.d_valid_bits;
+        job.d_rle_prefix = fc.d_rle_prefix;
+        job.d_out_data = d_data;
+        job.d_out_valid = d_valid;
+        job.tile_start = tile_start;
+        job.seg_lo = seg_lo;
+        job.seg_hi = seg_hi;
+        job.tile_rows = tile_rows;
+        job.chunk_prefix = pending_unpack_chunks;
+        job.dst_w = dst_w;
+        pending_unpacks.push_back(job);
+        pending_unpack_cols.push_back(&fc);
+        pending_unpack_chunks += chunks;
+    }
+
+    bool FlushPendingUnpacks(BumpAlloc &ba, hipStream_t stream) {
+        if (pending_unpacks.empty()) return true;
+        const size_t nj = pending_unpacks.size();
+        if (nj == 1u) {
+            const auto &j = pending_unpacks[0];
+            const bool ok = UnpackFixedCompTile(*pending_unpack_cols[0], j.tile_start, j.tile_rows,
+                                                j.dst_w, j.d_out_data, j.d_out_valid, stream) == 0;
+            pending_unpacks.clear();
+            pending_unpack_cols.clear();
+            pending_unpack_chunks = 0u;
+            return ok;
+        }
+        SparseUnpackJobDev *d_jobs = ba.Alloc<SparseUnpackJobDev>(nj);
+        if (!d_jobs) {
+            for (size_t i = 0u; i < nj; ++i) {
+                const auto &j = pending_unpacks[i];
+                if (UnpackFixedCompTile(*pending_unpack_cols[i], j.tile_start, j.tile_rows,
+                                        j.dst_w, j.d_out_data, j.d_out_valid, stream) != 0) {
+                    pending_unpacks.clear();
+                    pending_unpack_cols.clear();
+                    pending_unpack_chunks = 0u;
+                    return false;
+                }
+            }
+            pending_unpacks.clear();
+            pending_unpack_cols.clear();
+            pending_unpack_chunks = 0u;
+            return true;
+        }
+        if (hipMemcpyAsync(d_jobs, pending_unpacks.data(), nj * sizeof(SparseUnpackJobDev),
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+            pending_unpacks.clear();
+            pending_unpack_cols.clear();
+            pending_unpack_chunks = 0u;
+            return false;
+        }
+        const uint32_t grid =
+            std::min<uint32_t>(pending_unpack_chunks,
+                               std::max<uint32_t>(512u, GetGpuCuCountSparse() * 8u));
+        BatchUnpackSparseFixedKernel<<<grid, 256, 0, stream>>>(
+            d_jobs, static_cast<uint32_t>(nj), pending_unpack_chunks);
+        const bool ok = (hipGetLastError() == hipSuccess);
+        pending_unpacks.clear();
+        pending_unpack_cols.clear();
+        pending_unpack_chunks = 0u;
+        return ok;
+    }
+
     bool BindFixed(uint32_t col_idx, uint32_t rg_idx, uint64_t rg_start, uint32_t rg_count,
                    BumpAlloc &ba, hipStream_t stream, SparseFixedDev &out) {
+        (void)stream;
         const uint64_t bk = SliceKey(col_idx, rg_idx);
         auto bit = bound_fixed_cache.find(bk);
         if (bit != bound_fixed_cache.end()) {
@@ -275,9 +896,7 @@ struct RgBatchResolver {
             void *d_data = ba.Alloc<uint8_t>(static_cast<size_t>(rg_count) * dst_w);
             uint8_t *d_valid = fc.has_null ? ba.Alloc<uint8_t>(rg_count) : nullptr;
             if (!d_data || (fc.has_null && !d_valid)) return false;
-            if (UnpackFixedCompTile(fc, 0ULL, rg_count, dst_w, d_data, d_valid, stream) != 0) {
-                return false;
-            }
+            QueueUnpack(fc, 0ULL, rg_count, dst_w, d_data, d_valid);
             out = {d_data, d_valid, dst_w, {}};
             bound_fixed_cache.emplace(bk, out);
             return true;
@@ -302,9 +921,7 @@ struct RgBatchResolver {
             void *d_data = ba.Alloc<uint8_t>(static_cast<size_t>(rg_count) * dst_w);
             uint8_t *d_valid = fc.has_null ? ba.Alloc<uint8_t>(rg_count) : nullptr;
             if (!d_data || (fc.has_null && !d_valid)) return false;
-            if (UnpackFixedCompTile(fc, rg_start, rg_count, dst_w, d_data, d_valid, stream) != 0) {
-                return false;
-            }
+            QueueUnpack(fc, rg_start, rg_count, dst_w, d_data, d_valid);
             out = {d_data, d_valid, dst_w, {}};
             bound_fixed_cache.emplace(bk, out);
             return true;
@@ -319,6 +936,8 @@ struct RgBatchResolver {
             sl->rg_count == rg_count) {
             out.col = MakeFlexStrColFromVNative(sl->vnative.get());
             out.row_base = 0ULL;
+            out.seg_lo = 0u;
+            out.seg_hi = sl->vnative->num_segs;
             return true;
         }
         auto e = FindFull(col_idx);
@@ -327,6 +946,24 @@ struct RgBatchResolver {
         if (fd.kind == 0) return false;
         out.col = fd;
         out.row_base = rg_start;
+        out.seg_lo = 0u;
+        out.seg_hi = 0u;
+        if (fd.kind == 1 && e->vnative && !e->vnative->h_segs.empty()) {
+            const auto &hs = e->vnative->h_segs;
+            const uint64_t rg_end = rg_start + static_cast<uint64_t>(rg_count);
+            auto it_lo = std::upper_bound(
+                hs.begin(), hs.end(), rg_start,
+                [](uint64_t r, const VarcharNativeSegDesc &s) { return r < s.row_start; });
+            const uint32_t slo =
+                (it_lo == hs.begin()) ? 0u : static_cast<uint32_t>((it_lo - hs.begin()) - 1);
+            auto it_hi = std::lower_bound(
+                hs.begin() + slo, hs.end(), rg_end,
+                [](const VarcharNativeSegDesc &s, uint64_t r) { return s.row_start < r; });
+            uint32_t shi = static_cast<uint32_t>(it_hi - hs.begin());
+            if (shi <= slo) shi = std::min<uint32_t>(e->vnative->num_segs, slo + 1u);
+            out.seg_lo = slo;
+            out.seg_hi = shi;
+        }
         return true;
     }
 };
@@ -1330,15 +1967,19 @@ __device__ __forceinline__ bool TopNCandLessDev(const BatchedTopNCand &a, const 
     return a.lr < b.lr;
 }
 
-__device__ __forceinline__ bool EvalTopNRgFilterDev(const SparseTopNRgDev &rg, uint32_t lr,
-                                                    const uint64_t *sm_lm, int32_t like_len,
-                                                    int32_t like_neg) {
+__device__ __forceinline__ bool EvalTopNRgFixedPredsDev(const SparseTopNRgDev &rg, uint32_t lr) {
     for (uint32_t p = 0u; p < rg.num_preds; ++p) {
         const SparsePredDev &pr = rg.preds[p];
         if (pr.d_valid && !pr.d_valid[lr]) return false;
         const int64_t v = ReadFixedValDev(pr.d_data, pr.width, static_cast<uint64_t>(lr));
         if (!EvalPredValDev(v, pr.op, pr.in_count, pr.vals)) return false;
     }
+    return true;
+}
+
+__device__ __forceinline__ bool EvalTopNRgStrPredsDev(const SparseTopNRgDev &rg, uint32_t lr,
+                                                      const uint64_t *sm_lm, int32_t like_len,
+                                                      int32_t like_neg) {
     if (rg.ne_col.col.kind != 0) {
         const uint64_t *sym = nullptr;
         const uint8_t *slen = nullptr;
@@ -1376,6 +2017,276 @@ __device__ __forceinline__ void BitonicSort512TopN(BatchedTopNCand *s_buf, bool 
     }
 }
 
+// Fast 1024-bin order-key histogram kernel (reads ONLY fixed preds + ord0_f, zero string access)
+// to choose tight progressive u0 quantile brackets before evaluating expensive LIKE predicates.
+constexpr uint32_t kTopNHistBins = 1024u;
+
+__launch_bounds__(256)
+__global__ void BatchedSparseTopNU0HistKernel(
+    const SparseTopNRgDev *__restrict__ rgs,
+    const uint64_t *__restrict__ rg_prefix,
+    uint32_t num_rgs,
+    uint64_t total_rows,
+    int32_t desc0,
+    uint64_t range_lo,
+    uint64_t range_hi,
+    uint32_t shift,
+    uint32_t *__restrict__ d_hist) {
+    __shared__ uint32_t s_hist[kTopNHistBins];
+    const uint32_t tx = threadIdx.x;
+    for (uint32_t b = tx; b < kTopNHistBins; b += 256u) s_hist[b] = 0u;
+    __syncthreads();
+
+    const uint64_t nb = static_cast<uint64_t>(gridDim.x);
+    const uint64_t raw_chunk = (total_rows + nb - 1ULL) / nb;
+    const uint64_t chunk = (raw_chunk + 255ULL) & ~255ULL;
+    const uint64_t blk_start = static_cast<uint64_t>(blockIdx.x) * chunk;
+    if (blk_start < total_rows) {
+        const uint64_t blk_end = (blk_start + chunk < total_rows) ? (blk_start + chunk) : total_rows;
+        uint32_t cur_r = FindRgByRowDev(rg_prefix, num_rgs, blk_start);
+        uint64_t cur_r_start = rg_prefix[cur_r];
+        uint64_t cur_r_end = rg_prefix[cur_r + 1u];
+
+        for (uint64_t base = blk_start; base < blk_end; base += 256ULL) {
+            while (base >= cur_r_end && cur_r + 1u < num_rgs) {
+                ++cur_r;
+                cur_r_start = cur_r_end;
+                cur_r_end = rg_prefix[cur_r + 1u];
+            }
+            const uint64_t g_row = base + static_cast<uint64_t>(tx);
+            if (g_row < blk_end) {
+                uint32_t my_r = cur_r;
+                uint64_t rs = cur_r_start;
+                uint64_t re = cur_r_end;
+                while (g_row >= re && my_r + 1u < num_rgs) {
+                    ++my_r;
+                    rs = re;
+                    re = rg_prefix[my_r + 1u];
+                }
+                const uint32_t my_lr = static_cast<uint32_t>(g_row - rs);
+                const SparseTopNRgDev &rgd = rgs[my_r];
+                if (EvalTopNRgFixedPredsDev(rgd, my_lr)) {
+                    if (!rgd.ord0_f.d_valid || rgd.ord0_f.d_valid[my_lr] != 0u) {
+                        const int64_t k0 =
+                            ReadFixedValDev(rgd.ord0_f.d_data, rgd.ord0_f.width, my_lr);
+                        const uint64_t u0 = EncodeSignedOrderU64(k0, desc0);
+                        if (u0 >= range_lo && u0 <= range_hi) {
+                            const uint64_t d = (u0 - range_lo) >> shift;
+                            const uint32_t bin = (d < static_cast<uint64_t>(kTopNHistBins - 1u))
+                                                     ? static_cast<uint32_t>(d)
+                                                     : (kTopNHistBins - 1u);
+                            atomicAdd(s_hist + bin, 1u);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    for (uint32_t b = tx; b < kTopNHistBins; b += 256u) {
+        if (s_hist[b] > 0u) atomicAdd(d_hist + b, s_hist[b]);
+    }
+}
+
+// Fast fixed-only compaction of rows in (u0_lo, u0_hi] so subsequent string predicate evaluation
+// is 100% load-balanced across all SMs with zero warp divergence or block-skew tail latency.
+__launch_bounds__(256)
+__global__ void BatchedSparseTopNCompactU0Kernel(
+    const SparseTopNRgDev *__restrict__ rgs,
+    const uint64_t *__restrict__ rg_prefix,
+    uint32_t num_rgs,
+    uint64_t total_rows,
+    int32_t desc0,
+    int32_t has_u0_lo,
+    uint64_t u0_lo,
+    uint64_t u0_hi,
+    uint32_t max_surv,
+    uint32_t *__restrict__ out_rg,
+    uint32_t *__restrict__ out_lr,
+    uint64_t *__restrict__ out_u0,
+    uint32_t *__restrict__ out_cnt,
+    uint32_t *__restrict__ out_overflow) {
+    __shared__ uint32_t s_base;
+    const uint32_t tx = threadIdx.x;
+
+    const uint64_t nb = static_cast<uint64_t>(gridDim.x);
+    const uint64_t raw_chunk = (total_rows + nb - 1ULL) / nb;
+    const uint64_t chunk = (raw_chunk + 255ULL) & ~255ULL;
+    const uint64_t blk_start = static_cast<uint64_t>(blockIdx.x) * chunk;
+    if (blk_start >= total_rows) return;
+    const uint64_t blk_end = (blk_start + chunk < total_rows) ? (blk_start + chunk) : total_rows;
+    const uint64_t aligned_end = blk_start + (((blk_end - blk_start) + 255ULL) & ~255ULL);
+
+    uint32_t cur_r = FindRgByRowDev(rg_prefix, num_rgs, blk_start);
+    uint64_t cur_r_start = rg_prefix[cur_r];
+    uint64_t cur_r_end = rg_prefix[cur_r + 1u];
+
+    for (uint64_t base = blk_start; base < aligned_end; base += 256ULL) {
+        while (base >= cur_r_end && cur_r + 1u < num_rgs) {
+            ++cur_r;
+            cur_r_start = cur_r_end;
+            cur_r_end = rg_prefix[cur_r + 1u];
+        }
+        const uint64_t g_row = base + static_cast<uint64_t>(tx);
+        bool keep = false;
+        uint32_t my_r = cur_r;
+        uint32_t my_lr = 0u;
+        uint64_t my_u0 = 0ULL;
+        if (g_row < blk_end) {
+            uint64_t rs = cur_r_start;
+            uint64_t re = cur_r_end;
+            while (g_row >= re && my_r + 1u < num_rgs) {
+                ++my_r;
+                rs = re;
+                re = rg_prefix[my_r + 1u];
+            }
+            my_lr = static_cast<uint32_t>(g_row - rs);
+            const SparseTopNRgDev &rgd = rgs[my_r];
+            if (EvalTopNRgFixedPredsDev(rgd, my_lr)) {
+                if (!rgd.ord0_f.d_valid || rgd.ord0_f.d_valid[my_lr] != 0u) {
+                    const int64_t k0 =
+                        ReadFixedValDev(rgd.ord0_f.d_data, rgd.ord0_f.width, my_lr);
+                    const uint64_t u0 = EncodeSignedOrderU64(k0, desc0);
+                    if ((!has_u0_lo || u0 > u0_lo) && u0 <= u0_hi) {
+                        keep = true;
+                        my_u0 = u0;
+                    }
+                }
+            }
+        }
+        unsigned tile_tot = 0u;
+        const unsigned rank = SparseBlockExclusiveScanBool256(keep, &tile_tot);
+        if (tile_tot > 0u) {
+            if (tx == 0u) s_base = atomicAdd(out_cnt, tile_tot);
+            __syncthreads();
+            if (keep) {
+                const uint32_t dst = s_base + rank;
+                if (dst < max_surv) {
+                    out_rg[dst] = my_r;
+                    out_lr[dst] = my_lr;
+                    out_u0[dst] = my_u0;
+                } else {
+                    atomicExch(out_overflow, 1u);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Load-balanced string-predicate evaluation + block Top-K over compacted fixed-order survivors.
+template <bool HasK1Fixed, bool HasStrTie>
+__launch_bounds__(256)
+__global__ void BatchedSparseTopNSurvPass1Kernel(
+    const SparseTopNRgDev *__restrict__ rgs,
+    const uint32_t *__restrict__ surv_rg,
+    const uint32_t *__restrict__ surv_lr,
+    const uint64_t *__restrict__ surv_u0,
+    uint32_t surv_cnt,
+    const uint64_t *__restrict__ like_mask,
+    int32_t like_len, int32_t like_neg,
+    int32_t desc1,
+    uint32_t K,
+    uint64_t *__restrict__ d_global_bound,
+    uint64_t *__restrict__ d_tie_drop_u0,
+    BatchedTopNCand *__restrict__ d_out_cands,
+    uint32_t *__restrict__ d_out_blk_cnt,
+    uint32_t *__restrict__ d_has_k) {
+    __shared__ uint64_t sm_lm[256];
+    __shared__ BatchedTopNCand s_buf[kSparseTopNSmemBuf];
+    __shared__ uint32_t s_cnt;
+    __shared__ uint64_t s_bound;
+    __shared__ uint32_t s_has_k;
+
+    const uint32_t tx = threadIdx.x;
+    if (like_mask) sm_lm[tx] = like_mask[tx];
+    if (tx == 0u) {
+        s_cnt = 0u;
+        s_bound = SparseAtomicLoadRelaxed(d_global_bound);
+        s_has_k = SparseAtomicLoadRelaxed(d_has_k);
+    }
+    __syncthreads();
+
+    auto compact_smem = [&]() {
+        const uint32_t cnt = s_cnt;
+        const BatchedTopNCand empty_e{UINT64_MAX, 0ULL, UINT32_MAX, 0u};
+        if (tx >= cnt) s_buf[tx] = empty_e;
+        if (tx + 256u >= cnt) s_buf[tx + 256u] = empty_e;
+        __syncthreads();
+
+        BitonicSort512TopN(s_buf, HasK1Fixed);
+
+        if (tx == 0u) {
+            if (cnt > K) {
+                if constexpr (HasStrTie) {
+                    if (s_buf[K].rg_flags != UINT32_MAX && s_buf[K].u0 == s_buf[K - 1u].u0) {
+                        atomicMin(reinterpret_cast<U64 *>(d_tie_drop_u0),
+                                  static_cast<U64>(s_buf[K - 1u].u0));
+                    }
+                }
+                s_cnt = K;
+            }
+            if (s_cnt >= K && s_buf[K - 1u].rg_flags != UINT32_MAX) {
+                const uint64_t kth_u = s_buf[K - 1u].u0;
+                if (kth_u < s_bound) s_bound = kth_u;
+                s_has_k = 1u;
+                atomicMin(reinterpret_cast<U64 *>(d_global_bound), static_cast<U64>(kth_u));
+                atomicExch(d_has_k, 1u);
+            }
+        }
+        __syncthreads();
+    };
+
+    const uint32_t stride = gridDim.x * 256u;
+    for (uint32_t base = blockIdx.x * 256u; base < surv_cnt; base += stride) {
+        if (tx == 0u) {
+            const uint64_t gb = SparseAtomicLoadRelaxed(d_global_bound);
+            if (gb < s_bound) s_bound = gb;
+            if (s_has_k == 0u && SparseAtomicLoadRelaxed(d_has_k) != 0u) s_has_k = 1u;
+        }
+        __syncthreads();
+
+        const uint32_t idx = base + tx;
+        if (idx < surv_cnt) {
+            const uint64_t u0 = surv_u0[idx];
+            if (s_has_k == 0u || u0 <= s_bound) {
+                const uint32_t my_r = surv_rg[idx];
+                const uint32_t my_lr = surv_lr[idx];
+                const SparseTopNRgDev &rgd = rgs[my_r];
+                if (EvalTopNRgStrPredsDev(rgd, my_lr, sm_lm, like_len, like_neg)) {
+                    uint64_t u1 = 0ULL;
+                    uint32_t rflags = my_r;
+                    if constexpr (HasK1Fixed) {
+                        if (rgd.ord1_f.d_valid && rgd.ord1_f.d_valid[my_lr] == 0u) {
+                            rflags |= (1u << 31u);
+                        } else {
+                            const int64_t k1 =
+                                ReadFixedValDev(rgd.ord1_f.d_data, rgd.ord1_f.width, my_lr);
+                            u1 = EncodeSignedOrderU64(k1, desc1);
+                        }
+                    }
+                    const uint32_t pos = atomicAdd(&s_cnt, 1u);
+                    s_buf[pos] = {u0, u1, rflags, my_lr};
+                }
+            }
+        }
+        __syncthreads();
+
+        if (s_cnt >= 256u || (s_has_k == 0u && s_cnt >= K)) {
+            compact_smem();
+        }
+    }
+
+    if (s_cnt > 0u) {
+        compact_smem();
+    }
+    const uint32_t emit_n = (s_cnt < K) ? s_cnt : K;
+    if (tx == 0u) d_out_blk_cnt[blockIdx.x] = emit_n;
+    if (tx < emit_n) {
+        d_out_cands[static_cast<size_t>(blockIdx.x) * K + tx] = s_buf[tx];
+    }
+}
+
 template <bool IsStr0, bool HasK1Fixed, bool HasStrTie>
 __launch_bounds__(256)
 __global__ void BatchedSparseTopNPass1Kernel(
@@ -1387,22 +2298,26 @@ __global__ void BatchedSparseTopNPass1Kernel(
     int32_t like_len, int32_t like_neg,
     int32_t desc0, int32_t desc1,
     uint32_t K,
+    int32_t has_u0_lo, uint64_t u0_lo, int32_t allow_null0,
     uint64_t *__restrict__ d_global_bound,
     uint64_t *__restrict__ d_tie_drop_u0,
     BatchedTopNCand *__restrict__ d_out_cands,
     uint32_t *__restrict__ d_out_blk_cnt,
     BatchedTopNCand *__restrict__ d_null_cands,
-    uint32_t *__restrict__ d_null_cnt) {
+    uint32_t *__restrict__ d_null_cnt,
+    uint32_t *__restrict__ d_has_k) {
     __shared__ uint64_t sm_lm[256];
     __shared__ BatchedTopNCand s_buf[kSparseTopNSmemBuf];
     __shared__ uint32_t s_cnt;
     __shared__ uint64_t s_bound;
+    __shared__ uint32_t s_has_k;
 
     const uint32_t tx = threadIdx.x;
     if (like_mask) sm_lm[tx] = like_mask[tx];
     if (tx == 0u) {
         s_cnt = 0u;
-        s_bound = UINT64_MAX;
+        s_bound = SparseAtomicLoadRelaxed(d_global_bound);
+        s_has_k = SparseAtomicLoadRelaxed(d_has_k);
     }
     __syncthreads();
 
@@ -1443,7 +2358,9 @@ __global__ void BatchedSparseTopNPass1Kernel(
             if (s_cnt >= K && s_buf[K - 1u].rg_flags != UINT32_MAX) {
                 const uint64_t kth_u = s_buf[K - 1u].u0;
                 if (kth_u < s_bound) s_bound = kth_u;
+                s_has_k = 1u;
                 atomicMin(reinterpret_cast<U64 *>(d_global_bound), static_cast<U64>(kth_u));
+                atomicExch(d_has_k, 1u);
             }
         }
         __syncthreads();
@@ -1453,6 +2370,7 @@ __global__ void BatchedSparseTopNPass1Kernel(
         if (tx == 0u) {
             const uint64_t gb = SparseAtomicLoadRelaxed(d_global_bound);
             if (gb < s_bound) s_bound = gb;
+            if (s_has_k == 0u && SparseAtomicLoadRelaxed(d_has_k) != 0u) s_has_k = 1u;
         }
         __syncthreads();
 
@@ -1463,6 +2381,7 @@ __global__ void BatchedSparseTopNPass1Kernel(
         }
         const uint64_t g_row = base + static_cast<uint64_t>(tx);
         const uint64_t bound = s_bound;
+        const uint32_t has_k = s_has_k;
 
         if (g_row < blk_end) {
             uint32_t my_r = cur_r;
@@ -1475,32 +2394,48 @@ __global__ void BatchedSparseTopNPass1Kernel(
             }
             const uint32_t my_lr = static_cast<uint32_t>(g_row - rs);
             const SparseTopNRgDev &rgd = rgs[my_r];
-            if (EvalTopNRgFilterDev(rgd, my_lr, sm_lm, like_len, like_neg)) {
+            if (EvalTopNRgFixedPredsDev(rgd, my_lr)) {
                 bool is_null0 = false;
                 uint64_t u0 = 0ULL;
+                bool pass = true;
                 if constexpr (!IsStr0) {
+                    // Check fixed primary order key against tightened global Top-K bound BEFORE
+                    // evaluating expensive string non-empty / substring predicates!
                     if (rgd.ord0_f.d_valid && rgd.ord0_f.d_valid[my_lr] == 0u) {
                         is_null0 = true;
+                        if (allow_null0 == 0 || has_k != 0u) pass = false;
                     } else {
                         const int64_t k0 =
                             ReadFixedValDev(rgd.ord0_f.d_data, rgd.ord0_f.width, my_lr);
                         u0 = EncodeSignedOrderU64(k0, desc0);
+                        if ((has_u0_lo != 0 && u0 <= u0_lo) || (has_k != 0u && u0 > bound)) {
+                            pass = false;
+                        }
+                    }
+                    if (pass && !EvalTopNRgStrPredsDev(rgd, my_lr, sm_lm, like_len, like_neg)) {
+                        pass = false;
                     }
                 } else {
-                    const uint64_t *sym = nullptr;
-                    const uint8_t *slen = nullptr;
-                    const VarcharNativeRowSpan sp =
-                        ReadSparseStrDev(rgd.ord0_s, my_lr, sym, slen);
-                    if (sp.is_null) {
-                        is_null0 = true;
+                    if (!EvalTopNRgStrPredsDev(rgd, my_lr, sm_lm, like_len, like_neg)) {
+                        pass = false;
                     } else {
-                        const uint64_t pfx = VNativePackLex7x9Dev(sp, sym, slen, 0u);
-                        u0 = desc0 ? ~pfx : pfx;
+                        const uint64_t *sym = nullptr;
+                        const uint8_t *slen = nullptr;
+                        const VarcharNativeRowSpan sp =
+                            ReadSparseStrDev(rgd.ord0_s, my_lr, sym, slen);
+                        if (sp.is_null) {
+                            is_null0 = true;
+                            if (allow_null0 == 0 || has_k != 0u) pass = false;
+                        } else {
+                            const uint64_t pfx = VNativePackLex7x9Dev(sp, sym, slen, 0u);
+                            u0 = desc0 ? ~pfx : pfx;
+                            if (u0 > bound) pass = false;
+                        }
                     }
                 }
 
-                if (!is_null0) {
-                    if (u0 <= bound) {
+                if (pass) {
+                    if (!is_null0) {
                         uint64_t u1 = 0ULL;
                         uint32_t rflags = my_r;
                         if constexpr (HasK1Fixed) {
@@ -1514,29 +2449,29 @@ __global__ void BatchedSparseTopNPass1Kernel(
                         }
                         const uint32_t pos = atomicAdd(&s_cnt, 1u);
                         s_buf[pos] = {u0, u1, rflags, my_lr};
-                    }
-                } else {
-                    const uint32_t npos = atomicAdd(d_null_cnt, 1u);
-                    if (npos < K) {
-                        uint64_t u1 = 0ULL;
-                        uint32_t rflags = my_r;
-                        if constexpr (HasK1Fixed) {
-                            if (rgd.ord1_f.d_valid && rgd.ord1_f.d_valid[my_lr] == 0u) {
-                                rflags |= (1u << 31u);
-                            } else {
-                                const int64_t k1 =
-                                    ReadFixedValDev(rgd.ord1_f.d_data, rgd.ord1_f.width, my_lr);
-                                u1 = EncodeSignedOrderU64(k1, desc1);
+                    } else {
+                        const uint32_t npos = atomicAdd(d_null_cnt, 1u);
+                        if (npos < K) {
+                            uint64_t u1 = 0ULL;
+                            uint32_t rflags = my_r;
+                            if constexpr (HasK1Fixed) {
+                                if (rgd.ord1_f.d_valid && rgd.ord1_f.d_valid[my_lr] == 0u) {
+                                    rflags |= (1u << 31u);
+                                } else {
+                                    const int64_t k1 = ReadFixedValDev(
+                                        rgd.ord1_f.d_data, rgd.ord1_f.width, my_lr);
+                                    u1 = EncodeSignedOrderU64(k1, desc1);
+                                }
                             }
+                            d_null_cands[npos] = {0ULL, u1, rflags, my_lr};
                         }
-                        d_null_cands[npos] = {0ULL, u1, rflags, my_lr};
                     }
                 }
             }
         }
         __syncthreads();
 
-        if (s_cnt >= 256u) {
+        if (s_cnt >= 256u || (s_has_k == 0u && s_cnt >= K)) {
             compact_smem();
         }
     }
@@ -1606,30 +2541,40 @@ __global__ void BatchedSparseTopNExactCollectKernel(
             }
             const uint32_t my_lr = static_cast<uint32_t>(g_row - rs);
             const SparseTopNRgDev &rgd = rgs[my_r];
-            if (EvalTopNRgFilterDev(rgd, my_lr, sm_lm, like_len, like_neg)) {
+            if (EvalTopNRgFixedPredsDev(rgd, my_lr)) {
                 bool is_null0 = false;
                 uint64_t u0 = 0ULL;
+                bool pass = false;
                 if constexpr (!IsStr0) {
                     if (rgd.ord0_f.d_valid && rgd.ord0_f.d_valid[my_lr] == 0u) {
                         is_null0 = true;
+                        pass = (include_null0 != 0);
                     } else {
                         const int64_t k0 =
                             ReadFixedValDev(rgd.ord0_f.d_data, rgd.ord0_f.width, my_lr);
                         u0 = EncodeSignedOrderU64(k0, desc0);
+                        pass = (!use_u0_cap || u0 <= u0_cap);
+                    }
+                    if (pass && !EvalTopNRgStrPredsDev(rgd, my_lr, sm_lm, like_len, like_neg)) {
+                        pass = false;
                     }
                 } else {
-                    const uint64_t *sym = nullptr;
-                    const uint8_t *slen = nullptr;
-                    const VarcharNativeRowSpan sp =
-                        ReadSparseStrDev(rgd.ord0_s, my_lr, sym, slen);
-                    if (sp.is_null) {
-                        is_null0 = true;
-                    } else {
-                        const uint64_t pfx = VNativePackLex7x9Dev(sp, sym, slen, 0u);
-                        u0 = desc0 ? ~pfx : pfx;
+                    if (EvalTopNRgStrPredsDev(rgd, my_lr, sm_lm, like_len, like_neg)) {
+                        const uint64_t *sym = nullptr;
+                        const uint8_t *slen = nullptr;
+                        const VarcharNativeRowSpan sp =
+                            ReadSparseStrDev(rgd.ord0_s, my_lr, sym, slen);
+                        if (sp.is_null) {
+                            is_null0 = true;
+                            pass = (include_null0 != 0);
+                        } else {
+                            const uint64_t pfx = VNativePackLex7x9Dev(sp, sym, slen, 0u);
+                            u0 = desc0 ? ~pfx : pfx;
+                            pass = (!use_u0_cap || u0 <= u0_cap);
+                        }
                     }
                 }
-                if ((!is_null0 && (!use_u0_cap || u0 <= u0_cap)) || (is_null0 && include_null0)) {
+                if (pass) {
                     uint64_t u1 = 0ULL;
                     uint32_t rflags = my_r;
                     if constexpr (HasK1Fixed) {
@@ -1641,10 +2586,6 @@ __global__ void BatchedSparseTopNExactCollectKernel(
                             u1 = EncodeSignedOrderU64(k1, desc1);
                         }
                     }
-                    // Encode is_null0 in u0 = UINT64_MAX? No: keep separate in exact collect by
-                    // tagging bit 30 of lr? Better: caller runs non-null and null separately or
-                    // checks is_null0 on host. We encode is_null0 cleanly in top bit of lr
-                    // (rg_count <= 2^28 always)!
                     cand = {u0, u1, rflags, is_null0 ? (my_lr | (1u << 31u)) : my_lr};
                     keep = true;
                 }
@@ -1792,6 +2733,7 @@ static int ResSparseSelectiveGroupedFallback(const ResSelectiveGroupSpec *spec,
             hkp.case_val0 = spec->case_val0;
             hkp.case_val1 = spec->case_val1;
         }
+        if (!res.FlushPendingUnpacks(ba, stream)) return -1;
 
         uint64_t hpfx[2] = {0ULL, static_cast<uint64_t>(rg_count)};
         if (hipMemcpyAsync(d_pfx, hpfx, sizeof(hpfx), hipMemcpyHostToDevice, stream) !=
@@ -2060,7 +3002,8 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
         Align256(static_cast<size_t>(num_rgs + 1u) * sizeof(uint64_t)) +
         Align256(static_cast<size_t>(num_rgs) * sizeof(SparseSelRgFiltDev)) +
         Align256(static_cast<size_t>(num_rgs) * sizeof(SparseSelKeyPack)) +
-        Align256(static_cast<size_t>(num_rgs) * sizeof(SparseStrDev)) * 2u;
+        Align256(static_cast<size_t>(num_rgs) * sizeof(SparseStrDev)) * 2u +
+        Align256(static_cast<size_t>(num_rgs) * 14u * sizeof(SparseUnpackJobDev));
     const size_t surv_bytes = Align256(static_cast<size_t>(surv_cap) * sizeof(uint32_t)) * 2u;
     const size_t tail_reserve = (6ULL << 20); // headroom for packed string gather at tail
     const size_t need =
@@ -2153,6 +3096,7 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
             hkp.case_val1 = spec->case_val1;
         }
     }
+    if (!res.FlushPendingUnpacks(ba, stream)) return -1;
 
     // Upload all RG descriptors asynchronously on stream.
     if (hipMemcpyAsync(d_rg_prefix, rg_prefix.data(),
@@ -2599,7 +3543,8 @@ int ResSparseContainsGrouped(const ResContainsGroupSpec *spec,
     const size_t desc_bytes =
         Align256(static_cast<size_t>(num_rgs + 1u) * sizeof(uint64_t)) +
         Align256(static_cast<size_t>(num_rgs) * sizeof(SparseContainsRgDev)) +
-        Align256(static_cast<size_t>(num_rgs) * sizeof(SparseStrDev)) * 3u + 8192u;
+        Align256(static_cast<size_t>(num_rgs) * sizeof(SparseStrDev)) * 3u +
+        Align256(static_cast<size_t>(num_rgs) * 2u * sizeof(SparseUnpackJobDev)) + 8192u;
     const size_t surv_bytes = Align256(static_cast<size_t>(surv_cap) * sizeof(uint32_t)) * 3u;
     const size_t need =
         total_unpack_bytes + desc_bytes + surv_bytes +
@@ -2668,6 +3613,7 @@ int ResSparseContainsGrouped(const ResContainsGroupSpec *spec,
             return 1;
         }
     }
+    if (!res.FlushPendingUnpacks(ba, stream)) return -1;
 
     if (hipMemcpyAsync(d_m1, h_m1, sizeof(h_m1), hipMemcpyHostToDevice, stream) != hipSuccess ||
         (spec->like2_col_idx != kNoCol &&
@@ -3156,20 +4102,65 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
     std::vector<GlobalWin> global_winners;
     global_winners.reserve(K * 2u);
 
+    // Precompute per-RG ZoneMap primary key [min_u0, max_u0] (for fixed primary ORDER BY) and
+    // order RGs from earliest best key so progressive batches and quantile histograms are tight.
+    std::vector<uint64_t> rg_min_u0(num_rgs, 0ULL);
+    std::vector<uint64_t> rg_max_u0(num_rgs, UINT64_MAX);
+    std::vector<uint8_t> rg_has_min(num_rgs, 0u);
+    std::vector<uint32_t> ord_pos(num_rgs);
+    for (uint32_t r = 0u; r < num_rgs; ++r) {
+        ord_pos[r] = r;
+        if (!is_str0) {
+            uint64_t mu0 = 0ULL, xu0 = UINT64_MAX;
+            if (res.TryGetFixedRgMinMaxU0(spec->order_col_idx[0], rg_ids[r], rg_starts[r],
+                                          rg_counts[r], desc0, mu0, xu0)) {
+                rg_min_u0[r] = mu0;
+                rg_max_u0[r] = xu0;
+                rg_has_min[r] = 1u;
+            }
+        }
+    }
+    if (!is_str0) {
+        std::stable_sort(ord_pos.begin(), ord_pos.end(), [&](uint32_t a, uint32_t b) {
+            if (rg_has_min[a] != rg_has_min[b]) return rg_has_min[a] > rg_has_min[b];
+            if (rg_has_min[a]) return rg_min_u0[a] < rg_min_u0[b];
+            return false;
+        });
+    }
+
     auto &sc = Scratch();
     std::lock_guard<std::mutex> lk(sc.mu);
     hipStream_t stream = sc.stream;
 
-    // Partition num_rgs into large batches bounded by <= 32M rows and <= 192 MiB unpack scratch.
-    // For typical sparse queries (8..200 RGs), ALL num_rgs execute in ONE single batch!
-    uint32_t r_begin = 0u;
-    while (r_begin < num_rgs) {
-        uint32_t r_end = r_begin;
+    const bool use_pass1_topk = (K <= kSparseTopNBlockKMax);
+
+    // Partition surviving RGs into large batches (<= 32M rows, <= 192 MiB unpack scratch).
+    // For typical sparse queries (8..200 RGs), ALL surviving RGs unpack & run in ONE batch;
+    // when LIKE + fixed primary ORDER BY are active on >= 256K rows, a tiny 256-bin order-key
+    // quantile histogram brackets the earliest rows so ~95%+ of rows never touch the LIKE column!
+    uint32_t cursor = 0u;
+    std::vector<uint32_t> wave_r;
+    wave_r.reserve(num_rgs);
+    while (cursor < num_rgs) {
+        const bool have_k_nn =
+            (!is_str0 && global_winners.size() >= K && !global_winners[K - 1u].is_null0);
+        const uint64_t cur_bound = have_k_nn ? global_winners[K - 1u].u0 : UINT64_MAX;
+
+        wave_r.clear();
         uint64_t batch_rows = 0ULL;
         size_t batch_unpack_bytes = 0u;
-        while (r_end < num_rgs) {
-            const uint32_t rg_idx = rg_ids[r_end];
-            const uint32_t rc_r = rg_counts[r_end];
+        bool batch_all_minmax = !is_str0;
+        uint64_t batch_min_u0 = UINT64_MAX;
+        uint64_t batch_max_u0 = 0ULL;
+        while (cursor < num_rgs) {
+            const uint32_t r = ord_pos[cursor];
+            // Strict '>' ZoneMap skip: preserves ALL boundary ties and skips provably dead RGs.
+            if (have_k_nn && rg_has_min[r] && rg_min_u0[r] > cur_bound) {
+                ++cursor;
+                continue;
+            }
+            const uint32_t rg_idx = rg_ids[r];
+            const uint32_t rc_r = rg_counts[r];
             size_t add_u = 0u;
             for (uint32_t p = 0u; p < spec->num_preds; ++p) {
                 add_u += res.EstimateFixedUnpackBytes(spec->preds[p].col_idx, rg_idx, rc_r);
@@ -3180,37 +4171,52 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
             if (has_k1_fixed) {
                 add_u += res.EstimateFixedUnpackBytes(spec->order_col_idx[1], rg_idx, rc_r);
             }
-            if (r_end > r_begin &&
+            if (!wave_r.empty() &&
                 (batch_rows + rc_r > kSparseBatchMaxRows ||
                  batch_unpack_bytes + add_u > (192ULL << 20))) {
                 break;
             }
+            wave_r.push_back(r);
             batch_rows += rc_r;
             batch_unpack_bytes += add_u;
-            ++r_end;
+            if (batch_all_minmax) {
+                if (rg_has_min[r]) {
+                    if (rg_min_u0[r] < batch_min_u0) batch_min_u0 = rg_min_u0[r];
+                    if (rg_max_u0[r] > batch_max_u0) batch_max_u0 = rg_max_u0[r];
+                } else {
+                    batch_all_minmax = false;
+                }
+            }
+            ++cursor;
         }
 
-        const uint32_t B = r_end - r_begin;
-        if (batch_rows == 0ULL) {
-            r_begin = r_end;
-            continue;
-        }
+        const uint32_t B = static_cast<uint32_t>(wave_r.size());
+        if (B == 0u || batch_rows == 0ULL) continue;
 
         const unsigned grid_blks = PersistentGridBlocksSparse(batch_rows, 4u);
-        const bool use_pass1_topk = (K <= kSparseTopNBlockKMax);
         const uint32_t pass1_slots = use_pass1_topk ? (grid_blks * K) : 0u;
         const uint32_t exact_cap =
             static_cast<uint32_t>(std::min<uint64_t>(batch_rows, 1ULL << 22));
+        const uint32_t surv_cap =
+            (use_pass1_topk && !is_str0 && spec->like_col_idx != kNoCol)
+                ? static_cast<uint32_t>(std::min<uint64_t>(batch_rows, 2ULL << 20))
+                : 0u;
         const size_t tail_reserve = (6ULL << 20);
+        const size_t pass1_work_bytes =
+            Align256(static_cast<size_t>(pass1_slots) * sizeof(BatchedTopNCand)) +
+            Align256(static_cast<size_t>(grid_blks) * sizeof(uint32_t)) +
+            Align256(static_cast<size_t>(K) * sizeof(BatchedTopNCand)) +
+            Align256(static_cast<size_t>(surv_cap) * sizeof(uint32_t)) * 2u +
+            Align256(static_cast<size_t>(surv_cap) * sizeof(uint64_t));
+        const size_t exact_work_bytes =
+            Align256(static_cast<size_t>(exact_cap) * sizeof(BatchedTopNCand));
         const size_t need =
             batch_unpack_bytes +
             Align256(static_cast<size_t>(B + 1u) * sizeof(uint64_t)) +
             Align256(static_cast<size_t>(B) * sizeof(SparseTopNRgDev)) +
             Align256(static_cast<size_t>(B) * sizeof(SparseStrDev)) * 2u +
-            Align256(static_cast<size_t>(pass1_slots) * sizeof(BatchedTopNCand)) +
-            Align256(static_cast<size_t>(grid_blks) * sizeof(uint32_t)) +
-            Align256(static_cast<size_t>(K) * sizeof(BatchedTopNCand)) +
-            Align256(static_cast<size_t>(exact_cap) * sizeof(BatchedTopNCand)) +
+            Align256(static_cast<size_t>(B) * 8u * sizeof(SparseUnpackJobDev)) +
+            std::max<size_t>(pass1_work_bytes, exact_work_bytes) +
             tail_reserve + 65536u;
         if (!sc.Ensure(need)) return 1;
 
@@ -3222,8 +4228,9 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
         SparseStrDev *d_ord0_strs = is_str0 ? ba.Alloc<SparseStrDev>(B) : nullptr;
         SparseStrDev *d_ord1_strs = is_str1 ? ba.Alloc<SparseStrDev>(B) : nullptr;
         uint64_t *d_scalars64 = ba.Alloc<uint64_t>(4u); // [0]=global_bound, [1]=tie_drop_u0
-        uint32_t *d_scalars32 = ba.Alloc<uint32_t>(4u); // [0]=null_cnt, [1]=exact_cnt, [2]=ovf
-        if (!d_rg_prefix || !d_rgs || !d_scalars64 || !d_scalars32 ||
+        uint32_t *d_scalars32 = ba.Alloc<uint32_t>(4u); // [0]=null_cnt, [1]=exact_cnt, [2]=ovf, [3]=has_k
+        uint32_t *d_u0_hist = ba.Alloc<uint32_t>(kTopNHistBins);
+        if (!d_rg_prefix || !d_rgs || !d_scalars64 || !d_scalars32 || !d_u0_hist ||
             (spec->like_col_idx != kNoCol && !d_lm) || (is_str0 && !d_ord0_strs) ||
             (is_str1 && !d_ord1_strs)) {
             return 1;
@@ -3235,7 +4242,7 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
         std::vector<SparseStrDev> h_ord1_s(is_str1 ? B : 0u);
 
         for (uint32_t bi = 0u; bi < B; ++bi) {
-            const uint32_t r = r_begin + bi;
+            const uint32_t r = wave_r[bi];
             const uint32_t rg_idx = rg_ids[r];
             const uint64_t rg_start = rg_starts[r];
             const uint32_t rg_count = rg_counts[r];
@@ -3289,6 +4296,7 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
                 }
             }
         }
+        if (!res.FlushPendingUnpacks(ba, stream)) return -1;
 
         if ((d_lm && hipMemcpyAsync(d_lm, h_lm, sizeof(h_lm), hipMemcpyHostToDevice, stream) !=
                          hipSuccess) ||
@@ -3314,6 +4322,7 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
         bool exact_use_u0_cap = false;
         uint64_t exact_u0_cap = UINT64_MAX;
         bool exact_include_null = true;
+        uint8_t *ba_after_bind = ba.cur;
 
         if (use_pass1_topk) {
             BatchedTopNCand *d_p1_cands = ba.Alloc<BatchedTopNCand>(pass1_slots);
@@ -3321,55 +4330,6 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
             BatchedTopNCand *d_null_cands = ba.Alloc<BatchedTopNCand>(K);
             if (!d_p1_cands || !d_p1_cnts || !d_null_cands) return 1;
 
-            // Seed d_global_bound with current global K-th winner if we already have K non-nulls!
-            uint64_t init_bound = UINT64_MAX;
-            if (!is_str0 && global_winners.size() >= K && !global_winners[K - 1u].is_null0) {
-                init_bound = global_winners[K - 1u].u0;
-            }
-            uint64_t h_init64[2] = {init_bound, UINT64_MAX};
-            if (hipMemcpyAsync(d_scalars64, h_init64, sizeof(h_init64), hipMemcpyHostToDevice,
-                               stream) != hipSuccess ||
-                hipMemsetAsync(d_scalars32, 0, 4u * sizeof(uint32_t), stream) != hipSuccess) {
-                return -1;
-            }
-
-            const int32_t l_len = static_cast<int32_t>(spec->like_len);
-            const int32_t l_neg = spec->like_negate ? 1 : 0;
-            if (!is_str0) {
-                if (has_k1_fixed) {
-                    BatchedSparseTopNPass1Kernel<false, true, false>
-                        <<<grid_blks, 256, 0, stream>>>(
-                            d_rgs, d_rg_prefix, B, batch_rows, d_lm, l_len, l_neg, desc0, desc1, K,
-                            d_scalars64, d_scalars64 + 1, d_p1_cands, d_p1_cnts, d_null_cands,
-                            d_scalars32);
-                } else if (is_str1) {
-                    BatchedSparseTopNPass1Kernel<false, false, true>
-                        <<<grid_blks, 256, 0, stream>>>(
-                            d_rgs, d_rg_prefix, B, batch_rows, d_lm, l_len, l_neg, desc0, desc1, K,
-                            d_scalars64, d_scalars64 + 1, d_p1_cands, d_p1_cnts, d_null_cands,
-                            d_scalars32);
-                } else {
-                    BatchedSparseTopNPass1Kernel<false, false, false>
-                        <<<grid_blks, 256, 0, stream>>>(
-                            d_rgs, d_rg_prefix, B, batch_rows, d_lm, l_len, l_neg, desc0, desc1, K,
-                            d_scalars64, d_scalars64 + 1, d_p1_cands, d_p1_cnts, d_null_cands,
-                            d_scalars32);
-                }
-            } else {
-                if (has_k1_fixed) {
-                    BatchedSparseTopNPass1Kernel<true, true, true><<<grid_blks, 256, 0, stream>>>(
-                        d_rgs, d_rg_prefix, B, batch_rows, d_lm, l_len, l_neg, desc0, desc1, K,
-                        d_scalars64, d_scalars64 + 1, d_p1_cands, d_p1_cnts, d_null_cands,
-                        d_scalars32);
-                } else {
-                    BatchedSparseTopNPass1Kernel<true, false, true><<<grid_blks, 256, 0, stream>>>(
-                        d_rgs, d_rg_prefix, B, batch_rows, d_lm, l_len, l_neg, desc0, desc1, K,
-                        d_scalars64, d_scalars64 + 1, d_p1_cands, d_p1_cnts, d_null_cands,
-                        d_scalars32);
-                }
-            }
-
-            // ONE single pinned D2H download + ONE single sync for the entire batch!
             const size_t off_cnts = 256u;
             const size_t off_cands =
                 off_cnts + Align256(static_cast<size_t>(grid_blks) * sizeof(uint32_t));
@@ -3386,31 +4346,300 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
             BatchedTopNCand *h_null_cands =
                 reinterpret_cast<BatchedTopNCand *>(sc.h_meta + off_nulls);
 
-            if (hipGetLastError() != hipSuccess ||
-                hipMemcpyAsync(h_s64, d_scalars64, 2u * sizeof(uint64_t), hipMemcpyDeviceToHost,
-                               stream) != hipSuccess ||
-                hipMemcpyAsync(h_s32, d_scalars32, sizeof(uint32_t), hipMemcpyDeviceToHost,
-                               stream) != hipSuccess ||
-                hipMemcpyAsync(h_p1_cnts, d_p1_cnts, static_cast<size_t>(grid_blks) * sizeof(uint32_t),
-                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                hipMemcpyAsync(h_p1_cands, d_p1_cands,
-                               static_cast<size_t>(pass1_slots) * sizeof(BatchedTopNCand),
-                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                hipMemcpyAsync(h_null_cands, d_null_cands,
-                               static_cast<size_t>(K) * sizeof(BatchedTopNCand),
-                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                hipStreamSynchronize(stream) != hipSuccess) {
-                return -1;
-            }
+            const int32_t l_len = static_cast<int32_t>(spec->like_len);
+            const int32_t l_neg = spec->like_negate ? 1 : 0;
 
-            const uint64_t h_tie_drop_u0 = h_s64[1];
-            const uint32_t h_null_cnt = h_s32[0];
+            auto run_pass1_slice = [&](uint64_t slice_bound, uint32_t slice_has_k,
+                                       int32_t has_lo, uint64_t u0_lo, int32_t allow_null,
+                                       uint64_t &out_tie_drop, uint32_t &out_null_cnt) -> bool {
+                uint64_t h_init64[2] = {slice_bound, UINT64_MAX};
+                uint32_t h_init32[4] = {0u, 0u, 0u, slice_has_k};
+                if (hipMemcpyAsync(d_scalars64, h_init64, sizeof(h_init64), hipMemcpyHostToDevice,
+                                   stream) != hipSuccess ||
+                    hipMemcpyAsync(d_scalars32, h_init32, sizeof(h_init32), hipMemcpyHostToDevice,
+                                   stream) != hipSuccess) {
+                    return false;
+                }
+                if (!is_str0) {
+                    if (has_k1_fixed) {
+                        BatchedSparseTopNPass1Kernel<false, true, false>
+                            <<<grid_blks, 256, 0, stream>>>(
+                                d_rgs, d_rg_prefix, B, batch_rows, d_lm, l_len, l_neg, desc0, desc1,
+                                K, has_lo, u0_lo, allow_null, d_scalars64, d_scalars64 + 1,
+                                d_p1_cands, d_p1_cnts, d_null_cands, d_scalars32, d_scalars32 + 3);
+                    } else if (is_str1) {
+                        BatchedSparseTopNPass1Kernel<false, false, true>
+                            <<<grid_blks, 256, 0, stream>>>(
+                                d_rgs, d_rg_prefix, B, batch_rows, d_lm, l_len, l_neg, desc0, desc1,
+                                K, has_lo, u0_lo, allow_null, d_scalars64, d_scalars64 + 1,
+                                d_p1_cands, d_p1_cnts, d_null_cands, d_scalars32, d_scalars32 + 3);
+                    } else {
+                        BatchedSparseTopNPass1Kernel<false, false, false>
+                            <<<grid_blks, 256, 0, stream>>>(
+                                d_rgs, d_rg_prefix, B, batch_rows, d_lm, l_len, l_neg, desc0, desc1,
+                                K, has_lo, u0_lo, allow_null, d_scalars64, d_scalars64 + 1,
+                                d_p1_cands, d_p1_cnts, d_null_cands, d_scalars32, d_scalars32 + 3);
+                    }
+                } else {
+                    if (has_k1_fixed) {
+                        BatchedSparseTopNPass1Kernel<true, true, true>
+                            <<<grid_blks, 256, 0, stream>>>(
+                                d_rgs, d_rg_prefix, B, batch_rows, d_lm, l_len, l_neg, desc0, desc1,
+                                K, 0, 0ULL, allow_null, d_scalars64, d_scalars64 + 1, d_p1_cands,
+                                d_p1_cnts, d_null_cands, d_scalars32, d_scalars32 + 3);
+                    } else {
+                        BatchedSparseTopNPass1Kernel<true, false, true>
+                            <<<grid_blks, 256, 0, stream>>>(
+                                d_rgs, d_rg_prefix, B, batch_rows, d_lm, l_len, l_neg, desc0, desc1,
+                                K, 0, 0ULL, allow_null, d_scalars64, d_scalars64 + 1, d_p1_cands,
+                                d_p1_cnts, d_null_cands, d_scalars32, d_scalars32 + 3);
+                    }
+                }
+                if (hipGetLastError() != hipSuccess ||
+                    hipMemcpyAsync(h_s64, d_scalars64, 2u * sizeof(uint64_t), hipMemcpyDeviceToHost,
+                                   stream) != hipSuccess ||
+                    hipMemcpyAsync(h_s32, d_scalars32, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                                   stream) != hipSuccess ||
+                    hipMemcpyAsync(h_p1_cnts, d_p1_cnts,
+                                   static_cast<size_t>(grid_blks) * sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipMemcpyAsync(h_p1_cands, d_p1_cands,
+                                   static_cast<size_t>(pass1_slots) * sizeof(BatchedTopNCand),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipMemcpyAsync(h_null_cands, d_null_cands,
+                                   static_cast<size_t>(K) * sizeof(BatchedTopNCand),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return false;
+                }
+                out_tie_drop = h_s64[1];
+                out_null_cnt = h_s32[0];
+                for (uint32_t b = 0u; b < grid_blks; ++b) {
+                    const uint32_t c = std::min<uint32_t>(h_p1_cnts[b], K);
+                    for (uint32_t j = 0u; j < c; ++j) {
+                        const BatchedTopNCand &e = h_p1_cands[static_cast<size_t>(b) * K + j];
+                        if (e.rg_flags != UINT32_MAX) batch_nn_cands.push_back(e);
+                    }
+                }
+                return true;
+            };
+
+            uint64_t h_tie_drop_u0 = UINT64_MAX;
+            uint32_t h_null_cnt = 0u;
             batch_nn_cands.reserve(pass1_slots);
-            for (uint32_t b = 0u; b < grid_blks; ++b) {
-                const uint32_t c = std::min<uint32_t>(h_p1_cnts[b], K);
-                for (uint32_t j = 0u; j < c; ++j) {
-                    const BatchedTopNCand &e = h_p1_cands[static_cast<size_t>(b) * K + j];
-                    if (e.rg_flags != UINT32_MAX) batch_nn_cands.push_back(e);
+
+            const uint64_t hi_limit =
+                have_k_nn ? std::min<uint64_t>(batch_max_u0, cur_bound) : batch_max_u0;
+            const bool use_u0_quantile =
+                (!is_str0 && spec->like_col_idx != kNoCol && batch_rows >= 262144ULL &&
+                 batch_all_minmax && batch_min_u0 < hi_limit &&
+                 static_cast<size_t>(kTopNHistBins) * sizeof(uint32_t) <= sc.h_meta_cap);
+
+            if (use_u0_quantile) {
+                uint32_t *d_surv_rg = (surv_cap > 0u) ? ba.Alloc<uint32_t>(surv_cap) : nullptr;
+                uint32_t *d_surv_lr = (surv_cap > 0u) ? ba.Alloc<uint32_t>(surv_cap) : nullptr;
+                uint64_t *d_surv_u0 = (surv_cap > 0u) ? ba.Alloc<uint64_t>(surv_cap) : nullptr;
+                const uint64_t init_target =
+                    std::max<uint64_t>(262144ULL, static_cast<uint64_t>(K) * 16384ULL);
+
+                // Exact 10-bit/round radix-zoom quantile selector over [z_lo, z_hi]: finds a tight
+                // u0 cutoff covering ~target_k rows in 1-2 passes regardless of skew or outliers.
+                auto find_u0_quantile = [&](uint64_t target_k, bool has_lo_excl, uint64_t lo_excl,
+                                            uint64_t lim_hi, uint64_t &cut_out) -> bool {
+                    if (has_lo_excl && lo_excl >= lim_hi) {
+                        cut_out = lim_hi;
+                        return true;
+                    }
+                    uint64_t z_lo = has_lo_excl ? (lo_excl + 1ULL) : batch_min_u0;
+                    uint64_t z_hi = lim_hi;
+                    uint64_t rem = target_k;
+                    uint32_t h_hist[kTopNHistBins]{};
+                    for (int ref = 0; ref < 7; ++ref) {
+                        if (z_lo >= z_hi) {
+                            cut_out = z_hi;
+                            return true;
+                        }
+                        const uint64_t span = z_hi - z_lo;
+                        uint32_t shift = 0u;
+                        while ((span >> shift) >= static_cast<uint64_t>(kTopNHistBins)) ++shift;
+                        if (hipMemsetAsync(d_u0_hist, 0,
+                                           static_cast<size_t>(kTopNHistBins) * sizeof(uint32_t),
+                                           stream) != hipSuccess) {
+                            return false;
+                        }
+                        BatchedSparseTopNU0HistKernel<<<grid_blks, 256, 0, stream>>>(
+                            d_rgs, d_rg_prefix, B, batch_rows, desc0, z_lo, z_hi, shift, d_u0_hist);
+                        uint32_t *h_hist_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+                        if (hipGetLastError() != hipSuccess ||
+                            hipMemcpyAsync(h_hist_p, d_u0_hist,
+                                           static_cast<size_t>(kTopNHistBins) * sizeof(uint32_t),
+                                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                            hipStreamSynchronize(stream) != hipSuccess) {
+                            return false;
+                        }
+                        std::memcpy(h_hist, h_hist_p, sizeof(h_hist));
+
+                        uint64_t total_in = 0ULL;
+                        for (uint32_t b = 0u; b < kTopNHistBins; ++b) {
+                            total_in += static_cast<uint64_t>(h_hist[b]);
+                        }
+                        if (total_in <= rem) {
+                            cut_out = z_hi;
+                            return true;
+                        }
+
+                        uint64_t cum = 0ULL;
+                        uint32_t b_hit = kTopNHistBins - 1u;
+                        for (uint32_t b = 0u; b < kTopNHistBins; ++b) {
+                            if (cum + static_cast<uint64_t>(h_hist[b]) >= rem) {
+                                b_hit = b;
+                                break;
+                            }
+                            cum += static_cast<uint64_t>(h_hist[b]);
+                        }
+
+                        if (static_cast<uint64_t>(h_hist[b_hit]) <= (target_k >> 1u) ||
+                            shift == 0u) {
+                            if (b_hit >= kTopNHistBins - 1u) {
+                                cut_out = z_hi;
+                            } else {
+                                const uint64_t off_hi =
+                                    (static_cast<uint64_t>(b_hit + 1u) << shift) - 1ULL;
+                                cut_out = (off_hi < (z_hi - z_lo)) ? (z_lo + off_hi) : z_hi;
+                            }
+                            return true;
+                        }
+
+                        rem -= cum;
+                        const uint64_t b_lo = z_lo + (static_cast<uint64_t>(b_hit) << shift);
+                        const uint64_t b_span = (1ULL << shift) - 1ULL;
+                        z_lo = b_lo;
+                        z_hi = (b_span < (z_hi - z_lo)) ? (z_lo + b_span) : z_hi;
+                    }
+                    cut_out = z_hi;
+                    return true;
+                };
+
+                // Scan disjoint progressive u0 slices until >= K non-null matches are proven.
+                uint64_t target_rows = init_target;
+                bool has_prev_hi = false;
+                uint64_t prev_hi = 0ULL;
+
+                for (int slice_it = 0; slice_it < 8; ++slice_it) {
+                    uint64_t slice_hi = hi_limit;
+                    if (slice_it < 7 && target_rows < (batch_rows >> 1u)) {
+                        if (!find_u0_quantile(target_rows, has_prev_hi, prev_hi, hi_limit,
+                                              slice_hi)) {
+                            return -1;
+                        }
+                    }
+                    const bool is_final = (slice_hi >= hi_limit);
+                    bool slice_done = false;
+
+                    // Compact fixed-order survivors first so string evaluation is 100% SM-balanced.
+                    if (!is_final && d_surv_rg && d_surv_lr && d_surv_u0 &&
+                        target_rows <= static_cast<uint64_t>(surv_cap)) {
+                        if (hipMemsetAsync(d_scalars32 + 1, 0, 2u * sizeof(uint32_t), stream) !=
+                            hipSuccess) {
+                            return -1;
+                        }
+                        BatchedSparseTopNCompactU0Kernel<<<grid_blks, 256, 0, stream>>>(
+                            d_rgs, d_rg_prefix, B, batch_rows, desc0, has_prev_hi ? 1 : 0, prev_hi,
+                            slice_hi, surv_cap, d_surv_rg, d_surv_lr, d_surv_u0, d_scalars32 + 1,
+                            d_scalars32 + 2);
+                        if (hipGetLastError() != hipSuccess ||
+                            hipMemcpyAsync(h_s32, d_scalars32 + 1, 2u * sizeof(uint32_t),
+                                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                            hipStreamSynchronize(stream) != hipSuccess) {
+                            return -1;
+                        }
+                        const uint32_t surv_cnt = h_s32[0];
+                        const uint32_t surv_ovf = h_s32[1];
+                        if (surv_ovf == 0u && surv_cnt <= surv_cap) {
+                            slice_done = true;
+                            if (surv_cnt > 0u) {
+                                const uint32_t surv_grid =
+                                    std::min<uint32_t>(grid_blks, (surv_cnt + 255u) / 256u);
+                                uint64_t h_init64[2] = {slice_hi, UINT64_MAX};
+                                uint32_t h_init32_hk = 0u;
+                                if (hipMemcpyAsync(d_scalars64, h_init64, sizeof(h_init64),
+                                                   hipMemcpyHostToDevice, stream) != hipSuccess ||
+                                    hipMemcpyAsync(d_scalars32 + 3, &h_init32_hk, sizeof(uint32_t),
+                                                   hipMemcpyHostToDevice, stream) != hipSuccess) {
+                                    return -1;
+                                }
+                                if (has_k1_fixed) {
+                                    BatchedSparseTopNSurvPass1Kernel<true, false>
+                                        <<<surv_grid, 256, 0, stream>>>(
+                                            d_rgs, d_surv_rg, d_surv_lr, d_surv_u0, surv_cnt, d_lm,
+                                            l_len, l_neg, desc1, K, d_scalars64, d_scalars64 + 1,
+                                            d_p1_cands, d_p1_cnts, d_scalars32 + 3);
+                                } else if (is_str1) {
+                                    BatchedSparseTopNSurvPass1Kernel<false, true>
+                                        <<<surv_grid, 256, 0, stream>>>(
+                                            d_rgs, d_surv_rg, d_surv_lr, d_surv_u0, surv_cnt, d_lm,
+                                            l_len, l_neg, desc1, K, d_scalars64, d_scalars64 + 1,
+                                            d_p1_cands, d_p1_cnts, d_scalars32 + 3);
+                                } else {
+                                    BatchedSparseTopNSurvPass1Kernel<false, false>
+                                        <<<surv_grid, 256, 0, stream>>>(
+                                            d_rgs, d_surv_rg, d_surv_lr, d_surv_u0, surv_cnt, d_lm,
+                                            l_len, l_neg, desc1, K, d_scalars64, d_scalars64 + 1,
+                                            d_p1_cands, d_p1_cnts, d_scalars32 + 3);
+                                }
+                                const uint32_t read_slots = surv_grid * K;
+                                if (hipGetLastError() != hipSuccess ||
+                                    hipMemcpyAsync(h_s64, d_scalars64, 2u * sizeof(uint64_t),
+                                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                                    hipMemcpyAsync(h_p1_cnts, d_p1_cnts,
+                                                   static_cast<size_t>(surv_grid) *
+                                                       sizeof(uint32_t),
+                                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                                    hipMemcpyAsync(h_p1_cands, d_p1_cands,
+                                                   static_cast<size_t>(read_slots) *
+                                                       sizeof(BatchedTopNCand),
+                                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                                    hipStreamSynchronize(stream) != hipSuccess) {
+                                    return -1;
+                                }
+                                if (h_s64[1] < h_tie_drop_u0) h_tie_drop_u0 = h_s64[1];
+                                for (uint32_t b = 0u; b < surv_grid; ++b) {
+                                    const uint32_t c = std::min<uint32_t>(h_p1_cnts[b], K);
+                                    for (uint32_t j = 0u; j < c; ++j) {
+                                        const BatchedTopNCand &e =
+                                            h_p1_cands[static_cast<size_t>(b) * K + j];
+                                        if (e.rg_flags != UINT32_MAX) batch_nn_cands.push_back(e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!slice_done) {
+                        uint64_t td = UINT64_MAX;
+                        uint32_t nc = 0u;
+                        if (!run_pass1_slice(slice_hi, 1u, has_prev_hi ? 1 : 0, prev_hi,
+                                             is_final ? 1 : 0, td, nc)) {
+                            return -1;
+                        }
+                        if (td < h_tie_drop_u0) h_tie_drop_u0 = td;
+                        if (is_final) {
+                            h_null_cnt = nc;
+                            break;
+                        }
+                    }
+                    if (batch_nn_cands.size() >= K) break;
+
+                    has_prev_hi = true;
+                    prev_hi = slice_hi;
+                    target_rows = std::min<uint64_t>(batch_rows, target_rows * 4ULL);
+                }
+            } else {
+                const uint64_t init_bound = have_k_nn ? cur_bound : UINT64_MAX;
+                const uint32_t init_has_k = have_k_nn ? 1u : 0u;
+                if (!run_pass1_slice(init_bound, init_has_k, 0, 0ULL, 1, h_tie_drop_u0,
+                                     h_null_cnt)) {
+                    return -1;
                 }
             }
 
@@ -3454,6 +4683,7 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
         }
 
         if (need_exact_pass) {
+            ba.cur = ba_after_bind;
             batch_nn_cands.clear();
             batch_null_cands.clear();
             BatchedTopNCand *d_ec = ba.Alloc<BatchedTopNCand>(exact_cap);
@@ -3590,7 +4820,7 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
                 const bool is_n0 = (i >= keep_nn);
                 const BatchedTopNCand &c = is_n0 ? batch_null_cands[i - keep_nn] : batch_nn_cands[i];
                 const uint32_t bi = c.rg_flags & 0x7FFFFFFFu;
-                const uint32_t r = r_begin + bi;
+                const uint32_t r = wave_r[bi];
 
                 GlobalWin w{};
                 w.rg_global_idx = r;
@@ -3617,10 +4847,10 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
                 std::partial_sort(global_winners.begin(), global_winners.begin() + K,
                                   global_winners.end(), win_cmp);
                 global_winners.resize(K);
+            } else if (global_winners.size() == K) {
+                std::sort(global_winners.begin(), global_winners.end(), win_cmp);
             }
         }
-
-        r_begin = r_end;
     }
 
     if (global_winners.empty()) return 0;
