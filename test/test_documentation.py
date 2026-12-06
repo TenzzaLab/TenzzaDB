@@ -263,13 +263,14 @@ def test_documented_local_cli_entrypoints_have_working_help():
         [sys.executable, "benchmarks/clickbench/verify_oracle.py", "--help"],
         [sys.executable, "benchmarks/clickbench/run_random_vs_clickhouse.py", "--help"],
     ]
-    for candidate in (
-        Path(sys.executable).parent / "tqex",
-        PROJECT_ROOT / ".venv" / "bin" / "tqex",
-    ):
-        if candidate.is_file():
-            commands.insert(0, [str(candidate), "sql", "--help"])
-            break
+    for cli_name in ("tenzza", "tqex"):
+        for candidate in (
+            Path(sys.executable).parent / cli_name,
+            PROJECT_ROOT / ".venv" / "bin" / cli_name,
+        ):
+            if candidate.is_file():
+                commands.insert(0, [str(candidate), "sql", "--help"])
+                break
 
     for command in commands:
         result = subprocess.run(command, cwd=PROJECT_ROOT, capture_output=True, text=True)
@@ -367,3 +368,32 @@ def test_tpch_sf1_dual_mode_correctness_evidence_is_consistent():
         assert detail["cuda_environment"]["status"] == "PASS"
         assert detail["tqex_gpu"]["sf1"] == "PASS"
         assert detail["tqex_hybrid"]["sf1"] == "PASS"
+
+
+def test_colab_quickstart_notebook_data_gen_cell_interpolates_cleanly(tmp_path):
+    import ast
+    import types
+
+    nb_path = PROJECT_ROOT / "notebooks" / "tqex_gpu_quickstart.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    target_cells = [c for c in nb["cells"] if c.get("id") == "create-adhoc-parquet"]
+    assert len(target_cells) == 1
+    source = "".join(target_cells[0]["source"])
+    # Redirect /content paths into tmp_path and capture subprocess.run without spawning.
+    rewritten = source.replace('"/content/tqex_quickstart_data"', repr(str(tmp_path / "data")))
+    captured = []
+
+    class _FakeSubprocess:
+        @staticmethod
+        def run(cmd, **kwargs):
+            captured.append((cmd, kwargs))
+            return types.SimpleNamespace(returncode=0)
+
+    stub_source = rewritten.replace("import subprocess\n", "")
+    ns = {"__builtins__": __builtins__, "subprocess": _FakeSubprocess}
+    exec(compile(stub_source, str(nb_path), "exec"), ns)  # noqa: S102
+    assert len(captured) == 1
+    inner_script = captured[0][0][2]
+    ast.parse(inner_script)
+    assert "events.parquet" in inner_script
+    assert "CHECKPOINT" in inner_script

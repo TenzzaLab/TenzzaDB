@@ -76,8 +76,13 @@ def _run_sql(arguments: argparse.Namespace) -> int:
     return 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="tqex")
+def _default_prog() -> str:
+    invoked = Path(sys.argv[0]).name if sys.argv else "tqex"
+    return invoked if invoked in {"tenzza", "tqex"} else "tqex"
+
+
+def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog=prog or _default_prog())
     subparsers = parser.add_subparsers(dest="command", required=True)
     sql_parser = subparsers.add_parser("sql", help="execute SQL or a SQL file")
     sql_parser.add_argument("--database", default=":memory:")

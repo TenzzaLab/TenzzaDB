@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tqex"
 version = "0.1.0.dev0"
-description = "SQL-first CPU/GPU tensor query execution with DuckDB and LibTorch"
+description = "TenzzaDB (formerly TQEX): GPU-accelerated analytical SQL engine built on DuckDB with two-tier kernel fusion and adaptive GPU column store"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {file = "LICENSE"}
