@@ -1,70 +1,46 @@
 # Roadmap
 
-The completion target is 65 canonical SQL queries—ClickBench 43 plus TPC-H 22—running with zero DuckDB fallback in both TQEX modes.
+**TenzzaDB *(formerly TQEX)*** has evolved from its early Python/LibTorch prototype into a general-purpose GPU analytical SQL engine built on DuckDB 1.3.0, Oracle-verified Two-Tier Kernel Fusion, and an Adaptive GPU Column Store. This roadmap separates completed architecture from honest open engineering milestones.
 
-## Completed foundation
+---
 
-- SQL CLI/API and connection-local whole-query modes.
-- Required-native prepare-time errors and stable support reporting.
-- Childless `PhysicalTqexExecution` for constant and empty-result plans.
-- Generic LibTorch multi-aggregate C ABI and childless hybrid scan/aggregate plans for `COUNT`, `SUM`, `MIN`, `MAX`, and `AVG`.
-- Resident `NativeBatch` admission plus ATen fixed-width comparison/IN/null filters, reused by downstream aggregation without a second H2D copy.
-- Removal of the child-driven AVG splice; public modes are whole-query exclusive.
-- ClickBench 1M oracle: 43/43 PASS through the legacy Python migration path.
-- Canonical TPC-H dbgen/query harness: 22/22 DuckDB baseline PASS.
-- Required-native correctness coverage: ClickBench 1M 43/43 and TPC-H SF1 Q1–Q22, in both pure-GPU and hybrid modes with zero mismatch and zero fallback. The TPC-H evidence includes one full single-connection all-22 run per mode; no SF1 correctness queries remain.
-- LibTorch dispatcher kernels, streaming C ABI, and RTX 4090 tests.
-- Device-resident INT32/INT64/VARCHAR group-key encoding with stable dense IDs across morsels. VARCHAR uses an exact base-257 LibTorch radix dictionary derived from the original TQEX TCR categories/inverse design; NULL and empty strings remain distinct.
-- Exact 2–8 component tuple grouping with independent per-component NULL validity, resident dense IDs, late selected-window export, and old-TQEX-derived VARCHAR components. Current mixed and fixed-width SQL coverage includes ClickBench Q12, Q15, Q17, Q31–Q33, Q36, and Q41–Q43.
-- Exact INT64-carrier DECIMAL add/subtract/multiply expressions plus bounded full-order composite grouping; this is the generic Q1 path, not a query-ID specialization.
-- Bounded persistent numeric hash join with resident post-join string/expression filtering and exact DECIMAL aggregation. Q14 now uses it instead of the legacy per-hash-group join and supports bounded joined-result replay; Q19 uses the generic streaming predicate path with duplicate/NULL semantics.
-- A validated stage-graph slice now composes filtered scan, persistent hash build/probe, resident boolean/expression evaluation, exact VARCHAR grouping, grouped SUM, final ordering, and projection; canonical Q12 is its first SF1 CPU proof, not a query-ID specialization.
-- Build-output SEMI stages now accumulate exact matched-build bitmaps across streamed probe morsels and project bounded resident windows; canonical Q4 is the first SF1 CPU EXISTS proof and preserves duplicate-build/duplicate-probe/NULL semantics.
-- Generic chained multi-hash stage graphs now cover canonical Q3 and Q10 at SF1, including composite mixed-type grouping, exact DECIMAL(38) aggregation, and the hidden minimum-date state needed for Q3's SQL tie order.
-- Apache-2.0 and English-first repository documentation baseline.
+## Completed Milestones
 
-## Native operator migration
+- **Whole-Query DuckDB 1.3.0 Integration & Public CLI**: Childless `PhysicalTqexExecution`, thin `tqex.connect()` driver, `.venv/bin/tenzza sql` & `.venv/bin/tqex sql` console entrypoints, 72-column `tqex_hook_status()` with `kernel_tier` and `operator_family`, zero self-wipe, zero prepared-statement leak, and actionable CLI recovery hints.
+- **Oracle-Verified Two-Tier Kernel Fusion (`fused` + `tcr_pipeline`) & Leaf GPU Subtree Pushdown**:
+  - **Tier 1 (`fused`)**: 25 AOT-compiled TileLang kernels (dual-backend CUDA `.cu` & AMD ROCm `.hip`, zero runtime Python/TVM dependency) and **17** resident GPU column-store operators (`tqex_gpu_column_store_c_api.h`, including `res_grouped_fixed_multi_agg`) organized strictly by general SQL operator family, compiling cleanly into zero-LibTorch `libtqex_rocm_fast.so`.
+  - **General Single-Table Leaf GPU Subtree Pushdown (`LogicalTqexSubtree` / `PhysicalTqexSubtree`)**: Under `--mode auto` (`!require_native`), complex DuckDB plans (CTEs, Window functions, `UNION ALL`, `INTERSECT`, `JOIN`, `HAVING`) automatically offload `>= 100K`-row read-only fixed-column leaf aggregations and single-key `COUNT(*)` Top-N onto the resident GPU column store (`subtree_grouped_fixed_multi_agg`, `FAST_ONLY`, zero LibTorch, fail-safe CPU fallback), cutting `ClickBench/random/` wall time from `60.583 s` to **`36.474 s`** (beating 32-core ClickHouse `52.268 s` by **`1.43x`** and reducing widening from `4.78x` to **`2.28x`**).
+  - **Tier 2 (`tcr_pipeline`)**: AST-driven join-aggregate lowerers (zero table/column/literal hardcoding), typed multi-hash `STAGE_GRAPH` pipelines (INNER / LEFT / SEMI / ANTI / MARK / EXISTS), exact 128-bit `DECIMAL` arithmetic, and composite 1–8 key grouping with exact NULL vs `''` semantics.
+- **Adaptive GPU Column Store & Out-of-Box Scale**: Lazy `--read-only` VRAM residency for `COL_FIXED` (+ 64K-row ZoneMaps), automatic streaming GPU global dictionaries (`COL_VARCHAR_DICT`), raw GPU-decoded FSST (`COL_VARCHAR_COMP`), late payload materialization, multi-GPU SM auto-detection, and full-scale default capacity caps (`"tuned": "no"`).
+- **Multi-Workload Verification & Governance**:
+  - ClickBench 100M official protocol (RTX 4090 24 GB: **`0.251 s`** hot / **`4.88 ms`** shifted geomean, 43/43 Oracle PASS, 43/43 `FAST_ONLY`, **`28.1x`** faster than same-machine 32-core ClickHouse `7.055 s`; Colab A100-80GB SOTA baseline `0.308 s` / `5.56 ms` & post-refactor auto-SM-8.0 `0.330 s` / `6.02 ms`), plus validated head-to-head `ClickBench/random/` (`20261112`) vs 32-core ClickHouse (**90/90 ok**, `random_gap = 0.5634`, `1.77x` faster shifted geomean, **Challenger PASS `widening = 2.28x`**).
+  - TPC-H SF1 **22/22 PASS** in both `tqex-gpu` and `tqex-hybrid` with zero fallbacks (plus SF0.01 CPU CI 22/22 PASS).
+  - Deterministic Random Schema & SQL Differential Fuzzer (`test/test_random_sql_fuzz.py`, including GPU subtree pushdown coverage) and CI purity guards (`check_anti_hack.py`, `check_rocm_portability.py`, `check_tilelang_codegen.py`).
+  - Pre-native Python engine retired cleanly to [`legacy/`](../legacy/README.md).
 
-1. TQEX-owned DuckDB-native/Parquet scan adapters.
-2. Typed expressions, filter, and projection.
-3. Extend the ungrouped aggregate slice to expressions, decimal, distinct, then grouped aggregation.
-4. Order, top-N, limit, offset, and result streaming.
-5. Inner/left/semi/anti/mark/delim/nested-loop joins.
-6. CTE and correlated-subquery execution state.
-7. Retire the Python plan executor after 65-query parity.
+---
 
-## Runtime modes
+## Active Engineering Roadmap
 
-- Pure GPU: every relational operator has a CUDA implementation; bounded out-of-core scans prevent VRAM-sized assumptions.
-- Hybrid: native CPU/GPU fragment placement, bounded exchanges, pinned buffers, stream/event dependencies, late materialization, and admission control.
-- Auto: choose an entire engine before execution; never splice DuckDB and TQEX operators.
+### 1. Multi-Fragment Hybrid CPU-GPU Execution & GPU-to-GPU Join/Window Exchange
+- **Current status**: Single-table leaf GPU subtree pushdown (`LogicalTqexSubtree` / `PhysicalTqexSubtree`) is now shipped and verified under `--mode auto`, while `tqex-hybrid` executes a single childless native plan on the selected GPU or CPU backend. General **multi-fragment GPU-to-GPU join/window exchange** and costed CPU-GPU fragment placement over bounded `NativeExchange` queues are **not yet implemented**.
+- **Goal**: Add a costed fragment-placement pass over `NativePlan` / `STAGE_GRAPH` and multi-operator GPU pipelines so joins, window functions, and intermediate CTEs exchange GPU-resident buffers directly across fragments without host round-trips, alongside bounded pinned-memory CPU-GPU queues and explicit stream/event synchronization.
 
-## Scale gates
+### 2. `aarch64` Hardware Verification & Official ClickBench Submission Readiness
+- **Current status**: Verified on x86_64 Linux hosts (NVIDIA RTX 4090, Google Colab A100) and AMD ROCm Linux builds; native **`aarch64` hardware benchmarking** (e.g., Grace Hopper GH200 / ARM64 servers required for upstream ClickBench cross-architecture portability) is **not yet completed**.
+- **Goal**: Validate clean `make setup && make build && make test` and full ClickBench 100M runs on `aarch64` Linux hardware.
 
-| Gate | Purpose |
-|---|---|
-| ClickBench 1M | Current 43-query correctness and dual-baseline >=2x acceptance gate in both native modes |
-| TPC-H SF1 | Current 22-query correctness and dual-baseline >=2x acceptance gate in both native modes |
-| ClickBench 10M | Deferred optional scaling evidence after 1M acceptance |
-| TPC-H SF10 | Deferred optional scaling and memory-pressure evidence after SF1 acceptance |
+### 3. Broader SQL Coverage & `ClickBench/random/` Production Gate (`<= 2.0x` Widening)
+- Extend native GPU lowering and `LogicalTqexSubtree` pushdown beyond fixed-column leaf aggregations to cover remaining SQL shapes (bringing `ClickBench/random/` widening from `2.28x` Challenger PASS under the `<= 2.0x` Production gate):
+  - Native GPU analytical window functions (`OVER (PARTITION BY ... ORDER BY ...)`) and non-leaf CTE sharing
+  - String-key / `LIKE` / regex / `COALESCE` / arithmetic expressions inside GPU subtree pushdown
+  - General unbounded `ORDER BY` and multi-way outer/anti join optimization on GPU
+  - Broader expression fusion across CUDA/ROCm for arbitrary arithmetic, `CASE`, regex/prefix/suffix, and temporal extract expressions.
 
-Queries are debugged with focused unit/synthetic cases and then admitted to the 1M/SF1 full-query matrix. Larger 10M/SF10 runs may follow in cautious batches, but they are not required for the current release and cannot replace missing 1M/SF1 evidence. The known-unsafe all-query ClickBench 100M verifier remains out of scope.
+### 4. TPC-H Performance Acceleration (Tier 1 Fused Join-Aggregate Kernels)
+- Extend the zero-LibTorch TileLang / resident GPU column-store operators from single-table analytical scans to multi-table star/snowflake joins and `DECIMAL(18/38)` aggregations so TPC-H SF1/SF10/SF100 reach the same memory-bandwidth efficiency already demonstrated on ClickBench 100M.
 
-## Performance gate
-
-Benchmark identical SQL, data, warm-ups, timed runs, hotness, and result materialization against the master-era Python TQEX adapter and a separately timed DuckDB CPU runner. DuckDB oracle execution is independent and cannot be reused as a zero-cost timing sample. External ClickHouse and Sirius comparisons remain useful follow-up evidence, but they do not replace either required baseline. Reports must include native support/fallback counters and cannot combine partial DuckDB execution with TQEX timings.
-
-The C++/LibTorch/ATen acceptance datasets are ClickBench 1M and TPC-H SF1.
-Pure GPU and hybrid are reported separately. Every one of the 43 or 22 queries
-must be at least 2x faster than both required baselines; an aggregate mean or a
-fast subset cannot hide a slow, unsupported, mismatched, OOM, or timed-out
-query. All runs are capped at 8 CPU cores, and every DuckDB connection is
-capped at 6 GB with an explicit spill directory. Current acceptance is not yet
-complete. The [2026-09-24 refresh](benchmarks/2026-09-24-remote-baseline.md)
-records full dual-mode ClickBench 1M and TPC-H SF1 correctness and timings.
-ClickBench still misses the per-query dual-baseline 2x gate; the
-[CASE COUNT optimization report](benchmarks/2026-09-24-clickbench-case-count.md)
-separates controlled implementation improvements from full-matrix gate counts.
-TPC-H remains below the DuckDB gate on most queries, and its pinned Python
-baseline reports `BASELINE_UNSUPPORTED` because it has no canonical TPC-H SQL
-runner. Current optimization work prioritizes ClickBench.
+### 5. Out-of-Core Streaming, Multi-GPU Scaling & Prebuilt Packaging
+- Out-of-core GPU streaming and automatic VRAM spilling for datasets exceeding single-GPU memory without sacrificing warm resident speed.
+- Multi-GPU partitioned execution over NVLink / xGMI.
+- Prebuilt binary wheels and versioned GitHub Releases bundling `tqex_planner.duckdb_extension` and `libtqex_rocm_fast.so` for common CUDA and ROCm toolchains.

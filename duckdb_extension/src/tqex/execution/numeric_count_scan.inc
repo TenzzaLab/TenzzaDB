@@ -108,6 +108,9 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
                         if (std::getenv("TQEX_NUMERIC_COUNT_TRACE")) {
                             std::fprintf(stderr, "TQEX_RES_FIXED_COUNT rows=%u has_ne=%d\n", res_n - start, has_ne);
                         }
+                        if (state.hook_state_ref) {
+                            state.hook_state_ref->RecordExecutionPath("fused", "grouped_fixed_count_topn");
+                        }
                         return true;
                     }
                 }
@@ -283,6 +286,9 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
             }
             out.SetValue(column, i - start, std::move(value));
         }
+    }
+    if (state.hook_state_ref) {
+        state.hook_state_ref->RecordExecutionPath("fused", "streaming_numeric_count");
     }
     return true;
 }

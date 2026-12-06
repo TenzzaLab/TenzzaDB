@@ -63,10 +63,10 @@ TQEX_STRING_CASE_C_API int32_t
 tqex_string_case_backend_available(int32_t device_index, char *error,
                                    size_t error_capacity);
 
-// Creates the exact ClickBench Q40 specialization:
+// Creates a reusable dual-integer zero-equality conditional string CASE state:
 //
-//   CASE WHEN SearchEngineID = 0 AND AdvEngineID = 0
-//        THEN Referer ELSE '' END
+//   CASE WHEN cond_left = 0 AND cond_right = 0
+//        THEN source ELSE '' END
 //
 // The state is reusable across morsels on one device.
 TQEX_STRING_CASE_C_API int32_t
@@ -75,17 +75,17 @@ tqex_string_case_state_create(int32_t device_index,
                               size_t error_capacity);
 
 // Evaluates three resident input slots and appends one resident VARCHAR slot.
-// Both numeric inputs must be resident INT32 or INT64 columns and referer_slot
+// Both numeric inputs must be resident INT32 or INT64 columns and source_slot
 // must be VARCHAR. SQL NULL in either condition operand makes the condition
 // false, producing a valid empty string for selected rows. A true condition
-// with NULL Referer produces NULL. Unselected rows remain zero-length and
+// with NULL source produces NULL. Unselected rows remain zero-length and
 // invalid; the current selection tensor itself is never changed, and resetting
 // it does not expose values that were intentionally skipped by this transform.
 TQEX_STRING_CASE_C_API int32_t
 tqex_string_case_state_evaluate_batch(
     const tqex_string_case_state *state, tqex_batch_state *batch,
-    int32_t search_engine_slot, int32_t adv_engine_slot,
-    int32_t referer_slot, int32_t *output_slot, char *error,
+    int32_t cond_left_slot, int32_t cond_right_slot,
+    int32_t source_slot, int32_t *output_slot, char *error,
     size_t error_capacity);
 
 // Prepares the code-preserving form of

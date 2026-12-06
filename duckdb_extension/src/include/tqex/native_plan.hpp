@@ -157,9 +157,9 @@ struct NativeStringTransformSpec {
 };
 
 struct NativeStringCaseSpec {
-    idx_t search_engine_input_index = 0;
-    idx_t adv_engine_input_index = 0;
-    idx_t referer_input_index = 0;
+    idx_t cond_left_input_index = 0;
+    idx_t cond_right_input_index = 0;
+    idx_t source_input_index = 0;
     idx_t condition_output_index = 0;
     idx_t output_index = 0;
 };

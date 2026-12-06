@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // General-purpose GPU Resident Column Store + Reusable Scratch Workspace +
-// Waves 1-4 Resident TileLang TCR Operator C ABI (CUDA & AMD ROCm HIP portable, zero LibTorch).
+// Resident TileLang TCR Operator C ABI (CUDA & AMD ROCm HIP portable, zero LibTorch).
 #pragma once
 
 #include "tqex_tcr_fused_c_api.h"
@@ -95,7 +95,7 @@ struct FixedLenAvgRow {
     int32_t _pad;
 };
 
-// --- Wave 2 structs ---
+// --- Grouped distinct & pair heavy-hitter structs ---
 struct ResIntDistinctRow {
     int64_t key;
     uint64_t rows;
@@ -124,7 +124,7 @@ struct ResPairAggRow {
     uint8_t _pad[7];
 };
 
-// --- Wave 3 structs & callbacks ---
+// --- String & composite grouped aggregation structs & callbacks ---
 using ResCompStrEmitFn = int (*)(void *user_ctx, int64_t k0, int64_t k1, uint8_t int_valid_mask,
                                  const uint8_t *str_bytes, uint32_t str_len, int32_t str_is_null,
                                  uint64_t count);
@@ -161,7 +161,7 @@ using ResContainsGroupEmitFn = int (*)(void *user_ctx,
                                        const uint8_t *min1_bytes, uint32_t min1_len, int32_t min1_is_null,
                                        uint64_t count, uint64_t distinct_cnt);
 
-// --- Wave 4 structs & callbacks ---
+// --- Filtered Top-N, point lookup & selective grouped structs & callbacks ---
 struct ResFixedPred {
     uint32_t col_idx;
     int32_t op;       // ResPredOp
@@ -228,6 +228,68 @@ using ResSelectiveGroupEmitFn = int (*)(void *user_ctx,
                                         const uint8_t *str1_bytes, uint32_t str1_len, int32_t str1_null,
                                         uint64_t count);
 
+// --- General Resident GPU Grouped Fixed Multi-Agg Operator ---
+constexpr int32_t TQEX_GPU_MULTI_AGG_MAX_FILTERS = 8;
+constexpr int32_t TQEX_GPU_MULTI_AGG_MAX_KEYS = 2;
+constexpr int32_t TQEX_GPU_MULTI_AGG_MAX_AGGS = 8;
+
+enum TqexGpuMultiAggPredOp : int32_t {
+    MA_PRED_EQ = 0,
+    MA_PRED_NE = 1,
+    MA_PRED_LT = 2,
+    MA_PRED_LE = 3,
+    MA_PRED_GT = 4,
+    MA_PRED_GE = 5,
+    MA_PRED_IS_NULL = 6,
+    MA_PRED_IS_NOT_NULL = 7,
+};
+
+enum TqexGpuMultiAggKeyTransform : int32_t {
+    MA_KEY_IDENTITY = 0,   // raw signed fixed column value as int64_t
+    MA_KEY_TS_HOUR = 1,    // UTC hour [0..23] from signed microseconds since 1970-01-01
+    MA_KEY_TS_MINUTE = 2,  // UTC minute [0..59] from signed microseconds since 1970-01-01
+    MA_KEY_DATE_DAY = 3,   // civil day [1..31] from signed days since 1970-01-01
+    MA_KEY_DATE_MONTH = 4, // civil month [1..12] from signed days since 1970-01-01
+    MA_KEY_DATE_YEAR = 5,  // civil year from signed days since 1970-01-01
+    MA_KEY_COND_NE = 6,    // val != cmp_val ? 1 : 0 (SQL NULL input -> NULL key)
+    MA_KEY_COND_EQ = 7,    // val == cmp_val ? 1 : 0 (SQL NULL input -> NULL key)
+    MA_KEY_COND_GT = 8,    // val > cmp_val ? 1 : 0  (SQL NULL input -> NULL key)
+    MA_KEY_COND_GE = 9,    // val >= cmp_val ? 1 : 0 (SQL NULL input -> NULL key)
+    MA_KEY_COND_LT = 10,   // val < cmp_val ? 1 : 0  (SQL NULL input -> NULL key)
+    MA_KEY_COND_LE = 11,   // val <= cmp_val ? 1 : 0 (SQL NULL input -> NULL key)
+};
+
+enum TqexGpuMultiAggKind : int32_t {
+    MA_AGG_COUNT_STAR = 0,         // COUNT(*) -> out_agg_lo, out_agg_cnt = count
+    MA_AGG_COUNT_NONNULL = 1,      // COUNT(col) -> out_agg_lo, out_agg_cnt = count
+    MA_AGG_SUM_I64 = 2,            // exact signed 128-bit SUM(col) -> (out_agg_hi, out_agg_lo), out_agg_cnt = non-null count
+    MA_AGG_AVG_I64 = 3,            // exact signed 128-bit SUM(col) + count -> (out_agg_hi, out_agg_lo), out_agg_cnt = non-null count
+    MA_AGG_MIN_I64 = 4,            // MIN(transform(col)) -> int64_t bit-cast in out_agg_lo, out_agg_cnt = non-null count
+    MA_AGG_MAX_I64 = 5,            // MAX(transform(col)) -> int64_t bit-cast in out_agg_lo, out_agg_cnt = non-null count
+    MA_AGG_SUM_COND_COUNT = 6,     // SUM(CASE WHEN col <aux_op> <aux_val> THEN 1 ELSE 0 END) -> out_agg_lo, out_agg_cnt = group row count
+    MA_AGG_COUNT_DISTINCT_I64 = 7, // COUNT(DISTINCT col) excluding SQL NULLs -> out_agg_lo, out_agg_cnt = distinct count
+};
+
+struct TqexGpuMultiAggFilter {
+    uint32_t col_id;
+    int32_t pred_op; // TqexGpuMultiAggPredOp (0..7)
+    int64_t val;
+};
+
+struct TqexGpuMultiAggKey {
+    uint32_t col_id;
+    int32_t transform; // TqexGpuMultiAggKeyTransform (0..11)
+    int64_t cmp_val;   // used when transform >= MA_KEY_COND_NE
+};
+
+struct TqexGpuMultiAggSpec {
+    int32_t kind;    // TqexGpuMultiAggKind (0..7)
+    uint32_t col_id; // unused (or kNoCol) for MA_AGG_COUNT_STAR
+    int32_t aux_op;  // MA_PRED_EQ..MA_PRED_GE (0..5) for SUM_COND_COUNT; key transform (0..11) for MIN/MAX
+    int32_t _pad;
+    int64_t aux_val; // cond_val for SUM_COND_COUNT (or cmp_val if MIN/MAX uses conditional transform)
+};
+
 struct GpuColumnStoreAPI {
     // Store management
     int32_t (*has_col)(ColKey key);
@@ -263,7 +325,7 @@ struct GpuColumnStoreAPI {
     int (*dict_builder_finish)(void *builder);
     void (*dict_builder_destroy)(void *builder);
 
-    // Wave 1 Resident GPU TCR Operators
+    // Core Resident GPU TCR Operators (reductions, distinct, Top-N, string key agg)
     int (*res_fixed_reduce)(uint64_t table_hash, uint64_t row_count,
                             uint32_t col0_idx, uint32_t col1_idx,
                             int32_t op_kind, int32_t pred_op, int64_t cmp_val,
@@ -292,7 +354,7 @@ struct GpuColumnStoreAPI {
                                  uint32_t col_idx, int32_t filter_nonempty, unsigned window,
                                  tqex_tcr_fused::StringCountEmitFn emit, void *user_ctx);
 
-    // Wave 2 Resident GPU TCR Operators (Q09, Q10, Q31, Q32, Q33)
+    // Grouped Distinct & Pair Heavy-Hitter Resident GPU TCR Operators
     int (*res_fixed_grouped_distinct_i64)(uint64_t table_hash, uint64_t row_count,
                                           uint32_t key_col_idx, uint32_t distinct_col_idx,
                                           uint32_t sum_col_idx, uint32_t avg_col_idx,
@@ -304,7 +366,7 @@ struct GpuColumnStoreAPI {
                               uint32_t filter_str_col_idx, unsigned window,
                               ResPairAggRow *out, unsigned *written);
 
-    // Wave 3 Resident GPU TCR Operators (Q11, Q12, Q14, Q15, Q17, Q18, Q19, Q22, Q23)
+    // Composite String & Substring Grouped Resident GPU TCR Operators
     int (*res_composite_str_count_topn)(uint64_t table_hash, uint64_t row_count,
                                         uint32_t str_col_idx, int32_t filter_str_nonempty,
                                         uint32_t num_int_keys, const uint32_t int_col_idx[2],
@@ -317,7 +379,7 @@ struct GpuColumnStoreAPI {
     int (*res_contains_grouped_agg)(const ResContainsGroupSpec *spec,
                                     ResContainsGroupEmitFn emit, void *user_ctx);
 
-    // Wave 4 Resident GPU TCR Operators (Q20, Q24, Q25, Q26, Q27, Q37-Q43)
+    // Selective Point Lookup, Filtered Top-N & Selective Grouped Resident GPU TCR Operators
     int (*res_point_select_i64)(uint64_t table_hash, uint64_t row_count,
                                 uint32_t col_idx, int64_t eq_val,
                                 uint32_t max_rows, uint32_t *out_row_ids, uint32_t *out_count);
@@ -326,6 +388,23 @@ struct GpuColumnStoreAPI {
                              uint32_t emit_str_col_idx, ResTopNStrEmitFn str_emit, void *str_ctx);
     int (*res_selective_grouped_topn)(const ResSelectiveGroupSpec *spec,
                                       ResSelectiveGroupEmitFn emit, void *user_ctx);
+
+    // General Resident GPU Grouped Fixed Multi-Agg Operator.
+    // Outputs are column-major with stride `max_out`:
+    //   out_keys[k * max_out + g], out_key_nulls[k * max_out + g]  (k in [0, num_keys), g in [0, *out_num_groups))
+    //   out_agg_lo[a * max_out + g], out_agg_hi[a * max_out + g], out_agg_cnt[a * max_out + g]
+    //     (a in [0, num_aggs), g in [0, *out_num_groups))
+    // Returns 0 on success (*out_num_groups == 1 when num_keys == 0 even on 0 matching rows),
+    // -2 on fail-closed (missing/non-fixed column, num_groups > max_out, capacity/VRAM limit),
+    // -1 on invalid arguments or device error.
+    int (*res_grouped_fixed_multi_agg)(
+        uint64_t table_hash, uint64_t row_count,
+        const TqexGpuMultiAggFilter *filters, int num_filters,
+        const TqexGpuMultiAggKey *keys, int num_keys,
+        const TqexGpuMultiAggSpec *aggs, int num_aggs,
+        int64_t *out_keys, uint8_t *out_key_nulls,
+        uint64_t *out_agg_lo, int64_t *out_agg_hi, int64_t *out_agg_cnt,
+        int max_out, int *out_num_groups);
 };
 
 } // namespace tqex_gpu_store

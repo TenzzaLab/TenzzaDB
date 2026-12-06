@@ -76,7 +76,7 @@ bool CaseShape(const NativePlan &plan) {
         plan.expression_input_indices[0] >= plan.scan->output_types.size() ||
         plan.expression_input_indices[1] >= plan.scan->output_types.size()) return false;
     const auto &s = *plan.string_case;
-    const idx_t sources[] = {s.search_engine_input_index, s.adv_engine_input_index};
+    const idx_t sources[] = {s.cond_left_input_index, s.cond_right_input_index};
     if (sources[0] == sources[1]) return false;
     const auto &predicate_type = plan.scan->output_types[sources[0]];
     if (predicate_type != plan.scan->output_types[sources[1]] ||
@@ -113,10 +113,10 @@ bool CaseShape(const NativePlan &plan) {
         s.condition_output_index < plan.scan->output_types.size() || s.output_index < plan.scan->output_types.size() ||
         s.output_index == s.condition_output_index || s.output_index >= plan.runtime_input_count ||
         s.condition_output_index >= plan.runtime_input_count ||
-        s.referer_input_index >= plan.scan->output_types.size() || s.referer_input_index >= plan.scan->column_ids.size() ||
-        plan.scan->output_types[s.referer_input_index].id() != LogicalTypeId::VARCHAR ||
-        plan.scan->column_ids[s.referer_input_index].IsRowIdColumn() ||
-        plan.scan->column_ids[s.referer_input_index].IsEmptyColumn()) return false;
+        s.source_input_index >= plan.scan->output_types.size() || s.source_input_index >= plan.scan->column_ids.size() ||
+        plan.scan->output_types[s.source_input_index].id() != LogicalTypeId::VARCHAR ||
+        plan.scan->column_ids[s.source_input_index].IsRowIdColumn() ||
+        plan.scan->column_ids[s.source_input_index].IsEmptyColumn()) return false;
     return true;
 }
 Value NumericValue(const LogicalType &type, int64_t value) {
@@ -152,11 +152,11 @@ bool TryGetPreparedMultiCountWindowShape(const NativePlan &plan, NativePreparedM
         shape.case_spec.struct_size = sizeof(shape.case_spec);
         shape.case_spec.abi_version = TQEX_PREPARED_MULTI_COUNT_CASE_KEY_VERSION;
         shape.case_spec.key_index = -1;
-        shape.case_spec.left_slot = NumericCast<int32_t>(plan.string_case->search_engine_input_index);
-        shape.case_spec.right_slot = NumericCast<int32_t>(plan.string_case->adv_engine_input_index);
-        shape.case_spec.source_slot = NumericCast<int32_t>(plan.string_case->referer_input_index);
+        shape.case_spec.left_slot = NumericCast<int32_t>(plan.string_case->cond_left_input_index);
+        shape.case_spec.right_slot = NumericCast<int32_t>(plan.string_case->cond_right_input_index);
+        shape.case_spec.source_slot = NumericCast<int32_t>(plan.string_case->source_input_index);
         shape.case_spec.predicate_kind =
-            plan.scan->output_types[plan.string_case->search_engine_input_index].id() ==
+            plan.scan->output_types[plan.string_case->cond_left_input_index].id() ==
                     LogicalTypeId::BIGINT
                 ? TQEX_PREPARED_MULTI_COUNT_CASE_INT64_EQ_AND
                 : TQEX_PREPARED_MULTI_COUNT_CASE_INT32_EQ_AND;
@@ -206,7 +206,7 @@ bool TryGetPreparedMultiCountWindowShape(const NativePlan &plan, NativePreparedM
         if (shape.has_case_key && source == plan.string_case->output_index) {
             if (shape.case_spec.key_index >= 0 || key.dictionary_kind != NativeGroupedKeySpec::DictionaryKind::STRING_CASE ||
                 key.logical_type.id() != LogicalTypeId::VARCHAR ||
-                key.dictionary_source_index != plan.string_case->referer_input_index) return false;
+                key.dictionary_source_index != plan.string_case->source_input_index) return false;
             shape.case_spec.key_index = NumericCast<int32_t>(i);
             window.keys[i] = {shape.case_spec.source_slot, TQEX_MULTI_KEY_COUNT_ONCE_SCALAR_AUTHORITATIVE_STRING, 0};
             continue;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // General-purpose reusable GPU staging pool (streams, events, pinned host & device slabs).
-// Zero query-specific state; eliminates per-query cudaHostAlloc/hipHostMalloc OS pinning latency.
+// Zero query-specific state; eliminates per-query pinned host allocation OS pinning latency.
 #pragma once
 
 #include "tqex_gpu_compat.hpp"

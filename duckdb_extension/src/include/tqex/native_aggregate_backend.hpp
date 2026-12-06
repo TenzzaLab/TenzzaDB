@@ -1330,8 +1330,8 @@ public:
     shared_ptr<NativeStringCaseProgram> CreateStringCase() const;
     int32_t EvaluateStringCaseBatch(
         const NativeStringCaseProgram &program, tqex_batch_state *batch,
-        int32_t search_engine_slot, int32_t adv_engine_slot,
-        int32_t referer_slot) const;
+        int32_t cond_left_slot, int32_t cond_right_slot,
+        int32_t source_slot) const;
     shared_ptr<NativeStringDistinctProgram> CreateStringDistinct() const;
     void UpdateStringDistinct(const NativeStringDistinctProgram &program,
                               const tqex_batch_state *batch, int32_t column_slot) const;

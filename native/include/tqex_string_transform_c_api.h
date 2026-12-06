@@ -25,10 +25,10 @@ typedef enum tqex_string_transform_kind {
     // for malformed byte sequences instead of adding Unicode validation.
     TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH = 1,
 
-    // The single exact ClickBench specialization
-    //   regexp_replace(Referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1')
+    // URL host/domain extraction transform:
+    //   regexp_replace(input, '^https?://(?:www\.)?([^/]+)/.*$', '\1')
     // No other regular expression or replacement is represented by this ABI.
-    TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN = 2,
+    TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT = 2,
 
     // SQL substring(VARCHAR, start, length) over strict UTF-8 codepoints.
     // start is one-based and positive; length is non-negative. Invalid UTF-8
@@ -101,7 +101,7 @@ tqex_string_transform_state_create(
 
 // Evaluates a resident VARCHAR slot and appends one resident result slot:
 // INT64 for UTF8_CODEPOINT_LENGTH/BYTE_LENGTH, VARCHAR for
-// CLICKBENCH_REFERER_DOMAIN/UTF8_SUBSTRING.
+// URL_HOST_EXTRACT/UTF8_SUBSTRING.
 // SQL validity is cloned from the input and batch selection is left unchanged.
 // String payloads never cross to the host in this call.
 TQEX_STRING_TRANSFORM_C_API int32_t
@@ -113,7 +113,7 @@ tqex_string_transform_state_evaluate_batch(
 // Evaluates against an authoritative dictionary domain when one is attached
 // to input_slot. UTF8_CODEPOINT_LENGTH computes one INT64 value per category,
 // caches that resident LUT on dictionary, and expands rows only through the
-// authoritative INT32 codes. CLICKBENCH_REFERER_DOMAIN caches category slices
+// authoritative INT32 codes. URL_HOST_EXTRACT caches category slices
 // and optional exact-lex codes, preserving complete raw output for downstream
 // consumers. Other transforms, mismatched domains, or rejected slice-cache
 // admission use the ordinary raw VARCHAR path. Code-only VARCHAR input
@@ -126,7 +126,7 @@ tqex_string_transform_state_evaluate_dictionary_batch(
     int32_t *output_slot, int32_t *used_transform_lut, char *error,
     size_t error_capacity);
 
-// Prepares the exact ClickBench referer-domain specialization once over an
+// Prepares the URL host-extraction transform once over an
 // authoritative source dictionary's categories. The immutable result owns a
 // source-code -> derived-code INT32 LUT, a source-code -> UTF-8 length INT64
 // LUT for the same source VARCHAR, and an exact unsigned-byte-lex derived

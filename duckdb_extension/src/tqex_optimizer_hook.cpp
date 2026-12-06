@@ -1,6 +1,7 @@
 #include "tqex_optimizer_hook.hpp"
 
 #include "tqex_execution_mode.hpp"
+#include "tqex/logical_tqex_subtree.hpp"
 #include "tqex/physical_tqex_execution.hpp"
 #include "tqex/resident_column_page_cache.hpp"
 #include "tqex/resident_varchar_dictionary_cache.hpp"
@@ -60,6 +61,33 @@ namespace {
 
 constexpr const char *TQEX_STATE_KEY = "tqex_optimizer_hook";
 constexpr const char *TQEX_STATUS_FUNCTION = "tqex_hook_status";
+
+string NativePlanKindDefaultOperatorFamily(NativePlanKind kind) {
+    switch (kind) {
+    case NativePlanKind::STAGE_GRAPH:
+        return "tcr_stage_graph";
+    case NativePlanKind::LINEAR_AGGREGATE_SCAN:
+        return "tcr_linear_aggregate_scan";
+    case NativePlanKind::JOIN_UNGROUPED_AGGREGATE:
+        return "tcr_join_ungrouped_aggregate";
+    case NativePlanKind::PERSISTENT_JOIN_UNGROUPED_DECIMAL_AGGREGATE:
+        return "tcr_persistent_join_decimal_agg";
+    case NativePlanKind::UNGROUPED_AGGREGATE_SCAN:
+        return "tcr_ungrouped_aggregate_scan";
+    case NativePlanKind::GROUPED_AGGREGATE_SCAN:
+        return "tcr_grouped_aggregate_scan";
+    case NativePlanKind::FILTERED_SCAN:
+        return "tcr_filtered_scan";
+    case NativePlanKind::ORDERED_FILTERED_SCAN:
+        return "tcr_ordered_filtered_scan";
+    case NativePlanKind::CONSTANT_ROW:
+        return "tcr_constant_row";
+    case NativePlanKind::EMPTY_RESULT:
+        return "tcr_empty_result";
+    default:
+        return "tcr_expression_get";
+    }
+}
 
 bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op);
 
@@ -1199,6 +1227,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
         state->InvalidateOptimizerPlanning();
         return;
     }
+    bool allow_subtree_pushdown = false;
     try {
         PreserveSemanticFilters(*plan, semantic_filters);
         if (!VerifyIncompleteSemanticFiltersSurvive(
@@ -1212,7 +1241,11 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
             if (semantic_filters.complete) {
                 MarkOptimizerDerivedJoinRangeFilters(*plan, semantic_filters);
             }
-            state->CaptureNativeCandidate(epoch, LowerTqexPlan(*plan));
+            auto candidate = LowerTqexPlan(*plan);
+            const bool whole_query_claimed =
+                static_cast<bool>(candidate.plan) && candidate.decision.supported;
+            state->CaptureNativeCandidate(epoch, std::move(candidate));
+            allow_subtree_pushdown = !whole_query_claimed;
         }
     } catch (const std::exception &exception) {
         NativePlanCandidate candidate;
@@ -1228,6 +1261,11 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
         state->CaptureNativeCandidate(epoch, std::move(candidate));
     }
     state->CapturePlan(*plan);
+    if (allow_subtree_pushdown &&
+        GetTqexExecutionMode(input.context) == TqexExecutionMode::AUTO &&
+        !IsTqexRequired(input.context)) {
+        TryPushDownGpuSubtrees(input.context, plan, state);
+    }
 }
 
 unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctionBindInput &input,
@@ -1303,6 +1341,8 @@ unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctio
         LogicalType::BOOLEAN,
         LogicalType::UBIGINT,
         LogicalType::VARCHAR,
+        LogicalType::VARCHAR,
+        LogicalType::VARCHAR,
     };
     names = {
         "captured_plans",
@@ -1375,6 +1415,8 @@ unique_ptr<FunctionData> TqexHookStatusBind(ClientContext &context, TableFunctio
         "cuda_graph_hit",
         "cuda_graph_replay_count",
         "cuda_graph_reason",
+        "kernel_tier",
+        "operator_family",
     };
     auto state = GetOrCreateTqexState(context);
     state->MarkHookOptIn();
@@ -1514,6 +1556,8 @@ void TqexHookStatusFunction(ClientContext &context, TableFunctionInput &input, D
     output.SetValue(
         68, 0, Value::UBIGINT(snapshot.cuda_graph_replay_count));
     output.SetValue(69, 0, snapshot.cuda_graph_reason);
+    output.SetValue(70, 0, snapshot.kernel_tier);
+    output.SetValue(71, 0, snapshot.operator_family);
     data.finished = true;
 }
 
@@ -1562,6 +1606,13 @@ RebindQueryInfo TqexClientContextState::GuardPreparedPolicy(ClientContext &conte
     if (!prepared.physical_plan) return current_rebind;
     vector<const PhysicalTqexExecution *> owners;
     CollectPreparedNativeOwners(prepared.physical_plan->Root(), owners);
+    if (owners.empty() && PhysicalPlanContainsGpuSubtree(prepared.physical_plan->Root())) {
+        if (GetTqexExecutionMode(context) == TqexExecutionMode::DUCKDB ||
+            !TqexHookEnabledForConnection(context)) {
+            return RebindQueryInfo::ATTEMPT_TO_REBIND;
+        }
+        return current_rebind;
+    }
     for (const auto *owner : owners) {
         uint64_t policy_epoch;
         {
@@ -1602,7 +1653,24 @@ RebindQueryInfo TqexClientContextState::OnRebindPreparedStatement(ClientContext 
 
 RebindQueryInfo TqexClientContextState::OnExecutePrepared(ClientContext &context,
     PreparedStatementCallbackInfo &info, RebindQueryInfo current_rebind) {
-    return GuardPreparedPolicy(context, info.prepared_statement, current_rebind);
+    const auto rebind = GuardPreparedPolicy(context, info.prepared_statement, current_rebind);
+    if (rebind == RebindQueryInfo::DO_NOT_REBIND && !IsInternalPlanningActive() &&
+        TqexHookEnabledForConnection(context) && info.prepared_statement.physical_plan) {
+        const auto &root = info.prepared_statement.physical_plan->Root();
+        const bool executes_select =
+            info.prepared_statement.statement_type == StatementType::SELECT_STATEMENT ||
+            (info.prepared_statement.statement_type == StatementType::EXECUTE_STATEMENT &&
+             info.prepared_statement.properties.return_type == StatementReturnType::QUERY_RESULT &&
+             root.type == PhysicalOperatorType::EXECUTE);
+        if (executes_select && !PhysicalPlanContainsStatusFunction(root)) {
+            vector<const PhysicalTqexExecution *> owners;
+            CollectPreparedNativeOwners(root, owners);
+            if (owners.empty() && !PhysicalPlanContainsGpuSubtree(root)) {
+                RecordPreparedDuckDbFallback();
+            }
+        }
+    }
+    return rebind;
 }
 
 bool TqexClientContextState::CanRequestRebind() {
@@ -1657,6 +1725,18 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
                               TqexSupportDecision(false, TqexSupportCode::MODE_DUCKDB,
                                                   "duckdb mode bypasses TQEX"),
                               0);
+        const auto &root = prepared_statement.physical_plan->Root();
+        const bool is_prepare_only = prepare_mode == PreparedStatementMode::PREPARE_ONLY ||
+                                     root.type == PhysicalOperatorType::PREPARE;
+        const bool executes_query =
+            prepared_statement.statement_type == StatementType::SELECT_STATEMENT ||
+            (prepared_statement.statement_type == StatementType::EXECUTE_STATEMENT &&
+             prepared_statement.properties.return_type == StatementReturnType::QUERY_RESULT);
+        if (!is_prepare_only && executes_query) {
+            RecordExecutionPath("duckdb_fallback", "duckdb");
+        } else {
+            RecordExecutionPath("none", "");
+        }
         return RebindQueryInfo::DO_NOT_REBIND;
     }
     RecordFinalizedPlan();
@@ -1735,6 +1815,7 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
             original_root.types, original_root.estimated_cardinality, std::move(candidate.plan), hook_state);
         select_plan->SetRoot(native_root);
         RecordSupportDecision(execution_mode, "tqex", candidate.decision, 0);
+        RecordExecutionPath("none", "");
         RecordNativeQueryPlan();
         RecordPhysicalHandoff();
         return RebindQueryInfo::DO_NOT_REBIND;
@@ -1757,11 +1838,27 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
                               TqexSupportDecision(false, support_code, message,
                                                   candidate.decision.plan_path),
                               0);
+        RecordExecutionPath("none", "");
         RecordNativeError(message);
         throw NotImplementedException(message);
     }
 
     if (select_plan) {
+        if (PhysicalPlanContainsGpuSubtree(select_plan->Root())) {
+            RecordSupportDecision(
+                execution_mode, "tqex",
+                TqexSupportDecision(true, TqexSupportCode::SUPPORTED,
+                                    "GPU subtree pushdown"),
+                0);
+            const bool is_prepare_only = prepare_mode == PreparedStatementMode::PREPARE_ONLY ||
+                                         outer_root.type == PhysicalOperatorType::PREPARE;
+            if (is_prepare_only) {
+                RecordExecutionPath("none", "");
+            } else {
+                RecordExecutionPath("fused", "subtree_grouped_fixed_multi_agg");
+            }
+            return RebindQueryInfo::DO_NOT_REBIND;
+        }
         auto fallback_code = candidate.decision.code == TqexSupportCode::NOT_EVALUATED
                                  ? TqexSupportCode::NATIVE_PLAN_UNAVAILABLE
                                  : candidate.decision.code;
@@ -1779,6 +1876,22 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
                               TqexSupportDecision(false, fallback_code, fallback_message,
                                                   candidate.decision.plan_path),
                               0);
+        const bool is_prepare_only = prepare_mode == PreparedStatementMode::PREPARE_ONLY ||
+                                     outer_root.type == PhysicalOperatorType::PREPARE;
+        if (is_prepare_only) {
+            RecordExecutionPath("none", "");
+        } else {
+            RecordExecutionPath("duckdb_fallback", "duckdb");
+        }
+    } else if (prepare_mode != PreparedStatementMode::PREPARE_ONLY &&
+               prepared_statement.statement_type == StatementType::EXECUTE_STATEMENT &&
+               prepared_statement.properties.return_type == StatementReturnType::QUERY_RESULT &&
+               outer_root.type == PhysicalOperatorType::EXECUTE) {
+        vector<const PhysicalTqexExecution *> owners;
+        CollectPreparedNativeOwners(outer_root, owners);
+        if (owners.empty() && !PhysicalPlanContainsGpuSubtree(outer_root)) {
+            RecordPreparedDuckDbFallback();
+        }
     }
     return RebindQueryInfo::DO_NOT_REBIND;
 }
@@ -2017,13 +2130,16 @@ void TqexClientContextState::RecordNativeQueryPlan() {
     state.last_native_error.clear();
 }
 
-void TqexClientContextState::RecordNativeQueryExecution() {
+void TqexClientContextState::RecordNativeQueryExecution(NativePlanKind plan_kind) {
     auto registry = GetOrCreateResidentVarcharDictionaryRegistry();
     auto column_registry = GetOrCreateResidentColumnPageRegistry();
     registry->BeginQuery();
     column_registry->BeginQuery();
     lock_guard<mutex> guard(state_lock);
     state.native_query_executions++;
+    state.selected_engine = "tqex";
+    state.kernel_tier = "tcr_pipeline";
+    state.operator_family = NativePlanKindDefaultOperatorFamily(plan_kind);
     state.last_native_error.clear();
     state.native_scan_time_ns = 0;
     state.native_append_time_ns = 0;
@@ -2035,6 +2151,20 @@ void TqexClientContextState::RecordNativeQueryExecution() {
     state.aggregate_batch_cache_hit = false;
     state.aggregate_batch_cache_bytes = 0;
     state.cuda_graph_hit = false;
+}
+
+void TqexClientContextState::RecordExecutionPath(string kernel_tier_p,
+                                                 string operator_family_p) {
+    lock_guard<mutex> guard(state_lock);
+    state.kernel_tier = std::move(kernel_tier_p);
+    state.operator_family = std::move(operator_family_p);
+}
+
+void TqexClientContextState::RecordPreparedDuckDbFallback() {
+    lock_guard<mutex> guard(state_lock);
+    state.selected_engine = "duckdb";
+    state.kernel_tier = "duckdb_fallback";
+    state.operator_family = "duckdb";
 }
 
 void TqexClientContextState::RecordNativeProfile(idx_t scan_time_ns,

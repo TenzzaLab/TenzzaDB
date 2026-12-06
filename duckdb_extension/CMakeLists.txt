@@ -45,6 +45,7 @@ set(EXTENSION_SOURCES
     src/tqex/execution/numeric_filter_graph_cache.cpp
     src/tqex/resident_column_page_cache.cpp
     src/tqex/resident_varchar_dictionary_cache.cpp
+    src/tqex/logical_tqex_subtree.cpp
     src/tqex/physical_tqex_execution.cpp
     src/tqex_plan_generator.cpp
     src/tqex_optimizer_hook.cpp)

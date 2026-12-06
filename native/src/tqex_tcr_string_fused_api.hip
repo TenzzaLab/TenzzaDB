@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Coarse-grained reusable TileLang-backed fused string TCR GPU operators:
-//   1. tqex_tl_string_distinct_v1 : exact streaming COUNT(DISTINCT varchar) (Q06 & general)
+//   1. tqex_tl_string_distinct_v1 : exact streaming COUNT(DISTINCT varchar)
 //   2. tqex_tl_string_key_agg_v1  : fused [host-extract|identity] + AVG(len) + COUNT(*)
-//                                   + lock-free MIN(str) + HAVING + Top-N (Q29 & general)
+//                                   + lock-free MIN(str) + HAVING + Top-N
 // Zero LibTorch dependency; compiles identically for NVIDIA CUDA and AMD ROCm HIP.
 #include "tqex_tcr_fused_c_api.h"
 #include "tqex_tl_tcr_generated.hpp"
@@ -474,7 +474,7 @@ int StrDistinctFinish(void *raw, uint64_t *distinct_count) {
 void StrDistinctDestroy(void *raw) { delete static_cast<StrDistinctState *>(raw); }
 
 // ============================================================================
-// 2. Fused String Transform + Length + Grouped Hash-Agg + Lock-Free MIN + HAVING (Q29)
+// 2. Fused String Transform + Length + Grouped Hash-Agg + Lock-Free MIN + HAVING
 // ============================================================================
 constexpr uint64_t kUnsetMinDesc = 0xFFFFFFFFFFFFFFFFULL;
 constexpr uint32_t kStrAggMaxCandidates = 4096u;
@@ -1016,7 +1016,7 @@ int StrKeyAggFinish(void *raw, uint64_t min_count_exclusive, int32_t descending,
 void StrKeyAggDestroy(void *raw) { delete static_cast<StrKeyAggState *>(raw); }
 
 // ============================================================================
-// 3. TileLang Shared-Memory Horspool Substring Filter (Q21, Q22, Q23)
+// 3. TileLang Shared-Memory Horspool Substring Filter
 // ============================================================================
 static void PrepareHorspoolPattern(const uint8_t *lit, unsigned len,
                                    uint8_t pat[64], uint8_t shift[16]) {
@@ -1592,7 +1592,7 @@ int SmallGroupedAggRun(const SmallGroupedAggInput *in, unsigned window,
 }
 
 // ============================================================================
-// 5. Exact Weighted String Group-By Count Top-N (Q34, Q35, Q13 & general)
+// 5. Exact Weighted String Group-By Count Top-N (general GROUP BY varchar ORDER BY COUNT(*) DESC LIMIT K)
 //    100% Lock-Free, Zero-Spin, Wave32/Wave64 Deadlock-Free!
 //    Supports BOTH weighted uncompressed slots (Dict) AND GPU FSST batch slots!
 // ============================================================================

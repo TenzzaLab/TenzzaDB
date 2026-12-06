@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Unit & stress tests for Wave 1 TileLang-backed fused TCR GPU operators."""
+"""Unit & stress tests for TileLang-backed fused TCR GPU operators."""
 
 import ctypes
 import os
@@ -453,7 +453,7 @@ def test_pair_heavy(lib):
     api = lib.tqex_tl_pair_heavy_v1().contents
     rng = np.random.default_rng(999)
 
-    # Case A: Heavy hitters + 99% unique singletons (Q33-like!)
+    # Case A: Heavy hitters + 99% unique singletons
     N_single = 800_000
     k0_single = np.arange(1, N_single + 1, dtype=np.int64) * 1000003
     k1_single = rng.integers(-100000, 100000, size=N_single, dtype=np.int64)
@@ -609,7 +609,7 @@ def _ref_extract_host(s: bytes) -> bytes:
 
 def test_string_key_agg(lib):
     api = lib.tqex_tl_string_key_agg_v1().contents
-    # Test Q29-like host extraction + identical 8-byte prefix ("http://www.") MIN + edge cases + weights!
+    # Test URL host extraction + identical 8-byte prefix ("http://www.") MIN + edge cases + weights!
     samples = [
         # (url_bytes, weight)
         (b"http://www.alpha.com/zzz", 5),
@@ -846,7 +846,7 @@ def test_small_grouped_agg(lib):
         assert urls[w.min0_row] == emin0
         assert titles[w.min1_row] == emin1
         assert w.distinct_count == len(edist)
-    print("PASS: test_small_grouped_agg (Q23-shape: NOT LIKE + 2x MIN + COUNT(DISTINCT i64) + NULLs)")
+    print("PASS: test_small_grouped_agg (NOT LIKE + 2x MIN + COUNT(DISTINCT i64) + NULLs)")
 
 
 def _fsst_encode_segment(strings: list[bytes], symbols: list[bytes]):
@@ -1207,6 +1207,32 @@ class ResSelectiveGroupSpec(ctypes.Structure):
     ]
 
 
+class TqexGpuMultiAggFilter(ctypes.Structure):
+    _fields_ = [
+        ("col_id", ctypes.c_uint32),
+        ("pred_op", ctypes.c_int32),
+        ("val", ctypes.c_int64),
+    ]
+
+
+class TqexGpuMultiAggKey(ctypes.Structure):
+    _fields_ = [
+        ("col_id", ctypes.c_uint32),
+        ("transform", ctypes.c_int32),
+        ("cmp_val", ctypes.c_int64),
+    ]
+
+
+class TqexGpuMultiAggSpec(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_int32),
+        ("col_id", ctypes.c_uint32),
+        ("aux_op", ctypes.c_int32),
+        ("_pad", ctypes.c_int32),
+        ("aux_val", ctypes.c_int64),
+    ]
+
+
 class GpuColumnStoreAPI(ctypes.Structure):
     _fields_ = [
         ("has_col", ctypes.CFUNCTYPE(ctypes.c_int32, ColKey)),
@@ -1238,6 +1264,27 @@ class GpuColumnStoreAPI(ctypes.Structure):
         ("res_point_select_i64", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int64, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32))),
         ("res_filtered_topn", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ResFilteredTopNSpec), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ResTopNStrEmitFn, ctypes.c_void_p)),
         ("res_selective_grouped_topn", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ResSelectiveGroupSpec), ResSelectiveGroupEmitFn, ctypes.c_void_p)),
+        (
+            "res_grouped_fixed_multi_agg",
+            ctypes.CFUNCTYPE(
+                ctypes.c_int,
+                ctypes.c_uint64,
+                ctypes.c_uint64,
+                ctypes.POINTER(TqexGpuMultiAggFilter),
+                ctypes.c_int,
+                ctypes.POINTER(TqexGpuMultiAggKey),
+                ctypes.c_int,
+                ctypes.POINTER(TqexGpuMultiAggSpec),
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int64),
+                ctypes.POINTER(ctypes.c_uint8),
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.POINTER(ctypes.c_int64),
+                ctypes.POINTER(ctypes.c_int64),
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int),
+            ),
+        ),
     ]
 
 
@@ -1305,7 +1352,7 @@ def _upload_dict_col(api, th, N, col_idx, strings):
     assert api.has_col(key) == 4  # COL_VARCHAR_DICT
 
 
-def test_gpu_column_store_waves1_to_4(lib):
+def test_gpu_column_store_operators(lib):
     lib.tqex_gpu_column_store_v1.restype = ctypes.POINTER(GpuColumnStoreAPI)
     api = lib.tqex_gpu_column_store_v1().contents
     api.clear_all()
@@ -1316,20 +1363,20 @@ def test_gpu_column_store_waves1_to_4(lib):
     N = 4096
     kNoCol = 0xFFFFFFFF
 
-    # Fixed columns: col0=RegionID(i32), col1=UserID(i64, spans full signed range!), col2=AdvEngineID(i16), col3=EventTime(i64 us)
+    # Fixed columns: col0=group_i32(i32), col1=entity_id(i64, spans full signed range!), col2=flag_i16(i16), col3=ts_us(i64 us)
     region = rng.integers(0, 20, size=N, dtype=np.int32)
     # Include INT64_MIN/MAX extremes to guard against signed range overflow UB!
-    user_pool = np.array([-(1 << 62), (1 << 62) + 7, 0, 42, 1001, 2002, 3003, 4004, 5005, 6006], dtype=np.int64)
-    userid = user_pool[rng.integers(0, len(user_pool), size=N)]
+    id_pool = np.array([-(1 << 62), (1 << 62) + 7, 0, 42, 1001, 2002, 3003, 4004, 5005, 6006], dtype=np.int64)
+    entity_ids = id_pool[rng.integers(0, len(id_pool), size=N)]
     adv = rng.integers(0, 4, size=N, dtype=np.int16)
-    evtime = (np.int64(1373000000) + rng.integers(0, 3600, size=N, dtype=np.int64)) * np.int64(1_000_000)
+    ts_us = (np.int64(1373000000) + rng.integers(0, 3600, size=N, dtype=np.int64)) * np.int64(1_000_000)
 
-    for cidx, arr, w in [(0, region, 4), (1, userid, 8), (2, adv, 2), (3, evtime, 8)]:
+    for cidx, arr, w in [(0, region, 4), (1, entity_ids, 8), (2, adv, 2), (3, ts_us, 8)]:
         assert api.upload_fixed(ColKey(th, N, cidx, 0), arr.ctypes.data, w, None, N, 0) == 0
         assert api.has_col(ColKey(th, N, cidx, 0)) == 1
     assert api.resident_bytes() > 0
 
-    # Dict-encoded VARCHAR columns: col4=URL, col5=SearchPhrase
+    # Dict-encoded VARCHAR columns: col4=url_col, col5=phrase_col
     url_pool = [
         b"http://www.google.com/search?q=1",
         b"https://www.google.org/a",
@@ -1344,14 +1391,14 @@ def test_gpu_column_store_waves1_to_4(lib):
     _upload_dict_col(api, th, N, 4, urls)
     _upload_dict_col(api, th, N, 5, sps)
 
-    # Wave 1: ResFixedReduce, ResDistinctI64, ResStringDistinct, ResStringContainsCount, ResFixedCountTopN, ResFixedLenAvgTopN, ResStringKeyAgg, ResStringCountTopN
+    # Core operators: ResFixedReduce, ResDistinctI64, ResStringDistinct, ResStringContainsCount, ResFixedCountTopN, ResFixedLenAvgTopN, ResStringKeyAgg, ResStringCountTopN
     fr = FixedReduceResult()
     assert api.res_fixed_reduce(th, N, 2, kNoCol, 0, 0, 0, ctypes.byref(fr)) == 0
     assert fr.count0 == int(np.sum(adv != 0))
 
     d_u = ctypes.c_uint64(0)
     assert api.res_distinct_i64(th, N, 1, ctypes.byref(d_u)) == 0
-    assert d_u.value == len(set(userid.tolist()))
+    assert d_u.value == len(set(entity_ids.tolist()))
 
     d_s = ctypes.c_uint64(0)
     assert api.res_string_distinct(th, N, 5, ctypes.byref(d_s)) == 0
@@ -1369,7 +1416,7 @@ def test_gpu_column_store_waves1_to_4(lib):
     fc_n = ctypes.c_uint(0)
     assert api.res_fixed_count_topn(th, N, 1, 0, 0, 5, fc_out, ctypes.byref(fc_n)) == 0
     u_counts = {}
-    for v in userid.tolist():
+    for v in entity_ids.tolist():
         u_counts[v] = u_counts.get(v, 0) + 1
     want_fc = sorted(u_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
     assert [(fc_out[i].key, fc_out[i].count) for i in range(fc_n.value)] == want_fc
@@ -1399,31 +1446,31 @@ def test_gpu_column_store_waves1_to_4(lib):
     want_sct = sorted(sp_cnt.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
     assert sct_got == want_sct
 
-    # Wave 2: ResFixedGroupedDistinctI64 (Q09 & Q10) + ResPairHeavyAgg (Q31-Q33)
+    # Grouped distinct & pair heavy-hitter: ResFixedGroupedDistinctI64 + ResPairHeavyAgg
     for by_cnt in (0, 1):
-        w2_out = (ResIntDistinctRow * 5)()
-        w2_n = ctypes.c_uint(0)
-        assert api.res_fixed_grouped_distinct_i64(th, N, 0, 1, 2, 2, by_cnt, 5, w2_out, ctypes.byref(w2_n)) == 0
-        assert w2_n.value == 5
+        gd_out = (ResIntDistinctRow * 5)()
+        gd_n = ctypes.c_uint(0)
+        assert api.res_fixed_grouped_distinct_i64(th, N, 0, 1, 2, 2, by_cnt, 5, gd_out, ctypes.byref(gd_n)) == 0
+        assert gd_n.value == 5
         grp = {}
-        for r_v, u_v, a_v in zip(region.tolist(), userid.tolist(), adv.tolist()):
+        for r_v, u_v, a_v in zip(region.tolist(), entity_ids.tolist(), adv.tolist()):
             g = grp.setdefault(r_v, [0, set(), 0])
             g[0] += 1
             g[1].add(u_v)
             g[2] += a_v
-        want_w2 = sorted(
+        want_gd = sorted(
             [(k, v[0], len(v[1]), v[2]) for k, v in grp.items()],
             key=lambda x: (-x[1], x[0]) if by_cnt else (-x[2], x[0]),
         )[:5]
-        got_w2 = [(w2_out[i].key, w2_out[i].rows, w2_out[i].distinct, (w2_out[i].sum_hi << 32) + w2_out[i].sum_lo) for i in range(w2_n.value)]
-        assert got_w2 == want_w2, f"Wave2 grouped distinct (by_cnt={by_cnt}) mismatch: {got_w2} vs {want_w2}"
+        got_gd = [(gd_out[i].key, gd_out[i].rows, gd_out[i].distinct, (gd_out[i].sum_hi << 32) + gd_out[i].sum_lo) for i in range(gd_n.value)]
+        assert got_gd == want_gd, f"grouped distinct (by_cnt={by_cnt}) mismatch: {got_gd} vs {want_gd}"
 
     p_out = (ResPairAggRow * 5)()
     p_n = ctypes.c_uint(0)
     assert api.res_pair_heavy_agg(th, N, 0, 2, 2, 2, 5, 5, p_out, ctypes.byref(p_n)) == 0
     assert p_n.value == 5
 
-    # Wave 3: ResCompositeStrCountTopN, ResStrDistinctGroupAgg, ResContainsGroupedAgg
+    # String & composite grouped operators: ResCompositeStrCountTopN, ResStrDistinctGroupAgg, ResContainsGroupedAgg
     c_got = []
     def on_comp(_u, k0, k1, mask, sb, sl, snull, cnt):
         c_got.append((int(k0), None if snull else (ctypes.string_at(sb, sl) if sl else b""), int(cnt)))
@@ -1461,12 +1508,12 @@ def test_gpu_column_store_waves1_to_4(lib):
     assert api.res_contains_grouped_agg(ctypes.byref(cg_spec), ResContainsGroupEmitFn(on_cg), None) == 0
     assert len(cg_got) == 3
 
-    # Wave 4: ResPointSelectI64, ResFilteredTopN, ResSelectiveGroupedTopN
+    # Selective point lookup, filtered Top-N & selective grouped: ResPointSelectI64, ResFilteredTopN, ResSelectiveGroupedTopN
     pt_ids = (ctypes.c_uint32 * N)()
     pt_n = ctypes.c_uint32(0)
-    target_u = int(user_pool[0])
+    target_u = int(id_pool[0])
     assert api.res_point_select_i64(th, N, 1, target_u, N, pt_ids, ctypes.byref(pt_n)) == 0
-    assert pt_n.value == int(np.sum(userid == target_u))
+    assert pt_n.value == int(np.sum(entity_ids == target_u))
 
     ft_spec = ResFilteredTopNSpec()
     ft_spec.table_hash = th
@@ -1510,7 +1557,555 @@ def test_gpu_column_store_waves1_to_4(lib):
 
     api.clear_all()
     assert api.resident_bytes() == 0
-    print("PASS: test_gpu_column_store_waves1_to_4 (DictBuilder + Waves 1-4 resident GPU TCR operators)")
+    print("PASS: test_gpu_column_store_operators (DictBuilder + resident GPU TCR operators)")
+
+
+def _i128_from_parts(hi: int, lo: int) -> int:
+    return (int(hi) << 64) + int(lo)
+
+
+def _i64_from_u64(u: int) -> int:
+    u = int(u) & 0xFFFFFFFFFFFFFFFF
+    return u - (1 << 64) if u >= (1 << 63) else u
+
+
+def test_res_grouped_fixed_multi_agg(lib):
+    import datetime
+    import time
+
+    lib.tqex_gpu_column_store_v1.restype = ctypes.POINTER(GpuColumnStoreAPI)
+    api = lib.tqex_gpu_column_store_v1().contents
+    api.clear_all()
+
+    # Enum constants matching native/include/tqex_gpu_column_store_c_api.h
+    MA_PRED_EQ, MA_PRED_NE, MA_PRED_LT, MA_PRED_LE, MA_PRED_GT, MA_PRED_GE = 0, 1, 2, 3, 4, 5
+    MA_PRED_IS_NULL, MA_PRED_IS_NOT_NULL = 6, 7
+
+    MA_KEY_IDENTITY = 0
+    MA_KEY_TS_HOUR, MA_KEY_TS_MINUTE = 1, 2
+    MA_KEY_DATE_DAY, MA_KEY_DATE_MONTH, MA_KEY_DATE_YEAR = 3, 4, 5
+    MA_KEY_COND_NE, MA_KEY_COND_EQ = 6, 7
+    MA_KEY_COND_GT, MA_KEY_COND_GE, MA_KEY_COND_LT, MA_KEY_COND_LE = 8, 9, 10, 11
+
+    MA_AGG_COUNT_STAR, MA_AGG_COUNT_NONNULL = 0, 1
+    MA_AGG_SUM_I64, MA_AGG_AVG_I64 = 2, 3
+    MA_AGG_MIN_I64, MA_AGG_MAX_I64 = 4, 5
+    MA_AGG_SUM_COND_COUNT, MA_AGG_COUNT_DISTINCT_I64 = 6, 7
+    kNoCol = 0xFFFFFFFF
+
+    def run_multi_agg(th, N, filters, keys, aggs, max_out):
+        nf = len(filters)
+        nk = len(keys)
+        na = len(aggs)
+        f_arr = (TqexGpuMultiAggFilter * nf)(*filters) if nf else None
+        k_arr = (TqexGpuMultiAggKey * nk)(*keys) if nk else None
+        a_arr = (TqexGpuMultiAggSpec * na)(*aggs) if na else None
+        out_keys = np.zeros(max(1, nk * max_out), dtype=np.int64)
+        out_knulls = np.zeros(max(1, nk * max_out), dtype=np.uint8)
+        out_lo = np.zeros(max(1, na * max_out), dtype=np.uint64)
+        out_hi = np.zeros(max(1, na * max_out), dtype=np.int64)
+        out_cnt = np.zeros(max(1, na * max_out), dtype=np.int64)
+        out_ng = ctypes.c_int(0)
+        rc = api.res_grouped_fixed_multi_agg(
+            th, N, f_arr, nf, k_arr, nk, a_arr, na,
+            out_keys.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)) if nk and max_out else None,
+            out_knulls.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if nk and max_out else None,
+            out_lo.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)) if na and max_out else None,
+            out_hi.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)) if na and max_out else None,
+            out_cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)) if na and max_out else None,
+            max_out,
+            ctypes.byref(out_ng),
+        )
+        return rc, out_ng.value, out_keys, out_knulls, out_lo, out_hi, out_cnt
+
+    def upload_col(th, N, cid, arr, width, valid=None):
+        v_ptr = valid.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)) if valid is not None else None
+        has_null = 1 if valid is not None else 0
+        assert api.upload_fixed(ColKey(th, N, cid, 0), arr.ctypes.data, width, v_ptr, N, has_null) == 0
+
+    rng = np.random.default_rng(202612)
+    th = 0x1122334455667788
+    N = 150_000  # spans 3 x 64K blocks for ZoneMap testing
+
+    # Col 0: filter/small key (int32), with intentional block-level range separation
+    c_filt = np.empty(N, dtype=np.int32)
+    c_filt[:65536] = rng.integers(0, 10, size=65536, dtype=np.int32)
+    c_filt[65536:131072] = rng.integers(100, 110, size=65536, dtype=np.int32)
+    c_filt[131072:] = rng.integers(200, 210, size=N - 131072, dtype=np.int32)
+    v_filt = (rng.random(N) > 0.05).astype(np.uint8)
+
+    # Col 1: huge signed int64 (triggers true >64-bit 128-bit SUM + negative values + NULLs)
+    c_big = rng.integers(-(1 << 61), (1 << 61), size=N, dtype=np.int64)
+    c_big[0] = (1 << 63) - 1
+    c_big[1] = -(1 << 63)
+    c_big[2] = -1
+    c_big[3] = 0
+    v_big = (rng.random(N) > 0.12).astype(np.uint8)
+    v_big[:4] = 1
+    # Bias heavily positive so SUM exceeds 2^63 - 1 easily!
+    c_big_pos = np.full(N, (1 << 58), dtype=np.int64)
+    c_big_pos[::7] = -(1 << 55)
+    c_big_pos[:4] = np.array([(1 << 62), -(1 << 62), -1, 0], dtype=np.int64)
+
+    # Col 2: calendar dates (days since 1970-01-01), including leap years and pre-1970!
+    epoch = datetime.date(1970, 1, 1)
+    special_dates = [
+        datetime.date(1900, 2, 28),
+        datetime.date(1900, 3, 1),
+        datetime.date(1969, 12, 31),
+        datetime.date(1970, 1, 1),
+        datetime.date(2000, 2, 29),
+        datetime.date(2000, 3, 1),
+        datetime.date(2012, 2, 29),
+        datetime.date(2013, 7, 1),
+        datetime.date(2013, 7, 31),
+        datetime.date(2024, 2, 29),
+        datetime.date(2100, 2, 28),
+    ]
+    special_days = np.array([(d - epoch).days for d in special_dates], dtype=np.int32)
+    c_date = special_days[rng.integers(0, len(special_days), size=N)]
+    v_date = (rng.random(N) > 0.08).astype(np.uint8)
+
+    # Col 3: small-domain date column (span < 64: July 1..31 2013 -> bitmask COUNT(DISTINCT)!)
+    base_day = (datetime.date(2013, 7, 1) - epoch).days
+    c_small_day = (base_day + rng.integers(0, 31, size=N)).astype(np.int32)
+    v_small_day = (rng.random(N) > 0.10).astype(np.uint8)
+
+    # Col 4: timestamps in microseconds (including negative pre-1970 boundary values!)
+    ts_special = np.array([
+        -3_600_000_001,  # 1969-12-31 22:59:59.999999 -> hour 22, min 59
+        -3_600_000_000,  # 1969-12-31 23:00:00.000000 -> hour 23, min 0
+        -60_000_001,     # 1969-12-31 23:58:59.999999 -> hour 23, min 58
+        -60_000_000,     # 1969-12-31 23:59:00.000000 -> hour 23, min 59
+        -1,              # 1969-12-31 23:59:59.999999 -> hour 23, min 59
+        0,               # 1970-01-01 00:00:00.000000 -> hour 0, min 0
+        3_660_000_000,   # 1970-01-01 01:01:00.000000 -> hour 1, min 1
+        86_399_999_999,  # 1970-01-01 23:59:59.999999 -> hour 23, min 59
+    ], dtype=np.int64)
+    c_ts = (np.int64(1_372_636_800) + rng.integers(0, 86400 * 3, size=N, dtype=np.int64)) * np.int64(1_000_000)
+    c_ts[:len(ts_special)] = ts_special
+    v_ts = (rng.random(N) > 0.04).astype(np.uint8)
+    v_ts[:len(ts_special)] = 1
+
+    # Col 5: arbitrary 64-bit distinct values (includes 0, -1, INT64_MIN, INT64_MAX + NULLs)
+    dist_pool = np.concatenate([
+        np.array([0, -1, -(1 << 63), (1 << 63) - 1], dtype=np.int64),
+        rng.integers(-(1 << 60), (1 << 60), size=2000, dtype=np.int64),
+    ])
+    c_arb_dist = dist_pool[rng.integers(0, len(dist_pool), size=N)]
+    v_arb_dist = (rng.random(N) > 0.07).astype(np.uint8)
+
+    # Col 6: medium-span direct key (0..499 -> 64 < S <= 65536 global direct path!)
+    c_med_key = rng.integers(0, 500, size=N, dtype=np.int32)
+    v_med_key = (rng.random(N) > 0.05).astype(np.uint8)
+
+    # Col 7: wide hash key (span > 65536, ~3000 distinct values -> hash-table path!)
+    wide_pool = np.concatenate([
+        np.array([0, -1, -(1 << 62), (1 << 62)], dtype=np.int64),
+        rng.integers(-(1 << 50), (1 << 50), size=3000, dtype=np.int64),
+    ])
+    c_wide_key = wide_pool[rng.integers(0, len(wide_pool), size=N)]
+    v_wide_key = (rng.random(N) > 0.06).astype(np.uint8)
+
+    # Col 8: conditional flag col (0..3, nullable)
+    c_flag = rng.integers(0, 4, size=N, dtype=np.int16)
+    v_flag = (rng.random(N) > 0.15).astype(np.uint8)
+
+    # Col 9: all-NULL column (to verify NULL-only MIN/MAX/SUM/AVG/COUNT behavior!)
+    c_allnull = np.zeros(N, dtype=np.int64)
+    v_allnull = np.zeros(N, dtype=np.uint8)
+
+    upload_col(th, N, 0, c_filt, 4, v_filt)
+    upload_col(th, N, 1, c_big_pos, 8, v_big)
+    upload_col(th, N, 2, c_date, 4, v_date)
+    upload_col(th, N, 3, c_small_day, 4, v_small_day)
+    upload_col(th, N, 4, c_ts, 8, v_ts)
+    upload_col(th, N, 5, c_arb_dist, 8, v_arb_dist)
+    upload_col(th, N, 6, c_med_key, 4, v_med_key)
+    upload_col(th, N, 7, c_wide_key, 8, v_wide_key)
+    upload_col(th, N, 8, c_flag, 2, v_flag)
+    upload_col(th, N, 9, c_allnull, 8, v_allnull)
+    upload_col(th, N, 10, c_big, 8, None)  # non-null 64-bit signed values
+
+    # ------------------------------------------------------------------
+    # 1. Ungrouped multi-agg (num_keys = 0): all 8 agg kinds + 128-bit sum
+    # ------------------------------------------------------------------
+    flts = [
+        TqexGpuMultiAggFilter(0, MA_PRED_GE, 100),
+        TqexGpuMultiAggFilter(0, MA_PRED_LE, 205),
+        TqexGpuMultiAggFilter(8, MA_PRED_IS_NOT_NULL, 0),
+    ]
+    aggs_u = [
+        TqexGpuMultiAggSpec(MA_AGG_COUNT_STAR, kNoCol, 0, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_COUNT_NONNULL, 1, 0, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_SUM_I64, 1, 0, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_AVG_I64, 10, 0, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_MIN_I64, 2, MA_KEY_DATE_DAY, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_MAX_I64, 2, MA_KEY_DATE_YEAR, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_SUM_COND_COUNT, 8, MA_PRED_GT, 0, 1),
+        TqexGpuMultiAggSpec(MA_AGG_COUNT_DISTINCT_I64, 5, 0, 0, 0),
+    ]
+    rc, ng, _, _, lo, hi, cnt = run_multi_agg(th, N, flts, [], aggs_u, 1)
+    assert rc == 0 and ng == 1
+    mask = (v_filt != 0) & (c_filt >= 100) & (c_filt <= 205) & (v_flag != 0)
+    idx_m = np.nonzero(mask)[0]
+    assert int(lo[0]) == len(idx_m) and int(cnt[0]) == len(idx_m)
+    m_big = mask & (v_big != 0)
+    assert int(lo[1]) == int(np.sum(m_big)) and int(cnt[1]) == int(np.sum(m_big))
+    want_sum128 = sum(int(x) for x in c_big_pos[m_big])
+    assert abs(want_sum128) > (1 << 63), "test must overflow 64-bit signed sum"
+    assert _i128_from_parts(hi[2], lo[2]) == want_sum128
+    assert int(cnt[2]) == int(np.sum(m_big))
+    want_avg_sum128 = sum(int(x) for x in c_big[mask])
+    assert _i128_from_parts(hi[3], lo[3]) == want_avg_sum128
+    assert int(cnt[3]) == len(idx_m)
+    m_date = mask & (v_date != 0)
+    py_dates = [epoch + datetime.timedelta(days=int(d)) for d in np.unique(c_date[m_date])]
+    assert _i64_from_u64(lo[4]) == min(d.day for d in py_dates)
+    assert int(cnt[4]) == int(np.sum(m_date))
+    assert _i64_from_u64(lo[5]) == max(d.year for d in py_dates)
+    assert int(cnt[5]) == int(np.sum(m_date))
+    want_cond = int(np.sum(mask & (v_flag != 0) & (c_flag > 1)))
+    assert int(lo[6]) == want_cond and int(cnt[6]) == len(idx_m)
+    m_dist = mask & (v_arb_dist != 0)
+    assert int(lo[7]) == len(np.unique(c_arb_dist[m_dist]))
+
+    # Ungrouped small-domain distinct + all-NULL column + IS_NULL filter
+    aggs_u2 = [
+        TqexGpuMultiAggSpec(MA_AGG_COUNT_DISTINCT_I64, 3, 0, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_SUM_I64, 9, 0, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_MIN_I64, 9, MA_KEY_IDENTITY, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_SUM_COND_COUNT, 9, MA_PRED_EQ, 0, 0),
+    ]
+    rc, ng, _, _, lo, hi, cnt = run_multi_agg(
+        th, N, [TqexGpuMultiAggFilter(8, MA_PRED_IS_NULL, 0)], [], aggs_u2, 1
+    )
+    assert rc == 0 and ng == 1
+    m_null = v_flag == 0
+    assert int(lo[0]) == len(np.unique(c_small_day[m_null & (v_small_day != 0)]))
+    assert int(lo[1]) == 0 and int(hi[1]) == 0 and int(cnt[1]) == 0
+    assert int(lo[2]) == 0 and int(cnt[2]) == 0
+    assert int(lo[3]) == 0 and int(cnt[3]) == int(np.sum(m_null))
+
+    # Ungrouped 0-matching-rows: ZoneMap-pruned AND row-level-pruned -> ng == 1!
+    for empty_flts in [
+        [TqexGpuMultiAggFilter(0, MA_PRED_GT, 999999)],  # ZoneMap pruned
+        [TqexGpuMultiAggFilter(0, MA_PRED_GT, 105), TqexGpuMultiAggFilter(0, MA_PRED_LT, 102)],  # row pruned
+    ]:
+        rc, ng, _, _, lo, hi, cnt = run_multi_agg(th, N, empty_flts, [], aggs_u, 1)
+        assert rc == 0 and ng == 1
+        for a in range(len(aggs_u)):
+            assert int(lo[a]) == 0 and int(hi[a]) == 0 and int(cnt[a]) == 0
+
+    # ------------------------------------------------------------------
+    # 2. Direct SMEM grouped: TS_HOUR, TS_MINUTE, DATE_DAY/MONTH/YEAR, COND_NE + NULL keys
+    # ------------------------------------------------------------------
+    # 2a. TS_HOUR (direct SMEM S<=25) with negative timestamps + small & arb distinct!
+    aggs_g = [
+        TqexGpuMultiAggSpec(MA_AGG_COUNT_STAR, kNoCol, 0, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_SUM_I64, 1, 0, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_MIN_I64, 2, MA_KEY_DATE_DAY, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_MAX_I64, 10, MA_KEY_IDENTITY, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_SUM_COND_COUNT, 8, MA_PRED_NE, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_COUNT_DISTINCT_I64, 3, 0, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_COUNT_DISTINCT_I64, 5, 0, 0, 0),
+    ]
+    rc, ng, ok, okn, lo, hi, cnt = run_multi_agg(
+        th, N, [], [TqexGpuMultiAggKey(4, MA_KEY_TS_HOUR, 0)], aggs_g, 64
+    )
+    assert rc == 0 and ng == 25  # 0..23 + NULL!
+    got_hr = {}
+    for g in range(ng):
+        k = None if okn[g] else int(ok[g])
+        got_hr[k] = (
+            int(lo[0 * 64 + g]),
+            _i128_from_parts(hi[1 * 64 + g], lo[1 * 64 + g]) if cnt[1 * 64 + g] > 0 else None,
+            int(cnt[1 * 64 + g]),
+            _i64_from_u64(lo[2 * 64 + g]) if cnt[2 * 64 + g] > 0 else None,
+            _i64_from_u64(lo[3 * 64 + g]) if cnt[3 * 64 + g] > 0 else None,
+            int(lo[4 * 64 + g]),
+            int(lo[5 * 64 + g]),
+            int(lo[6 * 64 + g]),
+        )
+    # Build Python oracle for TS_HOUR
+    hr_keys = np.where(v_ts != 0, (c_ts // 3_600_000_000) % 24, -1)
+    # Verify negative floor division in Python matches
+    assert int((np.int64(-1) // np.int64(3_600_000_000)) % 24) == 23
+    assert int((np.int64(-3_600_000_001) // np.int64(3_600_000_000)) % 24) == 22
+    for hv in list(range(24)) + [-1]:
+        k = None if hv == -1 else hv
+        m = hr_keys == hv
+        mb = m & (v_big != 0)
+        md = m & (v_date != 0)
+        msd = m & (v_small_day != 0)
+        mad = m & (v_arb_dist != 0)
+        exp_min_d = min((epoch + datetime.timedelta(days=int(d))).day for d in np.unique(c_date[md])) if np.any(md) else None
+        want = (
+            int(np.sum(m)),
+            sum(int(x) for x in c_big_pos[mb]) if np.any(mb) else None,
+            int(np.sum(mb)),
+            exp_min_d,
+            int(c_big[m].max()) if np.any(m) else None,
+            int(np.sum(m & (v_flag != 0) & (c_flag != 0))),
+            len(np.unique(c_small_day[msd])),
+            len(np.unique(c_arb_dist[mad])),
+        )
+        assert got_hr[k] == want, f"TS_HOUR key={k}: got {got_hr[k]} vs want {want}"
+
+    # 2b. Calendar exactness: 2-key (DATE_YEAR, DATE_DAY) + DATE_MONTH verification on leap years & 1969-12-31
+    rc, ng, ok, okn, lo, hi, cnt = run_multi_agg(
+        th, N, [],
+        [TqexGpuMultiAggKey(2, MA_KEY_DATE_YEAR, 0), TqexGpuMultiAggKey(2, MA_KEY_DATE_DAY, 0)],
+        [TqexGpuMultiAggSpec(MA_AGG_COUNT_STAR, kNoCol, 0, 0, 0),
+         TqexGpuMultiAggSpec(MA_AGG_MIN_I64, 2, MA_KEY_DATE_MONTH, 0, 0)],
+        256,
+    )
+    assert rc == 0
+    got_yd = {}
+    for g in range(ng):
+        k0 = None if okn[g] else int(ok[g])
+        k1 = None if okn[256 + g] else int(ok[256 + g])
+        got_yd[(k0, k1)] = (int(lo[g]), _i64_from_u64(lo[256 + g]) if cnt[256 + g] > 0 else None)
+    want_yd = {}
+    for d in special_dates:
+        m = (v_date != 0) & (c_date == (d - epoch).days)
+        k = (d.year, d.day)
+        prev = want_yd.get(k)
+        c_here = int(np.sum(m))
+        if c_here > 0:
+            if prev is None:
+                want_yd[k] = [c_here, d.month]
+            else:
+                prev[0] += c_here
+                prev[1] = min(prev[1], d.month)
+    if np.any(v_date == 0):
+        want_yd[(None, None)] = [int(np.sum(v_date == 0)), None]
+    want_yd_t = {k: (v[0], v[1]) for k, v in want_yd.items()}
+    assert got_yd == want_yd_t, f"DATE (YEAR, DAY) mismatch: {got_yd} vs {want_yd_t}"
+
+    # 2c. KEY_COND_NE (0/1 + NULL) + TS_MINUTE
+    rc, ng, ok, okn, lo, hi, cnt = run_multi_agg(
+        th, N, [],
+        [TqexGpuMultiAggKey(8, MA_KEY_COND_NE, 0), TqexGpuMultiAggKey(4, MA_KEY_TS_MINUTE, 0)],
+        [TqexGpuMultiAggSpec(MA_AGG_COUNT_STAR, kNoCol, 0, 0, 0)],
+        512,
+    )
+    assert rc == 0
+    assert int(np.sum(lo[:ng])) == N
+    # Spot check negative minute -60_000_001 -> minute 58
+    got_cm = {(None if okn[g] else int(ok[g]), None if okn[512 + g] else int(ok[512 + g])): int(lo[g]) for g in range(ng)}
+    min_keys = np.where(v_ts != 0, (c_ts // 60_000_000) % 60, -1)
+    cond_keys = np.where(v_flag != 0, (c_flag != 0).astype(np.int64), -1)
+    for cv in (-1, 0, 1):
+        for mv in (-1, 0, 58, 59):
+            c_want = int(np.sum((cond_keys == cv) & (min_keys == mv)))
+            k_t = (None if cv == -1 else cv, None if mv == -1 else mv)
+            assert got_cm.get(k_t, 0) == c_want, f"COND_NE+TS_MIN {k_t}: got {got_cm.get(k_t, 0)} want {c_want}"
+
+    # 2d. Direct Global Path (64 < S <= 65536: col 6 has 500 + NULL = 501 slots) + arb distinct (G > 256!)
+    rc, ng, ok, okn, lo, hi, cnt = run_multi_agg(
+        th, N, [],
+        [TqexGpuMultiAggKey(6, MA_KEY_IDENTITY, 0)],
+        [
+            TqexGpuMultiAggSpec(MA_AGG_COUNT_STAR, kNoCol, 0, 0, 0),
+            TqexGpuMultiAggSpec(MA_AGG_COUNT_DISTINCT_I64, 5, 0, 0, 0),
+            TqexGpuMultiAggSpec(MA_AGG_COUNT_DISTINCT_I64, 3, 0, 0, 0),
+        ],
+        600,
+    )
+    assert rc == 0 and ng == 501
+    got_med = {
+        (None if okn[g] else int(ok[g])): (int(lo[g]), int(lo[600 + g]), int(lo[1200 + g]))
+        for g in range(ng)
+    }
+    for kv in (None, 0, 1, 250, 499):
+        m = (v_med_key == 0) if kv is None else ((v_med_key != 0) & (c_med_key == kv))
+        want_m = (
+            int(np.sum(m)),
+            len(np.unique(c_arb_dist[m & (v_arb_dist != 0)])),
+            len(np.unique(c_small_day[m & (v_small_day != 0)])),
+        )
+        assert got_med[kv] == want_m, f"DirectGlobal key={kv}: got {got_med[kv]} want {want_m}"
+
+    # ------------------------------------------------------------------
+    # 3. General Hash-Table Path: 2-key (wide_i64, nullable_flag) + NULL!=0 + arb & small distinct
+    # ------------------------------------------------------------------
+    rc, ng, ok, okn, lo, hi, cnt = run_multi_agg(
+        th, N,
+        [TqexGpuMultiAggFilter(0, MA_PRED_NE, 5)],
+        [TqexGpuMultiAggKey(7, MA_KEY_IDENTITY, 0), TqexGpuMultiAggKey(8, MA_KEY_IDENTITY, 0)],
+        [
+            TqexGpuMultiAggSpec(MA_AGG_COUNT_STAR, kNoCol, 0, 0, 0),
+            TqexGpuMultiAggSpec(MA_AGG_SUM_I64, 1, 0, 0, 0),
+            TqexGpuMultiAggSpec(MA_AGG_COUNT_DISTINCT_I64, 3, 0, 0, 0),
+            TqexGpuMultiAggSpec(MA_AGG_COUNT_DISTINCT_I64, 5, 0, 0, 0),
+        ],
+        20_000,
+    )
+    assert rc == 0 and ng > 3000
+    m_f = (v_filt != 0) & (c_filt != 5)
+    got_ht = {}
+    for g in range(ng):
+        k0 = None if okn[g] else int(ok[g])
+        k1 = None if okn[20_000 + g] else int(ok[20_000 + g])
+        got_ht[(k0, k1)] = (
+            int(lo[g]),
+            _i128_from_parts(hi[20_000 + g], lo[20_000 + g]) if cnt[20_000 + g] > 0 else None,
+            int(lo[40_000 + g]),
+            int(lo[60_000 + g]),
+        )
+    # Verify NULL vs 0 combinations + extreme keys
+    for k0_chk in (None, 0, -1, -(1 << 62), (1 << 62)):
+        for k1_chk in (None, 0, 2):
+            mk0 = (v_wide_key == 0) if k0_chk is None else ((v_wide_key != 0) & (c_wide_key == k0_chk))
+            mk1 = (v_flag == 0) if k1_chk is None else ((v_flag != 0) & (c_flag == k1_chk))
+            mg = m_f & mk0 & mk1
+            if not np.any(mg):
+                assert (k0_chk, k1_chk) not in got_ht
+                continue
+            mb = mg & (v_big != 0)
+            want_g = (
+                int(np.sum(mg)),
+                sum(int(x) for x in c_big_pos[mb]) if np.any(mb) else None,
+                len(np.unique(c_small_day[mg & (v_small_day != 0)])),
+                len(np.unique(c_arb_dist[mg & (v_arb_dist != 0)])),
+            )
+            assert got_ht[(k0_chk, k1_chk)] == want_g, (
+                f"Hash2Key {(k0_chk, k1_chk)}: got {got_ht[(k0_chk, k1_chk)]} want {want_g}"
+            )
+    assert sum(v[0] for v in got_ht.values()) == int(np.sum(m_f))
+
+    # Fail-closed contract checks
+    rc_ovf, _, _, _, _, _, _ = run_multi_agg(
+        th, N, [], [TqexGpuMultiAggKey(7, MA_KEY_IDENTITY, 0)],
+        [TqexGpuMultiAggSpec(MA_AGG_COUNT_STAR, kNoCol, 0, 0, 0)], 10
+    )
+    assert rc_ovf == -2, f"expected -2 on max_out overflow, got {rc_ovf}"
+    rc_miss, _, _, _, _, _, _ = run_multi_agg(
+        th, N, [], [TqexGpuMultiAggKey(999, MA_KEY_IDENTITY, 0)],
+        [TqexGpuMultiAggSpec(MA_AGG_COUNT_STAR, kNoCol, 0, 0, 0)], 10
+    )
+    assert rc_miss == -2, f"expected -2 on missing col, got {rc_miss}"
+    rc_bad, _, _, _, _, _, _ = run_multi_agg(
+        th, N, [TqexGpuMultiAggFilter(0, 99, 0)], [], [], 1
+    )
+    assert rc_bad == -1, f"expected -1 on bad pred_op, got {rc_bad}"
+
+    # SELECT DISTINCT (num_aggs == 0)
+    rc_d, ng_d, ok_d, okn_d, _, _, _ = run_multi_agg(
+        th, N, [], [TqexGpuMultiAggKey(8, MA_KEY_IDENTITY, 0)], [], 16
+    )
+    assert rc_d == 0 and ng_d == 5  # 0, 1, 2, 3, NULL
+
+    # ------------------------------------------------------------------
+    # 4. High-cardinality stress & auto-retry test (1.4M rows, ~1.1M distinct keys -> forces 1M -> 4M retry!)
+    # ------------------------------------------------------------------
+    api.clear_all()
+    th2 = 0xAABBCCDDEEFF0011
+    N_hi = 1_400_000
+    G_target = 1_100_000  # > 1 << 20 (1,048,576) -> guarantees auto-retry to 1 << 22!
+    # Wide 64-bit keys with known multiplicity: keys 0..G_target-1 appear once, first 300K appear twice
+    hi_keys = np.empty(N_hi, dtype=np.int64)
+    hi_keys[:G_target] = np.arange(G_target, dtype=np.int64) * np.int64(1_000_003) - np.int64(500_000_000_000)
+    hi_keys[G_target:] = hi_keys[:N_hi - G_target]
+    perm = rng.permutation(N_hi)
+    hi_keys = hi_keys[perm]
+    hi_vals = (np.arange(N_hi, dtype=np.int64)[perm] % 1000) - 500
+    hi_sday = (np.arange(N_hi, dtype=np.int32)[perm] % 31) + 15000
+
+    upload_col(th2, N_hi, 0, hi_keys, 8, None)
+    upload_col(th2, N_hi, 1, hi_vals, 8, None)
+    upload_col(th2, N_hi, 2, hi_sday, 4, None)
+
+    aggs_hi = [
+        TqexGpuMultiAggSpec(MA_AGG_COUNT_STAR, kNoCol, 0, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_SUM_I64, 1, 0, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_MIN_I64, 1, MA_KEY_IDENTITY, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_MAX_I64, 1, MA_KEY_IDENTITY, 0, 0),
+        TqexGpuMultiAggSpec(MA_AGG_COUNT_DISTINCT_I64, 2, 0, 0, 0),
+    ]
+    max_hi = 1_200_000
+    t0 = time.perf_counter()
+    rc, ng, ok, okn, lo, hi, cnt = run_multi_agg(
+        th2, N_hi, [], [TqexGpuMultiAggKey(0, MA_KEY_IDENTITY, 0)], aggs_hi, max_hi
+    )
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert rc == 0 and ng == G_target, f"hi-card retry failed: rc={rc}, ng={ng}, want={G_target}"
+    assert int(np.sum(okn[:ng])) == 0
+    # Vectorized exact ground-truth check across ALL 1.1M groups!
+    got_k = ok[:ng]
+    order = np.argsort(got_k)
+    got_k_s = got_k[order]
+    exp_k = np.arange(G_target, dtype=np.int64) * np.int64(1_000_003) - np.int64(500_000_000_000)
+    assert np.array_equal(got_k_s, exp_k), "hi-card key set mismatch"
+    dup_n = N_hi - G_target
+    exp_cnt = np.ones(G_target, dtype=np.uint64)
+    exp_cnt[:dup_n] = 2
+    got_cnt_s = lo[:ng][order]
+    assert np.array_equal(got_cnt_s, exp_cnt), "hi-card COUNT(*) mismatch"
+    v_first = (np.arange(G_target, dtype=np.int64) % 1000) - 500
+    v_second = (np.arange(G_target, N_hi, dtype=np.int64) % 1000) - 500
+    exp_sum = v_first.copy()
+    exp_sum[:dup_n] += v_second
+    got_sum_s = lo[max_hi:max_hi + ng][order].view(np.int64)
+    assert np.array_equal(got_sum_s, exp_sum), "hi-card SUM mismatch"
+    exp_min = v_first.copy()
+    exp_min[:dup_n] = np.minimum(v_first[:dup_n], v_second)
+    exp_max = v_first.copy()
+    exp_max[:dup_n] = np.maximum(v_first[:dup_n], v_second)
+    assert np.array_equal(lo[2 * max_hi:2 * max_hi + ng][order].view(np.int64), exp_min)
+    assert np.array_equal(lo[3 * max_hi:3 * max_hi + ng][order].view(np.int64), exp_max)
+    d_first = (np.arange(G_target, dtype=np.int32) % 31) + 15000
+    d_second = (np.arange(G_target, N_hi, dtype=np.int32) % 31) + 15000
+    exp_dc = np.ones(G_target, dtype=np.uint64)
+    exp_dc[:dup_n] = np.where(d_first[:dup_n] == d_second, 1, 2).astype(np.uint64)
+    assert np.array_equal(lo[4 * max_hi:4 * max_hi + ng][order], exp_dc), "hi-card bitmask DISTINCT mismatch"
+
+    # Also test high-cardinality arbitrary-domain COUNT(DISTINCT) (350K rows, 120K groups)
+    api.clear_all()
+    th3 = 0x5566778899AABBCC
+    N_hd = 350_000
+    G_hd = 120_000
+    hd_keys = (np.arange(N_hd, dtype=np.int64) % G_hd) * np.int64(7919) - np.int64(1_000_000)
+    # Each group g gets 2 or 3 rows; inject duplicate and distinct 64-bit values including 0
+    hd_dvals = ((np.arange(N_hd, dtype=np.int64) // G_hd) % 2) * np.int64(1_000_000_007) + (np.arange(N_hd, dtype=np.int64) % G_hd)
+    hd_dvals[0] = 0
+    upload_col(th3, N_hd, 0, hd_keys, 8, None)
+    upload_col(th3, N_hd, 1, hd_dvals, 8, None)
+    rc, ng, ok, okn, lo, hi, cnt = run_multi_agg(
+        th3, N_hd, [], [TqexGpuMultiAggKey(0, MA_KEY_IDENTITY, 0)],
+        [TqexGpuMultiAggSpec(MA_AGG_COUNT_STAR, kNoCol, 0, 0, 0),
+         TqexGpuMultiAggSpec(MA_AGG_COUNT_DISTINCT_I64, 1, 0, 0, 0)],
+        150_000,
+    )
+    assert rc == 0 and ng == G_hd
+    ord3 = np.argsort(ok[:ng])
+    got_d3 = lo[150_000:150_000 + ng][ord3]
+    # For every group g in 0..G_hd-1, occurrences are g, g+G_hd, (g+2*G_hd if < N_hd):
+    # row g -> 0*P + g, row g+G_hd -> 1*P + g, row g+2*G_hd -> 0*P + g (dup of row g!)
+    # So EVERY group has exact distinct count = 2 (including g=0 where values are {0, 1_000_000_007})!
+    assert np.all(got_d3 == 2), f"hi-card arb DISTINCT mismatch: min={got_d3.min()}, max={got_d3.max()}"
+
+    # 5. Multi-threaded concurrency safety test (4 concurrent worker threads sharing Scratch().mu)
+    from concurrent.futures import ThreadPoolExecutor
+    def _worker_check(tid: int):
+        rc_w, ng_w, ok_w, _, lo_w, _, _ = run_multi_agg(
+            th3, N_hd,
+            [TqexGpuMultiAggFilter(0, MA_PRED_GE, -1_000_000)],
+            [TqexGpuMultiAggKey(0, MA_KEY_IDENTITY, 0)],
+            [TqexGpuMultiAggSpec(MA_AGG_COUNT_STAR, kNoCol, 0, 0, 0),
+             TqexGpuMultiAggSpec(MA_AGG_COUNT_DISTINCT_I64, 1, 0, 0, 0)],
+            150_000,
+        )
+        assert rc_w == 0 and ng_w == G_hd, f"thread {tid}: rc={rc_w}, ng={ng_w}"
+        assert int(lo_w[:ng_w].sum()) == N_hd
+        assert np.all(lo_w[150_000:150_000 + ng_w] == 2)
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        list(ex.map(_worker_check, range(4)))
+
+    api.clear_all()
+    assert api.resident_bytes() == 0
+    print(f"PASS: test_res_grouped_fixed_multi_agg (ungrouped+128b+calendar+NULLs+direct+hash+1.1M auto-retry+4-thread in {dt_ms:.1f}ms)")
 
 
 if __name__ == "__main__":
@@ -1523,5 +2118,6 @@ if __name__ == "__main__":
     test_string_contains(lib)
     test_small_grouped_agg(lib)
     test_fsst_gpu_pipeline(lib)
-    test_gpu_column_store_waves1_to_4(lib)
-    print("ALL WAVE 1-5 TILELANG TCR OPERATOR & RESIDENT COLUMN STORE TESTS PASSED!")
+    test_gpu_column_store_operators(lib)
+    test_res_grouped_fixed_multi_agg(lib)
+    print("ALL TILELANG TCR OPERATOR & RESIDENT COLUMN STORE TESTS PASSED!")

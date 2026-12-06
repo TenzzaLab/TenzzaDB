@@ -49,6 +49,10 @@ class TpchQ14NativeExecutionTests(unittest.TestCase):
                 "temp_directory": str(PROJECT_ROOT / ".duckdb-tmp"),
             },
         )
+        if sys.platform.startswith("linux"):
+            from tqex.connection import _export_duckdb_symbols
+
+            _export_duckdb_symbols()
         extension = str(TQEX_EXTENSION).replace("'", "''")
         self.connection.execute(f"LOAD '{extension}'")
 

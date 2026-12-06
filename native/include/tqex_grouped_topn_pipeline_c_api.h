@@ -27,7 +27,7 @@ typedef enum tqex_grouped_topn_pipeline_scalar_type {
     TQEX_GROUPED_TOPN_PIPELINE_SCALAR_INT64 = 2,
 } tqex_grouped_topn_pipeline_scalar_type;
 
-// Native-only MVP for the ClickBench Q31 physical shape. The current resident
+// Native-only MVP for a two-key grouped SUM/AVG/COUNT(*) Top-N physical shape. The current resident
 // batch selection is consumed by prepare and then frozen into the state. Every
 // referenced key/SUM/AVG column must be non-NULL. Inclusive planner-proven
 // ranges validate every selected value and make signed INT64 SUM/AVG

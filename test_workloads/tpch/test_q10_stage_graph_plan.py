@@ -49,6 +49,10 @@ def _connect(database=":memory:", *, read_only=False):
             "temp_directory": str(PROJECT_ROOT / ".duckdb-tmp"),
         },
     )
+    if sys.platform.startswith("linux"):
+        from tqex.connection import _export_duckdb_symbols
+
+        _export_duckdb_symbols()
     extension = str(TQEX_EXTENSION).replace("'", "''")
     connection.execute(f"LOAD '{extension}'")
     return connection

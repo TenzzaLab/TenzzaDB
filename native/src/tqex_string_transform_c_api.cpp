@@ -112,7 +112,7 @@ at::Device ResolveDevice(int32_t device_index) {
 
 bool IsSupportedKind(int32_t kind) {
     return kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH ||
-           kind == TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN ||
+           kind == TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT ||
            kind == TQEX_STRING_TRANSFORM_UTF8_SUBSTRING ||
            kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH;
 }
@@ -507,7 +507,7 @@ at::Tensor DetectWww(const at::Tensor &starts, const at::Tensor &lengths,
     return has_www;
 }
 
-DomainSlices ClickBenchRefererDomain(
+DomainSlices ExtractUrlHostDomain(
     const TqexBatchColumn &column,
     at::Tensor *utf8_codepoint_lengths = nullptr) {
 #if defined(TQEX_ROCM_STRING_KERNELS)
@@ -701,7 +701,7 @@ int64_t DictionaryResultPayloadBytes(
 }
 
 std::shared_ptr<TqexStringTransformDictionaryPayload>
-BuildRefererDictionaryPayload(
+BuildUrlHostDictionaryPayload(
     const TqexDictionaryDomain &source_domain,
     const at::Tensor &category_offsets, const at::Tensor &category_bytes,
     const at::Device &device, int64_t max_resident_payload_bytes) {
@@ -715,7 +715,7 @@ BuildRefererDictionaryPayload(
     source_categories.bytes = category_bytes;
 
     at::Tensor source_lengths;
-    auto slices = ClickBenchRefererDomain(
+    auto slices = ExtractUrlHostDomain(
         source_categories, &source_lengths);
     auto transformed = CompactSlices(category_bytes, slices);
     tqex::string_tcr::ResidentStringBuffer transformed_categories {
@@ -735,9 +735,9 @@ BuildRefererDictionaryPayload(
         std::make_shared<TqexStringTransformDictionaryPayload>();
     payload->source_domain = source_domain;
     payload->derived_domain_id = DerivedDomainId(
-        source_domain, TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN);
+        source_domain, TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT);
     payload->transform_kind =
-        TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN;
+        TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT;
     payload->device = device;
     payload->source_to_derived = exact.codes.to(at::kInt).contiguous();
     payload->source_lengths = source_lengths.contiguous();
@@ -862,7 +862,7 @@ void AppendDictionaryLengthColumn(
 
 void AppendDomainColumn(tqex_batch_state *batch,
                         const TqexBatchColumn &input, int32_t *output_slot) {
-    auto slices = ClickBenchRefererDomain(input);
+    auto slices = ExtractUrlHostDomain(input);
     auto compact = CompactSlices(input.bytes, slices);
     TqexBatchColumn output;
     output.scalar_type = TQEX_BATCH_SCALAR_STRING;
@@ -899,15 +899,15 @@ bool AppendDictionaryDomainColumn(
     const auto acquire = [&](bool starts) {
         return TqexStringDictionaryAcquireTransformLut(
             dictionary, domain, state.device,
-            starts ? "transform:referer-domain:starts:v1"
-                   : "transform:referer-domain:lengths:v1",
+            starts ? "transform:url-host-extract:starts:v1"
+                   : "transform:url-host-extract:lengths:v1",
             at::kLong, sizeof(int64_t), cache_budget,
             [&](const at::Tensor &offsets, const at::Tensor &bytes) {
                 if (!built.starts.defined()) {
                     TqexBatchColumn source;
                     source.offsets = offsets;
                     source.bytes = bytes;
-                    built = ClickBenchRefererDomain(source);
+                    built = ExtractUrlHostDomain(source);
                 }
                 return (starts ? built.starts : built.lengths).contiguous();
             });
@@ -938,7 +938,7 @@ bool AppendDictionaryDomainColumn(
     output.validity = input.validity.clone();
     auto category_codes = TqexStringDictionaryAcquireTransformLut(
         dictionary, domain, state.device,
-        "transform:referer-domain:exact-lex-codes:v1",
+        "transform:url-host-extract:exact-lex-codes:v1",
         at::kInt, sizeof(int32_t), cache_budget,
         [&](const at::Tensor &, const at::Tensor &bytes) {
             DomainSlices slices {starts.values, lengths.values};
@@ -1119,7 +1119,7 @@ extern "C" int32_t tqex_string_transform_state_evaluate_batch(
             state->kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH) {
             AppendLengthColumn(batch, input, state->kind, output_slot);
         } else if (state->kind ==
-                   TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN) {
+                   TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT) {
             AppendDomainColumn(batch, input, output_slot);
         } else if (state->kind ==
                    TQEX_STRING_TRANSFORM_UTF8_SUBSTRING) {
@@ -1164,7 +1164,7 @@ tqex_string_transform_state_evaluate_dictionary_batch(
         const auto &input = ValidateInput(state, batch, input_slot);
         ReserveOutputSlot(batch, output_slot);
 
-        if (state->kind == TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN &&
+        if (state->kind == TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT &&
             AppendDictionaryDomainColumn(*state, dictionary, batch, input,
                                          max_transform_lut_cache_bytes,
                                          output_slot)) {
@@ -1218,7 +1218,7 @@ tqex_string_transform_state_evaluate_dictionary_batch(
             state->kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH) {
             AppendLengthColumn(batch, input, state->kind, output_slot);
         } else if (state->kind ==
-                   TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN) {
+                   TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT) {
             AppendDomainColumn(batch, input, output_slot);
         } else if (state->kind == TQEX_STRING_TRANSFORM_UTF8_SUBSTRING) {
             AppendSubstringColumn(*state, batch, input, output_slot);
@@ -1262,9 +1262,9 @@ tqex_string_transform_state_prepare_dictionary_result(
                 "transform state, source dictionary, and resident batch must not be null");
         }
         if (state->kind !=
-            TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN) {
+            TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT) {
             throw std::invalid_argument(
-                "dictionary result preparation requires the ClickBench referer-domain transform");
+                "dictionary result preparation requires the URL host-extraction transform");
         }
         const auto &source = ValidateInput(
             state, source_batch, source_slot);
@@ -1299,7 +1299,7 @@ tqex_string_transform_state_prepare_dictionary_result(
         if (!payload) {
             std::shared_ptr<TqexStringTransformDictionaryPayload> built;
             const auto cache_key =
-                std::string("transform:clickbench-referer-domain:v1:state=") +
+                std::string("transform:url-host-extract:v1:state=") +
                 std::to_string(state->instance_id) + ":domain=" +
                 std::to_string(source_domain.id);
             auto acquired = TqexStringDictionaryAcquireTransformLut(
@@ -1308,7 +1308,7 @@ tqex_string_transform_state_prepare_dictionary_result(
                 max_resident_payload_bytes,
                 [&](const at::Tensor &category_offsets,
                     const at::Tensor &category_bytes) {
-                    built = BuildRefererDictionaryPayload(
+                    built = BuildUrlHostDictionaryPayload(
                         source_domain, category_offsets, category_bytes,
                         state->device, max_resident_payload_bytes);
                     return built->source_to_derived;

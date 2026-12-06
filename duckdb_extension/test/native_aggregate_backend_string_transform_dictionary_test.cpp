@@ -129,7 +129,7 @@ int Run(int32_t device_index) {
     auto query = CreateAttachedBatch(
         backend, dictionary, row_ids, strings, validity, &source_slot);
     auto transform = backend->CreateStringTransform(
-        TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN);
+        TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT);
 
     bool budget_rejected = false;
     try {
@@ -155,7 +155,7 @@ int Run(int32_t device_index) {
                 info.derived_semantics ==
                     TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
                 info.transform_kind ==
-                    TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN &&
+                    TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT &&
                 info.lineage_version ==
                     TQEX_STRING_TRANSFORM_DICTIONARY_LINEAGE_VERSION,
             "dictionary result wrapper returned invalid lineage or metrics");

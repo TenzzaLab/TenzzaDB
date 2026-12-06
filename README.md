@@ -1,187 +1,201 @@
-# TQEX
+# TenzzaDB
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![CI](https://github.com/TenzzaLab/TQEX/actions/workflows/ci.yml/badge.svg)](https://github.com/TenzzaLab/TQEX/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![DuckDB](https://img.shields.io/badge/DuckDB-1.3.0-yellow.svg)](requirements.txt)
 
-**A SQL-first query engine that uses DuckDB as its frontend and LibTorch/ATen as its C++ CPU/GPU execution backend.**
+**TenzzaDB *(formerly TQEX)* is a general-purpose, open-source GPU analytical SQL engine built on DuckDB 1.3.0 + Oracle-verified Two-Tier Kernel Fusion + Kernel Selection Optimizer + Adaptive GPU Column Store (NVIDIA CUDA & AMD ROCm).**
 
-[简体中文](README.zh-CN.md) · [Documentation](docs/README.md) · [Architecture](docs/architecture.md) · [Benchmarks](docs/benchmarks.md) · [Contributing](CONTRIBUTING.md)
+[简体中文](README.zh-CN.md) · [Colab Quickstart](notebooks/tqex_gpu_quickstart.ipynb) · [Operator Support Matrix](docs/operator-support-matrix.md) · [Extending Kernels](docs/extending-kernels.md) · [Architecture](docs/architecture.md) · [SQL Interface](docs/sql-interface.md) · [Benchmarks](docs/benchmarks.md) · [Contributing](CONTRIBUTING.md)
 
-This English README is the authoritative source of truth. [README.zh-CN.md](README.zh-CN.md) is an optional translation.
+This English README is the authoritative source of truth. [README.zh-CN.md](README.zh-CN.md) is an optional Chinese translation. *(Internal package, DuckDB extension, C ABI, and telemetry identifiers retain the `tqex` prefix for compatibility, and both `tenzza` and `tqex` console entrypoints invoke the same CLI.)*
 
-TQEX accepts SQL, lets DuckDB parse, bind, catalog, and logically optimize it, then gives the complete query to exactly one engine. A native query becomes one childless `PhysicalTqexExecution` backed by C++20 LibTorch/ATen; TQEX never splices DuckDB physical operators into a native plan.
+TenzzaDB accepts arbitrary standard SQL over DuckDB tables and Parquet-backed databases. DuckDB 1.3.0 handles SQL parsing, binding, catalog metadata, logical optimization, and transparent CPU fallback. For every supported query, TenzzaDB lowers the optimized logical plan into one childless `PhysicalTqexExecution` backed by **Two-Tier Kernel Fusion** (M:N over general SQL operators):
 
-## Quickstart
+- **Tier 1 (`fused`) — Coarse-Grained AOT TileLang & Resident GPU Column-Store Kernels**: 25 AOT-compiled TileLang kernels (CUDA `.cu` + AMD ROCm `.hip`, zero runtime Python/TVM dependency) and **17** resident GPU column-store operators executing directly over VRAM-resident `COL_FIXED` (+ 64K-row ZoneMaps), automatic streaming `COL_VARCHAR_DICT`, and raw GPU-decoded FSST (`COL_VARCHAR_COMP`) with zero LibTorch overhead.
+- **Tier 2 (`tcr_pipeline`) — Fine-Grained Composable TCR Operators & Stage Graphs**: Composable native operators (persistent hash joins, exact 128-bit `DECIMAL`, composite 1–8 key grouping, multi-hash stage graphs) covering complex multi-join workloads on both GPU and CPU.
+- **Whole-Query Engine Selection, `--mode auto` GPU Subtree Pushdown & White-Box Observability**: Whole-query supported SQL runs completely in TenzzaDB (`native_physical_children = 0`); under `--mode auto`, complex queries (CTEs, Window functions, `UNION ALL`, `INTERSECT`, `JOIN`, `HAVING`) also offload eligible `>= 100K`-row read-only leaf aggregations/Top-N onto the GPU column store via childless `LogicalTqexSubtree` / `PhysicalTqexSubtree` (`subtree_grouped_fixed_multi_agg`, fail-safe CPU fallback), while unsupported shapes run seamlessly on DuckDB 1.3.0 (`duckdb_fallback`). `--show-status` and the 72-column `tqex_hook_status()` expose exact `kernel_tier` and `operator_family` telemetry on every execution.
 
-TQEX is currently a source-only Python package. Use Linux, Python 3.11+, CMake, Ninja, a C++20 compiler, and a matching CUDA or ROCm toolchain for `tqex-gpu`:
+---
+
+## Quickstart (Zero to Query)
+
+TenzzaDB is currently distributed as a source-only Python package (`tqex`, installing both `tenzza` and `tqex` CLIs) plus native C++20 / CUDA / ROCm / DuckDB 1.3.0 extension (`tqex_planner.duckdb_extension`). Use Linux, Python 3.11+, a C++20 compiler, and a CUDA or AMD ROCm toolchain for GPU builds (or pass `CPU=1` for a CPU-only build):
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python -m pip install cmake ninja pytest
-git clone --depth 1 --branch v1.3.0 https://github.com/duckdb/duckdb.git third_party/duckdb
-git clone --depth 1 --branch v1.3.0 https://github.com/duckdb/extension-ci-tools.git third_party/extension-ci-tools
+# 1. Create .venv, install pinned dependencies + editable `tenzza` / `tqex` CLIs, and clone pinned DuckDB v1.3.0 sources
+make setup
+# (CPU-only hosts: `make setup CPU=1`)
+
+# 2. Build the native GPU/CPU library (auto-detects local GPU SM arch) and DuckDB extension
+make build
 ```
 
-Build the native backend and DuckDB extension:
+Load any Parquet file or synthetic table into a checkpointed DuckDB database and query it directly on GPU via `.venv/bin/tenzza sql` (or `.venv/bin/tqex sql`; pass `--read-only` to enable persistent GPU column-store residency across queries):
 
 ```bash
-make -C native
-env PATH="$PWD/.venv/bin:$PATH" make -C duckdb_extension
-```
+# Create an arbitrary non-benchmark `events` table in analytics.duckdb
+.venv/bin/python - <<'PY'
+import duckdb
+con = duckdb.connect("analytics.duckdb", config={"threads": "4"})
+con.execute("""
+CREATE OR REPLACE TABLE events AS
+SELECT
+    CAST(i AS BIGINT) AS event_id,
+    CAST(i % 16 AS INTEGER) AS region_id,
+    CAST((i * 37) % 10000 AS BIGINT) AS amount,
+    CASE WHEN i % 4 = 0 THEN 'https://shop.example.com/checkout/cart'
+         WHEN i % 4 = 1 THEN 'https://shop.example.com/checkout/pay'
+         ELSE 'https://docs.example.com/guide' END AS url
+FROM range(200000) t(i);
+CHECKPOINT;
+""")
+con.close()
+PY
 
-On Linux with ROCm-enabled LibTorch and the HIP toolchain (CMake 3.21+), `make -C native` builds `libtqex_rocm_fast.so` beside `libtqex_libtorch.so`, including when upgrading an old OFF cache. Keep both in `native/build`; no library path overrides are needed. For a reference build, pass `TQEX_ROCM_STRING_KERNELS=OFF` to make or export it in the environment. A subsequent ordinary ROCm make enables the kernels again.
-
-On Linux the extension resolves DuckDB symbols from the host wheel. Linking a private copy of DuckDB into the extension gives built-in functions a different identity and can disable native scans even when query results still match.
-
-Run SQL through the complete DuckDB CPU plan:
-
-```bash
-.venv/bin/python -m tqex sql \
-  --mode duckdb \
-  --cpu-threads 8 \
-  --query "SELECT 40 + 2 AS answer"
-```
-
-Require the complete native CUDA path and display its execution status:
-
-```bash
-.venv/bin/python -m tqex sql \
+# Execute standard SQL on GPU and inspect white-box kernel_tier + operator_family telemetry
+.venv/bin/tqex sql \
+  --database analytics.duckdb \
   --mode tqex-gpu \
   --device cuda:0 \
   --read-only \
   --require-native \
   --show-status \
-  --query "SELECT 42 AS answer"
+  --query "SELECT url, COUNT(*) AS hits FROM events WHERE url LIKE '%checkout%' GROUP BY url ORDER BY hits DESC LIMIT 5"
 ```
 
-The wheel does not bundle the DuckDB extension or LibTorch native library. `tqex.connect()` discovers a repository build, or `TQEX_DUCKDB_EXTENSION` can name a built `tqex_planner.duckdb_extension` file. See the [SQL interface](docs/sql-interface.md) for SQL files, result formats, the Python API, and connection settings.
+Query results print to `stdout` (`table`, `csv`, or `json`), while `--show-status` writes the JSON telemetry snapshot to `stderr` (excerpt):
 
-## How it works
+```json
+{
+  "requested_mode": "tqex-gpu",
+  "selected_engine": "tqex",
+  "support_code": "SUPPORTED",
+  "kernel_tier": "fused",
+  "operator_family": "filtered_string_contains_grouped_agg",
+  "native_physical_children": 0,
+  "cpu_fallback_executions": 0
+}
+```
+
+On CPU-only hosts, run `.venv/bin/tenzza sql --database analytics.duckdb --mode tqex-hybrid --device cpu --read-only --show-status --query "..."` (or `--mode auto` for automatic DuckDB fallback on unsupported SQL shapes). `.venv/bin/tenzza sql`, `.venv/bin/tqex sql`, and `.venv/bin/python -m tqex sql` all invoke the identical CLI; `tqex.connect()` auto-discovers the repo build or reads `TQEX_DUCKDB_EXTENSION`.
+
+### Zero-Install Google Colab Quickstart
+
+Try TenzzaDB on a Colab T4, L4, or A100 GPU with zero local setup using [notebooks/tqex_gpu_quickstart.ipynb](notebooks/tqex_gpu_quickstart.ipynb).
+
+---
+
+## Architecture at a Glance
 
 ```text
-SQL / SQL file
-      |
-      v
-DuckDB parser -> binder -> logical optimizer
-      |
-      v
-whole-query engine selection
-      |                         |
-      v                         v
-DuckDB CPU plan         immutable TQEX NativePlan
-                                  |
-                                  v
-                       childless PhysicalTqexExecution
-                                  |
-                         C++ LibTorch / ATen
-                           |              |
-                          CPU            CUDA
-                                  |
-                                  v
-                         DuckDB result chunks
+Standard SQL / SQL File / Python API (`tqex.connect`)
+                         |
+                         v
+      DuckDB 1.3.0 (Parser -> Binder -> Catalog -> Logical Optimizer)
+                         |
+                         v
+      TenzzaDB Optimizer Hook & Kernel Selection Optimizer
+          |                                       |
+          v                                       v
+  DuckDB 1.3.0 CPU (+ optional      Childless PhysicalTqexExecution
+  PhysicalTqexSubtree GPU leaves    (0 DuckDB physical children, 0 fallback)
+  under `--mode auto`)                   |                          |
+                                         v                          v
+                           Tier 1: `fused`            Tier 2: `tcr_pipeline`
+                      AOT TileLang (.cu / .hip) +   Composable TCR / ATen ops,
+                      Adaptive GPU Column Store     AST-driven Joins & Stage Graphs
+                      (COL_FIXED + ZoneMap,         (CUDA, AMD ROCm, CPU)
+                       COL_VARCHAR_DICT, FSST)
 ```
 
-The public input is SQL. Query IDs only select bundled benchmark SQL. Unsupported `--require-native` plans fail at prepare time with a stable support reason instead of falling back after execution starts. Read the [architecture guide](docs/architecture.md) for the lowering, runtime, and ownership contracts.
+Read [Architecture](docs/architecture.md) for the full design and [Operator Support Matrix](docs/operator-support-matrix.md) for 1-to-1 coverage of all 17 resident GPU operators (31 `GpuColumnStoreAPI` C ABI symbols), `LogicalTqexSubtree` leaf pushdown, 25 AOT TileLang kernels, streaming fused dispatchers, and `NativePlanKind` pipelines.
 
-### Execution modes
+### Execution Modes
 
-| Mode | Complete-query owner | Current behavior |
+| Mode | Whole-Query Owner | Behavior |
 |---|---|---|
-| `duckdb` | DuckDB | Executes the complete DuckDB CPU plan and provides the independent baseline. |
-| `tqex-gpu` | TQEX | Executes supported relational compute through LibTorch CUDA; it never downgrades to CPU. |
-| `tqex-hybrid` | TQEX | Owns one childless plan currently placed on a LibTorch CPU or CUDA backend. Per-fragment CPU-GPU placement and bounded exchanges are not yet claimed as implemented. |
-| `auto` | DuckDB or TQEX | Selects one whole-query engine at prepare time; it does not create a cross-engine operator tree. |
+| `auto` *(default)* | TenzzaDB or DuckDB | Lowers supported SQL to childless `PhysicalTqexExecution` (`fused` or `tcr_pipeline`); for complex queries declined by whole-query lowering (CTE / Window / `UNION ALL` / `INTERSECT` / `JOIN` / `HAVING`), offloads eligible `>= 100K`-row read-only leaf aggregations/Top-N to GPU via childless `PhysicalTqexSubtree` (`subtree_grouped_fixed_multi_agg`, fail-safe CPU fallback), otherwise executes seamlessly on DuckDB 1.3.0 (`duckdb_fallback`). |
+| `tqex-gpu` | TenzzaDB (GPU only) | Enforces strict whole-query ownership on CUDA or AMD ROCm (`cuda:N`, childless `PhysicalTqexExecution`); never silently downgrades to CPU. |
+| `tqex-hybrid` | TenzzaDB (GPU or CPU) | Executes a childless whole-query native plan on the selected GPU or CPU backend. Multi-fragment GPU-to-GPU / CPU-GPU join & window exchange remains on the [roadmap](docs/roadmap.md) (not yet claimed as implemented). |
+| `duckdb` | DuckDB 1.3.0 | Runs the untouched DuckDB CPU plan (also used as the independent SQL correctness oracle). |
 
-## Verified status
+---
 
-TQEX is migrating the legacy Python plan orchestrator to the C++/LibTorch backend. Correctness coverage and performance acceptance are deliberately reported separately:
+## Multi-Workload Verification & Performance
 
-| Workload | Required-native correctness | Current performance gate |
+TenzzaDB is verified across arbitrary schemas, randomized differential fuzzing, TPC-H, full-scale 100M-row ClickBench, and unseen LLM-generated `ClickBench/random/` queries with **zero** custom `TQEX_*` tuning environment variables (`"tuned": "no"`):
+
+| Workload / Suite | Scope & Oracle Verification | Measured Results / Status |
 |---|---|---|
-| ClickBench 1M | 43/43 in both `tqex-gpu` and `tqex-hybrid`, matching the DuckDB oracle with zero fallback | Open: every query must reach at least 2x versus both the master-era Python TQEX baseline and DuckDB CPU |
-| TPC-H SF1 | 22/22 in both `tqex-gpu` and `tqex-hybrid`, matching the DuckDB oracle with zero fallback | Open: every query must reach at least 2x versus both required baselines |
+| **Ad-Hoc Parquet / DuckDB SQL** | Arbitrary user schemas loaded from Parquet via `tenzza sql` / `tqex sql --show-status` (`test/test_sql_cli.py`) | Exact match vs DuckDB 1.3.0; verifies `fused`, `subtree_grouped_fixed_multi_agg`, `tcr_pipeline`, `duckdb_fallback`, and all 4 CLI recovery states |
+| **Random Schema & SQL Differential Fuzzer** | Randomized non-benchmark table/column names, mixed types, NULLs, UTF-8, URLs & 200K GPU subtree suites (`test/test_random_sql_fuzz.py`) | Zero oracle mismatches with `require_native=True` (and `mode="auto"` subtree pushdown) across CPU CI and GPU runs |
+| **TPC-H SF1 (22 / 22 Queries)** | Full 22-query canonical suite via AST-driven joins & stage graphs (`test_workloads/tpch/verify_tpch.py`) | **22/22 PASS** in both `tqex-gpu` and `tqex-hybrid` (0 oracle mismatches, 0 fallbacks, 0 children); SF0.01 CPU CI **22/22 PASS** |
+| **ClickBench 100M Official Protocol (43 / 43 Queries)** | Official 99,997,497-row `hits` table via real `benchmarks/clickbench/` HTTP/TSV lifecycle, default `mode="auto"`, `"tuned": "no"`, validated by upstream `ClickBench/validate-results.py` ([RTX 4090 JSON](benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json), [SOTA report](docs/benchmarks/2026-12-06-clickbench-100m-gpu-sota-hot-run.md)) | **RTX 4090 24 GB**: **`0.251 s`** hot total / **`4.88 ms`** shifted geomean (`97.88 s` cold, 43/43 Oracle PASS, 43/43 `FAST_ONLY`, 0 fallbacks, `24.64 GB` DB) — **`28.1x`** faster than same-machine 32-core `ClickHouse 26.12.1.1868` (`7.055 s`), **`2.07x`** faster than ClickBench #1 (`intent-gizmosql` `0.519 s`), **`4.28x`–`5.79x`** faster than SiriusDB GH200 (`1.075 s` / `1.453 s`), **`5.97x`** faster than SiriusDB H100 (`1.499 s`). **Colab A100-80GB**: `0.308 s` / `5.56 ms` verified 43/43 baseline; `0.330 s` / `6.02 ms` post-refactor auto-SM-8.0 run (`43/43 FAST_ONLY`) |
+| **Upstream `ClickBench/random/` (`20261112`, 100M Rows) vs ClickHouse** | 30 unseen LLM SQL queries × 3 repeats × 4 concurrent workers = 90 executions ([validated report](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json)) | **TenzzaDB (`36.474 s`, `90/90 ok`, 0 restarts/crashes/timeouts, 22/30 queries GPU-accelerated via `LogicalTqexSubtree`)** beats **32-core `ClickHouse 26.12.1.1868` (`52.268 s`)** by **`1.43x` wall time** and **`1.77x` shifted geomean** (`random_gap = 0.5634`, winning **22/30 queries**, up to **17.2x** on `q015` & **15.5x** on `q022`), **`widening = 2.28x`** (**Challenger PASS `<= 10.0x`**, reduced from `4.78x` before subtree pushdown) |
 
-The [benchmark methodology and result index](docs/benchmarks.md) distinguish the current all-query gate from dated development slices, including Q6/Q10/Q14 profiling. Historical ClickBench reports through the legacy Python migration path remain evidence, not current native performance acceptance. ClickBench 10M and TPC-H SF10 are deferred scaling studies; do not run the known-unsafe all-query ClickBench 100M verifier.
+See [Benchmark Methodology & Multi-Workload Verification](docs/benchmarks.md) and [benchmarks/clickbench/README.md](benchmarks/clickbench/README.md) for full reproduction commands, `drop_caches` / WSL2 / Colab container notes, thread-matched ClickHouse diagnostics (`8` threads: `49.377 s`, `widening = 3.51x`), and oracle validation.
 
-Pure-GPU performance measurements use a warm-resident-data contract: untimed setup may populate the selected CUDA device, while timed samples must prove that no scan admission or host-to-device append is charged. Runtime support for bounded streaming is a separate execution capability. All acceptance runs use at most eight CPU cores and a 6 GB limit per DuckDB connection.
+---
 
-## Project layout
+## Project Layout
 
 ```text
-TQEX/
-├── tqex/                    # Public Python SQL API and `python -m tqex` CLI
-├── duckdb_extension/        # DuckDB optimizer hook, native lowering, and childless root
-│   └── src/tqex/            # NativePlan, stage graph, backend bridge, physical execution
-├── native/                  # C++20 LibTorch/ATen operators and C ABI
-│   ├── include/             # Public C ABI declarations
-│   └── src/                 # Tensor operator implementations
-├── src/                     # Legacy Python engine retained for migration/baselines
-├── test_workloads/TPCH/     # Historical path containing ClickBench tools and native tests
-├── test_workloads/tpch/     # Canonical TPC-H data, SQL, oracle, and query tests
-├── test/                    # Public contracts plus inherited profiling experiments
-├── docs/                    # Architecture, SQL, benchmarks, roadmap, troubleshooting
-└── third_party/             # Version-matched DuckDB extension build dependencies
+TQEX/                         # TenzzaDB repository
+├── Makefile                  # One-command setup, build, lint, test, bench-clickbench, clean
+├── tqex/                     # Public Python SQL API (`tqex.connect`) and `tenzza` / `tqex` CLIs
+├── duckdb_extension/           # DuckDB 1.3.0 optimizer hook, AST lowerer, childless executor
+│   └── src/tqex/execution/     # Resident GPU loaders, fused dispatchers, stage-graph runtime
+├── native/                     # C++20 / CUDA / AMD ROCm HIP operators, C ABI, AOT TileLang
+│   ├── include/                # Device-neutral C ABI headers (zero LibTorch/DuckDB exposure)
+│   ├── src/                    # Resident GPU column store, HIP/CUDA kernels, ATen TCR ops
+│   └── tilelang/               # TileLang PrimFuncs, dual-backend generator & kernel tests
+├── benchmarks/clickbench/      # Drop-in ClickHouse/ClickBench suite, tie-aware oracle & random harness
+├── notebooks/                  # Google Colab GPU quickstart notebook
+├── scripts/ci/                 # Anti-hack, ROCm portability, and TileLang codegen sync guards
+├── test/                       # Contract, CLI, CI guard, thread-cap, fuzz & ClickBench suite tests
+├── test_workloads/clickbench/  # ClickBench SQL/C ABI integration & unit test suites
+├── test_workloads/tpch/        # Canonical TPC-H dbgen, 22 SQL queries, oracle & stage-graph tests
+├── docs/                       # Architecture, support matrix, kernel guide, SQL, benchmarks, roadmap
+├── legacy/                     # Archived pre-native Python engine prototype (not imported by active code)
+└── third_party/                # Pinned DuckDB v1.3.0 & extension-ci-tools checkouts
 ```
 
-Key entry points:
+---
 
-- `tqex/connection.py` and `tqex/cli.py`: public SQL connection and CLI;
-- `duckdb_extension/src/tqex_optimizer_hook.cpp`: whole-query selection and prepare finalization;
-- `duckdb_extension/src/tqex/native_plan.cpp`: generic DuckDB-plan lowering;
-- `duckdb_extension/src/tqex/native_stage_graph.cpp`: typed native stage graph;
-- `duckdb_extension/src/tqex/physical_tqex_execution.cpp`: childless execution root;
-- `native/include/` and `native/src/`: device-neutral C ABI and LibTorch/ATen operators.
-
-## Workloads
-
-ClickBench uses the historical `test_workloads/TPCH/` path; canonical TPC-H uses `test_workloads/tpch/`. The current acceptance datasets are ClickBench 1M and TPC-H SF1.
+## Development & Verification
 
 ```bash
-# Prepare a bounded ClickBench input.
-.venv/bin/python test_workloads/TPCH/prepare_clickbench.py \
-  --sample-rows 1000000 \
-  --output test_workloads/TPCH/generate_data/hits-small-1000000.csv \
-  --force
+# Run anti-hack, AMD ROCm portability, and TileLang codegen sync guards
+make lint
 
-# Generate canonical TPC-H SF1 data.
-.venv/bin/python -m test_workloads.tpch.prepare_tpch \
-  --scale-factor 1 \
-  --database /tmp/tpch-sf1.duckdb
+# Run C++23 forward-compatibility canary build (warning-clean)
+make -C native canary-cxx23
+
+# Run native C ABI tests and core Python verification suites
+make test
+
+# Run bounded ClickBench suite smoke (or pass DB=<path.duckdb> for full verification)
+make bench-clickbench
 ```
 
-Use the commands in the [benchmark guide](docs/benchmarks.md) to verify all 43 or 22 queries and produce machine-readable reports. Do not replace complete-query SQL with production hand-written query pipelines.
+Want to add a new fused GPU kernel? Follow the step-by-step guide in [docs/extending-kernels.md](docs/extending-kernels.md) and read [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Development
+---
 
-Run the smallest relevant test first, then the boundary suite:
+## Documentation & Community
 
-```bash
-make -C native test
-.venv/bin/python -m pytest -q \
-  test/test_sql_cli.py \
-  test/test_duckdb_tqex_bridge.py \
-  test_workloads/TPCH/test_duckdb_execution_modes.py \
-  test_workloads/TPCH/test_duckdb_whole_query_execution.py
-```
-
-GPU-required tests set `TQEX_TEST_DUCKDB_NATIVE_DEVICE=cuda:0` and need real GPU access. The production backend uses C++20; maintainers can run `make -C native canary-cxx23` as the warning-clean forward-compatibility canary.
-
-Start with [Contributing](CONTRIBUTING.md) for the component map, native operator workflow, verification expectations, and evidence rules.
-
-## Documentation and community
-
-- [Documentation index](docs/README.md)
+- [Documentation Index](docs/README.md)
+- [Operator Support Matrix](docs/operator-support-matrix.md)
+- [Extending Kernels Guide](docs/extending-kernels.md)
 - [Architecture](docs/architecture.md)
-- [SQL interface](docs/sql-interface.md)
-- [Benchmark methodology](docs/benchmarks.md)
+- [SQL Interface](docs/sql-interface.md)
+- [Benchmark Methodology & Results](docs/benchmarks.md)
+- [Drop-In ClickBench Suite](benchmarks/clickbench/README.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Roadmap](docs/roadmap.md)
-- [Support](SUPPORT.md)
-- [Security](SECURITY.md)
-- [Changelog](CHANGELOG.md)
-- [Citation](CITATION.cff)
+- [Legacy Python Engine Archive](legacy/README.md)
+- [Contributing](CONTRIBUTING.md) · [Support](SUPPORT.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [Citation](CITATION.cff)
 
-TQEX is maintained by TenzzaLab and licensed under the [Apache License 2.0](LICENSE).
+TenzzaDB is maintained by TenzzaLab and licensed under the [Apache License 2.0](LICENSE).

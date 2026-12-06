@@ -168,7 +168,7 @@ __device__ __forceinline__ uint64_t HashBytes64(const uchar *bytes, uint32_t beg
     return h ? h : 1ULL;
 }
 
-// Exact ClickBench REGEXP_REPLACE(s, '^https?://(?:www\.)?([^/]+)/.*$', '\1') span extractor.
+// Exact REGEXP_REPLACE(s, '^https?://(?:www\.)?([^/]+)/.*$', '\1') URL host span extractor.
 // Returns (uint64_t(host_begin) << 32) | uint64_t(host_end).
 __device__ __forceinline__ uint64_t ExtractHostSpan(const uchar *bytes, uint32_t begin, uint32_t end) {
     uint32_t host = begin;

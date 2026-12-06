@@ -196,7 +196,7 @@ static bool EnsureGpuVarcharColumn(ClientContext &ctx, DuckTableEntry &dt, Stora
 
     // Try streaming GPU Global Dictionary (COL_VARCHAR_DICT) FIRST!
     // Interns strings directly on GPU in lock-free spin-free hash table; zero host CPU FSST decode,
-    // zero giant host materialization buffers, and enables O(1) dictionary-coded Wave 1-4 kernels.
+    // zero giant host materialization buffers, and enables O(1) dictionary-coded resident GPU kernels.
     if (store->dict_builder_create && store->dict_builder_push_dict_seg &&
         store->dict_builder_push_fsst_seg && store->dict_builder_push_flat_rows &&
         store->dict_builder_mark_nulls && store->dict_builder_finish &&
@@ -943,7 +943,7 @@ static bool EnsureGpuVarcharColumn(ClientContext &ctx, DuckTableEntry &dt, Stora
                                           row_len.data(), total_rows, tot_empty, tot_null) == 0;
     }
 
-    // Compressed Dict + Raw FSST layout for wide VARCHAR columns (URL, Referer, Title)!
+    // Compressed Dict + Raw FSST layout for wide VARCHAR columns!
     std::vector<uint64_t> db_off(nw + 1, 0), de_off(nw + 1, 0);
     std::vector<uint64_t> fcb_off(nw + 1, 0), fr_off(nw + 1, 0), fseg_off(nw + 1, 0), fblk_off(nw + 1, 0);
     for (unsigned w = 0; w < nw; ++w) {

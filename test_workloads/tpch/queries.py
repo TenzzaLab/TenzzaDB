@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import sys
 
 import duckdb
 
@@ -28,6 +29,10 @@ def load_tpch_queries(
         config={"allow_unsigned_extensions": "true", "threads": "8"}
     )
     try:
+        if sys.platform.startswith("linux"):
+            from tqex.connection import _export_duckdb_symbols
+
+            _export_duckdb_symbols()
         quoted_extension = str(extension).replace("'", "''")
         connection.execute(f"LOAD '{quoted_extension}'")
         rows = connection.execute("SELECT query_nr, query FROM tpch_queries() ORDER BY query_nr").fetchall()
