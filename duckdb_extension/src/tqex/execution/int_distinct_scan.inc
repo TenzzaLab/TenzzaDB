@@ -263,5 +263,8 @@ bool TryIntDistinctStream(ExecutionContext &ctx, const NativePlan &p,
     }
     if (std::getenv("TQEX_INT_DISTINCT_TRACE"))
         std::fprintf(stderr, "TQEX_INT_DISTINCT complete groups_returned=%u\n", n - offset);
+    if (state.hook_state_ref) {
+        state.hook_state_ref->RecordExecutionPath("fused", "streaming_fixed_distinct");
+    }
     return true;
 }

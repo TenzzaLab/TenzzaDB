@@ -158,6 +158,9 @@ static bool TryResIntDistinctScan(ExecutionContext &ctx, const NativePlan &p,
     if (std::getenv("TQEX_INT_DISTINCT_TRACE")) {
         std::fprintf(stderr, "TQEX_RES_INT_DISTINCT complete groups_returned=%u\n", count);
     }
+    if (state.hook_state_ref) {
+        state.hook_state_ref->RecordExecutionPath("fused", "grouped_fixed_distinct_topn");
+    }
     return true;
 }
 
@@ -296,6 +299,9 @@ static bool TryResPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
     out.SetCardinality(out_n);
     if (std::getenv("TQEX_PAIR_STATS_TRACE")) {
         std::fprintf(stderr, "TQEX_RES_PAIR_HEAVY rows_out=%u\n", out_n);
+    }
+    if (state.hook_state_ref) {
+        state.hook_state_ref->RecordExecutionPath("fused", "grouped_pair_heavy_agg");
     }
     return true;
 }

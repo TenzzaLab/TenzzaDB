@@ -121,13 +121,46 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_GPU_UNAVAILABLE_MARKERS = (
+    "gpu_implementation_unavailable",
+    "backend_unavailable",
+    "tqex-gpu cannot use",
+    "cuda",
+    "rocm",
+    "hip",
+    "no gpu",
+    "gpu device",
+)
+
+
+def _is_gpu_unavailable_error(message: str) -> bool:
+    lowered = message.lower()
+    return any(marker in lowered for marker in _GPU_UNAVAILABLE_MARKERS)
+
+
+def _format_cli_error(arguments: argparse.Namespace, exception: Exception) -> str:
+    message = str(exception).strip()
+    if (
+        getattr(arguments, "mode", None) == "tqex-gpu"
+        and _is_gpu_unavailable_error(message)
+        and "--mode tqex-hybrid --device cpu" not in message
+    ):
+        return (
+            f"{message}\n"
+            "tqex: hint: `--mode tqex-gpu` requires an available GPU device. "
+            "Use `--mode tqex-hybrid --device cpu` for native CPU execution "
+            "or `--mode auto` to allow DuckDB fallback."
+        )
+    return message
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     arguments = parser.parse_args(argv)
     try:
         return arguments.handler(arguments)
     except Exception as exception:  # noqa: BLE001 - CLI boundary renders the underlying error
-        print(f"tqex: {exception}", file=sys.stderr)
+        print(f"tqex: {_format_cli_error(arguments, exception)}", file=sys.stderr)
         return 1
 
 

@@ -811,11 +811,26 @@ static bool TryGpuStringGroupedScan(ExecutionContext &ctx, const NativePlan &p,
     if (total_rows == 0ULL || total_rows > 0xFFFFFFFEULL) return false;
 
     // 1. LIKE/NOT LIKE filtered string-key grouped aggregation
-    if (TryGpuContainsGrouped(ctx, p, state, out, dt, total_rows, store)) return true;
+    if (TryGpuContainsGrouped(ctx, p, state, out, dt, total_rows, store)) {
+        if (state.hook_state_ref) {
+            state.hook_state_ref->RecordExecutionPath("fused", "filtered_string_contains_grouped_agg");
+        }
+        return true;
+    }
     // 2. String (+ optional integer) grouped COUNT(DISTINCT)
-    if (TryGpuStrDistinctGroup(ctx, p, state, out, dt, total_rows, store)) return true;
+    if (TryGpuStrDistinctGroup(ctx, p, state, out, dt, total_rows, store)) {
+        if (state.hook_state_ref) {
+            state.hook_state_ref->RecordExecutionPath("fused", "grouped_string_distinct_agg");
+        }
+        return true;
+    }
     // 3. Composite (string + 0..2 int/minute) COUNT(*) Top-N / unordered LIMIT
-    if (TryGpuCompositeStrCount(ctx, p, state, out, dt, total_rows, store)) return true;
+    if (TryGpuCompositeStrCount(ctx, p, state, out, dt, total_rows, store)) {
+        if (state.hook_state_ref) {
+            state.hook_state_ref->RecordExecutionPath("fused", "grouped_composite_string_count_topn");
+        }
+        return true;
+    }
     return false;
 }
 

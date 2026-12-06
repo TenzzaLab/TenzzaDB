@@ -88,6 +88,8 @@ struct TqexHookSnapshot {
     idx_t column_page_cache_columns_requested = 0;
     idx_t column_page_cache_columns_hit = 0;
     string column_page_cache_policy = "gpu";
+    string kernel_tier = "none";
+    string operator_family;
 };
 
 struct TqexSemanticFilterSignature {
@@ -164,7 +166,8 @@ public:
     void RecordCpuFallbackExecution();
     void RecordNativeError(string error);
     void RecordNativeQueryPlan();
-    void RecordNativeQueryExecution();
+    void RecordNativeQueryExecution(NativePlanKind plan_kind);
+    void RecordExecutionPath(string kernel_tier, string operator_family);
     void RecordNativeProfile(idx_t scan_time_ns, idx_t append_time_ns,
                              idx_t compute_time_ns);
     void RecordFusionDecision(TqexFusionPolicy policy, bool selected);
@@ -206,6 +209,7 @@ public:
 private:
     RebindQueryInfo GuardPreparedPolicy(ClientContext &context, PreparedStatementData &prepared,
                                          RebindQueryInfo current_rebind);
+    void RecordPreparedDuckDbFallback();
     void InvalidateOptimizerPlanningLocked();
     bool IsActiveOptimizerEpochLocked(const TqexOptimizerEpoch &epoch) const;
 

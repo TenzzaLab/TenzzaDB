@@ -80,6 +80,9 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                         if (std::getenv("TQEX_LENGTH_AVG_TRACE")) {
                             std::fprintf(stderr, "TQEX_RES_FIXED_LEN_AVG rows=%u\n", end - begin);
                         }
+                        if (state.hook_state_ref) {
+                            state.hook_state_ref->RecordExecutionPath("fused", "grouped_fixed_length_avg_topn");
+                        }
                         return true;
                     }
                 }
@@ -469,5 +472,8 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
     if (std::getenv("TQEX_LENGTH_AVG_TRACE"))
         std::fprintf(stderr, "TQEX_LENGTH_AVG complete candidates=%u mode=%s\n", n,
                      byte_length ? "bytes" : "utf8");
+    if (state.hook_state_ref) {
+        state.hook_state_ref->RecordExecutionPath("fused", "streaming_length_avg");
+    }
     return true;
 }

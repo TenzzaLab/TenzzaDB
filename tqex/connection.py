@@ -54,8 +54,10 @@ def _extension_path(explicit_path: str | os.PathLike[str] | None) -> Path:
             return path
     attempted = ", ".join(str(path) for path in resolved)
     raise FileNotFoundError(
-        "TQEX DuckDB extension is missing. "
-        f"Tried: {attempted}. Build it with `make -C duckdb_extension` or set TQEX_DUCKDB_EXTENSION."
+        "TQEX DuckDB extension (tqex_planner.duckdb_extension) is missing. "
+        f"Expected at: {attempted}. "
+        "Build it with `make build` (or `make -C duckdb_extension`), "
+        "or set TQEX_DUCKDB_EXTENSION to an existing build."
     )
 
 
@@ -122,6 +124,11 @@ def connect(
     device = device.lower()
     if not DEVICE_PATTERN.fullmatch(device):
         raise ValueError(f"device must be auto, cpu, or cuda:N; got {device!r}")
+    if mode == "tqex-gpu" and device == "cpu":
+        raise ValueError(
+            "mode 'tqex-gpu' requires a CUDA/ROCm GPU and cannot use device 'cpu'. "
+            "Use `--mode tqex-hybrid --device cpu` for native CPU execution or `--mode auto`."
+        )
     if isinstance(cpu_threads, bool) or not isinstance(cpu_threads, int) or not 1 <= cpu_threads <= MAX_CPU_THREADS:
         raise ValueError(f"cpu_threads must be between 1 and {MAX_CPU_THREADS}; got {cpu_threads!r}")
     if not isinstance(read_only, bool):

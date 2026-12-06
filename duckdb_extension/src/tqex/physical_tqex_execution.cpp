@@ -1797,7 +1797,7 @@ public:
         }
         varchar_dictionary_ledger =
             hook_state_ref->GetOrCreateResidentCacheLedger();
-        hook_state->RecordNativeQueryExecution();
+        hook_state->RecordNativeQueryExecution(plan.kind);
         hook_state->RecordCudaGraph(
             plan.cuda_graph_policy,
             plan.cuda_graph_policy != TqexFusionPolicy::OFF &&
@@ -14626,19 +14626,23 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
         }
         if (native_plan->kind == NativePlanKind::FILTERED_SCAN) {
             if (state.filtered_scan_pruned_empty) {
+                hook_state->RecordExecutionPath("fused", "storage_pruned_empty");
                 state.filtered_scan_exhausted = true;
                 chunk.SetCardinality(0);
                 return SourceResultType::FINISHED;
             }
             if (!state.tried_sparse_parallel_scan) {
                 if (TryGpuPointSelect(context, *native_plan, state, chunk)) {
+                    hook_state->RecordExecutionPath("fused", "point_select_fixed");
                     state.tried_sparse_parallel_scan = true;
                     state.filtered_scan_exhausted = true;
                     return SourceResultType::FINISHED;
                 }
                 state.tried_sparse_parallel_scan = true;
-                if (TrySparseParallelScan(context, *native_plan, state))
+                if (TrySparseParallelScan(context, *native_plan, state)) {
+                    hook_state->RecordExecutionPath("fused", "streaming_sparse_filtered_scan");
                     state.filtered_scan_exhausted = true;
+                }
             }
             if (state.resident_cache_hit && !state.filtered_scan_exhausted) {
                 for (auto &cached : state.resident_cache_entry->batches) {
@@ -14736,6 +14740,7 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                     chunk.SetValue(column, 0,
                                    state.fast_min_max_values[column]);
                 }
+                hook_state->RecordExecutionPath("fused", "storage_minmax");
                 hook_state->RecordNativeProfile(0, 0, 0);
                 return SourceResultType::FINISHED;
             }
@@ -14795,11 +14800,20 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                     state.resident_cache_entry->byte_size + cache.reservation.Bytes());
                 return SourceResultType::FINISHED;
             }
-            if (TryTlFixedScanReduce(context, *native_plan, state, state.aggregate_results) ||
-                TryTlDistinctI64Scan(context, *native_plan, state, state.aggregate_results) ||
-                TryTlStringDistinctScan(context, *native_plan, state, state.aggregate_results) ||
-                TryTlStringContainsCountScan(context, *native_plan, state, state.aggregate_results) ||
-                TryFixedIntegerSum(context, *native_plan, state, state.aggregate_results)) {
+            const char *ungrouped_fused_family = nullptr;
+            if (TryTlFixedScanReduce(context, *native_plan, state, state.aggregate_results)) {
+                ungrouped_fused_family = "ungrouped_fixed_aggregate";
+            } else if (TryTlDistinctI64Scan(context, *native_plan, state, state.aggregate_results)) {
+                ungrouped_fused_family = "ungrouped_fixed_distinct";
+            } else if (TryTlStringDistinctScan(context, *native_plan, state, state.aggregate_results)) {
+                ungrouped_fused_family = "ungrouped_string_distinct";
+            } else if (TryTlStringContainsCountScan(context, *native_plan, state, state.aggregate_results)) {
+                ungrouped_fused_family = "filtered_string_contains_count";
+            } else if (TryFixedIntegerSum(context, *native_plan, state, state.aggregate_results)) {
+                ungrouped_fused_family = "streaming_fixed_integer_sum";
+            }
+            if (ungrouped_fused_family != nullptr) {
+                hook_state->RecordExecutionPath("fused", ungrouped_fused_family);
                 MaterializeUngroupedAggregateResults(*native_plan, state.aggregate_results, chunk);
                 return SourceResultType::FINISHED;
             }
@@ -15614,6 +15628,7 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
             }
             if (!state.ordered_scan_prepared &&
                 TryGpuFilteredTopN(context, *native_plan, state, chunk)) {
+                hook_state->RecordExecutionPath("fused", "filtered_order_topn");
                 state.ordered_scan_prepared = true;
                 state.ordered_scan_exhausted = true;
                 return SourceResultType::FINISHED;
@@ -16003,6 +16018,7 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
             }
             CompactKeyLayout compact_layout;
             if (!state.grouped_prepared && TryTlPairHeavyScan(context, *native_plan, state, chunk)) {
+                hook_state->RecordExecutionPath("fused", "grouped_pair_heavy_agg");
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
@@ -16015,6 +16031,7 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                 return SourceResultType::FINISHED;
             }
             if (!state.grouped_prepared && TryTlStringKeyAggScan(context, *native_plan, state, chunk)) {
+                hook_state->RecordExecutionPath("fused", "grouped_string_key_agg");
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
@@ -16023,10 +16040,12 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                 return SourceResultType::FINISHED;
             }
             if (!state.grouped_prepared && TryTlStringCountTopNScan(context, *native_plan, state, chunk)) {
+                hook_state->RecordExecutionPath("fused", "grouped_string_count_topn");
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
             if (!state.grouped_prepared && TryGpuSelectiveGrouped(context, *native_plan, state, chunk)) {
+                hook_state->RecordExecutionPath("fused", "selective_grouped_topn");
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
@@ -16035,28 +16054,38 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
                 return SourceResultType::FINISHED;
             }
             if (!state.grouped_prepared && TryPairStatsScan(context, *native_plan, state, chunk)) {
+                hook_state->RecordExecutionPath("fused", "streaming_pair_stats");
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
             if (!state.grouped_prepared && TryFixedTemporalCount(context, *native_plan, state, chunk)) {
+                hook_state->RecordExecutionPath("fused", "streaming_temporal_count");
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
             if (!state.grouped_prepared && TrySparseFixedKeyCount(context, *native_plan, state, chunk)) {
+                hook_state->RecordExecutionPath("fused", "streaming_sparse_fixed_count");
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
             if (!state.grouped_prepared && CompactCountAdmitted(*native_plan, state, compact_layout)) {
                 if (RunCompactCount(context, *native_plan, chunk, compact_layout)) {
+                    hook_state->RecordExecutionPath(
+                        "fused",
+                        compact_layout.case_key != DConstants::INVALID_INDEX
+                            ? "streaming_compact_case"
+                            : "streaming_compact_count");
                     state.grouped_finished = true;
                     return SourceResultType::FINISHED;
                 }
             }
             if (!state.grouped_prepared && TryTlStreamedTextGroupedScan(context, *native_plan, state, chunk)) {
+                hook_state->RecordExecutionPath("fused", "filtered_string_contains_grouped_agg");
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
             if (!state.grouped_prepared && TryStreamedTextMinScan(context, *native_plan, state, chunk)) {
+                hook_state->RecordExecutionPath("fused", "streaming_text_min");
                 state.grouped_finished = true;
                 return SourceResultType::FINISHED;
             }
