@@ -26,6 +26,9 @@ dependencies = [
   "torch==2.11.0",
 ]
 
+[project.scripts]
+tqex = "tqex.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/TenzzaLab/TQEX"
 Repository = "https://github.com/TenzzaLab/TQEX"
