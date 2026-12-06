@@ -6,6 +6,7 @@
 #include "tqex_optimizer_hook.hpp"
 #include "tqex/native_aggregate_backend.hpp"
 #include "tqex/execution/duckdb_storage_stats.hpp"
+#include "storage/vortex_table_function.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/execution/column_binding_resolver.hpp"
@@ -157,6 +158,7 @@ static void LoadTqexPlanner(DatabaseInstance &database) {
     RegisterTqexPlanFunctions(con);
     tqex::RegisterTqexHookStatusFunction(con);
     tqex::RegisterTqexStorageStatsFunction(con);
+    tqex::RegisterReadVortexTableFunction(con);
     con.Commit();
     // Initialize the ROCm fast library before the first query. This only
     // moves one-time device/module setup; it does not touch query data.

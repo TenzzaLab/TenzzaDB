@@ -86,6 +86,10 @@ class TqexConnection:
         row = self._connection.execute("SELECT * FROM tqex_hook_status()").fetchone()
         return dict(zip((item[0] for item in self._connection.description), row))
 
+    def storage_stats(self) -> dict[str, Any]:
+        row = self._connection.execute("SELECT * FROM tqex_storage_stats()").fetchone()
+        return dict(zip((item[0] for item in self._connection.description), row))
+
     def close(self) -> None:
         self._connection.close()
 

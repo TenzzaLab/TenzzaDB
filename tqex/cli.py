@@ -72,7 +72,15 @@ def _run_sql(arguments: argparse.Namespace) -> int:
         else:
             _write_table(headers, rows)
         if arguments.show_status:
-            print(json.dumps(connection.status(), default=str, ensure_ascii=False), file=sys.stderr)
+            status_payload = connection.status()
+            try:
+                storage = connection.storage_stats()
+            except Exception:
+                storage = {}
+            for key in ("storage_backend", "io_transport", "rg_pruned", "rg_loaded"):
+                if key in storage:
+                    status_payload[key] = storage[key]
+            print(json.dumps(status_payload, default=str, ensure_ascii=False), file=sys.stderr)
     return 0
 
 
