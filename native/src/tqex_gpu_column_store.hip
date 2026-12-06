@@ -427,16 +427,6 @@ static int StoreGetStorageStats(TqexGpuStorageStats *out) {
     return 0;
 }
 
-static int ResFixedLenAvgTopNV2(uint64_t /*table_hash*/, uint64_t /*row_count*/,
-                                uint32_t /*key_col_idx*/, uint32_t /*str_col_idx*/,
-                                int32_t /*byte_length*/, int32_t /*filter_nonempty*/,
-                                uint64_t /*min_count_excl*/, int32_t /*descending*/,
-                                unsigned /*window*/, FixedLenAvgRow * /*out*/,
-                                unsigned * /*written*/) {
-    // Fail-closed stub until native compressed VARCHAR length-avg v2 dispatch is wired.
-    return -1;
-}
-
 // ============================================================================
 // 3b. Streaming Lock-Free Spin-Free GPU Global Dictionary Builder (COL_VARCHAR_DICT)
 // ============================================================================
@@ -1389,14 +1379,22 @@ static int ResFixedReduce(uint64_t table_hash, uint64_t row_count,
                           FixedReduceResult *out) {
     if (!out || !row_count || row_count > (1ULL << 30)) return -1;
     auto e0 = Store().Find({table_hash, row_count, col0_idx, 0});
-    if (!e0 || e0->layout != COL_FIXED || !e0->fixed) return 1;
-    auto &c0 = *e0->fixed;
+    if (!e0) return 1;
 
     std::shared_ptr<GpuColEntry> e1;
     if (op_kind == RES_OP_REDUCE_2COL) {
         e1 = Store().Find({table_hash, row_count, col1_idx, 0});
-        if (!e1 || e1->layout != COL_FIXED || !e1->fixed) return 1;
+        if (!e1) return 1;
     }
+
+    if ((e0->layout == COL_FIXED_COMP && e0->fixed_comp) ||
+        (op_kind == RES_OP_REDUCE_2COL && e1 && e1->layout == COL_FIXED_COMP && e1->fixed_comp)) {
+        return FixedCompReduce(e0, e1, op_kind, pred_op, cmp_val, out);
+    }
+
+    if (e0->layout != COL_FIXED || !e0->fixed) return 1;
+    if (op_kind == RES_OP_REDUCE_2COL && (e1->layout != COL_FIXED || !e1->fixed)) return 1;
+    auto &c0 = *e0->fixed;
 
     auto &sc = Scratch();
     std::lock_guard<std::mutex> lk(sc.mu);
@@ -1605,7 +1603,11 @@ static int ResDistinctI64(uint64_t table_hash, uint64_t row_count,
                           uint32_t col_idx, uint64_t *distinct_out) {
     if (!distinct_out || !row_count) return -1;
     auto e = Store().Find({table_hash, row_count, col_idx, 0});
-    if (!e || e->layout != COL_FIXED || !e->fixed) return 1;
+    if (!e) return 1;
+    if (e->layout == COL_FIXED_COMP && e->fixed_comp) {
+        return FixedCompDistinctI64(e, distinct_out);
+    }
+    if (e->layout != COL_FIXED || !e->fixed) return 1;
     auto &c = *e->fixed;
 
     uint32_t cap = 4096u;
@@ -1734,6 +1736,10 @@ static int ResStringDistinct(uint64_t table_hash, uint64_t row_count,
     if (!distinct_out || !row_count) return -1;
     auto e = Store().Find({table_hash, row_count, col_idx, 0});
     if (!e) return 1;
+
+    if (e->layout == COL_VARCHAR_NATIVE_COMP && e->vnative) {
+        return NativeVarcharDistinct(table_hash, row_count, col_idx, distinct_out);
+    }
 
     if (e->layout == COL_VARCHAR_DICT && e->vdict) {
         auto &c = *e->vdict;
@@ -1976,9 +1982,16 @@ __global__ void ResDictContainsBitsFastKernel(
 static int ResStringContainsCount(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
                                   const uint8_t *literal, uint32_t lit_len, int32_t negate,
                                   uint64_t *count_out) {
-    if (!literal || !lit_len || lit_len > kStrContainsMaxLiteral || !count_out) return -1;
+    if (lit_len > kStrContainsMaxLiteral || !count_out || (lit_len > 0u && !literal)) return -1;
     auto e = Store().Find({table_hash, row_count, col_idx, 0});
     if (!e) return 1;
+
+    if (e->layout == COL_VARCHAR_NATIVE_COMP && e->vnative) {
+        return NativeVarcharContainsCount(table_hash, row_count, col_idx, literal, lit_len, negate,
+                                          0, count_out);
+    }
+
+    if (!literal || !lit_len) return -1;
 
     if (e->layout == COL_VARCHAR_DICT && e->vdict) {
         auto &c = *e->vdict;
@@ -2358,7 +2371,11 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
     if (!out || !written || !window || !row_count) return -1;
     *written = 0;
     auto e = Store().Find({table_hash, row_count, col_idx, 0});
-    if (!e || e->layout != COL_FIXED || !e->fixed) return 1;
+    if (!e) return 1;
+    if (e->layout == COL_FIXED_COMP && e->fixed_comp) {
+        return FixedCompCountTopN(e, has_filter_ne, filter_ne_val, window, out, written);
+    }
+    if (e->layout != COL_FIXED || !e->fixed) return 1;
     auto &c = *e->fixed;
 
     auto &sc = Scratch();
@@ -2805,16 +2822,29 @@ __global__ void ResDenseLenAvgGenKernel(const T *__restrict__ keys, const uint8_
     }
 }
 
-static int ResFixedLenAvgTopN(uint64_t table_hash, uint64_t row_count,
-                              uint32_t key_col_idx, uint32_t str_col_idx,
-                              int32_t filter_nonempty, uint64_t min_count_excl,
-                              int32_t descending, unsigned window,
-                              FixedLenAvgRow *out, unsigned *written) {
+static int ResFixedLenAvgTopNV2(uint64_t table_hash, uint64_t row_count,
+                                uint32_t key_col_idx, uint32_t str_col_idx,
+                                int32_t byte_length, int32_t filter_nonempty,
+                                uint64_t min_count_excl, int32_t descending, unsigned window,
+                                FixedLenAvgRow *out, unsigned *written) {
     if (!out || !written || !window || !row_count) return -1;
     *written = 0;
-    auto ek = Store().Find({table_hash, row_count, key_col_idx, 0});
+    const ColKey kkey{table_hash, row_count, key_col_idx, 0};
+    auto ek = Store().Find(kkey);
     auto es = Store().Find({table_hash, row_count, str_col_idx, 0});
-    if (!ek || ek->layout != COL_FIXED || !ek->fixed || !es) return 1;
+    if (!ek || !es) return 1;
+    auto fk = ResolveFixedColView(kkey, ek, nullptr);
+    if (!fk) return 1;
+
+    if (es->layout == COL_VARCHAR_NATIVE_COMP && es->vnative) {
+        return NativeVarcharLenAvgTopNWithFixed(*fk, *es->vnative, byte_length, filter_nonempty,
+                                                min_count_excl, descending, window, out, written);
+    }
+    if (!byte_length) {
+        // Legacy DICT/FLAT/COMP d_row_len stores byte lengths, not UTF-8 codepoint lengths.
+        return 1;
+    }
+
     const uint16_t *d_rlen = nullptr;
     if (es->layout == COL_VARCHAR_DICT && es->vdict) {
         if (es->vdict->has_len_overflow) return 1;
@@ -2827,7 +2857,7 @@ static int ResFixedLenAvgTopN(uint64_t table_hash, uint64_t row_count,
     } else {
         return 1;
     }
-    auto &ck = *ek->fixed;
+    auto &ck = *fk;
     const uint64_t udiff = (ck.max_val >= ck.min_val)
                                ? (static_cast<uint64_t>(ck.max_val) - static_cast<uint64_t>(ck.min_val))
                                : UINT64_MAX;
@@ -2918,6 +2948,16 @@ static int ResFixedLenAvgTopN(uint64_t table_hash, uint64_t row_count,
     std::memcpy(out, rows.data(), take * sizeof(FixedLenAvgRow));
     *written = take;
     return 0;
+}
+
+static int ResFixedLenAvgTopN(uint64_t table_hash, uint64_t row_count,
+                              uint32_t key_col_idx, uint32_t str_col_idx,
+                              int32_t filter_nonempty, uint64_t min_count_excl,
+                              int32_t descending, unsigned window,
+                              FixedLenAvgRow *out, unsigned *written) {
+    return ResFixedLenAvgTopNV2(table_hash, row_count, key_col_idx, str_col_idx,
+                                /*byte_length=*/1, filter_nonempty, min_count_excl, descending,
+                                window, out, written);
 }
 
 // ============================================================================
@@ -3631,6 +3671,12 @@ static int ResStringKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col
     auto e = Store().Find({table_hash, row_count, col_idx, 0});
     if (!e) return 1;
 
+    if (e->layout == COL_VARCHAR_NATIVE_COMP && e->vnative) {
+        return NativeVarcharKeyAgg(table_hash, row_count, col_idx, do_host_extract, byte_length,
+                                   compute_min, filter_nonempty, min_count_excl, descending, window,
+                                   emit, user_ctx);
+    }
+
     if (e->layout == COL_VARCHAR_DICT && e->vdict) {
         auto &c = *e->vdict;
         if (c.num_unique == 0u || c.ne_rows == 0u) return 0;
@@ -4158,6 +4204,11 @@ static int ResStringCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t 
     if (!emit || !window || !row_count) return -1;
     auto e = Store().Find({table_hash, row_count, col_idx, 0});
     if (!e) return 1;
+
+    if (e->layout == COL_VARCHAR_NATIVE_COMP && e->vnative) {
+        return NativeVarcharCountTopN(table_hash, row_count, col_idx, filter_nonempty, window, emit,
+                                      user_ctx);
+    }
 
     if (e->layout == COL_VARCHAR_DICT && e->vdict) {
         auto &c = *e->vdict;

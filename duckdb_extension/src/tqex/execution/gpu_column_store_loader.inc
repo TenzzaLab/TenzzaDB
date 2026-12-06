@@ -85,17 +85,23 @@ static void TqexCopyFixedChunkTyped(const UnifiedVectorFormat &f, idx_t n, idx_t
     }
 }
 
-static bool EnsureGpuFixedColumn(ClientContext &ctx, DuckTableEntry &dt, StorageIndex col_idx,
-                                 const LogicalType &col_type, unsigned workers,
-                                 const tqex_gpu_store::GpuColumnStoreAPI *store) {
-    if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) return false;
-    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
-    if (!total_rows || total_rows > (1ULL << 30)) return false;
+static unsigned TqexGpuStoreWorkers(ClientContext &ctx, uint64_t total_rows) {
+    const idx_t hw = idx_t(TaskScheduler::GetScheduler(ctx).NumberOfThreads());
+    return static_cast<unsigned>(
+        std::max<idx_t>(1, std::min<idx_t>({8, hw, total_rows / 131072 + 1})));
+}
 
-    const uint64_t th = TqexGpuTableHash(dt);
+static bool EnsureGpuFixedColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt, uint64_t th,
+                                         uint64_t total_rows, StorageIndex col_idx,
+                                         const LogicalType &col_type, unsigned workers,
+                                         const tqex_gpu_store::GpuColumnStoreAPI *store) {
     const uint32_t cidx = static_cast<uint32_t>(col_idx.GetPrimaryIndex());
     const tqex_gpu_store::ColKey key{th, total_rows, cidx, 0};
-    if (store->has_col(key) == tqex_gpu_store::COL_FIXED) return true;
+    const int32_t cur = store->has_col(key);
+    if (cur == tqex_gpu_store::COL_FIXED || cur == tqex_gpu_store::COL_FIXED_COMP) {
+        tqex::SetStorageColLayout(cur);
+        return true;
+    }
 
     int32_t src_w = 0;
     switch (col_type.id()) {
@@ -171,13 +177,17 @@ static bool EnsureGpuFixedColumn(ClientContext &ctx, DuckTableEntry &dt, Storage
     if (failed.load()) return false;
 
     const bool hn = has_null.load(std::memory_order_acquire);
-    return store->upload_fixed(key, raw.data(), src_w, hn ? valid.data() : nullptr,
-                               total_rows, hn ? 1 : 0) == 0;
+    if (store->upload_fixed(key, raw.data(), src_w, hn ? valid.data() : nullptr,
+                            total_rows, hn ? 1 : 0) != 0) {
+        return false;
+    }
+    tqex::SetStorageColLayout(tqex_gpu_store::COL_FIXED);
+    return true;
 }
 
-static bool EnsureGpuVarcharColumn(ClientContext &ctx, DuckTableEntry &dt, StorageIndex col_idx,
-                                   unsigned workers,
-                                   const tqex_gpu_store::GpuColumnStoreAPI *store) {
+static bool EnsureGpuFixedColumn(ClientContext &ctx, DuckTableEntry &dt, StorageIndex col_idx,
+                                 const LogicalType &col_type, unsigned workers,
+                                 const tqex_gpu_store::GpuColumnStoreAPI *store) {
     if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) return false;
     const uint64_t total_rows = dt.GetStorage().GetTotalRows();
     if (!total_rows || total_rows > (1ULL << 30)) return false;
@@ -185,10 +195,26 @@ static bool EnsureGpuVarcharColumn(ClientContext &ctx, DuckTableEntry &dt, Stora
     const uint64_t th = TqexGpuTableHash(dt);
     const uint32_t cidx = static_cast<uint32_t>(col_idx.GetPrimaryIndex());
     const tqex_gpu_store::ColKey key{th, total_rows, cidx, 0};
+    const int32_t cur = store->has_col(key);
+    if (cur == tqex_gpu_store::COL_FIXED || cur == tqex_gpu_store::COL_FIXED_COMP) {
+        tqex::SetStorageColLayout(cur);
+        return true;
+    }
+    tqex::ScopedGpuUploadStripes stripe_lock(th, cidx);
+    return EnsureGpuFixedColumnUnlocked(ctx, dt, th, total_rows, col_idx, col_type, workers, store);
+}
+
+static bool EnsureGpuVarcharColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt, uint64_t th,
+                                           uint64_t total_rows, StorageIndex col_idx,
+                                           unsigned workers,
+                                           const tqex_gpu_store::GpuColumnStoreAPI *store) {
+    const uint32_t cidx = static_cast<uint32_t>(col_idx.GetPrimaryIndex());
+    const tqex_gpu_store::ColKey key{th, total_rows, cidx, 0};
     const int32_t cur_layout = store->has_col(key);
     if (cur_layout == tqex_gpu_store::COL_VARCHAR_DICT ||
         cur_layout == tqex_gpu_store::COL_VARCHAR_FLAT ||
         cur_layout == tqex_gpu_store::COL_VARCHAR_COMP) {
+        tqex::SetStorageColLayout(cur_layout);
         return true;
     }
 
@@ -558,7 +584,10 @@ static bool EnsureGpuVarcharColumn(ClientContext &ctx, DuckTableEntry &dt, Stora
                 finish_rc = store->dict_builder_finish(builder);
             }
             store->dict_builder_destroy(builder);
-            if (finish_rc == 0) return true;
+            if (finish_rc == 0) {
+                tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_DICT);
+                return true;
+            }
         }
     }
 
@@ -938,9 +967,13 @@ static bool EnsureGpuVarcharColumn(ClientContext &ctx, DuckTableEntry &dt, Stora
         for (auto &t : threads) t.join();
         flat_ends[tot_ne] = static_cast<uint32_t>(tot_raw);
 
-        return store->upload_varchar_flat(key, flat_bytes.data(), tot_raw, flat_ends.data(),
-                                          flat_row_ids.data(), static_cast<uint32_t>(tot_ne),
-                                          row_len.data(), total_rows, tot_empty, tot_null) == 0;
+        if (store->upload_varchar_flat(key, flat_bytes.data(), tot_raw, flat_ends.data(),
+                                       flat_row_ids.data(), static_cast<uint32_t>(tot_ne),
+                                       row_len.data(), total_rows, tot_empty, tot_null) != 0) {
+            return false;
+        }
+        tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_FLAT);
+        return true;
     }
 
     // Compressed Dict + Raw FSST layout for wide VARCHAR columns!
@@ -1054,12 +1087,431 @@ static bool EnsureGpuVarcharColumn(ClientContext &ctx, DuckTableEntry &dt, Stora
     up.empty_rows = tot_empty;
     up.null_rows = tot_null;
 
-    return store->upload_varchar_comp(key, &up) == 0;
+    if (store->upload_varchar_comp(key, &up) != 0) {
+        return false;
+    }
+    tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_COMP);
+    return true;
 }
 
-static unsigned TqexGpuStoreWorkers(ClientContext &ctx, uint64_t total_rows) {
-    const idx_t hw = idx_t(TaskScheduler::GetScheduler(ctx).NumberOfThreads());
-    return static_cast<unsigned>(std::max<idx_t>(1, std::min<idx_t>({8, hw, total_rows / 131072 + 1})));
+static bool EnsureGpuVarcharColumn(ClientContext &ctx, DuckTableEntry &dt, StorageIndex col_idx,
+                                   unsigned workers,
+                                   const tqex_gpu_store::GpuColumnStoreAPI *store) {
+    if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) return false;
+    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    if (!total_rows || total_rows > (1ULL << 30)) return false;
+
+    const uint64_t th = TqexGpuTableHash(dt);
+    const uint32_t cidx = static_cast<uint32_t>(col_idx.GetPrimaryIndex());
+    const tqex_gpu_store::ColKey key{th, total_rows, cidx, 0};
+    const int32_t cur_layout = store->has_col(key);
+    if (cur_layout == tqex_gpu_store::COL_VARCHAR_DICT ||
+        cur_layout == tqex_gpu_store::COL_VARCHAR_FLAT ||
+        cur_layout == tqex_gpu_store::COL_VARCHAR_COMP) {
+        tqex::SetStorageColLayout(cur_layout);
+        return true;
+    }
+    tqex::ScopedGpuUploadStripes stripe_lock(th, cidx);
+    return EnsureGpuVarcharColumnUnlocked(ctx, dt, th, total_rows, col_idx, workers, store);
+}
+
+// ============================================================================
+// Compressed Persistent Column & Sparse RowGroup Loaders (Strict -std=c++11)
+// ============================================================================
+
+struct GpuFixedCompColSpec {
+    StorageIndex col_idx;
+    LogicalType col_type;
+
+    GpuFixedCompColSpec() : col_idx(), col_type(LogicalType::INVALID) {}
+    GpuFixedCompColSpec(StorageIndex idx, const LogicalType &type)
+        : col_idx(idx), col_type(type) {}
+};
+
+static bool EnsureGpuFixedCompColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt,
+                                             uint64_t table_hash, uint64_t total_rows,
+                                             StorageIndex col_idx, const LogicalType &col_type,
+                                             const tqex_gpu_store::GpuColumnStoreAPI *store,
+                                             bool allow_fallback, unsigned fallback_workers) {
+    const uint32_t cidx = static_cast<uint32_t>(col_idx.GetPrimaryIndex());
+    const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0};
+    const int32_t cur = store->has_col(key);
+    if (cur == tqex_gpu_store::COL_FIXED_COMP || cur == tqex_gpu_store::COL_FIXED) {
+        tqex::SetStorageColLayout(cur);
+        return true;
+    }
+
+    if (store->upload_fixed_comp) {
+        tqex::FixedCompSegmentBatch batch;
+        if (tqex::ReadPersistentFixedColumnSegments(ctx, dt, col_idx, col_type, batch) &&
+            !batch.segs.empty() && batch.total_rows == total_rows) {
+            if (store->upload_fixed_comp(
+                    key, batch.segs.data(), static_cast<uint32_t>(batch.segs.size()), total_rows,
+                    static_cast<int32_t>(batch.src_width), static_cast<int32_t>(batch.is_signed),
+                    batch.has_null ? 1 : 0) == 0) {
+                tqex::SetStorageColLayout(tqex_gpu_store::COL_FIXED_COMP);
+                tqex::AddStorageCompressedSegsLoaded(static_cast<int64_t>(batch.segs.size()));
+                return true;
+            }
+        }
+    }
+
+    tqex::AddStorageRgScanFallback(1);
+    if (!allow_fallback) {
+        return false;
+    }
+    return EnsureGpuFixedColumnUnlocked(ctx, dt, table_hash, total_rows, col_idx, col_type,
+                                        fallback_workers, store);
+}
+
+static bool EnsureGpuFixedCompColumn(ClientContext &ctx, DuckTableEntry &dt, uint64_t table_hash,
+                                     uint64_t total_rows, StorageIndex col_idx,
+                                     const LogicalType &col_type,
+                                     const tqex_gpu_store::GpuColumnStoreAPI *store,
+                                     bool allow_fallback = true) {
+    if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
+        return false;
+    }
+    if (total_rows == 0 || total_rows > (1ULL << 30)) {
+        return false;
+    }
+    const uint32_t cidx = static_cast<uint32_t>(col_idx.GetPrimaryIndex());
+    const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0};
+    const int32_t cur = store->has_col(key);
+    if (cur == tqex_gpu_store::COL_FIXED_COMP || cur == tqex_gpu_store::COL_FIXED) {
+        tqex::SetStorageColLayout(cur);
+        return true;
+    }
+    tqex::ScopedGpuUploadStripes stripe_lock(table_hash, cidx);
+    const unsigned fb_workers = TqexGpuStoreWorkers(ctx, total_rows);
+    return EnsureGpuFixedCompColumnUnlocked(ctx, dt, table_hash, total_rows, col_idx, col_type,
+                                            store, allow_fallback, fb_workers);
+}
+
+static bool EnsureGpuFixedCompColumn(ClientContext &ctx, DuckTableEntry &dt, StorageIndex col_idx,
+                                     const LogicalType &col_type,
+                                     const tqex_gpu_store::GpuColumnStoreAPI *store,
+                                     bool allow_fallback = true) {
+    if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
+        return false;
+    }
+    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    if (total_rows == 0 || total_rows > (1ULL << 30)) {
+        return false;
+    }
+    return EnsureGpuFixedCompColumn(ctx, dt, TqexGpuTableHash(dt), total_rows, col_idx, col_type,
+                                    store, allow_fallback);
+}
+
+static bool EnsureGpuFixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, uint64_t table_hash,
+                                      uint64_t total_rows,
+                                      const std::vector<GpuFixedCompColSpec> &cols,
+                                      const tqex_gpu_store::GpuColumnStoreAPI *store,
+                                      bool allow_fallback = true) {
+    if (cols.empty()) {
+        return true;
+    }
+    if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
+        return false;
+    }
+    if (total_rows == 0 || total_rows > (1ULL << 30)) {
+        return false;
+    }
+
+    std::vector<GpuFixedCompColSpec> missing;
+    std::vector<uint32_t> missing_cidxs;
+    std::unordered_set<uint32_t> seen;
+    missing.reserve(cols.size());
+    missing_cidxs.reserve(cols.size());
+    for (size_t i = 0; i < cols.size(); ++i) {
+        const uint32_t cidx = static_cast<uint32_t>(cols[i].col_idx.GetPrimaryIndex());
+        if (!seen.insert(cidx).second) {
+            continue;
+        }
+        const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0};
+        const int32_t cur = store->has_col(key);
+        if (cur == tqex_gpu_store::COL_FIXED_COMP || cur == tqex_gpu_store::COL_FIXED) {
+            tqex::SetStorageColLayout(cur);
+            continue;
+        }
+        missing.push_back(cols[i]);
+        missing_cidxs.push_back(cidx);
+    }
+    if (missing.empty()) {
+        return true;
+    }
+    if (missing.size() == 1u) {
+        return EnsureGpuFixedCompColumn(ctx, dt, table_hash, total_rows, missing[0].col_idx,
+                                        missing[0].col_type, store, allow_fallback);
+    }
+
+    // Acquire all required stripes once in ascending global order, then upload up to 4 columns
+    // concurrently (bounded by the 4 PinnedRingPool slots to avoid contention).
+    tqex::ScopedGpuUploadStripes stripe_lock(table_hash, missing_cidxs);
+    const size_t num_workers = std::min<size_t>(4u, missing.size());
+    const unsigned fb_workers = std::max<unsigned>(
+        1u, TqexGpuStoreWorkers(ctx, total_rows) / static_cast<unsigned>(num_workers));
+
+    std::atomic<size_t> next_idx(0u);
+    std::atomic<bool> failed(false);
+    auto worker_fn = [&]() {
+        try {
+            for (;;) {
+                if (failed.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                const size_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= missing.size()) {
+                    return;
+                }
+                if (!EnsureGpuFixedCompColumnUnlocked(ctx, dt, table_hash, total_rows,
+                                                      missing[idx].col_idx, missing[idx].col_type,
+                                                      store, allow_fallback, fb_workers)) {
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+            }
+        } catch (...) {
+            failed.store(true, std::memory_order_release);
+        }
+    };
+
+    vector<std::thread> threads;
+    for (size_t w = 1u; w < num_workers; ++w) {
+        threads.emplace_back(worker_fn);
+    }
+    worker_fn();
+    for (size_t w = 0u; w < threads.size(); ++w) {
+        threads[w].join();
+    }
+    return !failed.load(std::memory_order_acquire);
+}
+
+static bool EnsureGpuFixedCompColumns(ClientContext &ctx, DuckTableEntry &dt,
+                                      const std::vector<GpuFixedCompColSpec> &cols,
+                                      const tqex_gpu_store::GpuColumnStoreAPI *store,
+                                      bool allow_fallback = true) {
+    if (cols.empty()) {
+        return true;
+    }
+    if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
+        return false;
+    }
+    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    if (total_rows == 0 || total_rows > (1ULL << 30)) {
+        return false;
+    }
+    return EnsureGpuFixedCompColumns(ctx, dt, TqexGpuTableHash(dt), total_rows, cols, store,
+                                     allow_fallback);
+}
+
+static bool EnsureGpuVarcharNativeCompColumn(ClientContext &ctx, DuckTableEntry &dt,
+                                             uint64_t table_hash, uint64_t total_rows,
+                                             StorageIndex col_idx,
+                                             const tqex_gpu_store::GpuColumnStoreAPI *store,
+                                             bool allow_fallback = true) {
+    if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
+        return false;
+    }
+    if (total_rows == 0 || total_rows > (1ULL << 30)) {
+        return false;
+    }
+    const uint32_t cidx = static_cast<uint32_t>(col_idx.GetPrimaryIndex());
+    const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0};
+    const int32_t cur = store->has_col(key);
+    if (cur == tqex_gpu_store::COL_VARCHAR_NATIVE_COMP) {
+        tqex::SetStorageColLayout(cur);
+        return true;
+    }
+    if (allow_fallback && (cur == tqex_gpu_store::COL_VARCHAR_DICT ||
+                           cur == tqex_gpu_store::COL_VARCHAR_FLAT ||
+                           cur == tqex_gpu_store::COL_VARCHAR_COMP)) {
+        tqex::SetStorageColLayout(cur);
+        return true;
+    }
+
+    tqex::ScopedGpuUploadStripes stripe_lock(table_hash, cidx);
+    const int32_t cur_locked = store->has_col(key);
+    if (cur_locked == tqex_gpu_store::COL_VARCHAR_NATIVE_COMP) {
+        tqex::SetStorageColLayout(cur_locked);
+        return true;
+    }
+    if (allow_fallback && (cur_locked == tqex_gpu_store::COL_VARCHAR_DICT ||
+                           cur_locked == tqex_gpu_store::COL_VARCHAR_FLAT ||
+                           cur_locked == tqex_gpu_store::COL_VARCHAR_COMP)) {
+        tqex::SetStorageColLayout(cur_locked);
+        return true;
+    }
+
+    if (store->upload_varchar_native_comp) {
+        tqex::VarcharNativeSegmentBatch batch;
+        if (tqex::ReadPersistentVarcharColumnSegments(ctx, dt, col_idx, batch, true) &&
+            !batch.segs.empty() && batch.total_rows == total_rows) {
+            if (store->upload_varchar_native_comp(
+                    key, batch.segs.data(), static_cast<uint32_t>(batch.segs.size()), total_rows,
+                    batch.has_null ? 1 : 0) == 0) {
+                tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_NATIVE_COMP);
+                const uint64_t comp_segs = (batch.segs.size() >= batch.fallback_segments)
+                                               ? (batch.segs.size() - batch.fallback_segments)
+                                               : 0ULL;
+                if (comp_segs > 0ULL) {
+                    tqex::AddStorageCompressedSegsLoaded(static_cast<int64_t>(comp_segs));
+                }
+                if (batch.fallback_segments > 0ULL) {
+                    tqex::AddStorageRgScanFallback(static_cast<int64_t>(batch.fallback_segments));
+                }
+                return true;
+            }
+        }
+    }
+
+    tqex::AddStorageRgScanFallback(1);
+    if (!allow_fallback) {
+        return false;
+    }
+    return EnsureGpuVarcharColumnUnlocked(ctx, dt, table_hash, total_rows, col_idx,
+                                          TqexGpuStoreWorkers(ctx, total_rows), store);
+}
+
+static bool EnsureGpuVarcharNativeCompColumn(ClientContext &ctx, DuckTableEntry &dt,
+                                             StorageIndex col_idx,
+                                             const tqex_gpu_store::GpuColumnStoreAPI *store,
+                                             bool allow_fallback = true) {
+    if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
+        return false;
+    }
+    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    if (total_rows == 0 || total_rows > (1ULL << 30)) {
+        return false;
+    }
+    return EnsureGpuVarcharNativeCompColumn(ctx, dt, TqexGpuTableHash(dt), total_rows, col_idx,
+                                            store, allow_fallback);
+}
+
+static bool EnsureGpuSparseRgFixed(ClientContext &ctx, RowGroupCollection &coll,
+                                   uint64_t table_hash, uint64_t total_rows, StorageIndex col_idx,
+                                   const LogicalType &col_type,
+                                   const std::vector<tqex::RowGroupInfo> &surviving,
+                                   const tqex_gpu_store::GpuColumnStoreAPI *store) {
+    if (surviving.empty()) {
+        return true;
+    }
+    if (!store || !TqexGpuStoreEnabled() || !store->has_sparse_rg ||
+        !store->upload_sparse_rg_fixed || total_rows == 0 || total_rows > (1ULL << 30)) {
+        return false;
+    }
+    const uint32_t cidx = static_cast<uint32_t>(col_idx.GetPrimaryIndex());
+    bool any_missing = false;
+    for (size_t i = 0; i < surviving.size(); ++i) {
+        if (surviving[i].row_count == 0u) {
+            continue;
+        }
+        if (store->has_sparse_rg(table_hash, total_rows, cidx, surviving[i].rg_idx) !=
+            tqex_gpu_store::COL_FIXED_COMP) {
+            any_missing = true;
+            break;
+        }
+    }
+    if (!any_missing) {
+        tqex::SetStorageColLayout(tqex_gpu_store::COL_FIXED_COMP);
+        return true;
+    }
+
+    tqex::ScopedGpuUploadStripes stripe_lock(table_hash, cidx);
+    tqex::FixedCompSegmentBatch batch;
+    for (size_t i = 0; i < surviving.size(); ++i) {
+        const tqex::RowGroupInfo &rg = surviving[i];
+        if (rg.row_count == 0u) {
+            continue;
+        }
+        if (store->has_sparse_rg(table_hash, total_rows, cidx, rg.rg_idx) ==
+            tqex_gpu_store::COL_FIXED_COMP) {
+            continue;
+        }
+        if (!tqex::ReadPersistentFixedRowGroupByIdx(ctx, coll, rg.rg_idx, col_idx, col_type, true,
+                                                    batch) ||
+            batch.segs.empty() || batch.total_rows != rg.row_count) {
+            tqex::AddStorageRgScanFallback(1);
+            return false;
+        }
+        if (store->upload_sparse_rg_fixed(
+                table_hash, total_rows, cidx, rg.rg_idx, rg.row_start, rg.row_count,
+                batch.segs.data(), static_cast<uint32_t>(batch.segs.size()),
+                static_cast<int32_t>(batch.src_width), static_cast<int32_t>(batch.is_signed),
+                batch.has_null ? 1 : 0) != 0) {
+            return false;
+        }
+        tqex::AddStorageRgLoaded(1);
+        tqex::AddStorageCompressedSegsLoaded(static_cast<int64_t>(batch.segs.size()));
+    }
+    tqex::SetStorageColLayout(tqex_gpu_store::COL_FIXED_COMP);
+    return true;
+}
+
+static bool EnsureGpuSparseRgVarchar(ClientContext &ctx, RowGroupCollection &coll,
+                                     uint64_t table_hash, uint64_t total_rows, StorageIndex col_idx,
+                                     const std::vector<tqex::RowGroupInfo> &surviving,
+                                     const tqex_gpu_store::GpuColumnStoreAPI *store) {
+    if (surviving.empty()) {
+        return true;
+    }
+    if (!store || !TqexGpuStoreEnabled() || !store->has_sparse_rg ||
+        !store->upload_sparse_rg_varchar || total_rows == 0 || total_rows > (1ULL << 30)) {
+        return false;
+    }
+    const uint32_t cidx = static_cast<uint32_t>(col_idx.GetPrimaryIndex());
+    bool any_missing = false;
+    for (size_t i = 0; i < surviving.size(); ++i) {
+        if (surviving[i].row_count == 0u) {
+            continue;
+        }
+        if (store->has_sparse_rg(table_hash, total_rows, cidx, surviving[i].rg_idx) !=
+            tqex_gpu_store::COL_VARCHAR_NATIVE_COMP) {
+            any_missing = true;
+            break;
+        }
+    }
+    if (!any_missing) {
+        tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_NATIVE_COMP);
+        return true;
+    }
+
+    tqex::ScopedGpuUploadStripes stripe_lock(table_hash, cidx);
+    tqex::VarcharNativeSegmentBatch batch;
+    for (size_t i = 0; i < surviving.size(); ++i) {
+        const tqex::RowGroupInfo &rg = surviving[i];
+        if (rg.row_count == 0u) {
+            continue;
+        }
+        if (store->has_sparse_rg(table_hash, total_rows, cidx, rg.rg_idx) ==
+            tqex_gpu_store::COL_VARCHAR_NATIVE_COMP) {
+            continue;
+        }
+        if (!tqex::ReadPersistentVarcharRowGroupByIdx(ctx, coll, rg.rg_idx, col_idx, true, batch,
+                                                      true) ||
+            batch.segs.empty() || batch.total_rows != rg.row_count) {
+            tqex::AddStorageRgScanFallback(1);
+            return false;
+        }
+        if (store->upload_sparse_rg_varchar(
+                table_hash, total_rows, cidx, rg.rg_idx, rg.row_start, rg.row_count,
+                batch.segs.data(), static_cast<uint32_t>(batch.segs.size()),
+                batch.has_null ? 1 : 0) != 0) {
+            return false;
+        }
+        tqex::AddStorageRgLoaded(1);
+        const uint64_t comp_segs = (batch.segs.size() >= batch.fallback_segments)
+                                       ? (batch.segs.size() - batch.fallback_segments)
+                                       : 0ULL;
+        if (comp_segs > 0ULL) {
+            tqex::AddStorageCompressedSegsLoaded(static_cast<int64_t>(comp_segs));
+        }
+        if (batch.fallback_segments > 0ULL) {
+            tqex::AddStorageRgScanFallback(static_cast<int64_t>(batch.fallback_segments));
+        }
+    }
+    tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_NATIVE_COMP);
+    return true;
 }
 
 static bool TqexExtractIntConstant(const Value &v, int64_t &out) {

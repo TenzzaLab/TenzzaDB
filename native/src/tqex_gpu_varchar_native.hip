@@ -20,10 +20,6 @@ static_assert(tqex_tl::kVNativeValidAllValid == TQEX_VALID_ALL_VALID, "valid mis
 static_assert(tqex_tl::kVNativeValidAllNull == TQEX_VALID_ALL_NULL, "valid mismatch");
 static_assert(tqex_tl::kVNativeValidBitmask == TQEX_VALID_BITMASK, "valid mismatch");
 
-constexpr uint32_t kVarcharHashFlagFull = 1u << 0;
-constexpr uint32_t kVarcharHashFlagHost = 1u << 1;
-constexpr uint32_t kVarcharHashFlagLen = 1u << 2;
-
 namespace {
 
 // ============================================================================
@@ -346,11 +342,9 @@ private:
     size_t buf_used_ = 0u;
 };
 
-static std::shared_ptr<GpuFixedCol> ResolveFixedColOrLazy(const std::shared_ptr<GpuColEntry> &ek) {
-    if (!ek) return nullptr;
-    if (ek->layout == COL_FIXED && ek->fixed) return ek->fixed;
-    if (ek->layout == COL_FIXED_COMP) return Store().GetLazyFlat(ek);
-    return nullptr;
+static std::shared_ptr<GpuFixedCol> ResolveFixedColOrLazy(
+    ColKey key, const std::shared_ptr<GpuColEntry> &ek) {
+    return ResolveFixedColView(key, ek, nullptr);
 }
 
 // ============================================================================
@@ -4225,9 +4219,10 @@ int NativeVarcharLenAvgTopN(uint64_t table_hash, uint64_t row_count, uint32_t ke
                             FixedLenAvgRow *out, unsigned *written) {
     if (!out || !written || !window || !row_count) return -1;
     *written = 0u;
-    auto ek = Store().Find({table_hash, row_count, key_col_idx, 0});
+    const ColKey kkey{table_hash, row_count, key_col_idx, 0u};
+    auto ek = Store().Find(kkey);
     auto es = Store().Find({table_hash, row_count, str_col_idx, 0});
-    auto fk = ResolveFixedColOrLazy(ek);
+    auto fk = ResolveFixedColOrLazy(kkey, ek);
     if (!fk || !es || es->layout != COL_VARCHAR_NATIVE_COMP || !es->vnative) return 1;
     return NativeVarcharLenAvgTopNWithFixed(*fk, *es->vnative, byte_length, filter_nonempty,
                                             min_count_excl, descending, window, out, written);
@@ -5110,16 +5105,18 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
         }
     }
     for (uint32_t p = 0u; p < spec->num_preds; ++p) {
-        e_pred[p] = Store().Find({spec->table_hash, spec->row_count, spec->preds[p].col_idx, 0});
-        f_pred[p] = ResolveFixedColOrLazy(e_pred[p]);
+        const ColKey pkey{spec->table_hash, spec->row_count, spec->preds[p].col_idx, 0u};
+        e_pred[p] = Store().Find(pkey);
+        f_pred[p] = ResolveFixedColOrLazy(pkey, e_pred[p]);
         if (!f_pred[p]) return 1;
     }
     if (spec->num_order_keys == 2u) {
-        e_ord1 = Store().Find({spec->table_hash, spec->row_count, spec->order_col_idx[1], 0});
+        const ColKey o1key{spec->table_hash, spec->row_count, spec->order_col_idx[1], 0u};
+        e_ord1 = Store().Find(o1key);
         if (spec->order_is_str[1]) {
             if (!e_ord1 || e_ord1->layout != COL_VARCHAR_NATIVE_COMP || !e_ord1->vnative) return 1;
         } else {
-            f_ord1 = ResolveFixedColOrLazy(e_ord1);
+            f_ord1 = ResolveFixedColOrLazy(o1key, e_ord1);
             if (!f_ord1) return 1;
         }
     }

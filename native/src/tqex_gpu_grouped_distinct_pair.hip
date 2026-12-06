@@ -1087,6 +1087,82 @@ inline uint32_t CalcInlineSubCap(uint64_t group_rows, SubCapMode mode) {
 
 } // namespace
 
+struct PairVNativeTile {
+    uint32_t seg_idx;
+    uint32_t row_off;
+    uint32_t count;
+};
+
+__global__ void PairVNativeCompactNonEmptyKernel(VNativeColView view,
+                                                 const PairVNativeTile *__restrict__ tiles,
+                                                 uint32_t num_tiles,
+                                                 uint32_t *__restrict__ out_rids,
+                                                 uint32_t max_rids,
+                                                 uint32_t *__restrict__ out_cnt,
+                                                 uint32_t *__restrict__ out_ovf) {
+    __shared__ uint32_t s_rids[256];
+    __shared__ uint32_t s_cnt;
+    __shared__ uint32_t s_base;
+
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const PairVNativeTile tile = tiles[t];
+        const uint64_t seg_rstart = view.d_segs[tile.seg_idx].row_start;
+        for (uint32_t chunk = 0u; chunk < tile.count; chunk += 256u) {
+            if (threadIdx.x == 0u) s_cnt = 0u;
+            __syncthreads();
+
+            const uint32_t loc = chunk + threadIdx.x;
+            if (loc < tile.count) {
+                const uint32_t r_in_seg = tile.row_off + loc;
+                const uint64_t *sym = nullptr;
+                const uint8_t *slen = nullptr;
+                const VarcharNativeRowSpan sp =
+                    ReadVNativeSegRowDev(view, tile.seg_idx, r_in_seg, sym, slen);
+                if (!sp.is_null && sp.len > 0u) {
+                    const uint32_t pos = atomicAdd(&s_cnt, 1u);
+                    s_rids[pos] = static_cast<uint32_t>(seg_rstart + r_in_seg);
+                }
+            }
+            __syncthreads();
+
+            const uint32_t n = s_cnt;
+            if (n > 0u) {
+                if (threadIdx.x == 0u) {
+                    s_base = atomicAdd(out_cnt, n);
+                }
+                __syncthreads();
+                if (threadIdx.x < n) {
+                    const uint32_t dst = s_base + threadIdx.x;
+                    if (dst < max_rids) {
+                        out_rids[dst] = s_rids[threadIdx.x];
+                    } else {
+                        atomicExch(out_ovf, 1u);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__global__ void PairVNativeFillRowLenKernel(VNativeColView view,
+                                            const PairVNativeTile *__restrict__ tiles,
+                                            uint32_t num_tiles,
+                                            uint16_t *__restrict__ out_rlen) {
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const PairVNativeTile tile = tiles[t];
+        const uint64_t seg_rstart = view.d_segs[tile.seg_idx].row_start;
+        for (uint32_t loc = threadIdx.x; loc < tile.count; loc += 256u) {
+            const uint32_t r_in_seg = tile.row_off + loc;
+            const uint64_t *sym = nullptr;
+            const uint8_t *slen = nullptr;
+            const VarcharNativeRowSpan sp =
+                ReadVNativeSegRowDev(view, tile.seg_idx, r_in_seg, sym, slen);
+            out_rlen[seg_rstart + r_in_seg] = (!sp.is_null && sp.len > 0u) ? 1u : 0u;
+        }
+    }
+}
+
 // ============================================================================
 // Public Entry Points (declared in tqex_gpu_column_store_internal.hpp)
 // ============================================================================
@@ -1100,26 +1176,50 @@ int ResFixedGroupedDistinctI64(uint64_t table_hash, uint64_t row_count,
     *written = 0;
     if (row_count >= 0xFFFFFFFEULL) return 1;
 
-    auto ek = Store().Find({table_hash, row_count, key_col_idx, 0});
-    auto ed = Store().Find({table_hash, row_count, distinct_col_idx, 0});
-    if (!ek || ek->layout != COL_FIXED || !ek->fixed ||
-        !ed || ed->layout != COL_FIXED || !ed->fixed)
-        return 1;
+    const ColKey kkey{table_hash, row_count, key_col_idx, 0};
+    const ColKey dkey{table_hash, row_count, distinct_col_idx, 0};
+    auto ek = Store().Find(kkey);
+    auto ed = Store().Find(dkey);
+    if (!ek || !ed) return 1;
 
     std::shared_ptr<GpuColEntry> es, ea;
+    ColKey skey{table_hash, row_count, sum_col_idx, 0};
+    ColKey akey{table_hash, row_count, avg_col_idx, 0};
     if (sum_col_idx != kNoCol) {
-        es = Store().Find({table_hash, row_count, sum_col_idx, 0});
-        if (!es || es->layout != COL_FIXED || !es->fixed) return 1;
+        es = Store().Find(skey);
+        if (!es) return 1;
     }
     if (avg_col_idx != kNoCol) {
-        ea = Store().Find({table_hash, row_count, avg_col_idx, 0});
-        if (!ea || ea->layout != COL_FIXED || !ea->fixed) return 1;
+        ea = Store().Find(akey);
+        if (!ea) return 1;
     }
 
-    const auto &ck = *ek->fixed;
-    const auto &cd = *ed->fixed;
-    const GpuFixedCol *cs = es ? es->fixed.get() : nullptr;
-    const GpuFixedCol *ca = ea ? ea->fixed.get() : nullptr;
+    // Tier A: Per-segment RLE-aware grouped distinct when key & distinct cols are COL_FIXED_COMP.
+    if (ek->layout == COL_FIXED_COMP && ek->fixed_comp &&
+        ed->layout == COL_FIXED_COMP && ed->fixed_comp) {
+        const int rle_rc = FixedCompGroupedDistinctRLE(ek, ed, es, ea, order_by_count_star, window,
+                                                       out, written);
+        if (rle_rc <= 0) return rle_rc;
+    }
+
+    // Tier B: Resolve COL_FIXED or lazily GPU-unpacked COL_FIXED_COMP views (pinned across sync).
+    auto fk = ResolveFixedColView(kkey, ek, nullptr);
+    auto fd = ResolveFixedColView(dkey, ed, nullptr);
+    if (!fk || !fd) return 1;
+    std::shared_ptr<GpuFixedCol> fs, fa;
+    if (sum_col_idx != kNoCol) {
+        fs = ResolveFixedColView(skey, es, nullptr);
+        if (!fs) return 1;
+    }
+    if (avg_col_idx != kNoCol) {
+        fa = ResolveFixedColView(akey, ea, nullptr);
+        if (!fa) return 1;
+    }
+
+    const auto &ck = *fk;
+    const auto &cd = *fd;
+    const GpuFixedCol *cs = fs.get();
+    const GpuFixedCol *ca = fa.get();
 
     // Unsigned range difference to avoid signed int64 overflow UB
     const uint64_t udiff = (ck.max_val >= ck.min_val)
@@ -1756,20 +1856,27 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
     *written = 0;
     if (row_count >= 0xFFFFFFFEULL || window > kPairMaxCands) return 1;
 
-    auto e0 = Store().Find({table_hash, row_count, key0_col_idx, 0});
-    auto e1 = Store().Find({table_hash, row_count, key1_col_idx, 0});
-    if (!e0 || e0->layout != COL_FIXED || !e0->fixed ||
-        !e1 || e1->layout != COL_FIXED || !e1->fixed)
-        return 1;
+    const ColKey k0key{table_hash, row_count, key0_col_idx, 0};
+    const ColKey k1key{table_hash, row_count, key1_col_idx, 0};
+    auto e0 = Store().Find(k0key);
+    auto e1 = Store().Find(k1key);
+    auto f0 = ResolveFixedColView(k0key, e0, nullptr);
+    auto f1 = ResolveFixedColView(k1key, e1, nullptr);
+    if (!f0 || !f1) return 1;
 
     std::shared_ptr<GpuColEntry> es, ea, ef;
+    std::shared_ptr<GpuFixedCol> fs, fa;
     if (sum_col_idx != kNoCol) {
-        es = Store().Find({table_hash, row_count, sum_col_idx, 0});
-        if (!es || es->layout != COL_FIXED || !es->fixed) return 1;
+        const ColKey skey{table_hash, row_count, sum_col_idx, 0};
+        es = Store().Find(skey);
+        fs = ResolveFixedColView(skey, es, nullptr);
+        if (!fs) return 1;
     }
     if (avg_col_idx != kNoCol) {
-        ea = Store().Find({table_hash, row_count, avg_col_idx, 0});
-        if (!ea || ea->layout != COL_FIXED || !ea->fixed) return 1;
+        const ColKey akey{table_hash, row_count, avg_col_idx, 0};
+        ea = Store().Find(akey);
+        fa = ResolveFixedColView(akey, ea, nullptr);
+        if (!fa) return 1;
     }
 
     int dom_mode = DOM_ALL;
@@ -1778,11 +1885,40 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
     const uint32_t *d_ne_ids = nullptr;
     const uint32_t *d_codes = nullptr;
     const uint16_t *d_rlen = nullptr;
+    bool use_vnative_filter = false;
+    bool vnative_sparse = false;
+    uint32_t vnative_sparse_cap = 0u;
+    std::vector<PairVNativeTile> vnative_tiles;
 
     if (filter_str_col_idx != kNoCol) {
         ef = Store().Find({table_hash, row_count, filter_str_col_idx, 0});
         if (!ef) return 1;
-        if (ef->layout == COL_VARCHAR_DICT && ef->vdict) {
+        if (ef->layout == COL_VARCHAR_NATIVE_COMP && ef->vnative) {
+            const auto &vn = *ef->vnative;
+            ne_est = (vn.total_rows >= vn.empty_rows + vn.null_rows)
+                         ? (vn.total_rows - vn.empty_rows - vn.null_rows)
+                         : row_count;
+            if (ne_est == 0ULL) return 0;
+            use_vnative_filter = true;
+            for (uint32_t s = 0u; s < vn.num_segs; ++s) {
+                const uint32_t rc_s = vn.h_segs[s].row_count;
+                for (uint32_t off = 0u; off < rc_s; off += 4096u) {
+                    const uint32_t cnt = std::min<uint32_t>(4096u, rc_s - off);
+                    vnative_tiles.push_back({s, off, cnt});
+                }
+            }
+            if (ne_est <= row_count / 2ULL) {
+                vnative_sparse = true;
+                vnative_sparse_cap = static_cast<uint32_t>(
+                    std::min<uint64_t>(row_count, ne_est + 4096ULL));
+                dom_mode = DOM_SPARSE_IDS;
+                dom_len = ne_est;
+            } else {
+                vnative_sparse = false;
+                dom_mode = DOM_DENSE_ROW_LEN;
+                dom_len = row_count;
+            }
+        } else if (ef->layout == COL_VARCHAR_DICT && ef->vdict) {
             const auto &cd = *ef->vdict;
             ne_est = (cd.total_rows >= cd.empty_rows + cd.null_rows)
                          ? (cd.total_rows - cd.empty_rows - cd.null_rows)
@@ -1836,10 +1972,10 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
 
     if (dom_len == 0ULL) return 0;
 
-    const auto &c0 = *e0->fixed;
-    const auto &c1 = *e1->fixed;
-    const GpuFixedCol *csum = es ? es->fixed.get() : nullptr;
-    const GpuFixedCol *cavg = ea ? ea->fixed.get() : nullptr;
+    const auto &c0 = *f0;
+    const auto &c1 = *f1;
+    const GpuFixedCol *csum = fs.get();
+    const GpuFixedCol *cavg = fa.get();
     const bool sum_use_count = (csum != nullptr && csum->d_valid == nullptr);
     const bool avg_use_count = (cavg != nullptr && cavg->d_valid == nullptr);
 
@@ -1860,14 +1996,24 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
         while (hcap < goal) hcap <<= 1u;
     }
 
+    const size_t vn_filter_bytes =
+        use_vnative_filter
+            ? (Align256(vnative_tiles.size() * sizeof(PairVNativeTile)) +
+               Align256(vnative_sparse
+                            ? (size_t(vnative_sparse_cap) * sizeof(uint32_t))
+                            : (size_t(row_count) * sizeof(uint16_t))) +
+               512u)
+            : 0u;
     const size_t bloom_bytes = use_bloom ? (size_t(bloom_u64s) * sizeof(uint64_t)) : 0u;
     const size_t htable_bytes = size_t(hcap) * sizeof(ResPairSlot);
-    const size_t surv_bytes = use_cascade ? (size_t(dom_len) * sizeof(uint32_t)) : 0u;
+    const uint64_t surv_alloc_len =
+        (use_vnative_filter && vnative_sparse) ? static_cast<uint64_t>(vnative_sparse_cap) : dom_len;
+    const size_t surv_bytes = use_cascade ? (size_t(surv_alloc_len) * sizeof(uint32_t)) : 0u;
     const size_t l1_ones_bytes = use_cascade ? (size_t(window) * sizeof(ResPairAggRow)) : 0u;
     // Stage 1 / Stage 2B write bloom_a (aliased into d_htable storage, always >= bloom_bytes) + bloom_b.
     constexpr uint32_t kMetaWords = 72u; // [0..63]=hist, [64]=cand_cnt, [65]=ones_cnt, [66]=retry, [67]=surv_cnt, [68]=l1_ones_cnt
-    const size_t need = Align256(bloom_bytes) + Align256(htable_bytes) + Align256(surv_bytes) +
-                        Align256(l1_ones_bytes) +
+    const size_t need = vn_filter_bytes + Align256(bloom_bytes) + Align256(htable_bytes) +
+                        Align256(surv_bytes) + Align256(l1_ones_bytes) +
                         Align256(size_t(kPairMaxCands) * sizeof(ResPairAggRow)) + 8192u;
 
     auto &sc = Scratch();
@@ -1876,9 +2022,54 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
     hipStream_t stream = sc.stream;
 
     BumpAlloc ba(sc.d_base, sc.d_cap);
+    if (use_vnative_filter) {
+        PairVNativeTile *d_vn_tiles =
+            vnative_tiles.empty() ? nullptr : ba.Alloc<PairVNativeTile>(vnative_tiles.size());
+        uint32_t *d_vn_cnt = ba.Alloc<uint32_t>(2u);
+        uint32_t *d_vn_rids = vnative_sparse ? ba.Alloc<uint32_t>(vnative_sparse_cap) : nullptr;
+        uint16_t *d_vn_rlen = !vnative_sparse ? ba.Alloc<uint16_t>(row_count) : nullptr;
+        if (!d_vn_cnt || (!vnative_tiles.empty() && !d_vn_tiles) ||
+            (vnative_sparse && !d_vn_rids) || (!vnative_sparse && !d_vn_rlen)) {
+            return -1;
+        }
+        if (!vnative_tiles.empty()) {
+            if (hipMemcpyAsync(d_vn_tiles, vnative_tiles.data(),
+                               vnative_tiles.size() * sizeof(PairVNativeTile),
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return -1;
+            }
+            const unsigned vblks =
+                std::min<unsigned>(4096u, static_cast<unsigned>(vnative_tiles.size()));
+            const VNativeColView vview = MakeVNativeColView(*ef->vnative);
+            if (vnative_sparse) {
+                if (hipMemsetAsync(d_vn_cnt, 0, 2u * sizeof(uint32_t), stream) != hipSuccess) {
+                    return -1;
+                }
+                PairVNativeCompactNonEmptyKernel<<<vblks, 256, 0, stream>>>(
+                    vview, d_vn_tiles, static_cast<uint32_t>(vnative_tiles.size()),
+                    d_vn_rids, vnative_sparse_cap, d_vn_cnt, d_vn_cnt + 1);
+                uint32_t *h_vc = reinterpret_cast<uint32_t *>(sc.h_meta);
+                if (hipGetLastError() != hipSuccess ||
+                    hipMemcpyAsync(h_vc, d_vn_cnt, 2u * sizeof(uint32_t), hipMemcpyDeviceToHost,
+                                   stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return -1;
+                }
+                if (h_vc[1] != 0u) return 1;
+                dom_len = static_cast<uint64_t>(h_vc[0]);
+                if (dom_len == 0ULL) return 0;
+                d_ne_ids = d_vn_rids;
+            } else {
+                PairVNativeFillRowLenKernel<<<vblks, 256, 0, stream>>>(
+                    vview, d_vn_tiles, static_cast<uint32_t>(vnative_tiles.size()), d_vn_rlen);
+                if (hipGetLastError() != hipSuccess) return -1;
+                d_rlen = d_vn_rlen;
+            }
+        }
+    }
     uint64_t *d_bloom_b = use_bloom ? ba.Alloc<uint64_t>(bloom_u64s) : nullptr;
     ResPairSlot *d_htable = ba.Alloc<ResPairSlot>(hcap);
-    uint32_t *d_surv_rids = use_cascade ? ba.Alloc<uint32_t>(dom_len) : nullptr;
+    uint32_t *d_surv_rids = use_cascade ? ba.Alloc<uint32_t>(surv_alloc_len) : nullptr;
     ResPairAggRow *d_l1_ones = use_cascade ? ba.Alloc<ResPairAggRow>(window) : nullptr;
     ResPairAggRow *d_cands = ba.Alloc<ResPairAggRow>(kPairMaxCands);
     uint32_t *d_meta = ba.Alloc<uint32_t>(kMetaWords);

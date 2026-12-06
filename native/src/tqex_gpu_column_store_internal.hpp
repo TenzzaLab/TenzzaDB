@@ -901,10 +901,364 @@ int StoreUploadSparseRgFixed(uint64_t table_hash, uint64_t row_count, uint32_t c
                              uint32_t rg_idx, uint64_t rg_start, uint32_t rg_count,
                              const TqexFixedCompSegInput *segs, uint32_t num_segs,
                              int32_t src_width_bytes, int32_t is_signed, int32_t has_null);
+uint8_t FixedCompAutoNarrowWidth(const GpuFixedCompCol &col);
+bool ShouldUseFixedCompTileStreaming(const GpuFixedCompCol &col);
+int UnpackFixedCompTile(const GpuFixedCompCol &col, uint64_t tile_start, uint32_t tile_rows,
+                        uint8_t dst_width, void *d_dst_data, uint8_t *d_dst_valid,
+                        hipStream_t stream);
+std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const ColKey &key,
+                                                 const std::shared_ptr<GpuColEntry> &entry,
+                                                 hipStream_t stream = nullptr);
+int FixedCompReduce(const std::shared_ptr<GpuColEntry> &e0,
+                    const std::shared_ptr<GpuColEntry> &e1,
+                    int32_t op_kind, int32_t pred_op, int64_t cmp_val,
+                    FixedReduceResult *out);
+int FixedCompDistinctI64(const std::shared_ptr<GpuColEntry> &entry, uint64_t *distinct_out);
+int FixedCompCountTopN(const std::shared_ptr<GpuColEntry> &entry, int32_t has_filter_ne,
+                       int64_t filter_ne_val, unsigned window, FixedCountRow *out,
+                       unsigned *written);
+int FixedCompPointSelectI64(const std::shared_ptr<GpuColEntry> &entry, int64_t eq_val,
+                            uint32_t max_rows, uint32_t *out_row_ids, uint32_t *out_count);
+int FixedCompGroupedDistinctRLE(const std::shared_ptr<GpuColEntry> &ek,
+                                const std::shared_ptr<GpuColEntry> &ed,
+                                const std::shared_ptr<GpuColEntry> &es,
+                                const std::shared_ptr<GpuColEntry> &ea,
+                                int32_t order_by_count_star, unsigned window,
+                                ResIntDistinctRow *out, unsigned *written);
+
+inline std::shared_ptr<GpuFixedCol> ResolveFixedColView(
+    ColKey key, const std::shared_ptr<GpuColEntry> &entry, hipStream_t stream = nullptr) {
+    if (!entry) return nullptr;
+    if (entry->layout == COL_FIXED && entry->fixed) return entry->fixed;
+    if (entry->layout == COL_FIXED_COMP && entry->fixed_comp) {
+        return EnsureFixedCompFlat(key, entry, stream);
+    }
+    return nullptr;
+}
 
 // Native compressed VARCHAR engine (native/src/tqex_gpu_varchar_native.hip)
+constexpr uint32_t kVarcharHashFlagFull = 1u << 0;
+constexpr uint32_t kVarcharHashFlagHost = 1u << 1;
+constexpr uint32_t kVarcharHashFlagLen = 1u << 2;
+
+std::shared_ptr<GpuVarcharNativeCompCol> BuildVarcharNativeCompCol(
+    const TqexVarcharNativeSegInput *segs, uint32_t num_segs,
+    uint64_t total_rows, int32_t has_null, uint64_t &compressed_segs_out);
 int StoreUploadVarcharNativeComp(ColKey key, const TqexVarcharNativeSegInput *segs,
                                  uint32_t num_segs, uint64_t total_rows, int32_t has_null);
+std::shared_ptr<GpuVarcharHashIndex> EnsureVarcharHashIndex(
+    ColKey key, const std::shared_ptr<GpuColEntry> &entry,
+    uint32_t required_flags, hipStream_t stream);
+int NativeVarcharContainsCount(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
+                               const uint8_t *literal, uint32_t lit_len,
+                               int32_t negate, int32_t case_insensitive,
+                               uint64_t *count_out);
+int NativeVarcharLenAvgTopNWithFixed(const GpuFixedCol &ck, const GpuVarcharNativeCompCol &cs,
+                                     int32_t byte_length, int32_t filter_nonempty,
+                                     uint64_t min_count_excl, int32_t descending, unsigned window,
+                                     FixedLenAvgRow *out, unsigned *written);
+int NativeVarcharLenAvgTopN(uint64_t table_hash, uint64_t row_count, uint32_t key_col_idx,
+                            uint32_t str_col_idx, int32_t byte_length, int32_t filter_nonempty,
+                            uint64_t min_count_excl, int32_t descending, unsigned window,
+                            FixedLenAvgRow *out, unsigned *written);
+int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
+                        int32_t do_host_extract, int32_t byte_length, int32_t compute_min,
+                        int32_t filter_nonempty, uint64_t min_count_excl, int32_t descending,
+                        unsigned window, StringKeyAggEmitFn emit, void *user_ctx);
+int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
+                           int32_t filter_nonempty, unsigned window,
+                           StringCountEmitFn emit, void *user_ctx);
+int NativeVarcharDistinct(uint64_t table_hash, uint64_t row_count,
+                          uint32_t col_idx, uint64_t *distinct_out);
+int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row_ids,
+                              uint32_t *out_count, uint32_t emit_str_col_idx,
+                              ResTopNStrEmitFn str_emit, void *str_ctx);
+
+// Shared device view & helpers for reading COL_VARCHAR_NATIVE_COMP rows across operators.
+struct VNativeColView {
+    const VarcharNativeSegDesc *d_segs = nullptr;
+    const uint8_t *d_packed = nullptr;
+    const uint32_t *d_idx = nullptr;
+    const uint8_t *d_bytes = nullptr;
+    const uint32_t *d_fsst_coffs = nullptr;
+    const uint32_t *d_fsst_clens = nullptr;
+    const uint64_t *d_fsst_syms = nullptr;
+    const uint8_t *d_fsst_slens = nullptr;
+    const uint64_t *d_valid_bits = nullptr;
+    uint32_t num_segs = 0u;
+    uint32_t _pad = 0u;
+};
+
+inline VNativeColView MakeVNativeColView(const GpuVarcharNativeCompCol &col) {
+    VNativeColView v{};
+    v.d_segs = col.d_segs;
+    v.d_packed = col.d_packed;
+    v.d_idx = col.d_idx;
+    v.d_bytes = col.d_bytes;
+    v.d_fsst_coffs = col.d_fsst_coffs;
+    v.d_fsst_clens = col.d_fsst_clens;
+    v.d_fsst_syms = col.d_fsst_syms;
+    v.d_fsst_slens = col.d_fsst_slens;
+    v.d_valid_bits = col.d_valid_bits;
+    v.num_segs = col.num_segs;
+    return v;
+}
+
+__device__ __forceinline__ uint32_t FindVNativeSegDev(const VNativeColView &v, uint64_t abs_row,
+                                                      uint32_t &row_in_seg_out) {
+    uint32_t lo = 0u;
+    uint32_t hi = v.num_segs;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        const uint64_t rs = v.d_segs[mid].row_start;
+        if (abs_row < rs) {
+            hi = mid;
+        } else if (abs_row >= rs + static_cast<uint64_t>(v.d_segs[mid].row_count)) {
+            lo = mid + 1u;
+        } else {
+            row_in_seg_out = static_cast<uint32_t>(abs_row - rs);
+            return mid;
+        }
+    }
+    row_in_seg_out = 0u;
+    return 0xFFFFFFFFu;
+}
+
+__device__ __forceinline__ VarcharNativeRowSpan ReadVNativeSegRowDev(
+    const VNativeColView &v, uint32_t seg_idx, uint32_t row_in_seg,
+    const uint64_t *&sym_out, const uint8_t *&slen_out) {
+    sym_out = nullptr;
+    slen_out = nullptr;
+    const VarcharNativeSegDesc &seg = v.d_segs[seg_idx];
+    if (seg.encoding == TQEX_VNATIVE_SEG_FSST && seg.has_symtable) {
+        const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+        sym_out = v.d_fsst_syms + fbase;
+        slen_out = v.d_fsst_slens + fbase;
+    }
+    const uint64_t *vwords =
+        (seg.valid_kind == TQEX_VALID_BITMASK && v.d_valid_bits)
+            ? (v.d_valid_bits + (seg.valid_off >> 3u))
+            : nullptr;
+    return VarcharNativeReadBackwards(
+        seg.encoding, seg.bit_width, seg.has_symtable, seg.valid_kind, seg.num_entries,
+        seg.empty_code, seg.bytes_len,
+        v.d_packed ? (v.d_packed + seg.packed_off) : nullptr,
+        v.d_idx ? (v.d_idx + seg.idx_off) : nullptr,
+        v.d_bytes ? (v.d_bytes + seg.bytes_off) : nullptr,
+        (seg.encoding == TQEX_VNATIVE_SEG_FSST && v.d_fsst_coffs)
+            ? (v.d_fsst_coffs + seg.fsst_row_off)
+            : nullptr,
+        (seg.encoding == TQEX_VNATIVE_SEG_FSST && v.d_fsst_clens)
+            ? (v.d_fsst_clens + seg.fsst_row_off)
+            : nullptr,
+        vwords, row_in_seg);
+}
+
+__device__ __forceinline__ VarcharNativeRowSpan ReadVNativeAbsRowDev(
+    const VNativeColView &v, uint64_t abs_row,
+    const uint64_t *&sym_out, const uint8_t *&slen_out) {
+    uint32_t r_in_seg = 0u;
+    const uint32_t seg_idx = FindVNativeSegDev(v, abs_row, r_in_seg);
+    if (seg_idx == 0xFFFFFFFFu) {
+        sym_out = nullptr;
+        slen_out = nullptr;
+        VarcharNativeRowSpan nul{};
+        nul.is_null = 1u;
+        return nul;
+    }
+    return ReadVNativeSegRowDev(v, seg_idx, r_in_seg, sym_out, slen_out);
+}
+
+__device__ __forceinline__ uint32_t VNativeRowDecodedLenDev(const VarcharNativeRowSpan &sp,
+                                                            const uint8_t *slen) {
+    if (sp.is_null || sp.len == 0u) return 0u;
+    if (!sp.is_fsst) return sp.len;
+    return FsstMeasureLen(sp.ptr, 0u, sp.len, slen);
+}
+
+__device__ __forceinline__ uint64_t VNativeRowHash64Dev(const VarcharNativeRowSpan &sp,
+                                                        const uint64_t *sym,
+                                                        const uint8_t *slen) {
+    if (sp.is_null) return 0x9E3779B97F4A7C15ULL;
+    if (sp.len == 0u) return 0xBF58476D1CE4E5B9ULL;
+    if (!sp.is_fsst) return HashBytes64(sp.ptr, 0u, sp.len);
+    return FsstHashBytes64(sp.ptr, 0u, sp.len, sym, slen);
+}
+
+__device__ __forceinline__ bool VNativeSpansEqualDev(const VarcharNativeRowSpan &a,
+                                                     const uint64_t *sym_a, const uint8_t *slen_a,
+                                                     const VarcharNativeRowSpan &b,
+                                                     const uint64_t *sym_b, const uint8_t *slen_b) {
+    if (a.is_null != b.is_null) return false;
+    if (a.is_null) return true;
+    if (!a.is_fsst && !b.is_fsst) {
+        return a.len == b.len && (a.len == 0u || BytesEqUnaligned(a.ptr, b.ptr, a.len));
+    }
+    if (a.is_fsst && !b.is_fsst) {
+        return FsstEqualsFlat(a.ptr, 0u, a.len, sym_a, slen_a, b.ptr, b.len);
+    }
+    if (!a.is_fsst && b.is_fsst) {
+        return FsstEqualsFlat(b.ptr, 0u, b.len, sym_b, slen_b, a.ptr, a.len);
+    }
+    return FsstCompareFsst(a.ptr, 0u, a.len, sym_a, slen_a, b.ptr, 0u, b.len, sym_b, slen_b) == 0;
+}
+
+__device__ __forceinline__ bool VNativeSpanContainsDev(const VarcharNativeRowSpan &sp,
+                                                       const uint64_t *sym, const uint8_t *slen,
+                                                       const uint64_t *char_mask, int pat_len,
+                                                       int negate) {
+    if (sp.is_null) return false; // SQL NULL LIKE/NOT LIKE -> UNKNOWN (filtered out)
+    if (pat_len <= 0) return negate == 0;
+    uint32_t matched = 0u;
+    if (sp.len > 0u) {
+        if (sp.is_fsst) {
+            matched = FsstContainsRegOnly(sp.ptr, 0u, sp.len, sym, slen, char_mask, pat_len);
+        } else {
+            matched = ContainsShiftAndSpan(sp.ptr, sp.len, char_mask, pat_len);
+        }
+    }
+    return negate ? (matched == 0u) : (matched != 0u);
+}
+
+__device__ __forceinline__ uint32_t VNativeRowCopyBytesDev(const VarcharNativeRowSpan &sp,
+                                                           const uint64_t *sym,
+                                                           const uint8_t *slen,
+                                                           uint8_t *dst, uint32_t dst_off) {
+    if (sp.is_null || sp.len == 0u) return 0u;
+    if (!sp.is_fsst) {
+        for (uint32_t i = 0u; i < sp.len; ++i) dst[dst_off + i] = sp.ptr[i];
+        return sp.len;
+    }
+    return FsstDecompressTo(sp.ptr, 0u, sp.len, sym, slen, dst, dst_off);
+}
+
+// 7 bytes x 9 bits = 63-bit big-endian lexicographical key at `byte_off` (bit 63 == 0).
+// End-of-string encodes as 0; byte b encodes as (b + 1) in [1..256], so shorter prefixes and
+// embedded NUL bytes compare bit-for-bit identically to unsigned byte lexicographical order.
+__device__ __forceinline__ uint64_t PackLex7x9Flat(const uint8_t *p, uint32_t len,
+                                                   uint32_t byte_off) {
+    uint64_t key = 0ULL;
+    for (uint32_t j = 0u; j < 7u; ++j) {
+        const uint32_t pos = byte_off + j;
+        const uint64_t code = (pos < len) ? (static_cast<uint64_t>(p[pos]) + 1ULL) : 0ULL;
+        key = (key << 9u) | code;
+    }
+    return key;
+}
+
+__device__ __forceinline__ uint64_t PackLex7x9Fsst(const uint8_t *cbytes, uint32_t clen,
+                                                   const uint64_t *sym, const uint8_t *slen,
+                                                   uint32_t byte_off) {
+    uint64_t key = 0ULL;
+    uint32_t filled = 0u;
+    uint32_t pos = 0u;
+    const uint32_t stop = byte_off + 7u;
+    for (uint32_t i = 0u; i < clen && pos < stop;) {
+        const uint8_t c = cbytes[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                if (pos >= byte_off) {
+                    key = (key << 9u) | (static_cast<uint64_t>(cbytes[i + 1u]) + 1ULL);
+                    ++filled;
+                }
+                ++pos;
+            }
+            i += 2u;
+        } else {
+            const uint32_t L = static_cast<uint32_t>(slen[c]);
+            if (pos + L <= byte_off) {
+                pos += L;
+            } else {
+                uint64_t w = sym[c];
+                for (uint32_t k = 0u; k < L && pos < stop; ++k) {
+                    if (pos >= byte_off) {
+                        key = (key << 9u) | (static_cast<uint64_t>(w & 0xFFu) + 1ULL);
+                        ++filled;
+                    }
+                    w >>= 8u;
+                    ++pos;
+                }
+            }
+            i += 1u;
+        }
+    }
+    if (filled < 7u) {
+        key <<= (9u * (7u - filled));
+    }
+    return key;
+}
+
+__device__ __forceinline__ uint64_t VNativePackLex7x9Dev(const VarcharNativeRowSpan &sp,
+                                                         const uint64_t *sym,
+                                                         const uint8_t *slen,
+                                                         uint32_t byte_off) {
+    if (sp.is_null || sp.len == 0u) return 0ULL;
+    if (!sp.is_fsst) return PackLex7x9Flat(sp.ptr, sp.len, byte_off);
+    return PackLex7x9Fsst(sp.ptr, sp.len, sym, slen, byte_off);
+}
+
+// Unified device reader supporting BOTH COL_VARCHAR_NATIVE_COMP and COL_VARCHAR_DICT.
+struct FlexStrColDev {
+    int32_t kind = 0; // 0 = empty/none, 1 = COL_VARCHAR_NATIVE_COMP, 2 = COL_VARCHAR_DICT
+    uint32_t dict_num_unique = 0u;
+    VNativeColView vn{};
+    const uint32_t *d_dict_codes = nullptr;
+    const uint8_t *d_dict_bytes = nullptr;
+    const uint32_t *d_dict_off = nullptr;
+    const uint32_t *d_dict_len = nullptr;
+};
+
+inline FlexStrColDev MakeFlexStrColDev(const GpuColEntry *e) {
+    FlexStrColDev f{};
+    if (!e) return f;
+    if (e->layout == COL_VARCHAR_NATIVE_COMP && e->vnative) {
+        f.kind = 1;
+        f.vn = MakeVNativeColView(*e->vnative);
+    } else if (e->layout == COL_VARCHAR_DICT && e->vdict && e->vdict->d_row_codes) {
+        f.kind = 2;
+        f.dict_num_unique = e->vdict->num_unique;
+        f.d_dict_codes = e->vdict->d_row_codes;
+        f.d_dict_bytes = e->vdict->d_dict_bytes;
+        f.d_dict_off = e->vdict->d_dict_off;
+        f.d_dict_len = e->vdict->d_dict_len;
+    }
+    return f;
+}
+
+inline FlexStrColDev MakeFlexStrColFromVNative(const GpuVarcharNativeCompCol *vn) {
+    FlexStrColDev f{};
+    if (vn) {
+        f.kind = 1;
+        f.vn = MakeVNativeColView(*vn);
+    }
+    return f;
+}
+
+__device__ __forceinline__ VarcharNativeRowSpan ReadFlexStrRowDev(
+    const FlexStrColDev &col, uint64_t row_id,
+    const uint64_t *&sym_out, const uint8_t *&slen_out) {
+    sym_out = nullptr;
+    slen_out = nullptr;
+    if (col.kind == 1) {
+        return ReadVNativeAbsRowDev(col.vn, row_id, sym_out, slen_out);
+    }
+    VarcharNativeRowSpan out{};
+    if (col.kind == 2 && col.d_dict_codes) {
+        const uint32_t code = col.d_dict_codes[row_id];
+        if (code == 0xFFFFFFFFu) {
+            out.is_null = 1u;
+            return out;
+        }
+        if (code == 0u || code > col.dict_num_unique) {
+            return out; // empty string ""
+        }
+        out.len = col.d_dict_len[code];
+        out.ptr = (out.len > 0u) ? (col.d_dict_bytes + col.d_dict_off[code]) : nullptr;
+        return out;
+    }
+    out.is_null = 1u;
+    return out;
+}
 
 // Sparse per-RowGroup cache & mixed compressed operators (native/src/tqex_gpu_sparse_rg.hip)
 int32_t StoreHasSparseRg(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,

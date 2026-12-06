@@ -2399,17 +2399,8 @@ public:
             }
         } else if (plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN) {
             D_ASSERT(plan.aggregate_backend);
-            if (plan.linear_filter_fusion_selected) {
-                linear_aggregate_program =
-                    plan.aggregate_backend->CreateFilteredLinearAggregate(
-                        plan.linear_aggregate_specs, plan.linear_input_scalar_type,
-                        plan.linear_filter_compare_kind,
-                        plan.linear_filter_int64_value,
-                        plan.linear_filter_double_value);
-            } else {
-                linear_aggregate_program = plan.aggregate_backend->CreateLinearAggregate(
-                    plan.linear_aggregate_specs, plan.linear_input_scalar_type);
-            }
+            // Defer linear_aggregate_program initialization until fallback if the resident
+            // compressed GPU linear-aggregate fast path is bypassed.
         } else if (plan.kind == NativePlanKind::FILTERED_SCAN) {
             D_ASSERT(plan.aggregate_backend);
             if (!filtered_scan_pruned_empty) {
@@ -14567,12 +14558,134 @@ namespace {
 bool TryGpuLinearAggregateScan(ExecutionContext &context, DataChunk &chunk,
                                const NativePlan &plan,
                                TqexClientContextState *hook_state) {
-    // Fail-closed stub hook for resident compressed GPU linear-aggregate fast path.
+#ifdef TQEX_PACKED_VARCHAR_130
+    if (!plan.scan || !plan.scan->bind_data || plan.scan->function.name != "seq_scan" ||
+        plan.cuda_graph_policy == TqexFusionPolicy::REQUIRED ||
+        !plan.aggregate_backend || !plan.aggregate_backend.Metadata() ||
+        plan.aggregate_backend.Metadata()->DeviceIndex() != 0) {
+        return false;
+    }
+    if (plan.linear_aggregate_specs.empty() ||
+        plan.linear_aggregate_specs.size() != plan.types.size() ||
+        plan.types.size() != chunk.ColumnCount()) {
+        return false;
+    }
+    if (ScanFiltersPushed(plan) || !plan.filter_clauses.empty() || plan.filter_root_index >= 0 ||
+        !plan.string_filters.empty() || plan.linear_filter_fusion_selected ||
+        plan.filter_program ||
+        (plan.scan->table_filters && !plan.scan->table_filters->filters.empty())) {
+        return false;
+    }
+    if (plan.linear_input_scalar_type != TQEX_LINEAR_AGGREGATE_SCALAR_INT32 &&
+        plan.linear_input_scalar_type != TQEX_LINEAR_AGGREGATE_SCALAR_INT64) {
+        return false;
+    }
+    for (idx_t i = 0; i < plan.types.size(); ++i) {
+        if (plan.types[i].id() != LogicalTypeId::HUGEINT) {
+            return false;
+        }
+    }
+
+    auto &scan = *plan.scan;
+    if (plan.linear_input_index >= scan.output_types.size()) {
+        return false;
+    }
+    const idx_t col_id_slot =
+        scan.projection_ids.empty()
+            ? plan.linear_input_index
+            : (plan.linear_input_index < scan.projection_ids.size()
+                   ? static_cast<idx_t>(scan.projection_ids[plan.linear_input_index])
+                   : scan.column_ids.size());
+    if (col_id_slot >= scan.column_ids.size()) {
+        return false;
+    }
+    const auto &cid = scan.column_ids[col_id_slot];
+    if (cid.IsRowIdColumn() || cid.IsVirtualColumn()) {
+        return false;
+    }
+    const LogicalType &col_type = scan.output_types[plan.linear_input_index];
+    if (col_type.id() != LogicalTypeId::TINYINT && col_type.id() != LogicalTypeId::SMALLINT &&
+        col_type.id() != LogicalTypeId::INTEGER && col_type.id() != LogicalTypeId::BIGINT) {
+        return false;
+    }
+
+    auto &table_entry = scan.bind_data->Cast<TableScanBindData>().table;
+    if (!table_entry.IsDuckTable()) {
+        return false;
+    }
+    auto &dt = table_entry.Cast<DuckTableEntry>();
+    if (!TqexIsReadOnlyCheckpointedTable(context.client, dt)) {
+        return false;
+    }
+    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    if (total_rows == 0 || total_rows > (1ULL << 30)) {
+        return false;
+    }
+
+    const auto *store = NativeAggregateBackend::FastGpuColumnStoreAPI();
+    if (!store || !store->res_fixed_reduce || !TqexGpuStoreEnabled()) {
+        return false;
+    }
+
+    const StorageIndex si = ResolveLateFetchStorageIndex(dt, cid);
+    const uint64_t th = TqexGpuTableHash(dt);
+    plan.aggregate_backend.Wait();
+    if (!EnsureGpuFixedCompColumn(context.client, dt, th, total_rows, si, col_type, store)) {
+        return false;
+    }
+
+    tqex_tcr_fused::FixedReduceResult reduced{};
+    const int rc = store->res_fixed_reduce(
+        th, total_rows, static_cast<uint32_t>(si.GetPrimaryIndex()), 0u,
+        tqex_gpu_store::RES_OP_REDUCE_1COL, tqex_tcr_fused::PRED_NE, 0, &reduced);
+    if (rc != 0) {
+        return false;
+    }
+
+    // Reconstruct exact 128-bit SUM(x) = (sum0_hi << 32) + sum0_lo and compute
+    // SUM(scale * x + offset) = scale * SUM(x) + offset * COUNT(x) with overflow checking.
+    const hugeint_t shift32 = Hugeint::Convert(static_cast<int64_t>(1LL << 32));
+    hugeint_t base_sum = Hugeint::Convert(reduced.sum0_lo);
+    hugeint_t hi_shifted;
+    if (!Hugeint::TryMultiply(Hugeint::Convert(reduced.sum0_hi), shift32, hi_shifted) ||
+        !Hugeint::TryAddInPlace(base_sum, hi_shifted)) {
+        return false;
+    }
+
+    vector<Value> out_values;
+    out_values.reserve(plan.linear_aggregate_specs.size());
+    for (idx_t i = 0; i < plan.linear_aggregate_specs.size(); ++i) {
+        if (reduced.count0 == 0) {
+            out_values.push_back(Value(plan.types[i]));
+            continue;
+        }
+        const auto &spec = plan.linear_aggregate_specs[i];
+        hugeint_t scaled_sum;
+        hugeint_t offset_term;
+        if (!Hugeint::TryMultiply(Hugeint::Convert(spec.scale), base_sum, scaled_sum) ||
+            !Hugeint::TryMultiply(Hugeint::Convert(spec.offset), Hugeint::Convert(reduced.count0),
+                                  offset_term) ||
+            !Hugeint::TryAddInPlace(scaled_sum, offset_term)) {
+            return false;
+        }
+        out_values.push_back(Value::HUGEINT(scaled_sum));
+    }
+
+    chunk.SetCardinality(1);
+    for (idx_t i = 0; i < out_values.size(); ++i) {
+        chunk.SetValue(i, 0, out_values[i]);
+    }
+    if (hook_state != nullptr) {
+        hook_state->RecordExecutionPath("fused", "ungrouped_fixed_aggregate");
+    }
+    return true;
+#else
     (void)context;
     (void)chunk;
     (void)plan;
     (void)hook_state;
     return false;
+#endif
 }
 
 } // namespace
@@ -15033,6 +15146,22 @@ SourceResultType PhysicalTqexExecution::ReadNativeData(ExecutionContext &context
         if (native_plan->kind == NativePlanKind::LINEAR_AGGREGATE_SCAN) {
             if (TryGpuLinearAggregateScan(context, chunk, *native_plan, hook_state.get())) {
                 return SourceResultType::FINISHED;
+            }
+            if (!state.linear_aggregate_program) {
+                if (native_plan->linear_filter_fusion_selected) {
+                    state.linear_aggregate_program =
+                        native_plan->aggregate_backend->CreateFilteredLinearAggregate(
+                            native_plan->linear_aggregate_specs,
+                            native_plan->linear_input_scalar_type,
+                            native_plan->linear_filter_compare_kind,
+                            native_plan->linear_filter_int64_value,
+                            native_plan->linear_filter_double_value);
+                } else {
+                    state.linear_aggregate_program =
+                        native_plan->aggregate_backend->CreateLinearAggregate(
+                            native_plan->linear_aggregate_specs,
+                            native_plan->linear_input_scalar_type);
+                }
             }
             auto &scan = *native_plan->scan;
             const auto parallel_threads = NativeScanParallelThreads(
