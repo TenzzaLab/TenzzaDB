@@ -2,6 +2,79 @@
 // General-purpose DuckDB 1.3.0 persistent VARCHAR block reader (COMPRESSION_DICTIONARY + COMPRESSION_FSST).
 // Enables zero-DataChunk weighted dictionary dedup & zero-CPU-decode raw FSST streaming to GPU TileLang kernels.
 // Falls back cleanly to standard RowGroup::Scan for uncompressed/transient/roaring segments.
+
+// Temporarily exit physical_tqex_execution.cpp's enclosing anonymous/tqex/duckdb namespaces
+// so standalone headers compile cleanly at file scope under strict -std=c++11.
+} // namespace
+} // namespace tqex
+} // namespace duckdb
+
+#include "duckdb_segment_reader.hpp"
+#include "row_group_pruner.hpp"
+
+namespace duckdb {
+namespace tqex {
+
+#ifdef TQEX_PACKED_VARCHAR_130
+// Explicit -std=c++11 template instantiations proving all 8 fixed-width types compile cleanly.
+#define TQEX_INSTANTIATE_FIXED_SEG_READER(T)                                                     \
+    template bool ReadPersistentFixedSegment<T>(ColumnSegment *, uint64_t,                       \
+                                                const BaseStatistics *, ColumnScanState &,       \
+                                                SegmentPinOwner &,                               \
+                                                tqex_gpu_store::TqexFixedCompSegInput &);        \
+    template bool ReadPersistentFixedRowGroupSegments<T>(RowGroup *, idx_t, ColumnScanState &,   \
+                                                         uint64_t, FixedCompSegmentBatch &);     \
+    template bool ReadPersistentFixedColumnSegments<T>(ClientContext &, DuckTableEntry &,        \
+                                                       StorageIndex, FixedCompSegmentBatch &)
+
+TQEX_INSTANTIATE_FIXED_SEG_READER(int8_t);
+TQEX_INSTANTIATE_FIXED_SEG_READER(int16_t);
+TQEX_INSTANTIATE_FIXED_SEG_READER(int32_t);
+TQEX_INSTANTIATE_FIXED_SEG_READER(int64_t);
+TQEX_INSTANTIATE_FIXED_SEG_READER(uint8_t);
+TQEX_INSTANTIATE_FIXED_SEG_READER(uint16_t);
+TQEX_INSTANTIATE_FIXED_SEG_READER(uint32_t);
+TQEX_INSTANTIATE_FIXED_SEG_READER(uint64_t);
+
+#undef TQEX_INSTANTIATE_FIXED_SEG_READER
+#endif // TQEX_PACKED_VARCHAR_130
+
+// Compile/link anchor exercising non-template reader and RowGroupPruner entrypoints under C++11.
+uintptr_t TqexSegmentReaderPrunerCompileCheck() {
+    uintptr_t acc = 0u;
+    acc ^= reinterpret_cast<uintptr_t>(&RowGroupPruner::EvalPredOnStats);
+    acc ^= reinterpret_cast<uintptr_t>(&RowGroupPruner::EvalTableFilterOnStats);
+    acc ^= reinterpret_cast<uintptr_t>(
+        static_cast<bool (*)(RowGroupCollection &, const std::vector<RgFilterPred> &,
+                             RowGroupPruneResult &)>(&RowGroupPruner::PruneRowGroups));
+    acc ^= reinterpret_cast<uintptr_t>(
+        static_cast<bool (*)(ClientContext &, DuckTableEntry &, const std::vector<RgFilterPred> &,
+                             RowGroupCollectionView &, RowGroupPruneResult &)>(
+            &RowGroupPruner::PruneRowGroups));
+    acc ^= reinterpret_cast<uintptr_t>(&RowGroupPruner::PruneRowGroupsFromTableFilters);
+    acc ^= reinterpret_cast<uintptr_t>(&RowGroupPruner::OrderRowGroupsForTopK);
+    acc ^= reinterpret_cast<uintptr_t>(&RowGroupPruner::CanTerminateTopKBeforeRowGroup);
+    acc ^= reinterpret_cast<uintptr_t>(&RowGroupPruner::ComputeTableZoneMapSummary);
+#ifdef TQEX_PACKED_VARCHAR_130
+    acc ^= reinterpret_cast<uintptr_t>(&ReadValiditySegmentView);
+    acc ^= reinterpret_cast<uintptr_t>(
+        static_cast<bool (*)(RowGroup *, idx_t, const LogicalType &, ColumnScanState &, uint64_t,
+                             FixedCompSegmentBatch &)>(&ReadPersistentFixedRowGroupSegments));
+    acc ^= reinterpret_cast<uintptr_t>(
+        static_cast<bool (*)(ClientContext &, DuckTableEntry &, StorageIndex, const LogicalType &,
+                             FixedCompSegmentBatch &)>(&ReadPersistentFixedColumnSegments));
+    acc ^= reinterpret_cast<uintptr_t>(&ReadPersistentFixedRowGroupByIdx);
+    acc ^= reinterpret_cast<uintptr_t>(&ReadPersistentVarcharSegment);
+    acc ^= reinterpret_cast<uintptr_t>(&MaterializeUncompressedOverflowVarcharSegmentFlat);
+    acc ^= reinterpret_cast<uintptr_t>(&ReadPersistentVarcharRowGroupSegments);
+    acc ^= reinterpret_cast<uintptr_t>(&ReadPersistentVarcharColumnSegments);
+    acc ^= reinterpret_cast<uintptr_t>(&ReadPersistentVarcharRowGroupByIdx);
+#endif // TQEX_PACKED_VARCHAR_130
+    return acc;
+}
+
+namespace {
+
 #ifdef TQEX_PACKED_VARCHAR_130
 
 namespace {
@@ -16,44 +89,14 @@ static bool TqexIsReadOnlyCheckpointedTable(ClientContext &ctx, DuckTableEntry &
     return !LocalStorage::Get(DuckTransaction::Get(ctx, dt.catalog)).Find(dt.GetStorage());
 }
 
-// Self-contained, bounds-checked FSST symbol table importer (exact match to duckdb_fsst_import).
-// Returns serialized symbol-table byte length (>0) on success, or 0 if no symbol table / invalid.
+// Self-contained, bounds-checked FSST symbol table importer (shared with duckdb_segment_reader.hpp).
+// Populates sym_out[256], len_out[256], and optionally utf8_len_out[256] & has_newline_out[4].
 static size_t TqexImportFsstDecoder(const uint8_t *buf, size_t max_bytes,
-                                    uint64_t sym_out[256], uint8_t len_out[256]) {
-    constexpr uint64_t kFsstVersion = 20190218ULL;
-    if (max_bytes < 17u) return 0u;
-    uint64_t version = 0;
-    std::memcpy(&version, buf, 8);
-    if ((version >> 32) != kFsstVersion) return 0u;
-    const uint8_t zero_term = buf[8] & 1u;
-    uint8_t len_histo[8];
-    std::memcpy(len_histo, buf + 9, 8);
-
-    std::memset(sym_out, 0, 256u * sizeof(uint64_t));
-    std::memset(len_out, 0, 256u);
-    len_out[0] = 1u;
-    sym_out[0] = 0ULL;
-
-    uint32_t code = zero_term;
-    if (zero_term) {
-        if (len_histo[0] == 0) return 0u;
-        len_histo[0]--;
-    }
-    size_t pos = 17u;
-    for (uint32_t l = 1u; l <= 8u; ++l) {
-        const uint32_t count = len_histo[l & 7u];
-        const uint8_t slen = static_cast<uint8_t>((l & 7u) + 1u);
-        for (uint32_t i = 0; i < count; ++i, ++code) {
-            if (code >= 255u || pos + slen > max_bytes) return 0u;
-            len_out[code] = slen;
-            uint64_t sym = 0;
-            for (uint32_t j = 0; j < slen; ++j) {
-                sym |= static_cast<uint64_t>(buf[pos++]) << (j << 3);
-            }
-            sym_out[code] = sym;
-        }
-    }
-    return pos;
+                                    uint64_t sym_out[256], uint8_t len_out[256],
+                                    uint8_t utf8_len_out[256] = nullptr,
+                                    uint64_t has_newline_out[4] = nullptr) {
+    return duckdb::tqex::ImportFsstDecoder(buf, max_bytes, sym_out, len_out, utf8_len_out,
+                                           has_newline_out);
 }
 
 struct PackedDictBlockView {
@@ -133,6 +176,8 @@ struct PackedFsstBlockView {
     bool has_symtable = false;
     uint64_t sym_table[256]{};
     uint8_t sym_len[256]{};
+    uint8_t sym_utf8_len[256]{};
+    uint64_t sym_has_newline[4]{};
 
     bool Pin(ColumnSegment *seg) {
         if (!seg || !seg->block || seg->segment_type != ColumnSegmentType::PERSISTENT ||
@@ -161,7 +206,8 @@ struct PackedFsstBlockView {
         }
         packed_lens = base + 16u;
         const size_t sym_avail = static_cast<size_t>(dict_end - sym_off);
-        const size_t sym_bytes = TqexImportFsstDecoder(base + sym_off, sym_avail, sym_table, sym_len);
+        const size_t sym_bytes = TqexImportFsstDecoder(base + sym_off, sym_avail, sym_table,
+                                                       sym_len, sym_utf8_len, sym_has_newline);
         if (sym_bytes == 0u) {
             // No FSST symbol table => segment contains only empty strings / NULLs (fsst.cpp:742).
             has_symtable = false;
@@ -169,6 +215,8 @@ struct PackedFsstBlockView {
             payload_start = nullptr;
             std::memset(sym_table, 0, sizeof(sym_table));
             std::memset(sym_len, 0, sizeof(sym_len));
+            std::memset(sym_utf8_len, 0, sizeof(sym_utf8_len));
+            std::memset(sym_has_newline, 0, sizeof(sym_has_newline));
         } else {
             has_symtable = true;
             const uint32_t payload_off = sym_off + static_cast<uint32_t>(sym_bytes);

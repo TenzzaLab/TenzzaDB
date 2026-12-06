@@ -48,7 +48,7 @@ TenzzaDB executes all 22 canonical TPC-H queries through AST-driven join-aggrega
 .venv/bin/python -m pytest -q test_workloads/tpch/test_tpch_harness.py test_workloads/tpch/test_q19_native_plan.py
 ```
 
-Verified SF1 dual-mode correctness matrix ([2026-09-01-tpch-sf1-dual-mode-native-support.json](benchmarks/2026-09-01-tpch-sf1-dual-mode-native-support.json)): **22/22 PASS** in both `tqex-gpu` and `tqex-hybrid`, 0 oracle mismatches, 0 fallbacks, 0 DuckDB physical children. Bounded SF0.01 native CPU verification also runs continuously in CI.
+Verified SF1 dual-mode correctness matrix ([2026-09-01-tpch-sf1-dual-mode-native-support.json](benchmarks/2026-09-01-tpch-sf1-dual-mode-native-support.json)) and Run 2 (`2026-12-06`) GPU `--require-native` re-verification: **22/22 PASS** in both `tqex-gpu` and `tqex-hybrid`, 0 oracle mismatches, 0 fallbacks, 0 DuckDB physical children. Bounded SF0.01 native CPU verification also runs continuously in CI.
 
 ### 1.4 ClickBench 100M Official Suite & `ClickBench/random/` vs ClickHouse (`benchmarks/clickbench/`)
 
@@ -70,39 +70,39 @@ See [`benchmarks/clickbench/README.md`](../benchmarks/clickbench/README.md) for 
 
 ---
 
-## 2. Measured ClickBench 100M & `ClickBench/random/` Results
+## 2. Measured ClickBench 100M & `ClickBench/random/` Results (`2026-12-06`)
 
 ### 2.1 ClickBench 100M Official Protocol (43 / 43 Queries, 99,997,497 Rows)
 
-Driven via the real [`benchmarks/clickbench/`](../benchmarks/clickbench/README.md) HTTP/TSV lifecycle (`start` / `check` / `load` / `query` / `stop`, per-query server restart, 3 tries/query, `Hot = min(try2, try3)`), default `mode="auto"`, and zero custom `TQEX_*` tuning environment variables (`"tuned": "no"`):
+Driven via the real [`benchmarks/clickbench/`](../benchmarks/clickbench/README.md) HTTP/TSV lifecycle (`start` / `check` / `load` / `query` / `stop`, official per-query server restart, 3 tries/query, `Hot = min(try2, try3)`), default `mode="auto"`, and **zero** custom `TQEX_*` tuning environment variables (`"tuned": "no"`):
 
-| System / Hardware | Total Hot (s) | Shifted Geomean (ms) | Cold Total (s) | Oracle & Execution Integrity |
-|---|---:|---:|---:|---|
-| **TenzzaDB `auto` (Local RTX 4090 24 GB, post-refactor official protocol)** | **0.251 s** | **4.88 ms** | 97.88 s | **43/43 Oracle PASS**, 43/43 `FAST_ONLY`, 0 cache hits, 0 fallbacks, 0 children, `data_size = 24.64 GB` ([JSON](../benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json), validated by upstream `ClickBench/validate-results.py`) |
-| **TenzzaDB `tqex-gpu` (Colab A100-SXM4-80GB, verified 43/43 baseline)** | **0.308 s** | **5.56 ms** | 122.82 s | **43/43 live Oracle PASS**, 43/43 `FAST_ONLY`, 0 fallbacks ([SOTA report](benchmarks/2026-12-06-clickbench-100m-gpu-sota-hot-run.md) / [JSON](benchmarks/2026-12-06-clickbench-100m-gpu-sota-hot-run.json)) |
-| **TenzzaDB `auto` (Colab A100-SXM4-80GB, post-refactor auto-SM-8.0 build)** | **0.330 s** | **6.02 ms** | — | 43/43 `FAST_ONLY`, `load_time = 164.99 s`, `data_size = 26.89 GB` *(see Colab note below)* |
-| **ClickHouse `26.12.1.1868` (Same machine, default 32 logical cores)** | 7.055 s | 50.15 ms | 9.32 s | Same-machine 43Q comparison in [random-vs-clickhouse JSON](../benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json) (**TenzzaDB 28.1x faster hot total**, `standard_gap = 0.2474`) |
-| **ClickHouse `26.12.1.1868` (Same machine, diagnostic `max_threads=8`)** | 8.798 s | 61.47 ms | 9.33 s | Thread-matched 43Q diagnostic (**TenzzaDB 35.0x faster hot total**, `standard_gap = 0.2082`) |
-| ClickBench Overall #1 (`intent-gizmosql`, 192-vCPU `c8g.metal-48xl`) | 0.519 s | 8.55 ms | — | Upstream leaderboard ref (`2026-10-12`; **TenzzaDB RTX 4090 2.07x faster**) |
-| SiriusDB (`lambda-GH200`, NVIDIA GH200) | 1.075 s / 1.453 s | 14.21 ms / 18.03 ms | — | Upstream leaderboard refs (`2026-03-06` / `2026-03-09`; **TenzzaDB RTX 4090 4.28x–5.79x faster**) |
-| SiriusDB (`p5.4xlarge`, NVIDIA H100) | 1.499 s | 18.78 ms | — | Upstream leaderboard ref (`2026-03-09`; **TenzzaDB RTX 4090 5.97x faster**) |
+| System / Hardware & OS Page Cache Mode | Cold Total (s) | Cold Shifted Geomean (ms) | Hot Total (s) | Hot Shifted Geomean (ms) | Oracle & Execution Integrity |
+|---|---:|---:|---:|---:|---|
+| **TenzzaDB `auto` — Local NVIDIA RTX 4090 24 GB (`sm_89`, CUDA 13.1, `2026-12-06`, Warm OS Page Cache / `drop_caches=false`)** | **8.1018 s** *(12.08× vs Run 1)* | **125.88 ms** | **0.1966 s** | **4.24 ms** | **43/43 live DuckDB 1.3.0 CPU Oracle PASS**, **43/43 `FAST_ONLY`**, 0 fallbacks / 0 children / 0 cache / 0 seg fallbacks, `data_size = 24.64 GB` ([JSON](../benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json), validated via upstream `ClickBench/validate-results.py`). Beats same-machine 32-core ClickHouse even on Cold Total (`9.073 s` / Run 1 `9.323 s`) and exceeds the `<= 9.00 s` target. |
+| **TenzzaDB `auto` — Local NVIDIA RTX 4090 24 GB (Persistent 43Q mode, `2026-12-06`, Warm OS Page Cache / `drop_caches=false`)** | **2.3225 s** | — | **0.2499 s** | **4.96 ms** | Single persistent server across all 43 queries on 24 GB VRAM; peak VRAM **`17.2 GB`**, **14** clean LRU evictions, **0 OOM**, `FAST_ONLY`, 0 fallbacks. |
+| **TenzzaDB `auto` — Cloud AMD Instinct MI300X 192 GB HBM3 (`gfx942`, ROCm 7.2.4, `2026-12-06`, Warm OS Page Cache / `drop_caches=false`)** | **6.058 s** *(18.7× vs pre-comp)* | **117.51 ms** | **0.280 s** | **5.87 ms** | **43/43 live DuckDB 1.3.0 CPU Oracle PASS**, **43/43 `FAST_ONLY`**, 0 fallbacks / 0 children / 0 cache / 0 seg fallbacks (`/root/hits.db`, zero `TQEX_*` tuning). **18.7× faster** cold than pre-compression `112.996 s`; **1.85× faster** hot than ClickBench #1 (`0.519 s`). |
+| **TenzzaDB `auto` — Cloud AMD Instinct MI300X 192 GB HBM3 (`gfx942`, ROCm 7.2.4, `2026-12-06`, Genuine Cold Disk / `drop_caches=true` before EVERY query)** | **18.670 s** *(6.1× vs pre-comp)* | **265.21 ms** | **0.283 s** | **5.94 ms** | True NVMe-to-HBM3 cold disk (`sync && echo 3 > /proc/sys/vm/drop_caches` before **every** query); **43/43 live DuckDB 1.3.0 CPU Oracle PASS**, **43/43 `FAST_ONLY`**, 0 fallbacks / 0 children / 0 cache / 0 seg fallbacks. |
+| **ClickHouse `26.12.1.1868` (Same machine as RTX 4090, default 32 logical cores, Warm OS Page Cache)** | 9.073 s *(Run 1: 9.323 s)* | 73.20 ms | 6.780 s | 49.14 ms | Same-machine 43Q comparison in [random-vs-clickhouse JSON](../benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json) (**TenzzaDB RTX 4090 is 34.5× faster hot total**, `standard_gap = 0.2408`, and faster on Cold Total `8.1018 s` vs `9.073 s`). |
+| **TenzzaDB `tqex-gpu` (Colab A100-SXM4-80GB, pre-P0/P1/P2 verified 43/43 baseline)** | 122.82 s | — | **0.308 s** | **5.56 ms** | Historical pre-compression baseline: **43/43 live Oracle PASS**, 43/43 `FAST_ONLY`, 0 fallbacks ([SOTA report](benchmarks/2026-12-06-clickbench-100m-gpu-sota-hot-run.md) / [JSON](benchmarks/2026-12-06-clickbench-100m-gpu-sota-hot-run.json)); Run 1 post-refactor auto-SM-8.0 `0.330 s` / `6.02 ms` (`43/43 FAST_ONLY`). |
+| ClickBench All-Track #1 (`intent-gizmosql`, 192-vCPU `c8g.metal-48xl`) | — | — | 0.519 s | 8.55 ms | Upstream leaderboard ref (`2026-10-12`; **TenzzaDB RTX 4090 2.64× faster**, **MI300X 1.85× faster**) |
+| SiriusDB (`lambda-GH200`, NVIDIA GH200) | — | — | 1.076 s / 1.453 s | 14.21 ms / 18.03 ms | Upstream leaderboard refs (`2026-03-06` / `2026-03-09`; **TenzzaDB RTX 4090 5.47×–7.39× faster**, **MI300X 3.84× faster**) |
+| SiriusDB (`p5.4xlarge`, NVIDIA H100) | — | — | 1.499 s | 18.78 ms | Upstream leaderboard ref (`2026-03-09`; **TenzzaDB RTX 4090 7.62× faster**) |
 
-**Honest environment & archival notes**:
-- **Local WSL2 `drop_caches`**: `drop_caches` is unavailable (`writable=false`) on unprivileged WSL2, so cold timings (`97.88 s`) reflect OS pagecache state; hot timings (`0.251 s`) reflect warm GPU-resident execution after per-query server restarts (each restarted server cold-uploads needed columns on try 1 and executes warm from VRAM on tries 2–3).
-- **Baseline vs post-refactor protocol**: The pre-refactor direct-driver SOTA baseline ([2026-12-06-clickbench-100m-gpu-sota-hot-run.md](benchmarks/2026-12-06-clickbench-100m-gpu-sota-hot-run.md)) measured `0.225 s` (`4.27 ms` geomean) on RTX 4090 restart and `0.258 s` (`4.97 ms`) persistent; the post-refactor `0.251 s` (`4.88 ms`) run includes full HTTP/TSV server serialization overhead under default `mode="auto"` with zero tuning env vars.
-- **Colab A100-80GB**: Both the verified 43/43 live-oracle baseline (`0.308 s` / `5.56 ms`) and the post-refactor auto-SM-8.0 `benchmarks/clickbench/` run (`0.3298 s` / `6.02 ms`, `load_time = 164.99 s`, `data_size = 26.89 GB`, `drop_caches` read-only in the Colab container) ran 43/43 `FAST_ONLY`; full 43/43 live-oracle JSON archival under `benchmarks/clickbench/results/` is pending Colab A100 capacity recovery after HTTP 503.
+**Honest environment, cache-drop & cross-vendor verification notes**:
+- **Warm OS Page Cache (`drop_caches=false`) vs Genuine Cold Disk (`drop_caches=true`)**: Unprivileged WSL2 cannot write `/proc/sys/vm/drop_caches` (`drop_caches=false`), so RTX 4090 cold timings (`8.1018 s` per-query restart, `2.3225 s` persistent) measure fresh process startup + cold GPU VRAM load with warm OS page cache (directly comparable to same-machine 32-core ClickHouse `9.073 s` / Run 1 `9.323 s` under identical WSL2 page-cache conditions). On privileged Linux (Cloud AMD Instinct MI300X 192 GB HBM3, `gfx942`, ROCm 7.2.4), we measured **both** warm OS page cache (`6.058 s` Cold / `0.280 s` Hot) **and** genuine cold disk (`sync && echo 3 > /proc/sys/vm/drop_caches` before **every** query: `18.670 s` Cold / `0.283 s` Hot — true NVMe-to-HBM3 cold start, **6.1× faster** than pre-compression `112.996 s`).
+- **Run 1 -> Run 2 Cold & Hot Progression**: Enabling P0+P1+P2 compressed GPU execution, `DirectReadOnlyFileView` read-only mmap block reads, and selective row-ID late materialization reduced local RTX 4090 official per-query restart Cold Total from `97.884 s` (Run 1) to **`8.1018 s`** (**12.08× faster**) and Hot Total from `0.251 s` (`4.88 ms`) to **`0.1966 s`** (`4.24 ms`, surpassing even the pre-refactor direct-driver SOTA report's `0.225 s` / `4.27 ms` in [2026-12-06-clickbench-100m-gpu-sota-hot-run.md](benchmarks/2026-12-06-clickbench-100m-gpu-sota-hot-run.md) despite full HTTP/TSV server serialization and zero tuning env vars).
+- **AMD ROCm Automated Test Suite (`rocm:0`, MI300X `gfx942`, ROCm 7.2.4)**: **23/23 PASS** (`test_compressed_gpu_execution.py` **8/8**, `test_random_sql_fuzz.py` **5/5**, `test_tcr_fused_ops.py` **10/10**), verifying full CUDA + ROCm parity on the unified `.hip` + AOT TileLang codebase.
 
-### 2.2 Upstream `ClickBench/random/` (`20261112`, 100M Rows) Head-to-Head vs ClickHouse
+### 2.2 Upstream `ClickBench/random/` (`20261112`, 100M Rows) Head-to-Head vs ClickHouse (`2026-12-06`)
 
 Validated artifact: [`benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json`](../benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json) (`run_random_vs_clickhouse.py --validate-report` exit `0`). Group `2ce46201-be57-4fc3-9daf-684c4c53b85d` (`2026-11-12`): **30 unseen LLM-generated SQL queries × 3 repeats × 4 concurrent workers = 90 executions** over 99,997,497 rows on the same machine:
 
 | Engine / Configuration | Wall Time (s) | Executions | `standard_gap` | `random_gap` | Widening (`random / std`) | Verdict |
 |---|---:|---|---:|---:|---:|---|
-| **TenzzaDB (`mode="auto"`, RTX 4090 + 8-thread DuckDB + `LogicalTqexSubtree`)** | **36.474 s** | **90/90 ok** (0 err/timeout/restart/crash) | — | — | — | **22/30 queries GPU-accelerated** via `subtree_grouped_fixed_multi_agg` (`FAST_ONLY`, 0 fallbacks) |
-| **vs ClickHouse `26.12.1.1868` (default 32 logical cores)** | 52.268 s | 90/90 ok | **0.2474** | **0.5634** (**1.77x faster** geomean) | **2.28x** *(down from 4.78x pre-subtree)* | **Challenger PASS (`<= 10.0x`)**; **TenzzaDB 1.43x faster wall time**, wins **22/30 queries** (up to **17.2x** on `q015`, **15.5x** on `q022`) |
-| **vs ClickHouse `26.12.1.1868` (diagnostic `max_threads=8`)** | 49.377 s | 90/90 ok | **0.2082** | **0.7305** (**1.37x faster** geomean) | **3.51x** *(down from 7.19x pre-subtree)* | **Challenger PASS (`<= 10.0x`)**; **TenzzaDB 1.35x faster wall time** |
+| **TenzzaDB (`mode="auto"`, RTX 4090 + 8-thread DuckDB + `LogicalTqexSubtree`)** | **31.054 s** | **90/90 ok** (0 err/timeout/restart/crash) | — | — | — | Compressed `COL_FIXED_COMP` GPU subtree offload (`subtree_grouped_fixed_multi_agg`, `FAST_ONLY`, 0 fallbacks) |
+| **vs ClickHouse `26.12.1.1868` (Same machine, default 32 logical cores)** | 49.379 s | 90/90 ok | **0.2408** | **0.4213** (**2.37× faster** shifted geomean) | **1.75×** *(down from 4.78× pre-subtree and 2.28× in Run 1)* | **Production PASS (`level = "production"`, `production_passes = true`, `<= 2.0×`)**; **TenzzaDB 1.59× faster wall time**, wins **23/30 queries** (up to **20.6×** on `q022`, **18.2×** on `q013`, **16.3×** on `q004`) |
 
-> **Honest Production Gate status**: Upstream `ClickBench/random/` defines **Challenger PASS** at `widening <= 10.0x` (passed with `2.28x` vs 32-core ClickHouse and `3.51x` vs 8-thread ClickHouse) and **Production PASS** at `widening <= 2.0x` (`production_passes = false` at `2.28x`). Extending GPU execution to non-leaf windows/strings/joins to cross `<= 2.0x` is tracked in the [Roadmap](roadmap.md).
+> **Production Gate Achieved (`widening = 1.75× <= 2.0×`)**: Upstream `ClickBench/random/` defines **Challenger PASS** at `widening <= 10.0×` and **Production PASS** at `widening <= 2.0×`. Run 2 passes **both** gates (`standard_gap = 0.2408`, `random_gap = 0.4213`, `widening = 1.75×`, `production_passes = true`, `level = "production"`), beating same-machine 32-core ClickHouse by **2.37×** shifted geomean and **1.59×** wall time across 90 concurrent unseen queries with zero errors, timeouts, restarts, or crashes. Extending GPU lowering to non-leaf windows, string subtrees, and multi-way joins to push widening even closer to `1.0×` is tracked in the [Roadmap](roadmap.md).
 
 ---
 
@@ -121,8 +121,8 @@ Every benchmark report in this repository follows strict reproducibility rules:
 ## 4. Artifact Index & Archive Layout
 
 - **Official ClickBench & `ClickBench/random/` validated artifacts (`benchmarks/clickbench/results/20261206/`)**:
-  - [local-rtx4090-24gb.json](../benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json) (43Q official-protocol RTX 4090 100M run, validated by `ClickBench/validate-results.py`)
-  - [random-vs-clickhouse-local-rtx4090.json](../benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json) (head-to-head `ClickBench/random/` `20261112` vs `ClickHouse 26.12.1.1868`, validated by `run_random_vs_clickhouse.py --validate-report`)
+  - [local-rtx4090-24gb.json](../benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json) (Run 2 `2026-12-06` 43Q official-protocol RTX 4090 100M run: `8.1018 s` Cold / `0.1966 s` Hot, validated via `ClickBench/validate-results.py`)
+  - [random-vs-clickhouse-local-rtx4090.json](../benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json) (Run 2 head-to-head `ClickBench/random/` `20261112` vs 32-core `ClickHouse 26.12.1.1868`: `90/90 ok`, `widening = 1.75×`, `level = "production"`, validated via `run_random_vs_clickhouse.py --validate-report`)
 - **Current ClickBench 100M & ROCm engineering reports**:
   - [2026-12-06 ClickBench 100M GPU SOTA Hot Run](benchmarks/2026-12-06-clickbench-100m-gpu-sota-hot-run.md) ([JSON](benchmarks/2026-12-06-clickbench-100m-gpu-sota-hot-run.json))
   - [2026-12-05 ClickBench TileLang SOTA](benchmarks/2026-12-05-clickbench-tilelang-sota.md)

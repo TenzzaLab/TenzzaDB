@@ -32,7 +32,7 @@ SQL is the only public query interface. Benchmark query IDs only select bundled 
 
 - [Benchmark Methodology & Multi-Workload Verification](benchmarks.md) covers Random Schema/SQL Differential Fuzzing, Ad-hoc Parquet SQL, TPC-H SF1 22/22, ClickBench 100M, and `ClickBench/random/` vs ClickHouse widening verification.
 - [Drop-In ClickBench Suite](../benchmarks/clickbench/README.md) documents the `ClickHouse/ClickBench`-compatible runner, 3-stage tie-aware SQL oracle (`verify_oracle.py`), and `run_random_vs_clickhouse.py`.
-- [ClickBench 100M GPU SOTA Hot Run Report](benchmarks/2026-12-06-clickbench-100m-gpu-sota-hot-run.md) records the verified baseline (`0.225 s` RTX 4090 / `0.308 s` Colab A100-80GB); post-refactor official-protocol (`0.251 s` RTX 4090) and `ClickBench/random/` vs ClickHouse (`36.474 s` vs `52.268 s`) artifacts live under `benchmarks/clickbench/results/20261206/`, while historical pre-schema JSON dumps are archived under `docs/benchmarks/archive/`.
+- [ClickBench 100M GPU SOTA Hot Run Report](benchmarks/2026-12-06-clickbench-100m-gpu-sota-hot-run.md) records the pre-compression baseline (`0.225 s` RTX 4090 / `0.308 s` Colab A100-80GB); validated Run 2 (`2026-12-06`) official-protocol (`8.1018 s` Cold / `0.1966 s` Hot on RTX 4090; `6.058 s` warm / `18.670 s` cold-disk on AMD MI300X) and `ClickBench/random/` vs ClickHouse (`31.054 s` vs `49.379 s`, `widening = 1.75×`, `level = "production"`) artifacts live under `benchmarks/clickbench/results/20261206/`, while historical pre-schema JSON dumps are archived under `docs/benchmarks/archive/`.
 
 ## Project & Community
 

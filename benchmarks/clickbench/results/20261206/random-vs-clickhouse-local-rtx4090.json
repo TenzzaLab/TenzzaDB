@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "benchmark": "clickbench_random_vs_clickhouse",
-  "date": "2026-12-06",
+  "date": "2026-12-07",
   "machine": "local-rtx4090-24gb",
   "group_id": "2ce46201-be57-4fc3-9daf-684c4c53b85d",
   "group_date": "2026-11-12",
@@ -15,219 +15,219 @@
   "standard_43q": {
     "tqex_result": [
       [
-        0.012877,
-        0.00074,
-        0.000809
+        0.011433,
+        0.000636,
+        0.000406
       ],
       [
-        0.668063,
-        0.001282,
-        0.001156
+        0.033631,
+        0.001014,
+        0.000846
       ],
       [
-        1.058634,
-        0.00152,
-        0.001498
+        0.147866,
+        0.00138,
+        0.001152
       ],
       [
-        0.47547,
-        0.001807,
-        0.001756
+        0.049427,
+        0.001192,
+        0.000951
       ],
       [
-        0.474392,
-        0.008911,
-        0.00886
+        0.057457,
+        0.003079,
+        0.002832
       ],
       [
-        0.515401,
-        0.001279,
-        0.001266
+        0.112374,
+        0.03135,
+        0.008295
       ],
       [
-        0.011556,
-        0.000855,
-        0.001149
+        0.011587,
+        0.000707,
+        0.000619
       ],
       [
-        0.440188,
-        0.001469,
-        0.001354
+        0.030547,
+        0.001192,
+        0.000943
       ],
       [
-        1.092725,
-        0.030178,
-        0.027929
+        0.183802,
+        0.010749,
+        0.010441
       ],
       [
-        1.920912,
-        0.021797,
-        0.022614
+        0.19502,
+        0.008296,
+        0.008101
       ],
       [
-        0.76865,
-        0.002149,
-        0.00216
+        0.113047,
+        0.026707,
+        0.004434
       ],
       [
-        1.102438,
-        0.002458,
-        0.003248
+        0.130418,
+        0.025106,
+        0.00818
       ],
       [
-        0.515477,
-        0.001855,
-        0.001879
+        0.117559,
+        0.025108,
+        0.00443
       ],
       [
-        1.053255,
-        0.006311,
-        0.005781
+        0.192464,
+        0.034524,
+        0.005451
       ],
       [
-        1.103767,
-        0.004816,
-        0.005888
+        0.14459,
+        0.027052,
+        0.007164
       ],
       [
-        0.510317,
-        0.004947,
-        0.004772
+        0.057826,
+        0.002365,
+        0.001897
       ],
       [
-        1.016274,
-        0.004915,
-        0.004783
+        0.151779,
+        0.004071,
+        0.003643
       ],
       [
-        1.019479,
-        0.002256,
-        0.00225
+        0.079289,
+        0.003628,
+        0.003454
       ],
       [
-        1.528885,
-        0.006978,
-        0.006853
+        0.425374,
+        0.007077,
+        0.006651
       ],
       [
-        0.467837,
-        0.00151,
-        0.001527
+        0.057286,
+        0.001678,
+        0.001305
       ],
       [
-        4.044543,
-        0.013168,
-        0.012892
+        0.530923,
+        0.009098,
+        0.009017
       ],
       [
-        4.405611,
-        0.003545,
-        0.003575
+        0.531341,
+        0.00612,
+        0.00616
       ],
       [
-        7.149415,
-        0.005942,
-        0.003881
+        0.524557,
+        0.009317,
+        0.009079
       ],
       [
-        4.547127,
-        0.006229,
-        0.005848
+        0.188341,
+        0.005431,
+        0.005463
       ],
       [
-        0.992506,
-        0.00328,
-        0.003261
+        0.103105,
+        0.006782,
+        0.002016
       ],
       [
-        0.55554,
-        0.007376,
-        0.007189
+        0.094659,
+        0.004345,
+        0.005291
       ],
       [
-        1.081338,
-        0.003583,
-        0.003518
+        0.121441,
+        0.00697,
+        0.001867
       ],
       [
-        4.665265,
-        0.002625,
-        0.002911
+        0.533601,
+        0.008343,
+        0.007995
       ],
       [
-        2.872412,
-        0.028709,
-        0.028539
+        0.540166,
+        0.060619,
+        0.013911
       ],
       [
-        0.559202,
-        0.004526,
-        0.004452
+        0.039305,
+        0.004847,
+        0.004721
       ],
       [
-        2.695356,
-        0.005691,
-        0.007363
+        0.253033,
+        0.007304,
+        0.007444
       ],
       [
-        2.69641,
-        0.004217,
-        0.004103
+        0.462547,
+        0.00481,
+        0.004415
       ],
       [
-        2.169493,
-        0.025213,
-        0.02476
+        0.243759,
+        0.009495,
+        0.009214
       ],
       [
-        4.013366,
-        0.007452,
-        0.00689
+        0.536394,
+        0.05179,
+        0.006194
       ],
       [
-        3.964357,
-        0.007051,
-        0.005946
+        0.532725,
+        0.051994,
+        0.00648
       ],
       [
-        0.637927,
-        0.004288,
-        0.003931
+        0.049665,
+        0.002368,
+        0.002018
       ],
       [
-        5.902914,
-        0.002496,
-        0.002742
+        0.082597,
+        0.002592,
+        0.002213
       ],
       [
-        4.245779,
-        0.003463,
-        0.004094
+        0.063537,
+        0.001814,
+        0.00159
       ],
       [
-        6.344899,
-        0.002845,
-        0.002903
+        0.083379,
+        0.002884,
+        0.002681
       ],
       [
-        9.788026,
-        0.003374,
-        0.004074
+        0.085004,
+        0.00422,
+        0.004168
       ],
       [
-        3.280343,
-        0.002751,
-        0.002493
+        0.065961,
+        0.001721,
+        0.001461
       ],
       [
-        3.291417,
-        0.00307,
-        0.003305
+        0.065878,
+        0.002193,
+        0.001689
       ],
       [
-        2.224049,
-        0.001966,
-        0.001854
+        0.067078,
+        0.001754,
+        0.001465
       ]
     ],
     "clickhouse_result": [
@@ -242,7 +242,7 @@
         0.001
       ],
       [
-        0.028,
+        0.003,
         0.001,
         0.001
       ],
@@ -252,14 +252,14 @@
         0.001
       ],
       [
-        0.082,
-        0.033,
+        0.089,
+        0.032,
         0.029
       ],
       [
-        0.132,
-        0.087,
-        0.079
+        0.145,
+        0.083,
+        0.077
       ],
       [
         0.002,
@@ -267,92 +267,92 @@
         0.001
       ],
       [
-        0.01,
+        0.009,
         0.005,
         0.005
       ],
       [
-        0.309,
-        0.281,
-        0.281
+        0.289,
+        0.284,
+        0.273
       ],
       [
-        0.343,
-        0.315,
-        0.299
+        0.299,
+        0.277,
+        0.278
       ],
       [
-        0.054,
-        0.042,
-        0.042
+        0.045,
+        0.041,
+        0.041
       ],
       [
-        0.051,
         0.05,
-        0.049
+        0.046,
+        0.05
       ],
       [
-        0.232,
-        0.217,
-        0.223
+        0.207,
+        0.214,
+        0.207
       ],
       [
-        0.199,
-        0.203,
-        0.191
-      ],
-      [
-        0.198,
         0.182,
-        0.183
+        0.182,
+        0.182
       ],
       [
-        0.076,
-        0.076,
-        0.082
+        0.168,
+        0.163,
+        0.164
       ],
       [
-        0.298,
-        0.285,
-        0.295
+        0.065,
+        0.072,
+        0.066
       ],
       [
-        0.011,
+        0.278,
+        0.264,
+        0.267
+      ],
+      [
+        0.013,
         0.005,
         0.005
       ],
       [
-        0.604,
-        0.572,
-        0.549
+        0.536,
+        0.526,
+        0.527
       ],
       [
-        0.01,
+        0.009,
         0.002,
         0.002
       ],
       [
-        0.44,
-        0.126,
-        0.125
+        0.443,
+        0.128,
+        0.128
       ],
       [
-        0.37,
-        0.035,
-        0.034
+        0.389,
+        0.038,
+        0.038
       ],
       [
-        0.588,
-        0.278,
-        0.273
+        0.613,
+        0.258,
+        0.262
       ],
       [
-        0.127,
-        0.022,
-        0.019
+        0.144,
+        0.024,
+        0.02
       ],
       [
-        0.026,
+        0.027,
         0.006,
         0.005
       ],
@@ -367,14 +367,14 @@
         0.005
       ],
       [
-        0.055,
-        0.05,
-        0.051
+        0.061,
+        0.053,
+        0.054
       ],
       [
-        1.436,
-        0.968,
-        0.912
+        1.482,
+        1.07,
+        0.904
       ],
       [
         0.006,
@@ -382,29 +382,29 @@
         0.006
       ],
       [
-        0.123,
-        0.096,
-        0.095
+        0.124,
+        0.102,
+        0.1
       ],
       [
-        0.284,
-        0.173,
-        0.179
+        0.283,
+        0.174,
+        0.175
       ],
       [
-        0.726,
+        0.714,
         0.695,
-        0.737
+        0.661
       ],
       [
+        1.063,
         1.092,
-        1.135,
-        1.11
+        1.12
       ],
       [
-        1.113,
-        1.083,
-        1.102
+        1.042,
+        1.005,
+        0.999
       ],
       [
         0.065,
@@ -412,24 +412,24 @@
         0.063
       ],
       [
-        0.024,
-        0.024,
-        0.02
+        0.023,
+        0.021,
+        0.018
       ],
       [
-        0.012,
+        0.011,
         0.011,
         0.011
       ],
       [
         0.014,
-        0.013,
+        0.012,
         0.012
       ],
       [
-        0.046,
-        0.044,
-        0.043
+        0.045,
+        0.041,
+        0.04
       ],
       [
         0.011,
@@ -437,244 +437,23 @@
         0.008
       ],
       [
-        0.009,
+        0.008,
         0.007,
         0.007
       ],
       [
-        0.007,
+        0.006,
         0.007,
         0.007
       ]
     ],
-    "standard_gap": 0.24742573966026019,
-    "clickhouse_threads": "default",
-    "clickhouse_thread_matched": {
-      "max_threads": 8,
-      "clickhouse_result": [
-        [
-          0.001,
-          0.001,
-          0.001
-        ],
-        [
-          0.001,
-          0.001,
-          0.001
-        ],
-        [
-          0.001,
-          0.001,
-          0.001
-        ],
-        [
-          0.019,
-          0.001,
-          0.001
-        ],
-        [
-          0.066,
-          0.059,
-          0.062
-        ],
-        [
-          0.191,
-          0.176,
-          0.178
-        ],
-        [
-          0.017,
-          0.001,
-          0.001
-        ],
-        [
-          0.006,
-          0.006,
-          0.006
-        ],
-        [
-          0.385,
-          0.395,
-          0.417
-        ],
-        [
-          0.46,
-          0.423,
-          0.425
-        ],
-        [
-          0.078,
-          0.08,
-          0.079
-        ],
-        [
-          0.084,
-          0.084,
-          0.083
-        ],
-        [
-          0.255,
-          0.247,
-          0.239
-        ],
-        [
-          0.301,
-          0.27,
-          0.259
-        ],
-        [
-          0.245,
-          0.257,
-          0.275
-        ],
-        [
-          0.113,
-          0.109,
-          0.099
-        ],
-        [
-          0.363,
-          0.347,
-          0.355
-        ],
-        [
-          0.005,
-          0.006,
-          0.005
-        ],
-        [
-          0.6,
-          0.59,
-          0.577
-        ],
-        [
-          0.003,
-          0.002,
-          0.002
-        ],
-        [
-          0.263,
-          0.252,
-          0.252
-        ],
-        [
-          0.071,
-          0.062,
-          0.06
-        ],
-        [
-          0.421,
-          0.401,
-          0.403
-        ],
-        [
-          0.023,
-          0.019,
-          0.018
-        ],
-        [
-          0.005,
-          0.005,
-          0.005
-        ],
-        [
-          0.005,
-          0.004,
-          0.003
-        ],
-        [
-          0.006,
-          0.005,
-          0.005
-        ],
-        [
-          0.103,
-          0.105,
-          0.103
-        ],
-        [
-          1.39,
-          1.373,
-          1.372
-        ],
-        [
-          0.006,
-          0.005,
-          0.006
-        ],
-        [
-          0.142,
-          0.15,
-          0.142
-        ],
-        [
-          0.189,
-          0.181,
-          0.175
-        ],
-        [
-          0.702,
-          0.698,
-          0.639
-        ],
-        [
-          1.244,
-          1.161,
-          1.383
-        ],
-        [
-          1.342,
-          1.409,
-          1.248
-        ],
-        [
-          0.095,
-          0.09,
-          0.084
-        ],
-        [
-          0.024,
-          0.021,
-          0.022
-        ],
-        [
-          0.012,
-          0.013,
-          0.013
-        ],
-        [
-          0.014,
-          0.014,
-          0.013
-        ],
-        [
-          0.058,
-          0.054,
-          0.048
-        ],
-        [
-          0.009,
-          0.007,
-          0.008
-        ],
-        [
-          0.007,
-          0.007,
-          0.006
-        ],
-        [
-          0.006,
-          0.006,
-          0.006
-        ]
-      ],
-      "standard_gap": 0.20822457148147097
-    }
+    "standard_gap": 0.24082679317935027,
+    "clickhouse_threads": "default"
   },
   "random_run": {
     "tqex": {
       "directory": "tqex",
-      "total_time": 36.474,
+      "total_time": 31.054,
       "parallel": 4,
       "repeats": 3,
       "query_timeout": 600,
@@ -690,8 +469,8 @@
           "status": "ok",
           "detail": "",
           "start": 0.0,
-          "time": 1.076,
-          "reported_time": 1.060081
+          "time": 0.706,
+          "reported_time": 0.692523
         },
         {
           "id": "q024",
@@ -700,8 +479,8 @@
           "status": "ok",
           "detail": "",
           "start": 0.0,
-          "time": 5.62,
-          "reported_time": 5.60495
+          "time": 3.368,
+          "reported_time": 3.351169
         },
         {
           "id": "q016",
@@ -710,8 +489,8 @@
           "status": "ok",
           "detail": "",
           "start": 0.001,
-          "time": 1.039,
-          "reported_time": 1.022898
+          "time": 0.455,
+          "reported_time": 0.439747
         },
         {
           "id": "q023",
@@ -720,28 +499,28 @@
           "status": "ok",
           "detail": "",
           "start": 0.001,
-          "time": 1.831,
-          "reported_time": 1.815652
+          "time": 0.254,
+          "reported_time": 0.234513
         },
         {
           "id": "q003",
           "repeat": 2,
-          "worker": 3,
+          "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 1.041,
-          "time": 3.331,
-          "reported_time": 3.319413
+          "start": 0.257,
+          "time": 3.764,
+          "reported_time": 3.747376
         },
         {
           "id": "q025",
           "repeat": 2,
-          "worker": 1,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 1.077,
-          "time": 0.748,
-          "reported_time": 0.733374
+          "start": 0.457,
+          "time": 0.728,
+          "reported_time": 0.713479
         },
         {
           "id": "q014",
@@ -749,59 +528,59 @@
           "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 1.826,
-          "time": 0.864,
-          "reported_time": 0.848419
+          "start": 0.706,
+          "time": 0.402,
+          "reported_time": 0.386069
         },
         {
           "id": "q011",
           "repeat": 2,
-          "worker": 2,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 1.833,
-          "time": 1.24,
-          "reported_time": 1.218019
+          "start": 1.109,
+          "time": 1.814,
+          "reported_time": 1.795453
         },
         {
           "id": "q012",
           "repeat": 2,
-          "worker": 1,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 2.69,
-          "time": 0.747,
-          "reported_time": 0.727653
+          "start": 1.187,
+          "time": 0.098,
+          "reported_time": 0.082377
         },
         {
           "id": "q013",
           "repeat": 3,
-          "worker": 2,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 3.074,
-          "time": 0.51,
-          "reported_time": 0.490621
+          "start": 1.285,
+          "time": 0.129,
+          "reported_time": 0.112979
         },
         {
           "id": "q026",
           "repeat": 2,
-          "worker": 1,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 3.438,
-          "time": 0.692,
-          "reported_time": 0.674646
+          "start": 1.415,
+          "time": 0.466,
+          "reported_time": 0.452033
         },
         {
           "id": "q017",
           "repeat": 2,
-          "worker": 2,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 3.586,
-          "time": 4.426,
-          "reported_time": 4.407386
+          "start": 1.882,
+          "time": 3.151,
+          "reported_time": 3.135512
         },
         {
           "id": "q003",
@@ -809,39 +588,39 @@
           "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 4.13,
-          "time": 3.185,
-          "reported_time": 3.170406
+          "start": 2.924,
+          "time": 2.718,
+          "reported_time": 2.700405
         },
         {
           "id": "q009",
           "repeat": 2,
-          "worker": 3,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 4.373,
-          "time": 2.481,
-          "reported_time": 2.466926
+          "start": 3.37,
+          "time": 2.636,
+          "reported_time": 2.615879
         },
         {
           "id": "q016",
           "repeat": 2,
-          "worker": 0,
+          "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 5.622,
-          "time": 0.643,
-          "reported_time": 0.625593
+          "start": 4.022,
+          "time": 1.938,
+          "reported_time": 1.92468
         },
         {
           "id": "q025",
           "repeat": 3,
-          "worker": 0,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 6.267,
-          "time": 1.056,
-          "reported_time": 1.033704
+          "start": 5.033,
+          "time": 0.526,
+          "reported_time": 0.512997
         },
         {
           "id": "q011",
@@ -849,9 +628,9 @@
           "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 6.854,
-          "time": 1.316,
-          "reported_time": 1.302629
+          "start": 5.56,
+          "time": 1.596,
+          "reported_time": 1.58132
         },
         {
           "id": "q007",
@@ -859,209 +638,209 @@
           "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 7.315,
-          "time": 0.561,
-          "reported_time": 0.544154
+          "start": 5.642,
+          "time": 0.365,
+          "reported_time": 0.351043
         },
         {
           "id": "q030",
           "repeat": 2,
-          "worker": 0,
+          "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 7.323,
-          "time": 1.991,
-          "reported_time": 1.9707
+          "start": 5.961,
+          "time": 1.06,
+          "reported_time": 1.0249
         },
         {
           "id": "q026",
           "repeat": 3,
-          "worker": 1,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 7.878,
-          "time": 0.773,
-          "reported_time": 0.749954
+          "start": 6.007,
+          "time": 0.588,
+          "reported_time": 0.571248
         },
         {
           "id": "q022",
           "repeat": 1,
-          "worker": 2,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 8.013,
-          "time": 0.054,
-          "reported_time": 0.037066
+          "start": 6.008,
+          "time": 0.092,
+          "reported_time": 0.077352
         },
         {
           "id": "q024",
           "repeat": 2,
-          "worker": 2,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 8.068,
-          "time": 3.044,
-          "reported_time": 3.023025
+          "start": 6.101,
+          "time": 3.011,
+          "reported_time": 2.993757
         },
         {
           "id": "q023",
           "repeat": 3,
-          "worker": 3,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 8.171,
-          "time": 0.07,
-          "reported_time": 0.049115
+          "start": 6.595,
+          "time": 0.031,
+          "reported_time": 0.013662
         },
         {
           "id": "q027",
           "repeat": 1,
-          "worker": 3,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 8.242,
-          "time": 1.87,
-          "reported_time": 1.852494
+          "start": 6.627,
+          "time": 1.369,
+          "reported_time": 1.350041
         },
         {
           "id": "q014",
           "repeat": 1,
-          "worker": 1,
+          "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 8.651,
-          "time": 0.034,
-          "reported_time": 0.006767
+          "start": 7.022,
+          "time": 0.023,
+          "reported_time": 0.006022
         },
         {
           "id": "q014",
           "repeat": 2,
-          "worker": 1,
+          "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 8.685,
-          "time": 0.027,
-          "reported_time": 0.006568
+          "start": 7.046,
+          "time": 0.02,
+          "reported_time": 0.005752
         },
         {
           "id": "q024",
           "repeat": 1,
-          "worker": 1,
+          "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 8.713,
-          "time": 2.728,
-          "reported_time": 2.71276
+          "start": 7.067,
+          "time": 2.976,
+          "reported_time": 2.955823
         },
         {
           "id": "q007",
           "repeat": 2,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 7.156,
+          "time": 0.024,
+          "reported_time": 0.008345
+        },
+        {
+          "id": "q029",
+          "repeat": 2,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 7.181,
+          "time": 0.026,
+          "reported_time": 0.009554
+        },
+        {
+          "id": "q029",
+          "repeat": 3,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 7.212,
+          "time": 0.024,
+          "reported_time": 0.010132
+        },
+        {
+          "id": "q010",
+          "repeat": 3,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 7.238,
+          "time": 6.424,
+          "reported_time": 6.407767
+        },
+        {
+          "id": "q027",
+          "repeat": 3,
           "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 9.318,
+          "start": 7.996,
+          "time": 1.661,
+          "reported_time": 1.642494
+        },
+        {
+          "id": "q015",
+          "repeat": 3,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 9.114,
+          "time": 0.28,
+          "reported_time": 0.255504
+        },
+        {
+          "id": "q001",
+          "repeat": 3,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 9.396,
+          "time": 3.592,
+          "reported_time": 3.566097
+        },
+        {
+          "id": "q008",
+          "repeat": 1,
+          "worker": 0,
+          "status": "ok",
+          "detail": "",
+          "start": 9.658,
+          "time": 0.254,
+          "reported_time": 0.233564
+        },
+        {
+          "id": "q023",
+          "repeat": 1,
+          "worker": 0,
+          "status": "ok",
+          "detail": "",
+          "start": 9.913,
           "time": 0.038,
-          "reported_time": 0.020175
-        },
-        {
-          "id": "q029",
-          "repeat": 2,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 9.357,
-          "time": 0.035,
-          "reported_time": 0.013455
-        },
-        {
-          "id": "q029",
-          "repeat": 3,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 9.398,
-          "time": 0.034,
-          "reported_time": 0.013635
-        },
-        {
-          "id": "q010",
-          "repeat": 3,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 9.436,
-          "time": 8.532,
-          "reported_time": 8.491742
-        },
-        {
-          "id": "q027",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 10.113,
-          "time": 1.077,
-          "reported_time": 1.057593
-        },
-        {
-          "id": "q015",
-          "repeat": 3,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 11.114,
-          "time": 0.148,
-          "reported_time": 0.127439
-        },
-        {
-          "id": "q001",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 11.19,
-          "time": 3.97,
-          "reported_time": 3.954081
-        },
-        {
-          "id": "q008",
-          "repeat": 1,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 11.264,
-          "time": 0.337,
-          "reported_time": 0.319246
-        },
-        {
-          "id": "q023",
-          "repeat": 1,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 11.442,
-          "time": 0.18,
-          "reported_time": 0.164139
+          "reported_time": 0.015682
         },
         {
           "id": "q008",
           "repeat": 3,
-          "worker": 2,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 11.602,
-          "time": 0.025,
-          "reported_time": 0.009543
+          "start": 9.951,
+          "time": 0.031,
+          "reported_time": 0.009641
         },
         {
           "id": "q025",
           "repeat": 1,
-          "worker": 1,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 11.623,
-          "time": 0.756,
-          "reported_time": 0.734397
+          "start": 9.984,
+          "time": 0.7,
+          "reported_time": 0.679983
         },
         {
           "id": "q029",
@@ -1069,9 +848,9 @@
           "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 11.629,
-          "time": 0.611,
-          "reported_time": 0.588457
+          "start": 10.044,
+          "time": 0.527,
+          "reported_time": 0.505856
         },
         {
           "id": "q022",
@@ -1079,9 +858,9 @@
           "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 12.245,
-          "time": 0.061,
-          "reported_time": 0.037711
+          "start": 10.575,
+          "time": 0.054,
+          "reported_time": 0.036038
         },
         {
           "id": "q010",
@@ -1089,149 +868,149 @@
           "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 12.307,
-          "time": 9.082,
-          "reported_time": 9.021956
+          "start": 10.63,
+          "time": 8.78,
+          "reported_time": 8.741644
         },
         {
           "id": "q017",
           "repeat": 3,
-          "worker": 1,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 12.38,
-          "time": 2.722,
-          "reported_time": 2.697894
+          "start": 10.686,
+          "time": 2.279,
+          "reported_time": 2.264424
         },
         {
           "id": "q010",
           "repeat": 2,
-          "worker": 1,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 15.103,
-          "time": 7.754,
-          "reported_time": 7.736322
+          "start": 12.965,
+          "time": 6.657,
+          "reported_time": 6.639035
         },
         {
           "id": "q022",
           "repeat": 2,
-          "worker": 3,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 15.161,
-          "time": 0.116,
-          "reported_time": 0.099577
+          "start": 12.989,
+          "time": 0.086,
+          "reported_time": 0.065512
         },
         {
           "id": "q015",
           "repeat": 2,
-          "worker": 3,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 15.278,
-          "time": 0.094,
-          "reported_time": 0.074286
+          "start": 13.077,
+          "time": 0.079,
+          "reported_time": 0.063703
         },
         {
           "id": "q013",
           "repeat": 2,
-          "worker": 3,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 15.373,
-          "time": 0.055,
-          "reported_time": 0.034859
+          "start": 13.156,
+          "time": 0.047,
+          "reported_time": 0.032388
         },
         {
           "id": "q020",
           "repeat": 1,
-          "worker": 3,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 15.43,
-          "time": 0.025,
-          "reported_time": 0.008996
+          "start": 13.205,
+          "time": 0.026,
+          "reported_time": 0.009156
         },
         {
           "id": "q018",
           "repeat": 3,
-          "worker": 3,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 15.456,
-          "time": 0.446,
-          "reported_time": 0.427519
+          "start": 13.233,
+          "time": 0.075,
+          "reported_time": 0.058642
         },
         {
           "id": "q001",
           "repeat": 2,
-          "worker": 3,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 15.904,
-          "time": 4.252,
-          "reported_time": 4.236339
+          "start": 13.308,
+          "time": 3.903,
+          "reported_time": 3.889936
         },
         {
           "id": "q020",
           "repeat": 2,
-          "worker": 0,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 17.977,
-          "time": 0.086,
-          "reported_time": 0.037244
+          "start": 13.671,
+          "time": 0.027,
+          "reported_time": 0.008844
         },
         {
           "id": "q021",
           "repeat": 1,
-          "worker": 0,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 18.065,
-          "time": 0.93,
-          "reported_time": 0.906498
+          "start": 13.701,
+          "time": 1.831,
+          "reported_time": 1.813177
         },
         {
           "id": "q013",
           "repeat": 1,
-          "worker": 0,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 18.996,
-          "time": 0.075,
-          "reported_time": 0.0552
+          "start": 15.533,
+          "time": 0.074,
+          "reported_time": 0.047751
         },
         {
           "id": "q012",
           "repeat": 3,
-          "worker": 0,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 19.073,
-          "time": 0.028,
-          "reported_time": 0.00601
+          "start": 15.609,
+          "time": 0.029,
+          "reported_time": 0.006997
         },
         {
           "id": "q005",
           "repeat": 2,
-          "worker": 0,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 19.101,
-          "time": 1.037,
-          "reported_time": 1.018876
+          "start": 15.639,
+          "time": 0.712,
+          "reported_time": 0.689401
         },
         {
           "id": "q019",
           "repeat": 3,
-          "worker": 0,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 20.14,
-          "time": 1.824,
-          "reported_time": 1.800584
+          "start": 16.351,
+          "time": 0.683,
+          "reported_time": 0.658385
         },
         {
           "id": "q028",
@@ -1239,189 +1018,189 @@
           "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 20.157,
-          "time": 0.695,
-          "reported_time": 0.681433
+          "start": 17.035,
+          "time": 0.65,
+          "reported_time": 0.625679
         },
         {
           "id": "q009",
           "repeat": 1,
-          "worker": 3,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 20.853,
-          "time": 1.774,
-          "reported_time": 1.760539
+          "start": 17.213,
+          "time": 1.942,
+          "reported_time": 1.924895
         },
         {
           "id": "q020",
           "repeat": 3,
-          "worker": 2,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 21.396,
-          "time": 0.079,
-          "reported_time": 0.059866
+          "start": 17.686,
+          "time": 0.109,
+          "reported_time": 0.091385
         },
         {
           "id": "q018",
           "repeat": 1,
-          "worker": 2,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 21.476,
-          "time": 0.482,
-          "reported_time": 0.461506
+          "start": 17.797,
+          "time": 0.566,
+          "reported_time": 0.545921
         },
         {
           "id": "q016",
           "repeat": 3,
-          "worker": 2,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 21.959,
-          "time": 0.568,
-          "reported_time": 0.552536
+          "start": 18.365,
+          "time": 0.084,
+          "reported_time": 0.062551
         },
         {
           "id": "q021",
           "repeat": 3,
-          "worker": 0,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 21.964,
-          "time": 0.747,
-          "reported_time": 0.729998
+          "start": 18.45,
+          "time": 1.019,
+          "reported_time": 0.992328
         },
         {
           "id": "q004",
           "repeat": 3,
-          "worker": 2,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 22.528,
-          "time": 0.844,
-          "reported_time": 0.774687
+          "start": 19.155,
+          "time": 0.154,
+          "reported_time": 0.135798
         },
         {
           "id": "q030",
           "repeat": 3,
-          "worker": 3,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 22.627,
-          "time": 2.253,
-          "reported_time": 2.218615
+          "start": 19.309,
+          "time": 1.59,
+          "reported_time": 1.570757
         },
         {
           "id": "q019",
           "repeat": 2,
-          "worker": 0,
+          "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 22.712,
-          "time": 0.083,
-          "reported_time": 0.067061
+          "start": 19.42,
+          "time": 0.076,
+          "reported_time": 0.057519
         },
         {
           "id": "q027",
           "repeat": 2,
-          "worker": 0,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 22.796,
-          "time": 0.859,
-          "reported_time": 0.834448
+          "start": 19.47,
+          "time": 0.904,
+          "reported_time": 0.886813
         },
         {
           "id": "q001",
           "repeat": 1,
-          "worker": 1,
+          "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 22.863,
-          "time": 3.434,
-          "reported_time": 3.416336
+          "start": 19.497,
+          "time": 4.704,
+          "reported_time": 4.687698
         },
         {
           "id": "q026",
           "repeat": 1,
-          "worker": 2,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 23.373,
-          "time": 0.796,
-          "reported_time": 0.777085
+          "start": 19.628,
+          "time": 0.801,
+          "reported_time": 0.783393
         },
         {
           "id": "q003",
           "repeat": 3,
-          "worker": 0,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 23.656,
-          "time": 4.761,
-          "reported_time": 4.739678
+          "start": 20.374,
+          "time": 3.36,
+          "reported_time": 3.344624
         },
         {
           "id": "q007",
           "repeat": 3,
-          "worker": 2,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 24.169,
-          "time": 0.033,
-          "reported_time": 0.014966
+          "start": 20.429,
+          "time": 0.029,
+          "reported_time": 0.016034
         },
         {
           "id": "q005",
           "repeat": 1,
-          "worker": 2,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 24.203,
-          "time": 0.534,
-          "reported_time": 0.515244
+          "start": 20.459,
+          "time": 0.499,
+          "reported_time": 0.484886
         },
         {
           "id": "q030",
           "repeat": 1,
-          "worker": 2,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 24.738,
-          "time": 1.897,
-          "reported_time": 1.876425
+          "start": 20.902,
+          "time": 1.664,
+          "reported_time": 1.644491
         },
         {
           "id": "q008",
           "repeat": 2,
-          "worker": 3,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 24.883,
+          "start": 20.959,
           "time": 0.033,
-          "reported_time": 0.009341
+          "reported_time": 0.011232
         },
         {
           "id": "q004",
           "repeat": 1,
-          "worker": 3,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 24.917,
-          "time": 0.07,
-          "reported_time": 0.050852
+          "start": 20.993,
+          "time": 0.068,
+          "reported_time": 0.04542
         },
         {
           "id": "q006",
           "repeat": 3,
-          "worker": 3,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 24.988,
-          "time": 4.135,
-          "reported_time": 4.113041
+          "start": 21.062,
+          "time": 3.805,
+          "reported_time": 3.787882
         },
         {
           "id": "q002",
@@ -1429,29 +1208,29 @@
           "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 26.299,
-          "time": 3.569,
-          "reported_time": 3.550354
+          "start": 22.568,
+          "time": 4.322,
+          "reported_time": 4.303791
         },
         {
           "id": "q028",
           "repeat": 1,
-          "worker": 2,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 26.638,
-          "time": 0.611,
-          "reported_time": 0.588121
+          "start": 23.735,
+          "time": 0.332,
+          "reported_time": 0.305662
         },
         {
           "id": "q015",
           "repeat": 1,
-          "worker": 2,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 27.249,
-          "time": 0.154,
-          "reported_time": 0.134693
+          "start": 24.068,
+          "time": 0.267,
+          "reported_time": 0.249617
         },
         {
           "id": "q011",
@@ -1459,99 +1238,99 @@
           "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 27.405,
-          "time": 1.972,
-          "reported_time": 1.954013
+          "start": 24.201,
+          "time": 2.521,
+          "reported_time": 2.500201
         },
         {
           "id": "q002",
           "repeat": 2,
-          "worker": 0,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 28.418,
-          "time": 5.827,
-          "reported_time": 5.803391
+          "start": 24.337,
+          "time": 3.423,
+          "reported_time": 3.407564
         },
         {
           "id": "q004",
           "repeat": 2,
-          "worker": 3,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 29.124,
-          "time": 0.087,
-          "reported_time": 0.061331
+          "start": 24.867,
+          "time": 0.091,
+          "reported_time": 0.068098
         },
         {
           "id": "q018",
           "repeat": 2,
-          "worker": 3,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 29.212,
-          "time": 0.019,
-          "reported_time": 0.003445
+          "start": 24.959,
+          "time": 0.023,
+          "reported_time": 0.003807
         },
         {
           "id": "q009",
           "repeat": 3,
-          "worker": 3,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 29.233,
-          "time": 1.66,
-          "reported_time": 1.644114
+          "start": 24.984,
+          "time": 1.649,
+          "reported_time": 1.627143
         },
         {
           "id": "q012",
           "repeat": 1,
-          "worker": 2,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 29.378,
-          "time": 0.379,
-          "reported_time": 0.359271
+          "start": 26.634,
+          "time": 0.027,
+          "reported_time": 0.006079
         },
         {
           "id": "q021",
           "repeat": 2,
-          "worker": 2,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 29.757,
-          "time": 0.662,
-          "reported_time": 0.639784
+          "start": 26.661,
+          "time": 0.722,
+          "reported_time": 0.703386
         },
         {
           "id": "q006",
           "repeat": 1,
-          "worker": 1,
+          "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 29.869,
-          "time": 4.639,
-          "reported_time": 4.603258
+          "start": 26.723,
+          "time": 4.33,
+          "reported_time": 4.304446
         },
         {
           "id": "q006",
           "repeat": 2,
-          "worker": 2,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 30.419,
-          "time": 4.083,
-          "reported_time": 4.069693
+          "start": 26.891,
+          "time": 4.147,
+          "reported_time": 4.130738
         },
         {
           "id": "q017",
           "repeat": 1,
-          "worker": 3,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 30.893,
-          "time": 2.942,
-          "reported_time": 2.921465
+          "start": 27.383,
+          "time": 2.48,
+          "reported_time": 2.45863
         },
         {
           "id": "q028",
@@ -1559,19 +1338,19 @@
           "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 33.836,
-          "time": 0.609,
-          "reported_time": 0.593459
+          "start": 27.761,
+          "time": 0.267,
+          "reported_time": 0.252263
         },
         {
           "id": "q019",
           "repeat": 1,
-          "worker": 0,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 34.245,
-          "time": 0.308,
-          "reported_time": 0.200485
+          "start": 28.028,
+          "time": 0.067,
+          "reported_time": 0.046918
         },
         {
           "id": "q002",
@@ -1579,16 +1358,16 @@
           "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 34.445,
-          "time": 2.028,
-          "reported_time": 2.000233
+          "start": 28.097,
+          "time": 2.866,
+          "reported_time": 2.848152
         }
       ]
     },
     "clickhouse": {
       "directory": "clickhouse",
       "threads_mode": "default",
-      "total_time": 52.268,
+      "total_time": 49.379,
       "parallel": 4,
       "repeats": 3,
       "query_timeout": 600,
@@ -1604,8 +1383,8 @@
           "status": "ok",
           "detail": "",
           "start": 0.0,
-          "time": 2.209,
-          "reported_time": 2.09
+          "time": 2.17,
+          "reported_time": 2.097
         },
         {
           "id": "q005",
@@ -1614,8 +1393,8 @@
           "status": "ok",
           "detail": "",
           "start": 0.001,
-          "time": 0.603,
-          "reported_time": 0.486
+          "time": 0.715,
+          "reported_time": 0.606
         },
         {
           "id": "q016",
@@ -1624,8 +1403,8 @@
           "status": "ok",
           "detail": "",
           "start": 0.001,
-          "time": 2.301,
-          "reported_time": 2.025
+          "time": 1.557,
+          "reported_time": 1.425
         },
         {
           "id": "q023",
@@ -1634,8 +1413,8 @@
           "status": "ok",
           "detail": "",
           "start": 0.001,
-          "time": 0.331,
-          "reported_time": 0.196
+          "time": 0.484,
+          "reported_time": 0.165
         },
         {
           "id": "q003",
@@ -1643,9 +1422,9 @@
           "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 0.332,
-          "time": 3.869,
-          "reported_time": 3.554
+          "start": 0.486,
+          "time": 3.387,
+          "reported_time": 3.214
         },
         {
           "id": "q025",
@@ -1653,49 +1432,49 @@
           "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 0.604,
-          "time": 3.475,
-          "reported_time": 3.109
+          "start": 0.716,
+          "time": 3.139,
+          "reported_time": 2.955
         },
         {
           "id": "q014",
           "repeat": 3,
-          "worker": 0,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 2.21,
-          "time": 0.407,
-          "reported_time": 0.171
+          "start": 1.559,
+          "time": 0.637,
+          "reported_time": 0.288
         },
         {
           "id": "q011",
           "repeat": 2,
-          "worker": 3,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 2.302,
-          "time": 1.966,
-          "reported_time": 1.819
+          "start": 2.171,
+          "time": 1.702,
+          "reported_time": 1.648
         },
         {
           "id": "q012",
           "repeat": 2,
-          "worker": 0,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 2.617,
-          "time": 0.725,
-          "reported_time": 0.389
+          "start": 2.196,
+          "time": 0.555,
+          "reported_time": 0.407
         },
         {
           "id": "q013",
           "repeat": 3,
-          "worker": 0,
+          "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 3.343,
-          "time": 0.96,
-          "reported_time": 0.824
+          "start": 2.751,
+          "time": 1.304,
+          "reported_time": 0.934
         },
         {
           "id": "q026",
@@ -1703,39 +1482,39 @@
           "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 4.079,
-          "time": 0.593,
-          "reported_time": 0.344
-        },
-        {
-          "id": "q017",
-          "repeat": 2,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 4.202,
-          "time": 5.254,
-          "reported_time": 5.142
+          "start": 3.855,
+          "time": 0.765,
+          "reported_time": 0.575
         },
         {
           "id": "q003",
           "repeat": 1,
-          "worker": 3,
+          "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 4.268,
-          "time": 5.178,
-          "reported_time": 5.071
+          "start": 3.873,
+          "time": 5.122,
+          "reported_time": 5.037
         },
         {
-          "id": "q009",
+          "id": "q017",
           "repeat": 2,
           "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 4.303,
-          "time": 7.933,
-          "reported_time": 7.784
+          "start": 3.873,
+          "time": 5.191,
+          "reported_time": 5.072
+        },
+        {
+          "id": "q009",
+          "repeat": 2,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 4.056,
+          "time": 7.583,
+          "reported_time": 7.376
         },
         {
           "id": "q016",
@@ -1743,933 +1522,19 @@
           "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 4.673,
-          "time": 4.621,
-          "reported_time": 4.307
+          "start": 4.621,
+          "time": 4.549,
+          "reported_time": 4.235
         },
         {
           "id": "q025",
           "repeat": 3,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 9.294,
-          "time": 2.919,
-          "reported_time": 2.707
-        },
-        {
-          "id": "q011",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 9.447,
-          "time": 1.514,
-          "reported_time": 1.335
-        },
-        {
-          "id": "q007",
-          "repeat": 1,
           "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 9.456,
-          "time": 0.486,
-          "reported_time": 0.261
-        },
-        {
-          "id": "q030",
-          "repeat": 2,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 9.942,
-          "time": 2.785,
-          "reported_time": 2.562
-        },
-        {
-          "id": "q026",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 10.962,
-          "time": 1.162,
-          "reported_time": 0.922
-        },
-        {
-          "id": "q022",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 12.124,
-          "time": 0.844,
-          "reported_time": 0.687
-        },
-        {
-          "id": "q024",
-          "repeat": 2,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 12.213,
-          "time": 1.713,
-          "reported_time": 1.593
-        },
-        {
-          "id": "q023",
-          "repeat": 3,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 12.236,
-          "time": 0.578,
-          "reported_time": 0.323
-        },
-        {
-          "id": "q027",
-          "repeat": 1,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 12.727,
-          "time": 0.508,
-          "reported_time": 0.312
-        },
-        {
-          "id": "q014",
-          "repeat": 1,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 12.815,
-          "time": 0.201,
-          "reported_time": 0.053
-        },
-        {
-          "id": "q014",
-          "repeat": 2,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 12.968,
-          "time": 0.308,
-          "reported_time": 0.134
-        },
-        {
-          "id": "q024",
-          "repeat": 1,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 13.016,
-          "time": 2.424,
-          "reported_time": 2.203
-        },
-        {
-          "id": "q007",
-          "repeat": 2,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 13.235,
-          "time": 0.327,
-          "reported_time": 0.119
-        },
-        {
-          "id": "q029",
-          "repeat": 2,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 13.277,
-          "time": 0.596,
-          "reported_time": 0.341
-        },
-        {
-          "id": "q029",
-          "repeat": 3,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 13.563,
-          "time": 0.386,
-          "reported_time": 0.21
-        },
-        {
-          "id": "q010",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 13.873,
-          "time": 12.863,
-          "reported_time": 12.738
-        },
-        {
-          "id": "q027",
-          "repeat": 3,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 13.927,
-          "time": 1.025,
-          "reported_time": 0.845
-        },
-        {
-          "id": "q015",
-          "repeat": 3,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 13.949,
-          "time": 2.654,
-          "reported_time": 2.466
-        },
-        {
-          "id": "q001",
-          "repeat": 3,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 14.952,
-          "time": 5.365,
-          "reported_time": 5.084
-        },
-        {
-          "id": "q008",
-          "repeat": 1,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 15.44,
-          "time": 0.654,
-          "reported_time": 0.361
-        },
-        {
-          "id": "q023",
-          "repeat": 1,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 16.094,
-          "time": 0.52,
-          "reported_time": 0.322
-        },
-        {
-          "id": "q008",
-          "repeat": 3,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 16.604,
-          "time": 0.254,
-          "reported_time": 0.134
-        },
-        {
-          "id": "q025",
-          "repeat": 1,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 16.614,
-          "time": 2.553,
-          "reported_time": 2.462
-        },
-        {
-          "id": "q029",
-          "repeat": 1,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 16.858,
-          "time": 0.856,
-          "reported_time": 0.634
-        },
-        {
-          "id": "q022",
-          "repeat": 3,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 17.714,
-          "time": 1.457,
-          "reported_time": 1.159
-        },
-        {
-          "id": "q010",
-          "repeat": 1,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 19.166,
-          "time": 14.222,
-          "reported_time": 14.065
-        },
-        {
-          "id": "q017",
-          "repeat": 3,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 19.171,
-          "time": 7.574,
-          "reported_time": 7.384
-        },
-        {
-          "id": "q010",
-          "repeat": 2,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 20.317,
-          "time": 18.721,
-          "reported_time": 18.456
-        },
-        {
-          "id": "q022",
-          "repeat": 2,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 26.736,
-          "time": 1.726,
-          "reported_time": 1.336
-        },
-        {
-          "id": "q015",
-          "repeat": 2,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 26.746,
-          "time": 2.654,
-          "reported_time": 2.253
-        },
-        {
-          "id": "q013",
-          "repeat": 2,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 28.462,
-          "time": 1.59,
-          "reported_time": 1.317
-        },
-        {
-          "id": "q020",
-          "repeat": 1,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 29.401,
-          "time": 0.879,
-          "reported_time": 0.477
-        },
-        {
-          "id": "q018",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 30.053,
-          "time": 0.805,
-          "reported_time": 0.366
-        },
-        {
-          "id": "q001",
-          "repeat": 2,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 30.28,
-          "time": 4.068,
-          "reported_time": 3.662
-        },
-        {
-          "id": "q020",
-          "repeat": 2,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 30.858,
-          "time": 0.487,
-          "reported_time": 0.184
-        },
-        {
-          "id": "q021",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 31.345,
-          "time": 0.468,
-          "reported_time": 0.268
-        },
-        {
-          "id": "q013",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 31.813,
-          "time": 1.64,
-          "reported_time": 1.398
-        },
-        {
-          "id": "q012",
-          "repeat": 3,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 33.389,
-          "time": 0.538,
-          "reported_time": 0.368
-        },
-        {
-          "id": "q005",
-          "repeat": 2,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 33.454,
-          "time": 0.686,
-          "reported_time": 0.517
-        },
-        {
-          "id": "q019",
-          "repeat": 3,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 33.928,
-          "time": 2.006,
-          "reported_time": 1.819
-        },
-        {
-          "id": "q028",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 34.14,
-          "time": 0.935,
-          "reported_time": 0.684
-        },
-        {
-          "id": "q009",
-          "repeat": 1,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 34.348,
-          "time": 5.463,
-          "reported_time": 5.232
-        },
-        {
-          "id": "q020",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 35.076,
-          "time": 0.682,
-          "reported_time": 0.319
-        },
-        {
-          "id": "q018",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 35.758,
-          "time": 0.434,
-          "reported_time": 0.239
-        },
-        {
-          "id": "q016",
-          "repeat": 3,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 35.936,
-          "time": 3.294,
-          "reported_time": 3.016
-        },
-        {
-          "id": "q021",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 36.192,
-          "time": 0.64,
-          "reported_time": 0.277
-        },
-        {
-          "id": "q004",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 36.832,
-          "time": 2.566,
-          "reported_time": 2.317
-        },
-        {
-          "id": "q030",
-          "repeat": 3,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 39.038,
-          "time": 2.091,
-          "reported_time": 1.861
-        },
-        {
-          "id": "q019",
-          "repeat": 2,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 39.23,
-          "time": 1.763,
-          "reported_time": 1.458
-        },
-        {
-          "id": "q027",
-          "repeat": 2,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 39.399,
-          "time": 1.343,
-          "reported_time": 0.84
-        },
-        {
-          "id": "q001",
-          "repeat": 1,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 39.812,
-          "time": 4.05,
-          "reported_time": 3.847
-        },
-        {
-          "id": "q026",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 40.742,
-          "time": 0.605,
-          "reported_time": 0.458
-        },
-        {
-          "id": "q003",
-          "repeat": 3,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 40.993,
-          "time": 2.949,
-          "reported_time": 2.779
-        },
-        {
-          "id": "q007",
-          "repeat": 3,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 41.129,
-          "time": 0.279,
-          "reported_time": 0.136
-        },
-        {
-          "id": "q005",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 41.348,
-          "time": 0.651,
-          "reported_time": 0.511
-        },
-        {
-          "id": "q030",
-          "repeat": 1,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 41.408,
-          "time": 2.479,
-          "reported_time": 2.362
-        },
-        {
-          "id": "q008",
-          "repeat": 2,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 41.999,
-          "time": 0.42,
-          "reported_time": 0.204
-        },
-        {
-          "id": "q004",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 42.42,
-          "time": 1.447,
-          "reported_time": 1.343
-        },
-        {
-          "id": "q006",
-          "repeat": 3,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 43.862,
-          "time": 0.491,
-          "reported_time": 0.362
-        },
-        {
-          "id": "q002",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 43.867,
-          "time": 1.365,
-          "reported_time": 1.271
-        },
-        {
-          "id": "q028",
-          "repeat": 1,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 43.888,
-          "time": 0.922,
-          "reported_time": 0.768
-        },
-        {
-          "id": "q015",
-          "repeat": 1,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 43.942,
-          "time": 1.989,
-          "reported_time": 1.806
-        },
-        {
-          "id": "q011",
-          "repeat": 3,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 44.353,
-          "time": 1.376,
-          "reported_time": 1.169
-        },
-        {
-          "id": "q002",
-          "repeat": 2,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 44.81,
-          "time": 1.995,
-          "reported_time": 1.811
-        },
-        {
-          "id": "q004",
-          "repeat": 2,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 45.233,
-          "time": 1.599,
-          "reported_time": 1.417
-        },
-        {
-          "id": "q018",
-          "repeat": 2,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 45.729,
-          "time": 0.41,
-          "reported_time": 0.221
-        },
-        {
-          "id": "q009",
-          "repeat": 3,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 45.931,
-          "time": 6.336,
-          "reported_time": 6.199
-        },
-        {
-          "id": "q012",
-          "repeat": 1,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 46.14,
-          "time": 0.623,
-          "reported_time": 0.334
-        },
-        {
-          "id": "q021",
-          "repeat": 2,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 46.763,
-          "time": 0.236,
-          "reported_time": 0.086
-        },
-        {
-          "id": "q006",
-          "repeat": 1,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 46.805,
-          "time": 0.415,
-          "reported_time": 0.266
-        },
-        {
-          "id": "q006",
-          "repeat": 2,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 46.832,
-          "time": 0.492,
-          "reported_time": 0.362
-        },
-        {
-          "id": "q017",
-          "repeat": 1,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 46.999,
-          "time": 4.776,
-          "reported_time": 4.606
-        },
-        {
-          "id": "q028",
-          "repeat": 2,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 47.22,
-          "time": 0.99,
-          "reported_time": 0.825
-        },
-        {
-          "id": "q019",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 47.324,
-          "time": 2.558,
-          "reported_time": 2.279
-        },
-        {
-          "id": "q002",
-          "repeat": 3,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 48.21,
-          "time": 3.074,
-          "reported_time": 2.94
-        }
-      ]
-    },
-    "clickhouse_thread_matched": {
-      "directory": "clickhouse",
-      "threads_mode": "max_threads=8",
-      "total_time": 49.377,
-      "parallel": 4,
-      "repeats": 3,
-      "query_timeout": 600,
-      "restarts": 0,
-      "counts": {
-        "ok": 90
-      },
-      "executions": [
-        {
-          "id": "q005",
-          "repeat": 3,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 0.0,
-          "time": 0.518,
-          "reported_time": 0.453
-        },
-        {
-          "id": "q024",
-          "repeat": 3,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 0.0,
-          "time": 2.636,
-          "reported_time": 2.579
-        },
-        {
-          "id": "q016",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 0.001,
-          "time": 2.357,
-          "reported_time": 2.3
-        },
-        {
-          "id": "q023",
-          "repeat": 2,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 0.001,
-          "time": 0.2,
-          "reported_time": 0.156
-        },
-        {
-          "id": "q003",
-          "repeat": 2,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 0.2,
-          "time": 3.722,
-          "reported_time": 3.641
-        },
-        {
-          "id": "q025",
-          "repeat": 2,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 0.518,
-          "time": 2.856,
-          "reported_time": 2.757
-        },
-        {
-          "id": "q014",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 2.358,
-          "time": 0.273,
-          "reported_time": 0.164
-        },
-        {
-          "id": "q011",
-          "repeat": 2,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 2.632,
-          "time": 0.964,
-          "reported_time": 0.855
-        },
-        {
-          "id": "q012",
-          "repeat": 2,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 2.636,
-          "time": 0.332,
-          "reported_time": 0.221
-        },
-        {
-          "id": "q013",
-          "repeat": 3,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 2.969,
-          "time": 0.939,
-          "reported_time": 0.83
-        },
-        {
-          "id": "q026",
-          "repeat": 2,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 3.375,
-          "time": 0.557,
-          "reported_time": 0.472
-        },
-        {
-          "id": "q017",
-          "repeat": 2,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 3.596,
-          "time": 5.844,
-          "reported_time": 5.737
-        },
-        {
-          "id": "q003",
-          "repeat": 1,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 3.908,
-          "time": 4.416,
-          "reported_time": 4.326
-        },
-        {
-          "id": "q009",
-          "repeat": 2,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 3.922,
-          "time": 8.102,
-          "reported_time": 8.023
-        },
-        {
-          "id": "q016",
-          "repeat": 2,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 3.932,
-          "time": 3.113,
-          "reported_time": 3.018
-        },
-        {
-          "id": "q025",
-          "repeat": 3,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 7.045,
-          "time": 3.194,
-          "reported_time": 3.07
+          "start": 8.996,
+          "time": 2.585,
+          "reported_time": 2.359
         },
         {
           "id": "q011",
@@ -2677,609 +1542,609 @@
           "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 8.324,
-          "time": 1.33,
-          "reported_time": 1.186
-        },
-        {
-          "id": "q007",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 9.44,
-          "time": 0.263,
-          "reported_time": 0.135
-        },
-        {
-          "id": "q030",
-          "repeat": 2,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 9.654,
-          "time": 2.563,
-          "reported_time": 2.449
-        },
-        {
-          "id": "q026",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 9.703,
-          "time": 0.676,
-          "reported_time": 0.567
-        },
-        {
-          "id": "q022",
-          "repeat": 1,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 10.24,
-          "time": 1.0,
-          "reported_time": 0.882
-        },
-        {
-          "id": "q024",
-          "repeat": 2,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 10.379,
-          "time": 2.664,
-          "reported_time": 2.558
-        },
-        {
-          "id": "q023",
-          "repeat": 3,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 11.24,
-          "time": 0.342,
-          "reported_time": 0.225
-        },
-        {
-          "id": "q027",
-          "repeat": 1,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 11.582,
-          "time": 0.674,
-          "reported_time": 0.567
-        },
-        {
-          "id": "q014",
-          "repeat": 1,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 12.024,
-          "time": 0.174,
-          "reported_time": 0.078
-        },
-        {
-          "id": "q014",
-          "repeat": 2,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 12.199,
-          "time": 0.124,
-          "reported_time": 0.058
-        },
-        {
-          "id": "q024",
-          "repeat": 1,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 12.218,
-          "time": 2.493,
-          "reported_time": 2.439
-        },
-        {
-          "id": "q007",
-          "repeat": 2,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 12.256,
-          "time": 0.167,
-          "reported_time": 0.088
-        },
-        {
-          "id": "q029",
-          "repeat": 2,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 12.323,
-          "time": 0.276,
-          "reported_time": 0.197
-        },
-        {
-          "id": "q029",
-          "repeat": 3,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 12.424,
-          "time": 0.325,
-          "reported_time": 0.227
-        },
-        {
-          "id": "q010",
-          "repeat": 3,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 12.599,
-          "time": 16.333,
-          "reported_time": 16.201
-        },
-        {
-          "id": "q027",
-          "repeat": 3,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 12.749,
-          "time": 0.534,
-          "reported_time": 0.439
-        },
-        {
-          "id": "q015",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 13.044,
-          "time": 1.592,
-          "reported_time": 1.506
-        },
-        {
-          "id": "q001",
-          "repeat": 3,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 13.284,
-          "time": 4.184,
-          "reported_time": 4.074
-        },
-        {
-          "id": "q008",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 14.636,
-          "time": 0.161,
-          "reported_time": 0.093
-        },
-        {
-          "id": "q023",
-          "repeat": 1,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 14.711,
-          "time": 0.225,
-          "reported_time": 0.145
-        },
-        {
-          "id": "q008",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 14.797,
-          "time": 0.155,
-          "reported_time": 0.093
-        },
-        {
-          "id": "q025",
-          "repeat": 1,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 14.936,
-          "time": 2.876,
-          "reported_time": 2.792
-        },
-        {
-          "id": "q029",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 14.952,
-          "time": 0.335,
-          "reported_time": 0.248
-        },
-        {
-          "id": "q022",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 15.288,
-          "time": 1.174,
-          "reported_time": 1.043
-        },
-        {
-          "id": "q010",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 16.462,
-          "time": 16.423,
-          "reported_time": 16.285
-        },
-        {
-          "id": "q017",
-          "repeat": 3,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 17.468,
-          "time": 6.158,
-          "reported_time": 6.02
-        },
-        {
-          "id": "q010",
-          "repeat": 2,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 17.812,
-          "time": 16.239,
-          "reported_time": 16.122
-        },
-        {
-          "id": "q022",
-          "repeat": 2,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 23.626,
-          "time": 1.243,
-          "reported_time": 1.06
-        },
-        {
-          "id": "q015",
-          "repeat": 2,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 24.869,
-          "time": 1.904,
-          "reported_time": 1.761
-        },
-        {
-          "id": "q013",
-          "repeat": 2,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 26.773,
-          "time": 1.117,
-          "reported_time": 0.996
-        },
-        {
-          "id": "q020",
-          "repeat": 1,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 27.89,
-          "time": 0.473,
-          "reported_time": 0.339
-        },
-        {
-          "id": "q018",
-          "repeat": 3,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 28.364,
-          "time": 0.413,
-          "reported_time": 0.283
-        },
-        {
-          "id": "q001",
-          "repeat": 2,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 28.777,
-          "time": 4.263,
-          "reported_time": 4.125
-        },
-        {
-          "id": "q020",
-          "repeat": 2,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 28.933,
-          "time": 0.372,
-          "reported_time": 0.242
-        },
-        {
-          "id": "q021",
-          "repeat": 1,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 29.305,
-          "time": 0.248,
-          "reported_time": 0.137
-        },
-        {
-          "id": "q013",
-          "repeat": 1,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 29.553,
-          "time": 0.906,
-          "reported_time": 0.789
-        },
-        {
-          "id": "q012",
-          "repeat": 3,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 30.46,
-          "time": 0.306,
-          "reported_time": 0.201
-        },
-        {
-          "id": "q005",
-          "repeat": 2,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 30.766,
-          "time": 0.834,
-          "reported_time": 0.731
-        },
-        {
-          "id": "q019",
-          "repeat": 3,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 31.601,
-          "time": 1.941,
-          "reported_time": 1.812
-        },
-        {
-          "id": "q028",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 32.885,
-          "time": 0.508,
-          "reported_time": 0.388
-        },
-        {
-          "id": "q009",
-          "repeat": 1,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 33.04,
-          "time": 6.82,
-          "reported_time": 6.7
-        },
-        {
-          "id": "q020",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 33.393,
-          "time": 0.288,
-          "reported_time": 0.167
-        },
-        {
-          "id": "q018",
-          "repeat": 1,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 33.542,
-          "time": 0.3,
-          "reported_time": 0.186
-        },
-        {
-          "id": "q016",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 33.682,
-          "time": 2.3,
-          "reported_time": 2.189
-        },
-        {
-          "id": "q021",
-          "repeat": 3,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 33.843,
-          "time": 0.193,
-          "reported_time": 0.084
-        },
-        {
-          "id": "q004",
-          "repeat": 3,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 34.036,
-          "time": 1.616,
-          "reported_time": 1.52
-        },
-        {
-          "id": "q030",
-          "repeat": 3,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 34.052,
-          "time": 2.475,
-          "reported_time": 2.386
-        },
-        {
-          "id": "q019",
-          "repeat": 2,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 35.652,
-          "time": 2.103,
-          "reported_time": 1.99
-        },
-        {
-          "id": "q027",
-          "repeat": 2,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 35.982,
-          "time": 0.692,
-          "reported_time": 0.567
-        },
-        {
-          "id": "q001",
-          "repeat": 1,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 36.527,
-          "time": 3.871,
-          "reported_time": 3.768
-        },
-        {
-          "id": "q026",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 36.675,
-          "time": 0.752,
-          "reported_time": 0.616
-        },
-        {
-          "id": "q003",
-          "repeat": 3,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 37.427,
-          "time": 3.411,
-          "reported_time": 3.287
-        },
-        {
-          "id": "q007",
-          "repeat": 3,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 37.755,
-          "time": 0.236,
-          "reported_time": 0.124
-        },
-        {
-          "id": "q005",
-          "repeat": 1,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 37.991,
-          "time": 0.678,
-          "reported_time": 0.569
-        },
-        {
-          "id": "q030",
-          "repeat": 1,
-          "worker": 2,
-          "status": "ok",
-          "detail": "",
-          "start": 38.67,
-          "time": 2.503,
-          "reported_time": 2.363
-        },
-        {
-          "id": "q008",
-          "repeat": 2,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 39.861,
-          "time": 0.215,
-          "reported_time": 0.122
-        },
-        {
-          "id": "q004",
-          "repeat": 1,
-          "worker": 1,
-          "status": "ok",
-          "detail": "",
-          "start": 40.076,
-          "time": 1.314,
+          "start": 9.064,
+          "time": 1.427,
           "reported_time": 1.217
         },
         {
-          "id": "q006",
+          "id": "q007",
+          "repeat": 1,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 9.17,
+          "time": 0.43,
+          "reported_time": 0.211
+        },
+        {
+          "id": "q030",
+          "repeat": 2,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 9.6,
+          "time": 2.57,
+          "reported_time": 2.216
+        },
+        {
+          "id": "q026",
           "repeat": 3,
           "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 40.398,
-          "time": 0.472,
-          "reported_time": 0.368
+          "start": 10.491,
+          "time": 1.147,
+          "reported_time": 0.868
         },
         {
-          "id": "q002",
-          "repeat": 1,
-          "worker": 3,
-          "status": "ok",
-          "detail": "",
-          "start": 40.839,
-          "time": 2.308,
-          "reported_time": 2.207
-        },
-        {
-          "id": "q028",
-          "repeat": 1,
-          "worker": 0,
-          "status": "ok",
-          "detail": "",
-          "start": 40.87,
-          "time": 0.474,
-          "reported_time": 0.375
-        },
-        {
-          "id": "q015",
+          "id": "q022",
           "repeat": 1,
           "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 41.173,
-          "time": 1.899,
-          "reported_time": 1.724
+          "start": 11.581,
+          "time": 0.746,
+          "reported_time": 0.615
+        },
+        {
+          "id": "q023",
+          "repeat": 3,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 11.639,
+          "time": 0.435,
+          "reported_time": 0.256
+        },
+        {
+          "id": "q024",
+          "repeat": 2,
+          "worker": 0,
+          "status": "ok",
+          "detail": "",
+          "start": 11.639,
+          "time": 1.678,
+          "reported_time": 1.606
+        },
+        {
+          "id": "q027",
+          "repeat": 1,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 12.075,
+          "time": 0.555,
+          "reported_time": 0.325
+        },
+        {
+          "id": "q014",
+          "repeat": 1,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 12.17,
+          "time": 0.223,
+          "reported_time": 0.072
+        },
+        {
+          "id": "q014",
+          "repeat": 2,
+          "worker": 2,
+          "status": "ok",
+          "detail": "",
+          "start": 12.327,
+          "time": 0.287,
+          "reported_time": 0.078
+        },
+        {
+          "id": "q024",
+          "repeat": 1,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 12.393,
+          "time": 2.684,
+          "reported_time": 2.483
+        },
+        {
+          "id": "q007",
+          "repeat": 2,
+          "worker": 2,
+          "status": "ok",
+          "detail": "",
+          "start": 12.614,
+          "time": 0.365,
+          "reported_time": 0.182
+        },
+        {
+          "id": "q029",
+          "repeat": 2,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 12.63,
+          "time": 0.628,
+          "reported_time": 0.359
+        },
+        {
+          "id": "q029",
+          "repeat": 3,
+          "worker": 2,
+          "status": "ok",
+          "detail": "",
+          "start": 12.98,
+          "time": 0.345,
+          "reported_time": 0.185
+        },
+        {
+          "id": "q010",
+          "repeat": 3,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 13.258,
+          "time": 12.076,
+          "reported_time": 12.192
+        },
+        {
+          "id": "q027",
+          "repeat": 3,
+          "worker": 0,
+          "status": "ok",
+          "detail": "",
+          "start": 13.317,
+          "time": 1.824,
+          "reported_time": 1.542
+        },
+        {
+          "id": "q015",
+          "repeat": 3,
+          "worker": 2,
+          "status": "ok",
+          "detail": "",
+          "start": 13.325,
+          "time": 2.178,
+          "reported_time": 1.962
+        },
+        {
+          "id": "q001",
+          "repeat": 3,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 15.078,
+          "time": 4.574,
+          "reported_time": 4.485
+        },
+        {
+          "id": "q008",
+          "repeat": 1,
+          "worker": 0,
+          "status": "ok",
+          "detail": "",
+          "start": 15.153,
+          "time": 0.606,
+          "reported_time": 0.298
+        },
+        {
+          "id": "q023",
+          "repeat": 1,
+          "worker": 2,
+          "status": "ok",
+          "detail": "",
+          "start": 15.504,
+          "time": 0.457,
+          "reported_time": 0.287
+        },
+        {
+          "id": "q008",
+          "repeat": 3,
+          "worker": 0,
+          "status": "ok",
+          "detail": "",
+          "start": 15.766,
+          "time": 0.323,
+          "reported_time": 0.09
+        },
+        {
+          "id": "q025",
+          "repeat": 1,
+          "worker": 2,
+          "status": "ok",
+          "detail": "",
+          "start": 15.962,
+          "time": 2.059,
+          "reported_time": 2.03
+        },
+        {
+          "id": "q029",
+          "repeat": 1,
+          "worker": 0,
+          "status": "ok",
+          "detail": "",
+          "start": 16.089,
+          "time": 1.947,
+          "reported_time": 1.745
+        },
+        {
+          "id": "q022",
+          "repeat": 3,
+          "worker": 2,
+          "status": "ok",
+          "detail": "",
+          "start": 18.021,
+          "time": 2.504,
+          "reported_time": 2.419
+        },
+        {
+          "id": "q010",
+          "repeat": 1,
+          "worker": 0,
+          "status": "ok",
+          "detail": "",
+          "start": 18.037,
+          "time": 13.895,
+          "reported_time": 14.047
+        },
+        {
+          "id": "q017",
+          "repeat": 3,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 19.652,
+          "time": 6.787,
+          "reported_time": 6.716
+        },
+        {
+          "id": "q010",
+          "repeat": 2,
+          "worker": 2,
+          "status": "ok",
+          "detail": "",
+          "start": 20.525,
+          "time": 17.24,
+          "reported_time": 17.204
+        },
+        {
+          "id": "q022",
+          "repeat": 2,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 25.335,
+          "time": 1.52,
+          "reported_time": 1.12
+        },
+        {
+          "id": "q015",
+          "repeat": 2,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 26.44,
+          "time": 2.188,
+          "reported_time": 1.989
+        },
+        {
+          "id": "q013",
+          "repeat": 2,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 26.855,
+          "time": 1.687,
+          "reported_time": 1.442
+        },
+        {
+          "id": "q020",
+          "repeat": 1,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 28.543,
+          "time": 0.682,
+          "reported_time": 0.454
+        },
+        {
+          "id": "q018",
+          "repeat": 3,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 28.629,
+          "time": 0.623,
+          "reported_time": 0.401
+        },
+        {
+          "id": "q001",
+          "repeat": 2,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 29.226,
+          "time": 3.765,
+          "reported_time": 3.597
+        },
+        {
+          "id": "q020",
+          "repeat": 2,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 29.252,
+          "time": 0.658,
+          "reported_time": 0.409
+        },
+        {
+          "id": "q021",
+          "repeat": 1,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 29.911,
+          "time": 0.402,
+          "reported_time": 0.195
+        },
+        {
+          "id": "q013",
+          "repeat": 1,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 30.313,
+          "time": 1.556,
+          "reported_time": 1.309
+        },
+        {
+          "id": "q012",
+          "repeat": 3,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 31.87,
+          "time": 0.439,
+          "reported_time": 0.277
+        },
+        {
+          "id": "q005",
+          "repeat": 2,
+          "worker": 0,
+          "status": "ok",
+          "detail": "",
+          "start": 31.932,
+          "time": 0.813,
+          "reported_time": 0.654
+        },
+        {
+          "id": "q019",
+          "repeat": 3,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 32.309,
+          "time": 1.878,
+          "reported_time": 1.64
+        },
+        {
+          "id": "q028",
+          "repeat": 3,
+          "worker": 0,
+          "status": "ok",
+          "detail": "",
+          "start": 32.746,
+          "time": 0.962,
+          "reported_time": 0.719
+        },
+        {
+          "id": "q009",
+          "repeat": 1,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 32.992,
+          "time": 5.298,
+          "reported_time": 5.204
+        },
+        {
+          "id": "q020",
+          "repeat": 3,
+          "worker": 0,
+          "status": "ok",
+          "detail": "",
+          "start": 33.708,
+          "time": 0.528,
+          "reported_time": 0.293
+        },
+        {
+          "id": "q018",
+          "repeat": 1,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 34.187,
+          "time": 0.55,
+          "reported_time": 0.291
+        },
+        {
+          "id": "q016",
+          "repeat": 3,
+          "worker": 0,
+          "status": "ok",
+          "detail": "",
+          "start": 34.236,
+          "time": 3.252,
+          "reported_time": 2.985
+        },
+        {
+          "id": "q021",
+          "repeat": 3,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 34.737,
+          "time": 0.467,
+          "reported_time": 0.2
+        },
+        {
+          "id": "q004",
+          "repeat": 3,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 35.205,
+          "time": 2.25,
+          "reported_time": 2.018
+        },
+        {
+          "id": "q030",
+          "repeat": 3,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 37.455,
+          "time": 2.032,
+          "reported_time": 1.814
+        },
+        {
+          "id": "q019",
+          "repeat": 2,
+          "worker": 0,
+          "status": "ok",
+          "detail": "",
+          "start": 37.489,
+          "time": 1.581,
+          "reported_time": 1.389
+        },
+        {
+          "id": "q027",
+          "repeat": 2,
+          "worker": 2,
+          "status": "ok",
+          "detail": "",
+          "start": 37.767,
+          "time": 1.239,
+          "reported_time": 1.007
+        },
+        {
+          "id": "q001",
+          "repeat": 1,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 38.291,
+          "time": 3.482,
+          "reported_time": 3.358
+        },
+        {
+          "id": "q026",
+          "repeat": 1,
+          "worker": 2,
+          "status": "ok",
+          "detail": "",
+          "start": 39.005,
+          "time": 0.564,
+          "reported_time": 0.442
+        },
+        {
+          "id": "q003",
+          "repeat": 3,
+          "worker": 0,
+          "status": "ok",
+          "detail": "",
+          "start": 39.07,
+          "time": 3.059,
+          "reported_time": 2.909
+        },
+        {
+          "id": "q007",
+          "repeat": 3,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 39.487,
+          "time": 0.232,
+          "reported_time": 0.127
+        },
+        {
+          "id": "q005",
+          "repeat": 1,
+          "worker": 2,
+          "status": "ok",
+          "detail": "",
+          "start": 39.569,
+          "time": 0.515,
+          "reported_time": 0.426
+        },
+        {
+          "id": "q030",
+          "repeat": 1,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 39.719,
+          "time": 2.058,
+          "reported_time": 1.922
+        },
+        {
+          "id": "q008",
+          "repeat": 2,
+          "worker": 2,
+          "status": "ok",
+          "detail": "",
+          "start": 40.085,
+          "time": 0.413,
+          "reported_time": 0.164
+        },
+        {
+          "id": "q004",
+          "repeat": 1,
+          "worker": 2,
+          "status": "ok",
+          "detail": "",
+          "start": 40.497,
+          "time": 1.324,
+          "reported_time": 1.211
+        },
+        {
+          "id": "q006",
+          "repeat": 3,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 41.774,
+          "time": 0.355,
+          "reported_time": 0.279
+        },
+        {
+          "id": "q002",
+          "repeat": 1,
+          "worker": 1,
+          "status": "ok",
+          "detail": "",
+          "start": 41.777,
+          "time": 1.293,
+          "reported_time": 1.173
+        },
+        {
+          "id": "q028",
+          "repeat": 1,
+          "worker": 2,
+          "status": "ok",
+          "detail": "",
+          "start": 41.822,
+          "time": 0.742,
+          "reported_time": 0.484
+        },
+        {
+          "id": "q015",
+          "repeat": 1,
+          "worker": 3,
+          "status": "ok",
+          "detail": "",
+          "start": 42.129,
+          "time": 1.439,
+          "reported_time": 1.317
         },
         {
           "id": "q011",
@@ -3287,39 +2152,39 @@
           "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 41.344,
-          "time": 1.253,
-          "reported_time": 1.13
+          "start": 42.13,
+          "time": 1.377,
+          "reported_time": 1.2
         },
         {
           "id": "q002",
           "repeat": 2,
-          "worker": 1,
+          "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 41.391,
-          "time": 2.563,
-          "reported_time": 2.457
+          "start": 42.565,
+          "time": 1.927,
+          "reported_time": 1.725
         },
         {
           "id": "q004",
           "repeat": 2,
-          "worker": 0,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 42.597,
-          "time": 1.483,
-          "reported_time": 1.34
+          "start": 43.071,
+          "time": 1.532,
+          "reported_time": 1.307
         },
         {
           "id": "q018",
           "repeat": 2,
-          "worker": 2,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 43.072,
-          "time": 0.323,
-          "reported_time": 0.214
+          "start": 43.507,
+          "time": 0.371,
+          "reported_time": 0.2
         },
         {
           "id": "q009",
@@ -3327,49 +2192,49 @@
           "worker": 3,
           "status": "ok",
           "detail": "",
-          "start": 43.147,
-          "time": 6.229,
-          "reported_time": 6.127
+          "start": 43.568,
+          "time": 5.81,
+          "reported_time": 5.742
         },
         {
           "id": "q012",
           "repeat": 1,
-          "worker": 2,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 43.396,
-          "time": 0.404,
-          "reported_time": 0.26
+          "start": 43.879,
+          "time": 0.582,
+          "reported_time": 0.299
         },
         {
           "id": "q021",
           "repeat": 2,
-          "worker": 2,
+          "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 43.8,
-          "time": 0.161,
-          "reported_time": 0.071
+          "start": 44.461,
+          "time": 0.167,
+          "reported_time": 0.073
         },
         {
           "id": "q006",
           "repeat": 1,
-          "worker": 1,
+          "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 43.954,
-          "time": 0.466,
-          "reported_time": 0.371
+          "start": 44.492,
+          "time": 0.384,
+          "reported_time": 0.27
         },
         {
           "id": "q006",
           "repeat": 2,
-          "worker": 2,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 43.962,
-          "time": 0.498,
-          "reported_time": 0.396
+          "start": 44.603,
+          "time": 0.573,
+          "reported_time": 0.453
         },
         {
           "id": "q017",
@@ -3377,73 +2242,55 @@
           "worker": 0,
           "status": "ok",
           "detail": "",
-          "start": 44.081,
-          "time": 4.935,
-          "reported_time": 4.859
+          "start": 44.628,
+          "time": 4.525,
+          "reported_time": 4.472
         },
         {
           "id": "q028",
           "repeat": 2,
-          "worker": 1,
+          "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 44.42,
-          "time": 0.602,
-          "reported_time": 0.493
+          "start": 44.876,
+          "time": 0.895,
+          "reported_time": 0.619
         },
         {
           "id": "q019",
           "repeat": 1,
-          "worker": 2,
+          "worker": 1,
           "status": "ok",
           "detail": "",
-          "start": 44.461,
-          "time": 2.481,
-          "reported_time": 2.343
+          "start": 45.176,
+          "time": 1.998,
+          "reported_time": 1.825
         },
         {
           "id": "q002",
           "repeat": 3,
-          "worker": 1,
+          "worker": 2,
           "status": "ok",
           "detail": "",
-          "start": 45.023,
-          "time": 2.74,
-          "reported_time": 2.623
+          "start": 45.774,
+          "time": 2.695,
+          "reported_time": 2.51
         }
       ]
     }
   },
   "verdict": {
-    "standard_gap": 0.24742573966026019,
-    "random_gap": 0.5633829723858028,
-    "widening": 2.2769780264550605,
+    "standard_gap": 0.24082679317935027,
+    "random_gap": 0.4213418228669368,
+    "widening": 1.7495637312794845,
     "restarts": 0,
     "crashed": 0,
     "timeouts": 0,
     "challenger_passes": true,
-    "production_passes": false,
-    "passes": false,
-    "reasons": [
-      "the gap to ClickHouse widens 2.3 times"
-    ],
+    "production_passes": true,
+    "passes": true,
+    "reasons": [],
     "challenger_reasons": [],
-    "level": "challenger"
-  },
-  "verdict_thread_matched": {
-    "standard_gap": 0.20822457148147097,
-    "random_gap": 0.7305278076065871,
-    "widening": 3.508365042651048,
-    "restarts": 0,
-    "crashed": 0,
-    "timeouts": 0,
-    "challenger_passes": true,
-    "production_passes": false,
-    "passes": false,
-    "reasons": [
-      "the gap to ClickHouse widens 3.5 times"
-    ],
-    "challenger_reasons": [],
-    "level": "challenger"
+    "level": "production"
   }
 }

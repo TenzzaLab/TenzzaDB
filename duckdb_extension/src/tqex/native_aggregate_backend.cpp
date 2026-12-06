@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <limits>
 #include <mutex>
@@ -1222,16 +1223,33 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::OpenFastScan(
     return nullptr;
 }
 
+#if defined(__linux__)
+namespace {
+
+struct FastScanWarmState {
+    std::mutex lock;
+    void *handle = nullptr;
+    bool ok = false;
+    string error;
+    std::atomic<const tqex_gpu_store::GpuColumnStoreAPI *> cached_store_api {nullptr};
+    bool store_api_resolved = false;
+};
+
+FastScanWarmState &GetFastScanWarmState() {
+    static FastScanWarmState state;
+    return state;
+}
+
+} // namespace
+#endif
+
 bool NativeAggregateBackend::WarmFastScan(int32_t device_index, string &error) {
 #if defined(__linux__)
-    static std::mutex warm_lock;
-    static void *warm_handle = nullptr;
-    static bool warm_ok = false;
-    static string warm_error;
-    std::lock_guard<std::mutex> guard(warm_lock);
-    if (warm_handle) {
-        error = warm_error;
-        return warm_ok;
+    auto &ws = GetFastScanWarmState();
+    std::lock_guard<std::mutex> guard(ws.lock);
+    if (ws.handle) {
+        error = ws.error;
+        return ws.ok;
     }
     for (const auto &candidate : BackendCandidates()) {
         const string name = "libtqex_libtorch.so";
@@ -1247,22 +1265,53 @@ bool NativeAggregateBackend::WarmFastScan(int32_t device_index, string &error) {
         char message[256] {};
         if (probe(device_index, message, sizeof(message))) {
             // Keep the handle resident so the loaded HIP modules stay warm.
-            warm_handle = handle;
-            warm_ok = true;
-            warm_error.clear();
+            ws.handle = handle;
+            ws.ok = true;
+            ws.error.clear();
             return true;
         }
-        if (message[0]) warm_error = message;
+        if (message[0]) ws.error = message;
         dlclose(handle);
     }
-    warm_ok = false;
-    if (warm_error.empty()) warm_error = "ROCm fast backend is unavailable";
-    error = warm_error;
+    ws.ok = false;
+    if (ws.error.empty()) ws.error = "ROCm fast backend is unavailable";
+    error = ws.error;
     return false;
 #else
     (void)device_index;
     error = "ROCm fast warmup is only available on Linux";
     return false;
+#endif
+}
+
+const tqex_gpu_store::GpuColumnStoreAPI *NativeAggregateBackend::FastGpuColumnStoreAPI() {
+#if defined(__linux__)
+    auto &ws = GetFastScanWarmState();
+    const auto *cached = ws.cached_store_api.load(std::memory_order_acquire);
+    if (cached) {
+        return cached;
+    }
+    {
+        std::lock_guard<std::mutex> guard(ws.lock);
+        if (ws.store_api_resolved) {
+            return ws.cached_store_api.load(std::memory_order_relaxed);
+        }
+    }
+    string warm_err;
+    if (!WarmFastScan(0, warm_err)) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> guard(ws.lock);
+    if (!ws.store_api_resolved && ws.handle) {
+        const auto get = LoadSymbol<decltype(&tqex_gpu_column_store_v1)>(
+            ws.handle, "tqex_gpu_column_store_v1");
+        const auto *api = get ? get() : nullptr;
+        ws.cached_store_api.store(api, std::memory_order_release);
+        ws.store_api_resolved = true;
+    }
+    return ws.cached_store_api.load(std::memory_order_acquire);
+#else
+    return nullptr;
 #endif
 }
 
@@ -9459,6 +9508,12 @@ const tqex_tcr_fused::StringCountTopNAPI *NativeAggregateBackend::StringCountTop
 }
 
 const tqex_gpu_store::GpuColumnStoreAPI *NativeAggregateBackend::GpuColumnStoreAPI() const {
+    const char *override_lib = std::getenv("TQEX_LIBTORCH_LIBRARY");
+    if (!override_lib || !override_lib[0]) {
+        if (const auto *fast_api = FastGpuColumnStoreAPI()) {
+            return fast_api;
+        }
+    }
     const auto get = LoadSymbol<decltype(&tqex_gpu_column_store_v1)>(handle, "tqex_gpu_column_store_v1");
     return get ? get() : nullptr;
 }

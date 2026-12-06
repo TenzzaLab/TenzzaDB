@@ -27,7 +27,7 @@ static bool TryResIntDistinctScan(ExecutionContext &ctx, const NativePlan &p,
                                   idx_t avg, const LogicalType &avg_type,
                                   bool order_by_count_star, DataChunk &out) {
     if (!p.scan || !p.scan->bind_data || !p.aggregate_backend ||
-        state.resident_cache_hit || state.resident_cache_build ||
+        state.resident_cache_hit || p.cuda_graph_policy == TqexFusionPolicy::REQUIRED ||
         GroupedAggregateSourceOffset(p) != 1 ||
         p.grouped_limit < 1 || p.grouped_offset < 0) {
         return false;
@@ -90,21 +90,23 @@ static bool TryResIntDistinctScan(ExecutionContext &ctx, const NativePlan &p,
         avg_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[avg]);
     }
 
-    const unsigned sw = TqexGpuStoreWorkers(ctx.client, total_rows);
+    const uint64_t th = TqexGpuTableHash(dt);
     p.aggregate_backend.Wait();
 
-    if (!EnsureGpuFixedColumn(ctx.client, dt, key_si, key_type, sw, store) ||
-        !EnsureGpuFixedColumn(ctx.client, dt, dis_si, dis_type, sw, store)) {
-        return false;
+    std::vector<GpuFixedCompColSpec> fixed_cols;
+    fixed_cols.reserve(4u);
+    fixed_cols.push_back(GpuFixedCompColSpec(key_si, key_type));
+    fixed_cols.push_back(GpuFixedCompColSpec(dis_si, dis_type));
+    if (has_sum) {
+        fixed_cols.push_back(GpuFixedCompColSpec(sum_si, sum_type));
     }
-    if (has_sum && !EnsureGpuFixedColumn(ctx.client, dt, sum_si, sum_type, sw, store)) {
-        return false;
+    if (has_avg) {
+        fixed_cols.push_back(GpuFixedCompColSpec(avg_si, avg_type));
     }
-    if (has_avg && !EnsureGpuFixedColumn(ctx.client, dt, avg_si, avg_type, sw, store)) {
+    if (!EnsureGpuFixedCompColumns(ctx.client, dt, th, total_rows, fixed_cols, store)) {
         return false;
     }
 
-    const uint64_t th = TqexGpuTableHash(dt);
     const uint32_t key_col = static_cast<uint32_t>(key_si.GetPrimaryIndex());
     const uint32_t dis_col = static_cast<uint32_t>(dis_si.GetPrimaryIndex());
     const uint32_t sum_col =
@@ -169,7 +171,7 @@ static bool TryResPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
                                 const TqexExecutionSourceState &state,
                                 const PairLayoutT &layout, DataChunk &out) {
     if (!p.scan || !p.scan->bind_data || !p.aggregate_backend ||
-        state.resident_cache_hit || state.resident_cache_build ||
+        state.resident_cache_hit || p.cuda_graph_policy == TqexFusionPolicy::REQUIRED ||
         !p.scan->projection_ids.empty() ||
         p.grouped_limit < 1 || p.grouped_offset < 0) {
         return false;
@@ -220,11 +222,15 @@ static bool TryResPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
 
     bool has_str_filter = false;
     StorageIndex filter_si;
-    if (ScanFiltersPushed(p)) {
+    if (ScanFiltersPushed(p) || !p.string_filters.empty()) {
         if (p.string_filters.size() != 1) {
             return false;
         }
-        const idx_t fidx = p.string_filters[0].input_index;
+        const NativeStringFilterSpec &sf = p.string_filters[0];
+        if (sf.negate || sf.kind != TQEX_STRING_PREDICATE_NE || !sf.literal.empty()) {
+            return false;
+        }
+        const idx_t fidx = sf.input_index;
         if (fidx >= scan.column_ids.size() || scan.column_ids[fidx].IsVirtualColumn()) {
             return false;
         }
@@ -233,32 +239,30 @@ static bool TryResPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
         }
         filter_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[fidx]);
         has_str_filter = true;
-    } else if (!p.string_filters.empty()) {
-        return false;
-    }
-
-    const unsigned sw = TqexGpuStoreWorkers(ctx.client, total_rows);
-    p.aggregate_backend.Wait();
-
-    if (!EnsureGpuFixedColumn(ctx.client, dt, k0_si, layout.key0_type, sw, store) ||
-        !EnsureGpuFixedColumn(ctx.client, dt, k1_si, layout.key1_type, sw, store) ||
-        !EnsureGpuFixedColumn(ctx.client, dt, sum_si, layout.sum_type, sw, store) ||
-        !EnsureGpuFixedColumn(ctx.client, dt, avg_si, layout.avg_type, sw, store)) {
-        return false;
     }
 
     const uint64_t th = TqexGpuTableHash(dt);
+    p.aggregate_backend.Wait();
+
+    std::vector<GpuFixedCompColSpec> fixed_cols;
+    fixed_cols.reserve(4u);
+    fixed_cols.push_back(GpuFixedCompColSpec(k0_si, layout.key0_type));
+    fixed_cols.push_back(GpuFixedCompColSpec(k1_si, layout.key1_type));
+    fixed_cols.push_back(GpuFixedCompColSpec(sum_si, layout.sum_type));
+    fixed_cols.push_back(GpuFixedCompColSpec(avg_si, layout.avg_type));
+
     uint32_t filter_col = tqex_gpu_store::kNoCol;
     if (has_str_filter) {
         filter_col = static_cast<uint32_t>(filter_si.GetPrimaryIndex());
-        const tqex_gpu_store::ColKey skey{th, total_rows, filter_col, 0};
-        const int32_t slay = store->has_col(skey);
-        if (slay != tqex_gpu_store::COL_VARCHAR_DICT &&
-            slay != tqex_gpu_store::COL_VARCHAR_FLAT &&
-            slay != tqex_gpu_store::COL_VARCHAR_COMP) {
-            if (!EnsureGpuVarcharColumn(ctx.client, dt, filter_si, sw, store)) {
-                return false;
-            }
+        std::vector<StorageIndex> str_cols;
+        str_cols.push_back(filter_si);
+        if (!EnsureGpuMixedCompColumns(ctx.client, dt, th, total_rows, fixed_cols, str_cols,
+                                       store)) {
+            return false;
+        }
+    } else {
+        if (!EnsureGpuFixedCompColumns(ctx.client, dt, th, total_rows, fixed_cols, store)) {
+            return false;
         }
     }
 

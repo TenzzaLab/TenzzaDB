@@ -7,7 +7,7 @@ project(${TARGET_NAME})
 
 # The packed VARCHAR headers below are private to this exact DuckDB release.
 if(DUCKDB_MAJOR_VERSION EQUAL 1 AND DUCKDB_MINOR_VERSION EQUAL 3 AND DUCKDB_PATCH_VERSION EQUAL 0)
-  set_property(SOURCE src/tqex/physical_tqex_execution.cpp APPEND PROPERTY COMPILE_DEFINITIONS TQEX_PACKED_VARCHAR_130=1)
+  set_property(SOURCE src/tqex/physical_tqex_execution.cpp src/tqex/logical_tqex_subtree.cpp APPEND PROPERTY COMPILE_DEFINITIONS TQEX_PACKED_VARCHAR_130=1)
 endif()
 
 include_directories(src/include ../native/include)
@@ -43,6 +43,8 @@ set(EXTENSION_SOURCES
     src/tqex/execution/numeric_order_rank.cpp
     src/tqex/execution/numeric_filter_graph.cpp
     src/tqex/execution/numeric_filter_graph_cache.cpp
+    src/tqex/execution/gpu_upload_lock.cpp
+    src/tqex/execution/duckdb_storage_stats.cpp
     src/tqex/resident_column_page_cache.cpp
     src/tqex/resident_varchar_dictionary_cache.cpp
     src/tqex/logical_tqex_subtree.cpp

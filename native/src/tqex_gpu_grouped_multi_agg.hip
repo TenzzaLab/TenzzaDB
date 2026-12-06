@@ -1780,15 +1780,565 @@ int ResGroupedFixedMultiAgg(
     }
     if (needs_agg_hi && max_out > 0 && !out_agg_hi) return -1;
 
-    // Resolve all referenced resident COL_FIXED columns (keep shared_ptrs alive across execution).
-    std::vector<std::shared_ptr<GpuColEntry>> pinned_entries;
-    pinned_entries.reserve(static_cast<size_t>(num_filters + num_keys + num_aggs));
-
-    auto resolve_fixed = [&](uint32_t col_id) -> const GpuFixedCol * {
+    // Collect and resolve all referenced resident COL_FIXED / COL_FIXED_COMP columns.
+    // Under tight VRAM budgets where ShouldUseFixedCompTileStreaming triggers, run a zero-flat
+    // 2M-row UnpackFixedCompTile streaming pass for ungrouped and bounded-span direct grouped aggs.
+    std::unordered_map<uint32_t, std::shared_ptr<GpuColEntry>> entry_map;
+    auto fetch_entry = [&](uint32_t col_id) -> std::shared_ptr<GpuColEntry> {
+        auto it = entry_map.find(col_id);
+        if (it != entry_map.end()) return it->second;
         auto e = Store().Find({table_hash, row_count, col_id, 0u});
-        if (!e || e->layout != COL_FIXED || !e->fixed) return nullptr;
-        const GpuFixedCol *p = e->fixed.get();
-        pinned_entries.push_back(std::move(e));
+        if (!e) return nullptr;
+        if ((e->layout == COL_FIXED && e->fixed) ||
+            (e->layout == COL_FIXED_COMP && e->fixed_comp)) {
+            entry_map.emplace(col_id, e);
+            return e;
+        }
+        return nullptr;
+    };
+
+    bool any_tile_stream = false;
+    for (int f = 0; f < num_filters; ++f) {
+        auto e = fetch_entry(filters[f].col_id);
+        if (!e) return -2;
+        if (e->layout == COL_FIXED_COMP && !Store().GetLazyFlat(e) &&
+            ShouldUseFixedCompTileStreaming(*e->fixed_comp)) {
+            any_tile_stream = true;
+        }
+    }
+    for (int k = 0; k < num_keys; ++k) {
+        auto e = fetch_entry(keys[k].col_id);
+        if (!e) return -2;
+        if (e->layout == COL_FIXED_COMP && !Store().GetLazyFlat(e) &&
+            ShouldUseFixedCompTileStreaming(*e->fixed_comp)) {
+            any_tile_stream = true;
+        }
+    }
+    for (int a = 0; a < num_aggs; ++a) {
+        if (aggs[a].kind == MA_AGG_COUNT_STAR) continue;
+        auto e = fetch_entry(aggs[a].col_id);
+        if (!e) return -2;
+        if (e->layout == COL_FIXED_COMP && !Store().GetLazyFlat(e) &&
+            ShouldUseFixedCompTileStreaming(*e->fixed_comp)) {
+            any_tile_stream = true;
+        }
+    }
+
+    // Tight-VRAM 2M-row UnpackFixedCompTile streaming path (zero full-column flat allocation!)
+    if (any_tile_stream) {
+        auto make_meta_stub = [](const std::shared_ptr<GpuColEntry> &e) -> GpuFixedCol {
+            GpuFixedCol stub{};
+            if (e->layout == COL_FIXED && e->fixed) {
+                stub.rows = e->fixed->rows;
+                stub.width = e->fixed->width;
+                stub.has_null = e->fixed->has_null;
+                stub.min_val = e->fixed->min_val;
+                stub.max_val = e->fixed->max_val;
+            } else {
+                const auto &fc = *e->fixed_comp;
+                stub.rows = fc.total_rows;
+                stub.width = FixedCompAutoNarrowWidth(fc);
+                stub.has_null = fc.has_null;
+                stub.min_val = fc.has_minmax ? fc.min_val : INT64_MIN;
+                stub.max_val = fc.has_minmax ? fc.max_val : INT64_MAX;
+            }
+            return stub;
+        };
+
+        DevAggPack tap{};
+        tap.num_aggs = static_cast<uint32_t>(num_aggs);
+        bool t_has_arb_distinct = false;
+        bool t_has_minmax = false;
+        for (int a = 0; a < num_aggs; ++a) {
+            DevAggItem &ai = tap.items[a];
+            ai.kind = aggs[a].kind;
+            ai.aux_op = aggs[a].aux_op;
+            ai.aux_val = aggs[a].aux_val;
+            ai.lo_idx = -1;
+            ai.hi_idx = -1;
+            ai.cnt_idx = -1;
+            if (aggs[a].kind == MA_AGG_COUNT_STAR) continue;
+            const auto &e = entry_map[aggs[a].col_id];
+            const GpuFixedCol stub = make_meta_stub(e);
+            ai.width = stub.width;
+            ai.zmin = stub.min_val;
+            switch (aggs[a].kind) {
+            case MA_AGG_COUNT_NONNULL:
+                if (stub.has_null) ai.lo_idx = static_cast<int8_t>(tap.num_lo++);
+                break;
+            case MA_AGG_SUM_I64:
+            case MA_AGG_AVG_I64:
+                ai.lo_idx = static_cast<int8_t>(tap.num_lo++);
+                ai.hi_idx = static_cast<int8_t>(tap.num_hi++);
+                if (stub.has_null) ai.cnt_idx = static_cast<int8_t>(tap.num_cnt++);
+                break;
+            case MA_AGG_MIN_I64:
+            case MA_AGG_MAX_I64:
+                ai.lo_idx = static_cast<int8_t>(tap.num_lo++);
+                if (stub.has_null) ai.cnt_idx = static_cast<int8_t>(tap.num_cnt++);
+                t_has_minmax = true;
+                break;
+            case MA_AGG_SUM_COND_COUNT:
+                ai.lo_idx = static_cast<int8_t>(tap.num_lo++);
+                break;
+            case MA_AGG_COUNT_DISTINCT_I64: {
+                const bool have_mm =
+                    (e->layout == COL_FIXED) || (e->fixed_comp && e->fixed_comp->has_minmax);
+                const bool small_dom =
+                    have_mm && (stub.max_val >= stub.min_val) &&
+                    ((static_cast<uint64_t>(stub.max_val) - static_cast<uint64_t>(stub.min_val)) <
+                     64ULL);
+                if (small_dom) {
+                    ai.is_small_distinct = 1u;
+                    ai.lo_idx = static_cast<int8_t>(tap.num_lo++);
+                } else {
+                    ai.is_arb_distinct = 1u;
+                    t_has_arb_distinct = true;
+                }
+                break;
+            }
+            default:
+                break;
+            }
+        }
+
+        DevDirectKeyDesc tdk{};
+        bool t_use_direct = false;
+        if (num_keys == 1) {
+            const auto &ek0 = entry_map[keys[0].col_id];
+            const bool have_mm0 =
+                (ek0->layout == COL_FIXED) || (ek0->fixed_comp && ek0->fixed_comp->has_minmax);
+            const GpuFixedCol s0 = make_meta_stub(ek0);
+            int64_t b0 = 0LL;
+            uint32_t sp0 = 0u;
+            if ((have_mm0 || keys[0].transform != MA_KEY_IDENTITY) &&
+                TryGetSmallKeyDomain(keys[0], s0, b0, sp0)) {
+                const uint32_t slots0 = sp0 + (s0.has_null ? 1u : 0u);
+                if (slots0 >= 1u && slots0 <= kDirectMaxSlots) {
+                    tdk.num_keys = 1u;
+                    tdk.total_slots = slots0;
+                    tdk.base[0] = b0;
+                    tdk.span[0] = sp0;
+                    tdk.stride[0] = 1u;
+                    t_use_direct = true;
+                }
+            }
+        } else if (num_keys == 2) {
+            const auto &ek0 = entry_map[keys[0].col_id];
+            const auto &ek1 = entry_map[keys[1].col_id];
+            const bool have_mm0 =
+                (ek0->layout == COL_FIXED) || (ek0->fixed_comp && ek0->fixed_comp->has_minmax);
+            const bool have_mm1 =
+                (ek1->layout == COL_FIXED) || (ek1->fixed_comp && ek1->fixed_comp->has_minmax);
+            const GpuFixedCol s0 = make_meta_stub(ek0);
+            const GpuFixedCol s1 = make_meta_stub(ek1);
+            int64_t b0 = 0LL, b1 = 0LL;
+            uint32_t sp0 = 0u, sp1 = 0u;
+            if ((have_mm0 || keys[0].transform != MA_KEY_IDENTITY) &&
+                (have_mm1 || keys[1].transform != MA_KEY_IDENTITY) &&
+                TryGetSmallKeyDomain(keys[0], s0, b0, sp0) &&
+                TryGetSmallKeyDomain(keys[1], s1, b1, sp1)) {
+                const uint32_t slots0 = sp0 + (s0.has_null ? 1u : 0u);
+                const uint32_t slots1 = sp1 + (s1.has_null ? 1u : 0u);
+                const uint64_t prod = static_cast<uint64_t>(slots0) * static_cast<uint64_t>(slots1);
+                if (prod >= 1ULL && prod <= static_cast<uint64_t>(kDirectMaxSlots)) {
+                    tdk.num_keys = 2u;
+                    tdk.total_slots = static_cast<uint32_t>(prod);
+                    tdk.base[0] = b0;
+                    tdk.span[0] = sp0;
+                    tdk.stride[0] = slots1;
+                    tdk.base[1] = b1;
+                    tdk.span[1] = sp1;
+                    tdk.stride[1] = 1u;
+                    t_use_direct = true;
+                }
+            }
+        }
+
+        if (!t_has_arb_distinct && (num_keys == 0 || t_use_direct)) {
+            constexpr uint32_t kTileRows = 1u << 21; // 2M rows per tile
+            constexpr uint32_t kTileBlks = kTileRows / 65536u;
+
+            struct TileColSlot {
+                uint32_t col_id = 0u;
+                std::shared_ptr<GpuColEntry> entry;
+                uint8_t dst_w = 8u;
+                bool is_comp = false;
+                void *d_tile_data = nullptr;
+                uint8_t *d_tile_valid = nullptr;
+            };
+            std::vector<TileColSlot> tcols;
+            std::unordered_map<uint32_t, size_t> col_to_slot;
+            tcols.reserve(entry_map.size());
+            size_t tile_buf_bytes = Align256(size_t(kTileBlks) * sizeof(uint32_t));
+            for (const auto &kv : entry_map) {
+                TileColSlot tc;
+                tc.col_id = kv.first;
+                tc.entry = kv.second;
+                tc.is_comp = (kv.second->layout == COL_FIXED_COMP && kv.second->fixed_comp);
+                if (tc.is_comp) {
+                    tc.dst_w = FixedCompAutoNarrowWidth(*kv.second->fixed_comp);
+                    tile_buf_bytes += Align256(size_t(kTileRows) * tc.dst_w);
+                    if (kv.second->fixed_comp->has_null) {
+                        tile_buf_bytes += Align256(size_t(kTileRows));
+                    }
+                } else {
+                    tc.dst_w = kv.second->fixed->width;
+                }
+                col_to_slot.emplace(kv.first, tcols.size());
+                tcols.push_back(std::move(tc));
+            }
+
+            const uint32_t S = (num_keys == 0) ? 1u : tdk.total_slots;
+            size_t acc_bytes = 4096u;
+            if (num_keys == 0) {
+                acc_bytes += Align256(sizeof(uint64_t)) +
+                             Align256(TQEX_GPU_MULTI_AGG_MAX_AGGS * sizeof(uint64_t)) * 3u;
+            } else {
+                acc_bytes += Align256(size_t(S) * sizeof(uint64_t)) +
+                             Align256(size_t(tap.num_lo) * size_t(S) * sizeof(uint64_t)) +
+                             Align256(size_t(tap.num_hi) * size_t(S) * sizeof(int64_t)) +
+                             Align256(size_t(tap.num_cnt) * size_t(S) * sizeof(uint64_t)) +
+                             Align256(size_t(S) * sizeof(uint32_t)) +
+                             Align256(size_t(num_aggs) * size_t(S) * sizeof(uint64_t)) * 3u;
+            }
+
+            auto &sc = Scratch();
+            std::lock_guard<std::mutex> lk(sc.mu);
+            if (!sc.Ensure(tile_buf_bytes + acc_bytes)) return -2;
+            hipStream_t stream = sc.stream;
+
+            BumpAlloc ba(sc.d_base, sc.d_cap);
+            uint32_t *d_tile_blks = ba.Alloc<uint32_t>(kTileBlks);
+            for (auto &tc : tcols) {
+                if (tc.is_comp) {
+                    tc.d_tile_data = ba.Alloc<uint8_t>(size_t(kTileRows) * tc.dst_w);
+                    if (tc.entry->fixed_comp->has_null) {
+                        tc.d_tile_valid = ba.Alloc<uint8_t>(kTileRows);
+                    }
+                }
+            }
+            uint32_t h_tblks[kTileBlks];
+            for (uint32_t b = 0u; b < kTileBlks; ++b) h_tblks[b] = b;
+            if (hipMemcpyAsync(d_tile_blks, h_tblks, sizeof(h_tblks), hipMemcpyHostToDevice,
+                               stream) != hipSuccess) {
+                return -1;
+            }
+
+            DevFilterPack tfp{};
+            tfp.num_filters = static_cast<uint32_t>(num_filters);
+            for (int f = 0; f < num_filters; ++f) {
+                tfp.items[f].val = filters[f].val;
+                tfp.items[f].pred_op = filters[f].pred_op;
+                tfp.items[f].width = tcols[col_to_slot[filters[f].col_id]].dst_w;
+            }
+            DevKeyPack tkp{};
+            tkp.num_keys = static_cast<uint32_t>(num_keys);
+            for (int k = 0; k < num_keys; ++k) {
+                tkp.items[k].cmp_val = keys[k].cmp_val;
+                tkp.items[k].transform = keys[k].transform;
+                tkp.items[k].width = tcols[col_to_slot[keys[k].col_id]].dst_w;
+            }
+
+            auto bind_tile_ptrs = [&](uint64_t tile_start) {
+                auto get_ptrs = [&](uint32_t cid, const void *&dd, const uint8_t *&dv) {
+                    const auto &tc = tcols[col_to_slot[cid]];
+                    if (tc.is_comp) {
+                        dd = tc.d_tile_data;
+                        dv = tc.d_tile_valid;
+                    } else {
+                        const auto &fc = *tc.entry->fixed;
+                        dd = static_cast<const uint8_t *>(fc.d_data) +
+                             static_cast<size_t>(tile_start) * fc.width;
+                        dv = fc.d_valid ? (fc.d_valid + tile_start) : nullptr;
+                    }
+                };
+                for (int f = 0; f < num_filters; ++f) {
+                    get_ptrs(filters[f].col_id, tfp.items[f].d_data, tfp.items[f].d_valid);
+                }
+                for (int k = 0; k < num_keys; ++k) {
+                    get_ptrs(keys[k].col_id, tkp.items[k].d_data, tkp.items[k].d_valid);
+                }
+                for (int a = 0; a < num_aggs; ++a) {
+                    if (aggs[a].kind == MA_AGG_COUNT_STAR) continue;
+                    get_ptrs(aggs[a].col_id, tap.items[a].d_data, tap.items[a].d_valid);
+                }
+            };
+
+            if (num_keys == 0) {
+                uint64_t *d_matched_rows = ba.Alloc<uint64_t>(1);
+                uint64_t *d_out_lo = ba.Alloc<uint64_t>(TQEX_GPU_MULTI_AGG_MAX_AGGS);
+                int64_t *d_out_hi = ba.Alloc<int64_t>(TQEX_GPU_MULTI_AGG_MAX_AGGS);
+                uint64_t *d_out_cnt = ba.Alloc<uint64_t>(TQEX_GPU_MULTI_AGG_MAX_AGGS);
+
+                uint64_t h_init_lo[TQEX_GPU_MULTI_AGG_MAX_AGGS]{};
+                for (int a = 0; a < num_aggs; ++a) {
+                    if (aggs[a].kind == MA_AGG_MIN_I64) {
+                        h_init_lo[a] = static_cast<uint64_t>(INT64_MAX);
+                    } else if (aggs[a].kind == MA_AGG_MAX_I64) {
+                        h_init_lo[a] = static_cast<uint64_t>(INT64_MIN);
+                    }
+                }
+                if (hipMemsetAsync(d_matched_rows, 0, sizeof(uint64_t), stream) != hipSuccess ||
+                    hipMemcpyAsync(d_out_lo, h_init_lo, sizeof(h_init_lo), hipMemcpyHostToDevice,
+                                   stream) != hipSuccess ||
+                    hipMemsetAsync(d_out_hi, 0, TQEX_GPU_MULTI_AGG_MAX_AGGS * sizeof(int64_t),
+                                   stream) != hipSuccess ||
+                    hipMemsetAsync(d_out_cnt, 0, TQEX_GPU_MULTI_AGG_MAX_AGGS * sizeof(uint64_t),
+                                   stream) != hipSuccess) {
+                    return -1;
+                }
+
+                for (uint64_t t0 = 0ULL; t0 < row_count; t0 += kTileRows) {
+                    const uint32_t trows = static_cast<uint32_t>(
+                        std::min<uint64_t>(kTileRows, row_count - t0));
+                    for (auto &tc : tcols) {
+                        if (tc.is_comp) {
+                            if (UnpackFixedCompTile(*tc.entry->fixed_comp, t0, trows, tc.dst_w,
+                                                    tc.d_tile_data, tc.d_tile_valid, stream) != 0) {
+                                return -1;
+                            }
+                        }
+                    }
+                    bind_tile_ptrs(t0);
+                    const uint32_t nblks = (trows + 65535u) / 65536u;
+                    const DevBlockDomain tdom = MakeMultiBlockDomain(d_tile_blks, nblks, trows);
+                    UngroupedMultiAggKernel<<<BlockDomainGrid(tdom), 256, 0, stream>>>(
+                        tdom, tfp, tap, d_matched_rows, d_out_lo, d_out_hi, d_out_cnt);
+                    if (hipGetLastError() != hipSuccess) return -1;
+                }
+
+                uint64_t *h_meta_u64 = reinterpret_cast<uint64_t *>(sc.h_meta);
+                uint64_t *h_lo = h_meta_u64 + 1;
+                int64_t *h_hi = reinterpret_cast<int64_t *>(h_lo + TQEX_GPU_MULTI_AGG_MAX_AGGS);
+                uint64_t *h_cnt = reinterpret_cast<uint64_t *>(h_hi + TQEX_GPU_MULTI_AGG_MAX_AGGS);
+                if (hipMemcpyAsync(h_meta_u64, d_matched_rows, sizeof(uint64_t),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipMemcpyAsync(h_lo, d_out_lo, TQEX_GPU_MULTI_AGG_MAX_AGGS * sizeof(uint64_t),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipMemcpyAsync(h_hi, d_out_hi, TQEX_GPU_MULTI_AGG_MAX_AGGS * sizeof(int64_t),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipMemcpyAsync(h_cnt, d_out_cnt, TQEX_GPU_MULTI_AGG_MAX_AGGS * sizeof(uint64_t),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return -1;
+                }
+
+                const uint64_t matched = h_meta_u64[0];
+                const size_t out_stride = static_cast<size_t>(max_out);
+                if (matched == 0ULL) {
+                    WriteEmptyAggOutputs(num_aggs, max_out, out_agg_lo, out_agg_hi, out_agg_cnt);
+                    *out_num_groups = 1;
+                    return 0;
+                }
+                for (int a = 0; a < num_aggs; ++a) {
+                    const DevAggItem &ai = tap.items[a];
+                    const size_t idx = static_cast<size_t>(a) * out_stride;
+                    if (out_agg_hi) out_agg_hi[idx] = 0LL;
+                    switch (ai.kind) {
+                    case MA_AGG_COUNT_STAR:
+                        out_agg_lo[idx] = matched;
+                        out_agg_cnt[idx] = static_cast<int64_t>(matched);
+                        break;
+                    case MA_AGG_COUNT_NONNULL: {
+                        const uint64_t c = (ai.lo_idx >= 0) ? h_lo[a] : matched;
+                        out_agg_lo[idx] = c;
+                        out_agg_cnt[idx] = static_cast<int64_t>(c);
+                        break;
+                    }
+                    case MA_AGG_SUM_I64:
+                    case MA_AGG_AVG_I64:
+                        out_agg_cnt[idx] = static_cast<int64_t>(h_cnt[a]);
+                        if (h_cnt[a] > 0ULL) {
+                            out_agg_lo[idx] = h_lo[a];
+                            if (out_agg_hi) out_agg_hi[idx] = h_hi[a];
+                        } else {
+                            out_agg_lo[idx] = 0ULL;
+                            if (out_agg_hi) out_agg_hi[idx] = 0LL;
+                        }
+                        break;
+                    case MA_AGG_MIN_I64:
+                    case MA_AGG_MAX_I64:
+                        out_agg_cnt[idx] = static_cast<int64_t>(h_cnt[a]);
+                        out_agg_lo[idx] = (h_cnt[a] > 0ULL) ? h_lo[a] : 0ULL;
+                        break;
+                    case MA_AGG_SUM_COND_COUNT:
+                        out_agg_lo[idx] = h_lo[a];
+                        out_agg_cnt[idx] = static_cast<int64_t>(matched);
+                        break;
+                    case MA_AGG_COUNT_DISTINCT_I64: {
+                        const uint64_t pop = static_cast<uint64_t>(PopcountU64Host(h_lo[a]));
+                        out_agg_lo[idx] = pop;
+                        out_agg_cnt[idx] = static_cast<int64_t>(pop);
+                        break;
+                    }
+                    default:
+                        break;
+                    }
+                }
+                *out_num_groups = 1;
+                return 0;
+            } else {
+                // Direct-Indexed Grouped 2M-row Tile-Streaming Path
+                uint64_t *d_rows = ba.Alloc<uint64_t>(S);
+                uint64_t *d_lo_all =
+                    tap.num_lo ? ba.Alloc<uint64_t>(size_t(tap.num_lo) * S) : nullptr;
+                int64_t *d_hi_all =
+                    tap.num_hi ? ba.Alloc<int64_t>(size_t(tap.num_hi) * S) : nullptr;
+                uint64_t *d_cnt_all =
+                    tap.num_cnt ? ba.Alloc<uint64_t>(size_t(tap.num_cnt) * S) : nullptr;
+                uint32_t *d_active_slots = ba.Alloc<uint32_t>(S);
+                uint64_t *d_out_lo = num_aggs ? ba.Alloc<uint64_t>(size_t(num_aggs) * S) : nullptr;
+                int64_t *d_out_hi = num_aggs ? ba.Alloc<int64_t>(size_t(num_aggs) * S) : nullptr;
+                int64_t *d_out_cnt = num_aggs ? ba.Alloc<int64_t>(size_t(num_aggs) * S) : nullptr;
+
+                if (hipMemsetAsync(d_rows, 0, size_t(S) * sizeof(uint64_t), stream) != hipSuccess ||
+                    (d_lo_all &&
+                     hipMemsetAsync(d_lo_all, 0, size_t(tap.num_lo) * S * sizeof(uint64_t),
+                                    stream) != hipSuccess) ||
+                    (d_hi_all &&
+                     hipMemsetAsync(d_hi_all, 0, size_t(tap.num_hi) * S * sizeof(int64_t),
+                                    stream) != hipSuccess) ||
+                    (d_cnt_all &&
+                     hipMemsetAsync(d_cnt_all, 0, size_t(tap.num_cnt) * S * sizeof(uint64_t),
+                                    stream) != hipSuccess)) {
+                    return -1;
+                }
+                if (t_has_minmax) {
+                    const uint32_t iblks = std::min<uint32_t>((S + 255u) / 256u, 1024u);
+                    InitAggPlanesKernel<<<iblks, 256, 0, stream>>>(tap, S, d_lo_all);
+                }
+
+                for (uint64_t t0 = 0ULL; t0 < row_count; t0 += kTileRows) {
+                    const uint32_t trows = static_cast<uint32_t>(
+                        std::min<uint64_t>(kTileRows, row_count - t0));
+                    for (auto &tc : tcols) {
+                        if (tc.is_comp) {
+                            if (UnpackFixedCompTile(*tc.entry->fixed_comp, t0, trows, tc.dst_w,
+                                                    tc.d_tile_data, tc.d_tile_valid, stream) != 0) {
+                                return -1;
+                            }
+                        }
+                    }
+                    bind_tile_ptrs(t0);
+                    const uint32_t nblks = (trows + 65535u) / 65536u;
+                    const DevBlockDomain tdom = MakeMultiBlockDomain(d_tile_blks, nblks, trows);
+                    const uint32_t grid = BlockDomainGrid(tdom);
+                    if (S <= kDirectSmemMaxSlots) {
+                        const size_t smem_bytes =
+                            (1u + tap.num_lo + tap.num_hi + tap.num_cnt) * size_t(S) *
+                            sizeof(uint64_t);
+                        DirectSmemMultiAggKernel<<<grid, 256, smem_bytes, stream>>>(
+                            tdom, tfp, tkp, tdk, tap, d_rows, d_lo_all, d_hi_all, d_cnt_all);
+                    } else {
+                        DirectGlobalMultiAggKernel<<<grid, 256, 0, stream>>>(
+                            tdom, tfp, tkp, tdk, tap, d_rows, d_lo_all, d_hi_all, d_cnt_all);
+                    }
+                    if (hipGetLastError() != hipSuccess) return -1;
+                }
+
+                uint64_t *h_rows = reinterpret_cast<uint64_t *>(sc.h_meta);
+                if (hipMemcpyAsync(h_rows, d_rows, size_t(S) * sizeof(uint64_t),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return -1;
+                }
+                std::vector<uint32_t> active_slots;
+                active_slots.reserve(std::min<uint32_t>(S, 1024u));
+                for (uint32_t s = 0u; s < S; ++s) {
+                    if (h_rows[s] > 0ULL) active_slots.push_back(s);
+                }
+                const uint32_t G = static_cast<uint32_t>(active_slots.size());
+                if (G == 0u) {
+                    *out_num_groups = 0;
+                    return 0;
+                }
+                if (G > static_cast<uint32_t>(max_out)) return -2;
+
+                const size_t out_stride = static_cast<size_t>(max_out);
+                for (uint32_t g = 0u; g < G; ++g) {
+                    const uint32_t s = active_slots[g];
+                    if (num_keys == 1) {
+                        if (s == tdk.span[0]) {
+                            out_keys[g] = 0LL;
+                            out_key_nulls[g] = 1u;
+                        } else {
+                            out_keys[g] =
+                                static_cast<int64_t>(static_cast<uint64_t>(tdk.base[0]) + s);
+                            out_key_nulls[g] = 0u;
+                        }
+                    } else {
+                        const uint32_t s0 = s / tdk.stride[0];
+                        const uint32_t s1 = s % tdk.stride[0];
+                        if (s0 == tdk.span[0]) {
+                            out_keys[g] = 0LL;
+                            out_key_nulls[g] = 1u;
+                        } else {
+                            out_keys[g] =
+                                static_cast<int64_t>(static_cast<uint64_t>(tdk.base[0]) + s0);
+                            out_key_nulls[g] = 0u;
+                        }
+                        if (s1 == tdk.span[1]) {
+                            out_keys[out_stride + g] = 0LL;
+                            out_key_nulls[out_stride + g] = 1u;
+                        } else {
+                            out_keys[out_stride + g] =
+                                static_cast<int64_t>(static_cast<uint64_t>(tdk.base[1]) + s1);
+                            out_key_nulls[out_stride + g] = 0u;
+                        }
+                    }
+                }
+
+                if (num_aggs > 0) {
+                    if (hipMemcpyAsync(d_active_slots, active_slots.data(),
+                                       size_t(G) * sizeof(uint32_t), hipMemcpyHostToDevice,
+                                       stream) != hipSuccess) {
+                        return -1;
+                    }
+                    const uint32_t gblks = (G + 255u) / 256u;
+                    DirectGatherAggsKernel<<<gblks, 256, 0, stream>>>(
+                        d_active_slots, G, S, tap, d_rows, d_lo_all, d_hi_all, d_cnt_all,
+                        d_out_lo, d_out_hi, d_out_cnt);
+                    if (hipGetLastError() != hipSuccess) return -1;
+                    for (int a = 0; a < num_aggs; ++a) {
+                        const size_t src_off = static_cast<size_t>(a) * G;
+                        const size_t dst_off = static_cast<size_t>(a) * out_stride;
+                        if (hipMemcpyAsync(out_agg_lo + dst_off, d_out_lo + src_off,
+                                           size_t(G) * sizeof(uint64_t), hipMemcpyDeviceToHost,
+                                           stream) != hipSuccess ||
+                            hipMemcpyAsync(out_agg_cnt + dst_off, d_out_cnt + src_off,
+                                           size_t(G) * sizeof(int64_t), hipMemcpyDeviceToHost,
+                                           stream) != hipSuccess) {
+                            return -1;
+                        }
+                        if (out_agg_hi) {
+                            if (hipMemcpyAsync(out_agg_hi + dst_off, d_out_hi + src_off,
+                                               size_t(G) * sizeof(int64_t), hipMemcpyDeviceToHost,
+                                               stream) != hipSuccess) {
+                                return -1;
+                            }
+                        }
+                    }
+                    if (hipStreamSynchronize(stream) != hipSuccess) return -1;
+                }
+                *out_num_groups = static_cast<int>(G);
+                return 0;
+            }
+        }
+    }
+
+    // Standard Tier-B path: resolve all referenced COL_FIXED / COL_FIXED_COMP columns via
+    // ResolveFixedColView (keeping both entries and materialized flat views pinned across sync).
+    std::unordered_map<uint32_t, std::shared_ptr<GpuFixedCol>> resolved_flat;
+    auto resolve_fixed = [&](uint32_t col_id) -> const GpuFixedCol * {
+        auto it = resolved_flat.find(col_id);
+        if (it != resolved_flat.end()) return it->second.get();
+        auto e = fetch_entry(col_id);
+        if (!e) return nullptr;
+        auto flat = ResolveFixedColView({table_hash, row_count, col_id, 0u}, e, nullptr);
+        if (!flat) return nullptr;
+        const GpuFixedCol *p = flat.get();
+        resolved_flat.emplace(col_id, std::move(flat));
         return p;
     };
 

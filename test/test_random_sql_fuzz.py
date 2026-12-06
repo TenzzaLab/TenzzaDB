@@ -151,14 +151,36 @@ def _resolve_fuzz_seed() -> int:
     return int(raw) if raw else DEFAULT_FUZZ_SEED
 
 
+def _gpu_backend_available() -> bool:
+    """Return True when either NVIDIA CUDA or AMD ROCm/HIP is available."""
+
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_gpu_device(device: str) -> bool:
+    return device.startswith(("cuda:", "rocm:", "hip:"))
+
+
 def _resolve_target_device() -> str:
     raw = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "").strip().lower()
     if not raw or raw == "cpu":
         return "cpu"
-    if re.fullmatch(r"cuda:\d+", raw):
-        return raw
+    if raw == "auto":
+        return "cuda:0" if _gpu_backend_available() else "cpu"
+    match = re.fullmatch(r"(?:cuda|rocm|hip):(\d+)", raw)
+    if match:
+        # Both NVIDIA CUDA and AMD ROCm/HIP backends address GPU index N via cuda:N.
+        return f"cuda:{match.group(1)}"
     raise ValueError(
-        f"Unsupported TQEX_TEST_DUCKDB_NATIVE_DEVICE={raw!r}; expected unset, 'cpu', or 'cuda:N'"
+        f"Unsupported TQEX_TEST_DUCKDB_NATIVE_DEVICE={raw!r}; "
+        "expected unset, 'cpu', 'auto', 'cuda:N', 'rocm:N', or 'hip:N'"
     )
 
 
@@ -744,7 +766,7 @@ def test_random_sql_differential_fuzz_native(tmp_path: Path):
 
     seed = _resolve_fuzz_seed()
     device = _resolve_target_device()
-    is_gpu = device.startswith("cuda:")
+    is_gpu = _is_gpu_device(device)
     rng = random.Random(seed)
 
     if is_gpu:
@@ -926,10 +948,13 @@ def test_random_sql_gpu_subtree_pushdown_200k(tmp_path: Path):
     """Verify general GPU subtree pushdown on a randomized 200K-row non-benchmark schema."""
 
     device = _resolve_target_device()
-    if not device.startswith("cuda:"):
+    if not _is_gpu_device(device):
         import pytest
 
-        pytest.skip("GPU subtree pushdown test requires CUDA device")
+        pytest.skip(
+            "GPU subtree pushdown test requires a CUDA or ROCm/HIP GPU device "
+            "(set TQEX_TEST_DUCKDB_NATIVE_DEVICE=cuda:0 or rocm:0)"
+        )
 
     seed = _resolve_fuzz_seed() + 202
     rng = random.Random(seed)
@@ -1055,4 +1080,182 @@ def test_random_sql_gpu_subtree_pushdown_200k(tmp_path: Path):
             f"[{query.family_tag}] {status}"
         )
         assert status["cpu_fallback_executions"] == 0, f"[{query.family_tag}] {status}"
+
+
+def test_random_sql_gpu_compressed_all7_encodings_200k(tmp_path: Path):
+    """Verify GPU compressed execution on a >=200K-row checkpointed 7-encoding non-benchmark table."""
+
+    device = _resolve_target_device()
+    if not _is_gpu_device(device):
+        import pytest
+
+        pytest.skip(
+            "GPU 7-encoding compressed fuzz test requires a CUDA or ROCm/HIP GPU device "
+            "(set TQEX_TEST_DUCKDB_NATIVE_DEVICE=cuda:0 or rocm:0)"
+        )
+
+    seed = _resolve_fuzz_seed() + 303
+    rng = random.Random(seed)
+    table_name = _rand_ident(rng, "comp7_events")
+    assert table_name.lower() not in FORBIDDEN_BENCHMARK_TABLE_NAMES
+
+    c_const = _rand_ident(rng, "k_const")
+    c_rle = _rand_ident(rng, "k_rle")
+    c_rle_null = _rand_ident(rng, "k_rle_opt")
+    c_bp_for = _rand_ident(rng, "k_bp_for")
+    c_bp_delta = _rand_ident(rng, "k_bp_cd")
+    c_bp_dfor = _rand_ident(rng, "k_bp_df")
+    c_uncomp = _rand_ident(rng, "k_uncomp")
+    c_rg = _rand_ident(rng, "k_rg")
+    c_alp = _rand_ident(rng, "v_alp")
+    c_dict = _rand_ident(rng, "s_dict")
+    c_fsst = _rand_ident(rng, "s_fsst")
+    c_vuncomp = _rand_ident(rng, "s_vuncomp")
+
+    row_count = 260_000
+    db_path = tmp_path / "fuzz_gpu_all7_260k.duckdb"
+    con = duckdb.connect(str(db_path), config={"threads": str(FUZZ_DUCKDB_THREADS)})
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE {table_name} AS
+            SELECT
+                42::INTEGER AS {c_const},
+                (i // 1000)::INTEGER AS {c_rle},
+                CASE WHEN i % 37 = 0 THEN NULL::INTEGER ELSE (i // 1000)::INTEGER END AS {c_rle_null},
+                (i % 120)::INTEGER AS {c_bp_for},
+                ((i * 3) + 500)::BIGINT AS {c_bp_delta},
+                ((i * 9) + (i % 7))::BIGINT AS {c_bp_dfor},
+                CAST(hash(i) >> 1 AS BIGINT) AS {c_uncomp},
+                CASE
+                    WHEN i < 122880 THEN i::INTEGER
+                    WHEN i < 245760 THEN (i + 100000)::INTEGER
+                    ELSE (i + 200000)::INTEGER
+                END AS {c_rg},
+                round(((i % 5000) * 0.125) + 1.5, 3)::DOUBLE AS {c_alp},
+                CASE
+                    WHEN i % 40 = 0 THEN NULL
+                    WHEN i % 40 = 1 THEN ''
+                    ELSE 'catval' || ((i % 25)::VARCHAR)
+                END AS {c_dict},
+                CASE
+                    WHEN i % 50 = 0 THEN NULL
+                    WHEN i % 50 = 1 THEN ''
+                    WHEN i % 5 = 0 THEN 'https://svc.example.org/café/東京/🚀/' || lpad(i::VARCHAR, 7, '0') || '/end'
+                    ELSE 'https://svc.example.org/catalog/alpha/' || lpad(i::VARCHAR, 7, '0') || '/detail'
+                END AS {c_fsst},
+                CASE
+                    WHEN i % 2000 = 0 THEN NULL
+                    WHEN i % 2000 = 1 THEN ''
+                    ELSE md5((i * 11)::VARCHAR) || md5((i * 19 + 5)::VARCHAR)
+                END AS {c_vuncomp}
+            FROM range({row_count}) AS _gen(i);
+            CHECKPOINT;
+            """
+        )
+        storage_rows = con.execute(
+            f"SELECT column_name, compression FROM pragma_storage_info('{table_name}') "
+            "WHERE segment_type <> 'VALIDITY'"
+        ).fetchall()
+    finally:
+        con.close()
+
+    observed_encodings = {str(comp) for _, comp in storage_rows}
+    required_encodings = {
+        "Constant",
+        "RLE",
+        "BitPacking",
+        "Dictionary",
+        "FSST",
+        "Uncompressed",
+        "ALP",
+    }
+    assert required_encodings.issubset(observed_encodings), (
+        f"Missing required encodings in 260K GPU fuzz table: {required_encodings - observed_encodings}"
+    )
+
+    lim = rng.randint(6, 12)
+    t = table_name
+    queries = [
+        FuzzQuery("comp7_const_sum", f"SELECT SUM({c_const}), COUNT({c_const}) FROM {t}"),
+        FuzzQuery("comp7_rle_sum", f"SELECT SUM({c_rle}), COUNT({c_rle}) FROM {t}"),
+        FuzzQuery("comp7_rle_null_sum", f"SELECT COUNT(*), COUNT({c_rle_null}), SUM({c_rle_null}) FROM {t}"),
+        FuzzQuery("comp7_rle_null_distinct", f"SELECT COUNT(DISTINCT {c_rle_null}) FROM {t}"),
+        FuzzQuery("comp7_bp_for_sum", f"SELECT SUM({c_bp_for}), AVG({c_bp_for}) FROM {t}"),
+        FuzzQuery("comp7_bp_cd_sum", f"SELECT SUM({c_bp_delta}), COUNT({c_bp_delta}) FROM {t}"),
+        FuzzQuery("comp7_bp_df_sum", f"SELECT SUM({c_bp_dfor}), COUNT({c_bp_dfor}) FROM {t}"),
+        FuzzQuery("comp7_uncomp_fixed_sum", f"SELECT SUM({c_uncomp}), COUNT({c_uncomp}) FROM {t}"),
+        FuzzQuery("comp7_dict_like", f"SELECT COUNT(*) FROM {t} WHERE {c_dict} LIKE '%catval%'"),
+        FuzzQuery("comp7_fsst_like_ascii", f"SELECT COUNT(*) FROM {t} WHERE {c_fsst} LIKE '%catalog%'"),
+        FuzzQuery("comp7_fsst_like_utf8", f"SELECT COUNT(*) FROM {t} WHERE {c_fsst} LIKE '%東京%'"),
+        FuzzQuery(
+            "comp7_fsst_strlen_avg",
+            f"SELECT {c_bp_for}, AVG(STRLEN({c_fsst})) AS a, COUNT(*) AS c FROM {t} "
+            f"WHERE {c_fsst} <> '' GROUP BY {c_bp_for} HAVING COUNT(*) > 100 ORDER BY a DESC LIMIT {lim}",
+        ),
+        FuzzQuery(
+            "comp7_fsst_length_avg",
+            f"SELECT {c_bp_for}, AVG(LENGTH({c_fsst})) AS a, COUNT(*) AS c FROM {t} "
+            f"WHERE {c_fsst} <> '' GROUP BY {c_bp_for} HAVING COUNT(*) > 100 ORDER BY a DESC LIMIT {lim}",
+        ),
+        FuzzQuery("comp7_vuncomp_like", f"SELECT COUNT(*) FROM {t} WHERE {c_vuncomp} LIKE '%ab%'"),
+        FuzzQuery("comp7_dict_distinct", f"SELECT COUNT(DISTINCT {c_dict}) FROM {t}"),
+        FuzzQuery(
+            "comp7_sparse_rg_selective",
+            f"SELECT {c_bp_for}, {c_dict}, COUNT(*) AS c FROM {t} "
+            f"WHERE {c_rg} >= 450000 AND {c_rg} <= 460000 AND {c_dict} <> '' "
+            f"GROUP BY {c_bp_for}, {c_dict} ORDER BY c DESC LIMIT {lim}",
+        ),
+        FuzzQuery(
+            "comp7_unord_limit",
+            f"SELECT {c_rle_null}, {c_dict}, COUNT(*) AS c FROM {t} "
+            f"GROUP BY {c_rle_null}, {c_dict} LIMIT {lim}",
+        ),
+        FuzzQuery(
+            "comp7_alp_sum_avg",
+            f"SELECT SUM({c_alp}), AVG({c_alp}), COUNT({c_alp}) FROM {t}",
+        ),
+    ]
+
+    ref_results = _run_reference_oracle(db_path, queries)
+    cand_results: list[tuple[list[tuple[Any, ...]], dict[str, Any], dict[str, Any]]] = []
+    with tqex.connect(
+        db_path,
+        mode="tqex-gpu",
+        device=device,
+        read_only=True,
+        require_native=True,
+    ) as conn:
+        conn.execute("SET tqex_execution_cache=false")
+        for q in queries:
+            rows = conn.execute(q.sql).fetchall()
+            status = conn.status()
+            srow = conn.execute("SELECT * FROM tqex_storage_stats()").fetchone()
+            sstats = dict(zip((d[0] for d in conn.description), srow))
+            assert conn.status() == status, (
+                f"tqex_storage_stats() mutated tqex_hook_status() on [{q.family_tag}]"
+            )
+            cand_results.append((rows, status, sstats))
+
+    for query, ref_rows, (cand_rows, status, sstats) in zip(queries, ref_results, cand_results):
+        ok, reason = compare_query_results(cand_rows, ref_rows, query.sql, db_path=db_path)
+        assert ok, (
+            f"7-encoding GPU fuzz oracle mismatch on [{query.family_tag}]: {reason}\n"
+            f"SQL: {query.sql}\ncand[:5]={cand_rows[:5]!r}\nref[:5]={ref_rows[:5]!r}"
+        )
+        assert status["selected_engine"] == "tqex", f"[{query.family_tag}] {status}"
+        assert status["cpu_fallback_executions"] == 0, f"[{query.family_tag}] {status}"
+        assert status["native_physical_children"] == 0, f"[{query.family_tag}] {status}"
+        if query.family_tag == "comp7_alp_sum_avg":
+            assert status["kernel_tier"] in {"fused", "tcr_pipeline"}, f"[{query.family_tag}] {status}"
+        else:
+            assert status["kernel_tier"] == "fused", f"[{query.family_tag}] {status}"
+            assert sstats["rg_scan_fallback_count"] == 0, (
+                f"Unexpected rg_scan_fallback_count on [{query.family_tag}]: {sstats}"
+            )
+            assert sstats["col_layout"] in {
+                "COL_FIXED_COMP",
+                "COL_VARCHAR_NATIVE_COMP",
+            }, f"Unexpected col_layout on [{query.family_tag}]: {sstats}"
+
 

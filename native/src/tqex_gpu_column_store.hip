@@ -68,6 +68,13 @@ GpuStoreManager &Store() {
     return *inst;
 }
 
+bool WarmScratchArena(int device_id) {
+    auto &sc = Scratch();
+    std::lock_guard<std::mutex> lk(sc.mu);
+    // Pre-allocates non-blocking stream, 8 MiB pinned h_meta, and 64 MiB d_base.
+    return sc.Ensure(64ULL << 20, device_id);
+}
+
 // Exclusive scan of d_lens[0..n-1] into d_ends[0..n], using scratch d_tmp (>= 196608 u32s).
 // Supports up to 256 * 256 * 256 = 16,777,216 rows in 4 tiny kernel launches!
 void LaunchExclusiveScanU32(const uint32_t *d_lens, uint32_t *d_ends,
@@ -201,8 +208,11 @@ static int StoreUploadFixed(ColKey key, const void *data, int32_t src_width,
 
     // Evict stale columns before allocating so we never transiently exceed VRAM
     {
-        std::lock_guard<std::mutex> lk(Store().mu);
-        Store().EvictFor(col->vram_bytes);
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> lk(Store().mu);
+            Store().EvictForLocked(col->vram_bytes, garbage);
+        }
     }
 
     if (hipMalloc(&col->d_data, data_bytes) != hipSuccess) return -1;
@@ -270,8 +280,11 @@ static int StoreUploadVarcharFlat(ColKey key, const uint8_t *bytes, uint64_t nby
     col->vram_bytes = b_bytes + b_ends + b_ids + b_rlen;
 
     {
-        std::lock_guard<std::mutex> lk(Store().mu);
-        Store().EvictFor(col->vram_bytes);
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> lk(Store().mu);
+            Store().EvictForLocked(col->vram_bytes, garbage);
+        }
     }
 
     if (hipMalloc(&col->d_bytes, b_bytes) != hipSuccess ||
@@ -332,8 +345,11 @@ static int StoreUploadVarcharComp(ColKey key, const VarcharCompUpload *in) {
                       b_rlen + b_rref;
 
     {
-        std::lock_guard<std::mutex> lk(Store().mu);
-        Store().EvictFor(col->vram_bytes);
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> lk(Store().mu);
+            Store().EvictForLocked(col->vram_bytes, garbage);
+        }
     }
 
     auto alloc_copy = [](auto **dst, const void *src, size_t alloc_sz, size_t copy_sz) -> bool {
@@ -403,6 +419,12 @@ static void StoreClearAll() { Store().Clear(); }
 static uint64_t StoreResidentBytes() {
     std::lock_guard<std::mutex> lk(Store().mu);
     return static_cast<uint64_t>(Store().used_bytes);
+}
+
+static int StoreGetStorageStats(TqexGpuStorageStats *out) {
+    if (!out) return -1;
+    Store().GetStorageStats(out);
+    return 0;
 }
 
 // ============================================================================
@@ -742,33 +764,6 @@ struct GpuDictBuilder {
     }
 };
 
-// Helper: hipMalloc with automatic LRU eviction from Store() on transient VRAM pressure
-template <class T>
-static bool StoreAllocWithEvict(T **dst, size_t bytes) {
-    if (hipMalloc(dst, bytes) == hipSuccess) return true;
-    (void)hipGetLastError();
-    for (;;) {
-        {
-            std::lock_guard<std::mutex> lk(Store().mu);
-            if (Store().cols.empty()) break;
-            auto oldest = Store().cols.end();
-            for (auto it = Store().cols.begin(); it != Store().cols.end(); ++it) {
-                if (oldest == Store().cols.end() || it->second->last_use < oldest->second->last_use) {
-                    oldest = it;
-                }
-            }
-            if (oldest == Store().cols.end()) break;
-            Store().used_bytes = (Store().used_bytes >= oldest->second->vram_bytes)
-                                     ? (Store().used_bytes - oldest->second->vram_bytes)
-                                     : 0u;
-            Store().cols.erase(oldest);
-        }
-        if (hipMalloc(dst, bytes) == hipSuccess) return true;
-        (void)hipGetLastError();
-    }
-    return false;
-}
-
 static void *DictBuilderCreate(ColKey key, uint64_t total_rows) {
     if (!total_rows || total_rows > (1ULL << 30)) return nullptr;
     int dev = -1;
@@ -787,8 +782,11 @@ static void *DictBuilderCreate(ColKey key, uint64_t total_rows) {
 
     const size_t row_codes_bytes = size_t(total_rows) * sizeof(uint32_t);
     {
-        std::lock_guard<std::mutex> slk(Store().mu);
-        Store().EvictFor(row_codes_bytes);
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> slk(Store().mu);
+            Store().EvictForLocked(row_codes_bytes, garbage);
+        }
     }
     if (!StoreAllocWithEvict(&b->d_row_codes, row_codes_bytes)) return nullptr;
 
@@ -1167,8 +1165,11 @@ static int DictBuilderFinish(void *raw) {
     const size_t base_vram   = b_row_codes + b_row_len + b_dbytes + b_doff + b_dlen;
 
     {
-        std::lock_guard<std::mutex> slk(Store().mu);
-        Store().EvictFor(base_vram);
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> slk(Store().mu);
+            Store().EvictForLocked(base_vram, garbage);
+        }
     }
 
     auto col = std::make_shared<GpuVarcharDictCol>();
@@ -1194,8 +1195,11 @@ static int DictBuilderFinish(void *raw) {
     const size_t final_vram = base_vram + b_sparse;
 
     {
-        std::lock_guard<std::mutex> slk(Store().mu);
-        Store().EvictFor(final_vram);
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> slk(Store().mu);
+            Store().EvictForLocked(final_vram, garbage);
+        }
     }
 
     if (!StoreAllocWithEvict(&col->d_dict_bytes, b_dbytes) ||
@@ -1375,14 +1379,22 @@ static int ResFixedReduce(uint64_t table_hash, uint64_t row_count,
                           FixedReduceResult *out) {
     if (!out || !row_count || row_count > (1ULL << 30)) return -1;
     auto e0 = Store().Find({table_hash, row_count, col0_idx, 0});
-    if (!e0 || e0->layout != COL_FIXED || !e0->fixed) return 1;
-    auto &c0 = *e0->fixed;
+    if (!e0) return 1;
 
     std::shared_ptr<GpuColEntry> e1;
     if (op_kind == RES_OP_REDUCE_2COL) {
         e1 = Store().Find({table_hash, row_count, col1_idx, 0});
-        if (!e1 || e1->layout != COL_FIXED || !e1->fixed) return 1;
+        if (!e1) return 1;
     }
+
+    if ((e0->layout == COL_FIXED_COMP && e0->fixed_comp) ||
+        (op_kind == RES_OP_REDUCE_2COL && e1 && e1->layout == COL_FIXED_COMP && e1->fixed_comp)) {
+        return FixedCompReduce(e0, e1, op_kind, pred_op, cmp_val, out);
+    }
+
+    if (e0->layout != COL_FIXED || !e0->fixed) return 1;
+    if (op_kind == RES_OP_REDUCE_2COL && (e1->layout != COL_FIXED || !e1->fixed)) return 1;
+    auto &c0 = *e0->fixed;
 
     auto &sc = Scratch();
     std::lock_guard<std::mutex> lk(sc.mu);
@@ -1558,90 +1570,250 @@ static int ResFixedReduce(uint64_t table_hash, uint64_t row_count,
 // ============================================================================
 // 5. Resident Exact INT Distinct (general COUNT(DISTINCT int64))
 // ============================================================================
+#if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ unsigned CsLaneId() {
+    return threadIdx.x & static_cast<unsigned>(warpSize - 1);
+}
 template <class T>
-__global__ void ResDistinctIntKernel(const T *__restrict__ vals, const uint8_t *__restrict__ valid,
-                                     uint64_t n, uint64_t *__restrict__ table, uint32_t mask,
-                                     uint64_t *__restrict__ out_cnt, uint32_t *__restrict__ retry) {
-    const uint64_t i = uint64_t(blockIdx.x) * 256ULL + threadIdx.x;
-    if (i >= n) return;
-    if (valid && !valid[i]) return;
-    const uint64_t v = static_cast<uint64_t>(static_cast<int64_t>(vals[i]));
-    if (v == 0ULL) {
-        atomicCAS(reinterpret_cast<U64 *>(out_cnt + 1), 0ULL, 1ULL);
-        return;
+__device__ __forceinline__ T CsSubgroupShflUp(T val, unsigned delta) {
+    return __shfl_up(val, delta);
+}
+template <class T>
+__device__ __forceinline__ T CsSubgroupShflDown(T val, unsigned delta) {
+    return __shfl_down(val, delta);
+}
+template <class T>
+__device__ __forceinline__ T CsAtomicLoadRelaxed(const T *ptr) {
+    return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+#else
+__device__ __forceinline__ unsigned CsLaneId() { return threadIdx.x & 31u; }
+template <class T>
+__device__ __forceinline__ T CsSubgroupShflUp(T val, unsigned delta) {
+    return __shfl_up_sync(0xFFFFFFFFu, val, delta);
+}
+template <class T>
+__device__ __forceinline__ T CsSubgroupShflDown(T val, unsigned delta) {
+    return __shfl_down_sync(0xFFFFFFFFu, val, delta);
+}
+template <class T>
+__device__ __forceinline__ T CsAtomicLoadRelaxed(const T *ptr) {
+    cuda::atomic_ref<const T, cuda::thread_scope_device> ref(*ptr);
+    return ref.load(cuda::memory_order_relaxed);
+}
+#endif
+
+__device__ __forceinline__ unsigned CsBlockReduceSum256(unsigned val) {
+    __shared__ unsigned s_wave_sums[8];
+    const unsigned tx = threadIdx.x;
+    const unsigned ws = static_cast<unsigned>(warpSize);
+    const unsigned lane = tx & (ws - 1u);
+    const unsigned wid = tx / ws;
+    const unsigned nwaves = 256u / ws;
+    for (unsigned off = ws >> 1; off > 0u; off >>= 1) {
+        val += CsSubgroupShflDown(val, off);
     }
-    uint32_t base = MixU64To32(v);
-    for (uint32_t p = 0; p < 256u; ++p) {
-        const uint32_t s = (base + p) & mask;
-        const uint64_t cur = table[s];
-        if (cur == v) return;
-        if (cur == 0ULL) {
-            const uint64_t old = atomicCAS(reinterpret_cast<U64 *>(table + s), 0ULL, static_cast<U64>(v));
-            if (old == 0ULL) {
-                atomicAdd(reinterpret_cast<U64 *>(out_cnt), 1ULL);
-                return;
+    if (lane == 0u) s_wave_sums[wid] = val;
+    __syncthreads();
+    unsigned total = 0u;
+    if (tx == 0u) {
+        for (unsigned w = 0u; w < nwaves; ++w) total += s_wave_sums[w];
+    }
+    return total;
+}
+
+static unsigned CsGpuCuCount() {
+    static const unsigned kCached = []() -> unsigned {
+        int dev = 0, cus = 0;
+        (void)hipGetDevice(&dev);
+#if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+        if (hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
+            cus > 0) {
+            return static_cast<unsigned>(cus);
+        }
+#else
+        if (hipDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev) == hipSuccess &&
+            cus > 0) {
+            return static_cast<unsigned>(cus);
+        }
+#endif
+        return 64u;
+    }();
+    return kCached;
+}
+
+static unsigned CsPersistentGridBlocks(uint64_t n, unsigned waves_per_cu = 8u) {
+    const uint64_t need = (n + 255ULL) / 256ULL;
+    const uint64_t cap = std::max<uint64_t>(
+        1ULL, static_cast<uint64_t>(CsGpuCuCount()) * static_cast<uint64_t>(waves_per_cu));
+    return static_cast<unsigned>(need < cap ? need : cap);
+}
+
+template <class T>
+__global__ __launch_bounds__(256) void ResDistinctIntKernel(
+    const T *__restrict__ vals, const uint8_t *__restrict__ valid,
+    uint64_t n, uint64_t *__restrict__ table, uint32_t mask,
+    uint64_t *__restrict__ out_cnt, uint32_t *__restrict__ retry) {
+    __shared__ uint32_t s_zero;
+    __shared__ uint32_t s_abort;
+    const uint32_t tx = threadIdx.x;
+    const unsigned lane = CsLaneId();
+    if (tx == 0u) {
+        s_zero = 0u;
+        s_abort = 0u;
+    }
+    __syncthreads();
+
+    const uint64_t total_chunks = (n + 255ULL) / 256ULL;
+    const uint64_t chunks_per_blk =
+        (total_chunks + uint64_t(gridDim.x) - 1ULL) / uint64_t(gridDim.x);
+    const uint64_t c_start = uint64_t(blockIdx.x) * chunks_per_blk;
+    const uint64_t c_end =
+        (c_start < total_chunks)
+            ? ((c_start + chunks_per_blk < total_chunks) ? (c_start + chunks_per_blk) : total_chunks)
+            : c_start;
+
+    uint32_t local_new = 0u;
+    uint32_t local_zero = 0u;
+    bool has_last = false;
+    uint64_t last_v = 0ULL;
+
+    for (uint64_t c = c_start; c < c_end; ++c) {
+        if (((c - c_start) & 31ULL) == 0ULL && c > c_start) {
+            __syncthreads();
+            if (tx == 0u) s_abort = CsAtomicLoadRelaxed(retry);
+            __syncthreads();
+            if (s_abort != 0u) break;
+        }
+
+        const uint64_t i = c * 256ULL + uint64_t(tx);
+        const bool is_valid = (i < n) && (!valid || valid[i] != 0u);
+        const U64 v = is_valid ? static_cast<U64>(static_cast<int64_t>(vals[i])) : 0ULL;
+
+        // Portable wave32/wave64 adjacent-lane dedup across all active subgroup lanes
+        const U64 prev_v = CsSubgroupShflUp(v, 1u);
+        const uint32_t prev_ok = CsSubgroupShflUp(is_valid ? 1u : 0u, 1u);
+
+        if (!is_valid) continue;
+        const bool dup_lane = (lane > 0u) && (prev_ok != 0u) && (prev_v == v);
+        const bool dup_self = has_last && (static_cast<uint64_t>(v) == last_v);
+        has_last = true;
+        last_v = static_cast<uint64_t>(v);
+        if (dup_lane || dup_self) continue;
+
+        if (v == 0ULL) {
+            local_zero = 1u;
+            continue;
+        }
+
+        const uint32_t base = MixU64To32(static_cast<uint64_t>(v));
+        bool done = false;
+        for (uint32_t p = 0u; p < 256u; ++p) {
+            const uint32_t s = (base + p) & mask;
+            const uint64_t cur = CsAtomicLoadRelaxed(table + s);
+            if (cur == static_cast<uint64_t>(v)) {
+                done = true;
+                break;
             }
-            if (old == v) return;
+            if (cur == 0ULL) {
+                const uint64_t old = atomicCAS(reinterpret_cast<U64 *>(table + s), 0ULL, v);
+                if (old == 0ULL) {
+                    ++local_new;
+                    done = true;
+                    break;
+                }
+                if (old == static_cast<uint64_t>(v)) {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if (!done) {
+            atomicExch(retry, 1u);
         }
     }
-    atomicExch(retry, 1u);
+
+    if (local_zero != 0u) atomicOr(&s_zero, 1u);
+    const unsigned blk_new = CsBlockReduceSum256(local_new);
+    if (tx == 0u) {
+        if (blk_new > 0u) {
+            atomicAdd(reinterpret_cast<U64 *>(out_cnt), static_cast<U64>(blk_new));
+        }
+        if (s_zero != 0u) {
+            atomicCAS(reinterpret_cast<U64 *>(out_cnt + 1), 0ULL, 1ULL);
+        }
+    }
 }
 
 static int ResDistinctI64(uint64_t table_hash, uint64_t row_count,
                           uint32_t col_idx, uint64_t *distinct_out) {
     if (!distinct_out || !row_count) return -1;
     auto e = Store().Find({table_hash, row_count, col_idx, 0});
-    if (!e || e->layout != COL_FIXED || !e->fixed) return 1;
+    if (!e) return 1;
+    if (e->layout == COL_FIXED_COMP && e->fixed_comp) {
+        return FixedCompDistinctI64(e, distinct_out);
+    }
+    if (e->layout != COL_FIXED || !e->fixed) return 1;
     auto &c = *e->fixed;
 
+    const uint32_t max_init_cap =
+        (c.width == 1) ? 4096u : ((c.width == 2) ? (1u << 17) : (1u << 25));
     uint32_t cap = 4096u;
-    const uint64_t max_cap = (row_count >= (1ULL << 25)) ? (1ULL << 26) : (1ULL << 24);
-    while (cap < row_count * 2ULL && cap < max_cap) cap <<= 1u;
+    while (static_cast<uint64_t>(cap) < row_count * 2ULL && cap < max_init_cap) cap <<= 1u;
 
     auto &sc = Scratch();
     std::lock_guard<std::mutex> lk(sc.mu);
-    const size_t need = Align256(size_t(cap) * sizeof(uint64_t)) + 4096u;
-    if (!sc.Ensure(need)) return 1;
+    const uint8_t *d_valid = c.has_null ? c.d_valid : nullptr;
+    const unsigned blocks = CsPersistentGridBlocks(row_count, 8u);
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
-    uint64_t *d_table = ba.Alloc<uint64_t>(cap);
-    uint64_t *d_cnt = ba.Alloc<uint64_t>(2);
-    uint32_t *d_retry = ba.Alloc<uint32_t>(1);
-    uint8_t *dummy_v = ba.Alloc<uint8_t>(16);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const size_t need = Align256(size_t(cap) * sizeof(uint64_t)) + 4096u;
+        if (!sc.Ensure(need)) return 1;
 
-    hipStream_t stream = sc.stream;
-    if (hipMemsetAsync(d_table, 0, size_t(cap) * sizeof(uint64_t), stream) != hipSuccess ||
-        hipMemsetAsync(d_cnt, 0, 2 * sizeof(uint64_t), stream) != hipSuccess ||
-        hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess)
-        return -1;
+        BumpAlloc ba(sc.d_base, sc.d_cap);
+        uint64_t *d_table = ba.Alloc<uint64_t>(cap);
+        uint64_t *d_cnt = ba.Alloc<uint64_t>(2);
+        uint32_t *d_retry = ba.Alloc<uint32_t>(1);
 
-    const unsigned blocks = static_cast<unsigned>((row_count + 255ULL) / 256ULL);
-    if (c.width == 8) {
-        tcr_fused_distinct_insert_i64_kernel<<<blocks, 256, 0, stream>>>(
-            d_cnt, d_retry, d_table, c.has_null ? c.d_valid : dummy_v,
-            static_cast<int64_t *>(c.d_data), static_cast<int>(cap), cap - 1u,
-            c.has_null ? 1 : 0, static_cast<int>(row_count));
-    } else if (c.width == 4) {
-        ResDistinctIntKernel<int32_t><<<blocks, 256, 0, stream>>>(
-            static_cast<const int32_t *>(c.d_data), c.d_valid, row_count, d_table, cap - 1u, d_cnt, d_retry);
-    } else if (c.width == 2) {
-        ResDistinctIntKernel<int16_t><<<blocks, 256, 0, stream>>>(
-            static_cast<const int16_t *>(c.d_data), c.d_valid, row_count, d_table, cap - 1u, d_cnt, d_retry);
-    } else {
-        ResDistinctIntKernel<int8_t><<<blocks, 256, 0, stream>>>(
-            static_cast<const int8_t *>(c.d_data), c.d_valid, row_count, d_table, cap - 1u, d_cnt, d_retry);
+        hipStream_t stream = sc.stream;
+        if (hipMemsetAsync(d_table, 0, size_t(cap) * sizeof(uint64_t), stream) != hipSuccess ||
+            hipMemsetAsync(d_cnt, 0, 2 * sizeof(uint64_t), stream) != hipSuccess ||
+            hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess)
+            return -1;
+
+        if (c.width == 8) {
+            ResDistinctIntKernel<int64_t><<<blocks, 256, 0, stream>>>(
+                static_cast<const int64_t *>(c.d_data), d_valid, row_count,
+                d_table, cap - 1u, d_cnt, d_retry);
+        } else if (c.width == 4) {
+            ResDistinctIntKernel<int32_t><<<blocks, 256, 0, stream>>>(
+                static_cast<const int32_t *>(c.d_data), d_valid, row_count,
+                d_table, cap - 1u, d_cnt, d_retry);
+        } else if (c.width == 2) {
+            ResDistinctIntKernel<int16_t><<<blocks, 256, 0, stream>>>(
+                static_cast<const int16_t *>(c.d_data), d_valid, row_count,
+                d_table, cap - 1u, d_cnt, d_retry);
+        } else {
+            ResDistinctIntKernel<int8_t><<<blocks, 256, 0, stream>>>(
+                static_cast<const int8_t *>(c.d_data), d_valid, row_count,
+                d_table, cap - 1u, d_cnt, d_retry);
+        }
+
+        uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
+        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(h_cnt, d_cnt, 2 * sizeof(uint64_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess)
+            return -1;
+        if (*h_retry == 0u) {
+            *distinct_out = h_cnt[0] + h_cnt[1];
+            return 0;
+        }
+        if (cap >= (1u << 27)) return 1;
+        cap <<= 1u;
     }
-
-    uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
-    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
-    if (hipGetLastError() != hipSuccess ||
-        hipMemcpyAsync(h_cnt, d_cnt, 2 * sizeof(uint64_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
-        hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
-        hipStreamSynchronize(stream) != hipSuccess)
-        return -1;
-    if (*h_retry) return 1;
-    *distinct_out = h_cnt[0] + h_cnt[1];
-    return 0;
+    return 1;
 }
 
 // ============================================================================
@@ -1720,6 +1892,10 @@ static int ResStringDistinct(uint64_t table_hash, uint64_t row_count,
     if (!distinct_out || !row_count) return -1;
     auto e = Store().Find({table_hash, row_count, col_idx, 0});
     if (!e) return 1;
+
+    if (e->layout == COL_VARCHAR_NATIVE_COMP && e->vnative) {
+        return NativeVarcharDistinct(table_hash, row_count, col_idx, distinct_out);
+    }
 
     if (e->layout == COL_VARCHAR_DICT && e->vdict) {
         auto &c = *e->vdict;
@@ -1962,9 +2138,16 @@ __global__ void ResDictContainsBitsFastKernel(
 static int ResStringContainsCount(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
                                   const uint8_t *literal, uint32_t lit_len, int32_t negate,
                                   uint64_t *count_out) {
-    if (!literal || !lit_len || lit_len > kStrContainsMaxLiteral || !count_out) return -1;
+    if (lit_len > kStrContainsMaxLiteral || !count_out || (lit_len > 0u && !literal)) return -1;
     auto e = Store().Find({table_hash, row_count, col_idx, 0});
     if (!e) return 1;
+
+    if (e->layout == COL_VARCHAR_NATIVE_COMP && e->vnative) {
+        return NativeVarcharContainsCount(table_hash, row_count, col_idx, literal, lit_len, negate,
+                                          0, count_out);
+    }
+
+    if (!literal || !lit_len) return -1;
 
     if (e->layout == COL_VARCHAR_DICT && e->vdict) {
         auto &c = *e->vdict;
@@ -2344,7 +2527,11 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
     if (!out || !written || !window || !row_count) return -1;
     *written = 0;
     auto e = Store().Find({table_hash, row_count, col_idx, 0});
-    if (!e || e->layout != COL_FIXED || !e->fixed) return 1;
+    if (!e) return 1;
+    if (e->layout == COL_FIXED_COMP && e->fixed_comp) {
+        return FixedCompCountTopN(e, has_filter_ne, filter_ne_val, window, out, written);
+    }
+    if (e->layout != COL_FIXED || !e->fixed) return 1;
     auto &c = *e->fixed;
 
     auto &sc = Scratch();
@@ -2791,16 +2978,29 @@ __global__ void ResDenseLenAvgGenKernel(const T *__restrict__ keys, const uint8_
     }
 }
 
-static int ResFixedLenAvgTopN(uint64_t table_hash, uint64_t row_count,
-                              uint32_t key_col_idx, uint32_t str_col_idx,
-                              int32_t filter_nonempty, uint64_t min_count_excl,
-                              int32_t descending, unsigned window,
-                              FixedLenAvgRow *out, unsigned *written) {
+static int ResFixedLenAvgTopNV2(uint64_t table_hash, uint64_t row_count,
+                                uint32_t key_col_idx, uint32_t str_col_idx,
+                                int32_t byte_length, int32_t filter_nonempty,
+                                uint64_t min_count_excl, int32_t descending, unsigned window,
+                                FixedLenAvgRow *out, unsigned *written) {
     if (!out || !written || !window || !row_count) return -1;
     *written = 0;
-    auto ek = Store().Find({table_hash, row_count, key_col_idx, 0});
+    const ColKey kkey{table_hash, row_count, key_col_idx, 0};
+    auto ek = Store().Find(kkey);
     auto es = Store().Find({table_hash, row_count, str_col_idx, 0});
-    if (!ek || ek->layout != COL_FIXED || !ek->fixed || !es) return 1;
+    if (!ek || !es) return 1;
+    auto fk = ResolveFixedColView(kkey, ek, nullptr);
+    if (!fk) return 1;
+
+    if (es->layout == COL_VARCHAR_NATIVE_COMP && es->vnative) {
+        return NativeVarcharLenAvgTopNWithFixed(*fk, *es->vnative, byte_length, filter_nonempty,
+                                                min_count_excl, descending, window, out, written);
+    }
+    if (!byte_length) {
+        // Legacy DICT/FLAT/COMP d_row_len stores byte lengths, not UTF-8 codepoint lengths.
+        return 1;
+    }
+
     const uint16_t *d_rlen = nullptr;
     if (es->layout == COL_VARCHAR_DICT && es->vdict) {
         if (es->vdict->has_len_overflow) return 1;
@@ -2813,7 +3013,7 @@ static int ResFixedLenAvgTopN(uint64_t table_hash, uint64_t row_count,
     } else {
         return 1;
     }
-    auto &ck = *ek->fixed;
+    auto &ck = *fk;
     const uint64_t udiff = (ck.max_val >= ck.min_val)
                                ? (static_cast<uint64_t>(ck.max_val) - static_cast<uint64_t>(ck.min_val))
                                : UINT64_MAX;
@@ -2904,6 +3104,16 @@ static int ResFixedLenAvgTopN(uint64_t table_hash, uint64_t row_count,
     std::memcpy(out, rows.data(), take * sizeof(FixedLenAvgRow));
     *written = take;
     return 0;
+}
+
+static int ResFixedLenAvgTopN(uint64_t table_hash, uint64_t row_count,
+                              uint32_t key_col_idx, uint32_t str_col_idx,
+                              int32_t filter_nonempty, uint64_t min_count_excl,
+                              int32_t descending, unsigned window,
+                              FixedLenAvgRow *out, unsigned *written) {
+    return ResFixedLenAvgTopNV2(table_hash, row_count, key_col_idx, str_col_idx,
+                                /*byte_length=*/1, filter_nonempty, min_count_excl, descending,
+                                window, out, written);
 }
 
 // ============================================================================
@@ -3617,6 +3827,12 @@ static int ResStringKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col
     auto e = Store().Find({table_hash, row_count, col_idx, 0});
     if (!e) return 1;
 
+    if (e->layout == COL_VARCHAR_NATIVE_COMP && e->vnative) {
+        return NativeVarcharKeyAgg(table_hash, row_count, col_idx, do_host_extract, byte_length,
+                                   compute_min, filter_nonempty, min_count_excl, descending, window,
+                                   emit, user_ctx);
+    }
+
     if (e->layout == COL_VARCHAR_DICT && e->vdict) {
         auto &c = *e->vdict;
         if (c.num_unique == 0u || c.ne_rows == 0u) return 0;
@@ -4145,6 +4361,11 @@ static int ResStringCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t 
     auto e = Store().Find({table_hash, row_count, col_idx, 0});
     if (!e) return 1;
 
+    if (e->layout == COL_VARCHAR_NATIVE_COMP && e->vnative) {
+        return NativeVarcharCountTopN(table_hash, row_count, col_idx, filter_nonempty, window, emit,
+                                      user_ctx);
+    }
+
     if (e->layout == COL_VARCHAR_DICT && e->vdict) {
         auto &c = *e->vdict;
         struct HostRow {
@@ -4579,6 +4800,17 @@ extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1() {
         tqex_gpu_store_internal::ResSelectiveGroupedTopN,
         // General Resident GPU Grouped Fixed Multi-Agg Operator
         tqex_gpu_store_internal::ResGroupedFixedMultiAgg,
+        // Compressed Native Storage Uploads, Sparse RowGroup Operators, Length-Avg v2 & Diagnostics
+        tqex_gpu_store_internal::StoreUploadFixedComp,
+        tqex_gpu_store_internal::StoreUploadVarcharNativeComp,
+        tqex_gpu_store_internal::StoreHasSparseRg,
+        tqex_gpu_store_internal::StoreUploadSparseRgFixed,
+        tqex_gpu_store_internal::StoreUploadSparseRgVarchar,
+        tqex_gpu_store_internal::ResSparseSelectiveGrouped,
+        tqex_gpu_store_internal::ResSparseContainsGrouped,
+        tqex_gpu_store_internal::ResSparseFilteredTopN,
+        ResFixedLenAvgTopNV2,
+        StoreGetStorageStats,
     };
     return &api;
 }
