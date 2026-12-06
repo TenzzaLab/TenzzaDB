@@ -355,6 +355,732 @@ __device__ __forceinline__ uint32_t DictContains256(const uchar *bytes, uint32_t
     return 0u;
 }
 
+// ============================================================================
+// Native Compressed VARCHAR (LocalDict / FSST / Backwards-Uncompressed / Flat)
+// Register-Only & Wave32/Wave64-Portable Device Helpers
+// ============================================================================
+constexpr int32_t kVNativeEncLocalDict = 0;
+constexpr int32_t kVNativeEncFsst = 1;
+constexpr int32_t kVNativeEncUncompInblock = 2;
+constexpr int32_t kVNativeEncFallbackFlat = 3;
+
+constexpr uint8_t kVNativeValidAllValid = 0u;
+constexpr uint8_t kVNativeValidAllNull = 1u;
+constexpr uint8_t kVNativeValidBitmask = 2u;
+
+struct VarcharNativeRowSpan {
+    const uchar *ptr; // raw flat bytes (is_fsst == 0) or FSST compressed bytes (is_fsst == 1)
+    uint32_t len;     // raw byte length (is_fsst == 0) or compressed length (is_fsst == 1)
+    uint8_t is_null;  // 1 if SQL NULL, 0 otherwise
+    uint8_t is_fsst;  // 1 if FSST compressed payload, 0 if uncompressed bytes
+    uint16_t _pad;
+};
+
+__device__ __forceinline__ uint32_t ReadU32Unaligned(const uchar *p) {
+    uint32_t w = 0u;
+    __builtin_memcpy(&w, p, 4u);
+    return w;
+}
+
+// Unpacks one uint32_t value at index `row_in_seg` from a 32-element LSB-first bitpacked stream.
+// Alignment-safe and shift-UB-free for all bit_width in [0..32].
+__device__ __forceinline__ uint32_t UnpackBitpackedU32(const uchar *packed, uint32_t row_in_seg,
+                                                       uint8_t bit_width) {
+    if (bit_width == 0u) return 0u;
+    const uint32_t w = static_cast<uint32_t>(bit_width);
+    if (w >= 32u) {
+        return ReadU32Unaligned(packed + static_cast<uint64_t>(row_in_seg) * 4ULL);
+    }
+    const uint64_t bit_pos = static_cast<uint64_t>(row_in_seg) * static_cast<uint64_t>(w);
+    const uint64_t word_idx = bit_pos >> 5u;
+    const uint32_t bit_in_word = static_cast<uint32_t>(bit_pos & 31ULL);
+    const uint32_t w0 = ReadU32Unaligned(packed + (word_idx << 2u));
+    const uint32_t mask = (1u << w) - 1u;
+    if (bit_in_word + w <= 32u) {
+        return (w0 >> bit_in_word) & mask;
+    }
+    const uint32_t w1 = ReadU32Unaligned(packed + ((word_idx + 1ULL) << 2u));
+    return ((w0 >> bit_in_word) | (w1 << (32u - bit_in_word))) & mask;
+}
+
+__device__ __forceinline__ bool ValidityBitIsValid(uint8_t valid_kind,
+                                                   const uint64_t *valid_words,
+                                                   uint32_t row_in_seg) {
+    if (valid_kind == kVNativeValidAllValid) return true;
+    if (valid_kind == kVNativeValidAllNull) return false;
+    if (!valid_words) return true;
+    const uint64_t word = valid_words[row_in_seg >> 6u];
+    return ((word >> (row_in_seg & 63u)) & 1ULL) != 0ULL;
+}
+
+// Entry-level backwards-pool reader for LOCAL_DICT segments (code 0 == NULL).
+__device__ __forceinline__ VarcharNativeRowSpan VarcharNativeReadLocalDictEntry(
+    uint32_t entry_code, uint32_t num_entries, uint32_t empty_code, uint32_t bytes_len,
+    const uint32_t *idx_buf, const uchar *seg_bytes) {
+    VarcharNativeRowSpan out{};
+    if (entry_code == 0u || entry_code >= num_entries) {
+        out.is_null = 1u;
+        return out;
+    }
+    if (entry_code == empty_code) {
+        return out; // non-null empty string ""
+    }
+    const uint32_t end_off = idx_buf[entry_code];
+    const uint32_t prev_off = idx_buf[entry_code - 1u];
+    const uint32_t len = (end_off >= prev_off) ? (end_off - prev_off) : 0u;
+    out.len = len;
+    out.ptr = (len > 0u && end_off <= bytes_len) ? (seg_bytes + (bytes_len - end_off)) : nullptr;
+    return out;
+}
+
+// Unified native compressed VARCHAR row reader:
+// - LOCAL_DICT (0): backwards pool at seg_bytes + bytes_len - idx_buf[code]
+// - FSST (1): compressed slice at seg_bytes + fsst_coffs[row_in_seg] of length fsst_clens[row_in_seg]
+// - UNCOMPRESSED_INBLOCK (2): BACKWARDS pool at seg_bytes + bytes_len - idx_buf[row_in_seg]
+// - FALLBACK_FLAT (3): forward pool at seg_bytes + idx_buf[row_in_seg]
+// Enforces validity (ALL_VALID / ALL_NULL / BITMASK) and exact NULL vs "" distinction.
+__device__ __forceinline__ VarcharNativeRowSpan VarcharNativeReadBackwards(
+    int32_t encoding, uint8_t bit_width, uint8_t has_symtable, uint8_t valid_kind,
+    uint32_t num_entries, uint32_t empty_code, uint32_t bytes_len,
+    const uchar *packed, const uint32_t *idx_buf, const uchar *seg_bytes,
+    const uint32_t *fsst_coffs, const uint32_t *fsst_clens,
+    const uint64_t *valid_words, uint32_t row_in_seg) {
+    VarcharNativeRowSpan out{};
+    if (!ValidityBitIsValid(valid_kind, valid_words, row_in_seg)) {
+        out.is_null = 1u;
+        return out;
+    }
+    if (encoding == kVNativeEncLocalDict) {
+        const uint32_t code = UnpackBitpackedU32(packed, row_in_seg, bit_width);
+        return VarcharNativeReadLocalDictEntry(code, num_entries, empty_code, bytes_len, idx_buf,
+                                               seg_bytes);
+    }
+    if (encoding == kVNativeEncFsst) {
+        if (!has_symtable || !fsst_coffs || !fsst_clens) {
+            return out; // valid empty string ""
+        }
+        const uint32_t clen = fsst_clens[row_in_seg];
+        if (clen == 0u) {
+            return out; // valid empty string ""
+        }
+        const uint32_t coff = fsst_coffs[row_in_seg];
+        out.ptr = seg_bytes + coff;
+        out.len = clen;
+        out.is_fsst = 1u;
+        return out;
+    }
+    if (encoding == kVNativeEncUncompInblock) {
+        const uint32_t end_off = idx_buf[row_in_seg];
+        const uint32_t prev_off = (row_in_seg > 0u) ? idx_buf[row_in_seg - 1u] : 0u;
+        const uint32_t len = (end_off >= prev_off) ? (end_off - prev_off) : 0u;
+        out.len = len;
+        out.ptr = (len > 0u && end_off <= bytes_len) ? (seg_bytes + (bytes_len - end_off)) : nullptr;
+        return out;
+    }
+    // FALLBACK_FLAT (forward offsets ends[row_in_seg]..ends[row_in_seg + 1])
+    const uint32_t b0 = idx_buf[row_in_seg];
+    const uint32_t b1 = idx_buf[row_in_seg + 1u];
+    const uint32_t len = (b1 >= b0) ? (b1 - b0) : 0u;
+    out.len = len;
+    out.ptr = (len > 0u && b1 <= bytes_len) ? (seg_bytes + b0) : nullptr;
+    return out;
+}
+
+// Compute exact UTF-8 codepoint count (LENGTH) of an FSST-compressed string without decompression.
+// Sums sym_utf8_len[c] for symbols; for escape 255 + literal byte x, counts 1 iff (x & 0xC0) != 0x80.
+__device__ __forceinline__ uint32_t FsstMeasureUtf8Len(const uchar *cbytes, uint32_t coff,
+                                                       uint32_t clen, const uchar *sym_utf8_len) {
+    uint32_t out = 0u;
+    const uchar *p = cbytes + coff;
+    for (uint32_t i = 0u; i < clen;) {
+        const uchar c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                const uchar x = p[i + 1u];
+                out += ((x & 0xC0u) != 0x80u) ? 1u : 0u;
+            }
+            i += 2u;
+        } else {
+            out += static_cast<uint32_t>(sym_utf8_len[c]);
+            i += 1u;
+        }
+    }
+    return out;
+}
+
+// Builds 256-entry 64-bit Shift-And (Bitap) character mask for patterns of length 1..64.
+// Supports both exact and ASCII case-insensitive matching with zero runtime branch overhead.
+__host__ __device__ __forceinline__ void BuildShiftAndMask64(const uchar *pat, uint32_t pat_len,
+                                                             bool case_insensitive,
+                                                             uint64_t out_mask[256]) {
+    for (uint32_t b = 0u; b < 256u; ++b) out_mask[b] = 0ULL;
+    const uint32_t m = pat_len <= 64u ? pat_len : 64u;
+    for (uint32_t j = 0u; j < m; ++j) {
+        const uchar ch = pat[j];
+        const uint64_t bit = 1ULL << j;
+        out_mask[ch] |= bit;
+        if (case_insensitive) {
+            if (ch >= 'a' && ch <= 'z') {
+                out_mask[ch - ('a' - 'A')] |= bit;
+            } else if (ch >= 'A' && ch <= 'Z') {
+                out_mask[ch + ('a' - 'A')] |= bit;
+            }
+        }
+    }
+}
+
+// Register-only Shift-And substring match on uncompressed bytes (supports exact & case-insensitive).
+__device__ __forceinline__ uint32_t ContainsShiftAndSpan(const uchar *bytes, uint32_t len,
+                                                         const uint64_t *char_mask, int pat_len) {
+    if (pat_len <= 0) return 1u;
+    if (pat_len > 64 || len < static_cast<uint32_t>(pat_len)) return 0u;
+    const uint64_t accept = 1ULL << static_cast<uint32_t>(pat_len - 1);
+    uint64_t state = 0ULL;
+    for (uint32_t i = 0u; i < len; ++i) {
+        state = ((state << 1u) | 1ULL) & char_mask[bytes[i]];
+        if (state & accept) return 1u;
+    }
+    return 0u;
+}
+
+// Register-only Shift-And substring match directly over FSST bytes (zero local array, zero decode).
+__device__ __forceinline__ uint32_t FsstContainsRegOnly(const uchar *cbytes, uint32_t coff,
+                                                        uint32_t clen, const uint64_t *sym,
+                                                        const uchar *slen,
+                                                        const uint64_t *char_mask, int pat_len) {
+    if (pat_len <= 0) return 1u;
+    if (clen == 0u || pat_len > 64) return 0u;
+    const uint64_t accept = 1ULL << static_cast<uint32_t>(pat_len - 1);
+    uint64_t state = 0ULL;
+    const uchar *p = cbytes + coff;
+    for (uint32_t i = 0u; i < clen;) {
+        const uchar c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                state = ((state << 1u) | 1ULL) & char_mask[p[i + 1u]];
+                if (state & accept) return 1u;
+            }
+            i += 2u;
+        } else {
+            uint64_t w = sym[c];
+            const uint32_t L = static_cast<uint32_t>(slen[c]);
+            for (uint32_t k = 0u; k < L; ++k) {
+                state = ((state << 1u) | 1ULL) & char_mask[static_cast<uchar>(w & 0xFFu)];
+                if (state & accept) return 1u;
+                w >>= 8u;
+            }
+            i += 1u;
+        }
+    }
+    return 0u;
+}
+
+// Precomputes the exact affine Shift-And state transition for one FSST symbol (L <= 8 bytes):
+//   state_next = ((state << L) & A) | B
+//   matched    = self_hit || ((state & H) != 0)
+__device__ __forceinline__ void FsstBuildShiftAndSymEntry(uint64_t sym_word, uint32_t sym_len,
+                                                          const uint64_t *char_mask, int pat_len,
+                                                          uint64_t &out_A, uint64_t &out_B,
+                                                          uint64_t &out_H, uint32_t &out_self_hit) {
+    const uint64_t accept =
+        (pat_len > 0 && pat_len <= 64) ? (1ULL << static_cast<uint32_t>(pat_len - 1)) : 0ULL;
+    uint64_t A = ~0ULL;
+    uint64_t B = 0ULL;
+    uint64_t H = 0ULL;
+    uint32_t self_hit = 0u;
+    uint64_t w = sym_word;
+    const uint32_t m = static_cast<uint32_t>(pat_len);
+    for (uint32_t k = 0u; k < sym_len; ++k) {
+        const uint64_t cm = char_mask[static_cast<uchar>(w & 0xFFu)];
+        w >>= 8u;
+        A = (A << 1u) & cm;
+        B = ((B << 1u) | 1ULL) & cm;
+        if (B & accept) self_hit = 1u;
+        if ((A & accept) && (k + 1u < m)) {
+            H |= (accept >> (k + 1u));
+        }
+    }
+    out_A = A;
+    out_B = B;
+    out_H = H;
+    out_self_hit = self_hit;
+}
+
+// Compressed-domain register-only FSST substring match: 1 iteration per compressed byte!
+__device__ __forceinline__ uint32_t FsstContainsPrecompRegOnly(
+    const uchar *cbytes, uint32_t coff, uint32_t clen,
+    const uchar *slen, const uint64_t *sym_A, const uint64_t *sym_B,
+    const uint64_t *sym_H, const uint64_t *sym_self_bits,
+    const uint64_t *char_mask, int pat_len) {
+    if (pat_len <= 0) return 1u;
+    if (clen == 0u || pat_len > 64) return 0u;
+    const uint64_t accept = 1ULL << static_cast<uint32_t>(pat_len - 1);
+    uint64_t state = 0ULL;
+    const uchar *p = cbytes + coff;
+    for (uint32_t i = 0u; i < clen;) {
+        const uchar c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                state = ((state << 1u) | 1ULL) & char_mask[p[i + 1u]];
+                if (state & accept) return 1u;
+            }
+            i += 2u;
+        } else {
+            if (((sym_self_bits[c >> 6u] >> (c & 63u)) & 1ULL) != 0ULL) return 1u;
+            if ((state & sym_H[c]) != 0ULL) return 1u;
+            const uint32_t L = static_cast<uint32_t>(slen[c]);
+            state = ((state << L) & sym_A[c]) | sym_B[c];
+            i += 1u;
+        }
+    }
+    return 0u;
+}
+
+__device__ __forceinline__ void FsstHostAdvanceByte(
+    uchar b, uint32_t &phase, uint32_t &scheme_pos, uint32_t &host_len,
+    uint32_t &out_pos, uint64_t &pfx64, uchar *host_buf, uint32_t host_cap) {
+    if (out_pos < 8u) {
+        pfx64 |= static_cast<uint64_t>(b) << (56u - (out_pos << 3u));
+    }
+    ++out_pos;
+    if (phase == 0u) {
+        switch (scheme_pos) {
+        case 0u: phase = (b == 'h') ? 0u : 3u; scheme_pos = 1u; break;
+        case 1u: phase = (b == 't') ? 0u : 3u; scheme_pos = 2u; break;
+        case 2u: phase = (b == 't') ? 0u : 3u; scheme_pos = 3u; break;
+        case 3u: phase = (b == 'p') ? 0u : 3u; scheme_pos = 4u; break;
+        case 4u:
+            if (b == 's') scheme_pos = 5u;
+            else if (b == ':') scheme_pos = 6u;
+            else phase = 3u;
+            break;
+        case 5u:
+            if (b == ':') scheme_pos = 6u;
+            else phase = 3u;
+            break;
+        case 6u:
+            if (b == '/') scheme_pos = 7u;
+            else phase = 3u;
+            break;
+        default: // 7u
+            if (b == '/') phase = 1u;
+            else phase = 3u;
+            break;
+        }
+    } else if (phase == 1u) {
+        if (b == '/') {
+            phase = (host_len > 0u) ? 2u : 3u;
+        } else if (host_len < host_cap) {
+            host_buf[host_len++] = b;
+        } else {
+            phase = 4u;
+        }
+    } else if (phase == 2u) {
+        if (b == '\n') phase = 3u;
+    }
+}
+
+// Early-exit FSST host extractor matching ExtractHostSpan bit-for-bit:
+//   REGEXP_REPLACE(s, '^https?://(?:www\.)?([^/]+)/.*$', '\1')
+// Uses the 32-byte sym_has_nl[4] bitmask to skip decoding path bytes after the first '/'
+// while still checking escaped (255 + '\n') and accumulating exact byte/UTF-8 length + prefix64.
+// Returns:
+//   1: matched; extracted host resides in host_buf[out_host_off .. out_host_off + out_host_len)
+//   0: regex did not match (full original string is the key)
+//  -1: host exceeded host_cap before '/' (caller should decode full string and run ExtractHostSpan)
+__device__ __forceinline__ int FsstExtractHostEarlyExit(
+    const uchar *cbytes, uint32_t coff, uint32_t clen,
+    const uint64_t *sym, const uchar *slen, const uchar *len_lut,
+    const uint64_t *sym_has_nl, int byte_length,
+    uchar *host_buf, uint32_t host_cap,
+    uint32_t &out_host_off, uint32_t &out_host_len,
+    uint32_t &out_str_len, uint64_t &out_str_pfx64) {
+    out_host_off = 0u;
+    out_host_len = 0u;
+    out_str_len = 0u;
+    out_str_pfx64 = 0ULL;
+    if (clen == 0u) return 0;
+
+    // phase: 0 = scheme, 1 = host, 2 = path (matched so far), 3 = failed regex, 4 = host overflow
+    uint32_t phase = 0u;
+    uint32_t scheme_pos = 0u;
+    uint32_t host_len = 0u;
+    uint32_t out_pos = 0u;
+    uint32_t total_len = 0u;
+    uint64_t pfx64 = 0ULL;
+
+    const uchar *p = cbytes + coff;
+    uint32_t i = 0u;
+
+    // Decode only until entering path (phase == 2) or failing/overflowing with >= 8 prefix bytes.
+    while (i < clen) {
+        const uchar c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                const uchar x = p[i + 1u];
+                total_len += byte_length ? 1u : (((x & 0xC0u) != 0x80u) ? 1u : 0u);
+                FsstHostAdvanceByte(x, phase, scheme_pos, host_len, out_pos, pfx64,
+                                    host_buf, host_cap);
+            }
+            i += 2u;
+        } else {
+            uint64_t w = sym[c];
+            const uint32_t L = static_cast<uint32_t>(slen[c]);
+            total_len += static_cast<uint32_t>(len_lut[c]);
+            for (uint32_t k = 0u; k < L; ++k) {
+                FsstHostAdvanceByte(static_cast<uchar>(w & 0xFFu), phase, scheme_pos, host_len,
+                                    out_pos, pfx64, host_buf, host_cap);
+                w >>= 8u;
+            }
+            i += 1u;
+        }
+        if (phase == 2u || (phase >= 3u && out_pos >= 8u)) {
+            break;
+        }
+    }
+
+    // Fast compressed-only tail scan: zero symbol decoding!
+    while (i < clen) {
+        const uchar c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                const uchar x = p[i + 1u];
+                if (phase == 2u && x == '\n') phase = 3u;
+                total_len += byte_length ? 1u : (((x & 0xC0u) != 0x80u) ? 1u : 0u);
+            }
+            i += 2u;
+        } else {
+            if (phase == 2u && ((sym_has_nl[c >> 6u] >> (c & 63u)) & 1ULL) != 0ULL) {
+                phase = 3u;
+            }
+            total_len += static_cast<uint32_t>(len_lut[c]);
+            i += 1u;
+        }
+    }
+
+    out_str_len = total_len;
+    out_str_pfx64 = pfx64;
+    if (phase == 4u) return -1;
+    if (phase != 2u) return 0;
+
+    if (host_len > 4u && host_buf[0] == 'w' && host_buf[1] == 'w' &&
+        host_buf[2] == 'w' && host_buf[3] == '.') {
+        out_host_off = 4u;
+        out_host_len = host_len - 4u;
+    } else {
+        out_host_off = 0u;
+        out_host_len = host_len;
+    }
+    return 1;
+}
+
+// Register-only big-endian 8-byte prefix extractor for FSST strings (stops after 8 decoded bytes).
+__device__ __forceinline__ uint64_t FsstPrefix64(const uchar *cbytes, uint32_t coff, uint32_t clen,
+                                                 const uint64_t *sym, const uchar *slen) {
+    uint64_t pfx = 0ULL;
+    uint32_t pos = 0u;
+    const uchar *p = cbytes + coff;
+    for (uint32_t i = 0u; i < clen && pos < 8u;) {
+        const uchar c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                pfx |= static_cast<uint64_t>(p[i + 1u]) << (56u - (pos << 3u));
+                ++pos;
+            }
+            i += 2u;
+        } else {
+            uint64_t w = sym[c];
+            const uint32_t L = static_cast<uint32_t>(slen[c]);
+            for (uint32_t k = 0u; k < L && pos < 8u; ++k) {
+                pfx |= static_cast<uint64_t>(w & 0xFFu) << (56u - (pos << 3u));
+                w >>= 8u;
+                ++pos;
+            }
+            i += 1u;
+        }
+    }
+    return pfx;
+}
+
+// Register-only big-endian 8-byte slice at arbitrary byte_offset (for deep prefix tie refinement).
+__device__ __forceinline__ uint64_t FsstPrefix64At(const uchar *cbytes, uint32_t coff,
+                                                   uint32_t clen, const uint64_t *sym,
+                                                   const uchar *slen, uint32_t byte_offset) {
+    uint64_t pfx = 0ULL;
+    uint32_t pos = 0u;
+    const uint32_t stop = byte_offset + 8u;
+    const uchar *p = cbytes + coff;
+    for (uint32_t i = 0u; i < clen && pos < stop;) {
+        const uchar c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                if (pos >= byte_offset) {
+                    const uint32_t d = pos - byte_offset;
+                    pfx |= static_cast<uint64_t>(p[i + 1u]) << (56u - (d << 3u));
+                }
+                ++pos;
+            }
+            i += 2u;
+        } else {
+            const uint32_t L = static_cast<uint32_t>(slen[c]);
+            if (pos + L <= byte_offset) {
+                pos += L;
+            } else {
+                uint64_t w = sym[c];
+                for (uint32_t k = 0u; k < L && pos < stop; ++k) {
+                    if (pos >= byte_offset) {
+                        const uint32_t d = pos - byte_offset;
+                        pfx |= static_cast<uint64_t>(w & 0xFFu) << (56u - (d << 3u));
+                    }
+                    w >>= 8u;
+                    ++pos;
+                }
+            }
+            i += 1u;
+        }
+    }
+    return pfx;
+}
+
+__device__ __forceinline__ uint64_t LoadBigEndianPrefix64At(const uchar *bytes, uint32_t len,
+                                                            uint32_t byte_offset) {
+    if (byte_offset >= len) return 0ULL;
+    uint64_t pfx = 0ULL;
+    const uint32_t rem = len - byte_offset;
+    const uint32_t take = rem < 8u ? rem : 8u;
+    for (uint32_t i = 0u; i < take; ++i) {
+        pfx |= static_cast<uint64_t>(bytes[byte_offset + i]) << (56u - (i << 3u));
+    }
+    return pfx;
+}
+
+// Register-only FSST 64-bit hash producing bit-exact equality with HashBytes64(decoded_bytes).
+__device__ __forceinline__ uint64_t FsstHashBytes64WithLen(const uchar *cbytes, uint32_t coff,
+                                                           uint32_t clen, const uint64_t *sym,
+                                                           const uchar *slen, uint32_t dec_len) {
+    uint64_t h = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(dec_len) * 0xBF58476D1CE4E5B9ULL);
+    uint64_t acc = 0ULL;
+    uint32_t acc_bytes = 0u;
+    const uchar *p = cbytes + coff;
+    for (uint32_t i = 0u; i < clen;) {
+        uint64_t w = 0ULL;
+        uint32_t L = 0u;
+        const uchar c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                w = static_cast<uint64_t>(p[i + 1u]);
+                L = 1u;
+            }
+            i += 2u;
+        } else {
+            L = static_cast<uint32_t>(slen[c]);
+            w = sym[c];
+            if (L < 8u) {
+                w &= (1ULL << (L << 3u)) - 1ULL;
+            }
+            i += 1u;
+        }
+        if (L == 0u) continue;
+        acc |= (w << (acc_bytes << 3u));
+        if (acc_bytes + L >= 8u) {
+            h ^= acc;
+            h *= 0x9E3779B185EBCA87ULL;
+            h ^= h >> 31u;
+            const uint32_t consumed = 8u - acc_bytes;
+            acc = (consumed < 8u && consumed < L) ? (w >> (consumed << 3u)) : 0ULL;
+            acc_bytes = L - consumed;
+        } else {
+            acc_bytes += L;
+        }
+    }
+    h ^= acc;
+    h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33u;
+    h *= 0xC4CEB9FE1A85EC53ULL;
+    h ^= h >> 33u;
+    return h ? h : 1ULL;
+}
+
+__device__ __forceinline__ uint64_t FsstHashBytes64(const uchar *cbytes, uint32_t coff,
+                                                    uint32_t clen, const uint64_t *sym,
+                                                    const uchar *slen) {
+    const uint32_t dec_len = FsstMeasureLen(cbytes, coff, clen, slen);
+    return FsstHashBytes64WithLen(cbytes, coff, clen, sym, slen, dec_len);
+}
+
+// Register-only streaming equality: FSST string vs volatile uncompressed byte slice (L1-bypass safe).
+__device__ __forceinline__ bool FsstEqualsVolatileFlat(const uchar *cbytes, uint32_t coff,
+                                                       uint32_t clen, const uint64_t *sym,
+                                                       const uchar *slen,
+                                                       const volatile uchar *flat,
+                                                       uint32_t flat_len) {
+    uint32_t pos = 0u;
+    const uchar *p = cbytes + coff;
+    for (uint32_t i = 0u; i < clen;) {
+        const uchar c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                if (pos >= flat_len || flat[pos] != p[i + 1u]) return false;
+                ++pos;
+            }
+            i += 2u;
+        } else {
+            uint64_t w = sym[c];
+            const uint32_t L = static_cast<uint32_t>(slen[c]);
+            if (pos + L > flat_len) return false;
+            for (uint32_t k = 0u; k < L; ++k) {
+                if (flat[pos + k] != static_cast<uchar>(w & 0xFFu)) return false;
+                w >>= 8u;
+            }
+            pos += L;
+            i += 1u;
+        }
+    }
+    return pos == flat_len;
+}
+
+// Register-only streaming equality: FSST string vs uncompressed byte slice (zero decode buffer).
+__device__ __forceinline__ bool FsstEqualsFlat(const uchar *cbytes, uint32_t coff, uint32_t clen,
+                                               const uint64_t *sym, const uchar *slen,
+                                               const uchar *flat, uint32_t flat_len) {
+    uint32_t pos = 0u;
+    const uchar *p = cbytes + coff;
+    for (uint32_t i = 0u; i < clen;) {
+        const uchar c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                if (pos >= flat_len || flat[pos] != p[i + 1u]) return false;
+                ++pos;
+            }
+            i += 2u;
+        } else {
+            uint64_t w = sym[c];
+            const uint32_t L = static_cast<uint32_t>(slen[c]);
+            if (pos + L > flat_len) return false;
+            for (uint32_t k = 0u; k < L; ++k) {
+                if (flat[pos + k] != static_cast<uchar>(w & 0xFFu)) return false;
+                w >>= 8u;
+            }
+            pos += L;
+            i += 1u;
+        }
+    }
+    return pos == flat_len;
+}
+
+// Register-only streaming lexicographical compare: FSST string vs uncompressed bytes (early exit).
+__device__ __forceinline__ int FsstCompareFlat(const uchar *cbytes, uint32_t coff, uint32_t clen,
+                                               const uint64_t *sym, const uchar *slen,
+                                               const uchar *flat, uint32_t flat_len) {
+    uint32_t pos = 0u;
+    const uchar *p = cbytes + coff;
+    for (uint32_t i = 0u; i < clen;) {
+        const uchar c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                if (pos >= flat_len) return 1;
+                const uchar a = p[i + 1u];
+                const uchar b = flat[pos];
+                if (a != b) return static_cast<int>(a) - static_cast<int>(b);
+                ++pos;
+            }
+            i += 2u;
+        } else {
+            uint64_t w = sym[c];
+            const uint32_t L = static_cast<uint32_t>(slen[c]);
+            for (uint32_t k = 0u; k < L; ++k) {
+                if (pos >= flat_len) return 1;
+                const uchar a = static_cast<uchar>(w & 0xFFu);
+                const uchar b = flat[pos];
+                if (a != b) return static_cast<int>(a) - static_cast<int>(b);
+                w >>= 8u;
+                ++pos;
+            }
+            i += 1u;
+        }
+    }
+    return (pos < flat_len) ? -1 : 0;
+}
+
+// Register-only dual-queue streaming lexicographical compare: FSST vs FSST (early exit).
+__device__ __forceinline__ int FsstCompareFsst(const uchar *ca, uint32_t off_a, uint32_t len_a,
+                                               const uint64_t *sym_a, const uchar *slen_a,
+                                               const uchar *cb, uint32_t off_b, uint32_t len_b,
+                                               const uint64_t *sym_b, const uchar *slen_b) {
+    const uchar *pa = ca + off_a;
+    const uchar *pb = cb + off_b;
+    uint32_t ia = 0u, ib = 0u;
+    uint64_t qa = 0ULL, qb = 0ULL;
+    uint32_t na = 0u, nb = 0u;
+    while (true) {
+        while (na == 0u && ia < len_a) {
+            const uchar c = pa[ia];
+            if (c == 255u) {
+                if (ia + 1u < len_a) {
+                    qa = static_cast<uint64_t>(pa[ia + 1u]);
+                    na = 1u;
+                }
+                ia += 2u;
+            } else {
+                qa = sym_a[c];
+                na = static_cast<uint32_t>(slen_a[c]);
+                ia += 1u;
+            }
+        }
+        while (nb == 0u && ib < len_b) {
+            const uchar c = pb[ib];
+            if (c == 255u) {
+                if (ib + 1u < len_b) {
+                    qb = static_cast<uint64_t>(pb[ib + 1u]);
+                    nb = 1u;
+                }
+                ib += 2u;
+            } else {
+                qb = sym_b[c];
+                nb = static_cast<uint32_t>(slen_b[c]);
+                ib += 1u;
+            }
+        }
+        if (na == 0u || nb == 0u) {
+            return (na > nb) - (na < nb);
+        }
+        const uint32_t step = na < nb ? na : nb;
+        for (uint32_t k = 0u; k < step; ++k) {
+            const uchar ba = static_cast<uchar>(qa & 0xFFu);
+            const uchar bb = static_cast<uchar>(qb & 0xFFu);
+            if (ba != bb) return static_cast<int>(ba) - static_cast<int>(bb);
+            qa >>= 8u;
+            qb >>= 8u;
+        }
+        na -= step;
+        nb -= step;
+    }
+}
+
+// Unified register-only lexicographical row comparator across any pair of VarcharNativeRowSpan.
+// Non-null values compare before NULL (NULLS LAST).
+__device__ __forceinline__ int FsstCompareRow(const VarcharNativeRowSpan &a,
+                                              const uint64_t *sym_a, const uchar *slen_a,
+                                              const VarcharNativeRowSpan &b,
+                                              const uint64_t *sym_b, const uchar *slen_b) {
+    if (a.is_null != b.is_null) return a.is_null ? 1 : -1;
+    if (a.is_null) return 0;
+    if (!a.is_fsst && !b.is_fsst) {
+        const uint32_t common = a.len < b.len ? a.len : b.len;
+        for (uint32_t i = 0u; i < common; ++i) {
+            if (a.ptr[i] != b.ptr[i]) return static_cast<int>(a.ptr[i]) - static_cast<int>(b.ptr[i]);
+        }
+        return (a.len > b.len) - (a.len < b.len);
+    }
+    if (a.is_fsst && !b.is_fsst) {
+        return FsstCompareFlat(a.ptr, 0u, a.len, sym_a, slen_a, b.ptr, b.len);
+    }
+    if (!a.is_fsst && b.is_fsst) {
+        return -FsstCompareFlat(b.ptr, 0u, b.len, sym_b, slen_b, a.ptr, a.len);
+    }
+    return FsstCompareFsst(a.ptr, 0u, a.len, sym_a, slen_a, b.ptr, 0u, b.len, sym_b, slen_b);
+}
+
 } // namespace tqex_tl
 
 // TileLang generated code calls unqualified AtomicAdd / AtomicMin / AtomicMax
@@ -369,15 +1095,37 @@ using tqex_tl::AtomicMax;
 using tqex_tl::AtomicMin;
 using tqex_tl::AtomicOr;
 using tqex_tl::AtomicOrAt;
+using tqex_tl::BuildShiftAndMask64;
 using tqex_tl::ContainsLiteralSpan;
+using tqex_tl::ContainsShiftAndSpan;
 using tqex_tl::CountUtf8Codepoints;
 using tqex_tl::DictContains256;
 using tqex_tl::ExtractHostSpan;
+using tqex_tl::FsstBuildShiftAndSymEntry;
+using tqex_tl::FsstCompareFlat;
+using tqex_tl::FsstCompareFsst;
+using tqex_tl::FsstCompareRow;
 using tqex_tl::FsstContainsLiteral;
+using tqex_tl::FsstContainsPrecompRegOnly;
+using tqex_tl::FsstContainsRegOnly;
 using tqex_tl::FsstDecompressTo;
+using tqex_tl::FsstEqualsFlat;
+using tqex_tl::FsstEqualsVolatileFlat;
+using tqex_tl::FsstExtractHostEarlyExit;
+using tqex_tl::FsstHashBytes64;
+using tqex_tl::FsstHashBytes64WithLen;
 using tqex_tl::FsstMeasureLen;
+using tqex_tl::FsstMeasureUtf8Len;
+using tqex_tl::FsstPrefix64;
+using tqex_tl::FsstPrefix64At;
 using tqex_tl::HashBytes64;
 using tqex_tl::LoadBigEndianPrefix64;
+using tqex_tl::LoadBigEndianPrefix64At;
 using tqex_tl::MixPairHash1;
 using tqex_tl::MixPairHash2;
 using tqex_tl::MixU64To32;
+using tqex_tl::UnpackBitpackedU32;
+using tqex_tl::ValidityBitIsValid;
+using tqex_tl::VarcharNativeReadBackwards;
+using tqex_tl::VarcharNativeReadLocalDictEntry;
+using tqex_tl::VarcharNativeRowSpan;
