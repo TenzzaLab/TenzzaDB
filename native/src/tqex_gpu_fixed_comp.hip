@@ -1,24 +1,5548 @@
 // SPDX-License-Identifier: Apache-2.0
-// Native compressed fixed-width column upload & 2-tier GPU execution engine.
-// Compile-time foundation stub (CUDA & AMD ROCm HIP portable, zero LibTorch).
+// Native compressed fixed-width column upload & 2-tier GPU execution engine
+// (Constant, RLE, 4-mode BitPacking, Uncompressed + per-segment validity bitmasks).
+// Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero spin-waits, zero LibTorch).
+#include "tqex_fast_pool.hpp"
 #include "tqex_gpu_column_store_internal.hpp"
 
 namespace tqex_gpu_store_internal {
 
-int StoreUploadFixedComp(ColKey /*key*/, const TqexFixedCompSegInput * /*segs*/,
-                         uint32_t /*num_segs*/, uint64_t /*total_rows*/,
-                         int32_t /*src_width_bytes*/, int32_t /*is_signed*/,
-                         int32_t /*has_null*/) {
-    return -1;
+namespace {
+
+constexpr uint32_t kBpGroupSize = 2048u;
+constexpr uint32_t kFixedCompMaxCands = 16384u;
+constexpr uint64_t kFixedCompEmptyMask = 0x5A5A5A5A5A5A5A5AULL;
+constexpr uint32_t kFixedCompSketchBits = 23u;
+constexpr uint32_t kFixedCompSketchSize = 1u << kFixedCompSketchBits; // 32 MiB L2-resident sketch
+constexpr uint32_t kFixedCompSketchMask = kFixedCompSketchSize - 1u;
+constexpr uint32_t kFixedCompInlineMaxBatch = 256u;
+constexpr uint64_t kFixedCompMaxSubCapPerGroup = 1ULL << 24;
+constexpr uint64_t kFixedCompMaxSubCapTotal = 1ULL << 26;
+constexpr uint32_t kFixedCompTileRows = 1u << 20; // 1M rows per tight-VRAM streaming tile
+
+// ============================================================================
+// 1. Unaligned-Safe Device Helpers, Validity Bitmasks & BitPacking Unpacker
+// ============================================================================
+
+__device__ __forceinline__ uint16_t ReadUnalignedU16(const uint8_t *p) {
+    return static_cast<uint16_t>(p[0]) | static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8);
 }
 
-int StoreUploadSparseRgFixed(uint64_t /*table_hash*/, uint64_t /*row_count*/,
-                             uint32_t /*col_idx*/, uint32_t /*rg_idx*/,
-                             uint64_t /*rg_start*/, uint32_t /*rg_count*/,
-                             const TqexFixedCompSegInput * /*segs*/, uint32_t /*num_segs*/,
-                             int32_t /*src_width_bytes*/, int32_t /*is_signed*/,
-                             int32_t /*has_null*/) {
-    return -1;
+__device__ __forceinline__ uint32_t ReadUnalignedU32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+__device__ __forceinline__ uint64_t ReadUnalignedU64(const uint8_t *p) {
+    return static_cast<uint64_t>(ReadUnalignedU32(p)) |
+           (static_cast<uint64_t>(ReadUnalignedU32(p + 4)) << 32);
+}
+
+__device__ __forceinline__ uint64_t ReadUnalignedRawU(const uint8_t *p, uint8_t width) {
+    if (width == 1u) return static_cast<uint64_t>(p[0]);
+    if (width == 2u) return static_cast<uint64_t>(ReadUnalignedU16(p));
+    if (width == 4u) return static_cast<uint64_t>(ReadUnalignedU32(p));
+    return ReadUnalignedU64(p);
+}
+
+__host__ __device__ __forceinline__ int64_t ExtendFixedRaw(uint64_t raw, uint8_t width,
+                                                           uint8_t is_signed) {
+    if (width == 1u) {
+        return is_signed ? static_cast<int64_t>(static_cast<int8_t>(raw))
+                         : static_cast<int64_t>(static_cast<uint8_t>(raw));
+    }
+    if (width == 2u) {
+        return is_signed ? static_cast<int64_t>(static_cast<int16_t>(raw))
+                         : static_cast<int64_t>(static_cast<uint16_t>(raw));
+    }
+    if (width == 4u) {
+        return is_signed ? static_cast<int64_t>(static_cast<int32_t>(raw))
+                         : static_cast<int64_t>(static_cast<uint32_t>(raw));
+    }
+    return static_cast<int64_t>(raw);
+}
+
+// Exact signed 128-bit accumulation of (val * weight) into (acc_hi << 32) + acc_lo.
+// Valid for any int64_t val and any weight <= 2^31.
+__host__ __device__ __forceinline__ void AddWeighted128(int64_t &acc_hi, int64_t &acc_lo,
+                                                        int64_t val, uint64_t weight) {
+    if (weight == 0ULL) return;
+    const int64_t vlo = val & 0xFFFFFFFFLL;
+    const int64_t vhi = (val - vlo) >> 32;
+    const int64_t prod_lo = static_cast<int64_t>(static_cast<uint64_t>(vlo) * weight);
+    const int64_t lo_part = prod_lo & 0xFFFFFFFFLL;
+    const int64_t carry = (prod_lo - lo_part) >> 32;
+    acc_lo += lo_part;
+    acc_hi += vhi * static_cast<int64_t>(weight) + carry;
+}
+
+__host__ __device__ __forceinline__ void Normalize128(int64_t &hi, int64_t &lo) {
+    const int64_t lo_part = lo & 0xFFFFFFFFLL;
+    hi += (lo - lo_part) >> 32;
+    lo = lo_part;
+}
+
+__host__ __device__ __forceinline__ bool EvalReducePred(int64_t v, int32_t pred_op,
+                                                        int64_t cmp_val) {
+    if (pred_op == PRED_NE) return v != cmp_val;
+    if (pred_op == PRED_EQ) return v == cmp_val;
+    if (pred_op == PRED_GT) return v > cmp_val;
+    return v < cmp_val;
+}
+
+__device__ __forceinline__ bool SegRowValidDev(const FixedCompSegDesc &seg,
+                                               const uint64_t *__restrict__ d_valid_bits,
+                                               uint32_t local_row) {
+    if (seg.valid_kind == TQEX_VALID_ALL_VALID) return true;
+    if (seg.valid_kind == TQEX_VALID_ALL_NULL) return false;
+    const uint64_t *words = d_valid_bits + (seg.valid_off >> 3);
+    return ((words[local_row >> 6] >> (local_row & 63u)) & 1ULL) != 0ULL;
+}
+
+__device__ __forceinline__ uint32_t CountValidRangeDev(const FixedCompSegDesc &seg,
+                                                       const uint64_t *__restrict__ d_valid_bits,
+                                                       uint32_t start_row, uint32_t count) {
+    if (count == 0u || seg.valid_kind == TQEX_VALID_ALL_NULL) return 0u;
+    if (seg.valid_kind == TQEX_VALID_ALL_VALID) return count;
+    const uint64_t *words = d_valid_bits + (seg.valid_off >> 3);
+    const uint32_t end_row = start_row + count;
+    const uint32_t w0 = start_row >> 6;
+    const uint32_t w1 = (end_row - 1u) >> 6;
+    const uint32_t b0 = start_row & 63u;
+    const uint32_t b1 = (end_row - 1u) & 63u;
+    const uint64_t mask0 = (~0ULL) << b0;
+    const uint64_t mask1 = (b1 == 63u) ? (~0ULL) : ((1ULL << (b1 + 1u)) - 1ULL);
+    if (w0 == w1) {
+        return static_cast<uint32_t>(__popcll(words[w0] & mask0 & mask1));
+    }
+    uint32_t total = static_cast<uint32_t>(__popcll(words[w0] & mask0));
+    for (uint32_t w = w0 + 1u; w < w1; ++w) {
+        total += static_cast<uint32_t>(__popcll(words[w]));
+    }
+    total += static_cast<uint32_t>(__popcll(words[w1] & mask1));
+    return total;
+}
+
+__device__ __forceinline__ bool HasAnyValidInRangeDev(const FixedCompSegDesc &seg,
+                                                      const uint64_t *__restrict__ d_valid_bits,
+                                                      uint32_t start_row, uint32_t count) {
+    if (count == 0u || seg.valid_kind == TQEX_VALID_ALL_NULL) return false;
+    if (seg.valid_kind == TQEX_VALID_ALL_VALID) return true;
+    const uint64_t *words = d_valid_bits + (seg.valid_off >> 3);
+    const uint32_t end_row = start_row + count;
+    const uint32_t w0 = start_row >> 6;
+    const uint32_t w1 = (end_row - 1u) >> 6;
+    const uint32_t b0 = start_row & 63u;
+    const uint32_t b1 = (end_row - 1u) & 63u;
+    const uint64_t mask0 = (~0ULL) << b0;
+    const uint64_t mask1 = (b1 == 63u) ? (~0ULL) : ((1ULL << (b1 + 1u)) - 1ULL);
+    if (w0 == w1) {
+        return (words[w0] & mask0 & mask1) != 0ULL;
+    }
+    if ((words[w0] & mask0) != 0ULL) return true;
+    for (uint32_t w = w0 + 1u; w < w1; ++w) {
+        if (words[w] != 0ULL) return true;
+    }
+    return (words[w1] & mask1) != 0ULL;
+}
+
+// Finds run index k in [0, entry_count - 1] such that prefix[k] <= local_row < prefix[k + 1].
+// Automatically skips zero-length runs anywhere (beginning, middle, or trailing).
+__device__ __forceinline__ uint32_t FindRleRunDev(const uint32_t *__restrict__ prefix,
+                                                  uint32_t entry_count, uint32_t local_row) {
+    uint32_t lo = 1u;
+    uint32_t hi = entry_count;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        if (prefix[mid] <= local_row) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return (lo > 0u) ? (lo - 1u) : 0u;
+}
+
+__device__ __forceinline__ uint32_t FindRleRunBoundedDev(const uint32_t *__restrict__ prefix,
+                                                         uint32_t r_lo, uint32_t r_hi,
+                                                         uint32_t local_row) {
+    uint32_t lo = r_lo + 1u;
+    uint32_t hi = r_hi + 1u;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        if (prefix[mid] <= local_row) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return (lo > 0u) ? (lo - 1u) : r_lo;
+}
+
+__device__ __forceinline__ uint32_t FindSegForRowDev(const FixedCompSegDesc *__restrict__ d_segs,
+                                                     uint32_t seg_lo, uint32_t seg_hi,
+                                                     uint64_t row) {
+    uint32_t lo = seg_lo;
+    uint32_t hi = seg_hi;
+    while (lo + 1u < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        if (d_segs[mid].row_start <= row) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+struct BpGroupHeader {
+    uint8_t mode;
+    uint8_t bit_width;
+    uint32_t payload_off;
+    uint64_t frame_raw;
+    uint64_t const_raw;
+    uint64_t delta_raw;
+};
+
+__device__ __forceinline__ BpGroupHeader DecodeBpGroupHeaderDev(const uint8_t *seg_base,
+                                                                const FixedCompSegDesc &seg,
+                                                                uint32_t group_idx) {
+    BpGroupHeader h{};
+    const uint32_t meta_pos = seg.aux_off - (group_idx + 1u) * 4u;
+    const uint32_t enc = ReadUnalignedU32(seg_base + meta_pos);
+    h.mode = static_cast<uint8_t>(enc >> 24);
+    const uint32_t off = enc & 0x00FFFFFFu;
+    const uint8_t *gptr = seg_base + off;
+    const uint8_t w = seg.src_width;
+    const uint8_t max_bits = static_cast<uint8_t>(w * 8u);
+
+    if (h.mode == TQEX_BP_CONSTANT) {
+        h.const_raw = ReadUnalignedRawU(gptr, w);
+        h.payload_off = off + w;
+    } else if (h.mode == TQEX_BP_CONSTANT_DELTA) {
+        h.frame_raw = ReadUnalignedRawU(gptr, w);
+        h.const_raw = ReadUnalignedRawU(gptr + w, w);
+        h.payload_off = off + 2u * w;
+    } else if (h.mode == TQEX_BP_FOR) {
+        h.frame_raw = ReadUnalignedRawU(gptr, w);
+        uint32_t bw = static_cast<uint32_t>(ReadUnalignedRawU(gptr + w, w));
+        if (bw > max_bits) bw = max_bits;
+        h.bit_width = static_cast<uint8_t>(bw);
+        h.payload_off = off + 2u * w;
+    } else if (h.mode == TQEX_BP_DELTA_FOR) {
+        h.frame_raw = ReadUnalignedRawU(gptr, w);
+        uint32_t bw = static_cast<uint32_t>(ReadUnalignedRawU(gptr + w, w));
+        if (bw > max_bits) bw = max_bits;
+        h.bit_width = static_cast<uint8_t>(bw);
+        h.delta_raw = ReadUnalignedRawU(gptr + 2u * w, w);
+        h.payload_off = off + 3u * w;
+    }
+    return h;
+}
+
+// Cooperatively loads `slice_subblocks` (1..8) 32-element bitpacked sub-blocks from unaligned
+// `src_packed` into 4-byte-aligned shared memory `s_bp[512]` (at most 2048 bytes).
+// Caller MUST call __syncthreads() before overwriting s_bp in the next iteration.
+__device__ __forceinline__ void LoadBpSliceToSmem(const uint8_t *__restrict__ src_packed,
+                                                  uint32_t sub0, uint32_t slice_subblocks,
+                                                  uint32_t bw, uint32_t *__restrict__ s_bp,
+                                                  uint32_t tx) {
+    const uint32_t nbytes = slice_subblocks * 4u * bw;
+    if (nbytes == 0u) return;
+    const uint8_t *__restrict__ in = src_packed + static_cast<size_t>(sub0) * 4u * bw;
+    uint8_t *__restrict__ out = reinterpret_cast<uint8_t *>(s_bp);
+    for (uint32_t b = tx; b < nbytes; b += 256u) {
+        out[b] = in[b];
+    }
+}
+
+// Extracts element `lane` (0..31) of sub-block `sb` (0..7) from 4-byte-aligned `s_bp`.
+// Exact LSB-first FastPFor bit order across 1B/2B/4B/8B and all bit widths 0..64.
+__device__ __forceinline__ uint64_t ExtractBpU64FromSmem(const uint32_t *__restrict__ s_bp,
+                                                         uint32_t sb, uint32_t lane, uint32_t bw) {
+    if (bw == 0u) return 0ULL;
+    const uint32_t *__restrict__ words = s_bp + sb * bw;
+    const uint32_t bit_pos = lane * bw;
+    const uint32_t widx = bit_pos >> 5;
+    const uint32_t shift = bit_pos & 31u;
+    uint64_t val = static_cast<uint64_t>(words[widx]) >> shift;
+    if (shift + bw > 32u) {
+        val |= static_cast<uint64_t>(words[widx + 1u]) << (32u - shift);
+    }
+    if (shift + bw > 64u) {
+        val |= static_cast<uint64_t>(words[widx + 2u]) << (64u - shift);
+    }
+    if (bw < 64u) {
+        val &= (1ULL << bw) - 1ULL;
+    }
+    return val;
+}
+
+// Wave32/wave64-portable block-wide inclusive prefix sum over 256 uint64_t values in SMEM.
+__device__ __forceinline__ void BlockInclusiveScanU64(uint64_t *__restrict__ s_scan, uint32_t tx) {
+    __syncthreads();
+    for (uint32_t off = 1u; off < 256u; off <<= 1u) {
+        const uint64_t add = (tx >= off) ? s_scan[tx - off] : 0ULL;
+        __syncthreads();
+        s_scan[tx] += add;
+        __syncthreads();
+    }
+}
+
+// ============================================================================
+// 2. Upload Engine: GPU RLE Prefix Sum + PinnedRingPool Async Staging
+// ============================================================================
+
+__global__ void BuildRlePrefixKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                     const uint8_t *__restrict__ d_payload,
+                                     const uint32_t *__restrict__ d_rle_seg_ids,
+                                     uint32_t num_rle_segs,
+                                     uint32_t *__restrict__ d_rle_prefix) {
+    __shared__ uint32_t s_scan[256];
+    const uint32_t tx = threadIdx.x;
+    for (uint32_t idx = blockIdx.x; idx < num_rle_segs; idx += gridDim.x) {
+        const FixedCompSegDesc seg = d_segs[d_rle_seg_ids[idx]];
+        const uint32_t E = seg.entry_count;
+        const uint8_t *counts_ptr = d_payload + seg.payload_off + seg.aux_off;
+        uint32_t *out_prefix = d_rle_prefix + seg.rle_prefix_off;
+
+        uint32_t carry = 0u;
+        for (uint32_t base = 0u; base < E; base += 256u) {
+            const uint32_t k = base + tx;
+            const uint32_t rl =
+                (k < E) ? static_cast<uint32_t>(ReadUnalignedU16(counts_ptr + k * 2u)) : 0u;
+            s_scan[tx] = rl;
+            __syncthreads();
+            for (uint32_t off = 1u; off < 256u; off <<= 1u) {
+                const uint32_t add = (tx >= off) ? s_scan[tx - off] : 0u;
+                __syncthreads();
+                s_scan[tx] += add;
+                __syncthreads();
+            }
+            if (k < E) {
+                // Exclusive prefix sum: prefix[k] = sum(rl[0..k-1]); safely handles rl == 0.
+                out_prefix[k] = carry + (s_scan[tx] - rl);
+            }
+            carry += s_scan[255u];
+            __syncthreads();
+        }
+        if (tx == 0u) {
+            out_prefix[E] = carry;
+        }
+        __syncthreads();
+    }
+}
+
+static bool EnsureDevice0() {
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess || dev != 0) {
+        if (hipSetDevice(0) != hipSuccess) return false;
+    }
+    return true;
+}
+
+static size_t GetDeviceL2BytesFixedComp() {
+    static const size_t kCached = []() -> size_t {
+        int dev = 0;
+        int l2 = 0;
+        if (hipGetDevice(&dev) == hipSuccess &&
+            hipDeviceGetAttribute(&l2, hipDeviceAttributeL2CacheSize, dev) == hipSuccess &&
+            l2 >= (4 << 20)) {
+            return static_cast<size_t>(l2);
+        }
+        return 48ULL << 20;
+    }();
+    return kCached;
+}
+
+// Helper for streaming pinned H2D chunks through ONE PinnedSlotLease (<= 32 MiB/slot,
+// strictly outside Scratch().mu).
+struct PinnedStager {
+    tqex_fast_pool::PinnedSlotLease &slot;
+    size_t used = 0;
+
+    explicit PinnedStager(tqex_fast_pool::PinnedSlotLease &s) : slot(s) {}
+
+    bool SyncAndReset() {
+        if (used == 0u) return true;
+        if (hipEventRecord(slot.event, slot.stream) != hipSuccess ||
+            hipEventSynchronize(slot.event) != hipSuccess) {
+            return false;
+        }
+        used = 0u;
+        return true;
+    }
+
+    bool StageAndCopy(void *d_dst, const void *h_src, size_t copy_bytes, size_t pad_zero_bytes = 0u) {
+        const size_t total = copy_bytes + pad_zero_bytes;
+        if (total == 0u) return true;
+        const uint8_t *src = static_cast<const uint8_t *>(h_src);
+        uint8_t *dst = static_cast<uint8_t *>(d_dst);
+        if (total <= slot.bytes) {
+            if (used + total > slot.bytes) {
+                if (!SyncAndReset()) return false;
+            }
+            uint8_t *stage = slot.pinned + used;
+            if (copy_bytes > 0u) std::memcpy(stage, src, copy_bytes);
+            if (pad_zero_bytes > 0u) std::memset(stage + copy_bytes, 0, pad_zero_bytes);
+            if (hipMemcpyAsync(dst, stage, total, hipMemcpyHostToDevice, slot.stream) != hipSuccess) {
+                return false;
+            }
+            used += total;
+            return true;
+        }
+        // Oversized single buffer (> 32 MiB): flush current batch, then stream in <= slot.bytes chunks.
+        if (!SyncAndReset()) return false;
+        size_t off = 0u;
+        while (off < copy_bytes) {
+            const size_t chunk = std::min<size_t>(slot.bytes, copy_bytes - off);
+            std::memcpy(slot.pinned, src + off, chunk);
+            if (hipMemcpyAsync(dst + off, slot.pinned, chunk, hipMemcpyHostToDevice, slot.stream) !=
+                hipSuccess) {
+                return false;
+            }
+            if (hipEventRecord(slot.event, slot.stream) != hipSuccess ||
+                hipEventSynchronize(slot.event) != hipSuccess) {
+                return false;
+            }
+            off += chunk;
+        }
+        if (pad_zero_bytes > 0u) {
+            if (hipMemsetAsync(dst + copy_bytes, 0, pad_zero_bytes, slot.stream) != hipSuccess) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+static std::shared_ptr<GpuFixedCompCol> BuildFixedCompCol(
+    const TqexFixedCompSegInput *segs, uint32_t num_segs, uint64_t total_rows,
+    int32_t src_width_bytes, int32_t is_signed_i, int32_t has_null_i,
+    uint64_t allowed_base_row = 0ULL) {
+    if (!segs || num_segs == 0u || total_rows == 0ULL) return nullptr;
+    if (src_width_bytes != 1 && src_width_bytes != 2 && src_width_bytes != 4 &&
+        src_width_bytes != 8) {
+        return nullptr;
+    }
+    if (!EnsureDevice0()) return nullptr;
+
+    auto col = std::make_shared<GpuFixedCompCol>();
+    col->total_rows = total_rows;
+    col->src_width = static_cast<uint8_t>(src_width_bytes);
+    col->is_signed = (is_signed_i != 0);
+
+    col->h_segs.reserve(num_segs);
+    col->h_seg_min.reserve(num_segs);
+    col->h_seg_max.reserve(num_segs);
+
+    std::vector<uint32_t> src_indices;
+    src_indices.reserve(num_segs);
+    std::vector<uint32_t> rle_seg_ids;
+
+    uint64_t payload_cursor = 0ULL;
+    uint64_t valid_cursor = 0ULL;
+    uint64_t rle_prefix_cursor = 0ULL;
+    uint64_t accum_rows = 0ULL;
+    uint64_t rle_nonnull_rows = 0ULL;
+
+    bool any_seg_has_null = (has_null_i != 0);
+    bool any_nonnull_seg = false;
+    bool all_nonnull_have_minmax = true;
+    int64_t gmin = std::numeric_limits<int64_t>::max();
+    int64_t gmax = std::numeric_limits<int64_t>::min();
+
+    uint64_t base_row = 0ULL;
+    bool base_row_set = false;
+
+    for (uint32_t i = 0u; i < num_segs; ++i) {
+        const TqexFixedCompSegInput &in = segs[i];
+        if (in.row_count == 0u) continue;
+        if (!base_row_set) {
+            base_row = in.row_start;
+            if (base_row != 0ULL && base_row != allowed_base_row) return nullptr;
+            base_row_set = true;
+        }
+        if (in.row_start != base_row + accum_rows) return nullptr;
+
+        const uint8_t w = (in.src_width != 0u) ? in.src_width : col->src_width;
+        if (w != 1u && w != 2u && w != 4u && w != 8u) return nullptr;
+
+        FixedCompSegDesc d{};
+        d.row_start = accum_rows; // always normalized 0-based within this GpuFixedCompCol
+        d.row_count = in.row_count;
+        d.encoding = in.encoding;
+        d.src_width = w;
+        d.is_signed = (in.is_signed != 0u) ? 1u : 0u;
+        d.seg_has_null = (in.seg_has_null != 0u) ? 1u : 0u;
+        d.valid_kind = in.valid_kind;
+        d.const_val = in.const_val;
+
+        // Validate validity descriptor
+        if (d.encoding == TQEX_FIXED_SEG_CONST_ALL_NULL) {
+            d.valid_kind = TQEX_VALID_ALL_NULL;
+            d.seg_has_null = 1u;
+        } else if (d.valid_kind == TQEX_VALID_ALL_NULL) {
+            d.seg_has_null = 1u;
+        } else if (d.valid_kind == TQEX_VALID_BITMASK) {
+            const uint64_t need_valid = ((static_cast<uint64_t>(d.row_count) + 63ULL) / 64ULL) * 8ULL;
+            if (!in.valid_bits_ptr || static_cast<uint64_t>(in.valid_bytes) < need_valid) {
+                return nullptr;
+            }
+            d.seg_has_null = 1u;
+            d.valid_off = valid_cursor;
+            d.valid_bytes = static_cast<uint32_t>(need_valid);
+            valid_cursor += (need_valid + 7ULL) & ~7ULL;
+        } else if (d.valid_kind != TQEX_VALID_ALL_VALID) {
+            return nullptr;
+        }
+        if (d.seg_has_null != 0u) any_seg_has_null = true;
+
+        // Validate encoding & payload bounds
+        if (d.encoding == TQEX_FIXED_SEG_CONST_VAL || d.encoding == TQEX_FIXED_SEG_CONST_ALL_NULL) {
+            d.payload_off = 0ULL;
+            d.payload_bytes = 0u;
+        } else if (d.encoding == TQEX_FIXED_SEG_RLE) {
+            if (!in.payload_ptr || in.payload_bytes < 8u || in.aux_off < 8u ||
+                in.aux_off > in.payload_bytes || in.entry_count == 0u) {
+                return nullptr;
+            }
+            if ((in.aux_off - 8u) / w < in.entry_count) return nullptr;
+            if ((in.payload_bytes - in.aux_off) / sizeof(uint16_t) < in.entry_count) return nullptr;
+            if (rle_prefix_cursor + static_cast<uint64_t>(in.entry_count) + 1ULL >
+                static_cast<uint64_t>(UINT32_MAX)) {
+                return nullptr;
+            }
+            d.payload_off = payload_cursor; // 256B aligned => payload_off + 8 is always 8B aligned
+            d.payload_bytes = in.payload_bytes;
+            d.aux_off = in.aux_off;
+            d.entry_count = in.entry_count;
+            d.rle_prefix_off = static_cast<uint32_t>(rle_prefix_cursor);
+            rle_prefix_cursor += static_cast<uint64_t>(in.entry_count) + 1ULL;
+            payload_cursor += Align256(static_cast<size_t>(in.payload_bytes));
+            rle_seg_ids.push_back(static_cast<uint32_t>(col->h_segs.size()));
+        } else if (d.encoding == TQEX_FIXED_SEG_BITPACKING) {
+            const uint32_t expected_groups = (d.row_count + kBpGroupSize - 1u) / kBpGroupSize;
+            const uint32_t groups = (in.entry_count != 0u) ? in.entry_count : expected_groups;
+            if (!in.payload_ptr || in.payload_bytes < 8u || in.aux_off < 8u ||
+                in.aux_off > in.payload_bytes || groups != expected_groups ||
+                in.aux_off < 8u + groups * 4u) {
+                return nullptr;
+            }
+            d.payload_off = payload_cursor;
+            d.payload_bytes = in.payload_bytes;
+            d.aux_off = in.aux_off;
+            d.entry_count = groups;
+            payload_cursor += Align256(static_cast<size_t>(in.payload_bytes));
+        } else if (d.encoding == TQEX_FIXED_SEG_UNCOMPRESSED) {
+            if (!in.payload_ptr ||
+                static_cast<uint64_t>(d.row_count) * static_cast<uint64_t>(w) >
+                    static_cast<uint64_t>(in.payload_bytes)) {
+                return nullptr;
+            }
+            d.payload_off = payload_cursor;
+            d.payload_bytes = in.payload_bytes;
+            payload_cursor += Align256(static_cast<size_t>(in.payload_bytes));
+        } else {
+            return nullptr;
+        }
+
+        // Direct BaseStatistics ZoneMap import (zero CPU scan / decompression)
+        if (d.encoding == TQEX_FIXED_SEG_CONST_ALL_NULL || d.valid_kind == TQEX_VALID_ALL_NULL) {
+            d.min_val = std::numeric_limits<int64_t>::max();
+            d.max_val = std::numeric_limits<int64_t>::min();
+            d.has_minmax = 0u;
+        } else {
+            any_nonnull_seg = true;
+            if (d.encoding == TQEX_FIXED_SEG_CONST_VAL) {
+                d.min_val = d.const_val;
+                d.max_val = d.const_val;
+                d.has_minmax = 1u;
+            } else if (in.has_minmax != 0 && in.min_val <= in.max_val) {
+                d.min_val = in.min_val;
+                d.max_val = in.max_val;
+                d.has_minmax = 1u;
+            } else {
+                d.min_val = std::numeric_limits<int64_t>::max();
+                d.max_val = std::numeric_limits<int64_t>::min();
+                d.has_minmax = 0u;
+                all_nonnull_have_minmax = false;
+            }
+            if (d.has_minmax != 0u) {
+                if (d.min_val < gmin) gmin = d.min_val;
+                if (d.max_val > gmax) gmax = d.max_val;
+            }
+        }
+
+        if ((d.encoding == TQEX_FIXED_SEG_RLE || d.encoding == TQEX_FIXED_SEG_CONST_VAL) &&
+            d.seg_has_null == 0u && d.valid_kind == TQEX_VALID_ALL_VALID) {
+            rle_nonnull_rows += d.row_count;
+        }
+
+        col->h_segs.push_back(d);
+        col->h_seg_min.push_back(d.min_val);
+        col->h_seg_max.push_back(d.max_val);
+        src_indices.push_back(i);
+        accum_rows += d.row_count;
+    }
+
+    if (accum_rows != total_rows || col->h_segs.empty()) return nullptr;
+
+    col->num_segs = static_cast<uint32_t>(col->h_segs.size());
+    col->has_null = any_seg_has_null;
+    if (any_nonnull_seg && all_nonnull_have_minmax && gmin <= gmax) {
+        col->has_minmax = true;
+        col->min_val = gmin;
+        col->max_val = gmax;
+    } else {
+        col->has_minmax = false;
+        col->min_val = 0;
+        col->max_val = 0;
+    }
+    col->rle_row_fraction =
+        static_cast<float>(static_cast<double>(rle_nonnull_rows) / static_cast<double>(total_rows));
+
+    const size_t alloc_payload = std::max<size_t>(256u, static_cast<size_t>(payload_cursor));
+    const size_t alloc_valid = (valid_cursor > 0ULL) ? Align256(static_cast<size_t>(valid_cursor)) : 0u;
+    const size_t alloc_segs = Align256(static_cast<size_t>(col->num_segs) * sizeof(FixedCompSegDesc));
+    const size_t alloc_rle_prefix =
+        (rle_prefix_cursor > 0ULL) ? Align256(static_cast<size_t>(rle_prefix_cursor) * sizeof(uint32_t)) : 0u;
+
+    col->payload_bytes = alloc_payload;
+    col->valid_bytes = alloc_valid;
+    col->rle_prefix_count = static_cast<size_t>(rle_prefix_cursor);
+    col->vram_bytes = alloc_payload + alloc_valid + alloc_segs + alloc_rle_prefix;
+
+    // Proactively enforce unified budget strictly outside Store().mu for hipFree.
+    {
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> lk(Store().mu);
+            Store().EvictForLocked(col->vram_bytes, garbage);
+        }
+        garbage.clear();
+    }
+
+    if (!StoreAllocWithEvict(&col->d_payload, alloc_payload, nullptr)) return nullptr;
+    if (alloc_valid > 0u && !StoreAllocWithEvict(&col->d_valid_bits, alloc_valid, nullptr)) {
+        return nullptr;
+    }
+    if (!StoreAllocWithEvict(&col->d_segs, alloc_segs, nullptr)) return nullptr;
+    if (alloc_rle_prefix > 0u &&
+        !StoreAllocWithEvict(&col->d_rle_prefix, alloc_rle_prefix, nullptr)) {
+        return nullptr;
+    }
+
+    // Optional small device array for RLE segment indices (only during upload prefix build).
+    uint32_t *d_rle_ids_tmp = nullptr;
+    struct TmpDevGuard {
+        uint32_t **ptr;
+        ~TmpDevGuard() {
+            if (*ptr) (void)hipFree(*ptr);
+        }
+    } rle_ids_guard{&d_rle_ids_tmp};
+    if (!rle_seg_ids.empty()) {
+        if (!StoreAllocWithEvict(&d_rle_ids_tmp,
+                                 Align256(rle_seg_ids.size() * sizeof(uint32_t)), nullptr)) {
+            return nullptr;
+        }
+    }
+
+    // Acquire at most ONE PinnedSlotLease strictly outside Scratch().mu and Store().mu.
+    const size_t total_h2d =
+        static_cast<size_t>(payload_cursor) + static_cast<size_t>(valid_cursor) +
+        static_cast<size_t>(col->num_segs) * sizeof(FixedCompSegDesc) +
+        rle_seg_ids.size() * sizeof(uint32_t);
+    const size_t req_slot =
+        std::min<size_t>(std::max<size_t>(total_h2d, 4096u), tqex_fast_pool::kPinnedSlotBytes);
+    tqex_fast_pool::PinnedSlotLease slot = tqex_fast_pool::AcquirePinnedSlot(req_slot, true);
+    if (!slot.valid) return nullptr;
+
+    PinnedStager stager(slot);
+
+    // 1. Upload segment payloads (each padded to 256B boundary so payload_off is 256B aligned)
+    if (payload_cursor == 0ULL) {
+        if (hipMemsetAsync(col->d_payload, 0, alloc_payload, slot.stream) != hipSuccess) {
+            return nullptr;
+        }
+    } else {
+        for (uint32_t s = 0u; s < col->num_segs; ++s) {
+            const FixedCompSegDesc &d = col->h_segs[s];
+            if (d.payload_bytes == 0u) continue;
+            const TqexFixedCompSegInput &in = segs[src_indices[s]];
+            const size_t aligned = Align256(static_cast<size_t>(d.payload_bytes));
+            const size_t pad = aligned - static_cast<size_t>(d.payload_bytes);
+            if (!stager.StageAndCopy(col->d_payload + d.payload_off, in.payload_ptr,
+                                     static_cast<size_t>(d.payload_bytes), pad)) {
+                return nullptr;
+            }
+        }
+    }
+
+    // 2. Upload packed validity bitmasks (8B aligned)
+    if (valid_cursor > 0ULL) {
+        for (uint32_t s = 0u; s < col->num_segs; ++s) {
+            const FixedCompSegDesc &d = col->h_segs[s];
+            if (d.valid_kind != TQEX_VALID_BITMASK || d.valid_bytes == 0u) continue;
+            const TqexFixedCompSegInput &in = segs[src_indices[s]];
+            const size_t aligned = (static_cast<size_t>(d.valid_bytes) + 7u) & ~7u;
+            const size_t pad = aligned - static_cast<size_t>(d.valid_bytes);
+            if (!stager.StageAndCopy(reinterpret_cast<uint8_t *>(col->d_valid_bits) + d.valid_off,
+                                     in.valid_bits_ptr, static_cast<size_t>(d.valid_bytes), pad)) {
+                return nullptr;
+            }
+        }
+    }
+
+    // 3. Upload FixedCompSegDesc array
+    if (!stager.StageAndCopy(col->d_segs, col->h_segs.data(),
+                             static_cast<size_t>(col->num_segs) * sizeof(FixedCompSegDesc))) {
+        return nullptr;
+    }
+
+    // 4. Compute GPU RLE prefix sums on slot.stream
+    if (!rle_seg_ids.empty()) {
+        if (!stager.StageAndCopy(d_rle_ids_tmp, rle_seg_ids.data(),
+                                 rle_seg_ids.size() * sizeof(uint32_t))) {
+            return nullptr;
+        }
+        const uint32_t nr = static_cast<uint32_t>(rle_seg_ids.size());
+        const uint32_t grid = std::min<uint32_t>(nr, 4096u);
+        BuildRlePrefixKernel<<<grid, 256, 0, slot.stream>>>(col->d_segs, col->d_payload,
+                                                            d_rle_ids_tmp, nr, col->d_rle_prefix);
+        if (hipGetLastError() != hipSuccess) return nullptr;
+    }
+
+    // Ensure all H2D copies & RLE prefix scans finish before publishing into Store().
+    if (hipEventRecord(slot.event, slot.stream) != hipSuccess ||
+        hipEventSynchronize(slot.event) != hipSuccess) {
+        return nullptr;
+    }
+    slot.Release();
+    return col;
+}
+
+// ============================================================================
+// 3. Tier B GPU Warp-Unpack Kernels (Full Column & 2M-Row Tile Streaming)
+// ============================================================================
+
+template <class DstT>
+__global__ void UnpackFixedCompRangeKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                           const uint8_t *__restrict__ d_payload,
+                                           const uint64_t *__restrict__ d_valid_bits,
+                                           const uint32_t *__restrict__ d_rle_prefix,
+                                           uint32_t seg_lo, uint32_t seg_hi,
+                                           uint64_t tile_start, uint32_t tile_rows,
+                                           DstT *__restrict__ d_out_data,
+                                           uint8_t *__restrict__ d_out_valid) {
+    __shared__ uint32_t s_bp[512];
+    __shared__ uint64_t s_scan[256];
+    __shared__ uint32_t s_meta[4];
+
+    const uint32_t tx = threadIdx.x;
+    const uint64_t tile_end = tile_start + static_cast<uint64_t>(tile_rows);
+    const uint64_t num_chunks = (static_cast<uint64_t>(tile_rows) + 2047ULL) / 2048ULL;
+
+    for (uint64_t chunk = blockIdx.x; chunk < num_chunks; chunk += gridDim.x) {
+        const uint64_t c_start = tile_start + chunk * 2048ULL;
+        const uint64_t c_end = (c_start + 2048ULL < tile_end) ? (c_start + 2048ULL) : tile_end;
+        if (c_start >= c_end) continue;
+
+        if (tx == 0u) {
+            s_meta[0] = FindSegForRowDev(d_segs, seg_lo, seg_hi, c_start);
+        }
+        __syncthreads();
+        uint32_t s_idx = s_meta[0];
+
+        uint64_t cur = c_start;
+        while (cur < c_end && s_idx < seg_hi) {
+            const FixedCompSegDesc seg = d_segs[s_idx];
+            const uint64_t seg_end = seg.row_start + static_cast<uint64_t>(seg.row_count);
+            if (seg_end <= cur) {
+                ++s_idx;
+                continue;
+            }
+            const uint64_t sub_start = cur;
+            const uint64_t sub_end = (seg_end < c_end) ? seg_end : c_end;
+            const uint32_t loc_start = static_cast<uint32_t>(sub_start - seg.row_start);
+            const uint32_t loc_end = static_cast<uint32_t>(sub_end - seg.row_start);
+            const uint32_t sub_n = loc_end - loc_start;
+            const uint32_t out_base = static_cast<uint32_t>(sub_start - tile_start);
+
+            if (seg.encoding == TQEX_FIXED_SEG_CONST_ALL_NULL ||
+                seg.valid_kind == TQEX_VALID_ALL_NULL) {
+                for (uint32_t i = tx; i < sub_n; i += 256u) {
+                    d_out_data[out_base + i] = static_cast<DstT>(0);
+                    if (d_out_valid) d_out_valid[out_base + i] = 0u;
+                }
+            } else if (seg.encoding == TQEX_FIXED_SEG_CONST_VAL) {
+                const DstT cv = static_cast<DstT>(seg.const_val);
+                if (!d_out_valid) {
+                    for (uint32_t i = tx; i < sub_n; i += 256u) {
+                        d_out_data[out_base + i] = cv;
+                    }
+                } else {
+                    for (uint32_t i = tx; i < sub_n; i += 256u) {
+                        d_out_data[out_base + i] = cv;
+                        d_out_valid[out_base + i] =
+                            SegRowValidDev(seg, d_valid_bits, loc_start + i) ? 1u : 0u;
+                    }
+                }
+            } else if (seg.encoding == TQEX_FIXED_SEG_UNCOMPRESSED) {
+                const uint8_t *base = d_payload + seg.payload_off;
+                const uint8_t w = seg.src_width;
+                const uint8_t sgn = seg.is_signed;
+                for (uint32_t i = tx; i < sub_n; i += 256u) {
+                    const uint32_t lr = loc_start + i;
+                    const uint64_t raw = ReadUnalignedRawU(base + static_cast<size_t>(lr) * w, w);
+                    d_out_data[out_base + i] = static_cast<DstT>(ExtendFixedRaw(raw, w, sgn));
+                    if (d_out_valid) {
+                        d_out_valid[out_base + i] =
+                            SegRowValidDev(seg, d_valid_bits, lr) ? 1u : 0u;
+                    }
+                }
+            } else if (seg.encoding == TQEX_FIXED_SEG_RLE) {
+                const uint32_t *prefix = d_rle_prefix + seg.rle_prefix_off;
+                const uint8_t *vals_ptr = d_payload + seg.payload_off + 8u;
+                const uint8_t w = seg.src_width;
+                const uint8_t sgn = seg.is_signed;
+                if (tx == 0u) {
+                    s_meta[1] = FindRleRunDev(prefix, seg.entry_count, loc_start);
+                    s_meta[2] = FindRleRunDev(prefix, seg.entry_count, loc_end - 1u);
+                }
+                __syncthreads();
+                const uint32_t r_lo = s_meta[1];
+                const uint32_t r_hi = s_meta[2];
+                if (r_lo == r_hi) {
+                    const DstT v = static_cast<DstT>(
+                        ExtendFixedRaw(ReadUnalignedRawU(vals_ptr + static_cast<size_t>(r_lo) * w, w),
+                                       w, sgn));
+                    for (uint32_t i = tx; i < sub_n; i += 256u) {
+                        d_out_data[out_base + i] = v;
+                        if (d_out_valid) {
+                            d_out_valid[out_base + i] =
+                                SegRowValidDev(seg, d_valid_bits, loc_start + i) ? 1u : 0u;
+                        }
+                    }
+                } else {
+                    for (uint32_t i = tx; i < sub_n; i += 256u) {
+                        const uint32_t lr = loc_start + i;
+                        const uint32_t rk = FindRleRunBoundedDev(prefix, r_lo, r_hi, lr);
+                        const uint64_t raw =
+                            ReadUnalignedRawU(vals_ptr + static_cast<size_t>(rk) * w, w);
+                        d_out_data[out_base + i] = static_cast<DstT>(ExtendFixedRaw(raw, w, sgn));
+                        if (d_out_valid) {
+                            d_out_valid[out_base + i] =
+                                SegRowValidDev(seg, d_valid_bits, lr) ? 1u : 0u;
+                        }
+                    }
+                }
+            } else if (seg.encoding == TQEX_FIXED_SEG_BITPACKING) {
+                const uint8_t *seg_base = d_payload + seg.payload_off;
+                const uint8_t w = seg.src_width;
+                const uint8_t sgn = seg.is_signed;
+                const uint32_t g_lo = loc_start / kBpGroupSize;
+                const uint32_t g_hi = (loc_end - 1u) / kBpGroupSize;
+
+                for (uint32_t g = g_lo; g <= g_hi; ++g) {
+                    const uint32_t g_row0 = g * kBpGroupSize;
+                    const uint32_t g_rows =
+                        (g_row0 + kBpGroupSize < seg.row_count) ? kBpGroupSize : (seg.row_count - g_row0);
+                    const uint32_t g_row1 = g_row0 + g_rows;
+                    const uint32_t emit0 = (loc_start > g_row0) ? loc_start : g_row0;
+                    const uint32_t emit1 = (loc_end < g_row1) ? loc_end : g_row1;
+
+                    const BpGroupHeader gh = DecodeBpGroupHeaderDev(seg_base, seg, g);
+                    if (gh.mode == TQEX_BP_CONSTANT) {
+                        const DstT v = static_cast<DstT>(ExtendFixedRaw(gh.const_raw, w, sgn));
+                        for (uint32_t lr = emit0 + tx; lr < emit1; lr += 256u) {
+                            const uint32_t oi = out_base + (lr - loc_start);
+                            d_out_data[oi] = v;
+                            if (d_out_valid) {
+                                d_out_valid[oi] = SegRowValidDev(seg, d_valid_bits, lr) ? 1u : 0u;
+                            }
+                        }
+                    } else if (gh.mode == TQEX_BP_CONSTANT_DELTA) {
+                        for (uint32_t lr = emit0 + tx; lr < emit1; lr += 256u) {
+                            const uint32_t gi = lr - g_row0;
+                            const uint64_t raw =
+                                gh.const_raw * static_cast<uint64_t>(gi) + gh.frame_raw;
+                            const uint32_t oi = out_base + (lr - loc_start);
+                            d_out_data[oi] = static_cast<DstT>(ExtendFixedRaw(raw, w, sgn));
+                            if (d_out_valid) {
+                                d_out_valid[oi] = SegRowValidDev(seg, d_valid_bits, lr) ? 1u : 0u;
+                            }
+                        }
+                    } else if (gh.mode == TQEX_BP_FOR) {
+                        const uint8_t *packed = seg_base + gh.payload_off;
+                        const uint32_t bw = gh.bit_width;
+                        const uint32_t first_tile = (emit0 - g_row0) & ~255u;
+                        const uint32_t last_end = emit1 - g_row0;
+                        for (uint32_t t0 = first_tile; t0 < last_end; t0 += 256u) {
+                            const uint32_t t_rows =
+                                (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                            const uint32_t sub0 = t0 >> 5;
+                            const uint32_t nsubs = (t_rows + 31u) >> 5;
+                            LoadBpSliceToSmem(packed, sub0, nsubs, bw, s_bp, tx);
+                            __syncthreads();
+                            if (tx < t_rows) {
+                                const uint32_t lr = g_row0 + t0 + tx;
+                                if (lr >= emit0 && lr < emit1) {
+                                    const uint64_t u =
+                                        ExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw);
+                                    const uint32_t oi = out_base + (lr - loc_start);
+                                    d_out_data[oi] = static_cast<DstT>(
+                                        ExtendFixedRaw(u + gh.frame_raw, w, sgn));
+                                    if (d_out_valid) {
+                                        d_out_valid[oi] =
+                                            SegRowValidDev(seg, d_valid_bits, lr) ? 1u : 0u;
+                                    }
+                                }
+                            }
+                            __syncthreads();
+                        }
+                    } else if (gh.mode == TQEX_BP_DELTA_FOR) {
+                        // Must scan from gi = 0 up to emit1 - g_row0 so prefix sum is exact.
+                        const uint8_t *packed = seg_base + gh.payload_off;
+                        const uint32_t bw = gh.bit_width;
+                        const uint32_t stop_gi = emit1 - g_row0;
+                        uint64_t carry = gh.delta_raw;
+                        for (uint32_t t0 = 0u; t0 < stop_gi; t0 += 256u) {
+                            const uint32_t t_rows =
+                                (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                            const uint32_t sub0 = t0 >> 5;
+                            const uint32_t nsubs = (t_rows + 31u) >> 5;
+                            LoadBpSliceToSmem(packed, sub0, nsubs, bw, s_bp, tx);
+                            __syncthreads();
+                            uint64_t delta_u = 0ULL;
+                            if (tx < t_rows) {
+                                const uint64_t u =
+                                    ExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw);
+                                delta_u = u + gh.frame_raw;
+                            }
+                            s_scan[tx] = delta_u;
+                            BlockInclusiveScanU64(s_scan, tx);
+                            if (tx < t_rows) {
+                                const uint32_t lr = g_row0 + t0 + tx;
+                                if (lr >= emit0 && lr < emit1) {
+                                    const uint64_t pref = carry + s_scan[tx];
+                                    const uint32_t oi = out_base + (lr - loc_start);
+                                    d_out_data[oi] = static_cast<DstT>(ExtendFixedRaw(pref, w, sgn));
+                                    if (d_out_valid) {
+                                        d_out_valid[oi] =
+                                            SegRowValidDev(seg, d_valid_bits, lr) ? 1u : 0u;
+                                    }
+                                }
+                            }
+                            carry += s_scan[255u];
+                            __syncthreads();
+                        }
+                    }
+                }
+            }
+
+            __syncthreads();
+            cur = sub_end;
+            if (cur >= seg_end) ++s_idx;
+        }
+    }
+}
+
+template <class T>
+__global__ void ComputeFlatBlockMinMaxKernel(const T *__restrict__ vals,
+                                             const uint8_t *__restrict__ valid,
+                                             uint64_t n, uint32_t num_blocks,
+                                             int64_t *__restrict__ d_bmin,
+                                             int64_t *__restrict__ d_bmax) {
+    __shared__ int64_t s_min[256];
+    __shared__ int64_t s_max[256];
+    const uint32_t tx = threadIdx.x;
+
+    for (uint32_t b = blockIdx.x; b < num_blocks; b += gridDim.x) {
+        const uint64_t s = static_cast<uint64_t>(b) * 65536ULL;
+        const uint64_t e = (s + 65536ULL < n) ? (s + 65536ULL) : n;
+        int64_t mn = INT64_MAX;
+        int64_t mx = INT64_MIN;
+        for (uint64_t i = s + tx; i < e; i += 256ULL) {
+            if (!valid || valid[i] != 0u) {
+                const int64_t v = static_cast<int64_t>(vals[i]);
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+        }
+        s_min[tx] = mn;
+        s_max[tx] = mx;
+        __syncthreads();
+        for (uint32_t off = 128u; off > 0u; off >>= 1u) {
+            if (tx < off) {
+                if (s_min[tx + off] < s_min[tx]) s_min[tx] = s_min[tx + off];
+                if (s_max[tx + off] > s_max[tx]) s_max[tx] = s_max[tx + off];
+            }
+            __syncthreads();
+        }
+        if (tx == 0u) {
+            d_bmin[b] = s_min[0];
+            d_bmax[b] = s_max[0];
+        }
+        __syncthreads();
+    }
+}
+
+// ============================================================================
+// 4. Tier A Direct Compressed Reductions (FixedCompReduce)
+// ============================================================================
+
+struct ReduceWorkItem {
+    uint32_t seg_idx;
+    uint32_t start; // RLE entry start, BP group start, or row start
+    uint32_t end;   // RLE entry end, BP group end, or row end
+};
+
+template <int OpKind>
+__global__ void FixedCompReduceRleKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                         const uint8_t *__restrict__ d_payload,
+                                         const uint64_t *__restrict__ d_valid_bits,
+                                         const uint32_t *__restrict__ d_rle_prefix,
+                                         const ReduceWorkItem *__restrict__ items,
+                                         uint32_t num_items,
+                                         int32_t pred_op, int64_t cmp_val,
+                                         int64_t *__restrict__ d_out,
+                                         int32_t *__restrict__ d_mm) {
+    __shared__ int64_t s_a[256];
+    __shared__ int64_t s_b[256];
+    __shared__ int64_t s_c[256];
+    const uint32_t tx = threadIdx.x;
+
+    int64_t l_hi = 0LL, l_lo = 0LL, l_cnt = 0LL;
+    int32_t l_min = INT32_MAX, l_max = INT32_MIN;
+
+    for (uint32_t wi = blockIdx.x; wi < num_items; wi += gridDim.x) {
+        const ReduceWorkItem it = items[wi];
+        const FixedCompSegDesc seg = d_segs[it.seg_idx];
+        const uint8_t *vals_ptr = d_payload + seg.payload_off + 8u;
+        const uint8_t *counts_ptr = d_payload + seg.payload_off + seg.aux_off;
+        const uint32_t *prefix = d_rle_prefix + seg.rle_prefix_off;
+        const uint8_t w = seg.src_width;
+        const uint8_t sgn = seg.is_signed;
+        const bool nonnull = (seg.seg_has_null == 0u && seg.valid_kind == TQEX_VALID_ALL_VALID);
+
+        for (uint32_t k = it.start + tx; k < it.end; k += 256u) {
+            const uint32_t rl = static_cast<uint32_t>(ReadUnalignedU16(counts_ptr + k * 2u));
+            if (rl == 0u) continue;
+            const uint32_t vc = nonnull ? rl : CountValidRangeDev(seg, d_valid_bits, prefix[k], rl);
+            if (vc == 0u) continue;
+            const int64_t v =
+                ExtendFixedRaw(ReadUnalignedRawU(vals_ptr + static_cast<size_t>(k) * w, w), w, sgn);
+            if constexpr (OpKind == RES_OP_FILTER_COUNT) {
+                if (EvalReducePred(v, pred_op, cmp_val)) {
+                    l_cnt += static_cast<int64_t>(vc);
+                }
+            } else if constexpr (OpKind == RES_OP_REDUCE_1COL) {
+                AddWeighted128(l_hi, l_lo, v, static_cast<uint64_t>(vc));
+                l_cnt += static_cast<int64_t>(vc);
+            } else if constexpr (OpKind == RES_OP_MINMAX) {
+                const int32_t v32 = static_cast<int32_t>(v);
+                if (v32 < l_min) l_min = v32;
+                if (v32 > l_max) l_max = v32;
+                l_cnt += static_cast<int64_t>(vc);
+            }
+        }
+    }
+
+    if constexpr (OpKind == RES_OP_FILTER_COUNT) {
+        s_c[tx] = l_cnt;
+        __syncthreads();
+        for (uint32_t off = 128u; off > 0u; off >>= 1u) {
+            if (tx < off) s_c[tx] += s_c[tx + off];
+            __syncthreads();
+        }
+        if (tx == 0u && s_c[0] != 0LL) {
+            atomicAdd(reinterpret_cast<U64 *>(&d_out[0]), static_cast<U64>(s_c[0]));
+        }
+    } else if constexpr (OpKind == RES_OP_REDUCE_1COL) {
+        Normalize128(l_hi, l_lo);
+        s_a[tx] = l_hi;
+        s_b[tx] = l_lo;
+        s_c[tx] = l_cnt;
+        __syncthreads();
+        for (uint32_t off = 128u; off > 0u; off >>= 1u) {
+            if (tx < off) {
+                s_a[tx] += s_a[tx + off];
+                s_b[tx] += s_b[tx + off];
+                s_c[tx] += s_c[tx + off];
+            }
+            __syncthreads();
+        }
+        if (tx == 0u && s_c[0] != 0LL) {
+            Normalize128(s_a[0], s_b[0]);
+            if (s_a[0] != 0LL) atomicAdd(reinterpret_cast<U64 *>(&d_out[0]), static_cast<U64>(s_a[0]));
+            if (s_b[0] != 0LL) atomicAdd(reinterpret_cast<U64 *>(&d_out[1]), static_cast<U64>(s_b[0]));
+            atomicAdd(reinterpret_cast<U64 *>(&d_out[2]), static_cast<U64>(s_c[0]));
+        }
+    } else if constexpr (OpKind == RES_OP_MINMAX) {
+        s_a[tx] = static_cast<int64_t>(l_min);
+        s_b[tx] = static_cast<int64_t>(l_max);
+        s_c[tx] = l_cnt;
+        __syncthreads();
+        for (uint32_t off = 128u; off > 0u; off >>= 1u) {
+            if (tx < off) {
+                if (s_a[tx + off] < s_a[tx]) s_a[tx] = s_a[tx + off];
+                if (s_b[tx + off] > s_b[tx]) s_b[tx] = s_b[tx + off];
+                s_c[tx] += s_c[tx + off];
+            }
+            __syncthreads();
+        }
+        if (tx == 0u && s_c[0] > 0LL) {
+            atomicMin(&d_mm[0], static_cast<int32_t>(s_a[0]));
+            atomicMax(&d_mm[1], static_cast<int32_t>(s_b[0]));
+            atomicAdd(reinterpret_cast<U64 *>(&d_out[0]), static_cast<U64>(s_c[0]));
+        }
+    }
+}
+
+template <int OpKind>
+__global__ void FixedCompReduceBpKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                        const uint8_t *__restrict__ d_payload,
+                                        const uint64_t *__restrict__ d_valid_bits,
+                                        const uint32_t *__restrict__ d_bp_segs,
+                                        const uint32_t *__restrict__ d_bp_prefix,
+                                        uint32_t num_bp_segs, uint32_t total_groups,
+                                        int32_t pred_op, int64_t cmp_val,
+                                        int64_t *__restrict__ d_out,
+                                        int32_t *__restrict__ d_mm) {
+    __shared__ uint32_t s_bp[512];
+    __shared__ uint64_t s_scan[256];
+    __shared__ int64_t s_a[256];
+    __shared__ int64_t s_b[256];
+    __shared__ int64_t s_c[256];
+    const uint32_t tx = threadIdx.x;
+
+    int64_t l_hi = 0LL, l_lo = 0LL, l_cnt = 0LL;
+    int32_t l_min = INT32_MAX, l_max = INT32_MIN;
+
+    auto fold_val = [&](int64_t v) {
+        if constexpr (OpKind == RES_OP_FILTER_COUNT) {
+            if (EvalReducePred(v, pred_op, cmp_val)) ++l_cnt;
+        } else if constexpr (OpKind == RES_OP_REDUCE_1COL) {
+            const int64_t lo = v & 0xFFFFFFFFLL;
+            l_hi += (v - lo) >> 32;
+            l_lo += lo;
+            ++l_cnt;
+        } else if constexpr (OpKind == RES_OP_MINMAX) {
+            const int32_t v32 = static_cast<int32_t>(v);
+            if (v32 < l_min) l_min = v32;
+            if (v32 > l_max) l_max = v32;
+            ++l_cnt;
+        }
+    };
+
+    for (uint32_t gid = blockIdx.x; gid < total_groups; gid += gridDim.x) {
+        // Binary search which BitPacking segment owns global group `gid`.
+        uint32_t lo = 0u, hi = num_bp_segs;
+        while (lo + 1u < hi) {
+            const uint32_t mid = lo + ((hi - lo) >> 1);
+            if (d_bp_prefix[mid] <= gid) lo = mid;
+            else hi = mid;
+        }
+        const FixedCompSegDesc seg = d_segs[d_bp_segs[lo]];
+        const uint32_t g = gid - d_bp_prefix[lo];
+        const uint32_t g_row0 = g * kBpGroupSize;
+        const uint32_t g_rows =
+            (g_row0 + kBpGroupSize < seg.row_count) ? kBpGroupSize : (seg.row_count - g_row0);
+        const uint8_t *seg_base = d_payload + seg.payload_off;
+        const uint8_t w = seg.src_width;
+        const uint8_t sgn = seg.is_signed;
+        const bool has_valid = (seg.valid_kind == TQEX_VALID_BITMASK);
+
+        const BpGroupHeader gh = DecodeBpGroupHeaderDev(seg_base, seg, g);
+        if (gh.mode == TQEX_BP_CONSTANT) {
+            if (tx == 0u) {
+                const uint32_t vc =
+                    has_valid ? CountValidRangeDev(seg, d_valid_bits, g_row0, g_rows) : g_rows;
+                if (vc > 0u) {
+                    const int64_t v = ExtendFixedRaw(gh.const_raw, w, sgn);
+                    if constexpr (OpKind == RES_OP_FILTER_COUNT) {
+                        if (EvalReducePred(v, pred_op, cmp_val)) l_cnt += static_cast<int64_t>(vc);
+                    } else if constexpr (OpKind == RES_OP_REDUCE_1COL) {
+                        AddWeighted128(l_hi, l_lo, v, static_cast<uint64_t>(vc));
+                        l_cnt += static_cast<int64_t>(vc);
+                    } else if constexpr (OpKind == RES_OP_MINMAX) {
+                        const int32_t v32 = static_cast<int32_t>(v);
+                        if (v32 < l_min) l_min = v32;
+                        if (v32 > l_max) l_max = v32;
+                        l_cnt += static_cast<int64_t>(vc);
+                    }
+                }
+            }
+        } else if (gh.mode == TQEX_BP_CONSTANT_DELTA) {
+            for (uint32_t i = tx; i < g_rows; i += 256u) {
+                if (!has_valid || SegRowValidDev(seg, d_valid_bits, g_row0 + i)) {
+                    const int64_t v = ExtendFixedRaw(
+                        gh.const_raw * static_cast<uint64_t>(i) + gh.frame_raw, w, sgn);
+                    fold_val(v);
+                }
+            }
+        } else if (gh.mode == TQEX_BP_FOR) {
+            const uint8_t *packed = seg_base + gh.payload_off;
+            const uint32_t bw = gh.bit_width;
+            for (uint32_t t0 = 0u; t0 < g_rows; t0 += 256u) {
+                const uint32_t t_rows = (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                LoadBpSliceToSmem(packed, t0 >> 5, (t_rows + 31u) >> 5, bw, s_bp, tx);
+                __syncthreads();
+                if (tx < t_rows) {
+                    const uint32_t lr = g_row0 + t0 + tx;
+                    if (!has_valid || SegRowValidDev(seg, d_valid_bits, lr)) {
+                        const uint64_t u = ExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw);
+                        fold_val(ExtendFixedRaw(u + gh.frame_raw, w, sgn));
+                    }
+                }
+                __syncthreads();
+            }
+        } else if (gh.mode == TQEX_BP_DELTA_FOR) {
+            const uint8_t *packed = seg_base + gh.payload_off;
+            const uint32_t bw = gh.bit_width;
+            uint64_t carry = gh.delta_raw;
+            for (uint32_t t0 = 0u; t0 < g_rows; t0 += 256u) {
+                const uint32_t t_rows = (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                LoadBpSliceToSmem(packed, t0 >> 5, (t_rows + 31u) >> 5, bw, s_bp, tx);
+                __syncthreads();
+                uint64_t delta_u = 0ULL;
+                if (tx < t_rows) {
+                    delta_u = ExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw) + gh.frame_raw;
+                }
+                s_scan[tx] = delta_u;
+                BlockInclusiveScanU64(s_scan, tx);
+                if (tx < t_rows) {
+                    const uint32_t lr = g_row0 + t0 + tx;
+                    if (!has_valid || SegRowValidDev(seg, d_valid_bits, lr)) {
+                        fold_val(ExtendFixedRaw(carry + s_scan[tx], w, sgn));
+                    }
+                }
+                carry += s_scan[255u];
+                __syncthreads();
+            }
+        }
+        __syncthreads();
+    }
+
+    if constexpr (OpKind == RES_OP_FILTER_COUNT) {
+        s_c[tx] = l_cnt;
+        __syncthreads();
+        for (uint32_t off = 128u; off > 0u; off >>= 1u) {
+            if (tx < off) s_c[tx] += s_c[tx + off];
+            __syncthreads();
+        }
+        if (tx == 0u && s_c[0] != 0LL) {
+            atomicAdd(reinterpret_cast<U64 *>(&d_out[0]), static_cast<U64>(s_c[0]));
+        }
+    } else if constexpr (OpKind == RES_OP_REDUCE_1COL) {
+        Normalize128(l_hi, l_lo);
+        s_a[tx] = l_hi;
+        s_b[tx] = l_lo;
+        s_c[tx] = l_cnt;
+        __syncthreads();
+        for (uint32_t off = 128u; off > 0u; off >>= 1u) {
+            if (tx < off) {
+                s_a[tx] += s_a[tx + off];
+                s_b[tx] += s_b[tx + off];
+                s_c[tx] += s_c[tx + off];
+            }
+            __syncthreads();
+        }
+        if (tx == 0u && s_c[0] != 0LL) {
+            Normalize128(s_a[0], s_b[0]);
+            if (s_a[0] != 0LL) atomicAdd(reinterpret_cast<U64 *>(&d_out[0]), static_cast<U64>(s_a[0]));
+            if (s_b[0] != 0LL) atomicAdd(reinterpret_cast<U64 *>(&d_out[1]), static_cast<U64>(s_b[0]));
+            atomicAdd(reinterpret_cast<U64 *>(&d_out[2]), static_cast<U64>(s_c[0]));
+        }
+    } else if constexpr (OpKind == RES_OP_MINMAX) {
+        s_a[tx] = static_cast<int64_t>(l_min);
+        s_b[tx] = static_cast<int64_t>(l_max);
+        s_c[tx] = l_cnt;
+        __syncthreads();
+        for (uint32_t off = 128u; off > 0u; off >>= 1u) {
+            if (tx < off) {
+                if (s_a[tx + off] < s_a[tx]) s_a[tx] = s_a[tx + off];
+                if (s_b[tx + off] > s_b[tx]) s_b[tx] = s_b[tx + off];
+                s_c[tx] += s_c[tx + off];
+            }
+            __syncthreads();
+        }
+        if (tx == 0u && s_c[0] > 0LL) {
+            atomicMin(&d_mm[0], static_cast<int32_t>(s_a[0]));
+            atomicMax(&d_mm[1], static_cast<int32_t>(s_b[0]));
+            atomicAdd(reinterpret_cast<U64 *>(&d_out[0]), static_cast<U64>(s_c[0]));
+        }
+    }
+}
+
+template <int OpKind>
+__global__ void FixedCompReduceUncompKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                            const uint8_t *__restrict__ d_payload,
+                                            const uint64_t *__restrict__ d_valid_bits,
+                                            const ReduceWorkItem *__restrict__ items,
+                                            uint32_t num_items,
+                                            int32_t pred_op, int64_t cmp_val,
+                                            int64_t *__restrict__ d_out,
+                                            int32_t *__restrict__ d_mm) {
+    __shared__ int64_t s_a[256];
+    __shared__ int64_t s_b[256];
+    __shared__ int64_t s_c[256];
+    const uint32_t tx = threadIdx.x;
+
+    int64_t l_hi = 0LL, l_lo = 0LL, l_cnt = 0LL;
+    int32_t l_min = INT32_MAX, l_max = INT32_MIN;
+
+    for (uint32_t wi = blockIdx.x; wi < num_items; wi += gridDim.x) {
+        const ReduceWorkItem it = items[wi];
+        const FixedCompSegDesc seg = d_segs[it.seg_idx];
+        const uint8_t w = seg.src_width;
+        const uint8_t sgn = seg.is_signed;
+        const bool is_const = (seg.encoding == TQEX_FIXED_SEG_CONST_VAL);
+        const uint8_t *base = is_const ? nullptr : (d_payload + seg.payload_off);
+        const bool has_valid = (seg.valid_kind == TQEX_VALID_BITMASK);
+
+        if (is_const) {
+            if (tx == 0u) {
+                const uint32_t vc =
+                    CountValidRangeDev(seg, d_valid_bits, it.start, it.end - it.start);
+                if (vc > 0u) {
+                    const int64_t v = seg.const_val;
+                    if constexpr (OpKind == RES_OP_FILTER_COUNT) {
+                        if (EvalReducePred(v, pred_op, cmp_val)) l_cnt += static_cast<int64_t>(vc);
+                    } else if constexpr (OpKind == RES_OP_REDUCE_1COL) {
+                        AddWeighted128(l_hi, l_lo, v, static_cast<uint64_t>(vc));
+                        l_cnt += static_cast<int64_t>(vc);
+                    } else if constexpr (OpKind == RES_OP_MINMAX) {
+                        const int32_t v32 = static_cast<int32_t>(v);
+                        if (v32 < l_min) l_min = v32;
+                        if (v32 > l_max) l_max = v32;
+                        l_cnt += static_cast<int64_t>(vc);
+                    }
+                }
+            }
+            continue;
+        }
+
+        for (uint32_t lr = it.start + tx; lr < it.end; lr += 256u) {
+            if (has_valid && !SegRowValidDev(seg, d_valid_bits, lr)) continue;
+            const int64_t v =
+                ExtendFixedRaw(ReadUnalignedRawU(base + static_cast<size_t>(lr) * w, w), w, sgn);
+            if constexpr (OpKind == RES_OP_FILTER_COUNT) {
+                if (EvalReducePred(v, pred_op, cmp_val)) ++l_cnt;
+            } else if constexpr (OpKind == RES_OP_REDUCE_1COL) {
+                const int64_t lo = v & 0xFFFFFFFFLL;
+                l_hi += (v - lo) >> 32;
+                l_lo += lo;
+                ++l_cnt;
+            } else if constexpr (OpKind == RES_OP_MINMAX) {
+                const int32_t v32 = static_cast<int32_t>(v);
+                if (v32 < l_min) l_min = v32;
+                if (v32 > l_max) l_max = v32;
+                ++l_cnt;
+            }
+        }
+    }
+
+    if constexpr (OpKind == RES_OP_FILTER_COUNT) {
+        s_c[tx] = l_cnt;
+        __syncthreads();
+        for (uint32_t off = 128u; off > 0u; off >>= 1u) {
+            if (tx < off) s_c[tx] += s_c[tx + off];
+            __syncthreads();
+        }
+        if (tx == 0u && s_c[0] != 0LL) {
+            atomicAdd(reinterpret_cast<U64 *>(&d_out[0]), static_cast<U64>(s_c[0]));
+        }
+    } else if constexpr (OpKind == RES_OP_REDUCE_1COL) {
+        Normalize128(l_hi, l_lo);
+        s_a[tx] = l_hi;
+        s_b[tx] = l_lo;
+        s_c[tx] = l_cnt;
+        __syncthreads();
+        for (uint32_t off = 128u; off > 0u; off >>= 1u) {
+            if (tx < off) {
+                s_a[tx] += s_a[tx + off];
+                s_b[tx] += s_b[tx + off];
+                s_c[tx] += s_c[tx + off];
+            }
+            __syncthreads();
+        }
+        if (tx == 0u && s_c[0] != 0LL) {
+            Normalize128(s_a[0], s_b[0]);
+            if (s_a[0] != 0LL) atomicAdd(reinterpret_cast<U64 *>(&d_out[0]), static_cast<U64>(s_a[0]));
+            if (s_b[0] != 0LL) atomicAdd(reinterpret_cast<U64 *>(&d_out[1]), static_cast<U64>(s_b[0]));
+            atomicAdd(reinterpret_cast<U64 *>(&d_out[2]), static_cast<U64>(s_c[0]));
+        }
+    } else if constexpr (OpKind == RES_OP_MINMAX) {
+        s_a[tx] = static_cast<int64_t>(l_min);
+        s_b[tx] = static_cast<int64_t>(l_max);
+        s_c[tx] = l_cnt;
+        __syncthreads();
+        for (uint32_t off = 128u; off > 0u; off >>= 1u) {
+            if (tx < off) {
+                if (s_a[tx + off] < s_a[tx]) s_a[tx] = s_a[tx + off];
+                if (s_b[tx + off] > s_b[tx]) s_b[tx] = s_b[tx + off];
+                s_c[tx] += s_c[tx + off];
+            }
+            __syncthreads();
+        }
+        if (tx == 0u && s_c[0] > 0LL) {
+            atomicMin(&d_mm[0], static_cast<int32_t>(s_a[0]));
+            atomicMax(&d_mm[1], static_cast<int32_t>(s_b[0]));
+            atomicAdd(reinterpret_cast<U64 *>(&d_out[0]), static_cast<U64>(s_c[0]));
+        }
+    }
+}
+
+// Flat fallback helper used only when RES_OP_REDUCE_2COL mixes COL_FIXED and COL_FIXED_COMP.
+__global__ void FlatReduce1ColExact128Kernel(const void *__restrict__ data, uint8_t width,
+                                             const uint8_t *__restrict__ valid, uint64_t n,
+                                             int64_t *__restrict__ d_out) {
+    __shared__ int64_t s_hi[256];
+    __shared__ int64_t s_lo[256];
+    __shared__ int64_t s_cnt[256];
+    int64_t lhi = 0LL, llo = 0LL, lcnt = 0LL;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * 256ULL + threadIdx.x; i < n;
+         i += static_cast<uint64_t>(gridDim.x) * 256ULL) {
+        if (!valid || valid[i] != 0u) {
+            const int64_t v = ReadFixedValDev(data, width, i);
+            const int64_t lo = v & 0xFFFFFFFFLL;
+            lhi += (v - lo) >> 32;
+            llo += lo;
+            ++lcnt;
+        }
+    }
+    const uint32_t tx = threadIdx.x;
+    Normalize128(lhi, llo);
+    s_hi[tx] = lhi;
+    s_lo[tx] = llo;
+    s_cnt[tx] = lcnt;
+    __syncthreads();
+    for (uint32_t off = 128u; off > 0u; off >>= 1u) {
+        if (tx < off) {
+            s_hi[tx] += s_hi[tx + off];
+            s_lo[tx] += s_lo[tx + off];
+            s_cnt[tx] += s_cnt[tx + off];
+        }
+        __syncthreads();
+    }
+    if (tx == 0u && s_cnt[0] != 0LL) {
+        Normalize128(s_hi[0], s_lo[0]);
+        if (s_hi[0] != 0LL) atomicAdd(reinterpret_cast<U64 *>(&d_out[0]), static_cast<U64>(s_hi[0]));
+        if (s_lo[0] != 0LL) atomicAdd(reinterpret_cast<U64 *>(&d_out[1]), static_cast<U64>(s_lo[0]));
+        atomicAdd(reinterpret_cast<U64 *>(&d_out[2]), static_cast<U64>(s_cnt[0]));
+    }
+}
+
+struct Reduce1ColOut {
+    int64_t hi = 0;
+    int64_t lo = 0;
+    int64_t count = 0;
+    int32_t min_i32 = INT32_MAX;
+    int32_t max_i32 = INT32_MIN;
+};
+
+static int RunFixedCompReduceSingleLocked(const GpuFixedCompCol &c, int32_t op_kind,
+                                          int32_t pred_op, int64_t cmp_val, GpuScratchArena &sc,
+                                          Reduce1ColOut &res) {
+    res = Reduce1ColOut{};
+    if (op_kind == RES_OP_MINMAX) {
+        if (c.has_minmax && (c.min_val < INT32_MIN || c.max_val > INT32_MAX)) return 1;
+        if (!c.has_minmax && (c.src_width == 8u || (c.src_width == 4u && !c.is_signed))) return 1;
+        // O(1) instant ZoneMap path when non-null and storage min/max are available!
+        if (!c.has_null && c.has_minmax) {
+            res.count = static_cast<int64_t>(c.total_rows);
+            res.min_i32 = static_cast<int32_t>(c.min_val);
+            res.max_i32 = static_cast<int32_t>(c.max_val);
+            return 0;
+        }
+    }
+
+    int64_t host_hi = 0LL, host_lo = 0LL, host_cnt = 0LL;
+    int32_t host_min = INT32_MAX, host_max = INT32_MIN;
+
+    std::vector<ReduceWorkItem> rle_items;
+    std::vector<ReduceWorkItem> uncomp_items;
+    std::vector<uint32_t> bp_segs;
+    std::vector<uint32_t> bp_prefix;
+    uint32_t total_bp_groups = 0u;
+
+    for (uint32_t s = 0u; s < c.num_segs; ++s) {
+        const FixedCompSegDesc &seg = c.h_segs[s];
+        if (seg.encoding == TQEX_FIXED_SEG_CONST_ALL_NULL ||
+            seg.valid_kind == TQEX_VALID_ALL_NULL) {
+            continue;
+        }
+
+        // ZoneMap pruning & O(1) full-include for FILTER_COUNT
+        if (op_kind == RES_OP_FILTER_COUNT && seg.has_minmax != 0u) {
+            const int64_t mn = seg.min_val;
+            const int64_t mx = seg.max_val;
+            bool all_false = false;
+            bool all_true = false;
+            if (pred_op == PRED_EQ) {
+                all_false = (cmp_val < mn || cmp_val > mx);
+                all_true = (mn == cmp_val && mx == cmp_val);
+            } else if (pred_op == PRED_NE) {
+                all_false = (mn == cmp_val && mx == cmp_val);
+                all_true = (cmp_val < mn || cmp_val > mx);
+            } else if (pred_op == PRED_GT) {
+                all_false = (mx <= cmp_val);
+                all_true = (mn > cmp_val);
+            } else { // PRED_LT
+                all_false = (mn >= cmp_val);
+                all_true = (mx < cmp_val);
+            }
+            if (all_false) continue;
+            if (all_true && seg.seg_has_null == 0u && seg.valid_kind == TQEX_VALID_ALL_VALID) {
+                host_cnt += static_cast<int64_t>(seg.row_count);
+                continue;
+            }
+        }
+
+        // O(1) host folding for all-valid CONST_VAL segments
+        if (seg.encoding == TQEX_FIXED_SEG_CONST_VAL && seg.valid_kind == TQEX_VALID_ALL_VALID) {
+            if (op_kind == RES_OP_FILTER_COUNT) {
+                if (EvalReducePred(seg.const_val, pred_op, cmp_val)) {
+                    host_cnt += static_cast<int64_t>(seg.row_count);
+                }
+            } else if (op_kind == RES_OP_REDUCE_1COL) {
+                AddWeighted128(host_hi, host_lo, seg.const_val,
+                               static_cast<uint64_t>(seg.row_count));
+                Normalize128(host_hi, host_lo);
+                host_cnt += static_cast<int64_t>(seg.row_count);
+            } else if (op_kind == RES_OP_MINMAX) {
+                const int32_t v32 = static_cast<int32_t>(seg.const_val);
+                if (v32 < host_min) host_min = v32;
+                if (v32 > host_max) host_max = v32;
+                host_cnt += static_cast<int64_t>(seg.row_count);
+            }
+            continue;
+        }
+
+        if (seg.encoding == TQEX_FIXED_SEG_RLE) {
+            constexpr uint32_t kRleChunk = 4096u;
+            for (uint32_t off = 0u; off < seg.entry_count; off += kRleChunk) {
+                const uint32_t end = std::min<uint32_t>(seg.entry_count, off + kRleChunk);
+                rle_items.push_back({s, off, end});
+            }
+        } else if (seg.encoding == TQEX_FIXED_SEG_BITPACKING) {
+            bp_segs.push_back(s);
+            bp_prefix.push_back(total_bp_groups);
+            total_bp_groups += seg.entry_count;
+        } else {
+            // UNCOMPRESSED or nullable CONST_VAL
+            constexpr uint32_t kRowChunk = 65536u;
+            for (uint32_t off = 0u; off < seg.row_count; off += kRowChunk) {
+                const uint32_t end = std::min<uint32_t>(seg.row_count, off + kRowChunk);
+                uncomp_items.push_back({s, off, end});
+            }
+        }
+    }
+
+    if (rle_items.empty() && bp_segs.empty() && uncomp_items.empty()) {
+        Normalize128(host_hi, host_lo);
+        res.hi = host_hi;
+        res.lo = host_lo;
+        res.count = host_cnt;
+        if (host_cnt > 0LL) {
+            res.min_i32 = host_min;
+            res.max_i32 = host_max;
+        }
+        return 0;
+    }
+
+    const size_t need = 4096u + Align256(rle_items.size() * sizeof(ReduceWorkItem)) +
+                        Align256(uncomp_items.size() * sizeof(ReduceWorkItem)) +
+                        2u * Align256(bp_segs.size() * sizeof(uint32_t));
+    if (!sc.Ensure(need)) return -1;
+    hipStream_t stream = sc.stream;
+
+    BumpAlloc ba(sc.d_base, sc.d_cap);
+    int64_t *d_out = ba.Alloc<int64_t>(4u);
+    int32_t *d_mm = ba.Alloc<int32_t>(2u);
+    ReduceWorkItem *d_rle_items =
+        rle_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(rle_items.size());
+    ReduceWorkItem *d_uncomp_items =
+        uncomp_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(uncomp_items.size());
+    uint32_t *d_bp_segs = bp_segs.empty() ? nullptr : ba.Alloc<uint32_t>(bp_segs.size());
+    uint32_t *d_bp_pref = bp_prefix.empty() ? nullptr : ba.Alloc<uint32_t>(bp_prefix.size());
+
+    if (hipMemsetAsync(d_out, 0, 4u * sizeof(int64_t), stream) != hipSuccess) return -1;
+    if (op_kind == RES_OP_MINMAX) {
+        int32_t *h_init = reinterpret_cast<int32_t *>(sc.h_meta);
+        h_init[0] = INT32_MAX;
+        h_init[1] = INT32_MIN;
+        if (hipMemcpyAsync(d_mm, h_init, 2u * sizeof(int32_t), hipMemcpyHostToDevice, stream) !=
+            hipSuccess) {
+            return -1;
+        }
+    }
+
+    if (!rle_items.empty()) {
+        if (hipMemcpyAsync(d_rle_items, rle_items.data(),
+                           rle_items.size() * sizeof(ReduceWorkItem), hipMemcpyHostToDevice,
+                           stream) != hipSuccess) {
+            return -1;
+        }
+        const uint32_t grid = std::min<uint32_t>(static_cast<uint32_t>(rle_items.size()), 2048u);
+        if (op_kind == RES_OP_FILTER_COUNT) {
+            FixedCompReduceRleKernel<RES_OP_FILTER_COUNT><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items,
+                static_cast<uint32_t>(rle_items.size()), pred_op, cmp_val, d_out, d_mm);
+        } else if (op_kind == RES_OP_REDUCE_1COL) {
+            FixedCompReduceRleKernel<RES_OP_REDUCE_1COL><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items,
+                static_cast<uint32_t>(rle_items.size()), pred_op, cmp_val, d_out, d_mm);
+        } else {
+            FixedCompReduceRleKernel<RES_OP_MINMAX><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items,
+                static_cast<uint32_t>(rle_items.size()), pred_op, cmp_val, d_out, d_mm);
+        }
+    }
+
+    if (!bp_segs.empty()) {
+        if (hipMemcpyAsync(d_bp_segs, bp_segs.data(), bp_segs.size() * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(d_bp_pref, bp_prefix.data(), bp_prefix.size() * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+            return -1;
+        }
+        const uint32_t grid = std::min<uint32_t>(total_bp_groups, 4096u);
+        if (op_kind == RES_OP_FILTER_COUNT) {
+            FixedCompReduceBpKernel<RES_OP_FILTER_COUNT><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, d_bp_segs, d_bp_pref,
+                static_cast<uint32_t>(bp_segs.size()), total_bp_groups, pred_op, cmp_val, d_out,
+                d_mm);
+        } else if (op_kind == RES_OP_REDUCE_1COL) {
+            FixedCompReduceBpKernel<RES_OP_REDUCE_1COL><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, d_bp_segs, d_bp_pref,
+                static_cast<uint32_t>(bp_segs.size()), total_bp_groups, pred_op, cmp_val, d_out,
+                d_mm);
+        } else {
+            FixedCompReduceBpKernel<RES_OP_MINMAX><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, d_bp_segs, d_bp_pref,
+                static_cast<uint32_t>(bp_segs.size()), total_bp_groups, pred_op, cmp_val, d_out,
+                d_mm);
+        }
+    }
+
+    if (!uncomp_items.empty()) {
+        if (hipMemcpyAsync(d_uncomp_items, uncomp_items.data(),
+                           uncomp_items.size() * sizeof(ReduceWorkItem), hipMemcpyHostToDevice,
+                           stream) != hipSuccess) {
+            return -1;
+        }
+        const uint32_t grid = std::min<uint32_t>(static_cast<uint32_t>(uncomp_items.size()), 2048u);
+        if (op_kind == RES_OP_FILTER_COUNT) {
+            FixedCompReduceUncompKernel<RES_OP_FILTER_COUNT><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, d_uncomp_items,
+                static_cast<uint32_t>(uncomp_items.size()), pred_op, cmp_val, d_out, d_mm);
+        } else if (op_kind == RES_OP_REDUCE_1COL) {
+            FixedCompReduceUncompKernel<RES_OP_REDUCE_1COL><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, d_uncomp_items,
+                static_cast<uint32_t>(uncomp_items.size()), pred_op, cmp_val, d_out, d_mm);
+        } else {
+            FixedCompReduceUncompKernel<RES_OP_MINMAX><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, d_uncomp_items,
+                static_cast<uint32_t>(uncomp_items.size()), pred_op, cmp_val, d_out, d_mm);
+        }
+    }
+
+    int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta + 64u);
+    int32_t *h_mm = reinterpret_cast<int32_t *>(sc.h_meta + 128u);
+    if (hipGetLastError() != hipSuccess ||
+        hipMemcpyAsync(h_out, d_out, 3u * sizeof(int64_t), hipMemcpyDeviceToHost, stream) !=
+            hipSuccess) {
+        return -1;
+    }
+    if (op_kind == RES_OP_MINMAX) {
+        if (hipMemcpyAsync(h_mm, d_mm, 2u * sizeof(int32_t), hipMemcpyDeviceToHost, stream) !=
+            hipSuccess) {
+            return -1;
+        }
+    }
+    if (hipStreamSynchronize(stream) != hipSuccess) return -1;
+
+    if (op_kind == RES_OP_FILTER_COUNT) {
+        res.count = host_cnt + h_out[0];
+        res.lo = res.count;
+    } else if (op_kind == RES_OP_REDUCE_1COL) {
+        host_hi += h_out[0];
+        host_lo += h_out[1];
+        Normalize128(host_hi, host_lo);
+        res.hi = host_hi;
+        res.lo = host_lo;
+        res.count = host_cnt + h_out[2];
+    } else if (op_kind == RES_OP_MINMAX) {
+        res.count = host_cnt + h_out[0];
+        if (h_out[0] > 0LL) {
+            if (h_mm[0] < host_min) host_min = h_mm[0];
+            if (h_mm[1] > host_max) host_max = h_mm[1];
+        }
+        if (res.count > 0LL) {
+            res.min_i32 = host_min;
+            res.max_i32 = host_max;
+        }
+    }
+    return 0;
+}
+
+// ============================================================================
+// 5. Tier A Direct Compressed COUNT(DISTINCT int64) (FixedCompDistinctI64)
+// ============================================================================
+
+__device__ __forceinline__ void DistinctInsertHashDev(uint64_t uv,
+                                                      uint64_t *__restrict__ d_table,
+                                                      uint32_t mask,
+                                                      uint64_t *__restrict__ d_cnt,
+                                                      uint32_t *__restrict__ d_retry) {
+    if (uv == 0ULL) {
+        atomicCAS(reinterpret_cast<U64 *>(d_cnt + 1), static_cast<U64>(0ULL),
+                  static_cast<U64>(1ULL));
+        return;
+    }
+    const uint32_t base = MixU64To32(uv);
+    for (uint32_t p = 0u; p < 512u; ++p) {
+        const uint32_t s = (base + p) & mask;
+        const uint64_t cur = d_table[s];
+        if (cur == uv) return;
+        if (cur == 0ULL) {
+            const uint64_t prev = static_cast<uint64_t>(
+                atomicCAS(reinterpret_cast<U64 *>(d_table + s), static_cast<U64>(0ULL),
+                          static_cast<U64>(uv)));
+            if (prev == 0ULL) {
+                atomicAdd(reinterpret_cast<U64 *>(d_cnt), static_cast<U64>(1ULL));
+                return;
+            }
+            if (prev == uv) return;
+        }
+    }
+    atomicOr(d_retry, 1u);
+}
+
+__device__ __forceinline__ void DistinctMarkBitDev(int64_t v, int64_t min_val,
+                                                   uint32_t *__restrict__ d_bits) {
+    const uint32_t idx =
+        static_cast<uint32_t>(static_cast<uint64_t>(v) - static_cast<uint64_t>(min_val));
+    const uint32_t w = idx >> 5;
+    const uint32_t b = 1u << (idx & 31u);
+    if ((d_bits[w] & b) == 0u) {
+        atomicOr(d_bits + w, b);
+    }
+}
+
+template <bool UseBitset>
+__global__ void FixedCompDistinctRleKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                           const uint8_t *__restrict__ d_payload,
+                                           const uint64_t *__restrict__ d_valid_bits,
+                                           const uint32_t *__restrict__ d_rle_prefix,
+                                           const ReduceWorkItem *__restrict__ items,
+                                           uint32_t num_items,
+                                           int64_t min_val, uint32_t *__restrict__ d_bits,
+                                           uint64_t *__restrict__ d_table, uint32_t mask,
+                                           uint64_t *__restrict__ d_cnt,
+                                           uint32_t *__restrict__ d_retry) {
+    for (uint32_t wi = blockIdx.x; wi < num_items; wi += gridDim.x) {
+        const ReduceWorkItem it = items[wi];
+        const FixedCompSegDesc seg = d_segs[it.seg_idx];
+        const uint8_t *vals_ptr = d_payload + seg.payload_off + 8u;
+        const uint8_t *counts_ptr = d_payload + seg.payload_off + seg.aux_off;
+        const uint32_t *prefix = d_rle_prefix + seg.rle_prefix_off;
+        const uint8_t w = seg.src_width;
+        const uint8_t sgn = seg.is_signed;
+        const bool nonnull = (seg.seg_has_null == 0u && seg.valid_kind == TQEX_VALID_ALL_VALID);
+
+        for (uint32_t k = it.start + threadIdx.x; k < it.end; k += 256u) {
+            const uint32_t rl = static_cast<uint32_t>(ReadUnalignedU16(counts_ptr + k * 2u));
+            if (rl == 0u) continue;
+            if (!nonnull && !HasAnyValidInRangeDev(seg, d_valid_bits, prefix[k], rl)) continue;
+            const int64_t v =
+                ExtendFixedRaw(ReadUnalignedRawU(vals_ptr + static_cast<size_t>(k) * w, w), w, sgn);
+            if constexpr (UseBitset) {
+                DistinctMarkBitDev(v, min_val, d_bits);
+            } else {
+                DistinctInsertHashDev(static_cast<uint64_t>(v), d_table, mask, d_cnt, d_retry);
+            }
+        }
+    }
+}
+
+template <bool UseBitset>
+__global__ void FixedCompDistinctBpKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                          const uint8_t *__restrict__ d_payload,
+                                          const uint64_t *__restrict__ d_valid_bits,
+                                          const uint32_t *__restrict__ d_bp_segs,
+                                          const uint32_t *__restrict__ d_bp_prefix,
+                                          uint32_t num_bp_segs, uint32_t total_groups,
+                                          int64_t min_val, uint32_t *__restrict__ d_bits,
+                                          uint64_t *__restrict__ d_table, uint32_t mask,
+                                          uint64_t *__restrict__ d_cnt,
+                                          uint32_t *__restrict__ d_retry) {
+    __shared__ uint32_t s_bp[512];
+    __shared__ uint64_t s_scan[256];
+    const uint32_t tx = threadIdx.x;
+
+    bool has_last = false;
+    int64_t last_v = 0LL;
+
+    auto emit = [&](int64_t v) {
+        if (has_last && v == last_v) return;
+        has_last = true;
+        last_v = v;
+        if constexpr (UseBitset) {
+            DistinctMarkBitDev(v, min_val, d_bits);
+        } else {
+            DistinctInsertHashDev(static_cast<uint64_t>(v), d_table, mask, d_cnt, d_retry);
+        }
+    };
+
+    for (uint32_t gid = blockIdx.x; gid < total_groups; gid += gridDim.x) {
+        uint32_t lo = 0u, hi = num_bp_segs;
+        while (lo + 1u < hi) {
+            const uint32_t mid = lo + ((hi - lo) >> 1);
+            if (d_bp_prefix[mid] <= gid) lo = mid;
+            else hi = mid;
+        }
+        const FixedCompSegDesc seg = d_segs[d_bp_segs[lo]];
+        const uint32_t g = gid - d_bp_prefix[lo];
+        const uint32_t g_row0 = g * kBpGroupSize;
+        const uint32_t g_rows =
+            (g_row0 + kBpGroupSize < seg.row_count) ? kBpGroupSize : (seg.row_count - g_row0);
+        const uint8_t *seg_base = d_payload + seg.payload_off;
+        const uint8_t w = seg.src_width;
+        const uint8_t sgn = seg.is_signed;
+        const bool has_valid = (seg.valid_kind == TQEX_VALID_BITMASK);
+
+        const BpGroupHeader gh = DecodeBpGroupHeaderDev(seg_base, seg, g);
+        if (gh.mode == TQEX_BP_CONSTANT) {
+            if (tx == 0u) {
+                if (!has_valid || HasAnyValidInRangeDev(seg, d_valid_bits, g_row0, g_rows)) {
+                    emit(ExtendFixedRaw(gh.const_raw, w, sgn));
+                }
+            }
+        } else if (gh.mode == TQEX_BP_CONSTANT_DELTA) {
+            for (uint32_t i = tx; i < g_rows; i += 256u) {
+                if (!has_valid || SegRowValidDev(seg, d_valid_bits, g_row0 + i)) {
+                    emit(ExtendFixedRaw(gh.const_raw * static_cast<uint64_t>(i) + gh.frame_raw, w,
+                                        sgn));
+                }
+            }
+        } else if (gh.mode == TQEX_BP_FOR) {
+            const uint8_t *packed = seg_base + gh.payload_off;
+            const uint32_t bw = gh.bit_width;
+            for (uint32_t t0 = 0u; t0 < g_rows; t0 += 256u) {
+                const uint32_t t_rows = (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                LoadBpSliceToSmem(packed, t0 >> 5, (t_rows + 31u) >> 5, bw, s_bp, tx);
+                __syncthreads();
+                if (tx < t_rows) {
+                    const uint32_t lr = g_row0 + t0 + tx;
+                    if (!has_valid || SegRowValidDev(seg, d_valid_bits, lr)) {
+                        const uint64_t u = ExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw);
+                        emit(ExtendFixedRaw(u + gh.frame_raw, w, sgn));
+                    }
+                }
+                __syncthreads();
+            }
+        } else if (gh.mode == TQEX_BP_DELTA_FOR) {
+            const uint8_t *packed = seg_base + gh.payload_off;
+            const uint32_t bw = gh.bit_width;
+            uint64_t carry = gh.delta_raw;
+            for (uint32_t t0 = 0u; t0 < g_rows; t0 += 256u) {
+                const uint32_t t_rows = (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                LoadBpSliceToSmem(packed, t0 >> 5, (t_rows + 31u) >> 5, bw, s_bp, tx);
+                __syncthreads();
+                uint64_t delta_u = 0ULL;
+                if (tx < t_rows) {
+                    delta_u = ExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw) + gh.frame_raw;
+                }
+                s_scan[tx] = delta_u;
+                BlockInclusiveScanU64(s_scan, tx);
+                if (tx < t_rows) {
+                    const uint32_t lr = g_row0 + t0 + tx;
+                    if (!has_valid || SegRowValidDev(seg, d_valid_bits, lr)) {
+                        emit(ExtendFixedRaw(carry + s_scan[tx], w, sgn));
+                    }
+                }
+                carry += s_scan[255u];
+                __syncthreads();
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <bool UseBitset>
+__global__ void FixedCompDistinctUncompKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                              const uint8_t *__restrict__ d_payload,
+                                              const uint64_t *__restrict__ d_valid_bits,
+                                              const ReduceWorkItem *__restrict__ items,
+                                              uint32_t num_items,
+                                              int64_t min_val, uint32_t *__restrict__ d_bits,
+                                              uint64_t *__restrict__ d_table, uint32_t mask,
+                                              uint64_t *__restrict__ d_cnt,
+                                              uint32_t *__restrict__ d_retry) {
+    bool has_last = false;
+    int64_t last_v = 0LL;
+
+    auto emit = [&](int64_t v) {
+        if (has_last && v == last_v) return;
+        has_last = true;
+        last_v = v;
+        if constexpr (UseBitset) {
+            DistinctMarkBitDev(v, min_val, d_bits);
+        } else {
+            DistinctInsertHashDev(static_cast<uint64_t>(v), d_table, mask, d_cnt, d_retry);
+        }
+    };
+
+    for (uint32_t wi = blockIdx.x; wi < num_items; wi += gridDim.x) {
+        const ReduceWorkItem it = items[wi];
+        const FixedCompSegDesc seg = d_segs[it.seg_idx];
+        if (seg.encoding == TQEX_FIXED_SEG_CONST_VAL) {
+            if (threadIdx.x == 0u) {
+                if (HasAnyValidInRangeDev(seg, d_valid_bits, it.start, it.end - it.start)) {
+                    emit(seg.const_val);
+                }
+            }
+            continue;
+        }
+        const uint8_t *base = d_payload + seg.payload_off;
+        const uint8_t w = seg.src_width;
+        const uint8_t sgn = seg.is_signed;
+        const bool has_valid = (seg.valid_kind == TQEX_VALID_BITMASK);
+        for (uint32_t lr = it.start + threadIdx.x; lr < it.end; lr += 256u) {
+            if (has_valid && !SegRowValidDev(seg, d_valid_bits, lr)) continue;
+            emit(ExtendFixedRaw(ReadUnalignedRawU(base + static_cast<size_t>(lr) * w, w), w, sgn));
+        }
+    }
+}
+
+__global__ void FixedCompBitsetPopcountKernel(const uint32_t *__restrict__ bits, uint32_t nw,
+                                              uint64_t *__restrict__ out_cnt) {
+    __shared__ uint64_t s[256];
+    uint64_t acc = 0ULL;
+    for (uint32_t i = blockIdx.x * 256u + threadIdx.x; i < nw; i += gridDim.x * 256u) {
+        acc += static_cast<uint64_t>(__popc(bits[i]));
+    }
+    const uint32_t tx = threadIdx.x;
+    s[tx] = acc;
+    __syncthreads();
+    for (uint32_t off = 128u; off > 0u; off >>= 1u) {
+        if (tx < off) s[tx] += s[tx + off];
+        __syncthreads();
+    }
+    if (tx == 0u && s[0] != 0ULL) {
+        atomicAdd(reinterpret_cast<U64 *>(out_cnt), static_cast<U64>(s[0]));
+    }
+}
+
+// ============================================================================
+// 6. Tier A Direct Compressed GROUP BY COUNT(*) Top-N (FixedCompCountTopN)
+// ============================================================================
+
+struct FixedCompCountSlot {
+    uint64_t key_enc; // 0 = empty; else key ^ kFixedCompEmptyMask
+    uint64_t count;
+};
+
+__device__ __forceinline__ void FixedCompHashAddWeightedDev(
+    int64_t v, uint64_t weight, FixedCompCountSlot *__restrict__ table, uint32_t mask,
+    uint32_t *__restrict__ retry, uint64_t hash_xor) {
+    if (weight == 0ULL) return;
+    const uint64_t enc = static_cast<uint64_t>(v) ^ kFixedCompEmptyMask;
+    if (enc == 0ULL) {
+        atomicAdd(reinterpret_cast<U64 *>(&table[mask + 1u].count), static_cast<U64>(weight));
+        return;
+    }
+    const uint32_t base = MixU64To32(static_cast<uint64_t>(v) ^ hash_xor) & mask;
+    for (uint32_t p = 0u; p < 512u; ++p) {
+        const uint32_t s = (base + p) & mask;
+        const uint64_t cur = table[s].key_enc;
+        if (cur == enc) {
+            atomicAdd(reinterpret_cast<U64 *>(&table[s].count), static_cast<U64>(weight));
+            return;
+        }
+        if (cur == 0ULL) {
+            const uint64_t prev = static_cast<uint64_t>(
+                atomicCAS(reinterpret_cast<U64 *>(&table[s].key_enc), static_cast<U64>(0ULL),
+                          static_cast<U64>(enc)));
+            if (prev == 0ULL || prev == enc) {
+                atomicAdd(reinterpret_cast<U64 *>(&table[s].count), static_cast<U64>(weight));
+                return;
+            }
+        }
+    }
+    atomicOr(retry, 1u);
+}
+
+// Mode: 0 = dense array, 1 = direct hash table, 2 = L2 sketch pass, 3 = sketch-filtered hash insert
+template <int Mode>
+__device__ __forceinline__ void CountEmitWeightedDev(
+    int64_t v, uint64_t weight, int64_t min_key, int32_t has_ne, int64_t ne_val,
+    uint64_t *__restrict__ d_dense, FixedCompCountSlot *__restrict__ d_table, uint32_t table_mask,
+    uint32_t *__restrict__ d_sketch, uint32_t sketch_mask, uint32_t sketch_thresh,
+    uint32_t *__restrict__ d_retry) {
+    if (weight == 0ULL) return;
+    if (has_ne && v == ne_val) return;
+    if constexpr (Mode == 0) {
+        const uint32_t slot =
+            static_cast<uint32_t>(static_cast<uint64_t>(v) - static_cast<uint64_t>(min_key));
+        atomicAdd(reinterpret_cast<U64 *>(d_dense + slot), static_cast<U64>(weight));
+    } else if constexpr (Mode == 1) {
+        FixedCompHashAddWeightedDev(v, weight, d_table, table_mask, d_retry, 0ULL);
+    } else if constexpr (Mode == 2) {
+        const uint32_t b = MixU64To32(static_cast<uint64_t>(v)) & sketch_mask;
+        atomicAdd(d_sketch + b, static_cast<uint32_t>(weight));
+    } else {
+        const uint32_t b = MixU64To32(static_cast<uint64_t>(v)) & sketch_mask;
+        if (d_sketch[b] >= sketch_thresh) {
+            FixedCompHashAddWeightedDev(v, weight, d_table, table_mask, d_retry,
+                                        0x9E3779B97F4A7C15ULL);
+        }
+    }
+}
+
+template <int Mode>
+__global__ void FixedCompCountRleKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                        const uint8_t *__restrict__ d_payload,
+                                        const uint64_t *__restrict__ d_valid_bits,
+                                        const uint32_t *__restrict__ d_rle_prefix,
+                                        const ReduceWorkItem *__restrict__ items,
+                                        uint32_t num_items,
+                                        int64_t min_key, int32_t has_ne, int64_t ne_val,
+                                        uint64_t *__restrict__ d_dense,
+                                        FixedCompCountSlot *__restrict__ d_table,
+                                        uint32_t table_mask,
+                                        uint32_t *__restrict__ d_sketch, uint32_t sketch_mask,
+                                        uint32_t sketch_thresh,
+                                        uint64_t *__restrict__ d_null_cnt,
+                                        uint32_t *__restrict__ d_retry) {
+    uint64_t local_null = 0ULL;
+    for (uint32_t wi = blockIdx.x; wi < num_items; wi += gridDim.x) {
+        const ReduceWorkItem it = items[wi];
+        const FixedCompSegDesc seg = d_segs[it.seg_idx];
+        const uint8_t *vals_ptr = d_payload + seg.payload_off + 8u;
+        const uint8_t *counts_ptr = d_payload + seg.payload_off + seg.aux_off;
+        const uint32_t *prefix = d_rle_prefix + seg.rle_prefix_off;
+        const uint8_t w = seg.src_width;
+        const uint8_t sgn = seg.is_signed;
+        const bool nonnull = (seg.seg_has_null == 0u && seg.valid_kind == TQEX_VALID_ALL_VALID);
+
+        for (uint32_t k = it.start + threadIdx.x; k < it.end; k += 256u) {
+            const uint32_t rl = static_cast<uint32_t>(ReadUnalignedU16(counts_ptr + k * 2u));
+            if (rl == 0u) continue;
+            const uint32_t vc = nonnull ? rl : CountValidRangeDev(seg, d_valid_bits, prefix[k], rl);
+            if (!has_ne && vc < rl) {
+                local_null += static_cast<uint64_t>(rl - vc);
+            }
+            if (vc > 0u) {
+                const int64_t v = ExtendFixedRaw(
+                    ReadUnalignedRawU(vals_ptr + static_cast<size_t>(k) * w, w), w, sgn);
+                CountEmitWeightedDev<Mode>(v, static_cast<uint64_t>(vc), min_key, has_ne, ne_val,
+                                           d_dense, d_table, table_mask, d_sketch, sketch_mask,
+                                           sketch_thresh, d_retry);
+            }
+        }
+    }
+    if (local_null > 0ULL && d_null_cnt) {
+        atomicAdd(reinterpret_cast<U64 *>(d_null_cnt), static_cast<U64>(local_null));
+    }
+}
+
+template <int Mode>
+__global__ void FixedCompCountBpKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                       const uint8_t *__restrict__ d_payload,
+                                       const uint64_t *__restrict__ d_valid_bits,
+                                       const uint32_t *__restrict__ d_bp_segs,
+                                       const uint32_t *__restrict__ d_bp_prefix,
+                                       uint32_t num_bp_segs, uint32_t total_groups,
+                                       int64_t min_key, int32_t has_ne, int64_t ne_val,
+                                       uint64_t *__restrict__ d_dense,
+                                       FixedCompCountSlot *__restrict__ d_table,
+                                       uint32_t table_mask,
+                                       uint32_t *__restrict__ d_sketch, uint32_t sketch_mask,
+                                       uint32_t sketch_thresh,
+                                       uint64_t *__restrict__ d_null_cnt,
+                                       uint32_t *__restrict__ d_retry) {
+    __shared__ uint32_t s_bp[512];
+    __shared__ uint64_t s_scan[256];
+    const uint32_t tx = threadIdx.x;
+
+    bool has_cur = false;
+    int64_t cur_v = 0LL;
+    uint64_t cur_c = 0ULL;
+    uint64_t local_null = 0ULL;
+
+    auto flush_cur = [&]() {
+        if (has_cur && cur_c > 0ULL) {
+            CountEmitWeightedDev<Mode>(cur_v, cur_c, min_key, has_ne, ne_val, d_dense, d_table,
+                                       table_mask, d_sketch, sketch_mask, sketch_thresh, d_retry);
+            cur_c = 0ULL;
+            has_cur = false;
+        }
+    };
+
+    auto push_val = [&](int64_t v) {
+        if (has_ne && v == ne_val) return;
+        if (has_cur && v == cur_v) {
+            ++cur_c;
+        } else {
+            flush_cur();
+            has_cur = true;
+            cur_v = v;
+            cur_c = 1ULL;
+        }
+    };
+
+    for (uint32_t gid = blockIdx.x; gid < total_groups; gid += gridDim.x) {
+        uint32_t lo = 0u, hi = num_bp_segs;
+        while (lo + 1u < hi) {
+            const uint32_t mid = lo + ((hi - lo) >> 1);
+            if (d_bp_prefix[mid] <= gid) lo = mid;
+            else hi = mid;
+        }
+        const FixedCompSegDesc seg = d_segs[d_bp_segs[lo]];
+        const uint32_t g = gid - d_bp_prefix[lo];
+        const uint32_t g_row0 = g * kBpGroupSize;
+        const uint32_t g_rows =
+            (g_row0 + kBpGroupSize < seg.row_count) ? kBpGroupSize : (seg.row_count - g_row0);
+        const uint8_t *seg_base = d_payload + seg.payload_off;
+        const uint8_t w = seg.src_width;
+        const uint8_t sgn = seg.is_signed;
+        const bool has_valid = (seg.valid_kind == TQEX_VALID_BITMASK);
+
+        const BpGroupHeader gh = DecodeBpGroupHeaderDev(seg_base, seg, g);
+        if (gh.mode == TQEX_BP_CONSTANT) {
+            if (tx == 0u) {
+                const uint32_t vc =
+                    has_valid ? CountValidRangeDev(seg, d_valid_bits, g_row0, g_rows) : g_rows;
+                if (!has_ne && vc < g_rows) {
+                    local_null += static_cast<uint64_t>(g_rows - vc);
+                }
+                if (vc > 0u) {
+                    CountEmitWeightedDev<Mode>(ExtendFixedRaw(gh.const_raw, w, sgn),
+                                               static_cast<uint64_t>(vc), min_key, has_ne, ne_val,
+                                               d_dense, d_table, table_mask, d_sketch, sketch_mask,
+                                               sketch_thresh, d_retry);
+                }
+            }
+        } else if (gh.mode == TQEX_BP_CONSTANT_DELTA) {
+            for (uint32_t i = tx; i < g_rows; i += 256u) {
+                if (has_valid && !SegRowValidDev(seg, d_valid_bits, g_row0 + i)) {
+                    if (!has_ne) ++local_null;
+                    continue;
+                }
+                push_val(
+                    ExtendFixedRaw(gh.const_raw * static_cast<uint64_t>(i) + gh.frame_raw, w, sgn));
+            }
+        } else if (gh.mode == TQEX_BP_FOR) {
+            const uint8_t *packed = seg_base + gh.payload_off;
+            const uint32_t bw = gh.bit_width;
+            for (uint32_t t0 = 0u; t0 < g_rows; t0 += 256u) {
+                const uint32_t t_rows = (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                LoadBpSliceToSmem(packed, t0 >> 5, (t_rows + 31u) >> 5, bw, s_bp, tx);
+                __syncthreads();
+                if (tx < t_rows) {
+                    const uint32_t lr = g_row0 + t0 + tx;
+                    if (has_valid && !SegRowValidDev(seg, d_valid_bits, lr)) {
+                        if (!has_ne) ++local_null;
+                    } else {
+                        const uint64_t u = ExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw);
+                        push_val(ExtendFixedRaw(u + gh.frame_raw, w, sgn));
+                    }
+                }
+                __syncthreads();
+            }
+        } else if (gh.mode == TQEX_BP_DELTA_FOR) {
+            const uint8_t *packed = seg_base + gh.payload_off;
+            const uint32_t bw = gh.bit_width;
+            uint64_t carry = gh.delta_raw;
+            for (uint32_t t0 = 0u; t0 < g_rows; t0 += 256u) {
+                const uint32_t t_rows = (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                LoadBpSliceToSmem(packed, t0 >> 5, (t_rows + 31u) >> 5, bw, s_bp, tx);
+                __syncthreads();
+                uint64_t delta_u = 0ULL;
+                if (tx < t_rows) {
+                    delta_u = ExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw) + gh.frame_raw;
+                }
+                s_scan[tx] = delta_u;
+                BlockInclusiveScanU64(s_scan, tx);
+                if (tx < t_rows) {
+                    const uint32_t lr = g_row0 + t0 + tx;
+                    if (has_valid && !SegRowValidDev(seg, d_valid_bits, lr)) {
+                        if (!has_ne) ++local_null;
+                    } else {
+                        push_val(ExtendFixedRaw(carry + s_scan[tx], w, sgn));
+                    }
+                }
+                carry += s_scan[255u];
+                __syncthreads();
+            }
+        }
+        __syncthreads();
+    }
+
+    flush_cur();
+    if (local_null > 0ULL && d_null_cnt) {
+        atomicAdd(reinterpret_cast<U64 *>(d_null_cnt), static_cast<U64>(local_null));
+    }
+}
+
+template <int Mode>
+__global__ void FixedCompCountUncompKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                           const uint8_t *__restrict__ d_payload,
+                                           const uint64_t *__restrict__ d_valid_bits,
+                                           const ReduceWorkItem *__restrict__ items,
+                                           uint32_t num_items,
+                                           int64_t min_key, int32_t has_ne, int64_t ne_val,
+                                           uint64_t *__restrict__ d_dense,
+                                           FixedCompCountSlot *__restrict__ d_table,
+                                           uint32_t table_mask,
+                                           uint32_t *__restrict__ d_sketch, uint32_t sketch_mask,
+                                           uint32_t sketch_thresh,
+                                           uint64_t *__restrict__ d_null_cnt,
+                                           uint32_t *__restrict__ d_retry) {
+    bool has_cur = false;
+    int64_t cur_v = 0LL;
+    uint64_t cur_c = 0ULL;
+    uint64_t local_null = 0ULL;
+
+    auto flush_cur = [&]() {
+        if (has_cur && cur_c > 0ULL) {
+            CountEmitWeightedDev<Mode>(cur_v, cur_c, min_key, has_ne, ne_val, d_dense, d_table,
+                                       table_mask, d_sketch, sketch_mask, sketch_thresh, d_retry);
+            cur_c = 0ULL;
+            has_cur = false;
+        }
+    };
+
+    for (uint32_t wi = blockIdx.x; wi < num_items; wi += gridDim.x) {
+        const ReduceWorkItem it = items[wi];
+        const FixedCompSegDesc seg = d_segs[it.seg_idx];
+        if (seg.encoding == TQEX_FIXED_SEG_CONST_VAL) {
+            if (threadIdx.x == 0u) {
+                const uint32_t cnt = it.end - it.start;
+                const uint32_t vc = CountValidRangeDev(seg, d_valid_bits, it.start, cnt);
+                if (!has_ne && vc < cnt) local_null += static_cast<uint64_t>(cnt - vc);
+                if (vc > 0u) {
+                    CountEmitWeightedDev<Mode>(seg.const_val, static_cast<uint64_t>(vc), min_key,
+                                               has_ne, ne_val, d_dense, d_table, table_mask,
+                                               d_sketch, sketch_mask, sketch_thresh, d_retry);
+                }
+            }
+            continue;
+        }
+        const uint8_t *base = d_payload + seg.payload_off;
+        const uint8_t w = seg.src_width;
+        const uint8_t sgn = seg.is_signed;
+        const bool has_valid = (seg.valid_kind == TQEX_VALID_BITMASK);
+        for (uint32_t lr = it.start + threadIdx.x; lr < it.end; lr += 256u) {
+            if (has_valid && !SegRowValidDev(seg, d_valid_bits, lr)) {
+                if (!has_ne) ++local_null;
+                continue;
+            }
+            const int64_t v =
+                ExtendFixedRaw(ReadUnalignedRawU(base + static_cast<size_t>(lr) * w, w), w, sgn);
+            if (has_ne && v == ne_val) continue;
+            if (has_cur && v == cur_v) {
+                ++cur_c;
+            } else {
+                flush_cur();
+                has_cur = true;
+                cur_v = v;
+                cur_c = 1ULL;
+            }
+        }
+    }
+
+    flush_cur();
+    if (local_null > 0ULL && d_null_cnt) {
+        atomicAdd(reinterpret_cast<U64 *>(d_null_cnt), static_cast<U64>(local_null));
+    }
+}
+
+__global__ void FixedCompCountHistKernel(const FixedCompCountSlot *__restrict__ table,
+                                         uint32_t cap, uint32_t *__restrict__ hist) {
+    __shared__ uint32_t sh[64];
+    if (threadIdx.x < 64u) sh[threadIdx.x] = 0u;
+    __syncthreads();
+    for (uint32_t i = blockIdx.x * 256u + threadIdx.x; i < cap; i += gridDim.x * 256u) {
+        const uint64_t c = table[i].count;
+        if (c > 0ULL && table[i].key_enc != 0ULL) {
+            const uint32_t bin = 63u - static_cast<uint32_t>(__clzll(static_cast<long long>(c)));
+            atomicAdd(sh + bin, 1u);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 64u && sh[threadIdx.x] != 0u) {
+        atomicAdd(hist + threadIdx.x, sh[threadIdx.x]);
+    }
+}
+
+__global__ void FixedCompSketchHistKernel(const uint32_t *__restrict__ sketch, uint32_t sketch_size,
+                                          uint32_t *__restrict__ bin_cnt,
+                                          uint64_t *__restrict__ bin_rows) {
+    __shared__ uint32_t s_cnt[32];
+    __shared__ uint64_t s_rows[32];
+    const uint32_t tx = threadIdx.x;
+    if (tx < 32u) {
+        s_cnt[tx] = 0u;
+        s_rows[tx] = 0ULL;
+    }
+    __syncthreads();
+    for (uint32_t i = blockIdx.x * 256u + tx; i < sketch_size; i += gridDim.x * 256u) {
+        const uint32_t c = sketch[i];
+        if (c > 0u) {
+            const uint32_t bin = 31u - static_cast<uint32_t>(__clz(static_cast<int>(c)));
+            atomicAdd(s_cnt + bin, 1u);
+            atomicAdd(reinterpret_cast<U64 *>(s_rows + bin), static_cast<U64>(c));
+        }
+    }
+    __syncthreads();
+    if (tx < 32u && s_cnt[tx] > 0u) {
+        atomicAdd(bin_cnt + tx, s_cnt[tx]);
+        atomicAdd(reinterpret_cast<U64 *>(bin_rows + tx), static_cast<U64>(s_rows[tx]));
+    }
+}
+
+__global__ void FixedCompCountCollectKernel(const FixedCompCountSlot *__restrict__ table,
+                                            uint32_t cap, uint64_t min_cnt,
+                                            FixedCountRow *__restrict__ out,
+                                            uint32_t *__restrict__ out_cnt) {
+    for (uint32_t i = blockIdx.x * 256u + threadIdx.x; i < cap; i += gridDim.x * 256u) {
+        const uint64_t c = table[i].count;
+        if (c >= min_cnt && table[i].key_enc != 0ULL) {
+            const uint32_t pos = atomicAdd(out_cnt, 1u);
+            if (pos < kFixedCompMaxCands) {
+                out[pos] = {static_cast<int64_t>(table[i].key_enc ^ kFixedCompEmptyMask), c, 0, 0};
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 7. Tier A ZoneMap-Pruned Compressed Point Lookup (FixedCompPointSelectI64)
+// ============================================================================
+
+__global__ void FixedCompPointSelectRleKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                              const uint8_t *__restrict__ d_payload,
+                                              const uint64_t *__restrict__ d_valid_bits,
+                                              const uint32_t *__restrict__ d_rle_prefix,
+                                              const ReduceWorkItem *__restrict__ items,
+                                              uint32_t num_items, int64_t eq_val,
+                                              uint32_t max_rows,
+                                              uint32_t *__restrict__ out_rids,
+                                              uint32_t *__restrict__ out_cnt) {
+    for (uint32_t wi = blockIdx.x; wi < num_items; wi += gridDim.x) {
+        const ReduceWorkItem it = items[wi];
+        const FixedCompSegDesc seg = d_segs[it.seg_idx];
+        const uint8_t *vals_ptr = d_payload + seg.payload_off + 8u;
+        const uint8_t *counts_ptr = d_payload + seg.payload_off + seg.aux_off;
+        const uint32_t *prefix = d_rle_prefix + seg.rle_prefix_off;
+        const uint8_t w = seg.src_width;
+        const uint8_t sgn = seg.is_signed;
+        const bool nonnull = (seg.seg_has_null == 0u && seg.valid_kind == TQEX_VALID_ALL_VALID);
+
+        for (uint32_t k = it.start + threadIdx.x; k < it.end; k += 256u) {
+            const uint32_t rl = static_cast<uint32_t>(ReadUnalignedU16(counts_ptr + k * 2u));
+            if (rl == 0u) continue;
+            const int64_t v =
+                ExtendFixedRaw(ReadUnalignedRawU(vals_ptr + static_cast<size_t>(k) * w, w), w, sgn);
+            if (v != eq_val) continue;
+            const uint32_t base_loc = prefix[k];
+            if (nonnull) {
+                const uint32_t pos = atomicAdd(out_cnt, rl);
+                if (pos < max_rows) {
+                    const uint32_t take = (pos + rl <= max_rows) ? rl : (max_rows - pos);
+                    const uint32_t base_abs = static_cast<uint32_t>(seg.row_start) + base_loc;
+                    for (uint32_t j = 0u; j < take; ++j) {
+                        out_rids[pos + j] = base_abs + j;
+                    }
+                }
+            } else {
+                for (uint32_t j = 0u; j < rl; ++j) {
+                    const uint32_t lr = base_loc + j;
+                    if (SegRowValidDev(seg, d_valid_bits, lr)) {
+                        const uint32_t pos = atomicAdd(out_cnt, 1u);
+                        if (pos < max_rows) {
+                            out_rids[pos] = static_cast<uint32_t>(seg.row_start) + lr;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+__global__ void FixedCompPointSelectBpKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                             const uint8_t *__restrict__ d_payload,
+                                             const uint64_t *__restrict__ d_valid_bits,
+                                             const uint32_t *__restrict__ d_bp_segs,
+                                             const uint32_t *__restrict__ d_bp_prefix,
+                                             uint32_t num_bp_segs, uint32_t total_groups,
+                                             int64_t eq_val, uint32_t max_rows,
+                                             uint32_t *__restrict__ out_rids,
+                                             uint32_t *__restrict__ out_cnt) {
+    __shared__ uint32_t s_bp[512];
+    __shared__ uint64_t s_scan[256];
+    const uint32_t tx = threadIdx.x;
+
+    for (uint32_t gid = blockIdx.x; gid < total_groups; gid += gridDim.x) {
+        uint32_t lo = 0u, hi = num_bp_segs;
+        while (lo + 1u < hi) {
+            const uint32_t mid = lo + ((hi - lo) >> 1);
+            if (d_bp_prefix[mid] <= gid) lo = mid;
+            else hi = mid;
+        }
+        const FixedCompSegDesc seg = d_segs[d_bp_segs[lo]];
+        const uint32_t g = gid - d_bp_prefix[lo];
+        const uint32_t g_row0 = g * kBpGroupSize;
+        const uint32_t g_rows =
+            (g_row0 + kBpGroupSize < seg.row_count) ? kBpGroupSize : (seg.row_count - g_row0);
+        const uint8_t *seg_base = d_payload + seg.payload_off;
+        const uint8_t w = seg.src_width;
+        const uint8_t sgn = seg.is_signed;
+        const bool has_valid = (seg.valid_kind == TQEX_VALID_BITMASK);
+        const uint32_t seg_abs = static_cast<uint32_t>(seg.row_start);
+
+        const BpGroupHeader gh = DecodeBpGroupHeaderDev(seg_base, seg, g);
+        if (gh.mode == TQEX_BP_CONSTANT) {
+            if (ExtendFixedRaw(gh.const_raw, w, sgn) == eq_val) {
+                for (uint32_t i = tx; i < g_rows; i += 256u) {
+                    const uint32_t lr = g_row0 + i;
+                    if (!has_valid || SegRowValidDev(seg, d_valid_bits, lr)) {
+                        const uint32_t pos = atomicAdd(out_cnt, 1u);
+                        if (pos < max_rows) out_rids[pos] = seg_abs + lr;
+                    }
+                }
+            }
+        } else if (gh.mode == TQEX_BP_CONSTANT_DELTA) {
+            for (uint32_t i = tx; i < g_rows; i += 256u) {
+                const uint32_t lr = g_row0 + i;
+                if (has_valid && !SegRowValidDev(seg, d_valid_bits, lr)) continue;
+                const int64_t v =
+                    ExtendFixedRaw(gh.const_raw * static_cast<uint64_t>(i) + gh.frame_raw, w, sgn);
+                if (v == eq_val) {
+                    const uint32_t pos = atomicAdd(out_cnt, 1u);
+                    if (pos < max_rows) out_rids[pos] = seg_abs + lr;
+                }
+            }
+        } else if (gh.mode == TQEX_BP_FOR) {
+            const uint8_t *packed = seg_base + gh.payload_off;
+            const uint32_t bw = gh.bit_width;
+            for (uint32_t t0 = 0u; t0 < g_rows; t0 += 256u) {
+                const uint32_t t_rows = (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                LoadBpSliceToSmem(packed, t0 >> 5, (t_rows + 31u) >> 5, bw, s_bp, tx);
+                __syncthreads();
+                if (tx < t_rows) {
+                    const uint32_t lr = g_row0 + t0 + tx;
+                    if (!has_valid || SegRowValidDev(seg, d_valid_bits, lr)) {
+                        const uint64_t u = ExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw);
+                        if (ExtendFixedRaw(u + gh.frame_raw, w, sgn) == eq_val) {
+                            const uint32_t pos = atomicAdd(out_cnt, 1u);
+                            if (pos < max_rows) out_rids[pos] = seg_abs + lr;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        } else if (gh.mode == TQEX_BP_DELTA_FOR) {
+            const uint8_t *packed = seg_base + gh.payload_off;
+            const uint32_t bw = gh.bit_width;
+            uint64_t carry = gh.delta_raw;
+            for (uint32_t t0 = 0u; t0 < g_rows; t0 += 256u) {
+                const uint32_t t_rows = (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                LoadBpSliceToSmem(packed, t0 >> 5, (t_rows + 31u) >> 5, bw, s_bp, tx);
+                __syncthreads();
+                uint64_t delta_u = 0ULL;
+                if (tx < t_rows) {
+                    delta_u = ExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw) + gh.frame_raw;
+                }
+                s_scan[tx] = delta_u;
+                BlockInclusiveScanU64(s_scan, tx);
+                if (tx < t_rows) {
+                    const uint32_t lr = g_row0 + t0 + tx;
+                    if (!has_valid || SegRowValidDev(seg, d_valid_bits, lr)) {
+                        if (ExtendFixedRaw(carry + s_scan[tx], w, sgn) == eq_val) {
+                            const uint32_t pos = atomicAdd(out_cnt, 1u);
+                            if (pos < max_rows) out_rids[pos] = seg_abs + lr;
+                        }
+                    }
+                }
+                carry += s_scan[255u];
+                __syncthreads();
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void FixedCompPointSelectUncompKernel(const FixedCompSegDesc *__restrict__ d_segs,
+                                                 const uint8_t *__restrict__ d_payload,
+                                                 const uint64_t *__restrict__ d_valid_bits,
+                                                 const ReduceWorkItem *__restrict__ items,
+                                                 uint32_t num_items, int64_t eq_val,
+                                                 uint32_t max_rows,
+                                                 uint32_t *__restrict__ out_rids,
+                                                 uint32_t *__restrict__ out_cnt) {
+    for (uint32_t wi = blockIdx.x; wi < num_items; wi += gridDim.x) {
+        const ReduceWorkItem it = items[wi];
+        const FixedCompSegDesc seg = d_segs[it.seg_idx];
+        const uint32_t seg_abs = static_cast<uint32_t>(seg.row_start);
+        const bool is_const = (seg.encoding == TQEX_FIXED_SEG_CONST_VAL);
+        const uint8_t *base = is_const ? nullptr : (d_payload + seg.payload_off);
+        const uint8_t w = seg.src_width;
+        const uint8_t sgn = seg.is_signed;
+        const bool has_valid = (seg.valid_kind == TQEX_VALID_BITMASK);
+
+        if (is_const && seg.const_val != eq_val) continue;
+
+        for (uint32_t lr = it.start + threadIdx.x; lr < it.end; lr += 256u) {
+            if (has_valid && !SegRowValidDev(seg, d_valid_bits, lr)) continue;
+            const int64_t v =
+                is_const ? seg.const_val
+                         : ExtendFixedRaw(ReadUnalignedRawU(base + static_cast<size_t>(lr) * w, w),
+                                          w, sgn);
+            if (v == eq_val) {
+                const uint32_t pos = atomicAdd(out_cnt, 1u);
+                if (pos < max_rows) out_rids[pos] = seg_abs + lr;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 8. Tier A Per-Segment RLE-Aware Grouped Distinct + Aggs
+// ============================================================================
+
+enum MergedDistIntervalKind : uint8_t {
+    IV_BOTH_RLE_NONNULL = 0,
+    IV_KEY_PACKED_DIST_RLE_NONNULL = 1,
+    IV_FALLBACK_ROWWISE = 2,
+};
+
+struct MergedDistInterval {
+    uint64_t row_start;
+    uint64_t row_end;
+    uint32_t k_seg_idx;
+    uint32_t d_seg_idx;
+    uint8_t kind;
+    uint8_t _pad[7];
+};
+
+struct MergedStatsRleInterval {
+    uint64_t row_start;
+    uint64_t row_end;
+    uint32_t k_seg_idx;
+    uint32_t s_seg_idx;
+    uint32_t a_seg_idx;
+    uint32_t _pad;
+};
+
+struct KeyPackedWorkTask {
+    uint32_t iv_idx;
+    uint32_t unit_start; // BP group idx, or local row start for non-BP k_seg
+    uint32_t unit_end;   // BP group end (exclusive), or local row end
+    uint32_t _pad;
+};
+
+struct BothRleChunkTask {
+    uint64_t row_start;
+    uint64_t row_end;
+    uint32_t k_seg_idx;
+    uint32_t d_seg_idx;
+};
+
+// Lightweight cursor over a non-null RLE or non-null CONST_VAL segment.
+struct NonNullRleCursor {
+    uint64_t cur_row = 0ULL;
+    uint64_t run_end = 0ULL;
+    int64_t val = 0LL;
+    uint32_t run_idx = 0u;
+    uint32_t entry_count = 0u;
+    uint8_t is_const = 0u;
+    uint8_t src_width = 8u;
+    uint8_t is_signed = 1u;
+    const uint8_t *vals_ptr = nullptr;
+    const uint8_t *counts_ptr = nullptr;
+    const uint32_t *prefix = nullptr;
+    uint64_t seg_row_start = 0ULL;
+
+    __device__ __forceinline__ void Init(const FixedCompSegDesc &seg,
+                                         const uint8_t *d_payload,
+                                         const uint32_t *d_rle_prefix,
+                                         uint64_t start_abs_row) {
+        cur_row = start_abs_row;
+        seg_row_start = seg.row_start;
+        src_width = seg.src_width;
+        is_signed = seg.is_signed;
+        if (seg.encoding == TQEX_FIXED_SEG_CONST_VAL) {
+            is_const = 1u;
+            val = seg.const_val;
+            run_end = seg.row_start + static_cast<uint64_t>(seg.row_count);
+            entry_count = 1u;
+            run_idx = 0u;
+        } else {
+            is_const = 0u;
+            vals_ptr = d_payload + seg.payload_off + 8u;
+            counts_ptr = d_payload + seg.payload_off + seg.aux_off;
+            prefix = d_rle_prefix + seg.rle_prefix_off;
+            entry_count = seg.entry_count;
+            const uint32_t loc = static_cast<uint32_t>(start_abs_row - seg.row_start);
+            run_idx = FindRleRunDev(prefix, entry_count, loc);
+            const uint32_t rl = static_cast<uint32_t>(ReadUnalignedU16(counts_ptr + run_idx * 2u));
+            run_end = seg.row_start + static_cast<uint64_t>(prefix[run_idx] + rl);
+            val = ExtendFixedRaw(
+                ReadUnalignedRawU(vals_ptr + static_cast<size_t>(run_idx) * src_width, src_width),
+                src_width, is_signed);
+        }
+    }
+
+    __device__ __forceinline__ void AdvanceTo(uint64_t next_abs_row) {
+        cur_row = next_abs_row;
+        if (is_const || cur_row < run_end) return;
+        ++run_idx;
+        while (run_idx < entry_count) {
+            const uint32_t rl = static_cast<uint32_t>(ReadUnalignedU16(counts_ptr + run_idx * 2u));
+            if (rl == 0u) {
+                ++run_idx;
+                continue;
+            }
+            const uint64_t r_end = seg_row_start + static_cast<uint64_t>(prefix[run_idx] + rl);
+            if (r_end > cur_row) {
+                run_end = r_end;
+                val = ExtendFixedRaw(
+                    ReadUnalignedRawU(vals_ptr + static_cast<size_t>(run_idx) * src_width,
+                                      src_width),
+                    src_width, is_signed);
+                return;
+            }
+            ++run_idx;
+        }
+        run_end = cur_row;
+    }
+};
+
+__device__ __forceinline__ void InlineDistinctInsertDev(
+    uint32_t wu, uint64_t uv,
+    const uint32_t *__restrict__ sh_off, const uint32_t *__restrict__ sh_cap,
+    uint32_t *__restrict__ sh_dist, uint32_t *__restrict__ sh_zero,
+    uint64_t *__restrict__ d_val_sets, uint32_t *__restrict__ d_retry) {
+    if (uv == 0ULL) {
+        if (sh_zero[wu] == 0u) atomicOr(sh_zero + wu, 1u);
+        return;
+    }
+    const uint32_t cap = sh_cap[wu];
+    uint64_t *__restrict__ set_ptr = d_val_sets + static_cast<size_t>(sh_off[wu]);
+    uint32_t pos = static_cast<uint32_t>(
+        (static_cast<uint64_t>(MixU64To32(uv)) * static_cast<uint64_t>(cap)) >> 32);
+    const uint32_t max_probes = (cap < 1024u) ? cap : 1024u;
+    for (uint32_t p = 0u; p < max_probes; ++p) {
+        const uint64_t cur = set_ptr[pos];
+        if (cur == uv) return;
+        if (cur == 0ULL) {
+            const uint64_t prev = static_cast<uint64_t>(
+                atomicCAS(reinterpret_cast<U64 *>(set_ptr + pos), static_cast<U64>(0ULL),
+                          static_cast<U64>(uv)));
+            if (prev == 0ULL) {
+                atomicAdd(sh_dist + wu, 1u);
+                return;
+            }
+            if (prev == uv) return;
+        }
+        if (++pos == cap) pos = 0u;
+    }
+    atomicOr(d_retry, 1u);
+}
+
+// Step 1 (multi-column RLE intervals): 2/3-pointer run-interval merge for non-null RLE/CONST.
+template <bool HasSum, bool HasAvg>
+__global__ void MergedRleGroupStatsKernel(
+    const FixedCompSegDesc *__restrict__ k_segs, const uint8_t *__restrict__ k_payload,
+    const uint32_t *__restrict__ k_prefix, int64_t min_key,
+    const FixedCompSegDesc *__restrict__ s_segs, const uint8_t *__restrict__ s_payload,
+    const uint32_t *__restrict__ s_prefix,
+    const FixedCompSegDesc *__restrict__ a_segs, const uint8_t *__restrict__ a_payload,
+    const uint32_t *__restrict__ a_prefix,
+    const MergedStatsRleInterval *__restrict__ chunks, uint32_t num_chunks,
+    uint64_t *__restrict__ d_rows,
+    int64_t *__restrict__ d_sum_hi, int64_t *__restrict__ d_sum_lo, uint64_t *__restrict__ d_sum_n,
+    int64_t *__restrict__ d_avg_hi, int64_t *__restrict__ d_avg_lo, uint64_t *__restrict__ d_avg_n) {
+    const uint32_t tid = blockIdx.x * 256u + threadIdx.x;
+    const uint32_t stride = gridDim.x * 256u;
+
+    for (uint32_t ci = tid; ci < num_chunks; ci += stride) {
+        const MergedStatsRleInterval ch = chunks[ci];
+        if (ch.row_start >= ch.row_end) continue;
+
+        NonNullRleCursor ck{};
+        ck.Init(k_segs[ch.k_seg_idx], k_payload, k_prefix, ch.row_start);
+        NonNullRleCursor cs{};
+        if constexpr (HasSum) {
+            cs.Init(s_segs[ch.s_seg_idx], s_payload, s_prefix, ch.row_start);
+        }
+        NonNullRleCursor ca{};
+        if constexpr (HasAvg) {
+            ca.Init(a_segs[ch.a_seg_idx], a_payload, a_prefix, ch.row_start);
+        }
+
+        uint32_t cur_slot = 0xFFFFFFFFu;
+        uint64_t acc_rows = 0ULL;
+        int64_t acc_sh = 0LL, acc_sl = 0LL, acc_ah = 0LL, acc_al = 0LL;
+
+        auto flush_slot = [&]() {
+            if (cur_slot == 0xFFFFFFFFu || acc_rows == 0ULL) return;
+            atomicAdd(reinterpret_cast<U64 *>(d_rows + cur_slot), static_cast<U64>(acc_rows));
+            if constexpr (HasSum) {
+                Normalize128(acc_sh, acc_sl);
+                if (acc_sh != 0LL) {
+                    atomicAdd(reinterpret_cast<U64 *>(d_sum_hi + cur_slot),
+                              static_cast<U64>(acc_sh));
+                }
+                if (acc_sl != 0LL) {
+                    atomicAdd(reinterpret_cast<U64 *>(d_sum_lo + cur_slot),
+                              static_cast<U64>(acc_sl));
+                }
+                if (d_sum_n) {
+                    atomicAdd(reinterpret_cast<U64 *>(d_sum_n + cur_slot),
+                              static_cast<U64>(acc_rows));
+                }
+            }
+            if constexpr (HasAvg) {
+                Normalize128(acc_ah, acc_al);
+                if (acc_ah != 0LL) {
+                    atomicAdd(reinterpret_cast<U64 *>(d_avg_hi + cur_slot),
+                              static_cast<U64>(acc_ah));
+                }
+                if (acc_al != 0LL) {
+                    atomicAdd(reinterpret_cast<U64 *>(d_avg_lo + cur_slot),
+                              static_cast<U64>(acc_al));
+                }
+                if (d_avg_n) {
+                    atomicAdd(reinterpret_cast<U64 *>(d_avg_n + cur_slot),
+                              static_cast<U64>(acc_rows));
+                }
+            }
+            acc_rows = 0ULL;
+            acc_sh = 0LL;
+            acc_sl = 0LL;
+            acc_ah = 0LL;
+            acc_al = 0LL;
+        };
+
+        uint64_t row = ch.row_start;
+        while (row < ch.row_end) {
+            uint64_t next_end = ch.row_end;
+            if (ck.run_end < next_end) next_end = ck.run_end;
+            if constexpr (HasSum) {
+                if (cs.run_end < next_end) next_end = cs.run_end;
+            }
+            if constexpr (HasAvg) {
+                if (ca.run_end < next_end) next_end = ca.run_end;
+            }
+            if (next_end <= row) break;
+            const uint64_t step = next_end - row;
+            const uint32_t slot = static_cast<uint32_t>(
+                static_cast<uint64_t>(ck.val) - static_cast<uint64_t>(min_key));
+            if (slot != cur_slot) {
+                flush_slot();
+                cur_slot = slot;
+            }
+            acc_rows += step;
+            if constexpr (HasSum) {
+                AddWeighted128(acc_sh, acc_sl, cs.val, step);
+            }
+            if constexpr (HasAvg) {
+                AddWeighted128(acc_ah, acc_al, ca.val, step);
+            }
+            row = next_end;
+            if (row < ch.row_end) {
+                ck.AdvanceTo(row);
+                if constexpr (HasSum) cs.AdvanceTo(row);
+                if constexpr (HasAvg) ca.AdvanceTo(row);
+            }
+        }
+        flush_slot();
+    }
+}
+
+// Step 1 (tile fallback for mixed/BitPacking/nullable multi-column intervals)
+template <bool HasSum, bool HasAvg>
+__global__ void DenseGroupStatsTileKernel(
+    const void *__restrict__ k_data, uint8_t k_w, const uint8_t *__restrict__ k_valid,
+    int64_t min_key, uint32_t span,
+    const void *__restrict__ s_data, uint8_t s_w, const uint8_t *__restrict__ s_valid,
+    const void *__restrict__ a_data, uint8_t a_w, const uint8_t *__restrict__ a_valid,
+    uint64_t k_off, uint64_t s_off, uint64_t a_off, uint32_t n,
+    uint64_t *__restrict__ d_rows,
+    int64_t *__restrict__ d_sum_hi, int64_t *__restrict__ d_sum_lo, uint64_t *__restrict__ d_sum_n,
+    int64_t *__restrict__ d_avg_hi, int64_t *__restrict__ d_avg_lo, uint64_t *__restrict__ d_avg_n) {
+    const uint64_t nb = static_cast<uint64_t>(gridDim.x);
+    const uint64_t raw_chunk = (static_cast<uint64_t>(n) + nb - 1ULL) / nb;
+    const uint64_t chunk = (raw_chunk + 255ULL) & ~255ULL;
+    const uint64_t blk_start = static_cast<uint64_t>(blockIdx.x) * chunk;
+    if (blk_start >= n) return;
+    const uint64_t blk_end = (blk_start + chunk < n) ? (blk_start + chunk) : n;
+
+    uint32_t cur_slot = 0xFFFFFFFFu;
+    uint64_t acc_rows = 0ULL;
+    int64_t acc_sh = 0LL, acc_sl = 0LL, acc_ah = 0LL, acc_al = 0LL;
+    uint64_t acc_sn = 0ULL, acc_an = 0ULL;
+
+    auto flush = [&]() {
+        if (cur_slot == 0xFFFFFFFFu || acc_rows == 0ULL) return;
+        atomicAdd(reinterpret_cast<U64 *>(d_rows + cur_slot), static_cast<U64>(acc_rows));
+        if constexpr (HasSum) {
+            Normalize128(acc_sh, acc_sl);
+            if (acc_sh != 0LL)
+                atomicAdd(reinterpret_cast<U64 *>(d_sum_hi + cur_slot), static_cast<U64>(acc_sh));
+            if (acc_sl != 0LL)
+                atomicAdd(reinterpret_cast<U64 *>(d_sum_lo + cur_slot), static_cast<U64>(acc_sl));
+            if (d_sum_n && acc_sn != 0ULL)
+                atomicAdd(reinterpret_cast<U64 *>(d_sum_n + cur_slot), static_cast<U64>(acc_sn));
+        }
+        if constexpr (HasAvg) {
+            Normalize128(acc_ah, acc_al);
+            if (acc_ah != 0LL)
+                atomicAdd(reinterpret_cast<U64 *>(d_avg_hi + cur_slot), static_cast<U64>(acc_ah));
+            if (acc_al != 0LL)
+                atomicAdd(reinterpret_cast<U64 *>(d_avg_lo + cur_slot), static_cast<U64>(acc_al));
+            if (d_avg_n && acc_an != 0ULL)
+                atomicAdd(reinterpret_cast<U64 *>(d_avg_n + cur_slot), static_cast<U64>(acc_an));
+        }
+        acc_rows = 0ULL;
+        acc_sh = 0LL;
+        acc_sl = 0LL;
+        acc_sn = 0ULL;
+        acc_ah = 0LL;
+        acc_al = 0LL;
+        acc_an = 0ULL;
+    };
+
+    for (uint64_t i = blk_start + threadIdx.x; i < blk_end; i += 256ULL) {
+        const uint64_t ki = k_off + i;
+        const uint32_t slot =
+            (!k_valid || k_valid[ki] != 0u)
+                ? static_cast<uint32_t>(static_cast<uint64_t>(ReadFixedValDev(k_data, k_w, ki)) -
+                                        static_cast<uint64_t>(min_key))
+                : span;
+        if (slot != cur_slot) {
+            flush();
+            cur_slot = slot;
+        }
+        ++acc_rows;
+        if constexpr (HasSum) {
+            const uint64_t si = s_off + i;
+            if (!s_valid || s_valid[si] != 0u) {
+                const int64_t sv = ReadFixedValDev(s_data, s_w, si);
+                const int64_t lo = sv & 0xFFFFFFFFLL;
+                acc_sh += (sv - lo) >> 32;
+                acc_sl += lo;
+                if (d_sum_n) ++acc_sn;
+            }
+        }
+        if constexpr (HasAvg) {
+            const uint64_t ai = a_off + i;
+            if (!a_valid || a_valid[ai] != 0u) {
+                const int64_t av = ReadFixedValDev(a_data, a_w, ai);
+                const int64_t lo = av & 0xFFFFFFFFLL;
+                acc_ah += (av - lo) >> 32;
+                acc_al += lo;
+                if (d_avg_n) ++acc_an;
+            }
+        }
+    }
+    flush();
+}
+
+// Step 2 Kernel A (IV_BOTH_RLE_NONNULL): 2-pointer run-interval merge advancing by min(rem_k, rem_d).
+// Strictly gated on !seg_has_null && TQEX_VALID_ALL_VALID for BOTH key and distinct segments!
+__global__ void GroupedDistBothRleKernel(
+    const FixedCompSegDesc *__restrict__ k_segs, const uint8_t *__restrict__ k_payload,
+    const uint32_t *__restrict__ k_prefix, int64_t min_key,
+    const FixedCompSegDesc *__restrict__ d_segs, const uint8_t *__restrict__ d_payload,
+    const uint32_t *__restrict__ d_prefix,
+    const BothRleChunkTask *__restrict__ chunks, uint32_t num_chunks,
+    const int16_t *__restrict__ d_slot_to_w,
+    const uint32_t *__restrict__ d_sub_off, const uint32_t *__restrict__ d_sub_cap,
+    uint32_t num_w,
+    uint64_t *__restrict__ d_val_sets, uint64_t *__restrict__ d_w_dist,
+    uint32_t *__restrict__ d_zero_seen, uint32_t *__restrict__ d_retry) {
+    __shared__ uint32_t sh_off[kFixedCompInlineMaxBatch];
+    __shared__ uint32_t sh_cap[kFixedCompInlineMaxBatch];
+    __shared__ uint32_t sh_dist[kFixedCompInlineMaxBatch];
+    __shared__ uint32_t sh_zero[kFixedCompInlineMaxBatch];
+
+    const uint32_t tx = threadIdx.x;
+    if (tx < num_w) {
+        sh_off[tx] = d_sub_off[tx];
+        sh_cap[tx] = d_sub_cap[tx];
+        sh_dist[tx] = 0u;
+        sh_zero[tx] = 0u;
+    }
+    __syncthreads();
+
+    uint32_t last_wu = 0xFFFFFFFFu;
+    uint64_t last_uv = 0ULL;
+
+    const uint32_t tid = blockIdx.x * 256u + tx;
+    const uint32_t stride = gridDim.x * 256u;
+    for (uint32_t ci = tid; ci < num_chunks; ci += stride) {
+        const BothRleChunkTask ch = chunks[ci];
+        if (ch.row_start >= ch.row_end) continue;
+
+        NonNullRleCursor ck{};
+        ck.Init(k_segs[ch.k_seg_idx], k_payload, k_prefix, ch.row_start);
+        NonNullRleCursor cd{};
+        cd.Init(d_segs[ch.d_seg_idx], d_payload, d_prefix, ch.row_start);
+
+        uint64_t row = ch.row_start;
+        while (row < ch.row_end) {
+            uint64_t next_end = (ck.run_end < cd.run_end) ? ck.run_end : cd.run_end;
+            if (ch.row_end < next_end) next_end = ch.row_end;
+            if (next_end <= row) break;
+
+            const uint32_t slot = static_cast<uint32_t>(
+                static_cast<uint64_t>(ck.val) - static_cast<uint64_t>(min_key));
+            const int16_t w = d_slot_to_w[slot];
+            if (w >= 0) {
+                const uint32_t wu = static_cast<uint32_t>(w);
+                const uint64_t uv = static_cast<uint64_t>(cd.val);
+                if (wu != last_wu || uv != last_uv) {
+                    last_wu = wu;
+                    last_uv = uv;
+                    InlineDistinctInsertDev(wu, uv, sh_off, sh_cap, sh_dist, sh_zero, d_val_sets,
+                                            d_retry);
+                }
+            }
+
+            row = next_end;
+            if (row < ch.row_end) {
+                ck.AdvanceTo(row);
+                cd.AdvanceTo(row);
+            }
+        }
+    }
+
+    __syncthreads();
+    if (tx < num_w) {
+        if (sh_dist[tx] != 0u) {
+            atomicAdd(reinterpret_cast<U64 *>(d_w_dist + tx), static_cast<U64>(sh_dist[tx]));
+        }
+        if (sh_zero[tx] != 0u) {
+            atomicOr(d_zero_seen + tx, 1u);
+        }
+    }
+}
+
+// Step 2 Kernel B (IV_KEY_PACKED_DIST_RLE_NONNULL): unpack key across non-null RLE/CONST distinct
+// segment and collapse duplicate (w, dist_val) in registers/SMEM before global hash probes!
+__global__ void GroupedDistKeyPackedDistRleKernel(
+    const FixedCompSegDesc *__restrict__ k_segs, const uint8_t *__restrict__ k_payload,
+    const uint64_t *__restrict__ k_valid_bits, const uint32_t *__restrict__ k_prefix,
+    int64_t min_key, uint32_t span,
+    const FixedCompSegDesc *__restrict__ d_segs, const uint8_t *__restrict__ d_payload,
+    const uint32_t *__restrict__ d_prefix,
+    const MergedDistInterval *__restrict__ intervals,
+    const KeyPackedWorkTask *__restrict__ tasks, uint32_t num_tasks,
+    const int16_t *__restrict__ d_slot_to_w,
+    const uint32_t *__restrict__ d_sub_off, const uint32_t *__restrict__ d_sub_cap,
+    uint32_t num_w,
+    uint64_t *__restrict__ d_val_sets, uint64_t *__restrict__ d_w_dist,
+    uint32_t *__restrict__ d_zero_seen, uint32_t *__restrict__ d_retry) {
+    __shared__ uint32_t sh_off[kFixedCompInlineMaxBatch];
+    __shared__ uint32_t sh_cap[kFixedCompInlineMaxBatch];
+    __shared__ uint32_t sh_dist[kFixedCompInlineMaxBatch];
+    __shared__ uint32_t sh_zero[kFixedCompInlineMaxBatch];
+    __shared__ uint32_t s_bp[512];
+    __shared__ uint64_t s_scan[256];
+    __shared__ int16_t s_w[256];
+    __shared__ uint32_t s_drun[256];
+    __shared__ uint32_t s_seen_w[8];
+    __shared__ uint32_t s_run_bounds[2];
+
+    const uint32_t tx = threadIdx.x;
+    if (tx < num_w) {
+        sh_off[tx] = d_sub_off[tx];
+        sh_cap[tx] = d_sub_cap[tx];
+        sh_dist[tx] = 0u;
+        sh_zero[tx] = 0u;
+    }
+    __syncthreads();
+
+    auto process_tile_smem = [&](const FixedCompSegDesc &dseg, uint64_t tile_abs0,
+                                 uint32_t tile_n, uint64_t iv_start, uint64_t iv_end) {
+        const uint64_t clip0 = (tile_abs0 > iv_start) ? tile_abs0 : iv_start;
+        const uint64_t clip1 = (tile_abs0 + tile_n < iv_end) ? (tile_abs0 + tile_n) : iv_end;
+        if (clip0 >= clip1) return;
+
+        const bool d_is_const = (dseg.encoding == TQEX_FIXED_SEG_CONST_VAL);
+        if (d_is_const) {
+            if (tx < 8u) s_seen_w[tx] = 0u;
+            __syncthreads();
+            const int16_t w = s_w[tx];
+            if (tx < tile_n && w >= 0) {
+                atomicOr(s_seen_w + (static_cast<uint32_t>(w) >> 5),
+                         1u << (static_cast<uint32_t>(w) & 31u));
+            }
+            __syncthreads();
+            if (tx < num_w && ((s_seen_w[tx >> 5] >> (tx & 31u)) & 1u) != 0u) {
+                InlineDistinctInsertDev(tx, static_cast<uint64_t>(dseg.const_val), sh_off, sh_cap,
+                                        sh_dist, sh_zero, d_val_sets, d_retry);
+            }
+            __syncthreads();
+            return;
+        }
+
+        const uint32_t *d_pref = d_prefix + dseg.rle_prefix_off;
+        const uint8_t *d_vals = d_payload + dseg.payload_off + 8u;
+        if (tx == 0u) {
+            s_run_bounds[0] = FindRleRunDev(d_pref, dseg.entry_count,
+                                            static_cast<uint32_t>(clip0 - dseg.row_start));
+            s_run_bounds[1] = FindRleRunDev(d_pref, dseg.entry_count,
+                                            static_cast<uint32_t>((clip1 - 1ULL) - dseg.row_start));
+        }
+        __syncthreads();
+        const uint32_t r_lo = s_run_bounds[0];
+        const uint32_t r_hi = s_run_bounds[1];
+
+        if (r_lo == r_hi) {
+            // Fast path: ONE distinct RLE run spans the entire 256-row tile!
+            // Collapse all 256 rows via 256-bit SMEM group bitmask into <= num_w global probes!
+            if (tx < 8u) s_seen_w[tx] = 0u;
+            __syncthreads();
+            const int16_t w = s_w[tx];
+            if (tx < tile_n && w >= 0) {
+                atomicOr(s_seen_w + (static_cast<uint32_t>(w) >> 5),
+                         1u << (static_cast<uint32_t>(w) & 31u));
+            }
+            __syncthreads();
+            if (tx < num_w && ((s_seen_w[tx >> 5] >> (tx & 31u)) & 1u) != 0u) {
+                const uint64_t uv = static_cast<uint64_t>(ExtendFixedRaw(
+                    ReadUnalignedRawU(d_vals + static_cast<size_t>(r_lo) * dseg.src_width,
+                                      dseg.src_width),
+                    dseg.src_width, dseg.is_signed));
+                InlineDistinctInsertDev(tx, uv, sh_off, sh_cap, sh_dist, sh_zero, d_val_sets,
+                                        d_retry);
+            }
+            __syncthreads();
+            return;
+        }
+
+        // General multi-run tile: find per-row run in [r_lo, r_hi] and collapse SMEM duplicates.
+        uint32_t my_run = 0xFFFFFFFFu;
+        const int16_t my_w = (tx < tile_n) ? s_w[tx] : static_cast<int16_t>(-1);
+        if (my_w >= 0) {
+            const uint32_t d_loc = static_cast<uint32_t>((tile_abs0 + tx) - dseg.row_start);
+            my_run = FindRleRunBoundedDev(d_pref, r_lo, r_hi, d_loc);
+        }
+        s_drun[tx] = my_run;
+        __syncthreads();
+
+        if (my_w >= 0) {
+            bool dup = false;
+            const uint32_t back = (tx < 8u) ? tx : 8u;
+            for (uint32_t j = 1u; j <= back; ++j) {
+                if (s_drun[tx - j] == my_run && s_w[tx - j] == my_w) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                const uint64_t uv = static_cast<uint64_t>(ExtendFixedRaw(
+                    ReadUnalignedRawU(d_vals + static_cast<size_t>(my_run) * dseg.src_width,
+                                      dseg.src_width),
+                    dseg.src_width, dseg.is_signed));
+                InlineDistinctInsertDev(static_cast<uint32_t>(my_w), uv, sh_off, sh_cap, sh_dist,
+                                        sh_zero, d_val_sets, d_retry);
+            }
+        }
+        __syncthreads();
+    };
+
+    for (uint32_t ti = blockIdx.x; ti < num_tasks; ti += gridDim.x) {
+        const KeyPackedWorkTask task = tasks[ti];
+        const MergedDistInterval iv = intervals[task.iv_idx];
+        const FixedCompSegDesc kseg = k_segs[iv.k_seg_idx];
+        const FixedCompSegDesc dseg = d_segs[iv.d_seg_idx];
+        const uint8_t kw = kseg.src_width;
+        const uint8_t ksgn = kseg.is_signed;
+        const bool k_has_valid = (kseg.valid_kind == TQEX_VALID_BITMASK);
+        const bool k_all_null =
+            (kseg.encoding == TQEX_FIXED_SEG_CONST_ALL_NULL ||
+             kseg.valid_kind == TQEX_VALID_ALL_NULL);
+
+        auto key_to_w = [&](uint32_t k_loc, int64_t kv) -> int16_t {
+            if (k_all_null || (k_has_valid && !SegRowValidDev(kseg, k_valid_bits, k_loc))) {
+                return d_slot_to_w[span];
+            }
+            const uint32_t slot = static_cast<uint32_t>(
+                static_cast<uint64_t>(kv) - static_cast<uint64_t>(min_key));
+            return d_slot_to_w[slot];
+        };
+
+        if (kseg.encoding == TQEX_FIXED_SEG_BITPACKING) {
+            const uint8_t *k_base = k_payload + kseg.payload_off;
+            for (uint32_t g = task.unit_start; g < task.unit_end; ++g) {
+                const uint32_t g_row0 = g * kBpGroupSize;
+                const uint32_t g_rows = (g_row0 + kBpGroupSize < kseg.row_count)
+                                            ? kBpGroupSize
+                                            : (kseg.row_count - g_row0);
+                const BpGroupHeader gh = DecodeBpGroupHeaderDev(k_base, kseg, g);
+
+                if (gh.mode == TQEX_BP_CONSTANT) {
+                    const int64_t kv = ExtendFixedRaw(gh.const_raw, kw, ksgn);
+                    for (uint32_t t0 = 0u; t0 < g_rows; t0 += 256u) {
+                        const uint32_t t_rows = (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                        const uint64_t tile_abs0 = kseg.row_start + g_row0 + t0;
+                        int16_t w = -1;
+                        if (tx < t_rows) {
+                            const uint64_t rabs = tile_abs0 + tx;
+                            if (rabs >= iv.row_start && rabs < iv.row_end) {
+                                w = key_to_w(g_row0 + t0 + tx, kv);
+                            }
+                        }
+                        s_w[tx] = w;
+                        __syncthreads();
+                        process_tile_smem(dseg, tile_abs0, t_rows, iv.row_start, iv.row_end);
+                    }
+                } else if (gh.mode == TQEX_BP_CONSTANT_DELTA) {
+                    for (uint32_t t0 = 0u; t0 < g_rows; t0 += 256u) {
+                        const uint32_t t_rows = (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                        const uint64_t tile_abs0 = kseg.row_start + g_row0 + t0;
+                        int16_t w = -1;
+                        if (tx < t_rows) {
+                            const uint64_t rabs = tile_abs0 + tx;
+                            if (rabs >= iv.row_start && rabs < iv.row_end) {
+                                const uint32_t gi = t0 + tx;
+                                const int64_t kv = ExtendFixedRaw(
+                                    gh.const_raw * static_cast<uint64_t>(gi) + gh.frame_raw, kw,
+                                    ksgn);
+                                w = key_to_w(g_row0 + gi, kv);
+                            }
+                        }
+                        s_w[tx] = w;
+                        __syncthreads();
+                        process_tile_smem(dseg, tile_abs0, t_rows, iv.row_start, iv.row_end);
+                    }
+                } else if (gh.mode == TQEX_BP_FOR) {
+                    const uint8_t *packed = k_base + gh.payload_off;
+                    const uint32_t bw = gh.bit_width;
+                    for (uint32_t t0 = 0u; t0 < g_rows; t0 += 256u) {
+                        const uint32_t t_rows = (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                        const uint64_t tile_abs0 = kseg.row_start + g_row0 + t0;
+                        if (tile_abs0 + t_rows <= iv.row_start || tile_abs0 >= iv.row_end) continue;
+                        LoadBpSliceToSmem(packed, t0 >> 5, (t_rows + 31u) >> 5, bw, s_bp, tx);
+                        __syncthreads();
+                        int16_t w = -1;
+                        if (tx < t_rows) {
+                            const uint64_t rabs = tile_abs0 + tx;
+                            if (rabs >= iv.row_start && rabs < iv.row_end) {
+                                const uint64_t u =
+                                    ExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw);
+                                w = key_to_w(g_row0 + t0 + tx,
+                                             ExtendFixedRaw(u + gh.frame_raw, kw, ksgn));
+                            }
+                        }
+                        s_w[tx] = w;
+                        __syncthreads();
+                        process_tile_smem(dseg, tile_abs0, t_rows, iv.row_start, iv.row_end);
+                    }
+                } else if (gh.mode == TQEX_BP_DELTA_FOR) {
+                    const uint8_t *packed = k_base + gh.payload_off;
+                    const uint32_t bw = gh.bit_width;
+                    uint64_t carry = gh.delta_raw;
+                    for (uint32_t t0 = 0u; t0 < g_rows; t0 += 256u) {
+                        const uint32_t t_rows = (t0 + 256u < g_rows) ? 256u : (g_rows - t0);
+                        const uint64_t tile_abs0 = kseg.row_start + g_row0 + t0;
+                        if (tile_abs0 >= iv.row_end) break;
+                        LoadBpSliceToSmem(packed, t0 >> 5, (t_rows + 31u) >> 5, bw, s_bp, tx);
+                        __syncthreads();
+                        uint64_t delta_u = 0ULL;
+                        if (tx < t_rows) {
+                            delta_u =
+                                ExtractBpU64FromSmem(s_bp, tx >> 5, tx & 31u, bw) + gh.frame_raw;
+                        }
+                        s_scan[tx] = delta_u;
+                        BlockInclusiveScanU64(s_scan, tx);
+                        int16_t w = -1;
+                        if (tx < t_rows) {
+                            const uint64_t rabs = tile_abs0 + tx;
+                            if (rabs >= iv.row_start && rabs < iv.row_end) {
+                                w = key_to_w(g_row0 + t0 + tx,
+                                             ExtendFixedRaw(carry + s_scan[tx], kw, ksgn));
+                            }
+                        }
+                        carry += s_scan[255u];
+                        s_w[tx] = w;
+                        __syncthreads();
+                        process_tile_smem(dseg, tile_abs0, t_rows, iv.row_start, iv.row_end);
+                    }
+                }
+            }
+        } else {
+            // UNCOMPRESSED, nullable CONST, CONST_ALL_NULL, or nullable RLE key segment
+            const uint8_t *k_uncomp =
+                (kseg.encoding == TQEX_FIXED_SEG_UNCOMPRESSED) ? (k_payload + kseg.payload_off) : nullptr;
+            const uint8_t *k_rle_vals =
+                (kseg.encoding == TQEX_FIXED_SEG_RLE) ? (k_payload + kseg.payload_off + 8u) : nullptr;
+            const uint32_t *k_rle_pref =
+                (kseg.encoding == TQEX_FIXED_SEG_RLE) ? (k_prefix + kseg.rle_prefix_off) : nullptr;
+
+            for (uint32_t loc0 = task.unit_start; loc0 < task.unit_end; loc0 += 256u) {
+                const uint32_t t_rows =
+                    (loc0 + 256u < task.unit_end) ? 256u : (task.unit_end - loc0);
+                const uint64_t tile_abs0 = kseg.row_start + loc0;
+                int16_t w = -1;
+                if (tx < t_rows) {
+                    const uint32_t lr = loc0 + tx;
+                    int64_t kv = 0LL;
+                    if (!k_all_null && (!k_has_valid || SegRowValidDev(kseg, k_valid_bits, lr))) {
+                        if (kseg.encoding == TQEX_FIXED_SEG_CONST_VAL) {
+                            kv = kseg.const_val;
+                        } else if (kseg.encoding == TQEX_FIXED_SEG_UNCOMPRESSED) {
+                            kv = ExtendFixedRaw(
+                                ReadUnalignedRawU(k_uncomp + static_cast<size_t>(lr) * kw, kw), kw,
+                                ksgn);
+                        } else if (kseg.encoding == TQEX_FIXED_SEG_RLE) {
+                            const uint32_t rk = FindRleRunDev(k_rle_pref, kseg.entry_count, lr);
+                            kv = ExtendFixedRaw(
+                                ReadUnalignedRawU(k_rle_vals + static_cast<size_t>(rk) * kw, kw),
+                                kw, ksgn);
+                        }
+                    }
+                    w = key_to_w(lr, kv);
+                }
+                s_w[tx] = w;
+                __syncthreads();
+                process_tile_smem(dseg, tile_abs0, t_rows, iv.row_start, iv.row_end);
+            }
+        }
+    }
+
+    __syncthreads();
+    if (tx < num_w) {
+        if (sh_dist[tx] != 0u) {
+            atomicAdd(reinterpret_cast<U64 *>(d_w_dist + tx), static_cast<U64>(sh_dist[tx]));
+        }
+        if (sh_zero[tx] != 0u) {
+            atomicOr(d_zero_seen + tx, 1u);
+        }
+    }
+}
+
+// Step 2 Kernel C (IV_FALLBACK_ROWWISE): exact row-by-row validity intersection on unpacked tile.
+__global__ void GroupedDistTileRowwiseKernel(
+    const void *__restrict__ k_data, uint8_t k_w, const uint8_t *__restrict__ k_valid,
+    int64_t min_key, uint32_t span,
+    const void *__restrict__ d_data, uint8_t d_w, const uint8_t *__restrict__ d_valid,
+    uint32_t n,
+    const int16_t *__restrict__ d_slot_to_w,
+    const uint32_t *__restrict__ d_sub_off, const uint32_t *__restrict__ d_sub_cap,
+    uint32_t num_w,
+    uint64_t *__restrict__ d_val_sets, uint64_t *__restrict__ d_w_dist,
+    uint32_t *__restrict__ d_zero_seen, uint32_t *__restrict__ d_retry) {
+    __shared__ uint32_t sh_off[kFixedCompInlineMaxBatch];
+    __shared__ uint32_t sh_cap[kFixedCompInlineMaxBatch];
+    __shared__ uint32_t sh_dist[kFixedCompInlineMaxBatch];
+    __shared__ uint32_t sh_zero[kFixedCompInlineMaxBatch];
+
+    const uint32_t tx = threadIdx.x;
+    if (tx < num_w) {
+        sh_off[tx] = d_sub_off[tx];
+        sh_cap[tx] = d_sub_cap[tx];
+        sh_dist[tx] = 0u;
+        sh_zero[tx] = 0u;
+    }
+    __syncthreads();
+
+    const uint64_t nb = static_cast<uint64_t>(gridDim.x);
+    const uint64_t raw_chunk = (static_cast<uint64_t>(n) + nb - 1ULL) / nb;
+    const uint64_t chunk = (raw_chunk + 255ULL) & ~255ULL;
+    const uint64_t blk_start = static_cast<uint64_t>(blockIdx.x) * chunk;
+    if (blk_start >= n) return;
+    const uint64_t blk_end = (blk_start + chunk < n) ? (blk_start + chunk) : n;
+
+    uint32_t last_wu = 0xFFFFFFFFu;
+    uint64_t last_uv = 0ULL;
+    for (uint64_t i = blk_start + tx; i < blk_end; i += 256ULL) {
+        const uint32_t slot =
+            (!k_valid || k_valid[i] != 0u)
+                ? static_cast<uint32_t>(static_cast<uint64_t>(ReadFixedValDev(k_data, k_w, i)) -
+                                        static_cast<uint64_t>(min_key))
+                : span;
+        const int16_t w = d_slot_to_w[slot];
+        if (w < 0) continue;
+        if (d_valid && d_valid[i] == 0u) continue;
+        const uint32_t wu = static_cast<uint32_t>(w);
+        const uint64_t uv = static_cast<uint64_t>(ReadFixedValDev(d_data, d_w, i));
+        if (wu == last_wu && uv == last_uv) continue;
+        last_wu = wu;
+        last_uv = uv;
+        InlineDistinctInsertDev(wu, uv, sh_off, sh_cap, sh_dist, sh_zero, d_val_sets, d_retry);
+    }
+
+    __syncthreads();
+    if (tx < num_w) {
+        if (sh_dist[tx] != 0u) {
+            atomicAdd(reinterpret_cast<U64 *>(d_w_dist + tx), static_cast<U64>(sh_dist[tx]));
+        }
+        if (sh_zero[tx] != 0u) {
+            atomicOr(d_zero_seen + tx, 1u);
+        }
+    }
+}
+
+__global__ void FixedCompIntDistinctGatherKernel(
+    const uint32_t *__restrict__ slots, uint32_t num_slots,
+    int64_t min_key, uint32_t span,
+    const uint64_t *__restrict__ d_rows,
+    const int64_t *__restrict__ d_sum_hi, const int64_t *__restrict__ d_sum_lo,
+    const uint64_t *__restrict__ d_sum_n,
+    const int64_t *__restrict__ d_avg_hi, const int64_t *__restrict__ d_avg_lo,
+    const uint64_t *__restrict__ d_avg_n,
+    ResIntDistinctRow *__restrict__ out) {
+    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= num_slots) return;
+    const uint32_t s = slots[i];
+    ResIntDistinctRow r{};
+    if (s == span) {
+        r.key = 0;
+        r.key_is_null = 1;
+    } else {
+        r.key = static_cast<int64_t>(static_cast<uint64_t>(min_key) + static_cast<uint64_t>(s));
+        r.key_is_null = 0;
+    }
+    r.rows = d_rows[s];
+    if (d_sum_n) {
+        r.sum_hi = d_sum_hi[s];
+        r.sum_lo = d_sum_lo[s];
+        r.sum_n = d_sum_n[s];
+    }
+    if (d_avg_n) {
+        r.avg_sum_hi = d_avg_hi[s];
+        r.avg_sum_lo = d_avg_lo[s];
+        r.avg_n = d_avg_n[s];
+    }
+    out[i] = r;
+}
+
+enum class CompSubCapMode : int32_t {
+    kOptimistic = 0,
+    kTight = 1,
+    kSafe = 2,
+};
+
+static inline uint32_t CalcCompInlineSubCap(uint64_t group_rows, CompSubCapMode mode) {
+    uint64_t mult = 0ULL;
+    if (mode == CompSubCapMode::kOptimistic) {
+        mult = (group_rows <= 8192ULL) ? (group_rows * 2ULL)
+                                       : std::max<uint64_t>(16384ULL, (group_rows + 3ULL) / 4ULL);
+    } else if (mode == CompSubCapMode::kTight) {
+        mult = (group_rows * 3ULL + 1ULL) / 2ULL;
+    } else {
+        mult = group_rows * 2ULL;
+    }
+    const uint64_t clamped =
+        std::min<uint64_t>(std::max<uint64_t>(mult, 64ULL), kFixedCompMaxSubCapPerGroup);
+    return static_cast<uint32_t>((clamped + 63ULL) & ~63ULL);
+}
+
+static inline bool IsSegNonNullRleOrConst(const FixedCompSegDesc &seg) {
+    return (seg.encoding == TQEX_FIXED_SEG_RLE || seg.encoding == TQEX_FIXED_SEG_CONST_VAL) &&
+           seg.seg_has_null == 0u && seg.valid_kind == TQEX_VALID_ALL_VALID;
+}
+
+} // namespace
+
+// ============================================================================
+// Public Internal Entry Points (namespace tqex_gpu_store_internal)
+// ============================================================================
+
+uint8_t FixedCompAutoNarrowWidth(const GpuFixedCompCol &col) {
+    if (col.has_minmax) {
+        if (col.min_val >= -128LL && col.max_val <= 127LL) return 1u;
+        if (col.min_val >= -32768LL && col.max_val <= 32767LL) return 2u;
+        if (col.min_val >= INT32_MIN && col.max_val <= INT32_MAX) return 4u;
+        return 8u;
+    }
+    if (col.is_signed) return col.src_width;
+    if (col.src_width == 1u) return 2u;
+    if (col.src_width == 2u) return 4u;
+    return 8u;
+}
+
+bool ShouldUseFixedCompTileStreaming(const GpuFixedCompCol &col) {
+    const uint8_t dst_w = FixedCompAutoNarrowWidth(col);
+    const uint32_t num_blocks = static_cast<uint32_t>((col.total_rows + 65535ULL) / 65536ULL);
+    const size_t flat_bytes = static_cast<size_t>(col.total_rows) * dst_w +
+                              (col.has_null ? static_cast<size_t>(col.total_rows) : 0u) +
+                              2u * static_cast<size_t>(num_blocks) * sizeof(int64_t);
+    size_t budget = 0u;
+    {
+        std::lock_guard<std::mutex> lk(Store().mu);
+        budget = Store().Budget();
+    }
+    return flat_bytes > budget / 3u;
+}
+
+int StoreUploadFixedComp(ColKey key, const TqexFixedCompSegInput *segs, uint32_t num_segs,
+                         uint64_t total_rows, int32_t src_width_bytes, int32_t is_signed,
+                         int32_t has_null) {
+    auto col = BuildFixedCompCol(segs, num_segs, total_rows, src_width_bytes, is_signed, has_null);
+    if (!col) return -1;
+
+    const uint64_t segs_delta = static_cast<uint64_t>(col->num_segs);
+    auto entry = std::make_shared<GpuColEntry>();
+    entry->layout = COL_FIXED_COMP;
+    entry->vram_bytes = col->vram_bytes;
+    entry->fixed_comp = std::move(col);
+    Store().Insert(key, std::move(entry), segs_delta);
+    return 0;
+}
+
+int StoreUploadSparseRgFixed(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
+                             uint32_t rg_idx, uint64_t rg_start, uint32_t rg_count,
+                             const TqexFixedCompSegInput *segs, uint32_t num_segs,
+                             int32_t src_width_bytes, int32_t is_signed, int32_t has_null) {
+    if (rg_count == 0u) return -1;
+    auto col = BuildFixedCompCol(segs, num_segs, static_cast<uint64_t>(rg_count), src_width_bytes,
+                                 is_signed, has_null, rg_start);
+    if (!col) return -1;
+
+    const uint64_t segs_delta = static_cast<uint64_t>(col->num_segs);
+    auto slice = std::make_shared<GpuSparseRgSlice>();
+    slice->layout = COL_FIXED_COMP;
+    slice->rg_start = rg_start;
+    slice->rg_count = rg_count;
+    slice->vram_bytes = col->vram_bytes;
+    slice->fixed_comp = std::move(col);
+    Store().InsertSparseRg({table_hash, row_count, col_idx, rg_idx}, std::move(slice), segs_delta);
+    return 0;
+}
+
+int UnpackFixedCompTile(const GpuFixedCompCol &col, uint64_t tile_start, uint32_t tile_rows,
+                        uint8_t dst_width, void *d_dst_data, uint8_t *d_dst_valid,
+                        hipStream_t stream) {
+    if (tile_rows == 0u) return 0;
+    if (!d_dst_data || tile_start + static_cast<uint64_t>(tile_rows) > col.total_rows) return -1;
+    if (dst_width != 1u && dst_width != 2u && dst_width != 4u && dst_width != 8u) return -1;
+    if (col.num_segs == 0u || !col.d_segs) return -1;
+
+    const uint64_t tile_end = tile_start + static_cast<uint64_t>(tile_rows);
+    // Binary search overlapping segment range [seg_lo, seg_hi) on host in O(log num_segs).
+    uint32_t lo = 0u, hi = col.num_segs;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        if (col.h_segs[mid].row_start + col.h_segs[mid].row_count <= tile_start) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    const uint32_t seg_lo = lo;
+    hi = col.num_segs;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1);
+        if (col.h_segs[mid].row_start < tile_end) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    const uint32_t seg_hi = lo;
+    if (seg_lo >= seg_hi) return -1;
+
+    const uint32_t num_chunks = (tile_rows + 2047u) / 2048u;
+    const uint32_t grid = std::min<uint32_t>(num_chunks, 65535u);
+    if (dst_width == 1u) {
+        UnpackFixedCompRangeKernel<int8_t><<<grid, 256, 0, stream>>>(
+            col.d_segs, col.d_payload, col.d_valid_bits, col.d_rle_prefix, seg_lo, seg_hi,
+            tile_start, tile_rows, static_cast<int8_t *>(d_dst_data), d_dst_valid);
+    } else if (dst_width == 2u) {
+        UnpackFixedCompRangeKernel<int16_t><<<grid, 256, 0, stream>>>(
+            col.d_segs, col.d_payload, col.d_valid_bits, col.d_rle_prefix, seg_lo, seg_hi,
+            tile_start, tile_rows, static_cast<int16_t *>(d_dst_data), d_dst_valid);
+    } else if (dst_width == 4u) {
+        UnpackFixedCompRangeKernel<int32_t><<<grid, 256, 0, stream>>>(
+            col.d_segs, col.d_payload, col.d_valid_bits, col.d_rle_prefix, seg_lo, seg_hi,
+            tile_start, tile_rows, static_cast<int32_t *>(d_dst_data), d_dst_valid);
+    } else {
+        UnpackFixedCompRangeKernel<int64_t><<<grid, 256, 0, stream>>>(
+            col.d_segs, col.d_payload, col.d_valid_bits, col.d_rle_prefix, seg_lo, seg_hi,
+            tile_start, tile_rows, static_cast<int64_t *>(d_dst_data), d_dst_valid);
+    }
+    return (hipGetLastError() == hipSuccess) ? 0 : -1;
+}
+
+std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const ColKey &key,
+                                                 const std::shared_ptr<GpuColEntry> &entry,
+                                                 hipStream_t stream) {
+    if (!entry) return nullptr;
+    if (entry->layout == COL_FIXED && entry->fixed) return entry->fixed;
+    if (entry->layout != COL_FIXED_COMP || !entry->fixed_comp) return nullptr;
+
+    auto existing = Store().GetLazyFlat(entry);
+    if (existing) return existing;
+
+    if (!EnsureDevice0()) return nullptr;
+    const GpuFixedCompCol &fc = *entry->fixed_comp;
+    if (fc.total_rows == 0ULL) return nullptr;
+
+    const uint8_t dst_w = FixedCompAutoNarrowWidth(fc);
+    const uint32_t num_blocks = static_cast<uint32_t>((fc.total_rows + 65535ULL) / 65536ULL);
+    const size_t data_bytes = static_cast<size_t>(fc.total_rows) * dst_w;
+    const size_t valid_bytes = fc.has_null ? static_cast<size_t>(fc.total_rows) : 0u;
+    const size_t zm_bytes = static_cast<size_t>(num_blocks) * sizeof(int64_t);
+    const size_t flat_bytes = data_bytes + valid_bytes + 2u * zm_bytes;
+
+    // Proactively evict stale entries (protecting `entry`) when cacheable under budget/3.
+    {
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            std::lock_guard<std::mutex> lk(Store().mu);
+            const size_t limit = Store().Budget();
+            if (flat_bytes <= limit / 3u && entry->vram_bytes + flat_bytes <= limit) {
+                Store().EvictForLocked(flat_bytes, garbage, /*protect=*/entry.get());
+            }
+        }
+        garbage.clear();
+    }
+
+    auto flat = std::make_shared<GpuFixedCol>();
+    flat->rows = fc.total_rows;
+    flat->width = dst_w;
+    flat->has_null = fc.has_null;
+    flat->num_blocks = num_blocks;
+    flat->vram_bytes = flat_bytes;
+
+    if (!StoreAllocWithEvict(&flat->d_data, data_bytes, /*protect=*/entry.get())) return nullptr;
+    if (fc.has_null && !StoreAllocWithEvict(&flat->d_valid, valid_bytes, /*protect=*/entry.get())) {
+        return nullptr;
+    }
+    if (!StoreAllocWithEvict(&flat->d_blk_min, zm_bytes, /*protect=*/entry.get()) ||
+        !StoreAllocWithEvict(&flat->d_blk_max, zm_bytes, /*protect=*/entry.get())) {
+        return nullptr;
+    }
+
+    hipStream_t own_stream = nullptr;
+    struct OwnStreamGuard {
+        hipStream_t *s;
+        ~OwnStreamGuard() {
+            if (*s) (void)hipStreamDestroy(*s);
+        }
+    } stream_guard{&own_stream};
+    hipStream_t eff_stream = stream;
+    if (!eff_stream) {
+        if (hipStreamCreateWithFlags(&own_stream, hipStreamNonBlocking) != hipSuccess) {
+            return nullptr;
+        }
+        eff_stream = own_stream;
+    }
+
+    // Pure-GPU warp-unpack in VRAM (chunked safely if total_rows > 2^30)
+    constexpr uint64_t kMaxChunkRows = 1ULL << 30;
+    for (uint64_t off = 0ULL; off < fc.total_rows; off += kMaxChunkRows) {
+        const uint32_t take =
+            static_cast<uint32_t>(std::min<uint64_t>(kMaxChunkRows, fc.total_rows - off));
+        void *dst_ptr = static_cast<uint8_t *>(flat->d_data) + static_cast<size_t>(off) * dst_w;
+        uint8_t *val_ptr = flat->d_valid ? (flat->d_valid + off) : nullptr;
+        if (UnpackFixedCompTile(fc, off, take, dst_w, dst_ptr, val_ptr, eff_stream) != 0) {
+            return nullptr;
+        }
+    }
+
+    // Populate 64K-block ZoneMaps directly from DuckDB BaseStatistics (zero CPU decompression).
+    // If any non-all-null segment lacked storage bounds, compute exact GPU block min/max.
+    bool all_all_null = true;
+    for (uint32_t s = 0u; s < fc.num_segs; ++s) {
+        if (fc.h_segs[s].encoding != TQEX_FIXED_SEG_CONST_ALL_NULL &&
+            fc.h_segs[s].valid_kind != TQEX_VALID_ALL_NULL) {
+            all_all_null = false;
+            break;
+        }
+    }
+
+    if (fc.has_minmax || all_all_null) {
+        flat->min_val = fc.has_minmax ? fc.min_val : 0LL;
+        flat->max_val = fc.has_minmax ? fc.max_val : 0LL;
+        flat->h_blk_min.assign(num_blocks, std::numeric_limits<int64_t>::max());
+        flat->h_blk_max.assign(num_blocks, std::numeric_limits<int64_t>::min());
+        uint32_t seg_cursor = 0u;
+        for (uint32_t b = 0u; b < num_blocks; ++b) {
+            const uint64_t b0 = static_cast<uint64_t>(b) * 65536ULL;
+            const uint64_t b1 = std::min<uint64_t>(fc.total_rows, b0 + 65536ULL);
+            while (seg_cursor < fc.num_segs &&
+                   fc.h_segs[seg_cursor].row_start + fc.h_segs[seg_cursor].row_count <= b0) {
+                ++seg_cursor;
+            }
+            int64_t mn = std::numeric_limits<int64_t>::max();
+            int64_t mx = std::numeric_limits<int64_t>::min();
+            for (uint32_t s = seg_cursor; s < fc.num_segs && fc.h_segs[s].row_start < b1; ++s) {
+                if (fc.h_segs[s].has_minmax != 0u) {
+                    if (fc.h_segs[s].min_val < mn) mn = fc.h_segs[s].min_val;
+                    if (fc.h_segs[s].max_val > mx) mx = fc.h_segs[s].max_val;
+                }
+            }
+            flat->h_blk_min[b] = mn;
+            flat->h_blk_max[b] = mx;
+        }
+        if (hipMemcpyAsync(flat->d_blk_min, flat->h_blk_min.data(), zm_bytes,
+                           hipMemcpyHostToDevice, eff_stream) != hipSuccess ||
+            hipMemcpyAsync(flat->d_blk_max, flat->h_blk_max.data(), zm_bytes,
+                           hipMemcpyHostToDevice, eff_stream) != hipSuccess ||
+            hipStreamSynchronize(eff_stream) != hipSuccess) {
+            return nullptr;
+        }
+    } else {
+        const uint32_t zgrid = std::min<uint32_t>(num_blocks, 4096u);
+        if (dst_w == 1u) {
+            ComputeFlatBlockMinMaxKernel<int8_t><<<zgrid, 256, 0, eff_stream>>>(
+                static_cast<const int8_t *>(flat->d_data), flat->d_valid, fc.total_rows,
+                num_blocks, flat->d_blk_min, flat->d_blk_max);
+        } else if (dst_w == 2u) {
+            ComputeFlatBlockMinMaxKernel<int16_t><<<zgrid, 256, 0, eff_stream>>>(
+                static_cast<const int16_t *>(flat->d_data), flat->d_valid, fc.total_rows,
+                num_blocks, flat->d_blk_min, flat->d_blk_max);
+        } else if (dst_w == 4u) {
+            ComputeFlatBlockMinMaxKernel<int32_t><<<zgrid, 256, 0, eff_stream>>>(
+                static_cast<const int32_t *>(flat->d_data), flat->d_valid, fc.total_rows,
+                num_blocks, flat->d_blk_min, flat->d_blk_max);
+        } else {
+            ComputeFlatBlockMinMaxKernel<int64_t><<<zgrid, 256, 0, eff_stream>>>(
+                static_cast<const int64_t *>(flat->d_data), flat->d_valid, fc.total_rows,
+                num_blocks, flat->d_blk_min, flat->d_blk_max);
+        }
+        flat->h_blk_min.resize(num_blocks);
+        flat->h_blk_max.resize(num_blocks);
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(flat->h_blk_min.data(), flat->d_blk_min, zm_bytes,
+                           hipMemcpyDeviceToHost, eff_stream) != hipSuccess ||
+            hipMemcpyAsync(flat->h_blk_max.data(), flat->d_blk_max, zm_bytes,
+                           hipMemcpyDeviceToHost, eff_stream) != hipSuccess ||
+            hipStreamSynchronize(eff_stream) != hipSuccess) {
+            return nullptr;
+        }
+        int64_t gmin = std::numeric_limits<int64_t>::max();
+        int64_t gmax = std::numeric_limits<int64_t>::min();
+        for (uint32_t b = 0u; b < num_blocks; ++b) {
+            if (flat->h_blk_min[b] <= flat->h_blk_max[b]) {
+                if (flat->h_blk_min[b] < gmin) gmin = flat->h_blk_min[b];
+                if (flat->h_blk_max[b] > gmax) gmax = flat->h_blk_max[b];
+            }
+        }
+        if (gmin <= gmax) {
+            flat->min_val = gmin;
+            flat->max_val = gmax;
+        } else {
+            flat->min_val = 0LL;
+            flat->max_val = 0LL;
+        }
+    }
+
+    // Publish orphan-free (returns ephemerally without leak if evicted or > Budget()/3).
+    return Store().AttachLazyFlat(key, entry, std::move(flat));
+}
+
+int FixedCompReduce(const std::shared_ptr<GpuColEntry> &e0,
+                    const std::shared_ptr<GpuColEntry> &e1,
+                    int32_t op_kind, int32_t pred_op, int64_t cmp_val,
+                    FixedReduceResult *out) {
+    if (!out || !e0) return -1;
+    std::memset(out, 0, sizeof(*out));
+    out->min_i32 = INT32_MAX;
+    out->max_i32 = INT32_MIN;
+
+    if (op_kind == RES_OP_REDUCE_2COL) {
+        if (!e1) return -1;
+        auto &sc = Scratch();
+        std::lock_guard<std::mutex> lk(sc.mu);
+
+        auto reduce_one = [&](const std::shared_ptr<GpuColEntry> &e, Reduce1ColOut &r) -> int {
+            if (e->layout == COL_FIXED_COMP && e->fixed_comp) {
+                return RunFixedCompReduceSingleLocked(*e->fixed_comp, RES_OP_REDUCE_1COL, 0, 0, sc,
+                                                      r);
+            }
+            if (e->layout == COL_FIXED && e->fixed) {
+                const auto &fc = *e->fixed;
+                if (!sc.Ensure(4096u)) return -1;
+                hipStream_t stream = sc.stream;
+                int64_t *d_out = reinterpret_cast<int64_t *>(sc.d_base);
+                if (hipMemsetAsync(d_out, 0, 3u * sizeof(int64_t), stream) != hipSuccess) return -1;
+                FlatReduce1ColExact128Kernel<<<512, 256, 0, stream>>>(
+                    fc.d_data, fc.width, fc.d_valid, fc.rows, d_out);
+                int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta);
+                if (hipGetLastError() != hipSuccess ||
+                    hipMemcpyAsync(h_out, d_out, 3u * sizeof(int64_t), hipMemcpyDeviceToHost,
+                                   stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return -1;
+                }
+                r.hi = h_out[0];
+                r.lo = h_out[1];
+                Normalize128(r.hi, r.lo);
+                r.count = h_out[2];
+                return 0;
+            }
+            return 1;
+        };
+
+        Reduce1ColOut r0{}, r1{};
+        int rc = reduce_one(e0, r0);
+        if (rc != 0) return rc;
+        rc = reduce_one(e1, r1);
+        if (rc != 0) return rc;
+
+        out->sum0_hi = r0.hi;
+        out->sum0_lo = r0.lo;
+        out->count0 = r0.count;
+        out->sum1_hi = r1.hi;
+        out->sum1 = r1.lo;
+        out->count1 = r1.count;
+        return 0;
+    }
+
+    if (e0->layout != COL_FIXED_COMP || !e0->fixed_comp) return 1;
+    auto &sc = Scratch();
+    std::lock_guard<std::mutex> lk(sc.mu);
+    Reduce1ColOut r0{};
+    const int rc = RunFixedCompReduceSingleLocked(*e0->fixed_comp, op_kind, pred_op, cmp_val, sc, r0);
+    if (rc != 0) return rc;
+    if (op_kind == RES_OP_FILTER_COUNT) {
+        out->sum0_lo = r0.count;
+        out->count0 = r0.count;
+    } else if (op_kind == RES_OP_REDUCE_1COL) {
+        out->sum0_hi = r0.hi;
+        out->sum0_lo = r0.lo;
+        out->count0 = r0.count;
+    } else if (op_kind == RES_OP_MINMAX) {
+        out->count0 = r0.count;
+        if (r0.count > 0LL) {
+            out->min_i32 = r0.min_i32;
+            out->max_i32 = r0.max_i32;
+        }
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
+int FixedCompDistinctI64(const std::shared_ptr<GpuColEntry> &entry, uint64_t *distinct_out) {
+    if (!distinct_out || !entry) return -1;
+    if (entry->layout != COL_FIXED_COMP || !entry->fixed_comp) return 1;
+    const GpuFixedCompCol &c = *entry->fixed_comp;
+    if (c.total_rows == 0ULL) {
+        *distinct_out = 0ULL;
+        return 0;
+    }
+
+    std::vector<ReduceWorkItem> rle_items;
+    std::vector<ReduceWorkItem> uncomp_items;
+    std::vector<uint32_t> bp_segs;
+    std::vector<uint32_t> bp_prefix;
+    uint32_t total_bp_groups = 0u;
+    uint64_t item_upper_bound = 0ULL;
+
+    for (uint32_t s = 0u; s < c.num_segs; ++s) {
+        const FixedCompSegDesc &seg = c.h_segs[s];
+        if (seg.encoding == TQEX_FIXED_SEG_CONST_ALL_NULL ||
+            seg.valid_kind == TQEX_VALID_ALL_NULL) {
+            continue;
+        }
+        if (seg.encoding == TQEX_FIXED_SEG_CONST_VAL) {
+            uncomp_items.push_back({s, 0u, seg.row_count});
+            item_upper_bound += 1ULL;
+        } else if (seg.encoding == TQEX_FIXED_SEG_RLE) {
+            constexpr uint32_t kRleChunk = 4096u;
+            for (uint32_t off = 0u; off < seg.entry_count; off += kRleChunk) {
+                rle_items.push_back(
+                    {s, off, std::min<uint32_t>(seg.entry_count, off + kRleChunk)});
+            }
+            item_upper_bound += seg.entry_count;
+        } else if (seg.encoding == TQEX_FIXED_SEG_BITPACKING) {
+            bp_segs.push_back(s);
+            bp_prefix.push_back(total_bp_groups);
+            total_bp_groups += seg.entry_count;
+            item_upper_bound += seg.row_count;
+        } else {
+            constexpr uint32_t kRowChunk = 65536u;
+            for (uint32_t off = 0u; off < seg.row_count; off += kRowChunk) {
+                uncomp_items.push_back(
+                    {s, off, std::min<uint32_t>(seg.row_count, off + kRowChunk)});
+            }
+            item_upper_bound += seg.row_count;
+        }
+    }
+
+    if (rle_items.empty() && bp_segs.empty() && uncomp_items.empty()) {
+        *distinct_out = 0ULL;
+        return 0;
+    }
+
+    const uint64_t udiff = (c.has_minmax && c.max_val >= c.min_val)
+                               ? (static_cast<uint64_t>(c.max_val) -
+                                  static_cast<uint64_t>(c.min_val))
+                               : UINT64_MAX;
+    const bool use_bitset = (udiff < (1ULL << 25)); // <= 32M span => <= 4 MiB bitset (zero retries!)
+    const uint32_t nw = use_bitset ? static_cast<uint32_t>(((udiff + 1ULL) + 31ULL) / 32ULL) : 0u;
+
+    uint32_t cap = 4096u;
+    if (!use_bitset) {
+        const uint64_t max_cap = (c.total_rows >= (1ULL << 25)) ? (1ULL << 26) : (1ULL << 24);
+        const uint64_t goal = std::min<uint64_t>(item_upper_bound * 2ULL, max_cap);
+        while (cap < goal && cap < max_cap) cap <<= 1u;
+    }
+
+    const size_t work_bytes = Align256(rle_items.size() * sizeof(ReduceWorkItem)) +
+                              Align256(uncomp_items.size() * sizeof(ReduceWorkItem)) +
+                              2u * Align256(bp_segs.size() * sizeof(uint32_t));
+    const size_t state_bytes =
+        use_bitset ? Align256(static_cast<size_t>(nw) * sizeof(uint32_t))
+                   : Align256(static_cast<size_t>(cap) * sizeof(uint64_t));
+    const size_t need = work_bytes + state_bytes + 4096u;
+
+    auto &sc = Scratch();
+    std::lock_guard<std::mutex> lk(sc.mu);
+    if (!sc.Ensure(need)) return 1;
+    hipStream_t stream = sc.stream;
+
+    BumpAlloc ba(sc.d_base, sc.d_cap);
+    uint32_t *d_bits = use_bitset ? ba.Alloc<uint32_t>(nw) : nullptr;
+    uint64_t *d_table = use_bitset ? nullptr : ba.Alloc<uint64_t>(cap);
+    uint64_t *d_cnt = ba.Alloc<uint64_t>(2u);
+    uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
+    ReduceWorkItem *d_rle_items =
+        rle_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(rle_items.size());
+    ReduceWorkItem *d_uncomp_items =
+        uncomp_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(uncomp_items.size());
+    uint32_t *d_bp_segs = bp_segs.empty() ? nullptr : ba.Alloc<uint32_t>(bp_segs.size());
+    uint32_t *d_bp_pref = bp_prefix.empty() ? nullptr : ba.Alloc<uint32_t>(bp_prefix.size());
+
+    if (use_bitset) {
+        if (hipMemsetAsync(d_bits, 0, static_cast<size_t>(nw) * sizeof(uint32_t), stream) !=
+            hipSuccess) {
+            return -1;
+        }
+    } else {
+        if (hipMemsetAsync(d_table, 0, static_cast<size_t>(cap) * sizeof(uint64_t), stream) !=
+            hipSuccess) {
+            return -1;
+        }
+    }
+    if (hipMemsetAsync(d_cnt, 0, 2u * sizeof(uint64_t), stream) != hipSuccess ||
+        hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess) {
+        return -1;
+    }
+
+    const uint32_t mask = use_bitset ? 0u : (cap - 1u);
+
+    if (!rle_items.empty()) {
+        if (hipMemcpyAsync(d_rle_items, rle_items.data(),
+                           rle_items.size() * sizeof(ReduceWorkItem), hipMemcpyHostToDevice,
+                           stream) != hipSuccess) {
+            return -1;
+        }
+        const uint32_t grid = std::min<uint32_t>(static_cast<uint32_t>(rle_items.size()), 2048u);
+        if (use_bitset) {
+            FixedCompDistinctRleKernel<true><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items,
+                static_cast<uint32_t>(rle_items.size()), c.min_val, d_bits, d_table, mask, d_cnt,
+                d_retry);
+        } else {
+            FixedCompDistinctRleKernel<false><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items,
+                static_cast<uint32_t>(rle_items.size()), c.min_val, d_bits, d_table, mask, d_cnt,
+                d_retry);
+        }
+    }
+
+    if (!bp_segs.empty()) {
+        if (hipMemcpyAsync(d_bp_segs, bp_segs.data(), bp_segs.size() * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(d_bp_pref, bp_prefix.data(), bp_prefix.size() * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+            return -1;
+        }
+        const uint32_t grid = std::min<uint32_t>(total_bp_groups, 4096u);
+        if (use_bitset) {
+            FixedCompDistinctBpKernel<true><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, d_bp_segs, d_bp_pref,
+                static_cast<uint32_t>(bp_segs.size()), total_bp_groups, c.min_val, d_bits, d_table,
+                mask, d_cnt, d_retry);
+        } else {
+            FixedCompDistinctBpKernel<false><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, d_bp_segs, d_bp_pref,
+                static_cast<uint32_t>(bp_segs.size()), total_bp_groups, c.min_val, d_bits, d_table,
+                mask, d_cnt, d_retry);
+        }
+    }
+
+    if (!uncomp_items.empty()) {
+        if (hipMemcpyAsync(d_uncomp_items, uncomp_items.data(),
+                           uncomp_items.size() * sizeof(ReduceWorkItem), hipMemcpyHostToDevice,
+                           stream) != hipSuccess) {
+            return -1;
+        }
+        const uint32_t grid = std::min<uint32_t>(static_cast<uint32_t>(uncomp_items.size()), 2048u);
+        if (use_bitset) {
+            FixedCompDistinctUncompKernel<true><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, d_uncomp_items,
+                static_cast<uint32_t>(uncomp_items.size()), c.min_val, d_bits, d_table, mask, d_cnt,
+                d_retry);
+        } else {
+            FixedCompDistinctUncompKernel<false><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, d_uncomp_items,
+                static_cast<uint32_t>(uncomp_items.size()), c.min_val, d_bits, d_table, mask, d_cnt,
+                d_retry);
+        }
+    }
+
+    if (use_bitset) {
+        const uint32_t pgrid = std::min<uint32_t>((nw + 255u) / 256u, 512u);
+        FixedCompBitsetPopcountKernel<<<pgrid, 256, 0, stream>>>(d_bits, nw, d_cnt);
+    }
+
+    uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
+    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+    if (hipGetLastError() != hipSuccess ||
+        hipMemcpyAsync(h_cnt, d_cnt, 2u * sizeof(uint64_t), hipMemcpyDeviceToHost, stream) !=
+            hipSuccess ||
+        hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
+            hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        return -1;
+    }
+    if (!use_bitset && *h_retry != 0u) return 1;
+    *distinct_out = use_bitset ? h_cnt[0] : (h_cnt[0] + h_cnt[1]);
+    return 0;
+}
+
+int FixedCompCountTopN(const std::shared_ptr<GpuColEntry> &entry, int32_t has_filter_ne,
+                       int64_t filter_ne_val, unsigned window, FixedCountRow *out,
+                       unsigned *written) {
+    if (!out || !written || !window || !entry) return -1;
+    *written = 0u;
+    if (entry->layout != COL_FIXED_COMP || !entry->fixed_comp) return 1;
+    const GpuFixedCompCol &c = *entry->fixed_comp;
+    if (c.total_rows == 0ULL) return 0;
+
+    uint64_t host_null_cnt = 0ULL;
+    std::unordered_map<int64_t, uint64_t> host_const_cnts;
+    std::vector<ReduceWorkItem> const_val_items;
+    std::vector<ReduceWorkItem> rle_items;
+    std::vector<ReduceWorkItem> uncomp_items;
+    std::vector<uint32_t> bp_segs;
+    std::vector<uint32_t> bp_prefix;
+    uint32_t total_bp_groups = 0u;
+
+    for (uint32_t s = 0u; s < c.num_segs; ++s) {
+        const FixedCompSegDesc &seg = c.h_segs[s];
+        if (seg.encoding == TQEX_FIXED_SEG_CONST_ALL_NULL ||
+            seg.valid_kind == TQEX_VALID_ALL_NULL) {
+            if (!has_filter_ne) host_null_cnt += seg.row_count;
+            continue;
+        }
+        if (seg.encoding == TQEX_FIXED_SEG_CONST_VAL && seg.valid_kind == TQEX_VALID_ALL_VALID) {
+            if (!has_filter_ne || seg.const_val != filter_ne_val) {
+                host_const_cnts[seg.const_val] += seg.row_count;
+                const_val_items.push_back({s, 0u, seg.row_count});
+            }
+            continue;
+        }
+        if (seg.encoding == TQEX_FIXED_SEG_RLE) {
+            constexpr uint32_t kRleChunk = 4096u;
+            for (uint32_t off = 0u; off < seg.entry_count; off += kRleChunk) {
+                rle_items.push_back(
+                    {s, off, std::min<uint32_t>(seg.entry_count, off + kRleChunk)});
+            }
+        } else if (seg.encoding == TQEX_FIXED_SEG_BITPACKING) {
+            bp_segs.push_back(s);
+            bp_prefix.push_back(total_bp_groups);
+            total_bp_groups += seg.entry_count;
+        } else {
+            constexpr uint32_t kRowChunk = 65536u;
+            for (uint32_t off = 0u; off < seg.row_count; off += kRowChunk) {
+                uncomp_items.push_back(
+                    {s, off, std::min<uint32_t>(seg.row_count, off + kRowChunk)});
+            }
+        }
+    }
+
+    auto emit_sorted_rows = [&](std::vector<FixedCountRow> &rows) -> int {
+        std::sort(rows.begin(), rows.end(), [](const FixedCountRow &a, const FixedCountRow &b) {
+            if (a.count != b.count) return a.count > b.count;
+            if (a.is_null != b.is_null) return a.is_null < b.is_null;
+            return a.key < b.key;
+        });
+        const unsigned take = std::min<unsigned>(window, static_cast<unsigned>(rows.size()));
+        if (take > 0u) std::memcpy(out, rows.data(), static_cast<size_t>(take) * sizeof(FixedCountRow));
+        *written = take;
+        return 0;
+    };
+
+    // All segments folded on host in O(num_segs)
+    if (rle_items.empty() && bp_segs.empty() && uncomp_items.empty()) {
+        std::vector<FixedCountRow> rows;
+        rows.reserve(host_const_cnts.size() + 1u);
+        for (const auto &kv : host_const_cnts) {
+            if (kv.second > 0ULL) rows.push_back({kv.first, kv.second, 0, 0});
+        }
+        if (host_null_cnt > 0ULL) rows.push_back({0, host_null_cnt, 1, 0});
+        return emit_sorted_rows(rows);
+    }
+
+    const size_t work_bytes = Align256(rle_items.size() * sizeof(ReduceWorkItem)) +
+                              Align256(uncomp_items.size() * sizeof(ReduceWorkItem)) +
+                              2u * Align256(bp_segs.size() * sizeof(uint32_t));
+
+    auto &sc = Scratch();
+    std::lock_guard<std::mutex> lk(sc.mu);
+
+    // Path 1: Bounded-span direct dense array (<= 262,144 bins, <= 2 MiB, L2-resident!)
+    const uint64_t udiff = (c.has_minmax && c.max_val >= c.min_val)
+                               ? (static_cast<uint64_t>(c.max_val) -
+                                  static_cast<uint64_t>(c.min_val))
+                               : UINT64_MAX;
+    const uint64_t span = (c.has_minmax && c.max_val >= c.min_val && udiff < 262144ULL)
+                              ? (udiff + 1ULL)
+                              : 0ULL;
+    if (span > 0ULL && span <= 262144ULL) {
+        const size_t need = work_bytes + Align256(static_cast<size_t>(span) * sizeof(uint64_t)) + 4096u;
+        if (!sc.Ensure(need)) return 1;
+        hipStream_t stream = sc.stream;
+        BumpAlloc ba(sc.d_base, sc.d_cap);
+        uint64_t *d_cnts = ba.Alloc<uint64_t>(span);
+        uint64_t *d_null = ba.Alloc<uint64_t>(1u);
+        ReduceWorkItem *d_rle_items =
+            rle_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(rle_items.size());
+        ReduceWorkItem *d_uncomp_items =
+            uncomp_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(uncomp_items.size());
+        uint32_t *d_bp_segs = bp_segs.empty() ? nullptr : ba.Alloc<uint32_t>(bp_segs.size());
+        uint32_t *d_bp_pref = bp_prefix.empty() ? nullptr : ba.Alloc<uint32_t>(bp_prefix.size());
+
+        if (hipMemsetAsync(d_cnts, 0, static_cast<size_t>(span) * sizeof(uint64_t), stream) !=
+                hipSuccess ||
+            hipMemsetAsync(d_null, 0, sizeof(uint64_t), stream) != hipSuccess) {
+            return -1;
+        }
+        if (!rle_items.empty()) {
+            if (hipMemcpyAsync(d_rle_items, rle_items.data(),
+                               rle_items.size() * sizeof(ReduceWorkItem), hipMemcpyHostToDevice,
+                               stream) != hipSuccess) {
+                return -1;
+            }
+            const uint32_t grid = std::min<uint32_t>(static_cast<uint32_t>(rle_items.size()), 2048u);
+            FixedCompCountRleKernel<0><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items,
+                static_cast<uint32_t>(rle_items.size()), c.min_val, has_filter_ne, filter_ne_val,
+                d_cnts, nullptr, 0u, nullptr, 0u, 0u, d_null, nullptr);
+        }
+        if (!bp_segs.empty()) {
+            if (hipMemcpyAsync(d_bp_segs, bp_segs.data(), bp_segs.size() * sizeof(uint32_t),
+                               hipMemcpyHostToDevice, stream) != hipSuccess ||
+                hipMemcpyAsync(d_bp_pref, bp_prefix.data(), bp_prefix.size() * sizeof(uint32_t),
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return -1;
+            }
+            const uint32_t grid = std::min<uint32_t>(total_bp_groups, 4096u);
+            FixedCompCountBpKernel<0><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, d_bp_segs, d_bp_pref,
+                static_cast<uint32_t>(bp_segs.size()), total_bp_groups, c.min_val, has_filter_ne,
+                filter_ne_val, d_cnts, nullptr, 0u, nullptr, 0u, 0u, d_null, nullptr);
+        }
+        if (!uncomp_items.empty()) {
+            if (hipMemcpyAsync(d_uncomp_items, uncomp_items.data(),
+                               uncomp_items.size() * sizeof(ReduceWorkItem), hipMemcpyHostToDevice,
+                               stream) != hipSuccess) {
+                return -1;
+            }
+            const uint32_t grid =
+                std::min<uint32_t>(static_cast<uint32_t>(uncomp_items.size()), 2048u);
+            FixedCompCountUncompKernel<0><<<grid, 256, 0, stream>>>(
+                c.d_segs, c.d_payload, c.d_valid_bits, d_uncomp_items,
+                static_cast<uint32_t>(uncomp_items.size()), c.min_val, has_filter_ne, filter_ne_val,
+                d_cnts, nullptr, 0u, nullptr, 0u, 0u, d_null, nullptr);
+        }
+
+        std::vector<uint64_t> h_cnts(static_cast<size_t>(span));
+        uint64_t h_null = 0ULL;
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(h_cnts.data(), d_cnts, static_cast<size_t>(span) * sizeof(uint64_t),
+                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipMemcpyAsync(&h_null, d_null, sizeof(uint64_t), hipMemcpyDeviceToHost, stream) !=
+                hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) {
+            return -1;
+        }
+        for (const auto &kv : host_const_cnts) {
+            const uint64_t idx =
+                static_cast<uint64_t>(kv.first) - static_cast<uint64_t>(c.min_val);
+            if (idx < span) h_cnts[static_cast<size_t>(idx)] += kv.second;
+        }
+        std::vector<FixedCountRow> rows;
+        for (uint64_t i = 0ULL; i < span; ++i) {
+            if (h_cnts[static_cast<size_t>(i)] > 0ULL) {
+                rows.push_back(
+                    {static_cast<int64_t>(static_cast<uint64_t>(c.min_val) + i),
+                     h_cnts[static_cast<size_t>(i)], 0, 0});
+            }
+        }
+        const uint64_t total_null = host_null_cnt + h_null;
+        if (total_null > 0ULL) rows.push_back({0, total_null, 1, 0});
+        return emit_sorted_rows(rows);
+    }
+
+    // Include any all-valid CONST_VAL segments as O(1) weighted GPU items for Path 2A / Path 2B
+    if (!const_val_items.empty()) {
+        uncomp_items.insert(uncomp_items.end(), const_val_items.begin(), const_val_items.end());
+    }
+    const size_t work_bytes_p2 = Align256(rle_items.size() * sizeof(ReduceWorkItem)) +
+                                 Align256(uncomp_items.size() * sizeof(ReduceWorkItem)) +
+                                 2u * Align256(bp_segs.size() * sizeof(uint32_t));
+
+    // Path 2A: Exact L2-Resident 32 MiB Upper-Bound Weighted Frequency Sketch for large tables
+    if (c.total_rows >= 20000000ULL && c.total_rows < (1ULL << 31) && window <= 64u) {
+        const size_t sketch_need =
+            work_bytes_p2 + Align256(static_cast<size_t>(kFixedCompSketchSize) * sizeof(uint32_t)) +
+            Align256(static_cast<size_t>((1u << 21) + 1u) * sizeof(FixedCompCountSlot)) +
+            Align256(static_cast<size_t>(kFixedCompMaxCands) * sizeof(FixedCountRow)) + 8192u;
+        if (sc.Ensure(sketch_need)) {
+            hipStream_t stream = sc.stream;
+            BumpAlloc sba(sc.d_base, sc.d_cap);
+            uint32_t *d_sketch = sba.Alloc<uint32_t>(kFixedCompSketchSize);
+            FixedCompCountSlot *d_stable = sba.Alloc<FixedCompCountSlot>((1u << 21) + 1u);
+            FixedCountRow *d_scands = sba.Alloc<FixedCountRow>(kFixedCompMaxCands);
+            uint32_t *d_bin_cnt = sba.Alloc<uint32_t>(32u);
+            uint64_t *d_bin_rows = sba.Alloc<uint64_t>(32u);
+            uint32_t *d_shist = sba.Alloc<uint32_t>(64u);
+            uint32_t *d_scand_cnt = sba.Alloc<uint32_t>(1u);
+            uint64_t *d_snull = sba.Alloc<uint64_t>(1u);
+            uint32_t *d_sretry = sba.Alloc<uint32_t>(1u);
+            ReduceWorkItem *d_rle_items =
+                rle_items.empty() ? nullptr : sba.Alloc<ReduceWorkItem>(rle_items.size());
+            ReduceWorkItem *d_uncomp_items =
+                uncomp_items.empty() ? nullptr : sba.Alloc<ReduceWorkItem>(uncomp_items.size());
+            uint32_t *d_bp_segs = bp_segs.empty() ? nullptr : sba.Alloc<uint32_t>(bp_segs.size());
+            uint32_t *d_bp_pref =
+                bp_prefix.empty() ? nullptr : sba.Alloc<uint32_t>(bp_prefix.size());
+
+            bool upload_ok =
+                hipMemsetAsync(d_sketch, 0,
+                               static_cast<size_t>(kFixedCompSketchSize) * sizeof(uint32_t),
+                               stream) == hipSuccess &&
+                hipMemsetAsync(d_bin_cnt, 0, 32u * sizeof(uint32_t), stream) == hipSuccess &&
+                hipMemsetAsync(d_bin_rows, 0, 32u * sizeof(uint64_t), stream) == hipSuccess &&
+                hipMemsetAsync(d_snull, 0, sizeof(uint64_t), stream) == hipSuccess;
+            if (upload_ok && !rle_items.empty()) {
+                upload_ok = hipMemcpyAsync(d_rle_items, rle_items.data(),
+                                           rle_items.size() * sizeof(ReduceWorkItem),
+                                           hipMemcpyHostToDevice, stream) == hipSuccess;
+            }
+            if (upload_ok && !bp_segs.empty()) {
+                upload_ok =
+                    hipMemcpyAsync(d_bp_segs, bp_segs.data(), bp_segs.size() * sizeof(uint32_t),
+                                   hipMemcpyHostToDevice, stream) == hipSuccess &&
+                    hipMemcpyAsync(d_bp_pref, bp_prefix.data(), bp_prefix.size() * sizeof(uint32_t),
+                                   hipMemcpyHostToDevice, stream) == hipSuccess;
+            }
+            if (upload_ok && !uncomp_items.empty()) {
+                upload_ok = hipMemcpyAsync(d_uncomp_items, uncomp_items.data(),
+                                           uncomp_items.size() * sizeof(ReduceWorkItem),
+                                           hipMemcpyHostToDevice, stream) == hipSuccess;
+            }
+            if (!upload_ok) return -1;
+
+            // Pass 1: Build upper-bound weighted frequency sketch
+            if (!rle_items.empty()) {
+                const uint32_t g = std::min<uint32_t>(static_cast<uint32_t>(rle_items.size()), 2048u);
+                FixedCompCountRleKernel<2><<<g, 256, 0, stream>>>(
+                    c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items,
+                    static_cast<uint32_t>(rle_items.size()), 0LL, has_filter_ne, filter_ne_val,
+                    nullptr, nullptr, 0u, d_sketch, kFixedCompSketchMask, 0u, d_snull, nullptr);
+            }
+            if (!bp_segs.empty()) {
+                const uint32_t g = std::min<uint32_t>(total_bp_groups, 4096u);
+                FixedCompCountBpKernel<2><<<g, 256, 0, stream>>>(
+                    c.d_segs, c.d_payload, c.d_valid_bits, d_bp_segs, d_bp_pref,
+                    static_cast<uint32_t>(bp_segs.size()), total_bp_groups, 0LL, has_filter_ne,
+                    filter_ne_val, nullptr, nullptr, 0u, d_sketch, kFixedCompSketchMask, 0u,
+                    d_snull, nullptr);
+            }
+            if (!uncomp_items.empty()) {
+                const uint32_t g =
+                    std::min<uint32_t>(static_cast<uint32_t>(uncomp_items.size()), 2048u);
+                FixedCompCountUncompKernel<2><<<g, 256, 0, stream>>>(
+                    c.d_segs, c.d_payload, c.d_valid_bits, d_uncomp_items,
+                    static_cast<uint32_t>(uncomp_items.size()), 0LL, has_filter_ne, filter_ne_val,
+                    nullptr, nullptr, 0u, d_sketch, kFixedCompSketchMask, 0u, d_snull, nullptr);
+            }
+            FixedCompSketchHistKernel<<<1024, 256, 0, stream>>>(
+                d_sketch, kFixedCompSketchSize, d_bin_cnt, d_bin_rows);
+
+            uint32_t *h_bin_cnt = reinterpret_cast<uint32_t *>(sc.h_meta);
+            uint64_t *h_bin_rows = reinterpret_cast<uint64_t *>(sc.h_meta + 256u);
+            uint64_t *h_snull = reinterpret_cast<uint64_t *>(sc.h_meta + 512u);
+            if (hipGetLastError() != hipSuccess ||
+                hipMemcpyAsync(h_bin_cnt, d_bin_cnt, 32u * sizeof(uint32_t),
+                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                hipMemcpyAsync(h_bin_rows, d_bin_rows, 32u * sizeof(uint64_t),
+                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                hipMemcpyAsync(h_snull, d_snull, sizeof(uint64_t), hipMemcpyDeviceToHost, stream) !=
+                    hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess) {
+                return -1;
+            }
+
+            const uint64_t null_val = host_null_cnt + *h_snull;
+            const uint64_t target_buckets = std::max<uint64_t>(uint64_t(window) * 4ULL, 64ULL);
+            const uint64_t min_mega_buckets = std::max<uint64_t>(uint64_t(window) * 2ULL, 24ULL);
+            uint64_t cum_buckets = 0ULL;
+            uint64_t cum_rows = 0ULL;
+            int sketch_T_bit = -1;
+            uint64_t sel_buckets = 0ULL;
+            for (int b = 31; b >= 2; --b) {
+                cum_buckets += h_bin_cnt[b];
+                cum_rows += h_bin_rows[b];
+                if (cum_rows > 20000000ULL || cum_buckets > 524288ULL) break;
+                if (cum_buckets >= target_buckets && cum_rows <= 4000000ULL) {
+                    sketch_T_bit = b;
+                    sel_buckets = cum_buckets;
+                    break;
+                }
+                if (cum_rows > 4000000ULL && b >= 8 && cum_buckets >= min_mega_buckets) {
+                    sketch_T_bit = b;
+                    sel_buckets = cum_buckets;
+                    break;
+                }
+            }
+
+            if (sketch_T_bit >= 2) {
+                const uint32_t sketch_T = 1u << sketch_T_bit;
+                const uint32_t hcap = (sel_buckets <= 65536ULL) ? (1u << 20) : (1u << 21);
+                if (hipMemsetAsync(d_stable, 0,
+                                   static_cast<size_t>(hcap + 1u) * sizeof(FixedCompCountSlot),
+                                   stream) != hipSuccess ||
+                    hipMemsetAsync(d_shist, 0, 64u * sizeof(uint32_t), stream) != hipSuccess ||
+                    hipMemsetAsync(d_scand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess ||
+                    hipMemsetAsync(d_sretry, 0, sizeof(uint32_t), stream) != hipSuccess) {
+                    return -1;
+                }
+                // Pass 2: Exact weighted hash insert for keys with sketch[b] >= sketch_T
+                if (!rle_items.empty()) {
+                    const uint32_t g =
+                        std::min<uint32_t>(static_cast<uint32_t>(rle_items.size()), 2048u);
+                    FixedCompCountRleKernel<3><<<g, 256, 0, stream>>>(
+                        c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items,
+                        static_cast<uint32_t>(rle_items.size()), 0LL, has_filter_ne, filter_ne_val,
+                        nullptr, d_stable, hcap - 1u, d_sketch, kFixedCompSketchMask, sketch_T,
+                        nullptr, d_sretry);
+                }
+                if (!bp_segs.empty()) {
+                    const uint32_t g = std::min<uint32_t>(total_bp_groups, 4096u);
+                    FixedCompCountBpKernel<3><<<g, 256, 0, stream>>>(
+                        c.d_segs, c.d_payload, c.d_valid_bits, d_bp_segs, d_bp_pref,
+                        static_cast<uint32_t>(bp_segs.size()), total_bp_groups, 0LL, has_filter_ne,
+                        filter_ne_val, nullptr, d_stable, hcap - 1u, d_sketch, kFixedCompSketchMask,
+                        sketch_T, nullptr, d_sretry);
+                }
+                if (!uncomp_items.empty()) {
+                    const uint32_t g =
+                        std::min<uint32_t>(static_cast<uint32_t>(uncomp_items.size()), 2048u);
+                    FixedCompCountUncompKernel<3><<<g, 256, 0, stream>>>(
+                        c.d_segs, c.d_payload, c.d_valid_bits, d_uncomp_items,
+                        static_cast<uint32_t>(uncomp_items.size()), 0LL, has_filter_ne,
+                        filter_ne_val, nullptr, d_stable, hcap - 1u, d_sketch, kFixedCompSketchMask,
+                        sketch_T, nullptr, d_sretry);
+                }
+                FixedCompCountHistKernel<<<1024, 256, 0, stream>>>(d_stable, hcap, d_shist);
+
+                uint32_t *h_shist = reinterpret_cast<uint32_t *>(sc.h_meta);
+                uint32_t *h_sretry = reinterpret_cast<uint32_t *>(sc.h_meta + 512u);
+                uint64_t *h_ssent = reinterpret_cast<uint64_t *>(sc.h_meta + 576u);
+                if (hipGetLastError() != hipSuccess ||
+                    hipMemcpyAsync(h_shist, d_shist, 64u * sizeof(uint32_t), hipMemcpyDeviceToHost,
+                                   stream) != hipSuccess ||
+                    hipMemcpyAsync(h_sretry, d_sretry, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                                   stream) != hipSuccess ||
+                    hipMemcpyAsync(h_ssent, &d_stable[hcap].count, sizeof(uint64_t),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return -1;
+                }
+                if (*h_sretry == 0u) {
+                    const uint64_t sketch_T64 = static_cast<uint64_t>(sketch_T);
+                    const uint64_t sent_val = *h_ssent;
+                    uint64_t valid_ge_T = ((sent_val >= sketch_T64) ? 1ULL : 0ULL) +
+                                          ((null_val >= sketch_T64) ? 1ULL : 0ULL);
+                    for (int b = 63; b >= sketch_T_bit; --b) valid_ge_T += h_shist[b];
+                    if (valid_ge_T >= window) {
+                        uint64_t cum_g = 0ULL;
+                        uint64_t min_thresh = sketch_T64;
+                        for (int b = 63; b >= sketch_T_bit; --b) {
+                            cum_g += h_shist[b];
+                            const uint64_t lo_b = 1ULL << b;
+                            const uint64_t extra = ((sent_val >= lo_b) ? 1ULL : 0ULL) +
+                                                   ((null_val >= lo_b) ? 1ULL : 0ULL);
+                            if (cum_g + extra >= window) {
+                                min_thresh = lo_b;
+                                break;
+                            }
+                        }
+                        uint32_t *h_cc = reinterpret_cast<uint32_t *>(sc.h_meta + 640u);
+                        FixedCompCountCollectKernel<<<1024, 256, 0, stream>>>(
+                            d_stable, hcap, min_thresh, d_scands, d_scand_cnt);
+                        if (hipGetLastError() != hipSuccess ||
+                            hipMemcpyAsync(h_cc, d_scand_cnt, sizeof(uint32_t),
+                                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                            hipStreamSynchronize(stream) != hipSuccess) {
+                            return -1;
+                        }
+                        uint32_t cand_cnt = *h_cc;
+                        bool sketch_ok = true;
+                        if (cand_cnt > kFixedCompMaxCands) {
+                            if (hipMemsetAsync(d_scand_cnt, 0, sizeof(uint32_t), stream) !=
+                                hipSuccess) {
+                                return -1;
+                            }
+                            FixedCompCountCollectKernel<<<1024, 256, 0, stream>>>(
+                                d_stable, hcap, min_thresh + 1ULL, d_scands, d_scand_cnt);
+                            if (hipGetLastError() != hipSuccess ||
+                                hipMemcpyAsync(h_cc, d_scand_cnt, sizeof(uint32_t),
+                                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                                hipStreamSynchronize(stream) != hipSuccess) {
+                                return -1;
+                            }
+                            const uint32_t hi_cnt = *h_cc;
+                            const uint64_t extra_hi =
+                                ((sent_val >= min_thresh + 1ULL) ? 1ULL : 0ULL) +
+                                ((null_val >= min_thresh + 1ULL) ? 1ULL : 0ULL);
+                            if (hi_cnt + extra_hi >= window && hi_cnt <= kFixedCompMaxCands) {
+                                cand_cnt = hi_cnt;
+                            } else {
+                                sketch_ok = false;
+                            }
+                        }
+                        if (sketch_ok) {
+                            std::vector<FixedCountRow> rows;
+                            rows.reserve(static_cast<size_t>(cand_cnt) + 2u);
+                            if (cand_cnt > 0u) {
+                                rows.resize(cand_cnt);
+                                if (hipMemcpyAsync(rows.data(), d_scands,
+                                                   static_cast<size_t>(cand_cnt) *
+                                                       sizeof(FixedCountRow),
+                                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                                    hipStreamSynchronize(stream) != hipSuccess) {
+                                    return -1;
+                                }
+                            }
+                            if (sent_val > 0ULL) {
+                                rows.push_back(
+                                    {static_cast<int64_t>(kFixedCompEmptyMask), sent_val, 0, 0});
+                            }
+                            if (null_val > 0ULL) rows.push_back({0, null_val, 1, 0});
+                            std::sort(rows.begin(), rows.end(),
+                                      [](const FixedCountRow &a, const FixedCountRow &b) {
+                                          if (a.count != b.count) return a.count > b.count;
+                                          if (a.is_null != b.is_null) return a.is_null < b.is_null;
+                                          return a.key < b.key;
+                                      });
+                            if (rows.size() >= window && rows[window - 1u].count >= sketch_T64) {
+                                std::memcpy(out, rows.data(),
+                                            static_cast<size_t>(window) * sizeof(FixedCountRow));
+                                *written = window;
+                                return 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Path 2B: Direct open-addressed weighted GPU hash table
+    uint32_t cap = (c.total_rows >= (1ULL << 25)) ? (1u << 25) : (1u << 23);
+    if (c.total_rows < (1ULL << 20)) {
+        cap = 4096u;
+        while (cap < c.total_rows * 2ULL && cap < (1u << 21)) cap <<= 1u;
+    }
+    const size_t need = work_bytes_p2 +
+                        Align256(static_cast<size_t>(cap + 1u) * sizeof(FixedCompCountSlot)) +
+                        Align256(static_cast<size_t>(kFixedCompMaxCands) * sizeof(FixedCountRow)) +
+                        8192u;
+    if (!sc.Ensure(need)) return 1;
+    hipStream_t stream = sc.stream;
+    BumpAlloc ba(sc.d_base, sc.d_cap);
+    FixedCompCountSlot *d_table = ba.Alloc<FixedCompCountSlot>(cap + 1u);
+    FixedCountRow *d_cands = ba.Alloc<FixedCountRow>(kFixedCompMaxCands);
+    uint32_t *d_hist = ba.Alloc<uint32_t>(64u);
+    uint32_t *d_cand_cnt = ba.Alloc<uint32_t>(1u);
+    uint64_t *d_null = ba.Alloc<uint64_t>(1u);
+    uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
+    ReduceWorkItem *d_rle_items =
+        rle_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(rle_items.size());
+    ReduceWorkItem *d_uncomp_items =
+        uncomp_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(uncomp_items.size());
+    uint32_t *d_bp_segs = bp_segs.empty() ? nullptr : ba.Alloc<uint32_t>(bp_segs.size());
+    uint32_t *d_bp_pref = bp_prefix.empty() ? nullptr : ba.Alloc<uint32_t>(bp_prefix.size());
+
+    if (hipMemsetAsync(d_table, 0, static_cast<size_t>(cap + 1u) * sizeof(FixedCompCountSlot),
+                       stream) != hipSuccess ||
+        hipMemsetAsync(d_hist, 0, 64u * sizeof(uint32_t), stream) != hipSuccess ||
+        hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess ||
+        hipMemsetAsync(d_null, 0, sizeof(uint64_t), stream) != hipSuccess ||
+        hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess) {
+        return -1;
+    }
+
+    if (!rle_items.empty()) {
+        if (hipMemcpyAsync(d_rle_items, rle_items.data(),
+                           rle_items.size() * sizeof(ReduceWorkItem), hipMemcpyHostToDevice,
+                           stream) != hipSuccess) {
+            return -1;
+        }
+        const uint32_t g = std::min<uint32_t>(static_cast<uint32_t>(rle_items.size()), 2048u);
+        FixedCompCountRleKernel<1><<<g, 256, 0, stream>>>(
+            c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items,
+            static_cast<uint32_t>(rle_items.size()), 0LL, has_filter_ne, filter_ne_val, nullptr,
+            d_table, cap - 1u, nullptr, 0u, 0u, d_null, d_retry);
+    }
+    if (!bp_segs.empty()) {
+        if (hipMemcpyAsync(d_bp_segs, bp_segs.data(), bp_segs.size() * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(d_bp_pref, bp_prefix.data(), bp_prefix.size() * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+            return -1;
+        }
+        const uint32_t g = std::min<uint32_t>(total_bp_groups, 4096u);
+        FixedCompCountBpKernel<1><<<g, 256, 0, stream>>>(
+            c.d_segs, c.d_payload, c.d_valid_bits, d_bp_segs, d_bp_pref,
+            static_cast<uint32_t>(bp_segs.size()), total_bp_groups, 0LL, has_filter_ne,
+            filter_ne_val, nullptr, d_table, cap - 1u, nullptr, 0u, 0u, d_null, d_retry);
+    }
+    if (!uncomp_items.empty()) {
+        if (hipMemcpyAsync(d_uncomp_items, uncomp_items.data(),
+                           uncomp_items.size() * sizeof(ReduceWorkItem), hipMemcpyHostToDevice,
+                           stream) != hipSuccess) {
+            return -1;
+        }
+        const uint32_t g = std::min<uint32_t>(static_cast<uint32_t>(uncomp_items.size()), 2048u);
+        FixedCompCountUncompKernel<1><<<g, 256, 0, stream>>>(
+            c.d_segs, c.d_payload, c.d_valid_bits, d_uncomp_items,
+            static_cast<uint32_t>(uncomp_items.size()), 0LL, has_filter_ne, filter_ne_val, nullptr,
+            d_table, cap - 1u, nullptr, 0u, 0u, d_null, d_retry);
+    }
+
+    FixedCompCountHistKernel<<<1024, 256, 0, stream>>>(d_table, cap, d_hist);
+    uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 512u);
+    uint64_t *h_null = reinterpret_cast<uint64_t *>(sc.h_meta + 576u);
+    uint64_t *h_sent = reinterpret_cast<uint64_t *>(sc.h_meta + 640u);
+    if (hipGetLastError() != hipSuccess ||
+        hipMemcpyAsync(h_hist, d_hist, 64u * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
+            hipSuccess ||
+        hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
+            hipSuccess ||
+        hipMemcpyAsync(h_null, d_null, sizeof(uint64_t), hipMemcpyDeviceToHost, stream) !=
+            hipSuccess ||
+        hipMemcpyAsync(h_sent, &d_table[cap].count, sizeof(uint64_t), hipMemcpyDeviceToHost,
+                       stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        return -1;
+    }
+    if (*h_retry != 0u) return 1;
+
+    const uint64_t total_null = host_null_cnt + *h_null;
+    const uint64_t sent_val = *h_sent;
+    uint64_t total_groups = 0ULL;
+    uint64_t min_thresh = 1ULL;
+    for (int b = 63; b >= 0; --b) {
+        total_groups += h_hist[b];
+        const uint64_t lo_b = (b == 0) ? 1ULL : (1ULL << b);
+        const uint64_t extra =
+            ((sent_val >= lo_b) ? 1ULL : 0ULL) + ((total_null >= lo_b) ? 1ULL : 0ULL);
+        if (total_groups + extra >= window) {
+            min_thresh = lo_b;
+            break;
+        }
+    }
+
+    uint32_t cand_cnt = 0u;
+    if (total_groups > 0ULL) {
+        FixedCompCountCollectKernel<<<1024, 256, 0, stream>>>(
+            d_table, cap, min_thresh, d_cands, d_cand_cnt);
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(&cand_cnt, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                           stream) != hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) {
+            return -1;
+        }
+        if (cand_cnt > kFixedCompMaxCands) {
+            uint32_t hi_cnt = 0u;
+            if (hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
+            FixedCompCountCollectKernel<<<1024, 256, 0, stream>>>(
+                d_table, cap, min_thresh + 1ULL, d_cands, d_cand_cnt);
+            if (hipGetLastError() != hipSuccess ||
+                hipMemcpyAsync(&hi_cnt, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                               stream) != hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess) {
+                return -1;
+            }
+            const uint64_t extra_hi = ((sent_val >= min_thresh + 1ULL) ? 1ULL : 0ULL) +
+                                      ((total_null >= min_thresh + 1ULL) ? 1ULL : 0ULL);
+            if (hi_cnt + extra_hi >= window && hi_cnt <= kFixedCompMaxCands) cand_cnt = hi_cnt;
+            else return 1;
+        }
+    }
+
+    std::vector<FixedCountRow> rows;
+    rows.reserve(static_cast<size_t>(cand_cnt) + 2u);
+    if (cand_cnt > 0u) {
+        rows.resize(cand_cnt);
+        if (hipMemcpyAsync(rows.data(), d_cands,
+                           static_cast<size_t>(cand_cnt) * sizeof(FixedCountRow),
+                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) {
+            return -1;
+        }
+    }
+    if (sent_val > 0ULL) {
+        rows.push_back({static_cast<int64_t>(kFixedCompEmptyMask), sent_val, 0, 0});
+    }
+    if (total_null > 0ULL) rows.push_back({0, total_null, 1, 0});
+    return emit_sorted_rows(rows);
+}
+
+int FixedCompPointSelectI64(const std::shared_ptr<GpuColEntry> &entry, int64_t eq_val,
+                            uint32_t max_rows, uint32_t *out_row_ids, uint32_t *out_count) {
+    if (!out_count || (max_rows > 0u && !out_row_ids) || !entry) return -1;
+    *out_count = 0u;
+    if (entry->layout != COL_FIXED_COMP || !entry->fixed_comp) return 1;
+    const GpuFixedCompCol &c = *entry->fixed_comp;
+    if (c.total_rows == 0ULL || c.total_rows > (1ULL << 30)) return (c.total_rows == 0ULL) ? 0 : -1;
+
+    // Global ZoneMap pruning
+    if (c.has_minmax && (eq_val < c.min_val || eq_val > c.max_val)) {
+        *out_count = 0u;
+        return 0;
+    }
+
+    std::vector<uint32_t> host_rids;
+    std::vector<ReduceWorkItem> rle_items;
+    std::vector<ReduceWorkItem> uncomp_items;
+    std::vector<uint32_t> bp_segs;
+    std::vector<uint32_t> bp_prefix;
+    uint32_t total_bp_groups = 0u;
+
+    for (uint32_t s = 0u; s < c.num_segs; ++s) {
+        const FixedCompSegDesc &seg = c.h_segs[s];
+        if (seg.encoding == TQEX_FIXED_SEG_CONST_ALL_NULL ||
+            seg.valid_kind == TQEX_VALID_ALL_NULL) {
+            continue;
+        }
+        // Per-segment ZoneMap pruning
+        if (seg.has_minmax != 0u && (eq_val < seg.min_val || eq_val > seg.max_val)) {
+            continue;
+        }
+        if (seg.encoding == TQEX_FIXED_SEG_CONST_VAL) {
+            if (seg.const_val != eq_val) continue;
+            if (seg.valid_kind == TQEX_VALID_ALL_VALID) {
+                if (host_rids.size() + seg.row_count > max_rows) return 1;
+                const uint32_t base = static_cast<uint32_t>(seg.row_start);
+                for (uint32_t j = 0u; j < seg.row_count; ++j) host_rids.push_back(base + j);
+            } else {
+                constexpr uint32_t kRowChunk = 65536u;
+                for (uint32_t off = 0u; off < seg.row_count; off += kRowChunk) {
+                    uncomp_items.push_back(
+                        {s, off, std::min<uint32_t>(seg.row_count, off + kRowChunk)});
+                }
+            }
+            continue;
+        }
+        if (seg.encoding == TQEX_FIXED_SEG_RLE) {
+            constexpr uint32_t kRleChunk = 4096u;
+            for (uint32_t off = 0u; off < seg.entry_count; off += kRleChunk) {
+                rle_items.push_back(
+                    {s, off, std::min<uint32_t>(seg.entry_count, off + kRleChunk)});
+            }
+        } else if (seg.encoding == TQEX_FIXED_SEG_BITPACKING) {
+            bp_segs.push_back(s);
+            bp_prefix.push_back(total_bp_groups);
+            total_bp_groups += seg.entry_count;
+        } else {
+            constexpr uint32_t kRowChunk = 65536u;
+            for (uint32_t off = 0u; off < seg.row_count; off += kRowChunk) {
+                uncomp_items.push_back(
+                    {s, off, std::min<uint32_t>(seg.row_count, off + kRowChunk)});
+            }
+        }
+    }
+
+    if (rle_items.empty() && bp_segs.empty() && uncomp_items.empty()) {
+        const uint32_t total = static_cast<uint32_t>(host_rids.size());
+        if (total > max_rows) return 1;
+        if (total > 0u) {
+            std::memcpy(out_row_ids, host_rids.data(), static_cast<size_t>(total) * sizeof(uint32_t));
+            std::sort(out_row_ids, out_row_ids + total);
+        }
+        *out_count = total;
+        return 0;
+    }
+
+    const uint32_t gpu_cap = (max_rows > host_rids.size())
+                                 ? static_cast<uint32_t>(max_rows - host_rids.size())
+                                 : 0u;
+    const size_t work_bytes = Align256(rle_items.size() * sizeof(ReduceWorkItem)) +
+                              Align256(uncomp_items.size() * sizeof(ReduceWorkItem)) +
+                              2u * Align256(bp_segs.size() * sizeof(uint32_t));
+    const size_t need = work_bytes +
+                        Align256(static_cast<size_t>(std::max<uint32_t>(gpu_cap, 1u)) *
+                                 sizeof(uint32_t)) +
+                        2048u;
+
+    auto &sc = Scratch();
+    std::lock_guard<std::mutex> lk(sc.mu);
+    if (!sc.Ensure(need)) return 1;
+    hipStream_t stream = sc.stream;
+
+    BumpAlloc ba(sc.d_base, sc.d_cap);
+    uint32_t *d_out_rids = ba.Alloc<uint32_t>(std::max<uint32_t>(gpu_cap, 1u));
+    uint32_t *d_out_cnt = ba.Alloc<uint32_t>(1u);
+    ReduceWorkItem *d_rle_items =
+        rle_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(rle_items.size());
+    ReduceWorkItem *d_uncomp_items =
+        uncomp_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(uncomp_items.size());
+    uint32_t *d_bp_segs = bp_segs.empty() ? nullptr : ba.Alloc<uint32_t>(bp_segs.size());
+    uint32_t *d_bp_pref = bp_prefix.empty() ? nullptr : ba.Alloc<uint32_t>(bp_prefix.size());
+
+    if (hipMemsetAsync(d_out_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
+
+    if (!rle_items.empty()) {
+        if (hipMemcpyAsync(d_rle_items, rle_items.data(),
+                           rle_items.size() * sizeof(ReduceWorkItem), hipMemcpyHostToDevice,
+                           stream) != hipSuccess) {
+            return -1;
+        }
+        const uint32_t g = std::min<uint32_t>(static_cast<uint32_t>(rle_items.size()), 2048u);
+        FixedCompPointSelectRleKernel<<<g, 256, 0, stream>>>(
+            c.d_segs, c.d_payload, c.d_valid_bits, c.d_rle_prefix, d_rle_items,
+            static_cast<uint32_t>(rle_items.size()), eq_val, gpu_cap, d_out_rids, d_out_cnt);
+    }
+    if (!bp_segs.empty()) {
+        if (hipMemcpyAsync(d_bp_segs, bp_segs.data(), bp_segs.size() * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(d_bp_pref, bp_prefix.data(), bp_prefix.size() * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+            return -1;
+        }
+        const uint32_t g = std::min<uint32_t>(total_bp_groups, 4096u);
+        FixedCompPointSelectBpKernel<<<g, 256, 0, stream>>>(
+            c.d_segs, c.d_payload, c.d_valid_bits, d_bp_segs, d_bp_pref,
+            static_cast<uint32_t>(bp_segs.size()), total_bp_groups, eq_val, gpu_cap, d_out_rids,
+            d_out_cnt);
+    }
+    if (!uncomp_items.empty()) {
+        if (hipMemcpyAsync(d_uncomp_items, uncomp_items.data(),
+                           uncomp_items.size() * sizeof(ReduceWorkItem), hipMemcpyHostToDevice,
+                           stream) != hipSuccess) {
+            return -1;
+        }
+        const uint32_t g = std::min<uint32_t>(static_cast<uint32_t>(uncomp_items.size()), 2048u);
+        FixedCompPointSelectUncompKernel<<<g, 256, 0, stream>>>(
+            c.d_segs, c.d_payload, c.d_valid_bits, d_uncomp_items,
+            static_cast<uint32_t>(uncomp_items.size()), eq_val, gpu_cap, d_out_rids, d_out_cnt);
+    }
+
+    uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta);
+    if (hipGetLastError() != hipSuccess ||
+        hipMemcpyAsync(h_cnt, d_out_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
+            hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        return -1;
+    }
+
+    const uint32_t gpu_cnt = *h_cnt;
+    const uint64_t total64 = static_cast<uint64_t>(host_rids.size()) + static_cast<uint64_t>(gpu_cnt);
+    if (total64 > static_cast<uint64_t>(max_rows)) return 1;
+    const uint32_t total = static_cast<uint32_t>(total64);
+    if (total == 0u) {
+        *out_count = 0u;
+        return 0;
+    }
+
+    if (!host_rids.empty()) {
+        std::memcpy(out_row_ids, host_rids.data(), host_rids.size() * sizeof(uint32_t));
+    }
+    if (gpu_cnt > 0u) {
+        if (hipMemcpyAsync(out_row_ids + host_rids.size(), d_out_rids,
+                           static_cast<size_t>(gpu_cnt) * sizeof(uint32_t), hipMemcpyDeviceToHost,
+                           stream) != hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) {
+            return -1;
+        }
+    }
+    std::sort(out_row_ids, out_row_ids + total);
+    *out_count = total;
+    return 0;
+}
+
+int FixedCompGroupedDistinctRLE(const std::shared_ptr<GpuColEntry> &ek,
+                                const std::shared_ptr<GpuColEntry> &ed,
+                                const std::shared_ptr<GpuColEntry> &es,
+                                const std::shared_ptr<GpuColEntry> &ea,
+                                int32_t order_by_count_star, unsigned window,
+                                ResIntDistinctRow *out, unsigned *written) {
+    if (!out || !written || !window || !ek || !ed) return -1;
+    *written = 0u;
+    if (ek->layout != COL_FIXED_COMP || !ek->fixed_comp ||
+        ed->layout != COL_FIXED_COMP || !ed->fixed_comp) {
+        return 1;
+    }
+    const GpuFixedCompCol &ck = *ek->fixed_comp;
+    const GpuFixedCompCol &cd = *ed->fixed_comp;
+    const uint64_t row_count = ck.total_rows;
+    if (row_count == 0ULL || cd.total_rows != row_count || row_count >= 0xFFFFFFFEULL) return 1;
+
+    const GpuFixedCompCol *cs_comp = nullptr;
+    const GpuFixedCol *cs_flat = nullptr;
+    if (es) {
+        if (es->layout == COL_FIXED_COMP && es->fixed_comp) {
+            cs_comp = es->fixed_comp.get();
+            if (cs_comp->total_rows != row_count) return 1;
+        } else if (es->layout == COL_FIXED && es->fixed) {
+            cs_flat = es->fixed.get();
+            if (cs_flat->rows != row_count) return 1;
+        } else {
+            return 1;
+        }
+    }
+    const GpuFixedCompCol *ca_comp = nullptr;
+    const GpuFixedCol *ca_flat = nullptr;
+    if (ea) {
+        if (ea->layout == COL_FIXED_COMP && ea->fixed_comp) {
+            ca_comp = ea->fixed_comp.get();
+            if (ca_comp->total_rows != row_count) return 1;
+        } else if (ea->layout == COL_FIXED && ea->fixed) {
+            ca_flat = ea->fixed.get();
+            if (ca_flat->rows != row_count) return 1;
+        } else {
+            return 1;
+        }
+    }
+    const bool has_sum = (cs_comp != nullptr || cs_flat != nullptr);
+    const bool has_avg = (ca_comp != nullptr || ca_flat != nullptr);
+
+    // Determine dense key span (also handles all-NULL key column cleanly!)
+    bool key_all_null = true;
+    for (uint32_t s = 0u; s < ck.num_segs; ++s) {
+        if (ck.h_segs[s].encoding != TQEX_FIXED_SEG_CONST_ALL_NULL &&
+            ck.h_segs[s].valid_kind != TQEX_VALID_ALL_NULL) {
+            key_all_null = false;
+            break;
+        }
+    }
+    int64_t min_key = 0LL;
+    uint32_t span = 0u;
+    if (!key_all_null) {
+        if (!ck.has_minmax || ck.max_val < ck.min_val) return 1;
+        const uint64_t udiff =
+            static_cast<uint64_t>(ck.max_val) - static_cast<uint64_t>(ck.min_val);
+        if (udiff >= 262144ULL) return 1;
+        min_key = ck.min_val;
+        span = static_cast<uint32_t>(udiff + 1ULL);
+    }
+    const uint32_t S = span + 1u; // slot `span` reserved for SQL NULL key
+    if (window > kFixedCompInlineMaxBatch && order_by_count_star != 0) return 1;
+
+    // -------------------------------------------------------------------------
+    // Build per-segment merged intervals for (ck, cd) in O(num_segs_k + num_segs_d)
+    // -------------------------------------------------------------------------
+    std::vector<MergedDistInterval> intervals;
+    std::vector<BothRleChunkTask> both_rle_chunks;
+    std::vector<KeyPackedWorkTask> key_packed_tasks;
+    std::vector<std::pair<uint64_t, uint64_t>> fallback_ranges;
+    {
+        uint32_t ik = 0u, id = 0u;
+        uint64_t pos = 0ULL;
+        while (pos < row_count && ik < ck.num_segs && id < cd.num_segs) {
+            const FixedCompSegDesc &ks = ck.h_segs[ik];
+            const FixedCompSegDesc &ds = cd.h_segs[id];
+            const uint64_t ke = ks.row_start + ks.row_count;
+            const uint64_t de = ds.row_start + ds.row_count;
+            const uint64_t nxt = std::min<uint64_t>(ke, de);
+            if (nxt > pos) {
+                const bool d_all_null = (ds.encoding == TQEX_FIXED_SEG_CONST_ALL_NULL ||
+                                         ds.valid_kind == TQEX_VALID_ALL_NULL);
+                if (!d_all_null) {
+                    const bool d_rle_nn = IsSegNonNullRleOrConst(ds);
+                    const bool k_rle_nn = IsSegNonNullRleOrConst(ks);
+                    if (k_rle_nn && d_rle_nn) {
+                        // Break into <= 8192-row chunks for parallel GPU 2-pointer run merge.
+                        constexpr uint64_t kRleMergeChunk = 8192ULL;
+                        for (uint64_t r0 = pos; r0 < nxt; r0 += kRleMergeChunk) {
+                            const uint64_t r1 = std::min<uint64_t>(nxt, r0 + kRleMergeChunk);
+                            both_rle_chunks.push_back({r0, r1, ik, id});
+                        }
+                    } else if (d_rle_nn) {
+                        const uint32_t iv_idx = static_cast<uint32_t>(intervals.size());
+                        intervals.push_back(
+                            {pos, nxt, ik, id, IV_KEY_PACKED_DIST_RLE_NONNULL, {}});
+                        if (ks.encoding == TQEX_FIXED_SEG_BITPACKING) {
+                            const uint32_t g0 =
+                                static_cast<uint32_t>((pos - ks.row_start) / kBpGroupSize);
+                            const uint32_t g1 =
+                                static_cast<uint32_t>((nxt - 1ULL - ks.row_start) / kBpGroupSize) +
+                                1u;
+                            constexpr uint32_t kGroupsPerTask = 4u;
+                            for (uint32_t g = g0; g < g1; g += kGroupsPerTask) {
+                                key_packed_tasks.push_back(
+                                    {iv_idx, g, std::min<uint32_t>(g1, g + kGroupsPerTask), 0u});
+                            }
+                        } else {
+                            const uint32_t loc0 = static_cast<uint32_t>(pos - ks.row_start);
+                            const uint32_t loc1 = static_cast<uint32_t>(nxt - ks.row_start);
+                            constexpr uint32_t kRowsPerTask = 8192u;
+                            for (uint32_t lr = loc0; lr < loc1; lr += kRowsPerTask) {
+                                key_packed_tasks.push_back(
+                                    {iv_idx, lr, std::min<uint32_t>(loc1, lr + kRowsPerTask), 0u});
+                            }
+                        }
+                    } else {
+                        // Nullable RLE or BitPacking/Uncompressed distinct segment -> exact row-wise!
+                        if (!fallback_ranges.empty() && fallback_ranges.back().second == pos) {
+                            fallback_ranges.back().second = nxt;
+                        } else {
+                            fallback_ranges.push_back({pos, nxt});
+                        }
+                    }
+                }
+                pos = nxt;
+            }
+            if (ke <= pos) ++ik;
+            if (de <= pos) ++id;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Build Step 1 worklists for group counts + optional SUM / AVG
+    // -------------------------------------------------------------------------
+    std::vector<ReduceWorkItem> s1_rle_items;
+    std::vector<ReduceWorkItem> s1_uncomp_items;
+    std::vector<uint32_t> s1_bp_segs;
+    std::vector<uint32_t> s1_bp_prefix;
+    uint32_t s1_total_bp_groups = 0u;
+    std::vector<std::pair<uint32_t, uint64_t>> s1_host_adds;
+
+    std::vector<MergedStatsRleInterval> s1_merged_rle;
+    std::vector<std::pair<uint64_t, uint64_t>> s1_tile_ranges;
+
+    if (!has_sum && !has_avg) {
+        for (uint32_t s = 0u; s < ck.num_segs; ++s) {
+            const FixedCompSegDesc &seg = ck.h_segs[s];
+            if (seg.encoding == TQEX_FIXED_SEG_CONST_ALL_NULL ||
+                seg.valid_kind == TQEX_VALID_ALL_NULL) {
+                s1_host_adds.push_back({span, static_cast<uint64_t>(seg.row_count)});
+            } else if (seg.encoding == TQEX_FIXED_SEG_CONST_VAL &&
+                       seg.valid_kind == TQEX_VALID_ALL_VALID) {
+                const uint32_t slot = static_cast<uint32_t>(
+                    static_cast<uint64_t>(seg.const_val) - static_cast<uint64_t>(min_key));
+                s1_host_adds.push_back({slot, static_cast<uint64_t>(seg.row_count)});
+            } else if (seg.encoding == TQEX_FIXED_SEG_RLE) {
+                constexpr uint32_t kRleChunk = 4096u;
+                for (uint32_t off = 0u; off < seg.entry_count; off += kRleChunk) {
+                    s1_rle_items.push_back(
+                        {s, off, std::min<uint32_t>(seg.entry_count, off + kRleChunk)});
+                }
+            } else if (seg.encoding == TQEX_FIXED_SEG_BITPACKING) {
+                s1_bp_segs.push_back(s);
+                s1_bp_prefix.push_back(s1_total_bp_groups);
+                s1_total_bp_groups += seg.entry_count;
+            } else {
+                constexpr uint32_t kRowChunk = 65536u;
+                for (uint32_t off = 0u; off < seg.row_count; off += kRowChunk) {
+                    s1_uncomp_items.push_back(
+                        {s, off, std::min<uint32_t>(seg.row_count, off + kRowChunk)});
+                }
+            }
+        }
+    } else if ((!has_sum || cs_comp != nullptr) && (!has_avg || ca_comp != nullptr)) {
+        // Multi-column compressed Step 1: split into pure non-null RLE/CONST intervals vs tile intervals
+        uint32_t ik = 0u, is_i = 0u, ia_i = 0u;
+        uint64_t pos = 0ULL;
+        while (pos < row_count && ik < ck.num_segs) {
+            const FixedCompSegDesc &ks = ck.h_segs[ik];
+            uint64_t nxt = ks.row_start + ks.row_count;
+            bool all_rle_nn = IsSegNonNullRleOrConst(ks);
+            if (cs_comp) {
+                const FixedCompSegDesc &ss = cs_comp->h_segs[is_i];
+                nxt = std::min<uint64_t>(nxt, ss.row_start + ss.row_count);
+                all_rle_nn = all_rle_nn && IsSegNonNullRleOrConst(ss);
+            }
+            if (ca_comp) {
+                const FixedCompSegDesc &as = ca_comp->h_segs[ia_i];
+                nxt = std::min<uint64_t>(nxt, as.row_start + as.row_count);
+                all_rle_nn = all_rle_nn && IsSegNonNullRleOrConst(as);
+            }
+            if (nxt > pos) {
+                if (all_rle_nn) {
+                    constexpr uint64_t kStatsChunk = 16384ULL;
+                    for (uint64_t r0 = pos; r0 < nxt; r0 += kStatsChunk) {
+                        const uint64_t r1 = std::min<uint64_t>(nxt, r0 + kStatsChunk);
+                        s1_merged_rle.push_back({r0, r1, ik, is_i, ia_i, 0u});
+                    }
+                } else {
+                    if (!s1_tile_ranges.empty() && s1_tile_ranges.back().second == pos) {
+                        s1_tile_ranges.back().second = nxt;
+                    } else {
+                        s1_tile_ranges.push_back({pos, nxt});
+                    }
+                }
+                pos = nxt;
+            }
+            if (ks.row_start + ks.row_count <= pos) ++ik;
+            if (cs_comp && is_i < cs_comp->num_segs &&
+                cs_comp->h_segs[is_i].row_start + cs_comp->h_segs[is_i].row_count <= pos) {
+                ++is_i;
+            }
+            if (ca_comp && ia_i < ca_comp->num_segs &&
+                ca_comp->h_segs[ia_i].row_start + ca_comp->h_segs[ia_i].row_count <= pos) {
+                ++ia_i;
+            }
+        }
+    } else {
+        // Mixed COL_FIXED_COMP + COL_FIXED for sum/avg: stream in 1M-row tiles
+        s1_tile_ranges.push_back({0ULL, row_count});
+    }
+
+    // -------------------------------------------------------------------------
+    // Allocate reusable scratch arena buffers under Scratch().mu
+    // -------------------------------------------------------------------------
+    const uint8_t kw_tile = FixedCompAutoNarrowWidth(ck);
+    const uint8_t dw_tile = FixedCompAutoNarrowWidth(cd);
+    const uint8_t sw_tile = cs_comp ? FixedCompAutoNarrowWidth(*cs_comp) : (cs_flat ? cs_flat->width : 8u);
+    const uint8_t aw_tile = ca_comp ? FixedCompAutoNarrowWidth(*ca_comp) : (ca_flat ? ca_flat->width : 8u);
+    const bool sum_has_valid = (cs_comp && cs_comp->has_null) || (cs_flat && cs_flat->d_valid != nullptr);
+    const bool avg_has_valid = (ca_comp && ca_comp->has_null) || (ca_flat && ca_flat->d_valid != nullptr);
+
+    const bool need_tile_buf = (!s1_tile_ranges.empty() || !fallback_ranges.empty());
+    const uint32_t tile_cap = need_tile_buf
+                                  ? static_cast<uint32_t>(
+                                        std::min<uint64_t>(row_count, kFixedCompTileRows))
+                                  : 0u;
+
+    uint32_t max_cap = 4096u;
+    const uint64_t cap_goal = std::min<uint64_t>(row_count * 2ULL, 1ULL << 26);
+    while (max_cap < cap_goal) max_cap <<= 1u;
+    const uint64_t max_sub_cap_total = std::min<uint64_t>(
+        std::max<uint64_t>(row_count * 2ULL,
+                           std::max<uint64_t>(65536ULL, static_cast<uint64_t>(max_cap) / 2ULL)),
+        kFixedCompMaxSubCapTotal);
+    const uint32_t gather_cap = std::min<uint32_t>(S, std::max<uint32_t>(window, 256u));
+
+    size_t need = Align256(static_cast<size_t>(S) * sizeof(uint64_t)) +               // d_rows
+                  Align256(static_cast<size_t>(S) * sizeof(int16_t)) +                // d_slot_to_w
+                  Align256(static_cast<size_t>(kFixedCompInlineMaxBatch) * sizeof(uint32_t)) * 3u +
+                  Align256(static_cast<size_t>(kFixedCompInlineMaxBatch) * sizeof(uint64_t)) +
+                  Align256(static_cast<size_t>(gather_cap) * sizeof(uint32_t)) +
+                  Align256(static_cast<size_t>(gather_cap) * sizeof(ResIntDistinctRow)) +
+                  Align256(both_rle_chunks.size() * sizeof(BothRleChunkTask)) +
+                  Align256(intervals.size() * sizeof(MergedDistInterval)) +
+                  Align256(key_packed_tasks.size() * sizeof(KeyPackedWorkTask)) +
+                  Align256(s1_rle_items.size() * sizeof(ReduceWorkItem)) +
+                  Align256(s1_uncomp_items.size() * sizeof(ReduceWorkItem)) +
+                  2u * Align256(s1_bp_segs.size() * sizeof(uint32_t)) +
+                  Align256(s1_merged_rle.size() * sizeof(MergedStatsRleInterval)) +
+                  Align256(static_cast<size_t>(max_sub_cap_total) * sizeof(uint64_t)) + 8192u;
+    if (has_sum) need += (sum_has_valid ? 3u : 2u) * Align256(static_cast<size_t>(S) * sizeof(uint64_t));
+    if (has_avg) need += (avg_has_valid ? 3u : 2u) * Align256(static_cast<size_t>(S) * sizeof(uint64_t));
+    if (need_tile_buf) {
+        need += Align256(static_cast<size_t>(tile_cap) * kw_tile);
+        if (ck.has_null) need += Align256(static_cast<size_t>(tile_cap));
+        if (!fallback_ranges.empty()) {
+            need += Align256(static_cast<size_t>(tile_cap) * dw_tile);
+            if (cd.has_null) need += Align256(static_cast<size_t>(tile_cap));
+        }
+        if (cs_comp && !s1_tile_ranges.empty()) {
+            need += Align256(static_cast<size_t>(tile_cap) * sw_tile);
+            if (cs_comp->has_null) need += Align256(static_cast<size_t>(tile_cap));
+        }
+        if (ca_comp && !s1_tile_ranges.empty()) {
+            need += Align256(static_cast<size_t>(tile_cap) * aw_tile);
+            if (ca_comp->has_null) need += Align256(static_cast<size_t>(tile_cap));
+        }
+    }
+
+    auto &sc = Scratch();
+    std::lock_guard<std::mutex> lk(sc.mu);
+    if (!sc.Ensure(need)) return 1;
+    hipStream_t stream = sc.stream;
+
+    BumpAlloc ba(sc.d_base, sc.d_cap);
+    uint64_t *d_rows = ba.Alloc<uint64_t>(S);
+    int64_t *d_sum_hi = has_sum ? ba.Alloc<int64_t>(S) : nullptr;
+    int64_t *d_sum_lo = has_sum ? ba.Alloc<int64_t>(S) : nullptr;
+    uint64_t *d_sum_n = (has_sum && sum_has_valid) ? ba.Alloc<uint64_t>(S) : nullptr;
+    int64_t *d_avg_hi = has_avg ? ba.Alloc<int64_t>(S) : nullptr;
+    int64_t *d_avg_lo = has_avg ? ba.Alloc<int64_t>(S) : nullptr;
+    uint64_t *d_avg_n = (has_avg && avg_has_valid) ? ba.Alloc<uint64_t>(S) : nullptr;
+    int16_t *d_slot_to_w = ba.Alloc<int16_t>(S);
+    uint32_t *d_sub_off = ba.Alloc<uint32_t>(kFixedCompInlineMaxBatch);
+    uint32_t *d_sub_cap = ba.Alloc<uint32_t>(kFixedCompInlineMaxBatch);
+    uint64_t *d_w_dist = ba.Alloc<uint64_t>(kFixedCompInlineMaxBatch);
+    uint32_t *d_zero_seen = ba.Alloc<uint32_t>(kFixedCompInlineMaxBatch);
+    uint32_t *d_top_slots = ba.Alloc<uint32_t>(gather_cap);
+    ResIntDistinctRow *d_top_out = ba.Alloc<ResIntDistinctRow>(gather_cap);
+    uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
+    BothRleChunkTask *d_both_rle =
+        both_rle_chunks.empty() ? nullptr : ba.Alloc<BothRleChunkTask>(both_rle_chunks.size());
+    MergedDistInterval *d_intervals =
+        intervals.empty() ? nullptr : ba.Alloc<MergedDistInterval>(intervals.size());
+    KeyPackedWorkTask *d_kp_tasks =
+        key_packed_tasks.empty() ? nullptr : ba.Alloc<KeyPackedWorkTask>(key_packed_tasks.size());
+    ReduceWorkItem *d_s1_rle =
+        s1_rle_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(s1_rle_items.size());
+    ReduceWorkItem *d_s1_uncomp =
+        s1_uncomp_items.empty() ? nullptr : ba.Alloc<ReduceWorkItem>(s1_uncomp_items.size());
+    uint32_t *d_s1_bp_segs = s1_bp_segs.empty() ? nullptr : ba.Alloc<uint32_t>(s1_bp_segs.size());
+    uint32_t *d_s1_bp_pref =
+        s1_bp_prefix.empty() ? nullptr : ba.Alloc<uint32_t>(s1_bp_prefix.size());
+    MergedStatsRleInterval *d_s1_mrle =
+        s1_merged_rle.empty() ? nullptr : ba.Alloc<MergedStatsRleInterval>(s1_merged_rle.size());
+
+    void *d_tile_k = need_tile_buf ? ba.Alloc<uint8_t>(static_cast<size_t>(tile_cap) * kw_tile) : nullptr;
+    uint8_t *d_tile_kv = (need_tile_buf && ck.has_null) ? ba.Alloc<uint8_t>(tile_cap) : nullptr;
+    void *d_tile_d = (!fallback_ranges.empty())
+                         ? ba.Alloc<uint8_t>(static_cast<size_t>(tile_cap) * dw_tile)
+                         : nullptr;
+    uint8_t *d_tile_dv = (!fallback_ranges.empty() && cd.has_null) ? ba.Alloc<uint8_t>(tile_cap) : nullptr;
+    void *d_tile_s = (cs_comp && !s1_tile_ranges.empty())
+                         ? ba.Alloc<uint8_t>(static_cast<size_t>(tile_cap) * sw_tile)
+                         : nullptr;
+    uint8_t *d_tile_sv =
+        (cs_comp && !s1_tile_ranges.empty() && cs_comp->has_null) ? ba.Alloc<uint8_t>(tile_cap) : nullptr;
+    void *d_tile_a = (ca_comp && !s1_tile_ranges.empty())
+                         ? ba.Alloc<uint8_t>(static_cast<size_t>(tile_cap) * aw_tile)
+                         : nullptr;
+    uint8_t *d_tile_av =
+        (ca_comp && !s1_tile_ranges.empty() && ca_comp->has_null) ? ba.Alloc<uint8_t>(tile_cap) : nullptr;
+    uint64_t *d_val_sets = ba.Alloc<uint64_t>(max_sub_cap_total);
+
+    if (!d_rows || !d_slot_to_w || !d_sub_off || !d_sub_cap || !d_w_dist || !d_zero_seen ||
+        !d_top_slots || !d_top_out || !d_retry || !d_val_sets) {
+        return -1;
+    }
+
+    const uint64_t *d_sum_n_eff = has_sum ? (d_sum_n ? d_sum_n : d_rows) : nullptr;
+    const uint64_t *d_avg_n_eff = has_avg ? (d_avg_n ? d_avg_n : d_rows) : nullptr;
+
+    // Zero Step 1 accumulators
+    if (hipMemsetAsync(d_rows, 0, static_cast<size_t>(S) * sizeof(uint64_t), stream) != hipSuccess)
+        return -1;
+    if (has_sum) {
+        if (hipMemsetAsync(d_sum_hi, 0, static_cast<size_t>(S) * sizeof(int64_t), stream) !=
+                hipSuccess ||
+            hipMemsetAsync(d_sum_lo, 0, static_cast<size_t>(S) * sizeof(int64_t), stream) !=
+                hipSuccess ||
+            (d_sum_n && hipMemsetAsync(d_sum_n, 0, static_cast<size_t>(S) * sizeof(uint64_t),
+                                       stream) != hipSuccess)) {
+            return -1;
+        }
+    }
+    if (has_avg) {
+        if (hipMemsetAsync(d_avg_hi, 0, static_cast<size_t>(S) * sizeof(int64_t), stream) !=
+                hipSuccess ||
+            hipMemsetAsync(d_avg_lo, 0, static_cast<size_t>(S) * sizeof(int64_t), stream) !=
+                hipSuccess ||
+            (d_avg_n && hipMemsetAsync(d_avg_n, 0, static_cast<size_t>(S) * sizeof(uint64_t),
+                                       stream) != hipSuccess)) {
+            return -1;
+        }
+    }
+
+    // Execute Step 1: dense group row counts (+ optional SUM/AVG)
+    if (!has_sum && !has_avg) {
+        if (!s1_rle_items.empty()) {
+            if (hipMemcpyAsync(d_s1_rle, s1_rle_items.data(),
+                               s1_rle_items.size() * sizeof(ReduceWorkItem), hipMemcpyHostToDevice,
+                               stream) != hipSuccess) {
+                return -1;
+            }
+            const uint32_t g = std::min<uint32_t>(static_cast<uint32_t>(s1_rle_items.size()), 2048u);
+            FixedCompCountRleKernel<0><<<g, 256, 0, stream>>>(
+                ck.d_segs, ck.d_payload, ck.d_valid_bits, ck.d_rle_prefix, d_s1_rle,
+                static_cast<uint32_t>(s1_rle_items.size()), min_key, 0, 0LL, d_rows, nullptr, 0u,
+                nullptr, 0u, 0u, d_rows + span, nullptr);
+        }
+        if (!s1_bp_segs.empty()) {
+            if (hipMemcpyAsync(d_s1_bp_segs, s1_bp_segs.data(), s1_bp_segs.size() * sizeof(uint32_t),
+                               hipMemcpyHostToDevice, stream) != hipSuccess ||
+                hipMemcpyAsync(d_s1_bp_pref, s1_bp_prefix.data(),
+                               s1_bp_prefix.size() * sizeof(uint32_t), hipMemcpyHostToDevice,
+                               stream) != hipSuccess) {
+                return -1;
+            }
+            const uint32_t g = std::min<uint32_t>(s1_total_bp_groups, 4096u);
+            FixedCompCountBpKernel<0><<<g, 256, 0, stream>>>(
+                ck.d_segs, ck.d_payload, ck.d_valid_bits, d_s1_bp_segs, d_s1_bp_pref,
+                static_cast<uint32_t>(s1_bp_segs.size()), s1_total_bp_groups, min_key, 0, 0LL,
+                d_rows, nullptr, 0u, nullptr, 0u, 0u, d_rows + span, nullptr);
+        }
+        if (!s1_uncomp_items.empty()) {
+            if (hipMemcpyAsync(d_s1_uncomp, s1_uncomp_items.data(),
+                               s1_uncomp_items.size() * sizeof(ReduceWorkItem),
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return -1;
+            }
+            const uint32_t g =
+                std::min<uint32_t>(static_cast<uint32_t>(s1_uncomp_items.size()), 2048u);
+            FixedCompCountUncompKernel<0><<<g, 256, 0, stream>>>(
+                ck.d_segs, ck.d_payload, ck.d_valid_bits, d_s1_uncomp,
+                static_cast<uint32_t>(s1_uncomp_items.size()), min_key, 0, 0LL, d_rows, nullptr, 0u,
+                nullptr, 0u, 0u, d_rows + span, nullptr);
+        }
+    } else {
+        if (!s1_merged_rle.empty()) {
+            if (hipMemcpyAsync(d_s1_mrle, s1_merged_rle.data(),
+                               s1_merged_rle.size() * sizeof(MergedStatsRleInterval),
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return -1;
+            }
+            const uint32_t nch = static_cast<uint32_t>(s1_merged_rle.size());
+            const uint32_t g = std::min<uint32_t>((nch + 255u) / 256u, 2048u);
+            const FixedCompSegDesc *s_segs = cs_comp ? cs_comp->d_segs : nullptr;
+            const uint8_t *s_pay = cs_comp ? cs_comp->d_payload : nullptr;
+            const uint32_t *s_pref = cs_comp ? cs_comp->d_rle_prefix : nullptr;
+            const FixedCompSegDesc *a_segs = ca_comp ? ca_comp->d_segs : nullptr;
+            const uint8_t *a_pay = ca_comp ? ca_comp->d_payload : nullptr;
+            const uint32_t *a_pref = ca_comp ? ca_comp->d_rle_prefix : nullptr;
+            if (has_sum && has_avg) {
+                MergedRleGroupStatsKernel<true, true><<<g, 256, 0, stream>>>(
+                    ck.d_segs, ck.d_payload, ck.d_rle_prefix, min_key, s_segs, s_pay, s_pref,
+                    a_segs, a_pay, a_pref, d_s1_mrle, nch, d_rows, d_sum_hi, d_sum_lo, d_sum_n,
+                    d_avg_hi, d_avg_lo, d_avg_n);
+            } else if (has_sum) {
+                MergedRleGroupStatsKernel<true, false><<<g, 256, 0, stream>>>(
+                    ck.d_segs, ck.d_payload, ck.d_rle_prefix, min_key, s_segs, s_pay, s_pref,
+                    a_segs, a_pay, a_pref, d_s1_mrle, nch, d_rows, d_sum_hi, d_sum_lo, d_sum_n,
+                    d_avg_hi, d_avg_lo, d_avg_n);
+            } else {
+                MergedRleGroupStatsKernel<false, true><<<g, 256, 0, stream>>>(
+                    ck.d_segs, ck.d_payload, ck.d_rle_prefix, min_key, s_segs, s_pay, s_pref,
+                    a_segs, a_pay, a_pref, d_s1_mrle, nch, d_rows, d_sum_hi, d_sum_lo, d_sum_n,
+                    d_avg_hi, d_avg_lo, d_avg_n);
+            }
+        }
+        for (const auto &rng : s1_tile_ranges) {
+            for (uint64_t r0 = rng.first; r0 < rng.second; r0 += tile_cap) {
+                const uint32_t tn =
+                    static_cast<uint32_t>(std::min<uint64_t>(tile_cap, rng.second - r0));
+                if (UnpackFixedCompTile(ck, r0, tn, kw_tile, d_tile_k, d_tile_kv, stream) != 0)
+                    return -1;
+                const void *sd = nullptr;
+                const uint8_t *sv = nullptr;
+                uint64_t s_off = 0ULL;
+                if (cs_comp) {
+                    if (UnpackFixedCompTile(*cs_comp, r0, tn, sw_tile, d_tile_s, d_tile_sv,
+                                            stream) != 0) {
+                        return -1;
+                    }
+                    sd = d_tile_s;
+                    sv = d_tile_sv;
+                } else if (cs_flat) {
+                    sd = cs_flat->d_data;
+                    sv = cs_flat->d_valid;
+                    s_off = r0;
+                }
+                const void *ad = nullptr;
+                const uint8_t *av = nullptr;
+                uint64_t a_off = 0ULL;
+                if (ca_comp) {
+                    if (UnpackFixedCompTile(*ca_comp, r0, tn, aw_tile, d_tile_a, d_tile_av,
+                                            stream) != 0) {
+                        return -1;
+                    }
+                    ad = d_tile_a;
+                    av = d_tile_av;
+                } else if (ca_flat) {
+                    ad = ca_flat->d_data;
+                    av = ca_flat->d_valid;
+                    a_off = r0;
+                }
+                const unsigned tblks =
+                    static_cast<unsigned>(std::min<uint32_t>((tn + 255u) / 256u, 1024u));
+                if (has_sum && has_avg) {
+                    DenseGroupStatsTileKernel<true, true><<<tblks, 256, 0, stream>>>(
+                        d_tile_k, kw_tile, d_tile_kv, min_key, span, sd, sw_tile, sv, ad, aw_tile,
+                        av, 0ULL, s_off, a_off, tn, d_rows, d_sum_hi, d_sum_lo, d_sum_n, d_avg_hi,
+                        d_avg_lo, d_avg_n);
+                } else if (has_sum) {
+                    DenseGroupStatsTileKernel<true, false><<<tblks, 256, 0, stream>>>(
+                        d_tile_k, kw_tile, d_tile_kv, min_key, span, sd, sw_tile, sv, ad, aw_tile,
+                        av, 0ULL, s_off, a_off, tn, d_rows, d_sum_hi, d_sum_lo, d_sum_n, d_avg_hi,
+                        d_avg_lo, d_avg_n);
+                } else {
+                    DenseGroupStatsTileKernel<false, true><<<tblks, 256, 0, stream>>>(
+                        d_tile_k, kw_tile, d_tile_kv, min_key, span, sd, sw_tile, sv, ad, aw_tile,
+                        av, 0ULL, s_off, a_off, tn, d_rows, d_sum_hi, d_sum_lo, d_sum_n, d_avg_hi,
+                        d_avg_lo, d_avg_n);
+                }
+            }
+        }
+    }
+
+    // Upload Step 2 interval metadata ONCE on the same stream before syncing Step 1!
+    if (!both_rle_chunks.empty()) {
+        if (hipMemcpyAsync(d_both_rle, both_rle_chunks.data(),
+                           both_rle_chunks.size() * sizeof(BothRleChunkTask),
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+            return -1;
+        }
+    }
+    if (!intervals.empty()) {
+        if (hipMemcpyAsync(d_intervals, intervals.data(),
+                           intervals.size() * sizeof(MergedDistInterval), hipMemcpyHostToDevice,
+                           stream) != hipSuccess) {
+            return -1;
+        }
+    }
+    if (!key_packed_tasks.empty()) {
+        if (hipMemcpyAsync(d_kp_tasks, key_packed_tasks.data(),
+                           key_packed_tasks.size() * sizeof(KeyPackedWorkTask),
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+            return -1;
+        }
+    }
+
+    uint64_t *h_rows = reinterpret_cast<uint64_t *>(sc.h_meta);
+    if (hipGetLastError() != hipSuccess ||
+        hipMemcpyAsync(h_rows, d_rows, static_cast<size_t>(S) * sizeof(uint64_t),
+                       hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        return -1;
+    }
+
+    // Apply O(1) host-folded CONST segment row counts (only present when !has_sum && !has_avg)
+    for (const auto &kv : s1_host_adds) {
+        if (kv.first < S) h_rows[kv.first] += kv.second;
+    }
+
+    std::vector<uint32_t> active;
+    active.reserve(std::min<uint32_t>(S, 16384u));
+    for (uint32_t s = 0u; s < S; ++s) {
+        if (h_rows[s] > 0ULL) active.push_back(s);
+    }
+    if (active.empty()) {
+        *written = 0u;
+        return 0;
+    }
+
+    const uint32_t num_active = static_cast<uint32_t>(active.size());
+    const unsigned take = std::min<unsigned>(window, num_active);
+
+    auto cmp_rows = [&](uint32_t a, uint32_t b) {
+        if (h_rows[a] != h_rows[b]) return h_rows[a] > h_rows[b];
+        return a < b;
+    };
+
+    const size_t off_slot_map = Align256(static_cast<size_t>(S) * sizeof(uint64_t));
+    const size_t off_sub_off = off_slot_map + Align256(static_cast<size_t>(S) * sizeof(int16_t));
+    const size_t off_sub_cap =
+        off_sub_off + Align256(static_cast<size_t>(kFixedCompInlineMaxBatch) * sizeof(uint32_t));
+    const size_t off_w_dist =
+        off_sub_cap + Align256(static_cast<size_t>(kFixedCompInlineMaxBatch) * sizeof(uint32_t));
+    const size_t off_zero_seen =
+        off_w_dist + Align256(static_cast<size_t>(kFixedCompInlineMaxBatch) * sizeof(uint64_t));
+    const size_t off_retry =
+        off_zero_seen + Align256(static_cast<size_t>(kFixedCompInlineMaxBatch) * sizeof(uint32_t));
+
+    int16_t *h_slot_to_w = reinterpret_cast<int16_t *>(sc.h_meta + off_slot_map);
+    uint32_t *h_sub_off = reinterpret_cast<uint32_t *>(sc.h_meta + off_sub_off);
+    uint32_t *h_sub_cap = reinterpret_cast<uint32_t *>(sc.h_meta + off_sub_cap);
+    uint64_t *h_w_dist = reinterpret_cast<uint64_t *>(sc.h_meta + off_w_dist);
+    uint32_t *h_zero_seen = reinterpret_cast<uint32_t *>(sc.h_meta + off_zero_seen);
+    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + off_retry);
+
+    const bool dist_has_work =
+        (!both_rle_chunks.empty() || !key_packed_tasks.empty() || !fallback_ranges.empty());
+
+    // Runs per-segment RLE-aware inline distinct across all 3 interval classes for a batch of <=256 groups.
+    auto RunInlineDistinctBatch = [&](const std::vector<uint32_t> &batch_slots,
+                                      const std::vector<uint32_t> &batch_caps,
+                                      uint64_t total_sub_cap,
+                                      std::vector<uint64_t> &out_dist) -> int {
+        const uint32_t num_w = static_cast<uint32_t>(batch_slots.size());
+        if (!dist_has_work) {
+            out_dist.assign(num_w, 0ULL);
+            return 0;
+        }
+        std::memset(h_slot_to_w, 0xFF, static_cast<size_t>(S) * sizeof(int16_t));
+        uint32_t cur_off = 0u;
+        for (uint32_t w = 0u; w < num_w; ++w) {
+            h_slot_to_w[batch_slots[w]] = static_cast<int16_t>(w);
+            h_sub_off[w] = cur_off;
+            h_sub_cap[w] = batch_caps[w];
+            cur_off += batch_caps[w];
+        }
+
+        if (hipMemcpyAsync(d_slot_to_w, h_slot_to_w, static_cast<size_t>(S) * sizeof(int16_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(d_sub_off, h_sub_off, static_cast<size_t>(num_w) * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess ||
+            hipMemcpyAsync(d_sub_cap, h_sub_cap, static_cast<size_t>(num_w) * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess ||
+            hipMemsetAsync(d_w_dist, 0, static_cast<size_t>(num_w) * sizeof(uint64_t), stream) !=
+                hipSuccess ||
+            hipMemsetAsync(d_zero_seen, 0, static_cast<size_t>(num_w) * sizeof(uint32_t), stream) !=
+                hipSuccess ||
+            hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess ||
+            hipMemsetAsync(d_val_sets, 0, static_cast<size_t>(total_sub_cap) * sizeof(uint64_t),
+                           stream) != hipSuccess) {
+            return -1;
+        }
+
+        // Class 1: Both key & distinct segments are non-null RLE/CONST -> 2-pointer run merge!
+        if (!both_rle_chunks.empty()) {
+            const uint32_t nch = static_cast<uint32_t>(both_rle_chunks.size());
+            const uint32_t g = std::min<uint32_t>((nch + 255u) / 256u, 2048u);
+            GroupedDistBothRleKernel<<<g, 256, 0, stream>>>(
+                ck.d_segs, ck.d_payload, ck.d_rle_prefix, min_key, cd.d_segs, cd.d_payload,
+                cd.d_rle_prefix, d_both_rle, nch, d_slot_to_w, d_sub_off, d_sub_cap, num_w,
+                d_val_sets, d_w_dist, d_zero_seen, d_retry);
+        }
+
+        // Class 2: Packed/uncompressed/nullable key + non-null RLE/CONST distinct -> SMEM dedup!
+        if (!key_packed_tasks.empty()) {
+            const uint32_t nt = static_cast<uint32_t>(key_packed_tasks.size());
+            const uint32_t g = std::min<uint32_t>(nt, 4096u);
+            GroupedDistKeyPackedDistRleKernel<<<g, 256, 0, stream>>>(
+                ck.d_segs, ck.d_payload, ck.d_valid_bits, ck.d_rle_prefix, min_key, span, cd.d_segs,
+                cd.d_payload, cd.d_rle_prefix, d_intervals, d_kp_tasks, nt, d_slot_to_w, d_sub_off,
+                d_sub_cap, num_w, d_val_sets, d_w_dist, d_zero_seen, d_retry);
+        }
+
+        // Class 3: Nullable RLE or BitPacking/Uncompressed distinct -> exact row-by-row tile!
+        for (const auto &rng : fallback_ranges) {
+            for (uint64_t r0 = rng.first; r0 < rng.second; r0 += tile_cap) {
+                const uint32_t tn =
+                    static_cast<uint32_t>(std::min<uint64_t>(tile_cap, rng.second - r0));
+                if (UnpackFixedCompTile(ck, r0, tn, kw_tile, d_tile_k, d_tile_kv, stream) != 0 ||
+                    UnpackFixedCompTile(cd, r0, tn, dw_tile, d_tile_d, d_tile_dv, stream) != 0) {
+                    return -1;
+                }
+                const uint32_t tblks = std::min<uint32_t>((tn + 255u) / 256u, 2048u);
+                GroupedDistTileRowwiseKernel<<<tblks, 256, 0, stream>>>(
+                    d_tile_k, kw_tile, d_tile_kv, min_key, span, d_tile_d, dw_tile, d_tile_dv, tn,
+                    d_slot_to_w, d_sub_off, d_sub_cap, num_w, d_val_sets, d_w_dist, d_zero_seen,
+                    d_retry);
+            }
+        }
+
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(h_w_dist, d_w_dist, static_cast<size_t>(num_w) * sizeof(uint64_t),
+                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipMemcpyAsync(h_zero_seen, d_zero_seen, static_cast<size_t>(num_w) * sizeof(uint32_t),
+                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
+                hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) {
+            return -1;
+        }
+        if (*h_retry != 0u) return 1;
+        out_dist.resize(num_w);
+        for (uint32_t w = 0u; w < num_w; ++w) {
+            out_dist[w] = h_w_dist[w] + (h_zero_seen[w] ? 1ULL : 0ULL);
+        }
+        return 0;
+    };
+
+    auto EmitWinners = [&](const std::vector<uint32_t> &win_slots,
+                           const std::vector<uint64_t> &win_dists) -> int {
+        const uint32_t nwin = static_cast<uint32_t>(win_slots.size());
+        if (!has_sum && !has_avg) {
+            for (uint32_t i = 0u; i < nwin; ++i) {
+                const uint32_t s = win_slots[i];
+                ResIntDistinctRow r{};
+                if (s == span) {
+                    r.key = 0;
+                    r.key_is_null = 1;
+                } else {
+                    r.key = static_cast<int64_t>(static_cast<uint64_t>(min_key) +
+                                                 static_cast<uint64_t>(s));
+                    r.key_is_null = 0;
+                }
+                r.rows = h_rows[s];
+                r.distinct = win_dists[i];
+                out[i] = r;
+            }
+            *written = nwin;
+            return 0;
+        }
+        uint32_t *h_slots = reinterpret_cast<uint32_t *>(sc.h_meta + off_slot_map);
+        for (uint32_t i = 0u; i < nwin; ++i) h_slots[i] = win_slots[i];
+        if (hipMemcpyAsync(d_top_slots, h_slots, static_cast<size_t>(nwin) * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+            return -1;
+        }
+        FixedCompIntDistinctGatherKernel<<<(nwin + 255u) / 256u, 256, 0, stream>>>(
+            d_top_slots, nwin, min_key, span, d_rows, d_sum_hi, d_sum_lo, d_sum_n_eff, d_avg_hi,
+            d_avg_lo, d_avg_n_eff, d_top_out);
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(out, d_top_out, static_cast<size_t>(nwin) * sizeof(ResIntDistinctRow),
+                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) {
+            return -1;
+        }
+        for (uint32_t i = 0u; i < nwin; ++i) out[i].distinct = win_dists[i];
+        *written = nwin;
+        return 0;
+    };
+
+    const uint64_t l2_batch_slots = std::min<uint64_t>(
+        max_sub_cap_total,
+        std::max<uint64_t>(4ULL << 20, (GetDeviceL2BytesFixedComp() * 7ULL) / (8ULL * sizeof(uint64_t))));
+
+    // Case A: ORDER BY COUNT(*) DESC
+    if (order_by_count_star != 0) {
+        std::partial_sort(active.begin(), active.begin() + take, active.end(), cmp_rows);
+        std::vector<uint32_t> cand_slots(active.begin(), active.begin() + take);
+        std::vector<uint64_t> win_dists(cand_slots.size(), 0ULL);
+
+        auto solve_range = [&](size_t s0, size_t s1, CompSubCapMode mode,
+                               uint64_t cap_budget) -> int {
+            size_t p = s0;
+            while (p < s1) {
+                std::vector<uint32_t> bs;
+                std::vector<uint32_t> bc;
+                uint64_t bsum = 0ULL;
+                const size_t bp0 = p;
+                while (p < s1 && bs.size() < kFixedCompInlineMaxBatch) {
+                    const uint32_t c = CalcCompInlineSubCap(h_rows[cand_slots[p]], mode);
+                    if (c > max_sub_cap_total) return 1;
+                    if (!bs.empty() && bsum + c > cap_budget) break;
+                    bs.push_back(cand_slots[p]);
+                    bc.push_back(c);
+                    bsum += c;
+                    ++p;
+                }
+                if (bs.empty()) return 1;
+                std::vector<uint64_t> bd;
+                const int rc = RunInlineDistinctBatch(bs, bc, bsum, bd);
+                if (rc != 0) return rc;
+                for (size_t j = 0u; j < bs.size(); ++j) win_dists[bp0 + j] = bd[j];
+            }
+            return 0;
+        };
+
+        int rc = solve_range(0u, cand_slots.size(), CompSubCapMode::kOptimistic, l2_batch_slots);
+        if (rc < 0) return -1;
+        if (rc > 0) {
+            rc = solve_range(0u, cand_slots.size(), CompSubCapMode::kTight, max_sub_cap_total);
+            if (rc < 0) return -1;
+        }
+        if (rc > 0) {
+            rc = solve_range(0u, cand_slots.size(), CompSubCapMode::kSafe, max_sub_cap_total);
+            if (rc != 0) return rc;
+        }
+        return EmitWinners(cand_slots, win_dists);
+    }
+
+    // Case B: ORDER BY COUNT(DISTINCT x) DESC (exact iterative upper-bound L2 batching)
+    constexpr int kMaxRounds = 8;
+    const uint32_t max_examine =
+        std::min<uint32_t>(num_active, static_cast<uint32_t>(kMaxRounds) * kFixedCompInlineMaxBatch + 1u);
+    std::partial_sort(active.begin(), active.begin() + max_examine, active.end(), cmp_rows);
+
+    struct ComputedGroup {
+        uint32_t slot;
+        uint64_t distinct;
+    };
+    auto cmp_comp = [](const ComputedGroup &a, const ComputedGroup &b) {
+        if (a.distinct != b.distinct) return a.distinct > b.distinct;
+        return a.slot < b.slot;
+    };
+
+    std::vector<ComputedGroup> computed;
+    computed.reserve(max_examine);
+    uint32_t next_idx = 0u;
+    uint64_t d_cut = 0ULL;
+    bool solved = false;
+
+    for (int round = 0; round < kMaxRounds; ++round) {
+        if (computed.size() >= take && (next_idx >= num_active || h_rows[active[next_idx]] < d_cut)) {
+            solved = true;
+            break;
+        }
+        if (next_idx >= num_active) {
+            solved = true;
+            break;
+        }
+
+        auto pack_batch = [&](CompSubCapMode mode, uint64_t budget_slots,
+                              std::vector<uint32_t> &bs, std::vector<uint32_t> &bc,
+                              uint64_t &bsum) {
+            bs.clear();
+            bc.clear();
+            bsum = 0ULL;
+            uint32_t idx = next_idx;
+            while (idx < num_active && bs.size() < kFixedCompInlineMaxBatch) {
+                const uint32_t s = active[idx];
+                const uint64_t r = h_rows[s];
+                if (computed.size() >= take && r < d_cut) break;
+                const uint32_t c = CalcCompInlineSubCap(r, mode);
+                if (c > max_sub_cap_total) break;
+                if (!bs.empty() && bsum + c > budget_slots) break;
+                bs.push_back(s);
+                bc.push_back(c);
+                bsum += c;
+                ++idx;
+            }
+        };
+
+        std::vector<uint32_t> b_slots, b_caps;
+        uint64_t b_sum = 0ULL;
+        std::vector<uint64_t> b_dist;
+        pack_batch(CompSubCapMode::kOptimistic, l2_batch_slots, b_slots, b_caps, b_sum);
+        if (b_slots.empty()) return 1;
+        int rc = RunInlineDistinctBatch(b_slots, b_caps, b_sum, b_dist);
+        if (rc < 0) return -1;
+        if (rc != 0) {
+            pack_batch(CompSubCapMode::kTight, max_sub_cap_total, b_slots, b_caps, b_sum);
+            if (b_slots.empty()) return 1;
+            rc = RunInlineDistinctBatch(b_slots, b_caps, b_sum, b_dist);
+            if (rc < 0) return -1;
+            if (rc != 0) {
+                pack_batch(CompSubCapMode::kSafe, max_sub_cap_total, b_slots, b_caps, b_sum);
+                if (b_slots.empty()) return 1;
+                rc = RunInlineDistinctBatch(b_slots, b_caps, b_sum, b_dist);
+                if (rc != 0) return rc;
+            }
+        }
+        next_idx += static_cast<uint32_t>(b_slots.size());
+        for (size_t i = 0u; i < b_slots.size(); ++i) {
+            computed.push_back({b_slots[i], b_dist[i]});
+        }
+        if (computed.size() >= take) {
+            std::nth_element(computed.begin(), computed.begin() + (take - 1u), computed.end(),
+                             cmp_comp);
+            d_cut = computed[take - 1u].distinct;
+        }
+    }
+
+    if (!solved && computed.size() >= take &&
+        (next_idx >= num_active || h_rows[active[next_idx]] < d_cut)) {
+        solved = true;
+    }
+    if (!solved) return 1;
+
+    std::partial_sort(computed.begin(), computed.begin() + take, computed.end(), cmp_comp);
+    std::vector<uint32_t> win_slots(take);
+    std::vector<uint64_t> win_dists(take);
+    for (unsigned i = 0u; i < take; ++i) {
+        win_slots[i] = computed[i].slot;
+        win_dists[i] = computed[i].distinct;
+    }
+    return EmitWinners(win_slots, win_dists);
 }
 
 } // namespace tqex_gpu_store_internal
