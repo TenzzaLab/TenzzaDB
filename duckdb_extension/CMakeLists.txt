@@ -10,7 +10,20 @@ if(DUCKDB_MAJOR_VERSION EQUAL 1 AND DUCKDB_MINOR_VERSION EQUAL 3 AND DUCKDB_PATC
   set_property(SOURCE src/tqex/physical_tqex_execution.cpp src/tqex/logical_tqex_subtree.cpp APPEND PROPERTY COMPILE_DEFINITIONS TQEX_PACKED_VARCHAR_130=1)
 endif()
 
-include_directories(src/include ../native/include)
+set(_tqex_duckdb_root "${CMAKE_SOURCE_DIR}")
+if(NOT EXISTS "${_tqex_duckdb_root}/extension/parquet/include")
+  set(_tqex_duckdb_root "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/duckdb")
+endif()
+
+include_directories(
+    src
+    src/include
+    ../native/include
+    ${_tqex_duckdb_root}/extension/parquet/include
+    ${_tqex_duckdb_root}/third_party/parquet
+    ${_tqex_duckdb_root}/third_party/thrift
+    ${_tqex_duckdb_root}/third_party/snappy
+    ${_tqex_duckdb_root}/third_party/lz4)
 
 set(EXTENSION_SOURCES
     src/tqex_extension.cpp
@@ -51,6 +64,12 @@ set(EXTENSION_SOURCES
     src/tqex/physical_tqex_execution.cpp
     src/tqex_plan_generator.cpp
     src/tqex_optimizer_hook.cpp)
+
+file(GLOB _tqex_ext_mod_cmakes CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/mod_*.cmake")
+list(SORT _tqex_ext_mod_cmakes)
+foreach(_tqex_ext_mod_cmake ${_tqex_ext_mod_cmakes})
+  include("${_tqex_ext_mod_cmake}")
+endforeach()
 
 add_library(${EXTENSION_NAME} STATIC ${EXTENSION_SOURCES})
 

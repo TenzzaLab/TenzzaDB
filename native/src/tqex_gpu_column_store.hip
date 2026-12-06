@@ -4761,6 +4761,10 @@ static int ResStringCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t 
 
 } // namespace
 
+#if defined(TQEX_HAS_ARENA_POOL)
+extern "C" int tqex_gpu_arena_pool_stats_v1(tqex_gpu_store::TqexArenaPoolStats *out);
+#endif
+
 extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1() {
     static const tqex_gpu_store::GpuColumnStoreAPI api{
         // Store management
@@ -4811,6 +4815,17 @@ extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1() {
         tqex_gpu_store_internal::ResSparseFilteredTopN,
         ResFixedLenAvgTopNV2,
         StoreGetStorageStats,
+        // Batched outer block codec decompression & multi-stream ScratchArenaPool telemetry
+#if defined(TQEX_FAST_HIP_ONLY) && defined(TQEX_HAS_GPU_CODEC)
+        tqex_gpu_decompress_batch_v1,
+#else
+        nullptr,
+#endif
+#if defined(TQEX_HAS_ARENA_POOL)
+        tqex_gpu_arena_pool_stats_v1,
+#else
+        nullptr,
+#endif
     };
     return &api;
 }

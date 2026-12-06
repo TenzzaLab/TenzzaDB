@@ -3,6 +3,7 @@
 // Resident TileLang TCR Operator C ABI (CUDA & AMD ROCm HIP portable, zero LibTorch).
 #pragma once
 
+#include "tqex_gpu_codec_c_api.h"
 #include "tqex_tcr_fused_c_api.h"
 #include <cstddef>
 #include <cstdint>
@@ -108,6 +109,22 @@ struct TqexGpuStorageStats {
     int32_t last_col_layout;        // ColLayout of most recently uploaded column or sparse slice
     uint32_t _pad;
     uint64_t compressed_segs_loaded;
+};
+
+struct TqexArenaPoolStats {
+    uint32_t total_slots;
+    uint32_t fast_slots;
+    uint32_t heavy_slots;
+    uint32_t active_fast_slots;
+    uint32_t active_heavy_slots;
+    uint32_t max_concurrent_active;
+    uint64_t fast_acquires;
+    uint64_t heavy_acquires;
+    uint64_t fast_wait_ns;
+    uint64_t heavy_wait_ns;
+    uint64_t dynamic_borrow_bytes;
+    uint64_t dynamic_borrow_peak_bytes;
+    uint64_t single_flight_coalesced;
 };
 
 enum ResFixedReduceOp : int32_t {
@@ -524,6 +541,15 @@ struct GpuColumnStoreAPI {
                                      uint64_t min_count_excl, int32_t descending, unsigned window,
                                      FixedLenAvgRow *out, unsigned *written);
     int (*get_storage_stats)(TqexGpuStorageStats *out);
+
+    // Batched outer block codec decompression & multi-stream ScratchArenaPool telemetry
+    // (strictly appended after get_storage_stats to preserve existing ABI offsets).
+    int32_t (*gpu_decompress_batch)(const TqexGpuCodecPageDesc *pages, uint32_t num_pages,
+                                    const uint8_t *src_buf, size_t src_total_bytes,
+                                    uint8_t *dst_buf, size_t dst_total_bytes,
+                                    uint32_t io_flags, void *stream_opaque,
+                                    uint32_t *out_actual_bytes, int32_t *out_page_status);
+    int (*arena_pool_stats)(TqexArenaPoolStats *out);
 };
 
 } // namespace tqex_gpu_store

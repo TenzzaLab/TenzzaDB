@@ -75,8 +75,21 @@ add_library(tqex_libtorch SHARED
     src/tqex_c_api.cpp
     src/tqex_aggregate_c_api.cpp)
 target_include_directories(tqex_libtorch PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(tqex_libtorch PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(tqex_libtorch PRIVATE "${TORCH_LIBRARIES}")
 if(TQEX_ROCM_STRING_KERNELS)
+    set(_tqex_mod_fast_gpu_sources "")
+    set(_tqex_mod_shared_gpu_sources "")
+    set(_tqex_mod_fast_compile_defs "")
+    set(_tqex_mod_shared_compile_defs "")
+    file(GLOB _tqex_mod_cmakes CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/mod_*.cmake")
+    list(SORT _tqex_mod_cmakes)
+    foreach(_tqex_mod_cmake ${_tqex_mod_cmakes})
+        include("${_tqex_mod_cmake}")
+    endforeach()
+
     if(_tqex_gpu_is_rocm)
         set(_tqex_tl_generated_src src/tqex_tl_tcr_generated_hip.hip)
     else()
@@ -101,6 +114,8 @@ if(TQEX_ROCM_STRING_KERNELS)
         src/tqex_gpu_fixed_comp.hip
         src/tqex_gpu_varchar_native.hip
         src/tqex_gpu_sparse_rg.hip
+        ${_tqex_mod_shared_gpu_sources}
+        ${_tqex_mod_fast_gpu_sources}
         ${_tqex_tl_generated_src})
     set(_tqex_full_gpu_sources
         src/tqex_fast_pool.hip
@@ -126,6 +141,7 @@ if(TQEX_ROCM_STRING_KERNELS)
         src/tqex_gpu_fixed_comp.hip
         src/tqex_gpu_varchar_native.hip
         src/tqex_gpu_sparse_rg.hip
+        ${_tqex_mod_shared_gpu_sources}
         ${_tqex_tl_generated_src})
     if(_tqex_gpu_is_cuda)
         set(_tqex_hip_as_cuda_sources
@@ -151,20 +167,30 @@ if(TQEX_ROCM_STRING_KERNELS)
             src/tqex_gpu_grouped_multi_agg.hip
             src/tqex_gpu_fixed_comp.hip
             src/tqex_gpu_varchar_native.hip
-            src/tqex_gpu_sparse_rg.hip)
+            src/tqex_gpu_sparse_rg.hip
+            ${_tqex_mod_shared_gpu_sources}
+            ${_tqex_mod_fast_gpu_sources})
         set_source_files_properties(${_tqex_hip_as_cuda_sources} PROPERTIES
             LANGUAGE CUDA
             COMPILE_OPTIONS "-x;cu")
     endif()
 
     add_library(tqex_rocm_fast SHARED ${_tqex_fast_gpu_sources})
-    target_include_directories(tqex_rocm_fast PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_definitions(tqex_rocm_fast PRIVATE TQEX_FAST_HIP_ONLY=1)
+    target_include_directories(tqex_rocm_fast PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(tqex_rocm_fast PRIVATE
+        TQEX_FAST_HIP_ONLY=1
+        ${_tqex_mod_shared_compile_defs}
+        ${_tqex_mod_fast_compile_defs})
 
     target_sources(tqex_libtorch PRIVATE
         ${_tqex_full_gpu_sources}
         src/tqex_rocm_string_kernels.cpp)
-    target_compile_definitions(tqex_libtorch PRIVATE TQEX_ROCM_STRING_KERNELS=1)
+    target_compile_definitions(tqex_libtorch PRIVATE
+        TQEX_ROCM_STRING_KERNELS=1
+        ${_tqex_mod_shared_compile_defs})
 
     if(_tqex_gpu_is_rocm)
         target_link_libraries(tqex_rocm_fast PRIVATE hip::host)

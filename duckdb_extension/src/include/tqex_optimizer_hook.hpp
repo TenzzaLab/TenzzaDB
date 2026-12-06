@@ -8,6 +8,9 @@
 #include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/planner/expression.hpp"
+#include <atomic>
+#include <mutex>
+#include <string>
 
 namespace duckdb {
 namespace tqex {
@@ -145,6 +148,61 @@ struct TqexPreparedPolicyProof {
     uint64_t epoch;
 };
 
+// Connection-local per-query storage telemetry state owned by TqexClientContextState.
+// Eliminates global static counter races under concurrent multi-connection execution.
+struct TqexStorageStatsState {
+    std::atomic<int64_t> rg_pruned;
+    std::atomic<int64_t> rg_loaded;
+    std::atomic<int64_t> compressed_segs_loaded;
+    std::atomic<int64_t> rg_scan_fallback_count;
+    mutable std::mutex text_mu;
+    std::string col_layout;
+    std::string storage_backend;
+    std::string io_transport;
+
+    TqexStorageStatsState()
+        : rg_pruned(0),
+          rg_loaded(0),
+          compressed_segs_loaded(0),
+          rg_scan_fallback_count(0),
+          storage_backend("duckdb"),
+          io_transport("pread") {}
+
+    void ResetPerQuery() {
+        rg_pruned.store(0, std::memory_order_relaxed);
+        rg_loaded.store(0, std::memory_order_relaxed);
+        compressed_segs_loaded.store(0, std::memory_order_relaxed);
+        rg_scan_fallback_count.store(0, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(text_mu);
+        col_layout.clear();
+    }
+};
+
+// Thread-local active storage stats context pointer bound at query execution entry and
+// propagated into parallel loader worker threads so legacy 0-context call sites run race-free.
+inline TqexStorageStatsState *&ActiveStorageStatsStateSlot() {
+    static thread_local TqexStorageStatsState *slot = nullptr;
+    return slot;
+}
+
+inline TqexStorageStatsState *CurrentStorageStatsState() {
+    return ActiveStorageStatsStateSlot();
+}
+
+class ScopedStorageStatsContext {
+public:
+    explicit ScopedStorageStatsContext(TqexStorageStatsState *state)
+        : prev_(ActiveStorageStatsStateSlot()) {
+        ActiveStorageStatsStateSlot() = state;
+    }
+    ~ScopedStorageStatsContext() { ActiveStorageStatsStateSlot() = prev_; }
+    ScopedStorageStatsContext(const ScopedStorageStatsContext &) = delete;
+    ScopedStorageStatsContext &operator=(const ScopedStorageStatsContext &) = delete;
+
+private:
+    TqexStorageStatsState *prev_;
+};
+
 class TqexClientContextState : public ClientContextState {
 public:
     ~TqexClientContextState() override;
@@ -204,6 +262,14 @@ public:
     GetOrCreateResidentVarcharDictionaryRegistry();
     shared_ptr<ResidentColumnPageRegistry>
     GetOrCreateResidentColumnPageRegistry();
+    shared_ptr<TqexStorageStatsState> GetOrCreateStorageStatsState() {
+        lock_guard<mutex> guard(state_lock);
+        if (!storage_stats_state) {
+            storage_stats_state =
+                shared_ptr<TqexStorageStatsState>(new TqexStorageStatsState());
+        }
+        return storage_stats_state;
+    }
     TqexHookSnapshot Snapshot();
 
 private:
@@ -236,6 +302,7 @@ private:
     shared_ptr<ResidentVarcharDictionaryRegistry>
         resident_varchar_dictionary_registry;
     shared_ptr<ResidentColumnPageRegistry> resident_column_page_registry;
+    shared_ptr<TqexStorageStatsState> storage_stats_state;
 };
 
 class TqexInternalPlanningGuard {

@@ -111,9 +111,9 @@ Defined in `duckdb_extension/src/include/tqex_support.hpp`:
 
 ## 3. Resident GPU Column Store C ABI (1-to-1 Coverage of `tqex_gpu_column_store_c_api.h`)
 
-Entrypoint: `extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1()` (`native/include/tqex_gpu_column_store_c_api.h`, routed process-wide via `NativeAggregateBackend::FastGpuColumnStoreAPI()`) — **41 C ABI symbols total** (1 entrypoint + 19 store/compressed-upload/sparse-RG/dictionary/diagnostics functions + 21 `res_*` resident GPU operators; 100% covered below).
+Entrypoint: `extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1()` (`native/include/tqex_gpu_column_store_c_api.h`, routed process-wide via `NativeAggregateBackend::FastGpuColumnStoreAPI()`) — **43 C ABI symbols total** (1 entrypoint + 21 store/compressed-upload/sparse-RG/dictionary/codec/arena-pool/diagnostics functions + 21 `res_*` resident GPU operators; 100% covered below).
 
-### 3.1 Store Management, Compressed Uploads, Sparse RowGroups, Diagnostics & Streaming GPU Global Dictionary Builder (19 C ABI Functions)
+### 3.1 Store Management, Compressed Uploads, Sparse RowGroups, Codec, Arena Pool, Diagnostics & Streaming GPU Global Dictionary Builder (21 C ABI Functions)
 
 | C ABI Member (`GpuColumnStoreAPI`) | Implementation File | Role & Supported Encodings |
 |---|---|---|
@@ -127,6 +127,8 @@ Entrypoint: `extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column
 | `upload_sparse_rg_fixed` | `native/src/tqex_gpu_fixed_comp.hip` | Uploads compressed fixed-width segments for a single surviving RowGroup into the unified LRU-managed `GpuSparseRgCache`. |
 | `upload_sparse_rg_varchar` | `native/src/tqex_gpu_sparse_rg.hip` | Uploads native compressed `VARCHAR` segments for a single surviving RowGroup into the unified LRU-managed `GpuSparseRgCache`. |
 | `get_storage_stats` | `native/src/tqex_gpu_column_store.hip` | Populates `TqexGpuStorageStats` (`eviction_count`, `resident_bytes`, `last_col_layout`, `compressed_segs_loaded`) live from the single-instance `GpuStoreManager` backing `tqex_storage_stats()`. |
+| `gpu_decompress_batch` | `native/runtime/gpu_codec.hip` (`tqex_gpu_decompress_batch_v1`, `tqex_gpu_codec_probe_v1`) | Batched outer block codec decompression (`SNAPPY`, `LZ4_RAW`, optional dynamic `libnvcomp.so` `ZSTD`/`GZIP`) into host or VRAM buffers with strict per-tag bounds checking (`native/include/tqex_gpu_codec_c_api.h`). |
+| `arena_pool_stats` | `native/runtime/scratch_arena_pool.hip` (`tqex_gpu_arena_pool_stats_v1`) | Populates `TqexArenaPoolStats` (`total_slots`, `fast_slots`, `heavy_slots`, `active_*_slots`, `max_concurrent_active`, wait latencies, dynamic borrow bytes, and `single_flight_coalesced`) from the multi-stream `ScratchArenaPool`. |
 | `clear_all` | `native/src/tqex_gpu_column_store.hip` | Releases all resident GPU columns, `GpuSparseRgCache` slices, and lazy sub-artifacts strictly outside `Store().mu` and resets VRAM residency accounting. |
 | `resident_bytes` | `native/src/tqex_gpu_column_store.hip` | Returns total live GPU bytes occupied by resident columns, `GpuSparseRgCache` slices, and lazy sub-artifacts under `TQEX_GPU_STORE_BUDGET_BYTES`. |
 | `dict_builder_create` | `native/src/tqex_gpu_column_store.hip` | Creates a streaming GPU global dictionary builder (`COL_VARCHAR_DICT`) for `total_rows`. |
