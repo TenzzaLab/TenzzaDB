@@ -1570,33 +1570,179 @@ static int ResFixedReduce(uint64_t table_hash, uint64_t row_count,
 // ============================================================================
 // 5. Resident Exact INT Distinct (general COUNT(DISTINCT int64))
 // ============================================================================
+#if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+__device__ __forceinline__ unsigned CsLaneId() {
+    return threadIdx.x & static_cast<unsigned>(warpSize - 1);
+}
 template <class T>
-__global__ void ResDistinctIntKernel(const T *__restrict__ vals, const uint8_t *__restrict__ valid,
-                                     uint64_t n, uint64_t *__restrict__ table, uint32_t mask,
-                                     uint64_t *__restrict__ out_cnt, uint32_t *__restrict__ retry) {
-    const uint64_t i = uint64_t(blockIdx.x) * 256ULL + threadIdx.x;
-    if (i >= n) return;
-    if (valid && !valid[i]) return;
-    const uint64_t v = static_cast<uint64_t>(static_cast<int64_t>(vals[i]));
-    if (v == 0ULL) {
-        atomicCAS(reinterpret_cast<U64 *>(out_cnt + 1), 0ULL, 1ULL);
-        return;
+__device__ __forceinline__ T CsSubgroupShflUp(T val, unsigned delta) {
+    return __shfl_up(val, delta);
+}
+template <class T>
+__device__ __forceinline__ T CsSubgroupShflDown(T val, unsigned delta) {
+    return __shfl_down(val, delta);
+}
+template <class T>
+__device__ __forceinline__ T CsAtomicLoadRelaxed(const T *ptr) {
+    return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+#else
+__device__ __forceinline__ unsigned CsLaneId() { return threadIdx.x & 31u; }
+template <class T>
+__device__ __forceinline__ T CsSubgroupShflUp(T val, unsigned delta) {
+    return __shfl_up_sync(0xFFFFFFFFu, val, delta);
+}
+template <class T>
+__device__ __forceinline__ T CsSubgroupShflDown(T val, unsigned delta) {
+    return __shfl_down_sync(0xFFFFFFFFu, val, delta);
+}
+template <class T>
+__device__ __forceinline__ T CsAtomicLoadRelaxed(const T *ptr) {
+    cuda::atomic_ref<const T, cuda::thread_scope_device> ref(*ptr);
+    return ref.load(cuda::memory_order_relaxed);
+}
+#endif
+
+__device__ __forceinline__ unsigned CsBlockReduceSum256(unsigned val) {
+    __shared__ unsigned s_wave_sums[8];
+    const unsigned tx = threadIdx.x;
+    const unsigned ws = static_cast<unsigned>(warpSize);
+    const unsigned lane = tx & (ws - 1u);
+    const unsigned wid = tx / ws;
+    const unsigned nwaves = 256u / ws;
+    for (unsigned off = ws >> 1; off > 0u; off >>= 1) {
+        val += CsSubgroupShflDown(val, off);
     }
-    uint32_t base = MixU64To32(v);
-    for (uint32_t p = 0; p < 256u; ++p) {
-        const uint32_t s = (base + p) & mask;
-        const uint64_t cur = table[s];
-        if (cur == v) return;
-        if (cur == 0ULL) {
-            const uint64_t old = atomicCAS(reinterpret_cast<U64 *>(table + s), 0ULL, static_cast<U64>(v));
-            if (old == 0ULL) {
-                atomicAdd(reinterpret_cast<U64 *>(out_cnt), 1ULL);
-                return;
+    if (lane == 0u) s_wave_sums[wid] = val;
+    __syncthreads();
+    unsigned total = 0u;
+    if (tx == 0u) {
+        for (unsigned w = 0u; w < nwaves; ++w) total += s_wave_sums[w];
+    }
+    return total;
+}
+
+static unsigned CsGpuCuCount() {
+    static const unsigned kCached = []() -> unsigned {
+        int dev = 0, cus = 0;
+        (void)hipGetDevice(&dev);
+#if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+        if (hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
+            cus > 0) {
+            return static_cast<unsigned>(cus);
+        }
+#else
+        if (hipDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev) == hipSuccess &&
+            cus > 0) {
+            return static_cast<unsigned>(cus);
+        }
+#endif
+        return 64u;
+    }();
+    return kCached;
+}
+
+static unsigned CsPersistentGridBlocks(uint64_t n, unsigned waves_per_cu = 8u) {
+    const uint64_t need = (n + 255ULL) / 256ULL;
+    const uint64_t cap = std::max<uint64_t>(
+        1ULL, static_cast<uint64_t>(CsGpuCuCount()) * static_cast<uint64_t>(waves_per_cu));
+    return static_cast<unsigned>(need < cap ? need : cap);
+}
+
+template <class T>
+__global__ __launch_bounds__(256) void ResDistinctIntKernel(
+    const T *__restrict__ vals, const uint8_t *__restrict__ valid,
+    uint64_t n, uint64_t *__restrict__ table, uint32_t mask,
+    uint64_t *__restrict__ out_cnt, uint32_t *__restrict__ retry) {
+    __shared__ uint32_t s_zero;
+    __shared__ uint32_t s_abort;
+    const uint32_t tx = threadIdx.x;
+    const unsigned lane = CsLaneId();
+    if (tx == 0u) {
+        s_zero = 0u;
+        s_abort = 0u;
+    }
+    __syncthreads();
+
+    const uint64_t total_chunks = (n + 255ULL) / 256ULL;
+    const uint64_t chunks_per_blk =
+        (total_chunks + uint64_t(gridDim.x) - 1ULL) / uint64_t(gridDim.x);
+    const uint64_t c_start = uint64_t(blockIdx.x) * chunks_per_blk;
+    const uint64_t c_end =
+        (c_start < total_chunks)
+            ? ((c_start + chunks_per_blk < total_chunks) ? (c_start + chunks_per_blk) : total_chunks)
+            : c_start;
+
+    uint32_t local_new = 0u;
+    uint32_t local_zero = 0u;
+    bool has_last = false;
+    uint64_t last_v = 0ULL;
+
+    for (uint64_t c = c_start; c < c_end; ++c) {
+        if (((c - c_start) & 31ULL) == 0ULL && c > c_start) {
+            __syncthreads();
+            if (tx == 0u) s_abort = CsAtomicLoadRelaxed(retry);
+            __syncthreads();
+            if (s_abort != 0u) break;
+        }
+
+        const uint64_t i = c * 256ULL + uint64_t(tx);
+        const bool is_valid = (i < n) && (!valid || valid[i] != 0u);
+        const U64 v = is_valid ? static_cast<U64>(static_cast<int64_t>(vals[i])) : 0ULL;
+
+        // Portable wave32/wave64 adjacent-lane dedup across all active subgroup lanes
+        const U64 prev_v = CsSubgroupShflUp(v, 1u);
+        const uint32_t prev_ok = CsSubgroupShflUp(is_valid ? 1u : 0u, 1u);
+
+        if (!is_valid) continue;
+        const bool dup_lane = (lane > 0u) && (prev_ok != 0u) && (prev_v == v);
+        const bool dup_self = has_last && (static_cast<uint64_t>(v) == last_v);
+        has_last = true;
+        last_v = static_cast<uint64_t>(v);
+        if (dup_lane || dup_self) continue;
+
+        if (v == 0ULL) {
+            local_zero = 1u;
+            continue;
+        }
+
+        const uint32_t base = MixU64To32(static_cast<uint64_t>(v));
+        bool done = false;
+        for (uint32_t p = 0u; p < 256u; ++p) {
+            const uint32_t s = (base + p) & mask;
+            const uint64_t cur = CsAtomicLoadRelaxed(table + s);
+            if (cur == static_cast<uint64_t>(v)) {
+                done = true;
+                break;
             }
-            if (old == v) return;
+            if (cur == 0ULL) {
+                const uint64_t old = atomicCAS(reinterpret_cast<U64 *>(table + s), 0ULL, v);
+                if (old == 0ULL) {
+                    ++local_new;
+                    done = true;
+                    break;
+                }
+                if (old == static_cast<uint64_t>(v)) {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if (!done) {
+            atomicExch(retry, 1u);
         }
     }
-    atomicExch(retry, 1u);
+
+    if (local_zero != 0u) atomicOr(&s_zero, 1u);
+    const unsigned blk_new = CsBlockReduceSum256(local_new);
+    if (tx == 0u) {
+        if (blk_new > 0u) {
+            atomicAdd(reinterpret_cast<U64 *>(out_cnt), static_cast<U64>(blk_new));
+        }
+        if (s_zero != 0u) {
+            atomicCAS(reinterpret_cast<U64 *>(out_cnt + 1), 0ULL, 1ULL);
+        }
+    }
 }
 
 static int ResDistinctI64(uint64_t table_hash, uint64_t row_count,
@@ -1610,54 +1756,64 @@ static int ResDistinctI64(uint64_t table_hash, uint64_t row_count,
     if (e->layout != COL_FIXED || !e->fixed) return 1;
     auto &c = *e->fixed;
 
+    const uint32_t max_init_cap =
+        (c.width == 1) ? 4096u : ((c.width == 2) ? (1u << 17) : (1u << 25));
     uint32_t cap = 4096u;
-    const uint64_t max_cap = (row_count >= (1ULL << 25)) ? (1ULL << 26) : (1ULL << 24);
-    while (cap < row_count * 2ULL && cap < max_cap) cap <<= 1u;
+    while (static_cast<uint64_t>(cap) < row_count * 2ULL && cap < max_init_cap) cap <<= 1u;
 
     auto &sc = Scratch();
     std::lock_guard<std::mutex> lk(sc.mu);
-    const size_t need = Align256(size_t(cap) * sizeof(uint64_t)) + 4096u;
-    if (!sc.Ensure(need)) return 1;
+    const uint8_t *d_valid = c.has_null ? c.d_valid : nullptr;
+    const unsigned blocks = CsPersistentGridBlocks(row_count, 8u);
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
-    uint64_t *d_table = ba.Alloc<uint64_t>(cap);
-    uint64_t *d_cnt = ba.Alloc<uint64_t>(2);
-    uint32_t *d_retry = ba.Alloc<uint32_t>(1);
-    uint8_t *dummy_v = ba.Alloc<uint8_t>(16);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const size_t need = Align256(size_t(cap) * sizeof(uint64_t)) + 4096u;
+        if (!sc.Ensure(need)) return 1;
 
-    hipStream_t stream = sc.stream;
-    if (hipMemsetAsync(d_table, 0, size_t(cap) * sizeof(uint64_t), stream) != hipSuccess ||
-        hipMemsetAsync(d_cnt, 0, 2 * sizeof(uint64_t), stream) != hipSuccess ||
-        hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess)
-        return -1;
+        BumpAlloc ba(sc.d_base, sc.d_cap);
+        uint64_t *d_table = ba.Alloc<uint64_t>(cap);
+        uint64_t *d_cnt = ba.Alloc<uint64_t>(2);
+        uint32_t *d_retry = ba.Alloc<uint32_t>(1);
 
-    const unsigned blocks = static_cast<unsigned>((row_count + 255ULL) / 256ULL);
-    if (c.width == 8) {
-        tcr_fused_distinct_insert_i64_kernel<<<blocks, 256, 0, stream>>>(
-            d_cnt, d_retry, d_table, c.has_null ? c.d_valid : dummy_v,
-            static_cast<int64_t *>(c.d_data), static_cast<int>(cap), cap - 1u,
-            c.has_null ? 1 : 0, static_cast<int>(row_count));
-    } else if (c.width == 4) {
-        ResDistinctIntKernel<int32_t><<<blocks, 256, 0, stream>>>(
-            static_cast<const int32_t *>(c.d_data), c.d_valid, row_count, d_table, cap - 1u, d_cnt, d_retry);
-    } else if (c.width == 2) {
-        ResDistinctIntKernel<int16_t><<<blocks, 256, 0, stream>>>(
-            static_cast<const int16_t *>(c.d_data), c.d_valid, row_count, d_table, cap - 1u, d_cnt, d_retry);
-    } else {
-        ResDistinctIntKernel<int8_t><<<blocks, 256, 0, stream>>>(
-            static_cast<const int8_t *>(c.d_data), c.d_valid, row_count, d_table, cap - 1u, d_cnt, d_retry);
+        hipStream_t stream = sc.stream;
+        if (hipMemsetAsync(d_table, 0, size_t(cap) * sizeof(uint64_t), stream) != hipSuccess ||
+            hipMemsetAsync(d_cnt, 0, 2 * sizeof(uint64_t), stream) != hipSuccess ||
+            hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess)
+            return -1;
+
+        if (c.width == 8) {
+            ResDistinctIntKernel<int64_t><<<blocks, 256, 0, stream>>>(
+                static_cast<const int64_t *>(c.d_data), d_valid, row_count,
+                d_table, cap - 1u, d_cnt, d_retry);
+        } else if (c.width == 4) {
+            ResDistinctIntKernel<int32_t><<<blocks, 256, 0, stream>>>(
+                static_cast<const int32_t *>(c.d_data), d_valid, row_count,
+                d_table, cap - 1u, d_cnt, d_retry);
+        } else if (c.width == 2) {
+            ResDistinctIntKernel<int16_t><<<blocks, 256, 0, stream>>>(
+                static_cast<const int16_t *>(c.d_data), d_valid, row_count,
+                d_table, cap - 1u, d_cnt, d_retry);
+        } else {
+            ResDistinctIntKernel<int8_t><<<blocks, 256, 0, stream>>>(
+                static_cast<const int8_t *>(c.d_data), d_valid, row_count,
+                d_table, cap - 1u, d_cnt, d_retry);
+        }
+
+        uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
+        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(h_cnt, d_cnt, 2 * sizeof(uint64_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess)
+            return -1;
+        if (*h_retry == 0u) {
+            *distinct_out = h_cnt[0] + h_cnt[1];
+            return 0;
+        }
+        if (cap >= (1u << 27)) return 1;
+        cap <<= 1u;
     }
-
-    uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
-    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
-    if (hipGetLastError() != hipSuccess ||
-        hipMemcpyAsync(h_cnt, d_cnt, 2 * sizeof(uint64_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
-        hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
-        hipStreamSynchronize(stream) != hipSuccess)
-        return -1;
-    if (*h_retry) return 1;
-    *distinct_out = h_cnt[0] + h_cnt[1];
-    return 0;
+    return 1;
 }
 
 // ============================================================================
