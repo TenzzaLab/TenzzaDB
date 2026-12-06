@@ -923,10 +923,16 @@ static bool TryResWave4PointSelect(ExecutionContext &ctx, const NativePlan &plan
     for (uint32_t i = 0u; i < match_cnt; ++i) rdata[i] = static_cast<row_t>(row_ids[i]);
     auto &tx = DuckTransaction::Get(ctx.client, dt.catalog);
     ColumnFetchState fetch_state;
-    dt.GetStorage().Fetch(tx, out, storage_cols, rowid_vec, match_cnt, fetch_state);
-    if (out.size() != match_cnt) {
+    DataChunk fetched;
+    fetched.Initialize(ctx.client, plan.types);
+    dt.GetStorage().Fetch(tx, fetched, storage_cols, rowid_vec, match_cnt, fetch_state);
+    if (fetched.size() != match_cnt) {
         throw InternalException("Wave 4 point select rowid was not visible in query transaction");
     }
+    for (idx_t col = 0; col < fetched.ColumnCount(); ++col) {
+        VectorOperations::Copy(fetched.data[col], out.data[col], match_cnt, 0, 0);
+    }
+    out.SetCardinality(match_cnt);
     return true;
 }
 
@@ -1178,10 +1184,16 @@ static bool TryResWave4FilteredTopN(ExecutionContext &ctx, const NativePlan &pla
     }
     auto &tx = DuckTransaction::Get(ctx.client, dt.catalog);
     ColumnFetchState fetch_state;
-    dt.GetStorage().Fetch(tx, out, storage_cols, rowid_vec, out_n, fetch_state);
-    if (out.size() != out_n) {
+    DataChunk fetched;
+    fetched.Initialize(ctx.client, plan.types);
+    dt.GetStorage().Fetch(tx, fetched, storage_cols, rowid_vec, out_n, fetch_state);
+    if (fetched.size() != out_n) {
         throw InternalException("Wave 4 Top-N rowid was not visible in query transaction");
     }
+    for (idx_t col = 0; col < fetched.ColumnCount(); ++col) {
+        VectorOperations::Copy(fetched.data[col], out.data[col], out_n, 0, 0);
+    }
+    out.SetCardinality(out_n);
     return true;
 }
 

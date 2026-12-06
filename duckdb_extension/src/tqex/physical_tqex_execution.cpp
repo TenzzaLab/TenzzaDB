@@ -6908,6 +6908,7 @@ void FetchLateMaterializedRows(ExecutionContext &context, DataChunk &output,
             struct Part {
                 vector<StorageIndex> columns;
                 DataChunk chunk;
+                ColumnFetchState pins;
                 std::exception_ptr error;
             };
             std::vector<Part> parts(workers);
@@ -6922,10 +6923,9 @@ void FetchLateMaterializedRows(ExecutionContext &context, DataChunk &output,
             }
             auto fetch = [&](idx_t w) {
                 try {
-                    ColumnFetchState pins;
                     auto &p = parts[w];
                     storage.Fetch(transaction, p.chunk, p.columns, rowid_vector,
-                                  ordered_rowids.size(), pins);
+                                  ordered_rowids.size(), p.pins);
                     if (p.chunk.size() != ordered_rowids.size())
                         throw InternalException("late-materialized rowid was not visible in the query transaction");
                 } catch (...) {
@@ -6944,16 +6944,25 @@ void FetchLateMaterializedRows(ExecutionContext &context, DataChunk &output,
             idx_t col = 0;
             for (auto &p : parts) {
                 if (p.error) std::rethrow_exception(p.error);
-                for (auto &v : p.chunk.data) output.data[col++].Reference(v);
+                // Deep-copy into output's owned buffers while p.pins holds storage blocks pinned
+                for (auto &v : p.chunk.data) {
+                    VectorOperations::Copy(v, output.data[col++], ordered_rowids.size(), 0, 0);
+                }
             }
             output.SetCardinality(ordered_rowids.size());
             return;
         }
-        storage.Fetch(transaction, output, storage_columns, rowid_vector,
+        DataChunk fetched;
+        fetched.Initialize(context.client, plan.types);
+        storage.Fetch(transaction, fetched, storage_columns, rowid_vector,
                       ordered_rowids.size(), persistent_fetch_state);
-        if (output.size() != ordered_rowids.size()) {
+        if (fetched.size() != ordered_rowids.size()) {
             throw InternalException("late-materialized rowid was not visible in the query transaction");
         }
+        for (idx_t col = 0; col < fetched.ColumnCount(); ++col) {
+            VectorOperations::Copy(fetched.data[col], output.data[col], ordered_rowids.size(), 0, 0);
+        }
+        output.SetCardinality(ordered_rowids.size());
         return;
     }
     DataChunk fetched_row;

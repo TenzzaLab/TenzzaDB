@@ -1,0 +1,884 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-06",
+  "workload": "clickbench",
+  "rows": 99997497,
+  "query_count": 43,
+  "protocol": "official_clickbench_hot_run_per_query_restart_3_tries_min_try2_try3",
+  "native_mode": "tqex-gpu",
+  "fast_only_queries": 43,
+  "libtorch_loaded_queries": 0,
+  "resident_cache_hits": 0,
+  "cpu_fallback_executions": 0,
+  "native_physical_children": 0,
+  "summary": {
+    "tqex_rtx4090_restart": {
+      "gpu": "NVIDIA GeForce RTX 4090 (24 GB GDDR6X, 72 MiB L2, SM 8.9)",
+      "total_hot_sec": 0.2255,
+      "geomean_shift10_ms": 4.27,
+      "oracle_passed": 43,
+      "speedup_vs_top1_total": 2.3,
+      "speedup_vs_sirius_gh200_total": 4.77,
+      "speedup_vs_sirius_h100_total": 6.65
+    },
+    "tqex_rtx4090_persistent": {
+      "gpu": "NVIDIA GeForce RTX 4090 (24 GB GDDR6X, 72 MiB L2, SM 8.9)",
+      "total_hot_sec": 0.2581,
+      "geomean_shift10_ms": 4.97,
+      "oracle_passed": 43
+    },
+    "tqex_colab_a100_80gb_restart": {
+      "gpu": "NVIDIA A100-SXM4-80GB (80 GB HBM2e, 40 MiB L2, SM 8.0)",
+      "database": "official ClickBench hits.parquet loaded via sirius/create.sql + sirius/load.sql (DuckDB 1.3.0)",
+      "total_hot_sec": 0.3081,
+      "geomean_shift10_ms": 5.56,
+      "oracle_passed": 43,
+      "live_oracle_reverified_qids": [
+        6,
+        17,
+        19,
+        24
+      ],
+      "speedup_vs_top1_total": 1.68,
+      "speedup_vs_sirius_gh200_total": 3.49,
+      "speedup_vs_sirius_h100_total": 4.87
+    },
+    "references": {
+      "clickbench_top1_intent_gizmosql_c8g_metal_48xl": {
+        "total_hot_sec": 0.519,
+        "geomean_shift10_ms": 8.55
+      },
+      "sirius_lambda_gh200": {
+        "total_hot_sec": 1.075,
+        "geomean_shift10_ms": 14.21
+      },
+      "sirius_p5_4xlarge_h100": {
+        "total_hot_sec": 1.499,
+        "geomean_shift10_ms": 18.78
+      }
+    }
+  },
+  "per_query_hot_ms": [
+    {
+      "qid": 1,
+      "rtx4090_restart_ms": 0.36,
+      "rtx4090_persistent_ms": 0.37,
+      "a100_80gb_restart_ms": 0.67,
+      "top1_gizmosql_ms": 0.0,
+      "sirius_gh200_ms": 1.0,
+      "sirius_h100_ms": 0.0
+    },
+    {
+      "qid": 2,
+      "rtx4090_restart_ms": 0.64,
+      "rtx4090_persistent_ms": 0.69,
+      "a100_80gb_restart_ms": 1.27,
+      "top1_gizmosql_ms": 1.0,
+      "sirius_gh200_ms": 1.0,
+      "sirius_h100_ms": 2.0
+    },
+    {
+      "qid": 3,
+      "rtx4090_restart_ms": 1.01,
+      "rtx4090_persistent_ms": 1.15,
+      "a100_80gb_restart_ms": 1.59,
+      "top1_gizmosql_ms": 2.0,
+      "sirius_gh200_ms": 2.0,
+      "sirius_h100_ms": 2.0
+    },
+    {
+      "qid": 4,
+      "rtx4090_restart_ms": 1.32,
+      "rtx4090_persistent_ms": 1.35,
+      "a100_80gb_restart_ms": 1.37,
+      "top1_gizmosql_ms": 2.0,
+      "sirius_gh200_ms": 2.0,
+      "sirius_h100_ms": 2.0
+    },
+    {
+      "qid": 5,
+      "rtx4090_restart_ms": 8.46,
+      "rtx4090_persistent_ms": 9.13,
+      "a100_80gb_restart_ms": 9.0,
+      "top1_gizmosql_ms": 9.0,
+      "sirius_gh200_ms": 5.0,
+      "sirius_h100_ms": 9.0
+    },
+    {
+      "qid": 6,
+      "rtx4090_restart_ms": 0.73,
+      "rtx4090_persistent_ms": 0.83,
+      "a100_80gb_restart_ms": 1.77,
+      "top1_gizmosql_ms": 5.0,
+      "sirius_gh200_ms": 8.0,
+      "sirius_h100_ms": 19.0
+    },
+    {
+      "qid": 7,
+      "rtx4090_restart_ms": 0.46,
+      "rtx4090_persistent_ms": 0.46,
+      "a100_80gb_restart_ms": 1.0,
+      "top1_gizmosql_ms": 0.0,
+      "sirius_gh200_ms": 2.0,
+      "sirius_h100_ms": 1.0
+    },
+    {
+      "qid": 8,
+      "rtx4090_restart_ms": 0.88,
+      "rtx4090_persistent_ms": 0.85,
+      "a100_80gb_restart_ms": 1.68,
+      "top1_gizmosql_ms": 2.0,
+      "sirius_gh200_ms": 2.0,
+      "sirius_h100_ms": 3.0
+    },
+    {
+      "qid": 9,
+      "rtx4090_restart_ms": 29.1,
+      "rtx4090_persistent_ms": 28.19,
+      "a100_80gb_restart_ms": 39.88,
+      "top1_gizmosql_ms": 17.0,
+      "sirius_gh200_ms": 10.0,
+      "sirius_h100_ms": 18.0
+    },
+    {
+      "qid": 10,
+      "rtx4090_restart_ms": 21.65,
+      "rtx4090_persistent_ms": 19.47,
+      "a100_80gb_restart_ms": 39.91,
+      "top1_gizmosql_ms": 27.0,
+      "sirius_gh200_ms": 92.0,
+      "sirius_h100_ms": 140.0
+    },
+    {
+      "qid": 11,
+      "rtx4090_restart_ms": 1.6,
+      "rtx4090_persistent_ms": 1.92,
+      "a100_80gb_restart_ms": 3.18,
+      "top1_gizmosql_ms": 10.0,
+      "sirius_gh200_ms": 3.0,
+      "sirius_h100_ms": 4.0
+    },
+    {
+      "qid": 12,
+      "rtx4090_restart_ms": 1.76,
+      "rtx4090_persistent_ms": 1.88,
+      "a100_80gb_restart_ms": 6.0,
+      "top1_gizmosql_ms": 10.0,
+      "sirius_gh200_ms": 4.0,
+      "sirius_h100_ms": 5.0
+    },
+    {
+      "qid": 13,
+      "rtx4090_restart_ms": 1.68,
+      "rtx4090_persistent_ms": 1.29,
+      "a100_80gb_restart_ms": 2.1,
+      "top1_gizmosql_ms": 8.0,
+      "sirius_gh200_ms": 13.0,
+      "sirius_h100_ms": 16.0
+    },
+    {
+      "qid": 14,
+      "rtx4090_restart_ms": 5.18,
+      "rtx4090_persistent_ms": 5.93,
+      "a100_80gb_restart_ms": 3.96,
+      "top1_gizmosql_ms": 32.0,
+      "sirius_gh200_ms": 17.0,
+      "sirius_h100_ms": 24.0
+    },
+    {
+      "qid": 15,
+      "rtx4090_restart_ms": 4.46,
+      "rtx4090_persistent_ms": 5.55,
+      "a100_80gb_restart_ms": 3.95,
+      "top1_gizmosql_ms": 10.0,
+      "sirius_gh200_ms": 14.0,
+      "sirius_h100_ms": 17.0
+    },
+    {
+      "qid": 16,
+      "rtx4090_restart_ms": 4.68,
+      "rtx4090_persistent_ms": 4.88,
+      "a100_80gb_restart_ms": 6.68,
+      "top1_gizmosql_ms": 12.0,
+      "sirius_gh200_ms": 11.0,
+      "sirius_h100_ms": 14.0
+    },
+    {
+      "qid": 17,
+      "rtx4090_restart_ms": 4.45,
+      "rtx4090_persistent_ms": 4.81,
+      "a100_80gb_restart_ms": 5.61,
+      "top1_gizmosql_ms": 19.0,
+      "sirius_gh200_ms": 26.0,
+      "sirius_h100_ms": 31.0
+    },
+    {
+      "qid": 18,
+      "rtx4090_restart_ms": 1.65,
+      "rtx4090_persistent_ms": 1.71,
+      "a100_80gb_restart_ms": 2.77,
+      "top1_gizmosql_ms": 2.0,
+      "sirius_gh200_ms": 23.0,
+      "sirius_h100_ms": 29.0
+    },
+    {
+      "qid": 19,
+      "rtx4090_restart_ms": 5.52,
+      "rtx4090_persistent_ms": 6.06,
+      "a100_80gb_restart_ms": 8.04,
+      "top1_gizmosql_ms": 35.0,
+      "sirius_gh200_ms": 44.0,
+      "sirius_h100_ms": 51.0
+    },
+    {
+      "qid": 20,
+      "rtx4090_restart_ms": 1.1,
+      "rtx4090_persistent_ms": 1.04,
+      "a100_80gb_restart_ms": 1.29,
+      "top1_gizmosql_ms": 1.0,
+      "sirius_gh200_ms": 2.0,
+      "sirius_h100_ms": 2.0
+    },
+    {
+      "qid": 21,
+      "rtx4090_restart_ms": 12.38,
+      "rtx4090_persistent_ms": 12.69,
+      "a100_80gb_restart_ms": 7.16,
+      "top1_gizmosql_ms": 4.0,
+      "sirius_gh200_ms": 39.0,
+      "sirius_h100_ms": 40.0
+    },
+    {
+      "qid": 22,
+      "rtx4090_restart_ms": 3.04,
+      "rtx4090_persistent_ms": 2.83,
+      "a100_80gb_restart_ms": 3.75,
+      "top1_gizmosql_ms": 7.0,
+      "sirius_gh200_ms": 12.0,
+      "sirius_h100_ms": 43.0
+    },
+    {
+      "qid": 23,
+      "rtx4090_restart_ms": 3.47,
+      "rtx4090_persistent_ms": 3.37,
+      "a100_80gb_restart_ms": 4.02,
+      "top1_gizmosql_ms": 10.0,
+      "sirius_gh200_ms": 23.0,
+      "sirius_h100_ms": 90.0
+    },
+    {
+      "qid": 24,
+      "rtx4090_restart_ms": 4.52,
+      "rtx4090_persistent_ms": 7.03,
+      "a100_80gb_restart_ms": 9.23,
+      "top1_gizmosql_ms": 6.0,
+      "sirius_gh200_ms": 61.0,
+      "sirius_h100_ms": 64.0
+    },
+    {
+      "qid": 25,
+      "rtx4090_restart_ms": 2.38,
+      "rtx4090_persistent_ms": 2.26,
+      "a100_80gb_restart_ms": 2.19,
+      "top1_gizmosql_ms": 3.0,
+      "sirius_gh200_ms": 7.0,
+      "sirius_h100_ms": 7.0
+    },
+    {
+      "qid": 26,
+      "rtx4090_restart_ms": 5.97,
+      "rtx4090_persistent_ms": 6.37,
+      "a100_80gb_restart_ms": 4.02,
+      "top1_gizmosql_ms": 3.0,
+      "sirius_gh200_ms": 8.0,
+      "sirius_h100_ms": 8.0
+    },
+    {
+      "qid": 27,
+      "rtx4090_restart_ms": 2.24,
+      "rtx4090_persistent_ms": 2.27,
+      "a100_80gb_restart_ms": 2.29,
+      "top1_gizmosql_ms": 4.0,
+      "sirius_gh200_ms": 7.0,
+      "sirius_h100_ms": 7.0
+    },
+    {
+      "qid": 28,
+      "rtx4090_restart_ms": 1.92,
+      "rtx4090_persistent_ms": 1.97,
+      "a100_80gb_restart_ms": 3.16,
+      "top1_gizmosql_ms": 9.0,
+      "sirius_gh200_ms": 132.0,
+      "sirius_h100_ms": 151.0
+    },
+    {
+      "qid": 29,
+      "rtx4090_restart_ms": 26.5,
+      "rtx4090_persistent_ms": 28.86,
+      "a100_80gb_restart_ms": 40.2,
+      "top1_gizmosql_ms": 118.0,
+      "sirius_gh200_ms": 240.0,
+      "sirius_h100_ms": 286.0
+    },
+    {
+      "qid": 30,
+      "rtx4090_restart_ms": 3.64,
+      "rtx4090_persistent_ms": 3.73,
+      "a100_80gb_restart_ms": 9.39,
+      "top1_gizmosql_ms": 4.0,
+      "sirius_gh200_ms": 33.0,
+      "sirius_h100_ms": 38.0
+    },
+    {
+      "qid": 31,
+      "rtx4090_restart_ms": 5.05,
+      "rtx4090_persistent_ms": 5.11,
+      "a100_80gb_restart_ms": 4.81,
+      "top1_gizmosql_ms": 12.0,
+      "sirius_gh200_ms": 8.0,
+      "sirius_h100_ms": 13.0
+    },
+    {
+      "qid": 32,
+      "rtx4090_restart_ms": 3.17,
+      "rtx4090_persistent_ms": 4.18,
+      "a100_80gb_restart_ms": 3.55,
+      "top1_gizmosql_ms": 13.0,
+      "sirius_gh200_ms": 12.0,
+      "sirius_h100_ms": 21.0
+    },
+    {
+      "qid": 33,
+      "rtx4090_restart_ms": 23.56,
+      "rtx4090_persistent_ms": 28.74,
+      "a100_80gb_restart_ms": 27.9,
+      "top1_gizmosql_ms": 45.0,
+      "sirius_gh200_ms": 61.0,
+      "sirius_h100_ms": 124.0
+    },
+    {
+      "qid": 34,
+      "rtx4090_restart_ms": 5.35,
+      "rtx4090_persistent_ms": 7.6,
+      "a100_80gb_restart_ms": 7.75,
+      "top1_gizmosql_ms": 20.0,
+      "sirius_gh200_ms": 52.0,
+      "sirius_h100_ms": 80.0
+    },
+    {
+      "qid": 35,
+      "rtx4090_restart_ms": 5.54,
+      "rtx4090_persistent_ms": 6.96,
+      "a100_80gb_restart_ms": 7.81,
+      "top1_gizmosql_ms": 20.0,
+      "sirius_gh200_ms": 55.0,
+      "sirius_h100_ms": 85.0
+    },
+    {
+      "qid": 36,
+      "rtx4090_restart_ms": 3.73,
+      "rtx4090_persistent_ms": 5.19,
+      "a100_80gb_restart_ms": 6.26,
+      "top1_gizmosql_ms": 11.0,
+      "sirius_gh200_ms": 17.0,
+      "sirius_h100_ms": 25.0
+    },
+    {
+      "qid": 37,
+      "rtx4090_restart_ms": 1.89,
+      "rtx4090_persistent_ms": 3.51,
+      "a100_80gb_restart_ms": 2.32,
+      "top1_gizmosql_ms": 4.0,
+      "sirius_gh200_ms": 4.0,
+      "sirius_h100_ms": 5.0
+    },
+    {
+      "qid": 38,
+      "rtx4090_restart_ms": 2.48,
+      "rtx4090_persistent_ms": 3.33,
+      "a100_80gb_restart_ms": 3.56,
+      "top1_gizmosql_ms": 3.0,
+      "sirius_gh200_ms": 4.0,
+      "sirius_h100_ms": 4.0
+    },
+    {
+      "qid": 39,
+      "rtx4090_restart_ms": 2.54,
+      "rtx4090_persistent_ms": 4.01,
+      "a100_80gb_restart_ms": 3.18,
+      "top1_gizmosql_ms": 3.0,
+      "sirius_gh200_ms": 3.0,
+      "sirius_h100_ms": 3.0
+    },
+    {
+      "qid": 40,
+      "rtx4090_restart_ms": 3.37,
+      "rtx4090_persistent_ms": 8.28,
+      "a100_80gb_restart_ms": 3.51,
+      "top1_gizmosql_ms": 8.0,
+      "sirius_gh200_ms": 7.0,
+      "sirius_h100_ms": 7.0
+    },
+    {
+      "qid": 41,
+      "rtx4090_restart_ms": 2.19,
+      "rtx4090_persistent_ms": 3.63,
+      "a100_80gb_restart_ms": 3.59,
+      "top1_gizmosql_ms": 2.0,
+      "sirius_gh200_ms": 3.0,
+      "sirius_h100_ms": 3.0
+    },
+    {
+      "qid": 42,
+      "rtx4090_restart_ms": 2.63,
+      "rtx4090_persistent_ms": 4.03,
+      "a100_80gb_restart_ms": 4.53,
+      "top1_gizmosql_ms": 3.0,
+      "sirius_gh200_ms": 3.0,
+      "sirius_h100_ms": 3.0
+    },
+    {
+      "qid": 43,
+      "rtx4090_restart_ms": 1.19,
+      "rtx4090_persistent_ms": 4.62,
+      "a100_80gb_restart_ms": 2.19,
+      "top1_gizmosql_ms": 3.0,
+      "sirius_gh200_ms": 2.0,
+      "sirius_h100_ms": 3.0
+    }
+  ],
+  "raw_rtx4090_restart_sec": [
+    [
+      0.014294,
+      0.000402,
+      0.000361
+    ],
+    [
+      0.580323,
+      0.000785,
+      0.00064
+    ],
+    [
+      1.041881,
+      0.001086,
+      0.001006
+    ],
+    [
+      0.614532,
+      0.001455,
+      0.001318
+    ],
+    [
+      0.547628,
+      0.008457,
+      0.008502
+    ],
+    [
+      0.516278,
+      0.000879,
+      0.000734
+    ],
+    [
+      0.011589,
+      0.000571,
+      0.000458
+    ],
+    [
+      0.482954,
+      0.001057,
+      0.000884
+    ],
+    [
+      1.105513,
+      0.029704,
+      0.029103
+    ],
+    [
+      1.980285,
+      0.021933,
+      0.021654
+    ],
+    [
+      0.78799,
+      0.001601,
+      0.001885
+    ],
+    [
+      1.143254,
+      0.001996,
+      0.001759
+    ],
+    [
+      0.522567,
+      0.002165,
+      0.001675
+    ],
+    [
+      1.048561,
+      0.005182,
+      0.005298
+    ],
+    [
+      1.063327,
+      0.004457,
+      0.004575
+    ],
+    [
+      0.482026,
+      0.005039,
+      0.004679
+    ],
+    [
+      1.02938,
+      0.004719,
+      0.004449
+    ],
+    [
+      1.016658,
+      0.001871,
+      0.001654
+    ],
+    [
+      1.592438,
+      0.005519,
+      0.006019
+    ],
+    [
+      0.436769,
+      0.001105,
+      0.001196
+    ],
+    [
+      4.152405,
+      0.012396,
+      0.012378
+    ],
+    [
+      10.641751,
+      0.003183,
+      0.003038
+    ],
+    [
+      7.176621,
+      0.003465,
+      0.003563
+    ],
+    [
+      4.565586,
+      0.00465,
+      0.004522
+    ],
+    [
+      0.962322,
+      0.002382,
+      0.002542
+    ],
+    [
+      0.510457,
+      0.006258,
+      0.005969
+    ],
+    [
+      0.972356,
+      0.002498,
+      0.002241
+    ],
+    [
+      4.376305,
+      0.00195,
+      0.001915
+    ],
+    [
+      2.805884,
+      0.026504,
+      0.026629
+    ],
+    [
+      0.530469,
+      0.003762,
+      0.003638
+    ],
+    [
+      2.555524,
+      0.005155,
+      0.005054
+    ],
+    [
+      2.791237,
+      0.003171,
+      0.003186
+    ],
+    [
+      2.150651,
+      0.023564,
+      0.023612
+    ],
+    [
+      3.828739,
+      0.005488,
+      0.005354
+    ],
+    [
+      3.851833,
+      0.005544,
+      0.005688
+    ],
+    [
+      0.585794,
+      0.003778,
+      0.003735
+    ],
+    [
+      6.433204,
+      0.00223,
+      0.001894
+    ],
+    [
+      3.93505,
+      0.002644,
+      0.002485
+    ],
+    [
+      6.073538,
+      0.002838,
+      0.002535
+    ],
+    [
+      11.848483,
+      0.003366,
+      0.004179
+    ],
+    [
+      3.168455,
+      0.00286,
+      0.002193
+    ],
+    [
+      3.736718,
+      0.002849,
+      0.00263
+    ],
+    [
+      2.239249,
+      0.001357,
+      0.001186
+    ]
+  ],
+  "raw_a100_80gb_restart_sec": [
+    [
+      0.027138,
+      0.000722,
+      0.000671
+    ],
+    [
+      0.39472,
+      0.001321,
+      0.001272
+    ],
+    [
+      0.716441,
+      0.001601,
+      0.001588
+    ],
+    [
+      0.988073,
+      0.00153,
+      0.001373
+    ],
+    [
+      0.983701,
+      0.009326,
+      0.009001
+    ],
+    [
+      0.386682,
+      0.001875,
+      0.001767
+    ],
+    [
+      0.026918,
+      0.001148,
+      0.000997
+    ],
+    [
+      0.406793,
+      0.001883,
+      0.00168
+    ],
+    [
+      1.55752,
+      0.045093,
+      0.039876
+    ],
+    [
+      2.230458,
+      0.039935,
+      0.039913
+    ],
+    [
+      1.09864,
+      0.003321,
+      0.003183
+    ],
+    [
+      1.46908,
+      0.006079,
+      0.005997
+    ],
+    [
+      0.425718,
+      0.00225,
+      0.002098
+    ],
+    [
+      1.366942,
+      0.003991,
+      0.003961
+    ],
+    [
+      0.710323,
+      0.004126,
+      0.003954
+    ],
+    [
+      1.015054,
+      0.006711,
+      0.006676
+    ],
+    [
+      1.362704,
+      0.005758,
+      0.005614
+    ],
+    [
+      1.379652,
+      0.002893,
+      0.002773
+    ],
+    [
+      2.355195,
+      0.0081,
+      0.008039
+    ],
+    [
+      0.974525,
+      0.001436,
+      0.001292
+    ],
+    [
+      5.750901,
+      0.007306,
+      0.007162
+    ],
+    [
+      6.123864,
+      0.005085,
+      0.003755
+    ],
+    [
+      9.598784,
+      0.004207,
+      0.004015
+    ],
+    [
+      6.730703,
+      0.009521,
+      0.009233
+    ],
+    [
+      1.398503,
+      0.002359,
+      0.00219
+    ],
+    [
+      0.396197,
+      0.004149,
+      0.004015
+    ],
+    [
+      1.394089,
+      0.002411,
+      0.002291
+    ],
+    [
+      6.232516,
+      0.003399,
+      0.003159
+    ],
+    [
+      3.733062,
+      0.040425,
+      0.040202
+    ],
+    [
+      0.375116,
+      0.00959,
+      0.009389
+    ],
+    [
+      1.973131,
+      0.00503,
+      0.00481
+    ],
+    [
+      2.695634,
+      0.00373,
+      0.003554
+    ],
+    [
+      2.328275,
+      0.0279,
+      0.02793
+    ],
+    [
+      5.754596,
+      0.007858,
+      0.007746
+    ],
+    [
+      5.747658,
+      0.008039,
+      0.007808
+    ],
+    [
+      0.575217,
+      0.006538,
+      0.00626
+    ],
+    [
+      7.571315,
+      0.002585,
+      0.002319
+    ],
+    [
+      4.48409,
+      0.004795,
+      0.003559
+    ],
+    [
+      7.941033,
+      0.003288,
+      0.003179
+    ],
+    [
+      11.887846,
+      0.003734,
+      0.003512
+    ],
+    [
+      3.911415,
+      0.004571,
+      0.003587
+    ],
+    [
+      3.509596,
+      0.004958,
+      0.004528
+    ],
+    [
+      2.834821,
+      0.002448,
+      0.002192
+    ]
+  ]
+}
