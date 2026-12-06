@@ -409,11 +409,10 @@ static bool TryGpuCompositeStrCount(ExecutionContext &ctx, const NativePlan &p,
     }
 
     p.aggregate_backend.Wait();
-    if (!EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, str_si, store)) {
-        return false;
-    }
-    if (!fixed_specs.empty() &&
-        !EnsureGpuFixedCompColumns(ctx.client, dt, th, total_rows, fixed_specs, store)) {
+    std::vector<StorageIndex> comp_str_cols;
+    comp_str_cols.push_back(str_si);
+    if (!EnsureGpuMixedCompColumns(ctx.client, dt, th, total_rows, fixed_specs, comp_str_cols,
+                                   store)) {
         return false;
     }
 
@@ -588,10 +587,10 @@ static bool TryGpuStrDistinctGroup(ExecutionContext &ctx, const NativePlan &p,
     }
 
     p.aggregate_backend.Wait();
-    if (!EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, str_si, store)) {
-        return false;
-    }
-    if (!EnsureGpuFixedCompColumns(ctx.client, dt, th, total_rows, fixed_specs, store)) {
+    std::vector<StorageIndex> dist_str_cols;
+    dist_str_cols.push_back(str_si);
+    if (!EnsureGpuMixedCompColumns(ctx.client, dt, th, total_rows, fixed_specs, dist_str_cols,
+                                   store)) {
         return false;
     }
 
@@ -983,17 +982,21 @@ static bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
     }
 
     // Stage 3: Strict cost-ordered predicate-first chaining:
-    //   1) Load key_si (for key <> '') and l1_si (positive LIKE) as COL_VARCHAR_NATIVE_COMP first.
+    //   1) Load key_si (for key <> '') and l1_si (positive LIKE) concurrently as
+    //      COL_VARCHAR_NATIVE_COMP via EnsureGpuVarcharNativeCompColumns.
     //   2) If secondary predicate/payload columns (l2, min0, min1, distinct) are not yet loaded,
     //      probe surviving row IDs on GPU over (key <> '' AND like1) first so payload columns on
-    //      non-matching RowGroups are NEVER pinned or loaded!
-    //   3) Otherwise load remaining compressed columns and execute res_contains_grouped_agg.
+    //      non-matching RowGroups are NEVER pinned or loaded when selectivity is high!
+    //   3) Otherwise load ALL remaining compressed string & fixed columns concurrently via
+    //      EnsureGpuMixedCompColumns and execute res_contains_grouped_agg.
     if (!executed) {
-        if (!EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, key_si, store)) {
-            return false;
+        std::vector<StorageIndex> primary_str_cols;
+        primary_str_cols.push_back(key_si);
+        if (l1_cidx != key_cidx) {
+            primary_str_cols.push_back(l1_si);
         }
-        if (l1_cidx != key_cidx &&
-            !EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, l1_si, store)) {
+        if (!EnsureGpuVarcharNativeCompColumns(ctx.client, dt, th, total_rows, primary_str_cols,
+                                               store)) {
             return false;
         }
 
@@ -1007,8 +1010,9 @@ static bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
             (dist_idx != DConstants::INVALID_INDEX &&
              !GpuStrGroupIsFullFixedResident(store, th, total_rows, dist_cidx));
 
-        if (has_unloaded_extra && pruned_ok && store->res_filtered_topn != nullptr &&
-            store->res_sparse_contains_grouped != nullptr) {
+        const bool skip_probe_negated_only = (sf_like1->negate != 0 && !sf_key);
+        if (has_unloaded_extra && !skip_probe_negated_only && pruned_ok &&
+            store->res_filtered_topn != nullptr && store->res_sparse_contains_grouped != nullptr) {
             const tqex_gpu_store::ColKey k_key = {th, total_rows, key_cidx, 0u};
             const tqex_gpu_store::ColKey l1_key = {th, total_rows, l1_cidx, 0u};
             if (store->has_col(k_key) == tqex_gpu_store::COL_VARCHAR_NATIVE_COMP &&
@@ -1063,22 +1067,25 @@ static bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
             std::unordered_set<uint32_t> loaded_str;
             loaded_str.insert(key_cidx);
             loaded_str.insert(l1_cidx);
-            if (sf_like2 && loaded_str.insert(l2_cidx).second &&
-                !EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, l2_si, store)) {
-                return false;
+            std::vector<StorageIndex> extra_str_cols;
+            if (sf_like2 && loaded_str.insert(l2_cidx).second) {
+                extra_str_cols.push_back(l2_si);
             }
-            if (num_min >= 1 && loaded_str.insert(m0_cidx).second &&
-                !EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, m0_si, store)) {
-                return false;
+            if (num_min >= 1 && loaded_str.insert(m0_cidx).second) {
+                extra_str_cols.push_back(m0_si);
             }
-            if (num_min >= 2 && loaded_str.insert(m1_cidx).second &&
-                !EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, m1_si, store)) {
-                return false;
+            if (num_min >= 2 && loaded_str.insert(m1_cidx).second) {
+                extra_str_cols.push_back(m1_si);
             }
-            if (dist_idx != DConstants::INVALID_INDEX &&
-                !EnsureGpuFixedCompColumn(ctx.client, dt, th, total_rows, dist_si, dist_type,
-                                          store)) {
-                return false;
+            std::vector<GpuFixedCompColSpec> extra_fixed_cols;
+            if (dist_idx != DConstants::INVALID_INDEX) {
+                extra_fixed_cols.push_back(GpuFixedCompColSpec(dist_si, dist_type));
+            }
+            if (!extra_str_cols.empty() || !extra_fixed_cols.empty()) {
+                if (!EnsureGpuMixedCompColumns(ctx.client, dt, th, total_rows, extra_fixed_cols,
+                                               extra_str_cols, store)) {
+                    return false;
+                }
             }
 
             emitted.clear();

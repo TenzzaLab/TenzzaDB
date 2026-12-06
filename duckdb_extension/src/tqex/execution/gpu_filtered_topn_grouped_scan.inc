@@ -1136,8 +1136,74 @@ static bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
             std::vector<tqex::RowGroupInfo> active_rgs;
             std::vector<uint32_t> active_rg_ids;
             size_t loaded_end = 0u;
-            size_t batch_sz = 1u;
             size_t upper_bound_end = pr.surviving.size();
+
+            // Check whether a leading prefix of pr.surviving is ALREADY resident in
+            // GpuSparseRgCache for all required non-full-resident columns (order keys + predicates).
+            // On Cold (cached_prefix_len == 0), start at batch_sz = 1 for minimal I/O; on Hot,
+            // process the entire resident prefix in ONE single res_sparse_filtered_topn call!
+            size_t cached_prefix_len = 0u;
+            if (store->has_sparse_rg != nullptr) {
+                struct SparseReqCol {
+                    uint32_t cidx;
+                    int32_t layout;
+                };
+                std::vector<SparseReqCol> req_cols;
+                std::unordered_set<uint32_t> req_seen;
+                auto add_req_fixed = [&](uint32_t cidx) {
+                    if (!req_seen.insert(cidx).second) return;
+                    if (GpuFiltTopNIsFullFixedResident(store, th, total_rows, cidx)) return;
+                    SparseReqCol rc_item;
+                    rc_item.cidx = cidx;
+                    rc_item.layout = tqex_gpu_store::COL_FIXED_COMP;
+                    req_cols.push_back(rc_item);
+                };
+                auto add_req_str = [&](uint32_t cidx) {
+                    if (!req_seen.insert(cidx).second) return;
+                    if (GpuFiltTopNIsFullStrResident(store, th, total_rows, cidx)) return;
+                    SparseReqCol rc_item;
+                    rc_item.cidx = cidx;
+                    rc_item.layout = tqex_gpu_store::COL_VARCHAR_NATIVE_COMP;
+                    req_cols.push_back(rc_item);
+                };
+                for (size_t p = 0; p < pset.fixed_preds.size(); ++p) {
+                    add_req_fixed(spec.preds[p].col_idx);
+                }
+                for (size_t k = 0; k < plan.ordered_sort_keys.size(); ++k) {
+                    if (spec.order_is_str[k]) {
+                        add_req_str(spec.order_col_idx[k]);
+                    } else {
+                        add_req_fixed(spec.order_col_idx[k]);
+                    }
+                }
+                if (pset.has_nonempty_str) add_req_str(spec.nonempty_str_col_idx);
+                if (pset.has_like) add_req_str(spec.like_col_idx);
+                if (req_cols.empty()) {
+                    SparseReqCol anchor;
+                    anchor.cidx = spec.order_col_idx[0];
+                    anchor.layout = tqex_gpu_store::COL_FIXED_COMP;
+                    req_cols.push_back(anchor);
+                }
+
+                for (size_t i = 0; i < upper_bound_end; ++i) {
+                    const uint32_t rg_idx = pr.surviving[i].rg_idx;
+                    bool all_cached = true;
+                    for (size_t c = 0; c < req_cols.size(); ++c) {
+                        if (store->has_sparse_rg(th, total_rows, req_cols[c].cidx, rg_idx) !=
+                            req_cols[c].layout) {
+                            all_cached = false;
+                            break;
+                        }
+                    }
+                    if (!all_cached) {
+                        break;
+                    }
+                    ++cached_prefix_len;
+                }
+            }
+
+            bool first_cached_batch = (cached_prefix_len > 0u);
+            size_t batch_sz = first_cached_batch ? cached_prefix_len : 1u;
             bool prog_ok = true;
 
             while (loaded_end < upper_bound_end) {
@@ -1236,7 +1302,12 @@ static bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
                         }
                     }
                 }
-                batch_sz = std::min<size_t>(batch_sz * 2u, 64u);
+                if (first_cached_batch) {
+                    first_cached_batch = false;
+                    batch_sz = 1u;
+                } else {
+                    batch_sz = std::min<size_t>(batch_sz * 2u, 64u);
+                }
             }
             if (GpuFiltTopNTraceEnabled() && executed_sparse) {
                 std::fprintf(stderr,
@@ -1285,11 +1356,6 @@ static bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
                 fixed_specs.push_back(GpuFixedCompColSpec(ord_si[k], plan.ordered_sort_keys[k].type));
             }
         }
-        if (!fixed_specs.empty() &&
-            !EnsureGpuFixedCompColumns(ctx.client, dt, th, total_rows, fixed_specs, store)) {
-            return false;
-        }
-
         std::vector<StorageIndex> str_cols;
         if (pset.has_like) str_cols.push_back(like_si);
         if (pset.has_nonempty_str) str_cols.push_back(ne_si);
@@ -1298,14 +1364,9 @@ static bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
         }
         if (direct_single_str) str_cols.push_back(emit_str_si);
 
-        std::unordered_set<uint32_t> str_loaded;
-        for (size_t i = 0; i < str_cols.size(); ++i) {
-            const uint32_t cidx = static_cast<uint32_t>(str_cols[i].GetPrimaryIndex());
-            if (!str_loaded.insert(cidx).second) continue;
-            if (!EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, str_cols[i],
-                                                  store)) {
-                return false;
-            }
+        if (!EnsureGpuMixedCompColumns(ctx.client, dt, th, total_rows, fixed_specs, str_cols,
+                                       store)) {
+            return false;
         }
 
         // If string primary ORDER BY uses COL_VARCHAR_NATIVE_COMP, NativeVarcharFilteredTopN
@@ -2064,26 +2125,16 @@ static bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan
             fixed_specs.push_back(GpuFixedCompColSpec(case_c0_si, scan.output_types[case_c0_slot]));
             fixed_specs.push_back(GpuFixedCompColSpec(case_c1_si, scan.output_types[case_c1_slot]));
         }
-        if (!fixed_specs.empty() &&
-            !EnsureGpuFixedCompColumns(ctx.client, dt, th, total_rows, fixed_specs, store)) {
-            return false;
-        }
-
-        std::unordered_set<uint32_t> str_loaded;
+        std::vector<StorageIndex> str_cols;
         if (pset.has_nonempty_str) {
-            const uint32_t cidx = static_cast<uint32_t>(ne_si.GetPrimaryIndex());
-            if (str_loaded.insert(cidx).second &&
-                !EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, ne_si, store)) {
-                return false;
-            }
+            str_cols.push_back(ne_si);
         }
         for (uint32_t k = 0u; k < num_str_keys; ++k) {
-            const uint32_t cidx = static_cast<uint32_t>(str_key_si[k].GetPrimaryIndex());
-            if (str_loaded.insert(cidx).second &&
-                !EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, str_key_si[k],
-                                                  store)) {
-                return false;
-            }
+            str_cols.push_back(str_key_si[k]);
+        }
+        if (!EnsureGpuMixedCompColumns(ctx.client, dt, th, total_rows, fixed_specs, str_cols,
+                                       store)) {
+            return false;
         }
 
         rows.clear();

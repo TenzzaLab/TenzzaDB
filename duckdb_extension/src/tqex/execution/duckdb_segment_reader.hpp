@@ -32,6 +32,7 @@
 #include "duckdb/transaction/local_storage.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -39,6 +40,7 @@
 #include <deque>
 #include <limits>
 #include <memory>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -1153,11 +1155,14 @@ inline bool ReadPersistentFixedRowGroupSegments(RowGroup *rg, idx_t col_primary_
     }
 }
 
-// Reads all persistent fixed-width segments for a single column across an entire table.
+// Reads all persistent fixed-width segments for a single column across an entire table,
+// parallelizing across contiguous RowGroup ranges when num_rgs >= 16 while keeping the main
+// thread's TableScanState / checkpoint_lock alive for the entire duration.
 template <class T>
-inline bool ReadPersistentFixedColumnSegments(ClientContext &ctx, DuckTableEntry &dt,
-                                              StorageIndex col_idx,
-                                              FixedCompSegmentBatch &out) {
+inline bool ReadPersistentFixedColumnSegmentsParallel(ClientContext &ctx, DuckTableEntry &dt,
+                                                      StorageIndex col_idx,
+                                                      FixedCompSegmentBatch &out,
+                                                      size_t max_threads) {
     out.Clear();
     if (!IsReadOnlyCheckpointedTableForSegments(ctx, dt)) {
         return false;
@@ -1178,6 +1183,7 @@ inline bool ReadPersistentFixedColumnSegments(ClientContext &ctx, DuckTableEntry
     RowGroupCollection &coll = rg0->GetCollection();
     const idx_t col_primary = col_idx.GetPrimaryIndex();
 
+    std::vector<RowGroup *> rgs;
     for (int64_t rg_idx = 0;; ++rg_idx) {
         RowGroup *rg = coll.GetRowGroup(rg_idx);
         if (!rg) {
@@ -1185,23 +1191,128 @@ inline bool ReadPersistentFixedColumnSegments(ClientContext &ctx, DuckTableEntry
         }
         const idx_t rg_count = rg->count.load();
         if (rg->GetCommittedRowCount() != rg_count) {
+            return false;
+        }
+        if (rg_count > 0) {
+            rgs.push_back(rg);
+        }
+    }
+    if (rgs.empty()) {
+        return false;
+    }
+
+    const size_t num_rgs = rgs.size();
+    const size_t capped_threads = std::max<size_t>(1u, std::min<size_t>(8u, max_threads));
+    const size_t num_threads =
+        (num_rgs >= 16u && capped_threads > 1u)
+            ? std::min<size_t>(capped_threads, std::max<size_t>(1u, num_rgs / 8u))
+            : 1u;
+
+    if (num_threads <= 1u) {
+        out.segs.reserve(num_rgs * 2u);
+        try {
+            for (size_t i = 0; i < num_rgs; ++i) {
+                RowGroup *rg = rgs[i];
+                const idx_t rg_count = rg->count.load();
+                if (!RowGroupCollection::InitializeScanInRowGroup(st.table_state, coll, *rg, 0,
+                                                                  rg->start + rg_count)) {
+                    out.Clear();
+                    return false;
+                }
+                if (!ReadPersistentFixedRowGroupSegments<T>(
+                        rg, col_primary, st.table_state.column_scans[0],
+                        static_cast<uint64_t>(rg->start), out)) {
+                    out.Clear();
+                    return false;
+                }
+            }
+        } catch (...) {
             out.Clear();
             return false;
         }
-        if (rg_count == 0) {
-            continue;
-        }
-        if (!RowGroupCollection::InitializeScanInRowGroup(st.table_state, coll, *rg, 0,
-                                                          rg->start + rg_count)) {
+        if (out.total_rows != total_rows) {
             out.Clear();
             return false;
         }
-        if (!ReadPersistentFixedRowGroupSegments<T>(rg, col_primary,
-                                                    st.table_state.column_scans[0],
-                                                    static_cast<uint64_t>(rg->start), out)) {
-            out.Clear();
-            return false;
+        return true;
+    }
+
+    std::deque<FixedCompSegmentBatch> worker_batches(num_threads);
+    std::atomic<bool> failed(false);
+
+    auto worker_fn = [&](size_t t) {
+        try {
+            const size_t rg_begin = (num_rgs * t) / num_threads;
+            const size_t rg_end = (num_rgs * (t + 1u)) / num_threads;
+            if (rg_begin >= rg_end) {
+                return;
+            }
+            FixedCompSegmentBatch &wbatch = worker_batches[t];
+            wbatch.segs.reserve((rg_end - rg_begin) * 2u);
+
+            vector<StorageIndex> local_col_ids;
+            local_col_ids.push_back(col_idx);
+            TableScanState local_st;
+            local_st.Initialize(std::move(local_col_ids), ctx, nullptr);
+
+            for (size_t i = rg_begin; i < rg_end; ++i) {
+                if (failed.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                RowGroup *rg = rgs[i];
+                const idx_t rg_count = rg->count.load();
+                if (!RowGroupCollection::InitializeScanInRowGroup(local_st.table_state, coll, *rg,
+                                                                  0, rg->start + rg_count)) {
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+                if (!ReadPersistentFixedRowGroupSegments<T>(
+                        rg, col_primary, local_st.table_state.column_scans[0],
+                        static_cast<uint64_t>(rg->start), wbatch)) {
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+            }
+        } catch (...) {
+            failed.store(true, std::memory_order_release);
         }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(num_threads - 1u);
+    try {
+        for (size_t t = 1u; t < num_threads; ++t) {
+            threads.push_back(std::thread(worker_fn, t));
+        }
+    } catch (...) {
+        failed.store(true, std::memory_order_release);
+        for (size_t i = 0; i < threads.size(); ++i) {
+            if (threads[i].joinable()) {
+                threads[i].join();
+            }
+        }
+        out.Clear();
+        return false;
+    }
+    worker_fn(0u);
+    for (size_t i = 0; i < threads.size(); ++i) {
+        if (threads[i].joinable()) {
+            threads[i].join();
+        }
+    }
+
+    if (failed.load(std::memory_order_acquire)) {
+        out.Clear();
+        return false;
+    }
+
+    size_t total_segs = 0u;
+    for (size_t t = 0; t < num_threads; ++t) {
+        total_segs += worker_batches[t].segs.size();
+    }
+    out.segs.reserve(total_segs);
+    for (size_t t = 0; t < num_threads; ++t) {
+        out.AppendFrom(worker_batches[t]);
     }
     if (out.total_rows != total_rows) {
         out.Clear();
@@ -1210,9 +1321,18 @@ inline bool ReadPersistentFixedColumnSegments(ClientContext &ctx, DuckTableEntry
     return true;
 }
 
+template <class T>
 inline bool ReadPersistentFixedColumnSegments(ClientContext &ctx, DuckTableEntry &dt,
-                                              StorageIndex col_idx, const LogicalType &col_type,
+                                              StorageIndex col_idx,
                                               FixedCompSegmentBatch &out) {
+    return ReadPersistentFixedColumnSegmentsParallel<T>(ctx, dt, col_idx, out, 8u);
+}
+
+inline bool ReadPersistentFixedColumnSegmentsParallel(ClientContext &ctx, DuckTableEntry &dt,
+                                                      StorageIndex col_idx,
+                                                      const LogicalType &col_type,
+                                                      FixedCompSegmentBatch &out,
+                                                      size_t max_threads) {
     uint8_t src_w = 0u;
     uint8_t is_signed = 1u;
     if (!ResolveFixedLogicalType(col_type, src_w, is_signed)) {
@@ -1220,27 +1340,41 @@ inline bool ReadPersistentFixedColumnSegments(ClientContext &ctx, DuckTableEntry
     }
     if (is_signed) {
         if (src_w == 1u) {
-            return ReadPersistentFixedColumnSegments<int8_t>(ctx, dt, col_idx, out);
+            return ReadPersistentFixedColumnSegmentsParallel<int8_t>(ctx, dt, col_idx, out,
+                                                                     max_threads);
         }
         if (src_w == 2u) {
-            return ReadPersistentFixedColumnSegments<int16_t>(ctx, dt, col_idx, out);
+            return ReadPersistentFixedColumnSegmentsParallel<int16_t>(ctx, dt, col_idx, out,
+                                                                      max_threads);
         }
         if (src_w == 4u) {
-            return ReadPersistentFixedColumnSegments<int32_t>(ctx, dt, col_idx, out);
+            return ReadPersistentFixedColumnSegmentsParallel<int32_t>(ctx, dt, col_idx, out,
+                                                                      max_threads);
         }
-        return ReadPersistentFixedColumnSegments<int64_t>(ctx, dt, col_idx, out);
+        return ReadPersistentFixedColumnSegmentsParallel<int64_t>(ctx, dt, col_idx, out,
+                                                                  max_threads);
     } else {
         if (src_w == 1u) {
-            return ReadPersistentFixedColumnSegments<uint8_t>(ctx, dt, col_idx, out);
+            return ReadPersistentFixedColumnSegmentsParallel<uint8_t>(ctx, dt, col_idx, out,
+                                                                      max_threads);
         }
         if (src_w == 2u) {
-            return ReadPersistentFixedColumnSegments<uint16_t>(ctx, dt, col_idx, out);
+            return ReadPersistentFixedColumnSegmentsParallel<uint16_t>(ctx, dt, col_idx, out,
+                                                                       max_threads);
         }
         if (src_w == 4u) {
-            return ReadPersistentFixedColumnSegments<uint32_t>(ctx, dt, col_idx, out);
+            return ReadPersistentFixedColumnSegmentsParallel<uint32_t>(ctx, dt, col_idx, out,
+                                                                       max_threads);
         }
-        return ReadPersistentFixedColumnSegments<uint64_t>(ctx, dt, col_idx, out);
+        return ReadPersistentFixedColumnSegmentsParallel<uint64_t>(ctx, dt, col_idx, out,
+                                                                   max_threads);
     }
+}
+
+inline bool ReadPersistentFixedColumnSegments(ClientContext &ctx, DuckTableEntry &dt,
+                                              StorageIndex col_idx, const LogicalType &col_type,
+                                              FixedCompSegmentBatch &out) {
+    return ReadPersistentFixedColumnSegmentsParallel(ctx, dt, col_idx, col_type, out, 8u);
 }
 
 // Convenience helper for sparse-RG loading: initializes a scan in a specific RowGroup of `coll`
@@ -1285,11 +1419,72 @@ struct FsstSegmentSymTables {
     uint64_t sym_has_nl[4];
 };
 
+// Pointer-stable slab allocator for FSST symbol tables: amortizes per-segment heap allocations
+// across 64-entry slabs while preserving all raw pointers across AppendFrom and rollback.
+struct FsstSymTableSlab {
+    static const size_t kCapacity = 64u;
+    FsstSegmentSymTables entries[kCapacity];
+    size_t used;
+    FsstSymTableSlab() : used(0u) {}
+};
+
+struct FsstSymTablePool {
+    std::vector<std::unique_ptr<FsstSymTableSlab> > slabs;
+
+    struct Bookmark {
+        size_t slab_count;
+        size_t last_used;
+    };
+
+    void Clear() { slabs.clear(); }
+
+    Bookmark Save() const {
+        Bookmark bm;
+        bm.slab_count = slabs.size();
+        bm.last_used = slabs.empty() ? 0u : slabs.back()->used;
+        return bm;
+    }
+
+    void Restore(const Bookmark &bm) {
+        if (slabs.size() > bm.slab_count) {
+            slabs.resize(bm.slab_count);
+        }
+        if (!slabs.empty()) {
+            slabs.back()->used = bm.last_used;
+        }
+    }
+
+    FsstSegmentSymTables *Alloc() {
+        if (slabs.empty() || slabs.back()->used >= FsstSymTableSlab::kCapacity) {
+            slabs.push_back(std::unique_ptr<FsstSymTableSlab>(new FsstSymTableSlab()));
+        }
+        FsstSymTableSlab *slab = slabs.back().get();
+        return &slab->entries[slab->used++];
+    }
+
+    void PopLast() {
+        if (!slabs.empty() && slabs.back()->used > 0u) {
+            --slabs.back()->used;
+        }
+    }
+
+    void AppendFrom(FsstSymTablePool &src) {
+        if (src.slabs.empty()) {
+            return;
+        }
+        slabs.reserve(slabs.size() + src.slabs.size());
+        for (size_t i = 0; i < src.slabs.size(); ++i) {
+            slabs.push_back(std::move(src.slabs[i]));
+        }
+        src.slabs.clear();
+    }
+};
+
 struct VarcharNativeSegmentBatch {
     std::vector<tqex_gpu_store::TqexVarcharNativeSegInput> segs;
     SegmentPinOwner owner;
-    // Pointer-stable heap-allocated symbol tables so AppendFrom preserves all raw pointers.
-    std::vector<std::unique_ptr<FsstSegmentSymTables> > fsst_syms;
+    // Pointer-stable slab-allocated symbol tables so AppendFrom preserves all raw pointers.
+    FsstSymTablePool fsst_syms;
     // Owned flat buffers for per-segment >4 KB overflow fallback materialization.
     std::deque<std::vector<uint32_t> > owned_flat_ends;
     std::deque<std::vector<uint8_t> > owned_flat_bytes;
@@ -1302,7 +1497,7 @@ struct VarcharNativeSegmentBatch {
     void Clear() {
         segs.clear();
         owner.Clear();
-        fsst_syms.clear();
+        fsst_syms.Clear();
         owned_flat_ends.clear();
         owned_flat_bytes.clear();
         total_rows = 0;
@@ -1316,10 +1511,7 @@ struct VarcharNativeSegmentBatch {
         }
         segs.insert(segs.end(), src.segs.begin(), src.segs.end());
         owner.AppendFrom(src.owner);
-        for (size_t i = 0; i < src.fsst_syms.size(); ++i) {
-            fsst_syms.push_back(std::move(src.fsst_syms[i]));
-        }
-        src.fsst_syms.clear();
+        fsst_syms.AppendFrom(src.fsst_syms);
         for (size_t i = 0; i < src.owned_flat_ends.size(); ++i) {
             owned_flat_ends.push_back(std::move(src.owned_flat_ends[i]));
         }
@@ -1348,8 +1540,7 @@ struct VarcharNativeSegmentBatch {
 // Fails closed cleanly (returns false) on DICT_FSST, ZSTD, transient, or overflow segments.
 inline bool ReadPersistentVarcharSegment(
     ColumnSegment *seg, uint64_t row_start_out, const BaseStatistics *rg_stats,
-    ColumnScanState &col_scan, SegmentPinOwner &owner,
-    std::vector<std::unique_ptr<FsstSegmentSymTables> > &fsst_syms,
+    ColumnScanState &col_scan, SegmentPinOwner &owner, FsstSymTablePool &fsst_syms,
     tqex_gpu_store::TqexVarcharNativeSegInput &out) {
     if (!seg || !seg->block || seg->segment_type != ColumnSegmentType::PERSISTENT ||
         seg->type.InternalType() != PhysicalType::VARCHAR) {
@@ -1511,29 +1702,37 @@ inline bool ReadPersistentVarcharSegment(
             return false;
         }
 
-        std::unique_ptr<FsstSegmentSymTables> syms(new FsstSegmentSymTables());
-        std::memset(syms.get(), 0, sizeof(FsstSegmentSymTables));
-        const size_t sym_avail = static_cast<size_t>(dict_end - sym_off);
-        const size_t sym_bytes =
-            ImportFsstDecoder(base + sym_off, sym_avail, syms->sym_table, syms->sym_len,
-                              syms->sym_utf8_len, syms->sym_has_nl);
-
         bool has_symtable = false;
         const uint8_t *payload_ptr = nullptr;
         uint32_t payload_len = 0u;
-        if (sym_bytes > 0u) {
-            has_symtable = true;
-            const uint64_t payload_off =
-                static_cast<uint64_t>(sym_off) + static_cast<uint64_t>(sym_bytes);
-            if (payload_off > static_cast<uint64_t>(dict_end)) {
-                return false;
+        FsstSegmentSymTables *syms = nullptr;
+        const size_t sym_avail = static_cast<size_t>(dict_end - sym_off);
+        if (sym_avail >= 17u) {
+            syms = fsst_syms.Alloc();
+            const size_t sym_bytes =
+                ImportFsstDecoder(base + sym_off, sym_avail, syms->sym_table, syms->sym_len,
+                                  syms->sym_utf8_len, syms->sym_has_nl);
+            if (sym_bytes > 0u) {
+                const uint64_t payload_off =
+                    static_cast<uint64_t>(sym_off) + static_cast<uint64_t>(sym_bytes);
+                if (payload_off > static_cast<uint64_t>(dict_end)) {
+                    fsst_syms.PopLast();
+                    return false;
+                }
+                has_symtable = true;
+                payload_len = static_cast<uint32_t>(static_cast<uint64_t>(dict_end) - payload_off);
+                payload_ptr = (payload_len > 0u) ? (base + payload_off) : nullptr;
+            } else {
+                fsst_syms.PopLast();
+                syms = nullptr;
             }
-            payload_len = static_cast<uint32_t>(static_cast<uint64_t>(dict_end) - payload_off);
-            payload_ptr = (payload_len > 0u) ? (base + payload_off) : nullptr;
         }
 
         ValiditySegmentView vview;
         if (!ReadValiditySegmentView(seg, rg_stats, col_scan, owner, vview)) {
+            if (has_symtable) {
+                fsst_syms.PopLast();
+            }
             return false;
         }
 
@@ -1557,13 +1756,11 @@ inline bool ReadPersistentVarcharSegment(
         out.idx_ptr = nullptr;
         out.bytes_len = payload_len;
         out.bytes_ptr = payload_ptr;
-        if (has_symtable) {
-            fsst_syms.push_back(std::move(syms));
-            const FsstSegmentSymTables *stable = fsst_syms.back().get();
-            out.fsst_sym_table = stable->sym_table;
-            out.fsst_sym_len = stable->sym_len;
-            out.fsst_sym_utf8_len = stable->sym_utf8_len;
-            out.fsst_sym_has_nl = stable->sym_has_nl;
+        if (has_symtable && syms) {
+            out.fsst_sym_table = syms->sym_table;
+            out.fsst_sym_len = syms->sym_len;
+            out.fsst_sym_utf8_len = syms->sym_utf8_len;
+            out.fsst_sym_has_nl = syms->sym_has_nl;
         }
         return true;
     }
@@ -1848,7 +2045,7 @@ inline bool ReadPersistentVarcharRowGroupSegments(RowGroup *rg, idx_t col_primar
     const size_t orig_pins = out.owner.pins.size();
     const size_t orig_valid = out.owner.owned_valid_words.size();
     const size_t orig_u32 = out.owner.owned_u32_bufs.size();
-    const size_t orig_fsst = out.fsst_syms.size();
+    const FsstSymTablePool::Bookmark orig_fsst = out.fsst_syms.Save();
     const size_t orig_flat_ends = out.owned_flat_ends.size();
     const size_t orig_flat_bytes = out.owned_flat_bytes.size();
     const uint64_t orig_total = out.total_rows;
@@ -1866,7 +2063,7 @@ inline bool ReadPersistentVarcharRowGroupSegments(RowGroup *rg, idx_t col_primar
         while (out.owner.owned_u32_bufs.size() > orig_u32) {
             out.owner.owned_u32_bufs.pop_back();
         }
-        out.fsst_syms.resize(orig_fsst);
+        out.fsst_syms.Restore(orig_fsst);
         while (out.owned_flat_ends.size() > orig_flat_ends) {
             out.owned_flat_ends.pop_back();
         }
@@ -1921,10 +2118,11 @@ inline bool ReadPersistentVarcharRowGroupSegments(RowGroup *rg, idx_t col_primar
     return true;
 }
 
-inline bool ReadPersistentVarcharColumnSegments(ClientContext &ctx, DuckTableEntry &dt,
-                                                StorageIndex col_idx,
-                                                VarcharNativeSegmentBatch &out,
-                                                bool allow_overflow_seg_fallback = true) {
+inline bool ReadPersistentVarcharColumnSegmentsParallel(ClientContext &ctx, DuckTableEntry &dt,
+                                                        StorageIndex col_idx,
+                                                        VarcharNativeSegmentBatch &out,
+                                                        bool allow_overflow_seg_fallback,
+                                                        size_t max_threads) {
     out.Clear();
     if (!IsReadOnlyCheckpointedTableForSegments(ctx, dt)) {
         return false;
@@ -1945,6 +2143,7 @@ inline bool ReadPersistentVarcharColumnSegments(ClientContext &ctx, DuckTableEnt
     RowGroupCollection &coll = rg0->GetCollection();
     const idx_t col_primary = col_idx.GetPrimaryIndex();
 
+    std::vector<RowGroup *> rgs;
     for (int64_t rg_idx = 0;; ++rg_idx) {
         RowGroup *rg = coll.GetRowGroup(rg_idx);
         if (!rg) {
@@ -1952,30 +2151,142 @@ inline bool ReadPersistentVarcharColumnSegments(ClientContext &ctx, DuckTableEnt
         }
         const idx_t rg_count = rg->count.load();
         if (rg->GetCommittedRowCount() != rg_count) {
+            return false;
+        }
+        if (rg_count > 0) {
+            rgs.push_back(rg);
+        }
+    }
+    if (rgs.empty()) {
+        return false;
+    }
+
+    const size_t num_rgs = rgs.size();
+    const size_t capped_threads = std::max<size_t>(1u, std::min<size_t>(8u, max_threads));
+    const size_t num_threads =
+        (num_rgs >= 16u && capped_threads > 1u)
+            ? std::min<size_t>(capped_threads, std::max<size_t>(1u, num_rgs / 8u))
+            : 1u;
+
+    if (num_threads <= 1u) {
+        out.segs.reserve(num_rgs * 8u);
+        try {
+            for (size_t i = 0; i < num_rgs; ++i) {
+                RowGroup *rg = rgs[i];
+                const idx_t rg_count = rg->count.load();
+                if (!RowGroupCollection::InitializeScanInRowGroup(st.table_state, coll, *rg, 0,
+                                                                  rg->start + rg_count)) {
+                    out.Clear();
+                    return false;
+                }
+                if (!ReadPersistentVarcharRowGroupSegments(
+                        rg, col_primary, st.table_state.column_scans[0],
+                        static_cast<uint64_t>(rg->start), out, allow_overflow_seg_fallback)) {
+                    out.Clear();
+                    return false;
+                }
+            }
+        } catch (...) {
             out.Clear();
             return false;
         }
-        if (rg_count == 0) {
-            continue;
-        }
-        if (!RowGroupCollection::InitializeScanInRowGroup(st.table_state, coll, *rg, 0,
-                                                          rg->start + rg_count)) {
+        if (out.total_rows != total_rows) {
             out.Clear();
             return false;
         }
-        if (!ReadPersistentVarcharRowGroupSegments(rg, col_primary,
-                                                   st.table_state.column_scans[0],
-                                                   static_cast<uint64_t>(rg->start), out,
-                                                   allow_overflow_seg_fallback)) {
-            out.Clear();
-            return false;
+        return true;
+    }
+
+    std::deque<VarcharNativeSegmentBatch> worker_batches(num_threads);
+    std::atomic<bool> failed(false);
+
+    auto worker_fn = [&](size_t t) {
+        try {
+            const size_t rg_begin = (num_rgs * t) / num_threads;
+            const size_t rg_end = (num_rgs * (t + 1u)) / num_threads;
+            if (rg_begin >= rg_end) {
+                return;
+            }
+            VarcharNativeSegmentBatch &wbatch = worker_batches[t];
+            wbatch.segs.reserve((rg_end - rg_begin) * 8u);
+
+            vector<StorageIndex> local_col_ids;
+            local_col_ids.push_back(col_idx);
+            TableScanState local_st;
+            local_st.Initialize(std::move(local_col_ids), ctx, nullptr);
+
+            for (size_t i = rg_begin; i < rg_end; ++i) {
+                if (failed.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                RowGroup *rg = rgs[i];
+                const idx_t rg_count = rg->count.load();
+                if (!RowGroupCollection::InitializeScanInRowGroup(local_st.table_state, coll, *rg,
+                                                                  0, rg->start + rg_count)) {
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+                if (!ReadPersistentVarcharRowGroupSegments(
+                        rg, col_primary, local_st.table_state.column_scans[0],
+                        static_cast<uint64_t>(rg->start), wbatch, allow_overflow_seg_fallback)) {
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+            }
+        } catch (...) {
+            failed.store(true, std::memory_order_release);
         }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(num_threads - 1u);
+    try {
+        for (size_t t = 1u; t < num_threads; ++t) {
+            threads.push_back(std::thread(worker_fn, t));
+        }
+    } catch (...) {
+        failed.store(true, std::memory_order_release);
+        for (size_t i = 0; i < threads.size(); ++i) {
+            if (threads[i].joinable()) {
+                threads[i].join();
+            }
+        }
+        out.Clear();
+        return false;
+    }
+    worker_fn(0u);
+    for (size_t i = 0; i < threads.size(); ++i) {
+        if (threads[i].joinable()) {
+            threads[i].join();
+        }
+    }
+
+    if (failed.load(std::memory_order_acquire)) {
+        out.Clear();
+        return false;
+    }
+
+    size_t total_segs = 0u;
+    for (size_t t = 0; t < num_threads; ++t) {
+        total_segs += worker_batches[t].segs.size();
+    }
+    out.segs.reserve(total_segs);
+    for (size_t t = 0; t < num_threads; ++t) {
+        out.AppendFrom(worker_batches[t]);
     }
     if (out.total_rows != total_rows) {
         out.Clear();
         return false;
     }
     return true;
+}
+
+inline bool ReadPersistentVarcharColumnSegments(ClientContext &ctx, DuckTableEntry &dt,
+                                                StorageIndex col_idx,
+                                                VarcharNativeSegmentBatch &out,
+                                                bool allow_overflow_seg_fallback = true) {
+    return ReadPersistentVarcharColumnSegmentsParallel(ctx, dt, col_idx, out,
+                                                       allow_overflow_seg_fallback, 8u);
 }
 
 inline bool ReadPersistentVarcharRowGroupByIdx(ClientContext &ctx, RowGroupCollection &coll,
