@@ -7,6 +7,11 @@
 #include "tqex_execution_mode.hpp"
 #include "tqex_optimizer_hook.hpp"
 #include "tqex/native_aggregate_backend.hpp"
+#include "execution/duckdb_storage_stats.hpp"
+#include "execution/gpu_upload_lock.hpp"
+#ifdef TQEX_PACKED_VARCHAR_130
+#include "execution/duckdb_segment_reader.hpp"
+#endif
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -117,36 +122,12 @@ bool DeviceAllowsGpu0(ClientContext &context) {
 }
 
 const GpuColumnStoreAPI *ResolveSubtreeGpuStore() {
-    struct StoreHolder {
-        std::mutex mu;
-        bool initialized = false;
-        shared_ptr<NativeAggregateBackend> backend;
-        const GpuColumnStoreAPI *api = nullptr;
-    };
-    static StoreHolder holder;
-    std::lock_guard<std::mutex> lk(holder.mu);
-    if (holder.initialized) {
-        return holder.api;
-    }
-    holder.initialized = true;
     try {
-        NativeAggregateBackendRequirements reqs {};
-        std::shared_future<void> ready;
-        std::shared_future<shared_ptr<NativeAggregateBackend>> full;
-        auto opened = NativeAggregateBackend::OpenFastScan(
-            reqs, NativeAggregateBackend::FastScanKind::FIXED_REDUCE, ready, full);
-        if (!opened) {
-            return nullptr;
-        }
-        // Only run the fast-library device probe; never dereference `full` (which would load LibTorch).
-        ready.get();
-        const auto *api = opened->GpuColumnStoreAPI();
+        const auto *api = NativeAggregateBackend::FastGpuColumnStoreAPI();
         if (!api || !api->has_col || !api->upload_fixed || !api->res_grouped_fixed_multi_agg) {
             return nullptr;
         }
-        holder.backend = std::move(opened);
-        holder.api = api;
-        return holder.api;
+        return api;
     } catch (...) {
         return nullptr;
     }
@@ -251,6 +232,10 @@ void CopyFixedChunkTyped(const UnifiedVectorFormat &f, idx_t n, idx_t abs_row,
     }
 }
 
+bool IsResidentFixedLayout(int32_t layout) {
+    return layout == COL_FIXED_COMP || layout == COL_FIXED;
+}
+
 bool EnsureSubtreeGpuFixedColumns(ClientContext &ctx, DuckTableEntry &dt,
                                   const vector<TqexSubtreeColumnRef> &cols,
                                   const GpuColumnStoreAPI *store) {
@@ -267,52 +252,124 @@ bool EnsureSubtreeGpuFixedColumns(ClientContext &ctx, DuckTableEntry &dt,
 
     const uint64_t th = ComputeGpuTableHash(dt);
 
-    // Lock-free fast path: check if all required columns are already resident in VRAM.
+    // Lock-free fast path: check if all required columns are already resident in VRAM
+    // as either COL_FIXED_COMP or COL_FIXED (zero redundant re-upload).
     vector<TqexSubtreeColumnRef> missing;
-    for (const auto &c : cols) {
+    std::vector<uint32_t> missing_cidxs;
+    std::unordered_set<uint32_t> seen_oids;
+    missing.reserve(cols.size());
+    missing_cidxs.reserve(cols.size());
+    for (size_t i = 0; i < cols.size(); ++i) {
+        const TqexSubtreeColumnRef &c = cols[i];
+        if (!seen_oids.insert(c.storage_oid).second) {
+            continue;
+        }
         if (SignedUploadWidthBytes(c.logical_type.id()) == 0) {
             return false;
         }
         const ColKey key {th, total_rows, c.storage_oid, 0u};
-        if (store->has_col(key) != COL_FIXED) {
-            missing.push_back(c);
+        const int32_t cur = store->has_col(key);
+        if (IsResidentFixedLayout(cur)) {
+            tqex::SetStorageColLayout(cur);
+            continue;
         }
+        missing.push_back(c);
+        missing_cidxs.push_back(c.storage_oid);
     }
     if (missing.empty()) {
         return true;
     }
 
-    // Acquire per-column upload stripe locks in strictly ascending stripe order (deadlock-free)
-    // to serialize concurrent cold uploads of the same column across parallel query workers.
-    static std::mutex upload_stripes[64];
-    vector<size_t> stripes;
-    stripes.reserve(missing.size());
-    for (const auto &c : missing) {
-        stripes.push_back(static_cast<size_t>(
-            (th ^ (uint64_t(c.storage_oid) * 0x9E3779B97F4A7C15ULL)) & 63ULL));
-    }
-    std::sort(stripes.begin(), stripes.end());
-    stripes.erase(std::unique(stripes.begin(), stripes.end()), stripes.end());
-
-    vector<std::unique_lock<std::mutex>> locks;
-    locks.reserve(stripes.size());
-    for (size_t s : stripes) {
-        locks.emplace_back(upload_stripes[s]);
-    }
+    // Acquire global per-column upload stripe locks in strictly ascending stripe order
+    // (upload_stripes[ascending] -> PinnedRingPool -> Scratch().mu -> Store().mu).
+    tqex::ScopedGpuUploadStripes stripe_lock(th, missing_cidxs);
 
     // Re-check after acquiring stripe locks: another worker may have uploaded them meanwhile.
     vector<TqexSubtreeColumnRef> to_load;
-    for (const auto &c : missing) {
+    to_load.reserve(missing.size());
+    for (size_t i = 0; i < missing.size(); ++i) {
+        const TqexSubtreeColumnRef &c = missing[i];
         const ColKey key {th, total_rows, c.storage_oid, 0u};
-        if (store->has_col(key) != COL_FIXED) {
-            to_load.push_back(c);
+        const int32_t cur = store->has_col(key);
+        if (IsResidentFixedLayout(cur)) {
+            tqex::SetStorageColLayout(cur);
+            continue;
         }
+        to_load.push_back(c);
     }
     if (to_load.empty()) {
         return true;
     }
 
-    const size_t nc = to_load.size();
+    vector<TqexSubtreeColumnRef> fallback_cols;
+#ifdef TQEX_PACKED_VARCHAR_130
+    if (store->upload_fixed_comp && tqex::IsReadOnlyCheckpointedTableForSegments(ctx, dt)) {
+        const size_t nload = to_load.size();
+        std::vector<uint8_t> comp_ok(nload, 0u);
+        const size_t comp_workers = std::min<size_t>(4u, nload);
+        std::atomic<size_t> next_col(0u);
+        auto comp_worker_fn = [&]() {
+            for (;;) {
+                const size_t idx = next_col.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= nload) {
+                    return;
+                }
+                try {
+                    const TqexSubtreeColumnRef &col = to_load[idx];
+                    tqex::FixedCompSegmentBatch batch;
+                    if (tqex::ReadPersistentFixedColumnSegments(
+                            ctx, dt, StorageIndex(col.storage_oid), col.logical_type, batch) &&
+                        !batch.segs.empty() && batch.total_rows == total_rows) {
+                        const ColKey key {th, total_rows, col.storage_oid, 0u};
+                        if (store->upload_fixed_comp(
+                                key, batch.segs.data(), static_cast<uint32_t>(batch.segs.size()),
+                                total_rows, static_cast<int32_t>(batch.src_width),
+                                static_cast<int32_t>(batch.is_signed),
+                                batch.has_null ? 1 : 0) == 0) {
+                            tqex::SetStorageColLayout(COL_FIXED_COMP);
+                            tqex::AddStorageCompressedSegsLoaded(
+                                static_cast<int64_t>(batch.segs.size()));
+                            comp_ok[idx] = 1u;
+                        }
+                    }
+                } catch (...) {
+                    comp_ok[idx] = 0u;
+                }
+            }
+        };
+        if (comp_workers <= 1u) {
+            comp_worker_fn();
+        } else {
+            vector<std::thread> comp_threads;
+            comp_threads.reserve(comp_workers - 1u);
+            for (size_t w = 1u; w < comp_workers; ++w) {
+                comp_threads.emplace_back(comp_worker_fn);
+            }
+            comp_worker_fn();
+            for (size_t w = 0u; w < comp_threads.size(); ++w) {
+                comp_threads[w].join();
+            }
+        }
+        for (size_t idx = 0; idx < nload; ++idx) {
+            if (!comp_ok[idx]) {
+                tqex::AddStorageRgScanFallback(1);
+                fallback_cols.push_back(to_load[idx]);
+            }
+        }
+    } else {
+        tqex::AddStorageRgScanFallback(static_cast<int64_t>(to_load.size()));
+        fallback_cols = to_load;
+    }
+#else
+    tqex::AddStorageRgScanFallback(static_cast<int64_t>(to_load.size()));
+    fallback_cols = to_load;
+#endif
+
+    if (fallback_cols.empty()) {
+        return true;
+    }
+
+    const size_t nc = fallback_cols.size();
     vector<StorageIndex> scan_sis;
     vector<LogicalType> scan_types;
     vector<int32_t> dst_widths(nc, 0);
@@ -325,12 +382,12 @@ bool EnsureSubtreeGpuFixedColumns(ClientContext &ctx, DuckTableEntry &dt,
     scan_sis.reserve(nc);
     scan_types.reserve(nc);
     for (size_t c = 0; c < nc; ++c) {
-        dst_widths[c] = SignedUploadWidthBytes(to_load[c].logical_type.id());
+        dst_widths[c] = SignedUploadWidthBytes(fallback_cols[c].logical_type.id());
         if (dst_widths[c] == 0) {
             return false;
         }
-        scan_sis.emplace_back(to_load[c].storage_oid);
-        scan_types.push_back(to_load[c].logical_type);
+        scan_sis.emplace_back(fallback_cols[c].storage_oid);
+        scan_types.push_back(fallback_cols[c].logical_type);
         raw_bufs[c].reset(new uint8_t[static_cast<size_t>(total_rows) * static_cast<size_t>(dst_widths[c])]);
         has_nulls[c].reset(new std::atomic<bool>(false));
         valid_mus[c].reset(new std::mutex());
@@ -436,13 +493,14 @@ bool EnsureSubtreeGpuFixedColumns(ClientContext &ctx, DuckTableEntry &dt,
     }
 
     for (size_t c = 0; c < nc; ++c) {
-        const ColKey key {th, total_rows, to_load[c].storage_oid, 0u};
+        const ColKey key {th, total_rows, fallback_cols[c].storage_oid, 0u};
         const bool hn = has_nulls[c]->load(std::memory_order_acquire);
         if (store->upload_fixed(key, raw_bufs[c].get(), dst_widths[c],
                                 hn ? valid_bufs[c].data() : nullptr,
                                 total_rows, hn ? 1 : 0) != 0) {
             return false;
         }
+        tqex::SetStorageColLayout(COL_FIXED);
     }
     return true;
 }
@@ -3036,7 +3094,7 @@ bool ExecuteGpuSubtree(ClientContext &ctx, DuckTableEntry &dt,
 
         // Check if a required column got evicted; if so, stop retrying and run CPU fallback.
         for (const auto &col : spec.required_cols) {
-            if (store->has_col({table_hash, total_rows, col.storage_oid, 0u}) != COL_FIXED) {
+            if (!IsResidentFixedLayout(store->has_col({table_hash, total_rows, col.storage_oid, 0u}))) {
                 return false;
             }
         }
@@ -3552,6 +3610,7 @@ InsertionOrderPreservingMap<string> PhysicalTqexSubtree::ParamsToString() const 
 
 unique_ptr<GlobalSourceState> PhysicalTqexSubtree::GetGlobalSourceState(
     ClientContext &context) const {
+    tqex::ResetStorageStats();
     return make_uniq<PhysicalTqexSubtreeGlobalState>(
         ComputeSubtreeSourceThreads(context, spec.get()));
 }

@@ -35,6 +35,7 @@
 #include "duckdb/planner/operator/logical_column_data_get.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_delim_get.hpp"
+#include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_dummy_scan.hpp"
 #include "duckdb/planner/operator/logical_empty_result.hpp"
 #include "duckdb/planner/operator/logical_expression_get.hpp"
@@ -2892,98 +2893,211 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     return result;
 }
 
+bool TryMapGroupedDirectProjection(
+    const LogicalProjection &projection, const LogicalOperator &child,
+    vector<idx_t> &sources, string &error) {
+    const auto child_bindings =
+        const_cast<LogicalOperator &>(child).GetColumnBindings();
+    if (projection.expressions.empty()) {
+        error = "native grouped output projection is empty";
+        return false;
+    }
+    sources.clear();
+    sources.reserve(projection.expressions.size());
+    for (idx_t index = 0; index < projection.expressions.size(); ++index) {
+        const auto *expression =
+            StripInternalGroupedKeyWrappers(projection.expressions[index].get());
+        if (!expression || expression->GetExpressionClass() !=
+                               ExpressionClass::BOUND_COLUMN_REF) {
+            error = "native grouped output projection must contain only direct grouped references";
+            return false;
+        }
+        auto &reference = expression->Cast<BoundColumnRefExpression>();
+        if (reference.depth != 0) {
+            error = "native grouped output projection contains a correlated reference";
+            return false;
+        }
+        optional_idx source;
+        for (idx_t child_index = 0; child_index < child_bindings.size();
+             ++child_index) {
+            if (reference.binding == child_bindings[child_index]) {
+                source = child_index;
+                break;
+            }
+        }
+        if (!source.IsValid()) {
+            error = "native grouped output projection references a column outside its child";
+            return false;
+        }
+        sources.push_back(source.GetIndex());
+    }
+    return true;
+}
+
+bool PeelDirectGroupedProjectionChain(const LogicalOperator *&source,
+                                      string &error) {
+    while (source->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           source->children.size() == 1) {
+        const auto &projection = source->Cast<LogicalProjection>();
+        const auto child_bindings =
+            const_cast<LogicalOperator &>(*source->children[0]).GetColumnBindings();
+        for (idx_t index = 0; index < projection.expressions.size(); ++index) {
+            const auto *expression = StripInternalGroupedKeyWrappers(
+                projection.expressions[index].get());
+            if (!expression || expression->GetExpressionClass() !=
+                                   ExpressionClass::BOUND_COLUMN_REF) {
+                error = "projection contains a non-direct grouped column expression";
+                return false;
+            }
+            const auto &reference = expression->Cast<BoundColumnRefExpression>();
+            if (reference.depth != 0) {
+                error = "projection contains a correlated column reference";
+                return false;
+            }
+            bool found = false;
+            for (idx_t child_index = 0; child_index < child_bindings.size();
+                 ++child_index) {
+                if (reference.binding == child_bindings[child_index]) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                error = "projection references a binding outside its child";
+                return false;
+            }
+        }
+        source = source->children[0].get();
+    }
+    return true;
+}
+
 NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) {
-    if (root.type != LogicalOperatorType::LOGICAL_PROJECTION ||
-        root.children.size() != 1 ||
-        root.children[0]->type != LogicalOperatorType::LOGICAL_LIMIT ||
-        root.children[0]->children.size() != 1) {
+    const LogicalProjection *top_projection = nullptr;
+    const LogicalLimit *limit_op = nullptr;
+    vector<idx_t> output_sources;
+    vector<LogicalType> output_types;
+    string error;
+
+    if (root.type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        if (root.children.size() != 1 ||
+            root.children[0]->type != LogicalOperatorType::LOGICAL_LIMIT ||
+            root.children[0]->children.size() != 1) {
+            return Unsupported(
+                root,
+                "native grouped unordered LIMIT requires LIMIT or PROJECTION over LIMIT");
+        }
+        top_projection = &root.Cast<LogicalProjection>();
+        limit_op = &root.children[0]->Cast<LogicalLimit>();
+        if (!TryMapGroupedDirectProjection(
+                *top_projection, *limit_op, output_sources, error)) {
+            return UnsupportedExpression(
+                *top_projection, error, "PROJECTION/expression[0]");
+        }
+        output_types.reserve(top_projection->expressions.size());
+        for (idx_t index = 0; index < top_projection->expressions.size(); ++index) {
+            output_types.push_back(top_projection->expressions[index]->return_type);
+        }
+    } else if (root.type == LogicalOperatorType::LOGICAL_LIMIT) {
+        if (root.children.size() != 1) {
+            return Unsupported(
+                root,
+                "native grouped unordered LIMIT requires a unary LIMIT");
+        }
+        limit_op = &root.Cast<LogicalLimit>();
+        const auto limit_bindings =
+            const_cast<LogicalOperator &>(root).GetColumnBindings();
+        if (limit_bindings.empty() || root.types.size() != limit_bindings.size()) {
+            return UnsupportedExpression(
+                root,
+                "native grouped unordered LIMIT output bindings or types are inconsistent",
+                "LIMIT");
+        }
+        output_sources.reserve(limit_bindings.size());
+        for (idx_t index = 0; index < limit_bindings.size(); ++index) {
+            output_sources.push_back(index);
+        }
+        output_types = root.types;
+    } else {
         return Unsupported(
             root,
-            "native grouped unordered LIMIT requires PROJECTION over LIMIT");
+            "native grouped unordered LIMIT requires LIMIT or PROJECTION over LIMIT");
     }
-    auto &projection = root.Cast<LogicalProjection>();
-    auto &limit = root.children[0]->Cast<LogicalLimit>();
-    vector<idx_t> output_sources;
-    string error;
-    if (!TryMapGroupedProjectionPermutation(
-            projection, limit, output_sources, error)) {
-        return UnsupportedExpression(
-            projection, error, "PROJECTION/expression[0]");
-    }
-    auto *aggregate_source = limit.children[0].get();
-    while (aggregate_source->type ==
-           LogicalOperatorType::LOGICAL_PROJECTION) {
-        if (aggregate_source->children.size() != 1) {
+
+    // Peel only unary PROJECTION nodes between LIMIT and AGGREGATE/DISTINCT.
+    // Any ORDER BY, TOP_N, or HAVING FILTER stops the peel and fails closed,
+    // strictly preventing grouped_unordered_limit from being set under ORDER BY or HAVING.
+    const LogicalOperator *group_op = limit_op->children[0].get();
+    while (group_op->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        if (group_op->children.size() != 1) {
             return Unsupported(
-                *aggregate_source,
+                *group_op,
                 "native grouped unordered LIMIT requires unary internal projections");
         }
         vector<idx_t> next_sources;
-        auto &inner_projection =
-            aggregate_source->Cast<LogicalProjection>();
-        if (!TryMapGroupedProjectionPermutation(
-                inner_projection, *aggregate_source->children[0],
-                next_sources, error)) {
+        auto &inner_projection = group_op->Cast<LogicalProjection>();
+        if (!TryMapGroupedDirectProjection(
+                inner_projection, *group_op->children[0], next_sources, error)) {
             return UnsupportedExpression(
                 inner_projection, error,
-                "PROJECTION/LIMIT/PROJECTION/expression[0]");
+                "LIMIT/PROJECTION/expression[0]");
         }
         vector<idx_t> composed;
         composed.reserve(output_sources.size());
-        for (auto source : output_sources) {
+        for (idx_t idx = 0; idx < output_sources.size(); ++idx) {
+            const idx_t source = output_sources[idx];
             if (source >= next_sources.size()) {
                 return UnsupportedExpression(
                     inner_projection,
                     "native grouped unordered LIMIT projection composition is out of range",
-                    "PROJECTION/LIMIT/PROJECTION");
+                    "LIMIT/PROJECTION");
             }
             composed.push_back(next_sources[source]);
         }
         output_sources = std::move(composed);
-        aggregate_source = aggregate_source->children[0].get();
+        group_op = group_op->children[0].get();
     }
-    if (aggregate_source->type !=
-            LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
-        aggregate_source->children.size() != 1) {
+
+    const bool is_distinct =
+        (group_op->type == LogicalOperatorType::LOGICAL_DISTINCT);
+    const bool is_aggregate =
+        (group_op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+    if ((!is_distinct && !is_aggregate) || group_op->children.size() != 1) {
         return Unsupported(
-            *aggregate_source,
-            "native grouped unordered LIMIT requires a direct grouped aggregate over one scan");
+            *group_op,
+            "native grouped unordered LIMIT requires a direct grouped aggregate or DISTINCT over one scan");
     }
 
     int64_t limit_value = -1;
     int64_t offset_value = 0;
-    if (!TryExtractConstantLimit(limit.limit_val, limit_value, error, "LIMIT")) {
-        return UnsupportedExpression(limit, error, "PROJECTION/LIMIT");
+    if (!TryExtractConstantLimit(limit_op->limit_val, limit_value, error, "LIMIT")) {
+        return UnsupportedExpression(*limit_op, error, "LIMIT");
     }
-    if (limit.offset_val.Type() != LimitNodeType::UNSET &&
-        !TryExtractConstantLimit(limit.offset_val, offset_value, error, "OFFSET")) {
-        return UnsupportedExpression(limit, error, "PROJECTION/LIMIT");
+    if (limit_op->offset_val.Type() != LimitNodeType::UNSET &&
+        !TryExtractConstantLimit(limit_op->offset_val, offset_value, error, "OFFSET")) {
+        return UnsupportedExpression(*limit_op, error, "LIMIT");
     }
     if (limit_value < 0 || offset_value < 0 ||
         limit_value > NATIVE_GROUPED_COMPOSITE_OUTPUT_MAX_ROWS) {
         return UnsupportedExpression(
-            limit,
+            *limit_op,
             "native grouped unordered LIMIT output window exceeds the 4096-row safety cap",
-            "PROJECTION/LIMIT");
+            "LIMIT");
     }
     if (offset_value > NATIVE_ORDERED_MAX_WINDOW ||
         limit_value > NATIVE_ORDERED_MAX_WINDOW - offset_value) {
         return UnsupportedExpression(
-            limit,
+            *limit_op,
             "native grouped unordered LIMIT plus OFFSET exceeds the 100000-row safety cap",
-            "PROJECTION/LIMIT");
+            "LIMIT");
     }
 
-    auto &aggregate_op = aggregate_source->Cast<LogicalAggregate>();
-    const LogicalOperator *scan_source = aggregate_op.children[0].get();
-    const LogicalProjection *scan_first_projection = nullptr;
-    const LogicalProjection *scan_last_projection = nullptr;
-    if (!PeelGroupedIdentityProjectionChain(
-            scan_source, scan_first_projection, scan_last_projection,
-            error)) {
+    const LogicalOperator *group_child = group_op->children[0].get();
+    const LogicalOperator *scan_source = group_child;
+    if (!PeelDirectGroupedProjectionChain(scan_source, error)) {
         return UnsupportedExpression(
-            aggregate_op, error,
-            "PROJECTION/LIMIT/AGGREGATE/PROJECTION");
+            *group_op, error,
+            is_distinct ? "LIMIT/DISTINCT/PROJECTION" : "LIMIT/AGGREGATE/PROJECTION");
     }
     const LogicalFilter *residual_filter = nullptr;
     if (scan_source->type == LogicalOperatorType::LOGICAL_FILTER) {
@@ -3003,19 +3117,6 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
             "native grouped unordered LIMIT requires a base-table scan");
     }
     auto &get = scan_source->Cast<LogicalGet>();
-    if (aggregate_op.groups.size() < 2 ||
-        aggregate_op.groups.size() > TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS ||
-        aggregate_op.expressions.size() != 1) {
-        return UnsupportedExpression(
-            aggregate_op,
-            "native grouped unordered LIMIT supports two to eight group keys and COUNT(*)",
-            "PROJECTION/LIMIT/AGGREGATE");
-    }
-    if (!TryValidateCanonicalGroupingSet(aggregate_op, error)) {
-        return UnsupportedExpression(
-            aggregate_op, error,
-            "PROJECTION/LIMIT/AGGREGATE");
-    }
     if (get.function.name != "seq_scan" || !get.function.function ||
         !get.bind_data || get.dynamic_filters ||
         get.extra_info.sample_options ||
@@ -3024,22 +3125,35 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
             get,
             "native grouped unordered LIMIT requires a base-table sequential scan without dynamic filters or sampling");
     }
+    auto &scan_bind_data = get.bind_data->Cast<TableScanBindData>();
+    if (!scan_bind_data.table.IsDuckTable()) {
+        return Unsupported(
+            get,
+            "native grouped unordered LIMIT requires a DuckDB base table");
+    }
 
+    auto storage_filters = CopyNativeScanFilters(get);
     NativePlan grouped_filter_plan;
     int32_t filter_root = -1;
+    vector<idx_t> storage_owned_filter_columns;
     for (const auto &entry : get.table_filters.filters) {
         const auto scan_index = FindScanColumn(get, entry.first);
         if (!scan_index.IsValid() || scan_index.GetIndex() >= NativeScanColumnCount(get)) {
             return UnsupportedExpression(
                 get, "native grouped unordered LIMIT pushed filter is outside the scan",
-                "PROJECTION/LIMIT/AGGREGATE/GET/table_filter");
+                "LIMIT/GROUP/GET/table_filter");
         }
         const auto &type = NativeScanColumnType(get, scan_index.GetIndex());
+        if (storage_filters->filters.count(scan_index.GetIndex()) &&
+            StorageOwnsGroupedComparison(*entry.second, type)) {
+            storage_owned_filter_columns.push_back(scan_index.GetIndex());
+            continue;
+        }
         if (type.id() == LogicalTypeId::VARCHAR) {
             if (!AppendNativeStringFilter(*entry.second, scan_index.GetIndex(),
                                           grouped_filter_plan, error)) {
                 return UnsupportedExpression(
-                    get, error, "PROJECTION/LIMIT/AGGREGATE/GET/string_filter");
+                    get, error, "LIMIT/GROUP/GET/string_filter");
             }
             continue;
         }
@@ -3051,7 +3165,7 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
         if (next == NATIVE_FILTER_ERROR ||
             !ConjoinNativeFilterRoot(grouped_filter_plan, next, filter_root, error)) {
             return UnsupportedExpression(
-                get, error, "PROJECTION/LIMIT/AGGREGATE/GET/table_filter");
+                get, error, "LIMIT/GROUP/GET/table_filter");
         }
     }
     if (residual_filter) {
@@ -3062,7 +3176,7 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
                 !ConjoinNativeFilterRoot(grouped_filter_plan, next, filter_root, error)) {
                 return UnsupportedExpression(
                     *residual_filter, error,
-                    "PROJECTION/LIMIT/AGGREGATE/FILTER/expression[" +
+                    "LIMIT/GROUP/FILTER/expression[" +
                         std::to_string(index) + "]");
             }
         }
@@ -3070,117 +3184,288 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
     if (grouped_filter_plan.filter_clauses.size() > NATIVE_GROUPED_FILTER_MAX_CLAUSES) {
         return UnsupportedExpression(
             get, "native grouped residual filter exceeds the 64-clause safety cap",
-            "PROJECTION/LIMIT/AGGREGATE/GET/table_filter");
+            "LIMIT/GROUP/GET/table_filter");
     }
     grouped_filter_plan.filter_root_index = filter_root;
 
-    if (output_sources.size() != aggregate_op.groups.size() + 1) {
-        return UnsupportedExpression(
-            projection,
-            "native grouped unordered LIMIT must output its keys and COUNT(*)",
-            "PROJECTION");
-    }
-
     vector<NativeGroupedKeySpec> grouped_keys;
-    grouped_keys.reserve(aggregate_op.groups.size());
     vector<bool> required_scan_columns(NativeScanColumnCount(get), false);
     idx_t required_scan_column_count = 0;
-    for (idx_t group_index = 0; group_index < aggregate_op.groups.size();
-         group_index++) {
-        auto &group_expression = *aggregate_op.groups[group_index];
-        if (group_expression.GetExpressionClass() !=
-            ExpressionClass::BOUND_COLUMN_REF) {
+    bool is_aggregate_free = false;
+    const BoundAggregateExpression *count_star_aggregate = nullptr;
+
+    if (is_distinct) {
+        const auto &distinct_op = group_op->Cast<LogicalDistinct>();
+        if (distinct_op.distinct_type != DistinctType::DISTINCT || distinct_op.order_by) {
+            return UnsupportedExpression(
+                distinct_op,
+                "native grouped unordered LIMIT supports plain DISTINCT without ORDER BY",
+                "LIMIT/DISTINCT");
+        }
+        const auto distinct_bindings =
+            const_cast<LogicalDistinct &>(distinct_op).GetColumnBindings();
+        if (distinct_bindings.empty() ||
+            distinct_bindings.size() > TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS ||
+            distinct_op.distinct_targets.size() != distinct_bindings.size()) {
+            return UnsupportedExpression(
+                distinct_op,
+                "native grouped unordered LIMIT supports one to eight DISTINCT targets",
+                "LIMIT/DISTINCT");
+        }
+        vector<const BoundColumnRefExpression *> binding_refs(distinct_bindings.size(), nullptr);
+        for (idx_t target_index = 0; target_index < distinct_op.distinct_targets.size();
+             ++target_index) {
+            const Expression *target_expr = StripInternalGroupedKeyWrappers(
+                distinct_op.distinct_targets[target_index].get());
+            if (!target_expr ||
+                target_expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+                return UnsupportedExpression(
+                    distinct_op,
+                    "native grouped unordered LIMIT DISTINCT target must be a direct column reference",
+                    "DISTINCT/targets[" + std::to_string(target_index) + "]");
+            }
+            const auto &target_ref = target_expr->Cast<BoundColumnRefExpression>();
+            if (target_ref.depth != 0) {
+                return UnsupportedExpression(
+                    distinct_op,
+                    "native grouped unordered LIMIT DISTINCT target cannot be correlated",
+                    "DISTINCT/targets[" + std::to_string(target_index) + "]");
+            }
+            optional_idx matched;
+            for (idx_t b = 0; b < distinct_bindings.size(); ++b) {
+                if (target_ref.binding == distinct_bindings[b]) {
+                    matched = b;
+                    break;
+                }
+            }
+            if (!matched.IsValid() || binding_refs[matched.GetIndex()] != nullptr) {
+                return UnsupportedExpression(
+                    distinct_op,
+                    "native grouped unordered LIMIT DISTINCT targets must cover output bindings one-to-one",
+                    "DISTINCT/targets[" + std::to_string(target_index) + "]");
+            }
+            binding_refs[matched.GetIndex()] = &target_ref;
+        }
+        vector<idx_t> binding_to_key(distinct_bindings.size(), DConstants::INVALID_INDEX);
+        grouped_keys.reserve(distinct_bindings.size());
+        for (idx_t b = 0; b < distinct_bindings.size(); ++b) {
+            idx_t scan_index = 0;
+            if (!TryResolveGroupedScanBinding(
+                    *group_child, *binding_refs[b], get, scan_index, error)) {
+                return UnsupportedExpression(
+                    distinct_op,
+                    "native grouped unordered LIMIT DISTINCT key is outside the scan: " + error,
+                    "DISTINCT/targets[" + std::to_string(b) + "]");
+            }
+            // Deduplicate repeated references to the same scan column (e.g. SELECT DISTINCT a, a).
+            optional_idx existing_key;
+            for (idx_t k = 0; k < grouped_keys.size(); ++k) {
+                if (grouped_keys[k].runtime_source_index == scan_index) {
+                    existing_key = k;
+                    break;
+                }
+            }
+            if (existing_key.IsValid()) {
+                binding_to_key[b] = existing_key.GetIndex();
+                continue;
+            }
+            NativeGroupedKeySpec key_spec;
+            key_spec.runtime_source_index = scan_index;
+            key_spec.logical_type = NativeScanColumnType(get, scan_index);
+            if (key_spec.logical_type.id() == LogicalTypeId::VARCHAR) {
+                string collation;
+                if (!TryNormalizeBinaryVarcharCollation(key_spec.logical_type, collation)) {
+                    return UnsupportedExpression(
+                        distinct_op,
+                        "native grouped unordered LIMIT VARCHAR key requires binary collation",
+                        "DISTINCT/targets[" + std::to_string(b) + "]");
+                }
+            }
+            if (!TryMapEncodedGroupKeyScalarType(
+                    key_spec.logical_type, key_spec.encoder_scalar_type)) {
+                return UnsupportedExpression(
+                    distinct_op,
+                    "native grouped unordered LIMIT DISTINCT key type is unsupported: " +
+                        key_spec.logical_type.ToString(),
+                    "DISTINCT/targets[" + std::to_string(b) + "]");
+            }
+            if (!required_scan_columns[scan_index]) {
+                required_scan_columns[scan_index] = true;
+                required_scan_column_count++;
+            }
+            binding_to_key[b] = grouped_keys.size();
+            grouped_keys.push_back(std::move(key_spec));
+        }
+        for (idx_t i = 0; i < output_sources.size(); ++i) {
+            if (output_sources[i] >= binding_to_key.size()) {
+                return UnsupportedExpression(
+                    root,
+                    "native grouped unordered LIMIT output source is out of DISTINCT range",
+                    "LIMIT/DISTINCT");
+            }
+            output_sources[i] = binding_to_key[output_sources[i]];
+        }
+        is_aggregate_free = true;
+    } else {
+        auto &aggregate_op = group_op->Cast<LogicalAggregate>();
+        if (aggregate_op.groups.empty() ||
+            aggregate_op.groups.size() > TQEX_COMPOSITE_GROUP_KEY_MAX_COMPONENTS ||
+            aggregate_op.expressions.size() > 1) {
             return UnsupportedExpression(
                 aggregate_op,
-                "native grouped unordered LIMIT keys must be direct grouped references",
-                "AGGREGATE/groups[" + std::to_string(group_index) + "]");
+                "native grouped unordered LIMIT supports one to eight group keys and zero or one COUNT(*)",
+                "LIMIT/AGGREGATE");
         }
-        auto &group_ref = group_expression.Cast<BoundColumnRefExpression>();
-        idx_t scan_index = 0;
-        if (!TryResolveGroupedScanBinding(
-                *aggregate_op.children[0], group_ref, get, scan_index, error)) {
+        if (!TryValidateCanonicalGroupingSet(aggregate_op, error)) {
             return UnsupportedExpression(
-                aggregate_op,
-                "native grouped unordered LIMIT key is outside the scan: " + error,
-                "AGGREGATE/groups[" + std::to_string(group_index) + "]");
+                aggregate_op, error, "LIMIT/AGGREGATE");
         }
-        NativeGroupedKeySpec key_spec;
-        key_spec.runtime_source_index = scan_index;
-        key_spec.logical_type = NativeScanColumnType(get, scan_index);
-        if (!TryMapEncodedGroupKeyScalarType(
-                key_spec.logical_type, key_spec.encoder_scalar_type)) {
-            return UnsupportedExpression(
-                aggregate_op,
-                "native grouped unordered LIMIT key type is unsupported: " +
-                    key_spec.logical_type.ToString(),
-                "AGGREGATE/groups[" + std::to_string(group_index) + "]");
+        is_aggregate_free = aggregate_op.expressions.empty();
+        if (!is_aggregate_free) {
+            if (output_sources.size() != aggregate_op.groups.size() + 1) {
+                return UnsupportedExpression(
+                    root,
+                    "native grouped unordered LIMIT must output its keys and COUNT(*)",
+                    "PROJECTION");
+            }
+            vector<bool> seen_source(aggregate_op.groups.size() + 1, false);
+            for (idx_t i = 0; i < output_sources.size(); ++i) {
+                if (output_sources[i] >= seen_source.size() || seen_source[output_sources[i]]) {
+                    return UnsupportedExpression(
+                        root,
+                        "native grouped unordered LIMIT output projection must be a one-to-one permutation",
+                        "PROJECTION");
+                }
+                seen_source[output_sources[i]] = true;
+            }
+            auto &aggregate_expression = *aggregate_op.expressions[0];
+            if (aggregate_expression.GetExpressionClass() !=
+                ExpressionClass::BOUND_AGGREGATE) {
+                return UnsupportedExpression(
+                    aggregate_op,
+                    "native grouped unordered LIMIT aggregate is not bound",
+                    "AGGREGATE/expression[0]");
+            }
+            auto &aggregate = aggregate_expression.Cast<BoundAggregateExpression>();
+            if (!StringUtil::CIEquals(aggregate.function.name, "count_star") ||
+                !aggregate.children.empty() || aggregate.IsDistinct() ||
+                aggregate.filter || aggregate.order_bys) {
+                return UnsupportedExpression(
+                    aggregate_op,
+                    "native grouped unordered LIMIT supports canonical COUNT(*) only",
+                    "AGGREGATE/expression[0]");
+            }
+            count_star_aggregate = &aggregate;
+        } else {
+            for (idx_t i = 0; i < output_sources.size(); ++i) {
+                if (output_sources[i] >= aggregate_op.groups.size()) {
+                    return UnsupportedExpression(
+                        root,
+                        "native grouped unordered LIMIT aggregate-free output references outside group keys",
+                        "PROJECTION");
+                }
+            }
         }
-        if (!required_scan_columns[scan_index]) {
-            required_scan_columns[scan_index] = true;
-            required_scan_column_count++;
+
+        grouped_keys.reserve(aggregate_op.groups.size());
+        for (idx_t group_index = 0; group_index < aggregate_op.groups.size();
+             ++group_index) {
+            const Expression *group_expression = StripInternalGroupedKeyWrappers(
+                aggregate_op.groups[group_index].get());
+            if (!group_expression ||
+                group_expression->GetExpressionClass() !=
+                    ExpressionClass::BOUND_COLUMN_REF) {
+                return UnsupportedExpression(
+                    aggregate_op,
+                    "native grouped unordered LIMIT keys must be direct grouped references",
+                    "AGGREGATE/groups[" + std::to_string(group_index) + "]");
+            }
+            const auto &group_ref = group_expression->Cast<BoundColumnRefExpression>();
+            idx_t scan_index = 0;
+            if (!TryResolveGroupedScanBinding(
+                    *group_child, group_ref, get, scan_index, error)) {
+                return UnsupportedExpression(
+                    aggregate_op,
+                    "native grouped unordered LIMIT key is outside the scan: " + error,
+                    "AGGREGATE/groups[" + std::to_string(group_index) + "]");
+            }
+            NativeGroupedKeySpec key_spec;
+            key_spec.runtime_source_index = scan_index;
+            key_spec.logical_type = NativeScanColumnType(get, scan_index);
+            if (key_spec.logical_type.id() == LogicalTypeId::VARCHAR) {
+                string collation;
+                if (!TryNormalizeBinaryVarcharCollation(key_spec.logical_type, collation)) {
+                    return UnsupportedExpression(
+                        aggregate_op,
+                        "native grouped unordered LIMIT VARCHAR key requires binary collation",
+                        "AGGREGATE/groups[" + std::to_string(group_index) + "]");
+                }
+            }
+            if (!TryMapEncodedGroupKeyScalarType(
+                    key_spec.logical_type, key_spec.encoder_scalar_type)) {
+                return UnsupportedExpression(
+                    aggregate_op,
+                    "native grouped unordered LIMIT key type is unsupported: " +
+                        key_spec.logical_type.ToString(),
+                    "AGGREGATE/groups[" + std::to_string(group_index) + "]");
+            }
+            if (!required_scan_columns[scan_index]) {
+                required_scan_columns[scan_index] = true;
+                required_scan_column_count++;
+            }
+            grouped_keys.push_back(std::move(key_spec));
         }
-        grouped_keys.push_back(std::move(key_spec));
     }
+
     const auto require_filter_column = [&](idx_t source) {
         if (!required_scan_columns[source]) {
             required_scan_columns[source] = true;
             required_scan_column_count++;
         }
     };
-    for (auto source : grouped_filter_plan.filter_input_indices) {
-        require_filter_column(source);
+    for (idx_t i = 0; i < storage_owned_filter_columns.size(); ++i) {
+        require_filter_column(storage_owned_filter_columns[i]);
     }
-    for (const auto &filter : grouped_filter_plan.string_filters) {
-        require_filter_column(filter.input_index);
+    for (idx_t i = 0; i < grouped_filter_plan.filter_input_indices.size(); ++i) {
+        require_filter_column(grouped_filter_plan.filter_input_indices[i]);
+    }
+    for (idx_t i = 0; i < grouped_filter_plan.string_filters.size(); ++i) {
+        require_filter_column(grouped_filter_plan.string_filters[i].input_index);
     }
     if (required_scan_column_count != NativeScanColumnCount(get)) {
         return UnsupportedExpression(
             get,
             "native grouped unordered LIMIT scan exposes an unused column",
-            "PROJECTION/LIMIT/AGGREGATE/GET");
+            "LIMIT/GROUP/GET");
     }
 
-    auto &aggregate_expression = *aggregate_op.expressions[0];
-    if (aggregate_expression.GetExpressionClass() !=
-        ExpressionClass::BOUND_AGGREGATE) {
-        return UnsupportedExpression(
-            aggregate_op,
-            "native grouped unordered LIMIT aggregate is not bound",
-            "AGGREGATE/expression[0]");
-    }
-    auto &aggregate = aggregate_expression.Cast<BoundAggregateExpression>();
-    if (!StringUtil::CIEquals(aggregate.function.name, "count_star") ||
-        !aggregate.children.empty() || aggregate.IsDistinct() ||
-        aggregate.filter || aggregate.order_bys) {
-        return UnsupportedExpression(
-            aggregate_op,
-            "native grouped unordered LIMIT supports canonical COUNT(*) only",
-            "AGGREGATE/expression[0]");
-    }
-
-    vector<LogicalType> output_types;
-    output_types.reserve(projection.expressions.size());
-    for (auto &expression : projection.expressions) {
-        output_types.push_back(expression->return_type);
-    }
     vector<LogicalType> source_types;
-    for (auto &key : grouped_keys) {
-        source_types.push_back(key.logical_type);
-        if (key.logical_type.id() == LogicalTypeId::VARCHAR) {
-            key.dictionary_kind = NativeGroupedKeySpec::DictionaryKind::DIRECT;
-            key.dictionary_source_index = key.runtime_source_index;
+    source_types.reserve(grouped_keys.size() + (is_aggregate_free ? 0u : 1u));
+    for (idx_t k = 0; k < grouped_keys.size(); ++k) {
+        source_types.push_back(grouped_keys[k].logical_type);
+        if (grouped_keys[k].logical_type.id() == LogicalTypeId::VARCHAR) {
+            grouped_keys[k].dictionary_kind = NativeGroupedKeySpec::DictionaryKind::DIRECT;
+            grouped_keys[k].dictionary_source_index = grouped_keys[k].runtime_source_index;
         }
     }
-    source_types.push_back(aggregate.return_type);
+    if (!is_aggregate_free) {
+        source_types.push_back(count_star_aggregate->return_type);
+    }
+    if (output_types.size() != output_sources.size()) {
+        return UnsupportedExpression(
+            root,
+            "native grouped unordered LIMIT output arity differs from sources",
+            "LIMIT");
+    }
     for (idx_t output_index = 0; output_index < output_sources.size();
-         output_index++) {
+         ++output_index) {
         if (output_sources[output_index] >= source_types.size() ||
             output_types[output_index] !=
                 source_types[output_sources[output_index]]) {
             return UnsupportedExpression(
-                projection,
+                root,
                 "native grouped unordered LIMIT output type differs from its source",
-                "PROJECTION/expression[" + std::to_string(output_index) + "]");
+                "LIMIT/output[" + std::to_string(output_index) + "]");
         }
     }
 
@@ -3199,6 +3484,7 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
     native_plan->grouped_limit = limit_value;
     native_plan->grouped_offset = offset_value;
     native_plan->grouped_unordered_limit = true;
+    native_plan->grouped_aggregate_free = is_aggregate_free;
     native_plan->requires_group_key_encoding = true;
     native_plan->grouped_output_sources = std::move(output_sources);
     native_plan->filter_clauses = std::move(grouped_filter_plan.filter_clauses);
@@ -3207,36 +3493,51 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
     native_plan->filter_root_index = grouped_filter_plan.filter_root_index;
     native_plan->string_filters = std::move(grouped_filter_plan.string_filters);
 
-    NativeGroupedAggregateSpec grouped_spec;
-    if (!TryLowerGroupedAggregateSpec(
-            aggregate, get, *aggregate_op.children[0], *native_plan,
-            grouped_spec, error) || grouped_spec.string_min ||
-        grouped_spec.backend_spec.kind !=
-            TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR) {
-        return UnsupportedExpression(
-            aggregate_op,
-            error.empty()
-                ? "native grouped unordered LIMIT COUNT(*) lowering is invalid"
-                : error,
-            "AGGREGATE/expression[0]");
+    if (is_aggregate_free) {
+        // Synthesize an unprojected internal COUNT(*) entry at grouped_aggregates[0]
+        // (never referenced by grouped_output_sources) so no fallback path indexing
+        // grouped_aggregates[0] can ever go out-of-bounds.
+        NativeGroupedAggregateSpec synthetic_count;
+        synthetic_count.backend_spec.kind = TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR;
+        synthetic_count.backend_spec.input_index = -1;
+        synthetic_count.backend_spec.scalar_type = TQEX_GROUPED_AGGREGATE_SCALAR_INT64;
+        synthetic_count.input_type = LogicalType::INVALID;
+        synthetic_count.result_type = LogicalType::BIGINT;
+        synthetic_count.runtime_input_index = 0;
+        synthetic_count.string_min = false;
+        native_plan->grouped_aggregates.push_back(std::move(synthetic_count));
+        native_plan->grouped_numeric_aggregate_output_indices.push_back(0);
+    } else {
+        NativeGroupedAggregateSpec grouped_spec;
+        if (!TryLowerGroupedAggregateSpec(
+                *count_star_aggregate, get, *group_child, *native_plan,
+                grouped_spec, error) || grouped_spec.string_min ||
+            grouped_spec.backend_spec.kind !=
+                TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR) {
+            return UnsupportedExpression(
+                *group_op,
+                error.empty()
+                    ? "native grouped unordered LIMIT COUNT(*) lowering is invalid"
+                    : error,
+                "AGGREGATE/expression[0]");
+        }
+        native_plan->grouped_aggregates.push_back(std::move(grouped_spec));
+        native_plan->grouped_numeric_aggregate_output_indices.push_back(0);
     }
-    native_plan->grouped_aggregates.push_back(std::move(grouped_spec));
-    native_plan->grouped_numeric_aggregate_output_indices.push_back(0);
 
-    auto &scan_bind_data = get.bind_data->Cast<TableScanBindData>();
     const auto total_rows = NumericCast<int64_t>(
         scan_bind_data.table.GetStorage().GetTotalRows());
     const auto grouped_max_groups = NativeGroupedMaxGroups();
     if (total_rows > grouped_max_groups) {
         return UnsupportedExpression(
-            aggregate_op,
+            *group_op,
             "native grouped unordered LIMIT exceeds the " +
                 std::to_string(grouped_max_groups) + "-group safety capacity",
-            "AGGREGATE/groups");
+            is_distinct ? "DISTINCT/targets" : "AGGREGATE/groups");
     }
     // CreateGroupedBounded allocates only its small initial capacity. Keep the
     // query-level ceiling available for transaction-local rows without
-    // preallocating the full ten-million-group state.
+    // preallocating the full group capacity.
     native_plan->grouped_group_count = NativeGroupedMaxGroups();
 
     auto scan = make_uniq<NativeScanSpec>();
@@ -3245,14 +3546,13 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
     scan->output_types = NativeScanOutputTypes(get);
     scan->column_ids = get.GetColumnIds();
     scan->projection_ids.clear();
-    scan->table_filters = CopyNativeScanFilters(get);
+    scan->table_filters = std::move(storage_filters);
     native_plan->scan = std::move(scan);
     native_plan->supports_gpu = true;
     native_plan->supports_hybrid = true;
-    (void)scan_first_projection;
-    (void)scan_last_projection;
 
-    for (const auto &key : native_plan->grouped_keys) {
+    for (idx_t k = 0; k < native_plan->grouped_keys.size(); ++k) {
+        const auto &key = native_plan->grouped_keys[k];
         if (key.logical_type.id() == LogicalTypeId::VARCHAR) {
             (void)AddPrimaryScanVarcharDictionaryRequest(
                 *native_plan, get, key.runtime_source_index);
@@ -3264,8 +3564,10 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
     result.plan = std::move(native_plan);
     result.decision = TqexSupportDecision(
         true, TqexSupportCode::SUPPORTED,
-        "grouped unordered LIMIT uses complete native grouped counts",
-        "PROJECTION/LIMIT/AGGREGATE/GET");
+        is_aggregate_free
+            ? "aggregate-free grouped unordered LIMIT lowered for native execution"
+            : "grouped unordered LIMIT uses complete native grouped counts",
+        is_distinct ? "LIMIT/DISTINCT/GET" : "PROJECTION/LIMIT/AGGREGATE/GET");
     return result;
 }
 
@@ -25479,19 +25781,28 @@ NativePlanCandidate LowerTqexPlan(const LogicalOperator &plan) {
             LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
         return LowerLinearAggregateScan(plan);
     }
-    if (plan.type == LogicalOperatorType::LOGICAL_PROJECTION &&
-        plan.children.size() == 1 &&
-        plan.children[0]->type == LogicalOperatorType::LOGICAL_LIMIT &&
-        plan.children[0]->children.size() == 1) {
-        const LogicalOperator *limit_source =
-            plan.children[0]->children[0].get();
-        while (limit_source->type == LogicalOperatorType::LOGICAL_PROJECTION &&
-               limit_source->children.size() == 1) {
-            limit_source = limit_source->children[0].get();
+    {
+        const LogicalOperator *limit_node = nullptr;
+        if (plan.type == LogicalOperatorType::LOGICAL_LIMIT &&
+            plan.children.size() == 1) {
+            limit_node = &plan;
+        } else if (plan.type == LogicalOperatorType::LOGICAL_PROJECTION &&
+                   plan.children.size() == 1 &&
+                   plan.children[0]->type == LogicalOperatorType::LOGICAL_LIMIT &&
+                   plan.children[0]->children.size() == 1) {
+            limit_node = plan.children[0].get();
         }
-        if (limit_source->type ==
-            LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
-            return LowerGroupedUnorderedLimitScan(plan);
+        if (limit_node) {
+            const LogicalOperator *limit_source = limit_node->children[0].get();
+            while (limit_source->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+                   limit_source->children.size() == 1) {
+                limit_source = limit_source->children[0].get();
+            }
+            if (limit_source->type ==
+                    LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
+                limit_source->type == LogicalOperatorType::LOGICAL_DISTINCT) {
+                return LowerGroupedUnorderedLimitScan(plan);
+            }
         }
     }
     auto is_grouped_aggregate_candidate = [](const LogicalOperator &candidate) {
@@ -26289,7 +26600,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
         }
         const bool default_lib = module.empty() || module == "libtqex_libtorch.so" ||
                                  StringUtil::EndsWith(module, "/libtqex_libtorch.so");
-        const bool allow_fast_streaming =
+        const bool allow_fast_streaming_base =
             default_lib && gpu_fast_mode && device_index == 0 &&
             plan.cuda_graph_policy != TqexFusionPolicy::REQUIRED &&
             plan.grouped_update_many_policy != TqexFusionPolicy::REQUIRED &&
@@ -26297,13 +26608,19 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.scan && plan.scan->bind_data && plan.scan->function.name == "seq_scan" &&
             plan.scan->bind_data->Cast<TableScanBindData>().table.IsDuckTable() &&
             plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() &&
-            plan.filter_clauses.empty() && plan.joined_expression_instructions.empty();
-        const idx_t scan_total_rows = allow_fast_streaming
+            plan.joined_expression_instructions.empty();
+        const bool allow_fast_streaming = allow_fast_streaming_base && plan.filter_clauses.empty();
+        const idx_t scan_total_rows = allow_fast_streaming_base
             ? plan.scan->bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows()
             : 0;
-        const bool large_table = scan_total_rows > 2097152;
+        // Route >= 100K-row read-only tables onto GPU compressed fast paths instead of
+        // diverting them into the legacy resident batch replay cache.
+        const bool large_table = scan_total_rows >= 100000;
         const bool scan_has_filters = plan.scan && plan.scan->table_filters &&
                                       !plan.scan->table_filters->filters.empty();
+        const bool string_filters_ok =
+            plan.string_filters.empty() || StorageOwnsAllStringPredicates(plan) ||
+            (large_table && !scan_has_filters);
 
         const bool tl_fixed_reduce = allow_fast_streaming &&
             plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
@@ -26334,7 +26651,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.grouped_keys.size() == 1 &&
             plan.grouped_keys[0].logical_type == LogicalType::VARCHAR &&
             !plan.string_transforms.empty() && plan.string_transforms.size() <= 2 &&
-            plan.string_filters.size() == 1 && StorageOwnsAllStringPredicates(plan) &&
+            plan.string_filters.size() == 1 && string_filters_ok &&
             !plan.string_case && plan.expression_instructions.empty() &&
             plan.grouped_limit > 0 && plan.grouped_limit <= 1024;
         const bool tl_string_contains = allow_fast_streaming &&
@@ -26354,8 +26671,9 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.grouped_keys.size() <= 1 &&
             (plan.grouped_keys.empty() ? plan.grouped_group_key_type
                                        : plan.grouped_keys[0].logical_type) == LogicalType::VARCHAR &&
-            plan.string_filters.size() >= 2 && plan.string_filters.size() <= 3 &&
-            StorageOwnsAllStringPredicates(plan) &&
+            plan.string_filters.size() >= (large_table ? 1u : 2u) &&
+            plan.string_filters.size() <= 3 &&
+            string_filters_ok &&
             std::any_of(plan.string_filters.begin(), plan.string_filters.end(),
                         [](const NativeStringFilterSpec &f) {
                             return f.kind == TQEX_STRING_PREDICATE_LIKE &&
@@ -26371,7 +26689,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.grouped_limit > 0 && plan.grouped_limit <= 64 &&
             plan.string_transforms.empty() && !plan.string_case &&
             plan.expression_instructions.empty() && (scan_has_filters || large_table) &&
-            (plan.string_filters.empty() || StorageOwnsAllStringPredicates(plan));
+            string_filters_ok;
         const bool fast_int_distinct = allow_fast_streaming &&
             plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
             plan.grouped_keys.size() <= 1 && !scan_has_filters && large_table &&
@@ -26383,6 +26701,13 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                             return a.backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT &&
                                    a.input_type == LogicalType::BIGINT;
                         });
+        const bool fast_str_distinct_group = allow_fast_streaming && large_table &&
+            !scan_has_filters && plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+            plan.grouped_aggregates.size() == 1 &&
+            plan.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT &&
+            plan.grouped_keys.size() <= 2 && !plan.varchar_dictionary_requests.empty() &&
+            plan.string_transforms.empty() && !plan.string_case &&
+            plan.expression_instructions.empty();
         const bool fast_numeric_count = allow_fast_streaming &&
             plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
             plan.grouped_keys.size() <= 1 && plan.grouped_aggregates.size() == 1 &&
@@ -26404,7 +26729,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.string_transforms.size() == 1 &&
             (plan.string_transforms[0].kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH ||
              plan.string_transforms[0].kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH) &&
-            plan.string_filters.size() == 1 && StorageOwnsAllStringPredicates(plan) &&
+            plan.string_filters.size() == 1 && string_filters_ok &&
             !plan.string_case && plan.expression_instructions.empty() &&
             plan.grouped_limit > 0 && plan.grouped_limit <= 64;
         NativeTemporalMinuteCountShape fast_temporal_shape;
@@ -26419,24 +26744,50 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.grouped_aggregates.size() == 1 &&
             plan.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
             plan.string_transforms.empty() && (scan_has_filters || large_table) &&
-            (plan.string_filters.empty() || StorageOwnsAllStringPredicates(plan)) &&
+            string_filters_ok &&
             ((!plan.string_case && plan.varchar_dictionary_requests.size() == 1 &&
               plan.grouped_keys.size() <= 3) ||
              (plan.string_case && plan.varchar_dictionary_requests.size() == 2 &&
               scan_has_filters));
-        const bool fast_filtered_point_select = allow_fast_streaming &&
+        const bool fast_linear_aggregate = allow_fast_streaming && large_table &&
+            plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN &&
+            !scan_has_filters && !plan.linear_filter_fusion_selected &&
+            plan.string_filters.empty() && plan.string_transforms.empty() &&
+            !plan.string_case && plan.expression_instructions.empty() &&
+            !plan.linear_aggregate_specs.empty();
+        const bool fast_selective_grouped = allow_fast_streaming_base && large_table &&
+            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+            (scan_has_filters || !plan.filter_clauses.empty()) &&
+            !plan.grouped_unordered_limit && !plan.grouped_ordered_full &&
+            !plan.grouped_filtered_topn && plan.grouped_having_count_greater_than < 0 &&
+            plan.grouped_aggregates.size() == 1 && !plan.grouped_aggregates[0].string_min &&
+            plan.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
+            plan.grouped_limit >= 0 && plan.grouped_limit <= 2048 &&
+            plan.string_transforms.empty() && !plan.string_case &&
+            plan.expression_instructions.empty() && string_filters_ok;
+        const bool fast_unordered_grouped_limit = allow_fast_streaming_base && large_table &&
+            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+            plan.grouped_unordered_limit && plan.grouped_order_sources.empty() &&
+            plan.grouped_having_count_greater_than < 0 &&
+            plan.grouped_limit >= 0 && plan.grouped_offset >= 0 &&
+            plan.string_transforms.empty() && !plan.string_case &&
+            plan.expression_instructions.empty() && string_filters_ok;
+        const bool fast_filtered_point_select =
+            ((allow_fast_streaming && scan_has_filters) ||
+             (allow_fast_streaming_base && large_table && !plan.filter_clauses.empty())) &&
             plan.kind == NativePlanKind::FILTERED_SCAN &&
-            scan_has_filters && plan.string_filters.empty() &&
+            plan.string_filters.empty() &&
             plan.string_transforms.empty() && !plan.string_case &&
             plan.expression_instructions.empty() && !plan.filtered_output_sources.empty();
-        const bool fast_filtered_topn_ordered = allow_fast_streaming &&
+        const bool fast_filtered_topn_ordered =
+            (allow_fast_streaming ||
+             (allow_fast_streaming_base && large_table && !plan.filter_clauses.empty())) &&
             plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN &&
             plan.ordered_limit >= 0 && plan.ordered_offset >= 0 &&
             plan.ordered_offset <= 1024 && plan.ordered_limit <= 1024 - plan.ordered_offset &&
             !plan.ordered_sort_keys.empty() && plan.ordered_sort_keys.size() <= 2 &&
             plan.string_transforms.empty() && !plan.string_case &&
-            plan.expression_instructions.empty() &&
-            (plan.string_filters.empty() || StorageOwnsAllStringPredicates(plan));
+            plan.expression_instructions.empty() && string_filters_ok;
 
         if (((overlap || text_min || host_window || binary_timestamp_ties ||
               single_binary_nonempty_window || text_count || sparse_count) &&
@@ -26445,8 +26796,9 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
              plan.string_transforms.empty()) ||
             tl_fixed_reduce || tl_distinct_i64 || tl_string_distinct || tl_string_key_agg ||
             tl_string_contains || tl_streamed_text_grouped ||
-            tl_pair_heavy || fast_int_distinct ||
+            tl_pair_heavy || fast_int_distinct || fast_str_distinct_group ||
             fast_numeric_count || fast_length_avg || fast_temporal_count || fast_compact_general ||
+            fast_linear_aggregate || fast_selective_grouped || fast_unordered_grouped_limit ||
             fast_filtered_point_select || fast_filtered_topn_ordered) {
             using Kind = NativeAggregateBackend::FastScanKind;
             auto kind = Kind::TEXT_DISTINCT;
@@ -26454,7 +26806,8 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                 fast_filtered_point_select || fast_filtered_topn_ordered) kind = Kind::HOST_WINDOW;
             if (text_min) kind = Kind::TEXT_MIN;
             if (text_count || sparse_count || fast_compact_general) kind = Kind::COMPACT_COUNT;
-            if (tl_fixed_reduce || fast_temporal_count) kind = Kind::FIXED_REDUCE;
+            if (tl_fixed_reduce || fast_temporal_count || fast_linear_aggregate ||
+                fast_selective_grouped || fast_unordered_grouped_limit) kind = Kind::FIXED_REDUCE;
             if (tl_distinct_i64) kind = Kind::DISTINCT_I64;
             if (tl_string_distinct) kind = Kind::STRING_DISTINCT;
             if (tl_string_key_agg) kind = Kind::STRING_KEY_AGG;
