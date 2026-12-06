@@ -65,9 +65,8 @@ TQEX_DECIMAL_C_API int32_t tqex_decimal_backend_available(int32_t device_index, 
 
 // Creates a canonical revenue state for SUM(lhs * rhs). lhs/rhs are int64
 // decimal carriers. product_scale and aggregate_scale must equal lhs_scale +
-// rhs_scale. product_width is the per-row DECIMAL carrier width (canonical Q6
-// uses 18), and aggregate_width is the final SUM carrier width (canonical Q6
-// uses 38).
+// rhs_scale. product_width is the per-row DECIMAL carrier width (e.g. 18),
+// and aggregate_width is the final SUM carrier width (e.g. 38).
 TQEX_DECIMAL_C_API int32_t tqex_decimal_product_sum_state_create(
     const tqex_decimal_product_sum_spec *spec, int32_t device_index,
     tqex_decimal_product_sum_state **state, char *error, size_t error_capacity);

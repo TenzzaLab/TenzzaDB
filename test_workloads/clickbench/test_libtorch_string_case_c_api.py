@@ -912,8 +912,8 @@ class StringCaseCApiTests(unittest.TestCase):
         self.assertIn("constexpr int64_t kByteChunk = 1LL << 20", source)
         self.assertIn("byte_begin += kByteChunk", source)
         self.assertIn("at::searchsorted", source)
-        self.assertIn("search_engine.validity.logical_and", source)
-        self.assertIn("active_true.logical_and(referer.validity)", source)
+        self.assertIn("cond_left.validity.logical_and", source)
+        self.assertIn("active_true.logical_and(source.validity)", source)
         self.assertIn("true_condition.logical_not().logical_or", source)
         self.assertIn("Old TQEX keeps the constant branch as a tensor mask", source)
         self.assertNotIn("batch.selection =", source)
@@ -926,11 +926,11 @@ class StringCaseCApiTests(unittest.TestCase):
         compact_source = source[compact_start:compact_end]
         self.assertEqual(compact_source.count(".item<int64_t>()"), 1)
         self.assertNotIn("at::arange(output_byte_count", compact_source)
-        self.assertNotIn("at::arange(referer.bytes.numel()", compact_source)
+        self.assertNotIn("at::arange(source.bytes.numel()", compact_source)
         self.assertIn("SPDX-License-Identifier: Apache-2.0", source)
         self.assertIn("SPDX-License-Identifier: Apache-2.0", header)
         self.assertIn("TQEX_STRING_CASE_C_API_VERSION 2u", header)
-        self.assertIn("SearchEngineID = 0 AND AdvEngineID = 0", header)
+        self.assertIn("cond_left = 0 AND cond_right = 0", header)
 
 
 if __name__ == "__main__":

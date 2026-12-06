@@ -373,7 +373,7 @@ const char *TqexRocmRadixPairs(void *scratch, std::size_t &size, const int64_t *
 #else
     const auto status = cub::DeviceRadixSort::SortPairs(
         scratch, size, keys, sorted, indices, order, rows, 0, 64,
-        static_cast<cudaStream_t>(stream));
+        static_cast<hipStream_t>(stream));
 #endif
     return status == hipSuccess ? nullptr : hipGetErrorString(status);
 }

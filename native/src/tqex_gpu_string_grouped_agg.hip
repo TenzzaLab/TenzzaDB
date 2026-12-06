@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Wave 3 Resident GPU TCR Operators on COL_VARCHAR_DICT + COL_FIXED:
-//   1. ResCompositeStrCountTopN  (ClickBench Q15, Q17, Q18, Q19 & general)
-//   2. ResStrDistinctGroupAgg    (ClickBench Q11, Q12, Q14 & general)
-//   3. ResContainsGroupedAgg     (ClickBench Q22, Q23 & general)
+// Resident GPU TCR Operators for String & Composite Grouped Aggregation on COL_VARCHAR_DICT + COL_FIXED:
+//   1. ResCompositeStrCountTopN  (composite integer + VARCHAR grouped COUNT(*) Top-N)
+//   2. ResStrDistinctGroupAgg    (VARCHAR / composite grouped COUNT(DISTINCT int64) Top-N)
+//   3. ResContainsGroupedAgg     (substring-filtered grouped COUNT(*) / MIN / COUNT(DISTINCT) Top-N)
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero spin-wait, zero LibTorch/CUB/rocPRIM).
 
 #include "tqex_gpu_column_store_internal.hpp"
@@ -10,8 +10,8 @@
 namespace tqex_gpu_store_internal {
 namespace {
 
-constexpr uint32_t kWave3MaxCands = 32768u;
-constexpr uint32_t kWave3MaxProbe = 512u;
+constexpr uint32_t kGroupedAggMaxCands = 32768u;
+constexpr uint32_t kGroupedAggMaxProbe = 512u;
 
 // ============================================================================
 // Common Device Descriptors & Helpers (100% CUDA + AMD ROCm HIP portable)
@@ -160,7 +160,7 @@ static bool FetchDictStringsBatch(const GpuVarcharDictCol &col,
 }
 
 // ============================================================================
-// 1. ResCompositeStrCountTopN (ClickBench Q15, Q17, Q18, Q19 & general)
+// 1. ResCompositeStrCountTopN (composite integer + VARCHAR grouped COUNT(*) Top-N)
 // ============================================================================
 struct CompKey {
     int64_t k0;
@@ -232,7 +232,7 @@ struct CompCntCand {
     uint8_t _pad[3];
 };
 
-// --- Fast Path 1: Unordered LIMIT (Q18: 2-pass exact!) ---
+// --- Fast Path 1: Unordered LIMIT (2-pass exact) ---
 // Pass 1: single block collects up to `window` (<= 64) distinct composite keys from first `sample_n` rows.
 template <bool Sparse>
 __global__ void CompSeedTargetsKernel(const uint32_t *__restrict__ row_codes,
@@ -426,7 +426,7 @@ __global__ void CompCntInsertKernel(const uint32_t *__restrict__ row_codes,
 
         uint32_t s = h1 & mask;
         bool done = false;
-        for (uint32_t p = 0u; p < kWave3MaxProbe; ++p) {
+        for (uint32_t p = 0u; p < kGroupedAggMaxProbe; ++p) {
             uint32_t cur = table[s].owner_row_plus1;
             if (cur == 0u) {
                 const uint32_t old = atomicCAS(&table[s].owner_row_plus1, 0u, rid + 1u);
@@ -524,7 +524,7 @@ __global__ void CompCntCollectKernel(const CompCntSlot *__restrict__ table, uint
         const uint32_t own = table[i].owner_row_plus1;
         if (!own) continue;
         const uint32_t pos = atomicAdd(out_cnt, 1u);
-        if (pos < kWave3MaxCands) {
+        if (pos < kGroupedAggMaxCands) {
             const uint32_t rid = own - 1u;
             const uint32_t scode = row_codes[rid];
             const CompKey k = LoadCompKeyDev(num_int_keys, c0, c1, scode, rid);
@@ -539,7 +539,7 @@ __global__ void CompCntCollectKernel(const CompCntSlot *__restrict__ table, uint
     }
 }
 
-// --- Fast Path 1B: L2-Resident Heavy-Prefix Upper-Bound Sketch Pruning (Q17, Q19 & general) ---
+// --- Fast Path 1B: L2-Resident Heavy-Prefix Upper-Bound Sketch Pruning ---
 constexpr uint32_t kCompSketchBits = 23u;
 constexpr uint32_t kCompSketchBuckets = 1u << kCompSketchBits; // 8,388,608 * 4B = 32 MiB (L2-resident!)
 constexpr uint32_t kCompSketchMask = kCompSketchBuckets - 1u;
@@ -678,7 +678,7 @@ __global__ void CompSketchPrunedInsertKernel(const uint32_t *__restrict__ row_co
 
         uint32_t s = h1 & mask;
         bool done = false;
-        for (uint32_t p = 0u; p < kWave3MaxProbe; ++p) {
+        for (uint32_t p = 0u; p < kGroupedAggMaxProbe; ++p) {
             uint64_t cur = table[s].owner_tag;
             if (cur == 0ULL) {
                 const uint64_t old = static_cast<uint64_t>(
@@ -755,7 +755,7 @@ __global__ void CompSketchTblCollectCountsKernel(const CompSketchSlot *__restric
         const uint32_t c = table[i].count;
         if (c < min_cnt) continue;
         const uint32_t pos = atomicAdd(out_n, 1u);
-        if (pos < kWave3MaxCands) out_cnts[pos] = c;
+        if (pos < kGroupedAggMaxCands) out_cnts[pos] = c;
     }
 }
 
@@ -771,7 +771,7 @@ __global__ void CompSketchTblCollectKernel(const CompSketchSlot *__restrict__ ta
         const uint64_t tag = table[i].owner_tag;
         if (tag == 0ULL) continue;
         const uint32_t pos = atomicAdd(out_cnt, 1u);
-        if (pos < kWave3MaxCands) {
+        if (pos < kGroupedAggMaxCands) {
             const uint32_t rid = static_cast<uint32_t>(tag) - 1u;
             const uint32_t scode = row_codes[rid];
             const CompKey k = LoadCompKeyDev(num_int_keys, c0, c1, scode, rid);
@@ -786,7 +786,7 @@ __global__ void CompSketchTblCollectKernel(const CompSketchSlot *__restrict__ ta
     }
 }
 
-// --- Fast Path 2A: Inline 64-bit Packed Direct Hash Table (Q15 & narrow-int M <= 20M) ---
+// --- Fast Path 2A: Inline 64-bit Packed Direct Hash Table (narrow-int, M <= 20M) ---
 // Zero HBM pointer chasing on probe collisions or hits: full (v0, k0-base_min, scode) lives inline!
 struct CompPackedSlot {
     uint64_t key;   // 0 = empty; else (1ULL<<63) | (v0<<62) | (off30<<32) | scode
@@ -820,7 +820,7 @@ __global__ void CompPackedInsertKernel(const uint32_t *__restrict__ row_codes,
 
         uint32_t s = MixU64To32(pkey) & mask;
         bool done = false;
-        for (uint32_t p = 0u; p < kWave3MaxProbe; ++p) {
+        for (uint32_t p = 0u; p < kGroupedAggMaxProbe; ++p) {
             const uint64_t cur = table[s].key;
             if (cur == pkey) {
                 atomicAdd(&table[s].count, 1u);
@@ -880,7 +880,7 @@ __global__ void CompPackedCollectKernel(const CompPackedSlot *__restrict__ table
         const uint64_t pkey = table[i].key;
         if (pkey == 0ULL) continue;
         const uint32_t pos = atomicAdd(out_cnt, 1u);
-        if (pos < kWave3MaxCands) {
+        if (pos < kGroupedAggMaxCands) {
             CompCntCand cand{};
             cand.scode = static_cast<uint32_t>(pkey & 0xFFFFFFFFULL);
             cand.count = static_cast<uint64_t>(c);
@@ -951,7 +951,7 @@ static int EmitCompCntCandsTopN(const GpuVarcharDictCol &scol, uint32_t num_int_
 }
 
 // ============================================================================
-// 2. ResStrDistinctGroupAgg (ClickBench Q11, Q12, Q14 & general)
+// 2. ResStrDistinctGroupAgg (VARCHAR / composite grouped COUNT(DISTINCT int64))
 // ============================================================================
 struct StrDistGrpSlot {
     uint32_t owner_row_plus1; // 0 = empty; else rid + 1u
@@ -1008,7 +1008,7 @@ __global__ void StrDistDenseKernel(const uint32_t *__restrict__ row_codes,
         const int64_t dval = ReadFixedValDev(dcol.data, dcol.width, static_cast<uint64_t>(rid));
         uint32_t s = MixPairHash1(dval, static_cast<int64_t>(scode), 1u) & dmask;
         bool done = false;
-        for (uint32_t p = 0u; p < kWave3MaxProbe; ++p) {
+        for (uint32_t p = 0u; p < kGroupedAggMaxProbe; ++p) {
             uint32_t cur = seen_owners[s];
             if (cur == 0u) {
                 const uint32_t old = atomicCAS(&seen_owners[s], 0u, rid + 1u);
@@ -1074,7 +1074,7 @@ __global__ void StrDistDenseCollectKernel(const uint32_t *__restrict__ group_dis
         const uint64_t cnt = static_cast<uint64_t>(raw & 0x7FFFFFFFu);
         if (cnt < min_cnt) continue;
         const uint32_t pos = atomicAdd(out_cnt, 1u);
-        if (pos < kWave3MaxCands) {
+        if (pos < kGroupedAggMaxCands) {
             StrDistCand cand{};
             cand.ikey = 0LL;
             cand.distinct_cnt = cnt;
@@ -1092,7 +1092,7 @@ __device__ __forceinline__ void StrDistInsertGroupSlotDev(
     StrDistGrpSlot *__restrict__ gtable, uint32_t gmask, uint32_t *__restrict__ retry) {
     uint32_t gs = MixPairHash1(ikey, static_cast<int64_t>(scode), iv) & gmask;
     bool gdone = false;
-    for (uint32_t gp = 0u; gp < kWave3MaxProbe; ++gp) {
+    for (uint32_t gp = 0u; gp < kGroupedAggMaxProbe; ++gp) {
         uint32_t gcur = gtable[gs].owner_row_plus1;
         if (gcur == 0u) {
             const uint32_t gold = atomicCAS(&gtable[gs].owner_row_plus1, 0u, rid + 1u);
@@ -1142,7 +1142,7 @@ __global__ void StrDistPairKernel(const uint32_t *__restrict__ row_codes,
         const int64_t dval = ReadFixedValDev(dcol.data, dcol.width, static_cast<uint64_t>(rid));
         uint32_t s = HashDistTriple(dval, ikey, scode, iv) & dmask;
         bool done = false;
-        for (uint32_t p = 0u; p < kWave3MaxProbe; ++p) {
+        for (uint32_t p = 0u; p < kGroupedAggMaxProbe; ++p) {
             uint32_t cur = seen_owners[s];
             if (cur == 0u) {
                 const uint32_t old = atomicCAS(&seen_owners[s], 0u, rid + 1u);
@@ -1210,7 +1210,7 @@ __global__ void StrDistPairCollectKernel(const StrDistGrpSlot *__restrict__ gtab
         const uint64_t cnt = gtable[i].distinct_cnt;
         if (cnt < min_cnt) continue;
         const uint32_t pos = atomicAdd(out_cnt, 1u);
-        if (pos < kWave3MaxCands) {
+        if (pos < kGroupedAggMaxCands) {
             const uint32_t rid = own - 1u;
             uint8_t iv = 0u;
             const int64_t ikey = ReadIntKeyDev(icol, rid, iv);
@@ -1225,7 +1225,7 @@ __global__ void StrDistPairCollectKernel(const StrDistGrpSlot *__restrict__ gtab
 }
 
 // ============================================================================
-// 3. ResContainsGroupedAgg (ClickBench Q22, Q23 & general)
+// 3. ResContainsGroupedAgg (substring-filtered grouped aggregation)
 // ============================================================================
 struct ContainsGrpSlot {
     uint32_t key_enc;         // 0 = empty; 1 = "" (code 0); 2 = NULL (0xFFFFFFFF); else code + 2u
@@ -1494,7 +1494,7 @@ __global__ void ContainsGrpInsertKernel(const uint32_t *__restrict__ surv_rids, 
 
         uint32_t s = MixU64To32(static_cast<uint64_t>(kenc)) & gmask;
         bool done = false;
-        for (uint32_t p = 0u; p < kWave3MaxProbe; ++p) {
+        for (uint32_t p = 0u; p < kGroupedAggMaxProbe; ++p) {
             uint32_t cur = grp[s].key_enc;
             if (cur == kenc) {
                 done = true;
@@ -1540,7 +1540,7 @@ __global__ void ContainsGrpDistinctKernel(const uint32_t *__restrict__ surv_rids
 
         uint32_t s = MixPairHash1(dval, static_cast<int64_t>(gslot), 3u) & dmask;
         bool done = false;
-        for (uint32_t p = 0u; p < kWave3MaxProbe; ++p) {
+        for (uint32_t p = 0u; p < kGroupedAggMaxProbe; ++p) {
             uint32_t cur = dist_owners[s];
             if (cur == 0u) {
                 const uint32_t old = atomicCAS(&dist_owners[s], 0u, i + 1u);
@@ -1602,7 +1602,7 @@ __global__ void ContainsGrpCollectKernel(const ContainsGrpSlot *__restrict__ grp
         const uint32_t kenc = grp[i].key_enc;
         if (!kenc) continue;
         const uint32_t pos = atomicAdd(out_cnt, 1u);
-        if (pos < kWave3MaxCands) {
+        if (pos < kGroupedAggMaxCands) {
             ContainsGrpCand cand{};
             cand.key_enc = kenc;
             cand.min0_cp1 = grp[i].min0_code_plus1;
@@ -1617,7 +1617,7 @@ __global__ void ContainsGrpCollectKernel(const ContainsGrpSlot *__restrict__ grp
 } // namespace
 
 // ============================================================================
-// Public Wave 3 Operator 1: ResCompositeStrCountTopN (Q15, Q17, Q18, Q19)
+// Public Operator 1: ResCompositeStrCountTopN
 // ============================================================================
 int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                              uint32_t str_col_idx, int32_t filter_str_nonempty,
@@ -1655,7 +1655,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
     std::lock_guard<std::mutex> lk(sc.mu);
 
     // ------------------------------------------------------------------------
-    // FAST PATH 1: Unordered LIMIT (Q18: 2-pass exact in ~1 ms!)
+    // FAST PATH 1: Unordered LIMIT (2-pass exact)
     // ------------------------------------------------------------------------
     if (unordered_limit != 0 && window <= 64u) {
         const size_t need_ul = Align256(64u * sizeof(CompKey)) +
@@ -1732,7 +1732,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
     }
 
     // ------------------------------------------------------------------------
-    // FAST PATH 1B: L2-Resident Heavy-Prefix Upper-Bound Sketch Pruning (Q17, Q19 & general!)
+    // FAST PATH 1B: L2-Resident Heavy-Prefix Upper-Bound Sketch Pruning
     // Exact upper-bound sketch on the highest-cardinality int key skips 94-99% of rows
     // BEFORE reading secondary int keys, VARCHAR codes, or touching the small L2 hash table.
     // ------------------------------------------------------------------------
@@ -1759,7 +1759,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
             auto calc_sketch_need = [](uint32_t mhc) -> size_t {
                 return Align256(size_t(kCompSketchBuckets) * sizeof(uint32_t)) +
                        Align256(size_t(mhc) * sizeof(CompSketchSlot)) +
-                       Align256(size_t(kWave3MaxCands) * sizeof(CompCntCand)) + 16384u;
+                       Align256(size_t(kGroupedAggMaxCands) * sizeof(CompCntCand)) + 16384u;
             };
             bool sketch_ok = sc.Ensure(calc_sketch_need(max_hcap));
             if (!sketch_ok) {
@@ -1772,7 +1772,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                 BumpAlloc ba(sc.d_base, sc.d_cap);
                 uint32_t *d_sketch = ba.Alloc<uint32_t>(kCompSketchBuckets);
                 CompSketchSlot *d_htable = ba.Alloc<CompSketchSlot>(max_hcap);
-                CompCntCand *d_cands = ba.Alloc<CompCntCand>(kWave3MaxCands);
+                CompCntCand *d_cands = ba.Alloc<CompCntCand>(kGroupedAggMaxCands);
                 uint32_t *d_bin_cnt = ba.Alloc<uint32_t>(kCompSketchHistBins);
                 uint64_t *d_bin_rows = ba.Alloc<uint64_t>(kCompSketchHistBins);
                 uint32_t *d_shist = ba.Alloc<uint32_t>(32u);
@@ -1958,8 +1958,8 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                                 const uint32_t bin_lb = 1u << stop_bin;
                                 uint32_t min_thresh = std::max<uint32_t>(cur_thresh, bin_lb);
                                 const bool need_bsearch =
-                                    (bin_lb > cur_thresh) ? (total_above > kWave3MaxCands)
-                                                          : (ge_cnt > kWave3MaxCands);
+                                    (bin_lb > cur_thresh) ? (total_above > kGroupedAggMaxCands)
+                                                          : (ge_cnt > kGroupedAggMaxCands);
                                 if (need_bsearch) {
                                     uint32_t lo = min_thresh;
                                     uint32_t hi =
@@ -2005,7 +2005,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                                     return -1;
                                 const uint32_t cand_cnt = *h_cc;
                                 if (cand_cnt == 0u) return 0;
-                                if (cand_cnt > kWave3MaxCands) return 1;
+                                if (cand_cnt > kGroupedAggMaxCands) return 1;
 
                                 std::vector<CompCntCand> cands(cand_cnt);
                                 const size_t cbytes = size_t(cand_cnt) * sizeof(CompCntCand);
@@ -2044,7 +2044,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                             if (w_bin >= 0) {
                                 const uint32_t witness_lb = 1u << w_bin;
                                 next_thresh = witness_lb;
-                                if (cum_all <= kWave3MaxCands) {
+                                if (cum_all <= kGroupedAggMaxCands) {
                                     if (hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) !=
                                         hipSuccess)
                                         return -1;
@@ -2059,7 +2059,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                                         hipStreamSynchronize(stream) != hipSuccess)
                                         return -1;
                                     const uint32_t wcnt = *h_wn;
-                                    if (wcnt >= window && wcnt <= kWave3MaxCands &&
+                                    if (wcnt >= window && wcnt <= kGroupedAggMaxCands &&
                                         size_t(wcnt) * sizeof(uint32_t) <= sc.h_meta_cap) {
                                         uint32_t *h_wc = reinterpret_cast<uint32_t *>(sc.h_meta);
                                         if (hipMemcpyAsync(h_wc, d_wcnts,
@@ -2108,7 +2108,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
     }
 
     // ------------------------------------------------------------------------
-    // FAST PATH 2A: Inline 64-bit Packed Direct Table (M <= 20M, narrow/0 int key: Q15!)
+    // FAST PATH 2A: Inline 64-bit Packed Direct Table (M <= 20M, narrow/0 int key)
     // Zero HBM pointer chasing; uses 1<<24 (256 MiB) for M <= 15M with auto-grow to 1<<25 on retry.
     // ------------------------------------------------------------------------
     const bool use_bloom = (M > 20000000ULL);
@@ -2140,12 +2140,12 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
 
         for (int pattempt = 0; pattempt < 2; ++pattempt) {
             const size_t pneed = Align256(size_t(pcap) * sizeof(CompPackedSlot)) +
-                                 Align256(size_t(kWave3MaxCands) * sizeof(CompCntCand)) + 8192u;
+                                 Align256(size_t(kGroupedAggMaxCands) * sizeof(CompCntCand)) + 8192u;
             if (!sc.Ensure(pneed)) {
                 if (pattempt == 0 && pcap > (1u << 24)) {
                     pcap = 1u << 24;
                     if (!sc.Ensure(Align256(size_t(pcap) * sizeof(CompPackedSlot)) +
-                                   Align256(size_t(kWave3MaxCands) * sizeof(CompCntCand)) + 8192u))
+                                   Align256(size_t(kGroupedAggMaxCands) * sizeof(CompCntCand)) + 8192u))
                         return 1;
                 } else {
                     return 1;
@@ -2157,7 +2157,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                 static_cast<uint32_t>(std::min<uint64_t>((M + 255ULL) / 256ULL, 4096ULL));
             BumpAlloc ba(sc.d_base, sc.d_cap);
             CompPackedSlot *d_ptable = ba.Alloc<CompPackedSlot>(pcap);
-            CompCntCand *d_pcands = ba.Alloc<CompCntCand>(kWave3MaxCands);
+            CompCntCand *d_pcands = ba.Alloc<CompCntCand>(kGroupedAggMaxCands);
             uint32_t *d_phist = ba.Alloc<uint32_t>(32u);
             uint32_t *d_pretry = ba.Alloc<uint32_t>(1u);
             uint32_t *d_pcand_cnt = ba.Alloc<uint32_t>(1u);
@@ -2224,7 +2224,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
             }
             if (total_above == 0ULL) return 0;
 
-            if (total_above > kWave3MaxCands && stop_bin >= 1) {
+            if (total_above > kGroupedAggMaxCands && stop_bin >= 1) {
                 uint32_t lo = min_thresh;
                 uint32_t hi = (stop_bin < 31) ? ((2u << stop_bin) - 1u) : UINT32_MAX;
                 uint32_t best_t = min_thresh;
@@ -2264,7 +2264,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                 return -1;
             const uint32_t cand_cnt = *h_cc;
             if (cand_cnt == 0u) return 0;
-            if (cand_cnt > kWave3MaxCands) return 1;
+            if (cand_cnt > kGroupedAggMaxCands) return 1;
 
             std::vector<CompCntCand> cands(cand_cnt);
             const size_t cbytes = size_t(cand_cnt) * sizeof(CompCntCand);
@@ -2301,7 +2301,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
 
     auto calc_need = [&](uint32_t try_cap) -> size_t {
         const size_t tbl_b = Align256(size_t(try_cap) * sizeof(CompCntSlot));
-        const size_t cand_b = Align256(size_t(kWave3MaxCands) * sizeof(CompCntCand));
+        const size_t cand_b = Align256(size_t(kGroupedAggMaxCands) * sizeof(CompCntCand));
         const size_t aux_b = 8192u;
         if (use_bloom) {
             // Stage 1: [bloomB (128M), bloomA (128M)]. Stage 2: [bloomB (128M), table (tbl_b), cands, aux].
@@ -2348,14 +2348,14 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
         // Stage 2 reuses d_bloomA's memory right after d_bloomB!
         BumpAlloc ba(sc.d_base + b_bytes, sc.d_cap - b_bytes);
         d_table = ba.Alloc<CompCntSlot>(cap);
-        d_cands = ba.Alloc<CompCntCand>(kWave3MaxCands);
+        d_cands = ba.Alloc<CompCntCand>(kGroupedAggMaxCands);
         d_hist = ba.Alloc<uint32_t>(64u);
         d_retry = ba.Alloc<uint32_t>(1u);
         d_cand_cnt = ba.Alloc<uint32_t>(1u);
     } else {
         BumpAlloc ba(sc.d_base, sc.d_cap);
         d_table = ba.Alloc<CompCntSlot>(cap);
-        d_cands = ba.Alloc<CompCntCand>(kWave3MaxCands);
+        d_cands = ba.Alloc<CompCntCand>(kGroupedAggMaxCands);
         d_hist = ba.Alloc<uint32_t>(64u);
         d_retry = ba.Alloc<uint32_t>(1u);
         d_cand_cnt = ba.Alloc<uint32_t>(1u);
@@ -2416,8 +2416,8 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
     if (use_bloom && total_above < window) return 1;
     if (total_above == 0ULL) return 0;
 
-    // Refine threshold via binary search if the stop bin has > kWave3MaxCands groups.
-    if (total_above > kWave3MaxCands && stop_bin >= 1) {
+    // Refine threshold via binary search if the stop bin has > kGroupedAggMaxCands groups.
+    if (total_above > kGroupedAggMaxCands && stop_bin >= 1) {
         uint64_t lo = min_thresh;
         uint64_t hi = (stop_bin < 63) ? ((2ULL << stop_bin) - 1ULL) : UINT64_MAX;
         uint64_t best_t = min_thresh;
@@ -2452,7 +2452,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
         hipStreamSynchronize(stream) != hipSuccess)
         return -1;
     if (cand_cnt == 0u) return 0;
-    if (cand_cnt > kWave3MaxCands) return 1;
+    if (cand_cnt > kGroupedAggMaxCands) return 1;
 
     std::vector<CompCntCand> cands(cand_cnt);
     if (hipMemcpyAsync(cands.data(), d_cands, size_t(cand_cnt) * sizeof(CompCntCand),
@@ -2464,7 +2464,7 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
 }
 
 // ============================================================================
-// Public Wave 3 Operator 2: ResStrDistinctGroupAgg (ClickBench Q11, Q12, Q14)
+// Public Operator 2: ResStrDistinctGroupAgg
 // ============================================================================
 int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
                            uint32_t str_col_idx, int32_t filter_str_nonempty,
@@ -2501,7 +2501,7 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
     const uint64_t M = use_sparse ? static_cast<uint64_t>(scol.ne_rows) : row_count;
     if (M == 0ULL) return 0;
 
-    // Dedup table sizing: Q11/Q12 (5.56M) -> 1<<24 (64 MiB); Q14 (13.17M) -> 1<<25 (128 MiB); 100M -> 1<<26 (256 MiB)
+    // Dedup table sizing: <=6M -> 1<<24 (64 MiB); <=16M -> 1<<25 (128 MiB); 100M -> 1<<26 (256 MiB)
     const uint32_t max_dcap = (M >= 30000000ULL) ? (1u << 26)
                                                  : ((M >= 8000000ULL) ? (1u << 25) : (1u << 24));
     uint32_t dcap = 4096u;
@@ -2515,20 +2515,20 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
 
     if (!has_ikey) {
         // --------------------------------------------------------------------
-        // FAST PATH A: Single VARCHAR key -> dense d_group_dist[U + 2]! (Q11, Q14)
+        // FAST PATH A: Single VARCHAR key -> dense d_group_dist[U + 2]
         // --------------------------------------------------------------------
         if (scol.num_unique > (1u << 26) || row_count >= 0x7FFFFFFFULL) return 1;
         const uint32_t num_slots = scol.num_unique + 2u;
         const size_t need = Align256(size_t(dcap) * sizeof(uint32_t)) +
                             Align256(size_t(num_slots) * sizeof(uint32_t)) +
-                            Align256(size_t(kWave3MaxCands) * sizeof(StrDistCand)) + 8192u;
+                            Align256(size_t(kGroupedAggMaxCands) * sizeof(StrDistCand)) + 8192u;
         if (!sc.Ensure(need)) return 1;
         hipStream_t stream = sc.stream;
 
         BumpAlloc ba(sc.d_base, sc.d_cap);
         uint32_t *d_seen = ba.Alloc<uint32_t>(dcap);
         uint32_t *d_gdist = ba.Alloc<uint32_t>(num_slots);
-        StrDistCand *d_cands = ba.Alloc<StrDistCand>(kWave3MaxCands);
+        StrDistCand *d_cands = ba.Alloc<StrDistCand>(kGroupedAggMaxCands);
         uint32_t *d_hist = ba.Alloc<uint32_t>(33u);
         uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
         uint32_t *d_cand_cnt = ba.Alloc<uint32_t>(1u);
@@ -2575,7 +2575,7 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
         }
         if (total_above == 0ULL) return 0;
 
-        if (total_above > kWave3MaxCands && stop_bin >= 2) {
+        if (total_above > kGroupedAggMaxCands && stop_bin >= 2) {
             uint64_t lo = min_thresh;
             uint64_t hi = (1ULL << stop_bin) - 1ULL;
             uint64_t best_t = min_thresh;
@@ -2608,7 +2608,7 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
             hipStreamSynchronize(stream) != hipSuccess)
             return -1;
         if (cand_cnt == 0u) return 0;
-        if (cand_cnt > kWave3MaxCands) return 1;
+        if (cand_cnt > kGroupedAggMaxCands) return 1;
 
         cands.resize(cand_cnt);
         if (hipMemcpyAsync(cands.data(), d_cands, size_t(cand_cnt) * sizeof(StrDistCand),
@@ -2617,7 +2617,7 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
             return -1;
     } else {
         // --------------------------------------------------------------------
-        // FAST PATH B: (int_key, str_key) -> dedup + small spin-free group table (Q12)
+        // FAST PATH B: (int_key, str_key) -> dedup + small spin-free group table
         // --------------------------------------------------------------------
         const auto &icol = *ei->fixed;
         const uint32_t max_gcap = (M >= 20000000ULL) ? (1u << 23) : (1u << 21);
@@ -2634,14 +2634,14 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
 
         const size_t need = Align256(size_t(dcap) * sizeof(uint32_t)) +
                             Align256(size_t(gcap) * sizeof(StrDistGrpSlot)) +
-                            Align256(size_t(kWave3MaxCands) * sizeof(StrDistCand)) + 8192u;
+                            Align256(size_t(kGroupedAggMaxCands) * sizeof(StrDistCand)) + 8192u;
         if (!sc.Ensure(need)) return 1;
         hipStream_t stream = sc.stream;
 
         BumpAlloc ba(sc.d_base, sc.d_cap);
         uint32_t *d_seen = ba.Alloc<uint32_t>(dcap);
         StrDistGrpSlot *d_gtable = ba.Alloc<StrDistGrpSlot>(gcap);
-        StrDistCand *d_cands = ba.Alloc<StrDistCand>(kWave3MaxCands);
+        StrDistCand *d_cands = ba.Alloc<StrDistCand>(kGroupedAggMaxCands);
         uint32_t *d_hist = ba.Alloc<uint32_t>(65u);
         uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
         uint32_t *d_cand_cnt = ba.Alloc<uint32_t>(1u);
@@ -2688,7 +2688,7 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
         }
         if (total_above == 0ULL) return 0;
 
-        if (total_above > kWave3MaxCands && stop_bin >= 2) {
+        if (total_above > kGroupedAggMaxCands && stop_bin >= 2) {
             uint64_t lo = min_thresh;
             uint64_t hi = (stop_bin < 64) ? ((1ULL << stop_bin) - 1ULL) : UINT64_MAX;
             uint64_t best_t = min_thresh;
@@ -2722,7 +2722,7 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
             hipStreamSynchronize(stream) != hipSuccess)
             return -1;
         if (cand_cnt == 0u) return 0;
-        if (cand_cnt > kWave3MaxCands) return 1;
+        if (cand_cnt > kGroupedAggMaxCands) return 1;
 
         cands.resize(cand_cnt);
         if (hipMemcpyAsync(cands.data(), d_cands, size_t(cand_cnt) * sizeof(StrDistCand),
@@ -2777,7 +2777,7 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
 }
 
 // ============================================================================
-// Public Wave 3 Operator 3: ResContainsGroupedAgg (ClickBench Q22, Q23)
+// Public Operator 3: ResContainsGroupedAgg
 // ============================================================================
 int ResContainsGroupedAgg(const ResContainsGroupSpec *spec,
                           ResContainsGroupEmitFn emit, void *user_ctx) {
@@ -2869,7 +2869,7 @@ int ResContainsGroupedAgg(const ResContainsGroupSpec *spec,
         if (dist_col) b += Align256(size_t(ms) * sizeof(uint32_t)); // surv_gslot
         b += Align256(size_t(mg) * sizeof(ContainsGrpSlot));
         if (md > 0u) b += Align256(size_t(md) * sizeof(uint32_t));
-        b += Align256(size_t(kWave3MaxCands) * sizeof(ContainsGrpCand));
+        b += Align256(size_t(kGroupedAggMaxCands) * sizeof(ContainsGrpCand));
         return b;
     };
 
@@ -2894,7 +2894,7 @@ int ResContainsGroupedAgg(const ResContainsGroupSpec *spec,
     uint32_t *d_surv_gslot = dist_col ? ba.Alloc<uint32_t>(max_surv) : nullptr;
     ContainsGrpSlot *d_grp = ba.Alloc<ContainsGrpSlot>(max_gcap);
     uint32_t *d_dist_owners = (max_dcap > 0u) ? ba.Alloc<uint32_t>(max_dcap) : nullptr;
-    ContainsGrpCand *d_cands = ba.Alloc<ContainsGrpCand>(kWave3MaxCands);
+    ContainsGrpCand *d_cands = ba.Alloc<ContainsGrpCand>(kGroupedAggMaxCands);
     uint32_t *d_surv_cnt = ba.Alloc<uint32_t>(2u);
     uint32_t *d_hist = ba.Alloc<uint32_t>(64u);
     uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
@@ -3066,7 +3066,7 @@ int ResContainsGroupedAgg(const ResContainsGroupSpec *spec,
     }
     if (total_above == 0ULL) return 0;
 
-    if (total_above > kWave3MaxCands && stop_bin >= 1) {
+    if (total_above > kGroupedAggMaxCands && stop_bin >= 1) {
         uint64_t lo = min_thresh;
         uint64_t hi = (stop_bin < 63) ? ((2ULL << stop_bin) - 1ULL) : UINT64_MAX;
         uint64_t best_t = min_thresh;
@@ -3099,7 +3099,7 @@ int ResContainsGroupedAgg(const ResContainsGroupSpec *spec,
         hipStreamSynchronize(stream) != hipSuccess)
         return -1;
     if (cand_cnt == 0u) return 0;
-    if (cand_cnt > kWave3MaxCands) return 1;
+    if (cand_cnt > kGroupedAggMaxCands) return 1;
 
     std::vector<ContainsGrpCand> cands(cand_cnt);
     if (hipMemcpyAsync(cands.data(), d_cands, size_t(cand_cnt) * sizeof(ContainsGrpCand),

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Wave 4 Resident TileLang TCR GPU Operators:
-//   - ResPointSelectI64 (Q20 & general selective point lookup)
-//   - ResFilteredTopN (Q24, Q25, Q26, Q27 & general filtered ORDER BY LIMIT)
-//   - ResSelectiveGroupedTopN (Q37-Q43 & general selective multi-predicate grouped COUNT(*) Top-N)
+// Resident TileLang TCR GPU Operators for Selective Point Lookup, Filtered Top-N & Grouped Aggregation:
+//   - ResPointSelectI64 (general selective point lookup)
+//   - ResFilteredTopN (general filtered ORDER BY LIMIT)
+//   - ResSelectiveGroupedTopN (general selective multi-predicate grouped COUNT(*) Top-N)
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero spin-waits, zero CUB/rocPRIM, zero LibTorch).
 #include "tqex_gpu_column_store_internal.hpp"
 
@@ -222,7 +222,7 @@ __global__ void GatherRowCodesKernel(const uint32_t *__restrict__ row_codes,
 }
 
 // ============================================================================
-// 1. ResPointSelectI64 (Q20 & General Selective Point Lookup)
+// 1. ResPointSelectI64 (General Selective Point Lookup)
 // ============================================================================
 template <class T>
 __global__ void ResPointSelectKernel(const T *__restrict__ vals,
@@ -251,7 +251,7 @@ __global__ void ResPointSelectKernel(const T *__restrict__ vals,
 }
 
 // ============================================================================
-// 2. ResFilteredTopN Kernels (Q24, Q25, Q26, Q27 & General Filtered ORDER BY LIMIT)
+// 2. ResFilteredTopN Kernels (General Filtered ORDER BY LIMIT)
 // ============================================================================
 constexpr uint32_t kMaxTopNCands = 65536u;
 constexpr uint32_t kMaxStrOrdSel = 16384u;
@@ -326,7 +326,7 @@ __device__ __forceinline__ uint32_t FastHorspoolMatchDev(const uint8_t *__restri
     return 0u;
 }
 
-__global__ void ResWave4DictContainsBitsFastKernel(const uint8_t *__restrict__ dict_bytes,
+__global__ void ResFilteredDictContainsBitsFastKernel(const uint8_t *__restrict__ dict_bytes,
                                                    const uint32_t *__restrict__ dict_off,
                                                    const uint32_t *__restrict__ dict_len,
                                                    uint32_t num_unique,
@@ -373,9 +373,9 @@ __global__ void ResWave4DictContainsBitsFastKernel(const uint8_t *__restrict__ d
     }
 }
 
-// Sparse list variant for ZoneMap-guided progressive Top-N waves: evaluates Horspool ONLY on
+// Sparse list variant for ZoneMap-guided progressive Top-N passes: evaluates Horspool ONLY on
 // newly encountered unique dict codes and sets their bits in pre-zeroed out_bits.
-__global__ void ResWave4DictContainsSparseListKernel(const uint8_t *__restrict__ dict_bytes,
+__global__ void ResFilteredDictContainsSparseListKernel(const uint8_t *__restrict__ dict_bytes,
                                                      const uint32_t *__restrict__ dict_off,
                                                      const uint32_t *__restrict__ dict_len,
                                                      const uint32_t *__restrict__ uniq_codes,
@@ -1119,7 +1119,7 @@ __global__ void ResTopNStrOrdGatherRowsKernel(DevDomainDesc dom, DevTopNFilter f
 }
 
 // ============================================================================
-// 3. ResSelectiveGroupedTopN Kernels (Q37-Q43 & Selective Multi-Predicate Grouped COUNT(*))
+// 3. ResSelectiveGroupedTopN Kernels (Selective Multi-Predicate Grouped COUNT(*))
 // ============================================================================
 constexpr uint32_t kMaxSelSurvRows = 8u << 20;   // 8,388,608 surviving rows
 constexpr uint32_t kMaxDirectGroups = 262144u;   // 262,144 groups direct D2H cap
@@ -1430,7 +1430,7 @@ __global__ void ResSelCollectKernel(const ResSelGroupSlot *__restrict__ table,
 } // namespace
 
 // ============================================================================
-// Public Wave 4 Entry Point 1: ResPointSelectI64 (Q20)
+// Public Entry Point 1: ResPointSelectI64
 // ============================================================================
 int ResPointSelectI64(uint64_t table_hash, uint64_t row_count,
                       uint32_t col_idx, int64_t eq_val,
@@ -1527,7 +1527,7 @@ int ResPointSelectI64(uint64_t table_hash, uint64_t row_count,
 }
 
 // ============================================================================
-// Public Wave 4 Entry Point 2: ResFilteredTopN (Q24, Q25, Q26, Q27)
+// Public Entry Point 2: ResFilteredTopN
 // ============================================================================
 int ResFilteredTopN(const ResFilteredTopNSpec *spec,
                     uint32_t *out_row_ids, uint32_t *out_count,
@@ -1605,7 +1605,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
     const uint32_t ord0_str_u = (spec->order_is_str[0] != 0) ? e_ord[0]->vdict->num_unique : 0u;
 
     // For Case A (fixed primary ORDER BY key) with a large-dict LIKE filter, check if ZoneMap
-    // ordering on ord0 allows progressive wave evaluation (skipping full-dict Horspool!).
+    // ordering on ord0 allows progressive pass evaluation (skipping full-dict Horspool!).
     const uint32_t total_blks = static_cast<uint32_t>((spec->row_count + 65535ULL) / 65536ULL);
     bool use_progressive_like = false;
     std::vector<uint64_t> h_blk_min_u;
@@ -1673,7 +1673,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
     hipStream_t stream = sc.stream;
     BumpAlloc ba(sc.d_base, sc.d_cap);
 
-    // Prepare dictionary substring pattern/buffers (full-dict kernel deferred if progressive wave succeeds!)
+    // Prepare dictionary substring pattern/buffers (full-dict kernel deferred if progressive pass succeeds!)
     uint32_t *d_like_bits = nullptr;
     uint8_t *d_pat = nullptr;
     uint8_t *d_shift = nullptr;
@@ -1691,7 +1691,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
         } else {
             const uint32_t num_tiles = (like_u + 1u + 255u) / 256u;
             const uint32_t grid = std::min<uint32_t>(num_tiles, 4096u);
-            ResWave4DictContainsBitsFastKernel<<<grid, 256, 0, stream>>>(
+            ResFilteredDictContainsBitsFastKernel<<<grid, 256, 0, stream>>>(
                 e_like->vdict->d_dict_bytes, e_like->vdict->d_dict_off, e_like->vdict->d_dict_len,
                 like_u, d_like_bits, like_nw, d_pat, d_shift, static_cast<int>(spec->like_len));
             if (hipGetLastError() != hipSuccess) return -1;
@@ -1810,7 +1810,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
     };
 
     // ------------------------------------------------------------------------
-    // Case A: Primary ORDER BY key is FIXED (Q24, Q25, Q27, etc.)
+    // Case A: Primary ORDER BY key is FIXED
     // ------------------------------------------------------------------------
     if (spec->order_is_str[0] == 0) {
         const GpuFixedCol &ord0_col = *e_ord[0]->fixed;
@@ -1831,7 +1831,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
         std::vector<TopNCand> cands;
         bool cands_ready = false;
 
-        // Fast ZoneMap-guided progressive wave path for large-dict LIKE + fixed ORDER BY (e.g. Q24):
+        // Fast ZoneMap-guided progressive pass path for large-dict LIKE + fixed ORDER BY:
         // Evaluates Horspool ONLY on unique strings appearing in blocks overlapping the top-window!
         if (use_progressive_like) {
             if (hipMemsetAsync(d_like_bits, 0, size_t(like_nw) * sizeof(uint32_t), stream) != hipSuccess ||
@@ -1865,7 +1865,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
                 if (ucnt > wave_uniq_cap) return 1;
                 if (ucnt > 0u) {
                     const uint32_t sgrid = std::min<uint32_t>((ucnt + 255u) / 256u, 4096u);
-                    ResWave4DictContainsSparseListKernel<<<sgrid, 256, 0, stream>>>(
+                    ResFilteredDictContainsSparseListKernel<<<sgrid, 256, 0, stream>>>(
                         e_like->vdict->d_dict_bytes, e_like->vdict->d_dict_off,
                         e_like->vdict->d_dict_len, d_wave_uniq_codes, ucnt,
                         d_like_bits, d_pat, d_shift, static_cast<int>(spec->like_len));
@@ -1948,7 +1948,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
             }
         }
 
-        // Standard high-occupancy path (also clean fallback if progressive wave bailed out)
+        // Standard high-occupancy path (also clean fallback if progressive pass bailed out)
         if (!cands_ready) {
             if (launch_full_dict_contains() != 0) return -1;
 
@@ -2035,7 +2035,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
                     uint64_t before = 0ULL;
                     bool early_stopped = false;
 
-                    // Consume Pass 1's fused 256-bin histogram first (eliminates Pass 2 histogram on Q25/Q27!)
+                    // Consume Pass 1's fused 256-bin histogram first (eliminates Pass 2 histogram scan)
                     if (has_init_hist && lo < hi) {
                         uint64_t cum = 0ULL;
                         uint32_t chosen_bin = 255u;
@@ -2226,7 +2226,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
             return emit_strings_by_rowids(win_rids);
         }
 
-        // 2-key ordering where key1 is VARCHAR dict (e.g., Q27 ORDER BY EventTime, SearchPhrase!)
+        // 2-key ordering where key1 is VARCHAR dict (e.g., ORDER BY fixed_key, str_key)
         auto cmp_k0 = [](const TopNCand &a, const TopNCand &b) {
             if (a.v0 != b.v0) return a.v0 > b.v0;
             if (a.v0 && a.u0 != b.u0) return a.u0 < b.u0;
@@ -2288,7 +2288,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
     }
 
     // ------------------------------------------------------------------------
-    // Case B: Primary ORDER BY key is VARCHAR dict (Q26, etc.)
+    // Case B: Primary ORDER BY key is VARCHAR dict
     // ------------------------------------------------------------------------
     const GpuVarcharDictCol &ord0_str = *e_ord[0]->vdict;
     const uint32_t U = ord0_str.num_unique;
@@ -2475,7 +2475,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
         return 0;
     };
 
-    // Ultra-fast unfiltered path (Q26 & general unfiltered ORDER BY str_col LIMIT K):
+    // Ultra-fast unfiltered path (general unfiltered ORDER BY str_col LIMIT K):
     // Skips 24 MB d_active_cnt memset AND 12.8M random global atomicAdds completely!
     // Selects top candidate codes via Byte0-Hist (2 light scans), fetches ONLY ~10-64 winning strings,
     // then counts exact occurrences of ONLY those winning codes via register-Bloom streaming scan!
@@ -2711,7 +2711,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
     }
     const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(spec->window, cov));
 
-    // Ultra-fast Q26 path: 1-key VARCHAR sort, no row_ids needed, emitting the sort column itself!
+    // Ultra-fast 1-key VARCHAR sort path: no row_ids needed, emitting the sort column itself.
     if (spec->num_order_keys == 1u && out_row_ids == nullptr &&
         emit_str_col_idx == spec->order_col_idx[0] && str_emit != nullptr) {
         uint32_t emitted = 0u;
@@ -2875,7 +2875,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
 }
 
 // ============================================================================
-// Public Wave 4 Entry Point 3: ResSelectiveGroupedTopN (Q37-Q43)
+// Public Entry Point 3: ResSelectiveGroupedTopN
 // ============================================================================
 int ResSelectiveGroupedTopN(const ResSelectiveGroupSpec *spec,
                             ResSelectiveGroupEmitFn emit, void *user_ctx) {

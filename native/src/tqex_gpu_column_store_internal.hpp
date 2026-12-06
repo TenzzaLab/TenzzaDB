@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Internal shared structures & device helpers for GPU Resident Column Store Waves 1-4.
+// Internal shared structures & device helpers for GPU Resident Column Store operators.
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero LibTorch).
 #pragma once
 
@@ -429,7 +429,7 @@ GpuStoreManager &Store();
 void LaunchExclusiveScanU32(const uint32_t *d_lens, uint32_t *d_ends,
                             uint32_t *d_tmp, uint32_t n, hipStream_t stream);
 
-// Wave 2 implementations (native/src/tqex_gpu_res_wave2.hip)
+// Grouped distinct & pair heavy-hitter implementations (native/src/tqex_gpu_grouped_distinct_pair.hip)
 int ResFixedGroupedDistinctI64(uint64_t table_hash, uint64_t row_count,
                                uint32_t key_col_idx, uint32_t distinct_col_idx,
                                uint32_t sum_col_idx, uint32_t avg_col_idx,
@@ -441,7 +441,7 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
                     uint32_t filter_str_col_idx, unsigned window,
                     ResPairAggRow *out, unsigned *written);
 
-// Wave 3 implementations (native/src/tqex_gpu_res_wave3.hip)
+// String & composite grouped aggregation implementations (native/src/tqex_gpu_string_grouped_agg.hip)
 int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                              uint32_t str_col_idx, int32_t filter_str_nonempty,
                              uint32_t num_int_keys, const uint32_t int_col_idx[2],
@@ -454,7 +454,7 @@ int ResStrDistinctGroupAgg(uint64_t table_hash, uint64_t row_count,
 int ResContainsGroupedAgg(const ResContainsGroupSpec *spec,
                           ResContainsGroupEmitFn emit, void *user_ctx);
 
-// Wave 4 implementations (native/src/tqex_gpu_res_wave4.hip)
+// Filtered Top-N, point lookup & selective grouped implementations (native/src/tqex_gpu_filtered_topn_grouped.hip)
 int ResPointSelectI64(uint64_t table_hash, uint64_t row_count,
                       uint32_t col_idx, int64_t eq_val,
                       uint32_t max_rows, uint32_t *out_row_ids, uint32_t *out_count);

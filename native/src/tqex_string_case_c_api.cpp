@@ -34,7 +34,7 @@ namespace {
 
 // Old TQEX keeps the constant branch as a tensor mask and materializes string
 // bytes late. This resident port preserves that design: it first derives the
-// CASE mask, then compacts only valid Referer bytes selected by the true branch.
+// CASE mask, then compacts only valid source bytes selected by the true branch.
 // Byte-to-row maps are bounded, so an 18 MiB string never creates an 18 MiB
 // global INT64 position tensor. No operator-owned worker threads are created;
 // the query-wide executor is responsible for the configured <=8 CPU cap.
@@ -113,7 +113,7 @@ const TqexBatchColumn &ValidateIntegerColumn(
 const TqexBatchColumn &ValidateStringColumn(
     const tqex_batch_state &batch, int32_t slot, const at::Device &device) {
     if (slot < 0 || static_cast<size_t>(slot) >= batch.columns.size()) {
-        throw std::out_of_range("Referer resident slot is out of range");
+        throw std::out_of_range("CASE source resident slot is out of range");
     }
     const auto &column = batch.columns[static_cast<size_t>(slot)];
     if (column.scalar_type != TQEX_BATCH_SCALAR_STRING ||
@@ -124,14 +124,14 @@ const TqexBatchColumn &ValidateStringColumn(
         column.bytes.dim() != 1 ||
         column.offsets.numel() != batch.row_count + 1) {
         throw std::invalid_argument(
-            "Referer must be a complete resident VARCHAR column");
+            "CASE source must be a complete resident VARCHAR column");
     }
     if (!column.validity.defined() || column.validity.device() != device ||
         column.validity.scalar_type() != at::kBool ||
         column.validity.dim() != 1 ||
         column.validity.numel() != batch.row_count) {
         throw std::invalid_argument(
-            "Referer validity must be a row-aligned BOOL tensor");
+            "CASE source validity must be a row-aligned BOOL tensor");
     }
 
     // The opaque NativeBatch constructors validate offset monotonicity and
@@ -153,12 +153,12 @@ void ReserveOutputSlot(const tqex_batch_state &batch, int32_t *output_slot) {
 }
 
 std::pair<at::Tensor, at::Tensor> CompactTruePayload(
-    const TqexBatchColumn &referer, const at::Tensor &copy_mask) {
+    const TqexBatchColumn &source, const at::Tensor &copy_mask) {
     const auto row_count = copy_mask.numel();
     const auto long_options =
-        at::TensorOptions().dtype(at::kLong).device(referer.bytes.device());
-    const auto starts = referer.offsets.narrow(0, 0, row_count);
-    const auto source_ends = referer.offsets.narrow(0, 1, row_count);
+        at::TensorOptions().dtype(at::kLong).device(source.bytes.device());
+    const auto starts = source.offsets.narrow(0, 0, row_count);
+    const auto source_ends = source.offsets.narrow(0, 1, row_count);
     const auto source_lengths = source_ends - starts;
     const auto output_lengths =
         at::where(copy_mask, source_lengths, at::zeros_like(source_lengths));
@@ -169,20 +169,20 @@ std::pair<at::Tensor, at::Tensor> CompactTruePayload(
         return {std::move(output_offsets),
                 at::empty({0}, at::TensorOptions()
                                    .dtype(at::kByte)
-                                   .device(referer.bytes.device()))};
+                                   .device(source.bytes.device()))};
     }
 
     // One resident scalar synchronizes allocation size. Payload data never
     // crosses the device boundary, and each byte-to-row map is <=1 MiB.
     const auto output_byte_count =
         cumulative.narrow(0, row_count - 1, 1).item<int64_t>();
-    if (output_byte_count < 0 || output_byte_count > referer.bytes.numel()) {
+    if (output_byte_count < 0 || output_byte_count > source.bytes.numel()) {
         throw std::overflow_error(
             "resident string CASE payload length is invalid");
     }
     auto output_bytes = at::empty(
         {output_byte_count},
-        at::TensorOptions().dtype(at::kByte).device(referer.bytes.device()));
+        at::TensorOptions().dtype(at::kByte).device(source.bytes.device()));
     if (output_byte_count == 0) {
         return {std::move(output_offsets), std::move(output_bytes)};
     }
@@ -199,34 +199,34 @@ std::pair<at::Tensor, at::Tensor> CompactTruePayload(
             destination - output_offsets.index_select(0, rows);
         auto source_positions = starts.index_select(0, rows) + within_row;
         output_bytes.narrow(0, byte_begin, byte_count)
-            .copy_(referer.bytes.index_select(0, source_positions));
+            .copy_(source.bytes.index_select(0, source_positions));
     }
     return {std::move(output_offsets), std::move(output_bytes)};
 }
 
 void AppendCaseColumn(tqex_batch_state &batch,
-                      const TqexBatchColumn &search_engine,
-                      const TqexBatchColumn &adv_engine,
-                      const TqexBatchColumn &referer,
+                      const TqexBatchColumn &cond_left,
+                      const TqexBatchColumn &cond_right,
+                      const TqexBatchColumn &source,
                       int32_t *output_slot) {
     // SQL three-valued logic: AND is true only when both nullable comparisons
     // are valid and true. Any NULL condition therefore selects valid ''.
     const auto true_condition =
-        search_engine.validity.logical_and(adv_engine.validity)
-            .logical_and(search_engine.values.eq(0))
-            .logical_and(adv_engine.values.eq(0));
+        cond_left.validity.logical_and(cond_right.validity)
+            .logical_and(cond_left.values.eq(0))
+            .logical_and(cond_right.values.eq(0));
     const auto active_true = batch.selection.logical_and(true_condition);
-    const auto copy_mask = active_true.logical_and(referer.validity);
-    auto compact = CompactTruePayload(referer, copy_mask);
+    const auto copy_mask = active_true.logical_and(source.validity);
+    auto compact = CompactTruePayload(source, copy_mask);
 
     TqexBatchColumn output;
     output.scalar_type = TQEX_BATCH_SCALAR_STRING;
     output.offsets = std::move(compact.first);
     output.bytes = std::move(compact.second);
-    // True + NULL Referer is NULL. Every false/unknown condition is valid ''.
+    // True + NULL source is NULL. Every false/unknown condition is valid ''.
     output.validity = batch.selection
                           .logical_and(true_condition.logical_not().logical_or(
-                              referer.validity))
+                              source.validity))
                           .clone();
     *output_slot = static_cast<int32_t>(batch.columns.size());
     batch.columns.push_back(std::move(output));
@@ -289,8 +289,8 @@ extern "C" int32_t tqex_string_case_state_create(
 
 extern "C" int32_t tqex_string_case_state_evaluate_batch(
     const tqex_string_case_state *state, tqex_batch_state *batch,
-    int32_t search_engine_slot, int32_t adv_engine_slot,
-    int32_t referer_slot, int32_t *output_slot, char *error,
+    int32_t cond_left_slot, int32_t cond_right_slot,
+    int32_t source_slot, int32_t *output_slot, char *error,
     size_t error_capacity) {
     CopyError(error, error_capacity, "");
     if (output_slot) {
@@ -306,14 +306,14 @@ extern "C" int32_t tqex_string_case_state_evaluate_batch(
                 "resident batch and string CASE devices differ");
         }
         ValidateResidentMask(*batch, state->device);
-        const auto &search_engine = ValidateIntegerColumn(
-            *batch, search_engine_slot, state->device, "SearchEngineID");
-        const auto &adv_engine = ValidateIntegerColumn(
-            *batch, adv_engine_slot, state->device, "AdvEngineID");
-        const auto &referer =
-            ValidateStringColumn(*batch, referer_slot, state->device);
+        const auto &cond_left = ValidateIntegerColumn(
+            *batch, cond_left_slot, state->device, "cond_left");
+        const auto &cond_right = ValidateIntegerColumn(
+            *batch, cond_right_slot, state->device, "cond_right");
+        const auto &source =
+            ValidateStringColumn(*batch, source_slot, state->device);
         ReserveOutputSlot(*batch, output_slot);
-        AppendCaseColumn(*batch, search_engine, adv_engine, referer,
+        AppendCaseColumn(*batch, cond_left, cond_right, source,
                          output_slot);
         return 0;
     } catch (const std::exception &exception) {

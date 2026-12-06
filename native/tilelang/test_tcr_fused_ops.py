@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Unit & stress tests for Wave 1 TileLang-backed fused TCR GPU operators."""
+"""Unit & stress tests for TileLang-backed fused TCR GPU operators."""
 
 import ctypes
 import os
@@ -453,7 +453,7 @@ def test_pair_heavy(lib):
     api = lib.tqex_tl_pair_heavy_v1().contents
     rng = np.random.default_rng(999)
 
-    # Case A: Heavy hitters + 99% unique singletons (Q33-like!)
+    # Case A: Heavy hitters + 99% unique singletons
     N_single = 800_000
     k0_single = np.arange(1, N_single + 1, dtype=np.int64) * 1000003
     k1_single = rng.integers(-100000, 100000, size=N_single, dtype=np.int64)
@@ -609,7 +609,7 @@ def _ref_extract_host(s: bytes) -> bytes:
 
 def test_string_key_agg(lib):
     api = lib.tqex_tl_string_key_agg_v1().contents
-    # Test Q29-like host extraction + identical 8-byte prefix ("http://www.") MIN + edge cases + weights!
+    # Test URL host extraction + identical 8-byte prefix ("http://www.") MIN + edge cases + weights!
     samples = [
         # (url_bytes, weight)
         (b"http://www.alpha.com/zzz", 5),
@@ -846,7 +846,7 @@ def test_small_grouped_agg(lib):
         assert urls[w.min0_row] == emin0
         assert titles[w.min1_row] == emin1
         assert w.distinct_count == len(edist)
-    print("PASS: test_small_grouped_agg (Q23-shape: NOT LIKE + 2x MIN + COUNT(DISTINCT i64) + NULLs)")
+    print("PASS: test_small_grouped_agg (NOT LIKE + 2x MIN + COUNT(DISTINCT i64) + NULLs)")
 
 
 def _fsst_encode_segment(strings: list[bytes], symbols: list[bytes]):
@@ -1305,7 +1305,7 @@ def _upload_dict_col(api, th, N, col_idx, strings):
     assert api.has_col(key) == 4  # COL_VARCHAR_DICT
 
 
-def test_gpu_column_store_waves1_to_4(lib):
+def test_gpu_column_store_operators(lib):
     lib.tqex_gpu_column_store_v1.restype = ctypes.POINTER(GpuColumnStoreAPI)
     api = lib.tqex_gpu_column_store_v1().contents
     api.clear_all()
@@ -1316,20 +1316,20 @@ def test_gpu_column_store_waves1_to_4(lib):
     N = 4096
     kNoCol = 0xFFFFFFFF
 
-    # Fixed columns: col0=RegionID(i32), col1=UserID(i64, spans full signed range!), col2=AdvEngineID(i16), col3=EventTime(i64 us)
+    # Fixed columns: col0=group_i32(i32), col1=entity_id(i64, spans full signed range!), col2=flag_i16(i16), col3=ts_us(i64 us)
     region = rng.integers(0, 20, size=N, dtype=np.int32)
     # Include INT64_MIN/MAX extremes to guard against signed range overflow UB!
-    user_pool = np.array([-(1 << 62), (1 << 62) + 7, 0, 42, 1001, 2002, 3003, 4004, 5005, 6006], dtype=np.int64)
-    userid = user_pool[rng.integers(0, len(user_pool), size=N)]
+    id_pool = np.array([-(1 << 62), (1 << 62) + 7, 0, 42, 1001, 2002, 3003, 4004, 5005, 6006], dtype=np.int64)
+    entity_ids = id_pool[rng.integers(0, len(id_pool), size=N)]
     adv = rng.integers(0, 4, size=N, dtype=np.int16)
-    evtime = (np.int64(1373000000) + rng.integers(0, 3600, size=N, dtype=np.int64)) * np.int64(1_000_000)
+    ts_us = (np.int64(1373000000) + rng.integers(0, 3600, size=N, dtype=np.int64)) * np.int64(1_000_000)
 
-    for cidx, arr, w in [(0, region, 4), (1, userid, 8), (2, adv, 2), (3, evtime, 8)]:
+    for cidx, arr, w in [(0, region, 4), (1, entity_ids, 8), (2, adv, 2), (3, ts_us, 8)]:
         assert api.upload_fixed(ColKey(th, N, cidx, 0), arr.ctypes.data, w, None, N, 0) == 0
         assert api.has_col(ColKey(th, N, cidx, 0)) == 1
     assert api.resident_bytes() > 0
 
-    # Dict-encoded VARCHAR columns: col4=URL, col5=SearchPhrase
+    # Dict-encoded VARCHAR columns: col4=url_col, col5=phrase_col
     url_pool = [
         b"http://www.google.com/search?q=1",
         b"https://www.google.org/a",
@@ -1344,14 +1344,14 @@ def test_gpu_column_store_waves1_to_4(lib):
     _upload_dict_col(api, th, N, 4, urls)
     _upload_dict_col(api, th, N, 5, sps)
 
-    # Wave 1: ResFixedReduce, ResDistinctI64, ResStringDistinct, ResStringContainsCount, ResFixedCountTopN, ResFixedLenAvgTopN, ResStringKeyAgg, ResStringCountTopN
+    # Core operators: ResFixedReduce, ResDistinctI64, ResStringDistinct, ResStringContainsCount, ResFixedCountTopN, ResFixedLenAvgTopN, ResStringKeyAgg, ResStringCountTopN
     fr = FixedReduceResult()
     assert api.res_fixed_reduce(th, N, 2, kNoCol, 0, 0, 0, ctypes.byref(fr)) == 0
     assert fr.count0 == int(np.sum(adv != 0))
 
     d_u = ctypes.c_uint64(0)
     assert api.res_distinct_i64(th, N, 1, ctypes.byref(d_u)) == 0
-    assert d_u.value == len(set(userid.tolist()))
+    assert d_u.value == len(set(entity_ids.tolist()))
 
     d_s = ctypes.c_uint64(0)
     assert api.res_string_distinct(th, N, 5, ctypes.byref(d_s)) == 0
@@ -1369,7 +1369,7 @@ def test_gpu_column_store_waves1_to_4(lib):
     fc_n = ctypes.c_uint(0)
     assert api.res_fixed_count_topn(th, N, 1, 0, 0, 5, fc_out, ctypes.byref(fc_n)) == 0
     u_counts = {}
-    for v in userid.tolist():
+    for v in entity_ids.tolist():
         u_counts[v] = u_counts.get(v, 0) + 1
     want_fc = sorted(u_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
     assert [(fc_out[i].key, fc_out[i].count) for i in range(fc_n.value)] == want_fc
@@ -1399,31 +1399,31 @@ def test_gpu_column_store_waves1_to_4(lib):
     want_sct = sorted(sp_cnt.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
     assert sct_got == want_sct
 
-    # Wave 2: ResFixedGroupedDistinctI64 (Q09 & Q10) + ResPairHeavyAgg (Q31-Q33)
+    # Grouped distinct & pair heavy-hitter: ResFixedGroupedDistinctI64 + ResPairHeavyAgg
     for by_cnt in (0, 1):
-        w2_out = (ResIntDistinctRow * 5)()
-        w2_n = ctypes.c_uint(0)
-        assert api.res_fixed_grouped_distinct_i64(th, N, 0, 1, 2, 2, by_cnt, 5, w2_out, ctypes.byref(w2_n)) == 0
-        assert w2_n.value == 5
+        gd_out = (ResIntDistinctRow * 5)()
+        gd_n = ctypes.c_uint(0)
+        assert api.res_fixed_grouped_distinct_i64(th, N, 0, 1, 2, 2, by_cnt, 5, gd_out, ctypes.byref(gd_n)) == 0
+        assert gd_n.value == 5
         grp = {}
-        for r_v, u_v, a_v in zip(region.tolist(), userid.tolist(), adv.tolist()):
+        for r_v, u_v, a_v in zip(region.tolist(), entity_ids.tolist(), adv.tolist()):
             g = grp.setdefault(r_v, [0, set(), 0])
             g[0] += 1
             g[1].add(u_v)
             g[2] += a_v
-        want_w2 = sorted(
+        want_gd = sorted(
             [(k, v[0], len(v[1]), v[2]) for k, v in grp.items()],
             key=lambda x: (-x[1], x[0]) if by_cnt else (-x[2], x[0]),
         )[:5]
-        got_w2 = [(w2_out[i].key, w2_out[i].rows, w2_out[i].distinct, (w2_out[i].sum_hi << 32) + w2_out[i].sum_lo) for i in range(w2_n.value)]
-        assert got_w2 == want_w2, f"Wave2 grouped distinct (by_cnt={by_cnt}) mismatch: {got_w2} vs {want_w2}"
+        got_gd = [(gd_out[i].key, gd_out[i].rows, gd_out[i].distinct, (gd_out[i].sum_hi << 32) + gd_out[i].sum_lo) for i in range(gd_n.value)]
+        assert got_gd == want_gd, f"grouped distinct (by_cnt={by_cnt}) mismatch: {got_gd} vs {want_gd}"
 
     p_out = (ResPairAggRow * 5)()
     p_n = ctypes.c_uint(0)
     assert api.res_pair_heavy_agg(th, N, 0, 2, 2, 2, 5, 5, p_out, ctypes.byref(p_n)) == 0
     assert p_n.value == 5
 
-    # Wave 3: ResCompositeStrCountTopN, ResStrDistinctGroupAgg, ResContainsGroupedAgg
+    # String & composite grouped operators: ResCompositeStrCountTopN, ResStrDistinctGroupAgg, ResContainsGroupedAgg
     c_got = []
     def on_comp(_u, k0, k1, mask, sb, sl, snull, cnt):
         c_got.append((int(k0), None if snull else (ctypes.string_at(sb, sl) if sl else b""), int(cnt)))
@@ -1461,12 +1461,12 @@ def test_gpu_column_store_waves1_to_4(lib):
     assert api.res_contains_grouped_agg(ctypes.byref(cg_spec), ResContainsGroupEmitFn(on_cg), None) == 0
     assert len(cg_got) == 3
 
-    # Wave 4: ResPointSelectI64, ResFilteredTopN, ResSelectiveGroupedTopN
+    # Selective point lookup, filtered Top-N & selective grouped: ResPointSelectI64, ResFilteredTopN, ResSelectiveGroupedTopN
     pt_ids = (ctypes.c_uint32 * N)()
     pt_n = ctypes.c_uint32(0)
-    target_u = int(user_pool[0])
+    target_u = int(id_pool[0])
     assert api.res_point_select_i64(th, N, 1, target_u, N, pt_ids, ctypes.byref(pt_n)) == 0
-    assert pt_n.value == int(np.sum(userid == target_u))
+    assert pt_n.value == int(np.sum(entity_ids == target_u))
 
     ft_spec = ResFilteredTopNSpec()
     ft_spec.table_hash = th
@@ -1510,7 +1510,7 @@ def test_gpu_column_store_waves1_to_4(lib):
 
     api.clear_all()
     assert api.resident_bytes() == 0
-    print("PASS: test_gpu_column_store_waves1_to_4 (DictBuilder + Waves 1-4 resident GPU TCR operators)")
+    print("PASS: test_gpu_column_store_operators (DictBuilder + resident GPU TCR operators)")
 
 
 if __name__ == "__main__":
@@ -1523,5 +1523,5 @@ if __name__ == "__main__":
     test_string_contains(lib)
     test_small_grouped_agg(lib)
     test_fsst_gpu_pipeline(lib)
-    test_gpu_column_store_waves1_to_4(lib)
-    print("ALL WAVE 1-5 TILELANG TCR OPERATOR & RESIDENT COLUMN STORE TESTS PASSED!")
+    test_gpu_column_store_operators(lib)
+    print("ALL TILELANG TCR OPERATOR & RESIDENT COLUMN STORE TESTS PASSED!")

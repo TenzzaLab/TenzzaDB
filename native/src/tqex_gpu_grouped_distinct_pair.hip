@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Wave 2 Resident GPU TCR Operators: Fixed Grouped Distinct + Pair Heavy-Hitter Agg
-// (ClickBench Q09, Q10, Q31, Q32, Q33 & general SQL queries).
+// Resident GPU TCR Operators: Fixed Grouped Distinct + Pair Heavy-Hitter Aggregation
+// for general SQL grouped distinct and two-key heavy-hitter aggregate queries.
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero spin-waits, zero LibTorch).
 #include "tqex_gpu_column_store_internal.hpp"
 
@@ -17,7 +17,7 @@ static_assert(static_cast<int16_t>(0xFFFFu) == static_cast<int16_t>(-1),
               "Two's complement int16_t required for 0xFF memset to -1");
 
 // ============================================================================
-// 1. Wave 2A: Resident Fixed Grouped Distinct + Optional SUM/AVG (Q09, Q10)
+// 1. Resident Fixed Grouped Distinct + Optional SUM/AVG
 // ============================================================================
 
 template <bool HasSum, bool HasAvg>
@@ -350,7 +350,7 @@ __global__ void ResIntDistinctGatherKernel(
 }
 
 // ============================================================================
-// 2. Wave 2B: Resident 2-Stage Bloom + Spin-Free Pair Heavy-Hitter (Q31-Q33)
+// 2. Resident 2-Stage Bloom + Spin-Free Pair Heavy-Hitter Aggregation
 // ============================================================================
 
 enum PairDomainMode : int32_t {
@@ -717,7 +717,7 @@ __device__ __forceinline__ ResPairAggRow BuildPairAggRowFromSlot(
 }
 
 // Single-pass exact log2 histogram + speculative collection of up to kPairMaxCands groups.
-// Eliminates a redundant 512 MiB full-table scan when total_ge_min <= kPairMaxCands (e.g. Q33).
+// Eliminates a redundant 512 MiB full-table scan when total_ge_min <= kPairMaxCands.
 __global__ void ResPairHistAndSpecCollectKernel(
     const ResPairSlot *__restrict__ table, uint32_t cap,
     const void *__restrict__ k0_data, uint8_t k0_w, const uint8_t *__restrict__ k0_valid,
@@ -1088,7 +1088,7 @@ inline uint32_t CalcInlineSubCap(uint64_t group_rows, SubCapMode mode) {
 } // namespace
 
 // ============================================================================
-// Public Wave 2 Entry Points (declared in tqex_gpu_column_store_internal.hpp)
+// Public Entry Points (declared in tqex_gpu_column_store_internal.hpp)
 // ============================================================================
 
 int ResFixedGroupedDistinctI64(uint64_t table_hash, uint64_t row_count,
@@ -1393,7 +1393,7 @@ int ResFixedGroupedDistinctI64(uint64_t table_hash, uint64_t row_count,
         std::max<uint64_t>(4ULL << 20, (GetDeviceL2Bytes() * 7ULL) / (8ULL * sizeof(uint64_t))));
 
     // =========================================================================
-    // Case A: ORDER BY COUNT(*) DESC (Q10 & general)
+    // Case A: ORDER BY COUNT(*) DESC
     // =========================================================================
     if (order_by_count_star != 0) {
         std::partial_sort(active.begin(), active.begin() + take, active.end(), cmp_rows);
@@ -1548,7 +1548,7 @@ int ResFixedGroupedDistinctI64(uint64_t table_hash, uint64_t row_count,
     }
 
     // =========================================================================
-    // Case B: ORDER BY COUNT(DISTINCT x) DESC (Q09 & general)
+    // Case B: ORDER BY COUNT(DISTINCT x) DESC
     // Exact iterative upper-bound L2-resident batching using rows[g] >= distinct[g]
     // =========================================================================
     {
@@ -1844,8 +1844,8 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
     const bool avg_use_count = (cavg != nullptr && cavg->d_valid == nullptr);
 
     // - <= 2M surviving rows: direct insert into Spin-Free HeavyTable (no Bloom pass).
-    // - 2M..30M surviving rows (Q31, Q32): single-level 8 MiB Blocked 64-bit Bloom (16 MiB total).
-    // - >= 30M surviving rows (Q33): Cascaded 2-Level L2-Resident Blocked 64-bit Bloom:
+    // - 2M..30M surviving rows: single-level 8 MiB Blocked 64-bit Bloom (16 MiB total).
+    // - >= 30M surviving rows: Cascaded 2-Level L2-Resident Blocked 64-bit Bloom:
     //     L1 (32 MiB A + 32 MiB B, k=2) -> SMEM-coalesced compact (~27.6M rows) + free count==1 capture
     //     -> L2 (32 MiB A + 32 MiB B, k=3 independent hashes -> ~515K rows) -> 256 MiB HeavyTable!
     const bool use_bloom = (ne_est > (1ULL << 21));
@@ -2034,7 +2034,7 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
     uint32_t cand_cnt = 0u;
 
     if (use_bloom && total_ge_min < window) {
-        // Exact completion for Q32 (groups_ge2 == 0) and Q33 (groups_ge2 < window):
+        // Exact completion when groups_ge2 == 0 or groups_ge2 < window:
         // All groups with count >= 2 are ALREADY in d_cands[0 .. n_ge2 - 1] from speculative pass!
         // Remaining (window - n_ge2) groups have exact count == 1:
         //   1) !in_bloomB rows (guaranteed disjoint from d_htable & global count == 1)

@@ -94,9 +94,9 @@ if(TQEX_ROCM_STRING_KERNELS)
         src/tqex_tcr_fused_api.hip
         src/tqex_tcr_string_fused_api.hip
         src/tqex_gpu_column_store.hip
-        src/tqex_gpu_res_wave2.hip
-        src/tqex_gpu_res_wave3.hip
-        src/tqex_gpu_res_wave4.hip
+        src/tqex_gpu_grouped_distinct_pair.hip
+        src/tqex_gpu_string_grouped_agg.hip
+        src/tqex_gpu_filtered_topn_grouped.hip
         ${_tqex_tl_generated_src})
     set(_tqex_full_gpu_sources
         src/tqex_fast_pool.hip
@@ -115,9 +115,9 @@ if(TQEX_ROCM_STRING_KERNELS)
         src/tqex_tcr_fused_api.hip
         src/tqex_tcr_string_fused_api.hip
         src/tqex_gpu_column_store.hip
-        src/tqex_gpu_res_wave2.hip
-        src/tqex_gpu_res_wave3.hip
-        src/tqex_gpu_res_wave4.hip
+        src/tqex_gpu_grouped_distinct_pair.hip
+        src/tqex_gpu_string_grouped_agg.hip
+        src/tqex_gpu_filtered_topn_grouped.hip
         ${_tqex_tl_generated_src})
     if(_tqex_gpu_is_cuda)
         set(_tqex_hip_as_cuda_sources
@@ -137,9 +137,9 @@ if(TQEX_ROCM_STRING_KERNELS)
             src/tqex_tcr_fused_api.hip
             src/tqex_tcr_string_fused_api.hip
             src/tqex_gpu_column_store.hip
-            src/tqex_gpu_res_wave2.hip
-            src/tqex_gpu_res_wave3.hip
-            src/tqex_gpu_res_wave4.hip)
+            src/tqex_gpu_grouped_distinct_pair.hip
+            src/tqex_gpu_string_grouped_agg.hip
+            src/tqex_gpu_filtered_topn_grouped.hip)
         set_source_files_properties(${_tqex_hip_as_cuda_sources} PROPERTIES
             LANGUAGE CUDA
             COMPILE_OPTIONS "-x;cu")
@@ -162,12 +162,35 @@ if(TQEX_ROCM_STRING_KERNELS)
         target_compile_definitions(tqex_libtorch PRIVATE TQEX_GPU_BACKEND_ROCM=1)
         set_target_properties(tqex_libtorch PROPERTIES HIP_STANDARD 17 HIP_STANDARD_REQUIRED ON)
     else()
-        set(_tqex_cuda_archs "89")
+        set(_tqex_raw_cuda_archs "")
         if(DEFINED ENV{TORCH_CUDA_ARCH_LIST} AND NOT "$ENV{TORCH_CUDA_ARCH_LIST}" STREQUAL "")
-            string(REPLACE "." "" _tqex_cuda_archs "$ENV{TORCH_CUDA_ARCH_LIST}")
+            set(_tqex_raw_cuda_archs "$ENV{TORCH_CUDA_ARCH_LIST}")
+        elseif(DEFINED ENV{CUDA_ARCH_LIST} AND NOT "$ENV{CUDA_ARCH_LIST}" STREQUAL "")
+            set(_tqex_raw_cuda_archs "$ENV{CUDA_ARCH_LIST}")
+        else()
+            execute_process(
+                COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader
+                OUTPUT_VARIABLE _tqex_nvsmi_cap
+                RESULT_VARIABLE _tqex_nvsmi_rc
+                ERROR_QUIET
+                OUTPUT_STRIP_TRAILING_WHITESPACE)
+            if(_tqex_nvsmi_rc EQUAL 0 AND NOT "${_tqex_nvsmi_cap}" STREQUAL "")
+                string(REGEX REPLACE "\r" "" _tqex_nvsmi_cap "${_tqex_nvsmi_cap}")
+                string(REGEX REPLACE "\n+" ";" _tqex_raw_cuda_archs "${_tqex_nvsmi_cap}")
+            endif()
+        endif()
+        if(NOT "${_tqex_raw_cuda_archs}" STREQUAL "")
+            string(REPLACE "+PTX" "" _tqex_cuda_archs "${_tqex_raw_cuda_archs}")
+            string(REPLACE "." "" _tqex_cuda_archs "${_tqex_cuda_archs}")
             string(REPLACE " " ";" _tqex_cuda_archs "${_tqex_cuda_archs}")
             string(REPLACE "," ";" _tqex_cuda_archs "${_tqex_cuda_archs}")
+            string(REGEX REPLACE ";+" ";" _tqex_cuda_archs "${_tqex_cuda_archs}")
+            string(REGEX REPLACE "^;|;$" "" _tqex_cuda_archs "${_tqex_cuda_archs}")
+            list(REMOVE_DUPLICATES _tqex_cuda_archs)
+        else()
+            set(_tqex_cuda_archs "75;80;86;89;90")
         endif()
+        message(STATUS "TQEX CUDA_ARCHITECTURES: ${_tqex_cuda_archs}")
         find_library(_tqex_torch_cudart
             NAMES libcudart.so.13 libcudart.so.12 cudart
             HINTS

@@ -402,7 +402,7 @@ def make_tcr_fused_minmax_i32(block_threads: int = 256, grid_blocks: int = 256):
 
 
 def make_tcr_fused_distinct_insert_i64(block_threads: int = 256):
-    """Fused INT64 open-addressing exact distinct hash-set insert (Q05 & general COUNT DISTINCT).
+    """Fused INT64 open-addressing exact distinct hash-set insert (general COUNT DISTINCT).
 
     Table stores nonzero uint64 keys (0 = empty). Zero values are tracked in OutCount[1].
     OutCount[0] accumulates unique nonzero keys; OutRetry[0] is set to 1 on probe overflow.
@@ -1193,7 +1193,7 @@ def make_tcr_res_dict_count_u32(block_threads: int = 256, num_blocks: int = 1024
     """Resident GPU dictionary code frequency counter with per-thread run-length combining.
 
     Scans uint32 Codes[N] (0=empty, 0xFFFFFFFF=NULL, 1..U=unique non-empty code) and
-    accumulates exact frequencies into OutCount[1..U]. Powers Q13, Q29, Q34, Q35!
+    accumulates exact frequencies into OutCount[1..U] for dictionary-encoded string grouping.
     """
     N = T.symbolic("N")
     U1 = T.symbolic("U1")

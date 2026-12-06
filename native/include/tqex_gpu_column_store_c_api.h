@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // General-purpose GPU Resident Column Store + Reusable Scratch Workspace +
-// Waves 1-4 Resident TileLang TCR Operator C ABI (CUDA & AMD ROCm HIP portable, zero LibTorch).
+// Resident TileLang TCR Operator C ABI (CUDA & AMD ROCm HIP portable, zero LibTorch).
 #pragma once
 
 #include "tqex_tcr_fused_c_api.h"
@@ -95,7 +95,7 @@ struct FixedLenAvgRow {
     int32_t _pad;
 };
 
-// --- Wave 2 structs ---
+// --- Grouped distinct & pair heavy-hitter structs ---
 struct ResIntDistinctRow {
     int64_t key;
     uint64_t rows;
@@ -124,7 +124,7 @@ struct ResPairAggRow {
     uint8_t _pad[7];
 };
 
-// --- Wave 3 structs & callbacks ---
+// --- String & composite grouped aggregation structs & callbacks ---
 using ResCompStrEmitFn = int (*)(void *user_ctx, int64_t k0, int64_t k1, uint8_t int_valid_mask,
                                  const uint8_t *str_bytes, uint32_t str_len, int32_t str_is_null,
                                  uint64_t count);
@@ -161,7 +161,7 @@ using ResContainsGroupEmitFn = int (*)(void *user_ctx,
                                        const uint8_t *min1_bytes, uint32_t min1_len, int32_t min1_is_null,
                                        uint64_t count, uint64_t distinct_cnt);
 
-// --- Wave 4 structs & callbacks ---
+// --- Filtered Top-N, point lookup & selective grouped structs & callbacks ---
 struct ResFixedPred {
     uint32_t col_idx;
     int32_t op;       // ResPredOp
@@ -263,7 +263,7 @@ struct GpuColumnStoreAPI {
     int (*dict_builder_finish)(void *builder);
     void (*dict_builder_destroy)(void *builder);
 
-    // Wave 1 Resident GPU TCR Operators
+    // Core Resident GPU TCR Operators (reductions, distinct, Top-N, string key agg)
     int (*res_fixed_reduce)(uint64_t table_hash, uint64_t row_count,
                             uint32_t col0_idx, uint32_t col1_idx,
                             int32_t op_kind, int32_t pred_op, int64_t cmp_val,
@@ -292,7 +292,7 @@ struct GpuColumnStoreAPI {
                                  uint32_t col_idx, int32_t filter_nonempty, unsigned window,
                                  tqex_tcr_fused::StringCountEmitFn emit, void *user_ctx);
 
-    // Wave 2 Resident GPU TCR Operators (Q09, Q10, Q31, Q32, Q33)
+    // Grouped Distinct & Pair Heavy-Hitter Resident GPU TCR Operators
     int (*res_fixed_grouped_distinct_i64)(uint64_t table_hash, uint64_t row_count,
                                           uint32_t key_col_idx, uint32_t distinct_col_idx,
                                           uint32_t sum_col_idx, uint32_t avg_col_idx,
@@ -304,7 +304,7 @@ struct GpuColumnStoreAPI {
                               uint32_t filter_str_col_idx, unsigned window,
                               ResPairAggRow *out, unsigned *written);
 
-    // Wave 3 Resident GPU TCR Operators (Q11, Q12, Q14, Q15, Q17, Q18, Q19, Q22, Q23)
+    // Composite String & Substring Grouped Resident GPU TCR Operators
     int (*res_composite_str_count_topn)(uint64_t table_hash, uint64_t row_count,
                                         uint32_t str_col_idx, int32_t filter_str_nonempty,
                                         uint32_t num_int_keys, const uint32_t int_col_idx[2],
@@ -317,7 +317,7 @@ struct GpuColumnStoreAPI {
     int (*res_contains_grouped_agg)(const ResContainsGroupSpec *spec,
                                     ResContainsGroupEmitFn emit, void *user_ctx);
 
-    // Wave 4 Resident GPU TCR Operators (Q20, Q24, Q25, Q26, Q27, Q37-Q43)
+    // Selective Point Lookup, Filtered Top-N & Selective Grouped Resident GPU TCR Operators
     int (*res_point_select_i64)(uint64_t table_hash, uint64_t row_count,
                                 uint32_t col_idx, int64_t eq_val,
                                 uint32_t max_rows, uint32_t *out_row_ids, uint32_t *out_count);

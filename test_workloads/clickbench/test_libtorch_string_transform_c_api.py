@@ -28,7 +28,7 @@ ERROR_CAPACITY = 256
 
 class TransformKind:
     UTF8_CODEPOINT_LENGTH = 1
-    CLICKBENCH_REFERER_DOMAIN = 2
+    URL_HOST_EXTRACT = 2
     UTF8_SUBSTRING = 3
     BYTE_LENGTH = 4
 
@@ -1375,7 +1375,7 @@ class StringTransformCApiTests(unittest.TestCase):
             # New SQL preparations must share the dictionary-owned slices.
             for budget, used in ((0, 0), (1 << 20, 1), (1 << 20, 1)):
                 transform = self._create_transform(
-                    TransformKind.CLICKBENCH_REFERER_DOMAIN, device_index)
+                    TransformKind.URL_HOST_EXTRACT, device_index)
                 output, actual_used = self._evaluate_dictionary(
                     transform, dictionary, batch, slot, budget)
                 self.assertEqual(actual_used, used)
@@ -1572,7 +1572,7 @@ class StringTransformCApiTests(unittest.TestCase):
             )
             self.assertEqual(status, 0, self._error(error))
             domain_transform = self._create_transform(
-                TransformKind.CLICKBENCH_REFERER_DOMAIN, device_index
+                TransformKind.URL_HOST_EXTRACT, device_index
             )
             length_transform = self._create_transform(
                 TransformKind.UTF8_CODEPOINT_LENGTH, device_index
@@ -1783,7 +1783,7 @@ class StringTransformCApiTests(unittest.TestCase):
             transformed, validity, [1] * len(values)
         )
         result = self._run_case(
-            TransformKind.CLICKBENCH_REFERER_DOMAIN,
+            TransformKind.URL_HOST_EXTRACT,
             values,
             validity=validity,
         )
@@ -1849,7 +1849,7 @@ class StringTransformCApiTests(unittest.TestCase):
             transformed, [1] * len(values), [1] * len(values)
         )
         result = self._run_case(
-            TransformKind.CLICKBENCH_REFERER_DOMAIN, values
+            TransformKind.URL_HOST_EXTRACT, values
         )
         self.assertEqual(result["categories"], expected)
 
@@ -1884,7 +1884,7 @@ class StringTransformCApiTests(unittest.TestCase):
             self._apply_selection(batch, selection, device_index)
             selection_before = self._selection(batch, len(values))
             transform = self._create_transform(
-                TransformKind.CLICKBENCH_REFERER_DOMAIN, device_index
+                TransformKind.URL_HOST_EXTRACT, device_index
             )
 
             prepared = self._prepare_dictionary_result(
@@ -1902,7 +1902,7 @@ class StringTransformCApiTests(unittest.TestCase):
             self.assertEqual(first_info.lineage_version, 1)
             self.assertEqual(
                 first_info.transform_kind,
-                TransformKind.CLICKBENCH_REFERER_DOMAIN,
+                TransformKind.URL_HOST_EXTRACT,
             )
             self.assertEqual(first_info.source_semantics, 2)
             self.assertEqual(first_info.derived_semantics, 2)
@@ -2042,7 +2042,7 @@ class StringTransformCApiTests(unittest.TestCase):
                 other_slot,
             )
             transform = self._create_transform(
-                TransformKind.CLICKBENCH_REFERER_DOMAIN, -1
+                TransformKind.URL_HOST_EXTRACT, -1
             )
 
             rejected = ctypes.POINTER(TransformDictionaryResult)()
@@ -2156,7 +2156,7 @@ class StringTransformCApiTests(unittest.TestCase):
             transformed, validity, [1] * len(values)
         )
         result = self._run_case(
-            TransformKind.CLICKBENCH_REFERER_DOMAIN,
+            TransformKind.URL_HOST_EXTRACT,
             values,
             validity=validity,
             selection=selection,
@@ -2179,7 +2179,7 @@ class StringTransformCApiTests(unittest.TestCase):
                     domain_baseline = torch.cuda.memory_allocated(0)
                     torch.cuda.reset_peak_memory_stats(0)
                 domain = self._run_case(
-                    TransformKind.CLICKBENCH_REFERER_DOMAIN,
+                    TransformKind.URL_HOST_EXTRACT,
                     [value],
                     device_index=device_index,
                 )
@@ -2228,7 +2228,7 @@ class StringTransformCApiTests(unittest.TestCase):
         selection[2] = 0
         for kind in (
             TransformKind.UTF8_CODEPOINT_LENGTH,
-            TransformKind.CLICKBENCH_REFERER_DOMAIN,
+            TransformKind.URL_HOST_EXTRACT,
         ):
             cpu = self._run_case(
                 kind,
@@ -2310,6 +2310,7 @@ class StringTransformCApiTests(unittest.TestCase):
         self.assertIn(
             "tqex_string_transform_state_evaluate_dictionary_batch", header
         )
+        self.assertIn("TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT = 2", header)
         self.assertIn("TQEX_STRING_TRANSFORM_UTF8_SUBSTRING = 3", header)
         self.assertIn("^https?://(?:www\\.)?([^/]+)/.*$", header)
         compact_start = source.index(

@@ -632,8 +632,8 @@ at::Tensor EncodeNumericResident(tqex_group_key_state *state, const TqexBatchCol
         // ascending value order, so the new values arrive sorted. Splice them
         // into the persistent sorted domain with a searchsorted/prefix-sum
         // merge instead of re-sorting all discovered values every morsel.
-        // That repeated full argsort dominated ClickBench Q16, where the
-        // high-cardinality UserID domain grows by a whole morsel each time.
+        // That repeated full argsort dominated high-cardinality integer group
+        // queries where the distinct key domain grows by a whole morsel each time.
         if (new_unique_indices.numel() > 0) {
             auto sorted_new_values = unique_values.index_select(0, new_unique_indices);
             auto sorted_new_dense_ids =

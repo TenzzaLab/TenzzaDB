@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // General-purpose GPU Resident Column Store + Zero-Malloc Reusable Scratch Arena +
-// Streaming GPU Global Dictionary Builder + Wave 1 Resident TileLang TCR GPU Operators.
+// Streaming GPU Global Dictionary Builder + Core Resident TileLang TCR GPU Operators.
 // Zero LibTorch dependency; compiles identically for NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 #include "tqex_gpu_column_store_internal.hpp"
 
@@ -1556,7 +1556,7 @@ static int ResFixedReduce(uint64_t table_hash, uint64_t row_count,
 }
 
 // ============================================================================
-// 5. Resident Exact INT Distinct (Q05 & general)
+// 5. Resident Exact INT Distinct (general COUNT(DISTINCT int64))
 // ============================================================================
 template <class T>
 __global__ void ResDistinctIntKernel(const T *__restrict__ vals, const uint8_t *__restrict__ valid,
@@ -1645,7 +1645,7 @@ static int ResDistinctI64(uint64_t table_hash, uint64_t row_count,
 }
 
 // ============================================================================
-// 6. Resident Exact String Distinct (Q06 — Global Dict Bitset + Flat Fallback)
+// 6. Resident Exact String Distinct (Global Dict Bitset + Flat Fallback)
 // ============================================================================
 __global__ void ResDictMarkSeenKernel(const uint32_t *__restrict__ codes, uint64_t n,
                                       uint32_t num_unique, uint32_t *__restrict__ seen) {
@@ -1804,7 +1804,7 @@ static int ResStringDistinct(uint64_t table_hash, uint64_t row_count,
 }
 
 // ============================================================================
-// 7. Resident String Contains Count (Q21 — Zero H2D, Dict Weighted + GPU FSST!)
+// 7. Resident String Contains Count (Zero H2D, Dict Weighted + GPU FSST)
 // ============================================================================
 static void PrepareHorspool(const uint8_t *lit, unsigned len, uint8_t pat[64], uint8_t shift[16]) {
     std::memset(pat, 0, 64);
@@ -1861,7 +1861,7 @@ __global__ void ResFsstContainsCountUnitKernel(
 }
 
 // High-occupancy portable (CUDA + AMD ROCm HIP, wave32/wave64 safe) dict BMH contains bitmask kernel.
-// Avoids __launch_bounds__(256, 1) occupancy cap for full HBM latency hiding on multi-GB dictionaries (Q21).
+// Avoids __launch_bounds__(256, 1) occupancy cap for full HBM latency hiding on multi-GB dictionaries.
 __global__ void ResDictContainsBitsFastKernel(
     const uint8_t *__restrict__ dict_bytes,
     const uint32_t *__restrict__ dict_off,
@@ -2083,7 +2083,7 @@ static int ResStringContainsCount(uint64_t table_hash, uint64_t row_count, uint3
 }
 
 // ============================================================================
-// 8. Resident Fixed Key Group-By COUNT Top-N (Q08, Q16, Q36 & general)
+// 8. Resident Fixed Key Group-By COUNT Top-N
 // ============================================================================
 struct ResFixedCountSlot {
     uint64_t key_enc; // 0 = empty; else key ^ kEmptyMask
@@ -2166,7 +2166,7 @@ constexpr uint32_t kFixedSketchBits = 23u;
 constexpr uint32_t kFixedSketchSize = 1u << kFixedSketchBits; // 8,388,608 buckets = 32 MiB (L2-resident!)
 constexpr uint32_t kFixedSketchMask = kFixedSketchSize - 1u;
 
-// Pass 1 (Q16, Q36): L2-resident 32 MiB upper-bound frequency sketch with 256-entry SMEM hot-bucket combiner.
+// Pass 1 (heavy-hitter sketch): L2-resident 32 MiB upper-bound frequency sketch with 256-entry SMEM hot-bucket combiner.
 template <class T>
 __global__ void ResFixedSketchKernel(const T *__restrict__ vals, const uint8_t *__restrict__ valid,
                                      uint64_t n, int32_t has_ne, int64_t ne_val,
@@ -2247,7 +2247,7 @@ __global__ void ResSketchHistKernel(const uint32_t *__restrict__ sketch, uint32_
     }
 }
 
-// Pass 2 (Q16, Q36): L2-filtered exact heavy-hitter hash insert with 256-entry SMEM slot combiner.
+// Pass 2 (heavy-hitter exact): L2-filtered exact heavy-hitter hash insert with 256-entry SMEM slot combiner.
 template <class T>
 __global__ void ResFixedSketchInsertKernel(const T *__restrict__ vals,
                                            const uint8_t *__restrict__ valid,
@@ -2351,7 +2351,7 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
     std::lock_guard<std::mutex> lk(sc.mu);
     hipStream_t stream = nullptr;
 
-    // Fast Path A: int8_t shared-memory 256-bin TileLang histogram! (Q08: ~0.2ms!)
+    // Fast Path A: int8_t shared-memory 256-bin TileLang histogram for narrow integer keys.
     if (c.width == 1 && !c.has_null &&
         (!has_filter_ne || (filter_ne_val >= -128 && filter_ne_val <= 127))) {
         if (!sc.Ensure(4096u)) return -1;
@@ -2382,7 +2382,7 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
     }
 
     // Fast Path B: Bounded-span direct dense array (<= 262,144 bins, fits in GPU L2!)
-    // Use unsigned arithmetic to avoid signed int64_t overflow UB on full-range int64 columns (e.g. UserID)!
+    // Use unsigned arithmetic to avoid signed int64_t overflow UB on full-range int64 columns.
     const uint64_t udiff = (c.max_val >= c.min_val)
                                ? (static_cast<uint64_t>(c.max_val) - static_cast<uint64_t>(c.min_val))
                                : UINT64_MAX;
@@ -2438,7 +2438,7 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
         return 0;
     }
 
-    // Fast Path C0: Exact L2-Resident 32 MiB Upper-Bound Frequency Sketch Heavy-Hitter Filter (Q16, Q36!)
+    // Fast Path C0: Exact L2-Resident 32 MiB Upper-Bound Frequency Sketch Heavy-Hitter Filter.
     // Since sketch[b(v)] >= f(v) for every key v, any threshold T guarantees 100% exactness (including
     // tie-breaking!) whenever >= window exact groups survive with count >= T and zero probe overflow.
     if (row_count >= 20000000ULL && row_count < (1ULL << 31) && window <= 64u) {
@@ -2661,7 +2661,7 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
         }
     }
 
-    // Fast Path C: High-cardinality open-addressed lock-free GPU hash table (Q16, Q36 fallback)
+    // Fast Path C: High-cardinality open-addressed lock-free GPU hash table fallback.
     uint32_t cap = (row_count >= (1ULL << 25)) ? (1u << 25) : (1u << 23);
     const size_t need = Align256(size_t(cap + 1u) * sizeof(ResFixedCountSlot)) +
                         Align256(kFixedMaxCands * sizeof(FixedCountRow)) + 8192u;
@@ -2765,7 +2765,7 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
 }
 
 // ============================================================================
-// 9. Resident Fixed-Key Length AVG + COUNT + HAVING Top-N (Q28 -> ~1.0ms!!)
+// 9. Resident Fixed-Key Length AVG + COUNT + HAVING Top-N
 // ============================================================================
 template <class T>
 __global__ void ResDenseLenAvgGenKernel(const T *__restrict__ keys, const uint8_t *__restrict__ kvalid,
@@ -2836,7 +2836,7 @@ static int ResFixedLenAvgTopN(uint64_t table_hash, uint64_t row_count,
         return -1;
 
     if (ck.width == 4 && !ck.has_null && row_count <= INT32_MAX) {
-        // Direct TileLang AOT kernel! (Q28 CounterID: 400MB + 200MB = ~1ms!!)
+        // Direct TileLang AOT kernel for dense integer key length-avg aggregation.
         tcr_res_dense_len_avg_i32_kernel<<<1024, 256, 0, stream>>>(
             static_cast<int *>(ck.d_data), const_cast<ushort *>(d_rlen), d_cnt, d_lsum,
             filter_nonempty ? 1 : 0, static_cast<int>(ck.min_val),
@@ -2907,7 +2907,7 @@ static int ResFixedLenAvgTopN(uint64_t table_hash, uint64_t row_count,
 }
 
 // ============================================================================
-// 10. Resident String Key Agg (Q29 -> ~10-14ms! Zero H2D, Zero cudaMalloc!)
+// 10. Resident String Key Agg (Zero H2D, Zero per-query device allocation)
 // ============================================================================
 constexpr uint64_t kResUnsetMin = 0xFFFFFFFFFFFFFFFFULL;
 constexpr uint32_t kResKeyAggMaxCands = 4096u;
@@ -3145,7 +3145,7 @@ struct DictMinSmem<false> {
     uint32_t code[1];
 };
 
-// Spin-free zero-copy global dictionary KeyAgg slot & persistent SMEM-combining kernel (Q29!)
+// Spin-free zero-copy global dictionary KeyAgg slot & persistent SMEM-combining kernel.
 struct ResDictKeyAggSlot {
     uint64_t key_ol;   // 0 = empty; else (uint64_t(klen) << 39) | (uint64_t(k0) + 1ULL)
     uint64_t count;
@@ -3928,7 +3928,7 @@ static int ResStringKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col
 }
 
 // ============================================================================
-// 11. Resident String Count Top-N (Q13, Q34, Q35 — Zero-Copy Dict/Flat!)
+// 11. Resident String Count Top-N (Zero-Copy Dict/Flat)
 // ============================================================================
 constexpr uint32_t kResStrCntMaxCands = 16384u;
 
@@ -3983,7 +3983,7 @@ __global__ void ResStrCntFlatInsertKernel(const uint8_t *__restrict__ bytes,
     atomicOr(retry, 2u);
 }
 
-// Unified Zero-Copy-Dict + Owned-Pool-FSST Insert Kernel (Q34, Q35!)
+// Unified Zero-Copy-Dict + Owned-Pool-FSST Insert Kernel.
 template <bool IsDictZeroCopy>
 __global__ void ResStrCntCompInsertKernel(const uint8_t *__restrict__ src_bytes,
                                           const uint32_t *__restrict__ src_ends,
@@ -4557,7 +4557,7 @@ extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1() {
         DictBuilderMarkNulls,
         DictBuilderFinish,
         DictBuilderDestroy,
-        // Wave 1 Resident GPU TCR Operators
+        // Core Resident GPU TCR Operators
         ResFixedReduce,
         ResDistinctI64,
         ResStringDistinct,
@@ -4566,14 +4566,14 @@ extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1() {
         ResFixedLenAvgTopN,
         ResStringKeyAgg,
         ResStringCountTopN,
-        // Wave 2 Resident GPU TCR Operators
+        // Grouped Distinct & Pair Heavy-Hitter Resident GPU TCR Operators
         tqex_gpu_store_internal::ResFixedGroupedDistinctI64,
         tqex_gpu_store_internal::ResPairHeavyAgg,
-        // Wave 3 Resident GPU TCR Operators
+        // Composite String & Substring Grouped Resident GPU TCR Operators
         tqex_gpu_store_internal::ResCompositeStrCountTopN,
         tqex_gpu_store_internal::ResStrDistinctGroupAgg,
         tqex_gpu_store_internal::ResContainsGroupedAgg,
-        // Wave 4 Resident GPU TCR Operators
+        // Selective Point Lookup, Filtered Top-N & Selective Grouped Resident GPU TCR Operators
         tqex_gpu_store_internal::ResPointSelectI64,
         tqex_gpu_store_internal::ResFilteredTopN,
         tqex_gpu_store_internal::ResSelectiveGroupedTopN,

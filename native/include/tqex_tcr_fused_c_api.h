@@ -118,7 +118,7 @@ struct FsstBatchSlot {
     uint32_t *blk_rend;   // exclusive end row index per block (up to kFsstMaxBlocks)
 };
 
-// Exact Streaming GPU String Distinct (Q06 & general COUNT(DISTINCT varchar))
+// Exact Streaming GPU String Distinct (general COUNT(DISTINCT varchar))
 constexpr unsigned kStrDistinctMaxRows = 65536;
 constexpr unsigned kStrDistinctMaxBytes = 2u << 20; // 2 MiB per pinned async slot
 
@@ -138,7 +138,7 @@ struct StringDistinctAPI {
     void (*destroy)(void *ctx);
 };
 
-// Fused String Transform + Length + Grouped Hash-Agg + Prefix-Guarded String MIN + HAVING (Q29)
+// Fused String Transform + Length + Grouped Hash-Agg + Prefix-Guarded String MIN + HAVING
 constexpr unsigned kStrAggMaxRows = 65536;
 constexpr unsigned kStrAggMaxBytes = 3u << 20; // 3 MiB per pinned async slot
 
@@ -196,7 +196,7 @@ struct StringContainsAPI {
     void (*destroy)(void *ctx);
 };
 
-// Exact Weighted String Group-By Count Top-N (Q34, Q35, Q13 & general GROUP BY varchar ORDER BY COUNT(*) DESC LIMIT K)
+// Exact Weighted String Group-By Count Top-N (general GROUP BY varchar ORDER BY COUNT(*) DESC LIMIT K)
 // Lock-free zero-spin owned-key hash table supporting both weighted uncompressed & GPU-decoded FSST slots.
 constexpr unsigned kStrCountMaxRows = 65536;
 constexpr unsigned kStrCountMaxBytes = 3u << 20;

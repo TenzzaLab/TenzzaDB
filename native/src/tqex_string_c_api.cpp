@@ -265,7 +265,7 @@ at::Tensor EvaluateContains(const at::Tensor &bytes, const at::Tensor &starts,
     auto found = at::zeros({row_count}, bool_options);
 
     // Keep the candidate-position matrix bounded independently of the full
-    // pattern length. Short ClickBench literals use one broadcast compare;
+    // pattern length. Short search literals use one broadcast compare;
     // longer literals advance in bounded 64-byte tiles without per-byte ATen
     // dispatch. The largest INT64 position matrix owns 8 Mi elements (64 MiB).
     constexpr int64_t kContainsCandidateChunk = 1LL << 20;
