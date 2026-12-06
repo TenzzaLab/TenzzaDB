@@ -2380,6 +2380,1521 @@ static int RunSelectiveGroupedTopNFlex(const ResSelectiveGroupSpec *spec,
     return 0;
 }
 
+// ============================================================================
+// 5. Unordered Row-ID Collector Mode (num_order_keys == 0, window <= 131072)
+// ============================================================================
+constexpr uint32_t kMaxUnorderedCollectRows = 131072u;
+constexpr uint32_t kUCollectTileRows = 16384u;
+constexpr uint32_t kUCollectDictTileRows = 65536u;
+constexpr uint32_t kUCollectDictMaxEntries = 32768u;
+
+struct UCollectTile {
+    uint32_t seg_idx;
+    uint32_t start;
+    uint32_t count;
+    uint32_t ne_seg_info; // 0xFFFFFFFFu=none; bit31=1 -> single ne_seg (bits 0..30); bit31=0 -> hint
+};
+
+struct UCollectFixedPredsPack {
+    uint32_t num_preds = 0u;
+    DevFixedPredParam preds[4]{};
+};
+
+struct UCollectStrColDev {
+    int32_t kind = 0; // 0=none, 1=NATIVE_COMP, 2=DICT, 3=FLAT, 4=COMP
+    VNativeColView vn{};
+    uint32_t dict_num_unique = 0u;
+    const uint32_t *d_dict_codes = nullptr;
+    const uint8_t *d_dict_bytes = nullptr;
+    const uint32_t *d_dict_off = nullptr;
+    const uint32_t *d_dict_len = nullptr;
+    const uint16_t *d_row_len = nullptr;
+    const uint32_t *d_comp_row_ref = nullptr;
+    const uint8_t *d_comp_dict_bytes = nullptr;
+    const uint32_t *d_comp_dict_ends = nullptr;
+    const uint8_t *d_comp_fsst_cbytes = nullptr;
+    const uint32_t *d_comp_fsst_coffs = nullptr;
+    const uint32_t *d_comp_fsst_clens = nullptr;
+    const uint32_t *d_comp_fsst_row_seg = nullptr;
+    const uint64_t *d_comp_fsst_syms = nullptr;
+    const uint8_t *d_comp_fsst_slens = nullptr;
+};
+
+static UCollectStrColDev MakeUCollectStrColDev(const GpuColEntry *e) {
+    UCollectStrColDev u{};
+    if (!e) return u;
+    if (e->layout == COL_VARCHAR_NATIVE_COMP && e->vnative) {
+        u.kind = 1;
+        u.vn = MakeVNativeColView(*e->vnative);
+    } else if (e->layout == COL_VARCHAR_DICT && e->vdict && e->vdict->d_row_codes) {
+        if (e->vdict->num_unique > 0u &&
+            (!e->vdict->d_dict_bytes || !e->vdict->d_dict_off || !e->vdict->d_dict_len)) {
+            return u;
+        }
+        u.kind = 2;
+        u.dict_num_unique = e->vdict->num_unique;
+        u.d_dict_codes = e->vdict->d_row_codes;
+        u.d_dict_bytes = e->vdict->d_dict_bytes;
+        u.d_dict_off = e->vdict->d_dict_off;
+        u.d_dict_len = e->vdict->d_dict_len;
+    } else if (e->layout == COL_VARCHAR_FLAT && e->vflat && e->vflat->d_row_len) {
+        u.kind = 3;
+        u.d_row_len = e->vflat->d_row_len;
+    } else if (e->layout == COL_VARCHAR_COMP && e->vcomp && e->vcomp->d_row_len &&
+               e->vcomp->d_row_ref) {
+        u.kind = 4;
+        u.d_row_len = e->vcomp->d_row_len;
+        u.d_comp_row_ref = e->vcomp->d_row_ref;
+        u.d_comp_dict_bytes = e->vcomp->d_dict_bytes;
+        u.d_comp_dict_ends = e->vcomp->d_dict_ends;
+        u.d_comp_fsst_cbytes = e->vcomp->d_fsst_cbytes;
+        u.d_comp_fsst_coffs = e->vcomp->d_fsst_coffs;
+        u.d_comp_fsst_clens = e->vcomp->d_fsst_clens;
+        u.d_comp_fsst_row_seg = e->vcomp->d_fsst_row_seg;
+        u.d_comp_fsst_syms = e->vcomp->d_fsst_sym_table;
+        u.d_comp_fsst_slens = e->vcomp->d_fsst_sym_len;
+    }
+    return u;
+}
+
+__device__ __forceinline__ bool VNativeSegRowNonEmptyDev(const VNativeColView &vn,
+                                                         const VarcharNativeSegDesc &seg,
+                                                         uint32_t row_in_seg) {
+    if (seg.valid_kind == TQEX_VALID_ALL_NULL) return false;
+    if (seg.valid_kind == TQEX_VALID_BITMASK && vn.d_valid_bits) {
+        const uint64_t *vwords = vn.d_valid_bits + (seg.valid_off >> 3u);
+        if (((vwords[row_in_seg >> 6u] >> (row_in_seg & 63u)) & 1ULL) == 0ULL) return false;
+    }
+    if (seg.encoding == TQEX_VNATIVE_SEG_LOCAL_DICT) {
+        const uint8_t *packed = vn.d_packed ? (vn.d_packed + seg.packed_off) : nullptr;
+        const uint32_t code = UnpackBitpackedU32(packed, row_in_seg, seg.bit_width);
+        if (code == 0u || code >= seg.num_entries || code == seg.empty_code) return false;
+        if (!vn.d_idx) return false;
+        const uint32_t *idx_buf = vn.d_idx + seg.idx_off;
+        return idx_buf[code] > idx_buf[code - 1u];
+    }
+    if (seg.encoding == TQEX_VNATIVE_SEG_FSST) {
+        if (!seg.has_symtable || !vn.d_fsst_clens) return false;
+        return vn.d_fsst_clens[seg.fsst_row_off + row_in_seg] > 0u;
+    }
+    if (!vn.d_idx) return false;
+    const uint32_t *idx_buf = vn.d_idx + seg.idx_off;
+    if (seg.encoding == TQEX_VNATIVE_SEG_UNCOMPRESSED_INBLOCK) {
+        const uint32_t end_off = idx_buf[row_in_seg];
+        const uint32_t prev_off = (row_in_seg > 0u) ? idx_buf[row_in_seg - 1u] : 0u;
+        return end_off > prev_off;
+    }
+    // TQEX_VNATIVE_SEG_FALLBACK_FLAT
+    return idx_buf[row_in_seg + 1u] > idx_buf[row_in_seg];
+}
+
+__device__ __forceinline__ bool UCollectNonEmptyMultiSegDev(
+    const UCollectStrColDev &ne, uint64_t abs_r, uint32_t &cached_seg) {
+    if (ne.kind == 0) return true;
+    if (ne.kind == 1) {
+        while (cached_seg < ne.vn.num_segs) {
+            const uint64_t rs = ne.vn.d_segs[cached_seg].row_start;
+            const uint64_t re = rs + static_cast<uint64_t>(ne.vn.d_segs[cached_seg].row_count);
+            if (abs_r < rs) break;
+            if (abs_r < re) {
+                return VNativeSegRowNonEmptyDev(ne.vn, ne.vn.d_segs[cached_seg],
+                                                static_cast<uint32_t>(abs_r - rs));
+            }
+            ++cached_seg;
+        }
+        uint32_t r_in_s = 0u;
+        const uint32_t si = FindVNativeSegDev(ne.vn, abs_r, r_in_s);
+        if (si == 0xFFFFFFFFu) return false;
+        cached_seg = si;
+        return VNativeSegRowNonEmptyDev(ne.vn, ne.vn.d_segs[si], r_in_s);
+    }
+    if (ne.kind == 2) {
+        const uint32_t c = ne.d_dict_codes[abs_r];
+        return c != 0u && c != 0xFFFFFFFFu;
+    }
+    const uint16_t rl = ne.d_row_len[abs_r];
+    return rl != 0u && rl != 0xFFFFu;
+}
+
+__device__ __forceinline__ bool UCollectNonEmptyCachedDev(
+    const UCollectStrColDev &ne, uint64_t abs_r, uint32_t &cached_seg, int32_t single_seg,
+    const VarcharNativeSegDesc &single_desc) {
+    if (ne.kind == 1 && single_seg != 0) {
+        return VNativeSegRowNonEmptyDev(ne.vn, single_desc,
+                                        static_cast<uint32_t>(abs_r - single_desc.row_start));
+    }
+    return UCollectNonEmptyMultiSegDev(ne, abs_r, cached_seg);
+}
+
+__device__ __forceinline__ void UCollectEmitRowDev(uint32_t rid, uint32_t cap,
+                                                   uint32_t *__restrict__ d_out_rids,
+                                                   uint32_t *__restrict__ d_count) {
+    if (__hip_atomic_load(d_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) <= cap) {
+        const uint32_t pos = atomicAdd(d_count, 1u);
+        if (pos < cap) {
+            d_out_rids[pos] = rid;
+        }
+    }
+}
+
+// Fast compressed-domain FSST collector for like_len in [1..16]:
+// Evaluates fixed preds -> nonempty_str_col (skipping empty/NULL rows before touching like_col),
+// compacts surviving relative row offsets as uint16_t across 2048-row chunks (~7.1 KB SMEM ->
+// full 6 blocks/SM occupancy on Ada/Ampere & CDNA/RDNA, wave32/wave64 safe), and reads precomputed
+// ne_seg_info directly from tile with zero per-block binary search.
+__launch_bounds__(256)
+__global__ void UCollectNativeLikeFsst16Kernel(VNativeColView like_vn,
+                                               const UCollectTile *__restrict__ tiles,
+                                               UCollectFixedPredsPack fpreds,
+                                               UCollectStrColDev ne_col,
+                                               const uint64_t *__restrict__ d_char_mask,
+                                               int like_len, int like_negate, uint32_t cap,
+                                               uint32_t *__restrict__ d_out_rids,
+                                               uint32_t *__restrict__ d_count) {
+    __shared__ uint64_t s_packed[256];
+    __shared__ uint32_t s_cmask32[256];
+    __shared__ uint16_t s_cand_r[2048];
+    __shared__ uint32_t s_cand_n;
+    __shared__ uint32_t s_abort;
+    __shared__ uint32_t s_ne_seg;
+    __shared__ int32_t s_ne_single;
+    __shared__ uint64_t s_ne_row_start;
+    __shared__ const uint32_t *s_ne_fsst_clens;
+    __shared__ const uint64_t *s_ne_vwords;
+    __shared__ uint8_t s_ne_valid_kind;
+    __shared__ uint8_t s_ne_fast_fsst;
+
+    const uint32_t tx = threadIdx.x;
+    const UCollectTile tile = tiles[blockIdx.x];
+    const VarcharNativeSegDesc seg = like_vn.d_segs[tile.seg_idx];
+
+    if (tx == 0u) {
+        uint32_t ab =
+            (__hip_atomic_load(d_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > cap) ? 1u : 0u;
+        uint32_t nseg = 0xFFFFFFFFu;
+        int32_t nsgl = 0;
+        uint8_t fast_fsst = 0u;
+        uint64_t ne_rs = 0ULL;
+        const uint32_t *ne_cl = nullptr;
+        const uint64_t *ne_vw = nullptr;
+        uint8_t ne_vk = TQEX_VALID_ALL_VALID;
+        if (ab == 0u && ne_col.kind == 1 && tile.ne_seg_info != 0xFFFFFFFFu) {
+            nseg = tile.ne_seg_info & 0x7FFFFFFFu;
+            if ((tile.ne_seg_info & 0x80000000u) != 0u) {
+                nsgl = 1;
+                const VarcharNativeSegDesc &ns = ne_col.vn.d_segs[nseg];
+                if (ns.valid_kind == TQEX_VALID_ALL_NULL ||
+                    (ns.encoding == TQEX_VNATIVE_SEG_FSST && !ns.has_symtable)) {
+                    ab = 1u;
+                } else if (ns.encoding == TQEX_VNATIVE_SEG_FSST && ne_col.vn.d_fsst_clens) {
+                    fast_fsst = 1u;
+                    ne_rs = ns.row_start;
+                    ne_cl = ne_col.vn.d_fsst_clens + ns.fsst_row_off;
+                    ne_vk = ns.valid_kind;
+                    ne_vw = (ns.valid_kind == TQEX_VALID_BITMASK && ne_col.vn.d_valid_bits)
+                                ? (ne_col.vn.d_valid_bits + (ns.valid_off >> 3u))
+                                : nullptr;
+                }
+            }
+        }
+        s_abort = ab;
+        s_cand_n = 0u;
+        s_ne_seg = nseg;
+        s_ne_single = nsgl;
+        s_ne_fast_fsst = fast_fsst;
+        s_ne_row_start = ne_rs;
+        s_ne_fsst_clens = ne_cl;
+        s_ne_valid_kind = ne_vk;
+        s_ne_vwords = ne_vw;
+    }
+    s_cmask32[tx] = static_cast<uint32_t>(d_char_mask[tx] & 0xFFFFULL);
+    if (seg.has_symtable) {
+        const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+        const uint64_t sw = like_vn.d_fsst_syms[fbase + tx];
+        const uint8_t sl = like_vn.d_fsst_slens[fbase + tx];
+        if (sl == 0u) {
+            s_packed[tx] = static_cast<uint64_t>(0xFFFFu) << 16u;
+        } else {
+            uint64_t A = 0ULL, B = 0ULL, H = 0ULL;
+            uint32_t sh = 0u;
+            FsstBuildShiftAndSymEntry(sw, static_cast<uint32_t>(sl), d_char_mask, like_len, A, B, H,
+                                      sh);
+            s_packed[tx] = (B & 0xFFFFULL) | ((A & 0xFFFFULL) << 16u) | ((H & 0xFFFFULL) << 32u) |
+                           ((static_cast<uint64_t>(sl) & 0xFULL) << 48u) |
+                           (sh ? (1ULL << 52u) : 0ULL);
+        }
+    }
+    __syncthreads();
+    if (s_abort != 0u) return;
+
+    const int32_t ne_single = s_ne_single;
+    const uint8_t ne_fast_fsst = s_ne_fast_fsst;
+    const uint64_t ne_row_start = s_ne_row_start;
+    const uint32_t *ne_clens = s_ne_fsst_clens;
+    const uint64_t *ne_vwords = s_ne_vwords;
+    const uint8_t ne_vkind = s_ne_valid_kind;
+    uint32_t cur_ne_seg = (s_ne_seg == 0xFFFFFFFFu) ? 0u : s_ne_seg;
+
+    const uint8_t *seg_bytes = like_vn.d_bytes + seg.bytes_off;
+    const uint32_t *coffs = like_vn.d_fsst_coffs + seg.fsst_row_off;
+    const uint32_t *clens = like_vn.d_fsst_clens + seg.fsst_row_off;
+    const uint64_t *vwords = (seg.valid_kind == TQEX_VALID_BITMASK && like_vn.d_valid_bits)
+                                 ? (like_vn.d_valid_bits + (seg.valid_off >> 3u))
+                                 : nullptr;
+    const uint32_t accept = 1u << static_cast<uint32_t>(like_len - 1);
+    const uint32_t r_end = tile.start + tile.count;
+
+    auto eval_fsst16 = [&](uint32_t r) {
+        const uint32_t cl = clens[r];
+        uint32_t hit = 0u;
+        if (cl > 0u) {
+            const uint8_t *p = seg_bytes + coffs[r];
+            uint32_t state = 0u;
+            for (uint32_t i = 0u; i < cl;) {
+                const uint8_t c = p[i];
+                if (c == 255u) {
+                    if (i + 1u < cl) {
+                        state = ((state << 1u) | 1u) & s_cmask32[p[i + 1u]];
+                        if ((state & accept) != 0u) {
+                            hit = 1u;
+                            break;
+                        }
+                    }
+                    i += 2u;
+                } else {
+                    const uint64_t ent = s_packed[c];
+                    const uint32_t hi = static_cast<uint32_t>(ent >> 32u);
+                    if (((hi & (1u << 20u)) | (state & (hi & 0xFFFFu))) != 0u) {
+                        hit = 1u;
+                        break;
+                    }
+                    const uint32_t lo = static_cast<uint32_t>(ent);
+                    state = ((state << ((hi >> 16u) & 0xFu)) & (lo >> 16u)) | (lo & 0xFFFFu);
+                    i += 1u;
+                }
+            }
+        }
+        if (like_negate ? (hit == 0u) : (hit != 0u)) {
+            UCollectEmitRowDev(static_cast<uint32_t>(seg.row_start + static_cast<uint64_t>(r)), cap,
+                               d_out_rids, d_count);
+        }
+    };
+
+    if (ne_col.kind != 0 || fpreds.num_preds > 0u) {
+        for (uint32_t base = tile.start; base < r_end; base += 2048u) {
+            if (tx == 0u) {
+                s_cand_n = 0u;
+                if (__hip_atomic_load(d_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > cap) {
+                    s_abort = 1u;
+                }
+            }
+            __syncthreads();
+            if (s_abort != 0u) return;
+
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                const uint32_t r = base + (k << 8u) + tx;
+                if (r >= r_end) break;
+                const uint64_t abs_r = seg.row_start + static_cast<uint64_t>(r);
+                if (fpreds.num_preds > 0u &&
+                    !EvalFixedPredsDev(fpreds.num_preds, fpreds.preds, abs_r)) {
+                    continue;
+                }
+                if (ne_col.kind != 0) {
+                    bool ok = false;
+                    if (ne_fast_fsst != 0u) {
+                        const uint32_t nr = static_cast<uint32_t>(abs_r - ne_row_start);
+                        ok = ValidityBitIsValid(ne_vkind, ne_vwords, nr) && (ne_clens[nr] != 0u);
+                    } else if (ne_single != 0) {
+                        const VarcharNativeSegDesc &ns = ne_col.vn.d_segs[s_ne_seg];
+                        ok = VNativeSegRowNonEmptyDev(
+                            ne_col.vn, ns, static_cast<uint32_t>(abs_r - ns.row_start));
+                    } else {
+                        ok = UCollectNonEmptyMultiSegDev(ne_col, abs_r, cur_ne_seg);
+                    }
+                    if (!ok) continue;
+                }
+                if (!ValidityBitIsValid(seg.valid_kind, vwords, r)) continue;
+                if (!like_negate && clens[r] == 0u) continue;
+                const uint32_t pos = atomicAdd(&s_cand_n, 1u);
+                s_cand_r[pos] = static_cast<uint16_t>(r - tile.start);
+            }
+            __syncthreads();
+            const uint32_t nc = s_cand_n;
+            if (nc > 0u) {
+                for (uint32_t j = tx; j < nc; j += 256u) {
+                    eval_fsst16(tile.start + static_cast<uint32_t>(s_cand_r[j]));
+                }
+                __syncthreads();
+            }
+        }
+    } else {
+        uint32_t iter = 0u;
+        for (uint32_t r = tile.start + tx; r < r_end; r += 256u, ++iter) {
+            if ((iter & 3u) == 0u &&
+                __hip_atomic_load(d_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > cap) {
+                return;
+            }
+            if (!ValidityBitIsValid(seg.valid_kind, vwords, r)) continue;
+            eval_fsst16(r);
+        }
+    }
+}
+
+// Active-code compacted LOCAL_DICT collector for NATIVE_COMP (num_entries <= 32768, like_len > 0):
+// Uses a single in-place 4 KB bitmask s_bits[1024] + 2 KB uint16_t s_cand_codes[1024] (~6.4 KB
+// SMEM total -> full 6 blocks/SM occupancy on Ada/Ampere & CDNA/RDNA!) and reads precomputed
+// ne_seg_info directly from tile with zero per-block binary search.
+__launch_bounds__(256)
+__global__ void UCollectNativeLikeDictKernel(VNativeColView like_vn,
+                                             const UCollectTile *__restrict__ tiles,
+                                             UCollectFixedPredsPack fpreds,
+                                             UCollectStrColDev ne_col,
+                                             const uint8_t *__restrict__ d_pat,
+                                             const uint8_t *__restrict__ d_shift,
+                                             int like_len, int like_negate, uint32_t cap,
+                                             uint32_t *__restrict__ d_out_rids,
+                                             uint32_t *__restrict__ d_count) {
+    __shared__ uint8_t s_shift[256];
+    __shared__ uint8_t s_pat[64];
+    __shared__ uint32_t s_bits[1024];
+    __shared__ uint16_t s_cand_codes[1024];
+    __shared__ uint32_t s_cand_n;
+    __shared__ uint32_t s_any_active;
+    __shared__ uint32_t s_any_hit;
+    __shared__ uint32_t s_abort;
+    __shared__ uint32_t s_ne_seg;
+    __shared__ int32_t s_ne_single;
+    __shared__ uint64_t s_ne_row_start;
+    __shared__ const uint32_t *s_ne_fsst_clens;
+    __shared__ const uint64_t *s_ne_vwords;
+    __shared__ uint8_t s_ne_valid_kind;
+    __shared__ uint8_t s_ne_fast_fsst;
+
+    const uint32_t tx = threadIdx.x;
+    const UCollectTile tile = tiles[blockIdx.x];
+    const VarcharNativeSegDesc seg = like_vn.d_segs[tile.seg_idx];
+    const uint32_t nwords = (seg.num_entries + 31u) >> 5u;
+
+    if (tx == 0u) {
+        uint32_t ab =
+            (__hip_atomic_load(d_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > cap) ? 1u : 0u;
+        uint32_t nseg = 0xFFFFFFFFu;
+        int32_t nsgl = 0;
+        uint8_t fast_fsst = 0u;
+        uint64_t ne_rs = 0ULL;
+        const uint32_t *ne_cl = nullptr;
+        const uint64_t *ne_vw = nullptr;
+        uint8_t ne_vk = TQEX_VALID_ALL_VALID;
+        if (ab == 0u && ne_col.kind == 1 && tile.ne_seg_info != 0xFFFFFFFFu) {
+            nseg = tile.ne_seg_info & 0x7FFFFFFFu;
+            if ((tile.ne_seg_info & 0x80000000u) != 0u) {
+                nsgl = 1;
+                const VarcharNativeSegDesc &ns = ne_col.vn.d_segs[nseg];
+                if (ns.valid_kind == TQEX_VALID_ALL_NULL ||
+                    (ns.encoding == TQEX_VNATIVE_SEG_FSST && !ns.has_symtable)) {
+                    ab = 1u;
+                } else if (ns.encoding == TQEX_VNATIVE_SEG_FSST && ne_col.vn.d_fsst_clens) {
+                    fast_fsst = 1u;
+                    ne_rs = ns.row_start;
+                    ne_cl = ne_col.vn.d_fsst_clens + ns.fsst_row_off;
+                    ne_vk = ns.valid_kind;
+                    ne_vw = (ns.valid_kind == TQEX_VALID_BITMASK && ne_col.vn.d_valid_bits)
+                                ? (ne_col.vn.d_valid_bits + (ns.valid_off >> 3u))
+                                : nullptr;
+                }
+            }
+        }
+        s_abort = ab;
+        s_any_active = 0u;
+        s_any_hit = 0u;
+        s_cand_n = 0u;
+        s_ne_seg = nseg;
+        s_ne_single = nsgl;
+        s_ne_fast_fsst = fast_fsst;
+        s_ne_row_start = ne_rs;
+        s_ne_fsst_clens = ne_cl;
+        s_ne_valid_kind = ne_vk;
+        s_ne_vwords = ne_vw;
+    }
+    for (uint32_t w = tx; w < nwords; w += 256u) {
+        s_bits[w] = 0u;
+    }
+    __syncthreads();
+    if (s_abort != 0u) return;
+
+    const int32_t ne_single = s_ne_single;
+    const uint8_t ne_fast_fsst = s_ne_fast_fsst;
+    const uint64_t ne_row_start = s_ne_row_start;
+    const uint32_t *ne_clens = s_ne_fsst_clens;
+    const uint64_t *ne_vwords = s_ne_vwords;
+    const uint8_t ne_vkind = s_ne_valid_kind;
+    uint32_t cur_ne_seg = (s_ne_seg == 0xFFFFFFFFu) ? 0u : s_ne_seg;
+
+    const uint8_t *seg_packed = like_vn.d_packed + seg.packed_off;
+    const uint32_t *seg_idx = like_vn.d_idx + seg.idx_off;
+    const uint8_t *seg_bytes = like_vn.d_bytes + seg.bytes_off;
+    const uint64_t *seg_vwords = (seg.valid_kind == TQEX_VALID_BITMASK && like_vn.d_valid_bits)
+                                     ? (like_vn.d_valid_bits + (seg.valid_off >> 3u))
+                                     : nullptr;
+    const uint32_t r_end = tile.start + tile.count;
+
+    auto check_ne = [&](uint64_t abs_r) -> bool {
+        if (ne_col.kind == 0) return true;
+        if (ne_fast_fsst != 0u) {
+            const uint32_t nr = static_cast<uint32_t>(abs_r - ne_row_start);
+            return ValidityBitIsValid(ne_vkind, ne_vwords, nr) && (ne_clens[nr] != 0u);
+        }
+        if (ne_single != 0) {
+            const VarcharNativeSegDesc &ns = ne_col.vn.d_segs[s_ne_seg];
+            return VNativeSegRowNonEmptyDev(ne_col.vn, ns,
+                                            static_cast<uint32_t>(abs_r - ns.row_start));
+        }
+        return UCollectNonEmptyMultiSegDev(ne_col, abs_r, cur_ne_seg);
+    };
+
+    const bool has_prefilter = (ne_col.kind != 0 || fpreds.num_preds > 0u);
+    if (has_prefilter) {
+        // Pass 1: filter rows by fpreds + ne_col FIRST, marking ONLY deduplicated active dict codes!
+        uint32_t iter = 0u;
+        for (uint32_t r = tile.start + tx; r < r_end; r += 256u, ++iter) {
+            if ((iter & 15u) == 0u &&
+                __hip_atomic_load(d_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > cap) {
+                return;
+            }
+            const uint64_t abs_r = seg.row_start + static_cast<uint64_t>(r);
+            if (fpreds.num_preds > 0u &&
+                !EvalFixedPredsDev(fpreds.num_preds, fpreds.preds, abs_r)) {
+                continue;
+            }
+            if (!check_ne(abs_r)) continue;
+            if (!ValidityBitIsValid(seg.valid_kind, seg_vwords, r)) continue;
+            const uint32_t code = UnpackBitpackedU32(seg_packed, r, seg.bit_width);
+            if (code > 0u && code < seg.num_entries) {
+                const uint32_t widx = code >> 5u;
+                const uint32_t bit = 1u << (code & 31u);
+                if ((s_bits[widx] & bit) == 0u) {
+                    atomicOr(&s_bits[widx], bit);
+                    s_any_active = 1u;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_any_active == 0u) return;
+    }
+
+    // Pass 2: evaluate Horspool ONCE per active deduplicated dictionary entry, updating s_bits
+    // in-place (1024-code = 32-word chunks -> zero atomicAnd traffic, 6.4 KB SMEM total!).
+    s_shift[tx] = d_shift[tx];
+    if (tx < 64u) s_pat[tx] = d_pat[tx];
+    __syncthreads();
+
+    const uint32_t m = static_cast<uint32_t>(like_len);
+    const uint32_t m1 = m - 1u;
+    const uint8_t pat_first = s_pat[0];
+    const uint8_t pat_last = s_pat[m1];
+
+    auto eval_dict_code = [&](uint32_t code) {
+        const VarcharNativeRowSpan sp = VarcharNativeReadLocalDictEntry(
+            code, seg.num_entries, seg.empty_code, seg.bytes_len, seg_idx, seg_bytes);
+        if (sp.is_null) return;
+        uint32_t hit = 0u;
+        if (sp.len >= m) {
+            hit = FastHorspoolMatchDev(sp.ptr, sp.len, m, m1, pat_first, pat_last, s_pat, s_shift);
+        }
+        if (like_negate ? (hit == 0u) : (hit != 0u)) {
+            atomicOr(&s_bits[code >> 5u], 1u << (code & 31u));
+            s_any_hit = 1u;
+        }
+    };
+
+    if (has_prefilter) {
+        for (uint32_t cbase = 0u; cbase < seg.num_entries; cbase += 1024u) {
+            if (tx == 0u) s_cand_n = 0u;
+            __syncthreads();
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t code = cbase + (k << 8u) + tx;
+                if (code >= seg.num_entries) break;
+                if (code > 0u && (((s_bits[code >> 5u] >> (code & 31u)) & 1u) != 0u)) {
+                    const uint32_t pos = atomicAdd(&s_cand_n, 1u);
+                    s_cand_codes[pos] = static_cast<uint16_t>(code);
+                }
+            }
+            __syncthreads();
+            const uint32_t nc = s_cand_n;
+            if (nc > 0u) {
+                const uint32_t wbase = cbase >> 5u;
+                if (tx < 32u && wbase + tx < nwords) {
+                    s_bits[wbase + tx] = 0u;
+                }
+                __syncthreads();
+                for (uint32_t j = tx; j < nc; j += 256u) {
+                    eval_dict_code(static_cast<uint32_t>(s_cand_codes[j]));
+                }
+                __syncthreads();
+            }
+        }
+    } else {
+        for (uint32_t code = 1u + tx; code < seg.num_entries; code += 256u) {
+            eval_dict_code(code);
+        }
+        __syncthreads();
+    }
+    if (s_any_hit == 0u) return;
+
+    // Pass 3: ONLY runs on segments where at least one active dictionary entry matched!
+    cur_ne_seg = (s_ne_seg == 0xFFFFFFFFu) ? 0u : s_ne_seg;
+    uint32_t iter = 0u;
+    if (like_negate == 0) {
+        for (uint32_t r = tile.start + tx; r < r_end; r += 256u, ++iter) {
+            if ((iter & 7u) == 0u &&
+                __hip_atomic_load(d_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > cap) {
+                return;
+            }
+            if (!ValidityBitIsValid(seg.valid_kind, seg_vwords, r)) continue;
+            const uint32_t code = UnpackBitpackedU32(seg_packed, r, seg.bit_width);
+            if (code >= seg.num_entries ||
+                ((s_bits[code >> 5u] >> (code & 31u)) & 1u) == 0u) {
+                continue;
+            }
+            const uint64_t abs_r = seg.row_start + static_cast<uint64_t>(r);
+            if (fpreds.num_preds > 0u &&
+                !EvalFixedPredsDev(fpreds.num_preds, fpreds.preds, abs_r)) {
+                continue;
+            }
+            if (!check_ne(abs_r)) continue;
+            UCollectEmitRowDev(static_cast<uint32_t>(abs_r), cap, d_out_rids, d_count);
+        }
+    } else {
+        for (uint32_t r = tile.start + tx; r < r_end; r += 256u, ++iter) {
+            if ((iter & 7u) == 0u &&
+                __hip_atomic_load(d_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > cap) {
+                return;
+            }
+            const uint64_t abs_r = seg.row_start + static_cast<uint64_t>(r);
+            if (fpreds.num_preds > 0u &&
+                !EvalFixedPredsDev(fpreds.num_preds, fpreds.preds, abs_r)) {
+                continue;
+            }
+            if (!check_ne(abs_r)) continue;
+            if (!ValidityBitIsValid(seg.valid_kind, seg_vwords, r)) continue;
+            const uint32_t code = UnpackBitpackedU32(seg_packed, r, seg.bit_width);
+            if (code >= seg.num_entries ||
+                ((s_bits[code >> 5u] >> (code & 31u)) & 1u) == 0u) {
+                continue;
+            }
+            UCollectEmitRowDev(static_cast<uint32_t>(abs_r), cap, d_out_rids, d_count);
+        }
+    }
+}
+
+// Compressed-domain FSST collector for like_len in [17..64] via FsstContainsPrecompRegOnly.
+__launch_bounds__(256)
+__global__ void UCollectNativeLikeFsst64Kernel(VNativeColView like_vn,
+                                               const UCollectTile *__restrict__ tiles,
+                                               UCollectFixedPredsPack fpreds,
+                                               UCollectStrColDev ne_col,
+                                               const uint64_t *__restrict__ d_char_mask,
+                                               int like_len, int like_negate, uint32_t cap,
+                                               uint32_t *__restrict__ d_out_rids,
+                                               uint32_t *__restrict__ d_count) {
+    __shared__ uint64_t s_char_mask[256];
+    __shared__ uint64_t s_sym_A[256];
+    __shared__ uint64_t s_sym_B[256];
+    __shared__ uint64_t s_sym_H[256];
+    __shared__ uint8_t s_slen[256];
+    __shared__ uint64_t s_self_bits[4];
+    __shared__ uint32_t s_abort;
+    __shared__ uint32_t s_ne_seg;
+    __shared__ int32_t s_ne_single;
+
+    const uint32_t tx = threadIdx.x;
+    const UCollectTile tile = tiles[blockIdx.x];
+    const VarcharNativeSegDesc seg = like_vn.d_segs[tile.seg_idx];
+
+    s_char_mask[tx] = d_char_mask[tx];
+    if (tx < 4u) s_self_bits[tx] = 0ULL;
+    if (tx == 0u) {
+        uint32_t ab =
+            (__hip_atomic_load(d_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > cap) ? 1u : 0u;
+        uint32_t nseg = 0xFFFFFFFFu;
+        int32_t nsgl = 0;
+        if (ab == 0u && ne_col.kind == 1) {
+            const uint64_t t_abs0 = seg.row_start + static_cast<uint64_t>(tile.start);
+            const uint64_t t_abs1 = t_abs0 + static_cast<uint64_t>(tile.count);
+            uint32_t dummy_r = 0u;
+            nseg = FindVNativeSegDev(ne_col.vn, t_abs0, dummy_r);
+            if (nseg != 0xFFFFFFFFu) {
+                const VarcharNativeSegDesc &ns = ne_col.vn.d_segs[nseg];
+                if (t_abs1 <= ns.row_start + static_cast<uint64_t>(ns.row_count)) {
+                    nsgl = 1;
+                    if (ns.valid_kind == TQEX_VALID_ALL_NULL ||
+                        (ns.encoding == TQEX_VNATIVE_SEG_FSST && !ns.has_symtable)) {
+                        ab = 1u;
+                    }
+                }
+            }
+        }
+        s_abort = ab;
+        s_ne_seg = nseg;
+        s_ne_single = nsgl;
+    }
+    __syncthreads();
+    if (s_abort != 0u) return;
+
+    if (seg.has_symtable) {
+        const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+        const uint64_t sw = like_vn.d_fsst_syms[fbase + tx];
+        const uint8_t sl = like_vn.d_fsst_slens[fbase + tx];
+        s_slen[tx] = sl;
+        uint64_t A = 0ULL, B = 0ULL, H = 0ULL;
+        uint32_t sh = 0u;
+        FsstBuildShiftAndSymEntry(sw, static_cast<uint32_t>(sl), s_char_mask, like_len, A, B, H,
+                                  sh);
+        s_sym_A[tx] = A;
+        s_sym_B[tx] = B;
+        s_sym_H[tx] = H;
+        if (sh != 0u) {
+            atomicOr(reinterpret_cast<U64 *>(&s_self_bits[tx >> 6u]),
+                     static_cast<U64>(1ULL << (tx & 63u)));
+        }
+    }
+    __syncthreads();
+
+    const int32_t ne_single = s_ne_single;
+    uint32_t cur_ne_seg = (s_ne_seg == 0xFFFFFFFFu) ? 0u : s_ne_seg;
+    VarcharNativeSegDesc ne_single_desc{};
+    if (ne_single != 0) ne_single_desc = ne_col.vn.d_segs[s_ne_seg];
+
+    const uint8_t *seg_bytes = like_vn.d_bytes + seg.bytes_off;
+    const uint32_t *coffs = like_vn.d_fsst_coffs + seg.fsst_row_off;
+    const uint32_t *clens = like_vn.d_fsst_clens + seg.fsst_row_off;
+    const uint64_t *vwords = (seg.valid_kind == TQEX_VALID_BITMASK && like_vn.d_valid_bits)
+                                 ? (like_vn.d_valid_bits + (seg.valid_off >> 3u))
+                                 : nullptr;
+    const uint32_t r_end = tile.start + tile.count;
+
+    uint32_t iter = 0u;
+    for (uint32_t r = tile.start + tx; r < r_end; r += 256u, ++iter) {
+        if ((iter & 3u) == 0u &&
+            __hip_atomic_load(d_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > cap) {
+            return;
+        }
+        const uint64_t abs_r = seg.row_start + static_cast<uint64_t>(r);
+        if (fpreds.num_preds > 0u && !EvalFixedPredsDev(fpreds.num_preds, fpreds.preds, abs_r)) {
+            continue;
+        }
+        if (ne_col.kind != 0 &&
+            !UCollectNonEmptyCachedDev(ne_col, abs_r, cur_ne_seg, ne_single, ne_single_desc)) {
+            continue;
+        }
+        if (!ValidityBitIsValid(seg.valid_kind, vwords, r)) continue;
+        const uint32_t cl = clens[r];
+        uint32_t hit = 0u;
+        if (cl > 0u) {
+            hit = FsstContainsPrecompRegOnly(seg_bytes, coffs[r], cl, s_slen, s_sym_A, s_sym_B,
+                                             s_sym_H, s_self_bits, s_char_mask, like_len);
+        }
+        if (like_negate ? (hit == 0u) : (hit != 0u)) {
+            UCollectEmitRowDev(static_cast<uint32_t>(abs_r), cap, d_out_rids, d_count);
+        }
+    }
+}
+
+// Non-FSST (LOCAL_DICT / UNCOMPRESSED_INBLOCK / FALLBACK_FLAT / empty-pat) NATIVE_COMP collector.
+__launch_bounds__(256)
+__global__ void UCollectNativeLikeOtherKernel(VNativeColView like_vn,
+                                              const UCollectTile *__restrict__ tiles,
+                                              UCollectFixedPredsPack fpreds,
+                                              UCollectStrColDev ne_col,
+                                              const uint8_t *__restrict__ d_pat,
+                                              const uint8_t *__restrict__ d_shift,
+                                              int like_len, int like_negate, uint32_t cap,
+                                              uint32_t *__restrict__ d_out_rids,
+                                              uint32_t *__restrict__ d_count) {
+    __shared__ uint8_t s_shift[256];
+    __shared__ uint8_t s_pat[64];
+    __shared__ uint32_t s_abort;
+    __shared__ uint32_t s_ne_seg;
+    __shared__ int32_t s_ne_single;
+
+    const uint32_t tx = threadIdx.x;
+    const UCollectTile tile = tiles[blockIdx.x];
+    const VarcharNativeSegDesc seg = like_vn.d_segs[tile.seg_idx];
+
+    if (like_len > 0) {
+        s_shift[tx] = d_shift[tx];
+        if (tx < 64u) s_pat[tx] = d_pat[tx];
+    }
+    if (tx == 0u) {
+        uint32_t ab =
+            (__hip_atomic_load(d_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > cap) ? 1u : 0u;
+        uint32_t nseg = 0xFFFFFFFFu;
+        int32_t nsgl = 0;
+        if (ab == 0u && ne_col.kind == 1) {
+            const uint64_t t_abs0 = seg.row_start + static_cast<uint64_t>(tile.start);
+            const uint64_t t_abs1 = t_abs0 + static_cast<uint64_t>(tile.count);
+            uint32_t dummy_r = 0u;
+            nseg = FindVNativeSegDev(ne_col.vn, t_abs0, dummy_r);
+            if (nseg != 0xFFFFFFFFu) {
+                const VarcharNativeSegDesc &ns = ne_col.vn.d_segs[nseg];
+                if (t_abs1 <= ns.row_start + static_cast<uint64_t>(ns.row_count)) {
+                    nsgl = 1;
+                    if (ns.valid_kind == TQEX_VALID_ALL_NULL ||
+                        (ns.encoding == TQEX_VNATIVE_SEG_FSST && !ns.has_symtable)) {
+                        ab = 1u;
+                    }
+                }
+            }
+        }
+        s_abort = ab;
+        s_ne_seg = nseg;
+        s_ne_single = nsgl;
+    }
+    __syncthreads();
+    if (s_abort != 0u) return;
+
+    const int32_t ne_single = s_ne_single;
+    uint32_t cur_ne_seg = (s_ne_seg == 0xFFFFFFFFu) ? 0u : s_ne_seg;
+    VarcharNativeSegDesc ne_single_desc{};
+    if (ne_single != 0) ne_single_desc = ne_col.vn.d_segs[s_ne_seg];
+
+    const uint32_t m = static_cast<uint32_t>(like_len);
+    const uint32_t m1 = (m > 0u) ? (m - 1u) : 0u;
+    const uint8_t pat_first = (m > 0u) ? s_pat[0] : 0u;
+    const uint8_t pat_last = (m > 0u) ? s_pat[m1] : 0u;
+    const uint32_t r_end = tile.start + tile.count;
+
+    const uint8_t *seg_packed = like_vn.d_packed ? (like_vn.d_packed + seg.packed_off) : nullptr;
+    const uint32_t *seg_idx = like_vn.d_idx ? (like_vn.d_idx + seg.idx_off) : nullptr;
+    const uint8_t *seg_bytes = like_vn.d_bytes ? (like_vn.d_bytes + seg.bytes_off) : nullptr;
+    const uint32_t *seg_coffs = (seg.encoding == TQEX_VNATIVE_SEG_FSST && like_vn.d_fsst_coffs)
+                                    ? (like_vn.d_fsst_coffs + seg.fsst_row_off)
+                                    : nullptr;
+    const uint32_t *seg_clens = (seg.encoding == TQEX_VNATIVE_SEG_FSST && like_vn.d_fsst_clens)
+                                    ? (like_vn.d_fsst_clens + seg.fsst_row_off)
+                                    : nullptr;
+    const uint64_t *seg_vwords = (seg.valid_kind == TQEX_VALID_BITMASK && like_vn.d_valid_bits)
+                                     ? (like_vn.d_valid_bits + (seg.valid_off >> 3u))
+                                     : nullptr;
+
+    uint32_t iter = 0u;
+    for (uint32_t r = tile.start + tx; r < r_end; r += 256u, ++iter) {
+        if ((iter & 3u) == 0u &&
+            __hip_atomic_load(d_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > cap) {
+            return;
+        }
+        const uint64_t abs_r = seg.row_start + static_cast<uint64_t>(r);
+        if (fpreds.num_preds > 0u && !EvalFixedPredsDev(fpreds.num_preds, fpreds.preds, abs_r)) {
+            continue;
+        }
+        if (ne_col.kind != 0 &&
+            !UCollectNonEmptyCachedDev(ne_col, abs_r, cur_ne_seg, ne_single, ne_single_desc)) {
+            continue;
+        }
+        const VarcharNativeRowSpan sp = VarcharNativeReadBackwards(
+            seg.encoding, seg.bit_width, seg.has_symtable, seg.valid_kind, seg.num_entries,
+            seg.empty_code, seg.bytes_len, seg_packed, seg_idx, seg_bytes, seg_coffs, seg_clens,
+            seg_vwords, r);
+        if (sp.is_null) continue;
+        uint32_t hit = 0u;
+        if (m == 0u) {
+            hit = 1u;
+        } else if (sp.len >= m && !sp.is_fsst) {
+            hit = FastHorspoolMatchDev(sp.ptr, sp.len, m, m1, pat_first, pat_last, s_pat, s_shift);
+        }
+        if (like_negate ? (hit == 0u) : (hit != 0u)) {
+            UCollectEmitRowDev(static_cast<uint32_t>(abs_r), cap, d_out_rids, d_count);
+        }
+    }
+}
+
+// Non-empty rows pass for COL_VARCHAR_FLAT like_col (handles arbitrary unsorted d_ne_row_ids).
+__launch_bounds__(256)
+__global__ void UCollectFlatLikeNeKernel(const uint8_t *__restrict__ d_bytes,
+                                         const uint32_t *__restrict__ d_ends,
+                                         const uint32_t *__restrict__ d_ne_rids,
+                                         uint32_t ne_rows, UCollectFixedPredsPack fpreds,
+                                         UCollectStrColDev ne_col,
+                                         const uint8_t *__restrict__ d_pat,
+                                         const uint8_t *__restrict__ d_shift,
+                                         int like_len, int like_negate, uint32_t cap,
+                                         uint32_t *__restrict__ d_out_rids,
+                                         uint32_t *__restrict__ d_count) {
+    __shared__ uint8_t s_shift[256];
+    __shared__ uint8_t s_pat[64];
+    const uint32_t tx = threadIdx.x;
+    if (like_len > 0) {
+        s_shift[tx] = d_shift[tx];
+        if (tx < 64u) s_pat[tx] = d_pat[tx];
+    }
+    __syncthreads();
+
+    const uint32_t m = static_cast<uint32_t>(like_len);
+    const uint32_t m1 = (m > 0u) ? (m - 1u) : 0u;
+    const uint8_t pat_first = (m > 0u) ? s_pat[0] : 0u;
+    const uint8_t pat_last = (m > 0u) ? s_pat[m1] : 0u;
+
+    uint32_t cur_ne_seg = 0u;
+    VarcharNativeSegDesc dummy_desc{};
+    const uint32_t stride = gridDim.x * 256u;
+    uint32_t iter = 0u;
+    for (uint32_t k = blockIdx.x * 256u + tx; k < ne_rows; k += stride, ++iter) {
+        if ((iter & 3u) == 0u &&
+            __hip_atomic_load(d_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > cap) {
+            return;
+        }
+        const uint32_t rid = d_ne_rids[k];
+        const uint64_t abs_r = static_cast<uint64_t>(rid);
+        if (fpreds.num_preds > 0u && !EvalFixedPredsDev(fpreds.num_preds, fpreds.preds, abs_r)) {
+            continue;
+        }
+        if (ne_col.kind != 0 &&
+            !UCollectNonEmptyCachedDev(ne_col, abs_r, cur_ne_seg, 0, dummy_desc)) {
+            continue;
+        }
+        uint32_t hit = 0u;
+        if (m == 0u) {
+            hit = 1u;
+        } else {
+            const uint32_t b0 = d_ends[k];
+            const uint32_t len = d_ends[k + 1u] - b0;
+            if (len >= m) {
+                hit = FastHorspoolMatchDev(d_bytes + b0, len, m, m1, pat_first, pat_last, s_pat,
+                                           s_shift);
+            }
+        }
+        if (like_negate ? (hit == 0u) : (hit != 0u)) {
+            UCollectEmitRowDev(rid, cap, d_out_rids, d_count);
+        }
+    }
+}
+
+// General block-based collector for:
+//   - like_col.kind == 0 (no LIKE filter; fixed preds and/or nonempty_str_col)
+//   - like_col.kind == 2 (COL_VARCHAR_DICT, via precomputed d_like_bits or inline Horspool)
+//   - like_col.kind == 3 (COL_VARCHAR_FLAT empty-rows pass for NOT LIKE / empty pattern)
+//   - like_col.kind == 4 (COL_VARCHAR_COMP dict + FSST rows)
+__launch_bounds__(256)
+__global__ void UCollectGeneralBlocksKernel(const uint32_t *__restrict__ active_blks,
+                                            uint32_t sub_shift, uint32_t sub_rows,
+                                            uint64_t row_count, UCollectFixedPredsPack fpreds,
+                                            UCollectStrColDev ne_col, UCollectStrColDev like_col,
+                                            const uint32_t *__restrict__ d_like_bits,
+                                            uint32_t like_nw,
+                                            const uint8_t *__restrict__ d_pat,
+                                            const uint8_t *__restrict__ d_shift,
+                                            const uint64_t *__restrict__ d_char_mask,
+                                            int like_len, int like_negate, uint32_t cap,
+                                            uint32_t *__restrict__ d_out_rids,
+                                            uint32_t *__restrict__ d_count) {
+    __shared__ uint8_t s_shift[256];
+    __shared__ uint8_t s_pat[64];
+    __shared__ uint64_t s_cmask[256];
+    __shared__ uint32_t s_abort;
+    __shared__ uint32_t s_ne_seg;
+    __shared__ int32_t s_ne_single;
+
+    const uint32_t tx = threadIdx.x;
+    const uint32_t blk_idx = blockIdx.x >> sub_shift;
+    const uint32_t sub = blockIdx.x & ((1u << sub_shift) - 1u);
+    const uint32_t blk_id = active_blks[blk_idx];
+    const uint64_t r_start = static_cast<uint64_t>(blk_id) * 65536ULL +
+                             static_cast<uint64_t>(sub) * static_cast<uint64_t>(sub_rows);
+    uint64_t r_end = r_start + static_cast<uint64_t>(sub_rows);
+    if (r_end > row_count) r_end = row_count;
+
+    if (like_len > 0 && like_col.kind != 0 && d_like_bits == nullptr) {
+        if (d_shift) s_shift[tx] = d_shift[tx];
+        if (d_pat && tx < 64u) s_pat[tx] = d_pat[tx];
+        if (like_col.kind == 4 && d_char_mask) s_cmask[tx] = d_char_mask[tx];
+    }
+    if (tx == 0u) {
+        uint32_t ab =
+            (__hip_atomic_load(d_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > cap) ? 1u : 0u;
+        uint32_t nseg = 0xFFFFFFFFu;
+        int32_t nsgl = 0;
+        if (ab == 0u && ne_col.kind == 1 && r_start < r_end) {
+            uint32_t dummy_r = 0u;
+            nseg = FindVNativeSegDev(ne_col.vn, r_start, dummy_r);
+            if (nseg != 0xFFFFFFFFu) {
+                const VarcharNativeSegDesc &ns = ne_col.vn.d_segs[nseg];
+                if (r_end <= ns.row_start + static_cast<uint64_t>(ns.row_count)) {
+                    nsgl = 1;
+                    if (ns.valid_kind == TQEX_VALID_ALL_NULL ||
+                        (ns.encoding == TQEX_VNATIVE_SEG_FSST && !ns.has_symtable)) {
+                        ab = 1u;
+                    }
+                }
+            }
+        }
+        s_abort = ab;
+        s_ne_seg = nseg;
+        s_ne_single = nsgl;
+    }
+    __syncthreads();
+    if (s_abort != 0u) return;
+
+    const int32_t ne_single = s_ne_single;
+    uint32_t cur_ne_seg = (s_ne_seg == 0xFFFFFFFFu) ? 0u : s_ne_seg;
+    VarcharNativeSegDesc ne_single_desc{};
+    if (ne_single != 0) ne_single_desc = ne_col.vn.d_segs[s_ne_seg];
+
+    const uint32_t m = static_cast<uint32_t>(like_len);
+    const uint32_t m1 = (m > 0u) ? (m - 1u) : 0u;
+    const uint8_t pat_first = (m > 0u && like_col.kind != 0 && d_like_bits == nullptr) ? s_pat[0] : 0u;
+    const uint8_t pat_last = (m > 0u && like_col.kind != 0 && d_like_bits == nullptr) ? s_pat[m1] : 0u;
+
+    uint32_t iter = 0u;
+    for (uint64_t r = r_start + tx; r < r_end; r += 256ULL, ++iter) {
+        if ((iter & 3u) == 0u &&
+            __hip_atomic_load(d_count, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) > cap) {
+            return;
+        }
+        if (fpreds.num_preds > 0u && !EvalFixedPredsDev(fpreds.num_preds, fpreds.preds, r)) {
+            continue;
+        }
+        if (ne_col.kind != 0 &&
+            !UCollectNonEmptyCachedDev(ne_col, r, cur_ne_seg, ne_single, ne_single_desc)) {
+            continue;
+        }
+        if (like_col.kind == 2) {
+            const uint32_t c = like_col.d_dict_codes[r];
+            if (c == 0xFFFFFFFFu) continue;
+            uint32_t hit = 0u;
+            if (m == 0u) {
+                hit = 1u;
+            } else if (c >= 1u && c <= like_col.dict_num_unique) {
+                if (d_like_bits != nullptr) {
+                    const uint32_t widx = c >> 5u;
+                    if (widx < like_nw) hit = (d_like_bits[widx] >> (c & 31u)) & 1u;
+                } else {
+                    const uint32_t len = like_col.d_dict_len[c];
+                    if (len >= m) {
+                        hit = FastHorspoolMatchDev(
+                            like_col.d_dict_bytes + static_cast<size_t>(like_col.d_dict_off[c]),
+                            len, m, m1, pat_first, pat_last, s_pat, s_shift);
+                    }
+                }
+            }
+            if (like_negate ? (hit != 0u) : (hit == 0u)) continue;
+        } else if (like_col.kind == 3) {
+            // Empty-rows complement pass for COL_VARCHAR_FLAT (only launched for NOT LIKE or m==0).
+            if (like_col.d_row_len[r] != 0u) continue;
+        } else if (like_col.kind == 4) {
+            const uint16_t rl = like_col.d_row_len[r];
+            if (rl == 0xFFFFu) continue;
+            uint32_t hit = 0u;
+            if (m == 0u) {
+                hit = 1u;
+            } else if (rl != 0u) {
+                const uint32_t ref = like_col.d_comp_row_ref[r];
+                if (ref != 0xFFFFFFFFu) {
+                    if ((ref & 0x80000000u) == 0u) {
+                        const uint32_t b0 = like_col.d_comp_dict_ends[ref];
+                        const uint32_t len = like_col.d_comp_dict_ends[ref + 1u] - b0;
+                        if (len >= m) {
+                            hit = FastHorspoolMatchDev(like_col.d_comp_dict_bytes + b0, len, m, m1,
+                                                       pat_first, pat_last, s_pat, s_shift);
+                        }
+                    } else {
+                        const uint32_t fidx = ref & 0x7FFFFFFFu;
+                        const uint32_t cl = like_col.d_comp_fsst_clens[fidx];
+                        if (cl > 0u) {
+                            const uint32_t fseg = like_col.d_comp_fsst_row_seg[fidx];
+                            hit = FsstContainsRegOnly(
+                                like_col.d_comp_fsst_cbytes, like_col.d_comp_fsst_coffs[fidx], cl,
+                                like_col.d_comp_fsst_syms + static_cast<size_t>(fseg) * 256u,
+                                like_col.d_comp_fsst_slens + static_cast<size_t>(fseg) * 256u,
+                                s_cmask, like_len);
+                        }
+                    }
+                }
+            }
+            if (like_negate ? (hit != 0u) : (hit == 0u)) continue;
+        }
+        UCollectEmitRowDev(static_cast<uint32_t>(r), cap, d_out_rids, d_count);
+    }
+}
+
+static int RunUnorderedFilterCollectRowIds(const ResFilteredTopNSpec *spec,
+                                           uint32_t *out_row_ids, uint32_t *out_count,
+                                           uint32_t emit_str_col_idx, ResTopNStrEmitFn str_emit,
+                                           void *str_ctx) {
+    if (!out_row_ids) return -1;
+    if (spec->num_preds > 4u || spec->window == 0u || spec->window > kMaxUnorderedCollectRows) {
+        return 1;
+    }
+    if (spec->like_col_idx == kNoCol && spec->nonempty_str_col_idx == kNoCol &&
+        spec->num_preds == 0u) {
+        return 1;
+    }
+    if (spec->like_col_idx != kNoCol && spec->like_len > 64u) return 1;
+    if (spec->like_col_idx != kNoCol && spec->like_len > 0u && !spec->like_lit) return -1;
+
+    std::shared_ptr<GpuColEntry> e_like, e_ne, e_emit;
+    std::shared_ptr<GpuColEntry> e_pred[4];
+    std::shared_ptr<GpuFixedCol> f_pred[4];
+    const GpuFixedCol *pred_cols[4]{};
+
+    UCollectStrColDev like_dev{};
+    UCollectStrColDev ne_dev{};
+    FlexStrColDev emit_dev{};
+    const bool want_emit = (emit_str_col_idx != kNoCol && str_emit != nullptr);
+    if (want_emit) {
+        e_emit = Store().Find({spec->table_hash, spec->row_count, emit_str_col_idx, 0});
+        if (!e_emit) return 1;
+        emit_dev = MakeFlexStrColDev(e_emit.get());
+        if (emit_dev.kind == 0) return 1;
+    }
+
+    if (spec->like_col_idx != kNoCol) {
+        e_like = Store().Find({spec->table_hash, spec->row_count, spec->like_col_idx, 0});
+        if (!e_like) return 1;
+        like_dev = MakeUCollectStrColDev(e_like.get());
+        if (like_dev.kind == 0) return 1;
+        if (spec->like_len == 0u && spec->like_negate != 0) {
+            *out_count = 0u;
+            return 0;
+        }
+    }
+    if (spec->nonempty_str_col_idx != kNoCol) {
+        e_ne = Store().Find({spec->table_hash, spec->row_count, spec->nonempty_str_col_idx, 0});
+        if (!e_ne) return 1;
+        ne_dev = MakeUCollectStrColDev(e_ne.get());
+        if (ne_dev.kind == 0) return 1;
+        bool all_empty_or_null = false;
+        if (e_ne->layout == COL_VARCHAR_NATIVE_COMP && e_ne->vnative) {
+            all_empty_or_null =
+                (e_ne->vnative->empty_rows + e_ne->vnative->null_rows >= e_ne->vnative->total_rows);
+        } else if (e_ne->layout == COL_VARCHAR_DICT && e_ne->vdict) {
+            all_empty_or_null =
+                (e_ne->vdict->empty_rows + e_ne->vdict->null_rows >= e_ne->vdict->total_rows);
+        } else if (e_ne->layout == COL_VARCHAR_FLAT && e_ne->vflat) {
+            all_empty_or_null = (e_ne->vflat->ne_rows == 0u);
+        } else if (e_ne->layout == COL_VARCHAR_COMP && e_ne->vcomp) {
+            all_empty_or_null =
+                (e_ne->vcomp->empty_rows + e_ne->vcomp->null_rows >= e_ne->vcomp->total_rows);
+        }
+        if (all_empty_or_null) {
+            *out_count = 0u;
+            return 0;
+        }
+    }
+    for (uint32_t p = 0u; p < spec->num_preds; ++p) {
+        const ColKey pkey{spec->table_hash, spec->row_count, spec->preds[p].col_idx, 0};
+        e_pred[p] = Store().Find(pkey);
+        f_pred[p] = ResolveFixedColView(pkey, e_pred[p], nullptr);
+        if (!f_pred[p]) return 1;
+        pred_cols[p] = f_pred[p].get();
+    }
+
+    // Host-side 64K-row ZoneMap block pruning on fixed predicates.
+    std::vector<uint32_t> h_active_blks;
+    SelectActiveBlocks(spec->row_count, spec->num_preds, spec->preds, pred_cols, h_active_blks);
+    if (h_active_blks.empty()) {
+        *out_count = 0u;
+        return 0;
+    }
+
+    UCollectFixedPredsPack fpreds{};
+    fpreds.num_preds = spec->num_preds;
+    for (uint32_t p = 0u; p < spec->num_preds; ++p) {
+        fpreds.preds[p].d_data = pred_cols[p]->d_data;
+        fpreds.preds[p].d_valid = pred_cols[p]->has_null ? pred_cols[p]->d_valid : nullptr;
+        fpreds.preds[p].width = pred_cols[p]->width;
+        fpreds.preds[p].op = spec->preds[p].op;
+        fpreds.preds[p].in_count = spec->preds[p].in_count;
+        for (int k = 0; k < 8; ++k) fpreds.preds[p].vals[k] = spec->preds[p].vals[k];
+    }
+
+    const uint32_t cap = spec->window;
+    const uint32_t total_64k_blks = static_cast<uint32_t>((spec->row_count + 65535ULL) / 65536ULL);
+
+    // Prebuild segment tiles when like_col is COL_VARCHAR_NATIVE_COMP (pruned against active_blks,
+    // with host-precomputed ne_seg_info so GPU blocks never binary-search ne_col).
+    std::vector<UCollectTile> fsst_tiles;
+    std::vector<UCollectTile> dict_tiles;
+    std::vector<UCollectTile> other_tiles;
+    if (like_dev.kind == 1) {
+        std::vector<uint8_t> blk_keep;
+        if (spec->num_preds > 0u && h_active_blks.size() < total_64k_blks) {
+            blk_keep.assign(total_64k_blks, 0u);
+            for (uint32_t b : h_active_blks) {
+                if (b < total_64k_blks) blk_keep[b] = 1u;
+            }
+        }
+        const auto &vn_col = *e_like->vnative;
+        const auto *ne_vn = (ne_dev.kind == 1 && e_ne) ? e_ne->vnative.get() : nullptr;
+        uint32_t ne_cursor = 0u;
+        fsst_tiles.reserve(vn_col.num_segs);
+        dict_tiles.reserve(vn_col.num_segs);
+        for (uint32_t s = 0u; s < vn_col.num_segs; ++s) {
+            const VarcharNativeSegDesc &seg = vn_col.h_segs[s];
+            if (seg.row_count == 0u || seg.valid_kind == TQEX_VALID_ALL_NULL) continue;
+            if (seg.encoding == TQEX_VNATIVE_SEG_FSST && !seg.has_symtable &&
+                spec->like_negate == 0 && spec->like_len > 0u) {
+                continue;
+            }
+            const bool is_fsst_match = (seg.encoding == TQEX_VNATIVE_SEG_FSST &&
+                                        seg.has_symtable != 0u && spec->like_len > 0u);
+            const bool is_dict_match =
+                (seg.encoding == TQEX_VNATIVE_SEG_LOCAL_DICT && seg.num_entries > 0u &&
+                 seg.num_entries <= kUCollectDictMaxEntries && spec->like_len > 0u &&
+                 vn_col.d_packed != nullptr && vn_col.d_idx != nullptr &&
+                 vn_col.d_bytes != nullptr);
+            const uint32_t tile_step = is_dict_match ? kUCollectDictTileRows : kUCollectTileRows;
+            for (uint32_t off = 0u; off < seg.row_count; off += tile_step) {
+                const uint32_t cnt = std::min<uint32_t>(tile_step, seg.row_count - off);
+                const uint64_t r0 = seg.row_start + static_cast<uint64_t>(off);
+                const uint64_t r1_excl = r0 + static_cast<uint64_t>(cnt);
+                if (!blk_keep.empty()) {
+                    const uint32_t b0 = static_cast<uint32_t>(r0 >> 16u);
+                    const uint32_t b1 = static_cast<uint32_t>((r1_excl - 1ULL) >> 16u);
+                    bool any_on = false;
+                    for (uint32_t b = b0; b <= b1 && b < total_64k_blks; ++b) {
+                        if (blk_keep[b] != 0u) {
+                            any_on = true;
+                            break;
+                        }
+                    }
+                    if (!any_on) continue;
+                }
+                uint32_t ne_info = 0xFFFFFFFFu;
+                if (ne_vn && ne_vn->num_segs > 0u) {
+                    while (ne_cursor < ne_vn->num_segs &&
+                           ne_vn->h_segs[ne_cursor].row_start +
+                                   static_cast<uint64_t>(ne_vn->h_segs[ne_cursor].row_count) <=
+                               r0) {
+                        ++ne_cursor;
+                    }
+                    if (ne_cursor < ne_vn->num_segs && ne_vn->h_segs[ne_cursor].row_start <= r0) {
+                        const VarcharNativeSegDesc &ns = ne_vn->h_segs[ne_cursor];
+                        if (r1_excl <= ns.row_start + static_cast<uint64_t>(ns.row_count)) {
+                            if (ns.valid_kind == TQEX_VALID_ALL_NULL ||
+                                (ns.encoding == TQEX_VNATIVE_SEG_FSST && !ns.has_symtable)) {
+                                continue; // entire tile guaranteed empty/NULL in ne_col!
+                            }
+                            ne_info = 0x80000000u | ne_cursor;
+                        } else {
+                            ne_info = ne_cursor;
+                        }
+                    }
+                }
+                if (is_fsst_match) {
+                    fsst_tiles.push_back({s, off, cnt, ne_info});
+                } else if (is_dict_match) {
+                    dict_tiles.push_back({s, off, cnt, ne_info});
+                } else {
+                    other_tiles.push_back({s, off, cnt, ne_info});
+                }
+            }
+        }
+        if (fsst_tiles.empty() && dict_tiles.empty() && other_tiles.empty()) {
+            *out_count = 0u;
+            return 0;
+        }
+    }
+
+    const bool use_dict_bits = (like_dev.kind == 2 && spec->like_len > 0u &&
+                                like_dev.dict_num_unique > 0u &&
+                                like_dev.dict_num_unique <= 1048576u);
+    const uint32_t dict_like_nw =
+        use_dict_bits ? std::max<uint32_t>(1u, (like_dev.dict_num_unique + 1u + 31u) / 32u) : 0u;
+
+    size_t need = 8192u;
+    need += Align256(size_t(cap) * sizeof(uint32_t));
+    if (want_emit) {
+        need += Align256(size_t(cap) * sizeof(uint32_t)) * 2u + Align256(size_t(cap));
+    }
+    need += Align256(std::max<size_t>(1u, h_active_blks.size()) * sizeof(uint32_t));
+    need += Align256(std::max<size_t>(1u, fsst_tiles.size() + dict_tiles.size() +
+                                              other_tiles.size()) *
+                     sizeof(UCollectTile));
+    if (dict_like_nw > 0u) need += Align256(size_t(dict_like_nw) * sizeof(uint32_t));
+
+    auto &sc = Scratch();
+    std::lock_guard<std::mutex> lk(sc.mu);
+    if (!sc.Ensure(need)) return 1;
+    hipStream_t stream = sc.stream;
+    BumpAlloc ba(sc.d_base, sc.d_cap);
+
+    uint32_t *d_out_rids = ba.Alloc<uint32_t>(cap);
+    uint32_t *d_elens = want_emit ? ba.Alloc<uint32_t>(cap) : nullptr;
+    uint32_t *d_eoffs = want_emit ? ba.Alloc<uint32_t>(cap) : nullptr;
+    uint8_t *d_enulls = want_emit ? ba.Alloc<uint8_t>(cap) : nullptr;
+    uint32_t *d_count = ba.Alloc<uint32_t>(1u);
+    uint64_t *d_char_mask = ba.Alloc<uint64_t>(256u);
+    uint8_t *d_pat = ba.Alloc<uint8_t>(64u);
+    uint8_t *d_shift = ba.Alloc<uint8_t>(256u);
+    uint32_t *d_active_blks =
+        (like_dev.kind != 1) ? ba.Alloc<uint32_t>(std::max<size_t>(1u, h_active_blks.size()))
+                             : nullptr;
+    UCollectTile *d_fsst_tiles =
+        !fsst_tiles.empty() ? ba.Alloc<UCollectTile>(fsst_tiles.size()) : nullptr;
+    UCollectTile *d_dict_tiles =
+        !dict_tiles.empty() ? ba.Alloc<UCollectTile>(dict_tiles.size()) : nullptr;
+    UCollectTile *d_other_tiles =
+        !other_tiles.empty() ? ba.Alloc<UCollectTile>(other_tiles.size()) : nullptr;
+    uint32_t *d_like_bits = (dict_like_nw > 0u) ? ba.Alloc<uint32_t>(dict_like_nw) : nullptr;
+    if (!d_out_rids || !d_count || !d_char_mask || !d_pat || !d_shift ||
+        (want_emit && (!d_elens || !d_eoffs || !d_enulls)) ||
+        (like_dev.kind != 1 && !d_active_blks) || (!fsst_tiles.empty() && !d_fsst_tiles) ||
+        (!dict_tiles.empty() && !d_dict_tiles) || (!other_tiles.empty() && !d_other_tiles) ||
+        (dict_like_nw > 0u && !d_like_bits)) {
+        return 1;
+    }
+
+    if (hipMemsetAsync(d_count, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
+
+    // Stage small H2D tables + tile descriptors in pinned sc.h_meta for true zero-copy DMA!
+    size_t h_stage_off = 256u; // reserve [0..255] for D2H d_count
+    auto stage_h2d = [&](void *d_dst, const void *h_src, size_t nbytes) -> bool {
+        if (nbytes == 0u) return true;
+        if (h_stage_off + nbytes <= sc.h_meta_cap) {
+            uint8_t *p = sc.h_meta + h_stage_off;
+            std::memcpy(p, h_src, nbytes);
+            h_stage_off = Align256(h_stage_off + nbytes);
+            return hipMemcpyAsync(d_dst, p, nbytes, hipMemcpyHostToDevice, stream) == hipSuccess;
+        }
+        return hipMemcpyAsync(d_dst, h_src, nbytes, hipMemcpyHostToDevice, stream) == hipSuccess;
+    };
+
+    if (like_dev.kind != 0 && spec->like_len > 0u) {
+        uint8_t h_pat[64];
+        uint8_t h_shift[256];
+        PrepareHorspool256(spec->like_lit, spec->like_len, h_pat, h_shift);
+        if (!stage_h2d(d_pat, h_pat, 64u) || !stage_h2d(d_shift, h_shift, 256u)) {
+            return -1;
+        }
+        if (!fsst_tiles.empty() || like_dev.kind == 4) {
+            uint64_t h_cm[256]{};
+            BuildShiftAndMask64(spec->like_lit, spec->like_len, false, h_cm);
+            if (!stage_h2d(d_char_mask, h_cm, sizeof(h_cm))) {
+                return -1;
+            }
+        }
+    }
+
+    if (like_dev.kind == 1) {
+        if (!dict_tiles.empty()) {
+            if (!stage_h2d(d_dict_tiles, dict_tiles.data(),
+                           dict_tiles.size() * sizeof(UCollectTile))) {
+                return -1;
+            }
+            const unsigned grid = static_cast<unsigned>(dict_tiles.size());
+            UCollectNativeLikeDictKernel<<<grid, 256, 0, stream>>>(
+                like_dev.vn, d_dict_tiles, fpreds, ne_dev, d_pat, d_shift,
+                static_cast<int>(spec->like_len), spec->like_negate ? 1 : 0, cap, d_out_rids,
+                d_count);
+            if (hipGetLastError() != hipSuccess) return -1;
+        }
+        if (!fsst_tiles.empty()) {
+            if (!stage_h2d(d_fsst_tiles, fsst_tiles.data(),
+                           fsst_tiles.size() * sizeof(UCollectTile))) {
+                return -1;
+            }
+            const unsigned grid = static_cast<unsigned>(fsst_tiles.size());
+            if (spec->like_len <= 16u) {
+                UCollectNativeLikeFsst16Kernel<<<grid, 256, 0, stream>>>(
+                    like_dev.vn, d_fsst_tiles, fpreds, ne_dev, d_char_mask,
+                    static_cast<int>(spec->like_len), spec->like_negate ? 1 : 0, cap, d_out_rids,
+                    d_count);
+            } else {
+                UCollectNativeLikeFsst64Kernel<<<grid, 256, 0, stream>>>(
+                    like_dev.vn, d_fsst_tiles, fpreds, ne_dev, d_char_mask,
+                    static_cast<int>(spec->like_len), spec->like_negate ? 1 : 0, cap, d_out_rids,
+                    d_count);
+            }
+            if (hipGetLastError() != hipSuccess) return -1;
+        }
+        if (!other_tiles.empty()) {
+            if (!stage_h2d(d_other_tiles, other_tiles.data(),
+                           other_tiles.size() * sizeof(UCollectTile))) {
+                return -1;
+            }
+            const unsigned grid = static_cast<unsigned>(other_tiles.size());
+            UCollectNativeLikeOtherKernel<<<grid, 256, 0, stream>>>(
+                like_dev.vn, d_other_tiles, fpreds, ne_dev, d_pat, d_shift,
+                static_cast<int>(spec->like_len), spec->like_negate ? 1 : 0, cap, d_out_rids,
+                d_count);
+            if (hipGetLastError() != hipSuccess) return -1;
+        }
+    } else if (like_dev.kind == 3) {
+        const auto &vf = *e_like->vflat;
+        if (vf.ne_rows > 0u) {
+            const unsigned ngrid = std::min<unsigned>(4096u, (vf.ne_rows + 255u) / 256u);
+            UCollectFlatLikeNeKernel<<<ngrid, 256, 0, stream>>>(
+                vf.d_bytes, vf.d_ends, vf.d_ne_row_ids, vf.ne_rows, fpreds, ne_dev, d_pat, d_shift,
+                static_cast<int>(spec->like_len), spec->like_negate ? 1 : 0, cap, d_out_rids,
+                d_count);
+            if (hipGetLastError() != hipSuccess) return -1;
+        }
+        if ((spec->like_negate != 0 || spec->like_len == 0u) && vf.empty_rows > 0ULL) {
+            const uint32_t na = static_cast<uint32_t>(h_active_blks.size());
+            const uint32_t sub_shift = (na <= 1024u) ? 2u : 0u;
+            const uint32_t sub_rows = (sub_shift == 2u) ? 16384u : 65536u;
+            if (hipMemcpyAsync(d_active_blks, h_active_blks.data(), size_t(na) * sizeof(uint32_t),
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                return -1;
+            }
+            UCollectGeneralBlocksKernel<<<na << sub_shift, 256, 0, stream>>>(
+                d_active_blks, sub_shift, sub_rows, spec->row_count, fpreds, ne_dev, like_dev,
+                nullptr, 0u, d_pat, d_shift, d_char_mask, static_cast<int>(spec->like_len),
+                spec->like_negate ? 1 : 0, cap, d_out_rids, d_count);
+            if (hipGetLastError() != hipSuccess) return -1;
+        }
+    } else {
+        if (use_dict_bits) {
+            const uint32_t num_tiles = (like_dev.dict_num_unique + 1u + 255u) / 256u;
+            const uint32_t dgrid = std::min<uint32_t>(num_tiles, 4096u);
+            ResFilteredDictContainsBitsFastKernel<<<dgrid, 256, 0, stream>>>(
+                like_dev.d_dict_bytes, like_dev.d_dict_off, like_dev.d_dict_len,
+                like_dev.dict_num_unique, d_like_bits, dict_like_nw, d_pat, d_shift,
+                static_cast<int>(spec->like_len));
+            if (hipGetLastError() != hipSuccess) return -1;
+        }
+        const uint32_t na = static_cast<uint32_t>(h_active_blks.size());
+        const uint32_t sub_shift = (na <= 1024u) ? 2u : 0u;
+        const uint32_t sub_rows = (sub_shift == 2u) ? 16384u : 65536u;
+        if (hipMemcpyAsync(d_active_blks, h_active_blks.data(), size_t(na) * sizeof(uint32_t),
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+            return -1;
+        }
+        UCollectGeneralBlocksKernel<<<na << sub_shift, 256, 0, stream>>>(
+            d_active_blks, sub_shift, sub_rows, spec->row_count, fpreds, ne_dev, like_dev,
+            d_like_bits, dict_like_nw, d_pat, d_shift, d_char_mask,
+            static_cast<int>(spec->like_len), spec->like_negate ? 1 : 0, cap, d_out_rids, d_count);
+        if (hipGetLastError() != hipSuccess) return -1;
+    }
+
+    uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta);
+    if (hipMemcpyAsync(h_cnt, d_count, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
+            hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        return -1;
+    }
+    const uint32_t total = *h_cnt;
+    if (total == 0u) {
+        *out_count = 0u;
+        return 0;
+    }
+    if (total > cap) {
+        *out_count = cap;
+        return 1;
+    }
+
+    if (!want_emit) {
+        uint32_t *h_rids = reinterpret_cast<uint32_t *>(sc.h_meta);
+        if (hipMemcpyAsync(h_rids, d_out_rids, size_t(total) * sizeof(uint32_t),
+                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) {
+            return -1;
+        }
+        std::sort(h_rids, h_rids + total);
+        std::memcpy(out_row_ids, h_rids, size_t(total) * sizeof(uint32_t));
+        *out_count = total;
+        return 0;
+    }
+
+    // Fused emit path: run FlexTopNMeasureLensKernel directly on d_out_rids (zero d_erids H2D
+    // copy, 1 fewer hipStreamSynchronize!) and sort order[0..total-1] by rid on host.
+    const unsigned eblks = (total + 255u) / 256u;
+    FlexTopNMeasureLensKernel<<<eblks, 256, 0, stream>>>(emit_dev, d_out_rids, total, d_elens,
+                                                         d_enulls);
+    if (hipGetLastError() != hipSuccess) return -1;
+
+    const size_t off_rids = 0u;
+    const size_t off_lens = off_rids + Align256(size_t(total) * sizeof(uint32_t));
+    const size_t off_offs = off_lens + Align256(size_t(total) * sizeof(uint32_t));
+    const size_t off_nulls = off_offs + Align256(size_t(total) * sizeof(uint32_t));
+    const size_t off_flat = off_nulls + Align256(size_t(total));
+    if (off_flat > sc.h_meta_cap) return 1;
+
+    uint32_t *h_rids = reinterpret_cast<uint32_t *>(sc.h_meta + off_rids);
+    uint32_t *h_lens = reinterpret_cast<uint32_t *>(sc.h_meta + off_lens);
+    uint32_t *h_offs = reinterpret_cast<uint32_t *>(sc.h_meta + off_offs);
+    uint8_t *h_nulls = sc.h_meta + off_nulls;
+    if (hipMemcpyAsync(h_rids, d_out_rids, size_t(total) * sizeof(uint32_t), hipMemcpyDeviceToHost,
+                       stream) != hipSuccess ||
+        hipMemcpyAsync(h_lens, d_elens, size_t(total) * sizeof(uint32_t), hipMemcpyDeviceToHost,
+                       stream) != hipSuccess ||
+        hipMemcpyAsync(h_nulls, d_enulls, size_t(total), hipMemcpyDeviceToHost, stream) !=
+            hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        return -1;
+    }
+
+    uint64_t tot_bytes = 0ULL;
+    for (uint32_t i = 0u; i < total; ++i) {
+        h_offs[i] = static_cast<uint32_t>(tot_bytes);
+        if (!h_nulls[i]) tot_bytes += static_cast<uint64_t>(h_lens[i]);
+    }
+    if (tot_bytes > (1ULL << 30)) return 1;
+
+    const uint8_t *h_flat_ptr = nullptr;
+    std::vector<uint8_t> h_flat_vec;
+    struct LocalDevBuf {
+        void *ptr = nullptr;
+        ~LocalDevBuf() {
+            if (ptr) (void)hipFree(ptr);
+        }
+    } fallback_dev;
+
+    if (tot_bytes > 0ULL) {
+        uint8_t *d_ebytes = ba.Alloc<uint8_t>(static_cast<size_t>(tot_bytes));
+        if (!d_ebytes) {
+            if (hipMalloc(&fallback_dev.ptr, static_cast<size_t>(tot_bytes)) != hipSuccess) {
+                (void)hipGetLastError();
+                return 1;
+            }
+            d_ebytes = static_cast<uint8_t *>(fallback_dev.ptr);
+        }
+        if (hipMemcpyAsync(d_eoffs, h_offs, size_t(total) * sizeof(uint32_t), hipMemcpyHostToDevice,
+                           stream) != hipSuccess) {
+            return -1;
+        }
+        FlexTopNCopyBytesKernel<<<eblks, 256, 0, stream>>>(emit_dev, d_out_rids, d_eoffs, total,
+                                                           d_ebytes);
+        if (hipGetLastError() != hipSuccess) return -1;
+
+        uint8_t *dst_flat = nullptr;
+        if (off_flat + static_cast<size_t>(tot_bytes) <= sc.h_meta_cap) {
+            dst_flat = sc.h_meta + off_flat;
+        } else {
+            h_flat_vec.resize(static_cast<size_t>(tot_bytes));
+            dst_flat = h_flat_vec.data();
+        }
+        if (hipMemcpyAsync(dst_flat, d_ebytes, static_cast<size_t>(tot_bytes),
+                           hipMemcpyDeviceToHost, stream) != hipSuccess) {
+            return -1;
+        }
+        h_flat_ptr = dst_flat;
+    }
+
+    // Overlap host sorting of (rid, orig_idx) with FlexTopNCopyBytesKernel + D2H DMA!
+    std::vector<uint64_t> packed_ord(total);
+    for (uint32_t i = 0u; i < total; ++i) {
+        packed_ord[i] = (static_cast<uint64_t>(h_rids[i]) << 32u) | static_cast<uint64_t>(i);
+    }
+    std::sort(packed_ord.begin(), packed_ord.end());
+
+    if (tot_bytes > 0ULL && hipStreamSynchronize(stream) != hipSuccess) {
+        return -1;
+    }
+
+    *out_count = total;
+    for (uint32_t i = 0u; i < total; ++i) {
+        const uint32_t rid = static_cast<uint32_t>(packed_ord[i] >> 32u);
+        const uint32_t src = static_cast<uint32_t>(packed_ord[i] & 0xFFFFFFFFu);
+        out_row_ids[i] = rid;
+        const int32_t is_null = h_nulls[src] ? 1 : 0;
+        const uint32_t len = is_null ? 0u : h_lens[src];
+        const uint8_t *ptr = (!is_null && len > 0u) ? (h_flat_ptr + h_offs[src]) : nullptr;
+        if (str_emit(str_ctx, rid, ptr, len, is_null) != 0) return -1;
+    }
+    return 0;
+}
+
 } // namespace
 
 // ============================================================================
@@ -2490,7 +4005,11 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
                     uint32_t *out_row_ids, uint32_t *out_count,
                     uint32_t emit_str_col_idx, ResTopNStrEmitFn str_emit, void *str_ctx) {
     if (!spec || !out_count || !spec->row_count || spec->row_count > (1ULL << 30)) return -1;
-    if (spec->num_preds > 4u || spec->num_order_keys < 1u || spec->num_order_keys > 2u ||
+    if (spec->num_order_keys == 0u) {
+        return RunUnorderedFilterCollectRowIds(spec, out_row_ids, out_count, emit_str_col_idx,
+                                               str_emit, str_ctx);
+    }
+    if (spec->num_preds > 4u || spec->num_order_keys > 2u ||
         spec->window == 0u || spec->window > 1024u) {
         return 1;
     }
