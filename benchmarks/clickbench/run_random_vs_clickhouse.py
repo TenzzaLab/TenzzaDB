@@ -955,6 +955,7 @@ class LocalClickHouseServer:
   <users_config>{users_xml}</users_config>
   <default_profile>default</default_profile>
   <default_database>default</default_database>
+  <timezone>UTC</timezone>
   <mlock_executable>false</mlock_executable>
 </clickhouse>
 """,
@@ -967,6 +968,7 @@ class LocalClickHouseServer:
             stdout=stdout_log,
             stderr=subprocess.STDOUT,
             cwd=str(srv_dir),
+            env=dict(os.environ, TZ="UTC"),
             start_new_session=True,
         )
         stdout_log.close()
