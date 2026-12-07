@@ -1,6 +1,6 @@
 # SQL Interface
 
-Standard SQL is the only public query language in **TenzzaDB *(formerly TQEX)***. The `tqex` Python package is a thin DuckDB 1.3.0 connection driver and CLI (`tenzza` / `tqex`); it never parses SQL itself or dispatches query-ID-specific pipelines. *(Internal Python package, DuckDB extension, mode flags, environment variables, and telemetry columns retain the `tqex` prefix for compatibility.)*
+Standard SQL is the only public query language in **TenzzaDB *(formerly TQEX)***. The primary **`tenzza`** Python package (`import tenzza`) hooks directly into standard `duckdb.connect()` calls (`tenzza.enable()`) or attaches per connection (`tenzza.load(con)` / `tenzza.connect(...)`) returning a genuine `duckdb.DuckDBPyConnection`, alongside the `tenzza sql` CLI and the backwards-compatible `tqex` Python shim (`tqex.connect()` / `tqex sql`). Neither package parses SQL itself or dispatches query-ID-specific pipelines. *(Internal DuckDB extension settings, C ABI symbols, and raw table-function telemetry columns retain the `tqex` prefix for backwards compatibility.)*
 
 The wheel is currently source-only and does not bundle `tqex_planner.duckdb_extension` or the native GPU/CPU shared libraries (`libtqex_rocm_fast.so`, `libtqex_libtorch.so`). Build them with `make setup && make build`; `tqex.connect()` automatically discovers the repository build at `duckdb_extension/build/release/extension/tqex_planner/tqex_planner.duckdb_extension`, or you can override the path with `TQEX_DUCKDB_EXTENSION` or `extension_path=`.
 
@@ -10,7 +10,7 @@ On AMD ROCm systems, PyTorch names HIP devices `cuda:N` (e.g., `--device cuda:0`
 
 ## CLI (`tenzza sql`, `tqex sql` & `python -m tqex sql`)
 
-`make setup` installs both editable console entrypoints at `.venv/bin/tenzza` and `.venv/bin/tqex` (via `[project.scripts]` `tenzza = "tqex.cli:main"` and `tqex = "tqex.cli:main"` in `pyproject.toml`). `.venv/bin/tenzza sql`, `.venv/bin/tqex sql`, and `.venv/bin/python -m tqex sql` execute the identical CLI.
+`make setup` installs both editable console entrypoints at `.venv/bin/tenzza` (`tenzza = "tenzza.cli:main"`) and `.venv/bin/tqex` (`tqex = "tqex.cli:main"`). Both accept modes `auto`, `gpu`, `hybrid`, and `duckdb` (plus legacy aliases `tqex-gpu` and `tqex-hybrid`). `tenzza sql --show-status` normalizes `"selected_engine": "tenzza"`, while the legacy `tqex sql` / `python -m tqex sql` shim preserves `"selected_engine": "tqex"`.
 
 Run an inline query on GPU over a checkpointed DuckDB database and inspect white-box telemetry:
 
@@ -76,7 +76,30 @@ Output formats are `table` (default), `csv`, and `json` on `stdout`. `--show-sta
 
 ---
 
-## Python API (`tqex.connect`)
+## Python API (`tenzza` Primary & `tqex` Compatibility Shim)
+
+Keep using standard `import duckdb` and `duckdb.connect(...)`:
+
+```python
+import duckdb
+import tenzza
+
+tenzza.enable(mode="auto", device="cuda:0")  # call tenzza.disable() to restore stock duckdb
+
+with duckdb.connect("analytics.duckdb", read_only=True) as con:
+    # con is a genuine duckdb.DuckDBPyConnection
+    tenzza.pin(con, "events", columns=["region_id", "amount"])
+    rows = con.execute(
+        "SELECT region_id, COUNT(*) AS cnt FROM events GROUP BY region_id ORDER BY cnt DESC LIMIT 5"
+    ).fetchall()
+    status = tenzza.status(con)          # selected_engine="tenzza"
+    storage = tenzza.storage_stats(con)
+    tenzza.unpin(con, "events")
+```
+
+For per-connection attach without patching `duckdb.connect`, use `tenzza.load(con, mode="auto", device="cuda:0")` or `tenzza.connect("analytics.duckdb", mode="gpu", device="cuda:0", read_only=True)` (both return a genuine `duckdb.DuckDBPyConnection`). SQL callers can also invoke `CALL tenzza_pin('events')`, `CALL tenzza_pin('events', ['region_id', 'amount'])`, and `CALL tenzza_unpin('events')` directly (protected from LRU/OOM eviction and capped at `<= 80%` of the unified VRAM store budget, with automatic DML invalidation).
+
+The legacy `tqex.connect()` wrapper remains supported for backwards compatibility:
 
 ```python
 import tqex

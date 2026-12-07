@@ -19,36 +19,27 @@
   - ClickBench 100M official protocol (zero `TQEX_*` tuning, default `mode="auto"`, 43/43 live DuckDB 1.3.0 CPU Oracle PASS, 43/43 `FAST_ONLY`, 0 fallbacks / 0 seg fallbacks): **Local RTX 4090 24 GB** (`sm_89`, CUDA 13.1, Warm OS page cache) Cold **`8.1018 s`** (`125.88 ms`, **12.08×** faster than Run 1 `97.884 s`, beating 32-core ClickHouse Cold `9.073 s` / Run 1 `9.323 s`) / Hot **`0.1966 s`** (`4.24 ms`, **2.64×** vs ClickBench #1 `0.519 s`, **5.47×** vs SiriusDB GH200 `1.076 s`, plus persistent 43Q zero-OOM `2.3225 s` Cold / `0.2499 s` Hot with 14 clean LRU evictions); **Cloud AMD MI300X 192 GB HBM3** (`gfx942`, ROCm 7.2.4) Warm OS page cache Cold **`6.058 s`** (`117.51 ms`, **18.7×** vs `112.996 s`) / Hot **`0.280 s`** (`5.87 ms`) and **Genuine Cold Disk** (`drop_caches=3` before every query) Cold **`18.670 s`** (`265.21 ms`, **6.1×** vs `112.996 s`) / Hot **`0.283 s`** (`5.94 ms`) + ROCm suite **23/23 PASS**; plus validated head-to-head `ClickBench/random/` (`20261112`) vs 32-core ClickHouse (**90/90 ok**, `standard_gap = 0.2408`, `random_gap = 0.4213` / **2.37× faster**, **Production PASS `widening = 1.75× <= 2.0×`**).
   - TPC-H SF1 **22/22 PASS** on GPU (`--require-native`) and `tqex-hybrid` with zero fallbacks (plus SF0.01 CPU CI 22/22 PASS).
   - Deterministic Random Schema & SQL Differential Fuzzer (`test/test_random_sql_fuzz.py`) and CI purity guards (`check_anti_hack.py`, `check_rocm_portability.py`, `check_tilelang_codegen.py`).
-  - Pre-native Python engine retired cleanly to [`legacy/`](../legacy/README.md).
+- **Next-Gen Zero-LibTorch GPU Execution & Pluggable Storage (`Run 3`)**:
+  - Consolidated production GPU execution into zero-LibTorch `libtqex_rocm_fast.so`, adding `ParquetDirectAdapter`, `VortexDirectAdapter` (`read_vortex`), `AsyncIoTransport` (`gds`/`io_uring`/`pread`), batched GPU `SNAPPY`/`LZ4_RAW` (`gpu_codec.hip`), multi-stream `ScratchArenaPool`, unified `FragmentPushdown` + `KernelRegistry` (73-col `tqex_hook_status()` with `physical_variant`), 5-layer String Engine (`S1..S5`), 4-variant Expr Engine (`E1..E4`), 9-variant GroupBy (`A0..A8`), 6-variant Join (`J1..J6`) + unbounded multi-key GPU Sort, native `TcrWindow` + `TcrSetOps`, and the `tenzza-evolve` autonomous kernel evolution skill.
+- **Extension-Native Production Hardening & Public `tenzza` OSS Launch Kit (`Runs 4–5`)**:
+  - Authoritative DuckDB 1.3.0 MVCC writable-table incremental per-table GPU cache invalidation (`invalidate_table`), cooperative `ClientContext::interrupted` / HTTP `X-Query-Timeout-Ms` (`408`) cancellation, automatic `evict_to_free` + in-transaction DuckDB CPU fallback on GPU VRAM OOM under `mode="auto"`, native `EXPLAIN` / `EXPLAIN ANALYZE` GPU profiling, multi-SM/multi-GFX release fatbin packaging (`make build-release-fatbin`, `make verify-packaging`), explicit VRAM pinning (`tenzza.pin()`/`tenzza.unpin()`, `CALL tenzza_pin`/`CALL tenzza_unpin`, `<= 80%` VRAM cap), and DuckDB-first `import tenzza` (`tenzza.enable()`, `tenzza.load()`, `tenzza.connect()`, `tenzza sql`).
+- **Pre-native Python engine** retired cleanly to [`legacy/`](../legacy/README.md).
 
 ---
 
-## Next-Gen Architecture & P3 Roadmap
+## Upcoming Roadmap
 
-### 1. Async Storage I/O (`io_uring`), Direct Parquet / Vortex GPU Reader & `cuFile` GPUDirect Storage
-- **`io_uring` Asynchronous Disk I/O**: Replace synchronous pread/buffer-pool block fetches during cold scans with batched `io_uring` async prefetch overlapped directly with `PinnedRingPool` DMA rings.
-- **Direct Parquet / Vortex GPU Reader + Cascaded GPU Block Decompression**: Accelerate direct `read_parquet(...)` and Vortex tables without pre-ingesting into `.duckdb`, streaming compressed Parquet/Vortex column pages directly to VRAM for GPU-side RLE/BitPacking/Dictionary/LZ4/Snappy/Zstd/FSST cascaded decompression.
-- **GPUDirect Storage (`cuFile`)**: Optional direct NVMe-to-VRAM DMA path on supported Linux kernels and enterprise GPUs to bypass host page-cache copies entirely on cold scans.
+### 1. Per-Row-Group Partial Invalidation & Multi-Fragment Hybrid CPU-GPU Pipelining
+- **Per-Row-Group Partial Invalidation**: Refine table-level DML invalidation down to only the RowGroups modified by an `INSERT`/`UPDATE`/`DELETE`, keeping untouched RowGroups VRAM-resident across incremental writes.
+- **Multi-Fragment Hybrid CPU-GPU Execution**: Extend `FragmentPushdown` with costed GPU-to-GPU intermediate buffer exchange across multi-way joins, CTEs, and non-leaf operators alongside bounded pinned-memory CPU-GPU queues.
 
-### 2. Multi-Stream `ScratchArenaPool`, Unified `Fragment IR` / `KernelRegistry` & Multi-Fragment Hybrid CPU-GPU Execution
-- **Multi-Stream `ScratchArenaPool`**: Replace the single serialized `GpuScratchArena` (`Scratch().mu`) with a pooled multi-stream arena allocator so high-QPS concurrent workloads (`parallel=4..16`) execute independent GPU kernels concurrently without arena serialization.
-- **Unified `Fragment IR` & `KernelRegistry`**: Consolidate Tier 1 fused operators, `LogicalTqexSubtree` pushdown, and Tier 2 `STAGE_GRAPH` dispatch behind one declarative `Fragment IR` and costed `KernelRegistry` to simplify adding new operators and eliminate duplicated lowering logic.
-- **Multi-Fragment Hybrid CPU-GPU Execution & GPU-to-GPU Join/Window Exchange**: Add a costed fragment-placement pass over `Fragment IR` / `STAGE_GRAPH` so multi-way joins, window functions, and intermediate CTEs exchange GPU-resident buffers directly across fragments without host round-trips, alongside bounded pinned-memory CPU-GPU queues.
+### 2. Broader Native GPU Coverage & Built-In GPU Codecs
+- Expand native `TcrWindow` framing beyond `FULL_PARTITION` / `ROWS UNBOUNDED..CURRENT` / `RANGE UNBOUNDED..CURRENT` to `GROUPS` and bounded sliding windows (`n PRECEDING/FOLLOWING`).
+- Add built-in CUDA/ROCm GPU ZSTD outer block decompression without requiring external `libnvcomp.so`.
 
-### 3. Writable-Table Incremental Cache Invalidation, Query Cancellation & Clean OOM-to-CPU Fallback
-- **Writable-Table Incremental Cache Invalidation**: Track per-RowGroup commit versions / row-group epochs so writable DuckDB tables can safely benefit from `COL_FIXED_COMP` / `COL_VARCHAR_NATIVE_COMP` residency while automatically invalidating only modified RowGroups on `INSERT`/`UPDATE`/`DELETE`.
-- **Cooperative Query Cancellation & Clean OOM-to-CPU Fallback**: Propagate `ClientContext::interrupted` cleanly into long-running GPU upload/kernel loops, and recover gracefully from mid-execution VRAM OOM (`hipErrorMemoryAllocation`) by releasing transient scratch allocations and falling back cleanly to exact DuckDB CPU execution under `--mode auto`.
-
-### 4. Broader SQL Coverage, Tighter `ClickBench/random/` Widening & TPC-H Tier 1 Acceleration
-- Building on the `ClickBench/random/` Production PASS (`widening = 1.75× <= 2.0×`, `level = "production"`), extend native GPU lowering and `LogicalTqexSubtree` pushdown beyond fixed-column leaf aggregations to push widening even closer to `1.0×`:
-  - Native GPU analytical window functions (`OVER (PARTITION BY ... ORDER BY ...)`) and non-leaf CTE sharing
-  - String-key / `LIKE` / regex / `COALESCE` / arithmetic expressions inside GPU subtree pushdown
-  - General unbounded `ORDER BY` and multi-way outer/anti join optimization on GPU
-- Extend Tier 1 zero-LibTorch TileLang / compressed GPU column-store kernels to multi-table star/snowflake joins and `DECIMAL(18/38)` aggregations so TPC-H SF1/SF10/SF100 match ClickBench memory-bandwidth efficiency.
-
-### 5. `aarch64` Hardware Verification & Prebuilt Packaging
-- **`aarch64` Hardware Verification**: Validate clean `make setup && make build && make test` and full ClickBench 100M runs on `aarch64` Linux hardware (e.g., Grace Hopper GH200 / ARM64 servers required for upstream ClickBench cross-architecture portability).
-- **Prebuilt Releases**: Publish prebuilt binary wheels and versioned GitHub Releases bundling `tqex_planner.duckdb_extension` and `libtqex_rocm_fast.so` for common CUDA and ROCm toolchains.
+### 3. `aarch64` Hardware Verification & Distribution Packaging
+- **`aarch64` Hardware Verification**: Validate clean `make setup && make build && make test` and full ClickBench 100M runs on `aarch64` Linux hardware (e.g., Grace Hopper GH200 / ARM64 servers).
+- **Prebuilt Releases & DuckDB Community Extension**: Publish prebuilt binary wheels (`pip install tenzza`) and signed DuckDB Community Extension binaries (`INSTALL tenzza FROM community; LOAD tenzza;`).
 
 ---
 

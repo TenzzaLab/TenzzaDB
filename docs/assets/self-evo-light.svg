@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 250" width="960" height="250" role="img" aria-label="TenzzaDB self-evolving GPU kernel optimization loop">
+  <defs>
+    <marker id="evoArrowLight" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 2 L 9 5 L 1 8 z" fill="#0284C7"/>
+    </marker>
+    <marker id="evoFbLight" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 2 L 9 5 L 1 8 z" fill="#64748B"/>
+    </marker>
+  </defs>
+
+  <!-- Title -->
+  <text x="16" y="28" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Self-evolving kernel loop (tenzza-evolve)</text>
+  <text x="944" y="28" text-anchor="end" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">Isolated worktrees · Trusted-base verifier · Human merge</text>
+  <line x1="16" y1="42" x2="944" y2="42" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- 5 Stages across x = 16..944 -->
+  <!-- Stage 1: Profile -->
+  <rect x="16" y="64" width="162" height="78" rx="11" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <text x="97" y="96" text-anchor="middle" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">1. Profile</text>
+  <text x="97" y="118" text-anchor="middle" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Hotspots &amp; fallbacks</text>
+
+  <line x1="178" y1="103" x2="202" y2="103" stroke="#0284C7" stroke-width="1.6" marker-end="url(#evoArrowLight)"/>
+
+  <!-- Stage 2: Synthesize -->
+  <rect x="208" y="64" width="162" height="78" rx="11" fill="#F0F9FF" stroke="#0284C7" stroke-width="1.7"/>
+  <text x="289" y="96" text-anchor="middle" fill="#0369A1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">2. Synthesize</text>
+  <text x="289" y="118" text-anchor="middle" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">CUDA &amp; ROCm kernels</text>
+
+  <line x1="370" y1="103" x2="394" y2="103" stroke="#0284C7" stroke-width="1.6" marker-end="url(#evoArrowLight)"/>
+
+  <!-- Stage 3: Red-Team -->
+  <rect x="400" y="64" width="162" height="78" rx="11" fill="#FFF1F2" stroke="#E11D48" stroke-width="1.5"/>
+  <text x="481" y="96" text-anchor="middle" fill="#BE123C" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">3. Red-Team</text>
+  <text x="481" y="118" text-anchor="middle" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Adversarial edge cases</text>
+
+  <line x1="562" y1="103" x2="586" y2="103" stroke="#0284C7" stroke-width="1.6" marker-end="url(#evoArrowLight)"/>
+
+  <!-- Stage 4: Verify -->
+  <rect x="592" y="64" width="168" height="78" rx="11" fill="#ECFDF5" stroke="#059669" stroke-width="1.7"/>
+  <text x="676" y="96" text-anchor="middle" fill="#047857" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">4. Trusted Verify</text>
+  <text x="676" y="118" text-anchor="middle" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">4 gates · DuckDB oracle</text>
+
+  <line x1="760" y1="103" x2="784" y2="103" stroke="#0284C7" stroke-width="1.6" marker-end="url(#evoArrowLight)"/>
+
+  <!-- Stage 5: Promote -->
+  <rect x="790" y="64" width="154" height="78" rx="11" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.6"/>
+  <text x="867" y="96" text-anchor="middle" fill="#4338CA" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="700">5. Promote</text>
+  <text x="867" y="118" text-anchor="middle" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">KernelRegistry PR</text>
+
+  <!-- Feedback loop from Red-Team & Verify back to Synthesize -->
+  <path d="M 676 142 L 676 176 L 289 176 L 289 148" fill="none" stroke="#64748B" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#evoFbLight)"/>
+  <line x1="481" y1="142" x2="481" y2="176" stroke="#64748B" stroke-width="1.4" stroke-dasharray="4 3"/>
+  <rect x="372" y="164" width="224" height="22" rx="11" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="484" y="179" text-anchor="middle" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11">Minimized regressions &amp; next generation</text>
+
+  <!-- Bottom Guardrail Strip -->
+  <rect x="16" y="202" width="928" height="34" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="480" y="223" text-anchor="middle" fill="#475569" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">Protected-path policy: candidates cannot edit CI checks, verifiers, DuckDB, or existing tests; unseen renamed SQL required</text>
+</svg>

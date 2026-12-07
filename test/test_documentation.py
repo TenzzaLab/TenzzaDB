@@ -42,6 +42,17 @@ def test_required_community_files_exist():
         "docs/benchmarks.md",
         "docs/roadmap.md",
         "docs/troubleshooting.md",
+        "docs/assets/tenzzadb-hero-light.svg",
+        "docs/assets/tenzzadb-hero-dark.svg",
+        "docs/assets/clickbench-hot-comparison-light.svg",
+        "docs/assets/clickbench-hot-comparison-dark.svg",
+        "docs/assets/random-speedup-light.svg",
+        "docs/assets/random-speedup-dark.svg",
+        "docs/assets/architecture-light.svg",
+        "docs/assets/architecture-dark.svg",
+        "docs/assets/self-evo-light.svg",
+        "docs/assets/self-evo-dark.svg",
+        "scripts/render_readme_charts.py",
         "notebooks/tqex_gpu_quickstart.ipynb",
         "benchmarks/clickbench/README.md",
         "legacy/README.md",
@@ -77,11 +88,13 @@ def test_english_readme_is_source_of_truth_and_links_chinese_option():
     # Authoritative README & Chinese translation
     assert "TenzzaDB" in readme
     assert "README.zh-CN.md" in readme
-    assert "authoritative source of truth" in readme
-    assert "source-only Python package" in readme
-    assert "Three-Tier Execution Architecture" in readme
-    assert "Adaptive GPU Column Store" in readme
-    assert "TQEX_DUCKDB_EXTENSION" in readme
+    assert "tenzza.enable()" in readme
+    assert "tenzza.pin(" in readme
+    assert "docs/assets/tenzzadb-hero-light.svg" in readme
+    assert "docs/assets/clickbench-hot-comparison-light.svg" in readme
+    assert "docs/assets/random-speedup-light.svg" in readme
+    assert "docs/assets/architecture-light.svg" in readme
+    assert "docs/assets/self-evo-light.svg" in readme
     assert "docs/operator-support-matrix.md" in readme
     assert "docs/extending-kernels.md" in readme
     assert "docs/architecture.md" in readme
@@ -89,14 +102,15 @@ def test_english_readme_is_source_of_truth_and_links_chinese_option():
     assert "docs/benchmarks.md" in readme
     assert "benchmarks/clickbench/README.md" in readme
     assert "notebooks/tqex_gpu_quickstart.ipynb" in readme
-    assert "legacy/README.md" in readme
     assert "ClickBench 100M" in readme
     assert "known-unsafe all-query ClickBench 100M" not in readme
     assert "test_workloads/TPCH/" not in readme
 
-    assert "[English source / authoritative README](README.md)" in chinese
+    assert "[README.md](README.md)" in chinese
     assert "TenzzaDB" in chinese
     assert "中文译文" in chinese
+    assert "tenzza.enable()" in chinese
+    assert "tenzza.pin(" in chinese
     assert "docs/operator-support-matrix.md" in chinese
     assert "docs/extending-kernels.md" in chinese
     assert "notebooks/tqex_gpu_quickstart.ipynb" in chinese
@@ -113,6 +127,7 @@ def test_english_readme_is_source_of_truth_and_links_chinese_option():
 
     assert "flowchart TD" in architecture
     assert "Three-Tier Execution Architecture" in architecture
+    assert "Adaptive GPU Column Store" in architecture
     assert "operator-support-matrix.md" in architecture
     assert "extending-kernels.md" in architecture
     assert "superpowers/" not in architecture
@@ -162,8 +177,10 @@ def test_english_readme_is_source_of_truth_and_links_chinese_option():
 
     # Package metadata & console entrypoints
     assert "[project.scripts]" in pyproject
-    assert 'tenzza = "tqex.cli:main"' in pyproject
+    assert 'name = "tenzza"' in pyproject
+    assert 'tenzza = "tenzza.cli:main"' in pyproject
     assert 'tqex = "tqex.cli:main"' in pyproject
+    assert 'packages = ["tenzza", "tqex"]' in pyproject
     assert 'authors = [{name = "TenzzaLab"}]' in pyproject
     assert 'maintainers = [{name = "TenzzaLab"}]' in pyproject
     assert "  - name: TenzzaLab" in citation
@@ -264,7 +281,7 @@ def test_release_security_and_ci_metadata_are_consistent():
     )
     assert "Unreleased" in changelog
     assert "has not published a stable release or Git tag" in changelog
-    private_report = "https://github.com/TenzzaLab/TQEX/security/advisories/new"
+    private_report = "https://github.com/TenzzaLab/TenzzaDB/security/advisories/new"
     assert private_report in security
     assert private_report in support
     assert "Do not open a public issue" in security
@@ -292,6 +309,8 @@ def test_apache_license_is_canonical_system_copy():
 
 def test_documented_local_cli_entrypoints_have_working_help():
     commands = [
+        [sys.executable, "-m", "tenzza", "--help"],
+        [sys.executable, "-m", "tenzza", "sql", "--help"],
         [sys.executable, "-m", "tqex", "--help"],
         [sys.executable, "-m", "tqex", "sql", "--help"],
         [sys.executable, "-m", "test_workloads.tpch.prepare_tpch", "--help"],
