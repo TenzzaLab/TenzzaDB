@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Verify TenzzaDB native/extension packaging contracts:
+  1. Portable $ORIGIN RPATH/RUNPATH on libtqex_rocm_fast.so.
+  2. Strict zero-LibTorch DT_NEEDED isolation on libtqex_rocm_fast.so and tqex_planner.duckdb_extension.
+  3. Complete exported C ABI surface (>= 47 exclusive *_v1 symbols including VRAM stats & column store).
+  4. Optional multi-SM / multi-GFX release fatbin verification (--require-fatbin).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_FAST_LIB = REPO_ROOT / "native" / "build" / "libtqex_rocm_fast.so"
+DEFAULT_EXTENSION = (
+    REPO_ROOT
+    / "duckdb_extension"
+    / "build"
+    / "release"
+    / "extension"
+    / "tqex_planner"
+    / "tqex_planner.duckdb_extension"
+)
+DEFAULT_SERVER = REPO_ROOT / "native" / "server" / "build" / "tenzza_http_server"
+
+REQUIRED_V1_SYMBOLS = (
+    "tqex_gpu_column_store_v1",
+    "tqex_tcr_device_alloc_v1",
+    "tqex_tcr_device_free_v1",
+    "tqex_tcr_device_vram_stats_v1",
+    "tqex_grouped_agg_v2_eval_v1",
+    "tqex_hash_join_v2_core_eval_v1",
+    "tqex_sort_v2_multi_key_v1",
+    "tqex_tcr_window_eval_v1",
+    "tqex_tcr_setop_eval_v1",
+    "tqex_gpu_decompress_batch_v1",
+    "tqex_expr_eval_vm_v1",
+    "tqex_string_tcr_flat_eval_v1",
+)
+
+FORBIDDEN_LIBTORCH_NEEDED_RE = re.compile(
+    r"(libtqex_libtorch\.so|libtorch.*\.so|libc10.*\.so)", re.IGNORECASE
+)
+
+EXPECTED_CUDA_FATBIN_ARCHS = ("sm_75", "sm_80", "sm_86", "sm_89", "sm_90")
+EXPECTED_HIP_FATBIN_ARCHS = ("gfx90a", "gfx942", "gfx1100")
+
+
+def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, check=False, capture_output=True, text=True)
+
+
+def _readelf_dynamic(path: Path) -> tuple[list[str], list[str]]:
+    proc = _run(["readelf", "-d", str(path)])
+    if proc.returncode != 0:
+        raise RuntimeError(f"readelf -d failed for {path}: {proc.stderr.strip()}")
+    needed: list[str] = []
+    rpaths: list[str] = []
+    for line in proc.stdout.splitlines():
+        m_need = re.search(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", line)
+        if m_need:
+            needed.append(m_need.group(1))
+        m_rp = re.search(r"\((?:RPATH|RUNPATH)\)\s+Library (?:rpath|runpath):\s+\[([^\]]+)\]", line)
+        if m_rp:
+            rpaths.append(m_rp.group(1))
+    return needed, rpaths
+
+
+def _exported_v1_symbols(path: Path) -> set[str]:
+    proc = _run(["nm", "-D", "--defined-only", str(path)])
+    if proc.returncode != 0:
+        raise RuntimeError(f"nm -D failed for {path}: {proc.stderr.strip()}")
+    syms: set[str] = set()
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[2].endswith("_v1"):
+            syms.add(parts[2])
+    return syms
+
+
+def _inspect_cuda_fatbin(path: Path) -> dict[str, Any]:
+    cuda_bin = Path("/usr/local/cuda/bin/cuobjdump")
+    cuobjdump = str(cuda_bin) if cuda_bin.is_file() else (shutil.which("cuobjdump") or "")
+    if not cuobjdump or not Path(cuobjdump).is_file():
+        return {"tool": None, "elf_archs": [], "ptx_archs": []}
+    elf_proc = _run([cuobjdump, "--list-elf", str(path)])
+    ptx_proc = _run([cuobjdump, "--list-ptx", str(path)])
+    elf_archs = sorted(set(re.findall(r"\bsm_\d+\b", elf_proc.stdout)))
+    ptx_archs = sorted(set(re.findall(r"\bcompute_\d+\b", ptx_proc.stdout)))
+    return {"tool": cuobjdump, "elf_archs": elf_archs, "ptx_archs": ptx_archs}
+
+
+def verify_packaging(
+    fast_lib: Path,
+    extension: Path,
+    server: Path | None = None,
+    require_fatbin: bool = False,
+    require_server: bool = False,
+) -> dict[str, Any]:
+    errors: list[str] = []
+    report: dict[str, Any] = {
+        "fast_lib": str(fast_lib),
+        "extension": str(extension),
+        "server": str(server) if server else None,
+        "require_fatbin": require_fatbin,
+        "checks": {},
+        "errors": errors,
+    }
+
+    if not fast_lib.is_file():
+        errors.append(f"Missing fast native GPU library: {fast_lib}")
+    else:
+        needed, rpaths = _readelf_dynamic(fast_lib)
+        forbidden = [n for n in needed if FORBIDDEN_LIBTORCH_NEEDED_RE.search(n)]
+        has_origin = any("$ORIGIN" in rp for rp in rpaths)
+        v1_syms = _exported_v1_symbols(fast_lib)
+        missing_syms = [s for s in REQUIRED_V1_SYMBOLS if s not in v1_syms]
+        fatbin_info = _inspect_cuda_fatbin(fast_lib)
+
+        report["checks"]["fast_lib"] = {
+            "size_bytes": fast_lib.stat().st_size,
+            "needed": needed,
+            "rpaths": rpaths,
+            "has_origin_rpath": has_origin,
+            "forbidden_libtorch_needed": forbidden,
+            "exported_v1_symbol_count": len(v1_syms),
+            "missing_required_v1_symbols": missing_syms,
+            "fatbin": fatbin_info,
+        }
+        if forbidden:
+            errors.append(f"libtqex_rocm_fast.so has forbidden LibTorch DT_NEEDED: {forbidden}")
+        if not has_origin:
+            errors.append(f"libtqex_rocm_fast.so missing portable $ORIGIN RPATH/RUNPATH: {rpaths}")
+        if len(v1_syms) < 47:
+            errors.append(
+                f"libtqex_rocm_fast.so exports only {len(v1_syms)} *_v1 symbols (expected >= 47)"
+            )
+        if missing_syms:
+            errors.append(f"libtqex_rocm_fast.so missing required *_v1 symbols: {missing_syms}")
+
+        if require_fatbin:
+            elf_archs = set(fatbin_info.get("elf_archs", []))
+            ptx_archs = set(fatbin_info.get("ptx_archs", []))
+            missing_cuda = [a for a in EXPECTED_CUDA_FATBIN_ARCHS if a not in elf_archs]
+            if missing_cuda:
+                errors.append(
+                    f"Release fatbin missing CUDA SM architectures {missing_cuda} (found {sorted(elf_archs)})"
+                )
+            if "compute_90" not in ptx_archs:
+                errors.append(
+                    f"Release fatbin missing forward-compatible PTX compute_90 (found {sorted(ptx_archs)})"
+                )
+
+    if not extension.is_file():
+        errors.append(f"Missing DuckDB extension binary: {extension}")
+    else:
+        ext_needed, ext_rpaths = _readelf_dynamic(extension)
+        ext_forbidden = [n for n in ext_needed if FORBIDDEN_LIBTORCH_NEEDED_RE.search(n)]
+        report["checks"]["extension"] = {
+            "size_bytes": extension.stat().st_size,
+            "needed": ext_needed,
+            "rpaths": ext_rpaths,
+            "forbidden_libtorch_needed": ext_forbidden,
+        }
+        if ext_forbidden:
+            errors.append(
+                f"tqex_planner.duckdb_extension has forbidden LibTorch DT_NEEDED: {ext_forbidden}"
+            )
+
+    if server is not None:
+        exists = server.is_file() and os.access(server, os.X_OK)
+        report["checks"]["server"] = {
+            "exists_executable": exists,
+            "size_bytes": server.stat().st_size if server.is_file() else 0,
+        }
+        if require_server and not exists:
+            errors.append(f"Missing executable C++ HTTP server binary: {server}")
+
+    report["ok"] = len(errors) == 0
+    return report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify TenzzaDB binary packaging invariants.")
+    parser.add_argument("--lib", type=Path, default=DEFAULT_FAST_LIB, help="Path to libtqex_rocm_fast.so")
+    parser.add_argument("--extension", type=Path, default=DEFAULT_EXTENSION, help="Path to tqex_planner.duckdb_extension")
+    parser.add_argument("--server", type=Path, default=DEFAULT_SERVER, help="Path to tenzza_http_server")
+    parser.add_argument("--require-fatbin", action="store_true", help="Require multi-SM/PTX release fatbin")
+    parser.add_argument("--require-server", action="store_true", help="Require tenzza_http_server binary")
+    parser.add_argument("--json", action="store_true", help="Emit JSON report")
+    args = parser.parse_args()
+
+    report = verify_packaging(
+        fast_lib=args.lib,
+        extension=args.extension,
+        server=args.server,
+        require_fatbin=args.require_fatbin,
+        require_server=args.require_server,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        fl = report["checks"].get("fast_lib", {})
+        print(
+            f"[verify_packaging] ok={report['ok']} "
+            f"v1_syms={fl.get('exported_v1_symbol_count', 0)} "
+            f"origin_rpath={fl.get('has_origin_rpath', False)} "
+            f"cuda_elf_archs={fl.get('fatbin', {}).get('elf_archs', [])}"
+        )
+        for err in report["errors"]:
+            print(f"  ERROR: {err}", file=sys.stderr)
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -471,7 +471,7 @@ bool ExtractSqlFromJson(std::string_view body, std::string &sql, std::string &er
 struct ServerConfig {
     std::string host = "127.0.0.1", db_path = "database.duckdb", parquet_path, storage_mode;
     std::string mode = "auto", device, memory_limit, temp_dir;
-    int port = 8000, threads = 8, workers = 16;
+    int port = 8000, threads = 8, workers = 16, query_timeout_ms = 0;
     bool zero_ingest_parquet = false, explicit_device = false, require_native = false;
     bool read_only = true, trace_status = false;
 };
@@ -504,21 +504,59 @@ public:
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
 
-    QueryResult ExecuteQuery(const std::string &sql, bool include_json, bool include_trace) {
+    QueryResult ExecuteQuery(const std::string &sql, bool include_json, bool include_trace,
+                             int timeout_ms = 0) {
         QueryResult out;
         std::unique_ptr<duckdb::Connection> conn;
         try { conn = AcquireConnection(); }
         catch (const std::exception &ex) { out.http_status = 500; out.error_message = ex.what(); return out; }
+
+        const int effective_timeout_ms = (timeout_ms > 0) ? timeout_ms : cfg_.query_timeout_ms;
+        std::mutex watch_mu;
+        std::condition_variable watch_cv;
+        bool query_done = false;
+        std::atomic<bool> timed_out{false};
+        std::thread watchdog;
+        if (effective_timeout_ms > 0) {
+            duckdb::Connection *raw_conn = conn.get();
+            watchdog = std::thread([raw_conn, effective_timeout_ms, &watch_mu, &watch_cv,
+                                    &query_done, &timed_out]() {
+                std::unique_lock<std::mutex> lk(watch_mu);
+                if (!watch_cv.wait_for(lk, std::chrono::milliseconds(effective_timeout_ms),
+                                       [&query_done]() { return query_done; })) {
+                    timed_out.store(true, std::memory_order_release);
+                    raw_conn->Interrupt();
+                }
+            });
+        }
+        auto stop_watchdog = [&]() {
+            if (watchdog.joinable()) {
+                {
+                    std::lock_guard<std::mutex> lk(watch_mu);
+                    query_done = true;
+                }
+                watch_cv.notify_one();
+                watchdog.join();
+            }
+        };
 
         bool healthy = true;
         try {
             const auto t0 = std::chrono::steady_clock::now();
             auto res = conn->Query(sql);
             if (!res || res->HasError()) {
+                stop_watchdog();
                 healthy = false;
                 const auto et = res ? res->GetErrorType() : duckdb::ExceptionType::INTERNAL;
-                out.http_status = (et == duckdb::ExceptionType::PARSER || et == duckdb::ExceptionType::SYNTAX) ? 400 : 500;
-                out.error_message = res ? res->GetError() : "query returned null result";
+                if (timed_out.load(std::memory_order_acquire) || et == duckdb::ExceptionType::INTERRUPT) {
+                    out.http_status = 408;
+                    out.error_message = timed_out.load(std::memory_order_acquire)
+                        ? ("query timed out after " + std::to_string(effective_timeout_ms) + "ms")
+                        : (res ? res->GetError() : "query interrupted");
+                } else {
+                    out.http_status = (et == duckdb::ExceptionType::PARSER || et == duckdb::ExceptionType::SYNTAX) ? 400 : 500;
+                    out.error_message = res ? res->GetError() : "query returned null result";
+                }
                 ReleaseConnection(std::move(conn), false);
                 return out;
             }
@@ -546,6 +584,15 @@ public:
                     if (include_json) out.json_rows.push_back(']');
                 }
             }
+            stop_watchdog();
+            if (timed_out.load(std::memory_order_acquire)) {
+                healthy = false;
+                out.ok = false;
+                out.http_status = 408;
+                out.error_message = "query timed out after " + std::to_string(effective_timeout_ms) + "ms";
+                ReleaseConnection(std::move(conn), false);
+                return out;
+            }
             if (include_json) out.json_rows.push_back(']');
             out.elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             out.ok = true;
@@ -555,8 +602,16 @@ public:
                 out.status_json = QueryHookStatusJson(*conn);
             }
         } catch (const std::exception &ex) {
-            healthy = false; out.ok = false; out.http_status = 500; out.error_message = ex.what();
+            stop_watchdog();
+            healthy = false; out.ok = false;
+            if (timed_out.load(std::memory_order_acquire)) {
+                out.http_status = 408;
+                out.error_message = "query timed out after " + std::to_string(effective_timeout_ms) + "ms";
+            } else {
+                out.http_status = 500; out.error_message = ex.what();
+            }
         } catch (...) {
+            stop_watchdog();
             healthy = false; out.ok = false; out.http_status = 500; out.error_message = "unknown internal error";
         }
         ReleaseConnection(std::move(conn), healthy);
@@ -1033,9 +1088,16 @@ private:
                             : (fmt == "json") ? false
                             : (!trace && accept.find("text/tab-separated-values") != std::string::npos);
 
-        const QueryResult res = pool_.ExecuteQuery(sql, !want_tsv, trace);
+        int req_timeout_ms = 0;
+        if (auto tit = req.headers.find("x-query-timeout-ms"); tit != req.headers.end()) {
+            req_timeout_ms = ParseIntBounded(tit->second, 0, 0, 3600000);
+        }
+        const QueryResult res = pool_.ExecuteQuery(sql, !want_tsv, trace, req_timeout_ms);
         if (!res.ok) {
-            SendJsonErr(fd, res.http_status, res.http_status == 400 ? "Bad Request" : "Internal Server Error", res.error_message, keep_alive);
+            const char *status_text = (res.http_status == 400) ? "Bad Request"
+                                    : (res.http_status == 408) ? "Request Timeout"
+                                                               : "Internal Server Error";
+            SendJsonErr(fd, res.http_status, status_text, res.error_message, keep_alive);
             return;
         }
         const std::string el = FormatElapsed(res.elapsed_sec);
@@ -1101,6 +1163,7 @@ ServerConfig LoadServerConfig() {
     }
     cfg.trace_status = ParseBoolFlag(GetEnvFirst({"TENZZA_TRACE_STATUS", "BENCH_TQEX_TRACE_STATUS"}), false);
     cfg.workers = ParseIntBounded(GetEnvFirst({"BENCH_TQEX_WORKERS", "TENZZA_SERVER_WORKERS"}, "16"), 16, kMinWorkers, kMaxWorkers);
+    cfg.query_timeout_ms = ParseIntBounded(GetEnvFirst({"BENCH_TQEX_QUERY_TIMEOUT_MS", "TENZZA_SERVER_QUERY_TIMEOUT_MS"}, "0"), 0, 0, 3600000);
     return cfg;
 }
 

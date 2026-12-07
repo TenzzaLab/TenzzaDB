@@ -31,11 +31,12 @@ PYTEST_CORE_TESTS := \
 	test/test_ci_guards.py \
 	test/test_ci_workflow.py \
 	test/test_sql_cli.py \
+	test/test_production_hardening.py \
 	test/test_random_sql_fuzz.py \
 	test/test_clickbench_suite.py \
 	test_workloads/tpch/test_tpch_harness.py
 
-.PHONY: help setup build build-server test lint bench-clickbench clean
+.PHONY: help setup build build-release-fatbin build-server verify-packaging test lint bench-clickbench clean
 
 help:
 	@printf '%s\n' \
@@ -44,8 +45,10 @@ help:
 		'                        and clone pinned third_party/duckdb ($(DUCKDB_VERSION)) & extension-ci-tools ($(EXTENSION_CI_TOOLS_VERSION)).' \
 		'                        Options: CPU=1 (CPU-only PyTorch wheel), FORCE_PIP=1 (force pip reinstall)' \
 		'  make build            Build native GPU/CPU library (native/), DuckDB extension (duckdb_extension/), and C++ HTTP server.' \
-		'                        Options: CUDA_ARCH_LIST=8.0 (override GPU SM detection), GEN=ninja' \
+		'                        Options: CUDA_ARCH_LIST=8.0 (override GPU SM detection), GEN=ninja, TQEX_RELEASE_FATBIN=ON' \
+		'  make build-release-fatbin Build multi-SM/multi-GFX release fatbin libtqex_rocm_fast.so (native/build-fatbin/).' \
 		'  make build-server     Build the C++ HTTP/1.1 server (native/server/build/tenzza_http_server).' \
+		'  make verify-packaging Verify portable $$ORIGIN RPATH, zero-LibTorch isolation, and exported C ABI symbols.' \
 		'  make lint             Run anti-hack, ROCm portability, and TileLang codegen sync guards.' \
 		'                        Options: REQUIRE_CODEGEN=1 (fail if tilelang is not installed)' \
 		'  make test             Run native C ABI tests and core Python contract/fuzz/ClickBench/TPC-H suites.' \
@@ -84,6 +87,12 @@ build:
 	$(MAKE) -C native PYTHON="$(PYTHON)" CMAKE="$(CMAKE)" NINJA="$(NINJA)"
 	env PATH="$(VENV)/bin:$$PATH" $(MAKE) -C duckdb_extension
 	$(MAKE) build-server
+
+build-release-fatbin:
+	$(MAKE) -C native build-release-fatbin PYTHON="$(PYTHON)" CMAKE="$(CMAKE)" NINJA="$(NINJA)"
+
+verify-packaging:
+	$(PYTHON) scripts/build/verify_packaging.py --require-server
 
 build-server:
 	env PATH="$(VENV)/bin:$$PATH" $(CMAKE) -S "$(CURDIR)/native/server" -B "$(CURDIR)/native/server/build" -G Ninja -DCMAKE_MAKE_PROGRAM="$(NINJA)" -DCMAKE_BUILD_TYPE=Release

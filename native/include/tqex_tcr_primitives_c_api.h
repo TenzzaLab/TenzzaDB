@@ -223,6 +223,9 @@ int32_t tqex_tcr_device_memset_v1(void *d_dst, int32_t byte_value, uint64_t byte
 /* Synchronizes the active GPU device. */
 int32_t tqex_tcr_device_sync_v1(int32_t device_id);
 
+/* Reports live and peak device bytes currently allocated via tqex_tcr_device_alloc_v1. */
+int32_t tqex_tcr_device_vram_stats_v1(uint64_t *live_bytes_out, uint64_t *peak_bytes_out);
+
 #ifdef __cplusplus
 }
 #endif

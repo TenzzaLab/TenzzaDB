@@ -891,6 +891,92 @@ struct GpuStoreManager {
         out->compressed_segs_loaded = compressed_segs_loaded;
     }
 
+    uint64_t InvalidateTable(uint64_t table_hash) {
+        std::vector<std::shared_ptr<void>> garbage;
+        uint64_t freed = 0ULL;
+        {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto it = cols.begin(); it != cols.end();) {
+                if (it->first.table_hash == table_hash) {
+                    const size_t b = it->second ? it->second->vram_bytes : 0u;
+                    used_bytes = (b <= used_bytes) ? (used_bytes - b) : 0u;
+                    freed += static_cast<uint64_t>(b);
+                    ++eviction_count;
+                    garbage.push_back(std::move(it->second));
+                    it = cols.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = sparse_rgs.begin(); it != sparse_rgs.end();) {
+                if (it->first.table_hash == table_hash) {
+                    const size_t b = it->second ? it->second->vram_bytes : 0u;
+                    used_bytes = (b <= used_bytes) ? (used_bytes - b) : 0u;
+                    freed += static_cast<uint64_t>(b);
+                    ++eviction_count;
+                    garbage.push_back(std::move(it->second));
+                    it = sparse_rgs.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        // Destroy GPU allocations strictly outside Store().mu.
+        garbage.clear();
+        return freed;
+    }
+
+    uint64_t EvictToFree(uint64_t target_free_bytes) {
+        std::vector<std::shared_ptr<void>> garbage;
+        uint64_t freed = 0ULL;
+        {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+            std::lock_guard<std::mutex> lk(mu);
+            while (freed < target_free_bytes && (!cols.empty() || !sparse_rgs.empty())) {
+                bool found_col = false;
+                auto best_col = cols.end();
+                uint64_t best_tick = std::numeric_limits<uint64_t>::max();
+                for (auto it = cols.begin(); it != cols.end(); ++it) {
+                    if (it->second && it->second->last_use < best_tick) {
+                        best_tick = it->second->last_use;
+                        best_col = it;
+                        found_col = true;
+                    }
+                }
+                bool found_rg = false;
+                auto best_rg = sparse_rgs.end();
+                for (auto it = sparse_rgs.begin(); it != sparse_rgs.end(); ++it) {
+                    if (it->second && it->second->last_use < best_tick) {
+                        best_tick = it->second->last_use;
+                        best_rg = it;
+                        found_rg = true;
+                        found_col = false;
+                    }
+                }
+                if (found_col) {
+                    const size_t b = best_col->second ? best_col->second->vram_bytes : 0u;
+                    used_bytes = (b <= used_bytes) ? (used_bytes - b) : 0u;
+                    freed += static_cast<uint64_t>(b);
+                    ++eviction_count;
+                    garbage.push_back(std::move(best_col->second));
+                    cols.erase(best_col);
+                } else if (found_rg) {
+                    const size_t b = best_rg->second ? best_rg->second->vram_bytes : 0u;
+                    used_bytes = (b <= used_bytes) ? (used_bytes - b) : 0u;
+                    freed += static_cast<uint64_t>(b);
+                    ++eviction_count;
+                    garbage.push_back(std::move(best_rg->second));
+                    sparse_rgs.erase(best_rg);
+                } else {
+                    break;
+                }
+            }
+        }
+        garbage.clear();
+        return freed;
+    }
+
     void Clear() {
         std::vector<std::shared_ptr<void>> garbage;
         {

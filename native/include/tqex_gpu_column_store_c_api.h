@@ -550,6 +550,11 @@ struct GpuColumnStoreAPI {
                                     uint32_t io_flags, void *stream_opaque,
                                     uint32_t *out_actual_bytes, int32_t *out_page_status);
     int (*arena_pool_stats)(TqexArenaPoolStats *out);
+
+    // Incremental per-table cache invalidation and on-demand LRU eviction for OOM recovery
+    // (strictly appended after arena_pool_stats to preserve existing ABI offsets).
+    int (*invalidate_table)(uint64_t table_hash, uint64_t *freed_bytes_out);
+    int (*evict_to_free)(uint64_t target_free_bytes, uint64_t *freed_bytes_out);
 };
 
 } // namespace tqex_gpu_store

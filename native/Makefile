@@ -9,6 +9,7 @@ CUDA_ARCH_LIST := $(strip $(shell nvidia-smi --query-gpu=compute_cap --format=cs
 endif
 endif
 TQEX_CXX_STANDARD ?= 20
+TQEX_RELEASE_FATBIN ?= OFF
 TORCH_CONFIG := $(shell $(PYTHON) -c 'import sys,torch; print(torch.utils.cmake_prefix_path, "ON" if sys.platform == "linux" and (torch.version.hip or torch.version.cuda) else "OFF", "CUDA" if torch.version.cuda else ("HIP" if torch.version.hip else "CPU"))')
 TORCH_CMAKE_PREFIX := $(firstword $(TORCH_CONFIG))
 TORCH_GPU_DEFAULT := $(word 2,$(TORCH_CONFIG))
@@ -26,9 +27,10 @@ endif
 endif
 BUILD_NINJA := $(CURDIR)/build/build.ninja
 CANARY_BUILD_DIR := $(CURDIR)/build-cxx23
+FATBIN_BUILD_DIR := $(CURDIR)/build-fatbin
 BUILD_JOBS := $(if $(strip $(CMAKE_BUILD_PARALLEL_LEVEL)),$(CMAKE_BUILD_PARALLEL_LEVEL),6)
 
-.PHONY: all configure build test canary-cxx23
+.PHONY: all configure build build-release-fatbin test canary-cxx23
 
 all: build
 
@@ -52,10 +54,23 @@ $(BUILD_NINJA): CMakeLists.txt cmake/gpu_sources.cmake
 		$(CUDA_CMAKE_OPTIONS) \
 		$(ROCM_OPTION) \
 		-DTQEX_CXX_STANDARD=$(TQEX_CXX_STANDARD) \
+		-DTQEX_RELEASE_FATBIN=$(TQEX_RELEASE_FATBIN) \
 		-DCMAKE_BUILD_TYPE=Release
 
 build: configure
 	$(CMAKE) --build $(CURDIR)/build --config Release --parallel $(BUILD_JOBS)
+
+build-release-fatbin:
+	$(CUDA_ENV) $(CMAKE) -S $(CURDIR) -B $(FATBIN_BUILD_DIR) -G Ninja \
+		-DCMAKE_MAKE_PROGRAM=$(NINJA) \
+		-DCMAKE_CXX_COMPILER=/usr/bin/c++ \
+		-DCMAKE_PREFIX_PATH=$(TORCH_CMAKE_PREFIX) \
+		$(CUDA_CMAKE_OPTIONS) \
+		$(ROCM_OPTION) \
+		-DTQEX_CXX_STANDARD=$(TQEX_CXX_STANDARD) \
+		-DTQEX_RELEASE_FATBIN=ON \
+		-DCMAKE_BUILD_TYPE=Release
+	$(CMAKE) --build $(FATBIN_BUILD_DIR) --target tqex_rocm_fast --config Release --parallel $(BUILD_JOBS)
 
 test: build
 	cd $(REPO_ROOT) && TQEX_TEST_LIBTORCH_REQUIRED=1 $(PYTHON) -m unittest -v \
