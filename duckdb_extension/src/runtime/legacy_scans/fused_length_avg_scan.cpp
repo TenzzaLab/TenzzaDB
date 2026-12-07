@@ -1,7 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
-Value GroupedKeyValue(const LogicalType &type, int64_t group_id);
+// Standalone fused string length average Top-N scan TU (strict -std=c++11).
+#include "runtime/exec_shared_types.hpp"
+#include "runtime/legacy_scans/legacy_scan_decl.hpp"
+#include "runtime/legacy_scans/packed_varchar_reader.hpp"
 
-static bool FusedLenTableFilterIsNonEmptyString(const TableFilter &tf) {
+#include "duckdb/common/bitpacking.hpp"
+#include "duckdb/function/compression_function.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/planner/filter/conjunction_filter.hpp"
+#include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/planner/filter/optional_filter.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/table/column_segment.hpp"
+#include "duckdb/storage/table/column_segment_tree.hpp"
+#include "duckdb/storage/table/row_group.hpp"
+#include "duckdb/storage/table/row_group_collection.hpp"
+#include "duckdb/storage/table/scan_state.hpp"
+#include "duckdb/transaction/duck_transaction.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <thread>
+#include <vector>
+
+namespace duckdb {
+namespace tqex {
+
+namespace {
+
+bool FusedLenTableFilterIsNonEmptyString(const TableFilter &tf) {
     if (tf.filter_type == TableFilterType::OPTIONAL_FILTER) {
         const auto &opt = tf.Cast<OptionalFilter>();
         return opt.child_filter && FusedLenTableFilterIsNonEmptyString(*opt.child_filter);
@@ -11,22 +44,28 @@ static bool FusedLenTableFilterIsNonEmptyString(const TableFilter &tf) {
         const TableFilter *found = nullptr;
         for (idx_t i = 0; i < conj.child_filters.size(); ++i) {
             const auto &ch = conj.child_filters[i];
-            if (!ch) continue;
-            if (ch->filter_type == TableFilterType::IS_NOT_NULL) continue;
-            if (found) return false;
+            if (!ch)
+                continue;
+            if (ch->filter_type == TableFilterType::IS_NOT_NULL)
+                continue;
+            if (found)
+                return false;
             found = ch.get();
         }
         return found && FusedLenTableFilterIsNonEmptyString(*found);
     }
-    if (tf.filter_type != TableFilterType::CONSTANT_COMPARISON) return false;
+    if (tf.filter_type != TableFilterType::CONSTANT_COMPARISON)
+        return false;
     const auto &cmp = tf.Cast<ConstantFilter>();
-    return cmp.comparison_type == ExpressionType::COMPARE_NOTEQUAL &&
-           !cmp.constant.IsNull() && cmp.constant.type() == LogicalType::VARCHAR &&
+    return cmp.comparison_type == ExpressionType::COMPARE_NOTEQUAL && !cmp.constant.IsNull() &&
+           cmp.constant.type() == LogicalType::VARCHAR &&
            cmp.constant.GetValue<string>().empty();
 }
 
-bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSourceState &state,
-                     DataChunk &out) {
+} // namespace
+
+bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p,
+                     TqexExecutionSourceStateShared &state, DataChunk &out) {
     using namespace tqex_length_avg;
     NativePreparedAvgWindowShape shape;
     if (!p.aggregate_backend || p.aggregate_backend.Metadata()->DeviceIndex() != 0 ||
@@ -70,8 +109,10 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                           (byte_length && store->res_fixed_len_avg_topn != nullptr));
             if (has_len_avg_op && win > 0u && total_rows > 0 && TqexGpuStoreEnabled() &&
                 TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
-                const StorageIndex key_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[shape.spec.key_slot]);
-                const StorageIndex str_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[shape.spec.value_slot]);
+                const StorageIndex key_si =
+                    ResolveLateFetchStorageIndex(dt, scan.column_ids[shape.spec.key_slot]);
+                const StorageIndex str_si =
+                    ResolveLateFetchStorageIndex(dt, scan.column_ids[shape.spec.value_slot]);
                 const uint64_t th = TqexGpuTableHash(dt);
                 p.aggregate_backend.Wait();
                 std::vector<GpuFixedCompColSpec> fixed_cols;
@@ -82,34 +123,38 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                                               store)) {
                     std::vector<tqex_gpu_store::FixedLenAvgRow> res_rows(win);
                     unsigned res_n = 0;
-                    const int res_rc = store->res_fixed_len_avg_topn_v2
-                        ? store->res_fixed_len_avg_topn_v2(
-                              th, total_rows,
-                              static_cast<uint32_t>(key_si.GetPrimaryIndex()),
-                              static_cast<uint32_t>(str_si.GetPrimaryIndex()),
-                              byte_length ? 1 : 0, /*filter_nonempty=*/1,
-                              shape.spec.min_activity_count,
-                              shape.spec.descending ? 1 : 0, win, res_rows.data(), &res_n)
-                        : store->res_fixed_len_avg_topn(
-                              th, total_rows,
-                              static_cast<uint32_t>(key_si.GetPrimaryIndex()),
-                              static_cast<uint32_t>(str_si.GetPrimaryIndex()),
-                              /*filter_nonempty=*/1, shape.spec.min_activity_count,
-                              shape.spec.descending ? 1 : 0, win, res_rows.data(), &res_n);
+                    const int res_rc =
+                        store->res_fixed_len_avg_topn_v2
+                            ? store->res_fixed_len_avg_topn_v2(
+                                  th, total_rows,
+                                  static_cast<uint32_t>(key_si.GetPrimaryIndex()),
+                                  static_cast<uint32_t>(str_si.GetPrimaryIndex()),
+                                  byte_length ? 1 : 0, /*filter_nonempty=*/1,
+                                  shape.spec.min_activity_count,
+                                  shape.spec.descending ? 1 : 0, win, res_rows.data(), &res_n)
+                            : store->res_fixed_len_avg_topn(
+                                  th, total_rows,
+                                  static_cast<uint32_t>(key_si.GetPrimaryIndex()),
+                                  static_cast<uint32_t>(str_si.GetPrimaryIndex()),
+                                  /*filter_nonempty=*/1, shape.spec.min_activity_count,
+                                  shape.spec.descending ? 1 : 0, win, res_rows.data(), &res_n);
                     if (res_rc == 0) {
-                        const unsigned begin = std::min<unsigned>(static_cast<unsigned>(p.grouped_offset), res_n);
-                        const unsigned end = std::min<unsigned>(begin + static_cast<unsigned>(p.grouped_limit), res_n);
+                        const unsigned begin =
+                            std::min<unsigned>(static_cast<unsigned>(p.grouped_offset), res_n);
+                        const unsigned end = std::min<unsigned>(
+                            begin + static_cast<unsigned>(p.grouped_limit), res_n);
                         out.SetCardinality(end - begin);
                         for (unsigned i = begin; i < end; ++i) {
                             const auto &r = res_rows[i];
                             for (idx_t c = 0; c < p.types.size(); ++c) {
                                 const auto src = p.grouped_output_sources[c];
-                                out.SetValue(c, i - begin,
-                                             src == 0 ? (r.is_null ? Value(key_type)
-                                                                   : GroupedKeyValue(key_type, r.key))
-                                             : src == 1 + shape.avg_aggregate_index
-                                                 ? Value::DOUBLE(double(r.len_sum) / double(r.count))
-                                                 : Value::BIGINT(static_cast<int64_t>(r.count)));
+                                out.SetValue(
+                                    c, i - begin,
+                                    src == 0 ? (r.is_null ? Value(key_type)
+                                                          : GroupedKeyValue(key_type, r.key))
+                                    : src == 1 + shape.avg_aggregate_index
+                                        ? Value::DOUBLE(double(r.len_sum) / double(r.count))
+                                        : Value::BIGINT(static_cast<int64_t>(r.count)));
                             }
                         }
                         if (std::getenv("TQEX_LENGTH_AVG_TRACE")) {
@@ -117,7 +162,8 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                                          end - begin, byte_length ? "bytes" : "utf8");
                         }
                         if (state.hook_state_ref) {
-                            state.hook_state_ref->RecordExecutionPath("fused", "grouped_fixed_length_avg_topn");
+                            state.hook_state_ref->RecordExecutionPath(
+                                "fused", "grouped_fixed_length_avg_topn");
                         }
                         return true;
                     }
@@ -160,8 +206,10 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
         auto &dt = bind.table.Cast<DuckTableEntry>();
         if (TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
             packed_dt = &dt;
-            packed_key_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[shape.spec.key_slot]);
-            packed_str_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[shape.spec.value_slot]);
+            packed_key_si =
+                ResolveLateFetchStorageIndex(dt, scan.column_ids[shape.spec.key_slot]);
+            packed_str_si =
+                ResolveLateFetchStorageIndex(dt, scan.column_ids[shape.spec.value_slot]);
             dt.GetStorage().InitializeParallelScan(ctx.client, packed_parallel);
         }
     }
@@ -205,16 +253,20 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                 };
 
                 while (!retry.load(std::memory_order_relaxed)) {
-                    if (!packed_dt->GetStorage().NextParallelScan(ctx.client, packed_parallel, full_st))
+                    if (!packed_dt->GetStorage().NextParallelScan(ctx.client, packed_parallel,
+                                                                  full_st))
                         break;
                     auto &ts = full_st.table_state;
                     RowGroup *group = ts.row_group;
-                    if (!group) continue;
+                    if (!group)
+                        continue;
                     bool fast_rg = (group->GetCommittedRowCount() == group->count);
                     auto &str_cs = ts.column_scans[1];
-                    if (fast_rg && !str_cs.current) fast_rg = false;
+                    if (fast_rg && !str_cs.current)
+                        fast_rg = false;
                     if (fast_rg) {
-                        for (auto *s = str_cs.current; s; s = str_cs.segment_tree->GetNextSegment(s)) {
+                        for (auto *s = str_cs.current; s;
+                             s = str_cs.segment_tree->GetNextSegment(s)) {
                             const auto ct = s->GetCompressionFunction().type;
                             if (!s->block || s->segment_type != ColumnSegmentType::PERSISTENT ||
                                 (ct != CompressionType::COMPRESSION_DICTIONARY &&
@@ -229,18 +281,25 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                             fallback_chunk.Reset();
                             group->Scan(tx, ts, fallback_chunk);
                             const idx_t n = fallback_chunk.size();
-                            if (!n) break;
+                            if (!n)
+                                break;
                             UnifiedVectorFormat a, b;
                             fallback_chunk.data[0].ToUnifiedFormat(n, a);
                             fallback_chunk.data[1].ToUnifiedFormat(n, b);
                             const auto *ss = UnifiedVectorFormat::GetData<string_t>(b);
                             for (idx_t i = 0; i < n; ++i) {
                                 const auto k = b.sel->get_index(i);
-                                if (!b.validity.RowIsValid(k)) continue;
+                                if (!b.validity.RowIsValid(k))
+                                    continue;
                                 const unsigned m = static_cast<unsigned>(ss[k].GetSize());
-                                if (m == 0u) continue;
-                                if (m > 0x7fffffffu) { retry.store(true); return; }
-                                if (nr == FLRows) flush();
+                                if (m == 0u)
+                                    continue;
+                                if (m > 0x7fffffffu) {
+                                    retry.store(true);
+                                    return;
+                                }
+                                if (nr == FLRows)
+                                    flush();
                                 const auto j = a.sel->get_index(i);
                                 const bool kv = a.validity.RowIsValid(j);
                                 rows[nr++] = {kv ? read_key_val(a, j) : 0LL,
@@ -251,10 +310,11 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                     }
 
                     // Fast persistent path: scan ONLY key_col into 2048-row chunks while reading
-                    // exact byte lengths directly from COMPRESSION_DICTIONARY / COMPRESSION_FSST!
+                    // exact byte lengths directly from COMPRESSION_DICTIONARY / COMPRESSION_FSST.
                     auto &ks = key_only_st.table_state;
                     ks.max_row = ts.max_row;
-                    if (!ks.column_scans) ks.Initialize(group->GetCollection().GetTypes());
+                    if (!ks.column_scans)
+                        ks.Initialize(group->GetCollection().GetTypes());
                     if (!group->InitializeScanWithOffset(ks, ts.vector_index)) {
                         retry.store(true);
                         return;
@@ -272,12 +332,15 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                         key_chunk.Reset();
                         group->Scan(tx, ks, key_chunk);
                         const idx_t n = key_chunk.size();
-                        if (!n) break;
+                        if (!n)
+                            break;
                         UnifiedVectorFormat kf;
                         key_chunk.data[0].ToUnifiedFormat(n, kf);
                         const bool k_all_valid = kf.validity.AllValid();
-                        const bool k_const = (key_chunk.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR);
-                        const int64_t k_const_val = (k_const && k_all_valid) ? read_key_val(kf, 0) : 0LL;
+                        const bool k_const =
+                            (key_chunk.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR);
+                        const int64_t k_const_val =
+                            (k_const && k_all_valid) ? read_key_val(kf, 0) : 0LL;
                         const bool k_const_valid = k_const ? kf.validity.RowIsValid(0) : true;
 
                         idx_t pos = 0;
@@ -291,7 +354,8 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                                 return;
                             }
                             if (sseg != pinned_seg) {
-                                is_dict = (sseg->GetCompressionFunction().type == CompressionType::COMPRESSION_DICTIONARY);
+                                is_dict = (sseg->GetCompressionFunction().type ==
+                                           CompressionType::COMPRESSION_DICTIONARY);
                                 if (is_dict) {
                                     if (!dv.Pin(sseg)) {
                                         retry.store(true);
@@ -302,15 +366,19 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                                         retry.store(true);
                                         return;
                                     }
-                                    const idx_t aligned = BitpackingPrimitives::RoundUpToAlgorithmGroupSize(fv.seg_count);
-                                    if (fsst_lens.size() < aligned) fsst_lens.resize(aligned);
+                                    const idx_t aligned =
+                                        BitpackingPrimitives::RoundUpToAlgorithmGroupSize(
+                                            fv.seg_count);
+                                    if (fsst_lens.size() < aligned)
+                                        fsst_lens.resize(aligned);
                                     if (fv.width == 0u) {
-                                        std::memset(fsst_lens.data(), 0, fv.seg_count * sizeof(uint32_t));
+                                        std::memset(fsst_lens.data(), 0,
+                                                    fv.seg_count * sizeof(uint32_t));
                                     } else {
                                         BitpackingPrimitives::UnPackBuffer<uint32_t>(
                                             data_ptr_cast(fsst_lens.data()),
-                                            const_cast<data_ptr_t>(fv.packed_lens),
-                                            aligned, fv.width);
+                                            const_cast<data_ptr_t>(fv.packed_lens), aligned,
+                                            fv.width);
                                     }
                                     fsst_running_end = 0;
                                     fsst_consumed = 0;
@@ -321,31 +389,48 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                             const idx_t take = std::min<idx_t>(n - pos, sseg->count - rel);
                             if (is_dict) {
                                 if (dv.width > 0u) {
-                                    constexpr idx_t align = BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE;
+                                    constexpr idx_t align =
+                                        BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE;
                                     const idx_t skip = rel % align;
-                                    const idx_t read = BitpackingPrimitives::RoundUpToAlgorithmGroupSize(skip + take);
+                                    const idx_t read =
+                                        BitpackingPrimitives::RoundUpToAlgorithmGroupSize(skip +
+                                                                                          take);
                                     BitpackingPrimitives::UnPackBuffer<uint32_t>(
                                         data_ptr_cast(unpack_buf.data()),
-                                        const_cast<data_ptr_t>(dv.packed_codes + ((rel - skip) * dv.width) / 8u),
+                                        const_cast<data_ptr_t>(dv.packed_codes +
+                                                               ((rel - skip) * dv.width) / 8u),
                                         read, dv.width);
                                     if (k_const && k_const_valid) {
                                         for (idx_t i = 0; i < take; ++i) {
                                             const uint32_t code = unpack_buf[skip + i];
-                                            if (code == 0u || code == dv.empty_code) continue;
-                                            if (code >= dv.entries) { retry.store(true); return; }
-                                            const uint32_t m = dv.idx_buf[code] - dv.idx_buf[code - 1u];
-                                            if (nr == FLRows) flush();
+                                            if (code == 0u || code == dv.empty_code)
+                                                continue;
+                                            if (code >= dv.entries) {
+                                                retry.store(true);
+                                                return;
+                                            }
+                                            const uint32_t m =
+                                                dv.idx_buf[code] - dv.idx_buf[code - 1u];
+                                            if (nr == FLRows)
+                                                flush();
                                             rows[nr++] = {k_const_val, m, 0u};
                                         }
                                     } else {
                                         for (idx_t i = 0; i < take; ++i) {
                                             const uint32_t code = unpack_buf[skip + i];
-                                            if (code == 0u || code == dv.empty_code) continue;
-                                            if (code >= dv.entries) { retry.store(true); return; }
-                                            const uint32_t m = dv.idx_buf[code] - dv.idx_buf[code - 1u];
+                                            if (code == 0u || code == dv.empty_code)
+                                                continue;
+                                            if (code >= dv.entries) {
+                                                retry.store(true);
+                                                return;
+                                            }
+                                            const uint32_t m =
+                                                dv.idx_buf[code] - dv.idx_buf[code - 1u];
                                             const auto j = kf.sel->get_index(pos + i);
-                                            const bool kv = k_all_valid || kf.validity.RowIsValid(j);
-                                            if (nr == FLRows) flush();
+                                            const bool kv =
+                                                k_all_valid || kf.validity.RowIsValid(j);
+                                            if (nr == FLRows)
+                                                flush();
                                             rows[nr++] = {kv ? read_key_val(kf, j) : 0LL,
                                                           m | (kv ? 0u : 0x80000000u), 0u};
                                         }
@@ -360,22 +445,30 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                                     const uint32_t cl = fsst_lens[rel + i];
                                     fsst_running_end += cl;
                                     ++fsst_consumed;
-                                    if (cl == 0u) continue;
-                                    if (fsst_running_end > fv.dict_size) { retry.store(true); return; }
-                                    const uint8_t *cp = fv.payload_start + (fv.dict_size - fsst_running_end);
+                                    if (cl == 0u)
+                                        continue;
+                                    if (fsst_running_end > fv.dict_size) {
+                                        retry.store(true);
+                                        return;
+                                    }
+                                    const uint8_t *cp =
+                                        fv.payload_start + (fv.dict_size - fsst_running_end);
                                     uint32_t m = 0u;
                                     for (uint32_t p_i = 0u; p_i < cl;) {
                                         const uint8_t c = cp[p_i];
                                         if (c == 255u) {
-                                            if (p_i + 1u < cl) m += 1u;
+                                            if (p_i + 1u < cl)
+                                                m += 1u;
                                             p_i += 2u;
                                         } else {
                                             m += slen[c];
                                             p_i += 1u;
                                         }
                                     }
-                                    if (m == 0u) continue;
-                                    if (nr == FLRows) flush();
+                                    if (m == 0u)
+                                        continue;
+                                    if (nr == FLRows)
+                                        flush();
                                     if (k_const && k_const_valid) {
                                         rows[nr++] = {k_const_val, m, 0u};
                                     } else {
@@ -391,7 +484,8 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
                         vec_row0 += n;
                     }
                 }
-                if (!retry.load(std::memory_order_relaxed)) flush();
+                if (!retry.load(std::memory_order_relaxed))
+                    flush();
                 return;
             }
 #endif
@@ -516,3 +610,6 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSo
     }
     return true;
 }
+
+} // namespace tqex
+} // namespace duckdb
