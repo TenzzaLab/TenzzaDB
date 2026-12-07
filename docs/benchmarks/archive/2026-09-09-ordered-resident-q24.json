@@ -1,0 +1,101 @@
+{
+  "date": "2026-09-09",
+  "workload": "ClickBench",
+  "rows": 1000000,
+  "qid": 24,
+  "device": "RTX 4090",
+  "change": "bounded ordered input residency, batch late materialization, general ASC/DESC lowering",
+  "python_baseline_correction": "normalize only DATE-typed YYYYMMDD wire values before bounded oracle membership; invalid calendar dates fail",
+  "warmups": 2,
+  "runs": 7,
+  "cpu_threads": 8,
+  "memory_limit": "6GB",
+  "gate": "NOT_MET",
+  "verification": {
+    "ordered_and_transactions": 32,
+    "sql_and_baseline_boundaries": 110,
+    "header_standalone_compile": "PASS C++11",
+    "migrated_header_format": "PASS clang-format 18.1.8"
+  },
+  "gpu": {
+    "sql": "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10;",
+    "native_ms": 7.822702988050878,
+    "duckdb_ms": 12.783391051925719,
+    "legacy_ms": 55.26371707674116,
+    "speedup_vs_duckdb": 1.6341398965871843,
+    "speedup_vs_legacy": 7.064529633958503,
+    "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+    "status": "FAIL",
+    "detail": "legacy speedup=7.065 >= threshold=2.000; DuckDB speedup=1.634 below threshold=2.000",
+    "samples_seconds": {
+      "native": [
+        0.007822702988050878,
+        0.008531935978680849,
+        0.007045616046525538,
+        0.00840080704074353,
+        0.0074120479403063655,
+        0.007167336065322161,
+        0.007936229929327965
+      ],
+      "duckdb": [
+        0.013647701940499246,
+        0.012157099903561175,
+        0.012965267058461905,
+        0.012783391051925719,
+        0.014208410051651299,
+        0.012287552002817392,
+        0.011834139004349709
+      ],
+      "legacy": [
+        0.05526371707674116,
+        0.05537130800075829,
+        0.0543494860175997,
+        0.05407399404793978,
+        0.055862030014395714,
+        0.05487958900630474,
+        0.060355291003361344
+      ]
+    }
+  },
+  "baseline_sha": "2fffdf55aca706b506e179a08e465dca895da50d",
+  "hybrid": {
+    "sql": "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10;",
+    "native_ms": 7.267619017511606,
+    "duckdb_ms": 14.208051026798785,
+    "legacy_ms": 55.92670105397701,
+    "speedup_vs_duckdb": 1.954980165108262,
+    "speedup_vs_legacy": 7.695326477518908,
+    "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+    "status": "FAIL",
+    "detail": "legacy speedup=7.695 >= threshold=2.000; DuckDB speedup=1.955 below threshold=2.000",
+    "samples_seconds": {
+      "native": [
+        0.007947957958094776,
+        0.008192795910872519,
+        0.006891965051181614,
+        0.007267619017511606,
+        0.006901783053763211,
+        0.007175503997132182,
+        0.010230217943899333
+      ],
+      "duckdb": [
+        0.012686036061495543,
+        0.013386700069531798,
+        0.014580900082364678,
+        0.015459691057913005,
+        0.01550263597164303,
+        0.013364520971663296,
+        0.014208051026798785
+      ],
+      "legacy": [
+        0.0570379359414801,
+        0.05890516808722168,
+        0.055803303024731576,
+        0.0549229719908908,
+        0.05592670105397701,
+        0.05915397894568741,
+        0.05418880796059966
+      ]
+    }
+  }
+}

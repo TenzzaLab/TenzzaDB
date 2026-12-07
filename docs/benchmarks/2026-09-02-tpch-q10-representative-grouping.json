@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "date": "2026-09-02",
+  "workload": "TPC-H",
+  "scale_factor": 1,
+  "query_ids": [10],
+  "device": {
+    "name": "NVIDIA GeForce RTX 4090",
+    "memory_mib": 24564,
+    "driver": "610.47",
+    "pytorch": "2.11.0+cu130"
+  },
+  "limits": {
+    "cpu_cores": 8,
+    "duckdb_memory_limit": "6GB",
+    "database_access": "read_only",
+    "residency": "warm stage-scan cache",
+    "stage_scan_cache_bytes": 292631101,
+    "build_morsel_rows": 2097152,
+    "fact_morsel_rows": 8388608
+  },
+  "implementation": {
+    "scope": "schema-proven representative grouping",
+    "identity": "entity primary key or non-null unique key",
+    "payload": "six functionally dependent group columns captured once after the entity-dimension join",
+    "propagation": "only the dense entity group id crosses the dated and fact joins",
+    "selected_export": "one arbitrary-order batched tensor export for all representative components",
+    "seen_groups": "hidden COUNT_STAR excludes pre-registered entities with no matching fact row",
+    "proof": "entity key uniqueness plus joined dimension key uniqueness",
+    "fallback": "full exact seven-key composite grouping when the proof is unavailable",
+    "runtime": "C++20 LibTorch/ATen"
+  },
+  "timing": {
+    "runs": 7,
+    "duckdb_seconds": [
+      0.048262,
+      0.031997,
+      0.029895,
+      0.029550,
+      0.029420,
+      0.027287,
+      0.027030
+    ],
+    "tqex_gpu_seconds": [
+      1.387523,
+      0.039219,
+      0.028951,
+      0.028975,
+      0.027704,
+      0.028813,
+      0.027278
+    ],
+    "tqex_hybrid_seconds": [
+      1.326088,
+      0.037092,
+      0.027827,
+      0.028227,
+      0.028141,
+      0.028766,
+      0.027116
+    ],
+    "duckdb_median_ms": 29.550,
+    "tqex_gpu_median_ms": 28.951,
+    "tqex_hybrid_median_ms": 28.227,
+    "tqex_gpu_speedup_vs_previous_checkpoint": 11.034,
+    "tqex_hybrid_speedup_vs_previous_checkpoint": 11.371,
+    "tqex_gpu_speedup_vs_duckdb": 1.0207,
+    "tqex_hybrid_speedup_vs_duckdb": 1.0469,
+    "duckdb_gate": "NOT_MET"
+  },
+  "legacy_baseline": {
+    "isolated_main_commit": "2fffdf55aca706b506e179a08e465dca895da50d",
+    "algorithm": "filter first, unique/sorted joins, group only by c_custkey, representative select_id payload",
+    "limit_inclusive_median_ms": 4.713,
+    "current_tqex_gpu_speedup_vs_main": 0.16279,
+    "main_gate": "NOT_MET"
+  },
+  "nsight": {
+    "tool": "NVIDIA Nsight Systems 2025.5.2",
+    "baseline_profiled_wall_ms": 425.017,
+    "baseline_cuda_launch_kernel_calls": 22449,
+    "baseline_stream_synchronizes": 2894,
+    "baseline_device_to_host_copies": 2890,
+    "optimized_2m_profiled_wall_ms": 40.99,
+    "optimized_2m_cuda_launch_kernel_calls": 1780,
+    "optimized_2m_stream_synchronizes": 187,
+    "optimized_2m_device_to_host_copies": 182,
+    "optimized_8m_cuda_launch_kernel_calls_per_query": 1374,
+    "cuda_graph_ab": {
+      "off_median_ms": 26.24,
+      "required_median_ms": 28.50,
+      "decision": "REVERTED: required CUDA Graph was 8.6% slower and auto remained disabled"
+    },
+    "diagnosis": "large morsels and late payload elimination removed most launch and synchronization overhead; the remaining path is near DuckDB parity but not 2x faster"
+  },
+  "correctness": {
+    "cpu_and_sf1": "39 passed, 2 CUDA-only deselected",
+    "cuda": "2 passed for tqex-gpu and tqex-hybrid",
+    "oracle": "DuckDB exact, zero fallback, childless required-native execution",
+    "nonleading_identity_regression": "covered"
+  },
+  "acceptance_status": "NOT_MET",
+  "next_optimization": "Remove the remaining dynamic join/group control synchronizations or qualify a fused fixed-shape stage; CUDA Graph stays disabled until it beats the off path."
+}

@@ -1,0 +1,131 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Pure-C ABI for Native Zero-LibTorch TCR Composable Relational Algebra,
+ * Window Functions (TcrWindow), and Bag/Set Operations (TcrSetOps).
+ */
+#ifndef TQEX_TCR_RA_C_API_H
+#define TQEX_TCR_RA_C_API_H
+
+#include "tqex_expr_engine_c_api.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TQEX_TCR_RA_ABI_VERSION 1u
+#define TQEX_TCR_RA_MAX_KEYS 16u
+
+typedef enum TqexTcrRaStatus {
+    TQEX_TCR_RA_OK = 0,
+    TQEX_TCR_RA_ERR_INVALID_ARG = -1,
+    TQEX_TCR_RA_ERR_UNSUPPORTED_OP = -2,
+    /* Fail-closed status for GROUPS, bounded n PRECEDING/FOLLOWING, EXCLUDE, IGNORE NULLS, FILTER. */
+    TQEX_TCR_RA_ERR_UNSUPPORTED_FRAME = -3,
+    TQEX_TCR_RA_ERR_NON_BINARY_COLLATION = -4,
+    TQEX_TCR_RA_ERR_DEVICE_ALLOC = -5,
+    TQEX_TCR_RA_ERR_KERNEL_LAUNCH = -6,
+    TQEX_TCR_RA_ERR_BUFFER_TOO_SMALL = -7,
+} TqexTcrRaStatus;
+
+typedef enum TqexTcrWindowFunc {
+    TQEX_WIN_ROW_NUMBER = 0,
+    TQEX_WIN_RANK = 1,
+    TQEX_WIN_DENSE_RANK = 2,
+    TQEX_WIN_LAG = 3,
+    TQEX_WIN_LEAD = 4,
+    TQEX_WIN_SUM_I128 = 5,
+    TQEX_WIN_SUM_F64 = 6,
+    TQEX_WIN_AVG = 7,
+    TQEX_WIN_MIN = 8,
+    TQEX_WIN_MAX = 9,
+    TQEX_WIN_COUNT = 10,
+    TQEX_WIN_COUNT_STAR = 11,
+} TqexTcrWindowFunc;
+
+/* Explicitly distinguishes SQL window framing semantics and fails closed on unsupported frames. */
+typedef enum TqexTcrWindowFrameKind {
+    /* No ORDER BY or explicit UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING. */
+    TQEX_WIN_FRAME_FULL_PARTITION = 0,
+    /* ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW (row-by-row segmented scan). */
+    TQEX_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT = 1,
+    /* RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW (peer-group broadcast via RLE). */
+    TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT = 2,
+    /* Unsupported framing (GROUPS, bounded offsets, etc.) -> fail closed. */
+    TQEX_WIN_FRAME_UNSUPPORTED = 3,
+} TqexTcrWindowFrameKind;
+
+typedef struct TqexTcrWindowSpec {
+    int32_t func_kind;  /* TqexTcrWindowFunc */
+    int32_t frame_kind; /* TqexTcrWindowFrameKind */
+    uint32_t num_partition_keys;
+    uint32_t num_order_keys;
+    uint32_t partition_col_idxs[TQEX_TCR_RA_MAX_KEYS];
+    uint32_t order_col_idxs[TQEX_TCR_RA_MAX_KEYS];
+    uint32_t order_flags[TQEX_TCR_RA_MAX_KEYS]; /* TqexTcrOrderFlags */
+    uint32_t value_col_idx;
+    uint32_t _pad0;
+    int64_t lag_lead_offset;
+    int64_t default_i64_or_bits;     /* default value for LAG/LEAD when has_default_value != 0 */
+    uint8_t has_default_value;
+    uint8_t has_exclude_clause;      /* non-zero -> TQEX_TCR_RA_ERR_UNSUPPORTED_FRAME */
+    uint8_t ignore_nulls;            /* non-zero -> TQEX_TCR_RA_ERR_UNSUPPORTED_FRAME */
+    uint8_t has_filter_clause;       /* non-zero -> TQEX_TCR_RA_ERR_UNSUPPORTED_FRAME */
+    uint8_t collation_is_non_binary; /* non-zero -> TQEX_TCR_RA_ERR_NON_BINARY_COLLATION */
+    uint8_t _pad1[3];
+} TqexTcrWindowSpec;
+
+typedef enum TqexTcrSetOpKind {
+    TQEX_SETOP_UNION = 0,
+    TQEX_SETOP_UNION_ALL = 1,
+    TQEX_SETOP_INTERSECT = 2,
+    TQEX_SETOP_INTERSECT_ALL = 3,
+    TQEX_SETOP_EXCEPT = 4,
+    TQEX_SETOP_EXCEPT_ALL = 5,
+} TqexTcrSetOpKind;
+
+typedef struct TqexTcrSetOpSpec {
+    int32_t setop_kind; /* TqexTcrSetOpKind */
+    uint32_t num_cols;  /* 1..16 */
+    uint8_t collation_is_non_binary;
+    uint8_t _pad[7];
+} TqexTcrSetOpSpec;
+
+typedef struct TqexTcrSetOpResult {
+    uint64_t out_row_count;
+    uint64_t capacity_rows;
+    uint8_t *d_out_side;      /* 0 = lhs_table, 1 = rhs_table */
+    uint32_t *d_out_row_ids;  /* source row index in chosen side */
+} TqexTcrSetOpResult;
+
+/* Returns TQEX_TCR_RA_ABI_VERSION (1). */
+uint32_t tqex_tcr_ra_abi_version_v1(void);
+
+/* Evaluates window functions in input row order (re-scattered via inverse permutation). */
+int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
+                                const TqexTcrWindowSpec *spec,
+                                TqexTcrColumnView *dst_out,
+                                int32_t device_id);
+
+/* Evaluates UNION [ALL], INTERSECT [ALL], and EXCEPT [ALL] with NULL==NULL and NaN==NaN. */
+int32_t tqex_tcr_setop_eval_v1(const TqexTcrTableDesc *lhs_table,
+                               const TqexTcrTableDesc *rhs_table,
+                               const TqexTcrSetOpSpec *spec,
+                               TqexTcrSetOpResult *result_inout,
+                               int32_t device_id);
+
+/* Composable TCR filter/projection stage returning surviving input row IDs. */
+int32_t tqex_tcr_ra_filter_project_v1(const TqexTcrTableDesc *input_table,
+                                      const TqexExprProgramDesc *filter_pred_or_null,
+                                      const uint32_t *project_col_idxs,
+                                      uint32_t num_project_cols,
+                                      uint32_t *d_surviving_row_ids_out,
+                                      uint64_t *h_out_count,
+                                      int32_t device_id);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TQEX_TCR_RA_C_API_H */

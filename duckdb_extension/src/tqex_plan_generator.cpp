@@ -25,51 +25,85 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_top_n.hpp"
 
-#include <sstream>
+#include <type_traits>
 
 namespace duckdb {
 namespace tqex {
 
-string TqexPlanGenerator::JsonEscape(const string &value) {
-	std::ostringstream out;
-	for (auto ch : value) {
-		switch (ch) {
-		case '"':
-			out << "\\\"";
-			break;
-		case '\\':
-			out << "\\\\";
-			break;
-		case '\b':
-			out << "\\b";
-			break;
-		case '\f':
-			out << "\\f";
-			break;
-		case '\n':
-			out << "\\n";
-			break;
-		case '\r':
-			out << "\\r";
-			break;
-		case '\t':
-			out << "\\t";
-			break;
-		default:
-			if (static_cast<unsigned char>(ch) < 0x20) {
-				constexpr char hex[] = "0123456789abcdef";
-				out << "\\u00" << hex[(ch >> 4) & 0x0f] << hex[ch & 0x0f];
-			} else {
-				out << ch;
+namespace {
+class JsonWriter;
+void AppendExpression(JsonWriter &out, const Expression &expr, const string *alias = nullptr);
+void AppendOperator(JsonWriter &out, const LogicalOperator &op);
+
+// Fragments borrow values only for the enclosing insertion expression. They
+// never retain a plan or create an intermediate serialized child string.
+struct JsonStringFragment {
+	explicit JsonStringFragment(const string &value_p) : value(value_p) {}
+	const string &value;
+};
+struct ExpressionFragment {
+	ExpressionFragment(const Expression &value_p, const string *alias_p = nullptr)
+	    : value(value_p), alias(alias_p) {}
+	const Expression &value;
+	const string *alias;
+};
+struct OperatorFragment {
+	explicit OperatorFragment(const LogicalOperator &value_p) : value(value_p) {}
+	const LogicalOperator &value;
+};
+JsonStringFragment JsonString(const string &value) { return JsonStringFragment(value); }
+ExpressionFragment ExportExpression(const Expression &value) { return ExpressionFragment(value); }
+OperatorFragment ExportOperator(const LogicalOperator &value) { return OperatorFragment(value); }
+
+class JsonWriter {
+public:
+	explicit JsonWriter(string &output_p) : output(output_p) {}
+	JsonWriter &operator<<(const char *value) { output.append(value); return *this; }
+	JsonWriter &operator<<(const string &value) { output.append(value); return *this; }
+	template <class T, typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
+	JsonWriter &operator<<(T value) {
+		// Preserve the actual signed/unsigned carrier (including scan ROWID
+		// sentinels). The extension target remains C++11; integer to_string
+		// avoids iostream machinery without requiring C++17 charconv.
+		output.append(std::to_string(value));
+		return *this;
+	}
+	JsonWriter &operator<<(JsonStringFragment fragment) {
+		output.push_back('"');
+		for (auto ch : fragment.value) {
+			switch (ch) {
+			case '"': output.append("\\\""); break;
+			case '\\': output.append("\\\\"); break;
+			case '\b': output.append("\\b"); break;
+			case '\f': output.append("\\f"); break;
+			case '\n': output.append("\\n"); break;
+			case '\r': output.append("\\r"); break;
+			case '\t': output.append("\\t"); break;
+			default:
+				if (static_cast<unsigned char>(ch) < 0x20) {
+					constexpr char hex[] = "0123456789abcdef";
+					output.append("\\u00");
+					output.push_back(hex[(ch >> 4) & 0x0f]);
+					output.push_back(hex[ch & 0x0f]);
+				} else {
+					output.push_back(ch);
+				}
 			}
 		}
+		output.push_back('"');
+		return *this;
 	}
-	return out.str();
-}
-
-string TqexPlanGenerator::JsonString(const string &value) {
-	return "\"" + JsonEscape(value) + "\"";
-}
+	JsonWriter &operator<<(ExpressionFragment fragment) {
+		AppendExpression(*this, fragment.value, fragment.alias);
+		return *this;
+	}
+	JsonWriter &operator<<(OperatorFragment fragment) {
+		AppendOperator(*this, fragment.value);
+		return *this;
+	}
+private:
+	string &output;
+};
 
 static string TqexOperatorName(LogicalOperatorType type) {
 	switch (type) {
@@ -98,13 +132,13 @@ static string TqexOperatorName(LogicalOperatorType type) {
 	}
 }
 
-static void ExportExpressionList(std::ostringstream &out, const vector<unique_ptr<Expression>> &expressions) {
+static void ExportExpressionList(JsonWriter &out, const vector<unique_ptr<Expression>> &expressions) {
 	out << "[";
 	for (idx_t i = 0; i < expressions.size(); i++) {
 		if (i > 0) {
 			out << ",";
 		}
-		out << TqexPlanGenerator::ExportExpression(*expressions[i]);
+		out << ExportExpression(*expressions[i]);
 	}
 	out << "]";
 }
@@ -222,21 +256,21 @@ static string TqexOperatorFunctionName(ExpressionType type) {
 	return type_name;
 }
 
-static void ExportOrders(std::ostringstream &out, const vector<BoundOrderByNode> &orders) {
+static void ExportOrders(JsonWriter &out, const vector<BoundOrderByNode> &orders) {
 	out << "[";
 	for (idx_t i = 0; i < orders.size(); i++) {
 		if (i > 0) {
 			out << ",";
 		}
 		out << "{";
-		out << "\"expr\":" << TqexPlanGenerator::ExportExpression(*orders[i].expression);
+		out << "\"expr\":" << ExportExpression(*orders[i].expression);
 		out << ",\"desc\":" << (orders[i].type == OrderType::DESCENDING ? "true" : "false");
 		out << "}";
 	}
 	out << "]";
 }
 
-static void ExportLimitValue(std::ostringstream &out, const BoundLimitNode &node, const char *default_value) {
+static void ExportLimitValue(JsonWriter &out, const BoundLimitNode &node, const char *default_value) {
 	if (node.Type() == LimitNodeType::CONSTANT_VALUE) {
 		out << node.GetConstantValue();
 	} else {
@@ -244,8 +278,7 @@ static void ExportLimitValue(std::ostringstream &out, const BoundLimitNode &node
 	}
 }
 
-string TqexPlanGenerator::ExportExpression(const Expression &expr) {
-	std::ostringstream out;
+void AppendExpression(JsonWriter &out, const Expression &expr, const string *alias) {
 	out << "{";
 
 	switch (expr.expression_class) {
@@ -326,17 +359,17 @@ string TqexPlanGenerator::ExportExpression(const Expression &expr) {
 		break;
 	}
 
-	if (!expr.alias.empty()) {
+	if (alias) {
+		out << ",\"alias\":" << JsonString(*alias);
+	} else if (!expr.alias.empty()) {
 		out << ",\"alias\":" << JsonString(expr.alias);
 	} else {
 		out << ",\"alias\":" << JsonString(expr.ToString());
 	}
 	out << "}";
-	return out.str();
 }
 
-string TqexPlanGenerator::ExportOperator(const LogicalOperator &op) {
-	std::ostringstream out;
+void AppendOperator(JsonWriter &out, const LogicalOperator &op) {
 	out << "{";
 	out << "\"op\":" << JsonString(TqexOperatorName(op.type));
 
@@ -394,8 +427,10 @@ string TqexPlanGenerator::ExportOperator(const LogicalOperator &op) {
 				out << ",";
 			}
 			out << "{";
-			out << "\"expr\":" << ExportExpression(*op.expressions[i]);
-			out << ",\"alias\":" << JsonString(op.expressions[i]->alias.empty() ? op.expressions[i]->ToString() : op.expressions[i]->alias);
+			const auto &expression = *op.expressions[i];
+			const auto alias = expression.alias.empty() ? expression.ToString() : expression.alias;
+			out << "\"expr\":" << ExpressionFragment{expression, &alias};
+			out << ",\"alias\":" << JsonString(alias);
 			out << "}";
 		}
 		out << "]}";
@@ -487,11 +522,24 @@ string TqexPlanGenerator::ExportOperator(const LogicalOperator &op) {
 		out << ExportOperator(*op.children[i]);
 	}
 	out << "]}";
-	return out.str();
+}
+
+} // namespace
+
+string TqexPlanGenerator::ExportExpression(const Expression &expr) {
+	string output;
+	output.reserve(256);
+	JsonWriter writer(output);
+	AppendExpression(writer, expr);
+	return output;
 }
 
 string TqexPlanGenerator::CreatePlanJson(const LogicalOperator &root) {
-	return ExportOperator(root);
+	string output;
+	output.reserve(1024);
+	JsonWriter writer(output);
+	AppendOperator(writer, root);
+	return output;
 }
 
 } // namespace tqex

@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "date": "2026-09-02",
+  "workload": "TPC-H",
+  "scale_factor": 1,
+  "query_ids": [14],
+  "mode": "tqex-gpu",
+  "device": {
+    "name": "NVIDIA GeForce RTX 4090",
+    "memory_mib": 24564,
+    "driver": "610.47"
+  },
+  "software": {
+    "duckdb": "1.3.0",
+    "torch": "2.11.0",
+    "native_language": "C++20",
+    "native_runtime": "LibTorch/ATen"
+  },
+  "limits": {
+    "cpu_cores": 8,
+    "duckdb_memory_limit": "6GB",
+    "database_access": "read_only"
+  },
+  "timing": {
+    "warmups": 1,
+    "runs": 5,
+    "native_seconds": [
+      0.004919009981676936,
+      0.004969870991772041,
+      0.005078949005110189,
+      0.004843356000492349,
+      0.005259964993456379
+    ],
+    "duckdb_seconds": [
+      0.01160277400049381,
+      0.01059156600967981,
+      0.010032972990302369,
+      0.010494436981389299,
+      0.01061443000799045
+    ],
+    "native_median_ms": 4.969870991772041,
+    "duckdb_median_ms": 10.59156600967981,
+    "speedup_vs_duckdb": 2.1311551199648577,
+    "duckdb_gate": "PASS"
+  },
+  "resident_contract": {
+    "joined_result_cache_hit": true,
+    "joined_result_cache_accounted_bytes": 4027123,
+    "stage_scan_cache_hit": false,
+    "native_physical_children": 0,
+    "cpu_fallback_executions": 0
+  },
+  "nsight_systems": {
+    "legacy_oneshot_launches_per_query_approx": 2138171,
+    "persistent_cold_launches": 744,
+    "persistent_resident_cache_hit_launches": 269,
+    "capture_scope": "one synchronized cache-hit execution after one warm-up"
+  },
+  "legacy_baseline": {
+    "status": "UNAVAILABLE",
+    "error": "NotImplementedError: Unsupported scalar function: prefix (prefix(P_TYPE, 'PROMO'))"
+  },
+  "correctness": {
+    "duckdb_oracle": "exact",
+    "cpu_pure_gpu_hybrid_tests": "3 passed"
+  },
+  "acceptance_status": "NOT_MET",
+  "scope_note": "Focused Q14 evidence only. It passes the independent DuckDB 2x gate, but the legacy Python Q14 baseline is unavailable and this is not the required all-22 dual-baseline pure-GPU or hybrid acceptance report."
+}

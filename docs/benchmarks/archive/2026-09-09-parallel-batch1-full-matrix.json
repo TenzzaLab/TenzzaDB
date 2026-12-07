@@ -1,0 +1,3981 @@
+{
+  "scope": "ClickBench 1M full matrix after parallel native batch 1",
+  "hardware": "RTX 4090",
+  "rows": 1000000,
+  "timing_scope": "sql_to_python_tuple_rows_with_warm_residency_reuse_and_materialization_excluding_one_time_setup_and_validation_status",
+  "legacy_commit_sha": "2fffdf55aca706b506e179a08e465dca895da50d",
+  "warmups": 2,
+  "runs": 7,
+  "reports": [
+    {
+      "native_mode": "tqex-gpu",
+      "query_count": 43,
+      "acceptance": false,
+      "results": [
+        {
+          "qid": 1,
+          "sql": "SELECT COUNT(*) FROM hits;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "FAIL",
+          "native_ms": 0.35704299807548523,
+          "duckdb_ms": 0.2843000693246722,
+          "legacy_ms": 1.2126680230721831,
+          "speedup_vs_duckdb": 0.7962628334881003,
+          "speedup_vs_legacy": 3.3964201219703054,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.0003937359433621168,
+              0.0003443190362304449,
+              0.0009743639966472983,
+              0.0003332780906930566,
+              0.0003139510517939925,
+              0.00035704299807548523,
+              0.0003612850559875369
+            ],
+            "duckdb": [
+              0.000280537991784513,
+              0.0003026530612260103,
+              0.00028682895936071873,
+              0.0002652779221534729,
+              0.0002557639963924885,
+              0.0002843000693246722,
+              0.00028569798450917006
+            ],
+            "python": [
+              0.0011191950179636478,
+              0.0012217490002512932,
+              0.0013001029146835208,
+              0.001924087991937995,
+              0.0011328340042382479,
+              0.001180071965791285,
+              0.0012126680230721831
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 2,
+          "sql": "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "FAIL",
+          "native_ms": 0.9076950373128057,
+          "duckdb_ms": 0.47679292038083076,
+          "legacy_ms": 1.1812859447672963,
+          "speedup_vs_duckdb": 0.5252787563897637,
+          "speedup_vs_legacy": 1.3014128051910976,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0007305119652301073,
+              0.0010181700345128775,
+              0.0018976989667862654,
+              0.0009264659602195024,
+              0.0008445439161732793,
+              0.0009076950373128057,
+              0.0008647829527035356
+            ],
+            "duckdb": [
+              0.0004437570460140705,
+              0.00047679292038083076,
+              0.00044778408482670784,
+              0.000505173928104341,
+              0.00046922301407903433,
+              0.0019011730328202248,
+              0.001486730994656682
+            ],
+            "python": [
+              0.0012004260206595063,
+              0.0010755849070847034,
+              0.0010423120111227036,
+              0.0013611429603770375,
+              0.0015994809800758958,
+              0.0011812859447672963,
+              0.0009760330431163311
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 3,
+          "sql": "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "FAIL",
+          "native_ms": 0.896618003025651,
+          "duckdb_ms": 0.966152991168201,
+          "legacy_ms": 1.4552440261468291,
+          "speedup_vs_duckdb": 1.0775525228223202,
+          "speedup_vs_legacy": 1.6230368130419937,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0010021619964390993,
+              0.0009866319596767426,
+              0.0008615499828010798,
+              0.0008716200245544314,
+              0.0008960720151662827,
+              0.000896618003025651,
+              0.0010427199304103851
+            ],
+            "duckdb": [
+              0.0010458949254825711,
+              0.0009919219883158803,
+              0.0010382150067016482,
+              0.0009596690069884062,
+              0.000966152991168201,
+              0.000908578047528863,
+              0.0008913940982893109
+            ],
+            "python": [
+              0.001970818033441901,
+              0.0015721420058980584,
+              0.0014552440261468291,
+              0.0013606940628960729,
+              0.0017096300143748522,
+              0.0013762760208919644,
+              0.0013430339749902487
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 4,
+          "sql": "SELECT AVG(UserID) FROM hits;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "FAIL",
+          "native_ms": 0.7333729881793261,
+          "duckdb_ms": 0.6403439911082387,
+          "legacy_ms": 1.0295939864590764,
+          "speedup_vs_duckdb": 0.873149136155067,
+          "speedup_vs_legacy": 1.4039158832603713,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0007333729881793261,
+              0.0014533450594171882,
+              0.0007807749789208174,
+              0.0007188289891928434,
+              0.0007834960706532001,
+              0.0007063660304993391,
+              0.0006361489649862051
+            ],
+            "duckdb": [
+              0.0006403439911082387,
+              0.0006094929995015264,
+              0.0006008540512993932,
+              0.0005927569000050426,
+              0.00137549196369946,
+              0.0007933239685371518,
+              0.0008986630709841847
+            ],
+            "python": [
+              0.0011443489929661155,
+              0.001097458996810019,
+              0.0010295939864590764,
+              0.0011640640441328287,
+              0.001013242988847196,
+              0.0009952730033546686,
+              0.0009892130037769675
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 5,
+          "sql": "SELECT COUNT(DISTINCT UserID) FROM hits;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "FAIL",
+          "native_ms": 1.010735984891653,
+          "duckdb_ms": 3.3741029910743237,
+          "legacy_ms": 1.3887230306863785,
+          "speedup_vs_duckdb": 3.338263445162699,
+          "speedup_vs_legacy": 1.3739720871175316,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.001010735984891653,
+              0.0009970939718186855,
+              0.0012641119537875056,
+              0.0009981989860534668,
+              0.0009506819769740105,
+              0.0010158559307456017,
+              0.0010211740154772997
+            ],
+            "duckdb": [
+              0.0036810029996559024,
+              0.0034299619728699327,
+              0.0033741029910743237,
+              0.003250972949899733,
+              0.0033846109872683883,
+              0.0032535858917981386,
+              0.0031969189876690507
+            ],
+            "python": [
+              0.0013887230306863785,
+              0.0014462480321526527,
+              0.0014827520353719592,
+              0.0014687390066683292,
+              0.0013049700064584613,
+              0.0013098180061206222,
+              0.0012326360447332263
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 6,
+          "sql": "SELECT COUNT(DISTINCT SearchPhrase) FROM hits;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "PASS",
+          "native_ms": 0.3869489300996065,
+          "duckdb_ms": 3.686454030685127,
+          "legacy_ms": 1.25484901946038,
+          "speedup_vs_duckdb": 9.526978223550529,
+          "speedup_vs_legacy": 3.242931875111692,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.0003869489300996065,
+              0.0003969030221924186,
+              0.00034742802381515503,
+              0.00040956505108624697,
+              0.0004258319968357682,
+              0.0003824539016932249,
+              0.00036360102239996195
+            ],
+            "duckdb": [
+              0.003796473960392177,
+              0.0036864540306851268,
+              0.0037447470240294933,
+              0.0036119939759373665,
+              0.004344682092778385,
+              0.003611493040807545,
+              0.003552724956534803
+            ],
+            "python": [
+              0.0016190489986911416,
+              0.001319152070209384,
+              0.00125484901946038,
+              0.0011874299962073565,
+              0.0012172890128567815,
+              0.0016103140078485012,
+              0.0011533810757100582
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 7,
+          "sql": "SELECT MIN(EventDate), MAX(EventDate) FROM hits;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "FAIL",
+          "native_ms": 0.9486839408054948,
+          "duckdb_ms": 0.41198497638106346,
+          "legacy_ms": 1.3843269553035498,
+          "speedup_vs_duckdb": 0.4342700014835934,
+          "speedup_vs_legacy": 1.4592077463946165,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0009486839408054948,
+              0.0009490539086982608,
+              0.0010030140401795506,
+              0.0009509950177744031,
+              0.0009353630011901259,
+              0.0009156609885394573,
+              0.0009017559932544827
+            ],
+            "duckdb": [
+              0.00045798602513968945,
+              0.0004435779992491007,
+              0.0003872540546581149,
+              0.00037822697777301073,
+              0.00042174500413239,
+              0.0004081230144947767,
+              0.00041198497638106346
+            ],
+            "python": [
+              0.0014141449937596917,
+              0.0011309150140732527,
+              0.0024011980276554823,
+              0.0016646060394123197,
+              0.0012474310351535678,
+              0.0010668060276657343,
+              0.0013843269553035498
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 8,
+          "sql": "SELECT AdvEngineID, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 5 rows; DuckDB: exact schema and exact 5 rows; native: exact schema and exact 5 rows",
+          "status": "FAIL",
+          "native_ms": 1.9096730975434184,
+          "duckdb_ms": 0.6610710406675935,
+          "legacy_ms": 2.6702499017119408,
+          "speedup_vs_duckdb": 0.34616974052678845,
+          "speedup_vs_legacy": 1.398275917038848,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0020140580600127578,
+              0.0019096730975434184,
+              0.0018529290100559592,
+              0.0019343870226293802,
+              0.001999006955884397,
+              0.0017877069767564535,
+              0.001843088073655963
+            ],
+            "duckdb": [
+              0.0006428959313780069,
+              0.0006610710406675935,
+              0.0006529949605464935,
+              0.0006278479704633355,
+              0.0017239879816770554,
+              0.0007663680007681251,
+              0.0006717999931424856
+            ],
+            "python": [
+              0.002399866934865713,
+              0.002249288954772055,
+              0.0024223560467362404,
+              0.003894735942594707,
+              0.0026702499017119408,
+              0.0034382850863039494,
+              0.0034154329914599657
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 9,
+          "sql": "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID ORDER BY u DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.085343982093036,
+          "duckdb_ms": 5.198335042223334,
+          "legacy_ms": 3.0660280026495457,
+          "speedup_vs_duckdb": 1.6848478070496655,
+          "speedup_vs_legacy": 0.993739440543551,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0029799530748277903,
+              0.003144160029478371,
+              0.002990690991282463,
+              0.0030738840578123927,
+              0.003085343982093036,
+              0.003103237017057836,
+              0.0032471129670739174
+            ],
+            "duckdb": [
+              0.005571681074798107,
+              0.005202519008889794,
+              0.005572200985625386,
+              0.005198335042223334,
+              0.005118464934639633,
+              0.004744629957713187,
+              0.0047427419340237975
+            ],
+            "python": [
+              0.002936071017757058,
+              0.0037670519668608904,
+              0.0036284280940890312,
+              0.0028698730748146772,
+              0.0028095809975638986,
+              0.0037829449865967035,
+              0.0030660280026495457
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 10,
+          "sql": "SELECT RegionID, SUM(AdvEngineID), COUNT(*) AS c, AVG(ResolutionWidth), COUNT(DISTINCT UserID) FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 8.418985991738737,
+          "duckdb_ms": 7.63349502813071,
+          "legacy_ms": 3.871457069180906,
+          "speedup_vs_duckdb": 0.9067000510062848,
+          "speedup_vs_legacy": 0.45984837995690153,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.008418985991738737,
+              0.008053577970713377,
+              0.008182334946468472,
+              0.010887174983508885,
+              0.00806059897877276,
+              0.008704505977220833,
+              0.008536036009900272
+            ],
+            "duckdb": [
+              0.00852569006383419,
+              0.008809582912363112,
+              0.007287624990567565,
+              0.008304391987621784,
+              0.007276128977537155,
+              0.00763349502813071,
+              0.007283603074029088
+            ],
+            "python": [
+              0.0039459370309486985,
+              0.0041979539673775434,
+              0.003871457069180906,
+              0.003652087994851172,
+              0.004905386944301426,
+              0.0038013699231669307,
+              0.0038338949671015143
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 11,
+          "sql": "SELECT MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhoneModel ORDER BY u DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.614995046518743,
+          "duckdb_ms": 2.0074459025636315,
+          "legacy_ms": 3.924611024558544,
+          "speedup_vs_duckdb": 0.5553108307843495,
+          "speedup_vs_legacy": 1.0856476908143935,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.003419148037210107,
+              0.0030857459641993046,
+              0.003614995046518743,
+              0.0036719919880852103,
+              0.0036037719110026956,
+              0.00564040697645396,
+              0.0036721850046887994
+            ],
+            "duckdb": [
+              0.0026263990439474583,
+              0.0020074459025636315,
+              0.001596200978383422,
+              0.0016650829929858446,
+              0.0015688480343669653,
+              0.0024844169383868575,
+              0.0021262079244479537
+            ],
+            "python": [
+              0.003924611024558544,
+              0.005964283016510308,
+              0.0047023179940879345,
+              0.0035528859589248896,
+              0.004407648928463459,
+              0.0033433529315516353,
+              0.0027311040321365
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 12,
+          "sql": "SELECT MobilePhone, MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhone, MobilePhoneModel ORDER BY u DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.8006380200386047,
+          "duckdb_ms": 1.9026160007342696,
+          "legacy_ms": 3.039407078176737,
+          "speedup_vs_duckdb": 0.5006043697670908,
+          "speedup_vs_legacy": 0.7997096966750504,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0037105369847267866,
+              0.004129898035898805,
+              0.003985007060691714,
+              0.003500242019072175,
+              0.003492110059596598,
+              0.004231728031300008,
+              0.0038006380200386047
+            ],
+            "duckdb": [
+              0.0019905229564756155,
+              0.0029765929793938994,
+              0.002000881009735167,
+              0.0018444079905748367,
+              0.0018626450328156352,
+              0.0019026160007342696,
+              0.0018760079983621836
+            ],
+            "python": [
+              0.0030281980289146304,
+              0.002817900967784226,
+              0.002891315962187946,
+              0.0032121280673891306,
+              0.0034311230992898345,
+              0.003039407078176737,
+              0.0032673380337655544
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 13,
+          "sql": "SELECT SearchPhrase, COUNT(*) AS c FROM hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.328806022182107,
+          "duckdb_ms": 2.546421019360423,
+          "legacy_ms": 2.39288795273751,
+          "speedup_vs_duckdb": 0.7649652765561831,
+          "speedup_vs_legacy": 0.718842713210702,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0033011760096997023,
+              0.003337759990245104,
+              0.003328806022182107,
+              0.0031118779443204403,
+              0.004667063942179084,
+              0.0029918700456619263,
+              0.0035117040388286114
+            ],
+            "duckdb": [
+              0.002517996937967837,
+              0.0026312089757993817,
+              0.002563247922807932,
+              0.0025868481025099754,
+              0.002390282927080989,
+              0.0024067029589787126,
+              0.002546421019360423
+            ],
+            "python": [
+              0.00239288795273751,
+              0.002283651032485068,
+              0.0043064989149570465,
+              0.0029330860124900937,
+              0.0025144440587610006,
+              0.0022364649921655655,
+              0.0022513680160045624
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 14,
+          "sql": "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.7520560435950756,
+          "duckdb_ms": 3.1874419655650854,
+          "legacy_ms": 2.716252929531038,
+          "speedup_vs_duckdb": 0.8495187514605995,
+          "speedup_vs_legacy": 0.7239371954925355,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.003575257956981659,
+              0.0034333899384364486,
+              0.007073402986861765,
+              0.0033391249598935246,
+              0.00721047492697835,
+              0.0037520560435950756,
+              0.003786318004131317
+            ],
+            "duckdb": [
+              0.0031874419655650854,
+              0.0029930899618193507,
+              0.004281872068531811,
+              0.003407183918170631,
+              0.00301057705655694,
+              0.0029623890295624733,
+              0.005748147959820926
+            ],
+            "python": [
+              0.0027024350129067898,
+              0.002716252929531038,
+              0.0027080479776486754,
+              0.0036079989513382316,
+              0.0028597230557352304,
+              0.0028072019340470433,
+              0.002651971997693181
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 15,
+          "sql": "SELECT SearchEngineID, SearchPhrase, COUNT(*) AS c FROM hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, SearchPhrase ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 2.8959239134564996,
+          "duckdb_ms": 2.485811011865735,
+          "legacy_ms": 2.4794319178909063,
+          "speedup_vs_duckdb": 0.8583827083007632,
+          "speedup_vs_legacy": 0.8561799246070387,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.003040249925106764,
+              0.0028959239134564996,
+              0.002629557973705232,
+              0.0026094031054526567,
+              0.004455748945474625,
+              0.002900677965953946,
+              0.0027778149815276265
+            ],
+            "duckdb": [
+              0.0025261209812015295,
+              0.002485811011865735,
+              0.002890306990593672,
+              0.0025393409887328744,
+              0.0024441590066999197,
+              0.002331772935576737,
+              0.0024473329540342093
+            ],
+            "python": [
+              0.002436509937979281,
+              0.0024794319178909063,
+              0.002454793080687523,
+              0.00261398300062865,
+              0.0025842860341072083,
+              0.00236083404161036,
+              0.0026958950329571962
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 16,
+          "sql": "SELECT UserID, COUNT(*) FROM hits GROUP BY UserID ORDER BY COUNT(*) DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 2.4201280903071165,
+          "duckdb_ms": 3.7319579860195518,
+          "legacy_ms": 1.6955930041149259,
+          "speedup_vs_duckdb": 1.5420497786734761,
+          "speedup_vs_legacy": 0.7006211823688032,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0021766499849036336,
+              0.002572939032688737,
+              0.005596354021690786,
+              0.005085343029350042,
+              0.0024201280903071165,
+              0.0023426319239661098,
+              0.0023948190500959754
+            ],
+            "duckdb": [
+              0.0037319579860195518,
+              0.0036245069932192564,
+              0.003937936038710177,
+              0.004819806898012757,
+              0.0036778009962290525,
+              0.00539569603279233,
+              0.003665136988274753
+            ],
+            "python": [
+              0.0016622260445728898,
+              0.0016955930041149259,
+              0.001583361066877842,
+              0.0015741379465907812,
+              0.0025042700581252575,
+              0.0029770659748464823,
+              0.0017562879947945476
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 17,
+          "sql": "SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.2341049518436193,
+          "duckdb_ms": 5.63345302361995,
+          "legacy_ms": 2.6962130796164274,
+          "speedup_vs_duckdb": 1.7418893658378554,
+          "speedup_vs_legacy": 0.8336813800923302,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.004347312031313777,
+              0.0029047710122540593,
+              0.0049320809775963426,
+              0.003001112025231123,
+              0.0032341049518436193,
+              0.0032725390046834946,
+              0.003001712029799819
+            ],
+            "duckdb": [
+              0.006206511985510588,
+              0.004947944078594446,
+              0.006832309998571873,
+              0.00563345302361995,
+              0.006985149928368628,
+              0.005141812958754599,
+              0.005186566966585815
+            ],
+            "python": [
+              0.003426300943829119,
+              0.0026962130796164274,
+              0.004037494072690606,
+              0.0031400159932672977,
+              0.0026659410214051604,
+              0.0025967530673369765,
+              0.002568577998317778
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 18,
+          "sql": "SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded Q18 unordered groups, 10 rows; DuckDB: valid bounded Q18 unordered groups, 10 rows; native: valid bounded Q18 unordered groups, 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.390445956028998,
+          "duckdb_ms": 4.922055988572538,
+          "legacy_ms": 2.333846059627831,
+          "speedup_vs_duckdb": 1.4517429424940347,
+          "speedup_vs_legacy": 0.6883596110646484,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.003903790027834475,
+              0.003390445956028998,
+              0.003412583959288895,
+              0.0030384400160983205,
+              0.003153227036818862,
+              0.002965204999782145,
+              0.004456418100744486
+            ],
+            "duckdb": [
+              0.004858704982325435,
+              0.004850042052567005,
+              0.004922055988572538,
+              0.006427846965380013,
+              0.006237361929379404,
+              0.005872545065358281,
+              0.004828314995393157
+            ],
+            "python": [
+              0.0021694429451599717,
+              0.0023560719564557076,
+              0.0038455670000985265,
+              0.002704028971493244,
+              0.002333846059627831,
+              0.0022927389945834875,
+              0.0022231569746509194
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 19,
+          "sql": "SELECT UserID, extract(minute FROM EventTime) AS m, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, m, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: valid bounded nondeterministic window, 10 rows",
+          "status": "FAIL",
+          "native_ms": 4.570857970975339,
+          "duckdb_ms": 12.608482036739588,
+          "legacy_ms": 3.7387529155239463,
+          "speedup_vs_duckdb": 2.75844975206026,
+          "speedup_vs_legacy": 0.8179542963847908,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.004570857970975339,
+              0.00806086603552103,
+              0.004266486037522554,
+              0.004114891053177416,
+              0.006223908043466508,
+              0.005110556958243251,
+              0.004194051958620548
+            ],
+            "duckdb": [
+              0.01011762605048716,
+              0.009248127928003669,
+              0.010719525977037847,
+              0.01294258690904826,
+              0.013632026966661215,
+              0.012608482036739588,
+              0.01336243492551148
+            ],
+            "python": [
+              0.0036494439700618386,
+              0.004559302935376763,
+              0.0045397019712254405,
+              0.003799434984102845,
+              0.0033661710331216455,
+              0.0037387529155239463,
+              0.0036668910179287195
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 20,
+          "sql": "SELECT UserID FROM hits WHERE UserID = 435090932899640449;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 0 rows; DuckDB: exact schema and exact 0 rows; native: exact schema and exact 0 rows",
+          "status": "FAIL",
+          "native_ms": 4.468202008865774,
+          "duckdb_ms": 0.31573406886309385,
+          "legacy_ms": 0.9491209639236331,
+          "speedup_vs_duckdb": 0.07066244279838213,
+          "speedup_vs_legacy": 0.21241675332502744,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.005301204975694418,
+              0.004468202008865774,
+              0.005014260997995734,
+              0.004410493071191013,
+              0.004394640913233161,
+              0.004557823995128274,
+              0.004459316958673298
+            ],
+            "duckdb": [
+              0.00033548602368682623,
+              0.0003326539881527424,
+              0.00029356207232922316,
+              0.0003001970471814275,
+              0.000324703985825181,
+              0.00031407398637384176,
+              0.00031573406886309385
+            ],
+            "python": [
+              0.0010144159896299243,
+              0.0009491209639236331,
+              0.0009755459614098072,
+              0.0009071320528164506,
+              0.0009029860375449061,
+              0.0009368069004267454,
+              0.0011037160875275731
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 21,
+          "sql": "SELECT COUNT(*) FROM hits WHERE URL LIKE '%google%';",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "PASS",
+          "native_ms": 0.9169959230348468,
+          "duckdb_ms": 7.257641991600394,
+          "legacy_ms": 32.08930708933622,
+          "speedup_vs_duckdb": 7.91458479725934,
+          "speedup_vs_legacy": 34.99394739197416,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.0010751249501481652,
+              0.0008541028946638107,
+              0.0009169959230348468,
+              0.0008681640028953552,
+              0.00100801105145365,
+              0.0009436969412490726,
+              0.0008859500521793962
+            ],
+            "duckdb": [
+              0.007201489992439747,
+              0.007447089999914169,
+              0.008321770932525396,
+              0.007257641991600394,
+              0.007229143986478448,
+              0.006991268019191921,
+              0.00768595898989588
+            ],
+            "python": [
+              0.031148235080763698,
+              0.03213877696543932,
+              0.032089307089336216,
+              0.03312935389112681,
+              0.03296404401771724,
+              0.03181973495520651,
+              0.03151058696676046
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 22,
+          "sql": "SELECT SearchPhrase, MIN(URL), COUNT(*) AS c FROM hits WHERE URL LIKE '%google%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "PASS",
+          "native_ms": 2.474860055372119,
+          "duckdb_ms": 5.168752046301961,
+          "legacy_ms": 34.10690696910024,
+          "speedup_vs_duckdb": 2.0885027559769593,
+          "speedup_vs_legacy": 13.78134771502138,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.003791587078012526,
+              0.002474860055372119,
+              0.0022164529655128717,
+              0.004077628022059798,
+              0.0032771140104159713,
+              0.00213452591560781,
+              0.0019511510618031025
+            ],
+            "duckdb": [
+              0.0050269089406356215,
+              0.004875682992860675,
+              0.004888952011242509,
+              0.006461016950197518,
+              0.005168752046301961,
+              0.006126237916760147,
+              0.0062355350237339735
+            ],
+            "python": [
+              0.0335612929193303,
+              0.03461367008276284,
+              0.03426472598221153,
+              0.03740805096458644,
+              0.03403943998273462,
+              0.03410690696910024,
+              0.03357955010142177
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 23,
+          "sql": "SELECT SearchPhrase, MIN(URL), MIN(Title), COUNT(*) AS c, COUNT(DISTINCT UserID) FROM hits WHERE Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: valid bounded nondeterministic window, 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.1541279749944806,
+          "duckdb_ms": 5.866263993084431,
+          "legacy_ms": 44.63780298829079,
+          "speedup_vs_duckdb": 1.8598687306258384,
+          "speedup_vs_legacy": 14.15218511809715,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.006022601039148867,
+              0.003933032974600792,
+              0.002924676053225994,
+              0.006930014002136886,
+              0.0031541279749944806,
+              0.0028632470639422536,
+              0.0030776659259572625
+            ],
+            "duckdb": [
+              0.0057995900278910995,
+              0.005866263993084431,
+              0.006977404933422804,
+              0.005832085036672652,
+              0.006002806010656059,
+              0.005767358001321554,
+              0.008096373989246786
+            ],
+            "python": [
+              0.044148389948531985,
+              0.04463780298829079,
+              0.04606111301109195,
+              0.044463915983214974,
+              0.04735452902968973,
+              0.04378983599599451,
+              0.045245943940244615
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 24,
+          "sql": "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "PASS",
+          "native_ms": 6.7658169427886605,
+          "duckdb_ms": 14.979438972659409,
+          "legacy_ms": 51.30692000966519,
+          "speedup_vs_duckdb": 2.21398821447944,
+          "speedup_vs_legacy": 7.583255716717347,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.0067658169427886605,
+              0.008661952917464077,
+              0.0067348090233281255,
+              0.006501798052340746,
+              0.006993463961407542,
+              0.006850835983641446,
+              0.0066928500309586525
+            ],
+            "duckdb": [
+              0.014473695075139403,
+              0.016668012947775424,
+              0.014979438972659409,
+              0.015394335961900651,
+              0.013279392034746706,
+              0.013470654026605189,
+              0.016310187987983227
+            ],
+            "python": [
+              0.049909977009519935,
+              0.053061870974488556,
+              0.1321122710360214,
+              0.05130692000966519,
+              0.05074819200672209,
+              0.05112444702535868,
+              0.05260880303103477
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 25,
+          "sql": "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY EventTime LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic EventTime boundary, 10 rows; DuckDB: valid bounded nondeterministic EventTime boundary, 10 rows; native: valid bounded nondeterministic EventTime boundary, 10 rows",
+          "status": "FAIL",
+          "native_ms": 2.2630119929090142,
+          "duckdb_ms": 2.317819045856595,
+          "legacy_ms": 2.186918049119413,
+          "speedup_vs_duckdb": 1.024218631239832,
+          "speedup_vs_legacy": 0.9663749268549896,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.002695503062568605,
+              0.0022422020556405187,
+              0.0021464580204337835,
+              0.002582177985459566,
+              0.0022189189912751317,
+              0.0022799790604040027,
+              0.0022630119929090142
+            ],
+            "duckdb": [
+              0.0022836599964648485,
+              0.0023955630604177713,
+              0.002440331969410181,
+              0.002317819045856595,
+              0.0021716069895774126,
+              0.002496998989954591,
+              0.002265829942189157
+            ],
+            "python": [
+              0.0017802619840949774,
+              0.001726282062008977,
+              0.0029295410495251417,
+              0.004667595960199833,
+              0.002186918049119413,
+              0.0019214419880881906,
+              0.00219184800516814
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 26,
+          "sql": "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY SearchPhrase LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 6.536273984238505,
+          "duckdb_ms": 1.3088990235701203,
+          "legacy_ms": 1.7057840013876557,
+          "speedup_vs_duckdb": 0.20025155413105145,
+          "speedup_vs_legacy": 0.2609719246012274,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.008548859041184187,
+              0.006489879917353392,
+              0.006536273984238505,
+              0.006411934969946742,
+              0.006702454993501306,
+              0.007817920995876193,
+              0.006277814973145723
+            ],
+            "duckdb": [
+              0.0018217539181932807,
+              0.0015489120269194245,
+              0.0013088990235701203,
+              0.0012594859581440687,
+              0.0012396819656714797,
+              0.0013209499884396791,
+              0.0011215420672670007
+            ],
+            "python": [
+              0.0017845049733296037,
+              0.00185866910032928,
+              0.001584826037287712,
+              0.0017057840013876557,
+              0.0014967150054872036,
+              0.0015856859972700477,
+              0.0026252720272168517
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 27,
+          "sql": "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY EventTime, SearchPhrase LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 10.305240983143449,
+          "duckdb_ms": 1.382332993671298,
+          "legacy_ms": 2.200585091486573,
+          "speedup_vs_duckdb": 0.13413883245742783,
+          "speedup_vs_legacy": 0.21354038154819743,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.012191031011752784,
+              0.009449459961615503,
+              0.009196280036121607,
+              0.011305705993436277,
+              0.010305240983143449,
+              0.008773630019277334,
+              0.010809154016897082
+            ],
+            "duckdb": [
+              0.0014093810459598899,
+              0.001375196035951376,
+              0.00225501402746886,
+              0.001863268087618053,
+              0.001382332993671298,
+              0.0012700000079348683,
+              0.0013669409090653062
+            ],
+            "python": [
+              0.002232904080301523,
+              0.002304408000782132,
+              0.00233391800429672,
+              0.0022005850914865732,
+              0.002046087058261037,
+              0.002128305030055344,
+              0.0020888240542262793
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 28,
+          "sql": "SELECT CounterID, AVG(length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY CounterID HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 2 rows; DuckDB: exact schema and exact 2 rows; native: exact schema and exact 2 rows",
+          "status": "FAIL",
+          "native_ms": 11.572413961403072,
+          "duckdb_ms": 8.163193007931113,
+          "legacy_ms": 9.946053032763302,
+          "speedup_vs_duckdb": 0.7054010541929651,
+          "speedup_vs_legacy": 0.8594622579122995,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.011790585005655885,
+              0.011792246019467711,
+              0.010327020077966154,
+              0.011494199046865106,
+              0.010305610951036215,
+              0.013559643062762916,
+              0.011572413961403072
+            ],
+            "duckdb": [
+              0.008163193007931113,
+              0.008000566973350942,
+              0.007630416075699031,
+              0.008695538970641792,
+              0.008505637990310788,
+              0.007706450996920466,
+              0.009795445017516613
+            ],
+            "python": [
+              0.010696585988625884,
+              0.009656034060753882,
+              0.009946053032763302,
+              0.009826241992413998,
+              0.010463950922712684,
+              0.009719547932036221,
+              0.010294555919244885
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 29,
+          "sql": "SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 2 rows; DuckDB: exact schema and exact 2 rows; native: exact schema and exact 2 rows",
+          "status": "PASS",
+          "native_ms": 16.031123930588365,
+          "duckdb_ms": 89.60340998601168,
+          "legacy_ms": 302.63051693327725,
+          "speedup_vs_duckdb": 5.589340483797452,
+          "speedup_vs_legacy": 18.877685572365873,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.016914025996811688,
+              0.015186258009634912,
+              0.016031123930588365,
+              0.015792727936059237,
+              0.015267686918377876,
+              0.01751756004523486,
+              0.018215163960121572
+            ],
+            "duckdb": [
+              0.08960340998601168,
+              0.09289312001783401,
+              0.08862448297441006,
+              0.10290430800523609,
+              0.0864383359439671,
+              0.08256081107538193,
+              0.10217791702598333
+            ],
+            "python": [
+              0.30263051693327725,
+              0.28819444007240236,
+              0.29205795493908226,
+              0.2977567119523883,
+              0.3075467550661415,
+              0.30694727995432913,
+              0.3054918950656429
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 30,
+          "sql": "SELECT SUM(ResolutionWidth), SUM(ResolutionWidth + 1), SUM(ResolutionWidth + 2), SUM(ResolutionWidth + 3), SUM(ResolutionWidth + 4), SUM(ResolutionWidth + 5), SUM(ResolutionWidth + 6), SUM(ResolutionWidth + 7), SUM(ResolutionWidth + 8), SUM(ResolutionWidth + 9), SUM(ResolutionWidth + 10), SUM(ResolutionWidth + 11), SUM(ResolutionWidth + 12), SUM(ResolutionWidth + 13), SUM(ResolutionWidth + 14), SUM(ResolutionWidth + 15), SUM(ResolutionWidth + 16), SUM(ResolutionWidth + 17), SUM(ResolutionWidth + 18), SUM(ResolutionWidth + 19), SUM(ResolutionWidth + 20), SUM(ResolutionWidth + 21), SUM(ResolutionWidth + 22), SUM(ResolutionWidth + 23), SUM(ResolutionWidth + 24), SUM(ResolutionWidth + 25), SUM(ResolutionWidth + 26), SUM(ResolutionWidth + 27), SUM(ResolutionWidth + 28), SUM(ResolutionWidth + 29), SUM(ResolutionWidth + 30), SUM(ResolutionWidth + 31), SUM(ResolutionWidth + 32), SUM(ResolutionWidth + 33), SUM(ResolutionWidth + 34), SUM(ResolutionWidth + 35), SUM(ResolutionWidth + 36), SUM(ResolutionWidth + 37), SUM(ResolutionWidth + 38), SUM(ResolutionWidth + 39), SUM(ResolutionWidth + 40), SUM(ResolutionWidth + 41), SUM(ResolutionWidth + 42), SUM(ResolutionWidth + 43), SUM(ResolutionWidth + 44), SUM(ResolutionWidth + 45), SUM(ResolutionWidth + 46), SUM(ResolutionWidth + 47), SUM(ResolutionWidth + 48), SUM(ResolutionWidth + 49), SUM(ResolutionWidth + 50), SUM(ResolutionWidth + 51), SUM(ResolutionWidth + 52), SUM(ResolutionWidth + 53), SUM(ResolutionWidth + 54), SUM(ResolutionWidth + 55), SUM(ResolutionWidth + 56), SUM(ResolutionWidth + 57), SUM(ResolutionWidth + 58), SUM(ResolutionWidth + 59), SUM(ResolutionWidth + 60), SUM(ResolutionWidth + 61), SUM(ResolutionWidth + 62), SUM(ResolutionWidth + 63), SUM(ResolutionWidth + 64), SUM(ResolutionWidth + 65), SUM(ResolutionWidth + 66), SUM(ResolutionWidth + 67), SUM(ResolutionWidth + 68), SUM(ResolutionWidth + 69), SUM(ResolutionWidth + 70), SUM(ResolutionWidth + 71), SUM(ResolutionWidth + 72), SUM(ResolutionWidth + 73), SUM(ResolutionWidth + 74), SUM(ResolutionWidth + 75), SUM(ResolutionWidth + 76), SUM(ResolutionWidth + 77), SUM(ResolutionWidth + 78), SUM(ResolutionWidth + 79), SUM(ResolutionWidth + 80), SUM(ResolutionWidth + 81), SUM(ResolutionWidth + 82), SUM(ResolutionWidth + 83), SUM(ResolutionWidth + 84), SUM(ResolutionWidth + 85), SUM(ResolutionWidth + 86), SUM(ResolutionWidth + 87), SUM(ResolutionWidth + 88), SUM(ResolutionWidth + 89) FROM hits;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "FAIL",
+          "native_ms": 6.891640019603074,
+          "duckdb_ms": 4.34052397031337,
+          "legacy_ms": 12.96823495067656,
+          "speedup_vs_duckdb": 0.6298245349389802,
+          "speedup_vs_legacy": 1.8817342336205585,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0060967159224674106,
+              0.00743354600854218,
+              0.007071945001371205,
+              0.009273619041778147,
+              0.006891640019603074,
+              0.005769734038040042,
+              0.005543340928852558
+            ],
+            "duckdb": [
+              0.003935605054721236,
+              0.006134914001449943,
+              0.004426553030498326,
+              0.004375213989987969,
+              0.0037817200645804405,
+              0.003993051941506565,
+              0.00434052397031337
+            ],
+            "python": [
+              0.012370737036690116,
+              0.012634236016310751,
+              0.013513340032659471,
+              0.012563921976834536,
+              0.013695609988644719,
+              0.013631787966005504,
+              0.01296823495067656
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 31,
+          "sql": "SELECT SearchEngineID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, ClientIP ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: valid bounded nondeterministic window, 10 rows",
+          "status": "PASS",
+          "native_ms": 0.7731069345027208,
+          "duckdb_ms": 2.7267520781606436,
+          "legacy_ms": 3.819297067821026,
+          "speedup_vs_duckdb": 3.527005070669234,
+          "speedup_vs_legacy": 4.940192484856808,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.0012679500505328178,
+              0.0008293470600619912,
+              0.0007736909901723266,
+              0.0007731069345027208,
+              0.0007721650181338191,
+              0.0007405469659715891,
+              0.0007487899856641889
+            ],
+            "duckdb": [
+              0.003769149072468281,
+              0.003185369074344635,
+              0.002612435957416892,
+              0.0027267520781606436,
+              0.0025110000278800726,
+              0.002429087064228952,
+              0.003046387922950089
+            ],
+            "python": [
+              0.003796685952693224,
+              0.0045625800266861916,
+              0.0037724010180681944,
+              0.003819297067821026,
+              0.003617258043959737,
+              0.004995240946300328,
+              0.004369494970887899
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 32,
+          "sql": "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits WHERE SearchPhrase <> '' GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded Q32/Q33 validated composite groups, 10 rows; DuckDB: valid bounded Q32/Q33 validated composite groups, 10 rows; native: valid bounded Q32/Q33 validated composite groups, 10 rows",
+          "status": "PASS",
+          "native_ms": 0.8629369549453259,
+          "duckdb_ms": 3.5983569687232375,
+          "legacy_ms": 4.758173017762601,
+          "speedup_vs_duckdb": 4.169895550424333,
+          "speedup_vs_legacy": 5.513928903489909,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.0010616349754855037,
+              0.0008629369549453259,
+              0.0008416430791839957,
+              0.0008120510028675199,
+              0.0008190369699150324,
+              0.0010917270556092262,
+              0.0012715909397229552
+            ],
+            "duckdb": [
+              0.005861982004716992,
+              0.0035983569687232375,
+              0.0035212849033996463,
+              0.003394083003513515,
+              0.005096826935186982,
+              0.003668830031529069,
+              0.003229230991564691
+            ],
+            "python": [
+              0.004078926984220743,
+              0.004968176013790071,
+              0.005521521903574467,
+              0.005435175960883498,
+              0.004758173017762601,
+              0.004225964075885713,
+              0.004080858081579208
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 33,
+          "sql": "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded Q32/Q33 validated composite groups, 10 rows; DuckDB: valid bounded Q32/Q33 validated composite groups, 10 rows; native: valid bounded Q32/Q33 validated composite groups, 10 rows",
+          "status": "FAIL",
+          "native_ms": 7.414758903905749,
+          "duckdb_ms": 18.13686895184219,
+          "legacy_ms": 3.8301970344036818,
+          "speedup_vs_duckdb": 2.4460497214937806,
+          "speedup_vs_legacy": 0.5165639347202662,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.009002605103887618,
+              0.0074780459981411695,
+              0.007414758903905749,
+              0.00733423896599561,
+              0.008006914053112268,
+              0.007374648004770279,
+              0.007248956011608243
+            ],
+            "duckdb": [
+              0.018843010999262333,
+              0.021400085068307817,
+              0.019939891062676907,
+              0.01813686895184219,
+              0.017743168980814517,
+              0.017202513990923762,
+              0.016503876890055835
+            ],
+            "python": [
+              0.0038301970344036818,
+              0.003648584010079503,
+              0.005722764995880425,
+              0.004255100968293846,
+              0.00509511202108115,
+              0.003262113081291318,
+              0.003071121987886727
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 34,
+          "sql": "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 2.235634019598365,
+          "duckdb_ms": 14.584150980226696,
+          "legacy_ms": 1.8105959752574563,
+          "speedup_vs_duckdb": 6.5234966243923775,
+          "speedup_vs_legacy": 0.8098803110818348,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.002168484963476658,
+              0.002007939969189465,
+              0.001938544912263751,
+              0.0027253449661657214,
+              0.0023003630340099335,
+              0.002235634019598365,
+              0.00372655491810292
+            ],
+            "duckdb": [
+              0.014584150980226696,
+              0.01394803705625236,
+              0.014296865090727806,
+              0.014325620955787599,
+              0.015512851066887379,
+              0.019578958046622574,
+              0.017804945004172623
+            ],
+            "python": [
+              0.001712906057946384,
+              0.0018274800386279821,
+              0.0017856330377981067,
+              0.0030123789329081774,
+              0.0020849809516221285,
+              0.0017761139897629619,
+              0.0018105959752574563
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 35,
+          "sql": "SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 2.2131239529699087,
+          "duckdb_ms": 16.078055021353066,
+          "legacy_ms": 2.296552062034607,
+          "speedup_vs_duckdb": 7.264868738950238,
+          "speedup_vs_legacy": 1.0376969888888246,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0024937429698184133,
+              0.002316439989954233,
+              0.002245349925942719,
+              0.0021487500052899122,
+              0.0022131239529699087,
+              0.0021633199648931623,
+              0.002109115943312645
+            ],
+            "duckdb": [
+              0.015982053941115737,
+              0.0162189279217273,
+              0.016248686937615275,
+              0.016078055021353066,
+              0.01444601605180651,
+              0.014348833006806672,
+              0.01689848699606955
+            ],
+            "python": [
+              0.002296552062034607,
+              0.0024618610041216016,
+              0.002145671984180808,
+              0.0021852500503882766,
+              0.0024820349644869566,
+              0.002371884067542851,
+              0.0022124809911474586
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 36,
+          "sql": "SELECT ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c FROM hits GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3 ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: valid bounded nondeterministic window, 10 rows",
+          "status": "FAIL",
+          "native_ms": 1.7195900436490774,
+          "duckdb_ms": 4.948224988766015,
+          "legacy_ms": 3.316479967907071,
+          "speedup_vs_duckdb": 2.8775608506464554,
+          "speedup_vs_legacy": 1.9286457142245914,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0018329459708184004,
+              0.0016134129837155342,
+              0.0016347540076822042,
+              0.0017568320035934448,
+              0.0019456760492175817,
+              0.001674155006185174,
+              0.0017195900436490774
+            ],
+            "duckdb": [
+              0.007215249934233725,
+              0.00603265396784991,
+              0.004412214970216155,
+              0.007270604022778571,
+              0.004948224988766015,
+              0.0042232159757986665,
+              0.004548884928226471
+            ],
+            "python": [
+              0.0035174990771338344,
+              0.003163174958899617,
+              0.003316479967907071,
+              0.0039937220280990005,
+              0.00324654602445662,
+              0.003267831983976066,
+              0.003451240947470069
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 37,
+          "sql": "SELECT URL, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND URL <> '' GROUP BY URL ORDER BY PageViews DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 4.129203036427498,
+          "duckdb_ms": 14.5379479508847,
+          "legacy_ms": 2.7236680034548044,
+          "speedup_vs_duckdb": 3.520763649215621,
+          "speedup_vs_legacy": 0.659611062819344,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.004936933983117342,
+              0.0029181879945099354,
+              0.005453501013107598,
+              0.003158810897730291,
+              0.0030699699418619275,
+              0.004129203036427498,
+              0.005033759982325137
+            ],
+            "duckdb": [
+              0.015889787930063903,
+              0.014084829948842525,
+              0.014773553004488349,
+              0.01342771202325821,
+              0.0145379479508847,
+              0.013287605019286275,
+              0.015421364922076464
+            ],
+            "python": [
+              0.0027236680034548044,
+              0.002650478039868176,
+              0.003754736972041428,
+              0.00359869294334203,
+              0.0030425809090957046,
+              0.0024268890265375376,
+              0.002558607026003301
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 38,
+          "sql": "SELECT Title, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND Title <> '' GROUP BY Title ORDER BY PageViews DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 2.921871026046574,
+          "duckdb_ms": 2.6076219510287046,
+          "legacy_ms": 2.608806942589581,
+          "speedup_vs_duckdb": 0.8924493681560397,
+          "speedup_vs_legacy": 0.8928549273166985,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0027104769833385944,
+              0.004387728055007756,
+              0.005171497003175318,
+              0.002872160985134542,
+              0.005182522931136191,
+              0.002921871026046574,
+              0.002703277044929564
+            ],
+            "duckdb": [
+              0.0026914150221273303,
+              0.0026186639443039894,
+              0.0026382380165159702,
+              0.0026076219510287046,
+              0.0025766310282051563,
+              0.0025227570440620184,
+              0.002513375016860664
+            ],
+            "python": [
+              0.004010533099062741,
+              0.004199472023174167,
+              0.0031967000104486942,
+              0.002526079071685672,
+              0.002608806942589581,
+              0.002376890042796731,
+              0.0022762720473110676
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 39,
+          "sql": "SELECT URL, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND IsLink <> 0 AND IsDownload = 0 GROUP BY URL ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: valid bounded nondeterministic window, 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.2023690873757005,
+          "duckdb_ms": 3.831314039416611,
+          "legacy_ms": 2.3932720068842173,
+          "speedup_vs_duckdb": 1.1963998948529455,
+          "speedup_vs_legacy": 0.7473442134821107,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.003893280983902514,
+              0.004420526092872024,
+              0.0030856250086799264,
+              0.0058904209872707725,
+              0.0028654609341174364,
+              0.0032023690873757005,
+              0.0028665000572800636
+            ],
+            "duckdb": [
+              0.0038139770040288568,
+              0.004045696929097176,
+              0.003831314039416611,
+              0.003748754970729351,
+              0.0039363650139421225,
+              0.003755141980946064,
+              0.0039112509693950415
+            ],
+            "python": [
+              0.0020680080633610487,
+              0.004998303018510342,
+              0.0024881920544430614,
+              0.002278466010466218,
+              0.0023932720068842173,
+              0.00218323792796582,
+              0.0033322080271318555
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 40,
+          "sql": "SELECT TraficSourceID, SearchEngineID, AdvEngineID, CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END AS Src, URL AS Dst, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 GROUP BY TraficSourceID, SearchEngineID, AdvEngineID, Src, Dst ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: valid bounded nondeterministic window, 10 rows",
+          "status": "FAIL",
+          "native_ms": 6.998084019869566,
+          "duckdb_ms": 30.99359304178506,
+          "legacy_ms": 4.423142992891371,
+          "speedup_vs_duckdb": 4.428868380800426,
+          "speedup_vs_legacy": 0.6320505698892441,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.006684280000627041,
+              0.0074023709166795015,
+              0.006523704039864242,
+              0.006998084019869566,
+              0.006536386092193425,
+              0.00878693605773151,
+              0.008014098042622209
+            ],
+            "duckdb": [
+              0.02858866297174245,
+              0.03520143299829215,
+              0.028456163010559976,
+              0.031725274049676955,
+              0.03099359304178506,
+              0.03220251901075244,
+              0.030194908031262457
+            ],
+            "python": [
+              0.004532916937023401,
+              0.003974450984969735,
+              0.004204099997878075,
+              0.004423142992891371,
+              0.006824020994827151,
+              0.0040890040108934045,
+              0.007897999952547252
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 41,
+          "sql": "SELECT URLHash, EventDate, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, EventDate ORDER BY PageViews DESC LIMIT 10 OFFSET 100;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: valid bounded nondeterministic window, 10 rows",
+          "status": "FAIL",
+          "native_ms": 4.7384880017489195,
+          "duckdb_ms": 2.405974082648754,
+          "legacy_ms": 3.2514689955860376,
+          "speedup_vs_duckdb": 0.5077514350064277,
+          "speedup_vs_legacy": 0.6861828064956499,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.004914669087156653,
+              0.01027446798980236,
+              0.0047384880017489195,
+              0.0030587289948016405,
+              0.003624328994192183,
+              0.004132533096708357,
+              0.00650223100092262
+            ],
+            "duckdb": [
+              0.0022750849602743983,
+              0.0022157030180096626,
+              0.003636233974248171,
+              0.004187247948721051,
+              0.0025155189214274287,
+              0.002405974082648754,
+              0.002235218998976052
+            ],
+            "python": [
+              0.004817025037482381,
+              0.00314635899849236,
+              0.004155196947976947,
+              0.0035727809881791472,
+              0.003068912075832486,
+              0.002786363009363413,
+              0.0032514689955860376
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 42,
+          "sql": "SELECT WindowClientWidth, WindowClientHeight, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND DontCountHits = 0 AND URLHash = 2868770270353813622 GROUP BY WindowClientWidth, WindowClientHeight ORDER BY PageViews DESC LIMIT 10 OFFSET 10000;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 0 rows; DuckDB: exact schema and exact 0 rows; native: exact schema and exact 0 rows",
+          "status": "FAIL",
+          "native_ms": 2.626786008477211,
+          "duckdb_ms": 2.6768220122903585,
+          "legacy_ms": 2.3571649799123406,
+          "speedup_vs_duckdb": 1.0190483745732124,
+          "speedup_vs_legacy": 0.8973570638435165,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.002424454898573458,
+              0.0023357750615105033,
+              0.005638128030113876,
+              0.007999128079973161,
+              0.0027729349676519632,
+              0.002260790904983878,
+              0.002626786008477211
+            ],
+            "duckdb": [
+              0.002775826957076788,
+              0.0026438540080562234,
+              0.0026768220122903585,
+              0.002505533047951758,
+              0.004532671999186277,
+              0.003182149026542902,
+              0.0025943719083443284
+            ],
+            "python": [
+              0.0034340330166742206,
+              0.002779489033855498,
+              0.0023571649799123406,
+              0.0021435789531096816,
+              0.002257567015476525,
+              0.002352774958126247,
+              0.0033376109786331654
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 43,
+          "sql": "SELECT DATE_TRUNC('minute', EventTime) AS M, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-14' AND EventDate <= '2013-07-15' AND IsRefresh = 0 AND DontCountHits = 0 GROUP BY DATE_TRUNC('minute', EventTime) ORDER BY DATE_TRUNC('minute', EventTime) LIMIT 10 OFFSET 1000;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.982770023867488,
+          "duckdb_ms": 4.682915983721614,
+          "legacy_ms": 2.4653259897604585,
+          "speedup_vs_duckdb": 1.1757937203650655,
+          "speedup_vs_legacy": 0.6189978268859451,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0027122149476781487,
+              0.0028797669801861048,
+              0.003982770023867488,
+              0.006033350946381688,
+              0.004527796991169453,
+              0.007315624039620161,
+              0.0029457079945132136
+            ],
+            "duckdb": [
+              0.0046894969418644905,
+              0.004517509951256216,
+              0.005295246024616063,
+              0.004553776001557708,
+              0.004470800049602985,
+              0.004871382960118353,
+              0.004682915983721614
+            ],
+            "python": [
+              0.0029719900339841843,
+              0.0025878179585561156,
+              0.002358068944886327,
+              0.0023460430093109608,
+              0.002400917001068592,
+              0.0024653259897604585,
+              0.0033488799817860126
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        }
+      ]
+    },
+    {
+      "native_mode": "tqex-hybrid",
+      "query_count": 43,
+      "acceptance": false,
+      "results": [
+        {
+          "qid": 1,
+          "sql": "SELECT COUNT(*) FROM hits;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "FAIL",
+          "native_ms": 0.4911100259050727,
+          "duckdb_ms": 0.2675919095054269,
+          "legacy_ms": 1.7444150289520621,
+          "speedup_vs_duckdb": 0.5448716079706956,
+          "speedup_vs_legacy": 3.5519841520996405,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.0004911100259050727,
+              0.0004720219876617193,
+              0.0005087360041216016,
+              0.00042955391108989716,
+              0.0004958329955115914,
+              0.00042302790097892284,
+              0.002155151916667819
+            ],
+            "duckdb": [
+              0.0002675919095054269,
+              0.00025918299797922373,
+              0.00027491291984915733,
+              0.00030284991953521967,
+              0.00027323898393660784,
+              0.00025445898063480854,
+              0.0002650839742273092
+            ],
+            "python": [
+              0.0021031189244240522,
+              0.0019400049932301044,
+              0.0018792329356074333,
+              0.0016259650001302361,
+              0.0017444150289520621,
+              0.0014540449483320117,
+              0.0013432670384645462
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 2,
+          "sql": "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "FAIL",
+          "native_ms": 1.227065920829773,
+          "duckdb_ms": 0.44922810047864914,
+          "legacy_ms": 1.8703279783949256,
+          "speedup_vs_duckdb": 0.36609940252832524,
+          "speedup_vs_legacy": 1.5242277913888789,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0011106169549748302,
+              0.001020221970975399,
+              0.000985361053608358,
+              0.001227065920829773,
+              0.002499447902664542,
+              0.002195470966398716,
+              0.0013790950179100037
+            ],
+            "duckdb": [
+              0.0004595530917868018,
+              0.0004568659933283925,
+              0.0004768430953845382,
+              0.00044922810047864914,
+              0.00042231299448758364,
+              0.0004060689825564623,
+              0.00043133203871548176
+            ],
+            "python": [
+              0.0018703279783949256,
+              0.001954889972694218,
+              0.0017595620593056083,
+              0.0016035489970818162,
+              0.0018562040058895946,
+              0.003280776087194681,
+              0.002668041968718171
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 3,
+          "sql": "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "FAIL",
+          "native_ms": 1.616728026419878,
+          "duckdb_ms": 0.7685519522055984,
+          "legacy_ms": 1.971206977032125,
+          "speedup_vs_duckdb": 0.47537491751627425,
+          "speedup_vs_legacy": 1.219257008488443,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.00136980798561126,
+              0.002205920056439936,
+              0.0014445659471675754,
+              0.0013731620274484158,
+              0.0032688910141587257,
+              0.0017793590668588877,
+              0.001616728026419878
+            ],
+            "duckdb": [
+              0.0007290939101949334,
+              0.0030383500270545483,
+              0.0008523809956386685,
+              0.0007685519522055984,
+              0.0007036769529804587,
+              0.0006567159434780478,
+              0.0008082290878519416
+            ],
+            "python": [
+              0.0022393619874492288,
+              0.0020522470586001873,
+              0.001971206977032125,
+              0.0017896699719130993,
+              0.0017766400706022978,
+              0.002123949001543224,
+              0.0017279339954257011
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 4,
+          "sql": "SELECT AVG(UserID) FROM hits;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "FAIL",
+          "native_ms": 1.100111985579133,
+          "duckdb_ms": 0.7251040078699589,
+          "legacy_ms": 1.4335190644487739,
+          "speedup_vs_duckdb": 0.6591183601078955,
+          "speedup_vs_legacy": 1.303066490721056,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0013012290000915527,
+              0.001078347908332944,
+              0.0010484260274097323,
+              0.0014616330154240131,
+              0.0012974269920960069,
+              0.001100111985579133,
+              0.0008757219184190035
+            ],
+            "duckdb": [
+              0.0006913510151207447,
+              0.0007251040078699589,
+              0.0008658990263938904,
+              0.0006717530777677894,
+              0.0006978419842198491,
+              0.00181722198612988,
+              0.0014374470338225365
+            ],
+            "python": [
+              0.0014335190644487739,
+              0.0013992870226502419,
+              0.0012492459500208497,
+              0.001546562067233026,
+              0.001819959026761353,
+              0.0014542329590767622,
+              0.0012704989640042186
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 5,
+          "sql": "SELECT COUNT(DISTINCT UserID) FROM hits;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "FAIL",
+          "native_ms": 1.3355520786717534,
+          "duckdb_ms": 4.2384680127725005,
+          "legacy_ms": 1.9965780666097999,
+          "speedup_vs_duckdb": 3.1735700018435704,
+          "speedup_vs_legacy": 1.494945871819133,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0013232339406386018,
+              0.0014095100341364741,
+              0.0015214020386338234,
+              0.002978928037919104,
+              0.0013170470483601093,
+              0.0013355520786717534,
+              0.0013051910791546106
+            ],
+            "duckdb": [
+              0.0034743950236588717,
+              0.00436334905680269,
+              0.0042384680127725005,
+              0.00412894191686064,
+              0.004396901000291109,
+              0.004407376982271671,
+              0.0034664489794522524
+            ],
+            "python": [
+              0.0019965780666098,
+              0.0018308160360902548,
+              0.0017613909440115094,
+              0.0017138270195573568,
+              0.002084017964079976,
+              0.002785257063806057,
+              0.0020390490535646677
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 6,
+          "sql": "SELECT COUNT(DISTINCT SearchPhrase) FROM hits;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "PASS",
+          "native_ms": 0.47973101027309895,
+          "duckdb_ms": 3.8942720275372267,
+          "legacy_ms": 2.0555920200422406,
+          "speedup_vs_duckdb": 8.117615797486835,
+          "speedup_vs_legacy": 4.284884604128558,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.0005423889961093664,
+              0.0011985551100224257,
+              0.00047973101027309895,
+              0.00045686401426792145,
+              0.00043873500544577837,
+              0.00048233300913125277,
+              0.00044389197137206793
+            ],
+            "duckdb": [
+              0.0039051040075719357,
+              0.0038942720275372267,
+              0.004222154035232961,
+              0.0038758069276809692,
+              0.003716429928317666,
+              0.0037890879902988672,
+              0.004065187065862119
+            ],
+            "python": [
+              0.001832292997278273,
+              0.0028649449814110994,
+              0.0020555920200422406,
+              0.0015120240859687328,
+              0.0016503409715369344,
+              0.003927876008674502,
+              0.002078288933262229
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 7,
+          "sql": "SELECT MIN(EventDate), MAX(EventDate) FROM hits;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "FAIL",
+          "native_ms": 1.6328970668837428,
+          "duckdb_ms": 0.4330200608819723,
+          "legacy_ms": 1.230191090144217,
+          "speedup_vs_duckdb": 0.2651851544496662,
+          "speedup_vs_legacy": 0.7533794475434641,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0013518519699573517,
+              0.001118017011322081,
+              0.0012903870083391666,
+              0.002669673995114863,
+              0.0016328970668837428,
+              0.0018260879442095757,
+              0.0018809100147336721
+            ],
+            "duckdb": [
+              0.0004330200608819723,
+              0.00041703402530401945,
+              0.00044208497274667025,
+              0.0004571429453790188,
+              0.00041271396912634373,
+              0.00046987796667963266,
+              0.00042106397449970245
+            ],
+            "python": [
+              0.0014371260767802596,
+              0.001230191090144217,
+              0.0011324480874463916,
+              0.0011621240992099047,
+              0.0011757620377466083,
+              0.0014956609811633825,
+              0.0012400890700519085
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 8,
+          "sql": "SELECT AdvEngineID, COUNT(*) FROM hits WHERE AdvEngineID <> 0 GROUP BY AdvEngineID ORDER BY COUNT(*) DESC;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 5 rows; DuckDB: exact schema and exact 5 rows; native: exact schema and exact 5 rows",
+          "status": "FAIL",
+          "native_ms": 2.8534589800983667,
+          "duckdb_ms": 0.7039819611236453,
+          "legacy_ms": 1.9148149294778705,
+          "speedup_vs_duckdb": 0.24671178595298296,
+          "speedup_vs_legacy": 0.6710504488877781,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.002748247003182769,
+              0.0040220050141215324,
+              0.0034226709976792336,
+              0.0028534589800983667,
+              0.002568415948189795,
+              0.0021335179917514324,
+              0.004373792908154428
+            ],
+            "duckdb": [
+              0.0007039819611236453,
+              0.0007151709869503975,
+              0.000650714966468513,
+              0.0006843990413472056,
+              0.0007084500975906849,
+              0.0007084939861670136,
+              0.0006979430327191949
+            ],
+            "python": [
+              0.0019431390101090074,
+              0.0018235149327665567,
+              0.0021560260793194175,
+              0.0018296060152351856,
+              0.001967141986824572,
+              0.0019148149294778705,
+              0.0018941500457003713
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 9,
+          "sql": "SELECT RegionID, COUNT(DISTINCT UserID) AS u FROM hits GROUP BY RegionID ORDER BY u DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.4823500318452716,
+          "duckdb_ms": 4.698829026892781,
+          "legacy_ms": 2.4521430023014545,
+          "speedup_vs_duckdb": 1.3493270302879077,
+          "speedup_vs_legacy": 0.704163274764795,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0033051579957827926,
+              0.003154131001792848,
+              0.003110524034127593,
+              0.004878744948655367,
+              0.0034823500318452716,
+              0.003699071006849408,
+              0.003613926935940981
+            ],
+            "duckdb": [
+              0.00456599798053503,
+              0.004735970986075699,
+              0.004861386027187109,
+              0.004410658963024616,
+              0.004698829026892781,
+              0.005593033041805029,
+              0.004425944993272424
+            ],
+            "python": [
+              0.0038111150497570634,
+              0.00444466806948185,
+              0.002256487961858511,
+              0.0023004839895293117,
+              0.002229469013400376,
+              0.0025882039917632937,
+              0.0024521430023014545
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 10,
+          "sql": "SELECT RegionID, SUM(AdvEngineID), COUNT(*) AS c, AVG(ResolutionWidth), COUNT(DISTINCT UserID) FROM hits GROUP BY RegionID ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 11.611429043114185,
+          "duckdb_ms": 8.054202073253691,
+          "legacy_ms": 3.3831920009106398,
+          "speedup_vs_duckdb": 0.6936443432886495,
+          "speedup_vs_legacy": 0.29136740950218715,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.011611429043114185,
+              0.010849912068806589,
+              0.011806061957031488,
+              0.009207761031575501,
+              0.008107683039270341,
+              0.011906082974746823,
+              0.011925640981644392
+            ],
+            "duckdb": [
+              0.008249733946286142,
+              0.007408341974951327,
+              0.008743965066969395,
+              0.007560333935543895,
+              0.008054202073253691,
+              0.0072491890750825405,
+              0.00849201891105622
+            ],
+            "python": [
+              0.0033831920009106398,
+              0.003087542951107025,
+              0.0035727679496631026,
+              0.004542549955658615,
+              0.003683905932120979,
+              0.0033079260028898716,
+              0.0032956490758806467
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 11,
+          "sql": "SELECT MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhoneModel ORDER BY u DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.6144929472357035,
+          "duckdb_ms": 1.598117989487946,
+          "legacy_ms": 3.3492009388282895,
+          "speedup_vs_duckdb": 0.44214168150754224,
+          "speedup_vs_legacy": 0.9266032574194661,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0036144929472357035,
+              0.004721825942397118,
+              0.0035949740558862686,
+              0.006843709968961775,
+              0.0032068720320239663,
+              0.0033699480118229985,
+              0.0075392581056803465
+            ],
+            "duckdb": [
+              0.0016021259361878037,
+              0.0015390509506687522,
+              0.0015757129294797778,
+              0.0015117449220269918,
+              0.0029985420405864716,
+              0.001598117989487946,
+              0.0026986170560121536
+            ],
+            "python": [
+              0.004141386947594583,
+              0.0033848719904199243,
+              0.003074567997828126,
+              0.002803018083795905,
+              0.0029618419939652085,
+              0.004168690065853298,
+              0.0033492009388282895
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 12,
+          "sql": "SELECT MobilePhone, MobilePhoneModel, COUNT(DISTINCT UserID) AS u FROM hits WHERE MobilePhoneModel <> '' GROUP BY MobilePhone, MobilePhoneModel ORDER BY u DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: valid bounded nondeterministic window, 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.003576071932912,
+          "duckdb_ms": 1.7361619975417852,
+          "legacy_ms": 3.690500045195222,
+          "speedup_vs_duckdb": 0.5780316382746055,
+          "speedup_vs_legacy": 1.228702039439357,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.004737615934573114,
+              0.003314618021249771,
+              0.0028374880785122514,
+              0.004513341002166271,
+              0.0028851270908489823,
+              0.003003576071932912,
+              0.0029547010781243443
+            ],
+            "duckdb": [
+              0.0016088139964267612,
+              0.0017361619975417852,
+              0.0018590239342302084,
+              0.0016632300103083253,
+              0.001777437049895525,
+              0.00166806997731328,
+              0.0017548290779814124
+            ],
+            "python": [
+              0.003916334011591971,
+              0.003188270959071815,
+              0.004145164042711258,
+              0.003690500045195222,
+              0.0033721040235832334,
+              0.003161835949867964,
+              0.0047813799465075135
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 13,
+          "sql": "SELECT SearchPhrase, COUNT(*) AS c FROM hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 2.7909859782084823,
+          "duckdb_ms": 2.2545530227944255,
+          "legacy_ms": 2.3335020523518324,
+          "speedup_vs_duckdb": 0.8077980471408925,
+          "speedup_vs_legacy": 0.8360851937528163,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.002697785967029631,
+              0.0027909859782084823,
+              0.0030146570643410087,
+              0.004992628004401922,
+              0.0029757439624518156,
+              0.0026417949702590704,
+              0.0024968020152300596
+            ],
+            "duckdb": [
+              0.00222286197822541,
+              0.002243708004243672,
+              0.002247447962872684,
+              0.0025494330329820514,
+              0.0027092749951407313,
+              0.0023911710595712066,
+              0.0022545530227944255
+            ],
+            "python": [
+              0.002248413977213204,
+              0.002773666987195611,
+              0.002834424958564341,
+              0.0023335020523518324,
+              0.0022536390461027622,
+              0.0022207499714568257,
+              0.00235109799541533
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 14,
+          "sql": "SELECT SearchPhrase, COUNT(DISTINCT UserID) AS u FROM hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY u DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.8407209794968367,
+          "duckdb_ms": 3.569148015230894,
+          "legacy_ms": 3.3085281029343605,
+          "speedup_vs_duckdb": 0.9292911498347061,
+          "speedup_vs_legacy": 0.8614341215090825,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0036471119383350015,
+              0.0038407209794968367,
+              0.003832937916740775,
+              0.0034429520601406693,
+              0.00643615797162056,
+              0.00610957492608577,
+              0.006298118969425559
+            ],
+            "duckdb": [
+              0.0034250770695507526,
+              0.0035775069845840335,
+              0.003569148015230894,
+              0.004173467983491719,
+              0.00453077896963805,
+              0.0032757800072431564,
+              0.002974117058329284
+            ],
+            "python": [
+              0.0028724840376526117,
+              0.0044001719215884805,
+              0.0033085281029343605,
+              0.002947088098153472,
+              0.003670810954645276,
+              0.003592052962630987,
+              0.0032659840071573853
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 15,
+          "sql": "SELECT SearchEngineID, SearchPhrase, COUNT(*) AS c FROM hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, SearchPhrase ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 2.8326930478215218,
+          "duckdb_ms": 2.436850918456912,
+          "legacy_ms": 3.0629209941253066,
+          "speedup_vs_duckdb": 0.8602594341561182,
+          "speedup_vs_legacy": 1.0812752890684154,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.002769636921584606,
+              0.002811469021253288,
+              0.004496264969930053,
+              0.002963399048894644,
+              0.002836968982592225,
+              0.0028326930478215218,
+              0.0027206919621676207
+            ],
+            "duckdb": [
+              0.0023882300592958927,
+              0.002436850918456912,
+              0.0023833559826016426,
+              0.0024014139780774713,
+              0.003433491103351116,
+              0.0026747790398076177,
+              0.0024589060340076685
+            ],
+            "python": [
+              0.00458663294557482,
+              0.0030629209941253066,
+              0.0028629470616579056,
+              0.0028356200782582164,
+              0.003125809016637504,
+              0.002727565006352961,
+              0.003199410974048078
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 16,
+          "sql": "SELECT UserID, COUNT(*) FROM hits GROUP BY UserID ORDER BY COUNT(*) DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 2.3999959230422974,
+          "duckdb_ms": 5.687510012649,
+          "legacy_ms": 1.633164007216692,
+          "speedup_vs_duckdb": 2.369799864259504,
+          "speedup_vs_legacy": 0.6804861589708248,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.00761045201215893,
+              0.003564361948519945,
+              0.0023999959230422974,
+              0.003938034060411155,
+              0.002232240978628397,
+              0.002199401962570846,
+              0.0021544480696320534
+            ],
+            "duckdb": [
+              0.003704837989062071,
+              0.00508665107190609,
+              0.005645410972647369,
+              0.005738371983170509,
+              0.00615279795601964,
+              0.006022916990332305,
+              0.005687510012649
+            ],
+            "python": [
+              0.0017155969981104136,
+              0.0016902380157262087,
+              0.0016240010736510158,
+              0.001633164007216692,
+              0.001632116036489606,
+              0.001542142010293901,
+              0.0018052669474855065
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 17,
+          "sql": "SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.5575800575315952,
+          "duckdb_ms": 5.6780040031298995,
+          "legacy_ms": 2.776525914669037,
+          "speedup_vs_duckdb": 1.5960298605534535,
+          "speedup_vs_legacy": 0.780453530143609,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.005014771013520658,
+              0.004616054939106107,
+              0.0032612669747322798,
+              0.0038080019876360893,
+              0.0035575800575315952,
+              0.0031969170086085796,
+              0.0032168140169233084
+            ],
+            "duckdb": [
+              0.00537299201823771,
+              0.0071889510145410895,
+              0.006799438036978245,
+              0.0056780040031298995,
+              0.005418071057647467,
+              0.0058142420602962375,
+              0.005194849916733801
+            ],
+            "python": [
+              0.002739722025580704,
+              0.002904091961681843,
+              0.0026318399468436837,
+              0.002627303940244019,
+              0.002776525914669037,
+              0.003066575969569385,
+              0.003072434919886291
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 18,
+          "sql": "SELECT UserID, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, SearchPhrase LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded Q18 unordered groups, 10 rows; DuckDB: valid bounded Q18 unordered groups, 10 rows; native: valid bounded Q18 unordered groups, 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.931483021005988,
+          "duckdb_ms": 5.568505963310599,
+          "legacy_ms": 2.5433480041101575,
+          "speedup_vs_duckdb": 1.4163881501097593,
+          "speedup_vs_legacy": 0.6469182215772016,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.00533854600507766,
+              0.0034762700088322163,
+              0.0036421959521248937,
+              0.0059091419680044055,
+              0.005120657035149634,
+              0.003931483021005988,
+              0.0038391120033338666
+            ],
+            "duckdb": [
+              0.005568505963310599,
+              0.007343467907048762,
+              0.0056574560003355145,
+              0.005563854007050395,
+              0.005138793960213661,
+              0.005136503023095429,
+              0.006200753967277706
+            ],
+            "python": [
+              0.0025409990921616554,
+              0.0032272120006382465,
+              0.002519664936698973,
+              0.0024455030215904117,
+              0.0030627220403403044,
+              0.0028708770405501127,
+              0.0025433480041101575
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 19,
+          "sql": "SELECT UserID, extract(minute FROM EventTime) AS m, SearchPhrase, COUNT(*) FROM hits GROUP BY UserID, m, SearchPhrase ORDER BY COUNT(*) DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: valid bounded nondeterministic window, 10 rows",
+          "status": "FAIL",
+          "native_ms": 4.719691933132708,
+          "duckdb_ms": 9.34886303730309,
+          "legacy_ms": 4.246446071192622,
+          "speedup_vs_duckdb": 1.980820606462286,
+          "speedup_vs_legacy": 0.8997295017037336,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.004406369989737868,
+              0.006534475949592888,
+              0.004458153969608247,
+              0.004264866933226585,
+              0.004891582997515798,
+              0.004719691933132708,
+              0.005095071974210441
+            ],
+            "duckdb": [
+              0.00943718699272722,
+              0.010352568002417684,
+              0.009928514948114753,
+              0.00884776294697076,
+              0.00934886303730309,
+              0.008944955072365701,
+              0.009209983050823212
+            ],
+            "python": [
+              0.004360474995337427,
+              0.0038200400304049253,
+              0.005322462995536625,
+              0.005175691097974777,
+              0.004144162987358868,
+              0.004246446071192622,
+              0.004004718037322164
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 20,
+          "sql": "SELECT UserID FROM hits WHERE UserID = 435090932899640449;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 0 rows; DuckDB: exact schema and exact 0 rows; native: exact schema and exact 0 rows",
+          "status": "FAIL",
+          "native_ms": 5.193640012294054,
+          "duckdb_ms": 0.3169240662828088,
+          "legacy_ms": 1.1450930032879114,
+          "speedup_vs_duckdb": 0.06102156975312234,
+          "speedup_vs_legacy": 0.2204798562428894,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.006657677004113793,
+              0.00707672699354589,
+              0.005193640012294054,
+              0.004808656987734139,
+              0.009224553941749036,
+              0.0048719230107963085,
+              0.004474518005736172
+            ],
+            "duckdb": [
+              0.0003933599218726158,
+              0.00033412291668355465,
+              0.00031624094117432833,
+              0.000338864978402853,
+              0.0003169240662828088,
+              0.0003128950484097004,
+              0.0003146580420434475
+            ],
+            "python": [
+              0.0011450930032879114,
+              0.001089495955966413,
+              0.0010944569949060678,
+              0.0012320289388298988,
+              0.0013771079247817397,
+              0.0011943610152229667,
+              0.0010794580448418856
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 21,
+          "sql": "SELECT COUNT(*) FROM hits WHERE URL LIKE '%google%';",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "PASS",
+          "native_ms": 0.9026179322972894,
+          "duckdb_ms": 7.3957390850409865,
+          "legacy_ms": 31.907120952382684,
+          "speedup_vs_duckdb": 8.193654059384563,
+          "speedup_vs_legacy": 35.349531413778344,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.0009060140000656247,
+              0.000892320997081697,
+              0.0008071380434557796,
+              0.0008713870774954557,
+              0.0021978019503876567,
+              0.0014018940273672342,
+              0.0009026179322972894
+            ],
+            "duckdb": [
+              0.0068995109759271145,
+              0.006857415079139173,
+              0.007668565027415752,
+              0.007152950973249972,
+              0.0073957390850409865,
+              0.008339599939063191,
+              0.008205518941394985
+            ],
+            "python": [
+              0.031702789943665266,
+              0.03280093101784587,
+              0.031907120952382684,
+              0.03323159390129149,
+              0.03296843694988638,
+              0.031101737986318767,
+              0.03083991992752999
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 22,
+          "sql": "SELECT SearchPhrase, MIN(URL), COUNT(*) AS c FROM hits WHERE URL LIKE '%google%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "PASS",
+          "native_ms": 2.4015330709517,
+          "duckdb_ms": 5.705846007913351,
+          "legacy_ms": 35.31697404105216,
+          "speedup_vs_duckdb": 2.3759181486733345,
+          "speedup_vs_legacy": 14.706011950548092,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.0038658290868625045,
+              0.002314002951607108,
+              0.001969550969079137,
+              0.0017320719780400395,
+              0.0024015330709517,
+              0.0027234130539000034,
+              0.0026171100325882435
+            ],
+            "duckdb": [
+              0.005705846007913351,
+              0.00563576293643564,
+              0.0061624799855053425,
+              0.004924795008264482,
+              0.0048492890782654285,
+              0.006003057002089918,
+              0.006039945990778506
+            ],
+            "python": [
+              0.03555390099063516,
+              0.036171270068734884,
+              0.03531697404105216,
+              0.03673010703641921,
+              0.03376228699926287,
+              0.035268857958726585,
+              0.03490457101725042
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 23,
+          "sql": "SELECT SearchPhrase, MIN(URL), MIN(Title), COUNT(*) AS c, COUNT(DISTINCT UserID) FROM hits WHERE Title LIKE '%Google%' AND URL NOT LIKE '%.google.%' AND SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: valid bounded nondeterministic window, 10 rows",
+          "status": "PASS",
+          "native_ms": 2.9056029161438346,
+          "duckdb_ms": 6.72751700039953,
+          "legacy_ms": 47.89197305217385,
+          "speedup_vs_duckdb": 2.3153600800098113,
+          "speedup_vs_legacy": 16.482628368136965,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.006671629962511361,
+              0.0031684270361438394,
+              0.002274203929118812,
+              0.002795926993712783,
+              0.0029056029161438346,
+              0.003340541967190802,
+              0.002620988991111517
+            ],
+            "duckdb": [
+              0.008118754951283336,
+              0.00672751700039953,
+              0.007297578966245055,
+              0.005858806078322232,
+              0.005678376997821033,
+              0.007336012087762356,
+              0.005759902996942401
+            ],
+            "python": [
+              0.047173759900033474,
+              0.04763713397551328,
+              0.04922086896840483,
+              0.04853789194021374,
+              0.04764184798114002,
+              0.048730462905950844,
+              0.04789197305217385
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 24,
+          "sql": "SELECT * FROM hits WHERE URL LIKE '%google%' ORDER BY EventTime LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "PASS",
+          "native_ms": 6.0616759583354,
+          "duckdb_ms": 13.267552014440298,
+          "legacy_ms": 53.78346506040543,
+          "speedup_vs_duckdb": 2.1887596937932834,
+          "speedup_vs_legacy": 8.872705408550896,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.006230511935427785,
+              0.006228480022400618,
+              0.005985153024084866,
+              0.0060616759583354,
+              0.006217092974111438,
+              0.005953432992100716,
+              0.005923587013967335
+            ],
+            "duckdb": [
+              0.015437580994330347,
+              0.013267552014440298,
+              0.01375393196940422,
+              0.01297852408606559,
+              0.01270914007909596,
+              0.01262651605065912,
+              0.013862219057045877
+            ],
+            "python": [
+              0.05378346506040543,
+              0.05098985100630671,
+              0.13752068800386041,
+              0.05330152506940067,
+              0.052122393040917814,
+              0.056242167949676514,
+              0.055661723017692566
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 25,
+          "sql": "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY EventTime LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic EventTime boundary, 10 rows; DuckDB: valid bounded nondeterministic EventTime boundary, 10 rows; native: valid bounded nondeterministic EventTime boundary, 10 rows",
+          "status": "FAIL",
+          "native_ms": 1.551855937577784,
+          "duckdb_ms": 2.5847998913377523,
+          "legacy_ms": 1.828968059271574,
+          "speedup_vs_duckdb": 1.6656184564220826,
+          "speedup_vs_legacy": 1.1785682001683229,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0017044040141627192,
+              0.001551855937577784,
+              0.0018080929294228554,
+              0.0020225419430062175,
+              0.0015488140052184463,
+              0.0015075060073286295,
+              0.0014861649833619595
+            ],
+            "duckdb": [
+              0.0021618830505758524,
+              0.0020429400028660893,
+              0.002234193030744791,
+              0.002672301954589784,
+              0.0033755910117179155,
+              0.0035149750765413046,
+              0.0025847998913377523
+            ],
+            "python": [
+              0.001828968059271574,
+              0.0016696939710527658,
+              0.0016945230308920145,
+              0.0018379599787294865,
+              0.0017364990198984742,
+              0.004487397964112461,
+              0.003010135027579963
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 26,
+          "sql": "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY SearchPhrase LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 6.708108936436474,
+          "duckdb_ms": 1.3664360158145428,
+          "legacy_ms": 1.7851899610832334,
+          "speedup_vs_duckdb": 0.20369913917057375,
+          "speedup_vs_legacy": 0.266124175680363,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.007520387996919453,
+              0.006708108936436474,
+              0.006843424052931368,
+              0.006253650994040072,
+              0.006733100046403706,
+              0.006387442001141608,
+              0.006245593074709177
+            ],
+            "duckdb": [
+              0.0012561489129438996,
+              0.002910986077040434,
+              0.001540526980534196,
+              0.0013158710207790136,
+              0.0013664360158145428,
+              0.0012396479723975062,
+              0.0018400319386273623
+            ],
+            "python": [
+              0.0024279870558530092,
+              0.0022643239935860038,
+              0.0017889449372887611,
+              0.0016405120259150863,
+              0.001703479909338057,
+              0.0017851899610832334,
+              0.0016644969582557678
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 27,
+          "sql": "SELECT SearchPhrase FROM hits WHERE SearchPhrase <> '' ORDER BY EventTime, SearchPhrase LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 9.257775964215398,
+          "duckdb_ms": 1.5028539346531034,
+          "legacy_ms": 2.820593072101474,
+          "speedup_vs_duckdb": 0.16233423021492085,
+          "speedup_vs_legacy": 0.30467285911908765,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.009257775964215398,
+              0.008893648046068847,
+              0.009071466978639364,
+              0.01026731706224382,
+              0.008645205991342664,
+              0.009286395041272044,
+              0.012385695008561015
+            ],
+            "duckdb": [
+              0.0015028539346531034,
+              0.003059948910959065,
+              0.001702187000773847,
+              0.0014919269597157836,
+              0.0014571580104529858,
+              0.001446083071641624,
+              0.0015786419389769435
+            ],
+            "python": [
+              0.002820593072101474,
+              0.0025369339855387807,
+              0.0030548699432983994,
+              0.002782033057883382,
+              0.0027721120277419686,
+              0.002874520025216043,
+              0.006046077003702521
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 28,
+          "sql": "SELECT CounterID, AVG(length(URL)) AS l, COUNT(*) AS c FROM hits WHERE URL <> '' GROUP BY CounterID HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 2 rows; DuckDB: exact schema and exact 2 rows; native: exact schema and exact 2 rows",
+          "status": "FAIL",
+          "native_ms": 10.232433094643056,
+          "duckdb_ms": 8.831550017930567,
+          "legacy_ms": 11.429873993620276,
+          "speedup_vs_duckdb": 0.863093844469319,
+          "speedup_vs_legacy": 1.1170240633778599,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.010232433094643056,
+              0.009500097949057817,
+              0.009592234040610492,
+              0.009698979905806482,
+              0.012527213082648814,
+              0.011033849907107651,
+              0.010731476941145957
+            ],
+            "duckdb": [
+              0.008854718995280564,
+              0.011959397001191974,
+              0.009337294031865895,
+              0.007761699962429702,
+              0.007656096015125513,
+              0.008831550017930567,
+              0.007749506970867515
+            ],
+            "python": [
+              0.010630979086272418,
+              0.010263376985676587,
+              0.012134684016928077,
+              0.012819950003176928,
+              0.011163739021867514,
+              0.012505532009527087,
+              0.011429873993620276
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 29,
+          "sql": "SELECT REGEXP_REPLACE(Referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(length(Referer)) AS l, COUNT(*) AS c, MIN(Referer) FROM hits WHERE Referer <> '' GROUP BY k HAVING COUNT(*) > 100000 ORDER BY l DESC LIMIT 25;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 2 rows; DuckDB: exact schema and exact 2 rows; native: exact schema and exact 2 rows",
+          "status": "PASS",
+          "native_ms": 16.588674974627793,
+          "duckdb_ms": 90.78287601005286,
+          "legacy_ms": 299.327532062307,
+          "speedup_vs_duckdb": 5.4725815141296295,
+          "speedup_vs_legacy": 18.044089266932133,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.01828249602112919,
+              0.015869662980549037,
+              0.016290016006678343,
+              0.016588674974627793,
+              0.016698208986781538,
+              0.01737658295314759,
+              0.015560848987661302
+            ],
+            "duckdb": [
+              0.0867894779657945,
+              0.09078287601005286,
+              0.09935591497924179,
+              0.10865213605575264,
+              0.08714710595086217,
+              0.08581247297115624,
+              0.09240540803875774
+            ],
+            "python": [
+              0.3036466100020334,
+              0.29711314500309527,
+              0.299327532062307,
+              0.3251568730920553,
+              0.28970367496367544,
+              0.2923453929834068,
+              0.3268991749500856
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 30,
+          "sql": "SELECT SUM(ResolutionWidth), SUM(ResolutionWidth + 1), SUM(ResolutionWidth + 2), SUM(ResolutionWidth + 3), SUM(ResolutionWidth + 4), SUM(ResolutionWidth + 5), SUM(ResolutionWidth + 6), SUM(ResolutionWidth + 7), SUM(ResolutionWidth + 8), SUM(ResolutionWidth + 9), SUM(ResolutionWidth + 10), SUM(ResolutionWidth + 11), SUM(ResolutionWidth + 12), SUM(ResolutionWidth + 13), SUM(ResolutionWidth + 14), SUM(ResolutionWidth + 15), SUM(ResolutionWidth + 16), SUM(ResolutionWidth + 17), SUM(ResolutionWidth + 18), SUM(ResolutionWidth + 19), SUM(ResolutionWidth + 20), SUM(ResolutionWidth + 21), SUM(ResolutionWidth + 22), SUM(ResolutionWidth + 23), SUM(ResolutionWidth + 24), SUM(ResolutionWidth + 25), SUM(ResolutionWidth + 26), SUM(ResolutionWidth + 27), SUM(ResolutionWidth + 28), SUM(ResolutionWidth + 29), SUM(ResolutionWidth + 30), SUM(ResolutionWidth + 31), SUM(ResolutionWidth + 32), SUM(ResolutionWidth + 33), SUM(ResolutionWidth + 34), SUM(ResolutionWidth + 35), SUM(ResolutionWidth + 36), SUM(ResolutionWidth + 37), SUM(ResolutionWidth + 38), SUM(ResolutionWidth + 39), SUM(ResolutionWidth + 40), SUM(ResolutionWidth + 41), SUM(ResolutionWidth + 42), SUM(ResolutionWidth + 43), SUM(ResolutionWidth + 44), SUM(ResolutionWidth + 45), SUM(ResolutionWidth + 46), SUM(ResolutionWidth + 47), SUM(ResolutionWidth + 48), SUM(ResolutionWidth + 49), SUM(ResolutionWidth + 50), SUM(ResolutionWidth + 51), SUM(ResolutionWidth + 52), SUM(ResolutionWidth + 53), SUM(ResolutionWidth + 54), SUM(ResolutionWidth + 55), SUM(ResolutionWidth + 56), SUM(ResolutionWidth + 57), SUM(ResolutionWidth + 58), SUM(ResolutionWidth + 59), SUM(ResolutionWidth + 60), SUM(ResolutionWidth + 61), SUM(ResolutionWidth + 62), SUM(ResolutionWidth + 63), SUM(ResolutionWidth + 64), SUM(ResolutionWidth + 65), SUM(ResolutionWidth + 66), SUM(ResolutionWidth + 67), SUM(ResolutionWidth + 68), SUM(ResolutionWidth + 69), SUM(ResolutionWidth + 70), SUM(ResolutionWidth + 71), SUM(ResolutionWidth + 72), SUM(ResolutionWidth + 73), SUM(ResolutionWidth + 74), SUM(ResolutionWidth + 75), SUM(ResolutionWidth + 76), SUM(ResolutionWidth + 77), SUM(ResolutionWidth + 78), SUM(ResolutionWidth + 79), SUM(ResolutionWidth + 80), SUM(ResolutionWidth + 81), SUM(ResolutionWidth + 82), SUM(ResolutionWidth + 83), SUM(ResolutionWidth + 84), SUM(ResolutionWidth + 85), SUM(ResolutionWidth + 86), SUM(ResolutionWidth + 87), SUM(ResolutionWidth + 88), SUM(ResolutionWidth + 89) FROM hits;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 1 rows; DuckDB: exact schema and exact 1 rows; native: exact schema and exact 1 rows",
+          "status": "FAIL",
+          "native_ms": 6.38199201785028,
+          "duckdb_ms": 3.879855968989432,
+          "legacy_ms": 12.068538926541805,
+          "speedup_vs_duckdb": 0.6079380792294267,
+          "speedup_vs_legacy": 1.8910300879077238,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.00638199201785028,
+              0.009404230047948658,
+              0.006406058091670275,
+              0.005816066055558622,
+              0.006570369005203247,
+              0.0056775331031531096,
+              0.005469935014843941
+            ],
+            "duckdb": [
+              0.0037932919804006815,
+              0.003857184899970889,
+              0.005558612989261746,
+              0.004098233999684453,
+              0.004311860888265073,
+              0.003879855968989432,
+              0.0037780520506203175
+            ],
+            "python": [
+              0.015130558051168919,
+              0.012361343018710613,
+              0.012134150951169431,
+              0.012068538926541805,
+              0.011855168035253882,
+              0.012012285995297134,
+              0.011976715992204845
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 31,
+          "sql": "SELECT SearchEngineID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits WHERE SearchPhrase <> '' GROUP BY SearchEngineID, ClientIP ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: valid bounded nondeterministic window, 10 rows",
+          "status": "PASS",
+          "native_ms": 0.7486650720238686,
+          "duckdb_ms": 2.7668989496305585,
+          "legacy_ms": 2.9766150983050466,
+          "speedup_vs_duckdb": 3.6957767271695903,
+          "speedup_vs_legacy": 3.9758968456460164,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.0008811210282146931,
+              0.0009166739182546735,
+              0.0007802629843354225,
+              0.0007416120497509837,
+              0.0007486650720238686,
+              0.0007351919775828719,
+              0.000736054964363575
+            ],
+            "duckdb": [
+              0.0031203170074149966,
+              0.0027668989496305585,
+              0.002674843999557197,
+              0.0026220219442620873,
+              0.0027873399667441845,
+              0.003189239068888128,
+              0.00268166302703321
+            ],
+            "python": [
+              0.004209747072309256,
+              0.0029766150983050466,
+              0.0027777700452134013,
+              0.0031555290333926678,
+              0.0033446409506723285,
+              0.0027470049681141973,
+              0.002565718023106456
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 32,
+          "sql": "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits WHERE SearchPhrase <> '' GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded Q32/Q33 validated composite groups, 10 rows; DuckDB: valid bounded Q32/Q33 validated composite groups, 10 rows; native: valid bounded Q32/Q33 validated composite groups, 10 rows",
+          "status": "PASS",
+          "native_ms": 0.7708290359005332,
+          "duckdb_ms": 3.12780006788671,
+          "legacy_ms": 4.276101943105459,
+          "speedup_vs_duckdb": 4.057709196479098,
+          "speedup_vs_legacy": 5.547406420815266,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": true,
+          "samples": {
+            "native": [
+              0.0010560849914327264,
+              0.0009049109648913145,
+              0.0007708290359005332,
+              0.0007474500453099608,
+              0.0007143809925764799,
+              0.00078284100163728,
+              0.0007295890245586634
+            ],
+            "duckdb": [
+              0.0030228790128603578,
+              0.0034924380015581846,
+              0.0032746910583227873,
+              0.00312780006788671,
+              0.0029209679923951626,
+              0.0031034869607537985,
+              0.004360502935014665
+            ],
+            "python": [
+              0.004215796943753958,
+              0.0036951779620721936,
+              0.003879623021930456,
+              0.004276101943105459,
+              0.005169754032976925,
+              0.005774311954155564,
+              0.005117950029671192
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 33,
+          "sql": "SELECT WatchID, ClientIP, COUNT(*) AS c, SUM(IsRefresh), AVG(ResolutionWidth) FROM hits GROUP BY WatchID, ClientIP ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded Q32/Q33 validated composite groups, 10 rows; DuckDB: valid bounded Q32/Q33 validated composite groups, 10 rows; native: valid bounded Q32/Q33 validated composite groups, 10 rows",
+          "status": "FAIL",
+          "native_ms": 9.047635016031563,
+          "duckdb_ms": 18.496465985663235,
+          "legacy_ms": 3.0397759983316064,
+          "speedup_vs_duckdb": 2.044342632399431,
+          "speedup_vs_legacy": 0.3359746489491903,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.009047635016031563,
+              0.009225848014466465,
+              0.007481307024136186,
+              0.008575119893066585,
+              0.00764819304458797,
+              0.009814365999773145,
+              0.011131491046398878
+            ],
+            "duckdb": [
+              0.018496465985663235,
+              0.01866444305051118,
+              0.018359098001383245,
+              0.01829577307216823,
+              0.01865278894547373,
+              0.0177020049886778,
+              0.01961625798139721
+            ],
+            "python": [
+              0.0030397759983316064,
+              0.004462187993340194,
+              0.002810409991070628,
+              0.0035533900372684,
+              0.0033397639635950327,
+              0.0028550230199471116,
+              0.002754251006990671
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 34,
+          "sql": "SELECT URL, COUNT(*) AS c FROM hits GROUP BY URL ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 2.33194709289819,
+          "duckdb_ms": 15.98758902400732,
+          "legacy_ms": 2.2234440548345447,
+          "speedup_vs_duckdb": 6.855896976692395,
+          "speedup_vs_legacy": 0.953471054984873,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0030975210247561336,
+              0.002586799906566739,
+              0.002058566897176206,
+              0.0021620900370180607,
+              0.00233194709289819,
+              0.0037156720645725727,
+              0.002279540989547968
+            ],
+            "duckdb": [
+              0.018507501925341785,
+              0.01667862804606557,
+              0.015696251997724175,
+              0.01598758902400732,
+              0.016395022976212204,
+              0.0157459310721606,
+              0.014929694938473403
+            ],
+            "python": [
+              0.0022234440548345447,
+              0.0023662180174142122,
+              0.0019978630589321256,
+              0.002777166082523763,
+              0.0017467609141021967,
+              0.0016782570164650679,
+              0.0026415480533614755
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 35,
+          "sql": "SELECT 1, URL, COUNT(*) AS c FROM hits GROUP BY 1, URL ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.056411980651319,
+          "duckdb_ms": 17.59801199659705,
+          "legacy_ms": 2.5488099781796336,
+          "speedup_vs_duckdb": 5.757735576225208,
+          "speedup_vs_legacy": 0.8339222573118183,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.003955889027565718,
+              0.0029252399690449238,
+              0.003056411980651319,
+              0.0031334359664469957,
+              0.0026640970027074218,
+              0.0031924130162224174,
+              0.0024334719637408853
+            ],
+            "duckdb": [
+              0.018440255080349743,
+              0.01887798891402781,
+              0.019767647027038038,
+              0.01759801199659705,
+              0.016807810054160655,
+              0.014695023070089519,
+              0.01571732305455953
+            ],
+            "python": [
+              0.0022978129563853145,
+              0.002150170970708132,
+              0.00428046309389174,
+              0.00274689809884876,
+              0.0025802990421652794,
+              0.0024522639578208327,
+              0.0025488099781796336
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 36,
+          "sql": "SELECT ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3, COUNT(*) AS c FROM hits GROUP BY ClientIP, ClientIP - 1, ClientIP - 2, ClientIP - 3 ORDER BY c DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 2.005946938879788,
+          "duckdb_ms": 4.890135955065489,
+          "legacy_ms": 3.803236992098391,
+          "speedup_vs_duckdb": 2.4378191966515144,
+          "speedup_vs_legacy": 1.8959808549184713,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0025588299613445997,
+              0.001998947001993656,
+              0.002005946938879788,
+              0.0022327470360323787,
+              0.0021481988951563835,
+              0.001921488088555634,
+              0.0019734370289370418
+            ],
+            "duckdb": [
+              0.004483220051042736,
+              0.00509017996955663,
+              0.004798799054697156,
+              0.004890135955065489,
+              0.004982911981642246,
+              0.0047775269486010075,
+              0.005356414010748267
+            ],
+            "python": [
+              0.004169438034296036,
+              0.0037983240326866508,
+              0.0035376499872654676,
+              0.003913064021617174,
+              0.003866196027956903,
+              0.003803236992098391,
+              0.003429151955060661
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 37,
+          "sql": "SELECT URL, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND URL <> '' GROUP BY URL ORDER BY PageViews DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 2.988475956954062,
+          "duckdb_ms": 13.783213100396097,
+          "legacy_ms": 2.6732729747891426,
+          "speedup_vs_duckdb": 4.612121127601218,
+          "speedup_vs_legacy": 0.8945271815115478,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0032694849651306868,
+              0.0027951179072260857,
+              0.004556144936941564,
+              0.0030859819380566478,
+              0.002840143977664411,
+              0.0028439300367608666,
+              0.002988475956954062
+            ],
+            "duckdb": [
+              0.015045335981994867,
+              0.013783213100396097,
+              0.01282355492003262,
+              0.014353159931488335,
+              0.012904284987598658,
+              0.015031071030534804,
+              0.013247873983345926
+            ],
+            "python": [
+              0.0026732729747891426,
+              0.0033022300340235233,
+              0.004079692997038364,
+              0.003070433042012155,
+              0.0026014549657702446,
+              0.0025813380489125848,
+              0.002566060982644558
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 38,
+          "sql": "SELECT Title, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND DontCountHits = 0 AND IsRefresh = 0 AND Title <> '' GROUP BY Title ORDER BY PageViews DESC LIMIT 10;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.0016989912837744,
+          "duckdb_ms": 3.056089044548571,
+          "legacy_ms": 2.987848944030702,
+          "speedup_vs_duckdb": 1.0181197559857709,
+          "speedup_vs_legacy": 0.9953859306701672,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0030607549706473947,
+              0.00291368889156729,
+              0.0030122529715299606,
+              0.0028934890870004892,
+              0.0027197740273550153,
+              0.003415044047869742,
+              0.0030016989912837744
+            ],
+            "duckdb": [
+              0.004406195017509162,
+              0.003056089044548571,
+              0.0027454739902168512,
+              0.0026240190491080284,
+              0.00269859388936311,
+              0.004604481044225395,
+              0.0032187089091166854
+            ],
+            "python": [
+              0.002307213027961552,
+              0.004517902038060129,
+              0.0038739170413464308,
+              0.004089384921826422,
+              0.0025262379785999656,
+              0.002364305080845952,
+              0.002987848944030702
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 39,
+          "sql": "SELECT URL, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND IsLink <> 0 AND IsDownload = 0 GROUP BY URL ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: valid bounded nondeterministic window, 10 rows",
+          "status": "FAIL",
+          "native_ms": 2.7571109822019935,
+          "duckdb_ms": 3.8534420309588313,
+          "legacy_ms": 2.158252988010645,
+          "speedup_vs_duckdb": 1.3976376198977825,
+          "speedup_vs_legacy": 0.782795107611858,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.0026023249374702573,
+              0.005130682955496013,
+              0.0027571109822019935,
+              0.004473100998438895,
+              0.002748101018369198,
+              0.0027053140802308917,
+              0.0038639369886368513
+            ],
+            "duckdb": [
+              0.004717153962701559,
+              0.0038585090078413486,
+              0.0037980020279064775,
+              0.003845428000204265,
+              0.004474958055652678,
+              0.0038534420309588313,
+              0.0036303040105849504
+            ],
+            "python": [
+              0.0021506149787455797,
+              0.0027988150250166655,
+              0.0021967709762975574,
+              0.002158252988010645,
+              0.002076268079690635,
+              0.002148974919691682,
+              0.00321204902138561
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 40,
+          "sql": "SELECT TraficSourceID, SearchEngineID, AdvEngineID, CASE WHEN (SearchEngineID = 0 AND AdvEngineID = 0) THEN Referer ELSE '' END AS Src, URL AS Dst, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 GROUP BY TraficSourceID, SearchEngineID, AdvEngineID, Src, Dst ORDER BY PageViews DESC LIMIT 10 OFFSET 1000;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: valid bounded nondeterministic window, 10 rows",
+          "status": "FAIL",
+          "native_ms": 7.15841306373477,
+          "duckdb_ms": 29.083464993163943,
+          "legacy_ms": 5.287652951665223,
+          "speedup_vs_duckdb": 4.062836935256455,
+          "speedup_vs_legacy": 0.7386627321707652,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.008335222024470568,
+              0.0067982180044054985,
+              0.007310102926567197,
+              0.007125898031517863,
+              0.00693145499099046,
+              0.00715841306373477,
+              0.007663857075385749
+            ],
+            "duckdb": [
+              0.02747842005919665,
+              0.0306537679862231,
+              0.02857128100004047,
+              0.031204561004415154,
+              0.032131111016497016,
+              0.026801762054674327,
+              0.029083464993163943
+            ],
+            "python": [
+              0.00536896800622344,
+              0.005287652951665223,
+              0.004095382057130337,
+              0.005533990915864706,
+              0.005312687950208783,
+              0.003849951084703207,
+              0.003931756014935672
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 41,
+          "sql": "SELECT URLHash, EventDate, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND TraficSourceID IN (-1, 6) AND RefererHash = 3594120000172545465 GROUP BY URLHash, EventDate ORDER BY PageViews DESC LIMIT 10 OFFSET 100;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored; valid bounded nondeterministic window, 10 rows; DuckDB: valid bounded nondeterministic window, 10 rows; native: valid bounded nondeterministic window, 10 rows",
+          "status": "FAIL",
+          "native_ms": 3.1403469620272517,
+          "duckdb_ms": 2.1102799801155925,
+          "legacy_ms": 3.2933750189840794,
+          "speedup_vs_duckdb": 0.6719894348085986,
+          "speedup_vs_legacy": 1.0487296654819442,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.003030932042747736,
+              0.003362119081430137,
+              0.00781160406768322,
+              0.0031403469620272517,
+              0.0030915080569684505,
+              0.0031553759472444654,
+              0.0030053789960220456
+            ],
+            "duckdb": [
+              0.0023096429649740458,
+              0.0020256760763004422,
+              0.0025874871062114835,
+              0.0021102799801155925,
+              0.002086942084133625,
+              0.002959837904199958,
+              0.0020876500057056546
+            ],
+            "python": [
+              0.0053348110523074865,
+              0.0032933750189840794,
+              0.002913289936259389,
+              0.0030016410164535046,
+              0.006137646967545152,
+              0.004787464975379407,
+              0.003197900950908661
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 42,
+          "sql": "SELECT WindowClientWidth, WindowClientHeight, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-01' AND EventDate <= '2013-07-31' AND IsRefresh = 0 AND DontCountHits = 0 AND URLHash = 2868770270353813622 GROUP BY WindowClientWidth, WindowClientHeight ORDER BY PageViews DESC LIMIT 10 OFFSET 10000;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 0 rows; DuckDB: exact schema and exact 0 rows; native: exact schema and exact 0 rows",
+          "status": "FAIL",
+          "native_ms": 3.2348360400646925,
+          "duckdb_ms": 2.7398939710110426,
+          "legacy_ms": 2.1142869954928756,
+          "speedup_vs_duckdb": 0.8469962424915509,
+          "speedup_vs_legacy": 0.6535994311014888,
+          "passes_duckdb_gate": false,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.002983093960210681,
+              0.014386554015800357,
+              0.0032348360400646925,
+              0.0028797249542549253,
+              0.002840629080310464,
+              0.0038667629705742,
+              0.006030675023794174
+            ],
+            "duckdb": [
+              0.002912925905548036,
+              0.002764774952083826,
+              0.0027398939710110426,
+              0.002610862022265792,
+              0.0027849619509652257,
+              0.0027074060635641217,
+              0.002689745044335723
+            ],
+            "python": [
+              0.002269343938678503,
+              0.0021142869954928756,
+              0.001935969921760261,
+              0.0019750079372897744,
+              0.0020700679160654545,
+              0.003393223974853754,
+              0.002289441996254027
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        },
+        {
+          "qid": 43,
+          "sql": "SELECT DATE_TRUNC('minute', EventTime) AS M, COUNT(*) AS PageViews FROM hits WHERE CounterID = 62 AND EventDate >= '2013-07-14' AND EventDate <= '2013-07-15' AND IsRefresh = 0 AND DontCountHits = 0 GROUP BY DATE_TRUNC('minute', EventTime) ORDER BY DATE_TRUNC('minute', EventTime) LIMIT 10 OFFSET 1000;",
+          "oracle_status": "PASS",
+          "oracle_detail": "legacy: legacy schema labels ignored and exact 10 rows; DuckDB: exact schema and exact 10 rows; native: exact schema and exact 10 rows",
+          "status": "FAIL",
+          "native_ms": 2.5177740026265383,
+          "duckdb_ms": 5.137007916346192,
+          "legacy_ms": 2.848341944627464,
+          "speedup_vs_duckdb": 2.040297465533949,
+          "speedup_vs_legacy": 1.1312937307542605,
+          "passes_duckdb_gate": true,
+          "passes_legacy_gate": false,
+          "samples": {
+            "native": [
+              0.007346800062805414,
+              0.0026573289651423693,
+              0.0025177740026265383,
+              0.0023267759243026376,
+              0.002343434956856072,
+              0.002256148960441351,
+              0.006077542086131871
+            ],
+            "duckdb": [
+              0.005137007916346192,
+              0.00527449999935925,
+              0.00591208110563457,
+              0.004902952001430094,
+              0.004829186014831066,
+              0.006787018035538495,
+              0.004801578004844487
+            ],
+            "python": [
+              0.002837246982380748,
+              0.0024699430214241147,
+              0.0024754370097070932,
+              0.003280912060290575,
+              0.0029528139857575297,
+              0.0035592089407145977,
+              0.002848341944627464
+            ]
+          },
+          "selected_engine": "tqex",
+          "children": 0,
+          "fallbacks": 0
+        }
+      ]
+    }
+  ]
+}

@@ -1,7 +1,13 @@
 #define DUCKDB_EXTENSION_MAIN
 
 #include "tqex_planner_extension.hpp"
+#include "tqex_execution_mode.hpp"
 #include "tqex_plan_generator.hpp"
+#include "tqex_optimizer_hook.hpp"
+#include "tqex/native_aggregate_backend.hpp"
+#include "tqex/execution/duckdb_storage_stats.hpp"
+#include "runtime/tenzza_pin_functions.hpp"
+#include "storage/vortex_table_function.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/execution/column_binding_resolver.hpp"
@@ -9,12 +15,16 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
+#ifdef TQEX_DUCKDB_EXTENSION_LOADER_API
+#include "duckdb/main/extension/extension_loader.hpp"
+#endif
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/planner.hpp"
 
 #include <chrono>
+#include <mutex>
 
 #ifndef DUCKDB_AMALGAMATION
 #include "duckdb/common/enums/optimizer_type.hpp"
@@ -51,6 +61,7 @@ struct TqexPlanFunctionData : public TableFunctionData {
 	}
 
 	unique_ptr<LogicalOperator> ExtractPlan(ClientContext &context) {
+		tqex::TqexInternalPlanningGuard internal_planning(tqex::GetOrCreateTqexState(context));
 		PrepareConnection(context);
 		unique_ptr<LogicalOperator> plan;
 		try {
@@ -141,12 +152,37 @@ static void RegisterTqexPlanFunctions(const Connection &con) {
 
 } // namespace
 
-void TqexPlannerExtension::Load(DuckDB &db) {
-	Connection con(db);
-	con.BeginTransaction();
-	RegisterTqexPlanFunctions(con);
-	con.Commit();
+static void LoadTqexPlanner(DatabaseInstance &database) {
+    static std::mutex load_mu;
+    std::lock_guard<std::mutex> lock(load_mu);
+    if (DBConfig::GetConfig(database).options.set_variables.count("tqex_execution_mode") > 0) {
+        return;
+    }
+    tqex::RegisterTqexExecutionOptions(database);
+    Connection con(database);
+    tqex::RegisterTqexOptimizerHook(con);
+    con.BeginTransaction();
+    RegisterTqexPlanFunctions(con);
+    tqex::RegisterTqexHookStatusFunction(con);
+    tqex::RegisterTqexStorageStatsFunction(con);
+    tqex::RegisterTenzzaPinFunctions(con);
+    tqex::RegisterReadVortexTableFunction(con);
+    con.Commit();
+    // Initialize the ROCm fast library before the first query. This only
+    // moves one-time device/module setup; it does not touch query data.
+    string warm_error;
+    (void)tqex::NativeAggregateBackend::WarmFastScan(0, warm_error);
 }
+
+#ifdef TQEX_DUCKDB_EXTENSION_LOADER_API
+void TqexPlannerExtension::Load(ExtensionLoader &loader) {
+    LoadTqexPlanner(loader.GetDatabaseInstance());
+}
+#else
+void TqexPlannerExtension::Load(DuckDB &db) {
+    LoadTqexPlanner(*db.instance);
+}
+#endif
 
 std::string TqexPlannerExtension::Name() {
 	return "tqex_planner";
@@ -156,6 +192,11 @@ std::string TqexPlannerExtension::Name() {
 
 extern "C" {
 
+#ifdef TQEX_DUCKDB_EXTENSION_LOADER_API
+DUCKDB_CPP_EXTENSION_ENTRY(tqex_planner, loader) {
+	duckdb::LoadTqexPlanner(loader.GetDatabaseInstance());
+}
+#else
 DUCKDB_EXTENSION_API void tqex_planner_init(duckdb::DatabaseInstance &db) {
 	duckdb::DuckDB db_wrapper(db);
 	db_wrapper.LoadExtension<duckdb::TqexPlannerExtension>();
@@ -164,6 +205,7 @@ DUCKDB_EXTENSION_API void tqex_planner_init(duckdb::DatabaseInstance &db) {
 DUCKDB_EXTENSION_API const char *tqex_planner_version() {
 	return duckdb::DuckDB::LibraryVersion();
 }
+#endif
 }
 
 #ifndef DUCKDB_EXTENSION_MAIN

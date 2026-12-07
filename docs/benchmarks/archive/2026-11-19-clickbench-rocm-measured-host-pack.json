@@ -1,0 +1,226 @@
+[
+  {
+    "sample": "q29-A-1",
+    "query": 29,
+    "native_s": 1.1988418363034725,
+    "duckdb_s": 1.2631532363593578,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q29-A-2",
+    "query": 29,
+    "native_s": 1.1773124281316996,
+    "duckdb_s": 1.2190783750265837,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q29-A-3",
+    "query": 29,
+    "native_s": 1.1614980939775705,
+    "duckdb_s": 1.1941961478441954,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q29-A-4",
+    "query": 29,
+    "native_s": 1.1746077556163073,
+    "duckdb_s": 1.2396895810961723,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q29-B-1",
+    "query": 29,
+    "native_s": 1.1439537107944489,
+    "duckdb_s": 1.1966294404119253,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q29-B-2",
+    "query": 29,
+    "native_s": 1.1601532399654388,
+    "duckdb_s": 1.2713637165725231,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q29-B-3",
+    "query": 29,
+    "native_s": 1.147848255932331,
+    "duckdb_s": 1.2297798097133636,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q29-B-4",
+    "query": 29,
+    "native_s": 1.1308404598385096,
+    "duckdb_s": 1.2084442097693682,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q34-A-1",
+    "query": 34,
+    "native_s": 1.141887929290533,
+    "duckdb_s": 0.14263751357793808,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q34-A-2",
+    "query": 34,
+    "native_s": 1.1158860381692648,
+    "duckdb_s": 0.14409609511494637,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q34-A-3",
+    "query": 34,
+    "native_s": 1.1151072476059198,
+    "duckdb_s": 0.14090858958661556,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q34-A-4",
+    "query": 34,
+    "native_s": 1.1241459213197231,
+    "duckdb_s": 0.14227253757417202,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q34-A-5",
+    "query": 34,
+    "native_s": 1.0874067693948746,
+    "duckdb_s": 0.1380639225244522,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q34-A-6",
+    "query": 34,
+    "native_s": 1.1268270425498486,
+    "duckdb_s": 0.14262872375547886,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q34-B-1",
+    "query": 34,
+    "native_s": 1.084773126989603,
+    "duckdb_s": 0.14099430292844772,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q34-B-2",
+    "query": 34,
+    "native_s": 1.1257842984050512,
+    "duckdb_s": 0.14210023917257786,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q34-B-3",
+    "query": 34,
+    "native_s": 1.0873236265033484,
+    "duckdb_s": 0.1418446209281683,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q34-B-4",
+    "query": 34,
+    "native_s": 1.0777706950902939,
+    "duckdb_s": 0.14018901251256466,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q34-B-5",
+    "query": 34,
+    "native_s": 1.0674017909914255,
+    "duckdb_s": 0.14311119355261326,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q34-B-6",
+    "query": 34,
+    "native_s": 1.0654125940054655,
+    "duckdb_s": 0.13948017731308937,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q35-A-1",
+    "query": 35,
+    "native_s": 1.127462588250637,
+    "duckdb_s": 0.1559382639825344,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q35-A-2",
+    "query": 35,
+    "native_s": 1.1574488654732704,
+    "duckdb_s": 0.16097009368240833,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q35-A-3",
+    "query": 35,
+    "native_s": 1.1229449678212404,
+    "duckdb_s": 0.15973059087991714,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q35-A-4",
+    "query": 35,
+    "native_s": 1.134682908654213,
+    "duckdb_s": 0.15975544974207878,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q35-A-5",
+    "query": 35,
+    "native_s": 1.1066991444677114,
+    "duckdb_s": 0.16144424118101597,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q35-A-6",
+    "query": 35,
+    "native_s": 1.1305920984596014,
+    "duckdb_s": 0.15446223318576813,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q35-B-1",
+    "query": 35,
+    "native_s": 1.0938792321830988,
+    "duckdb_s": 0.15794188156723976,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q35-B-2",
+    "query": 35,
+    "native_s": 1.0841213315725327,
+    "duckdb_s": 0.15597418509423733,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q35-B-3",
+    "query": 35,
+    "native_s": 1.1102903559803963,
+    "duckdb_s": 0.15943283401429653,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q35-B-4",
+    "query": 35,
+    "native_s": 1.105794183909893,
+    "duckdb_s": 0.15876172855496407,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q35-B-5",
+    "query": 35,
+    "native_s": 1.0899892039597034,
+    "duckdb_s": 0.16091293655335903,
+    "oracle": "PASS"
+  },
+  {
+    "sample": "q35-B-6",
+    "query": 35,
+    "native_s": 1.0792212598025799,
+    "duckdb_s": 0.15682723000645638,
+    "oracle": "PASS"
+  }
+]

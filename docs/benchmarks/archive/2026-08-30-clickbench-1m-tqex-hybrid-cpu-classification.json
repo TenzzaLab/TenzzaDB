@@ -1,0 +1,432 @@
+[
+ {
+  "qid": 1,
+  "status": "PASS",
+  "detail": "exact, 1 rows",
+  "mode": "tqex-hybrid",
+  "selected_engine": "tqex",
+  "support_code": "SUPPORTED",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 2,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: BACKEND_UNAVAILABLE: LibTorch backend is unavailable for this plan: Error: cannot set number of interop threads after parallel work has started or set_num_interop_threads called\nException raised from set_num_interop_threads at /pytorch/aten/src/ATen/ParallelThreadPoolNative.cpp:54 (most recent call first):\nframe #0: c10::",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "BACKEND_UNAVAILABLE",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 3,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: BACKEND_UNAVAILABLE: LibTorch backend is unavailable for this plan: Error: cannot set number of interop threads after parallel work has started or set_num_interop_threads called\nException raised from set_num_interop_threads at /pytorch/aten/src/ATen/ParallelThreadPoolNative.cpp:54 (most recent call first):\nframe #0: c10::",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "BACKEND_UNAVAILABLE",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 4,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: BACKEND_UNAVAILABLE: LibTorch backend is unavailable for this plan: Error: cannot set number of interop threads after parallel work has started or set_num_interop_threads called\nException raised from set_num_interop_threads at /pytorch/aten/src/ATen/ParallelThreadPoolNative.cpp:54 (most recent call first):\nframe #0: c10::",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "BACKEND_UNAVAILABLE",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 5,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: BACKEND_UNAVAILABLE: LibTorch backend is unavailable for this plan: Error: cannot set number of interop threads after parallel work has started or set_num_interop_threads called\nException raised from set_num_interop_threads at /pytorch/aten/src/ATen/ParallelThreadPoolNative.cpp:54 (most recent call first):\nframe #0: c10::",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "BACKEND_UNAVAILABLE",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 6,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: BACKEND_UNAVAILABLE: LibTorch backend is unavailable for this plan: Error: cannot set number of interop threads after parallel work has started or set_num_interop_threads called\nException raised from set_num_interop_threads at /pytorch/aten/src/ATen/ParallelThreadPoolNative.cpp:54 (most recent call first):\nframe #0: c10::",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "BACKEND_UNAVAILABLE",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 7,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: BACKEND_UNAVAILABLE: LibTorch backend is unavailable for this plan: Error: cannot set number of interop threads after parallel work has started or set_num_interop_threads called\nException raised from set_num_interop_threads at /pytorch/aten/src/ATen/ParallelThreadPoolNative.cpp:54 (most recent call first):\nframe #0: c10::",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "BACKEND_UNAVAILABLE",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 8,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: BACKEND_UNAVAILABLE: LibTorch backend is unavailable for this plan: Error: cannot set number of interop threads after parallel work has started or set_num_interop_threads called\nException raised from set_num_interop_threads at /pytorch/aten/src/ATen/ParallelThreadPoolNative.cpp:54 (most recent call first):\nframe #0: c10::",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "BACKEND_UNAVAILABLE",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 9,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 10,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 11,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 12,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 13,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 14,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 15,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 16,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 17,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 18,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 19,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 20,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: BACKEND_UNAVAILABLE: LibTorch backend is unavailable for this plan: Error: cannot set number of interop threads after parallel work has started or set_num_interop_threads called\nException raised from set_num_interop_threads at /pytorch/aten/src/ATen/ParallelThreadPoolNative.cpp:54 (most recent call first):\nframe #0: c10::",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "BACKEND_UNAVAILABLE",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 21,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: BACKEND_UNAVAILABLE: LibTorch backend is unavailable for this plan: Error: cannot set number of interop threads after parallel work has started or set_num_interop_threads called\nException raised from set_num_interop_threads at /pytorch/aten/src/ATen/ParallelThreadPoolNative.cpp:54 (most recent call first):\nframe #0: c10::",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "BACKEND_UNAVAILABLE",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 22,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 23,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 24,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 25,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 26,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: EXECUTION_NOT_WIRED: ordered filtered scan lowering is not yet wired to a physical executor",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "EXECUTION_NOT_WIRED",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 27,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: EXECUTION_NOT_WIRED: ordered filtered scan lowering is not yet wired to a physical executor",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "EXECUTION_NOT_WIRED",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 28,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 29,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 30,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: BACKEND_UNAVAILABLE: LibTorch backend is unavailable for this plan: Error: cannot set number of interop threads after parallel work has started or set_num_interop_threads called\nException raised from set_num_interop_threads at /pytorch/aten/src/ATen/ParallelThreadPoolNative.cpp:54 (most recent call first):\nframe #0: c10::",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "BACKEND_UNAVAILABLE",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 31,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 32,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 33,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 34,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 35,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 36,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 37,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 38,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 39,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 40,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 41,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 42,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ },
+ {
+  "qid": 43,
+  "status": "FAIL",
+  "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+  "mode": "tqex-hybrid",
+  "selected_engine": "none",
+  "support_code": "UNSUPPORTED_LOGICAL_OPERATOR",
+  "native_physical_children": 0,
+  "fallback_delta": 0
+ }
+]

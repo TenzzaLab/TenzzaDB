@@ -1,0 +1,414 @@
+{
+  "scope": "Opt-in path metadata probes only; not performance samples",
+  "notes": [
+    "Q40 cold and warm path differ: later invocation has three numeric ranks plus CASE authority and one packed segment.",
+    "Q19 dynamic INT64 interval is generic data-derived 0..59 in this input, not a SQL-ID specialization.",
+    "Trace uses existing host metadata and tensor sizes; trace overhead is excluded from all gate claims.",
+    "Aggregate cache byte telemetry may omit auxiliary rank bytes when overwritten by filter metrics, so these actual path records are the path evidence."
+  ],
+  "q40": [
+    {
+      "tqex_multi_key_trace": 1,
+      "api": "ordered_with_order_domains",
+      "status": 0,
+      "device_index": 0,
+      "input_rows": 1000000,
+      "selected_rows": 406063,
+      "group_count": 242387,
+      "output_rows": 10,
+      "limit": 10,
+      "offset": 1000,
+      "full_packed": false,
+      "deferred_values": false,
+      "unpacked_keys": 0,
+      "keys": [
+        {
+          "index": 0,
+          "slot": 3,
+          "scalar": 1,
+          "numeric_rank": false,
+          "code_domain": false,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 0,
+          "radix": 4294967297
+        },
+        {
+          "index": 1,
+          "slot": 4,
+          "scalar": 1,
+          "numeric_rank": false,
+          "code_domain": false,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 0,
+          "radix": 4294967297
+        },
+        {
+          "index": 2,
+          "slot": 5,
+          "scalar": 1,
+          "numeric_rank": false,
+          "code_domain": false,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 0,
+          "radix": 4294967297
+        },
+        {
+          "index": 3,
+          "slot": 10,
+          "scalar": 1,
+          "numeric_rank": false,
+          "code_domain": true,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 227319,
+          "radix": 227320
+        },
+        {
+          "index": 4,
+          "slot": 7,
+          "scalar": 6,
+          "numeric_rank": false,
+          "code_domain": false,
+          "dictionary_id": 1,
+          "dictionary_cardinality": 275494,
+          "order_cardinality": 0,
+          "radix": 275495
+        }
+      ],
+      "segment_products": [
+        62625523400,
+        4294967297,
+        4294967297,
+        4294967297
+      ]
+    },
+    {
+      "tqex_multi_key_trace": 1,
+      "api": "ordered_with_order_domains",
+      "status": 0,
+      "device_index": 0,
+      "input_rows": 1000000,
+      "selected_rows": 406063,
+      "group_count": 242387,
+      "output_rows": 10,
+      "limit": 10,
+      "offset": 1000,
+      "full_packed": true,
+      "deferred_values": true,
+      "unpacked_keys": 0,
+      "keys": [
+        {
+          "index": 0,
+          "slot": 3,
+          "scalar": 1,
+          "numeric_rank": true,
+          "code_domain": false,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 9,
+          "radix": 10
+        },
+        {
+          "index": 1,
+          "slot": 4,
+          "scalar": 1,
+          "numeric_rank": true,
+          "code_domain": false,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 39,
+          "radix": 40
+        },
+        {
+          "index": 2,
+          "slot": 5,
+          "scalar": 1,
+          "numeric_rank": true,
+          "code_domain": false,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 6,
+          "radix": 7
+        },
+        {
+          "index": 3,
+          "slot": 10,
+          "scalar": 1,
+          "numeric_rank": false,
+          "code_domain": true,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 227319,
+          "radix": 227320
+        },
+        {
+          "index": 4,
+          "slot": 7,
+          "scalar": 6,
+          "numeric_rank": false,
+          "code_domain": false,
+          "dictionary_id": 1,
+          "dictionary_cardinality": 275494,
+          "order_cardinality": 0,
+          "radix": 275495
+        }
+      ],
+      "segment_products": [
+        175351465520000
+      ]
+    }
+  ],
+  "q19": [
+    {
+      "tqex_multi_key_trace": 1,
+      "api": "ordered",
+      "status": 0,
+      "device_index": 0,
+      "input_rows": 1000000,
+      "selected_rows": 1000000,
+      "group_count": 387401,
+      "output_rows": 10,
+      "limit": 10,
+      "offset": 0,
+      "full_packed": false,
+      "deferred_values": false,
+      "unpacked_keys": 2,
+      "keys": [
+        {
+          "index": 0,
+          "slot": 0,
+          "scalar": 2,
+          "numeric_rank": false,
+          "code_domain": false,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 0,
+          "radix": 0,
+          "range_source": "dynamic_rejected",
+          "range_min": -9219796849203400000,
+          "range_max": 9222515233733752000
+        },
+        {
+          "index": 1,
+          "slot": 4,
+          "scalar": 2,
+          "numeric_rank": false,
+          "code_domain": false,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 0,
+          "radix": 0,
+          "range_source": "dynamic_rejected",
+          "range_min": 0,
+          "range_max": 59
+        },
+        {
+          "index": 2,
+          "slot": 3,
+          "scalar": 6,
+          "numeric_rank": false,
+          "code_domain": false,
+          "dictionary_id": 1,
+          "dictionary_cardinality": 18316,
+          "order_cardinality": 0,
+          "radix": 18317,
+          "range_source": "not_requested",
+          "range_min": 0,
+          "range_max": 0
+        }
+      ],
+      "segment_products": [
+        18317
+      ]
+    },
+    {
+      "tqex_multi_key_trace": 1,
+      "api": "ordered_with_numeric_ranks",
+      "status": 0,
+      "device_index": 0,
+      "input_rows": 1000000,
+      "selected_rows": 1000000,
+      "group_count": 387401,
+      "output_rows": 10,
+      "limit": 10,
+      "offset": 0,
+      "full_packed": true,
+      "deferred_values": true,
+      "unpacked_keys": 0,
+      "keys": [
+        {
+          "index": 0,
+          "slot": 0,
+          "scalar": 2,
+          "numeric_rank": true,
+          "code_domain": false,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 79842,
+          "radix": 79843,
+          "range_source": "not_requested",
+          "range_min": 0,
+          "range_max": 0
+        },
+        {
+          "index": 1,
+          "slot": 4,
+          "scalar": 2,
+          "numeric_rank": false,
+          "code_domain": false,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 60,
+          "radix": 61,
+          "range_source": "dynamic_int64",
+          "range_min": 0,
+          "range_max": 59
+        },
+        {
+          "index": 2,
+          "slot": 3,
+          "scalar": 6,
+          "numeric_rank": false,
+          "code_domain": false,
+          "dictionary_id": 1,
+          "dictionary_cardinality": 18316,
+          "order_cardinality": 0,
+          "radix": 18317,
+          "range_source": "not_requested",
+          "range_min": 0,
+          "range_max": 0
+        }
+      ],
+      "segment_products": [
+        89211538091
+      ]
+    },
+    {
+      "tqex_multi_key_trace": 1,
+      "api": "ordered_with_numeric_ranks",
+      "status": 0,
+      "device_index": 0,
+      "input_rows": 1000000,
+      "selected_rows": 1000000,
+      "group_count": 387401,
+      "output_rows": 10,
+      "limit": 10,
+      "offset": 0,
+      "full_packed": true,
+      "deferred_values": true,
+      "unpacked_keys": 0,
+      "keys": [
+        {
+          "index": 0,
+          "slot": 0,
+          "scalar": 2,
+          "numeric_rank": true,
+          "code_domain": false,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 79842,
+          "radix": 79843,
+          "range_source": "not_requested",
+          "range_min": 0,
+          "range_max": 0
+        },
+        {
+          "index": 1,
+          "slot": 4,
+          "scalar": 2,
+          "numeric_rank": false,
+          "code_domain": false,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 60,
+          "radix": 61,
+          "range_source": "dynamic_int64",
+          "range_min": 0,
+          "range_max": 59
+        },
+        {
+          "index": 2,
+          "slot": 3,
+          "scalar": 6,
+          "numeric_rank": false,
+          "code_domain": false,
+          "dictionary_id": 1,
+          "dictionary_cardinality": 18316,
+          "order_cardinality": 0,
+          "radix": 18317,
+          "range_source": "not_requested",
+          "range_min": 0,
+          "range_max": 0
+        }
+      ],
+      "segment_products": [
+        89211538091
+      ]
+    },
+    {
+      "tqex_multi_key_trace": 1,
+      "api": "ordered_with_numeric_ranks",
+      "status": 0,
+      "device_index": 0,
+      "input_rows": 1000000,
+      "selected_rows": 1000000,
+      "group_count": 387401,
+      "output_rows": 10,
+      "limit": 10,
+      "offset": 0,
+      "full_packed": true,
+      "deferred_values": true,
+      "unpacked_keys": 0,
+      "keys": [
+        {
+          "index": 0,
+          "slot": 0,
+          "scalar": 2,
+          "numeric_rank": true,
+          "code_domain": false,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 79842,
+          "radix": 79843,
+          "range_source": "not_requested",
+          "range_min": 0,
+          "range_max": 0
+        },
+        {
+          "index": 1,
+          "slot": 4,
+          "scalar": 2,
+          "numeric_rank": false,
+          "code_domain": false,
+          "dictionary_id": 0,
+          "dictionary_cardinality": 0,
+          "order_cardinality": 60,
+          "radix": 61,
+          "range_source": "dynamic_int64",
+          "range_min": 0,
+          "range_max": 59
+        },
+        {
+          "index": 2,
+          "slot": 3,
+          "scalar": 6,
+          "numeric_rank": false,
+          "code_domain": false,
+          "dictionary_id": 1,
+          "dictionary_cardinality": 18316,
+          "order_cardinality": 0,
+          "radix": 18317,
+          "range_source": "not_requested",
+          "range_min": 0,
+          "range_max": 0
+        }
+      ],
+      "segment_products": [
+        89211538091
+      ]
+    }
+  ]
+}

@@ -1,0 +1,276 @@
+{
+  "schema_version": 1,
+  "date": "2026-09-02",
+  "workload": "ClickBench",
+  "rows": 1000000,
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "vram_mib": 24564,
+    "pytorch": "2.11.0+cu130",
+    "device": "cuda:0"
+  },
+  "limits": {
+    "cpu_cores": 8,
+    "duckdb_memory_limit": "6GB",
+    "database_access": "read_only"
+  },
+  "method": {
+    "sql_input": true,
+    "required_native": true,
+    "cache_policies": [
+      "off",
+      "required"
+    ],
+    "timed_warmups": 2,
+    "off_runs": 7,
+    "warm_runs": 7,
+    "cold_runs_default": 1,
+    "q26_cold_runs": 7,
+    "oracle": "DuckDB CPU",
+    "timing_scope": "prepared whole-query execution plus materialization, synchronized around CUDA timing",
+    "claim_scope": "focused cache-off versus required cold-build and warm-hit A/B; not DuckDB or legacy-Python acceptance"
+  },
+  "queries": [
+    {
+      "query_id": 6,
+      "consumer": "ungrouped VARCHAR COUNT DISTINCT",
+      "promotion_rule": "warm hit >=2.0x cache-off in both modes",
+      "modes": {
+        "tqex-gpu": {
+          "off_median_ms": 105.546547,
+          "cold_build_median_ms": 556.876836,
+          "warm_hit_median_ms": 27.126997,
+          "warm_speedup_vs_off": 3.890830,
+          "off_p95_ms": 111.553205,
+          "warm_p95_ms": 29.770455,
+          "warm_p95_ratio_vs_off": 0.266872
+        },
+        "tqex-hybrid": {
+          "off_median_ms": 109.622764,
+          "cold_build_median_ms": 573.798862,
+          "warm_hit_median_ms": 25.906189,
+          "warm_speedup_vs_off": 4.231528,
+          "off_p95_ms": 119.742698,
+          "warm_p95_ms": 34.303496,
+          "warm_p95_ratio_vs_off": 0.286477
+        }
+      },
+      "cache": {
+        "columns_requested": 1,
+        "columns_hit": 1,
+        "resident_bytes": 14188624,
+        "warm_reason": "HIT"
+      },
+      "nsight": {
+        "scope": "one prepared tqex-gpu execution",
+        "kernel_launches_off": 5413,
+        "kernel_launches_warm": 563,
+        "kernel_launch_reduction": 0.895991,
+        "stream_synchronizes_off": 664,
+        "stream_synchronizes_warm": 150,
+        "stream_synchronize_reduction": 0.774096,
+        "scalar_device_to_host_off": 611,
+        "scalar_device_to_host_warm": 97,
+        "scalar_device_to_host_reduction": 0.841244
+      },
+      "correctness": "PASS: DuckDB oracle, childless native execution, zero fallback",
+      "promotion_gate": "MET"
+    },
+    {
+      "query_id": 23,
+      "consumer": "grouped VARCHAR MIN over three cached columns",
+      "promotion_rule": "warm hit >=2.0x cache-off in both modes, no p95 regression, >=50% fewer launches, and no sync increase",
+      "modes": {
+        "tqex-gpu": {
+          "off_median_ms": 280.246594,
+          "cold_build_median_ms": 1154.469581,
+          "warm_hit_median_ms": 215.589038,
+          "warm_speedup_vs_off": 1.299911,
+          "off_p95_ms": 298.398691,
+          "warm_p95_ms": 236.599259,
+          "warm_p95_ratio_vs_off": 0.792896
+        },
+        "tqex-hybrid": {
+          "off_median_ms": 277.215323,
+          "cold_build_median_ms": 1177.817085,
+          "warm_hit_median_ms": 204.627365,
+          "warm_speedup_vs_off": 1.354732,
+          "off_p95_ms": 280.319754,
+          "warm_p95_ms": 217.903496,
+          "warm_p95_ratio_vs_off": 0.777339
+        }
+      },
+      "cache": {
+        "columns_requested": 3,
+        "columns_hit": 3,
+        "resident_bytes": 90951225,
+        "warm_reason": "HIT"
+      },
+      "nsight": {
+        "scope": "one prepared tqex-gpu execution",
+        "kernel_launches_off": 9917,
+        "kernel_launches_warm": 4127,
+        "kernel_launch_reduction": 0.583846,
+        "stream_synchronizes_off": 770,
+        "stream_synchronizes_warm": 484,
+        "stream_synchronize_reduction": 0.371429,
+        "memcpy_async_calls_off": 1005,
+        "memcpy_async_calls_warm": 577,
+        "memcpy_async_call_reduction": 0.425871
+      },
+      "correctness": "PASS: DuckDB oracle including valid TOP-N ties, childless native execution, zero fallback",
+      "promotion_gate": "NOT_MET",
+      "promotion_failure": "warm speedup is below 2.0x in both modes"
+    },
+    {
+      "query_id": 26,
+      "consumer": "stable lex-code VARCHAR Top-N",
+      "promotion_rule": "warm hit >=1.25x cache-off in both modes, no p95 regression, and lower launch/sync counts",
+      "modes": {
+        "tqex-gpu": {
+          "off_median_ms": 38.136739,
+          "cold_build_median_ms": 516.664372,
+          "warm_hit_median_ms": 15.489058,
+          "warm_speedup_vs_off": 2.462173,
+          "off_p95_ms": 64.046429,
+          "warm_p95_ms": 23.260151,
+          "warm_p95_ratio_vs_off": 0.363176
+        },
+        "tqex-hybrid": {
+          "off_median_ms": 22.291339,
+          "cold_build_median_ms": 381.134065,
+          "warm_hit_median_ms": 13.399184,
+          "warm_speedup_vs_off": 1.663634,
+          "off_p95_ms": 32.760196,
+          "warm_p95_ms": 13.942202,
+          "warm_p95_ratio_vs_off": 0.425584
+        }
+      },
+      "cache": {
+        "columns_requested": 1,
+        "columns_hit": 1,
+        "resident_bytes": 14188624,
+        "warm_reason": "HIT"
+      },
+      "nsight": {
+        "scope": "one prepared tqex-gpu execution",
+        "kernel_launches_off": 893,
+        "kernel_launches_warm": 177,
+        "kernel_launch_reduction": 0.801792,
+        "stream_synchronizes_off": 79,
+        "stream_synchronizes_warm": 16,
+        "stream_synchronize_reduction": 0.797468,
+        "memcpy_async_calls_off": 171,
+        "memcpy_async_calls_warm": 16,
+        "memcpy_async_call_reduction": 0.906433
+      },
+      "correctness": "PASS: exact DuckDB oracle, childless native execution, zero fallback",
+      "promotion_gate": "MET"
+    },
+    {
+      "query_id": 34,
+      "consumer": "single authoritative VARCHAR group key",
+      "promotion_rule": "warm hit >=2.0x cache-off in both modes and >=50% fewer launches",
+      "modes": {
+        "tqex-gpu": {
+          "off_median_ms": 352.214736,
+          "cold_build_median_ms": 667.835191,
+          "warm_hit_median_ms": 75.843741,
+          "warm_speedup_vs_off": 4.643953,
+          "off_p95_ms": 393.635147,
+          "warm_p95_ms": 84.402994,
+          "warm_p95_ratio_vs_off": 0.214419
+        },
+        "tqex-hybrid": {
+          "off_median_ms": 338.256187,
+          "cold_build_median_ms": 648.314823,
+          "warm_hit_median_ms": 76.713768,
+          "warm_speedup_vs_off": 4.409328,
+          "off_p95_ms": 340.030807,
+          "warm_p95_ms": 77.559698,
+          "warm_p95_ratio_vs_off": 0.228096
+        }
+      },
+      "cache": {
+        "columns_requested": 1,
+        "columns_hit": 1,
+        "resident_bytes": 50537199,
+        "warm_reason": "HIT"
+      },
+      "nsight": {
+        "scope": "two prepared tqex-gpu executions in the profiler capture",
+        "kernel_launches_off": 47880,
+        "kernel_launches_warm": 624,
+        "kernel_launch_reduction": 0.986967,
+        "stream_synchronizes_off": 1478,
+        "stream_synchronizes_warm": 128,
+        "stream_synchronize_reduction": 0.913396,
+        "memcpy_async_calls_off": 2746,
+        "memcpy_async_calls_warm": 156,
+        "memcpy_async_call_reduction": 0.943190
+      },
+      "correctness": "PASS: DuckDB oracle including valid TOP-N ties, childless native execution, zero fallback",
+      "promotion_gate": "MET"
+    },
+    {
+      "query_id": 35,
+      "consumer": "composite constant plus authoritative VARCHAR group key",
+      "promotion_rule": "strict warm hit >=2.0x cache-off in both modes",
+      "modes": {
+        "tqex-gpu": {
+          "off_median_ms": 220.837156,
+          "cold_build_median_ms": 893.566694,
+          "warm_hit_median_ms": 118.264687,
+          "warm_speedup_vs_off": 1.867313,
+          "off_p95_ms": 288.648602,
+          "warm_p95_ms": 121.368894,
+          "warm_p95_ratio_vs_off": 0.420473
+        },
+        "tqex-hybrid": {
+          "off_median_ms": 244.335489,
+          "cold_build_median_ms": 697.404307,
+          "warm_hit_median_ms": 122.900769,
+          "warm_speedup_vs_off": 1.988071,
+          "off_p95_ms": 292.238345,
+          "warm_p95_ms": 141.291546,
+          "warm_p95_ratio_vs_off": 0.483481
+        }
+      },
+      "cache": {
+        "columns_requested": 1,
+        "columns_hit": 1,
+        "resident_bytes": 50537199,
+        "warm_reason": "HIT"
+      },
+      "nsight": {
+        "scope": "one prepared tqex-gpu execution",
+        "kernel_launches_off": 6863,
+        "kernel_launches_warm": 1215,
+        "kernel_launch_reduction": 0.822964
+      },
+      "correctness": "PASS: DuckDB oracle including valid TOP-N ties, childless native execution, zero fallback",
+      "promotion_gate": "NOT_MET",
+      "promotion_failure": "warm speedup is below 2.0x in both modes"
+    }
+  ],
+  "original_auto_gate": {
+    "queries": [
+      34,
+      26,
+      23
+    ],
+    "geometric_mean_speedup": {
+      "tqex-gpu": 2.458706,
+      "tqex-hybrid": 2.149948,
+      "required_minimum": 1.75
+    },
+    "decision": "NOT_MET: Q23 misses its mandatory per-query 2.0x threshold"
+  },
+  "automatic_policy": {
+    "default": "off",
+    "required_mode_available": true,
+    "decision": "AUTO remains OFF"
+  },
+  "all_query_strict_2x_status": "NOT_MET",
+  "acceptance_note": "These cache A/B gains do not establish the required per-query >=2x result versus both DuckDB CPU and legacy Python TQEX across all 43 ClickBench queries and all 22 TPC-H queries."
+}

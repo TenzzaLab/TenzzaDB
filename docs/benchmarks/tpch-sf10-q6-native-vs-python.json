@@ -1,0 +1,56 @@
+{
+  "schema_version": 2,
+  "date": "2026-08-30",
+  "workload": "TPC-H",
+  "scale_factor": 10,
+  "query_ids": [6],
+  "hardware": {
+    "gpu": "NVIDIA RTX 4090",
+    "device": "cuda:0",
+    "max_cpu_cores": 8,
+    "duckdb_memory_limit": "6GB",
+    "observed_native_duckdb_memory_limit": "5.5 GiB",
+    "observed_oracle_duckdb_memory_limit": "5.5 GiB",
+    "observed_native_duckdb_threads": 8,
+    "observed_oracle_duckdb_threads": 8,
+    "observed_torch_intraop_threads": 8,
+    "observed_torch_interop_threads": 8
+  },
+  "timing_scope": "sql_to_python_tuple_rows_with_query_prepare_warm_residency_reuse_execute_and_materialization_excluding_storage_connection_and_warmup",
+  "database_access": "read_only",
+  "residency_policy": "warm_read_only_query_residency",
+  "warmups": 2,
+  "runs": 3,
+  "acceptance_target": 2.0,
+  "oracle_status": "PASS",
+  "native_physical_children": 0,
+  "duckdb_fallbacks": 0,
+  "modes": {
+    "tqex-gpu": {
+      "legacy_python_seconds": [0.33849194900000157, 0.3485866799999826, 0.3413427630000001],
+      "legacy_python_median_seconds": 0.3413427630000001,
+      "native_seconds": [0.026286917999982506, 0.02704454600001327, 0.025717773999986093],
+      "native_median_seconds": 0.026286917999982506,
+      "native_scan_time_ns": 0,
+      "native_append_time_ns": 0,
+      "native_compute_time_ns": 23296031,
+      "speedup_vs_legacy_python": 12.985271342963342,
+      "target_met": true,
+      "source_artifact": "tpch-sf10-q6-native-vs-python-gpu.json"
+    },
+    "tqex-hybrid": {
+      "legacy_python_seconds": [0.3843405540000049, 0.36901169300000447, 0.3685011260000124],
+      "legacy_python_median_seconds": 0.36901169300000447,
+      "native_seconds": [0.026047839000000295, 0.024447108000003936, 0.023957474999974693],
+      "native_median_seconds": 0.024447108000003936,
+      "native_scan_time_ns": 0,
+      "native_append_time_ns": 0,
+      "native_compute_time_ns": 21867713,
+      "speedup_vs_legacy_python": 15.094288166925308,
+      "target_met": true,
+      "source_artifact": "tpch-sf10-q6-native-vs-python-hybrid.json"
+    }
+  },
+  "full_workload_acceptance": false,
+  "scope_note": "This is a focused canonical SF10 Q6 gate. Both required TQEX modes exceed 2x with exact oracle results, childless native execution, zero fallback, read-only warm residency, and observed 8-thread limits. Full acceptance still requires all 22 TPC-H queries."
+}

@@ -1,0 +1,1376 @@
+// SPDX-License-Identifier: Apache-2.0
+// Lowering support for extended analytical relational operators (correlated/delim joins,
+// materialized CTEs, comparison/arbitrary/cross joins, in-memory column data scans,
+// window frame classification, and bag/distinct set operations). Strict -std=c++11.
+#include "planner/fragment_tpch_ops.hpp"
+
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/value.hpp"
+#include "duckdb/function/aggregate_function.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/operator/logical_any_join.hpp"
+#include "duckdb/planner/operator/logical_column_data_get.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_cross_product.hpp"
+#include "duckdb/planner/operator/logical_cte.hpp"
+#include "duckdb/planner/operator/logical_cteref.hpp"
+#include "duckdb/planner/operator/logical_delim_get.hpp"
+#include "duckdb/planner/operator/logical_dummy_scan.hpp"
+#include "duckdb/planner/operator/logical_materialized_cte.hpp"
+
+#include <cstring>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace duckdb {
+namespace tqex {
+
+namespace {
+
+bool ExtractColumnIndexFromExpr(const Expression &expr, uint32_t &out_col_idx) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        const auto &bref = expr.Cast<BoundReferenceExpression>();
+        out_col_idx = static_cast<uint32_t>(bref.index);
+        return true;
+    }
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const auto &colref = expr.Cast<BoundColumnRefExpression>();
+        out_col_idx = static_cast<uint32_t>(colref.binding.column_index);
+        return true;
+    }
+    return false;
+}
+
+uint32_t EncodeOrderFlags(const BoundOrderByNode &node) {
+    uint32_t flags = (node.type == OrderType::DESCENDING)
+                         ? static_cast<uint32_t>(TQEX_TCR_ORDER_DESC)
+                         : static_cast<uint32_t>(TQEX_TCR_ORDER_ASC);
+    if (node.null_order == OrderByNullType::NULLS_LAST) {
+        flags |= static_cast<uint32_t>(TQEX_TCR_ORDER_NULLS_LAST);
+    } else {
+        flags |= static_cast<uint32_t>(TQEX_TCR_ORDER_NULLS_FIRST);
+    }
+    return flags;
+}
+
+bool TryExtractConstantInt64(const Expression &expr, int64_t &out_val) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    const Value &val = expr.Cast<BoundConstantExpression>().value;
+    if (val.IsNull()) {
+        return false;
+    }
+    switch (val.type().id()) {
+    case LogicalTypeId::TINYINT:
+        out_val = static_cast<int64_t>(val.GetValue<int8_t>());
+        return true;
+    case LogicalTypeId::SMALLINT:
+        out_val = static_cast<int64_t>(val.GetValue<int16_t>());
+        return true;
+    case LogicalTypeId::INTEGER:
+        out_val = static_cast<int64_t>(val.GetValue<int32_t>());
+        return true;
+    case LogicalTypeId::BIGINT:
+        out_val = val.GetValue<int64_t>();
+        return true;
+    case LogicalTypeId::UTINYINT:
+        out_val = static_cast<int64_t>(val.GetValue<uint8_t>());
+        return true;
+    case LogicalTypeId::USMALLINT:
+        out_val = static_cast<int64_t>(val.GetValue<uint16_t>());
+        return true;
+    case LogicalTypeId::UINTEGER:
+        out_val = static_cast<int64_t>(val.GetValue<uint32_t>());
+        return true;
+    case LogicalTypeId::UBIGINT: {
+        const uint64_t u = val.GetValue<uint64_t>();
+        if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            return false;
+        }
+        out_val = static_cast<int64_t>(u);
+        return true;
+    }
+    case LogicalTypeId::DOUBLE: {
+        const double dv = val.GetValue<double>();
+        int64_t bits = 0;
+        std::memcpy(&bits, &dv, sizeof(bits));
+        out_val = bits;
+        return true;
+    }
+    case LogicalTypeId::FLOAT: {
+        const float fv = val.GetValue<float>();
+        uint32_t bits = 0;
+        std::memcpy(&bits, &fv, sizeof(bits));
+        out_val = static_cast<int64_t>(bits);
+        return true;
+    }
+    case LogicalTypeId::BOOLEAN:
+        out_val = val.GetValue<bool>() ? 1 : 0;
+        return true;
+    default:
+        return false;
+    }
+}
+
+void CollectDelimSubtreeNodes(const LogicalOperator &op,
+                              uint32_t &delim_get_count,
+                              uint32_t &dummy_scan_count,
+                              std::vector<idx_t> &delim_table_indices) {
+    if (op.type == LogicalOperatorType::LOGICAL_DELIM_GET) {
+        const auto &dget = op.Cast<LogicalDelimGet>();
+        ++delim_get_count;
+        delim_table_indices.push_back(dget.table_index);
+    } else if (op.type == LogicalOperatorType::LOGICAL_DUMMY_SCAN) {
+        ++dummy_scan_count;
+    }
+    for (size_t i = 0; i < op.children.size(); ++i) {
+        if (op.children[i]) {
+            CollectDelimSubtreeNodes(*op.children[i], delim_get_count,
+                                     dummy_scan_count, delim_table_indices);
+        }
+    }
+}
+
+uint32_t CountMatchingCteRefs(const LogicalOperator &op, idx_t target_cte_index) {
+    uint32_t count = 0;
+    if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+        const auto &ref = op.Cast<LogicalCTERef>();
+        if (ref.cte_index == target_cte_index) {
+            ++count;
+        }
+    }
+    for (size_t i = 0; i < op.children.size(); ++i) {
+        if (op.children[i]) {
+            count += CountMatchingCteRefs(*op.children[i], target_cte_index);
+        }
+    }
+    return count;
+}
+
+uint64_t ReadEstimatedCardinality(const LogicalOperator *op) {
+    if (!op || !op->has_estimated_cardinality) {
+        return 0ULL;
+    }
+    return static_cast<uint64_t>(op->estimated_cardinality);
+}
+
+TqexJoinVariant RecommendEquiJoinVariant(TqexJoinKind join_kind,
+                                         uint64_t build_cardinality,
+                                         uint64_t probe_cardinality) {
+    if (join_kind == TQEX_JOIN_SEMI || join_kind == TQEX_JOIN_ANTI ||
+        join_kind == TQEX_JOIN_MARK) {
+        return TQEX_JOIN_VARIANT_J4_SEMI_BLOOM;
+    }
+    if (build_cardinality > 0 && build_cardinality <= 65536ULL) {
+        return TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST;
+    }
+    if (build_cardinality > 1048576ULL) {
+        return TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED;
+    }
+    if (build_cardinality > 65536ULL &&
+        probe_cardinality >= build_cardinality * 1000ULL) {
+        return TQEX_JOIN_VARIANT_J6_SKEW_COOP;
+    }
+    return TQEX_JOIN_VARIANT_J2_CHAINED_PROBE;
+}
+
+bool CheckTypesForNonBinaryCollation(const vector<LogicalType> &types,
+                                     std::string &found_collation) {
+    for (size_t i = 0; i < types.size(); ++i) {
+        if (HasNonBinaryVarcharCollationInType(types[i], found_collation)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsGroupsBoundary(WindowBoundary b) {
+    return b == WindowBoundary::CURRENT_ROW_GROUPS ||
+           b == WindowBoundary::EXPR_PRECEDING_GROUPS ||
+           b == WindowBoundary::EXPR_FOLLOWING_GROUPS;
+}
+
+bool IsBoundedOffsetBoundary(WindowBoundary b) {
+    return b == WindowBoundary::EXPR_PRECEDING_ROWS ||
+           b == WindowBoundary::EXPR_FOLLOWING_ROWS ||
+           b == WindowBoundary::EXPR_PRECEDING_RANGE ||
+           b == WindowBoundary::EXPR_FOLLOWING_RANGE ||
+           b == WindowBoundary::EXPR_PRECEDING_GROUPS ||
+           b == WindowBoundary::EXPR_FOLLOWING_GROUPS;
+}
+
+} // namespace
+
+// ============================================================================
+// Mapping & Collation Validation Helpers
+// ============================================================================
+
+bool TryMapDuckDbJoinType(JoinType join_type, TqexJoinKind &out_kind,
+                          bool &out_flipped_sides) {
+    out_flipped_sides = false;
+    switch (join_type) {
+    case JoinType::INNER:
+        out_kind = TQEX_JOIN_INNER;
+        return true;
+    case JoinType::LEFT:
+        out_kind = TQEX_JOIN_LEFT;
+        return true;
+    case JoinType::RIGHT:
+        out_kind = TQEX_JOIN_RIGHT;
+        return true;
+    case JoinType::OUTER:
+        out_kind = TQEX_JOIN_FULL;
+        return true;
+    case JoinType::SEMI:
+        out_kind = TQEX_JOIN_SEMI;
+        return true;
+    case JoinType::ANTI:
+        out_kind = TQEX_JOIN_ANTI;
+        return true;
+    case JoinType::MARK:
+        out_kind = TQEX_JOIN_MARK;
+        return true;
+    case JoinType::SINGLE:
+        out_kind = TQEX_JOIN_SINGLE;
+        return true;
+    case JoinType::RIGHT_SEMI:
+        out_kind = TQEX_JOIN_SEMI;
+        out_flipped_sides = true;
+        return true;
+    case JoinType::RIGHT_ANTI:
+        out_kind = TQEX_JOIN_ANTI;
+        out_flipped_sides = true;
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool TryMapDuckDbComparisonToJoinRangeOp(ExpressionType cmp, TqexJoinRangeOp &out_op,
+                                         bool &out_is_not_distinct) {
+    out_is_not_distinct = false;
+    switch (cmp) {
+    case ExpressionType::COMPARE_EQUAL:
+        out_op = TQEX_JOIN_CMP_EQ;
+        return true;
+    case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+        out_op = TQEX_JOIN_CMP_EQ;
+        out_is_not_distinct = true;
+        return true;
+    case ExpressionType::COMPARE_LESSTHAN:
+        out_op = TQEX_JOIN_CMP_LT;
+        return true;
+    case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+        out_op = TQEX_JOIN_CMP_LE;
+        return true;
+    case ExpressionType::COMPARE_GREATERTHAN:
+        out_op = TQEX_JOIN_CMP_GT;
+        return true;
+    case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+        out_op = TQEX_JOIN_CMP_GE;
+        return true;
+    case ExpressionType::COMPARE_NOTEQUAL:
+    case ExpressionType::COMPARE_DISTINCT_FROM:
+        out_op = TQEX_JOIN_CMP_NEQ;
+        return true;
+    default:
+        return false;
+    }
+}
+
+const char *JoinVariantToRegistryId(TqexJoinVariant variant) {
+    switch (variant) {
+    case TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST:
+        return "join.j1_smem_broadcast";
+    case TQEX_JOIN_VARIANT_J2_CHAINED_PROBE:
+        return "join.j2_chained_probe";
+    case TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED:
+        return "join.j3_radix_partitioned";
+    case TQEX_JOIN_VARIANT_J4_SEMI_BLOOM:
+        return "join.j4_semi_bloom";
+    case TQEX_JOIN_VARIANT_J5_RANGE_NLJ:
+        return "join.j5_range_nlj";
+    case TQEX_JOIN_VARIANT_J6_SKEW_COOP:
+        return "join.j6_skew_coop";
+    default:
+        return "join.j2_chained_probe";
+    }
+}
+
+const char *SetOpKindToName(TqexTcrSetOpKind kind) {
+    switch (kind) {
+    case TQEX_SETOP_UNION:
+        return "UNION";
+    case TQEX_SETOP_UNION_ALL:
+        return "UNION_ALL";
+    case TQEX_SETOP_INTERSECT:
+        return "INTERSECT";
+    case TQEX_SETOP_INTERSECT_ALL:
+        return "INTERSECT_ALL";
+    case TQEX_SETOP_EXCEPT:
+        return "EXCEPT";
+    case TQEX_SETOP_EXCEPT_ALL:
+        return "EXCEPT_ALL";
+    default:
+        return "UNKNOWN_SET_OP";
+    }
+}
+
+const char *WindowFrameKindToName(TqexTcrWindowFrameKind kind) {
+    switch (kind) {
+    case TQEX_WIN_FRAME_FULL_PARTITION:
+        return "FULL_PARTITION";
+    case TQEX_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT:
+        return "ROWS_UNBOUNDED_TO_CURRENT";
+    case TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT:
+        return "RANGE_UNBOUNDED_TO_CURRENT";
+    case TQEX_WIN_FRAME_UNSUPPORTED:
+    default:
+        return "UNSUPPORTED";
+    }
+}
+
+bool HasNonBinaryVarcharCollationInType(const LogicalType &type,
+                                        std::string &found_collation) {
+    if (type.id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    const std::string raw = StringType::GetCollation(type);
+    const std::string lowered = StringUtil::Lower(raw);
+    if (!lowered.empty() && lowered != "binary" && lowered != "posix" && lowered != "c") {
+        found_collation = raw;
+        return true;
+    }
+    return false;
+}
+
+bool HasNonBinaryVarcharCollationInExpr(const Expression &expr,
+                                        std::string &found_collation) {
+    if (HasNonBinaryVarcharCollationInType(expr.return_type, found_collation)) {
+        return true;
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(
+        expr, [&](const Expression &child) {
+            if (!found && HasNonBinaryVarcharCollationInExpr(child, found_collation)) {
+                found = true;
+            }
+        });
+    return found;
+}
+
+// ============================================================================
+// Window Frame & Function Classifiers
+// ============================================================================
+
+TqexTcrWindowFrameKind ClassifyWindowFrame(const BoundWindowExpression &expr,
+                                           std::string &fail_reason_out) {
+    fail_reason_out.clear();
+
+    if (expr.exclude_clause != WindowExcludeMode::NO_OTHER) {
+        fail_reason_out = "window EXCLUDE clause is unsupported on native GPU window engine";
+        return TQEX_WIN_FRAME_UNSUPPORTED;
+    }
+    if (expr.ignore_nulls) {
+        fail_reason_out = "window IGNORE NULLS modifier is unsupported on native GPU window engine";
+        return TQEX_WIN_FRAME_UNSUPPORTED;
+    }
+    if (expr.filter_expr != nullptr) {
+        fail_reason_out = "window FILTER clause is unsupported on native GPU window engine";
+        return TQEX_WIN_FRAME_UNSUPPORTED;
+    }
+    if (expr.distinct) {
+        fail_reason_out = "window DISTINCT aggregate is unsupported on native GPU window engine";
+        return TQEX_WIN_FRAME_UNSUPPORTED;
+    }
+    if (!expr.arg_orders.empty()) {
+        fail_reason_out = "window argument ORDER BY is unsupported on native GPU window engine";
+        return TQEX_WIN_FRAME_UNSUPPORTED;
+    }
+    if (IsGroupsBoundary(expr.start) || IsGroupsBoundary(expr.end)) {
+        fail_reason_out = "GROUPS window frame mode is unsupported on native GPU window engine";
+        return TQEX_WIN_FRAME_UNSUPPORTED;
+    }
+    if (expr.start_expr != nullptr || expr.end_expr != nullptr ||
+        IsBoundedOffsetBoundary(expr.start) || IsBoundedOffsetBoundary(expr.end)) {
+        fail_reason_out = "bounded PRECEDING/FOLLOWING window frame offsets are unsupported";
+        return TQEX_WIN_FRAME_UNSUPPORTED;
+    }
+
+    if (expr.start == WindowBoundary::UNBOUNDED_PRECEDING &&
+        expr.end == WindowBoundary::UNBOUNDED_FOLLOWING) {
+        return TQEX_WIN_FRAME_FULL_PARTITION;
+    }
+    if (expr.start == WindowBoundary::UNBOUNDED_PRECEDING &&
+        expr.end == WindowBoundary::CURRENT_ROW_ROWS) {
+        return TQEX_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT;
+    }
+    if (expr.start == WindowBoundary::UNBOUNDED_PRECEDING &&
+        expr.end == WindowBoundary::CURRENT_ROW_RANGE) {
+        // Without an ORDER BY clause, SQL RANGE UNBOUNDED PRECEDING TO CURRENT ROW
+        // treats all rows within the partition as peers (equivalent to FULL_PARTITION).
+        if (expr.orders.empty()) {
+            return TQEX_WIN_FRAME_FULL_PARTITION;
+        }
+        return TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT;
+    }
+
+    fail_reason_out = "unsupported window frame boundary combination";
+    return TQEX_WIN_FRAME_UNSUPPORTED;
+}
+
+bool TryMapWindowFunctionKind(const BoundWindowExpression &expr,
+                              TqexTcrWindowFunc &out_func,
+                              std::string &fail_reason_out) {
+    fail_reason_out.clear();
+    switch (expr.type) {
+    case ExpressionType::WINDOW_ROW_NUMBER:
+        out_func = TQEX_WIN_ROW_NUMBER;
+        return true;
+    case ExpressionType::WINDOW_RANK:
+        out_func = TQEX_WIN_RANK;
+        return true;
+    case ExpressionType::WINDOW_RANK_DENSE:
+        out_func = TQEX_WIN_DENSE_RANK;
+        return true;
+    case ExpressionType::WINDOW_LAG:
+        out_func = TQEX_WIN_LAG;
+        return true;
+    case ExpressionType::WINDOW_LEAD:
+        out_func = TQEX_WIN_LEAD;
+        return true;
+    case ExpressionType::WINDOW_AGGREGATE: {
+        if (!expr.aggregate) {
+            fail_reason_out = "missing bound aggregate function in window expression";
+            return false;
+        }
+        const std::string name = StringUtil::Lower(expr.aggregate->name);
+        if (name == "count_star" || (name == "count" && expr.children.empty())) {
+            out_func = TQEX_WIN_COUNT_STAR;
+            return true;
+        }
+        if (name == "count") {
+            out_func = TQEX_WIN_COUNT;
+            return true;
+        }
+        if (name == "sum" || name == "sum_no_overflow") {
+            const LogicalTypeId tid = expr.return_type.id();
+            out_func = (tid == LogicalTypeId::FLOAT || tid == LogicalTypeId::DOUBLE)
+                           ? TQEX_WIN_SUM_F64
+                           : TQEX_WIN_SUM_I128;
+            return true;
+        }
+        if (name == "avg") {
+            out_func = TQEX_WIN_AVG;
+            return true;
+        }
+        if (name == "min") {
+            out_func = TQEX_WIN_MIN;
+            return true;
+        }
+        if (name == "max") {
+            out_func = TQEX_WIN_MAX;
+            return true;
+        }
+        fail_reason_out = "unsupported window aggregate function: " + name;
+        return false;
+    }
+    default:
+        fail_reason_out = "unsupported window function expression type";
+        return false;
+    }
+}
+
+bool TryMapSetOpKind(LogicalOperatorType op_type, bool setop_all,
+                     TqexTcrSetOpKind &out_kind) {
+    switch (op_type) {
+    case LogicalOperatorType::LOGICAL_UNION:
+        out_kind = setop_all ? TQEX_SETOP_UNION_ALL : TQEX_SETOP_UNION;
+        return true;
+    case LogicalOperatorType::LOGICAL_INTERSECT:
+        out_kind = setop_all ? TQEX_SETOP_INTERSECT_ALL : TQEX_SETOP_INTERSECT;
+        return true;
+    case LogicalOperatorType::LOGICAL_EXCEPT:
+        out_kind = setop_all ? TQEX_SETOP_EXCEPT_ALL : TQEX_SETOP_EXCEPT;
+        return true;
+    default:
+        return false;
+    }
+}
+
+// ============================================================================
+// Per-Family Extended Analytical Operator Lowering
+// ============================================================================
+
+bool LowerDelimOperator(const LogicalOperator &op, ExtendedAnalyticalOpDesc &out_desc) {
+    out_desc = ExtendedAnalyticalOpDesc();
+    out_desc.family = ExtendedAnalyticalOpFamily::DELIM_JOIN;
+    out_desc.fragment_op_kind = FragmentOpKind::DELIM_JOIN;
+    out_desc.op_class = LogicalOpClass::HASH_JOIN;
+
+    if (op.type == LogicalOperatorType::LOGICAL_DELIM_GET) {
+        const auto &dget = op.Cast<LogicalDelimGet>();
+        out_desc.recognized = true;
+        out_desc.delim.role = DelimOpRole::DELIM_GET;
+        out_desc.delim.table_index = dget.table_index;
+        out_desc.delim.delim_get_count = 1;
+        out_desc.delim.delim_get_table_indices.push_back(dget.table_index);
+        out_desc.delim.delim_column_types.assign(dget.chunk_types.begin(),
+                                                 dget.chunk_types.end());
+        out_desc.delim.num_delim_columns = static_cast<uint32_t>(dget.chunk_types.size());
+        out_desc.op_summary = "DELIM_SCAN";
+        out_desc.selected_variant = "join.j2_chained_probe";
+
+        std::string bad_col;
+        if (CheckTypesForNonBinaryCollation(dget.chunk_types, bad_col)) {
+            out_desc.ok = false;
+            out_desc.requires_binary_collation = true;
+            out_desc.delim.collation_is_non_binary = true;
+            out_desc.native_status = static_cast<int32_t>(TQEX_JOIN_ERR_NON_BINARY_COLLATION);
+            out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+            out_desc.error_message =
+                "non-binary VARCHAR collation on DELIM_SCAN column: " + bad_col;
+            return true;
+        }
+        out_desc.ok = true;
+        out_desc.support_code = TqexSupportCode::SUPPORTED;
+        return true;
+    }
+
+    if (op.type == LogicalOperatorType::LOGICAL_DUMMY_SCAN) {
+        const auto &dummy = op.Cast<LogicalDummyScan>();
+        out_desc.recognized = true;
+        out_desc.ok = true;
+        out_desc.delim.role = DelimOpRole::DUMMY_SCAN;
+        out_desc.delim.table_index = dummy.table_index;
+        out_desc.delim.dummy_scan_count = 1;
+        out_desc.op_summary = "DUMMY_SCAN";
+        out_desc.selected_variant = "scan.tcr_filtered";
+        out_desc.support_code = TqexSupportCode::SUPPORTED;
+        return true;
+    }
+
+    if (op.type != LogicalOperatorType::LOGICAL_DELIM_JOIN &&
+        op.type != LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) {
+        return false;
+    }
+
+    const auto &join = op.Cast<LogicalComparisonJoin>();
+    out_desc.recognized = true;
+    out_desc.delim.is_right_delim = join.delim_flipped;
+    if (op.type == LogicalOperatorType::LOGICAL_DEPENDENT_JOIN) {
+        out_desc.delim.role = DelimOpRole::DEPENDENT_JOIN;
+        out_desc.op_summary = "DEPENDENT_JOIN";
+    } else {
+        out_desc.delim.role =
+            join.delim_flipped ? DelimOpRole::RIGHT_DELIM_JOIN : DelimOpRole::LEFT_DELIM_JOIN;
+        out_desc.op_summary = join.delim_flipped ? "RIGHT_DELIM_JOIN" : "DELIM_JOIN";
+    }
+
+    TqexJoinKind jkind = TQEX_JOIN_INNER;
+    bool flipped = false;
+    if (!TryMapDuckDbJoinType(join.join_type, jkind, flipped)) {
+        out_desc.ok = false;
+        out_desc.native_status = static_cast<int32_t>(TQEX_JOIN_ERR_UNSUPPORTED);
+        out_desc.support_code = TqexSupportCode::UNSUPPORTED_LOGICAL_OPERATOR;
+        out_desc.error_message = "unsupported join type in DELIM_JOIN";
+        return true;
+    }
+    out_desc.delim.join_kind = jkind;
+    out_desc.delim.flipped_sides = flipped;
+
+    if (join.conditions.size() > static_cast<size_t>(TQEX_HASH_JOIN_MAX_KEYS)) {
+        out_desc.ok = false;
+        out_desc.native_status = static_cast<int32_t>(TQEX_JOIN_ERR_UNSUPPORTED);
+        out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+        out_desc.error_message = "DELIM_JOIN exceeds maximum 16 join keys";
+        return true;
+    }
+
+    std::string bad_col;
+    for (size_t i = 0; i < join.duplicate_eliminated_columns.size(); ++i) {
+        if (join.duplicate_eliminated_columns[i]) {
+            out_desc.delim.delim_column_types.push_back(
+                join.duplicate_eliminated_columns[i]->return_type);
+            if (HasNonBinaryVarcharCollationInExpr(*join.duplicate_eliminated_columns[i],
+                                                   bad_col)) {
+                out_desc.ok = false;
+                out_desc.requires_binary_collation = true;
+                out_desc.delim.collation_is_non_binary = true;
+                out_desc.native_status =
+                    static_cast<int32_t>(TQEX_JOIN_ERR_NON_BINARY_COLLATION);
+                out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+                out_desc.error_message =
+                    "non-binary VARCHAR collation on DELIM_JOIN duplicate-eliminated key: " +
+                    bad_col;
+                return true;
+            }
+        }
+    }
+    out_desc.delim.num_delim_columns =
+        static_cast<uint32_t>(join.duplicate_eliminated_columns.size());
+    out_desc.delim.num_conditions = static_cast<uint32_t>(join.conditions.size());
+
+    uint32_t equi_count = 0;
+    uint32_t ndf_mask = 0;
+    bool has_non_equi = false;
+    out_desc.delim.key_specs.reserve(join.conditions.size());
+    for (size_t i = 0; i < join.conditions.size(); ++i) {
+        const JoinCondition &cond = join.conditions[i];
+        if ((cond.left && HasNonBinaryVarcharCollationInExpr(*cond.left, bad_col)) ||
+            (cond.right && HasNonBinaryVarcharCollationInExpr(*cond.right, bad_col))) {
+            out_desc.ok = false;
+            out_desc.requires_binary_collation = true;
+            out_desc.delim.collation_is_non_binary = true;
+            out_desc.native_status = static_cast<int32_t>(TQEX_JOIN_ERR_NON_BINARY_COLLATION);
+            out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+            out_desc.error_message =
+                "non-binary VARCHAR collation on DELIM_JOIN key: " + bad_col;
+            return true;
+        }
+        TqexJoinRangeOp rop = TQEX_JOIN_CMP_EQ;
+        bool is_ndf = false;
+        if (!TryMapDuckDbComparisonToJoinRangeOp(cond.comparison, rop, is_ndf)) {
+            out_desc.ok = false;
+            out_desc.native_status = static_cast<int32_t>(TQEX_JOIN_ERR_UNSUPPORTED);
+            out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+            out_desc.error_message = "unsupported comparison operator in DELIM_JOIN";
+            return true;
+        }
+        TqexJoinKeySpec kspec;
+        std::memset(&kspec, 0, sizeof(kspec));
+        uint32_t lhs_idx = 0;
+        uint32_t rhs_idx = 0;
+        const bool lhs_direct = cond.left && ExtractColumnIndexFromExpr(*cond.left, lhs_idx);
+        const bool rhs_direct = cond.right && ExtractColumnIndexFromExpr(*cond.right, rhs_idx);
+        kspec.probe_col_idx = flipped ? rhs_idx : lhs_idx;
+        kspec.build_col_idx = flipped ? lhs_idx : rhs_idx;
+        kspec.is_not_distinct_from = is_ndf ? 1u : 0u;
+        kspec.collation_is_non_binary = 0u;
+        kspec.cmp_op = static_cast<uint8_t>(rop);
+        kspec.has_expr_key = (lhs_direct && rhs_direct) ? 0u : 1u;
+        out_desc.delim.key_specs.push_back(kspec);
+
+        if (rop == TQEX_JOIN_CMP_EQ) {
+            ++equi_count;
+            if (is_ndf && i < 32u) {
+                ndf_mask |= (1u << static_cast<uint32_t>(i));
+            }
+        } else {
+            has_non_equi = true;
+        }
+    }
+
+    if (join.predicate) {
+        if (HasNonBinaryVarcharCollationInExpr(*join.predicate, bad_col)) {
+            out_desc.ok = false;
+            out_desc.requires_binary_collation = true;
+            out_desc.delim.collation_is_non_binary = true;
+            out_desc.native_status = static_cast<int32_t>(TQEX_JOIN_ERR_NON_BINARY_COLLATION);
+            out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+            out_desc.error_message =
+                "non-binary VARCHAR collation on DELIM_JOIN predicate: " + bad_col;
+            return true;
+        }
+        out_desc.delim.has_residual_predicate = true;
+        ExprLoweringOptions residual_opts;
+        residual_opts.site = ExprLoweringSite::JOIN_RESIDUAL;
+        out_desc.delim.residual_program =
+            ExprProgramLowerer::LowerJoinResidual(join, residual_opts);
+    } else if (has_non_equi) {
+        out_desc.delim.has_residual_predicate = true;
+    }
+
+    out_desc.delim.num_equi_conditions = equi_count;
+    out_desc.delim.is_not_distinct_from_mask = ndf_mask;
+
+    // Inspect correlated subtree for DELIM_GET and DUMMY_SCAN nodes.
+    if (join.children.size() == 2) {
+        const LogicalOperator *correlated_side =
+            join.delim_flipped ? join.children[0].get() : join.children[1].get();
+        if (correlated_side) {
+            CollectDelimSubtreeNodes(*correlated_side, out_desc.delim.delim_get_count,
+                                     out_desc.delim.dummy_scan_count,
+                                     out_desc.delim.delim_get_table_indices);
+        }
+    }
+
+    const uint64_t lhs_est =
+        join.children.size() > 0 ? ReadEstimatedCardinality(join.children[0].get()) : 0ULL;
+    const uint64_t rhs_est =
+        join.children.size() > 1 ? ReadEstimatedCardinality(join.children[1].get()) : 0ULL;
+    const uint64_t build_est = flipped ? lhs_est : rhs_est;
+    const uint64_t probe_est = flipped ? rhs_est : lhs_est;
+
+    out_desc.delim.recommended_variant =
+        (equi_count == 0) ? TQEX_JOIN_VARIANT_J5_RANGE_NLJ
+                          : RecommendEquiJoinVariant(jkind, build_est, probe_est);
+    out_desc.selected_variant = JoinVariantToRegistryId(out_desc.delim.recommended_variant);
+    out_desc.ok = true;
+    out_desc.support_code = TqexSupportCode::SUPPORTED;
+    return true;
+}
+
+bool LowerCteOperator(const LogicalOperator &op, ExtendedAnalyticalOpDesc &out_desc) {
+    out_desc = ExtendedAnalyticalOpDesc();
+    out_desc.family = ExtendedAnalyticalOpFamily::CTE;
+    out_desc.fragment_op_kind = FragmentOpKind::CTE_REF;
+    out_desc.op_class = LogicalOpClass::SCAN_FILTER;
+
+    if (op.type == LogicalOperatorType::LOGICAL_CTE_REF) {
+        const auto &ref = op.Cast<LogicalCTERef>();
+        out_desc.recognized = true;
+        out_desc.cte.role = CteOpRole::CTE_SCAN_REF;
+        out_desc.cte.table_index = ref.table_index;
+        out_desc.cte.cte_index = ref.cte_index;
+        out_desc.cte.column_count = ref.chunk_types.size();
+        out_desc.cte.correlated_column_count = ref.correlated_columns;
+        out_desc.cte.is_materialized =
+            (ref.materialized_cte != CTEMaterialize::CTE_MATERIALIZE_NEVER);
+        out_desc.cte.is_recurring = ref.is_recurring;
+        out_desc.cte.schema_types.assign(ref.chunk_types.begin(), ref.chunk_types.end());
+
+        std::string bad_col;
+        if (CheckTypesForNonBinaryCollation(ref.chunk_types, bad_col)) {
+            out_desc.requires_binary_collation = true;
+            out_desc.cte.collation_is_non_binary = true;
+        }
+        out_desc.op_summary = "CTE_REF";
+        out_desc.selected_variant = "scan.tcr_filtered";
+        out_desc.ok = true;
+        out_desc.support_code = TqexSupportCode::SUPPORTED;
+        return true;
+    }
+
+    if (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ||
+        op.type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
+        const auto &cte = op.Cast<LogicalCTE>();
+        out_desc.recognized = true;
+        out_desc.cte.role = (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE)
+                                ? CteOpRole::MATERIALIZED_CTE
+                                : CteOpRole::RECURSIVE_CTE;
+        out_desc.cte.cte_name = cte.ctename;
+        out_desc.cte.table_index = cte.table_index;
+        out_desc.cte.cte_index = cte.table_index;
+        out_desc.cte.column_count = cte.column_count;
+        out_desc.cte.correlated_column_count = cte.correlated_columns.size();
+        out_desc.cte.is_materialized =
+            (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE);
+        if (cte.children.size() >= 1 && cte.children[0]) {
+            out_desc.cte.schema_types.assign(cte.children[0]->types.begin(),
+                                             cte.children[0]->types.end());
+            std::string bad_col;
+            if (CheckTypesForNonBinaryCollation(cte.children[0]->types, bad_col)) {
+                out_desc.requires_binary_collation = true;
+                out_desc.cte.collation_is_non_binary = true;
+            }
+        }
+        if (cte.children.size() >= 2 && cte.children[1]) {
+            out_desc.cte.ref_count_in_consumer =
+                CountMatchingCteRefs(*cte.children[1], cte.table_index);
+        }
+        out_desc.op_summary =
+            (op.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE)
+                ? "MATERIALIZED_CTE"
+                : "RECURSIVE_CTE";
+        out_desc.selected_variant = "scan.tcr_filtered";
+        out_desc.ok = true;
+        out_desc.support_code = TqexSupportCode::SUPPORTED;
+        return true;
+    }
+
+    return false;
+}
+
+bool LowerJoinOrNestedLoopOperator(const LogicalOperator &op,
+                                   ExtendedAnalyticalOpDesc &out_desc) {
+    out_desc = ExtendedAnalyticalOpDesc();
+    out_desc.family = ExtendedAnalyticalOpFamily::JOIN_OR_NLJ;
+    out_desc.op_class = LogicalOpClass::HASH_JOIN;
+
+    if (op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+        op.type == LogicalOperatorType::LOGICAL_POSITIONAL_JOIN) {
+        out_desc.recognized = true;
+        out_desc.ok = true;
+        out_desc.fragment_op_kind = FragmentOpKind::NESTED_LOOP_JOIN;
+        out_desc.join.resolved_op_kind = FragmentOpKind::NESTED_LOOP_JOIN;
+        out_desc.join.join_kind = TQEX_JOIN_INNER;
+        out_desc.join.is_cross_product =
+            (op.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
+        out_desc.join.recommended_variant = TQEX_JOIN_VARIANT_J5_RANGE_NLJ;
+        out_desc.join.plan_desc.join_kind = static_cast<int32_t>(TQEX_JOIN_INNER);
+        out_desc.join.plan_desc.variant_hint =
+            static_cast<int32_t>(TQEX_JOIN_VARIANT_J5_RANGE_NLJ);
+        out_desc.join.plan_desc.skew_chain_threshold = 64u;
+        out_desc.join.SyncPointers();
+        out_desc.op_summary = out_desc.join.is_cross_product
+                                  ? "NESTED_LOOP_JOIN(CROSS_PRODUCT)"
+                                  : "NESTED_LOOP_JOIN(POSITIONAL)";
+        out_desc.selected_variant = JoinVariantToRegistryId(TQEX_JOIN_VARIANT_J5_RANGE_NLJ);
+        out_desc.support_code = TqexSupportCode::SUPPORTED;
+        return true;
+    }
+
+    if (op.type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
+        const auto &aj = op.Cast<LogicalAnyJoin>();
+        out_desc.recognized = true;
+        out_desc.fragment_op_kind = FragmentOpKind::NESTED_LOOP_JOIN;
+        out_desc.join.resolved_op_kind = FragmentOpKind::NESTED_LOOP_JOIN;
+        out_desc.join.is_any_join = true;
+
+        TqexJoinKind jkind = TQEX_JOIN_INNER;
+        bool flipped = false;
+        if (!TryMapDuckDbJoinType(aj.join_type, jkind, flipped)) {
+            out_desc.ok = false;
+            out_desc.native_status = static_cast<int32_t>(TQEX_JOIN_ERR_UNSUPPORTED);
+            out_desc.support_code = TqexSupportCode::UNSUPPORTED_LOGICAL_OPERATOR;
+            out_desc.error_message = "unsupported join type in LOGICAL_ANY_JOIN";
+            return true;
+        }
+        out_desc.join.join_kind = jkind;
+        out_desc.join.flipped_sides = flipped;
+        out_desc.join.is_single_join = (aj.join_type == JoinType::SINGLE);
+        out_desc.join.recommended_variant = TQEX_JOIN_VARIANT_J5_RANGE_NLJ;
+
+        if (aj.condition) {
+            std::string bad_col;
+            if (HasNonBinaryVarcharCollationInExpr(*aj.condition, bad_col)) {
+                out_desc.ok = false;
+                out_desc.requires_binary_collation = true;
+                out_desc.join.collation_is_non_binary = true;
+                out_desc.native_status =
+                    static_cast<int32_t>(TQEX_JOIN_ERR_NON_BINARY_COLLATION);
+                out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+                out_desc.error_message =
+                    "non-binary VARCHAR collation in LOGICAL_ANY_JOIN condition: " + bad_col;
+                return true;
+            }
+            out_desc.join.has_residual_expr = true;
+            ExprLoweringOptions expr_opts;
+            expr_opts.site = ExprLoweringSite::JOIN_RESIDUAL;
+            out_desc.join.residual_program =
+                ExprProgramLowerer::LowerAnyJoinCondition(aj, expr_opts);
+        }
+
+        out_desc.join.plan_desc.join_kind = static_cast<int32_t>(jkind);
+        out_desc.join.plan_desc.variant_hint =
+            static_cast<int32_t>(TQEX_JOIN_VARIANT_J5_RANGE_NLJ);
+        out_desc.join.plan_desc.skew_chain_threshold = 64u;
+        out_desc.join.SyncPointers();
+        out_desc.op_summary = "NESTED_LOOP_JOIN(ANY:" + JoinTypeToString(aj.join_type) + ")";
+        out_desc.selected_variant = JoinVariantToRegistryId(TQEX_JOIN_VARIANT_J5_RANGE_NLJ);
+        out_desc.ok = true;
+        out_desc.support_code = TqexSupportCode::SUPPORTED;
+        return true;
+    }
+
+    if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+        return false;
+    }
+
+    const auto &join = op.Cast<LogicalComparisonJoin>();
+    out_desc.recognized = true;
+
+    TqexJoinKind jkind = TQEX_JOIN_INNER;
+    bool flipped = false;
+    if (!TryMapDuckDbJoinType(join.join_type, jkind, flipped)) {
+        out_desc.ok = false;
+        out_desc.native_status = static_cast<int32_t>(TQEX_JOIN_ERR_UNSUPPORTED);
+        out_desc.support_code = TqexSupportCode::UNSUPPORTED_LOGICAL_OPERATOR;
+        out_desc.error_message = "unsupported join type in LOGICAL_COMPARISON_JOIN";
+        return true;
+    }
+    out_desc.join.join_kind = jkind;
+    out_desc.join.flipped_sides = flipped;
+    out_desc.join.is_single_join = (join.join_type == JoinType::SINGLE);
+
+    if (join.conditions.size() > static_cast<size_t>(TQEX_HASH_JOIN_MAX_KEYS)) {
+        out_desc.ok = false;
+        out_desc.native_status = static_cast<int32_t>(TQEX_JOIN_ERR_UNSUPPORTED);
+        out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+        out_desc.error_message = "LOGICAL_COMPARISON_JOIN exceeds maximum 16 join keys";
+        return true;
+    }
+
+    std::string bad_col;
+    uint32_t equi_count = 0;
+    uint32_t ndf_mask = 0;
+    bool has_non_equi = false;
+    out_desc.join.key_specs.reserve(join.conditions.size());
+
+    for (size_t i = 0; i < join.conditions.size(); ++i) {
+        const JoinCondition &cond = join.conditions[i];
+        if ((cond.left && HasNonBinaryVarcharCollationInExpr(*cond.left, bad_col)) ||
+            (cond.right && HasNonBinaryVarcharCollationInExpr(*cond.right, bad_col))) {
+            out_desc.ok = false;
+            out_desc.requires_binary_collation = true;
+            out_desc.join.collation_is_non_binary = true;
+            out_desc.native_status = static_cast<int32_t>(TQEX_JOIN_ERR_NON_BINARY_COLLATION);
+            out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+            out_desc.error_message =
+                "non-binary VARCHAR collation on join key: " + bad_col;
+            return true;
+        }
+        TqexJoinRangeOp rop = TQEX_JOIN_CMP_EQ;
+        bool is_ndf = false;
+        if (!TryMapDuckDbComparisonToJoinRangeOp(cond.comparison, rop, is_ndf)) {
+            out_desc.ok = false;
+            out_desc.native_status = static_cast<int32_t>(TQEX_JOIN_ERR_UNSUPPORTED);
+            out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+            out_desc.error_message = "unsupported join condition comparison type";
+            return true;
+        }
+
+        TqexJoinKeySpec kspec;
+        std::memset(&kspec, 0, sizeof(kspec));
+        uint32_t lhs_idx = 0;
+        uint32_t rhs_idx = 0;
+        const bool lhs_direct = cond.left && ExtractColumnIndexFromExpr(*cond.left, lhs_idx);
+        const bool rhs_direct = cond.right && ExtractColumnIndexFromExpr(*cond.right, rhs_idx);
+        kspec.probe_col_idx = flipped ? rhs_idx : lhs_idx;
+        kspec.build_col_idx = flipped ? lhs_idx : rhs_idx;
+        kspec.is_not_distinct_from = is_ndf ? 1u : 0u;
+        kspec.collation_is_non_binary = 0u;
+        kspec.cmp_op = static_cast<uint8_t>(rop);
+        kspec.has_expr_key = (lhs_direct && rhs_direct) ? 0u : 1u;
+        out_desc.join.key_specs.push_back(kspec);
+
+        if (rop == TQEX_JOIN_CMP_EQ) {
+            ++equi_count;
+            if (is_ndf && i < 32u) {
+                ndf_mask |= (1u << static_cast<uint32_t>(i));
+            }
+        } else {
+            has_non_equi = true;
+        }
+    }
+
+    if (join.predicate) {
+        if (HasNonBinaryVarcharCollationInExpr(*join.predicate, bad_col)) {
+            out_desc.ok = false;
+            out_desc.requires_binary_collation = true;
+            out_desc.join.collation_is_non_binary = true;
+            out_desc.native_status = static_cast<int32_t>(TQEX_JOIN_ERR_NON_BINARY_COLLATION);
+            out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+            out_desc.error_message =
+                "non-binary VARCHAR collation on join residual predicate: " + bad_col;
+            return true;
+        }
+        out_desc.join.has_residual_expr = true;
+        ExprLoweringOptions expr_opts;
+        expr_opts.site = ExprLoweringSite::JOIN_RESIDUAL;
+        out_desc.join.residual_program =
+            ExprProgramLowerer::LowerJoinResidual(join, expr_opts);
+    } else if (has_non_equi) {
+        out_desc.join.has_residual_expr = true;
+    }
+
+    const bool range_or_nlj = (equi_count == 0);
+    out_desc.join.is_range_only = range_or_nlj;
+    out_desc.join.resolved_op_kind =
+        range_or_nlj ? FragmentOpKind::NESTED_LOOP_JOIN : FragmentOpKind::HASH_JOIN;
+    out_desc.fragment_op_kind = out_desc.join.resolved_op_kind;
+
+    const uint64_t lhs_est =
+        join.children.size() > 0 ? ReadEstimatedCardinality(join.children[0].get()) : 0ULL;
+    const uint64_t rhs_est =
+        join.children.size() > 1 ? ReadEstimatedCardinality(join.children[1].get()) : 0ULL;
+    const uint64_t build_est = flipped ? lhs_est : rhs_est;
+    const uint64_t probe_est = flipped ? rhs_est : lhs_est;
+
+    out_desc.join.recommended_variant =
+        range_or_nlj ? TQEX_JOIN_VARIANT_J5_RANGE_NLJ
+                     : RecommendEquiJoinVariant(jkind, build_est, probe_est);
+
+    out_desc.join.plan_desc.join_kind = static_cast<int32_t>(jkind);
+    out_desc.join.plan_desc.variant_hint =
+        static_cast<int32_t>(out_desc.join.recommended_variant);
+    out_desc.join.plan_desc.is_not_distinct_from_mask = ndf_mask;
+    out_desc.join.plan_desc.skew_chain_threshold = 64u;
+    out_desc.join.SyncPointers();
+
+    if (range_or_nlj) {
+        out_desc.op_summary =
+            "NESTED_LOOP_JOIN(" + JoinTypeToString(join.join_type) + ")";
+    } else {
+        out_desc.op_summary = "HASH_JOIN(" + JoinTypeToString(join.join_type) + ")";
+    }
+    out_desc.selected_variant = JoinVariantToRegistryId(out_desc.join.recommended_variant);
+    out_desc.ok = true;
+    out_desc.support_code = TqexSupportCode::SUPPORTED;
+    return true;
+}
+
+bool LowerColumnDataScanOperator(const LogicalOperator &op,
+                                 ExtendedAnalyticalOpDesc &out_desc) {
+    if (op.type != LogicalOperatorType::LOGICAL_CHUNK_GET) {
+        return false;
+    }
+    const auto &chunk_get = op.Cast<LogicalColumnDataGet>();
+    out_desc = ExtendedAnalyticalOpDesc();
+    out_desc.recognized = true;
+    out_desc.family = ExtendedAnalyticalOpFamily::COLUMN_DATA_SCAN;
+    out_desc.fragment_op_kind = FragmentOpKind::SCAN;
+    out_desc.op_class = LogicalOpClass::SCAN_FILTER;
+
+    out_desc.column_data_scan.table_index = chunk_get.table_index;
+    out_desc.column_data_scan.column_count =
+        static_cast<uint32_t>(chunk_get.chunk_types.size());
+    out_desc.column_data_scan.has_materialized_collection =
+        static_cast<bool>(chunk_get.collection);
+    if (chunk_get.collection) {
+        out_desc.column_data_scan.row_count =
+            static_cast<uint64_t>(chunk_get.collection->Count());
+        out_desc.column_data_scan.chunk_count =
+            static_cast<uint64_t>(chunk_get.collection->ChunkCount());
+    }
+
+    out_desc.column_data_scan.column_types.assign(chunk_get.chunk_types.begin(),
+                                                  chunk_get.chunk_types.end());
+    out_desc.column_data_scan.tcr_dtypes.reserve(chunk_get.chunk_types.size());
+    out_desc.column_data_scan.all_types_tcr_compatible = true;
+
+    std::string bad_col;
+    for (size_t i = 0; i < chunk_get.chunk_types.size(); ++i) {
+        if (HasNonBinaryVarcharCollationInType(chunk_get.chunk_types[i], bad_col)) {
+            out_desc.requires_binary_collation = true;
+            out_desc.column_data_scan.collation_is_non_binary = true;
+        }
+        TqexTcrDType dtype = TQEX_TCR_I64;
+        uint8_t dec_w = 0;
+        uint8_t dec_s = 0;
+        if (ExprProgramLowerer::TryMapLogicalTypeToTcrDType(chunk_get.chunk_types[i], dtype,
+                                                            dec_w, dec_s)) {
+            out_desc.column_data_scan.tcr_dtypes.push_back(dtype);
+        } else {
+            out_desc.column_data_scan.all_types_tcr_compatible = false;
+            out_desc.column_data_scan.tcr_dtypes.push_back(TQEX_TCR_I64);
+        }
+    }
+
+    std::ostringstream oss;
+    oss << "COLUMN_DATA_SCAN(rows=" << out_desc.column_data_scan.row_count
+        << ",cols=" << out_desc.column_data_scan.column_count << ")";
+    out_desc.op_summary = oss.str();
+    out_desc.selected_variant = "scan.tcr_filtered";
+    out_desc.ok = true;
+    out_desc.support_code = TqexSupportCode::SUPPORTED;
+    return true;
+}
+
+bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_desc) {
+    out_desc = ExtendedAnalyticalOpDesc();
+    out_desc.recognized = true;
+    out_desc.family = ExtendedAnalyticalOpFamily::WINDOW;
+    out_desc.fragment_op_kind = FragmentOpKind::WINDOW;
+    out_desc.op_class = LogicalOpClass::WINDOW;
+    out_desc.window.window_index = op.window_index;
+    out_desc.selected_variant = "window.tcr_native_gpu";
+    out_desc.op_summary = "WINDOW(" + std::to_string(op.expressions.size()) + ")";
+
+    if (op.expressions.empty()) {
+        out_desc.ok = false;
+        out_desc.window.all_frames_supported = false;
+        out_desc.window.tcr_ra_status = static_cast<int32_t>(TQEX_TCR_RA_ERR_INVALID_ARG);
+        out_desc.native_status = out_desc.window.tcr_ra_status;
+        out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+        out_desc.window.fail_reason = "LogicalWindow has zero window expressions";
+        out_desc.error_message = out_desc.window.fail_reason;
+        return true;
+    }
+
+    out_desc.window.window_specs.reserve(op.expressions.size());
+    out_desc.window.frame_kinds.reserve(op.expressions.size());
+    out_desc.window.all_frames_supported = true;
+
+    for (size_t i = 0; i < op.expressions.size(); ++i) {
+        if (!op.expressions[i] ||
+            op.expressions[i]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
+            out_desc.ok = false;
+            out_desc.window.all_frames_supported = false;
+            out_desc.window.tcr_ra_status =
+                static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_OP);
+            out_desc.native_status = out_desc.window.tcr_ra_status;
+            out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+            out_desc.window.fail_reason = "non-window expression inside LogicalWindow";
+            out_desc.error_message = out_desc.window.fail_reason;
+            return true;
+        }
+
+        const auto &wexpr = op.expressions[i]->Cast<BoundWindowExpression>();
+        TqexTcrWindowSpec spec;
+        std::memset(&spec, 0, sizeof(spec));
+        spec.has_exclude_clause =
+            (wexpr.exclude_clause != WindowExcludeMode::NO_OTHER) ? 1u : 0u;
+        spec.ignore_nulls = wexpr.ignore_nulls ? 1u : 0u;
+        spec.has_filter_clause = (wexpr.filter_expr != nullptr) ? 1u : 0u;
+
+        // 1. Mandatory binary collation check across partitions, orders, children, and output.
+        std::string bad_col;
+        bool non_binary = HasNonBinaryVarcharCollationInType(wexpr.return_type, bad_col);
+        for (size_t p = 0; !non_binary && p < wexpr.partitions.size(); ++p) {
+            if (wexpr.partitions[p] &&
+                HasNonBinaryVarcharCollationInExpr(*wexpr.partitions[p], bad_col)) {
+                non_binary = true;
+            }
+        }
+        for (size_t o = 0; !non_binary && o < wexpr.orders.size(); ++o) {
+            if (wexpr.orders[o].expression &&
+                HasNonBinaryVarcharCollationInExpr(*wexpr.orders[o].expression, bad_col)) {
+                non_binary = true;
+            }
+        }
+        for (size_t c = 0; !non_binary && c < wexpr.children.size(); ++c) {
+            if (wexpr.children[c] &&
+                HasNonBinaryVarcharCollationInExpr(*wexpr.children[c], bad_col)) {
+                non_binary = true;
+            }
+        }
+        if (non_binary) {
+            spec.collation_is_non_binary = 1u;
+            spec.frame_kind = static_cast<int32_t>(TQEX_WIN_FRAME_UNSUPPORTED);
+            out_desc.window.window_specs.push_back(spec);
+            out_desc.window.frame_kinds.push_back(TQEX_WIN_FRAME_UNSUPPORTED);
+            out_desc.ok = false;
+            out_desc.requires_binary_collation = true;
+            out_desc.window.collation_is_non_binary = true;
+            out_desc.window.all_frames_supported = false;
+            out_desc.window.tcr_ra_status =
+                static_cast<int32_t>(TQEX_TCR_RA_ERR_NON_BINARY_COLLATION);
+            out_desc.native_status = out_desc.window.tcr_ra_status;
+            out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+            out_desc.window.fail_reason =
+                "non-binary VARCHAR collation in LogicalWindow: " + bad_col;
+            out_desc.error_message = out_desc.window.fail_reason;
+            return true;
+        }
+
+        // 2. Explicit frame & clause classification (fail closed on GROUPS, bounded, EXCLUDE,
+        //    IGNORE NULLS, FILTER, DISTINCT, arg_orders).
+        std::string frame_fail;
+        const TqexTcrWindowFrameKind frame_kind = ClassifyWindowFrame(wexpr, frame_fail);
+        spec.frame_kind = static_cast<int32_t>(frame_kind);
+        if (frame_kind == TQEX_WIN_FRAME_UNSUPPORTED) {
+            out_desc.window.window_specs.push_back(spec);
+            out_desc.window.frame_kinds.push_back(TQEX_WIN_FRAME_UNSUPPORTED);
+            out_desc.ok = false;
+            out_desc.window.all_frames_supported = false;
+            out_desc.window.tcr_ra_status =
+                static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_FRAME);
+            out_desc.native_status = out_desc.window.tcr_ra_status;
+            out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+            out_desc.window.fail_reason = frame_fail;
+            out_desc.error_message = frame_fail;
+            return true;
+        }
+
+        // 3. Map window function kind.
+        TqexTcrWindowFunc func_kind = TQEX_WIN_ROW_NUMBER;
+        std::string func_fail;
+        if (!TryMapWindowFunctionKind(wexpr, func_kind, func_fail)) {
+            out_desc.window.window_specs.push_back(spec);
+            out_desc.window.frame_kinds.push_back(frame_kind);
+            out_desc.ok = false;
+            out_desc.window.all_frames_supported = false;
+            out_desc.window.tcr_ra_status =
+                static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_OP);
+            out_desc.native_status = out_desc.window.tcr_ra_status;
+            out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+            out_desc.window.fail_reason = func_fail;
+            out_desc.error_message = func_fail;
+            return true;
+        }
+        spec.func_kind = static_cast<int32_t>(func_kind);
+
+        // 4. Key limits & column bindings.
+        if (wexpr.partitions.size() > static_cast<size_t>(TQEX_TCR_RA_MAX_KEYS) ||
+            wexpr.orders.size() > static_cast<size_t>(TQEX_TCR_RA_MAX_KEYS)) {
+            out_desc.ok = false;
+            out_desc.window.all_frames_supported = false;
+            out_desc.window.tcr_ra_status =
+                static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_OP);
+            out_desc.native_status = out_desc.window.tcr_ra_status;
+            out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+            out_desc.window.fail_reason = "window partition or order keys exceed maximum 16";
+            out_desc.error_message = out_desc.window.fail_reason;
+            return true;
+        }
+
+        spec.num_partition_keys = static_cast<uint32_t>(wexpr.partitions.size());
+        for (size_t p = 0; p < wexpr.partitions.size(); ++p) {
+            uint32_t col_idx = 0;
+            if (wexpr.partitions[p]) {
+                (void)ExtractColumnIndexFromExpr(*wexpr.partitions[p], col_idx);
+            }
+            spec.partition_col_idxs[p] = col_idx;
+        }
+
+        spec.num_order_keys = static_cast<uint32_t>(wexpr.orders.size());
+        for (size_t o = 0; o < wexpr.orders.size(); ++o) {
+            uint32_t col_idx = 0;
+            if (wexpr.orders[o].expression) {
+                (void)ExtractColumnIndexFromExpr(*wexpr.orders[o].expression, col_idx);
+            }
+            spec.order_col_idxs[o] = col_idx;
+            spec.order_flags[o] = EncodeOrderFlags(wexpr.orders[o]);
+        }
+
+        if (!wexpr.children.empty() && wexpr.children[0]) {
+            uint32_t val_col = 0;
+            if (ExtractColumnIndexFromExpr(*wexpr.children[0], val_col)) {
+                spec.value_col_idx = val_col;
+            }
+        }
+
+        if (func_kind == TQEX_WIN_LAG || func_kind == TQEX_WIN_LEAD) {
+            spec.lag_lead_offset = 1;
+            if (wexpr.offset_expr) {
+                int64_t off_val = 1;
+                if (!TryExtractConstantInt64(*wexpr.offset_expr, off_val)) {
+                    out_desc.ok = false;
+                    out_desc.window.all_frames_supported = false;
+                    out_desc.window.tcr_ra_status =
+                        static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_OP);
+                    out_desc.native_status = out_desc.window.tcr_ra_status;
+                    out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+                    out_desc.window.fail_reason = "dynamic LAG/LEAD offset is unsupported";
+                    out_desc.error_message = out_desc.window.fail_reason;
+                    return true;
+                }
+                spec.lag_lead_offset = off_val;
+            }
+            if (wexpr.default_expr) {
+                int64_t def_bits = 0;
+                if (TryExtractConstantInt64(*wexpr.default_expr, def_bits)) {
+                    spec.has_default_value = 1u;
+                    spec.default_i64_or_bits = def_bits;
+                }
+            }
+        }
+
+        out_desc.window.window_specs.push_back(spec);
+        out_desc.window.frame_kinds.push_back(frame_kind);
+    }
+
+    out_desc.ok = true;
+    out_desc.window.tcr_ra_status = static_cast<int32_t>(TQEX_TCR_RA_OK);
+    out_desc.native_status = 0;
+    out_desc.support_code = TqexSupportCode::SUPPORTED;
+    return true;
+}
+
+bool LowerSetOperationOperator(const LogicalSetOperation &op,
+                               ExtendedAnalyticalOpDesc &out_desc) {
+    out_desc = ExtendedAnalyticalOpDesc();
+    out_desc.recognized = true;
+    out_desc.family = ExtendedAnalyticalOpFamily::SET_OP;
+    out_desc.fragment_op_kind = FragmentOpKind::SET_OP;
+    out_desc.op_class = LogicalOpClass::SET_OP;
+    out_desc.set_op.table_index = op.table_index;
+    out_desc.set_op.setop_all = op.setop_all;
+    out_desc.set_op.allow_out_of_order = op.allow_out_of_order;
+    out_desc.selected_variant = "setop.tcr_native_gpu";
+
+    TqexTcrSetOpKind skind = TQEX_SETOP_UNION;
+    if (!TryMapSetOpKind(op.type, op.setop_all, skind)) {
+        out_desc.ok = false;
+        out_desc.set_op.tcr_ra_status =
+            static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_OP);
+        out_desc.native_status = out_desc.set_op.tcr_ra_status;
+        out_desc.support_code = TqexSupportCode::UNSUPPORTED_LOGICAL_OPERATOR;
+        out_desc.error_message = "unsupported LogicalSetOperation type";
+        return true;
+    }
+
+    out_desc.set_op.spec.setop_kind = static_cast<int32_t>(skind);
+    out_desc.set_op.spec.num_cols = static_cast<uint32_t>(op.column_count);
+    out_desc.op_summary = SetOpKindToName(skind);
+
+    if (op.column_count == 0 ||
+        op.column_count > static_cast<idx_t>(TQEX_TCR_RA_MAX_KEYS)) {
+        out_desc.ok = false;
+        out_desc.set_op.tcr_ra_status =
+            static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_OP);
+        out_desc.native_status = out_desc.set_op.tcr_ra_status;
+        out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+        out_desc.error_message = "SET_OP column count must be between 1 and 16";
+        return true;
+    }
+
+    // Collect output types and validate binary collation across output and both input sides.
+    if (!op.types.empty()) {
+        out_desc.set_op.output_types.assign(op.types.begin(), op.types.end());
+    } else if (!op.children.empty() && op.children[0]) {
+        out_desc.set_op.output_types.assign(op.children[0]->types.begin(),
+                                            op.children[0]->types.end());
+    }
+
+    std::string bad_col;
+    bool non_binary = CheckTypesForNonBinaryCollation(op.types, bad_col);
+    for (size_t i = 0; !non_binary && i < op.children.size(); ++i) {
+        if (op.children[i] &&
+            CheckTypesForNonBinaryCollation(op.children[i]->types, bad_col)) {
+            non_binary = true;
+        }
+    }
+    if (non_binary) {
+        out_desc.ok = false;
+        out_desc.requires_binary_collation = true;
+        out_desc.set_op.collation_is_non_binary = true;
+        out_desc.set_op.spec.collation_is_non_binary = 1u;
+        out_desc.set_op.tcr_ra_status =
+            static_cast<int32_t>(TQEX_TCR_RA_ERR_NON_BINARY_COLLATION);
+        out_desc.native_status = out_desc.set_op.tcr_ra_status;
+        out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
+        out_desc.error_message =
+            "non-binary VARCHAR collation in SET_OP (" + out_desc.op_summary + "): " + bad_col;
+        return true;
+    }
+
+    out_desc.ok = true;
+    out_desc.set_op.tcr_ra_status = static_cast<int32_t>(TQEX_TCR_RA_OK);
+    out_desc.native_status = 0;
+    out_desc.support_code = TqexSupportCode::SUPPORTED;
+    return true;
+}
+
+bool TryLowerExtendedAnalyticalOperator(const LogicalOperator &op,
+                                        ExtendedAnalyticalOpDesc &out_desc) {
+    switch (op.type) {
+    case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+    case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+    case LogicalOperatorType::LOGICAL_DELIM_GET:
+    case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+        return LowerDelimOperator(op, out_desc);
+    case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+    case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+    case LogicalOperatorType::LOGICAL_CTE_REF:
+        return LowerCteOperator(op, out_desc);
+    case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+    case LogicalOperatorType::LOGICAL_ANY_JOIN:
+    case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+    case LogicalOperatorType::LOGICAL_POSITIONAL_JOIN:
+        return LowerJoinOrNestedLoopOperator(op, out_desc);
+    case LogicalOperatorType::LOGICAL_CHUNK_GET:
+        return LowerColumnDataScanOperator(op, out_desc);
+    case LogicalOperatorType::LOGICAL_WINDOW:
+        return LowerWindowOperator(op.Cast<LogicalWindow>(), out_desc);
+    case LogicalOperatorType::LOGICAL_UNION:
+    case LogicalOperatorType::LOGICAL_INTERSECT:
+    case LogicalOperatorType::LOGICAL_EXCEPT:
+        return LowerSetOperationOperator(op.Cast<LogicalSetOperation>(), out_desc);
+    default:
+        out_desc = ExtendedAnalyticalOpDesc();
+        return false;
+    }
+}
+
+} // namespace tqex
+} // namespace duckdb

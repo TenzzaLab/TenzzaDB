@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "date": "2026-09-02",
+  "workload": "TPC-H",
+  "scale_factor": 1,
+  "query_ids": [10],
+  "mode": "tqex-gpu",
+  "device": "NVIDIA GeForce RTX 4090",
+  "limits": {
+    "cpu_cores": 8,
+    "duckdb_memory_limit": "6GB",
+    "database_access": "read_only",
+    "residency": "warm stage-scan cache"
+  },
+  "implementation": {
+    "scope": "generic bounded composite group-key C ABI",
+    "runtime": "C++20 LibTorch/ATen",
+    "fingerprint": "one full TCR byte-owner/ordinal mapping with two tensor scatter reductions",
+    "exactness": "ragged raw-byte position gather and scatter mismatch reduction; exact TCR fallback on collision",
+    "dense_id_order": "selected-row first discovery across morsels"
+  },
+  "q10_timing": {
+    "warmups": 1,
+    "runs": 3,
+    "native_seconds": [
+      1.8891320109833032,
+      1.8971108710102271,
+      1.8596881549747195
+    ],
+    "duckdb_seconds": [
+      0.02932565298397094,
+      0.029379407002124935,
+      0.02871592901647091
+    ],
+    "native_median_ms": 1889.1320109833032,
+    "duckdb_median_ms": 29.32565298397094,
+    "speedup_vs_duckdb": 0.01552334766097515,
+    "duckdb_gate": "NOT_MET"
+  },
+  "optimization_sequence": [
+    {
+      "variant": "legacy per-small-chunk composite path",
+      "native_ms_approx": 8074.6,
+      "kernel_launches_per_query_approx": 819428
+    },
+    {
+      "variant": "64K physical encode chunk",
+      "native_ms_approx": 3660,
+      "kernel_launches_per_query_approx": 389278
+    },
+    {
+      "variant": "sampled fingerprint-first local grouping",
+      "native_ms": 2943.276607984444,
+      "kernel_launches_per_query_approx": 328959
+    },
+    {
+      "variant": "full-byte tensor fingerprint and ragged exact compare",
+      "native_ms": 1889.1320109833032,
+      "kernel_launches_per_query_approx": 207404
+    }
+  ],
+  "correctness": {
+    "composite_cpu": "35 passed, 3 CUDA-only skipped",
+    "composite_cuda_parity": "2 passed",
+    "q10_stage_graph": "10 passed",
+    "tpch_composite_queries_pure_gpu": [1, 3, 7, 9, 10, 16, 18, 20],
+    "tpch_composite_queries_hybrid_cuda": [1, 3, 7, 9, 10, 16, 18, 20],
+    "oracle": "all listed queries exact against DuckDB with zero fallback"
+  },
+  "legacy_baseline": {
+    "canonical_adapter_status": "UNAVAILABLE",
+    "error": "TypeError: unsupported operand type(s) for -: 'float' and 'CharColumn'",
+    "isolated_main_commit": "2fffdf55aca706b506e179a08e465dca895da50d",
+    "handwritten_same_semantics": {
+      "change_from_source": "date window only: 1993-10-01 inclusive to 1994-01-01 exclusive",
+      "limit": "GPU apply_index(arange(20)) after the source implementation's full resident revenue sort",
+      "limit_inclusive_seconds": [0.006012, 0.004713, 0.004013],
+      "limit_inclusive_median_ms": 4.713,
+      "host_materialization_ms": 1.159,
+      "host_materialization_in_timing": false,
+      "correctness": "top-20 customer ids, text, and account balance exact; revenue exact after DECIMAL(4) normalization",
+      "raw_revenue_max_relative_error": 2.1e-16,
+      "current_native_slowdown_vs_main": 400.83429
+    },
+    "note": "The generic legacy SQL adapter is unavailable for Q10, so the isolated handwritten main implementation supplies the reproducible master-algorithm baseline. Its FLOAT-backed DECIMAL storage prevents a bitwise raw revenue claim."
+  },
+  "next_optimization": "Template-derived identity key plus representative payload capture, following the old main Q10 c_custkey/select_id algorithm with runtime exact validation.",
+  "acceptance_status": "NOT_MET",
+  "scope_note": "The generic operator improvement is retained because it reduces Q10 latency and launch count and passes cross-query exactness. Q10 remains far below the required 2x DuckDB gate, and this artifact is not full-workload acceptance evidence."
+}

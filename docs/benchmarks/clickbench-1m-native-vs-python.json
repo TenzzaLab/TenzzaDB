@@ -1,0 +1,63 @@
+{
+  "schema_version": 2,
+  "date": "2026-08-30",
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "vram_mib": 24564,
+    "driver": "610.47"
+  },
+  "workload": "ClickBench",
+  "benchmark_role": "development_regression_only",
+  "final_acceptance": false,
+  "final_acceptance_scales": {
+    "clickbench_rows": [1000000],
+    "tpch_scale_factors": [1],
+    "max_cpu_cores": 8
+  },
+  "rows": 1000000,
+  "query_ids": [21],
+  "sql": "SELECT COUNT(*) FROM hits WHERE URL LIKE '%google%'",
+  "legacy_python_tqex": {
+    "seconds": 0.253513,
+    "timing": "reported total_time after residency setup",
+    "command": "TQEX_REQUIRE_LIBTORCH=1 .venv/bin/python test_workloads/TPCH/main.py --format debug --queries 21 --database CLICKBENCH_1M --device cuda:0"
+  },
+  "cpp_libtorch_aten": {
+    "seconds": 0.067057,
+    "timing": "best of five warm SQL execute+fetch runs after one warm-up",
+    "mode": "tqex-gpu",
+    "selected_engine": "tqex",
+    "native_physical_children": 0,
+    "duckdb_fallbacks": 0
+  },
+  "speedup_vs_legacy_python": 3.78056,
+  "development_target": 2.0,
+  "development_target_met": true,
+  "additional_comparisons": [
+    {
+      "query_id": 2,
+      "sql": "SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0",
+      "legacy_python_seconds": 0.045189,
+      "cpp_libtorch_aten_seconds": 0.002008,
+      "speedup_vs_legacy_python": 22.50448,
+      "development_target_met": true
+    },
+    {
+      "query_id": 3,
+      "sql": "SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits",
+      "legacy_python_seconds": 0.03887,
+      "cpp_libtorch_aten_seconds": 0.00336,
+      "speedup_vs_legacy_python": 11.56845,
+      "development_target_met": true
+    },
+    {
+      "query_id": 5,
+      "sql": "SELECT COUNT(DISTINCT UserID) FROM hits",
+      "legacy_python_seconds": 0.023942,
+      "cpp_libtorch_aten_seconds": 0.003543,
+      "speedup_vs_legacy_python": 6.75755,
+      "development_target_met": true
+    }
+  ],
+  "scope_note": "This focused Q2/Q3/Q5/Q21 artifact is a development regression only. Current final >=2x acceptance requires all 43 ClickBench queries at 1M and all 22 TPC-H queries at SF1 under symmetric native, legacy-Python, and DuckDB timing rules with at most 8 CPU cores."
+}

@@ -1,0 +1,39 @@
+name: Bug report
+description: Report a reproducible correctness, crash, or execution problem
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: sql
+    attributes:
+      label: SQL and reproduction
+      description: Include the smallest SQL, data preparation, and exact command.
+      render: sql
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Execution mode
+      options: [duckdb, auto, tqex-gpu, tqex-hybrid]
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: TQEX commit, OS, Python, DuckDB, PyTorch, GPU, driver, CUDA, dataset and scale.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or status
+      description: Add the error and `tqex_hook_status()`/profiling output. Remove secrets and private data.

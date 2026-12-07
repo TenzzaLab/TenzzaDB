@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Anti-hack lint guard for TQEX production source trees.
+
+Enforces that production C++/CUDA/HIP/TileLang/Python sources stay organized by
+general SQL operator families with zero benchmark-specific identifiers, wave
+campaign names, query IDs, or hardcoded benchmark table/column/literal checks.
+
+AMD ROCm wavefront hardware terms (``wave32``, ``wave64``, ``warpSize``) are
+explicitly permitted. There are zero allowlist bypasses.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from pathlib import Path
+import re
+import sys
+from typing import Sequence
+
+PRODUCTION_TARGETS: tuple[str, ...] = (
+    "native/include",
+    "native/runtime",
+    "native/tcr",
+    "native/string_engine",
+    "native/expr_engine",
+    "native/kernels",
+    "native/server",
+    "native/src",
+    "native/tilelang",
+    "duckdb_extension/src",
+    "tqex",
+)
+
+SOURCE_EXTENSIONS: frozenset[str] = frozenset(
+    {".h", ".hpp", ".c", ".cc", ".cpp", ".cu", ".cuh", ".hip", ".inc", ".py"}
+)
+
+SKIPPED_DIRS: frozenset[str] = frozenset(
+    {"__pycache__", "build", "build-cxx23", ".git", ".venv"}
+)
+
+
+@dataclass(frozen=True)
+class AntiHackRule:
+    name: str
+    pattern: re.Pattern[str]
+
+
+@dataclass(frozen=True)
+class Violation:
+    rel_path: str
+    line: int
+    rule: str
+    snippet: str
+
+    def format(self) -> str:
+        return f"{self.rel_path}:{self.line}: [{self.rule}] {self.snippet}"
+
+
+# NOTE: None of these patterns match AMD ROCm hardware terms:
+# wave32, wave64, WAVE32, WAVE64, wave32/64, wavefront, warpSize.
+CONTENT_RULES: tuple[AntiHackRule, ...] = (
+    # Wave campaign / benchmark-sprint identifiers
+    AntiHackRule("res_wave", re.compile(r"res_wave", re.IGNORECASE)),
+    AntiHackRule("ResWave", re.compile(r"ResWave")),
+    AntiHackRule("TqexWave", re.compile(r"TqexWave")),
+    AntiHackRule("kWaveN", re.compile(r"\bkWave[0-9]\w*")),
+    AntiHackRule("fast_waveN", re.compile(r"\bfast_wave[0-9]\w*", re.IGNORECASE)),
+    # Matches Wave 1..9, Waves 1-4, Wave 2A, wave3, etc., while explicitly
+    # excluding multi-digit hardware terms like wave32 / wave64 / WAVE32 / WAVE64.
+    AntiHackRule("WaveN", re.compile(r"\bWaves?\s*[1-9](?![0-9])", re.IGNORECASE)),
+    # Benchmark & query IDs
+    AntiHackRule("ClickBench", re.compile(r"ClickBench", re.IGNORECASE)),
+    AntiHackRule("Q0_9", re.compile(r"\bQ0?[0-9]\b")),
+    AntiHackRule("Q10_49", re.compile(r"\bQ[1-4][0-9]\b")),
+    AntiHackRule("Q6_SCAN", re.compile(r"\bQ6_SCAN\b")),
+    # Hardcoded benchmark table/column/literal names
+    AntiHackRule("quoted_lineitem", re.compile(r"""["']lineitem["']""", re.IGNORECASE)),
+    AntiHackRule("quoted_part", re.compile(r"""["']part["']""", re.IGNORECASE)),
+    AntiHackRule("SearchEngineID", re.compile(r"\bSearchEngineID\b")),
+    AntiHackRule("AdvEngineID", re.compile(r"\bAdvEngineID\b")),
+    AntiHackRule("Referer", re.compile(r"\bReferer\b")),
+    AntiHackRule("UserID", re.compile(r"\bUserID\b")),
+    AntiHackRule("CounterID", re.compile(r"\bCounterID\b")),
+    AntiHackRule("EventDate", re.compile(r"\bEventDate\b")),
+    AntiHackRule("EventTime", re.compile(r"\bEventTime\b")),
+    AntiHackRule("Brand#12", re.compile(r"Brand#12")),
+    AntiHackRule("SM CASE", re.compile(r"SM CASE")),
+    AntiHackRule("DELIVER IN PERSON", re.compile(r"DELIVER IN PERSON")),
+)
+
+PATH_RULES: tuple[AntiHackRule, ...] = (
+    AntiHackRule("path:res_wave", re.compile(r"res_wave", re.IGNORECASE)),
+    AntiHackRule("path:ClickBench", re.compile(r"ClickBench", re.IGNORECASE)),
+)
+
+
+def default_repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _is_skipped_dir(dir_name: str) -> bool:
+    return dir_name in SKIPPED_DIRS or dir_name.startswith("build")
+
+
+def collect_production_files(root: Path) -> list[Path]:
+    files: list[Path] = []
+    seen: set[Path] = set()
+    for rel_target in PRODUCTION_TARGETS:
+        target = root / rel_target
+        if not target.exists():
+            continue
+        if target.is_file():
+            if target.suffix in SOURCE_EXTENSIONS and target not in seen:
+                seen.add(target)
+                files.append(target)
+            continue
+        for candidate in sorted(target.rglob("*")):
+            if not candidate.is_file() or candidate.suffix not in SOURCE_EXTENSIONS:
+                continue
+            if (
+                rel_target == "native/tilelang"
+                and candidate.suffix == ".py"
+                and candidate.name.startswith("test_")
+            ):
+                continue
+            rel_parts = candidate.relative_to(target).parts
+            if any(_is_skipped_dir(part) for part in rel_parts[:-1]):
+                continue
+            if candidate not in seen:
+                seen.add(candidate)
+                files.append(candidate)
+    return sorted(files, key=lambda p: p.relative_to(root).as_posix())
+
+
+def scan_file(path: Path, root: Path) -> list[Violation]:
+    rel_posix = path.relative_to(root).as_posix()
+    violations: list[Violation] = []
+
+    for rule in PATH_RULES:
+        if rule.pattern.search(rel_posix):
+            violations.append(Violation(rel_posix, 0, rule.name, rel_posix))
+
+    text = path.read_text(encoding="utf-8", errors="replace")
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        snippet = line.strip()
+        if len(snippet) > 160:
+            snippet = snippet[:157] + "..."
+        for rule in CONTENT_RULES:
+            if rule.pattern.search(line):
+                violations.append(Violation(rel_posix, lineno, rule.name, snippet))
+    return violations
+
+
+def check_repo(root: Path) -> tuple[int, list[Violation]]:
+    files = collect_production_files(root)
+    violations: list[Violation] = []
+    for path in files:
+        violations.extend(scan_file(path, root))
+    return len(files), violations
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Enforce anti-hack purity across TQEX production source paths."
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=default_repo_root(),
+        help="Repository root directory (default: auto-resolved from scripts/ci/).",
+    )
+    args = parser.parse_args(argv)
+    root = args.root.resolve()
+    if not root.is_dir():
+        print(f"ERROR: repository root does not exist: {root}", file=sys.stderr)
+        return 2
+
+    file_count, violations = check_repo(root)
+    if file_count == 0:
+        print(
+            f"ERROR: no production source files found under {root} "
+            f"(expected at least one of: {', '.join(PRODUCTION_TARGETS)})",
+            file=sys.stderr,
+        )
+        return 2
+
+    for violation in violations:
+        print(violation.format())
+
+    if violations:
+        print(
+            f"FAIL: found {len(violations)} anti-hack violation(s) across {file_count} production files.",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"OK: scanned {file_count} production files with 0 anti-hack violations.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

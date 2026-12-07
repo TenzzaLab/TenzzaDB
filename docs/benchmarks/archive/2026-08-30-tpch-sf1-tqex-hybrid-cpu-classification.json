@@ -1,0 +1,178 @@
+[
+  {
+    "qid": 1,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.023584064000260696,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 2,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.014474757999778376,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 3,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.02048497200030397,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 4,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.017228326000349625,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 5,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.02044202300021425,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 6,
+    "status": "PASS",
+    "detail": "exact schema and 1 rows",
+    "elapsed": 0.5153895060002469,
+    "selected_engine": "tqex",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 7,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.026767770999867935,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 8,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.024377344000185985,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 9,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.0690147369996339,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 10,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.04950171500013312,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 11,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.00966895100009424,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 12,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.015539470000021538,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 13,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native grouped aggregate scan currently supports one ORDER BY key",
+    "elapsed": 0.04725407900014034,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 14,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native aggregate input must be a scan or numeric projection over a scan",
+    "elapsed": 0.01271763699969597,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 15,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.008795527000074799,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 16,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.024517080999885366,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 17,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native aggregate input must be a scan or numeric projection over a scan",
+    "elapsed": 0.0123013610000271,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 18,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.04219617400030984,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 19,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native aggregate input must be a scan or numeric projection over a scan",
+    "elapsed": 0.024664297999606788,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 20,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.014223020999907021,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 21,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_LOGICAL_OPERATOR: native foundation currently supports only constant projection and empty result",
+    "elapsed": 0.045830863999981375,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  },
+  {
+    "qid": 22,
+    "status": "FAIL",
+    "detail": "NotImplementedException: Not implemented Error: NATIVE_PLAN_UNAVAILABLE: UNSUPPORTED_EXPRESSION: native grouped aggregate scan requires ORDER BY ... DESC",
+    "elapsed": 0.015080658999977459,
+    "selected_engine": "none",
+    "duckdb_fallbacks": 0
+  }
+]

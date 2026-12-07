@@ -1,0 +1,43 @@
+{
+  "schema_version": 2,
+  "date": "2026-08-31",
+  "workload": "filtered affine projection plus linear aggregate",
+  "benchmark_role": "development_fusion_provider_gate",
+  "final_acceptance": false,
+  "max_cpu_cores": 8,
+  "host": {
+    "cpu": "13th Gen Intel(R) Core(TM) i9-13900KF",
+    "os": "Linux 6.6.87.2-microsoft-standard-WSL2"
+  },
+  "rows": 5000000,
+  "query": "SELECT SUM(a * 2 + 1) FROM fusion_bench WHERE a >= 1000000",
+  "warmup_executions_per_plan": 2,
+  "benchmark_repetitions": 2,
+  "measured_executions_per_policy": 40,
+  "execution_order": "alternating off/auto then auto/off",
+  "expected_result": 24000000000000,
+  "unfused": {
+    "policy": "off",
+    "provider": "ATen comparison, selection tensor, masked_select, linear aggregate",
+    "run_median_seconds": [0.027283, 0.028494],
+    "combined_median_seconds": 0.0280195,
+    "fusion_selected": false
+  },
+  "fused": {
+    "policy": "auto",
+    "provider": "CPU filtered-linear producer-consumer fusion",
+    "run_median_seconds": [0.011635, 0.011793],
+    "combined_median_seconds": 0.011681,
+    "fusion_selected": true
+  },
+  "speedup_vs_unfused": 2.399,
+  "auto_eligible": true,
+  "rejected_provider": {
+    "name": "generic CPU scalar WHERE/SELECT materialization",
+    "unfused_median_seconds": 0.037152,
+    "fused_median_seconds": 0.272782,
+    "slowdown_vs_unfused": 7.342,
+    "decision": "Keep available only through required; never select from auto."
+  },
+  "decision": "Auto-enable only the filtered-linear provider for a same-column fixed-width comparison and affine SUM/COUNT plan on CPU."
+}

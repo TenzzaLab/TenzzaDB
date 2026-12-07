@@ -1,0 +1,41 @@
+{
+  "workload": "ClickBench",
+  "rows": 1000000,
+  "query": 23,
+  "mode": "tqex-gpu",
+  "device": "RTX 4090",
+  "warmups": 3,
+  "captured_queries": 1,
+  "scope": "Nsight Systems diagnostic, not an acceptance timing",
+  "kernel_launches": 1345,
+  "gpu_kernel_total_ns": 2400891,
+  "stream_synchronize_calls": 313,
+  "stream_synchronize_api_ns": 12560370,
+  "kernel_launch_api_ns": 8289521,
+  "memcpy_async_calls": 409,
+  "memcpy_async_api_ns": 3562993,
+  "aggregate_batch_cache_hit": true,
+  "aggregate_batch_cache_bytes": 372500300,
+  "dictionary_cache_columns_hit": 3,
+  "fallbacks": 0,
+  "physical_children": 0,
+  "native_min_validation_change": {
+    "kernel_launches_after": 1301,
+    "stream_synchronize_calls_after": 283,
+    "memcpy_async_calls_after": 379,
+    "focused_cpu_cuda_tests_passed": 47,
+    "scope": "Profile counts only; whole-query acceptance must be rerun."
+  },
+  "packed_min_candidate": {
+    "kernel_launches": 1241,
+    "stream_synchronize_calls": 271,
+    "memcpy_async_calls": 367,
+    "focused_cpu_cuda_tests_passed": 48,
+    "q22_before_ms": 9.437491069547832,
+    "q22_after_ms": 8.626841008663177,
+    "q23_before_ms": 27.159975958056748,
+    "q23_after_ms": 28.22947909589857,
+    "qualification": "INCONCLUSIVE whole-query speedup; uncommitted candidate"
+  },
+  "next_action": "Controlled A/B qualification of packed MIN, then native ATen grouped string MIN selected decoding. No Triton introduced."
+}
