@@ -1,6 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
-static bool TrySparseParallelScan(ExecutionContext &ctx, const NativePlan &plan,
-                                  TqexExecutionSourceState &state) {
+// Selective parallel filtered scan executor using ExecFlushSparseScanChunks (strict -std=c++11).
+#include "runtime/legacy_scans/legacy_scan_decl.hpp"
+
+#include "duckdb/execution/partition_info.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/storage/data_table.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace duckdb {
+namespace tqex {
+
+namespace {
+
+// Thin adapter bridging TrySparseParallelScan to ExecFlushSparseScanChunks.
+class NativeScanMorsel {
+public:
+    NativeScanMorsel(const NativePlan &plan_p, TqexExecutionSourceStateShared & /*state_p*/)
+        : plan_(plan_p) {}
+    void Append(DataChunk &chunk) { chunks_.push_back(&chunk); }
+    void Flush(TqexExecutionSourceStateShared &state) {
+        ExecFlushSparseScanChunks(plan_, state, chunks_);
+    }
+
+private:
+    const NativePlan &plan_;
+    vector<DataChunk *> chunks_;
+};
+
+} // namespace
+
+bool TrySparseParallelScan(ExecutionContext &ctx, const NativePlan &plan,
+                                  TqexExecutionSourceStateShared &state) {
     if (!plan.scan || !ScanFiltersPushed(plan) || state.resident_cache_hit || state.resident_cache_build ||
         !plan.varchar_dictionary_requests.empty() || plan.filter_program || !plan.filter_clauses.empty() ||
         !plan.string_filters.empty() || !plan.aggregate_backend || plan.aggregate_backend.Metadata()->DeviceIndex() < 0)
@@ -91,3 +131,6 @@ static bool TrySparseParallelScan(ExecutionContext &ctx, const NativePlan &plan,
     morsel.Flush(state);
     return true;
 }
+
+} // namespace tqex
+} // namespace duckdb

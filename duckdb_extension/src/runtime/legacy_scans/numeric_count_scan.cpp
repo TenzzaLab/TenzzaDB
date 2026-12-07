@@ -1,5 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
-Value GroupedKeyValue(const LogicalType &type, int64_t group_id);
+// Resident and streaming GPU numeric grouped count scan executor (strict -std=c++11).
+#include "runtime/legacy_scans/gpu_column_store_loader_internal.hpp"
+#include "runtime/legacy_scans/legacy_scan_decl.hpp"
+#include "runtime/legacy_scans/packed_varchar_reader.hpp"
+
+#include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/storage/data_table.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace duckdb {
+namespace tqex {
 
 #ifdef TQEX_PACKED_VARCHAR_130
 static bool NumericCountExtractPlanNeFilter(const NativePlan &p, int64_t &ne_val_out) {
@@ -40,7 +61,7 @@ static bool NumericCountExtractPlanNeFilter(const NativePlan &p, int64_t &ne_val
 }
 #endif
 
-bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSourceState &state,
+bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionSourceStateShared &state,
                       DataChunk &out) {
     using namespace tqex_numeric_count;
     const bool small = p.scan && p.scan->output_types.size() == 1 &&
@@ -342,3 +363,6 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
     }
     return true;
 }
+
+} // namespace tqex
+} // namespace duckdb
