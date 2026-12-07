@@ -13,6 +13,10 @@ DOCUMENTED_PUBLIC_C_API_HEADERS: tuple[str, ...] = (
     "native/include/tqex_tcr_primitives_c_api.h",
     "native/include/tqex_string_engine_c_api.h",
     "native/include/tqex_expr_engine_c_api.h",
+    "native/include/tqex_grouped_agg_v2_c_api.h",
+    "native/include/tqex_hash_join_v2_c_api.h",
+    "native/include/tqex_sort_v2_c_api.h",
+    "native/include/tqex_tcr_ra_c_api.h",
 )
 
 
@@ -47,6 +51,9 @@ def test_required_community_files_exist():
         ".github/ISSUE_TEMPLATE/benchmark.yml",
         ".github/ISSUE_TEMPLATE/config.yml",
         ".github/workflows/ci.yml",
+        ".agents/skills/tenzza-evolve/SKILL.md",
+        "scripts/evolve/profile_workload.py",
+        "scripts/evolve/verify_candidate.py",
     ]
     missing = [path for path in required if not (PROJECT_ROOT / path).is_file()]
     assert not missing, f"missing required files: {missing}"
@@ -72,7 +79,7 @@ def test_english_readme_is_source_of_truth_and_links_chinese_option():
     assert "README.zh-CN.md" in readme
     assert "authoritative source of truth" in readme
     assert "source-only Python package" in readme
-    assert "Two-Tier Kernel Fusion" in readme
+    assert "Three-Tier Execution Architecture" in readme
     assert "Adaptive GPU Column Store" in readme
     assert "TQEX_DUCKDB_EXTENSION" in readme
     assert "docs/operator-support-matrix.md" in readme
@@ -105,6 +112,7 @@ def test_english_readme_is_source_of_truth_and_links_chinese_option():
     assert "../src/README.md" not in docs_index
 
     assert "flowchart TD" in architecture
+    assert "Three-Tier Execution Architecture" in architecture
     assert "operator-support-matrix.md" in architecture
     assert "extending-kernels.md" in architecture
     assert "superpowers/" not in architecture
@@ -114,6 +122,8 @@ def test_english_readme_is_source_of_truth_and_links_chinese_option():
     assert "python -m tqex sql" in sql_interface
     assert "kernel_tier" in sql_interface
     assert "operator_family" in sql_interface
+    assert "physical_variant" in sql_interface
+    assert "tqex_storage_stats" in sql_interface
     assert "--read-only" in sql_interface
     assert "--require-native" in sql_interface
 
@@ -199,6 +209,12 @@ def test_operator_support_matrix_covers_resident_c_abi_and_fused_families():
     assert "tqex_expr_engine_abi_version_v1" in matrix
     assert "tqex_expr_eval_vm_v1" in matrix
     assert "tqex_expr_eval_microtile_v1" in matrix
+    assert "tqex_grouped_agg_v2_eval_v1" in matrix
+    assert "tqex_hash_join_v2_core_eval_v1" in matrix
+    assert "tqex_hash_join_v2_spec_eval_v1" in matrix
+    assert "tqex_sort_v2_multi_key_v1" in matrix
+    assert "tqex_tcr_window_eval_v1" in matrix
+    assert "tqex_tcr_setop_eval_v1" in matrix
 
     # 2. Every literal RecordExecutionPath("fused", "...") and ungrouped_fused_family string
     fused_families: set[str] = set()
@@ -286,6 +302,8 @@ def test_documented_local_cli_entrypoints_have_working_help():
         [sys.executable, "test_workloads/clickbench/benchmark_fused_where_select.py", "--help"],
         [sys.executable, "benchmarks/clickbench/verify_oracle.py", "--help"],
         [sys.executable, "benchmarks/clickbench/run_random_vs_clickhouse.py", "--help"],
+        [sys.executable, "scripts/evolve/profile_workload.py", "--help"],
+        [sys.executable, "scripts/evolve/verify_candidate.py", "--help"],
     ]
     for cli_name in ("tenzza", "tqex"):
         for candidate in (
