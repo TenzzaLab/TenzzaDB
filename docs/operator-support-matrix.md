@@ -8,28 +8,32 @@ For architectural context, see [Architecture](architecture.md). To inspect these
 
 ## 1. Execution Tiers (`kernel_tier`), Hook Telemetry & `tqex_storage_stats()`
 
-Every executed query records two columns in the unchanged 72-column `tqex_hook_status()` snapshot (indices 70–71):
+TenzzaDB maps SQL operators across a **Three-Tier Execution Architecture** (Tier 1: Compressed-Domain Native Fast Kernels; Tier 2: Declarative TileLang AOT Fused Templates & Bytecode/Micro-Tile Expr Engine; Tier 3: Zero-LibTorch Native TCR Primitives & Composable RA on CUB/rocPRIM, with legacy ATen/LibTorch frozen strictly for CPU-only CI and secondary oracle verification).
 
-| `kernel_tier` | `selected_engine` | `operator_family` | Meaning |
+Every executed query records three white-box execution columns in the backwards-compatible **73-column** `tqex_hook_status()` snapshot (indices 70–72: `kernel_tier`, `operator_family`, and additive column 73 `physical_variant`):
+
+| `kernel_tier` | `selected_engine` | `operator_family` / `physical_variant` | Meaning |
 |---|---|---|---|
-| `fused` | `tqex` | Specific fused operator family (see §3–§5) | Executed either inside a single childless `PhysicalTqexExecution` (whole-query AOT TileLang / compressed or resident GPU column-store kernel, sparse RowGroup operator, streaming GPU fused fast path, or exact storage metadata fast path; `native_physical_children = 0`, `cpu_fallback_executions = 0`) or via childless `PhysicalTqexSubtree` leaf pushdown under `--mode auto` (`subtree_grouped_fixed_multi_agg`, `FAST_ONLY`, zero LibTorch). |
-| `tcr_pipeline` | `tqex` | Default `NativePlanKind` family (see §6) | Executed inside a single childless `PhysicalTqexExecution` through composable TCR / persistent ATen operators and stage graphs (`native_physical_children = 0`, `cpu_fallback_executions = 0`). |
-| `duckdb_fallback` | `duckdb` | `duckdb` or `subtree_cpu_fallback` | Executed by DuckDB 1.3.0 CPU (either `--mode duckdb` was requested, `--mode auto` declined native lowering without `--require-native`, or a `PhysicalTqexSubtree` leaf triggered its fail-safe in-process CPU fallback `subtree_cpu_fallback`). |
+| `fused` | `tqex` | Specific fused operator family (see §3–§5, §8–§10) + exact `KernelRegistry` `physical_variant` | Executed via Tier 1 (compressed-domain fast kernels over `COL_FIXED_COMP` / `COL_VARCHAR_NATIVE_COMP` / `GpuSparseRgCache`, `S1`/`S4`/`S5`, `E1`, `A0..A3`/`A7`/`A8`, `J1`/`J4`) or Tier 2 (28 AOT TileLang `.cu`/`.hip` templates, `E2`/`E3`/`E4`, `S2`/`S3`) inside a childless `PhysicalTqexExecution` / `PhysicalGpuFragmentSource` (`native_physical_children = 0`, `cpu_fallback_executions = 0`) or via `--mode auto` `FragmentPushdown` (`subtree_grouped_fixed_multi_agg`, `FAST_ONLY`, zero LibTorch). |
+| `tcr_pipeline` | `tqex` | Default `NativePlanKind` / composable RA family (see §6, §8, §10) + exact `physical_variant` | Executed via Tier 3 zero-LibTorch Native TCR primitives & composable RA (`A4..A6`, `J2`/`J3`/`J5`/`J6`, GPU `Sort`, `TcrWindow`, `TcrSetOps`) on GPU, or frozen CPU-only ATen/LibTorch operators (`--mode tqex-hybrid --device cpu`). |
+| `duckdb_fallback` | `duckdb` | `duckdb` or `subtree_cpu_fallback` (`physical_variant = "duckdb"`) | Executed by DuckDB 1.3.0 CPU (either `--mode duckdb` was requested, `--mode auto` declined native lowering without `--require-native`, or a leaf fragment triggered its fail-safe in-process CPU fallback `subtree_cpu_fallback`). |
 | `none` | `none`, `tqex`, or `duckdb` | `""` (empty string) | No query has executed yet, or only a `PREPARE` statement ran without `EXECUTE`. |
 
-### Dedicated 7-Column `tqex_storage_stats()` Table Function
+### Dedicated 9-Column `tqex_storage_stats()` Table Function
 
-Registered in `duckdb_extension/src/tqex_extension.cpp` and implemented in `duckdb_extension/src/tqex/execution/duckdb_storage_stats.cpp`, `SELECT * FROM tqex_storage_stats()` returns 1 row × 7 read-only columns for deterministic verification of compressed GPU execution, RowGroup pruning, fail-closed fallbacks, and unified VRAM LRU eviction:
+Registered in `duckdb_extension/src/tqex_extension.cpp` and implemented in `duckdb_extension/src/tqex/execution/duckdb_storage_stats.cpp` via race-free connection-local `ScopedStorageStatsContext` (propagated into parallel loader worker threads under `parallel=4`), `SELECT * FROM tqex_storage_stats()` returns 1 row × 9 read-only columns for deterministic verification of pluggable storage backends, async I/O transports, compressed GPU execution, RowGroup pruning, fail-closed fallbacks, and unified VRAM LRU eviction:
 
 | Column | SQL Type | Scope & Meaning |
 |---|---|---|
-| `rg_pruned` | `BIGINT` | RowGroups pruned by `< 1 ms` zero-pin `RowGroupPruner` / `OrderRowGroupsForTopK` in the most recent native query. |
-| `rg_loaded` | `BIGINT` | Sparse RowGroup slices uploaded into `GpuSparseRgCache` in the most recent native query. |
+| `rg_pruned` | `BIGINT` | RowGroups pruned by `< 1 ms` zero-pin `RowGroupPruner` / `OrderRowGroupsForTopK` / Parquet Footer+ColumnIndex pruning in the most recent native query. |
+| `rg_loaded` | `BIGINT` | Sparse RowGroup slices uploaded into `GpuSparseRgCache` (or read via Parquet/Vortex adapters) in the most recent native query. |
 | `col_layout` | `VARCHAR` | Active `ColLayout` name (`COL_FIXED_COMP`, `COL_VARCHAR_NATIVE_COMP`, `COL_FIXED`, `COL_VARCHAR_DICT`, `COL_VARCHAR_COMP`, `COL_VARCHAR_FLAT`, or `COL_ABSENT`). |
-| `compressed_segs_loaded` | `BIGINT` | Persistent compressed DuckDB segments uploaded directly to GPU without CPU decompression in the most recent native query. |
+| `compressed_segs_loaded` | `BIGINT` | Persistent compressed storage segments uploaded directly to GPU without CPU decompression in the most recent native query. |
 | `rg_scan_fallback_count` | `BIGINT` | Count of RowGroups or overflow segments that failed closed cleanly to `rg->Scan()` (expected `0` on supported persistent encodings, `> 0` on `ALP`, `ROARING` validity, or `> 4 KB` VARCHAR overflow). |
 | `eviction_count` | `BIGINT` | Cumulative LRU evictions across full columns, `GpuSparseRgCache` slices, and lazy sub-artifacts, read live from `FastGpuColumnStoreAPI()->get_storage_stats(...)`. |
 | `resident_bytes` | `BIGINT` | Live VRAM bytes currently tracked under `TQEX_GPU_STORE_BUDGET_BYTES` across all 4 VRAM object classes (`cols`, `sparse_rgs`, `lazy_flat`, `lazy_hash_idx`). |
+| `storage_backend` | `VARCHAR` | Active pluggable `CompressedStorageSource` backend (`duckdb`, `parquet`, or `vortex`). |
+| `io_transport` | `VARCHAR` | Active `AsyncIoTransport` path (`gds` via runtime `libcufile.so.0`, `io_uring`, or POSIX `pread` pool fallback). |
 
 **Observability invariants** (enforced in `duckdb_extension/src/tqex_optimizer_hook.cpp` and `test/test_sql_cli.py`):
 
@@ -82,9 +86,9 @@ All compressed/resident GPU column-store fast paths (`gpu_column_store_loader.in
 - **Without `--read-only` (default `read_only=False`, writable, uncheckpointed WAL, or `:memory:` database)**:
   - Persistent GPU column-store upload and read-only storage fast paths are bypassed so concurrent or subsequent DML writes (`INSERT`/`UPDATE`/`DELETE` without `CHECKPOINT`) can never observe stale resident data.
   - Queries execute cleanly via streaming fused / `tcr_pipeline` operators (or fall back cleanly to DuckDB under `--mode auto`) with zero errors and zero stale cache.
-- **Direct `read_parquet(...)` queries**:
-  - Bypass the checkpointed DuckDB persistent segment reader and execute cleanly through standard DuckDB / streaming execution (`--mode auto`) with exact oracle parity; direct GPU Parquet/Vortex decoding is tracked on the [P3 Roadmap](roadmap.md).
-- **Diagnostic toggles**: Set `TQEX_GPU_COLUMN_STORE=0` to disable the resident GPU column store (and GPU subtree pushdown) for A/B profiling while retaining streaming fused and `tcr_pipeline` execution. Set `TQEX_GPU_STORE_BUDGET_BYTES=<bytes>` (`>= 268435456`, i.e., 256 MiB) to cap total unified VRAM residency and test deterministic LRU eviction. For leaf GPU subtree pushdown under `--mode auto`, use `TQEX_GPU_SUBTREE_PUSHDOWN=0` to disable subtree pushdown, `TQEX_GPU_SUBTREE_MIN_ROWS` (default `100000`), or `TQEX_GPU_SUBTREE_FORCE_CPU_FALLBACK=1` to exercise the fail-safe CPU fallback path.
+- **Pluggable Lakehouse Storage (`ParquetDirectAdapter` & `VortexDirectAdapter`)**:
+  - `StorageSourceFactory` (`duckdb_extension/src/storage/storage_source_factory.{hpp,cpp}`) dispatches `LOGICAL_GET` across `DuckDBSegmentAdapter`, `ParquetDirectAdapter` (local Parquet `DATA_PAGE_V1/V2`, `< 1 ms` Footer/ColumnIndex pruning, `PLAIN`/`RLE_DICTIONARY`/`DELTA_BINARY_PACKED`, GPU `SNAPPY`/`LZ4_RAW`/`libnvcomp` decompression via `native/runtime/gpu_codec.hip`; strict fail-closed on remote FS, `hive_partitioning`, `union_by_name`, encrypted, nested `LIST`/`STRUCT`/`MAP`, `INT96`), and `VortexDirectAdapter` (`read_vortex('<path>.vortex')` parsing Linux Foundation `vortex-data` `VTXF` FlatBuffers + FastLanes/FSST directly into `COL_FIXED_COMP` / `COL_VARCHAR_NATIVE_COMP`, failing closed cleanly on `UNSUPPORTED_VORTEX_LAYOUT`).
+- **Multi-Stream `ScratchArenaPool` & Diagnostic Toggles**: `ScratchArenaPool` (`native/runtime/scratch_arena_pool.{hpp,hip}`, `TQEX_GPU_EXEC_SLOTS` default `6`, `>= 2` Fast Lane anti-HOL slots + Heavy Lane VRAM-budget-accounted dynamic borrow + Single-Flight upload coalescing) enables concurrent multi-stream GPU execution with zero deadlocks. Set `TQEX_GPU_COLUMN_STORE=0` to disable the resident GPU column store for A/B profiling, `TQEX_GPU_STORE_BUDGET_BYTES=<bytes>` (`>= 268435456`, i.e., 256 MiB) to cap unified VRAM residency, `TQEX_FORCE_PHYSICAL_VARIANT=<variant_id>` for fail-closed differential oracle testing, or `TQEX_GPU_SUBTREE_PUSHDOWN=0` / `TQEX_GPU_SUBTREE_MIN_ROWS` / `TQEX_GPU_SUBTREE_FORCE_CPU_FALLBACK=1` for `--mode auto` fragment pushdown diagnostics.
 
 ### 2.4 `--require-native` Failure Behavior & `support_code` Contract
 
@@ -182,9 +186,9 @@ Implemented in `duckdb_extension/src/include/tqex/logical_tqex_subtree.hpp` and 
 
 ---
 
-## 4. TileLang Streaming Fused C ABI (`tqex_tcr_fused_c_api.h`) & 25 AOT Kernels
+## 4. TileLang Streaming Fused C ABI (`tqex_tcr_fused_c_api.h`) & 28 AOT Kernels
 
-When a query runs without a resident column hit (e.g., streaming path or explicit `TQEX_GPU_COLUMN_STORE=0`), `tl_fused_scan.inc` dispatches directly to the 8 pinned-async double-buffered TileLang C ABI tables exported in `native/include/tqex_tcr_fused_c_api.h` (`native/src/tqex_tcr_fused_api.hip`, `native/src/tqex_tcr_string_fused_api.hip`):
+When a query runs without a resident column hit (e.g., streaming path or explicit `TQEX_GPU_COLUMN_STORE=0`), `duckdb_extension/src/runtime/legacy_scans/tl_fused_scan_*.cpp` dispatches directly to the 8 pinned-async double-buffered TileLang C ABI tables exported in `native/include/tqex_tcr_fused_c_api.h` (`native/src/tqex_tcr_fused_api.hip`, `native/src/tqex_tcr_string_fused_api.hip`):
 
 | Exported C ABI Function | Extension Dispatcher (`tl_fused_scan.inc`) | `kernel_tier` | Exact `operator_family` | SQL Pattern & Encodings |
 |---|---|---|---|---|
@@ -197,11 +201,12 @@ When a query runs without a resident column hit (e.g., streaming path or explici
 | `tqex_tl_small_grouped_agg_v1()` | `TryTlStreamedTextGroupedScan` | `fused` | `filtered_string_contains_grouped_agg` | GPU small-group aggregator (`<= 65,536` surviving rows): optional 2nd `[NOT] LIKE` + `VARCHAR` key + `COUNT(*)` + 0–2 `MIN(VARCHAR)` + optional `COUNT(DISTINCT int64)` |
 | `tqex_tl_string_count_topn_v1()` | `TryTlStringCountTopNScan` | `fused` | `grouped_string_count_topn` | Lock-free zero-spin weighted `GROUP BY VARCHAR ORDER BY COUNT(*) DESC LIMIT K` (flat & GPU FSST slots) |
 
-**All 25 AOT-lowered TileLang PrimFuncs** (`native/tilelang/tcr_fused_ops.py` -> `native/src/tqex_tl_tcr_generated_{cuda.cu,hip.hip}` + `tqex_tl_tcr_generated.hpp`):
+**All 28 AOT-lowered TileLang PrimFuncs** (`native/tilelang/tcr_fused_ops.py` -> `native/src/tqex_tl_tcr_generated_{cuda.cu,hip.hip}` + `tqex_tl_tcr_generated.hpp`):
 
 - **Streaming fixed/distinct/Bloom (8)**: `tcr_fused_filter_count_i16`, `tcr_fused_reduce_1col_i16`, `tcr_fused_reduce_2col_i16`, `tcr_fused_reduce_1col_i64_exact128`, `tcr_fused_reduce_2col_i64_exact128`, `tcr_fused_minmax_i32`, `tcr_fused_distinct_insert_i64`, `tcr_fused_bloom2_mark_pair`.
 - **Streaming string & GPU FSST (7)**: `tcr_fused_string_hash_batch`, `tcr_fused_extract_host_and_len`, `tcr_fused_contains_count`, `tcr_fused_contains_mask`, `tcr_fused_fsst_contains_count`, `tcr_fused_fsst_strlen_batch`, `tcr_fused_fsst_decode_batch`.
 - **Resident GPU column-store kernels (10)**: `tcr_res_filter_count_i8`, `tcr_res_reduce_1col_i8`, `tcr_res_reduce_2col_i8_i16`, `tcr_res_reduce_1col_i32`, `tcr_res_dense_count_i8`, `tcr_res_dense_len_avg_i32`, `tcr_res_dict_count_u32`, `tcr_res_dict_contains_bits`, `tcr_res_dict_bitmask_count`, `tcr_res_fsst_contains_mask`.
+- **Expr Engine `E2` AOT Fused Templates (3)**: `tl_expr_cond_affine_f64`, `tl_expr_date_trunc_min_i64`, `tl_expr_decimal_revenue_i64`.
 
 ---
 
@@ -311,3 +316,51 @@ All 5 String Engine layers (`S1..S5`) and all 4 Expr Engine variants (`E1..E4`) 
 | `tqex_expr_eval_aot_v1` | `native/include/tqex_expr_engine_c_api.h` | `E2` TileLang AOT — fused conditional-affine `CASE WHEN`, temporal `EXTRACT`/`DATE_TRUNC`, checked `DECIMAL` revenue |
 | `tqex_expr_eval_vm_v1` | `native/include/tqex_expr_engine_c_api.h` | `E3` Bytecode VM — `< 2 KB` `__shared__` program, 64-bit `reg[16]` + 3-valued `valid_mask` + VARCHAR slices + atomic overflow -> `OutOfRangeException` |
 | `tqex_expr_eval_microtile_v1` | `native/include/tqex_expr_engine_c_api.h` | `E4` 64K Micro-Tile — `< 4 MiB` L2 VRAM evaluator for `INT128`/`DECIMAL(38,s)`, wide 64-reg DAGs, and streaming multi-stage `VARCHAR` |
+
+---
+
+## 10. Multi-Variant GPU GroupBy (`A0..A8`), Complex Join (`J1..J6`), Multi-Key GPU Sort & Native TCR Composable RA (`TcrWindow` / `TcrSetOps`)
+
+All 4 operator-engine C ABIs below are pure C (`<stdint.h>`, `<stddef.h>`), compile exclusively into zero-LibTorch `libtqex_rocm_fast.so`, honor DuckDB 1.3.0 semantics (`native/runtime/duckdb_semantics.hpp`), enforce mandatory non-binary collation guards (`COLLATE NOCASE` -> fail-closed), and register under the 10 bounded `LogicalOpClass`es in `KernelRegistry` (`SCAN_FILTER`, `EXPR_EVAL`, `STRING_OP`, `GROUPED_AGG`, `UNGROUPED_AGG`, `HASH_JOIN`, `SORT_TOPN`, `WINDOW`, `SET_OP`, `LIMIT_OFFSET`).
+
+### 10.1 Exported Public C ABI Surface (All 4 Headers)
+
+| Exported C ABI Function | Header | Subsystem & Semantics |
+|---|---|---|
+| `tqex_grouped_agg_v2_abi_version_v1` | `native/include/tqex_grouped_agg_v2_c_api.h` | ABI Probe — returns `TQEX_GROUPED_AGG_V2_ABI_VERSION` (`1`) |
+| `tqex_grouped_agg_v2_eval_v1` | `native/include/tqex_grouped_agg_v2_c_api.h` | Evaluates 9-variant GPU GroupBy / ungrouped aggregation (`A0..A8`), 1..16 mixed keys (fixed + `VARCHAR` + `ExprProgram`), 1..16 aggregates (`COUNT(*)`, `COUNT`, carry-safe 128-bit `SUM_I128`, `SUM_F64`, `AVG`, `MIN`/`MAX`, 3-tier `COUNT(DISTINCT)` excluding `NULL`s, Welford `VAR_SAMP`/`VAR_POP`/`STDDEV_SAMP`/`STDDEV_POP`, `FILTER` bitmasks, `NaN == NaN` grouping) |
+| `tqex_hash_join_v2_abi_version_v1` | `native/include/tqex_hash_join_v2_c_api.h` | ABI Probe — returns `TQEX_HASH_JOIN_V2_ABI_VERSION` (`1`) |
+| `tqex_hash_join_v2_core_eval_v1` | `native/include/tqex_hash_join_v2_c_api.h` | Core Join Engine (`J1` SMEM broadcast, `J2` lock-free chained probe, `J3` streaming radix-partitioned join) across 1..16 mixed keys (including heterogeneous string encodings `FSST`/`LocalDict`/`Flat`/`GlobalDict` + `ExprProgram` keys) and all 8 join kinds (`INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI`, `MARK`, `SINGLE` raising `TQEX_JOIN_SINGLE_MULTI_MATCH` -> DuckDB `InvalidInputException`) |
+| `tqex_hash_join_v2_chained_probe_v1` | `native/include/tqex_hash_join_v2_c_api.h` | Multi-way chained star/snowflake probe (up to 8 build tables) with optional zero-materialization `Probe -> Expr -> Agg` sink (`enable_zero_mat_agg_sink`) |
+| `tqex_hash_join_v2_spec_eval_v1` | `native/include/tqex_hash_join_v2_c_api.h` | Specialized Join Engine (`J4` `SEMI`/`ANTI`/`MARK` walking full duplicate build chains with inline residual `ExprProgram` + Bloom/ZoneMap pushdown, `J5` Sort-Range binary search & bounded GPU `NESTED_LOOP_JOIN`, `J6` skew-resilient warp-cooperative chain probe for chains `> 64` + 2-pass chunked scatter) |
+| `tqex_hash_join_v2_build_bloom_v1` | `native/include/tqex_hash_join_v2_c_api.h` | Builds a device-resident 512-bit cache-line L2 Blocked Bloom filter + optional `I64` ZoneMap handle (`TqexJoinBloomFilterHandle`) for probe-side `RowGroupPruner`/`ScanFilter` pushdown |
+| `tqex_hash_join_v2_destroy_bloom_v1` | `native/include/tqex_hash_join_v2_c_api.h` | Releases device memory owned by a `TqexJoinBloomFilterHandle` |
+| `tqex_sort_v2_abi_version_v1` | `native/include/tqex_sort_v2_c_api.h` | ABI Probe — returns `TQEX_SORT_V2_ABI_VERSION` (`1`) |
+| `tqex_sort_v2_multi_key_v1` | `native/include/tqex_sort_v2_c_api.h` | General unbounded multi-key mixed-type GPU `Sort` & bounded `TopN` (`LIMIT`/`OFFSET`) across 1..16 keys (`INT`, `DECIMAL(38,s)`, `FLOAT`/`DOUBLE` `NaN > +Inf` & `-0.0 == +0.0`, `DATE`/`TIMESTAMP`, `VARCHAR` Exact-Lex or Base-257 + tie-breaker, per-key `ASC`/`DESC`, `NULLS FIRST`/`NULLS LAST`, stable row-ID tie-breaking) |
+| `tqex_tcr_ra_abi_version_v1` | `native/include/tqex_tcr_ra_c_api.h` | ABI Probe — returns `TQEX_TCR_RA_ABI_VERSION` (`1`) |
+| `tqex_tcr_window_eval_v1` | `native/include/tqex_tcr_ra_c_api.h` | Native zero-LibTorch `TcrWindow` (`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`/`LEAD`, partitioned `SUM`/`AVG`/`MIN`/`MAX`/`COUNT`/`COUNT(*)`) re-scattered into input row order via inverse permutation |
+| `tqex_tcr_setop_eval_v1` | `native/include/tqex_tcr_ra_c_api.h` | Native zero-LibTorch `TcrSetOps` (`UNION`, `UNION ALL`, `INTERSECT`, `INTERSECT ALL`, `EXCEPT`, `EXCEPT ALL`) with exact bag multiplicity via `tcr_rle_unique` (`NULL == NULL`, `NaN == NaN`) |
+| `tqex_tcr_ra_filter_project_v1` | `native/include/tqex_tcr_ra_c_api.h` | Composable zero-LibTorch TCR filter/projection stage returning compacted surviving input row IDs |
+
+### 10.2 Multi-Variant `GroupBy` (`A0..A8`), `Complex Join` (`J1..J6`), `TcrWindow` & `TcrSetOps` Semantics
+
+| Engine | Variant / Operator | Strategy, Bounds & Fail-Closed Guarantees |
+|---|---|---|
+| **GroupBy (`A0..A8`)** | `A0` (`TQEX_GAGG_VARIANT_A0_TREE_RLE`) | Ungrouped (`num_keys == 0`) tree reduction and `!seg_has_null`-gated RLE run-weighted reduction |
+| **GroupBy (`A0..A8`)** | `A1` (`TQEX_GAGG_VARIANT_A1_SMEM_DIRECT`) | Direct-indexed shared-memory histogram + warp-replicated accumulators for `NDV <= 32` |
+| **GroupBy (`A0..A8`)** | `A2` (`TQEX_GAGG_VARIANT_A2_SMEM_SPILL`) | 2-level SMEM heavy-hitter table + warp-adjacent coalescing + adaptive mid-scan spill to `A4`/`A5` (zero rescan) |
+| **GroupBy (`A0..A8`)** | `A3` (`TQEX_GAGG_VARIANT_A3_COMPRESSED_PREAGG`) | Strictly `!seg_has_null`-gated RLE run pre-aggregation and `LocalDict` entry pre-aggregation |
+| **GroupBy (`A0..A8`)** | `A4` (`TQEX_GAGG_VARIANT_A4_GLOBAL_HASH`) | Lock-free 64-bit open-addressing multi-key hash table + carry-safe 128-bit accumulators + `owner_row_id` exact byte verification + `Prefix64` string `MIN`/`MAX` |
+| **GroupBy (`A0..A8`)** | `A5` (`TQEX_GAGG_VARIANT_A5_RADIX_PARTITIONED`) | Tight-VRAM streaming RowGroup/tile radix-partitioned GroupBy reducing one `<= 2–4 MiB` L2 partition at a time inside `ScratchArenaPool` (0 OOM under 256 MiB budget) |
+| **GroupBy (`A0..A8`)** | `A6` (`TQEX_GAGG_VARIANT_A6_SORT_RADIX257`) | Sort + Base-257 7-byte exact string radix + `tcr_reduce_by_key` |
+| **GroupBy (`A0..A8`)** | `A7` (`TQEX_GAGG_VARIANT_A7_BLOOM_TOPK`) | 2-level L2 Blocked Bloom Top-K heavy-hitter pruning + exact verification |
+| **GroupBy (`A0..A8`)** | `A8` (`TQEX_GAGG_VARIANT_A8_UNORDERED_LIMIT`) | 2-path exact unordered `GROUP BY ... LIMIT K [OFFSET M]` (early-stop Path 1 + exact RowGroup-pruned global Path 2) |
+| **Complex Join (`J1..J6`)** | `J1` (`TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST`) | SMEM/L1 small-build broadcast (`<= 4,096` rows), 16-byte slots `(hash64, build_row_id, next_dup)`, 3-stage exact check (`hash64 -> fixed -> len+Prefix64 -> exact bytes`) |
+| **Complex Join (`J1..J6`)** | `J2` (`TQEX_JOIN_VARIANT_J2_CHAINED_PROBE`) | Lock-free chained probe up to 8-way star/snowflake with optional zero-materialization `Probe -> Expr -> Agg` sink |
+| **Complex Join (`J1..J6`)** | `J3` (`TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED`) | Streaming radix-partitioned hash join for large builds under tight VRAM budgets |
+| **Complex Join (`J1..J6`)** | `J4` (`TQEX_JOIN_VARIANT_J4_SEMI_BLOOM`) | `SEMI`/`ANTI`/`MARK` walking **full duplicate build chains** with inline `Expr VM` non-equi residual + Build Blocked Bloom & ZoneMap pushdown |
+| **Complex Join (`J1..J6`)** | `J5` (`TQEX_JOIN_VARIANT_J5_RANGE_NLJ`) | Non-equi/range Sort-Range binary search + bounded GPU `NESTED_LOOP_JOIN` (0-equi-key scalar subqueries) |
+| **Complex Join (`J1..J6`)** | `J6` (`TQEX_JOIN_VARIANT_J6_SKEW_COOP`) | Skew-resilient warp-cooperative chain probe (`chain_len > 64`) + 2-pass chunked scatter (0 OOM) + RowID late materialization; `SINGLE` join raises `TQEX_JOIN_SINGLE_MULTI_MATCH` (`InvalidInputException`) on `> 1` match and emits `NULL` on `0` matches |
+| **GPU Sort (`Sort v2`)** | `tqex_sort_v2_multi_key_v1` | General unbounded multi-key mixed-type GPU `Sort` + bounded `TopN` (`INT`/`DECIMAL(38,s)`/`FLOAT`/`DATE`/`VARCHAR`, `NaN > +Inf`, `-0.0 == +0.0`, `ASC`/`DESC`, `NULLS FIRST`/`LAST`, fail-closed on non-binary collation) |
+| **Native `TcrWindow`** | 3 Explicit Framing Modes & Fail-Closed Clauses | **(1)** `TQEX_WIN_FRAME_FULL_PARTITION` (no `ORDER BY` or `UNBOUNDED PRECEDING..FOLLOWING`), **(2)** `TQEX_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT` (row-by-row segmented `tcr_prefix_sum`), **(3)** `TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT` (peer-group broadcast via `tcr_rle_unique` on `(partition_keys, order_keys)` so tied peers receive identical totals); `NaN == NaN` & `NULL == NULL` partitioning; **strict fail-closed (`TQEX_TCR_RA_ERR_UNSUPPORTED_FRAME`)** on `GROUPS`, bounded `n PRECEDING/FOLLOWING`, `EXCLUDE`, `IGNORE NULLS`, `FILTER`, and non-binary collations |
+| **Native `TcrSetOps`** | `UNION [ALL]`, `INTERSECT [ALL]`, `EXCEPT [ALL]` | Exact set & bag multiplicity via `tcr_rle_unique` (`min(c_L, c_R)` for `INTERSECT ALL`, `max(0, c_L - c_R)` for `EXCEPT ALL`, `NULL == NULL`, `NaN == NaN`, fail-closed on non-binary collations/unsupported types) |
