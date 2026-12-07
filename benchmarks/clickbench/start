@@ -15,11 +15,15 @@ if [ -f "${PIDFILE}" ]; then
     rm -f "${PIDFILE}"
 fi
 
-# Resolve TQEX repo root (in-repo checkout or standalone drop-in clone).
-if [ -n "${TQEX_PROJECT_ROOT:-}" ] && [ -f "${TQEX_PROJECT_ROOT}/tqex/__init__.py" ]; then
+# Resolve TenzzaDB repo root (in-repo checkout or standalone drop-in clone).
+if [ -n "${TENZZA_PROJECT_ROOT:-}" ] && [ -f "${TENZZA_PROJECT_ROOT}/tenzza/__init__.py" ]; then
+    REPO_ROOT="$(cd "${TENZZA_PROJECT_ROOT}" && pwd)"
+elif [ -n "${TQEX_PROJECT_ROOT:-}" ] && [ -f "${TQEX_PROJECT_ROOT}/tqex/__init__.py" ]; then
     REPO_ROOT="$(cd "${TQEX_PROJECT_ROOT}" && pwd)"
-elif [ -f "${SCRIPT_DIR}/../../tqex/__init__.py" ]; then
+elif [ -f "${SCRIPT_DIR}/../../tenzza/__init__.py" ] || [ -f "${SCRIPT_DIR}/../../tqex/__init__.py" ]; then
     REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+elif [ -f "${SCRIPT_DIR}/tenzzadb_repo/tenzza/__init__.py" ] || [ -f "${SCRIPT_DIR}/tenzzadb_repo/tqex/__init__.py" ]; then
+    REPO_ROOT="$(cd "${SCRIPT_DIR}/tenzzadb_repo" && pwd)"
 elif [ -f "${SCRIPT_DIR}/tqex_repo/tqex/__init__.py" ]; then
     REPO_ROOT="$(cd "${SCRIPT_DIR}/tqex_repo" && pwd)"
 else

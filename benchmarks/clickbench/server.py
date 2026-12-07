@@ -36,11 +36,12 @@ from typing import Any
 def _bootstrap_tqex_import() -> None:
     here = pathlib.Path(__file__).resolve()
     candidates: list[pathlib.Path] = []
-    configured_root = os.environ.get("TQEX_PROJECT_ROOT")
+    configured_root = os.environ.get("TENZZA_PROJECT_ROOT") or os.environ.get("TQEX_PROJECT_ROOT")
     if configured_root:
         candidates.append(pathlib.Path(configured_root).expanduser())
     if len(here.parents) >= 3:
         candidates.append(here.parents[2])
+    candidates.append(here.parent / "tenzzadb_repo")
     candidates.append(here.parent / "tqex_repo")
     for root in candidates:
         if (root / "tqex" / "__init__.py").is_file():
@@ -141,11 +142,15 @@ def _find_fast_gpu_library() -> pathlib.Path | None:
 
     here = pathlib.Path(__file__).resolve()
     roots: list[pathlib.Path] = []
-    configured_root = os.environ.get("TQEX_PROJECT_ROOT", "").strip()
+    configured_root = (
+        os.environ.get("TENZZA_PROJECT_ROOT", "").strip()
+        or os.environ.get("TQEX_PROJECT_ROOT", "").strip()
+    )
     if configured_root:
         roots.append(pathlib.Path(configured_root).expanduser())
     if len(here.parents) >= 3:
         roots.append(here.parents[2])
+    roots.append(here.parent / "tenzzadb_repo")
     roots.append(here.parent / "tqex_repo")
     roots.append(pathlib.Path.cwd())
     for root in roots:
