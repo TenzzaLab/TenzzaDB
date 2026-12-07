@@ -3,12 +3,15 @@ from pathlib import Path
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-SOURCE_ROOTS = ("tqex", "test", "test_workloads", "benchmarks")
+SOURCE_ROOTS = ("tenzza", "tqex", "test", "test_workloads", "benchmarks")
 IGNORED_PARTS = {".venv", "__pycache__", "build", "metadata", "storage", "third_party"}
 TRUSTED_VALIDATED_THREAD_EXPRESSIONS = {
+    ("tenzza/connection.py", "thread_text"),
     ("tqex/connection.py", "thread_text"),
 }
 TRUSTED_VALIDATED_CONFIG_EXPRESSIONS = {
+    ("tenzza/connection.py", "connection_config"),
+    ("tenzza/connection.py", "merged_config"),
     ("tqex/connection.py", "connection_config"),
 }
 TRUSTED_VALIDATED_CONFIG_BUILDERS = {

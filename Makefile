@@ -31,6 +31,7 @@ PYTEST_CORE_TESTS := \
 	test/test_ci_guards.py \
 	test/test_ci_workflow.py \
 	test/test_sql_cli.py \
+	test/test_tenzza_public_api.py \
 	test/test_production_hardening.py \
 	test/test_random_sql_fuzz.py \
 	test/test_clickbench_suite.py \

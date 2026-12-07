@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "tqex"
+name = "tenzza"
 version = "0.1.0.dev0"
-description = "TenzzaDB (formerly TQEX): GPU-accelerated analytical SQL engine built on DuckDB with two-tier kernel fusion and adaptive GPU column store"
+description = "TenzzaDB: Single-GPU analytical SQL engine built as a native DuckDB extension for NVIDIA CUDA and AMD ROCm"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {file = "LICENSE"}
@@ -27,15 +27,15 @@ dependencies = [
 ]
 
 [project.scripts]
-tenzza = "tqex.cli:main"
+tenzza = "tenzza.cli:main"
 tqex = "tqex.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/TenzzaLab/TQEX"
-Repository = "https://github.com/TenzzaLab/TQEX"
-Documentation = "https://github.com/TenzzaLab/TQEX#readme"
-Issues = "https://github.com/TenzzaLab/TQEX/issues"
-Changelog = "https://github.com/TenzzaLab/TQEX/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/TenzzaLab/TenzzaDB"
+Repository = "https://github.com/TenzzaLab/TenzzaDB"
+Documentation = "https://github.com/TenzzaLab/TenzzaDB#readme"
+Issues = "https://github.com/TenzzaLab/TenzzaDB/issues"
+Changelog = "https://github.com/TenzzaLab/TenzzaDB/blob/main/CHANGELOG.md"
 
 [tool.setuptools]
-packages = ["tqex"]
+packages = ["tenzza", "tqex"]
