@@ -84,11 +84,19 @@ if(TQEX_ROCM_STRING_KERNELS)
     set(_tqex_mod_shared_gpu_sources "")
     set(_tqex_mod_fast_compile_defs "")
     set(_tqex_mod_shared_compile_defs "")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/gpu_sources.cmake")
     file(GLOB _tqex_mod_cmakes CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/mod_*.cmake")
     list(SORT _tqex_mod_cmakes)
     foreach(_tqex_mod_cmake ${_tqex_mod_cmakes})
         include("${_tqex_mod_cmake}")
     endforeach()
+
+    if(_tqex_mod_fast_gpu_sources)
+        list(APPEND _tqex_fast_only_gpu_sources ${_tqex_mod_fast_gpu_sources})
+    endif()
+    if(_tqex_mod_shared_gpu_sources)
+        list(APPEND _tqex_shared_legacy_gpu_sources ${_tqex_mod_shared_gpu_sources})
+    endif()
 
     if(_tqex_gpu_is_rocm)
         set(_tqex_tl_generated_src src/tqex_tl_tcr_generated_hip.hip)
@@ -96,83 +104,32 @@ if(TQEX_ROCM_STRING_KERNELS)
         set(_tqex_tl_generated_src src/tqex_tl_tcr_generated_cuda.cu)
     endif()
     set(_tqex_fast_gpu_sources
-        src/tqex_fast_pool.hip
-        src/tqex_rocm_count_topn.hip
-        src/tqex_rocm_compact_count.hip
-        src/tqex_rocm_fixed_scan_reduce.hip
-        src/tqex_rocm_int_distinct.hip
-        src/tqex_rocm_length_avg.hip
-        src/tqex_rocm_numeric_count.hip
-        src/tqex_rocm_pair_stats.hip
-        src/tqex_tcr_fused_api.hip
-        src/tqex_tcr_string_fused_api.hip
-        src/tqex_gpu_column_store.hip
-        src/tqex_gpu_grouped_distinct_pair.hip
-        src/tqex_gpu_string_grouped_agg.hip
-        src/tqex_gpu_filtered_topn_grouped.hip
-        src/tqex_gpu_grouped_multi_agg.hip
-        src/tqex_gpu_fixed_comp.hip
-        src/tqex_gpu_varchar_native.hip
-        src/tqex_gpu_sparse_rg.hip
-        ${_tqex_mod_shared_gpu_sources}
-        ${_tqex_mod_fast_gpu_sources}
+        ${_tqex_shared_legacy_gpu_sources}
+        ${_tqex_fast_only_gpu_sources}
         ${_tqex_tl_generated_src})
+    list(REMOVE_DUPLICATES _tqex_fast_gpu_sources)
     set(_tqex_full_gpu_sources
-        src/tqex_fast_pool.hip
-        src/tqex_rocm_count_topn.hip
-        src/tqex_rocm_distinct_merge.hip
-        src/tqex_rocm_grouped_int128.hip
-        src/tqex_rocm_compact_count.hip
-        src/tqex_rocm_length_avg.hip
-        src/tqex_rocm_numeric_count.hip
-        src/tqex_rocm_fixed_scan_reduce.hip
-        src/tqex_rocm_int_distinct.hip
-        src/tqex_rocm_pair_stats.hip
-        src/tqex_rocm_mask_count.hip
-        src/tqex_rocm_selection_export.hip
-        src/tqex_rocm_string_kernels.hip
-        src/tqex_tcr_fused_api.hip
-        src/tqex_tcr_string_fused_api.hip
-        src/tqex_gpu_column_store.hip
-        src/tqex_gpu_grouped_distinct_pair.hip
-        src/tqex_gpu_string_grouped_agg.hip
-        src/tqex_gpu_filtered_topn_grouped.hip
-        src/tqex_gpu_grouped_multi_agg.hip
-        src/tqex_gpu_fixed_comp.hip
-        src/tqex_gpu_varchar_native.hip
-        src/tqex_gpu_sparse_rg.hip
-        ${_tqex_mod_shared_gpu_sources}
+        ${_tqex_shared_legacy_gpu_sources}
+        ${_tqex_libtorch_only_gpu_sources}
         ${_tqex_tl_generated_src})
+    list(REMOVE_DUPLICATES _tqex_full_gpu_sources)
+    set(_tqex_hip_as_cuda_sources
+        ${_tqex_shared_legacy_gpu_sources}
+        ${_tqex_libtorch_only_gpu_sources}
+        ${_tqex_fast_only_gpu_sources})
+    list(REMOVE_DUPLICATES _tqex_hip_as_cuda_sources)
     if(_tqex_gpu_is_cuda)
-        set(_tqex_hip_as_cuda_sources
-            src/tqex_fast_pool.hip
-            src/tqex_rocm_count_topn.hip
-            src/tqex_rocm_distinct_merge.hip
-            src/tqex_rocm_grouped_int128.hip
-            src/tqex_rocm_compact_count.hip
-            src/tqex_rocm_length_avg.hip
-            src/tqex_rocm_numeric_count.hip
-            src/tqex_rocm_fixed_scan_reduce.hip
-            src/tqex_rocm_int_distinct.hip
-            src/tqex_rocm_pair_stats.hip
-            src/tqex_rocm_mask_count.hip
-            src/tqex_rocm_selection_export.hip
-            src/tqex_rocm_string_kernels.hip
-            src/tqex_tcr_fused_api.hip
-            src/tqex_tcr_string_fused_api.hip
-            src/tqex_gpu_column_store.hip
-            src/tqex_gpu_grouped_distinct_pair.hip
-            src/tqex_gpu_string_grouped_agg.hip
-            src/tqex_gpu_filtered_topn_grouped.hip
-            src/tqex_gpu_grouped_multi_agg.hip
-            src/tqex_gpu_fixed_comp.hip
-            src/tqex_gpu_varchar_native.hip
-            src/tqex_gpu_sparse_rg.hip
-            ${_tqex_mod_shared_gpu_sources}
-            ${_tqex_mod_fast_gpu_sources})
-        set_source_files_properties(${_tqex_hip_as_cuda_sources} PROPERTIES
-            LANGUAGE CUDA
-            COMPILE_OPTIONS "-x;cu")
+        set(_tqex_hip_files_as_cuda "")
+        foreach(_tqex_gpu_src ${_tqex_hip_as_cuda_sources})
+            if(_tqex_gpu_src MATCHES "\\.hip$")
+                list(APPEND _tqex_hip_files_as_cuda "${_tqex_gpu_src}")
+            endif()
+        endforeach()
+        if(_tqex_hip_files_as_cuda)
+            set_source_files_properties(${_tqex_hip_files_as_cuda} PROPERTIES
+                LANGUAGE CUDA
+                COMPILE_OPTIONS "-x;cu")
+        endif()
     endif()
 
     add_library(tqex_rocm_fast SHARED ${_tqex_fast_gpu_sources})
