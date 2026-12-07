@@ -74,7 +74,7 @@ std::string ResolveVortexFixturePath() {
     candidates.push_back("test/fixtures/sample_fastlanes_fsst.vortex");
     candidates.push_back("../test/fixtures/sample_fastlanes_fsst.vortex");
     candidates.push_back("../../test/fixtures/sample_fastlanes_fsst.vortex");
-    candidates.push_back("/home/hzhang/code/TQEX/test/fixtures/sample_fastlanes_fsst.vortex");
+    candidates.push_back("../../../../../test/fixtures/sample_fastlanes_fsst.vortex");
     for (size_t i = 0; i < candidates.size(); ++i) {
         if (FileExists(candidates[i])) {
             return candidates[i];

@@ -90,9 +90,15 @@ _CH_SUBSTRING_FROM_FOR_RE = re.compile(
 )
 
 NUMBER_LINE_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
-DEFAULT_GROUP_JSON = (
-    "/home/hzhang/.cache/tqex_scripts/ClickBench/random/results/20261112/"
-    "2ce46201-be57-4fc3-9daf-684c4c53b85d.json"
+DEFAULT_GROUP_JSON = str(
+    pathlib.Path.home()
+    / ".cache"
+    / "tqex_scripts"
+    / "ClickBench"
+    / "random"
+    / "results"
+    / "20261112"
+    / "2ce46201-be57-4fc3-9daf-684c4c53b85d.json"
 )
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 

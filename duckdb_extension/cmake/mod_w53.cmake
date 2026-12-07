@@ -26,6 +26,10 @@ target_include_directories(
           ${_tqex_duckdb_root}/third_party/snappy
           ${_tqex_duckdb_root}/third_party/lz4)
 
+target_compile_definitions(
+  tqex_tcr_fragment_executor_test
+  PRIVATE TQEX_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
+
 if(DUCKDB_MAJOR_VERSION EQUAL 1 AND DUCKDB_MINOR_VERSION EQUAL 3 AND DUCKDB_PATCH_VERSION EQUAL 0)
   target_compile_definitions(
     tqex_tcr_fragment_executor_test

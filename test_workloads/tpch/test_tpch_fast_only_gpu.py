@@ -26,7 +26,9 @@ from test_workloads.tpch.prepare_tpch import TPCH_EXTENSION_PATH, prepare_tpch  
 from test_workloads.tpch.queries import load_tpch_queries  # noqa: E402
 from test_workloads.tpch.verify_tpch import _compare_materialized  # noqa: E402
 
-CANONICAL_SHARED_TPCH_DIR = Path("/home/hzhang/code/TQEX/test_workloads/tpch")
+CANONICAL_SHARED_TPCH_DIR = Path(
+    os.environ.get("TQEX_TPCH_DIR", str(PROJECT_ROOT / "test_workloads" / "tpch"))
+)
 FAST_LIBRARY_PATH = PROJECT_ROOT / "native" / "build" / "libtqex_rocm_fast.so"
 
 WAVE4_C_ABI_VERSION_SYMBOLS: tuple[str, ...] = (

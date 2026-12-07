@@ -366,19 +366,39 @@ bool ExpectGpuThrows(duckdb::Connection &con, const std::string &label, const st
 }
 
 void RunTpch22Suite() {
-    const std::string db_path = "/home/hzhang/code/TQEX/test_workloads/tpch/tpch-sf1.duckdb";
-    if (!FileExists(db_path)) {
-        std::cerr << "[FAIL] TPC-H SF1 database missing at " << db_path << std::endl;
-        ++g_failures;
+    std::vector<std::string> db_candidates;
+    if (const char *env_db = std::getenv("TQEX_TPCH_SF1_DB")) {
+        if (*env_db) {
+            db_candidates.push_back(env_db);
+        }
+    }
+#ifdef TQEX_REPO_ROOT
+    db_candidates.push_back(std::string(TQEX_REPO_ROOT) + "/test_workloads/tpch/tpch-sf1.duckdb");
+#endif
+    db_candidates.push_back("test_workloads/tpch/tpch-sf1.duckdb");
+    db_candidates.push_back("../../../../../test_workloads/tpch/tpch-sf1.duckdb");
+    std::string db_path;
+    for (size_t i = 0; i < db_candidates.size(); ++i) {
+        if (FileExists(db_candidates[i])) {
+            db_path = db_candidates[i];
+            break;
+        }
+    }
+    if (db_path.empty()) {
+        std::cout << "[SKIP] TPC-H SF1 database not generated (set TQEX_TPCH_SF1_DB to enable)"
+                  << std::endl;
         return;
     }
 
-    const std::string qdir_candidates[2] = {
-        "/home/hzhang/code/TQEX/third_party/duckdb/extension/tpch/dbgen/queries",
-        "third_party/duckdb/extension/tpch/dbgen/queries",
-    };
+    std::vector<std::string> qdir_candidates;
+#ifdef TQEX_REPO_ROOT
+    qdir_candidates.push_back(std::string(TQEX_REPO_ROOT) +
+                              "/third_party/duckdb/extension/tpch/dbgen/queries");
+#endif
+    qdir_candidates.push_back("third_party/duckdb/extension/tpch/dbgen/queries");
+    qdir_candidates.push_back("../../../../../third_party/duckdb/extension/tpch/dbgen/queries");
     std::string qdir;
-    for (int i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < qdir_candidates.size(); ++i) {
         if (FileExists(qdir_candidates[i] + "/q01.sql")) {
             qdir = qdir_candidates[i];
             break;

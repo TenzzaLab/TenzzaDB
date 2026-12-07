@@ -22,7 +22,12 @@ import pytest
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLICKBENCH_DIR = PROJECT_ROOT / "benchmarks" / "clickbench"
-UPSTREAM_CLICKBENCH_DIR = pathlib.Path("/home/hzhang/.cache/tqex_scripts/ClickBench")
+UPSTREAM_CLICKBENCH_DIR = pathlib.Path(
+    os.environ.get(
+        "CLICKBENCH_UPSTREAM_DIR",
+        str(pathlib.Path.home() / ".cache" / "tqex_scripts" / "ClickBench"),
+    )
+)
 TEST_DUCKDB_THREADS = 2
 
 
