@@ -2992,7 +2992,7 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
     }
 
     const auto sel_lane =
-        (total_rows <= 4000000ULL && total_unpack_bytes <= (32ULL << 20))
+        (total_rows <= 131072ULL && total_unpack_bytes <= (8ULL << 20))
             ? tqex_arena_pool::ExecLane::FAST
             : tqex_arena_pool::ExecLane::HEAVY;
     auto sc = tqex_arena_pool::ArenaPool().Acquire(sel_lane, 0u);
@@ -3552,19 +3552,17 @@ int ResSparseContainsGrouped(const ResContainsGroupSpec *spec,
         Align256(static_cast<size_t>(num_rgs) * sizeof(SparseStrDev)) * 3u +
         Align256(static_cast<size_t>(num_rgs) * 2u * sizeof(SparseUnpackJobDev)) + 8192u;
     const size_t surv_bytes = Align256(static_cast<size_t>(surv_cap) * sizeof(uint32_t)) * 3u;
-    const auto cg_lane =
-        (total_rows <= 1000000ULL && total_unpack_bytes <= (16ULL << 20))
-            ? tqex_arena_pool::ExecLane::FAST
-            : tqex_arena_pool::ExecLane::HEAVY;
-    auto sc = tqex_arena_pool::ArenaPool().Acquire(cg_lane, 0u);
-    if (!sc) return 1;
     const size_t need =
         total_unpack_bytes + desc_bytes + surv_bytes +
         Align256(static_cast<size_t>(max_gcap) * sizeof(SparseGroupSlot)) +
         Align256(static_cast<size_t>(65536u) * sizeof(BatchedContainsCand)) +
         Align256(static_cast<size_t>(1u << 22) * sizeof(uint64_t)) + // inline distinct buffer
         tail_reserve + 65536u;
-    if (!sc.Ensure(need)) return 1;
+    const auto cg_lane = (need <= tqex_arena_pool::kFastSlotMaxResidentBytes)
+                             ? tqex_arena_pool::ExecLane::FAST
+                             : tqex_arena_pool::ExecLane::HEAVY;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(cg_lane, need);
+    if (!sc) return 1;
 
     hipStream_t stream = sc.stream();
     BumpAlloc ba(sc.d_base(), sc.d_cap() - tail_reserve);
@@ -4140,7 +4138,10 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
         });
     }
 
-    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 0u);
+    const auto topn_lane = (num_rgs <= 8u)
+                               ? tqex_arena_pool::ExecLane::FAST
+                               : tqex_arena_pool::ExecLane::HEAVY;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(topn_lane, 0u);
     if (!sc) return 1;
     hipStream_t stream = sc.stream();
 

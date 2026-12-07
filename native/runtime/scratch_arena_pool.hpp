@@ -142,6 +142,7 @@ constexpr uint32_t kMinFastLaneSlots = 2u;
 constexpr size_t kFastSlotDefaultBytes = 32ULL << 20;     // 32 MiB resident fast scratch
 constexpr size_t kFastSlotMaxResidentBytes = 64ULL << 20; // 64 MiB cap (never bloats)
 constexpr size_t kHeavySlotDefaultBytes = 64ULL << 20;    // 64 MiB resident heavy base
+constexpr size_t kPrimaryHeavyMaxResidentBytes = 2048ULL << 20; // 2 GiB reusable primary heavy slot
 constexpr size_t kDefaultHostMetaBytes = 2ULL << 20;      // 2 MiB pinned host metadata
 constexpr size_t kMaxHostMetaBytes = 8ULL << 20;          // 8 MiB growable host metadata
 

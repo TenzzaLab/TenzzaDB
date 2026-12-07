@@ -72,7 +72,21 @@ inline bool AllocDeviceWithEvict(uint8_t **out_ptr, size_t alloc_bytes,
                                  size_t evict_hint_bytes) {
     if (!out_ptr || alloc_bytes == 0u) return false;
     *out_ptr = nullptr;
+    // Only pre-evict resident store columns when free VRAM is genuinely low or an
+    // explicit tight VRAM budget env override is active; otherwise use free headroom first.
+    bool should_pre_evict = false;
     if (evict_cb && evict_hint_bytes > 0u) {
+        if (std::getenv("TQEX_GPU_STORE_BUDGET_BYTES") != nullptr) {
+            should_pre_evict = true;
+        } else {
+            size_t free_b = 0u, total_b = 0u;
+            if (hipMemGetInfo(&free_b, &total_b) != hipSuccess ||
+                free_b < alloc_bytes + (256ULL << 20)) {
+                should_pre_evict = true;
+            }
+        }
+    }
+    if (should_pre_evict) {
         evict_cb(evict_hint_bytes);
     }
     if (hipMalloc(out_ptr, alloc_bytes) == hipSuccess) {
@@ -245,6 +259,12 @@ ExecSlotLease ScratchArenaPool::Acquire(ExecLane lane, size_t min_scratch_bytes,
 
         auto try_pick = [&]() -> ExecContextSlot * {
             if (lane == ExecLane::FAST) {
+                if (min_scratch_bytes > kFastSlotMaxResidentBytes) {
+                    if (ExecContextSlot *s = try_pick_range(fast_slots_, total_slots_)) {
+                        return s;
+                    }
+                    return try_pick_range(0u, fast_slots_);
+                }
                 if (ExecContextSlot *s = try_pick_range(0u, fast_slots_)) {
                     return s;
                 }
@@ -345,9 +365,24 @@ bool ScratchArenaPool::EnsureSlotCapacity(ExecContextSlot *slot, size_t need_byt
     }
 
     // Fast Lane resident growth capped at 64 MiB (never bloats beyond cap).
-    if (slot->lane == ExecLane::FAST && need_bytes <= kFastSlotMaxResidentBytes) {
+    // Primary Heavy slot (slot_idx == fast_slots_) retains reusable scratch up to 768 MiB
+    // (capped at 256 MiB on <16 GiB GPUs and <= budget/4) so hot queries avoid per-query
+    // hipMalloc/hipFree stalls, while secondary Heavy slots stay lean (64 MiB) and extreme
+    // allocations (> cap) use temporary d_borrow freed out-of-lock on ReleaseSlot.
+    size_t resident_cap = 0u;
+    if (slot->lane == ExecLane::FAST) {
+        resident_cap = kFastSlotMaxResidentBytes;
+    } else if (slot->slot_idx == static_cast<int>(fast_slots_)) {
+        size_t free_b = 0u, total_b = 0u;
+        size_t hw_cap = (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b >= (16ULL << 30))
+                            ? kPrimaryHeavyMaxResidentBytes
+                            : (512ULL << 20);
+        const size_t budget_cap = EffectiveVramBudgetBytes() / 4u;
+        resident_cap = std::max<size_t>(kHeavySlotDefaultBytes, std::min<size_t>(hw_cap, budget_cap));
+    }
+    if (resident_cap > 0u && need_bytes <= resident_cap) {
         size_t target =
-            std::min<size_t>(kFastSlotMaxResidentBytes, AlignUp(need_bytes, kFastGrowAlignBytes));
+            std::min<size_t>(resident_cap, AlignUp(need_bytes, kFastGrowAlignBytes));
         if (slot->stream) {
             (void)hipStreamSynchronize(slot->stream);
         }
