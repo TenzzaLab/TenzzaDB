@@ -862,7 +862,16 @@ bool TqexClientContextState::CaptureNativeCandidate(
     const TqexOptimizerEpoch &epoch, NativePlanCandidate candidate,
     bool reject_duckdb_fallback) {
     lock_guard<mutex> guard(state_lock);
-    if (!IsActiveOptimizerEpochLocked(epoch) || optimizer_post_completed) {
+    if (!IsActiveOptimizerEpochLocked(epoch)) {
+        return false;
+    }
+    if (optimizer_post_completed) {
+        if (!pending_native_candidate.plan && !candidate.plan &&
+            candidate.decision.code != TqexSupportCode::NOT_EVALUATED) {
+            pending_native_candidate.decision = std::move(candidate.decision);
+            pending_reject_duckdb_fallback = pending_reject_duckdb_fallback || reject_duckdb_fallback;
+            return true;
+        }
         return false;
     }
     pending_native_candidate = std::move(candidate);

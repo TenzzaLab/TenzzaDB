@@ -7,6 +7,7 @@
 #include "runtime/exec_agg_join_sort_tcr.hpp"
 #include "runtime/exec_internal.hpp"
 #include "runtime/fragment_subtree_multi_agg.hpp"
+#include "runtime/table_cache_invalidation.hpp"
 #include "runtime/tcr_fragment_executor.hpp"
 #include "tqex/execution/duckdb_storage_stats.hpp"
 
@@ -15,15 +16,20 @@
 #include "duckdb/common/types/selection_vector.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/execution/column_binding_resolver.hpp"
+#include "duckdb/execution/executor.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/operator/helper/physical_execute.hpp"
 #include "duckdb/execution/operator/helper/physical_prepare.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_data.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
+#include "duckdb/main/query_profiler.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -1168,6 +1174,125 @@ void LogicalGpuFragment::ResolveTypes() {
 // PhysicalGpuFragmentSource (Childless Source: native_physical_children == 0)
 // ============================================================================
 
+// Lightweight serial sink used for clean in-transaction DuckDB CPU fallback on GPU OOM.
+class PhysicalFallbackCollectionSink : public PhysicalOperator {
+public:
+    PhysicalFallbackCollectionSink(PhysicalOperator &child_plan, ColumnDataCollection &target_p)
+        : PhysicalOperator(PhysicalOperatorType::EXTENSION, child_plan.GetTypes(), 0),
+          target(target_p) {
+        children.push_back(child_plan);
+    }
+
+    bool IsSink() const override {
+        return true;
+    }
+    bool ParallelSink() const override {
+        return false;
+    }
+    bool IsSource() const override {
+        return true;
+    }
+    bool ParallelSource() const override {
+        return false;
+    }
+
+    SinkResultType Sink(ExecutionContext &context, DataChunk &chunk,
+                        OperatorSinkInput & /*input*/) const override {
+        if (context.client.interrupted) {
+            throw InterruptException();
+        }
+        if (chunk.size() > 0) {
+            target.Append(chunk);
+        }
+        return SinkResultType::NEED_MORE_INPUT;
+    }
+    SinkCombineResultType Combine(ExecutionContext & /*context*/,
+                                  OperatorSinkCombineInput & /*input*/) const override {
+        return SinkCombineResultType::FINISHED;
+    }
+    SinkFinalizeType Finalize(Pipeline & /*pipeline*/, Event & /*event*/,
+                              ClientContext & /*context*/,
+                              OperatorSinkFinalizeInput & /*input*/) const override {
+        return SinkFinalizeType::READY;
+    }
+    SourceResultType GetData(ExecutionContext & /*context*/, DataChunk &chunk,
+                             OperatorSourceInput & /*input*/) const override {
+        chunk.SetCardinality(0);
+        return SourceResultType::FINISHED;
+    }
+
+private:
+    ColumnDataCollection &target;
+};
+
+struct ScopedFallbackProfilerGuard {
+    ClientData &client_data;
+    shared_ptr<QueryProfiler> saved;
+
+    explicit ScopedFallbackProfilerGuard(ClientContext &ctx)
+        : client_data(ClientData::Get(ctx)), saved(client_data.profiler) {
+        client_data.profiler = make_shared_ptr<QueryProfiler>(ctx);
+    }
+    ~ScopedFallbackProfilerGuard() {
+        client_data.profiler = saved;
+    }
+};
+
+void ExecuteCpuFallbackPlan(ClientContext &context, unique_ptr<LogicalOperator> &logical_plan,
+                            unique_ptr<PhysicalPlan> &cached_physical_plan, std::mutex &plan_mu,
+                            ColumnDataCollection &out_collection) {
+    if (context.interrupted) {
+        throw InterruptException();
+    }
+    PhysicalOperator *root_op = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(plan_mu);
+        if (!cached_physical_plan) {
+            if (!logical_plan) {
+                throw InternalException("CPU fallback logical plan unavailable");
+            }
+            PhysicalPlanGenerator generator(context);
+            cached_physical_plan = generator.Plan(std::move(logical_plan));
+        }
+        root_op = &cached_physical_plan->Root();
+    }
+
+    ScopedFallbackProfilerGuard profiler_guard(context);
+    PhysicalFallbackCollectionSink sink(*root_op, out_collection);
+    Executor fallback_exec(context);
+    fallback_exec.Initialize(sink);
+    try {
+        while (!fallback_exec.ExecutionIsFinished()) {
+            if (context.interrupted) {
+                fallback_exec.CancelTasks();
+                throw InterruptException();
+            }
+            const auto res = fallback_exec.ExecuteTask();
+            if (res == PendingExecutionResult::EXECUTION_ERROR) {
+                fallback_exec.ThrowException();
+            }
+            if (res == PendingExecutionResult::BLOCKED ||
+                res == PendingExecutionResult::NO_TASKS_AVAILABLE) {
+                fallback_exec.WaitForTask();
+            }
+        }
+        if (fallback_exec.HasError()) {
+            fallback_exec.ThrowException();
+        }
+    } catch (...) {
+        fallback_exec.CancelTasks();
+        fallback_exec.Reset();
+        throw;
+    }
+    fallback_exec.Reset();
+}
+
+string FormatMs3(double ms) {
+    char buf[48];
+    std::snprintf(buf, sizeof(buf), "%.3f", ms);
+    return string(buf);
+}
+
 PhysicalGpuFragmentSource::PhysicalGpuFragmentSource(
     vector<LogicalType> types_p, idx_t estimated_cardinality_p,
     shared_ptr<FragmentPlan> fragment_plan_p, shared_ptr<const FragmentLeafSourceSpec> leaf_spec_p,
@@ -1181,6 +1306,8 @@ PhysicalGpuFragmentSource::PhysicalGpuFragmentSource(
         fragment_plan->native_physical_children = 0;
     }
 }
+
+PhysicalGpuFragmentSource::~PhysicalGpuFragmentSource() {}
 
 bool PhysicalGpuFragmentSource::UsesBridgedNativePlan() const {
     if (!fragment_plan || !fragment_plan->bridged_native_plan) {
@@ -1201,17 +1328,55 @@ string PhysicalGpuFragmentSource::GetName() const {
 }
 
 InsertionOrderPreservingMap<string> PhysicalGpuFragmentSource::ParamsToString() const {
+    GpuFragmentRuntimeTelemetry tel;
+    {
+        std::lock_guard<std::mutex> lk(telemetry_mu);
+        tel = runtime_telemetry;
+    }
     InsertionOrderPreservingMap<string> result;
+    result["operator"] = GetName();
+    result["engine"] = (tel.oom_cpu_fallback || tel.used_cpu_fallback)
+                           ? "TenzzaDB CPU Fallback"
+                           : "TenzzaDB GPU";
     result["mode"] = OwnershipModeLabel(fragment_plan, 0);
     result["backend"] = BackendLabel(fragment_plan);
     result["children"] = "0";
     if (fragment_plan) {
         result["nodes"] = std::to_string(fragment_plan->NodeCount());
-        if (!fragment_plan->selected_variant.empty()) {
-            result["variant"] = fragment_plan->selected_variant;
+        const string &fam =
+            !tel.executed_family.empty() ? tel.executed_family : fragment_plan->operator_family;
+        if (!fam.empty()) {
+            result["operator_family"] = fam;
+        }
+        const string &var =
+            !tel.executed_variant.empty() ? tel.executed_variant : fragment_plan->selected_variant;
+        if (!var.empty()) {
+            result["variant"] = var;
+        }
+    }
+    const string storage_label =
+        !tel.storage_backend.empty()
+            ? tel.storage_backend
+            : string(StorageBackendKindToName(PlanStorageBackend(fragment_plan, leaf_spec)));
+    result["storage"] = storage_label;
+    if (tel.executed) {
+        result["gpu_kernels"] = std::to_string(tel.gpu_kernels);
+        result["gpu_time_ms"] = FormatMs3(tel.gpu_time_ms);
+        if (tel.rg_pruned > 0 || tel.rg_loaded > 0) {
+            result["rg_pruned"] = std::to_string(tel.rg_pruned);
+            result["rg_loaded"] = std::to_string(tel.rg_loaded);
+        }
+        if (tel.oom_cpu_fallback) {
+            result["oom_cpu_fallback"] = "true";
         }
     }
     return result;
+}
+
+InsertionOrderPreservingMap<string>
+PhysicalGpuFragmentSource::ExtraSourceParams(GlobalSourceState & /*gstate*/,
+                                             LocalSourceState & /*lstate*/) const {
+    return ParamsToString();
 }
 
 unique_ptr<GlobalSourceState>
@@ -1262,14 +1427,27 @@ PhysicalGpuFragmentSource::GetLocalSourceState(ExecutionContext &context,
 
 SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, DataChunk &chunk,
                                                     OperatorSourceInput &input) const {
+    if (context.client.interrupted) {
+        throw InterruptException();
+    }
     auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
                                   : shared_ptr<TqexStorageStatsState>();
     ScopedStorageStatsContext stats_guard(stats_state.get());
 
     if (UsesBridgedNativePlan()) {
+        const auto t0 = std::chrono::steady_clock::now();
         const auto res = exec_detail::ExecuteNativeReadData(
             context, chunk, input, fragment_plan->bridged_native_plan.get(), hook_state);
         fragment_plan->bridged_native_plan->aggregate_backend.Wait();
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::lock_guard<std::mutex> lk(telemetry_mu);
+        runtime_telemetry.executed = true;
+        runtime_telemetry.gpu_time_ms += elapsed_ms;
+        if (stats_state) {
+            runtime_telemetry.rg_pruned = stats_state->rg_pruned.load(std::memory_order_relaxed);
+            runtime_telemetry.rg_loaded = stats_state->rg_loaded.load(std::memory_order_relaxed);
+        }
         return res;
     }
 
@@ -1278,13 +1456,80 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
         std::lock_guard<std::mutex> lk(gstate.init_mu);
         if (!gstate.init_done.load(std::memory_order_relaxed)) {
             try {
+                if (context.client.interrupted) {
+                    throw InterruptException();
+                }
+                const auto t0 = std::chrono::steady_clock::now();
                 if (fragment_plan && fragment_plan->tcr_exec_root) {
                     TcrExecutionStats tcr_stats;
-                    try {
+                    bool oom_fallback_executed = false;
+                    auto run_tcr_once = [&]() {
+                        gstate.output.Reset();
+                        tcr_stats = TcrExecutionStats();
                         ExecuteTcrExecTreeOnGpu(context, *fragment_plan->tcr_exec_root,
                                                 fragment_plan->forced_variant_id,
                                                 fragment_plan->gpu_device_id, gstate.output,
                                                 tcr_stats, hook_state.get());
+                    };
+                    try {
+                        try {
+                            run_tcr_once();
+                        } catch (const OutOfMemoryException &) {
+                            // Evict unpinned resident GPU cache entries once before failing over.
+                            const uint64_t freed =
+                                EvictGpuResidentCacheForOom(256ULL * 1024ULL * 1024ULL);
+                            if (freed > 0ULL && !context.client.interrupted) {
+                                run_tcr_once();
+                            } else {
+                                throw;
+                            }
+                        }
+                    } catch (const OutOfMemoryException &oom_ex) {
+                        const TqexExecutionMode cur_mode = GetTqexExecutionMode(context.client);
+                        const bool allow_cpu_fallback =
+                            (cur_mode == TqexExecutionMode::AUTO &&
+                             !IsTqexRequired(context.client) &&
+                             fragment_plan->forced_variant_id.empty());
+                        if (allow_cpu_fallback &&
+                            (fragment_plan->cpu_fallback_logical_plan || cached_fallback_plan)) {
+                            gstate.output.Reset();
+                            ExecuteCpuFallbackPlan(context.client,
+                                                   fragment_plan->cpu_fallback_logical_plan,
+                                                   cached_fallback_plan, fallback_plan_mu,
+                                                   gstate.output);
+                            oom_fallback_executed = true;
+                            gstate.used_cpu_fallback = true;
+                            if (hook_state) {
+                                hook_state->RecordCpuFallbackExecution();
+                                hook_state->RecordSupportDecision(
+                                    cur_mode, "duckdb",
+                                    TqexSupportDecision(
+                                        false, TqexSupportCode::MEMORY_ADMISSION_REJECTED,
+                                        string("GPU_VRAM_OOM CPU fallback: ") + oom_ex.what()),
+                                    0);
+                                hook_state->RecordExecutionPath("duckdb_fallback",
+                                                                "gpu_oom_cpu_fallback");
+                                hook_state->RecordPhysicalVariant("cpu_fallback");
+                            }
+                        } else {
+                            if (hook_state) {
+                                const string raw(oom_ex.what());
+                                const string err_msg =
+                                    (raw.find("GPU_VRAM_OOM") != string::npos)
+                                        ? raw
+                                        : (string("GPU_VRAM_OOM: ") + raw);
+                                hook_state->RecordSupportDecision(
+                                    cur_mode, "none",
+                                    TqexSupportDecision(false,
+                                                        TqexSupportCode::MEMORY_ADMISSION_REJECTED,
+                                                        err_msg),
+                                    0);
+                                hook_state->RecordNativeError(err_msg);
+                            }
+                            throw;
+                        }
+                    } catch (const InterruptException &) {
+                        throw;
                     } catch (const std::exception &ex) {
                         if (hook_state) {
                             const string err_msg(ex.what());
@@ -1299,14 +1544,42 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                         throw;
                     }
                     gstate.output.InitializeScan(gstate.scan_state);
-                    if (hook_state) {
-                        const string family = tcr_stats.primary_operator_family.empty()
-                                                  ? string("tcr_stage_graph")
-                                                  : tcr_stats.primary_operator_family;
-                        const string variant = tcr_stats.primary_variant.empty()
-                                                   ? string("fast_gpu_native")
-                                                   : tcr_stats.primary_variant;
+                    const double elapsed_ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                                  t0)
+                            .count();
+                    const string family =
+                        oom_fallback_executed
+                            ? string("gpu_oom_cpu_fallback")
+                            : (tcr_stats.primary_operator_family.empty()
+                                   ? string("tcr_stage_graph")
+                                   : tcr_stats.primary_operator_family);
+                    const string variant =
+                        oom_fallback_executed
+                            ? string("cpu_fallback")
+                            : (tcr_stats.primary_variant.empty() ? string("fast_gpu_native")
+                                                                 : tcr_stats.primary_variant);
+                    if (!oom_fallback_executed && hook_state) {
                         hook_state->RecordTcrFragmentExecution("fused", family, variant);
+                    }
+                    {
+                        std::lock_guard<std::mutex> tlk(telemetry_mu);
+                        runtime_telemetry.executed = true;
+                        runtime_telemetry.oom_cpu_fallback = oom_fallback_executed;
+                        runtime_telemetry.used_cpu_fallback = oom_fallback_executed;
+                        runtime_telemetry.gpu_kernels =
+                            oom_fallback_executed ? 0ULL : tcr_stats.gpu_kernel_launches;
+                        runtime_telemetry.gpu_time_ms = elapsed_ms;
+                        runtime_telemetry.executed_family = family;
+                        runtime_telemetry.executed_variant = variant;
+                        runtime_telemetry.storage_backend =
+                            StorageBackendKindToName(tcr_stats.storage_backend);
+                        if (stats_state) {
+                            runtime_telemetry.rg_pruned =
+                                stats_state->rg_pruned.load(std::memory_order_relaxed);
+                            runtime_telemetry.rg_loaded =
+                                stats_state->rg_loaded.load(std::memory_order_relaxed);
+                        }
                     }
                 } else if (fragment_plan && fragment_plan->subtree_multi_agg_spec) {
                     bool subtree_cpu_fb = false;
@@ -1314,6 +1587,27 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                                                    gstate.output, subtree_cpu_fb, hook_state.get());
                     gstate.used_cpu_fallback = subtree_cpu_fb;
                     gstate.output.InitializeScan(gstate.scan_state);
+                    const double elapsed_ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                                  t0)
+                            .count();
+                    std::lock_guard<std::mutex> tlk(telemetry_mu);
+                    runtime_telemetry.executed = true;
+                    runtime_telemetry.used_cpu_fallback = subtree_cpu_fb;
+                    runtime_telemetry.gpu_kernels = subtree_cpu_fb ? 0ULL : 1ULL;
+                    runtime_telemetry.gpu_time_ms = elapsed_ms;
+                    runtime_telemetry.executed_family =
+                        subtree_cpu_fb ? string("subtree_cpu_fallback")
+                                       : fragment_plan->operator_family;
+                    runtime_telemetry.executed_variant =
+                        subtree_cpu_fb ? string("cpu_fallback") : fragment_plan->selected_variant;
+                    runtime_telemetry.storage_backend = "duckdb";
+                    if (stats_state) {
+                        runtime_telemetry.rg_pruned =
+                            stats_state->rg_pruned.load(std::memory_order_relaxed);
+                        runtime_telemetry.rg_loaded =
+                            stats_state->rg_loaded.load(std::memory_order_relaxed);
+                    }
                 } else if (leaf_spec) {
                     const bool force_cpu = IsFragmentForceCpuFallbackEnabled();
                     gstate.used_cpu_fallback = force_cpu;
@@ -1323,6 +1617,18 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                     ExecuteStreamingStages(context.client, scanned, leaf_spec->stages,
                                            gstate.output);
                     gstate.output.InitializeScan(gstate.scan_state);
+                    const double elapsed_ms =
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                                  t0)
+                            .count();
+                    {
+                        std::lock_guard<std::mutex> tlk(telemetry_mu);
+                        runtime_telemetry.executed = true;
+                        runtime_telemetry.used_cpu_fallback = force_cpu;
+                        runtime_telemetry.gpu_time_ms = elapsed_ms;
+                        runtime_telemetry.storage_backend =
+                            StorageBackendKindToName(leaf_spec->storage_backend);
+                    }
 
                     if (hook_state) {
                         if (force_cpu) {
@@ -1393,6 +1699,8 @@ string PhysicalGpuFragmentOperator::GetName() const {
 
 InsertionOrderPreservingMap<string> PhysicalGpuFragmentOperator::ParamsToString() const {
     InsertionOrderPreservingMap<string> result;
+    result["operator"] = GetName();
+    result["engine"] = "TenzzaDB GPU";
     result["mode"] = OwnershipModeLabel(fragment_plan, children.size());
     result["backend"] = BackendLabel(fragment_plan);
     result["children"] = std::to_string(children.size());
@@ -1403,6 +1711,12 @@ InsertionOrderPreservingMap<string> PhysicalGpuFragmentOperator::ParamsToString(
         }
     }
     return result;
+}
+
+InsertionOrderPreservingMap<string>
+PhysicalGpuFragmentOperator::ExtraSourceParams(GlobalSourceState & /*gstate*/,
+                                               LocalSourceState & /*lstate*/) const {
+    return ParamsToString();
 }
 
 unique_ptr<GlobalSinkState>
@@ -1427,8 +1741,11 @@ PhysicalGpuFragmentOperator::GetLocalSinkState(ExecutionContext &context) const 
     return make_uniq<GpuFragmentOperatorLocalSinkState>(context.client, in_types);
 }
 
-SinkResultType PhysicalGpuFragmentOperator::Sink(ExecutionContext & /*context*/, DataChunk &chunk,
+SinkResultType PhysicalGpuFragmentOperator::Sink(ExecutionContext &context, DataChunk &chunk,
                                                  OperatorSinkInput &input) const {
+    if (context.client.interrupted) {
+        throw InterruptException();
+    }
     auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
                                   : shared_ptr<TqexStorageStatsState>();
     ScopedStorageStatsContext stats_guard(stats_state.get());
@@ -1459,6 +1776,9 @@ SinkCombineResultType PhysicalGpuFragmentOperator::Combine(ExecutionContext & /*
 SinkFinalizeType PhysicalGpuFragmentOperator::Finalize(Pipeline & /*pipeline*/, Event & /*event*/,
                                                        ClientContext &context,
                                                        OperatorSinkFinalizeInput &input) const {
+    if (context.interrupted) {
+        throw InterruptException();
+    }
     auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
                                   : shared_ptr<TqexStorageStatsState>();
     ScopedStorageStatsContext stats_guard(stats_state.get());

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Public native planner entry points, shape inspectors, backend requirements, and plan preparation.
 #include "planner/native_plan_internal.hpp"
+#include "runtime/table_cache_invalidation.hpp"
 
 namespace duckdb {
 namespace tqex {
@@ -932,7 +933,8 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             fusion_policy != TqexFusionPolicy::REQUIRED &&
             plan.scan && plan.scan->bind_data && plan.scan->function.name == "seq_scan" &&
             plan.scan->bind_data->Cast<TableScanBindData>().table.IsDuckTable() &&
-            plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() &&
+            IsTableEligibleForFastGpuStorePlan(
+                plan.scan->bind_data->Cast<TableScanBindData>().table.Cast<DuckTableEntry>()) &&
             plan.joined_expression_instructions.empty();
         const bool allow_fast_streaming = allow_fast_streaming_base && plan.filter_clauses.empty();
         const idx_t scan_total_rows = allow_fast_streaming_base
@@ -1639,7 +1641,7 @@ bool CanPrepareNativePlanFastOnlyOnGpu(const NativePlan &plan, TqexExecutionMode
         return false;
     }
     auto &tbl = plan.scan->bind_data->Cast<TableScanBindData>().table;
-    if (!tbl.IsDuckTable() || !tbl.ParentCatalog().GetAttached().IsReadOnly()) {
+    if (!tbl.IsDuckTable() || !IsTableEligibleForFastGpuStorePlan(tbl.Cast<DuckTableEntry>())) {
         return false;
     }
     // Check storage-only MIN/MAX fast path (never needs LibTorch).

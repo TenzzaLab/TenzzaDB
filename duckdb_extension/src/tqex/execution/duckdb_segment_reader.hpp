@@ -5,6 +5,7 @@
 
 #ifdef TQEX_PACKED_VARCHAR_130
 
+#include "runtime/table_cache_invalidation.hpp"
 #include "tqex_gpu_column_store_c_api.h"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -63,15 +64,7 @@ namespace tqex {
 // ============================================================================
 
 inline bool IsReadOnlyCheckpointedTableForSegments(ClientContext &ctx, DuckTableEntry &dt) {
-    if (!dt.ParentCatalog().GetAttached().IsReadOnly()) {
-        return false;
-    }
-    auto &manager = dt.ParentCatalog().GetAttached().GetStorageManager();
-    if (!dynamic_cast<SingleFileStorageManager *>(&manager) || !manager.IsLoaded() ||
-        manager.InMemory() || manager.GetWALSize() != 0) {
-        return false;
-    }
-    return !LocalStorage::Get(DuckTransaction::Get(ctx, dt.catalog)).Find(dt.GetStorage());
+    return IsTableCleanForGpuResidentCache(ctx, dt);
 }
 
 // Self-contained, bounds-checked FSST symbol table importer (exact match to duckdb_fsst_import).

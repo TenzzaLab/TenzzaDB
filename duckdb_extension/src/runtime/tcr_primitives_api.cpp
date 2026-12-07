@@ -158,6 +158,8 @@ void LoadPrimitivesApiLocked(TcrPrimitivesLoaderState &state) {
     state.table.device_memset =
         ResolveSym<TqexTcrDeviceMemsetFn>(loaded, "tqex_tcr_device_memset_v1");
     state.table.device_sync = ResolveSym<TqexTcrDeviceSyncFn>(loaded, "tqex_tcr_device_sync_v1");
+    state.table.device_vram_stats =
+        ResolveSym<TqexTcrDeviceVramStatsFn>(loaded, "tqex_tcr_device_vram_stats_v1");
 
     state.table.gpu_codec_probe =
         ResolveSym<TqexGpuCodecProbeFn>(loaded, "tqex_gpu_codec_probe_v1");

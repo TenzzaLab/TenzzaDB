@@ -46,6 +46,7 @@ typedef int32_t (*TqexTcrMemcpyH2DFn)(void *, const void *, uint64_t, int32_t);
 typedef int32_t (*TqexTcrMemcpyD2HFn)(void *, const void *, uint64_t, int32_t);
 typedef int32_t (*TqexTcrDeviceMemsetFn)(void *, int32_t, uint64_t, int32_t);
 typedef int32_t (*TqexTcrDeviceSyncFn)(int32_t);
+typedef int32_t (*TqexTcrDeviceVramStatsFn)(uint64_t *, uint64_t *);
 
 typedef uint32_t (*TqexGpuCodecProbeFn)(void);
 typedef int32_t (*TqexGpuDecompressBatchFn)(const TqexGpuCodecPageDesc *, uint32_t,
@@ -76,6 +77,7 @@ struct TcrPrimitivesApiTable {
     TqexTcrMemcpyD2HFn memcpy_d2h;
     TqexTcrDeviceMemsetFn device_memset;
     TqexTcrDeviceSyncFn device_sync;
+    TqexTcrDeviceVramStatsFn device_vram_stats;
 
     TqexGpuCodecProbeFn gpu_codec_probe;
     TqexGpuDecompressBatchFn gpu_decompress_batch;
@@ -101,6 +103,7 @@ struct TcrPrimitivesApiTable {
           memcpy_d2h(nullptr),
           device_memset(nullptr),
           device_sync(nullptr),
+          device_vram_stats(nullptr),
           gpu_codec_probe(nullptr),
           gpu_decompress_batch(nullptr) {}
 

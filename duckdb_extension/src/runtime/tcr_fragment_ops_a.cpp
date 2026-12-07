@@ -441,6 +441,7 @@ TcrDeviceTable ExecuteScanNode(TcrExecRuntimeState &state, const TcrExecNode &no
         DataChunk scan_chunk;
         scan_chunk.Initialize(Allocator::Get(state.exec_ctx.client), scan_types);
         while (true) {
+            CheckQueryCancelled(state.exec_ctx.client);
             scan_chunk.Reset();
             node.table_function.function(state.exec_ctx.client, tf_input, scan_chunk);
             if (scan_chunk.size() == 0) {

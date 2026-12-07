@@ -681,10 +681,16 @@ void CheckTcrStatus(int32_t status, const char *op_name) {
     case TQEX_TCR_ERR_UNSUPPORTED_DTYPE:
         throw NotImplementedException("Unsupported dtype in GPU primitive " + tag);
     case TQEX_TCR_ERR_DEVICE_ALLOC:
-        throw OutOfMemoryException("GPU VRAM allocation failed in " + tag);
+        throw OutOfMemoryException("GPU_VRAM_OOM: GPU VRAM allocation failed in " + tag);
     default:
         throw InternalException("GPU primitive " + tag + " failed with status " +
                                 std::to_string(status));
+    }
+}
+
+void CheckQueryCancelled(const ClientContext &client) {
+    if (client.interrupted) {
+        throw InterruptException();
     }
 }
 
@@ -1260,6 +1266,7 @@ void DownloadTcrTableToCollection(ClientContext &ctx, const TcrDeviceTable &src,
 
     const uint64_t batch_cap = static_cast<uint64_t>(STANDARD_VECTOR_SIZE);
     for (uint64_t offset = 0ULL; offset < src.row_count; offset += batch_cap) {
+        CheckQueryCancelled(ctx);
         const uint64_t batch = std::min<uint64_t>(batch_cap, src.row_count - offset);
         chunk.Reset();
         for (size_t c = 0; c < ncols; ++c) {

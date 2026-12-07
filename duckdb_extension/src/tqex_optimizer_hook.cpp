@@ -6,6 +6,7 @@
 #include "runtime/exec_agg_join_sort_tcr.hpp"
 #include "runtime/kernel_registry.hpp"
 #include "runtime/physical_gpu_fragment.hpp"
+#include "runtime/table_cache_invalidation.hpp"
 #include "tqex_execution_mode.hpp"
 #include "tqex/physical_tqex_execution.hpp"
 #include "tqex/resident_column_page_cache.hpp"
@@ -1324,14 +1325,19 @@ void CapturePreOptimizedSemanticFilters(OptimizerExtensionInput &input,
     if (state->IsInternalPlanningActive()) {
         return;
     }
+    LogicalOperator &target =
+        (plan && plan->type == LogicalOperatorType::LOGICAL_EXPLAIN &&
+         plan->children.size() == 1 && plan->children[0])
+            ? *plan->children[0]
+            : *plan;
     const auto epoch = state->BeginOptimizerPlanning();
     if (GetTqexExecutionMode(input.context) == TqexExecutionMode::DUCKDB ||
-        PlanContainsStatusFunction(*plan)) {
+        PlanContainsStatusFunction(target)) {
         state->AbandonOptimizerPlanning(epoch);
         return;
     }
     if (!state->CaptureSemanticFilters(
-            epoch, CaptureSemanticFilters(input.context, *plan))) {
+            epoch, CaptureSemanticFilters(input.context, target))) {
         state->AbandonOptimizerPlanning(epoch);
     }
 }
@@ -1407,9 +1413,18 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
     if (state->IsInternalPlanningActive()) {
         return;
     }
+    if (plan && (plan->type == LogicalOperatorType::LOGICAL_INSERT ||
+                 plan->type == LogicalOperatorType::LOGICAL_UPDATE ||
+                 plan->type == LogicalOperatorType::LOGICAL_DELETE ||
+                 plan->type == LogicalOperatorType::LOGICAL_CREATE_TABLE)) {
+        HandleDmlOrDdlCacheBarrier(input.context, plan.get(), StatementType::INSERT_STATEMENT);
+    }
+    const bool is_explain = plan && plan->type == LogicalOperatorType::LOGICAL_EXPLAIN &&
+                            plan->children.size() == 1 && plan->children[0];
+    unique_ptr<LogicalOperator> &active_plan = is_explain ? plan->children[0] : plan;
     const auto exec_mode = GetTqexExecutionMode(input.context);
     if (exec_mode == TqexExecutionMode::DUCKDB ||
-        PlanContainsStatusFunction(*plan)) {
+        PlanContainsStatusFunction(*active_plan)) {
         state->InvalidateOptimizerPlanning();
         return;
     }
@@ -1446,10 +1461,11 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
 
     bool whole_query_claimed = false;
     bool provenance_rejected = false;
+    if (!is_explain) {
     try {
-        PreserveSemanticFilters(*plan, semantic_filters);
+        PreserveSemanticFilters(*active_plan, semantic_filters);
         if (!VerifyIncompleteSemanticFiltersSurvive(
-                input.context, plan, semantic_filters)) {
+                input.context, active_plan, semantic_filters)) {
             NativePlanCandidate candidate;
             candidate.decision = TqexSupportDecision(
                 false, TqexSupportCode::UNSUPPORTED_EXPRESSION,
@@ -1458,17 +1474,13 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
             provenance_rejected = true;
         } else {
             if (semantic_filters.complete) {
-                MarkOptimizerDerivedJoinRangeFilters(*plan, semantic_filters);
+                MarkOptimizerDerivedJoinRangeFilters(*active_plan, semantic_filters);
             }
             if (!force_tcr_gpu_variant) {
-                auto candidate = LowerTqexPlan(*plan);
+                auto candidate = LowerTqexPlan(*active_plan);
                 bool can_use_native_plan =
                     static_cast<bool>(candidate.plan) && candidate.decision.supported;
                 if (can_use_native_plan && fast_gpu_ready) {
-                    // On GPU with libtqex_rocm_fast.so ready, only route through legacy
-                    // NativePlan when it executes 100% zero-LibTorch fast-only (never opening
-                    // libtqex_libtorch.so). All multi-stage, join, decimal/expr, and general
-                    // queries execute via zero-LibTorch TcrFragmentExecutor below.
                     candidate.plan->grouped_update_many_policy =
                         GetTqexGroupedUpdatePolicy(input.context);
                     candidate.plan->cuda_graph_policy =
@@ -1496,20 +1508,14 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
             "native lowering raised a non-standard exception");
         state->CaptureNativeCandidate(epoch, std::move(candidate));
     }
+    }
 
-    state->CapturePlan(*plan);
+    state->CapturePlan(*active_plan);
 
     if (whole_query_claimed || provenance_rejected || forced_unknown || !fast_gpu_ready) {
         return;
     }
 
-    // Unified FragmentPushdown live-SQL cutover (zero-LibTorch GPU):
-    //   1. Strict whole-query modes (tqex-gpu / tqex-hybrid / require_native), forced GPU
-    //      variants, external Parquet/Vortex scans, and <10M-row auto queries lower whole-query
-    //      into childless LogicalGpuFragment (TcrFragmentExecutor over libtqex_rocm_fast.so).
-    //   2. Mixed auto mode on >= 10M-row read-only DuckDB tables (or when whole-query declines)
-    //      pushes down resident compressed GPU leaf multi-agg/Top-N subtrees cleanly via
-    //      FragmentPushdown::RewriteMixedMode.
     FragmentPushdownOptions frag_opts;
     frag_opts.mode = exec_mode;
     frag_opts.require_native = require_native;
@@ -1529,25 +1535,21 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                                     require_native;
 
     FragmentPushdownResult frag_res;
-    if (!strict_whole_query && !force_tcr_gpu_variant &&
+    if (!strict_whole_query && !force_tcr_gpu_variant && !is_explain &&
         exec_mode == TqexExecutionMode::AUTO &&
-        HasLargeReadOnlyDuckTable(*plan, FragmentPushdown::LeafMinRowsFromEnv())) {
-        // In mixed auto mode over read-only checkpointed DuckDB tables meeting the
-        // resident subtree row threshold, honor the TQEX_GPU_SUBTREE_PUSHDOWN kill-switch
-        // and try zero-copy compressed COL_FIXED_COMP leaf multi-agg/Top-N pushdown only
-        // (never falling through into synchronous-allocation TcrFragmentExecutor so
-        // concurrent Fast Lane arena streams are never serialized).
+        HasLargeReadOnlyDuckTable(*active_plan, FragmentPushdown::LeafMinRowsFromEnv())) {
         if (!FragmentPushdown::IsSubtreePushdownEnabled()) {
             return;
         }
-        frag_res = FragmentPushdown::RewriteMixedMode(input.context, plan, frag_opts, state);
+        frag_res = FragmentPushdown::RewriteMixedMode(input.context, active_plan, frag_opts, state);
     } else {
-        frag_res = FragmentPushdown::Run(input.context, plan, frag_opts, state);
+        frag_res = FragmentPushdown::Run(input.context, active_plan, frag_opts, state);
     }
 
     if (!frag_res.pushed_down &&
         (strict_whole_query ||
-         frag_res.decision.message.find("INELIGIBLE_FORCED_VARIANT") != string::npos)) {
+         frag_res.decision.message.find("INELIGIBLE_FORCED_VARIANT") != string::npos ||
+         frag_res.decision.message.find("outer block codec") != string::npos)) {
         NativePlanCandidate rejected;
         rejected.decision = frag_res.decision;
         state->CaptureNativeCandidate(epoch, std::move(rejected));
@@ -1632,6 +1634,7 @@ RebindQueryInfo TqexClientContextState::OnExecutePrepared(ClientContext &context
 RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context,
                                                           PreparedStatementData &prepared_statement,
                                                           PreparedStatementMode prepare_mode) {
+    bool trigger_broad_cache_barrier = false;
     {
         lock_guard<mutex> guard(state_lock);
         if (internal_planning_depth == 0 && IsPreparedPolicyBarrier(prepared_statement.statement_type)) {
@@ -1640,7 +1643,16 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
             }
             ++prepared_policy_epoch;
             prepared_policy_proof = TqexPreparedPolicyProof();
+            const StatementType st = prepared_statement.statement_type;
+            trigger_broad_cache_barrier =
+                (st == StatementType::ALTER_STATEMENT || st == StatementType::DROP_STATEMENT ||
+                 st == StatementType::COPY_STATEMENT || st == StatementType::COPY_DATABASE_STATEMENT ||
+                 st == StatementType::VACUUM_STATEMENT || st == StatementType::DETACH_STATEMENT);
         }
+    }
+    if (trigger_broad_cache_barrier) {
+        HandleDmlOrDdlCacheBarrier(context, nullptr, prepared_statement.statement_type);
+        ClearTqexResidentCache(this);
     }
     if (IsInternalPlanningActive()) {
         return RebindQueryInfo::DO_NOT_REBIND;

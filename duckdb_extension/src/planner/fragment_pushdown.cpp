@@ -1261,6 +1261,9 @@ FragmentPushdownResult FragmentPushdown::RewriteWholeQuery(
             const idx_t est_rows = plan->has_estimated_cardinality
                                        ? plan->estimated_cardinality
                                        : plan->EstimateCardinality(context);
+            if (options.mode == TqexExecutionMode::AUTO && !options.require_native) {
+                frag_plan->cpu_fallback_logical_plan = std::move(plan);
+            }
 
             plan = make_uniq<LogicalGpuFragment>(bindings, out_types, est_rows, frag_plan,
                                                  shared_ptr<FragmentLeafSourceSpec>(), hook_state);

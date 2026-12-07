@@ -58,7 +58,8 @@ bool TryTlStringDistinctScan(ExecutionContext &ctx, const NativePlan &plan,
         return false;
     }
     auto &table = scan.bind_data->Cast<TableScanBindData>().table;
-    if (!table.IsDuckTable() || !table.ParentCatalog().GetAttached().IsReadOnly()) {
+    if (!table.IsDuckTable() ||
+        !IsTableEligibleForFastGpuStorePlan(table.Cast<DuckTableEntry>())) {
         return false;
     }
     const auto total_rows = table.GetStorage().GetTotalRows();
@@ -354,7 +355,8 @@ bool TryTlStringContainsCountScan(ExecutionContext &ctx, const NativePlan &plan,
         }
     }
     auto &table = scan.bind_data->Cast<TableScanBindData>().table;
-    if (!table.IsDuckTable() || !table.ParentCatalog().GetAttached().IsReadOnly()) {
+    if (!table.IsDuckTable() ||
+        !IsTableEligibleForFastGpuStorePlan(table.Cast<DuckTableEntry>())) {
         return false;
     }
     const auto total_rows = table.GetStorage().GetTotalRows();

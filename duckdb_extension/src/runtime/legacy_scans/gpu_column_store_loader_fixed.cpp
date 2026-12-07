@@ -60,22 +60,7 @@ bool TqexGpuStoreEnabled() {
 }
 
 uint64_t TqexGpuTableHash(DuckTableEntry &dt) {
-    uint64_t h = 0xCBF29CE484222325ULL;
-    auto mix_str = [&](const std::string &s) {
-        for (unsigned char c : s) {
-            h ^= c;
-            h *= 0x100000001B3ULL;
-        }
-        h ^= 0xFFu;
-        h *= 0x100000001B3ULL;
-    };
-    mix_str(dt.ParentCatalog().GetAttached().GetStorageManager().GetDBPath());
-    mix_str(dt.schema.name);
-    mix_str(dt.name);
-    const uint64_t ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&dt.GetStorage()));
-    h ^= ptr;
-    h *= 0xBF58476D1CE4E5B9ULL;
-    return h ^ (h >> 31);
+    return ComputeVersionedGpuTableHash(dt);
 }
 
 unsigned TqexGpuStoreWorkers(ClientContext &ctx, uint64_t total_rows) {

@@ -120,7 +120,8 @@ static bool TlFixedScanCommonEligible(const NativePlan &plan,
         return false;
     }
     auto &table = plan.scan->bind_data->Cast<TableScanBindData>().table;
-    if (!table.IsDuckTable() || !table.ParentCatalog().GetAttached().IsReadOnly()) {
+    if (!table.IsDuckTable() ||
+        !IsTableEligibleForFastGpuStorePlan(table.Cast<DuckTableEntry>())) {
         return false;
     }
     return true;
@@ -291,7 +292,8 @@ static bool GetTlPairHeavyLayout(const NativePlan &p, const TqexExecutionSourceS
         }
     }
     auto &table = p.scan->bind_data->Cast<TableScanBindData>().table;
-    return table.IsDuckTable() && table.ParentCatalog().GetAttached().IsReadOnly();
+    return table.IsDuckTable() &&
+           IsTableEligibleForFastGpuStorePlan(table.Cast<DuckTableEntry>());
 }
 
 } // namespace
@@ -1363,7 +1365,8 @@ bool TryTlStringKeyAggScan(ExecutionContext &ctx, const NativePlan &p,
 
     const auto &scan = *p.scan;
     auto &table = scan.bind_data->Cast<TableScanBindData>().table;
-    if (!table.IsDuckTable() || !table.ParentCatalog().GetAttached().IsReadOnly()) {
+    if (!table.IsDuckTable() ||
+        !IsTableEligibleForFastGpuStorePlan(table.Cast<DuckTableEntry>())) {
         return false;
     }
     const auto total_rows = table.GetStorage().GetTotalRows();

@@ -3,6 +3,7 @@
 // Strict -std=c++11; zero patches to third_party/duckdb; zero data block pins during pruning.
 #pragma once
 
+#include "runtime/table_cache_invalidation.hpp"
 #include "tqex_gpu_column_store_c_api.h"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -141,15 +142,7 @@ struct RowGroupCollectionView {
     RowGroupCollectionView &operator=(const RowGroupCollectionView &) = delete;
 
     static inline bool IsReadOnlyCheckpointed(ClientContext &ctx, DuckTableEntry &dt) {
-        if (!dt.ParentCatalog().GetAttached().IsReadOnly()) {
-            return false;
-        }
-        auto &manager = dt.ParentCatalog().GetAttached().GetStorageManager();
-        if (!dynamic_cast<SingleFileStorageManager *>(&manager) || !manager.IsLoaded() ||
-            manager.InMemory() || manager.GetWALSize() != 0) {
-            return false;
-        }
-        return !LocalStorage::Get(DuckTransaction::Get(ctx, dt.catalog)).Find(dt.GetStorage());
+        return IsTableCleanForGpuResidentCache(ctx, dt);
     }
 
     // Initializes minimal RG-0 TableScanState using ONLY `filter_col_ids` (or virtual ROW_ID if

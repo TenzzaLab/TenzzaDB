@@ -11,6 +11,7 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
+#include "duckdb/planner/logical_operator.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -135,6 +136,9 @@ struct FragmentPlan {
     shared_ptr<TcrExecNode> tcr_exec_root;
     // Leaf resident fixed multi-aggregate / Top-N subtree spec (supersedes LegacySubtree).
     shared_ptr<const FragmentSubtreeMultiAggSpec> subtree_multi_agg_spec;
+    // Original DuckDB logical plan stashed only in AUTO && !require_native mode so
+    // runtime GPU VRAM OOM can fall back cleanly inside the active ClientContext transaction.
+    unique_ptr<LogicalOperator> cpu_fallback_logical_plan;
     int32_t gpu_device_id;
     std::string forced_variant_id;
 
