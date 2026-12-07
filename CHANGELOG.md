@@ -4,6 +4,24 @@ All notable project changes will be documented here. The current package version
 
 ## Unreleased
 
+- Introduced the DuckDB-first public `tenzza` Python package (`tenzza.enable()`, `tenzza.disable()`,
+  `tenzza.load()`, `tenzza.connect()`, `tenzza.status()`, `tenzza.storage_stats()`, `tenzza.pin()`,
+  `tenzza.unpin()`) and `tenzza sql` CLI accepting `auto`, `gpu`, `hybrid`, and `duckdb` modes
+  (with thin `tqex` compatibility shim), plus native GPU VRAM pinning (`set_table_pinned`,
+  `pinned_bytes`, SQL `CALL tenzza_pin(...)` / `CALL tenzza_unpin(...)`) protected from LRU/OOM
+  eviction, capped at `<= 80%` of the VRAM store budget, and automatically evicted on DML writes.
+- Added extension-native production hardening: authoritative DuckDB 1.3.0 MVCC writable-table
+  incremental per-table GPU cache invalidation (`invalidate_table`), cooperative query cancellation
+  (`con.interrupt()` and HTTP `X-Query-Timeout-Ms` -> `408`), automatic LRU eviction + clean
+  DuckDB CPU fallback on GPU VRAM OOM under `mode="auto"`, native `EXPLAIN` / `EXPLAIN ANALYZE`
+  GPU telemetry, and multi-SM/multi-GFX release fatbin packaging (`make build-release-fatbin`,
+  `make verify-packaging`).
+- Consolidated production GPU execution into zero-LibTorch `libtqex_rocm_fast.so` with pluggable
+  compressed storage (`DuckDB`, direct local `Parquet`, `read_vortex`), `AsyncIoTransport`,
+  multi-stream `ScratchArenaPool`, unified `FragmentPushdown` + `KernelRegistry` (73-column
+  `tqex_hook_status()`), 5-layer String Engine (`S1..S5`), 4-variant Expr Engine (`E1..E4`),
+  9-variant GroupBy (`A0..A8`), 6-variant Join (`J1..J6`), unbounded GPU Sort, native `TcrWindow`,
+  `TcrSetOps`, and the `tenzza-evolve` autonomous kernel evolution skill.
 - Batched numeric parallel-scan hand-offs into 32K-row chunks and removed the selective
   numeric-predicate serial override, so selective filtered grouped scans can use all scan
   workers. Batches also skip VARCHAR vectors that the morsel will not read, extending the

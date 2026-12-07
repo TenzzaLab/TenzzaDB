@@ -472,7 +472,8 @@ struct GpuSparseRgSlice {
     ColLayout layout = COL_ABSENT;
     uint64_t rg_start = 0;
     uint32_t rg_count = 0;
-    uint32_t _pad = 0;
+    bool pinned = false;
+    uint8_t _pad[3] = {0, 0, 0};
     uint64_t last_use = 0;
     size_t vram_bytes = 0;
     std::shared_ptr<GpuFixedCompCol> fixed_comp;
@@ -481,6 +482,7 @@ struct GpuSparseRgSlice {
 
 struct GpuColEntry {
     ColLayout layout = COL_ABSENT;
+    bool pinned = false;
     uint64_t last_use = 0;
     size_t vram_bytes = 0;
     std::shared_ptr<GpuFixedCol> fixed;
@@ -546,20 +548,20 @@ struct GpuStoreManager {
         return budget_bytes;
     }
 
-    // Evicts one LRU item (or detachable lazy sub-artifact) across cols + sparse_rgs.
+    // Evicts one unpinned LRU item (or detachable lazy sub-artifact) across cols + sparse_rgs.
     // Caller MUST hold mu and MUST destroy `garbage` strictly AFTER unlocking mu.
     bool EvictOneOldestLocked(std::vector<std::shared_ptr<void>> &garbage,
                               const void *protect = nullptr) {
         auto oldest_col = cols.end();
         for (auto it = cols.begin(); it != cols.end(); ++it) {
-            if (it->second.get() == protect) continue;
+            if (it->second.get() == protect || it->second->pinned) continue;
             if (oldest_col == cols.end() || it->second->last_use < oldest_col->second->last_use) {
                 oldest_col = it;
             }
         }
         auto oldest_rg = sparse_rgs.end();
         for (auto it = sparse_rgs.begin(); it != sparse_rgs.end(); ++it) {
-            if (it->second.get() == protect) continue;
+            if (it->second.get() == protect || it->second->pinned) continue;
             if (oldest_rg == sparse_rgs.end() ||
                 it->second->last_use < oldest_rg->second->last_use) {
                 oldest_rg = it;
@@ -733,7 +735,9 @@ struct GpuStoreManager {
             tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(mu);
             auto it = cols.find(key);
+            bool preserve_pin = false;
             if (it != cols.end()) {
+                preserve_pin = it->second && it->second->pinned;
                 used_bytes = (used_bytes >= it->second->vram_bytes)
                                  ? (used_bytes - it->second->vram_bytes)
                                  : 0u;
@@ -741,6 +745,9 @@ struct GpuStoreManager {
                 cols.erase(it);
             }
             EvictForLocked(entry->vram_bytes, garbage);
+            if (preserve_pin && PinnedBytesLocked() + entry->vram_bytes <= PinBudgetLocked()) {
+                entry->pinned = true;
+            }
             entry->last_use = ++tick;
             used_bytes += entry->vram_bytes;
             last_col_layout = static_cast<int32_t>(entry->layout);
@@ -767,7 +774,9 @@ struct GpuStoreManager {
             tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(mu);
             auto it = sparse_rgs.find(key);
+            bool preserve_pin = false;
             if (it != sparse_rgs.end()) {
+                preserve_pin = it->second && it->second->pinned;
                 used_bytes = (used_bytes >= it->second->vram_bytes)
                                  ? (used_bytes - it->second->vram_bytes)
                                  : 0u;
@@ -775,6 +784,9 @@ struct GpuStoreManager {
                 sparse_rgs.erase(it);
             }
             EvictForLocked(slice->vram_bytes, garbage);
+            if (preserve_pin && PinnedBytesLocked() + slice->vram_bytes <= PinBudgetLocked()) {
+                slice->pinned = true;
+            }
             slice->last_use = ++tick;
             used_bytes += slice->vram_bytes;
             last_col_layout = static_cast<int32_t>(slice->layout);
@@ -816,6 +828,9 @@ struct GpuStoreManager {
                 const size_t limit = Budget();
                 if (flat_bytes > limit / 3u || entry->vram_bytes + flat_bytes > limit) {
                     return flat_ptr; // Budget guard: return ephemerally.
+                }
+                if (entry->pinned && PinnedBytesLocked() + flat_bytes > PinBudgetLocked()) {
+                    return flat_ptr; // Preserve strict <= 80% VRAM pin cap.
                 }
                 EvictForLocked(flat_bytes, garbage, /*protect=*/entry.get());
                 if (flat_bytes > limit || used_bytes > limit - flat_bytes) {
@@ -864,6 +879,9 @@ struct GpuStoreManager {
                 const size_t limit = Budget();
                 if (sub_bytes > limit / 3u || entry->vram_bytes + sub_bytes > limit) {
                     return hash_ptr; // Budget guard: return ephemerally.
+                }
+                if (entry->pinned && PinnedBytesLocked() + sub_bytes > PinBudgetLocked()) {
+                    return hash_ptr; // Preserve strict <= 80% VRAM pin cap.
                 }
                 EvictForLocked(sub_bytes, garbage, /*protect=*/entry.get());
                 if (sub_bytes > limit || used_bytes > limit - sub_bytes) {
@@ -939,12 +957,14 @@ struct GpuStoreManager {
                 auto best_col = cols.end();
                 auto best_rg = sparse_rgs.end();
                 // Prefer unpinned entries (use_count() == 1) so VRAM is reclaimed immediately.
+                // Explicitly pinned columns/slices are never evicted by LRU or OOM eviction
+                // (only explicit unpin, DML InvalidateTable, or Clear releases them).
                 for (int pass = 0; pass < 2 && !found_col && !found_rg; ++pass) {
-                    const bool unpinned_only = (pass == 0);
+                    const bool idle_only = (pass == 0);
                     uint64_t best_tick = std::numeric_limits<uint64_t>::max();
                     for (auto it = cols.begin(); it != cols.end(); ++it) {
-                        if (!it->second) continue;
-                        if (unpinned_only && it->second.use_count() > 1) continue;
+                        if (!it->second || it->second->pinned) continue;
+                        if (idle_only && it->second.use_count() > 1) continue;
                         if (it->second->last_use < best_tick) {
                             best_tick = it->second->last_use;
                             best_col = it;
@@ -952,8 +972,8 @@ struct GpuStoreManager {
                         }
                     }
                     for (auto it = sparse_rgs.begin(); it != sparse_rgs.end(); ++it) {
-                        if (!it->second) continue;
-                        if (unpinned_only && it->second.use_count() > 1) continue;
+                        if (!it->second || it->second->pinned) continue;
+                        if (idle_only && it->second.use_count() > 1) continue;
                         if (it->second->last_use < best_tick) {
                             best_tick = it->second->last_use;
                             best_rg = it;
@@ -983,6 +1003,101 @@ struct GpuStoreManager {
         }
         garbage.clear();
         return freed;
+    }
+
+    size_t PinBudgetLocked() {
+        size_t cap = (Budget() * 4u) / 5u; // Strict <= 80% of unified VRAM store budget.
+        if (const char *env = std::getenv("TQEX_GPU_PIN_BUDGET_BYTES")) {
+            char *endp = nullptr;
+            const uint64_t v = std::strtoull(env, &endp, 10);
+            if (endp != env && v > 0ULL) {
+                cap = std::min<size_t>(cap, static_cast<size_t>(v));
+            }
+        }
+        return cap;
+    }
+
+    uint64_t PinnedBytesLocked() const {
+        uint64_t total = 0ULL;
+        for (const auto &kv : cols) {
+            if (kv.second && kv.second->pinned) {
+                total += static_cast<uint64_t>(kv.second->vram_bytes);
+            }
+        }
+        for (const auto &kv : sparse_rgs) {
+            if (kv.second && kv.second->pinned) {
+                total += static_cast<uint64_t>(kv.second->vram_bytes);
+            }
+        }
+        return total;
+    }
+
+    uint64_t PinnedBytes() {
+        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+        std::lock_guard<std::mutex> lk(mu);
+        return PinnedBytesLocked();
+    }
+
+    int SetTablePinned(uint64_t table_hash, const uint32_t *col_ids, uint32_t num_cols,
+                       bool pin_flag, uint64_t *pinned_bytes_out) {
+        auto matches_col = [&](uint32_t cidx) -> bool {
+            if (!col_ids || num_cols == 0u) return true;
+            for (uint32_t i = 0u; i < num_cols; ++i) {
+                if (col_ids[i] == cidx) return true;
+            }
+            return false;
+        };
+        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+        std::lock_guard<std::mutex> lk(mu);
+        const uint64_t cur_pinned = PinnedBytesLocked();
+        if (pin_flag) {
+            const uint64_t cap = static_cast<uint64_t>(PinBudgetLocked());
+            uint64_t add_bytes = 0ULL;
+            for (auto &kv : cols) {
+                if (kv.first.table_hash == table_hash && matches_col(kv.first.col_idx) &&
+                    kv.second && !kv.second->pinned) {
+                    add_bytes += static_cast<uint64_t>(kv.second->vram_bytes);
+                }
+            }
+            for (auto &kv : sparse_rgs) {
+                if (kv.first.table_hash == table_hash && matches_col(kv.first.col_idx) &&
+                    kv.second && !kv.second->pinned) {
+                    add_bytes += static_cast<uint64_t>(kv.second->vram_bytes);
+                }
+            }
+            if (add_bytes > cap || cur_pinned > cap - add_bytes) {
+                if (pinned_bytes_out) *pinned_bytes_out = cur_pinned;
+                return -2;
+            }
+            for (auto &kv : cols) {
+                if (kv.first.table_hash == table_hash && matches_col(kv.first.col_idx) &&
+                    kv.second) {
+                    kv.second->pinned = true;
+                    kv.second->last_use = ++tick;
+                }
+            }
+            for (auto &kv : sparse_rgs) {
+                if (kv.first.table_hash == table_hash && matches_col(kv.first.col_idx) &&
+                    kv.second) {
+                    kv.second->pinned = true;
+                    kv.second->last_use = ++tick;
+                }
+            }
+            if (pinned_bytes_out) *pinned_bytes_out = PinnedBytesLocked();
+            return 0;
+        }
+        for (auto &kv : cols) {
+            if (kv.first.table_hash == table_hash && matches_col(kv.first.col_idx) && kv.second) {
+                kv.second->pinned = false;
+            }
+        }
+        for (auto &kv : sparse_rgs) {
+            if (kv.first.table_hash == table_hash && matches_col(kv.first.col_idx) && kv.second) {
+                kv.second->pinned = false;
+            }
+        }
+        if (pinned_bytes_out) *pinned_bytes_out = PinnedBytesLocked();
+        return 0;
     }
 
     void Clear() {

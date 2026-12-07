@@ -11,7 +11,7 @@ elif [ -f "${SCRIPT_DIR}/../../tqex/__init__.py" ]; then
     REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 else
     REPO_ROOT="${SCRIPT_DIR}/tqex_repo"
-    TQEX_REPO_URL="${TQEX_REPO_URL:-https://github.com/TenzzaLab/TQEX.git}"
+    TQEX_REPO_URL="${TQEX_REPO_URL:-https://github.com/TenzzaLab/TenzzaDB.git}"
     if command -v apt-get >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
         sudo apt-get update -y
         sudo apt-get install -y git curl build-essential cmake ninja-build python3-pip python3-venv

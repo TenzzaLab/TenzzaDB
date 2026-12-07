@@ -154,7 +154,7 @@ def _is_gpu_unavailable_error(message: str) -> bool:
 def _format_cli_error(arguments: argparse.Namespace, exception: Exception) -> str:
     message = str(exception).strip()
     if (
-        getattr(arguments, "mode", None) == "tqex-gpu"
+        getattr(arguments, "mode", None) in ("tqex-gpu", "gpu")
         and _is_gpu_unavailable_error(message)
         and "--mode tqex-hybrid --device cpu" not in message
     ):

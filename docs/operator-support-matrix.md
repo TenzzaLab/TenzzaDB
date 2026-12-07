@@ -115,9 +115,9 @@ Defined in `duckdb_extension/src/include/tqex_support.hpp`:
 
 ## 3. Resident GPU Column Store C ABI (1-to-1 Coverage of `tqex_gpu_column_store_c_api.h`)
 
-Entrypoint: `extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1()` (`native/include/tqex_gpu_column_store_c_api.h`, routed process-wide via `NativeAggregateBackend::FastGpuColumnStoreAPI()`) — **45 C ABI symbols total** (1 entrypoint + 23 store/compressed-upload/sparse-RG/dictionary/codec/arena-pool/invalidation/diagnostics functions + 21 `res_*` resident GPU operators; 100% covered below).
+Entrypoint: `extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1()` (`native/include/tqex_gpu_column_store_c_api.h`, routed process-wide via `NativeAggregateBackend::FastGpuColumnStoreAPI()`) — **47 C ABI symbols total** (1 entrypoint + 25 store/compressed-upload/sparse-RG/dictionary/codec/arena-pool/invalidation/pinning/diagnostics functions + 21 `res_*` resident GPU operators; 100% covered below).
 
-### 3.1 Store Management, Compressed Uploads, Sparse RowGroups, Codec, Arena Pool, Incremental Invalidation & Streaming GPU Global Dictionary Builder (23 C ABI Functions)
+### 3.1 Store Management, Compressed Uploads, Sparse RowGroups, Codec, Arena Pool, Incremental Invalidation, Pinning & Streaming GPU Global Dictionary Builder (25 C ABI Functions)
 
 | C ABI Member (`GpuColumnStoreAPI`) | Implementation File | Role & Supported Encodings |
 |---|---|---|
@@ -136,6 +136,8 @@ Entrypoint: `extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column
 | `clear_all` | `native/src/tqex_gpu_column_store.hip` | Releases all resident GPU columns, `GpuSparseRgCache` slices, and lazy sub-artifacts strictly outside `Store().mu` and resets VRAM residency accounting. |
 | `invalidate_table` | `native/src/tqex_gpu_column_store.hip`, `tqex_gpu_column_store_internal.hpp` | Incrementally evicts only resident columns and `GpuSparseRgCache` slices matching `table_hash` (freeing GPU memory outside `Store().mu`), preserving unrelated sibling tables GPU-resident on DML mutations. |
 | `evict_to_free` | `native/src/tqex_gpu_column_store.hip`, `tqex_gpu_column_store_internal.hpp` | Reclaims at least `target_free_bytes` of unpinned LRU resident columns and sparse RowGroup slices outside `Store().mu` during GPU VRAM OOM recovery. |
+| `set_table_pinned` | `native/src/tqex_gpu_column_store.hip`, `tqex_gpu_column_store_internal.hpp` | Explicitly marks resident columns/slices of `table_hash` (all or specific `col_ids`) as pinned (`<= 80%` of unified VRAM store budget, fail-closed `-2` on overflow) or unpinned; pinned entries are immune to LRU/`evict_to_free` eviction while still evicted by DML `invalidate_table`. |
+| `pinned_bytes` | `native/src/tqex_gpu_column_store.hip`, `tqex_gpu_column_store_internal.hpp` | Returns live total VRAM bytes currently pinned across full columns and `GpuSparseRgCache` slices. |
 | `resident_bytes` | `native/src/tqex_gpu_column_store.hip` | Returns total live GPU bytes occupied by resident columns, `GpuSparseRgCache` slices, and lazy sub-artifacts under `TQEX_GPU_STORE_BUDGET_BYTES`. |
 | `dict_builder_create` | `native/src/tqex_gpu_column_store.hip` | Creates a streaming GPU global dictionary builder (`COL_VARCHAR_DICT`) for `total_rows`. |
 | `dict_builder_push_dict_seg` | `native/src/tqex_gpu_column_store.hip` | Streams a DuckDB persistent dictionary-compressed row-group segment directly into the GPU global dictionary. |

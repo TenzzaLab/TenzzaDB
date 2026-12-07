@@ -1367,6 +1367,7 @@ bool NativeScanMorsel::CanUseHostWindow(const TqexExecutionSourceState &state) c
         state.resident_cache_build || plan.aggregate_backend.Metadata()->DeviceIndex()<0 ||
         (!keep_binary_window_raw && !state.CanReadRawVarchar(plan)) ||
         plan.filter_program || !plan.filter_clauses.empty() || plan.expression_program || plan.fused_expression_program ||
+        (!plan.string_filters.empty() && !IsSingleBinaryNonemptyWindow(plan)) ||
         !plan.expression_instructions.empty() || plan.string_case || !plan.string_transforms.empty() ||
         plan.ordered_sort_keys.empty() || plan.ordered_sort_keys.size()>2 || OrderedWindowLimit(plan)>32)
         return false;

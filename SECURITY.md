@@ -12,7 +12,7 @@ TQEX is a research project with a small native surface area, but the DuckDB exte
 
 ## How to report
 
-Use TQEX's [private vulnerability reporting form](https://github.com/TenzzaLab/TQEX/security/advisories/new). Do not open a public issue for a suspected vulnerability. If the private form is unavailable, contact a TenzzaLab organization owner through a privately published contact method before sharing technical details.
+Use TenzzaDB's [private vulnerability reporting form](https://github.com/TenzzaLab/TenzzaDB/security/advisories/new). Do not open a public issue for a suspected vulnerability. If the private form is unavailable, contact a TenzzaLab organization owner through a privately published contact method before sharing technical details.
 
 Include:
 

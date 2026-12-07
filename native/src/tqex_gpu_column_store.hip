@@ -462,6 +462,13 @@ static int StoreEvictToFree(uint64_t target_free_bytes, uint64_t *freed_bytes_ou
     return 0;
 }
 
+static int StoreSetTablePinned(uint64_t table_hash, const uint32_t *col_ids, uint32_t num_cols,
+                               int32_t pinned, uint64_t *pinned_bytes_out) {
+    return Store().SetTablePinned(table_hash, col_ids, num_cols, pinned != 0, pinned_bytes_out);
+}
+
+static uint64_t StorePinnedBytes() { return Store().PinnedBytes(); }
+
 // ============================================================================
 // 3b. Streaming Lock-Free Spin-Free GPU Global Dictionary Builder (COL_VARCHAR_DICT)
 // ============================================================================
@@ -4876,6 +4883,8 @@ extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1() {
 #endif
         StoreInvalidateTable,
         StoreEvictToFree,
+        StoreSetTablePinned,
+        StorePinnedBytes,
     };
     return &api;
 }
