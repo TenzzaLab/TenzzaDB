@@ -202,6 +202,27 @@ int32_t tqex_tcr_elementwise_where_v1(int32_t op_kind,
                                       TqexTcrColumnView *dst_out,
                                       int32_t device_id);
 
+/* --- Pure-C11 Zero-LibTorch Device Buffer Helpers (native/tcr/tcr_primitives_core.hip) --- */
+
+/* Allocates `bytes` bytes of device memory on `device_id` (0 bytes yields NULL + OK). */
+int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, int32_t device_id);
+
+/* Frees device memory previously allocated by `tqex_tcr_device_alloc_v1` (NULL is a no-op). */
+int32_t tqex_tcr_device_free_v1(void *d_ptr, int32_t device_id);
+
+/* Synchronous host-to-device copy (`bytes == 0` is a no-op). */
+int32_t tqex_tcr_memcpy_h2d_v1(void *d_dst, const void *h_src, uint64_t bytes, int32_t device_id);
+
+/* Synchronous device-to-host copy (`bytes == 0` is a no-op). */
+int32_t tqex_tcr_memcpy_d2h_v1(void *h_dst, const void *d_src, uint64_t bytes, int32_t device_id);
+
+/* Synchronous device byte memset (`bytes == 0` is a no-op). */
+int32_t tqex_tcr_device_memset_v1(void *d_dst, int32_t byte_value, uint64_t bytes,
+                                  int32_t device_id);
+
+/* Synchronizes the active GPU device. */
+int32_t tqex_tcr_device_sync_v1(int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

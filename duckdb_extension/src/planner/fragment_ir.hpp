@@ -115,6 +115,9 @@ struct FragmentNode {
           requires_binary_collation(false) {}
 };
 
+struct TcrExecNode;
+struct FragmentSubtreeMultiAggSpec;
+
 struct FragmentPlan {
     FragmentOwnershipMode ownership_mode;
     FragmentExecutionBackend backend;
@@ -128,13 +131,20 @@ struct FragmentPlan {
     bool has_stage_graph_bridge;
     // Optional bridge carrying an existing compiled NativePlan during incremental migration.
     std::shared_ptr<NativePlan> bridged_native_plan;
+    // Zero-LibTorch GPU relational execution tree (TcrFragmentExecutor over libtqex_rocm_fast.so).
+    std::shared_ptr<TcrExecNode> tcr_exec_root;
+    // Leaf resident fixed multi-aggregate / Top-N subtree spec (supersedes LegacySubtree).
+    std::shared_ptr<const FragmentSubtreeMultiAggSpec> subtree_multi_agg_spec;
+    int32_t gpu_device_id;
+    std::string forced_variant_id;
 
     FragmentPlan()
         : ownership_mode(FragmentOwnershipMode::WHOLE_QUERY_ROOT),
           backend(FragmentExecutionBackend::FAST_GPU_NATIVE),
           support_code(TqexSupportCode::NOT_EVALUATED),
           native_physical_children(0),
-          has_stage_graph_bridge(false) {}
+          has_stage_graph_bridge(false),
+          gpu_device_id(0) {}
 
     bool IsWholeQuery() const {
         return ownership_mode == FragmentOwnershipMode::WHOLE_QUERY_ROOT;

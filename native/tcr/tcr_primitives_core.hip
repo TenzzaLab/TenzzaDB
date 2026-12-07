@@ -1463,3 +1463,86 @@ extern "C" int32_t tqex_tcr_merge_sort_v1(const TqexTcrColumnView *keys_in,
     default: return TQEX_TCR_ERR_UNSUPPORTED_DTYPE;
     }
 }
+
+extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, int32_t device_id) {
+    using namespace tqex_tcr_core;
+    if (!d_ptr_out) return TQEX_TCR_ERR_INVALID_ARG;
+    *d_ptr_out = nullptr;
+    const int32_t dev_rc = ValidateDevice(device_id);
+    if (dev_rc != TQEX_TCR_OK) return dev_rc;
+    if (bytes == 0u) return TQEX_TCR_OK;
+    if (bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return TQEX_TCR_ERR_OVERFLOW;
+    }
+    void *ptr = nullptr;
+    if (HipFail(hipMalloc(&ptr, static_cast<size_t>(bytes))) || !ptr) {
+        return TQEX_TCR_ERR_DEVICE_ALLOC;
+    }
+    *d_ptr_out = ptr;
+    return TQEX_TCR_OK;
+}
+
+extern "C" int32_t tqex_tcr_device_free_v1(void *d_ptr, int32_t device_id) {
+    using namespace tqex_tcr_core;
+    if (!d_ptr) return TQEX_TCR_OK;
+    const int32_t dev_rc = ValidateDevice(device_id);
+    if (dev_rc != TQEX_TCR_OK) return dev_rc;
+    if (HipFail(hipFree(d_ptr))) return TQEX_TCR_ERR_DEVICE_ALLOC;
+    return TQEX_TCR_OK;
+}
+
+extern "C" int32_t tqex_tcr_memcpy_h2d_v1(void *d_dst, const void *h_src, uint64_t bytes,
+                                          int32_t device_id) {
+    using namespace tqex_tcr_core;
+    const int32_t dev_rc = ValidateDevice(device_id);
+    if (dev_rc != TQEX_TCR_OK) return dev_rc;
+    if (bytes == 0u) return TQEX_TCR_OK;
+    if (!d_dst || !h_src) return TQEX_TCR_ERR_INVALID_ARG;
+    if (bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return TQEX_TCR_ERR_OVERFLOW;
+    }
+    if (HipFail(hipMemcpy(d_dst, h_src, static_cast<size_t>(bytes), hipMemcpyHostToDevice))) {
+        return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    }
+    return TQEX_TCR_OK;
+}
+
+extern "C" int32_t tqex_tcr_memcpy_d2h_v1(void *h_dst, const void *d_src, uint64_t bytes,
+                                          int32_t device_id) {
+    using namespace tqex_tcr_core;
+    const int32_t dev_rc = ValidateDevice(device_id);
+    if (dev_rc != TQEX_TCR_OK) return dev_rc;
+    if (bytes == 0u) return TQEX_TCR_OK;
+    if (!h_dst || !d_src) return TQEX_TCR_ERR_INVALID_ARG;
+    if (bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return TQEX_TCR_ERR_OVERFLOW;
+    }
+    if (HipFail(hipMemcpy(h_dst, d_src, static_cast<size_t>(bytes), hipMemcpyDeviceToHost))) {
+        return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    }
+    return TQEX_TCR_OK;
+}
+
+extern "C" int32_t tqex_tcr_device_memset_v1(void *d_dst, int32_t byte_value, uint64_t bytes,
+                                             int32_t device_id) {
+    using namespace tqex_tcr_core;
+    const int32_t dev_rc = ValidateDevice(device_id);
+    if (dev_rc != TQEX_TCR_OK) return dev_rc;
+    if (bytes == 0u) return TQEX_TCR_OK;
+    if (!d_dst) return TQEX_TCR_ERR_INVALID_ARG;
+    if (bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return TQEX_TCR_ERR_OVERFLOW;
+    }
+    if (HipFail(hipMemset(d_dst, byte_value, static_cast<size_t>(bytes)))) {
+        return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    }
+    return TQEX_TCR_OK;
+}
+
+extern "C" int32_t tqex_tcr_device_sync_v1(int32_t device_id) {
+    using namespace tqex_tcr_core;
+    const int32_t dev_rc = ValidateDevice(device_id);
+    if (dev_rc != TQEX_TCR_OK) return dev_rc;
+    if (HipFail(hipDeviceSynchronize())) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    return TQEX_TCR_OK;
+}
