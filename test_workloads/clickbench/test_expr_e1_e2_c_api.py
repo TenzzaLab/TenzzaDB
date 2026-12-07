@@ -785,7 +785,7 @@ def test_e2_aot_conditional_affine_sum(expr_lib, gpu):
 
 
 def test_e2_aot_temporal_extract_year_duckdb_parity(expr_lib, gpu):
-    con = duckdb.connect()
+    con = duckdb.connect(":memory:", config={"threads": "4"})
     # Edge timestamps: pre-1970, leap years, non-leap centuries, epoch boundaries, far future
     ts_literals = [
         "1600-02-29 23:59:59.999999",
@@ -867,7 +867,7 @@ def test_e2_aot_temporal_extract_year_duckdb_parity(expr_lib, gpu):
 
 
 def test_e2_aot_temporal_date_trunc_min_duckdb_parity(expr_lib, gpu):
-    con = duckdb.connect()
+    con = duckdb.connect(":memory:", config={"threads": "4"})
     edge_ts = np.array(
         [
             -2_208_988_799_999_999,  # 1900-01-01 00:00:00.000001

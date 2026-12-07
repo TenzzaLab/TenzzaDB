@@ -1067,7 +1067,7 @@ def test_three_valued_logic_coalesce_nullif_case_cast_temporal(
     np.testing.assert_array_equal(gpu.download(d_ci, 6, np.int32), np.array([3, 4, -3, -4, 1, -2]))
 
     # Temporal ops verified directly against DuckDB 1.3.0
-    con = duckdb.connect()
+    con = duckdb.connect(":memory:", config={"threads": "4"})
     date_days = np.array([-719162, -1, 0, 10957, 19782, 20454], dtype=np.int32)
     in_dates = _upload_fixed_col(gpu, date_days, TQEX_TCR_I32)
     dst_yr, d_yr, _ = _alloc_fixed_dst(gpu, len(date_days), TQEX_TCR_I64, 8)
@@ -1200,7 +1200,7 @@ def test_string_pred_ref_slice_lit_and_utf8_substr(
     dst2, d_data2, d_off2, _, d_val2 = _alloc_varchar_dst(gpu, n, 256)
     assert _eval_engine(expr_lib, engine, prog_dyn, [in_str, in_st, in_ln], dst2) == TQEX_EXPR_OK
     got2 = _decode_varchar_dst(gpu, dst2, d_data2, d_off2, d_val2)
-    con = duckdb.connect()
+    con = duckdb.connect(":memory:", config={"threads": "4"})
     exp2 = [
         None
         if s is None

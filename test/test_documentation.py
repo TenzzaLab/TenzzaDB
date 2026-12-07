@@ -11,6 +11,8 @@ DOCUMENTED_PUBLIC_C_API_HEADERS: tuple[str, ...] = (
     "native/include/tqex_gpu_column_store_c_api.h",
     "native/include/tqex_gpu_codec_c_api.h",
     "native/include/tqex_tcr_primitives_c_api.h",
+    "native/include/tqex_string_engine_c_api.h",
+    "native/include/tqex_expr_engine_c_api.h",
 )
 
 
@@ -192,6 +194,11 @@ def test_operator_support_matrix_covers_resident_c_abi_and_fused_families():
     assert "tqex_tcr_primitives_abi_version_v1" in matrix
     assert "tqex_tcr_gather_v1" in matrix
     assert "tqex_tcr_reduce_by_key_v1" in matrix
+    assert "tqex_string_engine_abi_version_v1" in matrix
+    assert "tqex_string_tcr_flat_eval_v1" in matrix
+    assert "tqex_expr_engine_abi_version_v1" in matrix
+    assert "tqex_expr_eval_vm_v1" in matrix
+    assert "tqex_expr_eval_microtile_v1" in matrix
 
     # 2. Every literal RecordExecutionPath("fused", "...") and ungrouped_fused_family string
     fused_families: set[str] = set()

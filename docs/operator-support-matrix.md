@@ -290,3 +290,24 @@ Zero-LibTorch native GPU primitives live in `libtqex_rocm_fast.so` (backed by po
 | `tqex_tcr_reduce_by_key_v1` | Adv 8 — Reduce-By-Key | Validity-aware `COUNT`, `SUM`, carry-safe 128-bit `SUM_I128`, and DuckDB total-order `MIN`/`MAX` (`NaN > +Inf`) |
 | `tqex_tcr_histogram_scatter_v1` | Adv 9 — Histogram / Scatter | Bounds-checked `bincount` and wave32/wave64-safe atomic `scatter_add` (`I64`/`U64`/`F64`) |
 | `tqex_tcr_elementwise_where_v1` | Adv 10 — Elementwise / Bitmask | `WHERE`, `ARANGE`, `CAT`, `FILL`, and tail-masked `VALIDITY_AND`/`VALIDITY_OR`/`VALIDITY_NOT` |
+
+---
+
+## 9. General 5-Layer GPU String Engine (`tqex_string_engine_c_api.h`) & 4-Variant GPU Expr Engine (`tqex_expr_engine_c_api.h`)
+
+All 5 String Engine layers (`S1..S5`) and all 4 Expr Engine variants (`E1..E4`) live exclusively inside zero-LibTorch `libtqex_rocm_fast.so`, enforce DuckDB 1.3.0 semantics (`native/runtime/duckdb_semantics.hpp`), and strictly fail closed on non-binary string collations (`TQEX_STRING_ERR_NON_BINARY_COLLATION` / `TQEX_EXPR_ERR_NON_BINARY_COLLATION`):
+
+| Exported C ABI Function | Header | Layer / Variant & Semantics |
+|---|---|---|
+| `tqex_string_engine_abi_version_v1` | `native/include/tqex_string_engine_c_api.h` | ABI Probe — returns `TQEX_STRING_ENGINE_ABI_VERSION` (`1`) |
+| `tqex_string_eval_compressed_v1` | `native/include/tqex_string_engine_c_api.h` | `S1` Compressed — O(\|dict\|) `LocalDict`, 2 KB `__shared__` `FSST` (`STRLEN`, UTF-8 `LENGTH`, `sym_has_nl[4]` host extract, register-only streaming matcher) |
+| `tqex_string_tcr_flat_eval_v1` | `native/include/tqex_string_engine_c_api.h` | `S2` TCR Flat — coalesced byte-parallel Head+Tail prefilter, `bucketize` cross-row boundary filter, multi-`%` Step-Like, DuckDB 1.3.0 UTF-8 `SUBSTRING` |
+| `tqex_string_radix257_keys_v1` | `native/include/tqex_string_engine_c_api.h` | `S3` Radix-257 — Base-257 7-byte order-preserving key (`0 = EOS`, embedded `\x00` safe) + 8-byte big-endian `Prefix64` sentinel |
+| `tqex_string_radix257_compare_v1` | `native/include/tqex_string_engine_c_api.h` | `S3` Radix-257 — exact byte-for-byte tie-breaker for strings `> 7` bytes |
+| `tqex_string_lex_dict_eval_v1` | `native/include/tqex_string_engine_c_api.h` | `S4` Exact-Lex Dict — order-preserving `int32` codes (`0=NULL`, `1=""`) + O(log U) range comparisons + bounded Predicate/Transform LUTs |
+| `tqex_string_bloom_topk_v1` | `native/include/tqex_string_engine_c_api.h` | `S5` Bloom Top-K — 2-level L2 Blocked Bloom heavy-hitter filter + exact hash verification + late `LIMIT + OFFSET` RowID materialization |
+| `tqex_expr_engine_abi_version_v1` | `native/include/tqex_expr_engine_c_api.h` | ABI Probe — returns `TQEX_EXPR_ENGINE_ABI_VERSION` (`1`) |
+| `tqex_expr_eval_lift_v1` | `native/include/tqex_expr_engine_c_api.h` | `E1` Lift — algebraic linearity `SUM(a*x+b*y+c)`, strictly `!seg_has_null`-gated RLE per-run lift, dictionary-domain lift |
+| `tqex_expr_eval_aot_v1` | `native/include/tqex_expr_engine_c_api.h` | `E2` TileLang AOT — fused conditional-affine `CASE WHEN`, temporal `EXTRACT`/`DATE_TRUNC`, checked `DECIMAL` revenue |
+| `tqex_expr_eval_vm_v1` | `native/include/tqex_expr_engine_c_api.h` | `E3` Bytecode VM — `< 2 KB` `__shared__` program, 64-bit `reg[16]` + 3-valued `valid_mask` + VARCHAR slices + atomic overflow -> `OutOfRangeException` |
+| `tqex_expr_eval_microtile_v1` | `native/include/tqex_expr_engine_c_api.h` | `E4` 64K Micro-Tile — `< 4 MiB` L2 VRAM evaluator for `INT128`/`DECIMAL(38,s)`, wide 64-reg DAGs, and streaming multi-stage `VARCHAR` |

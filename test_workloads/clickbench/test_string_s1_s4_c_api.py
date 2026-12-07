@@ -1110,7 +1110,7 @@ def test_s1_predicates_lengths_host_and_substring(str_lib, gpu, store_api, stora
     assert got_hosts == exp_hosts
 
     # 6. SUBSTRING_UTF8 verified directly against DuckDB 1.3.0
-    con = duckdb.connect()
+    con = duckdb.connect(":memory:", config={"threads": "4"})
     slice_cases = [
         (1, 3, 1),
         (2, 2, 1),
@@ -1365,7 +1365,7 @@ def test_s4_lex_dict_order_predicate_and_transform_luts(str_lib, gpu):
     assert got_h == exp_h
 
     # SUBSTRING_UTF8 against DuckDB 1.3.0
-    con = duckdb.connect()
+    con = duckdb.connect(":memory:", config={"threads": "4"})
     d_sub_buf = gpu.alloc(max(1, req_b * 2 + 4096))
     for start_pos, slice_len in ((1, 3), (0, 3), (-2, 2), (-10, 5), (-3, -1), (2, 0)):
         sl = TqexStringSliceDesc(start_pos=start_pos, slice_len=slice_len, is_utf8=1)

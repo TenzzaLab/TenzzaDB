@@ -898,7 +898,7 @@ def test_strlen_bytes_vs_length_utf8(s2_lib, gpu, out_dtype, np_dtype):
 
 
 def test_substring_utf8_and_byte_slice_parity_with_duckdb(s2_lib, gpu):
-    con = duckdb.connect()
+    con = duckdb.connect(":memory:", config={"threads": "4"})
     rows: list[str | None] = [
         "",
         None,
@@ -1060,7 +1060,7 @@ def test_substring_utf8_and_byte_slice_parity_with_duckdb(s2_lib, gpu):
 
 
 def test_host_extract_and_hash64(s2_lib, gpu):
-    con = duckdb.connect()
+    con = duckdb.connect(":memory:", config={"threads": "4"})
     rows: list[str | None] = [
         "http://example.com/a/b",
         "https://www.sub.domain.org/path?q=1",
