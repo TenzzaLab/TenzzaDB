@@ -72,17 +72,17 @@ TqexExecutionMode ParseTqexExecutionMode(const string &value) {
     if (normalized == "duckdb") {
         return TqexExecutionMode::DUCKDB;
     }
-    if (normalized == "tqex-gpu") {
+    if (normalized == "tqex-gpu" || normalized == "gpu") {
         return TqexExecutionMode::TQEX_GPU;
     }
-    if (normalized == "tqex-hybrid") {
+    if (normalized == "tqex-hybrid" || normalized == "hybrid") {
         return TqexExecutionMode::TQEX_HYBRID;
     }
     if (normalized == "auto") {
         return TqexExecutionMode::AUTO;
     }
     throw InvalidInputException(
-        "invalid tqex_execution_mode '%s'; expected duckdb, tqex-gpu, tqex-hybrid, or auto",
+        "invalid tqex_execution_mode '%s'; expected duckdb, auto, gpu (tqex-gpu), or hybrid (tqex-hybrid)",
         value);
 }
 

@@ -555,6 +555,14 @@ struct GpuColumnStoreAPI {
     // (strictly appended after arena_pool_stats to preserve existing ABI offsets).
     int (*invalidate_table)(uint64_t table_hash, uint64_t *freed_bytes_out);
     int (*evict_to_free)(uint64_t target_free_bytes, uint64_t *freed_bytes_out);
+
+    // Explicit VRAM column pinning (protected from LRU eviction, capped at <= 80% VRAM budget;
+    // strictly appended after evict_to_free to preserve existing ABI offsets).
+    // When col_ids == nullptr || num_cols == 0, applies to all resident columns of table_hash.
+    // Returns 0 on success, -2 if pinning would exceed the 80% VRAM pin cap, -1 on error.
+    int (*set_table_pinned)(uint64_t table_hash, const uint32_t *col_ids, uint32_t num_cols,
+                            int32_t pinned, uint64_t *pinned_bytes_out);
+    uint64_t (*pinned_bytes)();
 };
 
 } // namespace tqex_gpu_store

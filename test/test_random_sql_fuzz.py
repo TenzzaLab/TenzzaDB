@@ -903,6 +903,13 @@ def test_random_sql_auto_mode_unsupported_queries_fall_back_cleanly(tmp_path: Pa
             "GROUP BY seq.n ORDER BY seq.n ASC",
         ),
         FuzzQuery(
+            "window_bounded_frame",
+            f"SELECT {spec.col_id}, {spec.col_grp}, {spec.col_val}, "
+            f"SUM({spec.col_val}) OVER (PARTITION BY {spec.col_grp} ORDER BY {spec.col_id} ASC, {spec.col_val} ASC "
+            "ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING) AS win_sum "
+            f"FROM {t} ORDER BY {spec.col_grp} ASC, {spec.col_id} ASC, {spec.col_val} ASC, win_sum ASC LIMIT 20",
+        ),
+        FuzzQuery(
             "window_running_sum",
             f"SELECT {spec.col_dt}, COUNT(*) AS daily_cnt, "
             "SUM(COUNT(*)) OVER (ORDER BY "
@@ -926,6 +933,7 @@ def test_random_sql_auto_mode_unsupported_queries_fall_back_cleanly(tmp_path: Pa
             cand_results.append((rows, status))
 
     assert len(unsupported_queries) >= 2
+    must_fallback_tags = {"recursive_cte", "window_bounded_frame"}
     for query, ref_rows, (cand_rows, status) in zip(
         unsupported_queries, ref_results, cand_results
     ):
@@ -933,15 +941,19 @@ def test_random_sql_auto_mode_unsupported_queries_fall_back_cleanly(tmp_path: Pa
             cand_rows, ref_rows, query.sql, db_path=db_path
         )
         assert ok, f"Auto-fallback oracle mismatch on [{query.family_tag}]: {reason}"
-        assert status["selected_engine"] == "duckdb", (
-            f"Expected duckdb fallback on [{query.family_tag}], got {status}"
-        )
-        assert status["kernel_tier"] == "duckdb_fallback", (
-            f"Expected kernel_tier='duckdb_fallback' on [{query.family_tag}], got {status}"
-        )
-        assert status["operator_family"] == "duckdb", (
-            f"Expected operator_family='duckdb' on [{query.family_tag}], got {status}"
-        )
+        if query.family_tag in must_fallback_tags:
+            assert status["selected_engine"] == "duckdb", (
+                f"Expected duckdb fallback on [{query.family_tag}], got {status}"
+            )
+            assert status["kernel_tier"] == "duckdb_fallback", (
+                f"Expected kernel_tier='duckdb_fallback' on [{query.family_tag}], got {status}"
+            )
+            assert status["operator_family"] == "duckdb", (
+                f"Expected operator_family='duckdb' on [{query.family_tag}], got {status}"
+            )
+        else:
+            # Native GPU TcrWindow accelerates ROW_NUMBER/running SUM on GPU while CPU falls back cleanly.
+            assert status["selected_engine"] in {"tqex", "duckdb"}, status
 
 
 def test_random_sql_gpu_subtree_pushdown_200k(tmp_path: Path):

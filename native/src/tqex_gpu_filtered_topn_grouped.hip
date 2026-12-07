@@ -1767,7 +1767,9 @@ static int RunFilteredTopNFixedPrimaryFlex(
             // Strict '>' guarantees 100% tie-safety across secondary ORDER BY keys.
             break;
         }
-        const uint32_t take_b = std::min<uint32_t>(wave_sz, nblks - pos_b);
+        // Before cut_u is established, scan 1 block (<= 65,536 rows <= kMaxFlexTopNCands)
+        // so wave 0 can never overflow d_cands even on high-selectivity filters.
+        const uint32_t take_b = has_cut ? std::min<uint32_t>(wave_sz, nblks - pos_b) : 1u;
         if (hipMemsetAsync(d_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
         const unsigned grid = std::min<unsigned>(take_b * 4u, 4096u);
         FlexTopNWaveCollectKernel<<<grid, 256, 0, stream>>>(
@@ -1780,7 +1782,13 @@ static int RunFilteredTopNFixedPrimaryFlex(
             hipStreamSynchronize(stream) != hipSuccess) {
             return -1;
         }
-        if (got > kMaxFlexTopNCands) return 1;
+        if (got > kMaxFlexTopNCands) {
+            if (take_b > 1u) {
+                wave_sz = 1u;
+                continue;
+            }
+            return 1;
+        }
         if (got > 0u) {
             const size_t prev = accum.size();
             accum.resize(prev + got);

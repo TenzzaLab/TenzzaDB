@@ -1340,6 +1340,14 @@ static bool TryGpuUnorderedGroupedLimit(ExecutionContext &ctx, const NativePlan 
         }
     }
 
+    // If Pass 2 could not use GPU probing and pruned 0 RowGroups (e.g., nullable fixed key seeds
+    // spanning the table), hand off to TryGpuCompositeStrCount so unordered LIMIT runs on GPU
+    // compressed columns (`COL_FIXED_COMP` + `COL_VARCHAR_NATIVE_COMP`).
+    if (!pass2_done && pr2.pruned_rgs == 0u && has_str_key && num_int_keys <= 2u &&
+        target_window <= 64u && store->res_composite_str_count_topn != nullptr) {
+        return false;
+    }
+
     // Sub-path 2A-2: RowGroup-pruned fixed-key-first host scan (handles seed_has_null, small/pruned
     // RG sets, >32 seeds, or high-multiplicity seeds while skipping string loads on non-matching RGs/rows).
     if (!pass2_done) {

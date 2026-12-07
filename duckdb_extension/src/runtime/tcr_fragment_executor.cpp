@@ -216,7 +216,18 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
         node->kind = TcrExecNodeKind::SEQ_SCAN;
         node->table_index = get.table_index;
         node->table_function = get.function;
-        node->bind_data = get.bind_data ? get.bind_data->Copy() : nullptr;
+        if (get.bind_data) {
+            try {
+                node->bind_data = get.bind_data->Copy();
+            } catch (const std::exception &ex) {
+                fail_reason =
+                    std::string("TableFunctionData::Copy unsupported for ") + get.function.name +
+                    ": " + ex.what();
+                return nullptr;
+            }
+        } else {
+            node->bind_data = nullptr;
+        }
         node->column_ids = get.GetColumnIds();
         node->projection_ids = get.projection_ids;
         node->scan_returned_types = get.returned_types;
