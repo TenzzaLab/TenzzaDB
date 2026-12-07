@@ -288,6 +288,16 @@ def load_lib():
     return lib
 
 
+try:
+    import pytest as _pytest
+
+    @_pytest.fixture(scope="module")
+    def lib():
+        return load_lib()
+except ImportError:
+    pass
+
+
 def test_fixed_reduce(lib):
     api = lib.tqex_tl_fixed_reduce_v1().contents
     rng = np.random.default_rng(42)
@@ -2108,6 +2118,175 @@ def test_res_grouped_fixed_multi_agg(lib):
     print(f"PASS: test_res_grouped_fixed_multi_agg (ungrouped+128b+calendar+NULLs+direct+hash+1.1M auto-retry+4-thread in {dt_ms:.1f}ms)")
 
 
+def test_tl_expr_aot_primfuncs(lib):
+    """Verify TileLang lowering and live GPU execution of the 3 AOT expr PrimFuncs."""
+    import math
+    import struct
+    import subprocess
+    from pathlib import Path
+
+    # 1. Verify TileLang registry & dual-backend lowering in an isolated subprocess so
+    # importing tilelang/torch never pollutes the zero-LibTorch ctypes GPU runtime process.
+    tl_dir = str(Path(__file__).resolve().parent)
+    lower_probe = (
+        f"import sys\nsys.path.insert(0, {tl_dir!r})\n"
+        "import tcr_fused_ops\nfrom tilelang.engine import lower\n"
+        "expected = {'tl_expr_cond_affine_f64': 4096, 'tl_expr_date_trunc_min_i64': 0, 'tl_expr_decimal_revenue_i64': 6144}\n"
+        "reg = {name: (builder, smem) for name, builder, smem in tcr_fused_ops.ALL_KERNELS}\n"
+        "assert len(reg) >= 28\n"
+        "for name, want_smem in expected.items():\n"
+        "    assert name in reg and reg[name][1] == want_smem\n"
+        "    fn = reg[name][0]()\n"
+        "    cu = lower(fn, target='cuda', enable_device_compile=False).kernel_source\n"
+        "    hip = lower(fn, target={'kind': 'hip', 'mcpu': 'gfx1100'}, enable_device_compile=False).kernel_source\n"
+        "    assert f'{name}_kernel' in cu and f'{name}_kernel' in hip\n"
+    )
+    subprocess.run([sys.executable, "-c", lower_probe], check=True)
+
+    # 2. Live GPU execution via libtqex_rocm_fast.so (zero LibTorch)
+    class _ColView(ctypes.Structure):
+        _fields_ = [
+            ("data", ctypes.c_void_p),
+            ("offsets", ctypes.c_void_p),
+            ("lengths", ctypes.c_void_p),
+            ("valid_bits", ctypes.c_void_p),
+            ("row_count", ctypes.c_uint64),
+            ("byte_count", ctypes.c_uint64),
+            ("dtype", ctypes.c_int32),
+            ("storage_kind", ctypes.c_int32),
+            ("has_nulls", ctypes.c_uint8),
+            ("_pad", ctypes.c_uint8 * 7),
+            ("ref_table_hash", ctypes.c_uint64),
+            ("ref_table_rows", ctypes.c_uint64),
+            ("ref_col_idx", ctypes.c_uint32),
+            ("_pad2", ctypes.c_uint32),
+        ]
+
+    lib.tqex_expr_engine_abi_version_v1.argtypes = []
+    lib.tqex_expr_engine_abi_version_v1.restype = ctypes.c_uint32
+    assert lib.tqex_expr_engine_abi_version_v1() == 1
+
+    lib.tqex_expr_eval_aot_v1.argtypes = [
+        ctypes.c_int32,
+        ctypes.POINTER(_ColView),
+        ctypes.c_uint32,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.POINTER(_ColView),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_int32,
+    ]
+    lib.tqex_expr_eval_aot_v1.restype = ctypes.c_int32
+
+    maps = Path("/proc/self/maps").read_text(encoding="utf-8", errors="replace")
+    rt_lib, prefix = None, "cuda"
+    for line in maps.splitlines():
+        parts = line.split(maxsplit=5)
+        if len(parts) < 6:
+            continue
+        p = parts[5].strip()
+        if "libcudart.so" in p and Path(p).is_file():
+            rt_lib, prefix = ctypes.CDLL(p), "cuda"
+            break
+        if "libamdhip64.so" in p and Path(p).is_file():
+            rt_lib, prefix = ctypes.CDLL(p), "hip"
+            break
+    assert rt_lib is not None, "Could not bind GPU runtime library"
+    g_malloc = getattr(rt_lib, f"{prefix}Malloc")
+    g_malloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+    g_malloc.restype = ctypes.c_int
+    g_free = getattr(rt_lib, f"{prefix}Free")
+    g_free.argtypes = [ctypes.c_void_p]
+    g_free.restype = ctypes.c_int
+    g_memcpy = getattr(rt_lib, f"{prefix}Memcpy")
+    g_memcpy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    g_memcpy.restype = ctypes.c_int
+    g_sync = getattr(rt_lib, f"{prefix}DeviceSynchronize")
+    g_sync.argtypes = []
+    g_sync.restype = ctypes.c_int
+
+    ptrs: list[int] = []
+
+    def alloc(nbytes: int) -> int:
+        p = ctypes.c_void_p(0)
+        assert g_malloc(ctypes.byref(p), max(1, nbytes)) == 0
+        ptrs.append(int(p.value))
+        return int(p.value)
+
+    def upload(arr: np.ndarray) -> int:
+        c = np.ascontiguousarray(arr)
+        addr = alloc(int(c.nbytes))
+        if c.nbytes:
+            assert g_memcpy(ctypes.c_void_p(addr), ctypes.c_void_p(int(c.ctypes.data)), int(c.nbytes), 1) == 0
+        return addr
+
+    def download(addr: int, n: int, dt) -> np.ndarray:
+        out = np.empty(n, dtype=dt)
+        if out.nbytes:
+            assert g_memcpy(ctypes.c_void_p(int(out.ctypes.data)), ctypes.c_void_p(addr), int(out.nbytes), 2) == 0
+        return out
+
+    def pack_bits(mask: np.ndarray) -> np.ndarray:
+        nw = (len(mask) + 63) // 64
+        pad = np.zeros(nw * 64, dtype=np.uint8)
+        pad[: len(mask)] = mask.astype(np.uint8)
+        return np.packbits(pad, bitorder="little").view(np.uint64)
+
+    try:
+        rng = np.random.default_rng(202607)
+        n = 40_009
+
+        # (a) tl_expr_cond_affine_f64
+        cond = (rng.random(n) > 0.4).astype(np.uint8)
+        x = rng.uniform(-100.0, 100.0, size=n).astype(np.float64)
+        cv = rng.random(n) > 0.1
+        xv = rng.random(n) > 0.1
+        a_val, b_val = 2.25, -4.5
+        a_bits = struct.unpack("<q", struct.pack("<d", a_val))[0]
+        b_bits = struct.unpack("<q", struct.pack("<d", b_val))[0]
+        in_ca = (_ColView * 2)(
+            _ColView(data=upload(cond), valid_bits=upload(pack_bits(cv)), row_count=n, dtype=10, has_nulls=1),
+            _ColView(data=upload(x), valid_bits=upload(pack_bits(xv)), row_count=n, dtype=9, has_nulls=1),
+        )
+        out_ca = ctypes.c_double(0.0)
+        assert lib.tqex_expr_eval_aot_v1(0, in_ca, 2, a_bits, b_bits, None, ctypes.byref(out_ca), 0) == 0
+        want_ca = float(np.sum(np.where(cv & (cond != 0) & xv, a_val * x + b_val, 0.0)))
+        assert math.isclose(out_ca.value, want_ca, rel_tol=1e-10, abs_tol=1e-6)
+
+        # (b) tl_expr_date_trunc_min_i64 (positive + negative pre-1970 timestamps)
+        ts = np.array([-60_000_001, -60_000_000, -1, 0, 59_999_999, 60_000_000, 123_456_789], dtype=np.int64)
+        d_ts_out = alloc(ts.nbytes)
+        in_dt = _ColView(data=upload(ts), row_count=len(ts), dtype=3)
+        dst_dt = _ColView(data=d_ts_out, row_count=len(ts), dtype=3)
+        assert lib.tqex_expr_eval_aot_v1(2, ctypes.byref(in_dt), 1, 0, 0, ctypes.byref(dst_dt), None, 0) == 0
+        want_dt = np.array([-120_000_000, -60_000_000, -60_000_000, 0, 0, 60_000_000, 120_000_000], dtype=np.int64)
+        np.testing.assert_array_equal(download(d_ts_out, len(ts), np.int64), want_dt)
+
+        # (c) tl_expr_decimal_revenue_i64 (exact sum + overflow detection)
+        p_arr = rng.integers(-100_000, 200_000, size=n, dtype=np.int64)
+        d_arr = rng.integers(0, 15, size=n, dtype=np.int64)
+        in_dec = (_ColView * 2)(
+            _ColView(data=upload(p_arr), row_count=n, dtype=3),
+            _ColView(data=upload(d_arr), row_count=n, dtype=3),
+        )
+        out_dec = ctypes.c_double(0.0)
+        assert lib.tqex_expr_eval_aot_v1(3, in_dec, 2, 100, 0, None, ctypes.byref(out_dec), 0) == 0
+        want_dec = float(sum(int(p) * (100 - int(d)) for p, d in zip(p_arr.tolist(), d_arr.tolist())))
+        assert math.isclose(out_dec.value, want_dec, rel_tol=1e-12)
+
+        in_ovf = (_ColView * 2)(
+            _ColView(data=upload(np.array([(1 << 62)], dtype=np.int64)), row_count=1, dtype=3),
+            _ColView(data=upload(np.array([0], dtype=np.int64)), row_count=1, dtype=3),
+        )
+        assert lib.tqex_expr_eval_aot_v1(3, in_ovf, 2, 100, 0, None, ctypes.byref(out_dec), 0) == -5
+    finally:
+        g_sync()
+        for addr in reversed(ptrs):
+            g_free(ctypes.c_void_p(addr))
+
+    print("PASS: test_tl_expr_aot_primfuncs (dual-backend lowering + cond_affine + date_trunc_min + decimal_revenue)")
+
+
 if __name__ == "__main__":
     lib = load_lib()
     test_fixed_reduce(lib)
@@ -2120,4 +2299,5 @@ if __name__ == "__main__":
     test_fsst_gpu_pipeline(lib)
     test_gpu_column_store_operators(lib)
     test_res_grouped_fixed_multi_agg(lib)
+    test_tl_expr_aot_primfuncs(lib)
     print("ALL TILELANG TCR OPERATOR & RESIDENT COLUMN STORE TESTS PASSED!")
