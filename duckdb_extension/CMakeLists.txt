@@ -102,9 +102,10 @@ add_test(
 add_executable(
   tqex_native_row_topn_backend_test EXCLUDE_FROM_ALL
   test/native_aggregate_backend_row_topn_test.cpp
-  src/tqex/native_aggregate_backend.cpp)
+  src/tqex/native_aggregate_backend.cpp
+  ${TQEX_C_ABI_BRIDGE_SOURCES})
 target_include_directories(
-  tqex_native_row_topn_backend_test PRIVATE src/include)
+  tqex_native_row_topn_backend_test PRIVATE src src/include)
 target_link_libraries(
   tqex_native_row_topn_backend_test PRIVATE duckdb ${CMAKE_DL_LIBS})
 set_target_properties(
@@ -114,9 +115,10 @@ set_target_properties(
 add_executable(
   tqex_native_grouped_topn_pipeline_backend_test EXCLUDE_FROM_ALL
   test/native_aggregate_backend_grouped_topn_pipeline_test.cpp
-  src/tqex/native_aggregate_backend.cpp)
+  src/tqex/native_aggregate_backend.cpp
+  ${TQEX_C_ABI_BRIDGE_SOURCES})
 target_include_directories(
-  tqex_native_grouped_topn_pipeline_backend_test PRIVATE src/include)
+  tqex_native_grouped_topn_pipeline_backend_test PRIVATE src src/include)
 target_link_libraries(
   tqex_native_grouped_topn_pipeline_backend_test PRIVATE duckdb ${CMAKE_DL_LIBS})
 set_target_properties(
@@ -126,9 +128,10 @@ set_target_properties(
 add_executable(
   tqex_native_string_transform_dictionary_backend_test EXCLUDE_FROM_ALL
   test/native_aggregate_backend_string_transform_dictionary_test.cpp
-  src/tqex/native_aggregate_backend.cpp)
+  src/tqex/native_aggregate_backend.cpp
+  ${TQEX_C_ABI_BRIDGE_SOURCES})
 target_include_directories(
-  tqex_native_string_transform_dictionary_backend_test PRIVATE src/include)
+  tqex_native_string_transform_dictionary_backend_test PRIVATE src src/include)
 target_link_libraries(
   tqex_native_string_transform_dictionary_backend_test
   PRIVATE duckdb ${CMAKE_DL_LIBS})
@@ -139,9 +142,10 @@ set_target_properties(
 add_executable(
   tqex_native_string_case_dictionary_backend_test EXCLUDE_FROM_ALL
   test/native_aggregate_backend_string_case_dictionary_test.cpp
-  src/tqex/native_aggregate_backend.cpp)
+  src/tqex/native_aggregate_backend.cpp
+  ${TQEX_C_ABI_BRIDGE_SOURCES})
 target_include_directories(
-  tqex_native_string_case_dictionary_backend_test PRIVATE src/include)
+  tqex_native_string_case_dictionary_backend_test PRIVATE src src/include)
 target_link_libraries(
   tqex_native_string_case_dictionary_backend_test
   PRIVATE duckdb ${CMAKE_DL_LIBS})
@@ -153,9 +157,10 @@ add_executable(
   tqex_string_case_category_cache_test EXCLUDE_FROM_ALL
   test/string_case_category_cache_test.cpp
   src/tqex/native_aggregate_backend.cpp
+  ${TQEX_C_ABI_BRIDGE_SOURCES}
   src/tqex/resident_varchar_dictionary_cache.cpp
   src/tqex/execution/string_case_category_cache.cpp)
-target_include_directories(tqex_string_case_category_cache_test PRIVATE src/include)
+target_include_directories(tqex_string_case_category_cache_test PRIVATE src src/include)
 target_link_libraries(tqex_string_case_category_cache_test PRIVATE duckdb ${CMAKE_DL_LIBS})
 set_target_properties(tqex_string_case_category_cache_test
   PROPERTIES CXX_STANDARD 11 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
@@ -163,9 +168,10 @@ set_target_properties(tqex_string_case_category_cache_test
 add_executable(
   tqex_native_count_window_backend_test EXCLUDE_FROM_ALL
   test/native_aggregate_backend_count_window_test.cpp
-  src/tqex/native_aggregate_backend.cpp)
+  src/tqex/native_aggregate_backend.cpp
+  ${TQEX_C_ABI_BRIDGE_SOURCES})
 target_include_directories(
-  tqex_native_count_window_backend_test PRIVATE src/include)
+  tqex_native_count_window_backend_test PRIVATE src src/include)
 target_link_libraries(
   tqex_native_count_window_backend_test PRIVATE duckdb ${CMAKE_DL_LIBS})
 set_target_properties(

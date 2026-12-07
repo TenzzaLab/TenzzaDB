@@ -88,6 +88,7 @@
 
 namespace duckdb {
 namespace tqex {
+class CompressedStorageSource;
 namespace exec_detail {
 
 constexpr int64_t NATIVE_GROUPED_UPDATE_MANY_AUTO_MAX_CAPACITY = 4096;
@@ -1094,6 +1095,11 @@ SourceResultType ExecuteGroupedAggregateScanPath(ExecutionContext &context, Data
 void FinalizeGenericGroupedOutput(const NativePlan *native_plan, TqexExecutionSourceState &state);
 SourceResultType EmitGroupedAggregateOutput(DataChunk &chunk, const NativePlan *native_plan, TqexExecutionSourceState &state);
 SourceResultType ExecuteNativeReadData(ExecutionContext &context, DataChunk &chunk, OperatorSourceInput &input, const NativePlan *native_plan, const shared_ptr<TqexClientContextState> &hook_state);
+
+// --- Pluggable direct storage factory bridge ---
+unique_ptr<duckdb::tqex::CompressedStorageSource> TryOpenDirectStorageSource(
+    ClientContext &context, const std::string &path, std::string *fail_reason = nullptr);
+void RecordDirectStorageTelemetry(const duckdb::tqex::CompressedStorageSource *source);
 
 } // namespace exec_detail
 } // namespace tqex

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Resident cache lifecycle, prewarm builders, and cache keys.
 #include "runtime/exec_internal.hpp"
+#include "storage/storage_source_factory.hpp"
 
 namespace duckdb {
 namespace tqex {
@@ -1491,6 +1492,23 @@ void TqexExecutionSourceState::CompleteJoinedAggregateCacheBuild() {
         }
     }
     joined_cache_build = false;
+}
+
+void RecordDirectStorageTelemetry(const CompressedStorageSource *source) {
+    if (!source) {
+        return;
+    }
+    SetStorageBackend(StorageBackendKindToName(source->BackendKind()));
+    SetStorageIoTransport(IoTransportKindToName(source->TransportKind()));
+}
+
+unique_ptr<CompressedStorageSource> TryOpenDirectStorageSource(
+    ClientContext &context, const std::string &path, std::string *fail_reason) {
+    auto source = StorageSourceFactory::CreateFromFilePath(context, path, fail_reason);
+    if (source) {
+        RecordDirectStorageTelemetry(source.get());
+    }
+    return source;
 }
 
 } // namespace exec_detail
