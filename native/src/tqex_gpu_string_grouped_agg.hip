@@ -3650,6 +3650,9 @@ __global__ void NativeStrDistFilterHotRowsKernel(
     auto flush_buf = [&]() {
         __syncthreads();
         const uint32_t raw_n = s_cnt;
+        // Latch raw_n across all warps before tx == 0 clears s_cnt so no warp diverges
+        // around the inner __syncthreads() or skips writing its slice of heavy_pairs.
+        __syncthreads();
         if (raw_n > 0u) {
             const uint32_t n = (raw_n <= kBufCap) ? raw_n : kBufCap;
             if (tx == 0u) {
@@ -3673,8 +3676,8 @@ __global__ void NativeStrDistFilterHotRowsKernel(
             } else {
                 loc_ovf = true;
             }
+            __syncthreads();
         }
-        __syncthreads();
     };
 
     auto push_rid = [&](uint64_t i, uint64_t ph) {
@@ -3902,6 +3905,9 @@ __global__ void NativeStrDistFlatHeavyKernel(
     auto flush_block_pairs = [&]() {
         __syncthreads();
         const uint32_t raw_n = s_pcnt;
+        // Latch raw_n across all warps before tx == 0 clears s_pcnt so no warp diverges
+        // around the inner __syncthreads() or skips writing its slice of heavy_pairs.
+        __syncthreads();
         if (raw_n > 0u) {
             const uint32_t n = (raw_n <= kSmemPairCap) ? raw_n : kSmemPairCap;
             if (tx == 0u) {
@@ -3925,8 +3931,8 @@ __global__ void NativeStrDistFlatHeavyKernel(
             } else {
                 loc_ovf = true;
             }
+            __syncthreads();
         }
-        __syncthreads();
     };
 
     auto push_pair = [&](uint64_t pair_val) {

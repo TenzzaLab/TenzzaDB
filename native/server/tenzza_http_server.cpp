@@ -736,8 +736,9 @@ private:
 // ---------------------------------------------------------------------------
 
 struct HttpRequest {
-    std::string method, path, query_string, body;
+    std::string method, path, query_string, http_version, body;
     std::unordered_map<std::string, std::string> headers;
+    bool keep_alive = false;
 };
 
 bool SendAll(int fd, const char *data, size_t len) {
@@ -750,19 +751,20 @@ bool SendAll(int fd, const char *data, size_t len) {
     return true;
 }
 
-void SendHttp(int fd, int code, const char *status, const char *ct, std::string_view body, std::string_view extra = "") {
+void SendHttp(int fd, int code, const char *status, const char *ct, std::string_view body,
+              std::string_view extra = "", bool keep_alive = false) {
     std::string hdr = "HTTP/1.1 ";
     AppendInteger(hdr, code);
     hdr.append(" ").append(status).append("\r\nContent-Type: ").append(ct).append("\r\nContent-Length: ");
     AppendInteger(hdr, body.size());
     if (!extra.empty()) hdr.append(extra);
-    hdr.append("\r\nConnection: close\r\n\r\n");
+    hdr.append(keep_alive ? "\r\nConnection: keep-alive\r\n\r\n" : "\r\nConnection: close\r\n\r\n");
     if (SendAll(fd, hdr.data(), hdr.size()) && !body.empty()) (void)SendAll(fd, body.data(), body.size());
 }
 
-void SendJsonErr(int fd, int code, const char *status, std::string_view msg) {
+void SendJsonErr(int fd, int code, const char *status, std::string_view msg, bool keep_alive = false) {
     std::string body = "{\"error\":"; AppendJsonString(body, msg); body.push_back('}');
-    SendHttp(fd, code, status, "application/json; charset=utf-8", body);
+    SendHttp(fd, code, status, "application/json; charset=utf-8", body, "", keep_alive);
 }
 
 std::string QueryParam(std::string_view qs, std::string_view key) {
@@ -812,20 +814,26 @@ bool ReadChunked(int fd, std::string &buf, size_t pos, std::string &out) {
     }
 }
 
-bool ReadHttpReq(int fd, HttpRequest &req, int &ec, std::string &emsg) {
+enum class ReadReqStatus { kOk, kEof, kError };
+
+ReadReqStatus ReadHttpReq(int fd, HttpRequest &req, int &ec, std::string &emsg) {
     std::string buf; buf.reserve(4096);
     size_t hend = std::string::npos;
     while ((hend = buf.find("\r\n\r\n")) == std::string::npos) {
-        if (buf.size() > kMaxHeaderBytes) { ec = 431; emsg = "HTTP headers too large"; return false; }
-        if (!RecvAppend(fd, buf)) { ec = 400; emsg = "incomplete HTTP request"; return false; }
+        if (buf.size() > kMaxHeaderBytes) { ec = 431; emsg = "HTTP headers too large"; return ReadReqStatus::kError; }
+        if (!RecvAppend(fd, buf)) {
+            if (buf.empty()) return ReadReqStatus::kEof;
+            ec = 400; emsg = "incomplete HTTP request"; return ReadReqStatus::kError;
+        }
     }
     const size_t bstart = hend + 4;
     const std::string_view hblk(buf.data(), hend);
     const size_t c0 = hblk.find("\r\n");
     const std::string_view rl = (c0 == std::string_view::npos) ? hblk : hblk.substr(0, c0);
     const size_t sp1 = rl.find(' '), sp2 = (sp1 == std::string_view::npos) ? std::string_view::npos : rl.find(' ', sp1 + 1);
-    if (sp1 == std::string_view::npos || sp2 == std::string_view::npos) { ec = 400; emsg = "malformed request line"; return false; }
+    if (sp1 == std::string_view::npos || sp2 == std::string_view::npos) { ec = 400; emsg = "malformed request line"; return ReadReqStatus::kError; }
     req.method = std::string(rl.substr(0, sp1));
+    req.http_version = std::string(rl.substr(sp2 + 1));
     const std::string_view tgt = rl.substr(sp1 + 1, sp2 - sp1 - 1);
     if (const size_t qm = tgt.find('?'); qm == std::string_view::npos) req.path = std::string(tgt);
     else { req.path = std::string(tgt.substr(0, qm)); req.query_string = std::string(tgt.substr(qm + 1)); }
@@ -839,29 +847,37 @@ bool ReadHttpReq(int fd, HttpRequest &req, int &ec, std::string &emsg) {
         }
         pos = nxt + 2;
     }
+    const bool is_http11 = (req.http_version.find("1.1") != std::string::npos);
+    if (auto it = req.headers.find("connection"); it != req.headers.end()) {
+        const std::string conn_hdr = ToLowerAscii(it->second);
+        req.keep_alive = (conn_hdr.find("close") == std::string::npos) &&
+                         (is_http11 || conn_hdr.find("keep-alive") != std::string::npos);
+    } else {
+        req.keep_alive = is_http11;
+    }
     if (auto it = req.headers.find("expect"); it != req.headers.end() && ToLowerAscii(it->second).find("100-continue") != std::string::npos) {
         constexpr char kCont[] = "HTTP/1.1 100 Continue\r\n\r\n"; (void)SendAll(fd, kCont, sizeof(kCont) - 1);
     }
     if (auto it = req.headers.find("transfer-encoding"); it != req.headers.end() && ToLowerAscii(it->second).find("chunked") != std::string::npos) {
-        if (!ReadChunked(fd, buf, bstart, req.body)) { ec = 400; emsg = "malformed chunked body"; return false; }
-        return true;
+        if (!ReadChunked(fd, buf, bstart, req.body)) { ec = 400; emsg = "malformed chunked body"; return ReadReqStatus::kError; }
+        return ReadReqStatus::kOk;
     }
     if (auto it = req.headers.find("content-length"); it != req.headers.end()) {
         size_t cl = 0;
         const auto r = std::from_chars(it->second.data(), it->second.data() + it->second.size(), cl);
-        if (r.ec != std::errc{} || r.ptr != it->second.data() + it->second.size()) { ec = 400; emsg = "invalid Content-Length"; return false; }
-        if (cl > kMaxBodyBytes) { ec = 413; emsg = "request body exceeds limit"; return false; }
+        if (r.ec != std::errc{} || r.ptr != it->second.data() + it->second.size()) { ec = 400; emsg = "invalid Content-Length"; return ReadReqStatus::kError; }
+        if (cl > kMaxBodyBytes) { ec = 413; emsg = "request body exceeds limit"; return ReadReqStatus::kError; }
         req.body.reserve(cl);
         if (buf.size() > bstart) req.body.append(buf, bstart, std::min(cl, buf.size() - bstart));
         while (req.body.size() < cl) {
             char tmp[8192];
             const ssize_t n = ::recv(fd, tmp, std::min(sizeof(tmp), cl - req.body.size()), 0);
-            if (n < 0) { if (errno == EINTR) continue; ec = 400; emsg = "recv error"; return false; }
-            if (n == 0) { ec = 400; emsg = "unexpected EOF reading body"; return false; }
+            if (n < 0) { if (errno == EINTR) continue; ec = 400; emsg = "recv error"; return ReadReqStatus::kError; }
+            if (n == 0) { ec = 400; emsg = "unexpected EOF reading body"; return ReadReqStatus::kError; }
             req.body.append(tmp, static_cast<size_t>(n));
         }
     }
-    return true;
+    return ReadReqStatus::kOk;
 }
 
 std::string FormatElapsed(double sec) {
@@ -947,48 +963,67 @@ private:
     }
 
     void HandleClient(int fd) {
-        HttpRequest req; int ec = 400; std::string emsg;
-        if (!ReadHttpReq(fd, req, ec, emsg)) {
-            SendJsonErr(fd, ec, ec == 431 ? "Request Header Fields Too Large" : ec == 413 ? "Payload Too Large" : "Bad Request", emsg);
-            return;
-        }
-        if (req.method == "GET") {
-            if (req.path == "/health") {
-                std::string b = "{\"status\":\"ok\",\"server\":\"cpp\",\"runtime_mode\":";
-                AppendJsonString(b, DetectRuntimeMode()); b.push_back('}');
-                SendHttp(fd, 200, "OK", "application/json; charset=utf-8", b);
-            } else if (req.path == "/data-size") {
-                std::string b = "{\"bytes\":"; AppendInteger(b, pool_.DataSizeBytes()); b.push_back('}');
-                SendHttp(fd, 200, "OK", "application/json; charset=utf-8", b);
-            } else if (req.path == "/status") {
-                SendHttp(fd, 200, "OK", "application/json; charset=utf-8", pool_.StatusJson());
-            } else SendJsonErr(fd, 404, "Not Found", "unknown endpoint: " + req.path);
-            return;
-        }
-        if (req.method == "POST") {
-            if (req.path == "/load") {
-                try {
-                    SendHttp(fd, 200, "OK", "application/json; charset=utf-8",
-                             "{\"status\":\"ok\",\"elapsed\":" + FormatElapsed(pool_.Load()) + "}");
-                } catch (const std::exception &ex) {
-                    SendJsonErr(fd, 500, "Internal Server Error", std::string("load failed: ") + ex.what());
+        for (int req_num = 0; !g_stop_requested.load(std::memory_order_acquire); ++req_num) {
+            if (req_num > 0) {
+                // Idle keep-alive timeout (5s) checked in 250ms slices so SIGTERM stops promptly.
+                bool ready = false;
+                for (int slice = 0; slice < 20 && !g_stop_requested.load(std::memory_order_acquire); ++slice) {
+                    struct pollfd pfd {fd, POLLIN, 0};
+                    const int rc = ::poll(&pfd, 1, 250);
+                    if (rc < 0) { if (errno == EINTR) continue; return; }
+                    if (rc > 0) {
+                        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) return;
+                        ready = true;
+                        break;
+                    }
                 }
-            } else if (req.path == "/query") HandleQuery(fd, req);
-            else SendJsonErr(fd, 404, "Not Found", "unknown endpoint: " + req.path);
-            return;
+                if (!ready) return;
+            }
+            HttpRequest req; int ec = 400; std::string emsg;
+            const ReadReqStatus st = ReadHttpReq(fd, req, ec, emsg);
+            if (st == ReadReqStatus::kEof) return;
+            if (st == ReadReqStatus::kError) {
+                SendJsonErr(fd, ec, ec == 431 ? "Request Header Fields Too Large" : ec == 413 ? "Payload Too Large" : "Bad Request", emsg, false);
+                return;
+            }
+            const bool ka = req.keep_alive && !g_stop_requested.load(std::memory_order_acquire);
+            if (req.method == "GET") {
+                if (req.path == "/health") {
+                    std::string b = "{\"status\":\"ok\",\"server\":\"cpp\",\"runtime_mode\":";
+                    AppendJsonString(b, DetectRuntimeMode()); b.push_back('}');
+                    SendHttp(fd, 200, "OK", "application/json; charset=utf-8", b, "", ka);
+                } else if (req.path == "/data-size") {
+                    std::string b = "{\"bytes\":"; AppendInteger(b, pool_.DataSizeBytes()); b.push_back('}');
+                    SendHttp(fd, 200, "OK", "application/json; charset=utf-8", b, "", ka);
+                } else if (req.path == "/status") {
+                    SendHttp(fd, 200, "OK", "application/json; charset=utf-8", pool_.StatusJson(), "", ka);
+                } else SendJsonErr(fd, 404, "Not Found", "unknown endpoint: " + req.path, ka);
+            } else if (req.method == "POST") {
+                if (req.path == "/load") {
+                    try {
+                        SendHttp(fd, 200, "OK", "application/json; charset=utf-8",
+                                 "{\"status\":\"ok\",\"elapsed\":" + FormatElapsed(pool_.Load()) + "}", "", ka);
+                    } catch (const std::exception &ex) {
+                        SendJsonErr(fd, 500, "Internal Server Error", std::string("load failed: ") + ex.what(), ka);
+                    }
+                } else if (req.path == "/query") HandleQuery(fd, req, ka);
+                else SendJsonErr(fd, 404, "Not Found", "unknown endpoint: " + req.path, ka);
+            } else {
+                SendJsonErr(fd, 405, "Method Not Allowed", "unsupported method: " + req.method, ka);
+            }
+            if (!ka) return;
         }
-        SendJsonErr(fd, 405, "Method Not Allowed", "unsupported method: " + req.method);
     }
 
-    void HandleQuery(int fd, const HttpRequest &req) {
+    void HandleQuery(int fd, const HttpRequest &req, bool keep_alive) {
         std::string sql;
         if (auto it = req.headers.find("content-type");
             it != req.headers.end() && ToLowerAscii(it->second).find("application/json") != std::string::npos) {
             std::string perr;
-            if (!ExtractSqlFromJson(req.body, sql, perr)) { SendJsonErr(fd, 400, "Bad Request", perr); return; }
+            if (!ExtractSqlFromJson(req.body, sql, perr)) { SendJsonErr(fd, 400, "Bad Request", perr, keep_alive); return; }
         } else sql = req.body;
         sql = Trim(sql);
-        if (sql.empty()) { SendJsonErr(fd, 400, "Bad Request", "empty SQL query"); return; }
+        if (sql.empty()) { SendJsonErr(fd, 400, "Bad Request", "empty SQL query", keep_alive); return; }
 
         const std::string fmt = ToLowerAscii(QueryParam(req.query_string, "format"));
         const auto acc_it = req.headers.find("accept");
@@ -1000,7 +1035,7 @@ private:
 
         const QueryResult res = pool_.ExecuteQuery(sql, !want_tsv, trace);
         if (!res.ok) {
-            SendJsonErr(fd, res.http_status, res.http_status == 400 ? "Bad Request" : "Internal Server Error", res.error_message);
+            SendJsonErr(fd, res.http_status, res.http_status == 400 ? "Bad Request" : "Internal Server Error", res.error_message, keep_alive);
             return;
         }
         const std::string el = FormatElapsed(res.elapsed_sec);
@@ -1014,7 +1049,7 @@ private:
         if (want_tsv) {
             std::string b = res.tsv_output;
             if (!b.empty() && b.back() != '\n') b.push_back('\n');
-            SendHttp(fd, 200, "OK", "text/tab-separated-values; charset=utf-8", b, extra);
+            SendHttp(fd, 200, "OK", "text/tab-separated-values; charset=utf-8", b, extra, keep_alive);
             return;
         }
         std::string jb;
@@ -1028,7 +1063,7 @@ private:
             jb.append(",\"runtime_mode\":"); AppendJsonString(jb, res.runtime_mode);
         }
         jb.push_back('}');
-        SendHttp(fd, 200, "OK", "application/json; charset=utf-8", jb, extra);
+        SendHttp(fd, 200, "OK", "application/json; charset=utf-8", jb, extra, keep_alive);
     }
 
     ServerConfig cfg_;

@@ -533,7 +533,13 @@ struct GpuStoreManager {
         size_t free_b = 0, total_b = 0;
         if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
             const size_t reserve = (total_b >= (16ULL << 30)) ? (7ULL << 30) : (total_b / 3u);
-            budget_bytes = (total_b > reserve) ? (total_b - reserve) : (total_b / 2u);
+            const size_t total_cap = (total_b > reserve) ? (total_b - reserve) : (total_b / 2u);
+            // Respect actual free VRAM at init time so multi-stream ScratchArenaPool and
+            // concurrent dynamic scratch borrows always retain safe headroom.
+            const size_t free_reserve = (total_b >= (16ULL << 30)) ? (6ULL << 30) : (total_b / 4u);
+            const size_t free_cap =
+                (free_b > free_reserve) ? (free_b - free_reserve) : (free_b / 2u);
+            budget_bytes = std::max<size_t>(256ULL << 20, std::min(total_cap, free_cap));
         } else {
             budget_bytes = 12ULL << 30;
         }
