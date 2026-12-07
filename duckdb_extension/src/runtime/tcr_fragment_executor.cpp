@@ -1110,6 +1110,7 @@ void CollectTcrTreeVariantCaps(const TcrExecNode &node, TcrTreeVariantCaps &caps
 // ============================================================================
 
 TcrDeviceTable ExecuteTcrExecNode(TcrExecRuntimeState &state, const TcrExecNode &node) {
+    CheckQueryCancelled(state.exec_ctx.client);
     switch (node.kind) {
     case TcrExecNodeKind::SEQ_SCAN:
     case TcrExecNodeKind::DIRECT_STORAGE_SCAN:
@@ -1236,6 +1237,7 @@ void ExecuteTcrExecTreeOnGpu(ExecutionContext &exec_ctx, const TcrExecNode &root
                              const std::string &forced_variant, int32_t device_id,
                              ColumnDataCollection &out_collection, TcrExecutionStats &stats_out,
                              TqexClientContextState *hook_state) {
+    CheckQueryCancelled(exec_ctx.client);
     stats_out = TcrExecutionStats();
 
     // Ensure all zero-LibTorch native physical variants are registered in KernelRegistry.

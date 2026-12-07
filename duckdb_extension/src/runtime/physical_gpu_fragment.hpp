@@ -20,10 +20,36 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace duckdb {
+
+class PhysicalPlan;
+
 namespace tqex {
+
+struct GpuFragmentRuntimeTelemetry {
+    bool executed;
+    bool oom_cpu_fallback;
+    bool used_cpu_fallback;
+    uint64_t gpu_kernels;
+    double gpu_time_ms;
+    int64_t rg_pruned;
+    int64_t rg_loaded;
+    string executed_variant;
+    string executed_family;
+    string storage_backend;
+
+    GpuFragmentRuntimeTelemetry()
+        : executed(false),
+          oom_cpu_fallback(false),
+          used_cpu_fallback(false),
+          gpu_kernels(0ULL),
+          gpu_time_ms(0.0),
+          rg_pruned(0),
+          rg_loaded(0) {}
+};
 
 enum class StreamingStageKind : uint8_t {
     PASSTHROUGH = 0,
@@ -181,9 +207,12 @@ public:
                               shared_ptr<FragmentPlan> fragment_plan_p,
                               shared_ptr<const FragmentLeafSourceSpec> leaf_spec_p,
                               shared_ptr<TqexClientContextState> hook_state_p);
+    ~PhysicalGpuFragmentSource() override;
 
     string GetName() const override;
     InsertionOrderPreservingMap<string> ParamsToString() const override;
+    InsertionOrderPreservingMap<string> ExtraSourceParams(GlobalSourceState &gstate,
+                                                          LocalSourceState &lstate) const override;
 
     unique_ptr<GlobalSourceState> GetGlobalSourceState(ClientContext &context) const override;
     unique_ptr<LocalSourceState> GetLocalSourceState(ExecutionContext &context,
@@ -215,6 +244,10 @@ private:
     shared_ptr<FragmentPlan> fragment_plan;
     shared_ptr<const FragmentLeafSourceSpec> leaf_spec;
     shared_ptr<TqexClientContextState> hook_state;
+    mutable std::mutex telemetry_mu;
+    mutable GpuFragmentRuntimeTelemetry runtime_telemetry;
+    mutable std::mutex fallback_plan_mu;
+    mutable unique_ptr<PhysicalPlan> cached_fallback_plan;
 };
 
 // Non-leaf physical sink/source operator ingesting DuckDB DataChunks from child
@@ -230,6 +263,8 @@ public:
 
     string GetName() const override;
     InsertionOrderPreservingMap<string> ParamsToString() const override;
+    InsertionOrderPreservingMap<string> ExtraSourceParams(GlobalSourceState &gstate,
+                                                          LocalSourceState &lstate) const override;
 
     // Sink interface
     unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override;

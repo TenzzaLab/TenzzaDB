@@ -12,10 +12,13 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <mutex>
 #include <type_traits>
+#include <unordered_map>
 
 namespace tqex_tcr_core {
 namespace {
@@ -1464,6 +1467,52 @@ extern "C" int32_t tqex_tcr_merge_sort_v1(const TqexTcrColumnView *keys_in,
     }
 }
 
+namespace {
+
+struct TcrDeviceAllocTracker {
+    std::mutex mu;
+    std::unordered_map<void *, uint64_t> sizes;
+    uint64_t live_bytes = 0ULL;
+    uint64_t peak_bytes = 0ULL;
+};
+
+TcrDeviceAllocTracker &DeviceAllocTracker() {
+    static TcrDeviceAllocTracker tracker;
+    return tracker;
+}
+
+uint64_t ParseEnvU64OrZero(const char *name) {
+    const char *raw = std::getenv(name);
+    if (!raw || raw[0] == '\0') return 0ULL;
+    char *end = nullptr;
+    const unsigned long long val = std::strtoull(raw, &end, 10);
+    if (!end || *end != '\0') return 0ULL;
+    return static_cast<uint64_t>(val);
+}
+
+bool ExceedsConfiguredVramLimit(uint64_t live_bytes, uint64_t req_bytes) {
+    const uint64_t force_oom_bytes = ParseEnvU64OrZero("TQEX_TEST_FORCE_GPU_OOM_BYTES");
+    if (force_oom_bytes > 0ULL &&
+        (req_bytes >= force_oom_bytes ||
+         live_bytes > std::numeric_limits<uint64_t>::max() - req_bytes ||
+         (live_bytes + req_bytes) >= force_oom_bytes)) {
+        return true;
+    }
+    const uint64_t limit_mb = ParseEnvU64OrZero("TQEX_GPU_VRAM_LIMIT_MB");
+    if (limit_mb > 0ULL) {
+        const uint64_t limit_bytes =
+            (limit_mb > (std::numeric_limits<uint64_t>::max() >> 20u))
+                ? std::numeric_limits<uint64_t>::max()
+                : (limit_mb << 20u);
+        if (live_bytes > limit_bytes || req_bytes > (limit_bytes - live_bytes)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, int32_t device_id) {
     using namespace tqex_tcr_core;
     if (!d_ptr_out) return TQEX_TCR_ERR_INVALID_ARG;
@@ -1474,9 +1523,29 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
     if (bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
         return TQEX_TCR_ERR_OVERFLOW;
     }
+    {
+        auto &tr = DeviceAllocTracker();
+        std::lock_guard<std::mutex> lk(tr.mu);
+        if (ExceedsConfiguredVramLimit(tr.live_bytes, bytes)) {
+            return TQEX_TCR_ERR_DEVICE_ALLOC;
+        }
+        // Reserve atomically before hipMalloc so concurrent allocations cannot overshoot cap.
+        tr.live_bytes += bytes;
+        if (tr.live_bytes > tr.peak_bytes) {
+            tr.peak_bytes = tr.live_bytes;
+        }
+    }
     void *ptr = nullptr;
     if (HipFail(hipMalloc(&ptr, static_cast<size_t>(bytes))) || !ptr) {
+        auto &tr = DeviceAllocTracker();
+        std::lock_guard<std::mutex> lk(tr.mu);
+        tr.live_bytes = (bytes <= tr.live_bytes) ? (tr.live_bytes - bytes) : 0ULL;
         return TQEX_TCR_ERR_DEVICE_ALLOC;
+    }
+    {
+        auto &tr = DeviceAllocTracker();
+        std::lock_guard<std::mutex> lk(tr.mu);
+        tr.sizes[ptr] = bytes;
     }
     *d_ptr_out = ptr;
     return TQEX_TCR_OK;
@@ -1487,6 +1556,15 @@ extern "C" int32_t tqex_tcr_device_free_v1(void *d_ptr, int32_t device_id) {
     if (!d_ptr) return TQEX_TCR_OK;
     const int32_t dev_rc = ValidateDevice(device_id);
     if (dev_rc != TQEX_TCR_OK) return dev_rc;
+    {
+        auto &tr = DeviceAllocTracker();
+        std::lock_guard<std::mutex> lk(tr.mu);
+        auto it = tr.sizes.find(d_ptr);
+        if (it != tr.sizes.end()) {
+            tr.live_bytes = (it->second <= tr.live_bytes) ? (tr.live_bytes - it->second) : 0ULL;
+            tr.sizes.erase(it);
+        }
+    }
     if (HipFail(hipFree(d_ptr))) return TQEX_TCR_ERR_DEVICE_ALLOC;
     return TQEX_TCR_OK;
 }
@@ -1544,5 +1622,14 @@ extern "C" int32_t tqex_tcr_device_sync_v1(int32_t device_id) {
     const int32_t dev_rc = ValidateDevice(device_id);
     if (dev_rc != TQEX_TCR_OK) return dev_rc;
     if (HipFail(hipDeviceSynchronize())) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    return TQEX_TCR_OK;
+}
+
+extern "C" int32_t tqex_tcr_device_vram_stats_v1(uint64_t *live_bytes_out,
+                                                uint64_t *peak_bytes_out) {
+    auto &tr = DeviceAllocTracker();
+    std::lock_guard<std::mutex> lk(tr.mu);
+    if (live_bytes_out) *live_bytes_out = tr.live_bytes;
+    if (peak_bytes_out) *peak_bytes_out = tr.peak_bytes;
     return TQEX_TCR_OK;
 }

@@ -105,6 +105,9 @@ struct TcrDeviceTable {
 // Throws on non-OK status from TCR primitives C ABI.
 void CheckTcrStatus(int32_t status, const char *op_name);
 
+// Throws InterruptException immediately when the DuckDB ClientContext has been cancelled.
+void CheckQueryCancelled(const ClientContext &client);
+
 // Type mapping & sizing helpers.
 bool TryMapLogicalTypeToBridgeDType(const LogicalType &type, TqexTcrDType &out_dtype);
 uint64_t TcrDTypeElementBytes(TqexTcrDType dtype);

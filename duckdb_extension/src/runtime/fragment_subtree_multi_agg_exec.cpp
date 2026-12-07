@@ -3,6 +3,7 @@
 // COL_FIXED_COMP resident sharing, ScopedGpuUploadStripes, and fail-safe CPU fallback.
 // Schema-agnostic, strict -std=c++11, zero LibTorch dependency.
 #include "runtime/fragment_subtree_multi_agg_internal.hpp"
+#include "runtime/table_cache_invalidation.hpp"
 
 #include "tqex_execution_mode.hpp"
 #include "tqex_optimizer_hook.hpp"
@@ -119,35 +120,15 @@ const tqex_gpu_store::GpuColumnStoreAPI *ResolveSubtreeGpuStore() {
 }
 
 bool IsReadOnlyCheckpointedTableForSubtree(ClientContext &ctx, DuckTableEntry &dt) {
-    if (dt.deleted || !dt.ParentCatalog().GetAttached().IsReadOnly() || !dt.GetStorage().IsRoot()) {
+    if (dt.deleted || !dt.GetStorage().IsRoot()) {
         return false;
     }
-    auto &manager = dt.ParentCatalog().GetAttached().GetStorageManager();
-    if (!dynamic_cast<SingleFileStorageManager *>(&manager) || !manager.IsLoaded() ||
-        manager.InMemory() || manager.GetWALSize() != 0) {
-        return false;
-    }
-    return !LocalStorage::Get(DuckTransaction::Get(ctx, dt.catalog)).Find(dt.GetStorage());
+    return IsTableCleanForGpuResidentCache(ctx, dt);
 }
 
 // Matches TqexGpuTableHash bit-for-bit so whole-query and subtree operators share VRAM columns.
 uint64_t ComputeSubtreeGpuTableHash(DuckTableEntry &dt) {
-    uint64_t h = 0xCBF29CE484222325ULL;
-    auto mix_str = [&](const std::string &s) {
-        for (size_t i = 0; i < s.size(); ++i) {
-            h ^= static_cast<unsigned char>(s[i]);
-            h *= 0x100000001B3ULL;
-        }
-        h ^= 0xFFu;
-        h *= 0x100000001B3ULL;
-    };
-    mix_str(dt.ParentCatalog().GetAttached().GetStorageManager().GetDBPath());
-    mix_str(dt.schema.name);
-    mix_str(dt.name);
-    const uint64_t ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&dt.GetStorage()));
-    h ^= ptr;
-    h *= 0xBF58476D1CE4E5B9ULL;
-    return h ^ (h >> 31);
+    return ComputeVersionedGpuTableHash(dt);
 }
 
 } // namespace subtree_multi_agg_detail

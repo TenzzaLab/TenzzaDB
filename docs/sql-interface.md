@@ -132,6 +132,8 @@ The CLI renders concise, actionable errors on `stderr` without raw Python traceb
 | `--require-native` on unsupported SQL pattern | `1` | Exits `1` with zero `stdout` rows, printing `NATIVE_PLAN_UNAVAILABLE` and the exact support reason (e.g., `UNSUPPORTED_EXPRESSION`), with zero silent fallback. |
 | Unknown or ineligible `TQEX_FORCE_PHYSICAL_VARIANT` | `1` | Fails closed under `--require-native` with `UNSUPPORTED_OPERATION` and `UNKNOWN_PHYSICAL_VARIANT` / `INELIGIBLE_FORCED_VARIANT`. |
 | `--mode auto` on unsupported SQL pattern | `0` | Emits valid query rows on `stdout`; `--show-status` reports `"selected_engine": "duckdb"`, `"kernel_tier": "duckdb_fallback"`, `"operator_family": "duckdb"`, `"physical_variant": "duckdb"`. |
+| GPU VRAM OOM under `--mode auto` vs `--mode tqex-gpu` | `0` (`auto`) / `1` (`tqex-gpu`) | Evicts unpinned LRU GPU cache once and retries; if OOM persists, `--mode auto` falls back cleanly to DuckDB CPU inside the active transaction (`support_code="MEMORY_ADMISSION_REJECTED"`, `cpu_fallback_executions >= 1`, `0` VRAM leak), while `--mode tqex-gpu` / `--require-native` fails closed with `OutOfMemoryException("GPU_VRAM_OOM: ...")`. |
+| Query cancellation (`con.interrupt()` or HTTP `X-Query-Timeout-Ms`) | `InterruptException` / HTTP `408` | Aborts GPU execution cleanly with `0` VRAM leak; subsequent queries on the connection or HTTP server pool continue unaffected. |
 
 ---
 
@@ -187,6 +189,21 @@ Connection-local (`ScopedStorageStatsContext`, race-free under concurrent querie
 **Telemetry invariants**:
 - Calling `connection.status()` or `connection.storage_stats()` repeatedly returns identical snapshots (zero self-wipe).
 - Interleaving `PREPARE` and `EXECUTE` across TenzzaDB-native and DuckDB-fallback statements updates `selected_engine`, `kernel_tier`, `operator_family`, and `physical_variant` cleanly on every `EXECUTE`.
+
+### 3. Native `EXPLAIN` & `EXPLAIN ANALYZE` GPU Telemetry
+
+Both `EXPLAIN` and `EXPLAIN ANALYZE` (default text and `FORMAT JSON`) surface native GPU execution metadata directly on `TQEX_GPU_FRAGMENT_ROOT` / `TQEX_GPU_FRAGMENT_SOURCE` and `TQEX_EXECUTION` nodes without external tools:
+
+- Plan-time (`EXPLAIN`): `engine` (`TenzzaDB GPU`), `mode`, `backend`, `children`, `nodes`, `operator_family`, `variant`, `storage`.
+- Runtime (`EXPLAIN ANALYZE`): adds `gpu_kernels`, `gpu_time_ms`, `rg_pruned` / `rg_loaded` (when storage pruning occurred), and `oom_cpu_fallback: true` (if `auto` mode failed over to DuckDB CPU on GPU VRAM OOM).
+
+### 4. Writable Tables & Incremental GPU Cache Coherence
+
+Persistent writable `.duckdb` tables that have been checkpointed (`CHECKPOINT`) can execute on GPU while remaining strictly coherent under concurrent DML/DDL:
+
+- `INSERT` / `UPDATE` / `DELETE` / `CREATE TABLE` invalidate **only** the mutated table's cached GPU columns while preserving unmodified sibling tables GPU-resident.
+- Broad DDL (`ALTER` / `DROP` / `COPY` / `VACUUM` / `DETACH`) invalidates the active database cache cleanly; `CHECKPOINT` restores clean resident caching on the next query.
+- Set `TQEX_GPU_VRAM_LIMIT_MB` to cap live GPU VRAM allocation cleanly for capacity testing, or `BENCH_TQEX_QUERY_TIMEOUT_MS` / `X-Query-Timeout-Ms` on `tenzza_http_server` for request-level cancellation (`HTTP 408`).
 
 ---
 

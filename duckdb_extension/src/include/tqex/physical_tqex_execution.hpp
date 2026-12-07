@@ -4,6 +4,8 @@
 #include "duckdb/execution/physical_operator.hpp"
 #include "tqex/native_plan.hpp"
 
+#include <mutex>
+
 namespace duckdb {
 namespace tqex {
 
@@ -28,11 +30,21 @@ public:
                              OperatorSourceInput &input) const override;
     bool IsSource() const override;
     InsertionOrderPreservingMap<string> ParamsToString() const override;
+    InsertionOrderPreservingMap<string> ExtraSourceParams(GlobalSourceState &gstate,
+                                                          LocalSourceState &lstate) const override;
 
 private:
     SourceResultType ReadNativeData(ExecutionContext &, DataChunk &, OperatorSourceInput &) const;
     unique_ptr<NativePlan> native_plan;
     shared_ptr<TqexClientContextState> hook_state;
+    mutable std::mutex telemetry_mu;
+    mutable bool executed;
+    mutable double gpu_time_ms;
+    mutable int64_t rg_pruned;
+    mutable int64_t rg_loaded;
+    mutable string last_family;
+    mutable string last_variant;
+    mutable string last_storage_backend;
 };
 
 } // namespace tqex

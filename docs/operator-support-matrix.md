@@ -115,9 +115,9 @@ Defined in `duckdb_extension/src/include/tqex_support.hpp`:
 
 ## 3. Resident GPU Column Store C ABI (1-to-1 Coverage of `tqex_gpu_column_store_c_api.h`)
 
-Entrypoint: `extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1()` (`native/include/tqex_gpu_column_store_c_api.h`, routed process-wide via `NativeAggregateBackend::FastGpuColumnStoreAPI()`) — **43 C ABI symbols total** (1 entrypoint + 21 store/compressed-upload/sparse-RG/dictionary/codec/arena-pool/diagnostics functions + 21 `res_*` resident GPU operators; 100% covered below).
+Entrypoint: `extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1()` (`native/include/tqex_gpu_column_store_c_api.h`, routed process-wide via `NativeAggregateBackend::FastGpuColumnStoreAPI()`) — **45 C ABI symbols total** (1 entrypoint + 23 store/compressed-upload/sparse-RG/dictionary/codec/arena-pool/invalidation/diagnostics functions + 21 `res_*` resident GPU operators; 100% covered below).
 
-### 3.1 Store Management, Compressed Uploads, Sparse RowGroups, Codec, Arena Pool, Diagnostics & Streaming GPU Global Dictionary Builder (21 C ABI Functions)
+### 3.1 Store Management, Compressed Uploads, Sparse RowGroups, Codec, Arena Pool, Incremental Invalidation & Streaming GPU Global Dictionary Builder (23 C ABI Functions)
 
 | C ABI Member (`GpuColumnStoreAPI`) | Implementation File | Role & Supported Encodings |
 |---|---|---|
@@ -134,6 +134,8 @@ Entrypoint: `extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column
 | `gpu_decompress_batch` | `native/runtime/gpu_codec.hip` (`tqex_gpu_decompress_batch_v1`, `tqex_gpu_codec_probe_v1`) | Batched outer block codec decompression (`SNAPPY`, `LZ4_RAW`, optional dynamic `libnvcomp.so` `ZSTD`/`GZIP`) into host or VRAM buffers with strict per-tag bounds checking (`native/include/tqex_gpu_codec_c_api.h`). |
 | `arena_pool_stats` | `native/runtime/scratch_arena_pool.hip` (`tqex_gpu_arena_pool_stats_v1`) | Populates `TqexArenaPoolStats` (`total_slots`, `fast_slots`, `heavy_slots`, `active_*_slots`, `max_concurrent_active`, wait latencies, dynamic borrow bytes, and `single_flight_coalesced`) from the multi-stream `ScratchArenaPool`. |
 | `clear_all` | `native/src/tqex_gpu_column_store.hip` | Releases all resident GPU columns, `GpuSparseRgCache` slices, and lazy sub-artifacts strictly outside `Store().mu` and resets VRAM residency accounting. |
+| `invalidate_table` | `native/src/tqex_gpu_column_store.hip`, `tqex_gpu_column_store_internal.hpp` | Incrementally evicts only resident columns and `GpuSparseRgCache` slices matching `table_hash` (freeing GPU memory outside `Store().mu`), preserving unrelated sibling tables GPU-resident on DML mutations. |
+| `evict_to_free` | `native/src/tqex_gpu_column_store.hip`, `tqex_gpu_column_store_internal.hpp` | Reclaims at least `target_free_bytes` of unpinned LRU resident columns and sparse RowGroup slices outside `Store().mu` during GPU VRAM OOM recovery. |
 | `resident_bytes` | `native/src/tqex_gpu_column_store.hip` | Returns total live GPU bytes occupied by resident columns, `GpuSparseRgCache` slices, and lazy sub-artifacts under `TQEX_GPU_STORE_BUDGET_BYTES`. |
 | `dict_builder_create` | `native/src/tqex_gpu_column_store.hip` | Creates a streaming GPU global dictionary builder (`COL_VARCHAR_DICT`) for `total_rows`. |
 | `dict_builder_push_dict_seg` | `native/src/tqex_gpu_column_store.hip` | Streams a DuckDB persistent dictionary-compressed row-group segment directly into the GPU global dictionary. |
@@ -295,7 +297,7 @@ Zero-LibTorch native GPU primitives live in `libtqex_rocm_fast.so` (backed by po
 | `tqex_tcr_reduce_by_key_v1` | Adv 8 — Reduce-By-Key | Validity-aware `COUNT`, `SUM`, carry-safe 128-bit `SUM_I128`, and DuckDB total-order `MIN`/`MAX` (`NaN > +Inf`) |
 | `tqex_tcr_histogram_scatter_v1` | Adv 9 — Histogram / Scatter | Bounds-checked `bincount` and wave32/wave64-safe atomic `scatter_add` (`I64`/`U64`/`F64`) |
 | `tqex_tcr_elementwise_where_v1` | Adv 10 — Elementwise / Bitmask | `WHERE`, `ARANGE`, `CAT`, `FILL`, and tail-masked `VALIDITY_AND`/`VALIDITY_OR`/`VALIDITY_NOT` |
-| `tqex_tcr_device_alloc_v1` / `tqex_tcr_device_free_v1` | Device Memory | Portable HIP/CUDA device buffer allocation & deallocation (`libtqex_rocm_fast.so` only) |
+| `tqex_tcr_device_alloc_v1` / `tqex_tcr_device_free_v1` / `tqex_tcr_device_vram_stats_v1` | Device Memory & Tracking | Portable HIP/CUDA device buffer allocation, deallocation, `TQEX_GPU_VRAM_LIMIT_MB` enforcement, and live/peak VRAM byte accounting (`libtqex_rocm_fast.so` only) |
 | `tqex_tcr_memcpy_h2d_v1` / `tqex_tcr_memcpy_d2h_v1` | Device Transfer | Synchronous host-to-device & device-to-host copies (`libtqex_rocm_fast.so` only) |
 | `tqex_tcr_device_memset_v1` / `tqex_tcr_device_sync_v1` | Device Control | Synchronous device byte fill & device synchronization (`libtqex_rocm_fast.so` only) |
 

@@ -124,11 +124,25 @@ Implemented in `duckdb_extension/src/storage/` (strict `-std=c++11`, zero patche
      ```
      `Store().mu` remains metadata-only (evicted `shared_ptr` handles are destroyed outside the lock under unified `TQEX_GPU_STORE_BUDGET_BYTES` LRU accounting).
 2. **Zero-GIL C++ Multi-Threaded HTTP/TSV Server** (`native/server/tenzza_http_server.cpp`, built via `make build-server`):
-   - Lightweight POSIX-socket HTTP/1.1 server hosting one shared `duckdb::DuckDB` instance + per-worker `duckdb::Connection` pool (eliminating Python GIL contention under 10-connection concurrent QPS workloads) with full `/health`, `/load`, `/query`, and `/data-size` protocol parity.
+   - Lightweight POSIX-socket HTTP/1.1 server hosting one shared `duckdb::DuckDB` instance + per-worker `duckdb::Connection` pool (eliminating Python GIL contention under 10-connection concurrent QPS workloads) with full `/health`, `/load`, `/query`, `/status`, and `/data-size` protocol parity plus optional per-request `X-Query-Timeout-Ms` / `BENCH_TQEX_QUERY_TIMEOUT_MS` cancellation (`conn->Interrupt()` returning HTTP `408 Request Timeout`).
 
 ---
 
-### 5. Observability: 73-Column `tqex_hook_status()` & Race-Free 9-Column `tqex_storage_stats()`
+### 5. Extension-Native Production Hardening
+
+1. **Writable-Table Incremental GPU Cache Invalidation** (`duckdb_extension/src/runtime/table_cache_invalidation.{hpp,cpp}` + `GpuColumnStoreAPI::{invalidate_table,evict_to_free}`):
+   - Tracks per-table mutation epochs and clean checkpoint snapshots (`TableMutationRegistry`).
+   - `INSERT` / `UPDATE` / `DELETE` / `CREATE TABLE` invalidate **only** the mutated table's cached GPU columns & sparse row-groups via `invalidate_table(table_hash, &freed)` while keeping unmodified sibling tables GPU-resident with zero stale reads; broad DDL (`ALTER`/`DROP`/`COPY`/`VACUUM`/`DETACH`) invalidates the active database cleanly, and `CHECKPOINT` restores clean residency automatically.
+2. **Query Cancellation & Clean GPU OOM-to-CPU Fallback**:
+   - Honors DuckDB `ClientContext::interrupted` (`conn.interrupt()`) across `PhysicalGpuFragmentSource`, `PhysicalGpuFragmentOperator`, `PhysicalTqexExecution`, `ExecuteTcrExecNode`, scan loops, and GPU download batches, unwinding RAII `TcrDeviceBuffer` handles with `0` leaked VRAM bytes (verified via `tqex_tcr_device_vram_stats_v1`).
+   - Enforces `TQEX_GPU_VRAM_LIMIT_MB` (and deterministic fault injection `TQEX_TEST_FORCE_GPU_OOM_BYTES`) inside `tqex_tcr_device_alloc_v1`. On GPU VRAM OOM, `PhysicalGpuFragmentSource` evicts unpinned LRU cache entries via `evict_to_free` and retries once; if OOM persists, `mode="auto"` (without `require_native`) executes the stashed logical plan in-transaction via DuckDB's `PhysicalPlanGenerator` + `Executor` with `0` exceptions and `0` VRAM leak, while strict modes (`tqex-gpu` / `tqex-hybrid` / `require_native`) fail closed with `OutOfMemoryException("GPU_VRAM_OOM: ...")`.
+3. **Native `EXPLAIN` / `EXPLAIN ANALYZE` GPU Profiling & Multi-SM/Multi-GFX Packaging**:
+   - `PhysicalGpuFragmentSource::ParamsToString()` and `PhysicalTqexExecution::ParamsToString()` emit native `EXPLAIN` and `EXPLAIN ANALYZE` (text & JSON) GPU telemetry (`engine`, `operator_family`, `variant`, `storage`, `gpu_kernels`, `gpu_time_ms`, `rg_pruned`, `rg_loaded`, `oom_cpu_fallback`).
+   - `native/CMakeLists.txt` supports portable `$ORIGIN` RPATH and `TQEX_RELEASE_FATBIN=ON` (`make build-release-fatbin`) targeting CUDA `sm_75/80/86/89/90 + compute_90` and ROCm `gfx90a/gfx942/gfx1100`, verified by `make verify-packaging` (`scripts/build/verify_packaging.py`).
+
+---
+
+### 6. Observability: 73-Column `tqex_hook_status()` & Race-Free 9-Column `tqex_storage_stats()`
 
 Both table functions are exempted in `PlanContainsStatusFunction` and `PhysicalPlanContainsStatusFunction` (`tqex_optimizer_hook.cpp`), so querying either never wipes prior telemetry or triggers a fallback:
 
@@ -144,7 +158,7 @@ Both table functions are exempted in `PlanContainsStatusFunction` and `PhysicalP
 | `tqex/connection.py`, `tqex/cli.py` | Thin DuckDB 1.3.0 Python driver (`status()`, `storage_stats()`), `RTLD_GLOBAL` symbol bridge, `tenzza` / `tqex` CLIs (`--show-status` merged telemetry) |
 | `duckdb_extension/src/tqex_optimizer_hook.cpp`, `tqex_hook_status.cpp` | Whole-query engine selection, prepare/execute hooks, 73-column `tqex_hook_status()` (`physical_variant`) |
 | `duckdb_extension/src/planner/` | Unified `Fragment IR` (`fragment_ir.*`), bottom-up `FragmentPushdown` (`fragment_pushdown.*`), `ExprProgramLowerer` (`expr_program_lowerer.*`), modular `native_plan_*.cpp` (zero files `> 2,500` LOC) |
-| `duckdb_extension/src/runtime/` | Declarative `KernelRegistry` & `KernelSelector`, `PhysicalGpuFragment{Source,Operator}`, macro-table `c_abi_bridge*.cpp`, modular `exec_*.cpp`, retired legacy scan `.cpp` TUs (0 `.inc` files) |
+| `duckdb_extension/src/runtime/` | Declarative `KernelRegistry` & `KernelSelector`, `PhysicalGpuFragment{Source,Operator}`, `table_cache_invalidation.{hpp,cpp}`, macro-table `c_abi_bridge*.cpp`, modular `exec_*.cpp`, retired legacy scan `.cpp` TUs (0 `.inc` files) |
 | `duckdb_extension/src/storage/` | `CompressedStorageSource`, `AsyncIoTransport`, `DuckDBSegmentAdapter`, `ParquetDirectAdapter`, `VortexDirectAdapter` (`read_vortex`), `StorageSourceFactory` |
 | `native/include/` | 9 documented pure-C ABI headers (zero LibTorch, CUDA/HIP, or DuckDB C++ objects across the ABI boundary) |
 | `native/runtime/` | `gpu_codec.hip`, `scratch_arena_pool.{hpp,hip}`, device-only `duckdb_semantics.hpp`, device-TU-only `tcr_prim_compat.hpp`, `rocm_async_contains.hpp` |
@@ -152,5 +166,5 @@ Both table functions are exempted in `PlanContainsStatusFunction` and `PhysicalP
 | `native/server/` | Zero-GIL C++ multi-threaded HTTP/1.1 server (`tenzza_http_server.cpp`, `make build-server`) |
 | `native/tilelang/` | 28 TileLang PrimFuncs (`tcr_fused_ops.py`), dual-backend AOT generator (`generate_kernels.py`), and kernel unit tests |
 | `verification/` | 3-Level SQL Generator (`plan_fuzzer.py`, `subplan_equiv.py`), Zeller `ddmin` Minimizer (`minimizer.py`), Level-1 Forced-Variant Oracle Matrix (`harness.py`), and co-evolving `regressions/` corpus |
-| `scripts/ci/`, `scripts/evolve/`, `.agents/skills/tenzza-evolve/` | Recursive static CI guards (anti-hack, ROCm portability, TileLang codegen sync) and SkySynth 5-role autonomous kernel evolution skill & trusted-base verifier |
+| `scripts/ci/`, `scripts/build/`, `scripts/evolve/`, `.agents/skills/tenzza-evolve/` | Recursive static CI guards (anti-hack, ROCm portability, TileLang codegen sync), packaging verifier (`verify_packaging.py`), and SkySynth 5-role autonomous kernel evolution skill & trusted-base verifier |
 | `legacy/` | Retired pre-native Python engine prototype (archived; zero active imports) |

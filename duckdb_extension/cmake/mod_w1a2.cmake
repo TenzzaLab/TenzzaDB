@@ -19,7 +19,8 @@ add_executable(
   tqex_storage_adapters_test
   src/storage/async_io_transport.cpp
   src/storage/parquet_direct_adapter.cpp
-  src/storage/duckdb_130_adapter.cpp)
+  src/storage/duckdb_130_adapter.cpp
+  src/runtime/table_cache_invalidation.cpp)
 
 target_include_directories(
   tqex_storage_adapters_test

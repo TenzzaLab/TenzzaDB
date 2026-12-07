@@ -330,7 +330,8 @@ bool DuckDBSegmentAdapter::WasServedByDirectFileView(const StorageChunkView &chu
 std::shared_ptr<DuckDBSegmentAdapter> DuckDBSegmentAdapter::Create(
     ClientContext &ctx, DuckTableEntry &dt, std::string *fail_reason) {
 #ifdef TQEX_PACKED_VARCHAR_130
-    if (!IsReadOnlyCheckpointedTableForSegments(ctx, dt)) {
+    if (!dt.ParentCatalog().GetAttached().IsReadOnly() ||
+        !IsReadOnlyCheckpointedTableForSegments(ctx, dt)) {
         if (fail_reason) {
             *fail_reason = "DuckDB table is not a read-only checkpointed local persistent table";
         }

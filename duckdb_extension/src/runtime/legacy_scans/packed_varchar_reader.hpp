@@ -3,6 +3,7 @@
 // Strict -std=c++11; shared across standalone scan TUs.
 #pragma once
 
+#include "runtime/table_cache_invalidation.hpp"
 #include "tqex/execution/duckdb_segment_reader.hpp"
 #include "tqex/execution/row_group_pruner.hpp"
 #include "tqex_tcr_fused_c_api.h"
@@ -23,13 +24,7 @@ namespace tqex {
 
 
 inline bool TqexIsReadOnlyCheckpointedTable(ClientContext &ctx, DuckTableEntry &dt) {
-    if (!dt.ParentCatalog().GetAttached().IsReadOnly()) return false;
-    auto &manager = dt.ParentCatalog().GetAttached().GetStorageManager();
-    if (!dynamic_cast<SingleFileStorageManager *>(&manager) || !manager.IsLoaded() ||
-        manager.InMemory() || manager.GetWALSize() != 0) {
-        return false;
-    }
-    return !LocalStorage::Get(DuckTransaction::Get(ctx, dt.catalog)).Find(dt.GetStorage());
+    return IsTableCleanForGpuResidentCache(ctx, dt);
 }
 
 // Self-contained, bounds-checked FSST symbol table importer (shared with duckdb_segment_reader.hpp).
