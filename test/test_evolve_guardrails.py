@@ -57,6 +57,8 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _has_gpu() -> bool:
+    if os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "").strip().lower() == "cpu":
+        return False
     try:
         import torch
 
