@@ -141,6 +141,14 @@ inline hipError_t ExclusiveSum(void *d_temp, size_t &temp_bytes, InputIt d_in, O
 #endif
 }
 
+// Portable key equality functor compatible with CUDA 12, CUDA 13 (CCCL 3.0), and ROCm HIP.
+struct EqualOp {
+    template <typename T, typename U>
+    __host__ __device__ inline bool operator()(const T &a, const U &b) const {
+        return a == b;
+    }
+};
+
 template <typename KeysIt, typename InputIt, typename OutputIt, typename ScanOp>
 inline hipError_t InclusiveScanByKey(void *d_temp, size_t &temp_bytes, KeysIt d_keys,
                                      InputIt d_in, OutputIt d_out, ScanOp scan_op,
@@ -150,7 +158,7 @@ inline hipError_t InclusiveScanByKey(void *d_temp, size_t &temp_bytes, KeysIt d_
                                           scan_op, rocprim::equal_to<>{}, stream);
 #else
     return cub::DeviceScan::InclusiveScanByKey(d_temp, temp_bytes, d_keys, d_in, d_out, scan_op,
-                                               num_items, cub::Equality(), stream);
+                                               num_items, EqualOp{}, stream);
 #endif
 }
 
@@ -163,7 +171,7 @@ inline hipError_t ExclusiveScanByKey(void *d_temp, size_t &temp_bytes, KeysIt d_
                                           num_items, scan_op, rocprim::equal_to<>{}, stream);
 #else
     return cub::DeviceScan::ExclusiveScanByKey(d_temp, temp_bytes, d_keys, d_in, d_out, scan_op,
-                                               init_val, num_items, cub::Equality(), stream);
+                                               init_val, num_items, EqualOp{}, stream);
 #endif
 }
 
