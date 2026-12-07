@@ -488,13 +488,21 @@ def test_extension_loader_requires_selected_export_v2_symbols():
     header = (
         PROJECT_ROOT / "native" / "include" / "tqex_representative_payload_c_api.h"
     ).read_text(encoding="utf-8")
-    loader = (
+    loader_sources = [
         PROJECT_ROOT
         / "duckdb_extension"
         / "src"
         / "tqex"
-        / "native_aggregate_backend.cpp"
-    ).read_text(encoding="utf-8")
+        / "native_aggregate_backend.cpp",
+        *sorted(
+            (PROJECT_ROOT / "duckdb_extension" / "src" / "runtime").glob(
+                "c_abi_bridge*.cpp"
+            )
+        ),
+    ]
+    loader = "\n".join(
+        path.read_text(encoding="utf-8") for path in loader_sources if path.is_file()
+    )
     assert "TQEX_REPRESENTATIVE_PAYLOAD_C_API_VERSION 2u" in header
     for symbol in (
         "tqex_representative_payload_state_export_selected",
