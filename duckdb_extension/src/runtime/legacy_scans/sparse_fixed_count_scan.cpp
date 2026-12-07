@@ -1,4 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
+// Sparse filtered two-key fixed-width grouped count scan executor (strict -std=c++11).
+#include "runtime/legacy_scans/fixed_scan_reduce_internal.hpp"
+#include "runtime/legacy_scans/legacy_scan_decl.hpp"
+
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/storage/data_table.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <utility>
+#include <vector>
+
+namespace duckdb {
+namespace tqex {
+
 namespace {
 using PackedSparseKey = std::array<uint8_t, 1 + 2 * sizeof(int64_t)>;
 
@@ -38,8 +61,8 @@ static void PackSparseKeyColumn(const LogicalType &type, const UnifiedVectorForm
 }
 }
 
-static bool TrySparseFixedKeyCount(ExecutionContext &context, const NativePlan &plan,
-                                   const TqexExecutionSourceState &state, DataChunk &out) {
+bool TrySparseFixedKeyCount(ExecutionContext &context, const NativePlan &plan,
+                                   const TqexExecutionSourceStateShared &state, DataChunk &out) {
     NativePreparedMultiCountWindowShape shape;
     if (!plan.aggregate_backend || plan.aggregate_backend.Metadata()->DeviceIndex() != 0 ||
         !ScanFiltersPushed(plan) || !plan.scan->projection_ids.empty() ||
@@ -184,3 +207,6 @@ static bool TrySparseFixedKeyCount(ExecutionContext &context, const NativePlan &
     }
     return true;
 }
+
+} // namespace tqex
+} // namespace duckdb

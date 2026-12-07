@@ -1,5 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
-// Included beside the grouped executor's private scan helpers.
+// Resident and streaming GPU grouped integer COUNT(DISTINCT) scan executor (strict -std=c++11).
+#include "runtime/legacy_scans/gpu_grouped_distinct_pair_scan_internal.hpp"
+#include "runtime/legacy_scans/legacy_scan_decl.hpp"
+
+#include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/storage/data_table.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <thread>
+#include <vector>
+
+namespace duckdb {
+namespace tqex {
+
+namespace {
+
 static bool IsIntDistinctSupportedInt(const LogicalType &t) {
     return t == LogicalType::TINYINT || t == LogicalType::SMALLINT ||
            t == LogicalType::INTEGER || t == LogicalType::BIGINT;
@@ -42,8 +64,10 @@ static void CopyIntDistinctAsI64(Vector &column, const LogicalType &type, idx_t 
     }
 }
 
+} // namespace
+
 bool TryIntDistinctStream(ExecutionContext &ctx, const NativePlan &p,
-                          TqexExecutionSourceState &state, DataChunk &out) {
+                          TqexExecutionSourceStateShared &state, DataChunk &out) {
     using namespace tqex_int_distinct;
     if (!p.scan || !p.scan->bind_data || p.scan->function.name != "seq_scan" ||
         !p.aggregate_backend || p.aggregate_backend.Metadata()->DeviceIndex() != 0 ||
@@ -268,3 +292,6 @@ bool TryIntDistinctStream(ExecutionContext &ctx, const NativePlan &p,
     }
     return true;
 }
+
+} // namespace tqex
+} // namespace duckdb

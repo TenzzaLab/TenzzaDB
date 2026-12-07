@@ -1,10 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
+// Streaming GPU two-key pair aggregate scan executor (strict -std=c++11).
+#include "runtime/legacy_scans/legacy_scan_decl.hpp"
+
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/storage/data_table.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <memory>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace duckdb {
+namespace tqex {
+
+namespace {
+
 struct PairStatsLayout {
     idx_t key0, key1, sum, avg;
     bool wide;
 };
 
-static bool GetPairStatsLayout(const NativePlan &p, const TqexExecutionSourceState &s,
+static bool GetPairStatsLayout(const NativePlan &p, const TqexExecutionSourceStateShared &s,
                                PairStatsLayout &layout) {
     using namespace tqex_pair_stats;
     if (p.grouped_keys.size() != 2 || p.grouped_aggregates.size() != 3 ||
@@ -75,8 +98,10 @@ static Out PairStatsValue(const UnifiedVectorFormat &format, idx_t index,
     return UnifiedVectorFormat::GetData<T>(format)[row];
 }
 
-static bool TryPairStatsScan(ExecutionContext &ctx, const NativePlan &p,
-                             TqexExecutionSourceState &state, DataChunk &out) {
+} // namespace
+
+bool TryPairStatsScan(ExecutionContext &ctx, const NativePlan &p,
+                             TqexExecutionSourceStateShared &state, DataChunk &out) {
     using namespace tqex_pair_stats;
     PairStatsLayout layout;
     if (!GetPairStatsLayout(p, state, layout)) return false;
@@ -177,3 +202,6 @@ static bool TryPairStatsScan(ExecutionContext &ctx, const NativePlan &p,
     if (std::getenv("TQEX_PAIR_STATS_TRACE")) std::fprintf(stderr, "pair stats rows out=%u\n", count - offset);
     return true;
 }
+
+} // namespace tqex
+} // namespace duckdb

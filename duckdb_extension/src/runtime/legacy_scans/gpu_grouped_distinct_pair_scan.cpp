@@ -1,9 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-// Resident GPU Grouped Distinct & Pair Heavy-Hitter TCR Executors (DuckDB C++11 extension side):
-// Fixed Grouped Distinct + Pair Heavy-Hitter Aggregation.
+// Resident GPU Grouped Distinct & Pair Heavy-Hitter TCR Executors (strict -std=c++11).
+#include "runtime/legacy_scans/gpu_grouped_distinct_pair_scan_internal.hpp"
+#include "runtime/legacy_scans/legacy_scan_decl.hpp"
+#include "runtime/legacy_scans/packed_varchar_reader.hpp"
+
+#include "duckdb/storage/data_table.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+namespace duckdb {
+namespace tqex {
+
 #ifdef TQEX_PACKED_VARCHAR_130
 
-Value GroupedKeyValue(const LogicalType &type, int64_t group_id);
+namespace {
 
 static Value TqexResHugeintFromSplit128(int64_t hi, int64_t lo) {
     const __int128 sum128 =
@@ -19,8 +33,10 @@ static Value TqexResAvgFromSplit128(int64_t hi, int64_t lo, uint64_t n) {
     return Value::DOUBLE(static_cast<double>(sum128) / static_cast<double>(n));
 }
 
-static bool TryResIntDistinctScan(ExecutionContext &ctx, const NativePlan &p,
-                                  const TqexExecutionSourceState &state,
+} // namespace
+
+bool TryResIntDistinctScan(ExecutionContext &ctx, const NativePlan &p,
+                                  const TqexExecutionSourceStateShared &state,
                                   idx_t key, const LogicalType &key_type,
                                   idx_t dis,
                                   idx_t sum, const LogicalType &sum_type,
@@ -166,10 +182,9 @@ static bool TryResIntDistinctScan(ExecutionContext &ctx, const NativePlan &p,
     return true;
 }
 
-template <class PairLayoutT>
-static bool TryResPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
-                                const TqexExecutionSourceState &state,
-                                const PairLayoutT &layout, DataChunk &out) {
+bool TryResPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
+                                const TqexExecutionSourceStateShared &state,
+                                const TlPairHeavyLayout &layout, DataChunk &out) {
     if (!p.scan || !p.scan->bind_data || !p.aggregate_backend ||
         state.resident_cache_hit || p.cuda_graph_policy == TqexFusionPolicy::REQUIRED ||
         !p.scan->projection_ids.empty() ||
@@ -311,3 +326,6 @@ static bool TryResPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
 }
 
 #endif // TQEX_PACKED_VARCHAR_130
+
+} // namespace tqex
+} // namespace duckdb

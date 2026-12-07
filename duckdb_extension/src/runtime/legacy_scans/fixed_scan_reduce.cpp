@@ -1,4 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
+// Streaming GPU fixed integer sum and temporal minute count scan executors (strict -std=c++11).
+#include "runtime/legacy_scans/fixed_scan_reduce_internal.hpp"
+#include "runtime/legacy_scans/legacy_scan_decl.hpp"
+
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
+#include "duckdb/storage/data_table.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <vector>
+
+namespace duckdb {
+namespace tqex {
+
 namespace {
 using namespace tqex_fixed_scan_reduce;
 
@@ -13,76 +36,6 @@ const API *FixedScanReduce(const NativePlan &plan) {
     if (!table.IsDuckTable() || !table.ParentCatalog().GetAttached().IsReadOnly())
         return nullptr;
     return plan.aggregate_backend.Metadata()->FixedScanReduceAPI();
-}
-
-unsigned FixedScanWorkers(ExecutionContext &ctx, const NativeScanRuntimeState &runtime) {
-    if (!runtime.global_state || !runtime.local_state)
-        return 0;
-    return std::min<idx_t>({MaxWorkers, idx_t(TaskScheduler::GetScheduler(ctx.client).NumberOfThreads()),
-                            std::max<idx_t>(1, runtime.global_state->MaxThreads())});
-}
-
-// The candidate owns a separate scan cursor. An exhausted bound leaves the
-// general executor's snapshot and scan position available for a retry.
-template <class Consume>
-bool RunFixedScanWorkers(ExecutionContext &ctx, const NativeScanSpec &scan,
-                         const NativeScanRuntimeState &runtime, unsigned workers, Consume consume,
-                         TableFilterSet *filters = nullptr) {
-    std::atomic<bool> stop{false};
-    std::array<std::exception_ptr, MaxWorkers> errors{};
-    auto run = [&](unsigned worker) {
-        try {
-            auto *global = runtime.global_state.get();
-            unique_ptr<LocalTableFunctionState> local;
-            if (worker) {
-                TableFunctionInitInput init(scan.bind_data.get(), scan.column_ids,
-                                            scan.projection_ids, filters ? filters : scan.table_filters.get());
-                local = scan.function.init_local(ctx, init, global);
-            }
-            TableFunctionInput input(scan.bind_data.get(), worker ? local.get() : runtime.local_state.get(),
-                                     global);
-            DataChunk chunk;
-            chunk.Initialize(ctx.client, scan.output_types);
-            auto next = [&]() {
-                if (stop.load(std::memory_order_relaxed))
-                    return false;
-                chunk.Reset();
-                scan.function.function(ctx.client, input, chunk);
-                return chunk.size() != 0;
-            };
-            if (!consume(worker, chunk, next))
-                stop.store(true, std::memory_order_relaxed);
-        } catch (...) {
-            errors[worker] = std::current_exception();
-            stop.store(true, std::memory_order_relaxed);
-        }
-    };
-    std::vector<std::thread> threads;
-    threads.reserve(workers - 1);
-    std::exception_ptr start_error;
-    try {
-        for (unsigned worker = 1; worker < workers; ++worker)
-            threads.emplace_back(run, worker);
-        run(0);
-    } catch (...) {
-        stop.store(true, std::memory_order_relaxed);
-        start_error = std::current_exception();
-    }
-    for (auto &thread : threads)
-        thread.join();
-    if (start_error)
-        std::rethrow_exception(start_error);
-    for (const auto &error : errors)
-        if (error)
-            std::rethrow_exception(error);
-    return !stop.load();
-}
-
-void TraceFixedScanReduce(const char *path, uint64_t count) {
-    const auto *trace = std::getenv("TQEX_FIXED_SCAN_REDUCE_TRACE");
-    if (trace && std::strcmp(trace, "1") == 0)
-        std::fprintf(stderr, "TQEX_FIXED_SCAN_REDUCE path=%s rows=%llu\n", path,
-                     static_cast<unsigned long long>(count));
 }
 
 template <class T>
@@ -133,8 +86,24 @@ bool PushFixedIntegerPackets(ExecutionContext &ctx, const NativeScanSpec &scan,
         });
 }
 
+} // namespace
+
+unsigned FixedScanWorkers(ExecutionContext &ctx, const NativeScanRuntimeState &runtime) {
+    if (!runtime.global_state || !runtime.local_state)
+        return 0;
+    return std::min<idx_t>({MaxWorkers, idx_t(TaskScheduler::GetScheduler(ctx.client).NumberOfThreads()),
+                            std::max<idx_t>(1, runtime.global_state->MaxThreads())});
+}
+
+void TraceFixedScanReduce(const char *path, uint64_t count) {
+    const auto *trace = std::getenv("TQEX_FIXED_SCAN_REDUCE_TRACE");
+    if (trace && std::strcmp(trace, "1") == 0)
+        std::fprintf(stderr, "TQEX_FIXED_SCAN_REDUCE path=%s rows=%llu\n", path,
+                     static_cast<unsigned long long>(count));
+}
+
 bool TryFixedIntegerSum(ExecutionContext &ctx, const NativePlan &plan,
-                        const TqexExecutionSourceState &state,
+                        const TqexExecutionSourceStateShared &state,
                         vector<tqex_aggregate_result> &results) {
     if (state.resident_cache_hit || plan.cuda_graph_policy == TqexFusionPolicy::REQUIRED ||
         !plan.scan || plan.ungrouped_affine_outputs.empty() ||
@@ -201,7 +170,7 @@ bool TryFixedIntegerSum(ExecutionContext &ctx, const NativePlan &plan,
 }
 
 bool TryFixedTemporalCount(ExecutionContext &ctx, const NativePlan &plan,
-                           const TqexExecutionSourceState &state, DataChunk &out) {
+                           const TqexExecutionSourceStateShared &state, DataChunk &out) {
     if (state.resident_cache_hit || state.resident_cache_build || !ScanFiltersPushed(plan) ||
         plan.grouped_limit > STANDARD_VECTOR_SIZE || plan.grouped_having_count_greater_than >= 0 ||
         plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED)
@@ -308,4 +277,6 @@ bool TryFixedTemporalCount(ExecutionContext &ctx, const NativePlan &plan,
     TraceFixedScanReduce("minute_count", total.load());
     return true;
 }
-}
+
+} // namespace tqex
+} // namespace duckdb
