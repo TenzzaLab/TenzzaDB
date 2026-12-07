@@ -3,12 +3,14 @@
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero LibTorch).
 #pragma once
 
+#include "runtime/scratch_arena_pool.hpp"
 #include "tqex_gpu_column_store_c_api.h"
 #include "tqex_tl_tcr_generated.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -140,53 +142,6 @@ inline void PrepareHorspool256(const uint8_t *lit, unsigned len, uint8_t pat[64]
         if (i + 1u < len) shift[lit[i]] = static_cast<uint8_t>(len - i - 1u);
     }
 }
-
-// Reusable Zero-Malloc GPU Scratch Arena
-struct GpuScratchArena {
-    std::mutex mu;
-    uint8_t *d_base = nullptr;
-    size_t d_cap = 0;
-    uint8_t *h_meta = nullptr;
-    size_t h_meta_cap = 0;
-    hipStream_t stream = nullptr;
-
-    bool Ensure(size_t need_bytes, int device_id = 0) {
-        int dev = -1;
-        if (hipGetDevice(&dev) != hipSuccess || dev != device_id) {
-            if (hipSetDevice(device_id) != hipSuccess) return false;
-        }
-        if (!stream) {
-            if (hipStreamCreateWithFlags(&stream, hipStreamNonBlocking) != hipSuccess) return false;
-        }
-        if (!h_meta) {
-            const size_t msz = 8ULL << 20;
-            if (hipHostMalloc(&h_meta, msz) != hipSuccess) {
-                (void)hipGetLastError();
-                return false;
-            }
-            h_meta_cap = msz;
-        }
-        if (need_bytes > d_cap) {
-            size_t target = (need_bytes + (64ULL << 20) - 1u) & ~((64ULL << 20) - 1u);
-            if (d_base) {
-                (void)hipStreamSynchronize(stream);
-                (void)hipFree(d_base);
-                d_base = nullptr;
-                d_cap = 0;
-            }
-            if (hipMalloc(&d_base, target) != hipSuccess) {
-                (void)hipGetLastError();
-                if (hipMalloc(&d_base, need_bytes) != hipSuccess) {
-                    (void)hipGetLastError();
-                    return false;
-                }
-                target = need_bytes;
-            }
-            d_cap = target;
-        }
-        return true;
-    }
-};
 
 struct BumpAlloc {
     uint8_t *cur = nullptr;
@@ -536,6 +491,18 @@ struct GpuColEntry {
     std::shared_ptr<GpuVarcharNativeCompCol> vnative;
 };
 
+struct InFlightUpload {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    bool ok = false;
+};
+
+enum class UploadClaim : uint8_t {
+    kLeader = 0,
+    kCoalescedHit = 1,
+};
+
 // Store().mu is strictly metadata-only: ZERO hipFree / hipMalloc / DMA inside the lock.
 // All evicted shared_ptr handles are moved into caller-owned `garbage` vectors and
 // destroyed strictly AFTER releasing Store().mu.
@@ -544,6 +511,9 @@ struct GpuStoreManager {
     std::unordered_map<ColKey, std::shared_ptr<GpuColEntry>, ColKeyHash, ColKeyEq> cols;
     std::unordered_map<SparseRgKey, std::shared_ptr<GpuSparseRgSlice>, SparseRgKeyHash, SparseRgKeyEq>
         sparse_rgs;
+    std::unordered_map<ColKey, std::shared_ptr<InFlightUpload>, ColKeyHash, ColKeyEq> in_flight_;
+    std::unordered_map<SparseRgKey, std::shared_ptr<InFlightUpload>, SparseRgKeyHash, SparseRgKeyEq>
+        sparse_in_flight_;
     uint64_t tick = 0;
     size_t used_bytes = 0;
     size_t budget_bytes = 0;
@@ -640,7 +610,109 @@ struct GpuStoreManager {
         }
     }
 
+    UploadClaim BeginColUpload(const ColKey &key, std::shared_ptr<InFlightUpload> &owned_flight) {
+        owned_flight.reset();
+        for (;;) {
+            std::shared_ptr<InFlightUpload> wait_flight;
+            {
+                tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+                std::lock_guard<std::mutex> lk(mu);
+                auto it = in_flight_.find(key);
+                if (it != in_flight_.end()) {
+                    wait_flight = it->second;
+                } else {
+                    auto f = std::make_shared<InFlightUpload>();
+                    in_flight_.emplace(key, f);
+                    owned_flight = std::move(f);
+                    return UploadClaim::kLeader;
+                }
+            }
+            // Wait strictly outside Store().mu, ExecSlotLease, and PinnedSlotLease.
+            bool leader_ok = false;
+            {
+                std::unique_lock<std::mutex> flk(wait_flight->mu);
+                wait_flight->cv.wait(flk, [&]() { return wait_flight->done; });
+                leader_ok = wait_flight->ok;
+            }
+            if (leader_ok && Find(key) != nullptr) {
+                tqex_arena_pool::ArenaPool().RecordSingleFlightCoalesced();
+                return UploadClaim::kCoalescedHit;
+            }
+        }
+    }
+
+    void FinishColUpload(const ColKey &key, const std::shared_ptr<InFlightUpload> &flight,
+                         bool ok) {
+        if (!flight) return;
+        {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = in_flight_.find(key);
+            if (it != in_flight_.end() && it->second == flight) {
+                in_flight_.erase(it);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> flk(flight->mu);
+            flight->ok = ok;
+            flight->done = true;
+        }
+        flight->cv.notify_all();
+    }
+
+    UploadClaim BeginSparseRgUpload(const SparseRgKey &key,
+                                    std::shared_ptr<InFlightUpload> &owned_flight) {
+        owned_flight.reset();
+        for (;;) {
+            std::shared_ptr<InFlightUpload> wait_flight;
+            {
+                tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+                std::lock_guard<std::mutex> lk(mu);
+                auto it = sparse_in_flight_.find(key);
+                if (it != sparse_in_flight_.end()) {
+                    wait_flight = it->second;
+                } else {
+                    auto f = std::make_shared<InFlightUpload>();
+                    sparse_in_flight_.emplace(key, f);
+                    owned_flight = std::move(f);
+                    return UploadClaim::kLeader;
+                }
+            }
+            // Wait strictly outside Store().mu, ExecSlotLease, and PinnedSlotLease.
+            bool leader_ok = false;
+            {
+                std::unique_lock<std::mutex> flk(wait_flight->mu);
+                wait_flight->cv.wait(flk, [&]() { return wait_flight->done; });
+                leader_ok = wait_flight->ok;
+            }
+            if (leader_ok && FindSparseRg(key) != nullptr) {
+                tqex_arena_pool::ArenaPool().RecordSingleFlightCoalesced();
+                return UploadClaim::kCoalescedHit;
+            }
+        }
+    }
+
+    void FinishSparseRgUpload(const SparseRgKey &key,
+                              const std::shared_ptr<InFlightUpload> &flight, bool ok) {
+        if (!flight) return;
+        {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = sparse_in_flight_.find(key);
+            if (it != sparse_in_flight_.end() && it->second == flight) {
+                sparse_in_flight_.erase(it);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> flk(flight->mu);
+            flight->ok = ok;
+            flight->done = true;
+        }
+        flight->cv.notify_all();
+    }
+
     std::shared_ptr<GpuColEntry> Find(const ColKey &key) {
+        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(mu);
         auto it = cols.find(key);
         if (it == cols.end()) return nullptr;
@@ -652,6 +724,7 @@ struct GpuStoreManager {
                 uint64_t compressed_segs_delta = 0) {
         std::vector<std::shared_ptr<void>> garbage;
         {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(mu);
             auto it = cols.find(key);
             if (it != cols.end()) {
@@ -673,6 +746,7 @@ struct GpuStoreManager {
     }
 
     std::shared_ptr<GpuSparseRgSlice> FindSparseRg(const SparseRgKey &key) {
+        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(mu);
         auto it = sparse_rgs.find(key);
         if (it == sparse_rgs.end()) return nullptr;
@@ -684,6 +758,7 @@ struct GpuStoreManager {
                         uint64_t compressed_segs_delta = 0) {
         std::vector<std::shared_ptr<void>> garbage;
         {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(mu);
             auto it = sparse_rgs.find(key);
             if (it != sparse_rgs.end()) {
@@ -706,6 +781,7 @@ struct GpuStoreManager {
 
     std::shared_ptr<GpuFixedCol> GetLazyFlat(const std::shared_ptr<GpuColEntry> &entry) {
         if (!entry) return nullptr;
+        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(mu);
         if (!entry->fixed_comp || !entry->fixed_comp->lazy_flat) return nullptr;
         entry->last_use = ++tick;
@@ -720,6 +796,7 @@ struct GpuStoreManager {
         std::vector<std::shared_ptr<void>> garbage;
         std::shared_ptr<GpuFixedCol> result;
         {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(mu);
             auto it = cols.find(key);
             if (it == cols.end() || it->second != entry) {
@@ -752,6 +829,7 @@ struct GpuStoreManager {
     std::shared_ptr<GpuVarcharHashIndex> GetLazyHashIndex(
         const std::shared_ptr<GpuColEntry> &entry) {
         if (!entry) return nullptr;
+        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(mu);
         if (!entry->vnative || !entry->vnative->lazy_hash_idx) return nullptr;
         entry->last_use = ++tick;
@@ -766,6 +844,7 @@ struct GpuStoreManager {
         std::vector<std::shared_ptr<void>> garbage;
         std::shared_ptr<GpuVarcharHashIndex> result;
         {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(mu);
             auto it = cols.find(key);
             if (it == cols.end() || it->second != entry) {
@@ -797,6 +876,7 @@ struct GpuStoreManager {
 
     void GetStorageStats(TqexGpuStorageStats *out) {
         if (!out) return;
+        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(mu);
         out->eviction_count = eviction_count;
         out->resident_bytes = static_cast<uint64_t>(used_bytes);
@@ -808,6 +888,7 @@ struct GpuStoreManager {
     void Clear() {
         std::vector<std::shared_ptr<void>> garbage;
         {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(mu);
             garbage.reserve(cols.size() + sparse_rgs.size());
             for (auto &kv : cols) garbage.push_back(std::move(kv.second));
@@ -824,11 +905,46 @@ struct GpuStoreManager {
 };
 
 // Shared singleton accessors & primitives implemented in tqex_gpu_column_store.hip
-GpuScratchArena &Scratch();
 GpuStoreManager &Store();
 bool WarmScratchArena(int device_id = 0);
 void LaunchExclusiveScanU32(const uint32_t *d_lens, uint32_t *d_ends,
                             uint32_t *d_tmp, uint32_t n, hipStream_t stream);
+
+struct ColUploadFlightGuard {
+    ColKey key{};
+    std::shared_ptr<InFlightUpload> flight;
+    bool committed = false;
+
+    explicit ColUploadFlightGuard(ColKey k) : key(k) {}
+    ~ColUploadFlightGuard() {
+        if (flight) {
+            Store().FinishColUpload(key, flight, committed);
+        }
+    }
+    ColUploadFlightGuard(const ColUploadFlightGuard &) = delete;
+    ColUploadFlightGuard &operator=(const ColUploadFlightGuard &) = delete;
+
+    UploadClaim Begin() { return Store().BeginColUpload(key, flight); }
+    void MarkSuccess() { committed = true; }
+};
+
+struct SparseRgUploadFlightGuard {
+    SparseRgKey key{};
+    std::shared_ptr<InFlightUpload> flight;
+    bool committed = false;
+
+    explicit SparseRgUploadFlightGuard(SparseRgKey k) : key(k) {}
+    ~SparseRgUploadFlightGuard() {
+        if (flight) {
+            Store().FinishSparseRgUpload(key, flight, committed);
+        }
+    }
+    SparseRgUploadFlightGuard(const SparseRgUploadFlightGuard &) = delete;
+    SparseRgUploadFlightGuard &operator=(const SparseRgUploadFlightGuard &) = delete;
+
+    UploadClaim Begin() { return Store().BeginSparseRgUpload(key, flight); }
+    void MarkSuccess() { committed = true; }
+};
 
 // Allocates device memory with lock-free LRU eviction (hipFree runs strictly outside Store().mu).
 template <class T>
@@ -838,6 +954,7 @@ inline bool StoreAllocWithEvict(T **dst, size_t bytes, const void *protect = nul
     for (;;) {
         std::vector<std::shared_ptr<void>> garbage;
         {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(Store().mu);
             if (!Store().EvictOneOldestLocked(garbage, protect)) break;
         }

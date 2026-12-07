@@ -2,6 +2,7 @@
 #include "tqex_compact_count_c_api.h"
 #include "tqex_compact_case_key.hpp"
 #include "literal_skip.hpp"
+#include "runtime/rocm_async_contains.hpp"
 #include "tqex_fast_pool.hpp"
 #include <algorithm>
 #include <atomic>
@@ -941,7 +942,9 @@ extern "C" const tqex_text_contains_api *tqex_rocm_text_contains_v1() {
     return &api;
 }
 
-#include "tqex_rocm_async_contains.inc"
+extern "C" const tqex_async_contains_api *tqex_rocm_async_contains_v1() {
+    return tqex_async_contains::GetApi();
+}
 
 extern "C" const tqex_compact_count_api *tqex_rocm_compact_minute_count_v1() {
     static const tqex_compact_count_api api = {streaming::create<(1u << 27)>, streaming::push<true>,

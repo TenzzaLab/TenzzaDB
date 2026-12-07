@@ -58,21 +58,31 @@ __global__ void AddMidOffKernel(uint32_t *__restrict__ mid_offs,
 // ============================================================================
 namespace tqex_gpu_store_internal {
 
-GpuScratchArena &Scratch() {
-    static GpuScratchArena *inst = new GpuScratchArena();
-    return *inst;
+static void StoreBudgetEvictForArena(size_t bytes_needed) {
+    std::vector<std::shared_ptr<void>> garbage;
+    {
+        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+        std::lock_guard<std::mutex> lk(Store().mu);
+        if (bytes_needed == 0u) {
+            (void)Store().EvictOneOldestLocked(garbage);
+        } else {
+            Store().EvictForLocked(bytes_needed, garbage);
+        }
+    }
+    garbage.clear();
 }
 
 GpuStoreManager &Store() {
-    static GpuStoreManager *inst = new GpuStoreManager();
+    static GpuStoreManager *inst = []() {
+        auto *mgr = new GpuStoreManager();
+        tqex_arena_pool::ArenaPool().SetBudgetEvictCallback(StoreBudgetEvictForArena);
+        return mgr;
+    }();
     return *inst;
 }
 
 bool WarmScratchArena(int device_id) {
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    // Pre-allocates non-blocking stream, 8 MiB pinned h_meta, and 64 MiB d_base.
-    return sc.Ensure(64ULL << 20, device_id);
+    return tqex_arena_pool::ArenaPool().Warm(device_id);
 }
 
 // Exclusive scan of d_lens[0..n-1] into d_ends[0..n], using scratch d_tmp (>= 196608 u32s).
@@ -169,6 +179,8 @@ static int StoreUploadFixed(ColKey key, const void *data, int32_t src_width,
     if (hipGetDevice(&dev) != hipSuccess || dev != 0) {
         if (hipSetDevice(0) != hipSuccess) return -1;
     }
+    ColUploadFlightGuard flight(key);
+    if (flight.Begin() == UploadClaim::kCoalescedHit) return 0;
     const bool has_null = (has_null_i != 0 && valid != nullptr);
 
     auto col = std::make_shared<GpuFixedCol>();
@@ -210,6 +222,7 @@ static int StoreUploadFixed(ColKey key, const void *data, int32_t src_width,
     {
         std::vector<std::shared_ptr<void>> garbage;
         {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(Store().mu);
             Store().EvictForLocked(col->vram_bytes, garbage);
         }
@@ -253,6 +266,7 @@ static int StoreUploadFixed(ColKey key, const void *data, int32_t src_width,
     entry->vram_bytes = col->vram_bytes;
     entry->fixed = std::move(col);
     Store().Insert(key, std::move(entry));
+    flight.MarkSuccess();
     return 0;
 }
 
@@ -265,6 +279,8 @@ static int StoreUploadVarcharFlat(ColKey key, const uint8_t *bytes, uint64_t nby
     if (hipGetDevice(&dev) != hipSuccess || dev != 0) {
         if (hipSetDevice(0) != hipSuccess) return -1;
     }
+    ColUploadFlightGuard flight(key);
+    if (flight.Begin() == UploadClaim::kCoalescedHit) return 0;
 
     auto col = std::make_shared<GpuVarcharFlatCol>();
     col->total_rows = total_rows;
@@ -282,6 +298,7 @@ static int StoreUploadVarcharFlat(ColKey key, const uint8_t *bytes, uint64_t nby
     {
         std::vector<std::shared_ptr<void>> garbage;
         {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(Store().mu);
             Store().EvictForLocked(col->vram_bytes, garbage);
         }
@@ -307,6 +324,7 @@ static int StoreUploadVarcharFlat(ColKey key, const uint8_t *bytes, uint64_t nby
     entry->vram_bytes = col->vram_bytes;
     entry->vflat = std::move(col);
     Store().Insert(key, std::move(entry));
+    flight.MarkSuccess();
     return 0;
 }
 
@@ -317,6 +335,8 @@ static int StoreUploadVarcharComp(ColKey key, const VarcharCompUpload *in) {
     if (hipGetDevice(&dev) != hipSuccess || dev != 0) {
         if (hipSetDevice(0) != hipSuccess) return -1;
     }
+    ColUploadFlightGuard flight(key);
+    if (flight.Begin() == UploadClaim::kCoalescedHit) return 0;
 
     auto col = std::make_shared<GpuVarcharCompCol>();
     col->total_rows = in->total_rows;
@@ -347,6 +367,7 @@ static int StoreUploadVarcharComp(ColKey key, const VarcharCompUpload *in) {
     {
         std::vector<std::shared_ptr<void>> garbage;
         {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(Store().mu);
             Store().EvictForLocked(col->vram_bytes, garbage);
         }
@@ -412,11 +433,13 @@ static int StoreUploadVarcharComp(ColKey key, const VarcharCompUpload *in) {
     entry->vram_bytes = col->vram_bytes;
     entry->vcomp = std::move(col);
     Store().Insert(key, std::move(entry));
+    flight.MarkSuccess();
     return 0;
 }
 
 static void StoreClearAll() { Store().Clear(); }
 static uint64_t StoreResidentBytes() {
+    tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
     std::lock_guard<std::mutex> lk(Store().mu);
     return static_cast<uint64_t>(Store().used_bytes);
 }
@@ -716,8 +739,8 @@ struct GpuDictBuilder {
     ColKey key{};
     uint64_t total_rows = 0;
 
-    std::unique_lock<std::mutex> sc_lk; // holds Scratch().mu across build lifetime
-    std::mutex push_mu;                 // serializes concurrent parallel worker pushes
+    tqex_arena_pool::ExecSlotLease lease; // atomic/CV slot lease (cross-thread UB-free)
+    std::mutex push_mu;                   // serializes concurrent parallel worker pushes
     hipStream_t stream = nullptr;
 
     uint32_t cap = 0;
@@ -761,6 +784,8 @@ struct GpuDictBuilder {
             (void)hipFree(d_row_codes);
             d_row_codes = nullptr;
         }
+        stream = nullptr;
+        lease.Release();
     }
 };
 
@@ -774,7 +799,9 @@ static void *DictBuilderCreate(ColKey key, uint64_t total_rows) {
     std::unique_ptr<GpuDictBuilder> b(new GpuDictBuilder());
     b->key = key;
     b->total_rows = total_rows;
-    b->sc_lk = std::unique_lock<std::mutex>(Scratch().mu);
+    b->lease = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, 0u, 0,
+                                                    /*track_thread_order=*/true);
+    if (!b->lease) return nullptr;
 
     b->cap = (total_rows >= 25000000ULL) ? (1u << 26)
                                          : ((total_rows >= 2000000ULL) ? (1u << 24) : (1u << 21));
@@ -784,6 +811,7 @@ static void *DictBuilderCreate(ColKey key, uint64_t total_rows) {
     {
         std::vector<std::shared_ptr<void>> garbage;
         {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> slk(Store().mu);
             Store().EvictForLocked(row_codes_bytes, garbage);
         }
@@ -808,7 +836,7 @@ static void *DictBuilderCreate(ColKey key, uint64_t total_rows) {
     uint64_t pool_avail = desired_pool;
     if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
         const uint64_t headroom = (total_b >= (8ULL << 30)) ? (512ULL << 20) : (256ULL << 20);
-        const uint64_t sc_avail = static_cast<uint64_t>(free_b) + static_cast<uint64_t>(Scratch().d_cap);
+        const uint64_t sc_avail = static_cast<uint64_t>(free_b);
         pool_avail = (sc_avail > headroom + fixed_need)
                          ? (sc_avail - headroom - fixed_need)
                          : (64ULL << 20);
@@ -820,10 +848,10 @@ static void *DictBuilderCreate(ColKey key, uint64_t total_rows) {
     b->pool_cap = pool_cap;
 
     const size_t total_need = fixed_need + Align256(static_cast<size_t>(pool_cap));
-    if (!Scratch().Ensure(total_need)) return nullptr;
-    b->stream = Scratch().stream;
+    if (!b->lease.Ensure(total_need)) return nullptr;
+    b->stream = b->lease.stream();
 
-    BumpAlloc ba(Scratch().d_base, Scratch().d_cap);
+    BumpAlloc ba(b->lease.d_base(), b->lease.d_cap());
     b->d_table        = ba.Alloc<uint32_t>(b->cap);
     b->d_pool         = ba.Alloc<uint8_t>(static_cast<size_t>(b->pool_cap));
     b->d_tmp_off      = ba.Alloc<uint32_t>(b->max_unique + 1u);
@@ -860,6 +888,7 @@ static void *DictBuilderCreate(ColKey key, uint64_t total_rows) {
         hipMemsetAsync(b->d_retry, 0, sizeof(uint32_t), b->stream) != hipSuccess) {
         return nullptr;
     }
+    b->lease.DetachThreadOwnership();
     return b.release();
 }
 
@@ -1167,6 +1196,7 @@ static int DictBuilderFinish(void *raw) {
     {
         std::vector<std::shared_ptr<void>> garbage;
         {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> slk(Store().mu);
             Store().EvictForLocked(base_vram, garbage);
         }
@@ -1197,6 +1227,7 @@ static int DictBuilderFinish(void *raw) {
     {
         std::vector<std::shared_ptr<void>> garbage;
         {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> slk(Store().mu);
             Store().EvictForLocked(final_vram, garbage);
         }
@@ -1235,6 +1266,10 @@ static int DictBuilderFinish(void *raw) {
     if (hipGetLastError() != hipSuccess || hipStreamSynchronize(b->stream) != hipSuccess) {
         return -1;
     }
+
+    // Release temporary Heavy Lane scratch immediately before publishing the finished column.
+    b->stream = nullptr;
+    b->lease.Release();
 
     col->total_rows = b->total_rows;
     col->empty_rows = empty_rows;
@@ -1396,19 +1431,18 @@ static int ResFixedReduce(uint64_t table_hash, uint64_t row_count,
     if (op_kind == RES_OP_REDUCE_2COL && (e1->layout != COL_FIXED || !e1->fixed)) return 1;
     auto &c0 = *e0->fixed;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    if (!sc.Ensure(4096u)) return -1;
-    hipStream_t stream = sc.stream;
-    int64_t *d_out = reinterpret_cast<int64_t *>(sc.d_base);
-    int32_t *d_mm = reinterpret_cast<int32_t *>(sc.d_base + 256u);
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 4096u);
+    if (!sc) return -1;
+    hipStream_t stream = sc.stream();
+    int64_t *d_out = reinterpret_cast<int64_t *>(sc.d_base());
+    int32_t *d_mm = reinterpret_cast<int32_t *>(sc.d_base() + 256u);
     if (hipMemsetAsync(d_out, 0, 64u, stream) != hipSuccess) return -1;
 
     std::memset(out, 0, sizeof(*out));
     out->min_i32 = INT32_MAX;
     out->max_i32 = INT32_MIN;
     const int n32 = static_cast<int>(row_count);
-    uint8_t *dummy_v = sc.d_base + 512u;
+    uint8_t *dummy_v = sc.d_base() + 512u;
 
     if (op_kind == RES_OP_FILTER_COUNT) {
         if (c0.width == 1 && cmp_val >= INT32_MIN && cmp_val <= INT32_MAX) {
@@ -1426,7 +1460,7 @@ static int ResFixedReduce(uint64_t table_hash, uint64_t row_count,
             ResFilterCountGenKernel<int64_t><<<512, 256, 0, stream>>>(
                 static_cast<const int64_t *>(c0.d_data), c0.d_valid, row_count, pred_op, cmp_val, d_out);
         }
-        int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta);
+        int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_out, d_out, sizeof(int64_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess)
@@ -1437,7 +1471,7 @@ static int ResFixedReduce(uint64_t table_hash, uint64_t row_count,
     }
 
     if (op_kind == RES_OP_MINMAX) {
-        int32_t *h_mm = reinterpret_cast<int32_t *>(sc.h_meta + 64u);
+        int32_t *h_mm = reinterpret_cast<int32_t *>(sc.h_meta() + 64u);
         h_mm[0] = INT32_MAX;
         h_mm[1] = INT32_MIN;
         if (hipMemcpyAsync(d_mm, h_mm, 8u, hipMemcpyHostToDevice, stream) != hipSuccess) return -1;
@@ -1454,7 +1488,7 @@ static int ResFixedReduce(uint64_t table_hash, uint64_t row_count,
         } else {
             return 1;
         }
-        int64_t *h_cnt = reinterpret_cast<int64_t *>(sc.h_meta);
+        int64_t *h_cnt = reinterpret_cast<int64_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_cnt, d_out, sizeof(int64_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipMemcpyAsync(h_mm, d_mm, 8u, hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -1490,7 +1524,7 @@ static int ResFixedReduce(uint64_t table_hash, uint64_t row_count,
                 d_out, c0.has_null ? c0.d_valid : dummy_v,
                 static_cast<int64_t *>(c0.d_data), c0.has_null ? 1 : 0, n32);
         }
-        int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta);
+        int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_out, d_out, 3 * sizeof(int64_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess)
@@ -1540,7 +1574,7 @@ static int ResFixedReduce(uint64_t table_hash, uint64_t row_count,
             else if (c0.width == 4) dispatch0(int32_t{});
             else dispatch0(int64_t{});
         }
-        int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta);
+        int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_out, d_out, 6 * sizeof(int64_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess)
@@ -1761,8 +1795,12 @@ static int ResDistinctI64(uint64_t table_hash, uint64_t row_count,
     uint32_t cap = 4096u;
     while (static_cast<uint64_t>(cap) < row_count * 2ULL && cap < max_init_cap) cap <<= 1u;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
+    const size_t init_need = Align256(size_t(cap) * sizeof(uint64_t)) + 4096u;
+    const auto lane = (init_need <= tqex_arena_pool::kFastSlotMaxResidentBytes)
+                          ? tqex_arena_pool::ExecLane::FAST
+                          : tqex_arena_pool::ExecLane::HEAVY;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(lane, init_need);
+    if (!sc) return 1;
     const uint8_t *d_valid = c.has_null ? c.d_valid : nullptr;
     const unsigned blocks = CsPersistentGridBlocks(row_count, 8u);
 
@@ -1770,12 +1808,12 @@ static int ResDistinctI64(uint64_t table_hash, uint64_t row_count,
         const size_t need = Align256(size_t(cap) * sizeof(uint64_t)) + 4096u;
         if (!sc.Ensure(need)) return 1;
 
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         uint64_t *d_table = ba.Alloc<uint64_t>(cap);
         uint64_t *d_cnt = ba.Alloc<uint64_t>(2);
         uint32_t *d_retry = ba.Alloc<uint32_t>(1);
 
-        hipStream_t stream = sc.stream;
+        hipStream_t stream = sc.stream();
         if (hipMemsetAsync(d_table, 0, size_t(cap) * sizeof(uint64_t), stream) != hipSuccess ||
             hipMemsetAsync(d_cnt, 0, 2 * sizeof(uint64_t), stream) != hipSuccess ||
             hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess)
@@ -1799,8 +1837,8 @@ static int ResDistinctI64(uint64_t table_hash, uint64_t row_count,
                 d_table, cap - 1u, d_cnt, d_retry);
         }
 
-        uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
-        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+        uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta());
+        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_cnt, d_cnt, 2 * sizeof(uint64_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -1905,15 +1943,14 @@ static int ResStringDistinct(uint64_t table_hash, uint64_t row_count,
         }
         const uint32_t U = c.num_unique;
         const uint32_t nw = (U + 32u) / 32u;
-        auto &sc = Scratch();
-        std::lock_guard<std::mutex> lk(sc.mu);
         const size_t need = Align256(size_t(nw) * sizeof(uint32_t)) + 4096u;
-        if (!sc.Ensure(need)) return 1;
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, need);
+        if (!sc) return 1;
 
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         uint32_t *d_seen = ba.Alloc<uint32_t>(nw);
         uint64_t *d_cnt = ba.Alloc<uint64_t>(1);
-        hipStream_t stream = sc.stream;
+        hipStream_t stream = sc.stream();
         if (hipMemsetAsync(d_seen, 0, size_t(nw) * sizeof(uint32_t), stream) != hipSuccess ||
             hipMemsetAsync(d_cnt, 0, sizeof(uint64_t), stream) != hipSuccess)
             return -1;
@@ -1923,7 +1960,7 @@ static int ResStringDistinct(uint64_t table_hash, uint64_t row_count,
         ResDictMarkSeenKernel<<<1024, 256, 0, stream>>>(src_codes, src_n, U, d_seen);
         ResBitsetPopcountKernel<<<512, 256, 0, stream>>>(d_seen, nw, d_cnt);
 
-        uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
+        uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_cnt, d_cnt, sizeof(uint64_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess)
@@ -1943,19 +1980,18 @@ static int ResStringDistinct(uint64_t table_hash, uint64_t row_count,
     const uint64_t max_cap = 1ULL << 25;
     while (cap < uint64_t(c.ne_rows) * 2ULL && cap < max_cap) cap <<= 1u;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
     const size_t need = Align256(size_t(c.ne_rows) * sizeof(uint64_t)) +
                         Align256(size_t(cap) * sizeof(uint32_t)) + 4096u;
-    if (!sc.Ensure(need)) return 1;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, need);
+    if (!sc) return 1;
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     uint64_t *d_hashes = ba.Alloc<uint64_t>(c.ne_rows);
     uint32_t *d_owners = ba.Alloc<uint32_t>(cap);
     uint64_t *d_cnt = ba.Alloc<uint64_t>(1);
     uint32_t *d_retry = ba.Alloc<uint32_t>(1);
 
-    hipStream_t stream = sc.stream;
+    hipStream_t stream = sc.stream();
     if (hipMemsetAsync(d_owners, 0, size_t(cap) * sizeof(uint32_t), stream) != hipSuccess ||
         hipMemsetAsync(d_cnt, 0, sizeof(uint64_t), stream) != hipSuccess ||
         hipMemsetAsync(d_retry, 0, sizeof(uint32_t), stream) != hipSuccess)
@@ -1967,8 +2003,8 @@ static int ResStringDistinct(uint64_t table_hash, uint64_t row_count,
     ResFlatStringDistinctKernel<<<blocks, 256, 0, stream>>>(
         c.d_bytes, c.d_ends, d_hashes, c.ne_rows, d_owners, cap - 1u, d_cnt, d_retry);
 
-    uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
-    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+    uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta());
+    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_cnt, d_cnt, sizeof(uint64_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -2157,25 +2193,26 @@ static int ResStringContainsCount(uint64_t table_hash, uint64_t row_count, uint3
         }
         const uint32_t U = c.num_unique;
         const uint32_t nw = (U + 32u) / 32u;
-        auto &sc = Scratch();
-        std::lock_guard<std::mutex> lk(sc.mu);
         const size_t need = Align256(size_t(nw) * sizeof(uint32_t)) + 4096u;
-        if (!sc.Ensure(need)) return 1;
-        hipStream_t stream = sc.stream;
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, need);
+        if (!sc) return 1;
+        hipStream_t stream = sc.stream();
 
-        uint8_t *h_pat = sc.h_meta;
-        uint8_t *h_shift256 = sc.h_meta + 64u;
+        uint8_t *h_meta = sc.h_meta();
+        if (!h_meta) return -1;
+        uint8_t *h_pat = h_meta;
+        uint8_t *h_shift256 = h_meta + 64u;
         PrepareHorspool256(literal, lit_len, h_pat, h_shift256);
-        std::memset(sc.h_meta + 320u, 0, 64u);
+        std::memset(h_meta + 320u, 0, 64u);
 
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         uint8_t *d_hdr = ba.Alloc<uint8_t>(384u);
         uint8_t *d_pat = d_hdr;
         uint8_t *d_shift256 = d_hdr + 64u;
         int64_t *d_out = reinterpret_cast<int64_t *>(d_hdr + 320u);
         uint32_t *d_bits = ba.Alloc<uint32_t>(nw);
 
-        if (hipMemcpyAsync(d_hdr, sc.h_meta, 384u, hipMemcpyHostToDevice, stream) != hipSuccess ||
+        if (hipMemcpyAsync(d_hdr, h_meta, 384u, hipMemcpyHostToDevice, stream) != hipSuccess ||
             hipMemsetAsync(d_bits, 0, size_t(nw) * sizeof(uint32_t), stream) != hipSuccess)
             return -1;
 
@@ -2193,7 +2230,7 @@ static int ResStringContainsCount(uint64_t table_hash, uint64_t row_count, uint3
         tcr_res_dict_bitmask_count_kernel<<<512, 256, kSmem_tcr_res_dict_bitmask_count, stream>>>(
             codes_ptr, d_bits, d_out, n_codes, static_cast<int>(nw), negate ? 1 : 0);
 
-        int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta + 512u);
+        int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta() + 512u);
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_out, d_out, sizeof(int64_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess)
@@ -2204,23 +2241,24 @@ static int ResStringContainsCount(uint64_t table_hash, uint64_t row_count, uint3
 
     if (e->layout != COL_VARCHAR_COMP && e->layout != COL_VARCHAR_FLAT) return 1;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
     const size_t need = (e->layout == COL_VARCHAR_FLAT && e->vflat)
                             ? Align256(size_t(e->vflat->ne_rows) * sizeof(uint32_t)) + 4096u
                             : 4096u;
-    if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, need);
+    if (!sc) return 1;
+    hipStream_t stream = sc.stream();
 
-    uint8_t *h_pat = sc.h_meta;
-    uint8_t *h_shift = sc.h_meta + 64u;
+    uint8_t *h_meta = sc.h_meta();
+    if (!h_meta) return -1;
+    uint8_t *h_pat = h_meta;
+    uint8_t *h_shift = h_meta + 64u;
     PrepareHorspool(literal, lit_len, h_pat, h_shift);
-    std::memset(sc.h_meta + 128u, 0, 64u);
+    std::memset(h_meta + 128u, 0, 64u);
 
-    uint8_t *d_pat = sc.d_base;
-    uint8_t *d_shift = sc.d_base + 64u;
-    int64_t *d_out = reinterpret_cast<int64_t *>(sc.d_base + 128u);
-    if (hipMemcpyAsync(sc.d_base, sc.h_meta, 192u, hipMemcpyHostToDevice, stream) != hipSuccess)
+    uint8_t *d_pat = sc.d_base();
+    uint8_t *d_shift = sc.d_base() + 64u;
+    int64_t *d_out = reinterpret_cast<int64_t *>(sc.d_base() + 128u);
+    if (hipMemcpyAsync(sc.d_base(), h_meta, 192u, hipMemcpyHostToDevice, stream) != hipSuccess)
         return -1;
 
     uint64_t empty_bonus = 0;
@@ -2228,7 +2266,7 @@ static int ResStringContainsCount(uint64_t table_hash, uint64_t row_count, uint3
         auto &c = *e->vflat;
         empty_bonus = negate ? c.empty_rows : 0ULL;
         if (c.ne_rows > 0) {
-            uint32_t *d_w = reinterpret_cast<uint32_t *>(sc.d_base + 256u);
+            uint32_t *d_w = reinterpret_cast<uint32_t *>(sc.d_base() + 256u);
             const unsigned blks = (c.ne_rows + 255u) / 256u;
             FillUnitWeightsKernel<<<blks, 256, 0, stream>>>(d_w, c.ne_rows);
             tcr_fused_contains_count_kernel<<<blks, 256, kSmem_tcr_fused_contains_count, stream>>>(
@@ -2256,7 +2294,7 @@ static int ResStringContainsCount(uint64_t table_hash, uint64_t row_count, uint3
         }
     }
 
-    int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta + 256u);
+    int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta() + 256u);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_out, d_out, sizeof(int64_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipStreamSynchronize(stream) != hipSuccess)
@@ -2534,22 +2572,22 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
     if (e->layout != COL_FIXED || !e->fixed) return 1;
     auto &c = *e->fixed;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    hipStream_t stream = nullptr;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 4096u);
+    if (!sc) return -1;
+    hipStream_t stream = sc.stream();
 
     // Fast Path A: int8_t shared-memory 256-bin TileLang histogram for narrow integer keys.
     if (c.width == 1 && !c.has_null &&
         (!has_filter_ne || (filter_ne_val >= -128 && filter_ne_val <= 127))) {
         if (!sc.Ensure(4096u)) return -1;
-        stream = sc.stream;
-        uint64_t *d_hist = reinterpret_cast<uint64_t *>(sc.d_base);
-        uint8_t *dummy_v = sc.d_base + 2304u;
+        stream = sc.stream();
+        uint64_t *d_hist = reinterpret_cast<uint64_t *>(sc.d_base());
+        uint8_t *dummy_v = sc.d_base() + 2304u;
         if (hipMemsetAsync(d_hist, 0, 256u * sizeof(uint64_t), stream) != hipSuccess) return -1;
         tcr_res_dense_count_i8_kernel<<<512, 256, kSmem_tcr_res_dense_count_i8, stream>>>(
             d_hist, dummy_v, static_cast<signed char *>(c.d_data),
             static_cast<int>(filter_ne_val), has_filter_ne ? 1 : 0, 0, static_cast<int>(row_count));
-        uint64_t *h_hist = reinterpret_cast<uint64_t *>(sc.h_meta);
+        uint64_t *h_hist = reinterpret_cast<uint64_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_hist, d_hist, 256u * sizeof(uint64_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess)
@@ -2577,8 +2615,8 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
     if (span > 0 && span <= 262144ULL) {
         const size_t need = Align256(size_t(span) * sizeof(uint64_t)) + 4096u;
         if (!sc.Ensure(need)) return 1;
-        stream = sc.stream;
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        stream = sc.stream();
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         uint64_t *d_cnts = ba.Alloc<uint64_t>(span);
         uint64_t *d_null = ba.Alloc<uint64_t>(1);
         if (hipMemsetAsync(d_cnts, 0, size_t(span) * sizeof(uint64_t), stream) != hipSuccess ||
@@ -2634,8 +2672,8 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
             Align256(size_t((1u << 21) + 1u) * sizeof(ResFixedCountSlot)) +
             Align256(kFixedMaxCands * sizeof(FixedCountRow)) + 8192u;
         if (sc.Ensure(sketch_need)) {
-            stream = sc.stream;
-            BumpAlloc sba(sc.d_base, sc.d_cap);
+            stream = sc.stream();
+            BumpAlloc sba(sc.d_base(), sc.d_cap());
             uint32_t *d_sketch = sba.Alloc<uint32_t>(kFixedSketchSize);
             ResFixedCountSlot *d_stable = sba.Alloc<ResFixedCountSlot>((1u << 21) + 1u);
             FixedCountRow *d_scands = sba.Alloc<FixedCountRow>(kFixedMaxCands);
@@ -2672,9 +2710,9 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
             ResSketchHistKernel<<<1024, 256, 0, stream>>>(
                 d_sketch, kFixedSketchSize, d_bin_cnt, d_bin_rows);
 
-            uint32_t *h_bin_cnt = reinterpret_cast<uint32_t *>(sc.h_meta);
-            uint64_t *h_bin_rows = reinterpret_cast<uint64_t *>(sc.h_meta + 256u);
-            uint64_t *h_snull = reinterpret_cast<uint64_t *>(sc.h_meta + 512u);
+            uint32_t *h_bin_cnt = reinterpret_cast<uint32_t *>(sc.h_meta());
+            uint64_t *h_bin_rows = reinterpret_cast<uint64_t *>(sc.h_meta() + 256u);
+            uint64_t *h_snull = reinterpret_cast<uint64_t *>(sc.h_meta() + 512u);
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_bin_cnt, d_bin_cnt, 32u * sizeof(uint32_t),
                                hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -2741,9 +2779,9 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
                 }
                 ResFixedCountHistKernel<<<1024, 256, 0, stream>>>(d_stable, hcap, d_shist);
 
-                uint32_t *h_shist = reinterpret_cast<uint32_t *>(sc.h_meta);
-                uint32_t *h_sretry = reinterpret_cast<uint32_t *>(sc.h_meta + 512u);
-                uint64_t *h_ssent = reinterpret_cast<uint64_t *>(sc.h_meta + 576u);
+                uint32_t *h_shist = reinterpret_cast<uint32_t *>(sc.h_meta());
+                uint32_t *h_sretry = reinterpret_cast<uint32_t *>(sc.h_meta() + 512u);
+                uint64_t *h_ssent = reinterpret_cast<uint64_t *>(sc.h_meta() + 576u);
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_shist, d_shist, 64u * sizeof(uint32_t),
                                    hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -2779,7 +2817,7 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
 
                         uint32_t cand_cnt = 0u;
                         bool sketch_ok = true;
-                        uint32_t *h_cc = reinterpret_cast<uint32_t *>(sc.h_meta + 640u);
+                        uint32_t *h_cc = reinterpret_cast<uint32_t *>(sc.h_meta() + 640u);
                         ResFixedCountCollectKernel<<<1024, 256, 0, stream>>>(
                             d_stable, hcap, min_thresh, d_scands, d_scand_cnt);
                         if (hipGetLastError() != hipSuccess ||
@@ -2811,7 +2849,7 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
 
                         if (sketch_ok) {
                             FixedCountRow *h_cands =
-                                reinterpret_cast<FixedCountRow *>(sc.h_meta + 1024u);
+                                reinterpret_cast<FixedCountRow *>(sc.h_meta() + 1024u);
                             if (cand_cnt > 0u) {
                                 if (hipMemcpyAsync(h_cands, d_scands,
                                                    size_t(cand_cnt) * sizeof(FixedCountRow),
@@ -2853,8 +2891,8 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
     const size_t need = Align256(size_t(cap + 1u) * sizeof(ResFixedCountSlot)) +
                         Align256(kFixedMaxCands * sizeof(FixedCountRow)) + 8192u;
     if (!sc.Ensure(need)) return 1;
-    stream = sc.stream;
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    stream = sc.stream();
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     ResFixedCountSlot *d_table = ba.Alloc<ResFixedCountSlot>(cap + 1u);
     FixedCountRow *d_cands = ba.Alloc<FixedCountRow>(kFixedMaxCands);
     uint32_t *d_hist = ba.Alloc<uint32_t>(64);
@@ -2889,10 +2927,10 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
     }
 
     ResFixedCountHistKernel<<<1024, 256, 0, stream>>>(d_table, cap, d_hist);
-    uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta);
-    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 512u);
-    uint64_t *h_null = reinterpret_cast<uint64_t *>(sc.h_meta + 576u);
-    uint64_t *h_sent = reinterpret_cast<uint64_t *>(sc.h_meta + 640u);
+    uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta());
+    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + 512u);
+    uint64_t *h_null = reinterpret_cast<uint64_t *>(sc.h_meta() + 576u);
+    uint64_t *h_sent = reinterpret_cast<uint64_t *>(sc.h_meta() + 640u);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_hist, d_hist, 64u * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -3020,16 +3058,15 @@ static int ResFixedLenAvgTopNV2(uint64_t table_hash, uint64_t row_count,
     const uint64_t span = (ck.max_val >= ck.min_val && udiff < 524288ULL) ? (udiff + 1ULL) : 0ULL;
     if (span == 0 || span > 524288ULL) return 1;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
     const size_t need = 2u * Align256(size_t(span) * sizeof(uint64_t)) + 4096u;
-    if (!sc.Ensure(need)) return 1;
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, need);
+    if (!sc) return 1;
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     uint64_t *d_cnt = ba.Alloc<uint64_t>(span);
     uint64_t *d_lsum = ba.Alloc<uint64_t>(span);
     uint64_t *d_null = ba.Alloc<uint64_t>(2);
 
-    hipStream_t stream = sc.stream;
+    hipStream_t stream = sc.stream();
     if (hipMemsetAsync(d_cnt, 0, size_t(span) * sizeof(uint64_t), stream) != hipSuccess ||
         hipMemsetAsync(d_lsum, 0, size_t(span) * sizeof(uint64_t), stream) != hipSuccess ||
         hipMemsetAsync(d_null, 0, 2 * sizeof(uint64_t), stream) != hipSuccess)
@@ -3060,14 +3097,14 @@ static int ResFixedLenAvgTopNV2(uint64_t table_hash, uint64_t row_count,
     }
 
     const size_t span_bytes = size_t(span) * sizeof(uint64_t);
-    const bool use_pinned = (2u * span_bytes + 2u * sizeof(uint64_t) <= sc.h_meta_cap);
+    const bool use_pinned = (2u * span_bytes + 2u * sizeof(uint64_t) <= sc.h_meta_cap());
     std::vector<uint64_t> h_cnt_vec, h_lsum_vec;
     uint64_t h_null_stack[2]{};
     uint64_t *h_cnt = nullptr;
     uint64_t *h_lsum = nullptr;
     uint64_t *h_null = nullptr;
     if (use_pinned) {
-        h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
+        h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta());
         h_lsum = h_cnt + span;
         h_null = h_lsum + span;
     } else {
@@ -3842,9 +3879,9 @@ static int ResStringKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col
             while (cap < uint64_t(U) * 2ULL && cap < (1u << 25)) cap <<= 1u;
         }
 
-        auto &sc = Scratch();
-        std::lock_guard<std::mutex> lk(sc.mu);
-        hipStream_t stream = sc.stream;
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, 0u);
+        if (!sc) return 1;
+        hipStream_t stream = sc.stream();
 
         uint32_t cand_cnt = 0u;
         ResKeyAggCand *d_cands = nullptr;
@@ -3855,9 +3892,9 @@ static int ResStringKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col
                 Align256(size_t(cap) * sizeof(ResDictKeyAggSlot)) +
                 Align256(kResKeyAggMaxCands * sizeof(ResKeyAggCand)) + 4096u;
             if (!sc.Ensure(need)) return 1;
-            stream = sc.stream;
+            stream = sc.stream();
 
-            BumpAlloc ba(sc.d_base, sc.d_cap);
+            BumpAlloc ba(sc.d_base(), sc.d_cap());
             uint32_t *d_code_cnt = ba.Alloc<uint32_t>(U + 1u);
             ResDictKeyAggSlot *d_table = ba.Alloc<ResDictKeyAggSlot>(cap);
             d_cands = ba.Alloc<ResKeyAggCand>(kResKeyAggMaxCands);
@@ -3892,8 +3929,8 @@ static int ResStringKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col
             ResDictCollectKeyAggKernel<<<1024, 256, 0, stream>>>(
                 d_table, cap, c.d_dict_off, c.d_dict_len, min_count_excl, d_cands, d_cand_cnt);
 
-            uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta);
-            uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+            uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta());
+            uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
                 hipMemcpyAsync(h_cnt, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -3989,12 +4026,11 @@ static int ResStringKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col
         Align256(196608u * sizeof(uint32_t)) +
         Align256(kResKeyAggMaxCands * sizeof(ResKeyAggCand)) + 8192u;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, need);
+    if (!sc) return 1;
+    hipStream_t stream = sc.stream();
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     ResKeyAggSlot *d_table = ba.Alloc<ResKeyAggSlot>(cap);
     uint8_t *d_karena = ba.Alloc<uint8_t>(key_cap);
     uint8_t *d_marena = ba.Alloc<uint8_t>(min_cap);
@@ -4086,8 +4122,8 @@ static int ResStringKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col
     }
 
     ResCollectKeyAggKernel<<<512, 256, 0, stream>>>(d_table, cap, min_count_excl, d_cands, d_cand_cnt);
-    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta);
-    uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta());
+    uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipMemcpyAsync(h_cnt, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -4377,14 +4413,13 @@ static int ResStringCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t 
 
         if (c.num_unique > 0u && c.ne_rows > 0u) {
             const uint32_t U = c.num_unique;
-            auto &sc = Scratch();
-            std::lock_guard<std::mutex> lk(sc.mu);
             const size_t need = Align256(size_t(U + 1u) * sizeof(uint32_t)) +
                                 Align256(kResStrCntMaxCands * sizeof(ResDictCntCand)) + 4096u;
-            if (!sc.Ensure(need)) return 1;
-            hipStream_t stream = sc.stream;
+            auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, need);
+            if (!sc) return 1;
+            hipStream_t stream = sc.stream();
 
-            BumpAlloc ba(sc.d_base, sc.d_cap);
+            BumpAlloc ba(sc.d_base(), sc.d_cap());
             uint32_t *d_code_cnt = ba.Alloc<uint32_t>(U + 1u);
             ResDictCntCand *d_cands = ba.Alloc<ResDictCntCand>(kResStrCntMaxCands);
             uint32_t *d_hist = ba.Alloc<uint32_t>(32u);
@@ -4404,7 +4439,7 @@ static int ResStringCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t 
             const unsigned hblks = std::min<unsigned>(1024u, (U + 255u) / 256u);
             ResDictCntHistKernel<<<hblks, 256, 0, stream>>>(d_code_cnt, U, d_hist);
 
-            uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta);
+            uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta());
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_hist, d_hist, 32u * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
                 hipStreamSynchronize(stream) != hipSuccess)
@@ -4424,7 +4459,7 @@ static int ResStringCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t 
             if (total_groups > 0) {
                 ResDictCntCollectKernel<<<hblks, 256, 0, stream>>>(
                     d_code_cnt, c.d_dict_off, c.d_dict_len, U, min_thresh, d_cands, d_cand_cnt);
-                uint32_t *h_cc = reinterpret_cast<uint32_t *>(sc.h_meta);
+                uint32_t *h_cc = reinterpret_cast<uint32_t *>(sc.h_meta());
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_cc, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
                     hipStreamSynchronize(stream) != hipSuccess)
@@ -4463,7 +4498,7 @@ static int ResStringCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t 
             }
 
             if (cand_cnt > 0u) {
-                ResDictCntCand *h_cands = reinterpret_cast<ResDictCntCand *>(sc.h_meta);
+                ResDictCntCand *h_cands = reinterpret_cast<ResDictCntCand *>(sc.h_meta());
                 if (hipMemcpyAsync(h_cands, d_cands, size_t(cand_cnt) * sizeof(ResDictCntCand),
                                    hipMemcpyDeviceToHost, stream) != hipSuccess ||
                     hipStreamSynchronize(stream) != hipSuccess)
@@ -4525,8 +4560,8 @@ static int ResStringCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t 
 
     if (e->layout != COL_VARCHAR_FLAT && e->layout != COL_VARCHAR_COMP) return 1;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, 0u);
+    if (!sc) return 1;
 
     uint32_t cap = 1u << 24;
     uint64_t pool_cap = 0;
@@ -4570,9 +4605,9 @@ static int ResStringCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t 
                         flat_hash_bytes + comp_aux_bytes +
                         Align256(kResStrCntMaxCands * sizeof(ResStrCntCand)) + 8192u;
     if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    hipStream_t stream = sc.stream();
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     ResStrCntSlot *d_table = ba.Alloc<ResStrCntSlot>(cap);
     uint8_t *d_pool = ba.Alloc<uint8_t>(pool_cap);
     ResStrCntCand *d_cands = ba.Alloc<ResStrCntCand>(kResStrCntMaxCands);
@@ -4654,8 +4689,8 @@ static int ResStringCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t 
     }
 
     ResStrCntHistKernel<<<1024, 256, 0, stream>>>(d_table, cap, d_hist);
-    uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta);
-    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 512u);
+    uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta());
+    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + 512u);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_hist, d_hist, 64u * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -4766,6 +4801,7 @@ extern "C" int tqex_gpu_arena_pool_stats_v1(tqex_gpu_store::TqexArenaPoolStats *
 #endif
 
 extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1() {
+    (void)tqex_gpu_store_internal::Store();
     static const tqex_gpu_store::GpuColumnStoreAPI api{
         // Store management
         StoreHasCol,

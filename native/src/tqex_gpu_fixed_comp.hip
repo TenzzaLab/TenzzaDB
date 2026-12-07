@@ -628,7 +628,7 @@ static void StageWindowChunkWorker(const void *vctx, uint32_t chunk_idx) {
 }
 
 // Coalesced 2 x 16 MiB ping-pong double-buffered H2D stager inside ONE PinnedSlotLease
-// (<= 32 MiB/slot, strictly outside Scratch().mu). Contiguous segment payloads are coalesced into
+// (<= 32 MiB/slot, strictly outside ExecContextSlot). Contiguous segment payloads are coalesced into
 // ONE hipMemcpyAsync per half-buffer; half A transfers over PCIe while CPU stages half B,
 // synchronizing only when reusing an in-flight half.
 struct PinnedStager {
@@ -995,6 +995,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildFixedCompCol(
     {
         std::vector<std::shared_ptr<void>> garbage;
         {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(Store().mu);
             Store().EvictForLocked(col->vram_bytes, garbage);
         }
@@ -1026,7 +1027,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildFixedCompCol(
         }
     }
 
-    // Acquire at most ONE PinnedSlotLease strictly outside Scratch().mu and Store().mu.
+    // Acquire at most ONE PinnedSlotLease strictly outside ExecContextSlot and Store().mu.
     const size_t total_h2d =
         static_cast<size_t>(payload_cursor) + static_cast<size_t>(valid_cursor) +
         static_cast<size_t>(col->num_segs) * sizeof(FixedCompSegDesc) +
@@ -1847,7 +1848,8 @@ struct Reduce1ColOut {
 };
 
 static int RunFixedCompReduceSingleLocked(const GpuFixedCompCol &c, int32_t op_kind,
-                                          int32_t pred_op, int64_t cmp_val, GpuScratchArena &sc,
+                                          int32_t pred_op, int64_t cmp_val,
+                                          tqex_arena_pool::ExecSlotLease &sc,
                                           Reduce1ColOut &res) {
     res = Reduce1ColOut{};
     if (op_kind == RES_OP_MINMAX) {
@@ -1960,9 +1962,9 @@ static int RunFixedCompReduceSingleLocked(const GpuFixedCompCol &c, int32_t op_k
                         Align256(uncomp_items.size() * sizeof(ReduceWorkItem)) +
                         2u * Align256(bp_segs.size() * sizeof(uint32_t));
     if (!sc.Ensure(need)) return -1;
-    hipStream_t stream = sc.stream;
+    hipStream_t stream = sc.stream();
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     int64_t *d_out = ba.Alloc<int64_t>(4u);
     int32_t *d_mm = ba.Alloc<int32_t>(2u);
     ReduceWorkItem *d_rle_items =
@@ -1974,7 +1976,7 @@ static int RunFixedCompReduceSingleLocked(const GpuFixedCompCol &c, int32_t op_k
 
     if (hipMemsetAsync(d_out, 0, 4u * sizeof(int64_t), stream) != hipSuccess) return -1;
     if (op_kind == RES_OP_MINMAX) {
-        int32_t *h_init = reinterpret_cast<int32_t *>(sc.h_meta);
+        int32_t *h_init = reinterpret_cast<int32_t *>(sc.h_meta());
         h_init[0] = INT32_MAX;
         h_init[1] = INT32_MIN;
         if (hipMemcpyAsync(d_mm, h_init, 2u * sizeof(int32_t), hipMemcpyHostToDevice, stream) !=
@@ -2053,8 +2055,8 @@ static int RunFixedCompReduceSingleLocked(const GpuFixedCompCol &c, int32_t op_k
         }
     }
 
-    int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta + 64u);
-    int32_t *h_mm = reinterpret_cast<int32_t *>(sc.h_meta + 128u);
+    int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta() + 64u);
+    int32_t *h_mm = reinterpret_cast<int32_t *>(sc.h_meta() + 128u);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_out, d_out, 3u * sizeof(int64_t), hipMemcpyDeviceToHost, stream) !=
             hipSuccess) {
@@ -4258,6 +4260,7 @@ bool ShouldUseFixedCompTileStreaming(const GpuFixedCompCol &col) {
                               2u * static_cast<size_t>(num_blocks) * sizeof(int64_t);
     size_t budget = 0u;
     {
+        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(Store().mu);
         budget = Store().Budget();
     }
@@ -4267,6 +4270,10 @@ bool ShouldUseFixedCompTileStreaming(const GpuFixedCompCol &col) {
 int StoreUploadFixedComp(ColKey key, const TqexFixedCompSegInput *segs, uint32_t num_segs,
                          uint64_t total_rows, int32_t src_width_bytes, int32_t is_signed,
                          int32_t has_null) {
+    if (!segs || num_segs == 0u || total_rows == 0ULL) return -1;
+    ColUploadFlightGuard flight(key);
+    if (flight.Begin() == UploadClaim::kCoalescedHit) return 0;
+
     auto col = BuildFixedCompCol(segs, num_segs, total_rows, src_width_bytes, is_signed, has_null);
     if (!col) return -1;
 
@@ -4276,6 +4283,7 @@ int StoreUploadFixedComp(ColKey key, const TqexFixedCompSegInput *segs, uint32_t
     entry->vram_bytes = col->vram_bytes;
     entry->fixed_comp = std::move(col);
     Store().Insert(key, std::move(entry), segs_delta);
+    flight.MarkSuccess();
     return 0;
 }
 
@@ -4283,7 +4291,11 @@ int StoreUploadSparseRgFixed(uint64_t table_hash, uint64_t row_count, uint32_t c
                              uint32_t rg_idx, uint64_t rg_start, uint32_t rg_count,
                              const TqexFixedCompSegInput *segs, uint32_t num_segs,
                              int32_t src_width_bytes, int32_t is_signed, int32_t has_null) {
-    if (rg_count == 0u) return -1;
+    if (!segs || num_segs == 0u || rg_count == 0u) return -1;
+    SparseRgKey rkey{table_hash, row_count, col_idx, rg_idx};
+    SparseRgUploadFlightGuard flight(rkey);
+    if (flight.Begin() == UploadClaim::kCoalescedHit) return 0;
+
     auto col = BuildFixedCompCol(segs, num_segs, static_cast<uint64_t>(rg_count), src_width_bytes,
                                  is_signed, has_null, rg_start);
     if (!col) return -1;
@@ -4295,7 +4307,8 @@ int StoreUploadSparseRgFixed(uint64_t table_hash, uint64_t row_count, uint32_t c
     slice->rg_count = rg_count;
     slice->vram_bytes = col->vram_bytes;
     slice->fixed_comp = std::move(col);
-    Store().InsertSparseRg({table_hash, row_count, col_idx, rg_idx}, std::move(slice), segs_delta);
+    Store().InsertSparseRg(rkey, std::move(slice), segs_delta);
+    flight.MarkSuccess();
     return 0;
 }
 
@@ -4378,6 +4391,7 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const ColKey &key,
     {
         std::vector<std::shared_ptr<void>> garbage;
         {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(Store().mu);
             const size_t limit = Store().Budget();
             if (flat_bytes <= limit / 3u && entry->vram_bytes + flat_bytes <= limit) {
@@ -4533,8 +4547,8 @@ int FixedCompReduce(const std::shared_ptr<GpuColEntry> &e0,
 
     if (op_kind == RES_OP_REDUCE_2COL) {
         if (!e1) return -1;
-        auto &sc = Scratch();
-        std::lock_guard<std::mutex> lk(sc.mu);
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 4096u);
+        if (!sc) return -1;
 
         auto reduce_one = [&](const std::shared_ptr<GpuColEntry> &e, Reduce1ColOut &r) -> int {
             if (e->layout == COL_FIXED_COMP && e->fixed_comp) {
@@ -4544,12 +4558,12 @@ int FixedCompReduce(const std::shared_ptr<GpuColEntry> &e0,
             if (e->layout == COL_FIXED && e->fixed) {
                 const auto &fc = *e->fixed;
                 if (!sc.Ensure(4096u)) return -1;
-                hipStream_t stream = sc.stream;
-                int64_t *d_out = reinterpret_cast<int64_t *>(sc.d_base);
+                hipStream_t stream = sc.stream();
+                int64_t *d_out = reinterpret_cast<int64_t *>(sc.d_base());
                 if (hipMemsetAsync(d_out, 0, 3u * sizeof(int64_t), stream) != hipSuccess) return -1;
                 FlatReduce1ColExact128Kernel<<<512, 256, 0, stream>>>(
                     fc.d_data, fc.width, fc.d_valid, fc.rows, d_out);
-                int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta);
+                int64_t *h_out = reinterpret_cast<int64_t *>(sc.h_meta());
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_out, d_out, 3u * sizeof(int64_t), hipMemcpyDeviceToHost,
                                    stream) != hipSuccess ||
@@ -4581,8 +4595,8 @@ int FixedCompReduce(const std::shared_ptr<GpuColEntry> &e0,
     }
 
     if (e0->layout != COL_FIXED_COMP || !e0->fixed_comp) return 1;
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 4096u);
+    if (!sc) return -1;
     Reduce1ColOut r0{};
     const int rc = RunFixedCompReduceSingleLocked(*e0->fixed_comp, op_kind, pred_op, cmp_val, sc, r0);
     if (rc != 0) return rc;
@@ -4677,8 +4691,15 @@ int FixedCompDistinctI64(const std::shared_ptr<GpuColEntry> &entry, uint64_t *di
                               Align256(uncomp_items.size() * sizeof(ReduceWorkItem)) +
                               2u * Align256(bp_segs.size() * sizeof(uint32_t));
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
+    const size_t init_state_bytes =
+        use_bitset ? Align256(static_cast<size_t>(nw) * sizeof(uint32_t))
+                   : Align256(static_cast<size_t>(cap) * sizeof(uint64_t));
+    const auto dist_lane =
+        (use_bitset && (work_bytes + init_state_bytes + 4096u <= tqex_arena_pool::kFastSlotMaxResidentBytes))
+            ? tqex_arena_pool::ExecLane::FAST
+            : tqex_arena_pool::ExecLane::HEAVY;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(dist_lane, 0u);
+    if (!sc) return 1;
 
     // Fast Path P0: L2-Resident 16-Way Radix-Partitioned Distinct for high-cardinality RLE columns.
     // Replaces DRAM-bound random probes into a 256-512 MiB table with sequential scatter + 16
@@ -4699,8 +4720,8 @@ int FixedCompDistinctI64(const std::shared_ptr<GpuColEntry> &entry, uint64_t *di
             2u * Align256(static_cast<size_t>(kDistParts) * kDistPartBlks * sizeof(uint32_t)) +
             8192u;
         if (sc.Ensure(part_need)) {
-            hipStream_t stream = sc.stream;
-            BumpAlloc ba(sc.d_base, sc.d_cap);
+            hipStream_t stream = sc.stream();
+            BumpAlloc ba(sc.d_base(), sc.d_cap());
             ReduceWorkItem *d_rle_items = ba.Alloc<ReduceWorkItem>(rle_items.size());
             uint64_t *d_part_vals = ba.Alloc<uint64_t>(static_cast<size_t>(item_upper_bound));
             uint64_t *d_ht = ba.Alloc<uint64_t>(ht_cap);
@@ -4713,9 +4734,11 @@ int FixedCompDistinctI64(const std::shared_ptr<GpuColEntry> &entry, uint64_t *di
                 d_cnt && d_retry) {
                 const size_t rle_bytes = rle_items.size() * sizeof(ReduceWorkItem);
                 const void *rle_src = rle_items.data();
-                if (128u + rle_bytes <= sc.h_meta_cap) {
-                    std::memcpy(sc.h_meta + 128u, rle_items.data(), rle_bytes);
-                    rle_src = sc.h_meta + 128u;
+                uint8_t *hm_ptr = sc.h_meta();
+                const size_t hm_cap = sc.h_meta_cap();
+                if (hm_ptr && hm_cap >= 128u && rle_bytes <= hm_cap - 128u) {
+                    std::memcpy(hm_ptr + 128u, rle_items.data(), rle_bytes);
+                    rle_src = hm_ptr + 128u;
                 }
                 if (hipMemcpyAsync(d_rle_items, rle_src, rle_bytes, hipMemcpyHostToDevice,
                                    stream) != hipSuccess ||
@@ -4742,8 +4765,8 @@ int FixedCompDistinctI64(const std::shared_ptr<GpuColEntry> &entry, uint64_t *di
                         d_part_vals, d_part_off, p, d_ht, ht_mask, d_cnt, d_retry);
                 }
 
-                uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
-                uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+                uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta());
+                uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_cnt, d_cnt, 2u * sizeof(uint64_t), hipMemcpyDeviceToHost,
                                    stream) != hipSuccess ||
@@ -4768,9 +4791,9 @@ int FixedCompDistinctI64(const std::shared_ptr<GpuColEntry> &entry, uint64_t *di
                        : Align256(static_cast<size_t>(cap) * sizeof(uint64_t));
         const size_t need = work_bytes + state_bytes + 4096u;
         if (!sc.Ensure(need)) return 1;
-        hipStream_t stream = sc.stream;
+        hipStream_t stream = sc.stream();
 
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         uint32_t *d_bits = use_bitset ? ba.Alloc<uint32_t>(nw) : nullptr;
         uint64_t *d_table = use_bitset ? nullptr : ba.Alloc<uint64_t>(cap);
         uint64_t *d_cnt = ba.Alloc<uint64_t>(2u);
@@ -4870,8 +4893,8 @@ int FixedCompDistinctI64(const std::shared_ptr<GpuColEntry> &entry, uint64_t *di
             FixedCompBitsetPopcountKernel<<<pgrid, 256, 0, stream>>>(d_bits, nw, d_cnt);
         }
 
-        uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
-        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+        uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta());
+        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_cnt, d_cnt, 2u * sizeof(uint64_t), hipMemcpyDeviceToHost, stream) !=
                 hipSuccess ||
@@ -4968,9 +4991,6 @@ int FixedCompCountTopN(const std::shared_ptr<GpuColEntry> &entry, int32_t has_fi
                               Align256(uncomp_items.size() * sizeof(ReduceWorkItem)) +
                               2u * Align256(bp_segs.size() * sizeof(uint32_t));
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-
     // Path 1: Bounded-span direct dense array (<= 262,144 bins, <= 2 MiB, L2-resident!)
     const uint64_t udiff = (c.has_minmax && c.max_val >= c.min_val)
                                ? (static_cast<uint64_t>(c.max_val) -
@@ -4979,11 +4999,17 @@ int FixedCompCountTopN(const std::shared_ptr<GpuColEntry> &entry, int32_t has_fi
     const uint64_t span = (c.has_minmax && c.max_val >= c.min_val && udiff < 262144ULL)
                               ? (udiff + 1ULL)
                               : 0ULL;
+    const auto cnt_lane = (span > 0ULL && span <= 262144ULL)
+                              ? tqex_arena_pool::ExecLane::FAST
+                              : tqex_arena_pool::ExecLane::HEAVY;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(cnt_lane, 0u);
+    if (!sc) return 1;
+
     if (span > 0ULL && span <= 262144ULL) {
         const size_t need = work_bytes + Align256(static_cast<size_t>(span) * sizeof(uint64_t)) + 4096u;
         if (!sc.Ensure(need)) return 1;
-        hipStream_t stream = sc.stream;
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        hipStream_t stream = sc.stream();
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         uint64_t *d_cnts = ba.Alloc<uint64_t>(span);
         uint64_t *d_null = ba.Alloc<uint64_t>(1u);
         ReduceWorkItem *d_rle_items =
@@ -5080,8 +5106,8 @@ int FixedCompCountTopN(const std::shared_ptr<GpuColEntry> &entry, int32_t has_fi
             Align256(static_cast<size_t>((1u << 21) + 1u) * sizeof(FixedCompCountSlot)) +
             Align256(static_cast<size_t>(kFixedCompMaxCands) * sizeof(FixedCountRow)) + 8192u;
         if (sc.Ensure(sketch_need)) {
-            hipStream_t stream = sc.stream;
-            BumpAlloc sba(sc.d_base, sc.d_cap);
+            hipStream_t stream = sc.stream();
+            BumpAlloc sba(sc.d_base(), sc.d_cap());
             uint32_t *d_sketch = sba.Alloc<uint32_t>(kFixedCompSketchSize);
             FixedCompCountSlot *d_stable = sba.Alloc<FixedCompCountSlot>((1u << 21) + 1u);
             FixedCountRow *d_scands = sba.Alloc<FixedCountRow>(kFixedCompMaxCands);
@@ -5152,9 +5178,9 @@ int FixedCompCountTopN(const std::shared_ptr<GpuColEntry> &entry, int32_t has_fi
             FixedCompSketchHistKernel<<<1024, 256, 0, stream>>>(
                 d_sketch, kFixedCompSketchSize, d_bin_cnt, d_bin_rows);
 
-            uint32_t *h_bin_cnt = reinterpret_cast<uint32_t *>(sc.h_meta);
-            uint64_t *h_bin_rows = reinterpret_cast<uint64_t *>(sc.h_meta + 256u);
-            uint64_t *h_snull = reinterpret_cast<uint64_t *>(sc.h_meta + 512u);
+            uint32_t *h_bin_cnt = reinterpret_cast<uint32_t *>(sc.h_meta());
+            uint64_t *h_bin_rows = reinterpret_cast<uint64_t *>(sc.h_meta() + 256u);
+            uint64_t *h_snull = reinterpret_cast<uint64_t *>(sc.h_meta() + 512u);
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_bin_cnt, d_bin_cnt, 32u * sizeof(uint32_t),
                                hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -5229,9 +5255,9 @@ int FixedCompCountTopN(const std::shared_ptr<GpuColEntry> &entry, int32_t has_fi
                 }
                 FixedCompCountHistKernel<<<1024, 256, 0, stream>>>(d_stable, hcap, d_shist);
 
-                uint32_t *h_shist = reinterpret_cast<uint32_t *>(sc.h_meta);
-                uint32_t *h_sretry = reinterpret_cast<uint32_t *>(sc.h_meta + 512u);
-                uint64_t *h_ssent = reinterpret_cast<uint64_t *>(sc.h_meta + 576u);
+                uint32_t *h_shist = reinterpret_cast<uint32_t *>(sc.h_meta());
+                uint32_t *h_sretry = reinterpret_cast<uint32_t *>(sc.h_meta() + 512u);
+                uint64_t *h_ssent = reinterpret_cast<uint64_t *>(sc.h_meta() + 576u);
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_shist, d_shist, 64u * sizeof(uint32_t), hipMemcpyDeviceToHost,
                                    stream) != hipSuccess ||
@@ -5261,7 +5287,7 @@ int FixedCompCountTopN(const std::shared_ptr<GpuColEntry> &entry, int32_t has_fi
                                 break;
                             }
                         }
-                        uint32_t *h_cc = reinterpret_cast<uint32_t *>(sc.h_meta + 640u);
+                        uint32_t *h_cc = reinterpret_cast<uint32_t *>(sc.h_meta() + 640u);
                         FixedCompCountCollectKernel<<<1024, 256, 0, stream>>>(
                             d_stable, hcap, min_thresh, d_scands, d_scand_cnt);
                         if (hipGetLastError() != hipSuccess ||
@@ -5343,8 +5369,8 @@ int FixedCompCountTopN(const std::shared_ptr<GpuColEntry> &entry, int32_t has_fi
                         Align256(static_cast<size_t>(kFixedCompMaxCands) * sizeof(FixedCountRow)) +
                         8192u;
     if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    hipStream_t stream = sc.stream();
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     FixedCompCountSlot *d_table = ba.Alloc<FixedCompCountSlot>(cap + 1u);
     FixedCountRow *d_cands = ba.Alloc<FixedCountRow>(kFixedCompMaxCands);
     uint32_t *d_hist = ba.Alloc<uint32_t>(64u);
@@ -5406,10 +5432,10 @@ int FixedCompCountTopN(const std::shared_ptr<GpuColEntry> &entry, int32_t has_fi
     }
 
     FixedCompCountHistKernel<<<1024, 256, 0, stream>>>(d_table, cap, d_hist);
-    uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta);
-    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 512u);
-    uint64_t *h_null = reinterpret_cast<uint64_t *>(sc.h_meta + 576u);
-    uint64_t *h_sent = reinterpret_cast<uint64_t *>(sc.h_meta + 640u);
+    uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta());
+    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + 512u);
+    uint64_t *h_null = reinterpret_cast<uint64_t *>(sc.h_meta() + 576u);
+    uint64_t *h_sent = reinterpret_cast<uint64_t *>(sc.h_meta() + 640u);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_hist, d_hist, 64u * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
             hipSuccess ||
@@ -5572,12 +5598,11 @@ int FixedCompPointSelectI64(const std::shared_ptr<GpuColEntry> &entry, int64_t e
                                  sizeof(uint32_t)) +
                         2048u;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, need);
+    if (!sc) return 1;
+    hipStream_t stream = sc.stream();
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     uint32_t *d_out_rids = ba.Alloc<uint32_t>(std::max<uint32_t>(gpu_cap, 1u));
     uint32_t *d_out_cnt = ba.Alloc<uint32_t>(1u);
     ReduceWorkItem *d_rle_items =
@@ -5625,7 +5650,7 @@ int FixedCompPointSelectI64(const std::shared_ptr<GpuColEntry> &entry, int64_t e
             static_cast<uint32_t>(uncomp_items.size()), eq_val, gpu_cap, d_out_rids, d_out_cnt);
     }
 
-    uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta());
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_cnt, d_out_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
             hipSuccess ||
@@ -5906,7 +5931,7 @@ int FixedCompGroupedDistinctRLE(const std::shared_ptr<GpuColEntry> &ek,
     }
 
     // -------------------------------------------------------------------------
-    // Allocate reusable scratch arena buffers under Scratch().mu
+    // Allocate reusable scratch arena buffers under ExecSlotLease (HEAVY lane)
     // -------------------------------------------------------------------------
     const uint8_t kw_tile = FixedCompAutoNarrowWidth(ck);
     const uint8_t dw_tile = FixedCompAutoNarrowWidth(cd);
@@ -5963,12 +5988,16 @@ int FixedCompGroupedDistinctRLE(const std::shared_ptr<GpuColEntry> &ek,
         }
     }
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    const size_t need_hmeta =
+        Align256(static_cast<size_t>(S) * sizeof(uint64_t)) +
+        Align256(static_cast<size_t>(S) * sizeof(int16_t)) +
+        Align256(static_cast<size_t>(kFixedCompInlineMaxBatch) * sizeof(uint32_t)) * 3u +
+        Align256(static_cast<size_t>(kFixedCompInlineMaxBatch) * sizeof(uint64_t)) + 4096u;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, need);
+    if (!sc || !sc.Ensure(need, need_hmeta)) return 1;
+    hipStream_t stream = sc.stream();
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     uint64_t *d_rows = ba.Alloc<uint64_t>(S);
     int64_t *d_sum_hi = has_sum ? ba.Alloc<int64_t>(S) : nullptr;
     int64_t *d_sum_lo = has_sum ? ba.Alloc<int64_t>(S) : nullptr;
@@ -6204,7 +6233,7 @@ int FixedCompGroupedDistinctRLE(const std::shared_ptr<GpuColEntry> &ek,
         }
     }
 
-    uint64_t *h_rows = reinterpret_cast<uint64_t *>(sc.h_meta);
+    uint64_t *h_rows = reinterpret_cast<uint64_t *>(sc.h_meta());
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_rows, d_rows, static_cast<size_t>(S) * sizeof(uint64_t),
                        hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -6246,12 +6275,12 @@ int FixedCompGroupedDistinctRLE(const std::shared_ptr<GpuColEntry> &ek,
     const size_t off_retry =
         off_zero_seen + Align256(static_cast<size_t>(kFixedCompInlineMaxBatch) * sizeof(uint32_t));
 
-    int16_t *h_slot_to_w = reinterpret_cast<int16_t *>(sc.h_meta + off_slot_map);
-    uint32_t *h_sub_off = reinterpret_cast<uint32_t *>(sc.h_meta + off_sub_off);
-    uint32_t *h_sub_cap = reinterpret_cast<uint32_t *>(sc.h_meta + off_sub_cap);
-    uint64_t *h_w_dist = reinterpret_cast<uint64_t *>(sc.h_meta + off_w_dist);
-    uint32_t *h_zero_seen = reinterpret_cast<uint32_t *>(sc.h_meta + off_zero_seen);
-    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + off_retry);
+    int16_t *h_slot_to_w = reinterpret_cast<int16_t *>(sc.h_meta() + off_slot_map);
+    uint32_t *h_sub_off = reinterpret_cast<uint32_t *>(sc.h_meta() + off_sub_off);
+    uint32_t *h_sub_cap = reinterpret_cast<uint32_t *>(sc.h_meta() + off_sub_cap);
+    uint64_t *h_w_dist = reinterpret_cast<uint64_t *>(sc.h_meta() + off_w_dist);
+    uint32_t *h_zero_seen = reinterpret_cast<uint32_t *>(sc.h_meta() + off_zero_seen);
+    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + off_retry);
 
     const bool dist_has_work =
         (!both_rle_chunks.empty() || !key_packed_tasks.empty() || !fallback_ranges.empty());
@@ -6368,7 +6397,7 @@ int FixedCompGroupedDistinctRLE(const std::shared_ptr<GpuColEntry> &ek,
             *written = nwin;
             return 0;
         }
-        uint32_t *h_slots = reinterpret_cast<uint32_t *>(sc.h_meta + off_slot_map);
+        uint32_t *h_slots = reinterpret_cast<uint32_t *>(sc.h_meta() + off_slot_map);
         for (uint32_t i = 0u; i < nwin; ++i) h_slots[i] = win_slots[i];
         if (hipMemcpyAsync(d_top_slots, h_slots, static_cast<size_t>(nwin) * sizeof(uint32_t),
                            hipMemcpyHostToDevice, stream) != hipSuccess) {
