@@ -35,7 +35,7 @@ PYTEST_CORE_TESTS := \
 	test/test_clickbench_suite.py \
 	test_workloads/tpch/test_tpch_harness.py
 
-.PHONY: help setup build test lint bench-clickbench clean
+.PHONY: help setup build build-server test lint bench-clickbench clean
 
 help:
 	@printf '%s\n' \
@@ -43,15 +43,16 @@ help:
 		'  make setup            Idempotently create/reuse .venv, install deps + editable tqex CLI,' \
 		'                        and clone pinned third_party/duckdb ($(DUCKDB_VERSION)) & extension-ci-tools ($(EXTENSION_CI_TOOLS_VERSION)).' \
 		'                        Options: CPU=1 (CPU-only PyTorch wheel), FORCE_PIP=1 (force pip reinstall)' \
-		'  make build            Build native GPU/CPU library (native/) and DuckDB extension (duckdb_extension/).' \
+		'  make build            Build native GPU/CPU library (native/), DuckDB extension (duckdb_extension/), and C++ HTTP server.' \
 		'                        Options: CUDA_ARCH_LIST=8.0 (override GPU SM detection), GEN=ninja' \
+		'  make build-server     Build the C++ HTTP/1.1 server (native/server/build/tenzza_http_server).' \
 		'  make lint             Run anti-hack, ROCm portability, and TileLang codegen sync guards.' \
 		'                        Options: REQUIRE_CODEGEN=1 (fail if tilelang is not installed)' \
 		'  make test             Run native C ABI tests and core Python contract/fuzz/ClickBench/TPC-H suites.' \
 		'  make bench-clickbench Run bounded ClickBench suite verification, or full DB/official suite.' \
 		'                        Options: DB=<path.duckdb> MODE=tqex-gpu DEVICE=cuda:0 QUERIES=all' \
 		'                                 CLICKBENCH_SUITE=1 (invoke benchmarks/clickbench/benchmark.sh)' \
-		'  make clean            Remove build artifacts (native/build*, duckdb_extension/build, .pytest_cache)' \
+		'  make clean            Remove build artifacts (native/build*, native/server/build, duckdb_extension/build, .pytest_cache)' \
 		'                        without touching .venv/, third_party/, website/, or datasets.'
 
 setup:
@@ -82,6 +83,11 @@ endif
 build:
 	$(MAKE) -C native PYTHON="$(PYTHON)" CMAKE="$(CMAKE)" NINJA="$(NINJA)"
 	env PATH="$(VENV)/bin:$$PATH" $(MAKE) -C duckdb_extension
+	$(MAKE) build-server
+
+build-server:
+	env PATH="$(VENV)/bin:$$PATH" $(CMAKE) -S "$(CURDIR)/native/server" -B "$(CURDIR)/native/server/build" -G Ninja -DCMAKE_MAKE_PROGRAM="$(NINJA)" -DCMAKE_BUILD_TYPE=Release
+	env PATH="$(VENV)/bin:$$PATH" $(CMAKE) --build "$(CURDIR)/native/server/build" --parallel "$${CMAKE_BUILD_PARALLEL_LEVEL:-6}"
 
 lint:
 	$(PYTHON) scripts/ci/check_anti_hack.py
@@ -120,5 +126,6 @@ clean:
 	rm -rf \
 		$(CURDIR)/native/build \
 		$(CURDIR)/native/build-cxx23 \
+		$(CURDIR)/native/server/build \
 		$(CURDIR)/duckdb_extension/build \
 		$(CURDIR)/.pytest_cache
