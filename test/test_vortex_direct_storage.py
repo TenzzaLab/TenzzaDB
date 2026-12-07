@@ -201,7 +201,8 @@ def test_storage_stats_nine_column_schema_and_cli_show_status_merge():
         assert len(rows) == 1
 
         st_before = conn.status()
-        assert len(st_before) == 72
+        assert len(st_before) == 73
+        assert "physical_variant" in st_before
         stats = conn.storage_stats()
         st_after = conn.status()
         assert st_before == st_after

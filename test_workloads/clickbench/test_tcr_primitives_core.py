@@ -7,6 +7,7 @@ import ctypes
 import math
 from pathlib import Path
 import struct
+import subprocess
 import sys
 from typing import Iterable
 
@@ -372,9 +373,18 @@ def _make_col_view(
 
 def test_abi_version_and_zero_libtorch_loaded(tcr_lib):
     assert tcr_lib.tqex_tcr_primitives_abi_version_v1() == 1
-    assert "torch" not in sys.modules
-    maps_text = Path("/proc/self/maps").read_text(encoding="utf-8", errors="replace")
-    assert "libtqex_libtorch.so" not in maps_text
+    probe = (
+        "import ctypes, sys; from pathlib import Path; "
+        f"lib = ctypes.CDLL({str(FAST_GPU_LIB)!r}); "
+        "lib.tqex_tcr_primitives_abi_version_v1.restype = ctypes.c_uint32; "
+        "assert lib.tqex_tcr_primitives_abi_version_v1() == 1; "
+        "assert 'torch' not in sys.modules; "
+        "maps = Path('/proc/self/maps').read_text(encoding='utf-8', errors='replace'); "
+        "assert 'libtqex_libtorch.so' not in maps; "
+        "assert 'libtorch' not in maps; "
+        "assert 'libtqex_rocm_fast.so' in maps"
+    )
+    subprocess.run([sys.executable, "-c", probe], check=True)
 
 
 FIXED_DTYPE_CASES = [

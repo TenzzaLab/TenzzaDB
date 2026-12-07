@@ -12,6 +12,7 @@ import ctypes
 import math
 from pathlib import Path
 import struct
+import subprocess
 import sys
 
 import numpy as np
@@ -379,11 +380,18 @@ def gpu() -> GpuRuntime:
 
 
 def test_zero_libtorch_isolation(gpu: GpuRuntime) -> None:
-    assert "torch" not in sys.modules
-    maps_text = Path("/proc/self/maps").read_text(encoding="utf-8", errors="replace")
-    assert "libtqex_libtorch.so" not in maps_text
-    assert "libtorch" not in maps_text
-    assert "libtqex_rocm_fast.so" in maps_text
+    probe = (
+        "import ctypes, sys; from pathlib import Path; "
+        f"lib = ctypes.CDLL({str(FAST_GPU_LIB)!r}); "
+        "assert hasattr(lib, 'tqex_tcr_rle_unique_v1'); "
+        "assert hasattr(lib, 'tqex_tcr_reduce_by_key_v1'); "
+        "assert 'torch' not in sys.modules; "
+        "maps = Path('/proc/self/maps').read_text(encoding='utf-8', errors='replace'); "
+        "assert 'libtqex_libtorch.so' not in maps; "
+        "assert 'libtorch' not in maps; "
+        "assert 'libtqex_rocm_fast.so' in maps"
+    )
+    subprocess.run([sys.executable, "-c", probe], check=True)
 
 
 # ---------------------------------------------------------------------------

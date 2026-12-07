@@ -10,6 +10,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DOCUMENTED_PUBLIC_C_API_HEADERS: tuple[str, ...] = (
     "native/include/tqex_gpu_column_store_c_api.h",
     "native/include/tqex_gpu_codec_c_api.h",
+    "native/include/tqex_tcr_primitives_c_api.h",
 )
 
 
@@ -188,6 +189,9 @@ def test_operator_support_matrix_covers_resident_c_abi_and_fused_families():
     assert "tqex_gpu_column_store_v1" in matrix
     assert "tqex_gpu_codec_probe_v1" in matrix
     assert "tqex_gpu_decompress_batch_v1" in matrix
+    assert "tqex_tcr_primitives_abi_version_v1" in matrix
+    assert "tqex_tcr_gather_v1" in matrix
+    assert "tqex_tcr_reduce_by_key_v1" in matrix
 
     # 2. Every literal RecordExecutionPath("fused", "...") and ungrouped_fused_family string
     fused_families: set[str] = set()

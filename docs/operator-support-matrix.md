@@ -267,3 +267,26 @@ All native admission/reservation ceilings default to safe full-scale values so 1
 | `TQEX_RESIDENT_TOTAL_LIVE_BYTES` | `128 GiB` | `128 GiB` | `duckdb_extension/src/include/tqex/resident_varchar_dictionary_cache.hpp` |
 | `TQEX_RESIDENT_CACHE_CAP_BYTES` | `64 GiB` | `64 GiB` | `duckdb_extension/src/include/tqex/resident_varchar_dictionary_cache.hpp` |
 | `TQEX_RESIDENT_EXECUTION_HEADROOM_BYTES` | `8 GiB` | `16 GiB` | `duckdb_extension/src/include/tqex/resident_varchar_dictionary_cache.hpp` |
+
+---
+
+## 8. Declarative `KernelRegistry` & Native Zero-Copy TCR Primitives C ABI (`tqex_tcr_primitives_c_api.h`)
+
+The DuckDB extension exposes a declarative 1:M `KernelRegistry` and `KernelSelector` bounded to 10 logical operator classes (`SCAN_FILTER`, `EXPR_EVAL`, `STRING_OP`, `GROUPED_AGG`, `UNGROUPED_AGG`, `HASH_JOIN`, `SORT_TOPN`, `WINDOW`, `SET_OP`, `LIMIT_OFFSET`), preserving all backwards-compatible `operator_family` telemetry strings while emitting additive column 73 (`physical_variant`) in `tqex_hook_status()` and honoring fail-closed `TQEX_FORCE_PHYSICAL_VARIANT` overrides for differential oracle testing.
+
+Zero-LibTorch native GPU primitives live in `libtqex_rocm_fast.so` (backed by portable CUB/rocPRIM collectives through device-TU-only `native/runtime/tcr_prim_compat.hpp` and `ScratchArenaPool`):
+
+| Exported C ABI Function (`native/include/tqex_tcr_primitives_c_api.h`) | Category | Key Semantics |
+|---|---|---|
+| `tqex_tcr_primitives_abi_version_v1` | ABI Probe | Returns `TQEX_TCR_PRIMITIVES_ABI_VERSION` (`1`) |
+| `tqex_tcr_gather_v1` | Core 1 — Gather | Fixed widths (`I8..F64`, `BOOL`), `gather_or_null` negative sentinel + LSB-first validity bitmask, and `VARCHAR` length/offset/byte gather |
+| `tqex_tcr_select_nonzero_v1` | Core 2 — Select | Compacts `uint8_t` flags or LSB-first `uint64_t` bitmasks into `uint32_t` row IDs |
+| `tqex_tcr_prefix_sum_v1` | Core 3 — Prefix Sum | Inclusive/exclusive and segmented prefix sums over `I32`/`U32`/`I64`/`U64`/`F64` |
+| `tqex_tcr_radix_sort_v1` | Core 4 — Radix Sort | Order-preserving signed/float bit transforms (`NaN > +Inf`, `-0.0 == +0.0`, `ASC`/`DESC`, `NULLS FIRST`/`LAST`) |
+| `tqex_tcr_merge_sort_v1` | Core 5 — Merge Sort | Strict DuckDB 1.3.0 total-order comparator (`NaN > +Inf`, `-0.0 == +0.0`, `NULLS FIRST`/`LAST`, stable tie-breaking) |
+| `tqex_tcr_rle_unique_v1` | Adv 6 — RLE / Unique | Canonical `NaN == NaN`, `-0.0 == +0.0`, `NULL == NULL` run-length encoding and unique key compaction |
+| `tqex_tcr_binary_search_v1` | Adv 7a — Binary Search | `LOWER_BOUND`, `UPPER_BOUND`, `BUCKETIZE_RIGHT` in DuckDB total order |
+| `tqex_tcr_repeat_interleave_v1` | Adv 7b — Repeat Interleave | Inclusive prefix-sum + parallel `upper_bound` fixed-column & bitmask expansion |
+| `tqex_tcr_reduce_by_key_v1` | Adv 8 — Reduce-By-Key | Validity-aware `COUNT`, `SUM`, carry-safe 128-bit `SUM_I128`, and DuckDB total-order `MIN`/`MAX` (`NaN > +Inf`) |
+| `tqex_tcr_histogram_scatter_v1` | Adv 9 — Histogram / Scatter | Bounds-checked `bincount` and wave32/wave64-safe atomic `scatter_add` (`I64`/`U64`/`F64`) |
+| `tqex_tcr_elementwise_where_v1` | Adv 10 — Elementwise / Bitmask | `WHERE`, `ARANGE`, `CAT`, `FILL`, and tail-masked `VALIDITY_AND`/`VALIDITY_OR`/`VALIDITY_NOT` |

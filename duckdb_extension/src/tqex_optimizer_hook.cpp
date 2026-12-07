@@ -1,6 +1,8 @@
 #include "tqex_optimizer_hook.hpp"
 
+#include "planner/fragment_pushdown.hpp"
 #include "runtime/kernel_registry.hpp"
+#include "runtime/physical_gpu_fragment.hpp"
 #include "tqex_execution_mode.hpp"
 #include "tqex/logical_tqex_subtree.hpp"
 #include "tqex/physical_tqex_execution.hpp"
@@ -1368,7 +1370,9 @@ RebindQueryInfo TqexClientContextState::GuardPreparedPolicy(ClientContext &conte
     if (!prepared.physical_plan) return current_rebind;
     vector<const PhysicalTqexExecution *> owners;
     CollectPreparedNativeOwners(prepared.physical_plan->Root(), owners);
-    if (owners.empty() && PhysicalPlanContainsGpuSubtree(prepared.physical_plan->Root())) {
+    if (owners.empty() &&
+        (PhysicalPlanContainsGpuSubtree(prepared.physical_plan->Root()) ||
+         PhysicalPlanContainsGpuFragment(prepared.physical_plan->Root()))) {
         if (GetTqexExecutionMode(context) == TqexExecutionMode::DUCKDB ||
             !TqexHookEnabledForConnection(context)) {
             return RebindQueryInfo::ATTEMPT_TO_REBIND;
