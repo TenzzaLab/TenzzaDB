@@ -375,3 +375,98 @@ print("PIN_CAP_OK")
     cap_res = _run_isolated_python(cap_script, env_overrides={"TQEX_GPU_PIN_BUDGET_BYTES": "64"})
     assert cap_res.returncode == 0, f"stdout:\n{cap_res.stdout}\nstderr:\n{cap_res.stderr}"
     assert "PIN_CAP_OK" in cap_res.stdout
+
+
+def test_tenzza_enable_concurrent_connect_and_reload_preserves_status(tmp_path):
+    db_path = _create_sample_db(tmp_path, row_count=512)
+    gpu_device = _resolve_gpu_device()
+    modes = [("auto", "cpu", False)]
+    if gpu_device is not None:
+        modes.extend([("auto", gpu_device, False), ("gpu", gpu_device, True)])
+
+    for mode, device, req_native in modes:
+        script = f"""
+import threading
+import duckdb, tenzza
+
+db = {str(db_path)!r}
+tenzza.enable(mode={mode!r}, device={device!r}, require_native={req_native!r}, cpu_threads=4)
+barrier = threading.Barrier(6)
+results = []
+errors = []
+lock = threading.Lock()
+
+def worker():
+    try:
+        barrier.wait()
+        with duckdb.connect(db, read_only=True) as con:
+            assert isinstance(con, duckdb.DuckDBPyConnection)
+            row = con.execute("SELECT COUNT(*), SUM(amount) FROM events").fetchone()
+            st = tenzza.status(con)
+            assert st["selected_engine"] == "tenzza", st
+            # Re-calling tenzza.load() on an already-loaded strict connection must
+            # not fail or clear kernel_tier telemetry.
+            tier_before = st["kernel_tier"]
+            tenzza.load(con, mode={mode!r}, device={device!r}, require_native={req_native!r})
+            assert tenzza.status(con)["kernel_tier"] == tier_before
+            with lock:
+                results.append(row)
+    except Exception as exc:
+        with lock:
+            errors.append(repr(exc))
+
+threads = [threading.Thread(target=worker) for _ in range(6)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+
+tenzza.disable()
+assert not errors, f"concurrent errors: {{errors}}"
+assert len(results) == 6
+assert len(set(results)) == 1 and results[0][0] == 512
+print("CONCURRENT_OK")
+"""
+        res = _run_isolated_python(script)
+        assert res.returncode == 0, f"mode={mode} device={device}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        assert "CONCURRENT_OK" in res.stdout
+
+
+def test_tenzza_pin_quoted_identifiers_with_embedded_quotes(tmp_path):
+    gpu_device = _resolve_gpu_device()
+    if gpu_device is None:
+        pytest.skip("CUDA/ROCm GPU is not available")
+
+    db_path = tmp_path / "quoted_pin.duckdb"
+    con = duckdb.connect(str(db_path), config={"threads": "4"})
+    con.execute('CREATE TABLE "q""tbl" ("q""col" BIGINT, "my.col" VARCHAR)')
+    con.execute('INSERT INTO "q""tbl" SELECT i, \'v\' || i::VARCHAR FROM range(256) t(i)')
+    con.execute("CHECKPOINT")
+    con.close()
+
+    script = f"""
+import tenzza
+
+with tenzza.connect({str(db_path)!r}, mode="gpu", device={gpu_device!r}, require_native=True, read_only=True, cpu_threads=4) as con:
+    res_sub = tenzza.pin(con, '"q""tbl"', columns=['"q""col"', '"my.col"'])
+    assert res_sub["status"] == "pinned", res_sub
+    assert res_sub["pinned_columns"] == 2
+    assert res_sub["pinned_bytes"] > 0
+
+    res_full = tenzza.pin(con, '"q""tbl"')
+    assert res_full["status"] == "pinned", res_full
+    assert res_full["pinned_columns"] == 2
+
+    res_unpin = tenzza.unpin(con, '"q""tbl"', columns=['"q""col"'])
+    assert res_unpin["status"] == "unpinned", res_unpin
+    assert res_unpin["pinned_columns"] == 1
+
+    res_unpin_all = tenzza.unpin(con, '"q""tbl"')
+    assert res_unpin_all["status"] == "unpinned", res_unpin_all
+    assert res_unpin_all["pinned_bytes"] == 0
+print("QUOTED_PIN_OK")
+"""
+    res = _run_isolated_python(script)
+    assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+    assert "QUOTED_PIN_OK" in res.stdout
+

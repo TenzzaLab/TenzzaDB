@@ -2,7 +2,7 @@
 
 Standard SQL is the only public query language in **TenzzaDB *(formerly TQEX)***. The primary **`tenzza`** Python package (`import tenzza`) hooks directly into standard `duckdb.connect()` calls (`tenzza.enable()`) or attaches per connection (`tenzza.load(con)` / `tenzza.connect(...)`) returning a genuine `duckdb.DuckDBPyConnection`, alongside the `tenzza sql` CLI and the backwards-compatible `tqex` Python shim (`tqex.connect()` / `tqex sql`). Neither package parses SQL itself or dispatches query-ID-specific pipelines. *(Internal DuckDB extension settings, C ABI symbols, and raw table-function telemetry columns retain the `tqex` prefix for backwards compatibility.)*
 
-The wheel is currently source-only and does not bundle `tqex_planner.duckdb_extension` or the native GPU/CPU shared libraries (`libtqex_rocm_fast.so`, `libtqex_libtorch.so`). Build them with `make setup && make build`; `tqex.connect()` automatically discovers the repository build at `duckdb_extension/build/release/extension/tqex_planner/tqex_planner.duckdb_extension`, or you can override the path with `TQEX_DUCKDB_EXTENSION` or `extension_path=`.
+The wheel is currently source-only and does not bundle `tqex_planner.duckdb_extension` or the zero-LibTorch native GPU/CPU shared library (`libtqex_rocm_fast.so`). Build them with `make setup && make build`; `tenzza.enable()` / `tenzza.connect()` / `tqex.connect()` automatically discover the repository build at `duckdb_extension/build/release/extension/tqex_planner/tqex_planner.duckdb_extension`, or you can override the path with `TENZZA_DUCKDB_EXTENSION` / `TQEX_DUCKDB_EXTENSION` or `extension_path=`.
 
 On AMD ROCm systems, PyTorch names HIP devices `cuda:N` (e.g., `--device cuda:0`). See [2026-11-18 ROCm execution notes](benchmarks/2026-11-18-clickbench-rocm-first-execution.md) and [Troubleshooting](troubleshooting.md#amd-rocm-hip-builds) for ROCm build details.
 
@@ -62,7 +62,7 @@ Output formats are `table` (default), `csv`, and `json` on `stdout`. `--show-sta
 | Flag / Argument | Default | Effect & Important Semantics |
 |---|---|---|
 | `--database` / `database` | `:memory:` | Target DuckDB file or in-memory database. |
-| `--mode` / `mode` | `auto` | Whole-query engine selection: `auto`, `tqex-gpu`, `tqex-hybrid`, or `duckdb`. |
+| `--mode` / `mode` | `auto` | Whole-query engine selection: `auto`, `gpu`, `hybrid`, or `duckdb` (legacy aliases `tqex-gpu` and `tqex-hybrid` remain accepted). |
 | `--device` / `device` | `auto` | Target device: `auto`, `cpu`, or `cuda:N` (covers both NVIDIA CUDA and AMD ROCm HIP). |
 | `--cpu-threads` / `cpu_threads` | `8` | Per-connection DuckDB thread cap (`1..8`; values outside `1..8` are rejected). |
 | `--memory-limit` / `memory_limit` | `6GB` | Per-connection DuckDB memory limit (`<positive int>(KB\|MB\|GB\|TB)`). |
@@ -97,7 +97,7 @@ with duckdb.connect("analytics.duckdb", read_only=True) as con:
     tenzza.unpin(con, "events")
 ```
 
-For per-connection attach without patching `duckdb.connect`, use `tenzza.load(con, mode="auto", device="cuda:0")` or `tenzza.connect("analytics.duckdb", mode="gpu", device="cuda:0", read_only=True)` (both return a genuine `duckdb.DuckDBPyConnection`). SQL callers can also invoke `CALL tenzza_pin('events')`, `CALL tenzza_pin('events', ['region_id', 'amount'])`, and `CALL tenzza_unpin('events')` directly (protected from LRU/OOM eviction and capped at `<= 80%` of the unified VRAM store budget, with automatic DML invalidation).
+For per-connection attach without patching `duckdb.connect`, use `tenzza.load(con, mode="auto", device="cuda:0")` or `tenzza.connect("analytics.duckdb", mode="gpu", device="cuda:0", read_only=True)` (both return a genuine `duckdb.DuckDBPyConnection`). SQL callers can also invoke `CALL tenzza_pin('events')`, `CALL tenzza_pin('events', ['region_id', 'amount'])`, and `CALL tenzza_unpin('events')` directly (protected from LRU/OOM eviction and capped at `<= 80%` of the unified VRAM store budget, with automatic DML invalidation). Both table functions return a single row `(table_name, pinned_columns, pinned_bytes, status)`, where `pinned_columns` is the number of columns targeted by the pin/unpin operation and `pinned_bytes` is the store-wide pinned byte total after the call.
 
 The legacy `tqex.connect()` wrapper remains supported for backwards compatibility:
 

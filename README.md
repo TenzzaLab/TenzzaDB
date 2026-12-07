@@ -86,7 +86,7 @@ To verify that performance is not tied to the 43 ClickBench queries, we run upst
 
 | Suite | Result |
 |---|---|
-| `ClickBench/random/` (30 unseen queries, 100M rows, RTX 4090) | **31.05 s** vs **49.38 s** on 32-core ClickHouse (**1.59×** wall time, **2.37×** shifted geomean, faster on **23/30** queries up to **20.6×** median, widening **1.75× ≤ 2.0×** Production PASS, 0 crashes/timeouts) · [JSON report](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json) |
+| `ClickBench/random/` (30 unseen queries, 100M rows, RTX 4090) | **31.05 s** vs **49.38 s** on 32-core ClickHouse (**1.59×** wall time, **2.37×** shifted geomean, faster on **23/30** queries up to **24.7×** median, widening **1.75× ≤ 2.0×** Production PASS, 0 crashes/timeouts) · [JSON report](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json) |
 | TPC-H SF1 & SF10 | **22 / 22** queries match DuckDB natively on GPU (zero LibTorch runtime) |
 | Random schema, SQL fuzzer & writable MVCC suite | 0 mismatches against DuckDB across arbitrary schemas, NULLs, UTF-8, URLs, concurrent DML/prepared statements, cancellation, and OOM fallback |
 

@@ -302,16 +302,16 @@ def main() -> None:
         },
         {
             "label": "TenzzaDB",
-            "sublabel": "1× NVIDIA H20 96 GB",
-            "value": h20["hot_total"],
-            "value_text": f"{h20['hot_total']:.3f} s",
+            "sublabel": "1× NVIDIA RTX 4090 24 GB",
+            "value": rtx["hot_total"],
+            "value_text": f"{rtx['hot_total']:.3f} s",
             "highlight": True,
         },
         {
             "label": "TenzzaDB",
-            "sublabel": "1× NVIDIA RTX 4090 24 GB",
-            "value": rtx["hot_total"],
-            "value_text": f"{rtx['hot_total']:.3f} s",
+            "sublabel": "1× NVIDIA H20 96 GB",
+            "value": h20["hot_total"],
+            "value_text": f"{h20['hot_total']:.3f} s",
             "highlight": True,
         },
         {

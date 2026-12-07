@@ -50,7 +50,7 @@ std::string StripIdentifierQuotes(const std::string &token) {
     StringUtil::Trim(out);
     if (out.size() >= 2u && out.front() == '"' && out.back() == '"') {
         out = out.substr(1u, out.size() - 2u);
-        StringUtil::Replace(out, "\"\"", "\"");
+        out = StringUtil::Replace(out, "\"\"", "\"");
     }
     return out;
 }

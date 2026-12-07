@@ -88,7 +88,7 @@ TenzzaDB 通过扩展钩子接入 DuckDB 优化器。支持的查询在零 LibTo
 
 | 测试集 | 实测结果 |
 |---|---|
-| `ClickBench/random/`（30 条未见查询，1 亿行，RTX 4090） | 总耗时 **31.05 s** vs 32 核 ClickHouse **49.38 s**（总耗时快 **1.59×**，平移几何均值快 **2.37×**，**23/30** 条查询更快，单条中位加速最高 **20.6×**，widening **1.75× ≤ 2.0×** 达成 Production PASS，0 崩溃 0 超时）· [JSON 报告](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json) |
+| `ClickBench/random/`（30 条未见查询，1 亿行，RTX 4090） | 总耗时 **31.05 s** vs 32 核 ClickHouse **49.38 s**（总耗时快 **1.59×**，平移几何均值快 **2.37×**，**23/30** 条查询更快，单条中位加速最高 **24.7×**，widening **1.75× ≤ 2.0×** 达成 Production PASS，0 崩溃 0 超时）· [JSON 报告](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json) |
 | TPC-H SF1 与 SF10 | **22 / 22** 条查询全量原生 GPU 通过（零 LibTorch 生产运行时，与 DuckDB 结果一致） |
 | 随机 Schema、SQL Fuzzer 与可写表 MVCC 套件 | 任意表/列名、NULL、UTF-8、URL、并发 DML/预处理语句、查询中断与 OOM 回退场景下与 DuckDB 0 差异 |
 

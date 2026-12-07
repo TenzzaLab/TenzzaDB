@@ -39,6 +39,7 @@ DEFAULT_EXTENSION_PATH = (
 )
 
 _ENABLE_LOCK = threading.RLock()
+_LOAD_LOCK = threading.RLock()
 _ORIG_DUCKDB_CONNECT: Callable[..., duckdb.DuckDBPyConnection] | None = None
 _ENABLED = False
 _ENABLE_DEFAULTS: dict[str, Any] = {}
@@ -172,11 +173,13 @@ def _sql_quote_string(value: str) -> str:
 
 
 def _is_extension_loaded(connection: duckdb.DuckDBPyConnection) -> bool:
+    # Probe the extension's exempted status table function rather than
+    # duckdb_extensions(): the latter fails under strict mode="gpu" and resets
+    # kernel_tier, whereas tqex_hook_status() is read-only and exempted in both
+    # logical and physical planner hooks.
     try:
-        row = connection.execute(
-            "SELECT loaded FROM duckdb_extensions() WHERE extension_name = 'tqex_planner'"
-        ).fetchone()
-        return bool(row and row[0])
+        row = connection.execute("SELECT 1 FROM tqex_hook_status()").fetchone()
+        return row is not None
     except Exception:
         return False
 
@@ -197,11 +200,12 @@ def load(
         mode=mode, device=device, fusion=fusion, legacy_hint=_legacy_hint
     )
     raw = _raw_connection(connection)
-    if not _is_extension_loaded(raw):
-        quoted_extension = str(_extension_path(extension_path)).replace("'", "''")
-        if sys.platform.startswith("linux"):
-            _export_duckdb_symbols()
-        raw.execute(f"LOAD '{quoted_extension}'")
+    with _LOAD_LOCK:
+        if not _is_extension_loaded(raw):
+            quoted_extension = str(_extension_path(extension_path)).replace("'", "''")
+            if sys.platform.startswith("linux"):
+                _export_duckdb_symbols()
+            raw.execute(f"LOAD '{quoted_extension}'")
     raw.execute(f"SET tqex_execution_mode='{canonical_mode}'")
     raw.execute(f"SET tqex_device='{device_norm}'")
     raw.execute(f"SET tqex_required={'true' if require_native else 'false'}")
@@ -257,24 +261,25 @@ def connect(
         connection_config["temp_directory"] = os.fspath(spill_path)
 
     base_connect = _base_duckdb_connect()
-    connection = base_connect(
-        os.fspath(database),
-        read_only=read_only,
-        config=connection_config,
-    )
-    try:
-        load(
-            connection,
-            mode=mode,
-            device=device,
-            require_native=require_native,
-            fusion=fusion,
-            extension_path=extension_path,
-            _legacy_hint=_legacy_hint,
+    with _LOAD_LOCK:
+        connection = base_connect(
+            os.fspath(database),
+            read_only=read_only,
+            config=connection_config,
         )
-    except Exception:
-        connection.close()
-        raise
+        try:
+            load(
+                connection,
+                mode=mode,
+                device=device,
+                require_native=require_native,
+                fusion=fusion,
+                extension_path=extension_path,
+                _legacy_hint=_legacy_hint,
+            )
+        except Exception:
+            connection.close()
+            raise
     return connection
 
 
@@ -344,19 +349,20 @@ def enable(
             os.environ["MKL_NUM_THREADS"] = active_threads
             os.environ["TQEX_MAX_CPU_THREADS"] = active_threads
 
-            con = orig_connect(database, read_only=read_only, config=merged_config)
-            try:
-                load(
-                    con,
-                    mode=defaults["mode"],
-                    device=defaults["device"],
-                    require_native=defaults["require_native"],
-                    fusion=defaults["fusion"],
-                    extension_path=defaults["extension_path"],
-                )
-            except Exception:
-                con.close()
-                raise
+            with _LOAD_LOCK:
+                con = orig_connect(database, read_only=read_only, config=merged_config)
+                try:
+                    load(
+                        con,
+                        mode=defaults["mode"],
+                        device=defaults["device"],
+                        require_native=defaults["require_native"],
+                        fusion=defaults["fusion"],
+                        extension_path=defaults["extension_path"],
+                    )
+                except Exception:
+                    con.close()
+                    raise
             return con
 
         duckdb.connect = _tenzza_duckdb_connect

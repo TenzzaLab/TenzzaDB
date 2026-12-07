@@ -24,6 +24,7 @@
 #include "duckdb/planner/planner.hpp"
 
 #include <chrono>
+#include <mutex>
 
 #ifndef DUCKDB_AMALGAMATION
 #include "duckdb/common/enums/optimizer_type.hpp"
@@ -152,6 +153,11 @@ static void RegisterTqexPlanFunctions(const Connection &con) {
 } // namespace
 
 static void LoadTqexPlanner(DatabaseInstance &database) {
+    static std::mutex load_mu;
+    std::lock_guard<std::mutex> lock(load_mu);
+    if (DBConfig::GetConfig(database).options.set_variables.count("tqex_execution_mode") > 0) {
+        return;
+    }
     tqex::RegisterTqexExecutionOptions(database);
     Connection con(database);
     tqex::RegisterTqexOptimizerHook(con);
