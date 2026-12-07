@@ -568,20 +568,20 @@ def _default_workload_for_variant(variant_id: str, row_count: int) -> GateWorklo
             "id": "str_contains_cnt",
             "sql": "SELECT COUNT(*) FROM {tbl} WHERE {col_txt} LIKE '%alpha%'",
         },
-        "point_select": {
-            "id": "point_select",
-            "sql": "SELECT {col_val} FROM {tbl} WHERE {col_id} = 42",
-        },
-        "storage_minmax": {
-            "id": "storage_minmax",
-            "sql": "SELECT MIN({col_val}), MAX({col_val}) FROM {tbl}",
-        },
         "filtered_topn": {
             "id": "filtered_topn",
             "sql": (
                 "SELECT {col_grp}, {col_val} FROM {tbl} "
                 "WHERE {col_flag} = 1 ORDER BY {col_val} DESC LIMIT 5"
             ),
+        },
+        "storage_minmax": {
+            "id": "storage_minmax",
+            "sql": "SELECT MIN({col_val}), MAX({col_val}) FROM {tbl}",
+        },
+        "point_select": {
+            "id": "point_select",
+            "sql": "SELECT {col_val} FROM {tbl} WHERE {col_id} = 42",
         },
         "const_row": {
             "id": "const_row",

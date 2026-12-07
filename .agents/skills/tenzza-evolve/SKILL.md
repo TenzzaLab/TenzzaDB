@@ -188,13 +188,13 @@ SQL
 
 # Step 4 (Evaluator — Trusted Base ONLY): Run all 4 gates
 # Omit --skip-build for full C++/CUDA + canary-cxx23 rebuild; --baseline-mode duckdb
-# verifies live GPU speedup over DuckDB CPU on a 131,072-row unseen renamed table.
+# verifies live GPU speedup over DuckDB CPU on a 1,048,576-row unseen renamed table.
 "$BASE_REPO/.venv/bin/python" "$BASE_REPO/scripts/evolve/verify_candidate.py" \
   --base-repo "$BASE_REPO" \
   --candidate-worktree "$CAND_WT" \
   --variant-id "agg.a1_smem_direct" \
   --baseline-mode duckdb \
-  --row-count 131072 \
+  --row-count 1048576 \
   --min-speedup 1.05 \
   --skip-build \
   --cleanup-rejected \
