@@ -1,0 +1,887 @@
+// SPDX-License-Identifier: Apache-2.0
+// Shared inline host/device helpers and instruction semantics for zero-LibTorch
+// GPU expression evaluators (register-inline bytecode VM & L2 micro-tile engine).
+// Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe) and host C++20/C++23.
+#pragma once
+
+#include "include/tqex_expr_engine_c_api.h"
+#include "runtime/duckdb_semantics.hpp"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+
+namespace tqex_expr {
+
+constexpr uint32_t kExprE3MaxRegs = TQEX_EXPR_MAX_REGISTERS; // 16
+constexpr uint32_t kExprE4MaxRegs = 64u;
+constexpr uint32_t kExprMaxInputsInline = 32u;
+constexpr uint8_t kExprUnusedReg = 0xFFu;
+
+constexpr uint8_t kInstrFlagConstNull = 0x01u;
+constexpr uint8_t kInstrFlagChecked = 0x02u;
+constexpr uint8_t kInstrFlagUtf8 = 0x04u;
+constexpr uint32_t kProgFlagUsesInt128 = 0x01u;
+constexpr uint32_t kProgFlagProducesVarchar = 0x02u;
+constexpr uint8_t kSubstrModeRegStart = 0x01u;
+constexpr uint8_t kSubstrModeRegLen = 0x02u;
+
+static_assert(sizeof(TqexExprInstr) == 24u, "TqexExprInstr must remain 24 bytes");
+static_assert(sizeof(TqexExprStringLit) == 4u, "TqexExprStringLit must remain 4 bytes");
+static_assert(sizeof(TqexExprProgramDesc) == 1872u, "TqexExprProgramDesc layout check");
+static_assert(sizeof(TqexTcrI128) == sizeof(tqex_semantics::SignedI128), "I128 layout check");
+
+// Compact VARCHAR slice descriptor for constant-literal CASE strings & SUBSTRING.
+struct ExprStrSlice {
+    const uint8_t *ptr;
+    uint32_t len;
+    uint32_t dict_code;
+};
+static_assert(sizeof(ExprStrSlice) == 16u, "ExprStrSlice must be 16 bytes");
+
+struct ExprDeviceCol {
+    const void *data;
+    const uint32_t *offsets;
+    const uint32_t *lengths;
+    const uint64_t *valid_bits;
+    uint64_t row_count;
+    uint64_t byte_count;
+    uint8_t dtype;
+    uint8_t has_nulls;
+    uint8_t _pad[6];
+};
+
+struct ExprProgramMeta {
+    uint8_t src0_dtype[TQEX_EXPR_MAX_INSTRUCTIONS];
+    uint8_t src1_dtype[TQEX_EXPR_MAX_INSTRUCTIONS];
+    uint8_t substr_mode[TQEX_EXPR_MAX_INSTRUCTIONS];
+    uint8_t max_reg_used;
+    uint8_t uses_int128;
+    uint8_t uses_varchar;
+    uint8_t produces_varchar;
+    uint8_t uses_string_preds;
+    uint8_t _pad[3];
+};
+
+// Compact 64-bit register file + 3-valued SQL NULL bitmask for E3 VM.
+struct ExprVmState64 {
+    uint64_t reg[TQEX_EXPR_MAX_REGISTERS];
+    uint32_t valid_mask;
+};
+
+// ---------------------------------------------------------------------------
+// DType Classification & Math Portability Helpers
+// ---------------------------------------------------------------------------
+
+TQEX_SEM_HD inline bool IsValidDType(uint8_t dt) { return dt <= static_cast<uint8_t>(TQEX_TCR_I128); }
+TQEX_SEM_HD inline bool IsSignedIntDType(uint8_t dt) {
+    return dt == TQEX_TCR_I8 || dt == TQEX_TCR_I16 || dt == TQEX_TCR_I32 || dt == TQEX_TCR_I64;
+}
+TQEX_SEM_HD inline bool IsUnsignedIntDType(uint8_t dt) {
+    return dt == TQEX_TCR_U8 || dt == TQEX_TCR_U16 || dt == TQEX_TCR_U32 || dt == TQEX_TCR_U64;
+}
+TQEX_SEM_HD inline bool IsIntegerDType(uint8_t dt) { return IsSignedIntDType(dt) || IsUnsignedIntDType(dt); }
+TQEX_SEM_HD inline bool IsFloatDType(uint8_t dt) { return dt == TQEX_TCR_F32 || dt == TQEX_TCR_F64; }
+TQEX_SEM_HD inline bool IsNumeric64DType(uint8_t dt) { return IsIntegerDType(dt) || IsFloatDType(dt); }
+TQEX_SEM_HD inline bool IsWide16DType(uint8_t dt) { return dt == TQEX_TCR_I128 || dt == TQEX_TCR_VARCHAR; }
+
+TQEX_SEM_HD inline bool BitmaskValid(const uint64_t *valid_bits, uint64_t row) {
+    return (!valid_bits) || (((valid_bits[row >> 6u] >> (row & 63u)) & 1ULL) != 0ULL);
+}
+
+TQEX_SEM_HD inline bool IsFiniteF64(double x) {
+    return (tqex_semantics::DoubleToBits(x) & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+}
+
+TQEX_SEM_HD inline double RoundHalfAwayF64(double x) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return round(x);
+#else
+    return std::round(x);
+#endif
+}
+
+TQEX_SEM_HD inline double FloorF64(double x) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return floor(x);
+#else
+    return std::floor(x);
+#endif
+}
+
+TQEX_SEM_HD inline double FmodF64(double a, double b) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return fmod(a, b);
+#else
+    return std::fmod(a, b);
+#endif
+}
+
+TQEX_SEM_HD inline float FmodF32(float a, float b) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return fmodf(a, b);
+#else
+    return std::fmod(a, b);
+#endif
+}
+
+TQEX_SEM_HD inline int64_t SignedMinFor(uint8_t dt) {
+    if (dt == TQEX_TCR_I8) return INT8_MIN;
+    if (dt == TQEX_TCR_I16) return INT16_MIN;
+    if (dt == TQEX_TCR_I32) return INT32_MIN;
+    return INT64_MIN;
+}
+
+TQEX_SEM_HD inline int64_t SignedMaxFor(uint8_t dt) {
+    if (dt == TQEX_TCR_I8) return INT8_MAX;
+    if (dt == TQEX_TCR_I16) return INT16_MAX;
+    if (dt == TQEX_TCR_I32) return INT32_MAX;
+    return INT64_MAX;
+}
+
+TQEX_SEM_HD inline uint64_t UnsignedMaxFor(uint8_t dt) {
+    if (dt == TQEX_TCR_U8) return UINT8_MAX;
+    if (dt == TQEX_TCR_U16) return UINT16_MAX;
+    if (dt == TQEX_TCR_U32) return UINT32_MAX;
+    return UINT64_MAX;
+}
+
+// ---------------------------------------------------------------------------
+// Load / Store & Constant Decoding
+// ---------------------------------------------------------------------------
+
+TQEX_SEM_HD inline void LoadScalar64FromCol(const ExprDeviceCol &col, uint64_t row,
+                                            uint64_t &val_out, bool &valid_out) {
+    valid_out = BitmaskValid(col.valid_bits, row);
+    if (!valid_out) { val_out = 0ULL; return; }
+    switch (col.dtype) {
+    case TQEX_TCR_BOOL: val_out = (static_cast<const uint8_t *>(col.data)[row] != 0u) ? 1ULL : 0ULL; return;
+    case TQEX_TCR_I8:   val_out = static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int8_t *>(col.data)[row])); return;
+    case TQEX_TCR_I16:  val_out = static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int16_t *>(col.data)[row])); return;
+    case TQEX_TCR_I32:  val_out = static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int32_t *>(col.data)[row])); return;
+    case TQEX_TCR_I64:  val_out = static_cast<uint64_t>(static_cast<const int64_t *>(col.data)[row]); return;
+    case TQEX_TCR_U8:   val_out = static_cast<const uint8_t *>(col.data)[row]; return;
+    case TQEX_TCR_U16:  val_out = static_cast<const uint16_t *>(col.data)[row]; return;
+    case TQEX_TCR_U32:  val_out = static_cast<const uint32_t *>(col.data)[row]; return;
+    case TQEX_TCR_U64:  val_out = static_cast<const uint64_t *>(col.data)[row]; return;
+    case TQEX_TCR_F32:  val_out = tqex_semantics::FloatToBits(static_cast<const float *>(col.data)[row]); return;
+    case TQEX_TCR_F64:  val_out = tqex_semantics::DoubleToBits(static_cast<const double *>(col.data)[row]); return;
+    default: val_out = 0ULL; valid_out = false; return;
+    }
+}
+
+TQEX_SEM_HD inline void LoadStrSliceFromCol(const ExprDeviceCol &col, uint64_t row,
+                                            ExprStrSlice &slice_out, bool &valid_out) {
+    valid_out = BitmaskValid(col.valid_bits, row);
+    if (!valid_out) { slice_out = ExprStrSlice{nullptr, 0u, 0u}; return; }
+    const uint32_t off = col.offsets[row];
+    const uint32_t len = (col.lengths != nullptr)
+                             ? col.lengths[row]
+                             : ((col.offsets[row + 1u] >= off) ? (col.offsets[row + 1u] - off) : 0u);
+    const auto *base = static_cast<const uint8_t *>(col.data);
+    slice_out = (len == 0u || base == nullptr) ? ExprStrSlice{base, 0u, 0u}
+                                               : ExprStrSlice{base + off, len, 0u};
+}
+
+TQEX_SEM_HD inline void StoreScalar64ToCol(void *dst_data, uint8_t dtype, uint64_t row, uint64_t val) {
+    switch (dtype) {
+    case TQEX_TCR_BOOL: static_cast<uint8_t *>(dst_data)[row] = (val != 0ULL) ? 1u : 0u; return;
+    case TQEX_TCR_I8:   static_cast<int8_t *>(dst_data)[row] = static_cast<int8_t>(static_cast<int64_t>(val)); return;
+    case TQEX_TCR_I16:  static_cast<int16_t *>(dst_data)[row] = static_cast<int16_t>(static_cast<int64_t>(val)); return;
+    case TQEX_TCR_I32:  static_cast<int32_t *>(dst_data)[row] = static_cast<int32_t>(static_cast<int64_t>(val)); return;
+    case TQEX_TCR_I64:  static_cast<int64_t *>(dst_data)[row] = static_cast<int64_t>(val); return;
+    case TQEX_TCR_U8:   static_cast<uint8_t *>(dst_data)[row] = static_cast<uint8_t>(val); return;
+    case TQEX_TCR_U16:  static_cast<uint16_t *>(dst_data)[row] = static_cast<uint16_t>(val); return;
+    case TQEX_TCR_U32:  static_cast<uint32_t *>(dst_data)[row] = static_cast<uint32_t>(val); return;
+    case TQEX_TCR_U64:  static_cast<uint64_t *>(dst_data)[row] = val; return;
+    case TQEX_TCR_F32:  static_cast<float *>(dst_data)[row] = tqex_semantics::BitsToFloat(static_cast<uint32_t>(val)); return;
+    case TQEX_TCR_F64:  static_cast<double *>(dst_data)[row] = tqex_semantics::BitsToDouble(val); return;
+    default: return;
+    }
+}
+
+TQEX_SEM_HD inline void EvalConstScalar64(const TqexExprInstr &ins, uint64_t &val_out, bool &valid_out) {
+    if ((ins.flags & kInstrFlagConstNull) != 0u) { val_out = 0ULL; valid_out = false; return; }
+    valid_out = true;
+    const uint64_t raw = static_cast<uint64_t>(ins.imm_i64);
+    switch (ins.result_type) {
+    case TQEX_TCR_BOOL: val_out = (ins.imm_i64 != 0LL) ? 1ULL : 0ULL; return;
+    case TQEX_TCR_I8:   val_out = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(ins.imm_i64))); return;
+    case TQEX_TCR_I16:  val_out = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(ins.imm_i64))); return;
+    case TQEX_TCR_I32:  val_out = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(ins.imm_i64))); return;
+    case TQEX_TCR_I64:
+    case TQEX_TCR_U64:
+    case TQEX_TCR_F64:  val_out = raw; return;
+    case TQEX_TCR_U8:   val_out = raw & 0xFFULL; return;
+    case TQEX_TCR_U16:  val_out = raw & 0xFFFFULL; return;
+    case TQEX_TCR_U32:  val_out = raw & 0xFFFFFFFFULL; return;
+    case TQEX_TCR_F32:
+        if (raw == 0ULL) val_out = 0ULL;
+        else if ((raw >> 32u) == 0ULL) val_out = raw & 0xFFFFFFFFULL;
+        else val_out = tqex_semantics::FloatToBits(static_cast<float>(tqex_semantics::BitsToDouble(raw)));
+        return;
+    default: val_out = 0ULL; valid_out = false; return;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic, Decimal, Comparisons, Casts, Temporal, & Substring
+// ---------------------------------------------------------------------------
+
+TQEX_SEM_HD inline bool Decimal64FitsWidth(int64_t v, uint32_t width) {
+    if (width == 0u || width > 18u) return false;
+    int64_t max_abs = 0LL;
+    for (uint32_t i = 0u; i < width; ++i) max_abs = max_abs * 10LL + 9LL;
+    return (v >= -max_abs) && (v <= max_abs);
+}
+
+TQEX_SEM_HD inline uint32_t ResolveDecimalWidth(uint8_t aux_u8, int64_t imm_i64, uint32_t default_w) {
+    if (aux_u8 != 0u) return static_cast<uint32_t>(aux_u8);
+    const uint32_t hi = static_cast<uint32_t>(static_cast<uint64_t>(imm_i64) >> 32u);
+    return (hi > 0u && hi <= default_w) ? hi : default_w;
+}
+
+TQEX_SEM_HD inline double Scalar64ToDouble(uint8_t dt, uint64_t v) {
+    if (dt == TQEX_TCR_F64) return tqex_semantics::BitsToDouble(v);
+    if (dt == TQEX_TCR_F32) return static_cast<double>(tqex_semantics::BitsToFloat(static_cast<uint32_t>(v)));
+    if (IsSignedIntDType(dt)) return static_cast<double>(static_cast<int64_t>(v));
+    return static_cast<double>(v);
+}
+
+TQEX_SEM_HD inline void EvalIntDivMod64(uint8_t opcode, uint8_t dt, uint64_t a, uint64_t b,
+                                        uint64_t &out, bool &out_valid, bool &overflow) {
+    const bool is_div = (opcode == TQEX_EOP_INT_DIV || opcode == TQEX_EOP_DIVIDE);
+    if (IsSignedIntDType(dt)) {
+        const int64_t sa = static_cast<int64_t>(a);
+        const int64_t sb = static_cast<int64_t>(b);
+        if (sb == 0LL) { out = 0ULL; out_valid = false; return; }
+        if (sa == SignedMinFor(dt) && sb == -1LL) {
+            if (is_div) { overflow = true; out = 0ULL; out_valid = false; return; }
+            out = 0ULL; out_valid = true; return;
+        }
+        int64_t res = 0LL;
+        bool is_null = false;
+        const bool ok = is_div ? tqex_semantics::IntDivI64DuckDB(sa, sb, res, is_null)
+                               : tqex_semantics::IntModI64DuckDB(sa, sb, res, is_null);
+        if (!ok) { overflow = true; out = 0ULL; out_valid = false; return; }
+        out = static_cast<uint64_t>(res);
+        out_valid = !is_null;
+        return;
+    }
+    if (IsUnsignedIntDType(dt)) {
+        if (b == 0ULL) { out = 0ULL; out_valid = false; return; }
+        out = is_div ? (a / b) : (a % b);
+        out_valid = true;
+        return;
+    }
+    if (dt == TQEX_TCR_F64) {
+        const double db = tqex_semantics::BitsToDouble(b);
+        if (db == 0.0) { out = 0ULL; out_valid = false; return; }
+        out = tqex_semantics::DoubleToBits(FmodF64(tqex_semantics::BitsToDouble(a), db));
+        out_valid = true;
+        return;
+    }
+    if (dt == TQEX_TCR_F32) {
+        const float fb = tqex_semantics::BitsToFloat(static_cast<uint32_t>(b));
+        if (fb == 0.0f) { out = 0ULL; out_valid = false; return; }
+        out = tqex_semantics::FloatToBits(FmodF32(tqex_semantics::BitsToFloat(static_cast<uint32_t>(a)), fb));
+        out_valid = true;
+        return;
+    }
+    out = 0ULL; out_valid = false;
+}
+
+TQEX_SEM_HD inline void EvalArith64(uint8_t opcode, uint8_t dt, uint8_t src0_dt, uint8_t src1_dt,
+                                    uint8_t aux_u8, int64_t imm_i64, uint64_t a, uint64_t b,
+                                    uint64_t &out, bool &out_valid, bool &overflow) {
+    out_valid = true;
+    if (opcode == TQEX_EOP_DIVIDE) {
+        if (dt == TQEX_TCR_F64) {
+            out = tqex_semantics::DoubleToBits(
+                tqex_semantics::FloatDivDuckDB(Scalar64ToDouble(src0_dt, a), Scalar64ToDouble(src1_dt, b)));
+            return;
+        }
+        if (dt == TQEX_TCR_F32) {
+            const float fa = static_cast<float>(Scalar64ToDouble(src0_dt, a));
+            const float fb = static_cast<float>(Scalar64ToDouble(src1_dt, b));
+            out = tqex_semantics::FloatToBits(tqex_semantics::CanonicalizeF32(fa / fb));
+            return;
+        }
+        EvalIntDivMod64(opcode, dt, a, b, out, out_valid, overflow);
+        return;
+    }
+    if (opcode == TQEX_EOP_INT_DIV || opcode == TQEX_EOP_MOD) {
+        EvalIntDivMod64(opcode, dt, a, b, out, out_valid, overflow);
+        return;
+    }
+    if (opcode == TQEX_EOP_DECIMAL_ADD || opcode == TQEX_EOP_DECIMAL_SUBTRACT ||
+        opcode == TQEX_EOP_DECIMAL_MULTIPLY) {
+        int64_t res = 0LL;
+        const int64_t sa = static_cast<int64_t>(a), sb = static_cast<int64_t>(b);
+        const bool ok = (opcode == TQEX_EOP_DECIMAL_ADD)
+                            ? tqex_semantics::CheckedAddI64(sa, sb, res)
+                            : ((opcode == TQEX_EOP_DECIMAL_SUBTRACT)
+                                   ? tqex_semantics::CheckedSubI64(sa, sb, res)
+                                   : tqex_semantics::CheckedMulI64(sa, sb, res));
+        const uint32_t w = ResolveDecimalWidth(aux_u8, imm_i64, (dt == TQEX_TCR_I32) ? 9u : 18u);
+        if (!ok || !Decimal64FitsWidth(res, w) ||
+            (dt == TQEX_TCR_I32 && (res < INT32_MIN || res > INT32_MAX))) {
+            overflow = true; out = 0ULL; out_valid = false; return;
+        }
+        out = static_cast<uint64_t>(res);
+        return;
+    }
+    if (dt == TQEX_TCR_F64) {
+        const double da = tqex_semantics::BitsToDouble(a), db = tqex_semantics::BitsToDouble(b);
+        out = tqex_semantics::DoubleToBits(opcode == TQEX_EOP_ADD ? da + db
+                                                                  : (opcode == TQEX_EOP_SUBTRACT ? da - db : da * db));
+        return;
+    }
+    if (dt == TQEX_TCR_F32) {
+        const float fa = tqex_semantics::BitsToFloat(static_cast<uint32_t>(a));
+        const float fb = tqex_semantics::BitsToFloat(static_cast<uint32_t>(b));
+        out = tqex_semantics::FloatToBits(opcode == TQEX_EOP_ADD ? fa + fb
+                                                                 : (opcode == TQEX_EOP_SUBTRACT ? fa - fb : fa * fb));
+        return;
+    }
+    if (dt == TQEX_TCR_I32) {
+        int32_t ir = 0;
+        const int32_t ia = static_cast<int32_t>(static_cast<int64_t>(a));
+        const int32_t ib = static_cast<int32_t>(static_cast<int64_t>(b));
+        const bool ok = (opcode == TQEX_EOP_ADD)
+                            ? tqex_semantics::CheckedAddI32(ia, ib, ir)
+                            : ((opcode == TQEX_EOP_SUBTRACT) ? tqex_semantics::CheckedSubI32(ia, ib, ir)
+                                                             : tqex_semantics::CheckedMulI32(ia, ib, ir));
+        if (!ok) { overflow = true; out = 0ULL; out_valid = false; return; }
+        out = static_cast<uint64_t>(static_cast<int64_t>(ir));
+        return;
+    }
+    if (IsSignedIntDType(dt)) {
+        int64_t sr = 0LL;
+        const int64_t sa = static_cast<int64_t>(a), sb = static_cast<int64_t>(b);
+        const bool ok = (opcode == TQEX_EOP_ADD)
+                            ? tqex_semantics::CheckedAddI64(sa, sb, sr)
+                            : ((opcode == TQEX_EOP_SUBTRACT) ? tqex_semantics::CheckedSubI64(sa, sb, sr)
+                                                             : tqex_semantics::CheckedMulI64(sa, sb, sr));
+        if (!ok || sr < SignedMinFor(dt) || sr > SignedMaxFor(dt)) {
+            overflow = true; out = 0ULL; out_valid = false; return;
+        }
+        out = static_cast<uint64_t>(sr);
+        return;
+    }
+    if (IsUnsignedIntDType(dt)) {
+        const uint64_t max_u = UnsignedMaxFor(dt);
+        bool ok = true;
+        uint64_t ur = 0ULL;
+        if (opcode == TQEX_EOP_ADD) { ok = (b <= max_u - a); ur = a + b; }
+        else if (opcode == TQEX_EOP_SUBTRACT) { ok = (a >= b); ur = a - b; }
+        else { ok = (a == 0ULL || b <= max_u / a); ur = a * b; }
+        if (!ok) { overflow = true; out = 0ULL; out_valid = false; return; }
+        out = ur;
+        return;
+    }
+    out = 0ULL; out_valid = false;
+}
+
+TQEX_SEM_HD inline void EvalUnary64(uint8_t opcode, uint8_t dt, uint64_t a, uint64_t &out, bool &overflow) {
+    if (opcode == TQEX_EOP_ABS) {
+        if (dt == TQEX_TCR_F64) { out = a & 0x7FFFFFFFFFFFFFFFULL; return; }
+        if (dt == TQEX_TCR_F32) { out = a & 0x7FFFFFFFULL; return; }
+        if (IsUnsignedIntDType(dt) || static_cast<int64_t>(a) >= 0LL) { out = a; return; }
+    } else {
+        if (dt == TQEX_TCR_F64) { out = tqex_semantics::DoubleToBits(-tqex_semantics::BitsToDouble(a)); return; }
+        if (dt == TQEX_TCR_F32) {
+            out = tqex_semantics::FloatToBits(-tqex_semantics::BitsToFloat(static_cast<uint32_t>(a)));
+            return;
+        }
+    }
+    const int64_t sa = static_cast<int64_t>(a);
+    int64_t sr = 0LL;
+    if (sa == SignedMinFor(dt) || !tqex_semantics::CheckedNegI64(sa, sr)) {
+        overflow = true; out = 0ULL; return;
+    }
+    out = static_cast<uint64_t>(sr);
+}
+
+TQEX_SEM_HD inline bool ApplyCmpResult(uint8_t opcode, int cmp) {
+    switch (opcode) {
+    case TQEX_EOP_EQUAL: return cmp == 0;
+    case TQEX_EOP_NOT_EQUAL: return cmp != 0;
+    case TQEX_EOP_LESS_THAN: return cmp < 0;
+    case TQEX_EOP_LESS_THAN_OR_EQUAL: return cmp <= 0;
+    case TQEX_EOP_GREATER_THAN: return cmp > 0;
+    case TQEX_EOP_GREATER_THAN_OR_EQUAL: return cmp >= 0;
+    default: return false;
+    }
+}
+
+TQEX_SEM_HD inline bool EvalCompare64(uint8_t opcode, uint8_t dt, uint64_t a, uint64_t b) {
+    int cmp = 0;
+    if (dt == TQEX_TCR_F64) {
+        const uint64_t ka = tqex_semantics::DoubleTotalOrderKey(tqex_semantics::BitsToDouble(a));
+        const uint64_t kb = tqex_semantics::DoubleTotalOrderKey(tqex_semantics::BitsToDouble(b));
+        cmp = (ka < kb) ? -1 : (ka > kb ? 1 : 0);
+    } else if (dt == TQEX_TCR_F32) {
+        const uint32_t ka = tqex_semantics::FloatTotalOrderKey(tqex_semantics::BitsToFloat(static_cast<uint32_t>(a)));
+        const uint32_t kb = tqex_semantics::FloatTotalOrderKey(tqex_semantics::BitsToFloat(static_cast<uint32_t>(b)));
+        cmp = (ka < kb) ? -1 : (ka > kb ? 1 : 0);
+    } else if (IsSignedIntDType(dt)) {
+        const int64_t sa = static_cast<int64_t>(a), sb = static_cast<int64_t>(b);
+        cmp = (sa < sb) ? -1 : (sa > sb ? 1 : 0);
+    } else {
+        cmp = (a < b) ? -1 : (a > b ? 1 : 0);
+    }
+    return ApplyCmpResult(opcode, cmp);
+}
+
+TQEX_SEM_HD inline bool EvalCompareStr(uint8_t opcode, const ExprStrSlice &a, const ExprStrSlice &b) {
+    const uint32_t n = (a.len < b.len) ? a.len : b.len;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (a.ptr[i] != b.ptr[i]) return ApplyCmpResult(opcode, (a.ptr[i] < b.ptr[i]) ? -1 : 1);
+    }
+    return ApplyCmpResult(opcode, (a.len < b.len) ? -1 : (a.len > b.len ? 1 : 0));
+}
+
+TQEX_SEM_HD inline void EvalCast64(uint8_t src_dt, uint8_t dst_dt, uint64_t src_val,
+                                   uint64_t &dst_val, bool &overflow) {
+    if (src_dt == dst_dt) { dst_val = src_val; return; }
+    if (dst_dt == TQEX_TCR_BOOL) {
+        if (src_dt == TQEX_TCR_F64) dst_val = (tqex_semantics::BitsToDouble(src_val) != 0.0) ? 1ULL : 0ULL;
+        else if (src_dt == TQEX_TCR_F32) dst_val = (tqex_semantics::BitsToFloat(static_cast<uint32_t>(src_val)) != 0.0f) ? 1ULL : 0ULL;
+        else dst_val = (src_val != 0ULL) ? 1ULL : 0ULL;
+        return;
+    }
+    if (dst_dt == TQEX_TCR_F64) { dst_val = tqex_semantics::DoubleToBits(Scalar64ToDouble(src_dt, src_val)); return; }
+    if (dst_dt == TQEX_TCR_F32) {
+        dst_val = tqex_semantics::FloatToBits(static_cast<float>(Scalar64ToDouble(src_dt, src_val)));
+        return;
+    }
+    if (IsFloatDType(src_dt)) {
+        const double d = Scalar64ToDouble(src_dt, src_val);
+        if (!IsFiniteF64(d)) { overflow = true; dst_val = 0ULL; return; }
+        const double r = RoundHalfAwayF64(d);
+        if (IsSignedIntDType(dst_dt)) {
+            if (dst_dt == TQEX_TCR_I64) {
+                if (r < -9223372036854775808.0 || r >= 9223372036854775808.0) { overflow = true; dst_val = 0ULL; return; }
+            } else if (r < static_cast<double>(SignedMinFor(dst_dt)) || r > static_cast<double>(SignedMaxFor(dst_dt))) {
+                overflow = true; dst_val = 0ULL; return;
+            }
+            dst_val = static_cast<uint64_t>(static_cast<int64_t>(r));
+            return;
+        }
+        if (r < 0.0 || r >= 18446744073709551616.0 || static_cast<uint64_t>(r) > UnsignedMaxFor(dst_dt)) {
+            overflow = true; dst_val = 0ULL; return;
+        }
+        dst_val = static_cast<uint64_t>(r);
+        return;
+    }
+    const bool src_signed = IsSignedIntDType(src_dt);
+    if (IsSignedIntDType(dst_dt)) {
+        const int64_t lo = SignedMinFor(dst_dt), hi = SignedMaxFor(dst_dt);
+        if (src_signed) {
+            const int64_t sv = static_cast<int64_t>(src_val);
+            if (sv < lo || sv > hi) { overflow = true; dst_val = 0ULL; return; }
+            dst_val = static_cast<uint64_t>(sv);
+            return;
+        }
+        if (src_val > static_cast<uint64_t>(hi)) { overflow = true; dst_val = 0ULL; return; }
+        dst_val = src_val;
+        return;
+    }
+    if ((src_signed && static_cast<int64_t>(src_val) < 0LL) || src_val > UnsignedMaxFor(dst_dt)) {
+        overflow = true; dst_val = 0ULL; return;
+    }
+    dst_val = src_val;
+}
+
+TQEX_SEM_HD inline void EvalTemporal64(uint8_t opcode, uint8_t src_dt, uint8_t dst_dt,
+                                       uint64_t src_val, uint64_t &dst_val) {
+    int64_t res = 0LL;
+    if (opcode == TQEX_EOP_EXTRACT_YEAR) {
+        res = (src_dt == TQEX_TCR_I32)
+                  ? tqex_semantics::ExtractYearFromDateDays(static_cast<int32_t>(static_cast<int64_t>(src_val)))
+                  : tqex_semantics::ExtractYearFromTimestampMicros(static_cast<int64_t>(src_val));
+    } else if (opcode == TQEX_EOP_DATE_TRUNC_MINUTE) {
+        res = tqex_semantics::DateTruncMinuteMicros(static_cast<int64_t>(src_val));
+    } else {
+        res = tqex_semantics::ExtractMinuteFromTimestampMicros(static_cast<int64_t>(src_val));
+    }
+    dst_val = (dst_dt == TQEX_TCR_I32)
+                  ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(res)))
+                  : static_cast<uint64_t>(res);
+}
+
+// 1-indexed DuckDB SUBSTRING(src, start_1idx, req_len) over UTF-8 codepoints or raw bytes.
+TQEX_SEM_HD inline ExprStrSlice EvalSubstringSlice(const ExprStrSlice &src, int64_t start_1idx,
+                                                   int64_t req_len, bool to_end, bool is_utf8) {
+    if (src.ptr == nullptr || src.len == 0u || (!to_end && req_len <= 0LL)) {
+        return ExprStrSlice{src.ptr, 0u, 0u};
+    }
+    auto safe_add = [](int64_t a, int64_t b, int64_t cap) -> int64_t {
+        return (a > 0LL && b > INT64_MAX - a) ? cap : (a + b);
+    };
+    if (!is_utf8) {
+        const int64_t n = static_cast<int64_t>(src.len);
+        const int64_t rb = (start_1idx < 0LL) ? (n + start_1idx) : (start_1idx - 1LL);
+        const int64_t re = to_end ? n : safe_add(rb, req_len, n);
+        const int64_t b = (rb < 0LL) ? 0LL : (rb > n ? n : rb);
+        const int64_t e = (re < b) ? b : (re > n ? n : re);
+        return ExprStrSlice{src.ptr + b, static_cast<uint32_t>(e - b), 0u};
+    }
+    int64_t cp_begin = 0LL, cp_end = 0LL;
+    if (start_1idx < 0LL) {
+        int64_t total_cps = 0LL;
+        for (uint32_t i = 0u; i < src.len; ++i) total_cps += ((src.ptr[i] & 0xC0u) != 0x80u) ? 1LL : 0LL;
+        const int64_t rb = total_cps + start_1idx;
+        const int64_t re = to_end ? total_cps : safe_add(rb, req_len, total_cps);
+        cp_begin = (rb < 0LL) ? 0LL : (rb > total_cps ? total_cps : rb);
+        cp_end = (re < cp_begin) ? cp_begin : (re > total_cps ? total_cps : re);
+        if (cp_end <= cp_begin) return ExprStrSlice{src.ptr, 0u, 0u};
+    } else {
+        const int64_t rb = start_1idx - 1LL;
+        const int64_t re = to_end ? INT64_MAX : safe_add(rb, req_len, INT64_MAX);
+        cp_begin = (rb < 0LL) ? 0LL : rb;
+        cp_end = (re < cp_begin) ? cp_begin : re;
+        if (!to_end && cp_end <= cp_begin) return ExprStrSlice{src.ptr, 0u, 0u};
+    }
+    int64_t cp = 0LL;
+    uint32_t byte_begin = src.len, byte_end = src.len;
+    bool found = false;
+    for (uint32_t i = 0u; i < src.len; ++i) {
+        if ((src.ptr[i] & 0xC0u) != 0x80u) {
+            if (!found && cp == cp_begin) { byte_begin = i; found = true; }
+            if (!to_end && cp == cp_end) { byte_end = i; break; }
+            ++cp;
+        }
+    }
+    return (!found || byte_end <= byte_begin)
+               ? ExprStrSlice{src.ptr, 0u, 0u}
+               : ExprStrSlice{src.ptr + byte_begin, byte_end - byte_begin, 0u};
+}
+
+// ---------------------------------------------------------------------------
+// Host Program Validation & Static Type Analysis (shared E3 & E4)
+// ---------------------------------------------------------------------------
+
+inline int32_t ValidateAndAnalyzeProgram(const TqexExprProgramDesc *prog,
+                                         const TqexTcrColumnView *inputs, uint32_t num_inputs,
+                                         const uint8_t *d_string_preds_or_null,
+                                         uint32_t num_string_preds,
+                                         const TqexTcrColumnView *dst_out, uint32_t max_regs,
+                                         bool allow_int128, ExprProgramMeta &meta,
+                                         uint64_t &out_row_count) {
+    std::memset(&meta, 0, sizeof(meta));
+    out_row_count = 0ULL;
+    if (!prog || !dst_out) return TQEX_EXPR_ERR_INVALID_ARG;
+    if (prog->collation_is_non_binary != 0u) return TQEX_EXPR_ERR_NON_BINARY_COLLATION;
+    if (prog->num_instructions == 0u) return TQEX_EXPR_ERR_INVALID_ARG;
+    if (prog->num_instructions > TQEX_EXPR_MAX_INSTRUCTIONS || prog->max_live_regs > max_regs ||
+        prog->output_reg >= max_regs || prog->num_string_lits > TQEX_EXPR_MAX_CONST_STRINGS ||
+        prog->string_pool_bytes > TQEX_EXPR_CONST_STRING_POOL_BYTES) {
+        return TQEX_EXPR_ERR_PROGRAM_TOO_LARGE;
+    }
+    if (!IsValidDType(prog->output_dtype) ||
+        dst_out->dtype != static_cast<int32_t>(prog->output_dtype)) {
+        return TQEX_EXPR_ERR_INVALID_ARG;
+    }
+    if (dst_out->storage_kind != TQEX_TCR_STORAGE_FLAT) return TQEX_EXPR_ERR_UNSUPPORTED;
+    if ((num_inputs > 0u && !inputs) || prog->num_inputs > num_inputs ||
+        (num_string_preds > 0u && !d_string_preds_or_null)) {
+        return TQEX_EXPR_ERR_INVALID_ARG;
+    }
+    if (!allow_int128 &&
+        ((prog->flags & kProgFlagUsesInt128) != 0u || prog->output_dtype == TQEX_TCR_I128)) {
+        return TQEX_EXPR_ERR_UNSUPPORTED;
+    }
+    for (uint8_t i = 0u; i < prog->num_string_lits; ++i) {
+        if (static_cast<uint32_t>(prog->string_lits[i].offset) + prog->string_lits[i].length >
+            prog->string_pool_bytes) {
+            return TQEX_EXPR_ERR_INVALID_ARG;
+        }
+    }
+
+    if (num_inputs > 0u) {
+        out_row_count = inputs[0].row_count;
+        for (uint32_t i = 0u; i < num_inputs; ++i) {
+            if (inputs[i].storage_kind != TQEX_TCR_STORAGE_FLAT) return TQEX_EXPR_ERR_UNSUPPORTED;
+            if (inputs[i].row_count != out_row_count ||
+                !IsValidDType(static_cast<uint8_t>(inputs[i].dtype))) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            if (!allow_int128 && inputs[i].dtype == TQEX_TCR_I128) return TQEX_EXPR_ERR_UNSUPPORTED;
+            if (out_row_count > 0ULL) {
+                if (inputs[i].dtype == TQEX_TCR_VARCHAR) {
+                    if (!inputs[i].offsets || (inputs[i].byte_count > 0ULL && !inputs[i].data)) {
+                        return TQEX_EXPR_ERR_INVALID_ARG;
+                    }
+                } else if (!inputs[i].data) {
+                    return TQEX_EXPR_ERR_INVALID_ARG;
+                }
+            }
+        }
+        if (dst_out->row_count != 0ULL && dst_out->row_count != out_row_count) {
+            return TQEX_EXPR_ERR_INVALID_ARG;
+        }
+    } else {
+        out_row_count = dst_out->row_count;
+    }
+
+    uint8_t reg_dtype[kExprE4MaxRegs]{};
+    uint8_t reg_def[kExprE4MaxRegs]{};
+    auto has_reg = [&](uint8_t r) { return r < max_regs && reg_def[r] != 0u; };
+
+    for (uint16_t pc = 0u; pc < prog->num_instructions; ++pc) {
+        const TqexExprInstr &ins = prog->instructions[pc];
+        if (ins.dst_reg >= max_regs) return TQEX_EXPR_ERR_PROGRAM_TOO_LARGE;
+        if (!IsValidDType(ins.result_type)) return TQEX_EXPR_ERR_INVALID_ARG;
+        if (ins.dst_reg >= meta.max_reg_used) meta.max_reg_used = static_cast<uint8_t>(ins.dst_reg + 1u);
+        if (ins.result_type == TQEX_TCR_I128) meta.uses_int128 = 1u;
+        if (ins.result_type == TQEX_TCR_VARCHAR) meta.uses_varchar = 1u;
+
+        switch (ins.opcode) {
+        case TQEX_EOP_COLUMN: {
+            const uint32_t eff = (prog->num_inputs > 0u) ? prog->num_inputs : num_inputs;
+            if (ins.src0_reg >= eff || ins.src0_reg >= num_inputs ||
+                inputs[ins.src0_reg].dtype != static_cast<int32_t>(ins.result_type)) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            break;
+        }
+        case TQEX_EOP_CONSTANT:
+            if (ins.result_type == TQEX_TCR_VARCHAR && (ins.flags & kInstrFlagConstNull) == 0u &&
+                ins.src0_reg >= prog->num_string_lits) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            break;
+        case TQEX_EOP_REFERENCE:
+            if (!has_reg(ins.src0_reg) || reg_dtype[ins.src0_reg] != ins.result_type) return TQEX_EXPR_ERR_INVALID_ARG;
+            meta.src0_dtype[pc] = reg_dtype[ins.src0_reg];
+            break;
+        case TQEX_EOP_ADD:
+        case TQEX_EOP_SUBTRACT:
+        case TQEX_EOP_MULTIPLY:
+            if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) ||
+                reg_dtype[ins.src0_reg] != ins.result_type || reg_dtype[ins.src1_reg] != ins.result_type ||
+                (!IsNumeric64DType(ins.result_type) && ins.result_type != TQEX_TCR_I128)) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.src0_dtype[pc] = reg_dtype[ins.src0_reg];
+            meta.src1_dtype[pc] = reg_dtype[ins.src1_reg];
+            break;
+        case TQEX_EOP_DIVIDE:
+            if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg)) return TQEX_EXPR_ERR_INVALID_ARG;
+            if (!IsNumeric64DType(reg_dtype[ins.src0_reg]) || !IsNumeric64DType(reg_dtype[ins.src1_reg]) ||
+                !IsNumeric64DType(ins.result_type)) {
+                return TQEX_EXPR_ERR_UNSUPPORTED;
+            }
+            meta.src0_dtype[pc] = reg_dtype[ins.src0_reg];
+            meta.src1_dtype[pc] = reg_dtype[ins.src1_reg];
+            break;
+        case TQEX_EOP_INT_DIV:
+        case TQEX_EOP_MOD:
+            if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) ||
+                reg_dtype[ins.src0_reg] != ins.result_type || reg_dtype[ins.src1_reg] != ins.result_type) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            if (!IsIntegerDType(ins.result_type) && !(ins.opcode == TQEX_EOP_MOD && IsFloatDType(ins.result_type))) {
+                return TQEX_EXPR_ERR_UNSUPPORTED;
+            }
+            meta.src0_dtype[pc] = reg_dtype[ins.src0_reg];
+            meta.src1_dtype[pc] = reg_dtype[ins.src1_reg];
+            break;
+        case TQEX_EOP_DECIMAL_ADD:
+        case TQEX_EOP_DECIMAL_SUBTRACT:
+        case TQEX_EOP_DECIMAL_MULTIPLY:
+            if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) ||
+                reg_dtype[ins.src0_reg] != ins.result_type || reg_dtype[ins.src1_reg] != ins.result_type) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            if ((ins.result_type == TQEX_TCR_I32 && ins.aux_u8 <= 9u) ||
+                (ins.result_type == TQEX_TCR_I64 && ins.aux_u8 <= 18u) ||
+                (ins.result_type == TQEX_TCR_I128 && ins.aux_u8 <= 38u)) {
+                if (ins.result_type == TQEX_TCR_I128) meta.uses_int128 = 1u;
+            } else {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.src0_dtype[pc] = reg_dtype[ins.src0_reg];
+            meta.src1_dtype[pc] = reg_dtype[ins.src1_reg];
+            break;
+        case TQEX_EOP_DECIMAL128_ADD:
+        case TQEX_EOP_DECIMAL128_SUB:
+        case TQEX_EOP_DECIMAL128_MUL: {
+            meta.uses_int128 = 1u;
+            if (!allow_int128) return TQEX_EXPR_ERR_UNSUPPORTED;
+            if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) ||
+                ins.result_type != TQEX_TCR_I128 || ins.aux_u8 > 38u) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            const uint8_t d0 = reg_dtype[ins.src0_reg], d1 = reg_dtype[ins.src1_reg];
+            if ((d0 != TQEX_TCR_I128 && d0 != TQEX_TCR_I64) ||
+                (d1 != TQEX_TCR_I128 && d1 != TQEX_TCR_I64)) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.src0_dtype[pc] = d0;
+            meta.src1_dtype[pc] = d1;
+            break;
+        }
+        case TQEX_EOP_NEG:
+        case TQEX_EOP_ABS:
+            if (!has_reg(ins.src0_reg) || reg_dtype[ins.src0_reg] != ins.result_type ||
+                (!IsNumeric64DType(ins.result_type) && ins.result_type != TQEX_TCR_I128) ||
+                (ins.opcode == TQEX_EOP_NEG && IsUnsignedIntDType(ins.result_type))) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.src0_dtype[pc] = reg_dtype[ins.src0_reg];
+            break;
+        case TQEX_EOP_EQUAL:
+        case TQEX_EOP_NOT_EQUAL:
+        case TQEX_EOP_LESS_THAN:
+        case TQEX_EOP_LESS_THAN_OR_EQUAL:
+        case TQEX_EOP_GREATER_THAN:
+        case TQEX_EOP_GREATER_THAN_OR_EQUAL:
+            if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) ||
+                ins.result_type != TQEX_TCR_BOOL || reg_dtype[ins.src0_reg] != reg_dtype[ins.src1_reg]) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.src0_dtype[pc] = reg_dtype[ins.src0_reg];
+            meta.src1_dtype[pc] = reg_dtype[ins.src1_reg];
+            break;
+        case TQEX_EOP_AND:
+        case TQEX_EOP_OR:
+            if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) || ins.result_type != TQEX_TCR_BOOL ||
+                reg_dtype[ins.src0_reg] != TQEX_TCR_BOOL || reg_dtype[ins.src1_reg] != TQEX_TCR_BOOL) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.src0_dtype[pc] = TQEX_TCR_BOOL;
+            meta.src1_dtype[pc] = TQEX_TCR_BOOL;
+            break;
+        case TQEX_EOP_NOT:
+            if (!has_reg(ins.src0_reg) || ins.result_type != TQEX_TCR_BOOL ||
+                reg_dtype[ins.src0_reg] != TQEX_TCR_BOOL) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.src0_dtype[pc] = TQEX_TCR_BOOL;
+            break;
+        case TQEX_EOP_IS_NULL:
+        case TQEX_EOP_IS_NOT_NULL:
+            if (!has_reg(ins.src0_reg) || ins.result_type != TQEX_TCR_BOOL) return TQEX_EXPR_ERR_INVALID_ARG;
+            meta.src0_dtype[pc] = reg_dtype[ins.src0_reg];
+            break;
+        case TQEX_EOP_CAST: {
+            if (!has_reg(ins.src0_reg)) return TQEX_EXPR_ERR_INVALID_ARG;
+            const uint8_t sdt = reg_dtype[ins.src0_reg];
+            if (sdt == TQEX_TCR_VARCHAR || ins.result_type == TQEX_TCR_VARCHAR) return TQEX_EXPR_ERR_UNSUPPORTED;
+            if (sdt == TQEX_TCR_I128 || ins.result_type == TQEX_TCR_I128) {
+                meta.uses_int128 = 1u;
+                if (!allow_int128) return TQEX_EXPR_ERR_UNSUPPORTED;
+            }
+            meta.src0_dtype[pc] = sdt;
+            break;
+        }
+        case TQEX_EOP_CASE_WHEN:
+            if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) || !has_reg(ins.src2_reg) ||
+                reg_dtype[ins.src0_reg] != TQEX_TCR_BOOL ||
+                reg_dtype[ins.src1_reg] != ins.result_type || reg_dtype[ins.src2_reg] != ins.result_type) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.src0_dtype[pc] = TQEX_TCR_BOOL;
+            meta.src1_dtype[pc] = ins.result_type;
+            break;
+        case TQEX_EOP_COALESCE:
+        case TQEX_EOP_NULLIF:
+            if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) ||
+                reg_dtype[ins.src0_reg] != ins.result_type || reg_dtype[ins.src1_reg] != ins.result_type) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.src0_dtype[pc] = ins.result_type;
+            meta.src1_dtype[pc] = ins.result_type;
+            break;
+        case TQEX_EOP_EXTRACT_YEAR:
+            if (!has_reg(ins.src0_reg) ||
+                (reg_dtype[ins.src0_reg] != TQEX_TCR_I32 && reg_dtype[ins.src0_reg] != TQEX_TCR_I64) ||
+                (ins.result_type != TQEX_TCR_I32 && ins.result_type != TQEX_TCR_I64)) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.src0_dtype[pc] = reg_dtype[ins.src0_reg];
+            break;
+        case TQEX_EOP_DATE_TRUNC_MINUTE:
+            if (!has_reg(ins.src0_reg) || reg_dtype[ins.src0_reg] != TQEX_TCR_I64 ||
+                ins.result_type != TQEX_TCR_I64) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.src0_dtype[pc] = TQEX_TCR_I64;
+            break;
+        case TQEX_EOP_EXTRACT_MINUTE:
+            if (!has_reg(ins.src0_reg) || reg_dtype[ins.src0_reg] != TQEX_TCR_I64 ||
+                (ins.result_type != TQEX_TCR_I32 && ins.result_type != TQEX_TCR_I64)) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.src0_dtype[pc] = TQEX_TCR_I64;
+            break;
+        case TQEX_EOP_STRING_PRED_REF:
+            if (ins.result_type != TQEX_TCR_BOOL || !d_string_preds_or_null || ins.src0_reg >= num_string_preds) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.uses_string_preds = 1u;
+            break;
+        case TQEX_EOP_STRING_SLICE_LIT:
+            if (ins.result_type != TQEX_TCR_VARCHAR ||
+                ((ins.flags & kInstrFlagConstNull) == 0u && ins.src0_reg >= prog->num_string_lits)) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.uses_varchar = 1u;
+            break;
+        case TQEX_EOP_STRING_SUBSTR: {
+            if (!has_reg(ins.src0_reg) || reg_dtype[ins.src0_reg] != TQEX_TCR_VARCHAR ||
+                ins.result_type != TQEX_TCR_VARCHAR) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.src0_dtype[pc] = TQEX_TCR_VARCHAR;
+            meta.uses_varchar = 1u;
+            const bool reg_start = (ins.imm_i64 == 0LL) && (ins.src1_reg != kExprUnusedReg) &&
+                                   has_reg(ins.src1_reg) && IsIntegerDType(reg_dtype[ins.src1_reg]) &&
+                                   (ins.imm_u64 == 0ULL || ins.src2_reg == kExprUnusedReg);
+            const bool reg_len = reg_start && (ins.imm_u64 == 0ULL) &&
+                                 (ins.src2_reg != kExprUnusedReg) && has_reg(ins.src2_reg) &&
+                                 IsIntegerDType(reg_dtype[ins.src2_reg]);
+            meta.substr_mode[pc] = static_cast<uint8_t>((reg_start ? kSubstrModeRegStart : 0u) |
+                                                        (reg_len ? kSubstrModeRegLen : 0u));
+            break;
+        }
+        default:
+            return TQEX_EXPR_ERR_UNSUPPORTED;
+        }
+
+        if (!allow_int128 && meta.uses_int128 != 0u) return TQEX_EXPR_ERR_UNSUPPORTED;
+        reg_dtype[ins.dst_reg] = ins.result_type;
+        reg_def[ins.dst_reg] = 1u;
+    }
+
+    if (reg_def[prog->output_reg] == 0u || reg_dtype[prog->output_reg] != prog->output_dtype) {
+        return TQEX_EXPR_ERR_INVALID_ARG;
+    }
+    meta.produces_varchar = (prog->output_dtype == TQEX_TCR_VARCHAR) ? 1u : 0u;
+    if (meta.produces_varchar != 0u) meta.uses_varchar = 1u;
+    if (out_row_count > 0ULL) {
+        if (meta.produces_varchar != 0u && !dst_out->offsets) return TQEX_EXPR_ERR_INVALID_ARG;
+        if (meta.produces_varchar == 0u && !dst_out->data) return TQEX_EXPR_ERR_INVALID_ARG;
+    }
+    return TQEX_EXPR_OK;
+}
+
+inline ExprDeviceCol MakeDeviceCol(const TqexTcrColumnView &v) {
+    ExprDeviceCol c{};
+    c.data = v.data;
+    c.offsets = v.offsets;
+    c.lengths = v.lengths;
+    c.valid_bits = v.valid_bits;
+    c.row_count = v.row_count;
+    c.byte_count = v.byte_count;
+    c.dtype = static_cast<uint8_t>(v.dtype);
+    c.has_nulls = v.has_nulls;
+    return c;
+}
+
+} // namespace tqex_expr
