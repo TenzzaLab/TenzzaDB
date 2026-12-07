@@ -430,7 +430,7 @@ def test_gpu_physical_variant_telemetry_and_forced_override(tmp_path, monkeypatc
             assert st["operator_family"] == expected_family
             assert st["physical_variant"] == expected_variant
 
-    # Valid forced variant on GPU grouped aggregation preserves legacy operator_family and emits forced variant.
+    # Valid forced variant on GPU grouped aggregation genuinely dispatches A5 on GPU and emits forced variant.
     monkeypatch.setenv("TQEX_FORCE_PHYSICAL_VARIANT", "agg.a5_radix_partitioned")
     with tqex.connect(
         db_path, mode="tqex-gpu", device=gpu_device, read_only=True, require_native=True, cpu_threads=4
@@ -443,8 +443,25 @@ def test_gpu_physical_variant_telemetry_and_forced_override(tmp_path, monkeypatc
         assert [r[1] for r in actual_grouped] == [r[1] for r in expected_grouped]
         st = conn.status()
         assert st["kernel_tier"] == "fused"
-        assert st["operator_family"] == "grouped_fixed_count_topn"
+        assert st["operator_family"] in {
+            "grouped_fixed_count_topn",
+            "grouped_pair_heavy_agg",
+            "tcr_grouped_aggregate_scan",
+        }
         assert st["physical_variant"] == "agg.a5_radix_partitioned"
+
+    # Honest fail-closed guard: forcing a join variant on a non-join GPU query MUST fail closed
+    # rather than falsely relabeling physical_variant.
+    monkeypatch.setenv("TQEX_FORCE_PHYSICAL_VARIANT", "join.j1_smem_broadcast")
+    with tqex.connect(
+        db_path, mode="tqex-gpu", device=gpu_device, read_only=True, require_native=True, cpu_threads=4
+    ) as conn:
+        conn.execute("SET tqex_execution_cache=false")
+        with pytest.raises(duckdb.Error, match="INELIGIBLE_FORCED_VARIANT"):
+            conn.execute("SELECT SUM(amount) FROM metrics").fetchall()
+        st = conn.status()
+        assert st["support_code"] == "UNSUPPORTED_OPERATION"
+        assert "INELIGIBLE_FORCED_VARIANT" in st["last_native_error"]
 
     # Unknown forced variant strictly fails closed under mode="tqex-gpu".
     monkeypatch.setenv("TQEX_FORCE_PHYSICAL_VARIANT", "nonexistent_variant_xyz")

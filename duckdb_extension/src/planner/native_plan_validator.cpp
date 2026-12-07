@@ -765,7 +765,8 @@ unique_ptr<TableFilterSet> CopySparseFixedEqualityFilters(const NativePlan &plan
 
 TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                                     const string &device,
-                                    TqexFusionPolicy fusion_policy) {
+                                    TqexFusionPolicy fusion_policy,
+                                    bool forbid_libtorch_on_gpu) {
     plan.fusion_policy = fusion_policy;
     ConfigureVarcharDictionaryRawRequirements(plan);
     if (plan.kind != NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
@@ -937,38 +938,42 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
         const idx_t scan_total_rows = allow_fast_streaming_base
             ? plan.scan->bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows()
             : 0;
-        // Route >= 100K-row read-only tables onto GPU compressed fast paths instead of
+        // Route read-only tables onto GPU compressed fast paths instead of
         // diverting them into the legacy resident batch replay cache.
         const bool large_table = scan_total_rows >= 100000;
+        const bool non_empty_ro_table = scan_total_rows > 0;
         const bool scan_has_filters = plan.scan && plan.scan->table_filters &&
                                       !plan.scan->table_filters->filters.empty();
         const bool string_filters_ok =
             plan.string_filters.empty() || StorageOwnsAllStringPredicates(plan) ||
-            (large_table && !scan_has_filters);
+            (non_empty_ro_table && !scan_has_filters);
 
         const bool tl_fixed_reduce = allow_fast_streaming &&
             plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
             !plan.aggregates.empty() && plan.string_filters.empty() &&
             plan.string_transforms.empty() && !plan.string_case &&
             plan.expression_instructions.empty() && plan.varchar_dictionary_requests.empty() &&
-            (scan_has_filters || large_table) &&
+            (scan_has_filters || non_empty_ro_table) &&
             std::none_of(plan.aggregates.begin(), plan.aggregates.end(),
                          [](const NativeAggregateSpec &a) {
                              return a.string_distinct || a.decimal_product_sum ||
-                                    a.backend_spec.kind == TQEX_AGGREGATE_KIND_COUNT_DISTINCT;
+                                    a.backend_spec.kind == TQEX_AGGREGATE_KIND_COUNT_DISTINCT ||
+                                    a.input_type.id() == LogicalTypeId::DECIMAL;
                          });
         const bool tl_distinct_i64 = allow_fast_streaming &&
             plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
             plan.aggregates.size() == 1 && !plan.aggregates[0].string_distinct &&
             plan.aggregates[0].backend_spec.kind == TQEX_AGGREGATE_KIND_COUNT_DISTINCT &&
-            plan.aggregates[0].input_type == LogicalType::BIGINT &&
+            (plan.aggregates[0].input_type.IsIntegral() ||
+             plan.aggregates[0].input_type == LogicalType::DATE ||
+             plan.aggregates[0].input_type == LogicalType::TIMESTAMP) &&
             plan.string_filters.empty() && plan.string_transforms.empty() && !plan.string_case &&
-            plan.expression_instructions.empty() && (scan_has_filters || large_table);
+            plan.expression_instructions.empty() && (scan_has_filters || non_empty_ro_table);
         const bool tl_string_distinct = allow_fast_streaming &&
             plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
             plan.aggregates.size() == 1 && plan.aggregates[0].string_distinct &&
             plan.string_filters.empty() && plan.string_transforms.empty() && !plan.string_case &&
-            plan.expression_instructions.empty() && (scan_has_filters || large_table);
+            plan.expression_instructions.empty() && (scan_has_filters || non_empty_ro_table);
         const bool tl_string_key_agg = allow_fast_streaming &&
             plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
             plan.grouped_filtered_topn &&
@@ -995,7 +1000,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.grouped_keys.size() <= 1 &&
             (plan.grouped_keys.empty() ? plan.grouped_group_key_type
                                        : plan.grouped_keys[0].logical_type) == LogicalType::VARCHAR &&
-            plan.string_filters.size() >= (large_table ? 1u : 2u) &&
+            plan.string_filters.size() >= (non_empty_ro_table ? 1u : 2u) &&
             plan.string_filters.size() <= 3 &&
             string_filters_ok &&
             std::any_of(plan.string_filters.begin(), plan.string_filters.end(),
@@ -1042,7 +1047,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
              plan.scan->output_types[0] == LogicalType::BIGINT) &&
             plan.string_filters.empty() && plan.string_transforms.empty() && !plan.string_case &&
             plan.expression_instructions.empty() && plan.varchar_dictionary_requests.empty() &&
-            (scan_has_filters || large_table);
+            (scan_has_filters || non_empty_ro_table);
         const bool fast_length_avg = allow_fast_streaming &&
             plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
             plan.grouped_keys.size() == 1 &&
@@ -1055,7 +1060,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
              plan.string_transforms[0].kind == TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH) &&
             plan.string_filters.size() == 1 && string_filters_ok &&
             !plan.string_case && plan.expression_instructions.empty() &&
-            plan.grouped_limit > 0 && plan.grouped_limit <= 64;
+            plan.grouped_limit > 0 && plan.grouped_limit <= 1024;
         NativeTemporalMinuteCountShape fast_temporal_shape;
         string fast_temporal_reason;
         const bool fast_temporal_count = allow_fast_streaming &&
@@ -1098,14 +1103,14 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.expression_instructions.empty() && string_filters_ok;
         const bool fast_filtered_point_select =
             ((allow_fast_streaming && scan_has_filters) ||
-             (allow_fast_streaming_base && large_table && !plan.filter_clauses.empty())) &&
+             (allow_fast_streaming_base && non_empty_ro_table && !plan.filter_clauses.empty())) &&
             plan.kind == NativePlanKind::FILTERED_SCAN &&
             plan.string_filters.empty() &&
             plan.string_transforms.empty() && !plan.string_case &&
             plan.expression_instructions.empty() && !plan.filtered_output_sources.empty();
         const bool fast_filtered_topn_ordered =
             (allow_fast_streaming ||
-             (allow_fast_streaming_base && large_table && !plan.filter_clauses.empty())) &&
+             (allow_fast_streaming_base && non_empty_ro_table && !plan.filter_clauses.empty())) &&
             plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN &&
             plan.ordered_limit >= 0 && plan.ordered_offset >= 0 &&
             plan.ordered_offset <= 1024 && plan.ordered_limit <= 1024 - plan.ordered_offset &&
@@ -1150,6 +1155,10 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                 break;
             }
         }
+        if (forbid_libtorch_on_gpu && device_index >= 0) {
+            error = "zero-LibTorch GPU fast-only mode forbids loading libtqex_libtorch.so";
+            continue;
+        }
         auto backend = NativeAggregateBackend::Open(device_index, device_requirements, error,
                                                    overlap ? &plan.aggregate_backend.ready : nullptr);
         auto numeric_pair_capable =
@@ -1192,7 +1201,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
     }
     vector<FilterClauseStorage> fused_filter_storage;
     vector<tqex_filter_clause> prepared_filter_clauses;
-    if (!plan.filter_clauses.empty()) {
+    if (!plan.filter_clauses.empty() && !(forbid_libtorch_on_gpu && plan.aggregate_backend.full.valid())) {
         try {
             prepared_filter_clauses = BuildFilterClauses(plan, fused_filter_storage);
             plan.filter_program = plan.aggregate_backend->CreateFilter(
@@ -1510,7 +1519,8 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
     for (auto &string_filter : plan.string_filters) {
         try {
             // These scans keep the original storage predicates for a native retry.
-            if (plan.aggregate_backend.ready.valid() && StorageOwnsAllStringPredicates(plan)) {
+            if (plan.aggregate_backend.ready.valid() &&
+                (StorageOwnsAllStringPredicates(plan) || forbid_libtorch_on_gpu)) {
                 break;
             }
             tqex_string_predicate predicate {};
@@ -1569,6 +1579,76 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                   selected_device
             : "LibTorch native batch runtime prepared on " + selected_device,
         "PROJECTION/AGGREGATE/GET");
+}
+
+bool CanPrepareNativePlanFastOnlyOnGpu(const NativePlan &plan, TqexExecutionMode mode,
+                                       const string &device,
+                                       TqexFusionPolicy fusion_policy) {
+    if (plan.kind == NativePlanKind::CONSTANT_ROW || plan.kind == NativePlanKind::EMPTY_RESULT) {
+        return true;
+    }
+    if (plan.kind == NativePlanKind::STAGE_GRAPH ||
+        plan.kind == NativePlanKind::JOIN_UNGROUPED_AGGREGATE ||
+        plan.kind == NativePlanKind::PERSISTENT_JOIN_UNGROUPED_DECIMAL_AGGREGATE) {
+        return false;
+    }
+    if (!plan.expression_instructions.empty() || !plan.joined_expression_instructions.empty()) {
+        return false;
+    }
+    if (mode == TqexExecutionMode::TQEX_GPU && !plan.supports_gpu) {
+        return false;
+    }
+    if (mode == TqexExecutionMode::TQEX_HYBRID && !plan.supports_hybrid) {
+        return false;
+    }
+    if (plan.cuda_graph_policy == TqexFusionPolicy::REQUIRED ||
+        plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED ||
+        fusion_policy == TqexFusionPolicy::REQUIRED) {
+        return false;
+    }
+    if (!plan.scan || !plan.scan->bind_data || plan.scan->function.name != "seq_scan") {
+        return false;
+    }
+    auto &tbl = plan.scan->bind_data->Cast<TableScanBindData>().table;
+    if (!tbl.IsDuckTable() || !tbl.ParentCatalog().GetAttached().IsReadOnly()) {
+        return false;
+    }
+    // Check storage-only MIN/MAX fast path (never needs LibTorch).
+    if (plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN && !plan.aggregates.empty() &&
+        plan.filter_clauses.empty() && plan.string_filters.empty() &&
+        plan.string_transforms.empty() && !plan.string_case) {
+        bool all_fixed_minmax = true;
+        for (size_t i = 0; i < plan.aggregates.size(); ++i) {
+            const auto k = plan.aggregates[i].backend_spec.kind;
+            const auto tid = plan.aggregates[i].input_type.id();
+            if ((k != TQEX_AGGREGATE_KIND_MIN && k != TQEX_AGGREGATE_KIND_MAX) ||
+                plan.aggregates[i].string_distinct || plan.aggregates[i].decimal_product_sum ||
+                tid == LogicalTypeId::VARCHAR || tid == LogicalTypeId::DECIMAL ||
+                tid == LogicalTypeId::DOUBLE || tid == LogicalTypeId::FLOAT) {
+                all_fixed_minmax = false;
+                break;
+            }
+        }
+        if (all_fixed_minmax) {
+            return true;
+        }
+    }
+    // Probe with forbid_libtorch_on_gpu=true on a scratch mode check: for GPU/AUTO,
+    // PrepareTqexPlan only opens libtqex_rocm_fast.so (never libtqex_libtorch.so).
+    const string norm_dev = NormalizeTqexDevice(device);
+    if (norm_dev == "cpu") {
+        return false;
+    }
+    // TQEX_HYBRID queries with expressions/decimals/joins should route to zero-LibTorch
+    // TcrFragmentExecutor; single-table read-only fixed/string fast scans can still use
+    // libtqex_rocm_fast.so when mode is TQEX_GPU or AUTO.
+    if (mode != TqexExecutionMode::TQEX_GPU && mode != TqexExecutionMode::AUTO) {
+        return false;
+    }
+    NativePlan &mut_plan = const_cast<NativePlan &>(plan);
+    TqexSupportDecision probe =
+        PrepareTqexPlan(mut_plan, mode, device, fusion_policy, /*forbid_libtorch_on_gpu=*/true);
+    return probe.supported;
 }
 
 } // namespace tqex

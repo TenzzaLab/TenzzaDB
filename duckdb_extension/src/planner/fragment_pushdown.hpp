@@ -32,6 +32,10 @@ struct FragmentPushdownOptions {
     bool allow_streaming_operator;
     bool prepare_bridged_native_plan;
     uint64_t leaf_min_rows;
+    bool allow_tcr_gpu_executor;
+    bool prefer_resident_multi_agg_only;
+    int32_t gpu_device_id;
+    std::string forced_variant;
 
     FragmentPushdownOptions()
         : mode(TqexExecutionMode::AUTO),
@@ -41,7 +45,10 @@ struct FragmentPushdownOptions {
           allow_leaf_source(true),
           allow_streaming_operator(true),
           prepare_bridged_native_plan(false),
-          leaf_min_rows(0) {}
+          leaf_min_rows(0),
+          allow_tcr_gpu_executor(false),
+          prefer_resident_multi_agg_only(false),
+          gpu_device_id(0) {}
 
     static FragmentPushdownOptions FromContext(ClientContext &context);
 };

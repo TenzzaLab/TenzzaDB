@@ -183,6 +183,34 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
             return nullptr;
         }
 
+        if (IsDirectExternalStorageGet(get)) {
+            StorageBackendKind ext_backend = StorageBackendKind::DUCKDB;
+            if (!CanOpenDirectExternalStorage(context, get, ext_backend, fail_reason)) {
+                return nullptr;
+            }
+            if (!CaptureDirectStorageScanSpec(get, node->direct_storage, fail_reason)) {
+                return nullptr;
+            }
+            node->direct_storage.expected_backend = ext_backend;
+            node->kind = TcrExecNodeKind::DIRECT_STORAGE_SCAN;
+            node->table_index = get.table_index;
+            node->column_ids = get.GetColumnIds();
+            node->projection_ids = get.projection_ids;
+            node->scan_returned_types = get.returned_types;
+            for (size_t ci_idx = 0; ci_idx < node->column_ids.size(); ++ci_idx) {
+                const ColumnIndex &ci = node->column_ids[ci_idx];
+                if (!ci.IsVirtualColumn() && ci.GetPrimaryIndex() < get.returned_types.size()) {
+                    const LogicalType &ct = get.returned_types[ci.GetPrimaryIndex()];
+                    std::string coll;
+                    if (HasNonBinaryVarcharCollationInType(ct, coll)) {
+                        fail_reason = "NON_BINARY_COLLATION: " + coll;
+                        return nullptr;
+                    }
+                }
+            }
+            return node;
+        }
+
         node->kind = TcrExecNodeKind::SEQ_SCAN;
         node->table_index = get.table_index;
         node->table_function = get.function;
@@ -964,6 +992,12 @@ void ExecuteTcrExecTreeOnGpu(ExecutionContext &exec_ctx, const TcrExecNode &root
         if (registry.FindById(best, best_desc)) {
             stats_out.primary_operator_family = best_desc.operator_family;
         }
+    } else if (stats_out.storage_backend != StorageBackendKind::DUCKDB) {
+        stats_out.primary_variant = "scan.compressed_fixed";
+        stats_out.primary_operator_family = "point_select_fixed";
+    } else {
+        stats_out.primary_variant = "scan.tcr_filtered";
+        stats_out.primary_operator_family = "tcr_filtered_scan";
     }
 
     stats_out.executed_on_gpu = true;

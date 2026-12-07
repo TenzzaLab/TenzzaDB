@@ -363,13 +363,38 @@ TcrDeviceTable ExecuteScanNode(TcrExecRuntimeState &state, const TcrExecNode &no
         return UploadCollectionToTcrTable(coll, node.output_bindings, state.device_id);
     }
 
-    case TcrExecNodeKind::SEQ_SCAN:
     case TcrExecNodeKind::DIRECT_STORAGE_SCAN: {
+        vector<LogicalType> out_types = node.direct_storage.output_types;
+        if (out_types.empty() && !node.output_types.empty()) {
+            out_types = node.output_types;
+        }
+        ColumnDataCollection scanned(state.exec_ctx.client, out_types);
+        DirectStorageScanTelemetry telemetry;
+        std::string scan_err;
+        if (!ScanDirectExternalStorage(state.exec_ctx.client, node.direct_storage, scanned,
+                                       telemetry, scan_err)) {
+            throw NotImplementedException("Direct storage GPU scan failed: " + scan_err);
+        }
+        state.stats.storage_backend = telemetry.backend;
+        if (telemetry.used_gpu_codec && telemetry.gpu_decompressed_pages > 0ULL) {
+            state.RecordKernelLaunch(telemetry.gpu_decompressed_pages);
+        } else {
+            state.RecordKernelLaunch(1ULL);
+        }
+        state.RecordVariant("scan.compressed_fixed", "point_select_fixed");
+        if (out_types.empty()) {
+            TcrDeviceTable empty_cols_tbl;
+            empty_cols_tbl.row_count = telemetry.rows_emitted;
+            empty_cols_tbl.device_id = state.device_id;
+            empty_cols_tbl.bindings = node.output_bindings;
+            return empty_cols_tbl;
+        }
+        return UploadCollectionToTcrTable(scanned, node.output_bindings, state.device_id);
+    }
+
+    case TcrExecNodeKind::SEQ_SCAN: {
         if (!node.table_function.function) {
             throw NotImplementedException("TableFunction without scan function is unsupported");
-        }
-        if (node.kind == TcrExecNodeKind::DIRECT_STORAGE_SCAN) {
-            state.stats.storage_backend = node.direct_storage.expected_backend;
         }
 
         // Determine scan output chunk types matching DuckDB's PhysicalTableScan conventions.

@@ -224,12 +224,66 @@ def test_tpch_sf1_all_22_oracle_verified_require_native(tmp_path, monkeypatch):
     if gpu_device is not None:
         gpu_records = _verify_all_22_tpch_queries(
             sf1_db,
-            mode="tqex-hybrid",
+            mode="tqex-gpu",
             device=gpu_device,
             require_native=True,
             tmp_path=tmp_path / "sf1_gpu",
         )
         assert len(gpu_records) == 22
+        if sys.platform.startswith("linux") and FAST_LIBRARY_PATH.is_file():
+            # Verify in a clean subprocess that ALL 22/22 TPC-H SF1 queries execute on GPU
+            # with libtqex_rocm_fast.so mapped and ZERO libtqex_libtorch.so in /proc/self/maps!
+            probe_script = f"""
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, {str(PROJECT_ROOT)!r})
+import tqex
+from test_workloads.tpch.prepare_tpch import TPCH_EXTENSION_PATH
+from test_workloads.tpch.queries import load_tpch_queries
+
+queries = load_tpch_queries(TPCH_EXTENSION_PATH)
+executed = 0
+with tqex.connect(
+    {str(sf1_db)!r},
+    mode="tqex-gpu",
+    device={gpu_device!r},
+    require_native=True,
+    read_only=True,
+    cpu_threads=4,
+    memory_limit="6GB",
+) as conn:
+    for q in queries:
+        rows = conn.execute(q.sql).fetchall()
+        st = conn.status()
+        assert st["selected_engine"] == "tqex", f"Q{{q.qid:02}}: {{st}}"
+        assert int(st["native_physical_children"]) == 0, f"Q{{q.qid:02}}: {{st}}"
+        assert int(st["cpu_fallback_executions"]) == 0, f"Q{{q.qid:02}}: {{st}}"
+        executed += 1
+
+maps_text = Path("/proc/self/maps").read_text(encoding="utf-8", errors="replace")
+print(json.dumps({{
+    "executed": executed,
+    "has_fast_so": "libtqex_rocm_fast.so" in maps_text,
+    "has_libtorch_so": "libtqex_libtorch.so" in maps_text,
+}}))
+"""
+            env = os.environ.copy()
+            env.pop("TQEX_FORCE_PHYSICAL_VARIANT", None)
+            proc = subprocess.run(
+                [sys.executable, "-c", probe_script],
+                cwd=str(PROJECT_ROOT),
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            payload = json.loads(proc.stdout.strip().splitlines()[-1])
+            assert payload["executed"] == 22
+            assert payload["has_fast_so"] is True
+            assert payload["has_libtorch_so"] is False, (
+                "All 22 TPC-H SF1 GPU queries MUST execute without loading libtqex_libtorch.so"
+            )
     else:
         cpu_records = _verify_all_22_tpch_queries(
             sf1_db,
@@ -256,10 +310,11 @@ def test_tpch_sf10_all_22_oracle_verified_when_present(tmp_path, monkeypatch):
     ).issubset(set(present_wave4_syms))
 
     if all_wave4_linked:
-        # Post-W4-Z merge: all 22 SF10 queries must pass strict require_native on GPU.
+        # Post-W4-Z merge: all 22 SF10 queries must pass strict require_native on GPU
+        # with zero LibTorch mapping in /proc/self/maps.
         records = _verify_all_22_tpch_queries(
             sf10_db,
-            mode="tqex-hybrid",
+            mode="tqex-gpu",
             device=gpu_device,
             require_native=True,
             tmp_path=tmp_path / "sf10_gpu_strict",

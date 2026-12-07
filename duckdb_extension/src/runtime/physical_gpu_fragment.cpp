@@ -6,6 +6,8 @@
 
 #include "runtime/exec_agg_join_sort_tcr.hpp"
 #include "runtime/exec_internal.hpp"
+#include "runtime/fragment_subtree_multi_agg.hpp"
+#include "runtime/tcr_fragment_executor.hpp"
 #include "tqex/execution/duckdb_storage_stats.hpp"
 
 #include "duckdb/common/string_util.hpp"
@@ -1276,44 +1278,82 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
         std::lock_guard<std::mutex> lk(gstate.init_mu);
         if (!gstate.init_done.load(std::memory_order_relaxed)) {
             try {
-                if (!leaf_spec) {
-                    throw InternalException(
-                        "PhysicalGpuFragmentSource missing both bridged NativePlan and leaf spec");
-                }
-                const bool force_cpu = IsFragmentForceCpuFallbackEnabled();
-                gstate.used_cpu_fallback = force_cpu;
+                if (fragment_plan && fragment_plan->tcr_exec_root) {
+                    TcrExecutionStats tcr_stats;
+                    try {
+                        ExecuteTcrExecTreeOnGpu(context, *fragment_plan->tcr_exec_root,
+                                                fragment_plan->forced_variant_id,
+                                                fragment_plan->gpu_device_id, gstate.output,
+                                                tcr_stats, hook_state.get());
+                    } catch (const std::exception &ex) {
+                        if (hook_state) {
+                            const string err_msg(ex.what());
+                            if (err_msg.find("INELIGIBLE_FORCED_VARIANT") != string::npos ||
+                                err_msg.find("UNKNOWN_PHYSICAL_VARIANT") != string::npos) {
+                                hook_state->RecordForcedVariantFailure(
+                                    GetTqexExecutionMode(context.client), err_msg, true);
+                            } else {
+                                hook_state->RecordNativeError(err_msg);
+                            }
+                        }
+                        throw;
+                    }
+                    gstate.output.InitializeScan(gstate.scan_state);
+                    if (hook_state) {
+                        const string family = tcr_stats.primary_operator_family.empty()
+                                                  ? string("tcr_stage_graph")
+                                                  : tcr_stats.primary_operator_family;
+                        const string variant = tcr_stats.primary_variant.empty()
+                                                   ? string("fast_gpu_native")
+                                                   : tcr_stats.primary_variant;
+                        hook_state->RecordTcrFragmentExecution("fused", family, variant);
+                    }
+                } else if (fragment_plan && fragment_plan->subtree_multi_agg_spec) {
+                    bool subtree_cpu_fb = false;
+                    ExecuteFragmentSubtreeMultiAgg(context, *fragment_plan->subtree_multi_agg_spec,
+                                                   gstate.output, subtree_cpu_fb, hook_state.get());
+                    gstate.used_cpu_fallback = subtree_cpu_fb;
+                    gstate.output.InitializeScan(gstate.scan_state);
+                } else if (leaf_spec) {
+                    const bool force_cpu = IsFragmentForceCpuFallbackEnabled();
+                    gstate.used_cpu_fallback = force_cpu;
 
-                ColumnDataCollection scanned(context.client, leaf_spec->scan_types);
-                ScanLeafSourceIntoCollection(context, *leaf_spec, scanned);
-                ExecuteStreamingStages(context.client, scanned, leaf_spec->stages, gstate.output);
-                gstate.output.InitializeScan(gstate.scan_state);
+                    ColumnDataCollection scanned(context.client, leaf_spec->scan_types);
+                    ScanLeafSourceIntoCollection(context, *leaf_spec, scanned);
+                    ExecuteStreamingStages(context.client, scanned, leaf_spec->stages,
+                                           gstate.output);
+                    gstate.output.InitializeScan(gstate.scan_state);
 
-                if (hook_state) {
-                    if (force_cpu) {
-                        hook_state->RecordCpuFallbackExecution();
-                        const string fb_tier("duckdb_fallback");
-                        const string fb_family("subtree_cpu_fallback");
-                        hook_state->RecordExecutionPath(fb_tier, fb_family);
-                    } else {
-                        const TqexExecutionMode req_mode =
-                            (fragment_plan && fragment_plan->IsWholeQuery())
-                                ? TqexExecutionMode::TQEX_GPU
-                                : TqexExecutionMode::AUTO;
-                        hook_state->RecordSupportDecision(
-                            req_mode, "tqex",
-                            TqexSupportDecision(true, TqexSupportCode::SUPPORTED,
-                                                "GPU fragment leaf source"),
-                            0);
-                        const string tier_name("fused");
-                        const string family_name =
-                            (fragment_plan && !fragment_plan->operator_family.empty())
-                                ? fragment_plan->operator_family
-                                : string("subtree_grouped_fixed_multi_agg");
-                        hook_state->RecordExecutionPath(tier_name, family_name);
-                        if (fragment_plan && !fragment_plan->selected_variant.empty()) {
-                            hook_state->RecordPhysicalVariant(fragment_plan->selected_variant);
+                    if (hook_state) {
+                        if (force_cpu) {
+                            hook_state->RecordCpuFallbackExecution();
+                            const string fb_tier("duckdb_fallback");
+                            const string fb_family("subtree_cpu_fallback");
+                            hook_state->RecordExecutionPath(fb_tier, fb_family);
+                        } else {
+                            const TqexExecutionMode req_mode =
+                                (fragment_plan && fragment_plan->IsWholeQuery())
+                                    ? TqexExecutionMode::TQEX_GPU
+                                    : TqexExecutionMode::AUTO;
+                            hook_state->RecordSupportDecision(
+                                req_mode, "tqex",
+                                TqexSupportDecision(true, TqexSupportCode::SUPPORTED,
+                                                    "GPU fragment leaf source"),
+                                0);
+                            const string tier_name("fused");
+                            const string family_name =
+                                (fragment_plan && !fragment_plan->operator_family.empty())
+                                    ? fragment_plan->operator_family
+                                    : string("subtree_grouped_fixed_multi_agg");
+                            hook_state->RecordExecutionPath(tier_name, family_name);
+                            if (fragment_plan && !fragment_plan->selected_variant.empty()) {
+                                hook_state->RecordPhysicalVariant(fragment_plan->selected_variant);
+                            }
                         }
                     }
+                } else {
+                    throw InternalException(
+                        "PhysicalGpuFragmentSource missing bridged NativePlan, TCR root, and leaf spec");
                 }
             } catch (...) {
                 gstate.init_error = std::current_exception();

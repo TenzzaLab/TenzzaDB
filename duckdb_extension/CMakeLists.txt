@@ -60,7 +60,6 @@ set(EXTENSION_SOURCES
     src/tqex/execution/duckdb_storage_stats.cpp
     src/tqex/resident_column_page_cache.cpp
     src/tqex/resident_varchar_dictionary_cache.cpp
-    src/tqex/logical_tqex_subtree.cpp
     src/tqex/physical_tqex_execution.cpp
     src/runtime/legacy_scans/inc_batch1_shim.cpp
     src/runtime/legacy_scans/inc_batch2_shim.cpp

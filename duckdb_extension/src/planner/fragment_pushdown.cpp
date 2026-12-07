@@ -5,6 +5,9 @@
 #include "planner/fragment_pushdown.hpp"
 
 #include "planner/fragment_tpch_ops.hpp"
+#include "runtime/exec_agg_join_sort_tcr.hpp"
+#include "runtime/fragment_subtree_multi_agg.hpp"
+#include "runtime/tcr_fragment_executor.hpp"
 #include "storage/storage_source_factory.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -655,6 +658,56 @@ void WalkMixedModeBottomUp(ClientContext &context, unique_ptr<LogicalOperator> &
         return;
     }
 
+    // 0. Fast-path resident GPU fixed multi-agg / Top-N leaf subtree replacement
+    //    (supersedes legacy LogicalTqexSubtree without ever opening libtqex_libtorch.so).
+    if (options.allow_leaf_source && FragmentPushdown::IsSubtreePushdownEnabled()) {
+        shared_ptr<const FragmentSubtreeMultiAggSpec> multi_agg_spec;
+        vector<ColumnBinding> out_bindings;
+        vector<LogicalType> out_types;
+        idx_t out_est = 0;
+        if (TryMatchLeafSubtreeMultiAgg(context, *node, multi_agg_spec, out_bindings, out_types,
+                                        out_est)) {
+            TqexSupportDecision graph_decision;
+            unique_ptr<FragmentNode> ir_root =
+                FragmentPushdown::BuildFragmentGraph(*node, graph_decision);
+            shared_ptr<FragmentPlan> frag_plan(new FragmentPlan());
+            frag_plan->ownership_mode = FragmentOwnershipMode::LEAF_SOURCE;
+            frag_plan->backend = FragmentExecutionBackend::FAST_GPU_NATIVE;
+            frag_plan->operator_family = "subtree_grouped_fixed_multi_agg";
+            frag_plan->selected_variant =
+                KernelRegistry::Instance().DefaultVariantForLegacyFamily(
+                    "subtree_grouped_fixed_multi_agg");
+            if (frag_plan->selected_variant.empty()) {
+                frag_plan->selected_variant = "agg.a4_global_hash";
+            }
+            frag_plan->root = std::move(ir_root);
+            frag_plan->output_types = out_types;
+            frag_plan->support_code = TqexSupportCode::SUPPORTED;
+            frag_plan->support_message = "resident GPU leaf multi-agg subtree pushdown";
+            frag_plan->native_physical_children = 0;
+            frag_plan->has_stage_graph_bridge = false;
+            frag_plan->subtree_multi_agg_spec = std::move(multi_agg_spec);
+            frag_plan->gpu_device_id = options.gpu_device_id;
+
+            node = make_uniq<LogicalGpuFragment>(
+                std::move(out_bindings), std::move(out_types), out_est, frag_plan,
+                shared_ptr<FragmentLeafSourceSpec>(), hook_state);
+            result.leaf_sources_pushed++;
+            result.pushed_fragments.push_back(frag_plan);
+            return;
+        }
+    }
+
+    if (options.prefer_resident_multi_agg_only) {
+        // Recurse into children to find resident GPU multi-agg / Top-N leaf subtrees
+        // (e.g. AGGREGATE beneath HAVING / TOP_N / WINDOW / CTE / JOIN) without wrapping
+        // unmatched linear chains in host CPU FragmentLeafSourceSpec.
+        for (size_t i = 0; i < node->children.size(); ++i) {
+            WalkMixedModeBottomUp(context, node->children[i], options, hook_state, result);
+        }
+        return;
+    }
+
     // 1. Check if this subtree is a pure single-table linear leaf chain over seq_scan.
     if (IsPureLeafScanSubtree(*node)) {
         if (options.allow_leaf_source) {
@@ -1165,6 +1218,65 @@ FragmentPushdownResult FragmentPushdown::RewriteWholeQuery(
     }
 
     plan->ResolveOperatorTypes();
+
+    // Zero-LibTorch GPU relational execution path (TcrFragmentExecutor over libtqex_rocm_fast.so):
+    // lowers general relational plans (multi-way joins, delim joins, CTEs, windows, setops,
+    // direct Parquet/Vortex scans, complex expressions, and forced GPU variants) directly into a
+    // childless LogicalGpuFragment without ever touching libtqex_libtorch.so.
+    if (options.allow_tcr_gpu_executor && options.mode != TqexExecutionMode::DUCKDB &&
+        NormalizeTqexDevice(options.device) != "cpu" && IsFastOnlyGpuRuntimeReady()) {
+        std::string tcr_fail;
+        shared_ptr<TcrExecNode> exec_root =
+            LowerLogicalPlanToTcrExecTree(context, *plan, tcr_fail);
+        if (exec_root) {
+            TqexSupportDecision graph_decision;
+            unique_ptr<FragmentNode> ir_root = BuildFragmentGraph(*plan, graph_decision);
+            shared_ptr<FragmentPlan> frag_plan(new FragmentPlan());
+            frag_plan->ownership_mode = FragmentOwnershipMode::WHOLE_QUERY_ROOT;
+            frag_plan->backend = FragmentExecutionBackend::FAST_GPU_NATIVE;
+            frag_plan->root = std::move(ir_root);
+            frag_plan->output_types = plan->types;
+            frag_plan->support_code = TqexSupportCode::SUPPORTED;
+            frag_plan->support_message = "zero-LibTorch GPU fragment execution";
+            frag_plan->operator_family = "tcr_stage_graph";
+            frag_plan->selected_variant =
+                options.forced_variant.empty() ? string("fast_gpu_native") : options.forced_variant;
+            frag_plan->native_physical_children = 0;
+            frag_plan->has_stage_graph_bridge = false;
+            frag_plan->tcr_exec_root = std::move(exec_root);
+            frag_plan->gpu_device_id = options.gpu_device_id;
+            frag_plan->forced_variant_id = options.forced_variant;
+
+            const vector<ColumnBinding> bindings = plan->GetColumnBindings();
+            const vector<LogicalType> out_types = plan->types;
+            const idx_t est_rows = plan->has_estimated_cardinality
+                                       ? plan->estimated_cardinality
+                                       : plan->EstimateCardinality(context);
+
+            plan = make_uniq<LogicalGpuFragment>(bindings, out_types, est_rows, frag_plan,
+                                                 shared_ptr<FragmentLeafSourceSpec>(), hook_state);
+            result.plan = frag_plan;
+            result.pushed_down = true;
+            result.leaf_sources_pushed = 1;
+            result.total_native_physical_children = 0;
+            result.pushed_fragments.push_back(frag_plan);
+            result.decision = TqexSupportDecision(true, TqexSupportCode::SUPPORTED,
+                                                  "zero-LibTorch GPU fragment root");
+            return result;
+        }
+        // Fail closed cleanly if TCR lowering rejected non-binary collation or unsupported op.
+        const TqexSupportCode err_code =
+            (tcr_fail.find("NON_BINARY_COLLATION") != std::string::npos)
+                ? TqexSupportCode::UNSUPPORTED_EXPRESSION
+                : TqexSupportCode::NATIVE_PLAN_UNAVAILABLE;
+        result.decision = TqexSupportDecision(
+            false, err_code,
+            tcr_fail.empty() ? string("zero-LibTorch GPU fragment lowering declined") : tcr_fail);
+        result.pushed_down = false;
+        result.total_native_physical_children = 0;
+        return result;
+    }
+
     shared_ptr<FragmentPlan> frag_plan = AnalyzeWholeQuery(*plan, options);
     result.plan = frag_plan;
 

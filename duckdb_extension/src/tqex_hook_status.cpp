@@ -648,28 +648,60 @@ void TqexClientContextState::RecordExecutionPath(string kernel_tier_p,
                operator_family_p == "subtree_cpu_fallback") {
         resolved_variant = "duckdb";
     } else {
-        KernelCostFeatures features;
-        if (kernel_tier_p == "fused") {
-            features.is_compressed_storage = true;
-            features.is_cpu_device = false;
-        }
-        const KernelSelectionResult selection =
-            KernelSelector::SelectForLegacyFamily(operator_family_p, features);
-        if (selection.found) {
-            resolved_variant = selection.variant_id;
-        } else {
-            resolved_variant =
-                KernelRegistry::Instance().DefaultVariantForLegacyFamily(
-                    operator_family_p);
-            if (resolved_variant.empty()) {
-                resolved_variant = operator_family_p;
-            }
+        // Honest telemetry: never relabel a legacy GPU path with an unrelated forced variant ID.
+        // Forced GPU variants route directly through TcrFragmentExecutor (RecordTcrFragmentExecution).
+        resolved_variant =
+            KernelRegistry::Instance().DefaultVariantForLegacyFamily(
+                operator_family_p);
+        if (resolved_variant.empty()) {
+            resolved_variant = operator_family_p;
         }
     }
     lock_guard<mutex> guard(state_lock);
     state.kernel_tier = std::move(kernel_tier_p);
     state.operator_family = std::move(operator_family_p);
     state.physical_variant = std::move(resolved_variant);
+}
+
+void TqexClientContextState::RecordTcrFragmentExecution(string kernel_tier_p,
+                                                        string operator_family_p,
+                                                        string physical_variant_p) {
+    auto registry = GetOrCreateResidentVarcharDictionaryRegistry();
+    auto column_registry = GetOrCreateResidentColumnPageRegistry();
+    registry->BeginQuery();
+    column_registry->BeginQuery();
+    lock_guard<mutex> guard(state_lock);
+    state.native_query_executions++;
+    state.selected_engine = "tqex";
+    state.kernel_tier = std::move(kernel_tier_p);
+    state.operator_family = std::move(operator_family_p);
+    state.physical_variant = std::move(physical_variant_p);
+    state.last_native_error.clear();
+    state.native_scan_time_ns = 0;
+    state.native_append_time_ns = 0;
+    state.native_compute_time_ns = 0;
+    state.stage_scan_cache_hit = false;
+    state.stage_scan_cache_bytes = 0;
+    state.joined_result_cache_hit = false;
+    state.joined_result_cache_bytes = 0;
+    state.aggregate_batch_cache_hit = false;
+    state.aggregate_batch_cache_bytes = 0;
+    state.cuda_graph_hit = false;
+}
+
+void TqexClientContextState::RecordForcedVariantFailure(TqexExecutionMode requested_mode,
+                                                        string detail,
+                                                        bool strict_required) {
+    lock_guard<mutex> guard(state_lock);
+    state.requested_mode = TqexExecutionModeName(requested_mode);
+    state.selected_engine = strict_required ? "none" : "duckdb";
+    state.support_code = "UNSUPPORTED_OPERATION";
+    state.support_message = detail;
+    state.native_physical_children = 0;
+    state.last_native_error = std::move(detail);
+    state.kernel_tier = strict_required ? "none" : "duckdb_fallback";
+    state.operator_family = strict_required ? "" : "duckdb";
+    state.physical_variant = strict_required ? "" : "duckdb";
 }
 
 void TqexClientContextState::RecordPreparedDuckDbFallback() {

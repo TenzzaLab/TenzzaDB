@@ -1,16 +1,24 @@
 #include "tqex_optimizer_hook.hpp"
 
+#include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_pushdown.hpp"
+#include "runtime/direct_storage_gpu_scan.hpp"
+#include "runtime/exec_agg_join_sort_tcr.hpp"
 #include "runtime/kernel_registry.hpp"
 #include "runtime/physical_gpu_fragment.hpp"
 #include "tqex_execution_mode.hpp"
-#include "tqex/logical_tqex_subtree.hpp"
 #include "tqex/physical_tqex_execution.hpp"
 #include "tqex/resident_column_page_cache.hpp"
 #include "tqex/resident_varchar_dictionary_cache.hpp"
 #include "tqex/native_phase_scope.hpp"
 #include <atomic>
+#include <cstdlib>
 #include <limits>
+
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/function/table/table_scan.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/storage/data_table.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/execution/expression_executor.hpp"
@@ -1328,6 +1336,65 @@ void CapturePreOptimizedSemanticFilters(OptimizerExtensionInput &input,
     }
 }
 
+bool HasLargeReadOnlyDuckTable(const LogicalOperator &op, uint64_t threshold_rows) {
+    if (op.type == LogicalOperatorType::LOGICAL_GET) {
+        const auto &get = op.Cast<LogicalGet>();
+        if (get.function.name == "seq_scan" && get.bind_data) {
+            auto &tbl = get.bind_data->Cast<TableScanBindData>().table;
+            if (tbl.IsDuckTable() && tbl.ParentCatalog().GetAttached().IsReadOnly()) {
+                if (tbl.GetStorage().GetTotalRows() >= threshold_rows) {
+                    return true;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < op.children.size(); ++i) {
+        if (op.children[i] && HasLargeReadOnlyDuckTable(*op.children[i], threshold_rows)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsNativeTcrGpuVariantId(const std::string &vid) {
+    return StringUtil::StartsWith(vid, "agg.a") || StringUtil::StartsWith(vid, "join.j") ||
+           StringUtil::StartsWith(vid, "expr.e") || StringUtil::StartsWith(vid, "str.s") ||
+           StringUtil::StartsWith(vid, "sort.v2") || StringUtil::StartsWith(vid, "window.") ||
+           StringUtil::StartsWith(vid, "setop.");
+}
+
+bool TryParseValidGpuDeviceId(const string &norm_device, int32_t &dev_id_out) {
+    dev_id_out = 0;
+    if (norm_device == "cpu") {
+        return false;
+    }
+    if (norm_device == "auto") {
+        int count = 0;
+        const auto &api = GetNativeAnalyticalApi();
+        if (!api.device_count || api.device_count(&count) != 0 || count <= 0) {
+            return false;
+        }
+        dev_id_out = 0;
+        return true;
+    }
+    const size_t colon = norm_device.find(':');
+    if (colon == string::npos || colon + 1 >= norm_device.size()) {
+        return false;
+    }
+    char *end = nullptr;
+    const long parsed = std::strtol(norm_device.c_str() + colon + 1, &end, 10);
+    if (!end || *end != '\0' || parsed < 0 || parsed > 1024) {
+        return false;
+    }
+    int count = 0;
+    const auto &api = GetNativeAnalyticalApi();
+    if (!api.device_count || api.device_count(&count) != 0 || parsed >= count) {
+        return false;
+    }
+    dev_id_out = static_cast<int32_t>(parsed);
+    return true;
+}
+
 void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
     tqex::NativePhaseScope phase_scope("hook_optimize");
     if (!TqexHookEnabledForConnection(input.context)) {
@@ -1337,7 +1404,8 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
     if (state->IsInternalPlanningActive()) {
         return;
     }
-    if (GetTqexExecutionMode(input.context) == TqexExecutionMode::DUCKDB ||
+    const auto exec_mode = GetTqexExecutionMode(input.context);
+    if (exec_mode == TqexExecutionMode::DUCKDB ||
         PlanContainsStatusFunction(*plan)) {
         state->InvalidateOptimizerPlanning();
         return;
@@ -1348,7 +1416,33 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
         state->InvalidateOptimizerPlanning();
         return;
     }
-    bool allow_subtree_pushdown = false;
+
+    KernelRegistry &registry = KernelRegistry::Instance();
+    registry.EnsureBuiltinRegistered();
+    RegisterStringExprEngineVariants();
+    EnsureWave4KernelVariantsRegistered(registry);
+
+    const string norm_device = NormalizeTqexDevice(GetTqexDevice(input.context));
+    int32_t gpu_dev_id = 0;
+    const bool valid_gpu_device = TryParseValidGpuDeviceId(norm_device, gpu_dev_id);
+    const bool fast_gpu_ready = valid_gpu_device && IsFastOnlyGpuRuntimeReady();
+    const bool require_native = IsTqexRequired(input.context);
+    const auto fusion_policy = GetTqexFusionPolicy(input.context);
+    const std::string forced_variant = KernelSelector::ActiveForcedVariantEnv();
+
+    bool forced_unknown = false;
+    bool force_tcr_gpu_variant = false;
+    if (!forced_variant.empty()) {
+        PhysicalKernelDescriptor forced_desc;
+        if (!registry.FindById(forced_variant, forced_desc)) {
+            forced_unknown = true;
+        } else if (fast_gpu_ready && IsNativeTcrGpuVariantId(forced_variant)) {
+            force_tcr_gpu_variant = true;
+        }
+    }
+
+    bool whole_query_claimed = false;
+    bool provenance_rejected = false;
     try {
         PreserveSemanticFilters(*plan, semantic_filters);
         if (!VerifyIncompleteSemanticFiltersSurvive(
@@ -1358,15 +1452,33 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                 false, TqexSupportCode::UNSUPPORTED_EXPRESSION,
                 "optimizer provenance cannot safely preserve an ambiguous integral predicate");
             state->CaptureNativeCandidate(epoch, std::move(candidate), true);
+            provenance_rejected = true;
         } else {
             if (semantic_filters.complete) {
                 MarkOptimizerDerivedJoinRangeFilters(*plan, semantic_filters);
             }
-            auto candidate = LowerTqexPlan(*plan);
-            const bool whole_query_claimed =
-                static_cast<bool>(candidate.plan) && candidate.decision.supported;
-            state->CaptureNativeCandidate(epoch, std::move(candidate));
-            allow_subtree_pushdown = !whole_query_claimed;
+            if (!force_tcr_gpu_variant) {
+                auto candidate = LowerTqexPlan(*plan);
+                bool can_use_native_plan =
+                    static_cast<bool>(candidate.plan) && candidate.decision.supported;
+                if (can_use_native_plan && fast_gpu_ready) {
+                    // On GPU with libtqex_rocm_fast.so ready, only route through legacy
+                    // NativePlan when it executes 100% zero-LibTorch fast-only (never opening
+                    // libtqex_libtorch.so). All multi-stage, join, decimal/expr, and general
+                    // queries execute via zero-LibTorch TcrFragmentExecutor below.
+                    candidate.plan->grouped_update_many_policy =
+                        GetTqexGroupedUpdatePolicy(input.context);
+                    candidate.plan->cuda_graph_policy =
+                        GetTqexCudaGraphPolicy(input.context);
+                    if (!CanPrepareNativePlanFastOnlyOnGpu(*candidate.plan, exec_mode,
+                                                           norm_device, fusion_policy)) {
+                        can_use_native_plan = false;
+                        candidate.plan.reset();
+                    }
+                }
+                whole_query_claimed = can_use_native_plan;
+                state->CaptureNativeCandidate(epoch, std::move(candidate));
+            }
         }
     } catch (const std::exception &exception) {
         NativePlanCandidate candidate;
@@ -1381,18 +1493,59 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
             "native lowering raised a non-standard exception");
         state->CaptureNativeCandidate(epoch, std::move(candidate));
     }
+
     state->CapturePlan(*plan);
-    const std::string forced_variant = KernelSelector::ActiveForcedVariantEnv();
-    if (!forced_variant.empty()) {
-        PhysicalKernelDescriptor forced_desc;
-        if (!KernelRegistry::Instance().FindById(forced_variant, forced_desc)) {
-            allow_subtree_pushdown = false;
-        }
+
+    if (whole_query_claimed || provenance_rejected || forced_unknown || !fast_gpu_ready) {
+        return;
     }
-    if (allow_subtree_pushdown &&
-        GetTqexExecutionMode(input.context) == TqexExecutionMode::AUTO &&
-        !IsTqexRequired(input.context)) {
-        TryPushDownGpuSubtrees(input.context, plan, state);
+
+    // Unified FragmentPushdown live-SQL cutover (zero-LibTorch GPU):
+    //   1. Strict whole-query modes (tqex-gpu / tqex-hybrid / require_native), forced GPU
+    //      variants, external Parquet/Vortex scans, and <10M-row auto queries lower whole-query
+    //      into childless LogicalGpuFragment (TcrFragmentExecutor over libtqex_rocm_fast.so).
+    //   2. Mixed auto mode on >= 10M-row read-only DuckDB tables (or when whole-query declines)
+    //      pushes down resident compressed GPU leaf multi-agg/Top-N subtrees cleanly via
+    //      FragmentPushdown::RewriteMixedMode.
+    FragmentPushdownOptions frag_opts;
+    frag_opts.mode = exec_mode;
+    frag_opts.require_native = require_native;
+    frag_opts.device = norm_device;
+    frag_opts.fusion_policy = fusion_policy;
+    frag_opts.allow_leaf_source = true;
+    frag_opts.allow_streaming_operator = false;
+    frag_opts.prepare_bridged_native_plan = false;
+    frag_opts.leaf_min_rows = FragmentPushdown::LeafMinRowsFromEnv();
+    frag_opts.allow_tcr_gpu_executor = true;
+    frag_opts.prefer_resident_multi_agg_only = true;
+    frag_opts.gpu_device_id = gpu_dev_id;
+    frag_opts.forced_variant = forced_variant;
+
+    const bool strict_whole_query = exec_mode == TqexExecutionMode::TQEX_GPU ||
+                                    exec_mode == TqexExecutionMode::TQEX_HYBRID ||
+                                    require_native || force_tcr_gpu_variant;
+
+    FragmentPushdownResult frag_res;
+    if (!strict_whole_query && exec_mode == TqexExecutionMode::AUTO &&
+        HasLargeReadOnlyDuckTable(*plan, FragmentPushdown::LeafMinRowsFromEnv())) {
+        // In mixed auto mode over read-only checkpointed DuckDB tables meeting the
+        // resident subtree row threshold, honor the TQEX_GPU_SUBTREE_PUSHDOWN kill-switch
+        // and try zero-copy compressed COL_FIXED_COMP leaf multi-agg/Top-N pushdown first.
+        if (!FragmentPushdown::IsSubtreePushdownEnabled()) {
+            return;
+        }
+        frag_res = FragmentPushdown::RewriteMixedMode(input.context, plan, frag_opts, state);
+        if (!frag_res.pushed_down) {
+            frag_res = FragmentPushdown::RewriteWholeQuery(input.context, plan, frag_opts, state);
+        }
+    } else {
+        frag_res = FragmentPushdown::Run(input.context, plan, frag_opts, state);
+    }
+
+    if (!frag_res.pushed_down && strict_whole_query) {
+        NativePlanCandidate rejected;
+        rejected.decision = frag_res.decision;
+        state->CaptureNativeCandidate(epoch, std::move(rejected));
     }
 }
 
@@ -1404,8 +1557,7 @@ RebindQueryInfo TqexClientContextState::GuardPreparedPolicy(ClientContext &conte
     vector<const PhysicalTqexExecution *> owners;
     CollectPreparedNativeOwners(prepared.physical_plan->Root(), owners);
     if (owners.empty() &&
-        (PhysicalPlanContainsGpuSubtree(prepared.physical_plan->Root()) ||
-         PhysicalPlanContainsGpuFragment(prepared.physical_plan->Root()))) {
+        PhysicalPlanContainsGpuFragment(prepared.physical_plan->Root())) {
         if (GetTqexExecutionMode(context) == TqexExecutionMode::DUCKDB ||
             !TqexHookEnabledForConnection(context)) {
             return RebindQueryInfo::ATTEMPT_TO_REBIND;
@@ -1464,7 +1616,7 @@ RebindQueryInfo TqexClientContextState::OnExecutePrepared(ClientContext &context
         if (executes_select && !PhysicalPlanContainsStatusFunction(root)) {
             vector<const PhysicalTqexExecution *> owners;
             CollectPreparedNativeOwners(root, owners);
-            if (owners.empty() && !PhysicalPlanContainsGpuSubtree(root)) {
+            if (owners.empty() && !PhysicalPlanContainsGpuFragment(root)) {
                 RecordPreparedDuckDbFallback();
             }
         }
@@ -1554,10 +1706,12 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
     const std::string forced_variant = KernelSelector::ActiveForcedVariantEnv();
     if (prepares_select && !forced_variant.empty()) {
         KernelRegistry::Instance().EnsureBuiltinRegistered();
+        RegisterStringExprEngineVariants();
+        EnsureWave4KernelVariantsRegistered(KernelRegistry::Instance());
         PhysicalKernelDescriptor forced_desc;
         const bool forced_known =
             KernelRegistry::Instance().FindById(forced_variant, forced_desc);
-        const bool is_cpu_device = GetTqexDevice(context) == "cpu";
+        const bool is_cpu_device = NormalizeTqexDevice(GetTqexDevice(context)) == "cpu";
         string forced_fail_detail;
         if (!forced_known) {
             forced_fail_detail = "UNKNOWN_PHYSICAL_VARIANT: " + forced_variant;
@@ -1618,8 +1772,11 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
     if (candidate.plan) {
         candidate.plan->grouped_update_many_policy = grouped_update_policy;
         candidate.plan->cuda_graph_policy = cuda_graph_policy;
-        auto prepared = PrepareTqexPlan(*candidate.plan, execution_mode, GetTqexDevice(context),
-                                        fusion_policy);
+        const string dev_str = GetTqexDevice(context);
+        const bool forbid_lt =
+            NormalizeTqexDevice(dev_str) != "cpu" && IsFastOnlyGpuRuntimeReady();
+        auto prepared = PrepareTqexPlan(*candidate.plan, execution_mode, dev_str,
+                                        fusion_policy, forbid_lt);
         if (!prepared.supported) {
             candidate.plan.reset();
             candidate.decision = std::move(prepared);
@@ -1655,6 +1812,44 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
         return RebindQueryInfo::DO_NOT_REBIND;
     }
 
+    if (select_plan && PhysicalPlanContainsGpuFragment(select_plan->Root())) {
+        const auto *frag_root =
+            dynamic_cast<const PhysicalGpuFragmentSource *>(&select_plan->Root());
+        const bool is_whole_query_tcr =
+            frag_root && frag_root->GetFragmentPlan() &&
+            frag_root->GetFragmentPlan()->tcr_exec_root != nullptr;
+        const bool is_prepare_only = prepare_mode == PreparedStatementMode::PREPARE_ONLY ||
+                                     outer_root.type == PhysicalOperatorType::PREPARE;
+        if (is_whole_query_tcr) {
+            RecordSupportDecision(
+                execution_mode, "tqex",
+                TqexSupportDecision(true, TqexSupportCode::SUPPORTED,
+                                    "zero-LibTorch GPU fragment execution"),
+                0);
+            RecordExecutionPath("none", "");
+            RecordNativeQueryPlan();
+            RecordPhysicalHandoff();
+            return RebindQueryInfo::DO_NOT_REBIND;
+        }
+        const bool complete_native_required_mixed =
+            execution_mode == TqexExecutionMode::TQEX_GPU ||
+            execution_mode == TqexExecutionMode::TQEX_HYBRID ||
+            IsTqexRequired(context) || reject_duckdb_fallback;
+        if (!complete_native_required_mixed) {
+            RecordSupportDecision(
+                execution_mode, "tqex",
+                TqexSupportDecision(true, TqexSupportCode::SUPPORTED,
+                                    "GPU fragment leaf pushdown"),
+                CountGpuFragmentPhysicalChildren(select_plan->Root()));
+            if (is_prepare_only) {
+                RecordExecutionPath("none", "");
+            } else {
+                RecordExecutionPath("fused", "subtree_grouped_fixed_multi_agg");
+            }
+            return RebindQueryInfo::DO_NOT_REBIND;
+        }
+    }
+
     const bool complete_native_required = execution_mode == TqexExecutionMode::TQEX_GPU ||
                                           execution_mode == TqexExecutionMode::TQEX_HYBRID ||
                                           IsTqexRequired(context) ||
@@ -1678,21 +1873,6 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
     }
 
     if (select_plan) {
-        if (PhysicalPlanContainsGpuSubtree(select_plan->Root())) {
-            RecordSupportDecision(
-                execution_mode, "tqex",
-                TqexSupportDecision(true, TqexSupportCode::SUPPORTED,
-                                    "GPU subtree pushdown"),
-                0);
-            const bool is_prepare_only = prepare_mode == PreparedStatementMode::PREPARE_ONLY ||
-                                         outer_root.type == PhysicalOperatorType::PREPARE;
-            if (is_prepare_only) {
-                RecordExecutionPath("none", "");
-            } else {
-                RecordExecutionPath("fused", "subtree_grouped_fixed_multi_agg");
-            }
-            return RebindQueryInfo::DO_NOT_REBIND;
-        }
         auto fallback_code = candidate.decision.code == TqexSupportCode::NOT_EVALUATED
                                  ? TqexSupportCode::NATIVE_PLAN_UNAVAILABLE
                                  : candidate.decision.code;
@@ -1723,7 +1903,7 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
                outer_root.type == PhysicalOperatorType::EXECUTE) {
         vector<const PhysicalTqexExecution *> owners;
         CollectPreparedNativeOwners(outer_root, owners);
-        if (owners.empty() && !PhysicalPlanContainsGpuSubtree(outer_root)) {
+        if (owners.empty() && !PhysicalPlanContainsGpuFragment(outer_root)) {
             RecordPreparedDuckDbFallback();
         }
     }
@@ -1737,6 +1917,7 @@ void TqexClientContextState::RecordNativeQueryExecution(NativePlanKind plan_kind
     column_registry->BeginQuery();
     const string default_family = NativePlanKindDefaultOperatorFamily(plan_kind);
     KernelCostFeatures features;
+    features.is_cpu_device = true;
     const KernelSelectionResult selection =
         KernelSelector::SelectForLegacyFamily(default_family, features);
     string resolved_variant;

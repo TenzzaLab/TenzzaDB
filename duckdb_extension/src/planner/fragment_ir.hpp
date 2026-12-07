@@ -132,9 +132,9 @@ struct FragmentPlan {
     // Optional bridge carrying an existing compiled NativePlan during incremental migration.
     std::shared_ptr<NativePlan> bridged_native_plan;
     // Zero-LibTorch GPU relational execution tree (TcrFragmentExecutor over libtqex_rocm_fast.so).
-    std::shared_ptr<TcrExecNode> tcr_exec_root;
+    shared_ptr<TcrExecNode> tcr_exec_root;
     // Leaf resident fixed multi-aggregate / Top-N subtree spec (supersedes LegacySubtree).
-    std::shared_ptr<const FragmentSubtreeMultiAggSpec> subtree_multi_agg_spec;
+    shared_ptr<const FragmentSubtreeMultiAggSpec> subtree_multi_agg_spec;
     int32_t gpu_device_id;
     std::string forced_variant_id;
 

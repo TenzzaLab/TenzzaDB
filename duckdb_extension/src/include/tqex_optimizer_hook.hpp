@@ -227,6 +227,10 @@ public:
     void RecordNativeQueryPlan();
     void RecordNativeQueryExecution(NativePlanKind plan_kind);
     void RecordExecutionPath(string kernel_tier, string operator_family);
+    void RecordTcrFragmentExecution(string kernel_tier, string operator_family,
+                                    string physical_variant);
+    void RecordForcedVariantFailure(TqexExecutionMode requested_mode, string detail,
+                                    bool strict_required);
     void RecordPhysicalVariant(string physical_variant_p) {
         lock_guard<mutex> guard(state_lock);
         state.physical_variant = std::move(physical_variant_p);
