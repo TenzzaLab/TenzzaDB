@@ -1621,7 +1621,7 @@ bool CanPrepareNativePlanFastOnlyOnGpu(const NativePlan &plan, TqexExecutionMode
         plan.kind == NativePlanKind::PERSISTENT_JOIN_UNGROUPED_DECIMAL_AGGREGATE) {
         return false;
     }
-    if (!plan.expression_instructions.empty() || !plan.joined_expression_instructions.empty()) {
+    if (!plan.joined_expression_instructions.empty()) {
         return false;
     }
     if (mode == TqexExecutionMode::TQEX_GPU && !plan.supports_gpu) {
