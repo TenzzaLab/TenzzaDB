@@ -15,6 +15,11 @@ PORT="${BENCH_TQEX_PORT:-8000}"
 DB_PATH="${BENCH_TQEX_DB:-hits.db}"
 PARQUET_PATH="${BENCH_TQEX_PARQUET:-hits.parquet}"
 CHECK_TIMEOUT="${BENCH_CHECK_TIMEOUT:-60}"
+STORAGE_MODE="${BENCH_TQEX_STORAGE_MODE:-duckdb}"
+ZERO_INGEST_PARQUET=0
+if [ "${STORAGE_MODE}" = "parquet" ] || [ "${BENCH_TQEX_ZERO_INGEST_PARQUET:-0}" = "1" ]; then
+    ZERO_INGEST_PARQUET=1
+fi
 
 if [ -n "${TQEX_PROJECT_ROOT:-}" ] && [ -f "${TQEX_PROJECT_ROOT}/tqex/__init__.py" ]; then
     REPO_ROOT="$(cd "${TQEX_PROJECT_ROOT}" && pwd)"
@@ -42,10 +47,44 @@ if [ ! -f "${DB_PATH}" ]; then
         exit 1
     fi
 
-    "${SCRIPT_DIR}/stop" || true
-
     mkdir -p "$(dirname "${DB_PATH}")"
-    "${PY}" - "${DB_PATH}" "${PARQUET_PATH}" "${SCRIPT_DIR}/create.sql" "${SCRIPT_DIR}/load.sql" <<'PY'
+    if [ "${ZERO_INGEST_PARQUET}" -eq 1 ]; then
+        "${PY}" - "${DB_PATH}" "${PARQUET_PATH}" "${SCRIPT_DIR}/load_parquet.sql" <<'PY'
+import os
+import pathlib
+import sys
+import duckdb
+
+db_path, parquet_path, load_parquet_sql_path = sys.argv[1:4]
+db_file = pathlib.Path(db_path)
+tmp_db = db_file.with_name(db_file.name + ".building")
+for p in (tmp_db, pathlib.Path(str(tmp_db) + ".wal")):
+    if p.exists():
+        p.unlink()
+
+view_sql = pathlib.Path(load_parquet_sql_path).read_text(encoding="utf-8")
+resolved_parquet = str(pathlib.Path(parquet_path).resolve()).replace("'", "''")
+view_sql = view_sql.replace("'hits.parquet'", f"'{resolved_parquet}'")
+
+conn = duckdb.connect(os.fspath(tmp_db), config={"threads": "4"})
+try:
+    conn.execute(view_sql)
+    conn.execute("CHECKPOINT")
+except Exception:
+    conn.close()
+    for p in (tmp_db, pathlib.Path(str(tmp_db) + ".wal")):
+        if p.exists():
+            p.unlink()
+    raise
+conn.close()
+with open(tmp_db, "rb") as fh:
+    os.fsync(fh.fileno())
+os.replace(tmp_db, db_file)
+PY
+    else
+        "${SCRIPT_DIR}/stop" || true
+
+        "${PY}" - "${DB_PATH}" "${PARQUET_PATH}" "${SCRIPT_DIR}/create.sql" "${SCRIPT_DIR}/load.sql" <<'PY'
 import os
 import pathlib
 import sys
@@ -79,19 +118,40 @@ conn.close()
 os.replace(tmp_db, db_file)
 PY
 
-    if [ -z "${RANDOM_SKIP_SYNC:-}" ]; then
-        sync
+        if [ -z "${RANDOM_SKIP_SYNC:-}" ]; then
+            sync
+        fi
     fi
 
+    if ! "${SCRIPT_DIR}/check" >/dev/null 2>&1; then
+        "${SCRIPT_DIR}/start"
+        ready=0
+        polls=$((CHECK_TIMEOUT * 20))
+        for _ in $(seq 1 "${polls}"); do
+            if "${SCRIPT_DIR}/check" >/dev/null 2>&1; then
+                ready=1
+                break
+            fi
+            sleep 0.05
+        done
+        if [ "${ready}" -ne 1 ]; then
+            echo "load: server did not pass ./check within ${CHECK_TIMEOUT}s" >&2
+            if [ -f "${BENCH_TQEX_LOGFILE:-server.log}" ]; then
+                tail -n 40 "${BENCH_TQEX_LOGFILE:-server.log}" >&2 || true
+            fi
+            exit 1
+        fi
+    fi
+elif ! "${SCRIPT_DIR}/check" >/dev/null 2>&1; then
     "${SCRIPT_DIR}/start"
     ready=0
-    polls=$((CHECK_TIMEOUT * 10))
+    polls=$((CHECK_TIMEOUT * 20))
     for _ in $(seq 1 "${polls}"); do
         if "${SCRIPT_DIR}/check" >/dev/null 2>&1; then
             ready=1
             break
         fi
-        sleep 0.1
+        sleep 0.05
     done
     if [ "${ready}" -ne 1 ]; then
         echo "load: server did not pass ./check within ${CHECK_TIMEOUT}s" >&2
