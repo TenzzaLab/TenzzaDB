@@ -286,10 +286,13 @@ double CostAggGlobalHash(const KernelCostFeatures &f) {
     if (f.is_cpu_device) {
         return 30.0 + rows * 0.012 + ndv * 0.025;
     }
-    if (ndv <= 1000000.0) {
+    const bool tight_vram =
+        f.vram_budget_bytes > 0 && f.ndv_estimate > 0 &&
+        f.ndv_estimate * 128ULL > f.vram_budget_bytes;
+    if (!tight_vram && ndv <= 1000000.0) {
         return 15.0 + rows * 0.0018 + ndv * 0.004;
     }
-    // L2 cache thrashing penalty on very high cardinality global atomic hash tables.
+    // L2 cache thrashing or tight-VRAM spill penalty on global atomic hash tables.
     return 15.0 + rows * 0.0055 + ndv * 0.015;
 }
 
@@ -299,6 +302,12 @@ double CostAggRadixPartitioned(const KernelCostFeatures &f) {
 }
 
 double CostAggSubtreeMulti(const KernelCostFeatures &f) {
+    const bool tight_vram =
+        f.vram_budget_bytes > 0 && f.ndv_estimate > 0 &&
+        f.ndv_estimate * 128ULL > f.vram_budget_bytes;
+    if (tight_vram) {
+        return 40.0 + SafeRows(f) * 0.0060 + SafeNdv(f) * 0.015;
+    }
     return 20.0 + SafeRows(f) * 0.0020 + SafeNdv(f) * 0.005;
 }
 

@@ -4,6 +4,7 @@
 // Strict -std=c++11.
 #include "runtime/physical_gpu_fragment.hpp"
 
+#include "runtime/exec_agg_join_sort_tcr.hpp"
 #include "runtime/exec_internal.hpp"
 #include "tqex/execution/duckdb_storage_stats.hpp"
 
@@ -1075,6 +1076,7 @@ LogicalGpuFragment::LogicalGpuFragment(vector<ColumnBinding> output_bindings_p,
 
 PhysicalOperator &LogicalGpuFragment::CreatePlan(ClientContext & /*context*/,
                                                  PhysicalPlanGenerator &planner) {
+    EnsureWave4KernelVariantsRegistered(KernelRegistry::Instance());
     if (children.empty()) {
         if (fragment_plan) {
             fragment_plan->native_physical_children = 0;

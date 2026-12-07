@@ -4,6 +4,7 @@
 // Strict -std=c++11.
 #include "planner/fragment_pushdown.hpp"
 
+#include "planner/fragment_tpch_ops.hpp"
 #include "storage/storage_source_factory.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -971,6 +972,40 @@ unique_ptr<FragmentNode> FragmentPushdown::BuildFragmentGraph(const LogicalOpera
     }
 
     node->selected_variant = DefaultVariantForLogicalClass(node->op_class);
+
+    ExtendedAnalyticalOpDesc ext_desc;
+    if (TryLowerExtendedAnalyticalOperator(root, ext_desc)) {
+        if (!ext_desc.ok) {
+            decision = TqexSupportDecision(false, ext_desc.support_code, ext_desc.error_message,
+                                           ext_desc.op_summary);
+            return nullptr;
+        }
+        if (root.type != LogicalOperatorType::LOGICAL_DUMMY_SCAN) {
+            node->op_kind = ext_desc.fragment_op_kind;
+            node->op_class = ext_desc.op_class;
+        }
+        if (!ext_desc.op_summary.empty()) {
+            node->op_summary = ext_desc.op_summary;
+        }
+        if (!ext_desc.selected_variant.empty()) {
+            node->selected_variant = ext_desc.selected_variant;
+        }
+        if (ext_desc.requires_binary_collation) {
+            node->requires_binary_collation = true;
+        }
+        if (root.type == LogicalOperatorType::LOGICAL_CHUNK_GET) {
+            node->table_index = ext_desc.column_data_scan.table_index;
+            if (node->estimated_cardinality == 0) {
+                node->estimated_cardinality = ext_desc.column_data_scan.row_count;
+            }
+        } else if (root.type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE ||
+                   root.type == LogicalOperatorType::LOGICAL_RECURSIVE_CTE) {
+            node->table_index = ext_desc.cte.table_index;
+        } else if (root.type == LogicalOperatorType::LOGICAL_DELIM_GET) {
+            node->table_index = ext_desc.delim.table_index;
+        }
+    }
+
     node->children = std::move(child_nodes);
 
     decision = TqexSupportDecision(true, TqexSupportCode::SUPPORTED, "Fragment IR built",
