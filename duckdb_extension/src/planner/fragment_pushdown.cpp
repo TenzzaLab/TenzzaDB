@@ -1229,6 +1229,15 @@ FragmentPushdownResult FragmentPushdown::RewriteWholeQuery(
         shared_ptr<TcrExecNode> exec_root =
             LowerLogicalPlanToTcrExecTree(context, *plan, tcr_fail);
         if (exec_root) {
+            if (!options.forced_variant.empty() &&
+                !IsForcedVariantEligibleForTcrTree(*exec_root, options.forced_variant)) {
+                result.decision = TqexSupportDecision(
+                    false, TqexSupportCode::UNSUPPORTED_LOGICAL_OPERATOR,
+                    "INELIGIBLE_FORCED_VARIANT: " + options.forced_variant);
+                result.pushed_down = false;
+                result.total_native_physical_children = 0;
+                return result;
+            }
             TqexSupportDecision graph_decision;
             unique_ptr<FragmentNode> ir_root = BuildFragmentGraph(*plan, graph_decision);
             shared_ptr<FragmentPlan> frag_plan(new FragmentPlan());
@@ -1380,9 +1389,14 @@ FragmentPushdownResult FragmentPushdown::Run(ClientContext &context,
     }
 
     // --mode auto && !require_native: attempt childless WHOLE_QUERY_ROOT first;
-    // if declined, perform bottom-up mixed-mode LEAF_SOURCE + STREAMING_OPERATOR pushdown.
+    // if declined, perform bottom-up mixed-mode LEAF_SOURCE + STREAMING_OPERATOR pushdown
+    // unless a forced physical variant was explicitly rejected as ineligible.
     FragmentPushdownResult whole = RewriteWholeQuery(context, plan, options, hook_state);
     if (whole.pushed_down) {
+        return whole;
+    }
+    if (!options.forced_variant.empty() &&
+        whole.decision.message.find("INELIGIBLE_FORCED_VARIANT") != string::npos) {
         return whole;
     }
     return RewriteMixedMode(context, plan, options, hook_state);

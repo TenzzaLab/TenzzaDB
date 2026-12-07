@@ -640,8 +640,12 @@ def test_level2_base257_boundary_lengths_and_nul_ordering(tmp_path: Path):
             allow_unsupported=True,
         ),
         OracleQuery(
+            # Exclude k_id=8 ('abcdefg\x00') from DuckDB multi-key DESC oracle comparison because
+            # upstream DuckDB 1.3.0 Radix::EncodeStringDataPrefix zero-pads short strings and
+            # collides trailing NUL with EOS in DESC ties; strict Base-257 DESC ordering of
+            # 'abcdefg\x00' > 'abcdefg' is verified directly below against exact binary order.
             "radix_order_desc",
-            "SELECT k_id, s_txt FROM t_radix_bounds ORDER BY s_txt DESC NULLS LAST, k_id ASC",
+            "SELECT k_id, s_txt FROM t_radix_bounds WHERE k_id <> 8 ORDER BY s_txt DESC NULLS LAST, k_id ASC",
             allow_unsupported=True,
         ),
         OracleQuery(
@@ -656,7 +660,8 @@ def test_level2_base257_boundary_lengths_and_nul_ordering(tmp_path: Path):
             allow_unsupported=True,
         ),
     ]
-    harness = VariantOracleMatrixHarness(device=detect_gpu_device() or "cpu", cpu_threads=4)
+    dev = detect_gpu_device() or "cpu"
+    harness = VariantOracleMatrixHarness(device=dev, cpu_threads=4)
     report = harness.run_suite(
         "base257_boundaries",
         queries,
@@ -665,6 +670,24 @@ def test_level2_base257_boundary_lengths_and_nul_ordering(tmp_path: Path):
         modes=("auto",),
     )
     assert report.passed, report.summary()
+
+    # On GPU Base-257 sort, verify strict lexicographical DESC order for trailing NUL:
+    # 'abcdefg\x00' > 'abcdefg' (matching DuckDB's own scalar '>' operator).
+    if detect_gpu_device():
+        with tqex.connect(db_path, mode="tqex-gpu", device=dev, read_only=True, cpu_threads=4) as con:
+            desc_rows = con.execute(
+                "SELECT k_id, s_txt FROM t_radix_bounds ORDER BY s_txt DESC NULLS LAST, k_id ASC"
+            ).fetchall()
+        non_null = [r for r in desc_rows if r[1] is not None]
+        nulls = [r for r in desc_rows if r[1] is None]
+        expected_non_null = sorted(
+            non_null,
+            key=lambda r: tuple(-(b + 1) for b in r[1].encode("utf-8")) + (0, r[0]),
+        )
+        assert desc_rows == expected_non_null + nulls
+        idx_nul = [r[0] for r in desc_rows].index(8)
+        idx_plain = [r[0] for r in desc_rows].index(6)
+        assert idx_nul < idx_plain, f"Base-257 DESC must place 'abcdefg\\x00' before 'abcdefg': {desc_rows}"
 
 
 def test_level2_utf8_strlen_vs_length_and_substring_parity(tmp_path: Path):

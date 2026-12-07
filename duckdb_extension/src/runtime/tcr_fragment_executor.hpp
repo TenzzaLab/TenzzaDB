@@ -179,6 +179,12 @@ shared_ptr<TcrExecNode> LowerLogicalPlanToTcrExecTree(ClientContext &context,
                                                       const LogicalOperator &root,
                                                       std::string &fail_reason);
 
+// Returns true iff `forced_variant` is genuinely executed by TcrFragmentExecutor on `root`.
+// Used for plan-time fail-closed validation so `auto` mode falls back cleanly and strict
+// modes reject ineligible forced variants before execution.
+bool IsForcedVariantEligibleForTcrTree(const TcrExecNode &root,
+                                       const std::string &forced_variant);
+
 // Executes a lowered TcrExecNode tree end-to-end on GPU VRAM using ONLY libtqex_rocm_fast.so.
 // Honors `forced_variant` honestly (actually dispatches that GPU variant hint and throws
 // NotImplementedException if the forced variant was ineligible or could not execute).

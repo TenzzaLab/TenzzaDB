@@ -23,8 +23,10 @@
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/operator/logical_column_data_get.hpp"
@@ -854,6 +856,253 @@ int VariantPriorityRank(const std::string &vid) {
     return 0;
 }
 
+struct TcrTreeVariantCaps {
+    bool has_ungrouped_agg;
+    bool has_grouped_agg;
+    bool has_equi_only_join;
+    bool has_any_join;
+    bool has_order_by;
+    bool has_top_n;
+    bool has_window;
+    bool has_set_op;
+    bool has_s2_string_op;
+    bool has_vm_expr_e3;
+    bool has_vm_expr_e4;
+
+    TcrTreeVariantCaps()
+        : has_ungrouped_agg(false),
+          has_grouped_agg(false),
+          has_equi_only_join(false),
+          has_any_join(false),
+          has_order_by(false),
+          has_top_n(false),
+          has_window(false),
+          has_set_op(false),
+          has_s2_string_op(false),
+          has_vm_expr_e3(false),
+          has_vm_expr_e4(false) {}
+};
+
+bool ExprUsesI128OrVarcharType(const Expression &expr) {
+    const LogicalType &lt = expr.return_type;
+    if (lt.id() == LogicalTypeId::HUGEINT || lt.id() == LogicalTypeId::UHUGEINT ||
+        lt.id() == LogicalTypeId::VARCHAR ||
+        (lt.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(lt) > 18u)) {
+        return true;
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!found && ExprUsesI128OrVarcharType(child)) {
+            found = true;
+        }
+    });
+    return found;
+}
+
+void InspectExprForVariantCaps(const Expression &expr, ExprLoweringSite site,
+                               TcrTreeVariantCaps &caps) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF ||
+        cls == ExpressionClass::BOUND_CONSTANT) {
+        return;
+    }
+
+    ExprLoweringOptions opts;
+    opts.site = site;
+    const LoweredExprProgram lowered = ExprProgramLowerer::LowerExpression(expr, opts);
+    if (lowered.ok) {
+        if (!lowered.string_ops.empty()) {
+            caps.has_s2_string_op = true;
+        }
+        const bool pure_single_string_op =
+            (lowered.program.num_instructions == 1u &&
+             lowered.program.instructions[0].opcode == TQEX_EOP_STRING_PRED_REF);
+        if (!pure_single_string_op) {
+            caps.has_vm_expr_e4 = true;
+            const bool must_use_e4 =
+                lowered.uses_int128 || lowered.produces_varchar ||
+                (lowered.program.max_live_regs > TQEX_EXPR_MAX_REGISTERS) ||
+                (lowered.program.output_dtype == TQEX_TCR_I128) ||
+                (lowered.program.output_dtype == TQEX_TCR_VARCHAR) ||
+                ExprUsesI128OrVarcharType(expr);
+            if (!must_use_e4) {
+                caps.has_vm_expr_e3 = true;
+            }
+        }
+        return;
+    }
+
+    // Expressions evaluated recursively on GPU (e.g. SUBSTRING, DECIMAL rescaling, CASE, etc.).
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        const std::string lname = StringUtil::Lower(fn.function.name);
+        if (lname == "substring" || lname == "substr" || lname == "~~" || lname == "!~~" ||
+            lname == "like_escape" || lname == "not_like_escape" || lname == "prefix" ||
+            lname == "suffix" || lname == "contains" || lname == "length" || lname == "strlen") {
+            caps.has_s2_string_op = true;
+        }
+    } else if (cls == ExpressionClass::BOUND_OPERATOR ||
+               cls == ExpressionClass::BOUND_COMPARISON ||
+               cls == ExpressionClass::BOUND_CONJUNCTION ||
+               cls == ExpressionClass::BOUND_BETWEEN || cls == ExpressionClass::BOUND_CASE) {
+        caps.has_vm_expr_e4 = true;
+        if (!ExprUsesI128OrVarcharType(expr)) {
+            caps.has_vm_expr_e3 = true;
+        }
+    }
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        InspectExprForVariantCaps(child, site, caps);
+    });
+}
+
+void CollectTcrTreeVariantCaps(const TcrExecNode &node, TcrTreeVariantCaps &caps) {
+    switch (node.kind) {
+    case TcrExecNodeKind::FILTER:
+        for (size_t i = 0; i < node.expressions.size(); ++i) {
+            if (node.expressions[i]) {
+                InspectExprForVariantCaps(*node.expressions[i], ExprLoweringSite::WHERE_FILTER, caps);
+            }
+        }
+        break;
+    case TcrExecNodeKind::PROJECTION:
+        for (size_t i = 0; i < node.expressions.size(); ++i) {
+            if (node.expressions[i]) {
+                InspectExprForVariantCaps(*node.expressions[i], ExprLoweringSite::PROJECTION, caps);
+            }
+        }
+        break;
+    case TcrExecNodeKind::AGGREGATE:
+        if (node.groups.empty()) {
+            caps.has_ungrouped_agg = true;
+        } else {
+            caps.has_grouped_agg = true;
+        }
+        for (size_t g = 0; g < node.groups.size(); ++g) {
+            if (node.groups[g]) {
+                InspectExprForVariantCaps(*node.groups[g], ExprLoweringSite::GROUP_BY_KEY, caps);
+            }
+        }
+        for (size_t a = 0; a < node.expressions.size(); ++a) {
+            if (node.expressions[a] &&
+                node.expressions[a]->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
+                const BoundAggregateExpression &ae =
+                    node.expressions[a]->Cast<BoundAggregateExpression>();
+                for (size_t c = 0; c < ae.children.size(); ++c) {
+                    if (ae.children[c]) {
+                        InspectExprForVariantCaps(*ae.children[c],
+                                                  ExprLoweringSite::AGG_INPUT, caps);
+                    }
+                }
+                if (ae.filter) {
+                    InspectExprForVariantCaps(*ae.filter, ExprLoweringSite::AGG_FILTER, caps);
+                }
+            }
+        }
+        break;
+    case TcrExecNodeKind::COMPARISON_JOIN:
+    case TcrExecNodeKind::DELIM_JOIN: {
+        caps.has_any_join = true;
+        size_t n_equi = 0;
+        size_t n_non_equi = 0;
+        for (size_t i = 0; i < node.join_conditions.size(); ++i) {
+            const ExpressionType cmp = node.join_conditions[i].comparison;
+            if (cmp == ExpressionType::COMPARE_EQUAL ||
+                cmp == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+                ++n_equi;
+            } else {
+                ++n_non_equi;
+            }
+            if (node.join_conditions[i].left) {
+                InspectExprForVariantCaps(*node.join_conditions[i].left,
+                                          ExprLoweringSite::PROJECTION, caps);
+            }
+            if (node.join_conditions[i].right) {
+                InspectExprForVariantCaps(*node.join_conditions[i].right,
+                                          ExprLoweringSite::PROJECTION, caps);
+            }
+        }
+        if (n_equi > 0u && n_non_equi == 0u) {
+            caps.has_equi_only_join = true;
+        }
+        if (node.join_predicate) {
+            InspectExprForVariantCaps(*node.join_predicate, ExprLoweringSite::JOIN_RESIDUAL, caps);
+        }
+        break;
+    }
+    case TcrExecNodeKind::ANY_JOIN:
+    case TcrExecNodeKind::CROSS_PRODUCT:
+        caps.has_any_join = true;
+        if (node.join_predicate) {
+            InspectExprForVariantCaps(*node.join_predicate, ExprLoweringSite::JOIN_RESIDUAL, caps);
+        }
+        break;
+    case TcrExecNodeKind::ORDER_BY:
+        caps.has_order_by = true;
+        for (size_t i = 0; i < node.orders.size(); ++i) {
+            if (node.orders[i].expression) {
+                InspectExprForVariantCaps(*node.orders[i].expression,
+                                          ExprLoweringSite::PROJECTION, caps);
+            }
+        }
+        break;
+    case TcrExecNodeKind::TOP_N:
+        caps.has_top_n = true;
+        for (size_t i = 0; i < node.orders.size(); ++i) {
+            if (node.orders[i].expression) {
+                InspectExprForVariantCaps(*node.orders[i].expression,
+                                          ExprLoweringSite::PROJECTION, caps);
+            }
+        }
+        break;
+    case TcrExecNodeKind::DISTINCT:
+        for (size_t i = 0; i < node.expressions.size(); ++i) {
+            if (node.expressions[i]) {
+                InspectExprForVariantCaps(*node.expressions[i], ExprLoweringSite::PROJECTION, caps);
+            }
+        }
+        break;
+    case TcrExecNodeKind::WINDOW:
+        caps.has_window = true;
+        for (size_t i = 0; i < node.expressions.size(); ++i) {
+            if (node.expressions[i] &&
+                node.expressions[i]->GetExpressionClass() == ExpressionClass::BOUND_WINDOW) {
+                const BoundWindowExpression &we =
+                    node.expressions[i]->Cast<BoundWindowExpression>();
+                for (size_t p = 0; p < we.partitions.size(); ++p) {
+                    if (we.partitions[p]) {
+                        InspectExprForVariantCaps(*we.partitions[p], ExprLoweringSite::PROJECTION,
+                                                  caps);
+                    }
+                }
+                for (size_t o = 0; o < we.orders.size(); ++o) {
+                    if (we.orders[o].expression) {
+                        InspectExprForVariantCaps(*we.orders[o].expression,
+                                                  ExprLoweringSite::PROJECTION, caps);
+                    }
+                }
+                for (size_t c = 0; c < we.children.size(); ++c) {
+                    if (we.children[c]) {
+                        InspectExprForVariantCaps(*we.children[c], ExprLoweringSite::PROJECTION,
+                                                  caps);
+                    }
+                }
+            }
+        }
+        break;
+    case TcrExecNodeKind::SET_OP:
+        caps.has_set_op = true;
+        break;
+    default:
+        break;
+    }
+
+    for (size_t c = 0; c < node.children.size(); ++c) {
+        if (node.children[c]) {
+            CollectTcrTreeVariantCaps(*node.children[c], caps);
+        }
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -929,6 +1178,58 @@ shared_ptr<TcrExecNode> LowerLogicalPlanToTcrExecTree(ClientContext &context,
                                                       std::string &fail_reason) {
     fail_reason.clear();
     return LowerNodeRecursive(context, root, fail_reason);
+}
+
+bool IsForcedVariantEligibleForTcrTree(const TcrExecNode &root,
+                                       const std::string &forced_variant) {
+    if (forced_variant.empty()) {
+        return true;
+    }
+    TcrTreeVariantCaps caps;
+    CollectTcrTreeVariantCaps(root, caps);
+
+    if (forced_variant == "agg.a0_tree_rle") {
+        return caps.has_ungrouped_agg;
+    }
+    if (forced_variant == "agg.a1_smem_direct" || forced_variant == "agg.a2_smem_spill" ||
+        forced_variant == "agg.a3_compressed_preagg" || forced_variant == "agg.a4_global_hash" ||
+        forced_variant == "agg.a5_radix_partitioned" || forced_variant == "agg.a6_sort_radix257" ||
+        forced_variant == "agg.a7_bloom_topk" || forced_variant == "agg.a8_unordered_limit") {
+        return caps.has_grouped_agg;
+    }
+    if (forced_variant == "join.j1_smem_broadcast" || forced_variant == "join.j2_global_hash" ||
+        forced_variant == "join.j3_radix_partitioned") {
+        return caps.has_equi_only_join;
+    }
+    if (forced_variant == "join.j4_semi_bloom" || forced_variant == "join.j5_range_nlj" ||
+        forced_variant == "join.j6_skew_coop") {
+        return caps.has_any_join;
+    }
+    if (forced_variant == "sort.v2_multi_key_gpu") {
+        return caps.has_order_by || caps.has_top_n;
+    }
+    if (forced_variant == "sort.v2_topn_gpu") {
+        return caps.has_top_n;
+    }
+    if (forced_variant == "window.tcr_native_gpu") {
+        return caps.has_window;
+    }
+    if (forced_variant == "setop.tcr_native_gpu") {
+        return caps.has_set_op;
+    }
+    if (forced_variant == "str.s2_tcr_flat") {
+        return caps.has_s2_string_op;
+    }
+    if (forced_variant == "expr.e3_bytecode_vm") {
+        return caps.has_vm_expr_e3;
+    }
+    if (forced_variant == "expr.e4_microtile") {
+        return caps.has_vm_expr_e4;
+    }
+    // Variants not natively dispatched by TcrFragmentExecutor (e.g. expr.e1_lift,
+    // expr.e2_tilelang_aot, str.s1_compressed, str.s3_radix257, str.s4_lex_dict_lut,
+    // str.s5_bloom_topk, scan.*) are declined cleanly at plan time.
+    return false;
 }
 
 void ExecuteTcrExecTreeOnGpu(ExecutionContext &exec_ctx, const TcrExecNode &root,

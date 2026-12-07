@@ -1357,6 +1357,9 @@ bool HasLargeReadOnlyDuckTable(const LogicalOperator &op, uint64_t threshold_row
 }
 
 bool IsNativeTcrGpuVariantId(const std::string &vid) {
+    if (vid == "str.s1_compressed" || vid == "expr.e1_lift") {
+        return false;
+    }
     return StringUtil::StartsWith(vid, "agg.a") || StringUtil::StartsWith(vid, "join.j") ||
            StringUtil::StartsWith(vid, "expr.e") || StringUtil::StartsWith(vid, "str.s") ||
            StringUtil::StartsWith(vid, "sort.v2") || StringUtil::StartsWith(vid, "window.") ||
@@ -1523,26 +1526,28 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
 
     const bool strict_whole_query = exec_mode == TqexExecutionMode::TQEX_GPU ||
                                     exec_mode == TqexExecutionMode::TQEX_HYBRID ||
-                                    require_native || force_tcr_gpu_variant;
+                                    require_native;
 
     FragmentPushdownResult frag_res;
-    if (!strict_whole_query && exec_mode == TqexExecutionMode::AUTO &&
+    if (!strict_whole_query && !force_tcr_gpu_variant &&
+        exec_mode == TqexExecutionMode::AUTO &&
         HasLargeReadOnlyDuckTable(*plan, FragmentPushdown::LeafMinRowsFromEnv())) {
         // In mixed auto mode over read-only checkpointed DuckDB tables meeting the
         // resident subtree row threshold, honor the TQEX_GPU_SUBTREE_PUSHDOWN kill-switch
-        // and try zero-copy compressed COL_FIXED_COMP leaf multi-agg/Top-N pushdown first.
+        // and try zero-copy compressed COL_FIXED_COMP leaf multi-agg/Top-N pushdown only
+        // (never falling through into synchronous-allocation TcrFragmentExecutor so
+        // concurrent Fast Lane arena streams are never serialized).
         if (!FragmentPushdown::IsSubtreePushdownEnabled()) {
             return;
         }
         frag_res = FragmentPushdown::RewriteMixedMode(input.context, plan, frag_opts, state);
-        if (!frag_res.pushed_down) {
-            frag_res = FragmentPushdown::RewriteWholeQuery(input.context, plan, frag_opts, state);
-        }
     } else {
         frag_res = FragmentPushdown::Run(input.context, plan, frag_opts, state);
     }
 
-    if (!frag_res.pushed_down && strict_whole_query) {
+    if (!frag_res.pushed_down &&
+        (strict_whole_query ||
+         frag_res.decision.message.find("INELIGIBLE_FORCED_VARIANT") != string::npos)) {
         NativePlanCandidate rejected;
         rejected.decision = frag_res.decision;
         state->CaptureNativeCandidate(epoch, std::move(rejected));
@@ -1720,6 +1725,9 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
                     !IsForcedVariantCompatibleWithPlan(*candidate.plan, forced_desc,
                                                        is_cpu_device))) {
             forced_fail_detail = "INELIGIBLE_FORCED_VARIANT: " + forced_variant;
+        } else if (!candidate.plan &&
+                   candidate.decision.message.find("INELIGIBLE_FORCED_VARIANT") != string::npos) {
+            forced_fail_detail = candidate.decision.message;
         }
         if (!forced_fail_detail.empty()) {
             candidate.plan.reset();

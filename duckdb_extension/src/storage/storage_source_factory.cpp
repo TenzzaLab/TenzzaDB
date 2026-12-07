@@ -129,6 +129,12 @@ public:
         return inner_->GetBlockStats(block_idx, col_idx, out);
     }
 
+    bool GetColumnBlockCodec(uint32_t block_idx, uint32_t col_idx,
+                             TqexBlockCodecKind &codec_out,
+                             std::string *fail_reason = nullptr) const override {
+        return inner_->GetColumnBlockCodec(block_idx, col_idx, codec_out, fail_reason);
+    }
+
     bool PinCompressedSegment(uint32_t block_idx, uint32_t col_idx,
                               std::vector<StorageChunkView> &out_chunks,
                               std::string *fail_reason = nullptr) const override {

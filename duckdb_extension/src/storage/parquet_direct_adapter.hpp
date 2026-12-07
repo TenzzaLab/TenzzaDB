@@ -154,6 +154,11 @@ public:
     // and unsupported encodings such as BYTE_STREAM_SPLIT).
     bool IsColumnEligible(uint32_t col_idx, std::string *fail_reason = nullptr) const;
 
+    // Metadata-only outer block codec lookup from Parquet footer (0 data page reads).
+    bool GetColumnBlockCodec(uint32_t rg_idx, uint32_t col_idx,
+                             TqexBlockCodecKind &codec_out,
+                             std::string *fail_reason = nullptr) const override;
+
     const std::string &FilePath() const { return file_path_; }
     uint64_t FileSizeBytes() const { return file_size_; }
     double FooterParseMilliseconds() const { return footer_parse_ms_; }

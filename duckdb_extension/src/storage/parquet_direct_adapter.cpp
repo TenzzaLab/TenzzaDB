@@ -927,6 +927,22 @@ bool ParquetDirectAdapter::GetBlockStats(uint32_t rg_idx, uint32_t col_idx,
     return true;
 }
 
+bool ParquetDirectAdapter::GetColumnBlockCodec(uint32_t rg_idx, uint32_t col_idx,
+                                               TqexBlockCodecKind &codec_out,
+                                               std::string *fail_reason) const {
+    codec_out = TQEX_CODEC_NONE;
+    const duckdb_parquet::FileMetaData &meta = impl_->file_meta;
+    if (rg_idx >= meta.row_groups.size() || col_idx >= columns_.size() ||
+        col_idx >= meta.row_groups[rg_idx].columns.size()) {
+        return Fail(fail_reason, "parquet RowGroup or column index out of range");
+    }
+    const duckdb_parquet::ColumnChunk &cc = meta.row_groups[rg_idx].columns[col_idx];
+    if (!cc.__isset.meta_data) {
+        return Fail(fail_reason, "missing ColumnMetaData");
+    }
+    return MapParquetCodec(cc.meta_data.codec, codec_out, fail_reason);
+}
+
 bool ParquetDirectAdapter::PinCompressedSegment(uint32_t rg_idx, uint32_t col_idx,
                                                 std::vector<StorageChunkView> &out_chunks,
                                                 std::string *fail_reason) const {

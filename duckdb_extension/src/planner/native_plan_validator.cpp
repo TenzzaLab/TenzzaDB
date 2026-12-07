@@ -1101,16 +1101,22 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.grouped_limit >= 0 && plan.grouped_offset >= 0 &&
             plan.string_transforms.empty() && !plan.string_case &&
             plan.expression_instructions.empty() && string_filters_ok;
+        const bool single_eq_filter_clause =
+            plan.filter_clauses.size() == 1 &&
+            plan.filter_clauses[0].kind == TQEX_FILTER_CLAUSE_COMPARE &&
+            plan.filter_clauses[0].compare_kind == TQEX_FILTER_COMPARE_EQ;
         const bool fast_filtered_point_select =
             ((allow_fast_streaming && scan_has_filters) ||
-             (allow_fast_streaming_base && non_empty_ro_table && !plan.filter_clauses.empty())) &&
+             (allow_fast_streaming_base && !plan.filter_clauses.empty() &&
+              (large_table || (non_empty_ro_table && single_eq_filter_clause)))) &&
             plan.kind == NativePlanKind::FILTERED_SCAN &&
             plan.string_filters.empty() &&
             plan.string_transforms.empty() && !plan.string_case &&
             plan.expression_instructions.empty() && !plan.filtered_output_sources.empty();
         const bool fast_filtered_topn_ordered =
             (allow_fast_streaming ||
-             (allow_fast_streaming_base && non_empty_ro_table && !plan.filter_clauses.empty())) &&
+             (allow_fast_streaming_base && !plan.filter_clauses.empty() &&
+              (large_table || (non_empty_ro_table && single_eq_filter_clause)))) &&
             plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN &&
             plan.ordered_limit >= 0 && plan.ordered_offset >= 0 &&
             plan.ordered_offset <= 1024 && plan.ordered_limit <= 1024 - plan.ordered_offset &&
@@ -1201,7 +1207,30 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
     }
     vector<FilterClauseStorage> fused_filter_storage;
     vector<tqex_filter_clause> prepared_filter_clauses;
-    if (!plan.filter_clauses.empty() && !(forbid_libtorch_on_gpu && plan.aggregate_backend.full.valid())) {
+    const bool ordered_topn_fast_gpu =
+        plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN &&
+        plan.ordered_limit > 0 && plan.ordered_offset >= 0 &&
+        (plan.ordered_limit + plan.ordered_offset) <= 1024 &&
+        !plan.ordered_sort_keys.empty() && plan.ordered_sort_keys.size() <= 2u &&
+        plan.expression_instructions.empty() && plan.string_transforms.empty() &&
+        !plan.string_case;
+    const bool fast_gpu_filter_clauses_handled =
+        forbid_libtorch_on_gpu && plan.aggregate_backend.full.valid() &&
+        (ordered_topn_fast_gpu ||
+         (plan.kind == NativePlanKind::FILTERED_SCAN && plan.filter_clauses.size() == 1 &&
+          plan.filter_clauses[0].kind == TQEX_FILTER_CLAUSE_COMPARE &&
+          plan.filter_clauses[0].compare_kind == TQEX_FILTER_COMPARE_EQ) ||
+         (plan.scan && plan.scan->bind_data && plan.scan->function.name == "seq_scan" &&
+          plan.scan->bind_data->Cast<TableScanBindData>().table.IsDuckTable() &&
+          plan.scan->bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows() >=
+              100000));
+    if (!plan.filter_clauses.empty() && !fast_gpu_filter_clauses_handled) {
+        if (forbid_libtorch_on_gpu && plan.aggregate_backend.full.valid()) {
+            return TqexSupportDecision(
+                false, TqexSupportCode::BACKEND_UNAVAILABLE,
+                "filter_clauses require general zero-LibTorch TCR GPU executor",
+                "PROJECTION/FILTER/GET");
+        }
         try {
             prepared_filter_clauses = BuildFilterClauses(plan, fused_filter_storage);
             plan.filter_program = plan.aggregate_backend->CreateFilter(

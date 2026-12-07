@@ -257,6 +257,17 @@ public:
     virtual bool GetBlockStats(uint32_t block_idx, uint32_t col_idx,
                                StorageBlockStats &out) const = 0;
 
+    // Metadata-only outer block codec probe (must perform zero data-block reads or pins).
+    virtual bool GetColumnBlockCodec(uint32_t block_idx, uint32_t col_idx,
+                                     TqexBlockCodecKind &codec_out,
+                                     std::string *fail_reason = nullptr) const {
+        (void)block_idx;
+        (void)col_idx;
+        (void)fail_reason;
+        codec_out = TQEX_CODEC_NONE;
+        return true;
+    }
+
     // Pins one block/row-group column into normalized compressed segment/page views.
     // Returns false and populates `fail_reason` (or marks chunk UNSUPPORTED_FAIL_CLOSED) when
     // an unsupported encoding/codec/overflow requires fail-closed fallback.

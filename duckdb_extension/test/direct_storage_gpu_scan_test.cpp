@@ -134,7 +134,7 @@ duckdb::unique_ptr<duckdb::LogicalOperator> PlanSql(duckdb::Connection &con,
 bool CaptureSpecFromSql(duckdb::Connection &con, const std::string &sql, bool run_optimizer,
                         duckdb::tqex::DirectStorageScanSpec &spec_out,
                         duckdb::tqex::StorageBackendKind &probe_backend_out,
-                        std::string &fail_reason) {
+                        std::string &fail_reason, bool skip_open_probe = false) {
     con.BeginTransaction();
     bool ok = false;
     try {
@@ -144,7 +144,8 @@ bool CaptureSpecFromSql(duckdb::Connection &con, const std::string &sql, bool ru
             fail_reason = "no LogicalGet found in plan for: " + sql;
         } else if (!duckdb::tqex::IsDirectExternalStorageGet(*get)) {
             fail_reason = "IsDirectExternalStorageGet returned false for: " + sql;
-        } else if (!duckdb::tqex::CanOpenDirectExternalStorage(*con.context, *get,
+        } else if (!skip_open_probe &&
+                   !duckdb::tqex::CanOpenDirectExternalStorage(*con.context, *get,
                                                                probe_backend_out, fail_reason)) {
             ok = false;
         } else {
@@ -744,9 +745,14 @@ void TestFailClosedGuards(const std::string &tmp_dir) {
                        "generate zstd parquet");
             DirectStorageScanSpec zspec;
             reason.clear();
+            CHECK_TRUE(!CaptureSpecFromSql(con, "SELECT * FROM read_parquet('" + zstd_pq + "')",
+                                           true, zspec, bk, reason) &&
+                           !reason.empty(),
+                       "ZSTD fails closed at plan-time codec probe without GPU ZSTD support");
+            reason.clear();
             CHECK_TRUE(CaptureSpecFromSql(con, "SELECT * FROM read_parquet('" + zstd_pq + "')",
-                                          true, zspec, bk, reason),
-                       "ZSTD metadata opens cleanly");
+                                          true, zspec, bk, reason, true),
+                       "ZSTD scan spec captures metadata cleanly for scan-time guard check");
             ColumnDataCollection zcoll(Allocator::DefaultAllocator(), zspec.output_types);
             DirectStorageScanTelemetry ztel;
             reason.clear();

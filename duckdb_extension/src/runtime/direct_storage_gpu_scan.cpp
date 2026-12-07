@@ -1482,6 +1482,33 @@ bool CanOpenDirectExternalStorage(ClientContext &context, const LogicalGet &get,
         return false;
     }
     backend_out = src->BackendKind();
+    // Plan-time GPU outer codec capability check (metadata-only, 0 data page reads):
+    // ensures unsupported codecs (e.g. ZSTD/GZIP when optional libnvcomp.so is absent)
+    // fail closed cleanly at lowering time so auto mode falls back cleanly without errors.
+    if (backend_out == StorageBackendKind::PARQUET && src->GetBlockCount() > 0u) {
+        const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
+        const uint32_t caps = papi.HasGpuCodecApi() ? papi.gpu_codec_probe() : 0u;
+        const vector<ColumnIndex> cids = get.GetColumnIds();
+        for (size_t i = 0; i < cids.size(); ++i) {
+            if (cids[i].IsRowIdColumn() || cids[i].IsVirtualColumn() || cids[i].IsEmptyColumn()) {
+                continue;
+            }
+            const uint32_t phys = static_cast<uint32_t>(cids[i].GetPrimaryIndex());
+            if (phys >= src->GetColumnCount()) { continue; }
+            for (uint32_t rg = 0u; rg < src->GetBlockCount(); ++rg) {
+                TqexBlockCodecKind codec = TQEX_CODEC_NONE;
+                if (!src->GetColumnBlockCodec(rg, phys, codec, &fail_reason)) {
+                    return false;
+                }
+                if (codec != TQEX_CODEC_NONE) {
+                    if (!papi.HasGpuCodecApi() || (caps & CodecKindToCapBit(codec)) == 0u) {
+                        return FailReason(fail_reason,
+                                          "outer block codec unsupported by active GPU codec backend");
+                    }
+                }
+            }
+        }
+    }
     return true;
 }
 
