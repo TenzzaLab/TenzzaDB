@@ -1,0 +1,1578 @@
+// SPDX-License-Identifier: Apache-2.0
+// Unified LogicalGpuFragment, PhysicalGpuFragmentSource (childless, native_physical_children == 0),
+// and PhysicalGpuFragmentOperator (non-leaf sink/source ingesting DuckDB DataChunks).
+// Strict -std=c++11.
+#include "runtime/physical_gpu_fragment.hpp"
+
+#include "runtime/exec_internal.hpp"
+#include "tqex/execution/duckdb_storage_stats.hpp"
+
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/hugeint.hpp"
+#include "duckdb/common/types/selection_vector.hpp"
+#include "duckdb/common/types/value.hpp"
+#include "duckdb/execution/column_binding_resolver.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/execution/operator/helper/physical_execute.hpp"
+#include "duckdb/execution/operator/helper/physical_prepare.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/prepared_statement_data.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <mutex>
+#include <numeric>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace duckdb {
+namespace tqex {
+
+namespace {
+
+bool IsTruthyEnvValue(const char *raw) {
+    if (!raw || raw[0] == '\0') {
+        return false;
+    }
+    if (raw[0] == '1' && raw[1] == '\0') {
+        return true;
+    }
+    const string lowered = StringUtil::Lower(string(raw));
+    return lowered == "true" || lowered == "yes" || lowered == "on";
+}
+
+const char *OwnershipModeLabel(const shared_ptr<FragmentPlan> &plan, idx_t phys_children) {
+    if (!plan) {
+        return phys_children == 0 ? "leaf_source" : "streaming_operator";
+    }
+    switch (plan->ownership_mode) {
+    case FragmentOwnershipMode::WHOLE_QUERY_ROOT:
+        return "whole_query_root";
+    case FragmentOwnershipMode::LEAF_SOURCE:
+        return "leaf_source";
+    case FragmentOwnershipMode::STREAMING_OPERATOR:
+        return "streaming_operator";
+    default:
+        return "unknown";
+    }
+}
+
+const char *BackendLabel(const shared_ptr<FragmentPlan> &plan) {
+    if (!plan) {
+        return "fast_gpu_native";
+    }
+    switch (plan->backend) {
+    case FragmentExecutionBackend::FAST_GPU_NATIVE:
+        return "fast_gpu_native";
+    case FragmentExecutionBackend::STAGE_GRAPH_BRIDGE:
+        return "stage_graph_bridge";
+    case FragmentExecutionBackend::LEGACY_NATIVE_PLAN:
+        return "legacy_native_plan";
+    default:
+        return "unknown";
+    }
+}
+
+StorageBackendKind PlanStorageBackend(const shared_ptr<FragmentPlan> &plan,
+                                      const shared_ptr<const FragmentLeafSourceSpec> &leaf_spec) {
+    if (leaf_spec) {
+        return leaf_spec->storage_backend;
+    }
+    if (plan && plan->root) {
+        return plan->root->storage_backend;
+    }
+    return StorageBackendKind::DUCKDB;
+}
+
+uint64_t CombineHash(uint64_t seed, uint64_t h) {
+    seed ^= h + 0x9E3779B97F4A7C15ULL + (seed << 6) + (seed >> 2);
+    return seed;
+}
+
+uint64_t HashValueTuple(const std::vector<Value> &vals) {
+    uint64_t seed = 0xCBF29CE484222325ULL;
+    for (size_t i = 0; i < vals.size(); ++i) {
+        const uint64_t vh = vals[i].IsNull() ? 0x517CC1B727220A95ULL
+                                             : static_cast<uint64_t>(vals[i].Hash());
+        seed = CombineHash(seed, vh);
+    }
+    return seed;
+}
+
+bool ValueTupleNotDistinct(const std::vector<Value> &a, const std::vector<Value> &b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!Value::NotDistinctFrom(a[i], b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ValueToInt128(const Value &v, __int128 &out) {
+    if (v.IsNull()) {
+        return false;
+    }
+    switch (v.type().id()) {
+    case LogicalTypeId::TINYINT:
+        out = static_cast<__int128>(v.GetValue<int8_t>());
+        return true;
+    case LogicalTypeId::SMALLINT:
+        out = static_cast<__int128>(v.GetValue<int16_t>());
+        return true;
+    case LogicalTypeId::INTEGER:
+        out = static_cast<__int128>(v.GetValue<int32_t>());
+        return true;
+    case LogicalTypeId::BIGINT:
+        out = static_cast<__int128>(v.GetValue<int64_t>());
+        return true;
+    case LogicalTypeId::UTINYINT:
+        out = static_cast<__int128>(v.GetValue<uint8_t>());
+        return true;
+    case LogicalTypeId::USMALLINT:
+        out = static_cast<__int128>(v.GetValue<uint16_t>());
+        return true;
+    case LogicalTypeId::UINTEGER:
+        out = static_cast<__int128>(v.GetValue<uint32_t>());
+        return true;
+    case LogicalTypeId::UBIGINT:
+        out = static_cast<__int128>(v.GetValue<uint64_t>());
+        return true;
+    case LogicalTypeId::HUGEINT: {
+        const hugeint_t hv = v.GetValue<hugeint_t>();
+        const unsigned __int128 u =
+            (static_cast<unsigned __int128>(static_cast<uint64_t>(hv.upper)) << 64) |
+            static_cast<unsigned __int128>(hv.lower);
+        out = static_cast<__int128>(u);
+        return true;
+    }
+    case LogicalTypeId::DECIMAL: {
+        const PhysicalType phys = v.type().InternalType();
+        if (phys == PhysicalType::INT16) {
+            out = static_cast<__int128>(v.GetValueUnsafe<int16_t>());
+            return true;
+        }
+        if (phys == PhysicalType::INT32) {
+            out = static_cast<__int128>(v.GetValueUnsafe<int32_t>());
+            return true;
+        }
+        if (phys == PhysicalType::INT64) {
+            out = static_cast<__int128>(v.GetValueUnsafe<int64_t>());
+            return true;
+        }
+        if (phys == PhysicalType::INT128) {
+            const hugeint_t hv = v.GetValueUnsafe<hugeint_t>();
+            const unsigned __int128 u =
+                (static_cast<unsigned __int128>(static_cast<uint64_t>(hv.upper)) << 64) |
+                static_cast<unsigned __int128>(hv.lower);
+            out = static_cast<__int128>(u);
+            return true;
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+hugeint_t Int128ToHugeint(__int128 v) {
+    const unsigned __int128 u = static_cast<unsigned __int128>(v);
+    hugeint_t h;
+    h.lower = static_cast<uint64_t>(u);
+    h.upper = static_cast<int64_t>(u >> 64);
+    return h;
+}
+
+Value Int128ToTypedValue(__int128 sum, const LogicalType &target_type) {
+    switch (target_type.id()) {
+    case LogicalTypeId::HUGEINT:
+        return Value::HUGEINT(Int128ToHugeint(sum));
+    case LogicalTypeId::BIGINT:
+        return Value::BIGINT(static_cast<int64_t>(sum));
+    case LogicalTypeId::INTEGER:
+        return Value::INTEGER(static_cast<int32_t>(sum));
+    case LogicalTypeId::SMALLINT:
+        return Value::SMALLINT(static_cast<int16_t>(sum));
+    case LogicalTypeId::TINYINT:
+        return Value::TINYINT(static_cast<int8_t>(sum));
+    case LogicalTypeId::DOUBLE:
+        return Value::DOUBLE(static_cast<double>(sum));
+    case LogicalTypeId::FLOAT:
+        return Value::FLOAT(static_cast<float>(sum));
+    case LogicalTypeId::DECIMAL: {
+        const uint8_t width = DecimalType::GetWidth(target_type);
+        const uint8_t scale = DecimalType::GetScale(target_type);
+        return Value::DECIMAL(Int128ToHugeint(sum), width, scale);
+    }
+    default:
+        return Value::HUGEINT(Int128ToHugeint(sum)).DefaultCastAs(target_type);
+    }
+}
+
+struct StreamingAggAccumulator {
+    StreamingAggKind kind;
+    LogicalType output_type;
+    int64_t count;
+    __int128 sum_i128;
+    double sum_f64;
+    bool use_f64;
+    bool has_minmax;
+    Value minmax_val;
+    std::unordered_map<uint64_t, std::vector<Value>> distinct_buckets;
+
+    StreamingAggAccumulator(StreamingAggKind k, const LogicalType &out_t)
+        : kind(k),
+          output_type(out_t),
+          count(0),
+          sum_i128(0),
+          sum_f64(0.0),
+          use_f64(out_t.id() == LogicalTypeId::DOUBLE || out_t.id() == LogicalTypeId::FLOAT),
+          has_minmax(false) {}
+
+    void Update(const Value &val) {
+        if (kind == StreamingAggKind::COUNT_STAR) {
+            ++count;
+            return;
+        }
+        if (val.IsNull()) {
+            return;
+        }
+        switch (kind) {
+        case StreamingAggKind::COUNT_COL:
+            ++count;
+            break;
+        case StreamingAggKind::COUNT_DISTINCT: {
+            const uint64_t h = static_cast<uint64_t>(val.Hash());
+            std::vector<Value> &bucket = distinct_buckets[h];
+            for (size_t i = 0; i < bucket.size(); ++i) {
+                if (Value::NotDistinctFrom(bucket[i], val)) {
+                    return;
+                }
+            }
+            bucket.push_back(val.Copy());
+            ++count;
+            break;
+        }
+        case StreamingAggKind::SUM: {
+            ++count;
+            if (!use_f64) {
+                __int128 i128 = 0;
+                if (ValueToInt128(val, i128)) {
+                    sum_i128 += i128;
+                } else {
+                    use_f64 = true;
+                    sum_f64 = static_cast<double>(sum_i128) + val.GetValue<double>();
+                }
+            } else {
+                sum_f64 += val.GetValue<double>();
+            }
+            break;
+        }
+        case StreamingAggKind::AVG: {
+            ++count;
+            __int128 i128 = 0;
+            if (ValueToInt128(val, i128)) {
+                sum_f64 += static_cast<double>(i128);
+            } else {
+                sum_f64 += val.GetValue<double>();
+            }
+            break;
+        }
+        case StreamingAggKind::MIN:
+            ++count;
+            if (!has_minmax || val < minmax_val) {
+                minmax_val = val.Copy();
+                has_minmax = true;
+            }
+            break;
+        case StreamingAggKind::MAX:
+            ++count;
+            if (!has_minmax || minmax_val < val) {
+                minmax_val = val.Copy();
+                has_minmax = true;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+
+    Value Finalize() const {
+        switch (kind) {
+        case StreamingAggKind::COUNT_STAR:
+        case StreamingAggKind::COUNT_COL:
+        case StreamingAggKind::COUNT_DISTINCT:
+            return Value::BIGINT(count);
+        case StreamingAggKind::SUM:
+            if (count == 0) {
+                return Value(output_type);
+            }
+            if (use_f64) {
+                if (output_type.id() == LogicalTypeId::FLOAT) {
+                    return Value::FLOAT(static_cast<float>(sum_f64));
+                }
+                return Value::DOUBLE(sum_f64);
+            }
+            return Int128ToTypedValue(sum_i128, output_type);
+        case StreamingAggKind::AVG:
+            if (count == 0) {
+                return Value(output_type);
+            }
+            return Value::DOUBLE(sum_f64 / static_cast<double>(count));
+        case StreamingAggKind::MIN:
+        case StreamingAggKind::MAX:
+            if (!has_minmax) {
+                return Value(output_type);
+            }
+            if (minmax_val.type() == output_type) {
+                return minmax_val.Copy();
+            }
+            return minmax_val.DefaultCastAs(output_type);
+        default:
+            return Value(output_type);
+        }
+    }
+};
+
+void ExecuteFilterStage(ClientContext &context, const ColumnDataCollection &input,
+                        const FragmentStreamingStage &stage, ColumnDataCollection &output) {
+    vector<unique_ptr<ExpressionExecutor>> pred_execs;
+    pred_execs.reserve(stage.predicates.size());
+    for (size_t p = 0; p < stage.predicates.size(); ++p) {
+        pred_execs.push_back(make_uniq<ExpressionExecutor>(context, *stage.predicates[p]));
+    }
+
+    ColumnDataScanState scan_state;
+    input.InitializeScan(scan_state);
+    DataChunk in_chunk;
+    input.InitializeScanChunk(in_chunk);
+
+    DataChunk out_chunk;
+    out_chunk.Initialize(context, stage.output_types);
+
+    SelectionVector sel_a(STANDARD_VECTOR_SIZE);
+    SelectionVector sel_b(STANDARD_VECTOR_SIZE);
+
+    while (input.Scan(scan_state, in_chunk)) {
+        idx_t count = in_chunk.size();
+        if (count == 0) {
+            continue;
+        }
+        SelectionVector *cur_sel = nullptr;
+        SelectionVector *next_sel = &sel_a;
+        for (size_t p = 0; p < pred_execs.size() && count > 0; ++p) {
+            count = pred_execs[p]->SelectExpression(
+                in_chunk, *next_sel, optional_ptr<SelectionVector>(cur_sel), count);
+            cur_sel = next_sel;
+            next_sel = (next_sel == &sel_a) ? &sel_b : &sel_a;
+        }
+        if (count == 0) {
+            continue;
+        }
+        out_chunk.Reset();
+        if (!stage.projection_map.empty()) {
+            for (idx_t c = 0; c < stage.projection_map.size(); ++c) {
+                const idx_t src_col = stage.projection_map[c];
+                if (cur_sel) {
+                    out_chunk.data[c].Slice(in_chunk.data[src_col], *cur_sel, count);
+                } else {
+                    out_chunk.data[c].Reference(in_chunk.data[src_col]);
+                }
+            }
+        } else {
+            for (idx_t c = 0; c < in_chunk.ColumnCount(); ++c) {
+                if (cur_sel) {
+                    out_chunk.data[c].Slice(in_chunk.data[c], *cur_sel, count);
+                } else {
+                    out_chunk.data[c].Reference(in_chunk.data[c]);
+                }
+            }
+        }
+        out_chunk.SetCardinality(count);
+        out_chunk.Flatten();
+        output.Append(out_chunk);
+    }
+}
+
+void ExecuteProjectionStage(ClientContext &context, const ColumnDataCollection &input,
+                            const FragmentStreamingStage &stage, ColumnDataCollection &output) {
+    ExpressionExecutor exec(context, stage.projections);
+
+    ColumnDataScanState scan_state;
+    input.InitializeScan(scan_state);
+    DataChunk in_chunk;
+    input.InitializeScanChunk(in_chunk);
+
+    DataChunk out_chunk;
+    out_chunk.Initialize(context, stage.output_types);
+
+    while (input.Scan(scan_state, in_chunk)) {
+        if (in_chunk.size() == 0) {
+            continue;
+        }
+        out_chunk.Reset();
+        exec.Execute(in_chunk, out_chunk);
+        out_chunk.Flatten();
+        output.Append(out_chunk);
+    }
+}
+
+void ExecuteLimitStage(ClientContext &context, const ColumnDataCollection &input,
+                       const FragmentStreamingStage &stage, ColumnDataCollection &output) {
+    const idx_t skip = stage.offset > 0 ? static_cast<idx_t>(stage.offset) : 0;
+    const bool has_limit = stage.limit >= 0;
+    const idx_t max_emit = has_limit ? static_cast<idx_t>(stage.limit) : 0;
+
+    if (has_limit && max_emit == 0) {
+        return;
+    }
+
+    ColumnDataScanState scan_state;
+    input.InitializeScan(scan_state);
+    DataChunk in_chunk;
+    input.InitializeScanChunk(in_chunk);
+
+    DataChunk out_chunk;
+    out_chunk.Initialize(context, stage.output_types);
+
+    idx_t seen = 0;
+    idx_t emitted = 0;
+    while (input.Scan(scan_state, in_chunk)) {
+        const idx_t n = in_chunk.size();
+        if (n == 0) {
+            continue;
+        }
+        if (seen + n <= skip) {
+            seen += n;
+            continue;
+        }
+        const idx_t start = (seen < skip) ? (skip - seen) : 0;
+        idx_t take = n - start;
+        if (has_limit && emitted + take > max_emit) {
+            take = max_emit - emitted;
+        }
+        seen += n;
+        if (take == 0) {
+            break;
+        }
+        out_chunk.Reset();
+        if (start == 0 && take == n) {
+            for (idx_t c = 0; c < in_chunk.ColumnCount(); ++c) {
+                out_chunk.data[c].Reference(in_chunk.data[c]);
+            }
+            out_chunk.SetCardinality(take);
+        } else {
+            SelectionVector sel(take);
+            for (idx_t i = 0; i < take; ++i) {
+                sel.set_index(i, start + i);
+            }
+            for (idx_t c = 0; c < in_chunk.ColumnCount(); ++c) {
+                out_chunk.data[c].Slice(in_chunk.data[c], sel, take);
+            }
+            out_chunk.SetCardinality(take);
+        }
+        out_chunk.Flatten();
+        output.Append(out_chunk);
+        emitted += take;
+        if (has_limit && emitted >= max_emit) {
+            break;
+        }
+    }
+}
+
+void ExecuteDistinctStage(ClientContext &context, const ColumnDataCollection &input,
+                          const FragmentStreamingStage &stage, ColumnDataCollection &output) {
+    const bool has_targets = !stage.distinct_targets.empty();
+    unique_ptr<ExpressionExecutor> target_exec;
+    vector<LogicalType> target_types;
+    if (has_targets) {
+        target_exec = make_uniq<ExpressionExecutor>(context, stage.distinct_targets);
+        for (size_t i = 0; i < stage.distinct_targets.size(); ++i) {
+            target_types.push_back(stage.distinct_targets[i]->return_type);
+        }
+    }
+
+    ColumnDataScanState scan_state;
+    input.InitializeScan(scan_state);
+    DataChunk in_chunk;
+    input.InitializeScanChunk(in_chunk);
+
+    DataChunk key_chunk;
+    if (has_targets) {
+        key_chunk.Initialize(context, target_types);
+    }
+
+    std::vector<std::vector<Value>> seen_keys;
+    std::unordered_map<uint64_t, std::vector<size_t>> hash_buckets;
+
+    DataChunk out_chunk;
+    out_chunk.Initialize(context, stage.output_types);
+    SelectionVector keep_sel(STANDARD_VECTOR_SIZE);
+
+    while (input.Scan(scan_state, in_chunk)) {
+        const idx_t n = in_chunk.size();
+        if (n == 0) {
+            continue;
+        }
+        DataChunk *keys_src = &in_chunk;
+        if (has_targets) {
+            key_chunk.Reset();
+            target_exec->Execute(in_chunk, key_chunk);
+            keys_src = &key_chunk;
+        }
+
+        idx_t keep_count = 0;
+        const idx_t key_cols = keys_src->ColumnCount();
+        for (idx_t r = 0; r < n; ++r) {
+            std::vector<Value> tuple;
+            tuple.reserve(key_cols);
+            for (idx_t c = 0; c < key_cols; ++c) {
+                tuple.push_back(keys_src->GetValue(c, r));
+            }
+            const uint64_t h = HashValueTuple(tuple);
+            std::vector<size_t> &bucket = hash_buckets[h];
+            bool duplicate = false;
+            for (size_t b = 0; b < bucket.size(); ++b) {
+                if (ValueTupleNotDistinct(seen_keys[bucket[b]], tuple)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                const size_t idx = seen_keys.size();
+                seen_keys.push_back(std::move(tuple));
+                bucket.push_back(idx);
+                keep_sel.set_index(keep_count++, r);
+            }
+        }
+        if (keep_count > 0) {
+            out_chunk.Reset();
+            for (idx_t c = 0; c < in_chunk.ColumnCount(); ++c) {
+                out_chunk.data[c].Slice(in_chunk.data[c], keep_sel, keep_count);
+            }
+            out_chunk.SetCardinality(keep_count);
+            out_chunk.Flatten();
+            output.Append(out_chunk);
+        }
+    }
+}
+
+void ExecuteOrderOrTopNStage(ClientContext &context, const ColumnDataCollection &input,
+                             const FragmentStreamingStage &stage, ColumnDataCollection &output) {
+    const size_t num_orders = stage.orders.size();
+    vector<LogicalType> key_types;
+    key_types.reserve(num_orders);
+    ExpressionExecutor key_exec(context);
+    for (size_t i = 0; i < num_orders; ++i) {
+        key_exec.AddExpression(*stage.orders[i].expression);
+        key_types.push_back(stage.orders[i].expression->return_type);
+    }
+
+    ColumnDataScanState scan_state;
+    input.InitializeScan(scan_state);
+    DataChunk in_chunk;
+    input.InitializeScanChunk(in_chunk);
+
+    DataChunk key_chunk;
+    if (num_orders > 0) {
+        key_chunk.Initialize(context, key_types);
+    }
+
+    std::vector<std::vector<Value>> payload_rows;
+    std::vector<std::vector<Value>> sort_keys;
+    const idx_t in_cols = input.ColumnCount();
+    const bool has_proj = !stage.order_projections.empty();
+    const idx_t out_cols = has_proj ? stage.order_projections.size() : in_cols;
+
+    while (input.Scan(scan_state, in_chunk)) {
+        const idx_t n = in_chunk.size();
+        if (n == 0) {
+            continue;
+        }
+        if (num_orders > 0) {
+            key_chunk.Reset();
+            key_exec.Execute(in_chunk, key_chunk);
+        }
+        for (idx_t r = 0; r < n; ++r) {
+            std::vector<Value> row;
+            row.reserve(out_cols);
+            for (idx_t c = 0; c < out_cols; ++c) {
+                const idx_t src_c = has_proj ? stage.order_projections[c] : c;
+                row.push_back(in_chunk.GetValue(src_c, r));
+            }
+            payload_rows.push_back(std::move(row));
+
+            std::vector<Value> krow;
+            krow.reserve(num_orders);
+            for (size_t k = 0; k < num_orders; ++k) {
+                krow.push_back(key_chunk.GetValue(static_cast<idx_t>(k), r));
+            }
+            sort_keys.push_back(std::move(krow));
+        }
+    }
+
+    const size_t total = payload_rows.size();
+    if (total == 0) {
+        return;
+    }
+
+    std::vector<size_t> row_order(total);
+    for (size_t i = 0; i < total; ++i) {
+        row_order[i] = i;
+    }
+
+    struct OrderRowComparator {
+        const std::vector<std::vector<Value>> &keys;
+        const vector<BoundOrderByNode> &orders;
+
+        OrderRowComparator(const std::vector<std::vector<Value>> &k,
+                           const vector<BoundOrderByNode> &o)
+            : keys(k), orders(o) {}
+
+        bool operator()(size_t lhs, size_t rhs) const {
+            for (size_t k = 0; k < orders.size(); ++k) {
+                const Value &a = keys[lhs][k];
+                const Value &b = keys[rhs][k];
+                const bool a_null = a.IsNull();
+                const bool b_null = b.IsNull();
+                if (a_null || b_null) {
+                    if (a_null && b_null) {
+                        continue;
+                    }
+                    const bool nulls_first = orders[k].null_order == OrderByNullType::NULLS_FIRST;
+                    return nulls_first ? a_null : b_null;
+                }
+                if (a == b) {
+                    continue;
+                }
+                const bool desc = orders[k].type == OrderType::DESCENDING;
+                return desc ? (b < a) : (a < b);
+            }
+            return false;
+        }
+    };
+
+    if (num_orders > 0) {
+        std::stable_sort(row_order.begin(), row_order.end(),
+                         OrderRowComparator(sort_keys, stage.orders));
+    }
+
+    const size_t start = stage.offset > 0 ? static_cast<size_t>(stage.offset) : 0;
+    if (start >= total) {
+        return;
+    }
+    size_t end = total;
+    if (stage.limit >= 0) {
+        const size_t lim = static_cast<size_t>(stage.limit);
+        if (lim < end - start) {
+            end = start + lim;
+        }
+    }
+
+    DataChunk out_chunk;
+    out_chunk.Initialize(context, stage.output_types);
+    for (size_t pos = start; pos < end;) {
+        const idx_t batch = static_cast<idx_t>(
+            std::min<size_t>(static_cast<size_t>(STANDARD_VECTOR_SIZE), end - pos));
+        out_chunk.Reset();
+        for (idx_t r = 0; r < batch; ++r) {
+            const std::vector<Value> &row = payload_rows[row_order[pos + static_cast<size_t>(r)]];
+            for (idx_t c = 0; c < out_cols; ++c) {
+                out_chunk.SetValue(c, r, row[c]);
+            }
+        }
+        out_chunk.SetCardinality(batch);
+        output.Append(out_chunk);
+        pos += static_cast<size_t>(batch);
+    }
+}
+
+void ExecuteAggregateStage(ClientContext &context, const ColumnDataCollection &input,
+                           const FragmentStreamingStage &stage, ColumnDataCollection &output) {
+    const size_t num_groups = stage.group_exprs.size();
+    const size_t num_aggs = stage.aggregates.size();
+
+    unique_ptr<ExpressionExecutor> group_exec;
+    vector<LogicalType> group_types;
+    if (num_groups > 0) {
+        group_exec = make_uniq<ExpressionExecutor>(context, stage.group_exprs);
+        for (size_t g = 0; g < num_groups; ++g) {
+            group_types.push_back(stage.group_exprs[g]->return_type);
+        }
+    }
+
+    vector<unique_ptr<ExpressionExecutor>> agg_execs;
+    vector<LogicalType> agg_in_types;
+    agg_execs.reserve(num_aggs);
+    agg_in_types.reserve(num_aggs);
+    for (size_t a = 0; a < num_aggs; ++a) {
+        if (stage.aggregates[a].input_expr) {
+            agg_execs.push_back(
+                make_uniq<ExpressionExecutor>(context, *stage.aggregates[a].input_expr));
+            agg_in_types.push_back(stage.aggregates[a].input_expr->return_type);
+        } else {
+            agg_execs.push_back(unique_ptr<ExpressionExecutor>());
+            agg_in_types.push_back(LogicalType::SQLNULL);
+        }
+    }
+
+    struct GroupEntry {
+        std::vector<Value> keys;
+        std::vector<StreamingAggAccumulator> accs;
+    };
+    std::vector<GroupEntry> groups;
+    std::unordered_map<uint64_t, std::vector<size_t>> hash_buckets;
+
+    auto make_group_entry = [&](const std::vector<Value> &keys) -> size_t {
+        const size_t idx = groups.size();
+        groups.emplace_back();
+        GroupEntry &entry = groups.back();
+        entry.keys = keys;
+        entry.accs.reserve(num_aggs);
+        for (size_t a = 0; a < num_aggs; ++a) {
+            entry.accs.emplace_back(stage.aggregates[a].kind, stage.aggregates[a].output_type);
+        }
+        return idx;
+    };
+
+    if (num_groups == 0) {
+        std::vector<Value> empty_key;
+        make_group_entry(empty_key);
+    }
+
+    ColumnDataScanState scan_state;
+    input.InitializeScan(scan_state);
+    DataChunk in_chunk;
+    input.InitializeScanChunk(in_chunk);
+
+    DataChunk group_chunk;
+    if (num_groups > 0) {
+        group_chunk.Initialize(context, group_types);
+    }
+
+    vector<unique_ptr<Vector>> agg_vecs;
+    agg_vecs.reserve(num_aggs);
+    for (size_t a = 0; a < num_aggs; ++a) {
+        if (agg_execs[a]) {
+            agg_vecs.push_back(make_uniq<Vector>(agg_in_types[a]));
+        } else {
+            agg_vecs.push_back(unique_ptr<Vector>());
+        }
+    }
+
+    while (input.Scan(scan_state, in_chunk)) {
+        const idx_t n = in_chunk.size();
+        if (n == 0) {
+            continue;
+        }
+        if (num_groups > 0) {
+            group_chunk.Reset();
+            group_exec->Execute(in_chunk, group_chunk);
+        }
+        for (size_t a = 0; a < num_aggs; ++a) {
+            if (agg_execs[a]) {
+                agg_vecs[a] = make_uniq<Vector>(agg_in_types[a]);
+                agg_execs[a]->ExecuteExpression(in_chunk, *agg_vecs[a]);
+            }
+        }
+
+        for (idx_t r = 0; r < n; ++r) {
+            size_t group_idx = 0;
+            if (num_groups > 0) {
+                std::vector<Value> krow;
+                krow.reserve(num_groups);
+                for (size_t g = 0; g < num_groups; ++g) {
+                    krow.push_back(group_chunk.GetValue(static_cast<idx_t>(g), r));
+                }
+                const uint64_t h = HashValueTuple(krow);
+                std::vector<size_t> &bucket = hash_buckets[h];
+                bool found = false;
+                for (size_t b = 0; b < bucket.size(); ++b) {
+                    if (ValueTupleNotDistinct(groups[bucket[b]].keys, krow)) {
+                        group_idx = bucket[b];
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    group_idx = make_group_entry(krow);
+                    bucket.push_back(group_idx);
+                }
+            }
+            GroupEntry &entry = groups[group_idx];
+            for (size_t a = 0; a < num_aggs; ++a) {
+                if (stage.aggregates[a].kind == StreamingAggKind::COUNT_STAR) {
+                    entry.accs[a].Update(Value());
+                } else {
+                    entry.accs[a].Update(agg_vecs[a]->GetValue(r));
+                }
+            }
+        }
+    }
+
+    DataChunk out_chunk;
+    out_chunk.Initialize(context, stage.output_types);
+    const size_t total = groups.size();
+    for (size_t pos = 0; pos < total;) {
+        const idx_t batch = static_cast<idx_t>(
+            std::min<size_t>(static_cast<size_t>(STANDARD_VECTOR_SIZE), total - pos));
+        out_chunk.Reset();
+        for (idx_t r = 0; r < batch; ++r) {
+            const GroupEntry &entry = groups[pos + static_cast<size_t>(r)];
+            for (size_t g = 0; g < num_groups; ++g) {
+                out_chunk.SetValue(static_cast<idx_t>(g), r, entry.keys[g]);
+            }
+            for (size_t a = 0; a < num_aggs; ++a) {
+                out_chunk.SetValue(static_cast<idx_t>(num_groups + a), r, entry.accs[a].Finalize());
+            }
+        }
+        out_chunk.SetCardinality(batch);
+        output.Append(out_chunk);
+        pos += static_cast<size_t>(batch);
+    }
+}
+
+void ExecuteStreamingStage(ClientContext &context, const ColumnDataCollection &input,
+                           const FragmentStreamingStage &stage, ColumnDataCollection &output) {
+    switch (stage.kind) {
+    case StreamingStageKind::PASSTHROUGH: {
+        ColumnDataScanState scan_state;
+        input.InitializeScan(scan_state);
+        DataChunk chunk;
+        input.InitializeScanChunk(chunk);
+        while (input.Scan(scan_state, chunk)) {
+            if (chunk.size() > 0) {
+                output.Append(chunk);
+            }
+        }
+        break;
+    }
+    case StreamingStageKind::FILTER:
+        ExecuteFilterStage(context, input, stage, output);
+        break;
+    case StreamingStageKind::PROJECTION:
+        ExecuteProjectionStage(context, input, stage, output);
+        break;
+    case StreamingStageKind::AGGREGATE:
+        ExecuteAggregateStage(context, input, stage, output);
+        break;
+    case StreamingStageKind::ORDER:
+    case StreamingStageKind::TOP_N:
+        ExecuteOrderOrTopNStage(context, input, stage, output);
+        break;
+    case StreamingStageKind::LIMIT:
+        ExecuteLimitStage(context, input, stage, output);
+        break;
+    case StreamingStageKind::DISTINCT:
+        ExecuteDistinctStage(context, input, stage, output);
+        break;
+    default:
+        throw InternalException("Unsupported FragmentStreamingStage kind");
+    }
+}
+
+void ExecuteStreamingStages(ClientContext &context, const ColumnDataCollection &input,
+                            const vector<FragmentStreamingStage> &stages,
+                            ColumnDataCollection &final_output) {
+    if (stages.empty()) {
+        ColumnDataScanState scan_state;
+        input.InitializeScan(scan_state);
+        DataChunk chunk;
+        input.InitializeScanChunk(chunk);
+        while (input.Scan(scan_state, chunk)) {
+            if (chunk.size() > 0) {
+                final_output.Append(chunk);
+            }
+        }
+        return;
+    }
+
+    const ColumnDataCollection *current = &input;
+    unique_ptr<ColumnDataCollection> intermediate;
+    for (size_t i = 0; i < stages.size(); ++i) {
+        const bool is_last = (i + 1 == stages.size());
+        if (is_last) {
+            ExecuteStreamingStage(context, *current, stages[i], final_output);
+        } else {
+            unique_ptr<ColumnDataCollection> next_buf =
+                make_uniq<ColumnDataCollection>(context, stages[i].output_types);
+            ExecuteStreamingStage(context, *current, stages[i], *next_buf);
+            intermediate = std::move(next_buf);
+            current = intermediate.get();
+        }
+    }
+}
+
+void ScanLeafSourceIntoCollection(ExecutionContext &exec_ctx,
+                                  const FragmentLeafSourceSpec &leaf_spec,
+                                  ColumnDataCollection &out_collection) {
+    if (!leaf_spec.table_function.function) {
+        throw InternalException("PhysicalGpuFragmentSource missing table scan function");
+    }
+
+    unique_ptr<GlobalTableFunctionState> global_state;
+    unique_ptr<LocalTableFunctionState> local_state;
+
+    TableFunctionInitInput init_input(leaf_spec.bind_data.get(), leaf_spec.column_ids,
+                                      leaf_spec.projection_ids, leaf_spec.table_filters.get());
+    if (leaf_spec.table_function.init_global) {
+        global_state = leaf_spec.table_function.init_global(exec_ctx.client, init_input);
+    }
+    if (leaf_spec.table_function.init_local) {
+        local_state =
+            leaf_spec.table_function.init_local(exec_ctx, init_input, global_state.get());
+    }
+
+    DataChunk scan_chunk;
+    scan_chunk.Initialize(exec_ctx.client, leaf_spec.scan_types);
+
+    for (;;) {
+        scan_chunk.Reset();
+        TableFunctionInput tf_input(leaf_spec.bind_data.get(), local_state.get(),
+                                    global_state.get());
+        leaf_spec.table_function.function(exec_ctx.client, tf_input, scan_chunk);
+        if (scan_chunk.size() == 0) {
+            break;
+        }
+        scan_chunk.Flatten();
+        out_collection.Append(scan_chunk);
+    }
+}
+
+void ResolveStageExpressions(ColumnBindingResolver &res, FragmentStreamingStage &stage) {
+    for (size_t i = 0; i < stage.predicates.size(); ++i) {
+        res.VisitExpression(&stage.predicates[i]);
+    }
+    for (size_t i = 0; i < stage.projections.size(); ++i) {
+        res.VisitExpression(&stage.projections[i]);
+    }
+    for (size_t i = 0; i < stage.group_exprs.size(); ++i) {
+        res.VisitExpression(&stage.group_exprs[i]);
+    }
+    for (size_t i = 0; i < stage.aggregates.size(); ++i) {
+        if (stage.aggregates[i].input_expr) {
+            res.VisitExpression(&stage.aggregates[i].input_expr);
+        }
+    }
+    for (size_t i = 0; i < stage.orders.size(); ++i) {
+        res.VisitExpression(&stage.orders[i].expression);
+    }
+    for (size_t i = 0; i < stage.distinct_targets.size(); ++i) {
+        res.VisitExpression(&stage.distinct_targets[i]);
+    }
+}
+
+struct GpuFragmentLeafGlobalSourceState : public GlobalSourceState {
+    GpuFragmentLeafGlobalSourceState(ClientContext &context, const vector<LogicalType> &types)
+        : init_done(false), used_cpu_fallback(false), output(context, types) {}
+
+    idx_t MaxThreads() override {
+        return 1;
+    }
+
+    std::mutex init_mu;
+    std::atomic<bool> init_done;
+    std::exception_ptr init_error;
+    bool used_cpu_fallback;
+    ColumnDataCollection output;
+    ColumnDataScanState scan_state;
+};
+
+struct GpuFragmentOperatorGlobalSinkState : public GlobalSinkState {
+    GpuFragmentOperatorGlobalSinkState(ClientContext &context,
+                                       const vector<LogicalType> &input_types,
+                                       const vector<LogicalType> &output_types)
+        : input_collection(context, input_types),
+          output_collection(context, output_types),
+          ingested_rows(0),
+          finalized(false),
+          used_cpu_fallback(false) {}
+
+    std::mutex mu;
+    ColumnDataCollection input_collection;
+    ColumnDataCollection output_collection;
+    idx_t ingested_rows;
+    bool finalized;
+    bool used_cpu_fallback;
+};
+
+struct GpuFragmentOperatorLocalSinkState : public LocalSinkState {
+    GpuFragmentOperatorLocalSinkState(ClientContext &context,
+                                      const vector<LogicalType> &input_types)
+        : local_input(context, input_types) {}
+
+    ColumnDataCollection local_input;
+};
+
+struct GpuFragmentOperatorGlobalSourceState : public GlobalSourceState {
+    GpuFragmentOperatorGlobalSourceState() : scan_initialized(false) {}
+
+    idx_t MaxThreads() override {
+        return 1;
+    }
+
+    bool scan_initialized;
+    ColumnDataScanState scan_state;
+};
+
+} // namespace
+
+bool IsFragmentForceCpuFallbackEnabled() {
+    if (IsTruthyEnvValue(std::getenv("FORCE_CPU_FALLBACK"))) {
+        return true;
+    }
+    return IsTruthyEnvValue(std::getenv("TQEX_GPU_SUBTREE_FORCE_CPU_FALLBACK"));
+}
+
+// ============================================================================
+// LogicalGpuFragment
+// ============================================================================
+
+LogicalGpuFragment::LogicalGpuFragment(vector<ColumnBinding> output_bindings_p,
+                                       vector<LogicalType> output_types_p,
+                                       idx_t estimated_rows_p,
+                                       shared_ptr<FragmentPlan> fragment_plan_p,
+                                       shared_ptr<FragmentLeafSourceSpec> leaf_spec_p,
+                                       shared_ptr<TqexClientContextState> hook_state_p)
+    : output_bindings(std::move(output_bindings_p)),
+      output_types(std::move(output_types_p)),
+      estimated_rows(estimated_rows_p),
+      fragment_plan(std::move(fragment_plan_p)),
+      leaf_spec(std::move(leaf_spec_p)),
+      hook_state(std::move(hook_state_p)) {
+    types = output_types;
+    has_estimated_cardinality = true;
+    estimated_cardinality = estimated_rows;
+}
+
+LogicalGpuFragment::LogicalGpuFragment(vector<ColumnBinding> output_bindings_p,
+                                       vector<LogicalType> output_types_p,
+                                       idx_t estimated_rows_p,
+                                       shared_ptr<FragmentPlan> fragment_plan_p,
+                                       shared_ptr<FragmentStreamingOpSpec> streaming_spec_p,
+                                       unique_ptr<LogicalOperator> child_p,
+                                       shared_ptr<TqexClientContextState> hook_state_p)
+    : output_bindings(std::move(output_bindings_p)),
+      output_types(std::move(output_types_p)),
+      estimated_rows(estimated_rows_p),
+      fragment_plan(std::move(fragment_plan_p)),
+      streaming_spec(std::move(streaming_spec_p)),
+      hook_state(std::move(hook_state_p)) {
+    types = output_types;
+    has_estimated_cardinality = true;
+    estimated_cardinality = estimated_rows;
+    if (child_p) {
+        children.push_back(std::move(child_p));
+    }
+}
+
+PhysicalOperator &LogicalGpuFragment::CreatePlan(ClientContext & /*context*/,
+                                                 PhysicalPlanGenerator &planner) {
+    if (children.empty()) {
+        if (fragment_plan) {
+            fragment_plan->native_physical_children = 0;
+        }
+        return planner.Make<PhysicalGpuFragmentSource>(output_types, estimated_rows, fragment_plan,
+                                                       leaf_spec, hook_state);
+    }
+
+    auto &op = planner.Make<PhysicalGpuFragmentOperator>(output_types, estimated_rows,
+                                                         fragment_plan, streaming_spec, hook_state);
+    for (size_t i = 0; i < children.size(); ++i) {
+        auto &child_plan = planner.CreatePlan(*children[i]);
+        op.children.push_back(child_plan);
+    }
+    if (fragment_plan) {
+        fragment_plan->native_physical_children = op.children.size();
+    }
+    return op;
+}
+
+vector<ColumnBinding> LogicalGpuFragment::GetColumnBindings() {
+    return output_bindings;
+}
+
+void LogicalGpuFragment::ResolveColumnBindings(ColumnBindingResolver &res,
+                                               vector<ColumnBinding> &bindings) {
+    if (!children.empty()) {
+        for (size_t i = 0; i < children.size(); ++i) {
+            res.VisitOperator(*children[i]);
+        }
+        if (streaming_spec && !streaming_spec->stages.empty()) {
+            ResolveStageExpressions(res, streaming_spec->stages[0]);
+        }
+    }
+    bindings = output_bindings;
+}
+
+vector<idx_t> LogicalGpuFragment::GetTableIndex() const {
+    vector<idx_t> result;
+    for (size_t i = 0; i < output_bindings.size(); ++i) {
+        if (std::find(result.begin(), result.end(), output_bindings[i].table_index) ==
+            result.end()) {
+            result.push_back(output_bindings[i].table_index);
+        }
+    }
+    return result;
+}
+
+idx_t LogicalGpuFragment::EstimateCardinality(ClientContext & /*context*/) {
+    return estimated_rows;
+}
+
+string LogicalGpuFragment::GetName() const {
+    if (!children.empty()) {
+        return "TQEX_GPU_FRAGMENT_OPERATOR";
+    }
+    if (fragment_plan && fragment_plan->IsWholeQuery()) {
+        return "TQEX_GPU_FRAGMENT_ROOT";
+    }
+    return "TQEX_GPU_FRAGMENT_SOURCE";
+}
+
+string LogicalGpuFragment::GetExtensionName() const {
+    return "tqex_planner";
+}
+
+InsertionOrderPreservingMap<string> LogicalGpuFragment::ParamsToString() const {
+    InsertionOrderPreservingMap<string> result;
+    result["mode"] = OwnershipModeLabel(fragment_plan, children.size());
+    result["backend"] = BackendLabel(fragment_plan);
+    result["children"] = std::to_string(children.size());
+    if (fragment_plan) {
+        result["nodes"] = std::to_string(fragment_plan->NodeCount());
+        if (!fragment_plan->selected_variant.empty()) {
+            result["variant"] = fragment_plan->selected_variant;
+        }
+    }
+    SetParamsEstimatedCardinality(result);
+    return result;
+}
+
+void LogicalGpuFragment::ResolveTypes() {
+    types = output_types;
+}
+
+// ============================================================================
+// PhysicalGpuFragmentSource (Childless Source: native_physical_children == 0)
+// ============================================================================
+
+PhysicalGpuFragmentSource::PhysicalGpuFragmentSource(
+    vector<LogicalType> types_p, idx_t estimated_cardinality_p,
+    shared_ptr<FragmentPlan> fragment_plan_p, shared_ptr<const FragmentLeafSourceSpec> leaf_spec_p,
+    shared_ptr<TqexClientContextState> hook_state_p)
+    : PhysicalOperator(PhysicalOperatorType::EXTENSION, std::move(types_p),
+                       estimated_cardinality_p),
+      fragment_plan(std::move(fragment_plan_p)),
+      leaf_spec(std::move(leaf_spec_p)),
+      hook_state(std::move(hook_state_p)) {
+    if (fragment_plan) {
+        fragment_plan->native_physical_children = 0;
+    }
+}
+
+bool PhysicalGpuFragmentSource::UsesBridgedNativePlan() const {
+    if (!fragment_plan || !fragment_plan->bridged_native_plan) {
+        return false;
+    }
+    const NativePlan &np = *fragment_plan->bridged_native_plan;
+    if (np.kind == NativePlanKind::CONSTANT_ROW || np.kind == NativePlanKind::EMPTY_RESULT) {
+        return true;
+    }
+    return static_cast<bool>(np.aggregate_backend);
+}
+
+string PhysicalGpuFragmentSource::GetName() const {
+    if (fragment_plan && fragment_plan->IsWholeQuery()) {
+        return "TQEX_GPU_FRAGMENT_ROOT";
+    }
+    return "TQEX_GPU_FRAGMENT_SOURCE";
+}
+
+InsertionOrderPreservingMap<string> PhysicalGpuFragmentSource::ParamsToString() const {
+    InsertionOrderPreservingMap<string> result;
+    result["mode"] = OwnershipModeLabel(fragment_plan, 0);
+    result["backend"] = BackendLabel(fragment_plan);
+    result["children"] = "0";
+    if (fragment_plan) {
+        result["nodes"] = std::to_string(fragment_plan->NodeCount());
+        if (!fragment_plan->selected_variant.empty()) {
+            result["variant"] = fragment_plan->selected_variant;
+        }
+    }
+    return result;
+}
+
+unique_ptr<GlobalSourceState>
+PhysicalGpuFragmentSource::GetGlobalSourceState(ClientContext &context) const {
+    auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
+                                  : shared_ptr<TqexStorageStatsState>();
+    ScopedStorageStatsContext stats_guard(stats_state.get());
+    tqex::ResetStorageStats();
+    const StorageBackendKind backend_kind = PlanStorageBackend(fragment_plan, leaf_spec);
+    tqex::SetStorageBackend(StorageBackendKindToName(backend_kind));
+
+    if (UsesBridgedNativePlan()) {
+        try {
+            auto state = make_uniq<exec_detail::TqexExecutionSourceState>(
+                context, *fragment_plan->bridged_native_plan, hook_state);
+            return std::move(state);
+        } catch (const std::exception &ex) {
+            if (hook_state) {
+                hook_state->RecordNativeError(ex.what());
+            }
+            throw;
+        }
+    }
+    return make_uniq<GpuFragmentLeafGlobalSourceState>(context, types);
+}
+
+unique_ptr<LocalSourceState>
+PhysicalGpuFragmentSource::GetLocalSourceState(ExecutionContext &context,
+                                               GlobalSourceState &global_state) const {
+    auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
+                                  : shared_ptr<TqexStorageStatsState>();
+    ScopedStorageStatsContext stats_guard(stats_state.get());
+
+    if (UsesBridgedNativePlan()) {
+        try {
+            return make_uniq<exec_detail::TqexExecutionLocalSourceState>(
+                context, global_state.Cast<exec_detail::TqexExecutionSourceState>(),
+                *fragment_plan->bridged_native_plan);
+        } catch (const std::exception &ex) {
+            if (hook_state) {
+                hook_state->RecordNativeError(ex.what());
+            }
+            throw;
+        }
+    }
+    return make_uniq<LocalSourceState>();
+}
+
+SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, DataChunk &chunk,
+                                                    OperatorSourceInput &input) const {
+    auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
+                                  : shared_ptr<TqexStorageStatsState>();
+    ScopedStorageStatsContext stats_guard(stats_state.get());
+
+    if (UsesBridgedNativePlan()) {
+        const auto res = exec_detail::ExecuteNativeReadData(
+            context, chunk, input, fragment_plan->bridged_native_plan.get(), hook_state);
+        fragment_plan->bridged_native_plan->aggregate_backend.Wait();
+        return res;
+    }
+
+    auto &gstate = input.global_state.Cast<GpuFragmentLeafGlobalSourceState>();
+    if (!gstate.init_done.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(gstate.init_mu);
+        if (!gstate.init_done.load(std::memory_order_relaxed)) {
+            try {
+                if (!leaf_spec) {
+                    throw InternalException(
+                        "PhysicalGpuFragmentSource missing both bridged NativePlan and leaf spec");
+                }
+                const bool force_cpu = IsFragmentForceCpuFallbackEnabled();
+                gstate.used_cpu_fallback = force_cpu;
+
+                ColumnDataCollection scanned(context.client, leaf_spec->scan_types);
+                ScanLeafSourceIntoCollection(context, *leaf_spec, scanned);
+                ExecuteStreamingStages(context.client, scanned, leaf_spec->stages, gstate.output);
+                gstate.output.InitializeScan(gstate.scan_state);
+
+                if (hook_state) {
+                    if (force_cpu) {
+                        hook_state->RecordCpuFallbackExecution();
+                        const string fb_tier("duckdb_fallback");
+                        const string fb_family("subtree_cpu_fallback");
+                        hook_state->RecordExecutionPath(fb_tier, fb_family);
+                    } else {
+                        const TqexExecutionMode req_mode =
+                            (fragment_plan && fragment_plan->IsWholeQuery())
+                                ? TqexExecutionMode::TQEX_GPU
+                                : TqexExecutionMode::AUTO;
+                        hook_state->RecordSupportDecision(
+                            req_mode, "tqex",
+                            TqexSupportDecision(true, TqexSupportCode::SUPPORTED,
+                                                "GPU fragment leaf source"),
+                            0);
+                        const string tier_name("fused");
+                        const string family_name =
+                            (fragment_plan && !fragment_plan->operator_family.empty())
+                                ? fragment_plan->operator_family
+                                : string("subtree_grouped_fixed_multi_agg");
+                        hook_state->RecordExecutionPath(tier_name, family_name);
+                        if (fragment_plan && !fragment_plan->selected_variant.empty()) {
+                            hook_state->RecordPhysicalVariant(fragment_plan->selected_variant);
+                        }
+                    }
+                }
+            } catch (...) {
+                gstate.init_error = std::current_exception();
+            }
+            gstate.init_done.store(true, std::memory_order_release);
+        }
+    }
+    if (gstate.init_error) {
+        std::rethrow_exception(gstate.init_error);
+    }
+
+    if (!gstate.output.Scan(gstate.scan_state, chunk) || chunk.size() == 0) {
+        chunk.SetCardinality(0);
+        return SourceResultType::FINISHED;
+    }
+    return SourceResultType::HAVE_MORE_OUTPUT;
+}
+
+// ============================================================================
+// PhysicalGpuFragmentOperator (Non-Leaf Sink/Source: native_physical_children >= 1)
+// ============================================================================
+
+PhysicalGpuFragmentOperator::PhysicalGpuFragmentOperator(
+    vector<LogicalType> types_p, idx_t estimated_cardinality_p,
+    shared_ptr<FragmentPlan> fragment_plan_p,
+    shared_ptr<const FragmentStreamingOpSpec> streaming_spec_p,
+    shared_ptr<TqexClientContextState> hook_state_p)
+    : PhysicalOperator(PhysicalOperatorType::EXTENSION, std::move(types_p),
+                       estimated_cardinality_p),
+      fragment_plan(std::move(fragment_plan_p)),
+      streaming_spec(std::move(streaming_spec_p)),
+      hook_state(std::move(hook_state_p)) {}
+
+string PhysicalGpuFragmentOperator::GetName() const {
+    return "TQEX_GPU_FRAGMENT_OPERATOR";
+}
+
+InsertionOrderPreservingMap<string> PhysicalGpuFragmentOperator::ParamsToString() const {
+    InsertionOrderPreservingMap<string> result;
+    result["mode"] = OwnershipModeLabel(fragment_plan, children.size());
+    result["backend"] = BackendLabel(fragment_plan);
+    result["children"] = std::to_string(children.size());
+    if (fragment_plan) {
+        result["nodes"] = std::to_string(fragment_plan->NodeCount());
+        if (!fragment_plan->selected_variant.empty()) {
+            result["variant"] = fragment_plan->selected_variant;
+        }
+    }
+    return result;
+}
+
+unique_ptr<GlobalSinkState>
+PhysicalGpuFragmentOperator::GetGlobalSinkState(ClientContext &context) const {
+    auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
+                                  : shared_ptr<TqexStorageStatsState>();
+    ScopedStorageStatsContext stats_guard(stats_state.get());
+
+    const vector<LogicalType> &in_types =
+        (streaming_spec && !streaming_spec->input_types.empty())
+            ? streaming_spec->input_types
+            : (!children.empty() ? children[0].get().GetTypes() : types);
+    return make_uniq<GpuFragmentOperatorGlobalSinkState>(context, in_types, types);
+}
+
+unique_ptr<LocalSinkState>
+PhysicalGpuFragmentOperator::GetLocalSinkState(ExecutionContext &context) const {
+    const vector<LogicalType> &in_types =
+        (streaming_spec && !streaming_spec->input_types.empty())
+            ? streaming_spec->input_types
+            : (!children.empty() ? children[0].get().GetTypes() : types);
+    return make_uniq<GpuFragmentOperatorLocalSinkState>(context.client, in_types);
+}
+
+SinkResultType PhysicalGpuFragmentOperator::Sink(ExecutionContext & /*context*/, DataChunk &chunk,
+                                                 OperatorSinkInput &input) const {
+    auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
+                                  : shared_ptr<TqexStorageStatsState>();
+    ScopedStorageStatsContext stats_guard(stats_state.get());
+
+    if (chunk.size() > 0) {
+        auto &lstate = input.local_state.Cast<GpuFragmentOperatorLocalSinkState>();
+        lstate.local_input.Append(chunk);
+    }
+    return SinkResultType::NEED_MORE_INPUT;
+}
+
+SinkCombineResultType PhysicalGpuFragmentOperator::Combine(ExecutionContext & /*context*/,
+                                                           OperatorSinkCombineInput &input) const {
+    auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
+                                  : shared_ptr<TqexStorageStatsState>();
+    ScopedStorageStatsContext stats_guard(stats_state.get());
+
+    auto &gstate = input.global_state.Cast<GpuFragmentOperatorGlobalSinkState>();
+    auto &lstate = input.local_state.Cast<GpuFragmentOperatorLocalSinkState>();
+    if (lstate.local_input.Count() > 0) {
+        std::lock_guard<std::mutex> lk(gstate.mu);
+        gstate.ingested_rows += lstate.local_input.Count();
+        gstate.input_collection.Combine(lstate.local_input);
+    }
+    return SinkCombineResultType::FINISHED;
+}
+
+SinkFinalizeType PhysicalGpuFragmentOperator::Finalize(Pipeline & /*pipeline*/, Event & /*event*/,
+                                                       ClientContext &context,
+                                                       OperatorSinkFinalizeInput &input) const {
+    auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
+                                  : shared_ptr<TqexStorageStatsState>();
+    ScopedStorageStatsContext stats_guard(stats_state.get());
+
+    auto &gstate = input.global_state.Cast<GpuFragmentOperatorGlobalSinkState>();
+    const bool force_cpu = IsFragmentForceCpuFallbackEnabled();
+    gstate.used_cpu_fallback = force_cpu;
+
+    if (streaming_spec) {
+        ExecuteStreamingStages(context, gstate.input_collection, streaming_spec->stages,
+                               gstate.output_collection);
+    } else {
+        ColumnDataScanState scan_state;
+        gstate.input_collection.InitializeScan(scan_state);
+        DataChunk chunk;
+        gstate.input_collection.InitializeScanChunk(chunk);
+        while (gstate.input_collection.Scan(scan_state, chunk)) {
+            if (chunk.size() > 0) {
+                gstate.output_collection.Append(chunk);
+            }
+        }
+    }
+    gstate.finalized = true;
+
+    const idx_t phys_children = children.size();
+    if (fragment_plan) {
+        fragment_plan->native_physical_children = phys_children;
+    }
+    if (hook_state) {
+        if (force_cpu) {
+            hook_state->RecordCpuFallbackExecution();
+            hook_state->RecordSupportDecision(
+                TqexExecutionMode::AUTO, "tqex",
+                TqexSupportDecision(true, TqexSupportCode::SUPPORTED,
+                                    "GPU streaming fragment CPU fallback"),
+                phys_children);
+            const string fb_tier("duckdb_fallback");
+            const string fb_family("subtree_cpu_fallback");
+            hook_state->RecordExecutionPath(fb_tier, fb_family);
+        } else {
+            hook_state->RecordSupportDecision(
+                TqexExecutionMode::AUTO, "tqex",
+                TqexSupportDecision(true, TqexSupportCode::SUPPORTED,
+                                    "GPU streaming fragment operator"),
+                phys_children);
+            const string tier_name("fused");
+            const string family_name =
+                (fragment_plan && !fragment_plan->operator_family.empty())
+                    ? fragment_plan->operator_family
+                    : string("subtree_grouped_fixed_multi_agg");
+            hook_state->RecordExecutionPath(tier_name, family_name);
+            if (fragment_plan && !fragment_plan->selected_variant.empty()) {
+                hook_state->RecordPhysicalVariant(fragment_plan->selected_variant);
+            }
+        }
+    }
+    return SinkFinalizeType::READY;
+}
+
+unique_ptr<GlobalSourceState>
+PhysicalGpuFragmentOperator::GetGlobalSourceState(ClientContext & /*context*/) const {
+    auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
+                                  : shared_ptr<TqexStorageStatsState>();
+    ScopedStorageStatsContext stats_guard(stats_state.get());
+    return make_uniq<GpuFragmentOperatorGlobalSourceState>();
+}
+
+SourceResultType PhysicalGpuFragmentOperator::GetData(ExecutionContext & /*context*/,
+                                                      DataChunk &chunk,
+                                                      OperatorSourceInput &input) const {
+    auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
+                                  : shared_ptr<TqexStorageStatsState>();
+    ScopedStorageStatsContext stats_guard(stats_state.get());
+
+    auto &sstate = input.global_state.Cast<GpuFragmentOperatorGlobalSourceState>();
+    auto &sink = sink_state->Cast<GpuFragmentOperatorGlobalSinkState>();
+    if (!sstate.scan_initialized) {
+        sink.output_collection.InitializeScan(sstate.scan_state);
+        sstate.scan_initialized = true;
+    }
+    if (!sink.output_collection.Scan(sstate.scan_state, chunk) || chunk.size() == 0) {
+        chunk.SetCardinality(0);
+        return SourceResultType::FINISHED;
+    }
+    return SourceResultType::HAVE_MORE_OUTPUT;
+}
+
+// ============================================================================
+// Physical Plan Inspection Utilities
+// ============================================================================
+
+namespace {
+
+bool WalkPhysicalForFragments(const PhysicalOperator &op, bool check_source, bool check_operator) {
+    if (check_source && dynamic_cast<const PhysicalGpuFragmentSource *>(&op) != nullptr) {
+        return true;
+    }
+    if (check_operator && dynamic_cast<const PhysicalGpuFragmentOperator *>(&op) != nullptr) {
+        return true;
+    }
+    if (op.type == PhysicalOperatorType::PREPARE) {
+        const auto &prepare = op.Cast<PhysicalPrepare>();
+        if (prepare.prepared && prepare.prepared->physical_plan) {
+            return WalkPhysicalForFragments(prepare.prepared->physical_plan->Root(), check_source,
+                                            check_operator);
+        }
+        return false;
+    }
+    if (op.type == PhysicalOperatorType::EXECUTE) {
+        return WalkPhysicalForFragments(op.Cast<PhysicalExecute>().plan, check_source,
+                                        check_operator);
+    }
+    const auto kids = op.GetChildren();
+    for (size_t i = 0; i < kids.size(); ++i) {
+        if (WalkPhysicalForFragments(kids[i].get(), check_source, check_operator)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool PhysicalPlanContainsGpuFragment(const PhysicalOperator &op) {
+    return WalkPhysicalForFragments(op, true, true);
+}
+
+bool PhysicalPlanContainsGpuFragmentSource(const PhysicalOperator &op) {
+    return WalkPhysicalForFragments(op, true, false);
+}
+
+bool PhysicalPlanContainsGpuFragmentOperator(const PhysicalOperator &op) {
+    return WalkPhysicalForFragments(op, false, true);
+}
+
+idx_t CountGpuFragmentPhysicalChildren(const PhysicalOperator &op) {
+    idx_t total = 0;
+    if (const auto *frag_op = dynamic_cast<const PhysicalGpuFragmentOperator *>(&op)) {
+        total += frag_op->NativePhysicalChildren();
+    }
+    if (op.type == PhysicalOperatorType::PREPARE) {
+        const auto &prepare = op.Cast<PhysicalPrepare>();
+        if (prepare.prepared && prepare.prepared->physical_plan) {
+            return total + CountGpuFragmentPhysicalChildren(prepare.prepared->physical_plan->Root());
+        }
+        return total;
+    }
+    if (op.type == PhysicalOperatorType::EXECUTE) {
+        return total + CountGpuFragmentPhysicalChildren(op.Cast<PhysicalExecute>().plan);
+    }
+    const auto kids = op.GetChildren();
+    for (size_t i = 0; i < kids.size(); ++i) {
+        total += CountGpuFragmentPhysicalChildren(kids[i].get());
+    }
+    return total;
+}
+
+} // namespace tqex
+} // namespace duckdb
