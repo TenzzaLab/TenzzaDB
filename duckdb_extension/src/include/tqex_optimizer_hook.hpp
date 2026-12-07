@@ -93,6 +93,7 @@ struct TqexHookSnapshot {
     string column_page_cache_policy = "gpu";
     string kernel_tier = "none";
     string operator_family;
+    string physical_variant;
 };
 
 struct TqexSemanticFilterSignature {
@@ -226,6 +227,10 @@ public:
     void RecordNativeQueryPlan();
     void RecordNativeQueryExecution(NativePlanKind plan_kind);
     void RecordExecutionPath(string kernel_tier, string operator_family);
+    void RecordPhysicalVariant(string physical_variant_p) {
+        lock_guard<mutex> guard(state_lock);
+        state.physical_variant = std::move(physical_variant_p);
+    }
     void RecordNativeProfile(idx_t scan_time_ns, idx_t append_time_ns,
                              idx_t compute_time_ns);
     void RecordFusionDecision(TqexFusionPolicy policy, bool selected);
