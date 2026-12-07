@@ -1004,22 +1004,25 @@ int64_t NativeStageChainedExecutor::GroupPayload(bool peak) const {
                        *composite_group));
     }
     for (const auto &entry : lookup_states) {
+        const bool use_lookup_peak = peak && entry.second.building;
         if (entry.second.group) {
             payload = CheckedNativeStagePayloadAdd(
                 payload,
-                peak ? plan.aggregate_backend->GroupKeyPeakPayloadBytes(
-                           *entry.second.group)
-                     : plan.aggregate_backend->GroupKeyCurrentPayloadBytes(
-                           *entry.second.group));
+                use_lookup_peak
+                    ? plan.aggregate_backend->GroupKeyPeakPayloadBytes(
+                          *entry.second.group)
+                    : plan.aggregate_backend->GroupKeyCurrentPayloadBytes(
+                          *entry.second.group));
         } else if (entry.second.composite_group) {
             payload = CheckedNativeStagePayloadAdd(
                 payload,
-                peak ? plan.aggregate_backend
-                           ->CompositeGroupKeyPeakPayloadBytes(
-                               *entry.second.composite_group)
-                     : plan.aggregate_backend
-                           ->CompositeGroupKeyCurrentPayloadBytes(
-                               *entry.second.composite_group));
+                use_lookup_peak
+                    ? plan.aggregate_backend
+                          ->CompositeGroupKeyPeakPayloadBytes(
+                              *entry.second.composite_group)
+                    : plan.aggregate_backend
+                          ->CompositeGroupKeyCurrentPayloadBytes(
+                              *entry.second.composite_group));
         }
     }
     payload = CheckedNativeStagePayloadAdd(
@@ -1060,20 +1063,41 @@ int64_t NativeStageChainedExecutor::GroupedPayload() const {
 void NativeStageChainedExecutor::RequireLive(int64_t live_batches, int64_t workspace,
  const char *operation, bool group_peak,
  NativeStateId hash_peak_state) const {
-    auto requested = CheckedNativeStagePayloadAdd(
-        HashPayload(hash_peak_state != NATIVE_STAGE_INVALID_ID,
-                    hash_peak_state),
-        GroupPayload(group_peak));
-    requested = CheckedNativeStagePayloadAdd(requested, GroupedPayload());
+    const auto hash_p = HashPayload(hash_peak_state != NATIVE_STAGE_INVALID_ID,
+                                    hash_peak_state);
+    const auto group_p = GroupPayload(group_peak);
+    const auto grouped_p = GroupedPayload();
+    auto scache_p =
+        source_state
+            ? NumericCast<int64_t>(source_state->StageCachePayloadBytes())
+            : 0;
+    auto requested = CheckedNativeStagePayloadAdd(hash_p, group_p);
+    requested = CheckedNativeStagePayloadAdd(requested, grouped_p);
     requested = CheckedNativeStagePayloadAdd(requested, prepared_literals);
-    if (source_state) {
-        requested = CheckedNativeStagePayloadAdd(
-            requested,
-            NumericCast<int64_t>(source_state->StageCachePayloadBytes()));
-    }
+    requested = CheckedNativeStagePayloadAdd(requested, scache_p);
     requested = CheckedNativeStagePayloadAdd(requested, live_batches);
     requested = CheckedNativeStagePayloadAdd(requested, workspace);
-    RequireNativeStageLivePayload(requested, live_budget, operation);
+    // An optional in-progress stage scan cache must never OOM-kill the active query.
+    if (requested > live_budget && scache_p > 0 && source_state &&
+        source_state->stage_cache_build) {
+        source_state->stage_cache_disabled = true;
+        if (source_state->stage_cache_entry) {
+            source_state->stage_cache_entry->Clear();
+        }
+        requested -= scache_p;
+        scache_p = 0;
+    }
+    if (requested > live_budget) {
+        const string detail =
+            string(operation) + " [hash=" + std::to_string(hash_p) +
+            " group=" + std::to_string(group_p) +
+            " grouped=" + std::to_string(grouped_p) +
+            " lit=" + std::to_string(prepared_literals) +
+            " scache=" + std::to_string(scache_p) +
+            " batches=" + std::to_string(live_batches) +
+            " ws=" + std::to_string(workspace) + "]";
+        RequireNativeStageLivePayload(requested, live_budget, detail.c_str());
+    }
 }
 
 int64_t NativeStageChainedExecutor::ProjectedBatchPayloadUpper(
@@ -1444,13 +1468,25 @@ void NativeStageChainedExecutor::StreamScan(const NativeStageNode &node,
                  payload);
         if (source_state && source_state->stage_cache_build &&
             !source_state->stage_cache_disabled) {
-            plan.aggregate_backend->TruncateBatchColumns(
-                batch.Get(), NumericCast<int32_t>(resident.size()));
-            if (source_state->AdoptStageScanMorsel(
-                    node.id, batch.Get(), resident, payload,
-                    NumericCast<int32_t>(resident.size()),
-                    NumericCast<int64_t>(current.RowCount()))) {
-                (void)batch.Release();
+            const int64_t cache_cap =
+                std::max<int64_t>(live_budget / 4, 64LL * 1024LL * 1024LL);
+            const int64_t next_cache_bytes = CheckedNativeStagePayloadAdd(
+                NumericCast<int64_t>(source_state->StageCachePayloadBytes()),
+                payload);
+            if (next_cache_bytes > cache_cap) {
+                source_state->stage_cache_disabled = true;
+                if (source_state->stage_cache_entry) {
+                    source_state->stage_cache_entry->Clear();
+                }
+            } else {
+                plan.aggregate_backend->TruncateBatchColumns(
+                    batch.Get(), NumericCast<int32_t>(resident.size()));
+                if (source_state->AdoptStageScanMorsel(
+                        node.id, batch.Get(), resident, payload,
+                        NumericCast<int32_t>(resident.size()),
+                        NumericCast<int64_t>(current.RowCount()))) {
+                    (void)batch.Release();
+                }
             }
         }
         current.Reset();

@@ -332,13 +332,13 @@ namespace {
 constexpr uint32_t ABSOLUTE_MAX_STAGES = 64;
 constexpr uint32_t ABSOLUTE_MAX_SLOTS = 256;
 constexpr uint32_t ABSOLUTE_MAX_STATES = 32;
-constexpr uint64_t ABSOLUTE_MAX_MORSEL_ROWS = 8ULL * 1024ULL * 1024ULL;
+constexpr uint64_t ABSOLUTE_MAX_MORSEL_ROWS = 16ULL * 1024ULL * 1024ULL;
 constexpr uint64_t ABSOLUTE_MAX_STRING_BYTES = 64ULL * 1024ULL * 1024ULL;
-constexpr uint64_t ABSOLUTE_MAX_BUILD_ROWS = 10ULL * 1024ULL * 1024ULL;
-constexpr uint64_t ABSOLUTE_MAX_GROUPS = 10ULL * 1024ULL * 1024ULL;
+constexpr uint64_t ABSOLUTE_MAX_BUILD_ROWS = 32ULL * 1024ULL * 1024ULL;
+constexpr uint64_t ABSOLUTE_MAX_GROUPS = 16ULL * 1024ULL * 1024ULL;
 // Physical sources return one DuckDB vector per one-shot stage graph.
 constexpr uint64_t ABSOLUTE_MAX_FINAL_ROWS = 65536;
-constexpr uint64_t ABSOLUTE_MAX_LIVE_BYTES = 6ULL * 1024ULL * 1024ULL * 1024ULL;
+constexpr uint64_t ABSOLUTE_MAX_LIVE_BYTES = 20ULL * 1024ULL * 1024ULL * 1024ULL;
 
 NativeStageGraphValidationResult Invalid(const std::string &message,
                                          NativeStageId stage_id = NATIVE_STAGE_INVALID_ID) {

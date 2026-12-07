@@ -733,7 +733,7 @@ struct StageCorrelatedMinBuildContext {
         const auto build_index = builds.size();
         builds.emplace_back(
             state, NativeStageJoinKind::INNER, true, build_keys,
-            build_payload, 1024, 10ULL * 1024ULL * 1024ULL);
+            build_payload, 1024, 32ULL * 1024ULL * 1024ULL);
         const auto build_stage = next_stage++;
         auto build_inputs = build_keys;
         build_inputs.insert(build_inputs.end(), build_payload.begin(),
@@ -967,7 +967,7 @@ unique_ptr<NativePlan> BuildStageCorrelatedMinTopNPlan(
     row_topns.emplace_back(
         row_state, native_keys, payload_slots, 100, 0,
         2ULL * 1024ULL * 1024ULL,
-        6ULL * 1024ULL * 1024ULL * 1024ULL);
+        20ULL * 1024ULL * 1024ULL * 1024ULL);
     const auto row_stage = next_stage++;
     nodes.emplace_back(
         row_stage, NativeStageKind::ROW_TOP_N,
@@ -977,9 +977,9 @@ unique_ptr<NativePlan> BuildStageCorrelatedMinTopNPlan(
     NativeStageGraphBudget budget(
         64, 256, 32, 2ULL * 1024ULL * 1024ULL,
         64ULL * 1024ULL * 1024ULL,
-        10ULL * 1024ULL * 1024ULL,
-        10ULL * 1024ULL * 1024ULL, 100,
-        6ULL * 1024ULL * 1024ULL * 1024ULL);
+        32ULL * 1024ULL * 1024ULL,
+        16ULL * 1024ULL * 1024ULL, 100,
+        20ULL * 1024ULL * 1024ULL * 1024ULL);
     auto graph = make_uniq<NativeStageGraph>(
         std::move(slots), std::move(nodes), std::move(scans),
         std::move(evaluations), std::move(builds), std::move(probes),
@@ -1576,7 +1576,7 @@ unique_ptr<NativePlan> BuildStageCorrelatedExtremaTopNPlan(
         const auto group_spec_index = groups.size();
         groups.emplace_back(
             result.group_state, vector<NativeSlotId> {order_slot},
-            group_id_slot, 2ULL * 1024ULL * 1024ULL);
+            group_id_slot, 16ULL * 1024ULL * 1024ULL);
         const auto group_stage = next_stage++;
         nodes.emplace_back(
             group_stage, NativeStageKind::GROUP_ENCODE,
@@ -1793,9 +1793,9 @@ unique_ptr<NativePlan> BuildStageCorrelatedExtremaTopNPlan(
     NativeStageGraphBudget budget(
         64, 256, 32, 2ULL * 1024ULL * 1024ULL,
         64ULL * 1024ULL * 1024ULL,
-        10ULL * 1024ULL * 1024ULL,
-        10ULL * 1024ULL * 1024ULL, 100,
-        6ULL * 1024ULL * 1024ULL * 1024ULL);
+        32ULL * 1024ULL * 1024ULL,
+        16ULL * 1024ULL * 1024ULL, 100,
+        20ULL * 1024ULL * 1024ULL * 1024ULL);
     auto graph = make_uniq<NativeStageGraph>(
         std::move(slots), std::move(nodes), std::move(scans),
         std::move(evaluations), std::move(builds), std::move(probes),

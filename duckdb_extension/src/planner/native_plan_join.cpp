@@ -41,6 +41,7 @@ struct PersistentJoinEndpoints {
     const LogicalGet *probe_get = nullptr;
     const LogicalOperator *build_source = nullptr;
     const LogicalGet *build_get = nullptr;
+    vector<const LogicalProjection *> post_join_projections;
 };
 
 const LogicalGet *FindUnaryBaseGet(const LogicalOperator &source) {
@@ -92,29 +93,58 @@ bool TryMapPersistentJoinKeyType(const LogicalType &type, int32_t &scalar_type) 
 bool ResolvePersistentJoinColumn(const BoundColumnRefExpression &reference,
                                  const PersistentJoinEndpoints &endpoints,
                                  PersistentJoinSide &side, idx_t &scan_index,
-                                 string &error) {
+                                 string &error,
+                                 bool allow_compressed_type = false) {
     if (reference.depth != 0) {
         error = "persistent join column binding has non-zero depth";
         return false;
     }
+    const BoundColumnRefExpression *effective_ref = &reference;
+    bool unwrapped_post_join = true;
+    for (idx_t hops = 0; unwrapped_post_join && hops < endpoints.post_join_projections.size() + 1;
+         ++hops) {
+        unwrapped_post_join = false;
+        for (const auto *proj : endpoints.post_join_projections) {
+            if (effective_ref->binding.table_index != proj->table_index) {
+                continue;
+            }
+            if (effective_ref->binding.column_index >= proj->expressions.size()) {
+                error = "persistent join post-projection column index out of range";
+                return false;
+            }
+            const Expression *mapped = StripInternalGroupedKeyWrappers(
+                proj->expressions[effective_ref->binding.column_index].get());
+            if (!mapped || mapped->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+                error = "persistent join post-projection is not a direct column mapping";
+                return false;
+            }
+            effective_ref = &mapped->Cast<BoundColumnRefExpression>();
+            if (effective_ref->depth != 0) {
+                error = "persistent join post-projection column has non-zero depth";
+                return false;
+            }
+            unwrapped_post_join = true;
+            break;
+        }
+    }
     string probe_error;
     idx_t probe_index = 0;
     bool probe = TryResolveGroupedScanBinding(
-        *endpoints.probe_source, reference, *endpoints.probe_get, probe_index,
+        *endpoints.probe_source, *effective_ref, *endpoints.probe_get, probe_index,
         probe_error);
     if (!probe) {
         probe = TryResolveGroupedScanBinding(
-            *endpoints.probe_get, reference, *endpoints.probe_get, probe_index,
+            *endpoints.probe_get, *effective_ref, *endpoints.probe_get, probe_index,
             probe_error);
     }
     string build_error;
     idx_t build_index = 0;
     bool build = TryResolveGroupedScanBinding(
-        *endpoints.build_source, reference, *endpoints.build_get, build_index,
+        *endpoints.build_source, *effective_ref, *endpoints.build_get, build_index,
         build_error);
     if (!build) {
         build = TryResolveGroupedScanBinding(
-            *endpoints.build_get, reference, *endpoints.build_get, build_index,
+            *endpoints.build_get, *effective_ref, *endpoints.build_get, build_index,
             build_error);
     }
     if (probe == build) {
@@ -127,7 +157,8 @@ bool ResolvePersistentJoinColumn(const BoundColumnRefExpression &reference,
     const auto &resolved_get =
         side == PersistentJoinSide::PROBE ? *endpoints.probe_get : *endpoints.build_get;
     if (scan_index >= NativeScanColumnCount(resolved_get) ||
-        reference.return_type != NativeScanColumnType(resolved_get, scan_index)) {
+        (!allow_compressed_type &&
+         reference.return_type != NativeScanColumnType(resolved_get, scan_index))) {
         error = "persistent join column binding type does not match base scan column";
         return false;
     }
@@ -137,14 +168,17 @@ bool ResolvePersistentJoinColumn(const BoundColumnRefExpression &reference,
 bool ResolveDirectPersistentJoinColumn(const Expression &expression,
                                        const PersistentJoinEndpoints &endpoints,
                                        PersistentJoinSide &side,
-                                       idx_t &scan_index, string &error) {
-    if (expression.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+                                       idx_t &scan_index, string &error,
+                                       bool allow_compressed_type = false) {
+    const Expression *stripped =
+        allow_compressed_type ? StripInternalGroupedKeyWrappers(&expression) : &expression;
+    if (!stripped || stripped->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
         error = "persistent join operand must be an uncast direct column reference";
         return false;
     }
     return ResolvePersistentJoinColumn(
-        expression.Cast<BoundColumnRefExpression>(), endpoints, side,
-        scan_index, error);
+        stripped->Cast<BoundColumnRefExpression>(), endpoints, side,
+        scan_index, error, allow_compressed_type);
 }
 
 bool TryDecimalScaleUnit(const LogicalType &decimal_type, int64_t &scale_one) {
@@ -549,9 +583,9 @@ bool ResolveJoinEquiCondition(const LogicalComparisonJoin &join,
     PersistentJoinSide right_side = PersistentJoinSide::BUILD;
     idx_t right_index = 0;
     if (!ResolveDirectPersistentJoinColumn(*join.conditions[0].left, endpoints,
-                                           left_side, left_index, error) ||
+                                           left_side, left_index, error, true) ||
         !ResolveDirectPersistentJoinColumn(*join.conditions[0].right, endpoints,
-                                           right_side, right_index, error)) {
+                                           right_side, right_index, error, true)) {
         return false;
     }
     if (left_side == right_side) {
@@ -586,9 +620,17 @@ NativePlanCandidate LowerPromoRevenueJoinAggregate(const LogicalOperator &root) 
     idx_t num_agg_index = 0;
     idx_t den_agg_index = 1;
     double ratio_multiplier = 1.0;
+    vector<const LogicalProjection *> post_join_projections;
+    const LogicalOperator *join_op =
+        aggregate.children.size() == 1 ? aggregate.children[0].get() : nullptr;
+    while (join_op && join_op->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           join_op->children.size() == 1) {
+        post_join_projections.push_back(&join_op->Cast<LogicalProjection>());
+        join_op = join_op->children[0].get();
+    }
     if (!aggregate.groups.empty() || aggregate.expressions.size() != 2 ||
-        aggregate.children.size() != 1 ||
-        aggregate.children[0]->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+        !join_op ||
+        join_op->type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
         !ValidateJoinRatioProjection(projection, aggregate, num_agg_index,
                                      den_agg_index, ratio_multiplier, error)) {
         return UnsupportedExpression(
@@ -598,7 +640,7 @@ NativePlanCandidate LowerPromoRevenueJoinAggregate(const LogicalOperator &root) 
                 : error,
             "PROJECTION/AGGREGATE/JOIN");
     }
-    auto &join = aggregate.children[0]->Cast<LogicalComparisonJoin>();
+    auto &join = join_op->Cast<LogicalComparisonJoin>();
     if (join.join_type != JoinType::INNER || join.conditions.size() != 1 ||
         join.conditions[0].comparison != ExpressionType::COMPARE_EQUAL ||
         join.children.size() != 2 || join.predicate) {
@@ -626,6 +668,7 @@ NativePlanCandidate LowerPromoRevenueJoinAggregate(const LogicalOperator &root) 
     // unfiltered side is BUILD. When neither side has filters, refine probe/build
     // after inspecting which side supplies the arithmetic vs predicate columns.
     PersistentJoinEndpoints endpoints;
+    endpoints.post_join_projections = std::move(post_join_projections);
     if (right_filtered) {
         endpoints.probe_source = right_source;
         endpoints.probe_get = right_get;
@@ -742,7 +785,7 @@ NativePlanCandidate LowerPromoRevenueJoinAggregate(const LogicalOperator &root) 
     native_plan->join->probe_payload_sources = layout.probe_sources;
     native_plan->join->key_scalar_types = {key_scalar_type};
     native_plan->join->initial_build_capacity = 262144;
-    native_plan->join->max_build_rows = 4LL * 1024LL * 1024LL;
+    native_plan->join->max_build_rows = 32LL * 1024LL * 1024LL;
 
     const auto pred_joined_slot =
         layout.JoinedSlot(cond_pred.side, cond_pred.scan_index);
@@ -851,13 +894,19 @@ bool TryParsePersistentFilteredJoinShape(const LogicalOperator &root,
         return false;
     }
     const LogicalOperator *current = shape.aggregate->children[0].get();
-    while (current->type == LogicalOperatorType::LOGICAL_FILTER) {
-        auto &filter = current->Cast<LogicalFilter>();
-        for (const auto &expr : filter.expressions) {
-            shape.post_join_filters.push_back(expr.get());
+    while (current->type == LogicalOperatorType::LOGICAL_FILTER ||
+           current->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        if (current->type == LogicalOperatorType::LOGICAL_FILTER) {
+            auto &filter = current->Cast<LogicalFilter>();
+            for (const auto &expr : filter.expressions) {
+                shape.post_join_filters.push_back(expr.get());
+            }
+        } else {
+            shape.endpoints.post_join_projections.push_back(
+                &current->Cast<LogicalProjection>());
         }
         if (current->children.size() != 1) {
-            error = "persistent native join filter must be unary";
+            error = "persistent native join post-join wrapper must be unary";
             return false;
         }
         current = current->children[0].get();
@@ -1777,7 +1826,7 @@ NativePlanCandidate LowerPersistentFilteredRevenueJoinAggregate(
     native_plan->join->probe_payload_sources = layout.probe_sources;
     native_plan->join->key_scalar_types = {key_scalar_type};
     native_plan->join->initial_build_capacity = 262144;
-    native_plan->join->max_build_rows = 4000000;
+    native_plan->join->max_build_rows = 32LL * 1024LL * 1024LL;
 
     native_plan->joined_decimal_aggregates.push_back(std::move(parsed_agg.spec));
     native_plan->supports_gpu = true;
@@ -1796,10 +1845,14 @@ NativePlanCandidate LowerPersistentFilteredRevenueJoinAggregate(
 
 NativePlanCandidate LowerJoinUngroupedAggregate(const LogicalOperator &root) {
     auto &aggregate = root.children[0]->Cast<LogicalAggregate>();
-    if (aggregate.expressions.size() == 2 &&
-        aggregate.children.size() == 1 &&
-        aggregate.children[0]->type ==
-            LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
+    const LogicalOperator *join_op =
+        aggregate.children.size() == 1 ? aggregate.children[0].get() : nullptr;
+    while (join_op && join_op->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           join_op->children.size() == 1) {
+        join_op = join_op->children[0].get();
+    }
+    if (aggregate.expressions.size() == 2 && join_op &&
+        join_op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
         return LowerPromoRevenueJoinAggregate(root);
     }
     return LowerPersistentFilteredRevenueJoinAggregate(root);

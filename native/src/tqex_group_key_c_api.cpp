@@ -1851,17 +1851,31 @@ at::Tensor EncodeStringsResidentRaw(
     const at::Tensor &selection, int64_t row_count,
     bool &persistent_update_started) {
     ValidateResidentStringColumn(column, state->device, row_count);
-    AdmitLivePayload(
-        state,
-        ConservativeStringEncodePayload(state, row_count, column.bytes.numel()),
-        "string encode");
     StringPhaseProfile profile;
     profile.enabled = StringProfilingEnabled();
     const auto long_options = at::TensorOptions().dtype(at::kLong).device(state->device);
-    auto output = at::zeros({row_count}, long_options);
     auto selected_rows = SelectRows(selection);
-    profile.input_rows = selected_rows.numel();
-    if (selected_rows.numel() == 0) {
+    const int64_t selected_count = selected_rows.numel();
+    profile.input_rows = selected_count;
+    int64_t selected_bytes = column.bytes.numel();
+    if (selected_count == 0) {
+        selected_bytes = 0;
+    } else if (selected_count < row_count) {
+        auto sel_starts = column.offsets.index_select(0, selected_rows);
+        auto sel_ends = column.offsets.index_select(0, selected_rows + 1);
+        selected_bytes = (sel_ends - sel_starts).sum().item<int64_t>();
+    }
+    AdmitLivePayload(
+        state,
+        selected_count == 0
+            ? SaturatingAdd(PersistentPayloadBytes(state),
+                            SaturatingMultiply(row_count, 16))
+            : SaturatingAdd(
+                  ConservativeStringEncodePayload(state, selected_count, selected_bytes),
+                  SaturatingMultiply(row_count, 16)),
+        "string encode");
+    auto output = at::zeros({row_count}, long_options);
+    if (selected_count == 0) {
         EmitStringProfile(profile);
         return output;
     }

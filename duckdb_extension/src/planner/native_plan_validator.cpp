@@ -182,7 +182,8 @@ NativePlanCandidate LowerTqexPlan(const LogicalOperator &plan) {
         plan.children[0]->children.size() == 1) {
         const LogicalOperator *join_source =
             plan.children[0]->children[0].get();
-        while (join_source->type == LogicalOperatorType::LOGICAL_FILTER &&
+        while ((join_source->type == LogicalOperatorType::LOGICAL_FILTER ||
+                join_source->type == LogicalOperatorType::LOGICAL_PROJECTION) &&
                join_source->children.size() == 1) {
             join_source = join_source->children[0].get();
         }

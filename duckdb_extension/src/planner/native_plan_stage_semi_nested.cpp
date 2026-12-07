@@ -447,7 +447,9 @@ bool CollectStageGroupedSemiTopNTree(
             join.children[1].get(), shape, roles, node->right, error)) {
         return false;
     }
-    if (StageMultiNodeContainsLeaf(*node->right,
+    // Keep the selective SEMI-filtered subtree on the right (HASH_BUILD) side
+    // so large probe scans stream against the compact filtered build table.
+    if (StageMultiNodeContainsLeaf(*node->left,
                                    shape.semi_leaf_index)) {
         std::swap(node->left, node->right);
     }
@@ -725,7 +727,7 @@ unique_ptr<NativePlan> BuildStageGroupedSemiTopNPlan(
         std::move(lookup_scan_runtime));
     groups.emplace_back(lookup_group_state,
                         vector<NativeSlotId> {lookup_key_slot},
-                        lookup_group_id_slot, 10000000);
+                        lookup_group_id_slot, 16ULL * 1024ULL * 1024ULL);
     const auto lookup_group_stage = next_stage++;
     nodes.emplace_back(
         lookup_group_stage, NativeStageKind::GROUP_ENCODE,
@@ -875,7 +877,7 @@ unique_ptr<NativePlan> BuildStageGroupedSemiTopNPlan(
         const auto build_spec = builds.size();
         builds.emplace_back(join_state, NativeStageJoinKind::INNER,
                             true, build_keys, build_payload, 1024,
-                            10ULL * 1024ULL * 1024ULL);
+                            32ULL * 1024ULL * 1024ULL);
         const auto build_stage = next_stage++;
         auto build_inputs = build_keys;
         build_inputs.insert(build_inputs.end(), build_payload.begin(),
@@ -960,7 +962,7 @@ unique_ptr<NativePlan> BuildStageGroupedSemiTopNPlan(
                             NativeStagePhysicalType::INT64, false));
     const auto final_group_spec = groups.size();
     groups.emplace_back(final_group_state, group_slots,
-                        final_group_id_slot, 10000000);
+                        final_group_id_slot, 16ULL * 1024ULL * 1024ULL);
     const auto final_group_stage = next_stage++;
     nodes.emplace_back(
         final_group_stage, NativeStageKind::GROUP_ENCODE,
@@ -1047,10 +1049,10 @@ unique_ptr<NativePlan> BuildStageGroupedSemiTopNPlan(
         NumericCast<uint32_t>(project_spec));
 
     NativeStageGraphBudget budget(
-        64, 256, 32, 256ULL * 1024ULL,
+        64, 256, 32, 16ULL * 1024ULL * 1024ULL,
         64ULL * 1024ULL * 1024ULL,
-        10ULL * 1024ULL * 1024ULL, 10000000, 2048,
-        6ULL * 1024ULL * 1024ULL * 1024ULL);
+        32ULL * 1024ULL * 1024ULL, 16ULL * 1024ULL * 1024ULL, 2048,
+        16ULL * 1024ULL * 1024ULL * 1024ULL);
     auto graph = make_uniq<NativeStageGraph>(
         std::move(slots), std::move(nodes), std::move(scans),
         vector<NativeEvaluateStageSpec> {}, std::move(builds),
@@ -1652,7 +1654,7 @@ unique_ptr<NativePlan> BuildStageNestedCountLeftPlan(
         NESTED_JOIN_STATE, NativeStageJoinKind::LEFT, true,
         vector<NativeSlotId> {NESTED_BUILD_JOIN_KEY},
         vector<NativeSlotId> {NESTED_BUILD_COUNT_VALUE}, 262144,
-        10ULL * 1024ULL * 1024ULL);
+        32ULL * 1024ULL * 1024ULL);
     vector<NativeHashProbeStageSpec> probe_specs;
     probe_specs.emplace_back(
         NESTED_JOIN_STATE,
@@ -1778,10 +1780,10 @@ unique_ptr<NativePlan> BuildStageNestedCountLeftPlan(
         vector<NativeStateId> {}, project_inputs, final_outputs, 0);
 
     NativeStageGraphBudget budget(
-        11, 15, 5, 2ULL * 1024ULL * 1024ULL,
-        64ULL * 1024ULL * 1024ULL, 10ULL * 1024ULL * 1024ULL,
-        10ULL * 1024ULL * 1024ULL, 2048,
-        6ULL * 1024ULL * 1024ULL * 1024ULL);
+        11, 15, 5, 16ULL * 1024ULL * 1024ULL,
+        64ULL * 1024ULL * 1024ULL, 32ULL * 1024ULL * 1024ULL,
+        16ULL * 1024ULL * 1024ULL, 2048,
+        12ULL * 1024ULL * 1024ULL * 1024ULL);
     auto graph = make_uniq<NativeStageGraph>(
         std::move(slots), std::move(nodes), std::move(scan_specs),
         std::move(evaluate_specs), std::move(build_specs),

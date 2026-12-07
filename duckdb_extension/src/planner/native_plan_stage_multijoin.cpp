@@ -1225,7 +1225,7 @@ unique_ptr<NativePlan> BuildStageMultiJoinRevenuePlan(
         const auto build_spec_index = build_specs.size();
         build_specs.emplace_back(
             join_state, NativeStageJoinKind::INNER, true, build_keys,
-            build_payload, 1024, 10ULL * 1024ULL * 1024ULL);
+            build_payload, 1024, 32ULL * 1024ULL * 1024ULL);
         const auto build_stage = next_stage++;
         auto build_inputs = build_keys;
         build_inputs.insert(build_inputs.end(), build_payload.begin(),
@@ -1715,12 +1715,12 @@ unique_ptr<NativePlan> BuildStageMultiJoinRevenuePlan(
         vector<NativeStateId> {}, project_inputs, public_slots, 0);
 
     NativeStageGraphBudget budget(
-        64, 256, 32, 2ULL * 1024ULL * 1024ULL,
+        64, 256, 32, 16ULL * 1024ULL * 1024ULL,
         64ULL * 1024ULL * 1024ULL,
-        10ULL * (1024ULL * 1024ULL),
-        roles.dynamic_sum_having ? 10ULL * 1024ULL * 1024ULL : 2048,
+        32ULL * (1024ULL * 1024ULL),
+        roles.dynamic_sum_having ? 16ULL * 1024ULL * 1024ULL : 2048,
         2048,
-        6ULL * 1024ULL * 1024ULL * 1024ULL);
+        16ULL * 1024ULL * 1024ULL * 1024ULL);
     auto graph = make_uniq<NativeStageGraph>(
         std::move(slots), std::move(nodes), std::move(scan_specs),
         std::move(evaluate_specs), std::move(build_specs),

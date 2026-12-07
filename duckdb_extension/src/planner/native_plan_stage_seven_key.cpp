@@ -21,6 +21,7 @@ struct StageSevenKeyRevenueTopNShape {
     };
     vector<Leaf> leaves;
     vector<const LogicalComparisonJoin *> joins;
+    vector<const LogicalProjection *> join_projections;
 };
 
 struct StageSevenKeyLeafFilters {
@@ -153,7 +154,21 @@ constexpr NativeStateId SEVEN_AGGREGATE_STATE = 4;
 bool CollectStageSevenKeyJoinTree(
     const LogicalOperator *source, StageSevenKeyRevenueTopNShape &shape,
     string &error) {
-    const auto *peeled = PeelStageRevenueUnary(source);
+    vector<const LogicalProjection *> branch_projections;
+    const LogicalOperator *current = source;
+    while (current &&
+           (current->type == LogicalOperatorType::LOGICAL_PROJECTION ||
+            current->type == LogicalOperatorType::LOGICAL_FILTER)) {
+        if (current->children.size() != 1) {
+            error = "seven-key revenue join branch has a malformed unary wrapper";
+            return false;
+        }
+        if (current->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+            branch_projections.push_back(&current->Cast<LogicalProjection>());
+        }
+        current = current->children[0].get();
+    }
+    const auto *peeled = current;
     if (!peeled) {
         error = "seven-key revenue join branch has a malformed unary wrapper";
         return false;
@@ -169,6 +184,9 @@ bool CollectStageSevenKeyJoinTree(
         peeled->children.size() != 2) {
         error = "seven-key revenue join leaves must resolve to base scans";
         return false;
+    }
+    for (const auto *proj : branch_projections) {
+        shape.join_projections.push_back(proj);
     }
     auto &join = peeled->Cast<LogicalComparisonJoin>();
     shape.joins.push_back(&join);
@@ -236,17 +254,40 @@ bool TryResolveStageSevenKeyColumn(
     const BoundColumnRefExpression &reference,
     const StageSevenKeyRevenueTopNShape &shape, idx_t &leaf_index,
     idx_t &scan_index, string &error) {
+    const BoundColumnRefExpression *effective_ref = &reference;
+    bool unwrapped = true;
+    for (idx_t hops = 0; unwrapped && hops < shape.join_projections.size() + 1; ++hops) {
+        unwrapped = false;
+        for (const auto *proj : shape.join_projections) {
+            if (effective_ref->binding.table_index != proj->table_index) {
+                continue;
+            }
+            if (effective_ref->binding.column_index >= proj->expressions.size()) {
+                error = "seven-key revenue intermediate projection column out of range";
+                return false;
+            }
+            const Expression *mapped = StripInternalGroupedKeyWrappers(
+                proj->expressions[effective_ref->binding.column_index].get());
+            if (!mapped || mapped->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+                error = "seven-key revenue intermediate projection is not a direct column mapping";
+                return false;
+            }
+            effective_ref = &mapped->Cast<BoundColumnRefExpression>();
+            unwrapped = true;
+            break;
+        }
+    }
     optional_idx resolved_leaf;
     idx_t resolved_scan = 0;
     for (idx_t index = 0; index < shape.leaves.size(); ++index) {
         idx_t candidate_scan = 0;
         string ignored;
         bool resolved = TryResolveGroupedScanBinding(
-            *shape.leaves[index].source, reference,
+            *shape.leaves[index].source, *effective_ref,
             *shape.leaves[index].get, candidate_scan, ignored);
         if (!resolved) {
             resolved = TryResolveGroupedScanBinding(
-                *shape.leaves[index].get, reference,
+                *shape.leaves[index].get, *effective_ref,
                 *shape.leaves[index].get, candidate_scan, ignored);
         }
         if (!resolved) {
@@ -1194,10 +1235,10 @@ unique_ptr<NativePlan> BuildStageSevenKeyRevenuePlan(
         group_specs.emplace_back(
             SEVEN_GROUP_STATE, identity_slots, std::move(payload_slots),
             NativeRepresentativePayloadMode::PROVEN_DETERMINANT,
-            SEVEN_GROUP_ID, 1024ULL * 1024ULL);
+            SEVEN_GROUP_ID, 4ULL * 1024ULL * 1024ULL);
     } else {
         group_specs.emplace_back(SEVEN_GROUP_STATE, final_group_slots,
-                                 SEVEN_GROUP_ID, 1024ULL * 1024ULL);
+                                 SEVEN_GROUP_ID, 4ULL * 1024ULL * 1024ULL);
     }
     vector<NativeStageAggregateSpec> group_aggregates;
     group_aggregates.emplace_back(
@@ -1356,8 +1397,8 @@ unique_ptr<NativePlan> BuildStageSevenKeyRevenuePlan(
         16, roles.representative_grouping ? 56 : 53, 5,
         fact_morsel_rows,
         64ULL * 1024ULL * 1024ULL,
-        10ULL * 1024ULL * 1024ULL, 1024ULL * 1024ULL, 20,
-        6ULL * 1024ULL * 1024ULL * 1024ULL);
+        32ULL * 1024ULL * 1024ULL, 4ULL * 1024ULL * 1024ULL, 20,
+        12ULL * 1024ULL * 1024ULL * 1024ULL);
     auto graph = make_uniq<NativeStageGraph>(
         std::move(slots), std::move(nodes), std::move(scan_specs),
         std::move(evaluate_specs), std::move(build_specs),

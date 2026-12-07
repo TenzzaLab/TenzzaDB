@@ -1017,7 +1017,7 @@ unique_ptr<NativePlan> BuildStageCountryAntiAvgPlan(
     builds.emplace_back(ANTI_STATE, NativeStageJoinKind::ANTI, true,
                         vector<NativeSlotId> {orders_key},
                         vector<NativeSlotId> {}, 262144,
-                        10ULL * 1024ULL * 1024ULL);
+                        32ULL * 1024ULL * 1024ULL);
     vector<NativeHashProbeStageSpec> probes;
     probes.emplace_back(
         ANTI_STATE, vector<NativeSlotId> {customer_key},
@@ -1158,7 +1158,7 @@ unique_ptr<NativePlan> BuildStageCountryAntiAvgPlan(
     NativeStageGraphBudget budget(
         32, 128, 16, 262144,
         64ULL * 1024ULL * 1024ULL,
-        10ULL * 1024ULL * 1024ULL,
+        32ULL * 1024ULL * 1024ULL,
         NumericCast<uint64_t>(roles.codes.size()),
         NumericCast<uint64_t>(roles.codes.size()),
         6ULL * 1024ULL * 1024ULL * 1024ULL);

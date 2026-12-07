@@ -27,6 +27,7 @@
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
@@ -289,11 +290,43 @@ public:
         return false;
     }
 
+    static bool IsLosslessInternalCompressionFunction(const BoundFunctionExpression &fn) {
+        const auto &name = fn.function.name;
+        if (fn.children.empty()) {
+            return false;
+        }
+        return name == "__internal_compress_integral_utinyint" ||
+               name == "__internal_compress_integral_usmallint" ||
+               name == "__internal_compress_integral_uinteger" ||
+               name == "__internal_compress_integral_ubigint" ||
+               name == "__internal_decompress_integral_smallint" ||
+               name == "__internal_decompress_integral_integer" ||
+               name == "__internal_decompress_integral_bigint" ||
+               name == "__internal_decompress_integral_hugeint" ||
+               name == "__internal_decompress_integral_usmallint" ||
+               name == "__internal_decompress_integral_uinteger" ||
+               name == "__internal_decompress_integral_ubigint" ||
+               name == "__internal_decompress_integral_uhugeint" ||
+               name == "__internal_compress_string_utinyint" ||
+               name == "__internal_compress_string_usmallint" ||
+               name == "__internal_compress_string_uinteger" ||
+               name == "__internal_compress_string_ubigint" ||
+               name == "__internal_compress_string_hugeint" ||
+               name == "__internal_decompress_string";
+    }
+
     bool ResolveExpression(const Expression &expression,
                            BaseColumnIdentity &result) const {
         if (expression.GetExpressionClass() ==
             ExpressionClass::BOUND_COLUMN_REF) {
             return Resolve(expression.Cast<BoundColumnRefExpression>(), result);
+        }
+        if (expression.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+            auto &fn = expression.Cast<BoundFunctionExpression>();
+            if (IsLosslessInternalCompressionFunction(fn)) {
+                return ResolveExpression(*fn.children[0], result);
+            }
+            return false;
         }
         if (expression.GetExpressionClass() != ExpressionClass::BOUND_CAST) {
             return false;
