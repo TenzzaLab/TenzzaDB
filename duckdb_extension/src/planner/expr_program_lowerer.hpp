@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: Apache-2.0
+// DuckDB 1.3.0 C++11 expression DAG lowerer into compact <2 KB TqexExprProgramDesc,
+// extracted LoweredStringOp descriptors (TqexLikePatternDesc / TqexStringSliceDesc),
+// mandatory binary-collation fail-closed guard, variant recommendation, and error mapping.
+#pragma once
+
+#include "runtime/kernel_registry.hpp"
+#include "tqex_expr_engine_c_api.h"
+#include "tqex_string_engine_c_api.h"
+
+#include "duckdb/common/types.hpp"
+#include "duckdb/common/unique_ptr.hpp"
+#include "duckdb/common/vector.hpp"
+#include "duckdb/planner/column_binding.hpp"
+#include "duckdb/planner/expression.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_any_join.hpp"
+#include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
+
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace duckdb {
+namespace tqex {
+
+// Bit masks for TqexExprInstr::flags and TqexExprProgramDesc::flags.
+enum {
+    TQEX_EXPR_INSTR_FLAG_CONST_NULL = 0x01u,
+    TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW = 0x02u,
+    TQEX_EXPR_INSTR_FLAG_UTF8 = 0x04u,
+
+    TQEX_EXPR_PROG_FLAG_USES_INT128 = 0x01u,
+    TQEX_EXPR_PROG_FLAG_PRODUCES_VARCHAR = 0x02u,
+};
+
+enum class ExprLoweringSite : uint8_t {
+    PROJECTION = 0,
+    WHERE_FILTER = 1,
+    GROUP_BY_KEY = 2,
+    AGG_INPUT = 3,
+    AGG_FILTER = 4,
+    HAVING_FILTER = 5,
+    JOIN_RESIDUAL = 6,
+};
+
+struct ExprInputColumn {
+    ColumnBinding binding;
+    idx_t ref_index;
+    bool is_bound_ref;
+    LogicalType logical_type;
+    TqexTcrDType tcr_dtype;
+    uint8_t decimal_width;
+    uint8_t decimal_scale;
+
+    ExprInputColumn()
+        : binding(0, 0),
+          ref_index(0),
+          is_bound_ref(false),
+          logical_type(LogicalType::INVALID),
+          tcr_dtype(TQEX_TCR_I64),
+          decimal_width(0),
+          decimal_scale(0) {}
+};
+
+// Self-contained string operation extracted during expression lowering.
+// Keeps pattern/wildcard buffers owned and rebinds raw C-API pointers on copy/move.
+struct LoweredStringOp {
+    TqexStringOpKind op_kind;
+    TqexStringVariantHint recommended_variant;
+    uint8_t input_col_index;
+    bool has_like_desc;
+    bool has_slice_desc;
+    bool has_wildcard;
+    std::vector<uint8_t> pattern_storage;
+    std::vector<uint8_t> wildcard_storage;
+    TqexLikePatternDesc like_desc;
+    TqexStringSliceDesc slice_desc;
+
+    LoweredStringOp()
+        : op_kind(TQEX_STR_OP_EQ),
+          recommended_variant(TQEX_STR_VARIANT_AUTO),
+          input_col_index(0),
+          has_like_desc(false),
+          has_slice_desc(false),
+          has_wildcard(false) {
+        std::memset(&like_desc, 0, sizeof(like_desc));
+        std::memset(&slice_desc, 0, sizeof(slice_desc));
+    }
+
+    LoweredStringOp(const LoweredStringOp &other)
+        : op_kind(other.op_kind),
+          recommended_variant(other.recommended_variant),
+          input_col_index(other.input_col_index),
+          has_like_desc(other.has_like_desc),
+          has_slice_desc(other.has_slice_desc),
+          has_wildcard(other.has_wildcard),
+          pattern_storage(other.pattern_storage),
+          wildcard_storage(other.wildcard_storage),
+          like_desc(other.like_desc),
+          slice_desc(other.slice_desc) {
+        SyncPointers();
+    }
+
+    LoweredStringOp &operator=(const LoweredStringOp &other) {
+        if (this == &other) {
+            return *this;
+        }
+        op_kind = other.op_kind;
+        recommended_variant = other.recommended_variant;
+        input_col_index = other.input_col_index;
+        has_like_desc = other.has_like_desc;
+        has_slice_desc = other.has_slice_desc;
+        has_wildcard = other.has_wildcard;
+        pattern_storage = other.pattern_storage;
+        wildcard_storage = other.wildcard_storage;
+        like_desc = other.like_desc;
+        slice_desc = other.slice_desc;
+        SyncPointers();
+        return *this;
+    }
+
+    LoweredStringOp(LoweredStringOp &&other)
+        : op_kind(other.op_kind),
+          recommended_variant(other.recommended_variant),
+          input_col_index(other.input_col_index),
+          has_like_desc(other.has_like_desc),
+          has_slice_desc(other.has_slice_desc),
+          has_wildcard(other.has_wildcard),
+          pattern_storage(std::move(other.pattern_storage)),
+          wildcard_storage(std::move(other.wildcard_storage)),
+          like_desc(other.like_desc),
+          slice_desc(other.slice_desc) {
+        SyncPointers();
+    }
+
+    LoweredStringOp &operator=(LoweredStringOp &&other) {
+        if (this == &other) {
+            return *this;
+        }
+        op_kind = other.op_kind;
+        recommended_variant = other.recommended_variant;
+        input_col_index = other.input_col_index;
+        has_like_desc = other.has_like_desc;
+        has_slice_desc = other.has_slice_desc;
+        has_wildcard = other.has_wildcard;
+        pattern_storage = std::move(other.pattern_storage);
+        wildcard_storage = std::move(other.wildcard_storage);
+        like_desc = other.like_desc;
+        slice_desc = other.slice_desc;
+        SyncPointers();
+        return *this;
+    }
+
+    void SyncPointers() {
+        like_desc.pattern_bytes =
+            pattern_storage.empty() ? nullptr : &pattern_storage[0];
+        like_desc.total_pattern_bytes =
+            static_cast<uint32_t>(pattern_storage.size());
+        like_desc.wildcard_mask =
+            (has_wildcard && !wildcard_storage.empty()) ? &wildcard_storage[0] : nullptr;
+    }
+
+    TqexLikePatternDesc BuildLikeDesc() const {
+        TqexLikePatternDesc desc = like_desc;
+        desc.pattern_bytes =
+            pattern_storage.empty() ? nullptr : &pattern_storage[0];
+        desc.total_pattern_bytes =
+            static_cast<uint32_t>(pattern_storage.size());
+        desc.wildcard_mask =
+            (has_wildcard && !wildcard_storage.empty()) ? &wildcard_storage[0] : nullptr;
+        return desc;
+    }
+};
+
+struct ExprLoweringOptions {
+    ExprLoweringSite site;
+    bool is_compressed_storage;
+    bool is_rle_or_dict_encoded;
+    bool has_lex_dictionary;
+    bool is_aggregate_sum_input;
+    std::vector<LogicalType> external_input_types;
+
+    ExprLoweringOptions()
+        : site(ExprLoweringSite::PROJECTION),
+          is_compressed_storage(false),
+          is_rle_or_dict_encoded(false),
+          has_lex_dictionary(false),
+          is_aggregate_sum_input(false) {}
+};
+
+struct LoweredExprProgram {
+    bool ok;
+    int32_t fail_code;
+    std::string error;
+    ExprLoweringSite site;
+    TqexExprProgramDesc program;
+    std::vector<ExprInputColumn> inputs;
+    std::vector<LoweredStringOp> string_ops;
+    TqexExprVariantHint recommended_expr_variant;
+    TqexStringVariantHint recommended_string_variant;
+    bool uses_int128;
+    bool produces_varchar;
+    bool has_checked_overflow;
+    bool is_pure_affine;
+    bool matches_aot_template;
+    int32_t aot_template_id;
+
+    LoweredExprProgram()
+        : ok(false),
+          fail_code(0),
+          site(ExprLoweringSite::PROJECTION),
+          recommended_expr_variant(TQEX_EXPR_VARIANT_AUTO),
+          recommended_string_variant(TQEX_STR_VARIANT_AUTO),
+          uses_int128(false),
+          produces_varchar(false),
+          has_checked_overflow(false),
+          is_pure_affine(false),
+          matches_aot_template(false),
+          aot_template_id(-1) {
+        std::memset(&program, 0, sizeof(program));
+    }
+
+    std::string RecommendedExprVariantId() const;
+    std::string RecommendedStringVariantId() const;
+};
+
+class ExprProgramLowerer {
+public:
+    // Lowers a single DuckDB bound expression DAG into a compact <2 KB TqexExprProgramDesc
+    // plus any extracted string predicates / slices.
+    static LoweredExprProgram LowerExpression(
+        const Expression &expr,
+        const ExprLoweringOptions &options = ExprLoweringOptions());
+
+    // Lowers a conjunction of predicates (e.g., WHERE / HAVING / Join residual predicates).
+    static LoweredExprProgram LowerConjunction(
+        const vector<unique_ptr<Expression>> &predicates,
+        const ExprLoweringOptions &options = ExprLoweringOptions());
+
+    // Convenience wrappers for relational operator sites.
+    static LoweredExprProgram LowerLogicalFilter(
+        const LogicalFilter &filter,
+        const ExprLoweringOptions &options = ExprLoweringOptions());
+
+    static std::vector<LoweredExprProgram> LowerAggregateExpressions(
+        const LogicalAggregate &agg,
+        const ExprLoweringOptions &options = ExprLoweringOptions());
+
+    static LoweredExprProgram LowerJoinResidual(
+        const LogicalComparisonJoin &join,
+        const ExprLoweringOptions &options = ExprLoweringOptions());
+
+    static LoweredExprProgram LowerAnyJoinCondition(
+        const LogicalAnyJoin &join,
+        const ExprLoweringOptions &options = ExprLoweringOptions());
+
+    // Parses an arbitrary SQL LIKE / NOT LIKE pattern with multi-% segments and '_' wildcards.
+    static bool ParseLikePattern(const std::string &pattern, bool negated,
+                                 bool collation_is_non_binary,
+                                 LoweredStringOp &out_op, int32_t &fail_code,
+                                 std::string &error);
+
+    // Mandatory binary-collation guard: returns true if ANY VARCHAR node in `expr`
+    // carries a non-empty collation (e.g., NOCASE, NOACCENT, en_US).
+    static bool HasNonBinaryVarcharCollation(const Expression &expr,
+                                             std::string &found_collation);
+
+    static bool TryMapLogicalTypeToTcrDType(const LogicalType &type,
+                                            TqexTcrDType &out_dtype,
+                                            uint8_t &out_dec_width,
+                                            uint8_t &out_dec_scale);
+
+    static TqexExprVariantHint RecommendExprVariant(
+        const TqexExprProgramDesc &program, const ExprLoweringOptions &options,
+        bool is_pure_affine, bool matches_aot_template);
+
+    static TqexStringVariantHint RecommendStringVariant(
+        const LoweredStringOp &op, const ExprLoweringOptions &options);
+};
+
+const char *ExprVariantHintToRegistryId(TqexExprVariantHint hint);
+const char *StringVariantHintToRegistryId(TqexStringVariantHint hint);
+
+// Maps GPU Expr Engine status codes to exact DuckDB exceptions (fail-closed on overflow/collation).
+void MapExprEngineStatusToDuckDBException(int32_t status,
+                                          const std::string &context);
+
+// Maps GPU String Engine status codes to exact DuckDB exceptions (fail-closed on collation).
+void MapStringEngineStatusToDuckDBException(int32_t status,
+                                            const std::string &context);
+
+// ---------------------------------------------------------------------------
+// Runtime dlsym bridge & KernelRegistry wiring (string_expr_variants.cpp)
+// ---------------------------------------------------------------------------
+
+typedef uint32_t (*TqexStringAbiVersionFn)(void);
+typedef int32_t (*TqexStringEvalCompressedFn)(const TqexTcrColumnView *, int32_t,
+                                              const TqexLikePatternDesc *,
+                                              const TqexStringSliceDesc *,
+                                              TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexStringTcrFlatEvalFn)(const TqexTcrColumnView *, int32_t,
+                                           const TqexLikePatternDesc *,
+                                           const TqexStringSliceDesc *,
+                                           TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexStringRadix257KeysFn)(const TqexTcrColumnView *, uint8_t,
+                                            uint64_t *, uint64_t *, uint8_t *,
+                                            int32_t);
+typedef int32_t (*TqexStringRadix257CompareFn)(const TqexTcrColumnView *,
+                                               const uint32_t *, const uint32_t *,
+                                               uint64_t, uint8_t, int8_t *,
+                                               int32_t);
+typedef int32_t (*TqexStringLexDictEvalFn)(const uint32_t *, uint64_t,
+                                           const TqexTcrColumnView *, int32_t,
+                                           const TqexLikePatternDesc *,
+                                           const TqexStringSliceDesc *,
+                                           TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexStringBloomTopKFn)(const TqexTcrColumnView *,
+                                         const uint64_t *, uint8_t,
+                                         TqexStringBloomTopKResult *, int32_t);
+
+typedef uint32_t (*TqexExprAbiVersionFn)(void);
+typedef int32_t (*TqexExprEvalLiftFn)(const TqexExprProgramDesc *,
+                                      const TqexExprLiftSpec *,
+                                      const TqexTcrColumnView *, uint32_t,
+                                      TqexTcrColumnView *, double *, int32_t);
+typedef int32_t (*TqexExprEvalAotFn)(int32_t, const TqexTcrColumnView *, uint32_t,
+                                     int64_t, int64_t, TqexTcrColumnView *,
+                                     double *, int32_t);
+typedef int32_t (*TqexExprEvalVmFn)(const TqexExprProgramDesc *,
+                                    const TqexTcrColumnView *, uint32_t,
+                                    const uint8_t *, uint32_t,
+                                    TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexExprEvalMicrotileFn)(const TqexExprProgramDesc *,
+                                           const TqexTcrColumnView *, uint32_t,
+                                           const uint8_t *, uint32_t,
+                                           TqexTcrColumnView *, int32_t);
+
+struct StringExprEngineApiTable {
+    bool library_loaded;
+    std::string library_path;
+    uint32_t string_abi_version;
+    uint32_t expr_abi_version;
+
+    TqexStringAbiVersionFn string_abi_version_fn;
+    TqexStringEvalCompressedFn string_eval_compressed;
+    TqexStringTcrFlatEvalFn string_tcr_flat_eval;
+    TqexStringRadix257KeysFn string_radix257_keys;
+    TqexStringRadix257CompareFn string_radix257_compare;
+    TqexStringLexDictEvalFn string_lex_dict_eval;
+    TqexStringBloomTopKFn string_bloom_topk;
+
+    TqexExprAbiVersionFn expr_abi_version_fn;
+    TqexExprEvalLiftFn expr_eval_lift;
+    TqexExprEvalAotFn expr_eval_aot;
+    TqexExprEvalVmFn expr_eval_vm;
+    TqexExprEvalMicrotileFn expr_eval_microtile;
+
+    StringExprEngineApiTable()
+        : library_loaded(false),
+          string_abi_version(0),
+          expr_abi_version(0),
+          string_abi_version_fn(nullptr),
+          string_eval_compressed(nullptr),
+          string_tcr_flat_eval(nullptr),
+          string_radix257_keys(nullptr),
+          string_radix257_compare(nullptr),
+          string_lex_dict_eval(nullptr),
+          string_bloom_topk(nullptr),
+          expr_abi_version_fn(nullptr),
+          expr_eval_lift(nullptr),
+          expr_eval_aot(nullptr),
+          expr_eval_vm(nullptr),
+          expr_eval_microtile(nullptr) {}
+};
+
+// Idempotently registers all 5 String variants (S1..S5) under STRING_OP and all 4 Expr
+// variants (E1..E4) under EXPR_EVAL while preserving RegisteredClassCount() == 10 <= 10.
+void RegisterStringExprEngineVariants();
+
+// Lazily resolves tqex_string_*_v1 and tqex_expr_*_v1 from libtqex_rocm_fast.so.
+// Returns an empty/unavailable table cleanly on CPU-only environments without libtqex_rocm_fast.so.
+const StringExprEngineApiTable &GetStringExprEngineApi();
+
+// Resets and re-probes the lazy dlsym cache (for unit tests verifying absent-library paths).
+void ReloadStringExprEngineApiForTesting();
+
+bool IsStringVariantAvailable(TqexStringVariantHint hint);
+bool IsExprVariantAvailable(TqexExprVariantHint hint);
+
+} // namespace tqex
+} // namespace duckdb
