@@ -19,7 +19,7 @@ constexpr size_t kDefaultDeviceBytes = 256ULL << 20;                // 256 MiB r
 // Independent 32 MiB pinned host staging slot with its own dedicated non-blocking stream/event
 // (100% disjoint from legacy Lease streams/events).
 // Global anti-deadlock rules:
-//   1. Never call AcquirePinnedSlot() while holding Scratch().mu.
+//   1. Never call AcquirePinnedSlot() while holding ExecContextSlot or Store().mu.
 //   2. Any thread holds at most ONE PinnedSlotLease at a time.
 //   3. Release() always synchronizes event/stream outside slot_mu.
 struct PinnedSlotLease {
@@ -30,6 +30,7 @@ struct PinnedSlotLease {
     int slot_idx = -1;
     bool from_pool = false;
     bool valid = false;
+    bool track_lock_order = false;
 
     PinnedSlotLease() = default;
     PinnedSlotLease(const PinnedSlotLease &) = delete;

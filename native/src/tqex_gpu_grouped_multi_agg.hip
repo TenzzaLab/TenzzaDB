@@ -1547,7 +1547,7 @@ static void WriteEmptyAggOutputs(int num_aggs, int max_out,
 // Uses unused scratch tail after `scratch_tail` when it fits, otherwise RAII ScopedDevBuf.
 template <bool IsDirect>
 static int RunGroupedArbDistinctPass2(
-    GpuScratchArena &sc, uint8_t *scratch_tail, size_t scratch_tail_bytes,
+    tqex_arena_pool::ExecSlotLease &sc, uint8_t *scratch_tail, size_t scratch_tail_bytes,
     const DevBlockDomain &dom, const DevFilterPack &fp, const DevKeyPack &kp,
     const DevDirectKeyDesc &dk, const DevAggPack &ap,
     const uint64_t *d_ht, uint32_t ht_mask,
@@ -1556,7 +1556,7 @@ static int RunGroupedArbDistinctPass2(
     const uint64_t *h_group_rows_opt,
     uint64_t *out_agg_lo, int64_t *out_agg_hi, int64_t *out_agg_cnt,
     int max_out) {
-    hipStream_t stream = sc.stream;
+    hipStream_t stream = sc.stream();
     const uint32_t grid = BlockDomainGrid(dom);
     const size_t out_stride = static_cast<size_t>(max_out);
 
@@ -1634,11 +1634,14 @@ static int RunGroupedArbDistinctPass2(
                     ai.d_data, ai.width, ai.d_valid,
                     d_sub_off, d_sub_cap, G, d_vsets, d_dcnt, d_zero, d_retry);
 
-                uint64_t *h_dcnt = reinterpret_cast<uint64_t *>(sc.h_meta);
+                const size_t hneed = Align256(size_t(G) * sizeof(uint64_t)) +
+                                     Align256(size_t(G) * sizeof(uint32_t)) + 256u;
+                if (hneed > sc.h_meta_cap() && !sc.Ensure(0u, hneed)) return -2;
+                uint64_t *h_dcnt = reinterpret_cast<uint64_t *>(sc.h_meta());
                 uint32_t *h_zero =
-                    reinterpret_cast<uint32_t *>(sc.h_meta + Align256(size_t(G) * sizeof(uint64_t)));
+                    reinterpret_cast<uint32_t *>(sc.h_meta() + Align256(size_t(G) * sizeof(uint64_t)));
                 uint32_t *h_retry = reinterpret_cast<uint32_t *>(
-                    sc.h_meta + Align256(size_t(G) * sizeof(uint64_t)) +
+                    sc.h_meta() + Align256(size_t(G) * sizeof(uint64_t)) +
                     Align256(size_t(G) * sizeof(uint32_t)));
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_dcnt, d_dcnt, size_t(G) * sizeof(uint64_t),
@@ -1699,7 +1702,7 @@ static int RunGroupedArbDistinctPass2(
                     ai.d_data, ai.width, ai.d_valid,
                     d_dist_ht, static_cast<uint32_t>(dcap - 1ULL), d_dcnt, d_retry);
 
-                uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta);
+                uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta());
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t),
                                    hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -2003,12 +2006,14 @@ int ResGroupedFixedMultiAgg(
                              Align256(size_t(num_aggs) * size_t(S) * sizeof(uint64_t)) * 3u;
             }
 
-            auto &sc = Scratch();
-            std::lock_guard<std::mutex> lk(sc.mu);
-            if (!sc.Ensure(tile_buf_bytes + acc_bytes)) return -2;
-            hipStream_t stream = sc.stream;
+            const size_t tile_hmeta =
+                (num_keys == 0) ? 4096u : (Align256(size_t(S) * sizeof(uint64_t)) + 4096u);
+            auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY,
+                                                           tile_buf_bytes + acc_bytes);
+            if (!sc || !sc.Ensure(tile_buf_bytes + acc_bytes, tile_hmeta)) return -2;
+            hipStream_t stream = sc.stream();
 
-            BumpAlloc ba(sc.d_base, sc.d_cap);
+            BumpAlloc ba(sc.d_base(), sc.d_cap());
             uint32_t *d_tile_blks = ba.Alloc<uint32_t>(kTileBlks);
             for (auto &tc : tcols) {
                 if (tc.is_comp) {
@@ -2108,7 +2113,7 @@ int ResGroupedFixedMultiAgg(
                     if (hipGetLastError() != hipSuccess) return -1;
                 }
 
-                uint64_t *h_meta_u64 = reinterpret_cast<uint64_t *>(sc.h_meta);
+                uint64_t *h_meta_u64 = reinterpret_cast<uint64_t *>(sc.h_meta());
                 uint64_t *h_lo = h_meta_u64 + 1;
                 int64_t *h_hi = reinterpret_cast<int64_t *>(h_lo + TQEX_GPU_MULTI_AGG_MAX_AGGS);
                 uint64_t *h_cnt = reinterpret_cast<uint64_t *>(h_hi + TQEX_GPU_MULTI_AGG_MAX_AGGS);
@@ -2237,7 +2242,7 @@ int ResGroupedFixedMultiAgg(
                     if (hipGetLastError() != hipSuccess) return -1;
                 }
 
-                uint64_t *h_rows = reinterpret_cast<uint64_t *>(sc.h_meta);
+                uint64_t *h_rows = reinterpret_cast<uint64_t *>(sc.h_meta());
                 if (hipMemcpyAsync(h_rows, d_rows, size_t(S) * sizeof(uint64_t),
                                    hipMemcpyDeviceToHost, stream) != hipSuccess ||
                     hipStreamSynchronize(stream) != hipSuccess) {
@@ -2448,8 +2453,8 @@ int ResGroupedFixedMultiAgg(
     const uint64_t active_row_ub =
         std::min<uint64_t>(row_count, static_cast<uint64_t>(num_active_blks) * 65536ULL);
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, 0u);
+    if (!sc) return -2;
 
     // =========================================================================
     // PATH 1: Ungrouped Multi-Agg (num_keys == 0)
@@ -2461,9 +2466,9 @@ int ResGroupedFixedMultiAgg(
             Align256(TQEX_GPU_MULTI_AGG_MAX_AGGS * sizeof(uint64_t)) * 3u +
             4096u;
         if (!sc.Ensure(base_need)) return -2;
-        hipStream_t stream = sc.stream;
+        hipStream_t stream = sc.stream();
 
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         uint32_t *d_active_blks = ba.Alloc<uint32_t>(num_active_blks);
         uint64_t *d_matched_rows = ba.Alloc<uint64_t>(1);
         uint64_t *d_out_lo = ba.Alloc<uint64_t>(TQEX_GPU_MULTI_AGG_MAX_AGGS);
@@ -2497,7 +2502,7 @@ int ResGroupedFixedMultiAgg(
         UngroupedMultiAggKernel<<<grid, 256, 0, stream>>>(
             dom, fp, ap, d_matched_rows, d_out_lo, d_out_hi, d_out_cnt);
 
-        uint64_t *h_meta_u64 = reinterpret_cast<uint64_t *>(sc.h_meta);
+        uint64_t *h_meta_u64 = reinterpret_cast<uint64_t *>(sc.h_meta());
         uint64_t *h_lo = h_meta_u64 + 1;
         int64_t *h_hi = reinterpret_cast<int64_t *>(h_lo + TQEX_GPU_MULTI_AGG_MAX_AGGS);
         uint64_t *h_cnt = reinterpret_cast<uint64_t *>(h_hi + TQEX_GPU_MULTI_AGG_MAX_AGGS);
@@ -2576,8 +2581,8 @@ int ResGroupedFixedMultiAgg(
         // Pass 2 for arbitrary-domain ungrouped COUNT(DISTINCT)
         if (has_arb_distinct) {
             const size_t keep_bytes = Align256(size_t(num_active_blks) * sizeof(uint32_t));
-            uint8_t *tail_ptr = sc.d_base + keep_bytes;
-            const size_t tail_cap = (sc.d_cap > keep_bytes) ? (sc.d_cap - keep_bytes) : 0u;
+            uint8_t *tail_ptr = sc.d_base() + keep_bytes;
+            const size_t tail_cap = (sc.d_cap() > keep_bytes) ? (sc.d_cap() - keep_bytes) : 0u;
 
             for (int a = 0; a < num_aggs; ++a) {
                 const DevAggItem &ai = ap.items[a];
@@ -2619,9 +2624,9 @@ int ResGroupedFixedMultiAgg(
                         dom, fp, ai.d_data, ai.width, ai.d_valid,
                         d_tab, static_cast<uint32_t>(dcap - 1ULL), d_cnt, d_zero, d_retry);
 
-                    uint64_t *hm_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
-                    uint32_t *hm_zero = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
-                    uint32_t *hm_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 128u);
+                    uint64_t *hm_cnt = reinterpret_cast<uint64_t *>(sc.h_meta());
+                    uint32_t *hm_zero = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
+                    uint32_t *hm_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + 128u);
                     if (hipGetLastError() != hipSuccess ||
                         hipMemcpyAsync(hm_cnt, d_cnt, sizeof(uint64_t),
                                        hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -2708,9 +2713,9 @@ int ResGroupedFixedMultiAgg(
             Align256(size_t(num_aggs) * size_t(S) * sizeof(uint64_t)) * 3u +         // d_out_{lo,hi,cnt}
             4096u;
         if (!sc.Ensure(pass1_need)) return -2;
-        hipStream_t stream = sc.stream;
+        hipStream_t stream = sc.stream();
 
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         uint32_t *d_active_blks = ba.Alloc<uint32_t>(num_active_blks);
         uint32_t *d_slot_gid = has_arb_distinct ? ba.Alloc<uint32_t>(S) : nullptr;
         uint8_t *pass2_tail = ba.cur;
@@ -2758,7 +2763,9 @@ int ResGroupedFixedMultiAgg(
                 dom, fp, kp, dk, ap, d_rows, d_lo_all, d_hi_all, d_cnt_all);
         }
 
-        uint64_t *h_rows = reinterpret_cast<uint64_t *>(sc.h_meta);
+        const size_t direct_hmeta = Align256(size_t(S) * sizeof(uint64_t)) + 4096u;
+        if (direct_hmeta > sc.h_meta_cap() && !sc.Ensure(0u, direct_hmeta)) return -2;
+        uint64_t *h_rows = reinterpret_cast<uint64_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_rows, d_rows, size_t(S) * sizeof(uint64_t),
                            hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -2910,9 +2917,9 @@ int ResGroupedFixedMultiAgg(
                 Align256(sizeof(uint32_t)) * 3u +
                 4096u;
             if (!sc.Ensure(need)) return -2;
-            hipStream_t stream = sc.stream;
+            hipStream_t stream = sc.stream();
 
-            BumpAlloc ba(sc.d_base, sc.d_cap);
+            BumpAlloc ba(sc.d_base(), sc.d_cap());
             uint32_t *d_active_blks = ba.Alloc<uint32_t>(num_active_blks);
             uint64_t *d_ht = ba.Alloc<uint64_t>(cap);
             uint32_t *d_slot_gid = has_arb_distinct ? ba.Alloc<uint32_t>(cap) : nullptr;
@@ -2958,8 +2965,8 @@ int ResGroupedFixedMultiAgg(
                 dom, fp, kp, ap, d_ht, cap, max_out_u32,
                 d_rows, d_lo_all, d_hi_all, d_cnt_all, d_num_groups, d_overflow);
 
-            uint32_t *h_ng = reinterpret_cast<uint32_t *>(sc.h_meta);
-            uint32_t *h_ovf = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+            uint32_t *h_ng = reinterpret_cast<uint32_t *>(sc.h_meta());
+            uint32_t *h_ovf = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_ng, d_num_groups, sizeof(uint32_t),
                                hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -3078,9 +3085,9 @@ int ResGroupedFixedMultiAgg(
                 Align256(size_t(cap) * sizeof(uint32_t));
             const size_t p1a_need = keep_prefix + Align256(sizeof(uint32_t)) * 3u + 4096u;
             if (!sc.Ensure(p1a_need)) return -2;
-            hipStream_t stream = sc.stream;
+            hipStream_t stream = sc.stream();
 
-            BumpAlloc ba(sc.d_base, sc.d_cap);
+            BumpAlloc ba(sc.d_base(), sc.d_cap());
             uint32_t *d_active_blks = ba.Alloc<uint32_t>(num_active_blks);
             uint64_t *d_ht = ba.Alloc<uint64_t>(cap);
             uint32_t *d_slot_gid = ba.Alloc<uint32_t>(cap);
@@ -3106,8 +3113,8 @@ int ResGroupedFixedMultiAgg(
             HashDiscoverKeysKernel<<<grid, 256, 0, stream>>>(
                 dom, fp, kp, d_ht, cap, max_out_u32, d_num_groups, d_overflow);
 
-            uint32_t *h_ng = reinterpret_cast<uint32_t *>(sc.h_meta);
-            uint32_t *h_ovf = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+            uint32_t *h_ng = reinterpret_cast<uint32_t *>(sc.h_meta());
+            uint32_t *h_ovf = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_ng, d_num_groups, sizeof(uint32_t),
                                hipMemcpyDeviceToHost, stream) != hipSuccess ||

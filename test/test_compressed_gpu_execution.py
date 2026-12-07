@@ -55,8 +55,10 @@ STORAGE_STATS_COLUMNS: tuple[str, ...] = (
     "rg_scan_fallback_count",
     "eviction_count",
     "resident_bytes",
+    "storage_backend",
+    "io_transport",
 )
-EXPECTED_HOOK_STATUS_COLUMNS = 72
+EXPECTED_HOOK_STATUS_COLUMNS = 73
 EVICTION_BUDGET_BYTES = 268_435_456  # 256 MiB
 DUCKDB_BUILD_THREADS = 4
 
@@ -1757,7 +1759,8 @@ try:
             row = gpu.execute("SELECT * FROM tqex_storage_stats()").fetchone()
             sstats = dict(zip((d[0] for d in gpu.description), row))
             st_after = gpu.status()
-            assert len(st_before) == 72, f"bad status len {len(st_before)}"
+            assert len(st_before) == 73, f"bad status len {len(st_before)}"
+            assert "physical_variant" in st_before, f"missing physical_variant in {name}"
             assert st_before == st_after, f"tqex_storage_stats mutated status on {name}"
             if ordered:
                 assert rows_eq(act, exp), f"mismatch on {name}: act={act[:3]} exp={exp[:3]}"

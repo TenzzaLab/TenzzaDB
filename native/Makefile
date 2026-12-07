@@ -26,6 +26,7 @@ endif
 endif
 BUILD_NINJA := $(CURDIR)/build/build.ninja
 CANARY_BUILD_DIR := $(CURDIR)/build-cxx23
+BUILD_JOBS := $(if $(strip $(CMAKE_BUILD_PARALLEL_LEVEL)),$(CMAKE_BUILD_PARALLEL_LEVEL),6)
 
 .PHONY: all configure build test canary-cxx23
 
@@ -43,7 +44,7 @@ endif
 	    mv build/libtqex_rocm_fast.so "$$(mktemp -d build/disabled-fast.XXXXXX)/"; \
 	fi
 
-$(BUILD_NINJA): CMakeLists.txt
+$(BUILD_NINJA): CMakeLists.txt cmake/gpu_sources.cmake
 	$(CUDA_ENV) TORCH_CUDA_ARCH_LIST="$(CUDA_ARCH_LIST)" $(CMAKE) -S $(CURDIR) -B $(CURDIR)/build -G Ninja \
 		-DCMAKE_MAKE_PROGRAM=$(NINJA) \
 		-DCMAKE_CXX_COMPILER=/usr/bin/c++ \
@@ -54,7 +55,7 @@ $(BUILD_NINJA): CMakeLists.txt
 		-DCMAKE_BUILD_TYPE=Release
 
 build: configure
-	$(CMAKE) --build $(CURDIR)/build --config Release --parallel 2
+	$(CMAKE) --build $(CURDIR)/build --config Release --parallel $(BUILD_JOBS)
 
 test: build
 	cd $(REPO_ROOT) && TQEX_TEST_LIBTORCH_REQUIRED=1 $(PYTHON) -m unittest -v \
@@ -105,4 +106,4 @@ canary-cxx23:
 		$(CUDA_CMAKE_OPTIONS) \
 		-DTQEX_CXX_STANDARD=23 \
 		-DCMAKE_BUILD_TYPE=Release
-	$(CMAKE) --build $(CANARY_BUILD_DIR) --config Release --parallel 2
+	$(CMAKE) --build $(CANARY_BUILD_DIR) --config Release --parallel $(BUILD_JOBS)

@@ -1693,15 +1693,14 @@ static int RunFilteredTopNFixedPrimaryFlex(
     std::vector<uint32_t> sorted_blks(ordered.size());
     for (size_t i = 0u; i < ordered.size(); ++i) sorted_blks[i] = ordered[i].blk;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
     constexpr uint32_t kMaxFlexTopNCands = 131072u;
     const size_t need = Align256(sorted_blks.size() * sizeof(uint32_t)) +
                         Align256(size_t(kMaxFlexTopNCands) * sizeof(FlexTopNRowCand)) + 8192u;
-    if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, need);
+    if (!sc) return 1;
+    hipStream_t stream = sc.stream();
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     uint32_t *d_blks = ba.Alloc<uint32_t>(sorted_blks.size());
     uint64_t *d_lmask = ba.Alloc<uint64_t>(256u);
     FlexTopNRowCand *d_cands = ba.Alloc<FlexTopNRowCand>(kMaxFlexTopNCands);
@@ -2142,12 +2141,14 @@ static int RunSelectiveGroupedTopNFlex(const ResSelectiveGroupSpec *spec,
                         Align256(size_t(max_surv) * sizeof(uint32_t)) +
                         Align256(size_t(gcap) * sizeof(FlexSelGroupSlot)) +
                         Align256(size_t(kMaxDirectGroups) * sizeof(FlexSelGroupOut)) + 8192u;
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    const auto sel_lane = (need <= tqex_arena_pool::kFastSlotMaxResidentBytes)
+                              ? tqex_arena_pool::ExecLane::FAST
+                              : tqex_arena_pool::ExecLane::HEAVY;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(sel_lane, need);
+    if (!sc) return 1;
+    hipStream_t stream = sc.stream();
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     uint32_t *d_blks = ba.Alloc<uint32_t>(active_blks.size());
     uint32_t *d_surv = ba.Alloc<uint32_t>(max_surv);
     FlexSelGroupSlot *d_gt = ba.Alloc<FlexSelGroupSlot>(gcap);
@@ -3612,11 +3613,10 @@ static int RunUnorderedFilterCollectRowIds(const ResFilteredTopNSpec *spec,
                      sizeof(UCollectTile));
     if (dict_like_nw > 0u) need += Align256(size_t(dict_like_nw) * sizeof(uint32_t));
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, need);
+    if (!sc) return 1;
+    hipStream_t stream = sc.stream();
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
 
     uint32_t *d_out_rids = ba.Alloc<uint32_t>(cap);
     uint32_t *d_elens = want_emit ? ba.Alloc<uint32_t>(cap) : nullptr;
@@ -3646,12 +3646,12 @@ static int RunUnorderedFilterCollectRowIds(const ResFilteredTopNSpec *spec,
 
     if (hipMemsetAsync(d_count, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
 
-    // Stage small H2D tables + tile descriptors in pinned sc.h_meta for true zero-copy DMA!
+    // Stage small H2D tables + tile descriptors in pinned sc.h_meta() for true zero-copy DMA!
     size_t h_stage_off = 256u; // reserve [0..255] for D2H d_count
     auto stage_h2d = [&](void *d_dst, const void *h_src, size_t nbytes) -> bool {
         if (nbytes == 0u) return true;
-        if (h_stage_off + nbytes <= sc.h_meta_cap) {
-            uint8_t *p = sc.h_meta + h_stage_off;
+        if (h_stage_off + nbytes <= sc.h_meta_cap()) {
+            uint8_t *p = sc.h_meta() + h_stage_off;
             std::memcpy(p, h_src, nbytes);
             h_stage_off = Align256(h_stage_off + nbytes);
             return hipMemcpyAsync(d_dst, p, nbytes, hipMemcpyHostToDevice, stream) == hipSuccess;
@@ -3767,7 +3767,7 @@ static int RunUnorderedFilterCollectRowIds(const ResFilteredTopNSpec *spec,
         if (hipGetLastError() != hipSuccess) return -1;
     }
 
-    uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta());
     if (hipMemcpyAsync(h_cnt, d_count, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
             hipSuccess ||
         hipStreamSynchronize(stream) != hipSuccess) {
@@ -3784,7 +3784,7 @@ static int RunUnorderedFilterCollectRowIds(const ResFilteredTopNSpec *spec,
     }
 
     if (!want_emit) {
-        uint32_t *h_rids = reinterpret_cast<uint32_t *>(sc.h_meta);
+        uint32_t *h_rids = reinterpret_cast<uint32_t *>(sc.h_meta());
         if (hipMemcpyAsync(h_rids, d_out_rids, size_t(total) * sizeof(uint32_t),
                            hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess) {
@@ -3808,12 +3808,12 @@ static int RunUnorderedFilterCollectRowIds(const ResFilteredTopNSpec *spec,
     const size_t off_offs = off_lens + Align256(size_t(total) * sizeof(uint32_t));
     const size_t off_nulls = off_offs + Align256(size_t(total) * sizeof(uint32_t));
     const size_t off_flat = off_nulls + Align256(size_t(total));
-    if (off_flat > sc.h_meta_cap) return 1;
+    if (off_flat > sc.h_meta_cap() && !sc.Ensure(0u, off_flat)) return 1;
 
-    uint32_t *h_rids = reinterpret_cast<uint32_t *>(sc.h_meta + off_rids);
-    uint32_t *h_lens = reinterpret_cast<uint32_t *>(sc.h_meta + off_lens);
-    uint32_t *h_offs = reinterpret_cast<uint32_t *>(sc.h_meta + off_offs);
-    uint8_t *h_nulls = sc.h_meta + off_nulls;
+    uint32_t *h_rids = reinterpret_cast<uint32_t *>(sc.h_meta() + off_rids);
+    uint32_t *h_lens = reinterpret_cast<uint32_t *>(sc.h_meta() + off_lens);
+    uint32_t *h_offs = reinterpret_cast<uint32_t *>(sc.h_meta() + off_offs);
+    uint8_t *h_nulls = sc.h_meta() + off_nulls;
     if (hipMemcpyAsync(h_rids, d_out_rids, size_t(total) * sizeof(uint32_t), hipMemcpyDeviceToHost,
                        stream) != hipSuccess ||
         hipMemcpyAsync(h_lens, d_elens, size_t(total) * sizeof(uint32_t), hipMemcpyDeviceToHost,
@@ -3858,8 +3858,8 @@ static int RunUnorderedFilterCollectRowIds(const ResFilteredTopNSpec *spec,
         if (hipGetLastError() != hipSuccess) return -1;
 
         uint8_t *dst_flat = nullptr;
-        if (off_flat + static_cast<size_t>(tot_bytes) <= sc.h_meta_cap) {
-            dst_flat = sc.h_meta + off_flat;
+        if (off_flat + static_cast<size_t>(tot_bytes) <= sc.h_meta_cap()) {
+            dst_flat = sc.h_meta() + off_flat;
         } else {
             h_flat_vec.resize(static_cast<size_t>(tot_bytes));
             dst_flat = h_flat_vec.data();
@@ -3937,15 +3937,14 @@ int ResPointSelectI64(uint64_t table_hash, uint64_t row_count,
     const uint32_t sub_rows = (sub_shift == 2u) ? 16384u : 65536u;
     const uint32_t grid = num_active << sub_shift;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
     const size_t need = Align256(size_t(num_active) * sizeof(uint32_t)) +
                         Align256(size_t(std::max<uint32_t>(max_rows, 1u)) * sizeof(uint32_t)) +
                         1024u;
-    if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, need);
+    if (!sc) return 1;
+    hipStream_t stream = sc.stream();
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     uint32_t *d_active_blks = ba.Alloc<uint32_t>(num_active);
     uint32_t *d_out_rids = ba.Alloc<uint32_t>(std::max<uint32_t>(max_rows, 1u));
     uint32_t *d_out_cnt = ba.Alloc<uint32_t>(1);
@@ -3975,7 +3974,7 @@ int ResPointSelectI64(uint64_t table_hash, uint64_t row_count,
             sub_shift, sub_rows, row_count, eq_val, max_rows, d_out_rids, d_out_cnt);
     }
 
-    uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta());
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_cnt, d_out_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipStreamSynchronize(stream) != hipSuccess) {
@@ -4186,11 +4185,13 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
         total_need += Align256(1024u * sizeof(uint32_t)) * 4u; // rank_need/taken + cand_codes/win_counts
     }
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    if (!sc.Ensure(total_need)) return 1;
-    hipStream_t stream = sc.stream;
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    const auto topn_lane = (total_need <= tqex_arena_pool::kFastSlotMaxResidentBytes)
+                               ? tqex_arena_pool::ExecLane::FAST
+                               : tqex_arena_pool::ExecLane::HEAVY;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(topn_lane, total_need);
+    if (!sc) return 1;
+    hipStream_t stream = sc.stream();
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
 
     // Prepare dictionary substring pattern/buffers (full-dict kernel deferred if progressive pass succeeds!)
     uint32_t *d_like_bits = nullptr;
@@ -4373,7 +4374,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
                     filt, ord0, desc0, has_cut ? 1 : 0, cut_u,
                     e_like->vdict->d_row_codes, like_u,
                     d_seen_bits, d_wave_uniq_codes, wave_uniq_cap, d_wave_uniq_cnt);
-                uint32_t *h_uc = reinterpret_cast<uint32_t *>(sc.h_meta);
+                uint32_t *h_uc = reinterpret_cast<uint32_t *>(sc.h_meta());
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_uc, d_wave_uniq_cnt, sizeof(uint32_t),
                                    hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -4393,7 +4394,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
                 ResTopNWaveCollectFixedKernel<<<wgrid, 256, 0, stream>>>(
                     d_active_blks + blk_start, sub_shift, sub_rows, spec->row_count,
                     filt, ord0, desc0, k1d, has_cut ? 1 : 0, cut_u, d_cands, d_cand_cnt);
-                uint32_t *h_cc = reinterpret_cast<uint32_t *>(sc.h_meta);
+                uint32_t *h_cc = reinterpret_cast<uint32_t *>(sc.h_meta());
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_cc, d_cand_cnt, sizeof(uint32_t),
                                    hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -4498,9 +4499,9 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
                 has_init_hist, g_lo, g_hi, g_shift, g_base_hi,
                 d_mm, d_hist256, d_cands, d_cand_cnt);
 
-            TopNMinMaxOut *h_mm = reinterpret_cast<TopNMinMaxOut *>(sc.h_meta);
-            uint32_t *h_fp_cnt = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
-            uint64_t *h_fp_hist = reinterpret_cast<uint64_t *>(sc.h_meta + 128u);
+            TopNMinMaxOut *h_mm = reinterpret_cast<TopNMinMaxOut *>(sc.h_meta());
+            uint32_t *h_fp_cnt = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
+            uint64_t *h_fp_hist = reinterpret_cast<uint64_t *>(sc.h_meta() + 128u);
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_mm, d_mm, sizeof(TopNMinMaxOut), hipMemcpyDeviceToHost, stream) != hipSuccess ||
                 hipMemcpyAsync(h_fp_cnt, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -4591,7 +4592,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
                         if (hipMemsetAsync(d_hist256, 0, 256u * sizeof(uint64_t), stream) != hipSuccess) return -1;
                         ResTopNHistFixedKernel<<<dom_grid, 256, 0, stream>>>(
                             dom, filt, ord0, desc0, lo, hi, shift, base_hi, d_hist256);
-                        uint64_t *h_hist = reinterpret_cast<uint64_t *>(sc.h_meta);
+                        uint64_t *h_hist = reinterpret_cast<uint64_t *>(sc.h_meta());
                         if (hipGetLastError() != hipSuccess ||
                             hipMemcpyAsync(h_hist, d_hist256, 256u * sizeof(uint64_t),
                                            hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -4680,7 +4681,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
                 ResTopNCollectFixedKernel<<<p2_grid, 256, 0, stream>>>(
                     p2_dom, p2_filt, ord0, desc0, k1d, cutoff_u, eq_cap, null_cap,
                     d_cands, d_cand_cnt, d_eq_taken, d_null_taken);
-                uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta);
+                uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta());
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_cnt, d_cand_cnt, sizeof(uint32_t),
                                    hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -4854,8 +4855,8 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
                 nullptr, d_hist_codes);
         }
 
-        uint64_t *h_hr = reinterpret_cast<uint64_t *>(sc.h_meta);
-        uint32_t *h_hc = reinterpret_cast<uint32_t *>(sc.h_meta + 4096u);
+        uint64_t *h_hr = reinterpret_cast<uint64_t *>(sc.h_meta());
+        uint32_t *h_hc = reinterpret_cast<uint32_t *>(sc.h_meta() + 4096u);
         if (hipGetLastError() != hipSuccess ||
             (has_active_cnt &&
              hipMemcpyAsync(h_hr, d_hist_rows, 256u * sizeof(uint64_t),
@@ -4975,7 +4976,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
             }
         }
 
-        uint32_t *h_sc = reinterpret_cast<uint32_t *>(sc.h_meta);
+        uint32_t *h_sc = reinterpret_cast<uint32_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_sc, d_sel_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess) {
@@ -5115,7 +5116,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
                             d_cand_codes, static_cast<uint32_t>(M),
                             d_wtab_code, d_wtab_rank, d_win_counts);
                     }
-                    uint32_t *h_wc = reinterpret_cast<uint32_t *>(sc.h_meta);
+                    uint32_t *h_wc = reinterpret_cast<uint32_t *>(sc.h_meta());
                     if (hipGetLastError() != hipSuccess ||
                         hipMemcpyAsync(h_wc, d_win_counts, M * sizeof(uint32_t),
                                        hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -5151,8 +5152,8 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
         ResTopNStrOrdCountKernel<<<dom_grid, 256, 0, stream>>>(
             dom, filt, ord0_str.d_row_codes, U, d_active_cnt, d_null_cnt);
 
-        uint32_t *h_empty_cnt_p = reinterpret_cast<uint32_t *>(sc.h_meta);
-        uint32_t *h_null_cnt_p = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+        uint32_t *h_empty_cnt_p = reinterpret_cast<uint32_t *>(sc.h_meta());
+        uint32_t *h_null_cnt_p = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_empty_cnt_p, d_active_cnt, sizeof(uint32_t),
                            hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -5307,7 +5308,7 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
     ResTopNStrOrdGatherRowsKernel<<<dom_grid, 256, 0, stream>>>(
         dom, filt, ord0_str.d_row_codes, d_wtab_code, d_wtab_rank,
         d_rank_need, d_rank_taken, k1d, d_cands, d_cand_cnt);
-    uint32_t *h_gc = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_gc = reinterpret_cast<uint32_t *>(sc.h_meta());
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_gc, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipStreamSynchronize(stream) != hipSuccess) {
@@ -5492,7 +5493,7 @@ int ResSelectiveGroupedTopN(const ResSelectiveGroupSpec *spec,
     uint32_t max_gcap = 4096u;
     while (max_gcap < max_possible_surv * 2ULL && max_gcap < (1u << 24)) max_gcap <<= 1u;
 
-    // Single upfront Scratch().Ensure() covering BOTH Step 1 and Step 2 (zero live realloc!)
+    // Single upfront ExecSlotLease::Ensure() covering BOTH Step 1 and Step 2 (zero live realloc!)
     const size_t total_need =
         Align256(use_sparse_ne ? 256u : (h_active_blks.size() * sizeof(uint32_t))) +
         Align256(size_t(max_possible_surv) * sizeof(uint32_t)) +
@@ -5500,11 +5501,13 @@ int ResSelectiveGroupedTopN(const ResSelectiveGroupSpec *spec,
         Align256(size_t(kMaxDirectGroups) * sizeof(ResSelGroupOut)) +
         4096u;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    if (!sc.Ensure(total_need)) return 1;
-    hipStream_t stream = sc.stream;
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    const auto sel_grp_lane = (total_need <= tqex_arena_pool::kFastSlotMaxResidentBytes)
+                                  ? tqex_arena_pool::ExecLane::FAST
+                                  : tqex_arena_pool::ExecLane::HEAVY;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(sel_grp_lane, total_need);
+    if (!sc) return 1;
+    hipStream_t stream = sc.stream();
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
 
     DevDomainDesc dom{};
     if (use_sparse_ne) {
@@ -5555,7 +5558,7 @@ int ResSelectiveGroupedTopN(const ResSelectiveGroupSpec *spec,
     if (hipMemsetAsync(d_surv_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
     ResSelFilterCompactKernel<<<dom_grid, 256, 0, stream>>>(
         dom, filt, static_cast<uint32_t>(max_possible_surv), d_surv_rids, d_surv_cnt);
-    uint32_t *h_surv = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_surv = reinterpret_cast<uint32_t *>(sc.h_meta());
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_surv, d_surv_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipStreamSynchronize(stream) != hipSuccess) {
@@ -5607,9 +5610,9 @@ int ResSelectiveGroupedTopN(const ResSelectiveGroupSpec *spec,
     const uint32_t tbl_grid = std::min<uint32_t>((gcap + 255u) / 256u, 1024u);
     ResSelCountAndHistKernel<<<tbl_grid, 256, 0, stream>>>(d_table, gcap, d_occ_cnt, d_hist64);
 
-    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta);
-    uint32_t *h_occ = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
-    uint32_t *h_hist64 = reinterpret_cast<uint32_t *>(sc.h_meta + 128u);
+    uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta());
+    uint32_t *h_occ = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
+    uint32_t *h_hist64 = reinterpret_cast<uint32_t *>(sc.h_meta() + 128u);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipMemcpyAsync(h_occ, d_occ_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -5664,7 +5667,7 @@ int ResSelectiveGroupedTopN(const ResSelectiveGroupSpec *spec,
                 if (hipMemsetAsync(d_hist256, 0, 256u * sizeof(uint32_t), stream) != hipSuccess) return -1;
                 ResSelHist256CountKernel<<<tbl_grid, 256, 0, stream>>>(
                     d_table, gcap, lo_c, hi_c, shift, base_hi, d_hist256);
-                uint32_t *h_h256 = reinterpret_cast<uint32_t *>(sc.h_meta);
+                uint32_t *h_h256 = reinterpret_cast<uint32_t *>(sc.h_meta());
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_h256, d_hist256, 256u * sizeof(uint32_t),
                                    hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -5711,7 +5714,7 @@ int ResSelectiveGroupedTopN(const ResSelectiveGroupSpec *spec,
     ResSelCollectKernel<<<tbl_grid, 256, 0, stream>>>(
         d_table, gcap, d_surv_rids, kp, collect_min_cnt, collect_eq_cap,
         d_groups, d_out_cnt, d_eq_taken);
-    uint32_t *h_gc = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_gc = reinterpret_cast<uint32_t *>(sc.h_meta());
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_gc, d_out_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
         hipStreamSynchronize(stream) != hipSuccess) {

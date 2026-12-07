@@ -1060,28 +1060,28 @@ __global__ void BatchSparseStrCopyKernel(
 }
 
 // Fetches `n` strings across multiple RGs in a single GPU pass using the tail of Scratch arena
-// (never touches caller prefix buffers in `sc.d_base`, zero hipMalloc for normal sizes).
+// (never touches caller prefix buffers in `sc.d_base()`, zero hipMalloc for normal sizes).
 static bool FetchBatchSparseStrings(const SparseStrDev *d_rg_strs,
                                     const uint32_t *req_rgs, const uint32_t *req_lrs, uint32_t n,
-                                    GpuScratchArena &sc,
+                                    tqex_arena_pool::ExecSlotLease &sc,
                                     std::vector<std::string> &out_strs,
                                     std::vector<uint8_t> &out_nulls) {
     out_strs.assign(n, std::string());
     out_nulls.assign(n, 0u);
     if (n == 0u) return true;
 
-    hipStream_t stream = sc.stream;
+    hipStream_t stream = sc.stream();
 
     // Ultra-fast 1-kernel + 1-sync path for n <= 256 (99% of Top-N & LIMIT queries!)
     if (n <= 256u) {
         const size_t hdr_bytes =
             Align256(static_cast<size_t>(n) * 4u * sizeof(uint32_t) + static_cast<size_t>(n) + 64u);
-        const size_t max_pay = (sc.h_meta_cap > hdr_bytes + 65536u)
-                                   ? std::min<size_t>(sc.h_meta_cap - hdr_bytes, 4ULL << 20)
+        const size_t max_pay = (sc.h_meta_cap() > hdr_bytes + 65536u)
+                                   ? std::min<size_t>(sc.h_meta_cap() - hdr_bytes, 4ULL << 20)
                                    : 0u;
         const size_t pack_total = Align256(hdr_bytes + max_pay);
-        if (max_pay >= 65536u && sc.d_cap >= pack_total + 4096u) {
-            uint8_t *d_pack = sc.d_base + (sc.d_cap - pack_total);
+        if (max_pay >= 65536u && sc.d_cap() >= pack_total + 4096u) {
+            uint8_t *d_pack = sc.d_base() + (sc.d_cap() - pack_total);
             uint32_t *d_rrg = reinterpret_cast<uint32_t *>(d_pack);
             uint32_t *d_rlr = d_rrg + n;
             uint32_t *d_ooff = d_rlr + n;
@@ -1090,10 +1090,10 @@ static bool FetchBatchSparseStrings(const SparseStrDev *d_rg_strs,
             uint8_t *d_onull = reinterpret_cast<uint8_t *>(d_tot + 1);
             uint8_t *d_pay = d_pack + hdr_bytes;
 
-            std::memcpy(sc.h_meta, req_rgs, static_cast<size_t>(n) * sizeof(uint32_t));
-            std::memcpy(sc.h_meta + static_cast<size_t>(n) * sizeof(uint32_t), req_lrs,
+            std::memcpy(sc.h_meta(), req_rgs, static_cast<size_t>(n) * sizeof(uint32_t));
+            std::memcpy(sc.h_meta() + static_cast<size_t>(n) * sizeof(uint32_t), req_lrs,
                         static_cast<size_t>(n) * sizeof(uint32_t));
-            if (hipMemcpyAsync(d_rrg, sc.h_meta, static_cast<size_t>(n) * 2u * sizeof(uint32_t),
+            if (hipMemcpyAsync(d_rrg, sc.h_meta(), static_cast<size_t>(n) * 2u * sizeof(uint32_t),
                                hipMemcpyHostToDevice, stream) != hipSuccess) {
                 return false;
             }
@@ -1103,12 +1103,12 @@ static bool FetchBatchSparseStrings(const SparseStrDev *d_rg_strs,
             const size_t fast_bytes =
                 std::min<size_t>(hdr_bytes + max_pay, hdr_bytes + (256ULL << 10));
             if (hipGetLastError() != hipSuccess ||
-                hipMemcpyAsync(sc.h_meta, d_pack, fast_bytes, hipMemcpyDeviceToHost, stream) !=
+                hipMemcpyAsync(sc.h_meta(), d_pack, fast_bytes, hipMemcpyDeviceToHost, stream) !=
                     hipSuccess ||
                 hipStreamSynchronize(stream) != hipSuccess) {
                 return false;
             }
-            const auto *h_ooff = reinterpret_cast<const uint32_t *>(sc.h_meta) + 2u * n;
+            const auto *h_ooff = reinterpret_cast<const uint32_t *>(sc.h_meta()) + 2u * n;
             const auto *h_olen = h_ooff + n;
             const uint32_t total_pay = *(h_olen + n);
             const uint8_t *h_onull = reinterpret_cast<const uint8_t *>(h_olen + n + 1);
@@ -1120,13 +1120,13 @@ static bool FetchBatchSparseStrings(const SparseStrDev *d_rg_strs,
             }
             if (!any_overflow) {
                 if (hdr_bytes + total_pay > fast_bytes) {
-                    if (hipMemcpyAsync(sc.h_meta + hdr_bytes, d_pay, total_pay,
+                    if (hipMemcpyAsync(sc.h_meta() + hdr_bytes, d_pay, total_pay,
                                        hipMemcpyDeviceToHost, stream) != hipSuccess ||
                         hipStreamSynchronize(stream) != hipSuccess) {
                         return false;
                     }
                 }
-                const uint8_t *h_pay = sc.h_meta + hdr_bytes;
+                const uint8_t *h_pay = sc.h_meta() + hdr_bytes;
                 for (uint32_t i = 0u; i < n; ++i) {
                     if (!out_nulls[i] && h_olen[i] > 0u) {
                         out_strs[i].assign(reinterpret_cast<const char *>(h_pay + h_ooff[i]),
@@ -2647,11 +2647,12 @@ static int ResSparseSelectiveGroupedFallback(const ResSelectiveGroupSpec *spec,
                                              const uint32_t *rg_ids, uint32_t num_rgs,
                                              const std::vector<uint64_t> &rg_starts,
                                              const std::vector<uint32_t> &rg_counts,
-                                             RgBatchResolver &res, GpuScratchArena &sc,
+                                             RgBatchResolver &res,
+                                             tqex_arena_pool::ExecSlotLease &sc,
                                              ResSelectiveGroupEmitFn emit, void *user_ctx) {
     std::unordered_map<HostSelGroupKey, uint64_t, HostSelGroupKeyHash> merged;
     merged.reserve(1024u);
-    hipStream_t stream = sc.stream;
+    hipStream_t stream = sc.stream();
 
     for (uint32_t r = 0u; r < num_rgs; ++r) {
         const uint32_t rg_idx = rg_ids[r];
@@ -2673,7 +2674,7 @@ static int ResSparseSelectiveGroupedFallback(const ResSelectiveGroupSpec *spec,
                             Align256(sizeof(SparseStrDev)) * 2u + 65536u;
         if (!sc.Ensure(need)) return 1;
         res.ClearBoundFixedCache();
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
 
         uint64_t *d_pfx = ba.Alloc<uint64_t>(2u);
         SparseSelRgFiltDev *d_filt = ba.Alloc<SparseSelRgFiltDev>(1u);
@@ -2756,7 +2757,7 @@ static int ResSparseSelectiveGroupedFallback(const ResSelectiveGroupSpec *spec,
 
         BatchedSelFilterCompactKernel<<<PersistentGridBlocksSparse(rg_count, 4u), 256, 0, stream>>>(
             d_filt, d_pfx, 1u, rg_count, rg_count, d_surv_rg, d_surv_lr, d_meta, d_meta + 1);
-        uint32_t *h_m = reinterpret_cast<uint32_t *>(sc.h_meta);
+        uint32_t *h_m = reinterpret_cast<uint32_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_m, d_meta, 2u * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
                 hipSuccess ||
@@ -2904,6 +2905,9 @@ int StoreUploadSparseRgVarchar(uint64_t table_hash, uint64_t row_count, uint32_t
                                const TqexVarcharNativeSegInput *segs, uint32_t num_segs,
                                int32_t has_null) {
     if (!segs || num_segs == 0u || rg_count == 0u) return -1;
+    SparseRgKey rkey{table_hash, row_count, col_idx, rg_idx};
+    SparseRgUploadFlightGuard flight(rkey);
+    if (flight.Begin() == UploadClaim::kCoalescedHit) return 0;
 
     const TqexVarcharNativeSegInput *use_segs = segs;
     std::vector<TqexVarcharNativeSegInput> norm_segs;
@@ -2927,7 +2931,8 @@ int StoreUploadSparseRgVarchar(uint64_t table_hash, uint64_t row_count, uint32_t
     slice->rg_count = rg_count;
     slice->vram_bytes = col->vram_bytes;
     slice->vnative = std::move(col);
-    Store().InsertSparseRg({table_hash, row_count, col_idx, rg_idx}, std::move(slice), comp_segs);
+    Store().InsertSparseRg(rkey, std::move(slice), comp_segs);
+    flight.MarkSuccess();
     return 0;
 }
 
@@ -2986,8 +2991,12 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
         }
     }
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
+    const auto sel_lane =
+        (total_rows <= 131072ULL && total_unpack_bytes <= (8ULL << 20))
+            ? tqex_arena_pool::ExecLane::FAST
+            : tqex_arena_pool::ExecLane::HEAVY;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(sel_lane, 0u);
+    if (!sc) return 1;
 
     // If total rows or unpack footprint is huge, fall back cleanly to per-RG merge.
     if (total_rows > kSparseBatchMaxRows || total_unpack_bytes > (256ULL << 20)) {
@@ -3017,8 +3026,8 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
                                                  sc, emit, user_ctx);
     }
 
-    hipStream_t stream = sc.stream;
-    BumpAlloc ba(sc.d_base, sc.d_cap - tail_reserve);
+    hipStream_t stream = sc.stream();
+    BumpAlloc ba(sc.d_base(), sc.d_cap() - tail_reserve);
 
     uint64_t *d_rg_prefix = ba.Alloc<uint64_t>(num_rgs + 1u);
     SparseSelRgFiltDev *d_rg_filts = ba.Alloc<SparseSelRgFiltDev>(num_rgs);
@@ -3132,7 +3141,7 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
         d_rg_filts, d_rg_prefix, num_rgs, total_rows, surv_cap, d_surv_rg, d_surv_lr, d_surv_cnt,
         d_surv_ovf);
 
-    uint32_t *h_meta = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_meta = reinterpret_cast<uint32_t *>(sc.h_meta());
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_meta, d_surv_cnt, 2u * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
             hipSuccess ||
@@ -3275,13 +3284,13 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
 
     std::vector<BatchedSelCand> h_cands(cand_cnt);
     const size_t cands_bytes = static_cast<size_t>(cand_cnt) * sizeof(BatchedSelCand);
-    if (cands_bytes <= sc.h_meta_cap) {
-        if (hipMemcpyAsync(sc.h_meta, d_cands, cands_bytes, hipMemcpyDeviceToHost, stream) !=
+    if (cands_bytes <= sc.h_meta_cap()) {
+        if (hipMemcpyAsync(sc.h_meta(), d_cands, cands_bytes, hipMemcpyDeviceToHost, stream) !=
                 hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess) {
             return -1;
         }
-        std::memcpy(h_cands.data(), sc.h_meta, cands_bytes);
+        std::memcpy(h_cands.data(), sc.h_meta(), cands_bytes);
     } else {
         if (hipMemcpyAsync(h_cands.data(), d_cands, cands_bytes, hipMemcpyDeviceToHost, stream) !=
                 hipSuccess ||
@@ -3533,9 +3542,6 @@ int ResSparseContainsGrouped(const ResContainsGroupSpec *spec,
 
     if (total_rows > kSparseBatchMaxRows || total_unpack_bytes > (256ULL << 20)) return 1;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-
     const uint32_t surv_cap =
         static_cast<uint32_t>(std::min<uint64_t>(total_rows, 1ULL << 23)); // up to 8M survivors
     const uint32_t max_gcap = 1u << 22;                                    // up to 4M slots
@@ -3552,10 +3558,14 @@ int ResSparseContainsGrouped(const ResContainsGroupSpec *spec,
         Align256(static_cast<size_t>(65536u) * sizeof(BatchedContainsCand)) +
         Align256(static_cast<size_t>(1u << 22) * sizeof(uint64_t)) + // inline distinct buffer
         tail_reserve + 65536u;
-    if (!sc.Ensure(need)) return 1;
+    const auto cg_lane = (need <= tqex_arena_pool::kFastSlotMaxResidentBytes)
+                             ? tqex_arena_pool::ExecLane::FAST
+                             : tqex_arena_pool::ExecLane::HEAVY;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(cg_lane, need);
+    if (!sc) return 1;
 
-    hipStream_t stream = sc.stream;
-    BumpAlloc ba(sc.d_base, sc.d_cap - tail_reserve);
+    hipStream_t stream = sc.stream();
+    BumpAlloc ba(sc.d_base(), sc.d_cap() - tail_reserve);
 
     uint64_t *d_m1 = ba.Alloc<uint64_t>(256u);
     uint64_t *d_m2 = ba.Alloc<uint64_t>(256u);
@@ -3655,7 +3665,7 @@ int ResSparseContainsGrouped(const ResContainsGroupSpec *spec,
         (spec->like2_col_idx != kNoCol) ? 1 : 0, d_m2, static_cast<int32_t>(spec->like2_len),
         spec->like2_negate ? 1 : 0, surv_cap, d_surv_rg, d_surv_lr, d_surv_cnt, d_surv_ovf);
 
-    uint32_t *h_meta = reinterpret_cast<uint32_t *>(sc.h_meta);
+    uint32_t *h_meta = reinterpret_cast<uint32_t *>(sc.h_meta());
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_meta, d_surv_cnt, 2u * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
             hipSuccess ||
@@ -4054,7 +4064,7 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
     const bool has_k1_fixed = (has_k1 && !is_str1);
     const uint32_t K = spec->window;
 
-    // Resolve all RG bounds & promote large full compressed fixed columns OUTSIDE Scratch().mu!
+    // Resolve all RG bounds & promote large full compressed fixed columns OUTSIDE ExecContextSlot!
     RgBatchResolver res(spec->table_hash, spec->row_count);
     std::vector<uint64_t> rg_starts(num_rgs, 0ULL);
     std::vector<uint32_t> rg_counts(num_rgs, 0u);
@@ -4128,9 +4138,12 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
         });
     }
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    hipStream_t stream = sc.stream;
+    const auto topn_lane = (num_rgs <= 8u)
+                               ? tqex_arena_pool::ExecLane::FAST
+                               : tqex_arena_pool::ExecLane::HEAVY;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(topn_lane, 0u);
+    if (!sc) return 1;
+    hipStream_t stream = sc.stream();
 
     const bool use_pass1_topk = (K <= kSparseTopNBlockKMax);
 
@@ -4221,7 +4234,7 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
         if (!sc.Ensure(need)) return 1;
 
         res.ClearBoundFixedCache();
-        BumpAlloc ba(sc.d_base, sc.d_cap - tail_reserve);
+        BumpAlloc ba(sc.d_base(), sc.d_cap() - tail_reserve);
         uint64_t *d_lm = (spec->like_col_idx != kNoCol) ? ba.Alloc<uint64_t>(256u) : nullptr;
         uint64_t *d_rg_prefix = ba.Alloc<uint64_t>(B + 1u);
         SparseTopNRgDev *d_rgs = ba.Alloc<SparseTopNRgDev>(B);
@@ -4337,14 +4350,14 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
                 off_cands + Align256(static_cast<size_t>(pass1_slots) * sizeof(BatchedTopNCand));
             const size_t total_meta_d2h =
                 off_nulls + Align256(static_cast<size_t>(K) * sizeof(BatchedTopNCand));
-            if (total_meta_d2h > sc.h_meta_cap) return 1;
+            if (total_meta_d2h > sc.h_meta_cap() && !sc.Ensure(0u, total_meta_d2h)) return 1;
 
-            uint64_t *h_s64 = reinterpret_cast<uint64_t *>(sc.h_meta);
-            uint32_t *h_s32 = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
-            uint32_t *h_p1_cnts = reinterpret_cast<uint32_t *>(sc.h_meta + off_cnts);
-            BatchedTopNCand *h_p1_cands = reinterpret_cast<BatchedTopNCand *>(sc.h_meta + off_cands);
+            uint64_t *h_s64 = reinterpret_cast<uint64_t *>(sc.h_meta());
+            uint32_t *h_s32 = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
+            uint32_t *h_p1_cnts = reinterpret_cast<uint32_t *>(sc.h_meta() + off_cnts);
+            BatchedTopNCand *h_p1_cands = reinterpret_cast<BatchedTopNCand *>(sc.h_meta() + off_cands);
             BatchedTopNCand *h_null_cands =
-                reinterpret_cast<BatchedTopNCand *>(sc.h_meta + off_nulls);
+                reinterpret_cast<BatchedTopNCand *>(sc.h_meta() + off_nulls);
 
             const int32_t l_len = static_cast<int32_t>(spec->like_len);
             const int32_t l_neg = spec->like_negate ? 1 : 0;
@@ -4433,7 +4446,7 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
             const bool use_u0_quantile =
                 (!is_str0 && spec->like_col_idx != kNoCol && batch_rows >= 262144ULL &&
                  batch_all_minmax && batch_min_u0 < hi_limit &&
-                 static_cast<size_t>(kTopNHistBins) * sizeof(uint32_t) <= sc.h_meta_cap);
+                 static_cast<size_t>(kTopNHistBins) * sizeof(uint32_t) <= sc.h_meta_cap());
 
             if (use_u0_quantile) {
                 uint32_t *d_surv_rg = (surv_cap > 0u) ? ba.Alloc<uint32_t>(surv_cap) : nullptr;
@@ -4469,7 +4482,7 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
                         }
                         BatchedSparseTopNU0HistKernel<<<grid_blks, 256, 0, stream>>>(
                             d_rgs, d_rg_prefix, B, batch_rows, desc0, z_lo, z_hi, shift, d_u0_hist);
-                        uint32_t *h_hist_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+                        uint32_t *h_hist_p = reinterpret_cast<uint32_t *>(sc.h_meta());
                         if (hipGetLastError() != hipSuccess ||
                             hipMemcpyAsync(h_hist_p, d_u0_hist,
                                            static_cast<size_t>(kTopNHistBins) * sizeof(uint32_t),
@@ -4719,7 +4732,7 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
                         exact_cap, d_scalars32 + 1, d_scalars32 + 2);
                 }
             }
-            uint32_t *h_s32 = reinterpret_cast<uint32_t *>(sc.h_meta);
+            uint32_t *h_s32 = reinterpret_cast<uint32_t *>(sc.h_meta());
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_s32, d_scalars32 + 1, 2u * sizeof(uint32_t), hipMemcpyDeviceToHost,
                                stream) != hipSuccess ||
@@ -4886,7 +4899,7 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
         }
         const size_t em_desc_bytes = Align256(h_em_rgs.size() * sizeof(SparseStrDev));
         if (!sc.Ensure(em_desc_bytes + (6ULL << 20))) return -1;
-        auto *d_em_rgs = reinterpret_cast<SparseStrDev *>(sc.d_base);
+        auto *d_em_rgs = reinterpret_cast<SparseStrDev *>(sc.d_base());
         if (hipMemcpyAsync(d_em_rgs, h_em_rgs.data(), h_em_rgs.size() * sizeof(SparseStrDev),
                            hipMemcpyHostToDevice, stream) != hipSuccess) {
             return -1;

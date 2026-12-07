@@ -13,6 +13,7 @@
 /duckdb_extension/build/
 /native/build/
 /native/build-cxx23/
+/native/server/build/
 /build/
 /.duckdb-tmp/
 /*.egg-info/

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex_fast_pool.hpp"
+#include "runtime/scratch_arena_pool.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -169,6 +170,7 @@ PinnedSlotLease &PinnedSlotLease::operator=(PinnedSlotLease &&other) noexcept {
     slot_idx = other.slot_idx;
     from_pool = other.from_pool;
     valid = other.valid;
+    track_lock_order = other.track_lock_order;
     other.pinned = nullptr;
     other.bytes = 0;
     other.stream = nullptr;
@@ -176,6 +178,7 @@ PinnedSlotLease &PinnedSlotLease::operator=(PinnedSlotLease &&other) noexcept {
     other.slot_idx = -1;
     other.from_pool = false;
     other.valid = false;
+    other.track_lock_order = false;
     return *this;
 }
 
@@ -183,6 +186,8 @@ PinnedSlotLease::~PinnedSlotLease() { Release(); }
 
 void PinnedSlotLease::Release() {
     if (!valid) return;
+    const bool release_order = track_lock_order;
+    track_lock_order = false;
     // Synchronize strictly outside slot_mu.
     if (event) (void)hipEventSynchronize(event);
     if (stream) (void)hipStreamSynchronize(stream);
@@ -207,6 +212,9 @@ void PinnedSlotLease::Release() {
     slot_idx = -1;
     from_pool = false;
     valid = false;
+    if (release_order) {
+        tqex_lock_order::OnRelease(tqex_lock_order::kPinnedRingSlot);
+    }
 }
 
 Lease::Lease(Lease &&other) noexcept { *this = std::move(other); }
@@ -284,6 +292,8 @@ void Lease::Release() {
 bool WarmPool(int device) { return Pool().EnsureRingSlot(0u, device); }
 
 PinnedSlotLease AcquirePinnedSlot(size_t min_bytes, bool block_if_busy) {
+    tqex_lock_order::AssertCanAcquire(tqex_lock_order::kPinnedRingSlot);
+
     PinnedSlotLease lease;
     int dev = -1;
     if (hipGetDevice(&dev) != hipSuccess || dev != 0) {
@@ -332,6 +342,8 @@ PinnedSlotLease AcquirePinnedSlot(size_t min_bytes, bool block_if_busy) {
                 lease.slot_idx = free_slot;
                 lease.from_pool = true;
                 lease.valid = true;
+                tqex_lock_order::OnAcquire(tqex_lock_order::kPinnedRingSlot);
+                lease.track_lock_order = true;
                 return lease;
             }
             {
@@ -364,6 +376,8 @@ PinnedSlotLease AcquirePinnedSlot(size_t min_bytes, bool block_if_busy) {
         return lease;
     }
     lease.valid = true;
+    tqex_lock_order::OnAcquire(tqex_lock_order::kPinnedRingSlot);
+    lease.track_lock_order = true;
     return lease;
 }
 

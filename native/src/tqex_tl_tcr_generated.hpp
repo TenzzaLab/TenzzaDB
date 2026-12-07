@@ -30,6 +30,9 @@ constexpr size_t kSmem_tcr_res_dict_count_u32 = 0;
 constexpr size_t kSmem_tcr_res_dict_contains_bits = 352;
 constexpr size_t kSmem_tcr_res_dict_bitmask_count = 2048;
 constexpr size_t kSmem_tcr_res_fsst_contains_mask = 2432;
+constexpr size_t kSmem_tl_expr_cond_affine_f64 = 4096;
+constexpr size_t kSmem_tl_expr_date_trunc_min_i64 = 0;
+constexpr size_t kSmem_tl_expr_decimal_revenue_i64 = 6144;
 
 #ifdef TQEX_GPU_BACKEND_ROCM
 extern "C" __global__ void tcr_fused_filter_count_i16_kernel(int64_t* __restrict__ OutCount, uchar* __restrict__ Valid, short* __restrict__ Values, int CmpVal, int HasValid, int N, int PredMode);
@@ -57,6 +60,9 @@ extern "C" __global__ void tcr_res_dict_count_u32_kernel(uint* __restrict__ Code
 extern "C" __global__ void tcr_res_dict_contains_bits_kernel(uchar* __restrict__ DictBytes, uint* __restrict__ DictLen, uint* __restrict__ DictOff, uint* __restrict__ OutBits, uchar* __restrict__ PatBytes, uchar* __restrict__ Shift256, int B, int NW, int NumUnique, int PatLen, int U1);
 extern "C" __global__ void tcr_res_dict_bitmask_count_kernel(uint* __restrict__ Codes, uint* __restrict__ MatchBits, int64_t* __restrict__ OutCount, int N, int NW, int Negate);
 extern "C" __global__ void tcr_res_fsst_contains_mask_kernel(uint* __restrict__ BlkRowEnd, uint* __restrict__ BlkRowStart, uint* __restrict__ BlkSeg, uchar* __restrict__ CBytes, uint* __restrict__ CLens, uint* __restrict__ COffs, uint* __restrict__ OutCount, uint* __restrict__ OutRowIds, uchar* __restrict__ PatBytes, uchar* __restrict__ PatShift, uint* __restrict__ RowIds, uchar* __restrict__ SymLen, uint64_t* __restrict__ SymTable, int B, int CB, int MO, uint MaxOut, int N, int Negate, int PatLen, int S);
+extern "C" __global__ void tl_expr_cond_affine_f64_kernel(uchar* __restrict__ Cond, uint64_t* __restrict__ CondValid, int64_t* __restrict__ OutCount, double* __restrict__ OutSum, double* __restrict__ OutVals, double* __restrict__ X, uint64_t* __restrict__ XValid, double CoeffA, double CoeffB, int HasCondValid, int HasXValid, int N, int NW, int WriteOut);
+extern "C" __global__ void tl_expr_date_trunc_min_i64_kernel(int64_t* __restrict__ OutTrunc, int64_t* __restrict__ Timestamps, uint64_t* __restrict__ ValidBits, int HasValid, int N, int NW);
+extern "C" __global__ void tl_expr_decimal_revenue_i64_kernel(uint64_t* __restrict__ DiscValid, int64_t* __restrict__ Discount, uint* __restrict__ OutOverflow, int64_t* __restrict__ OutProd, int64_t* __restrict__ OutSum, int64_t* __restrict__ Price, uint64_t* __restrict__ PriceValid, int HasDiscValid, int HasPriceValid, int N, int NW, int64_t Scale, int WriteOut);
 #else
 extern "C" __global__ void tcr_fused_filter_count_i16_kernel(int64_t* __restrict__ OutCount, const uchar* __restrict__ Valid, const short* __restrict__ Values, int CmpVal, int HasValid, int N, int PredMode);
 extern "C" __global__ void tcr_fused_reduce_1col_i16_kernel(int64_t* __restrict__ Out, const uchar* __restrict__ Valid, const short* __restrict__ Values, int HasValid, int N);
@@ -83,4 +89,7 @@ extern "C" __global__ void tcr_res_dict_count_u32_kernel(const uint* __restrict_
 extern "C" __global__ void tcr_res_dict_contains_bits_kernel(const uchar* __restrict__ DictBytes, const uint* __restrict__ DictLen, const uint* __restrict__ DictOff, uint* __restrict__ OutBits, const uchar* __restrict__ PatBytes, const uchar* __restrict__ Shift256, int B, int NW, int NumUnique, int PatLen, int U1);
 extern "C" __global__ void tcr_res_dict_bitmask_count_kernel(const uint* __restrict__ Codes, const uint* __restrict__ MatchBits, int64_t* __restrict__ OutCount, int N, int NW, int Negate);
 extern "C" __global__ void tcr_res_fsst_contains_mask_kernel(const uint* __restrict__ BlkRowEnd, const uint* __restrict__ BlkRowStart, const uint* __restrict__ BlkSeg, const uchar* __restrict__ CBytes, const uint* __restrict__ CLens, const uint* __restrict__ COffs, uint* __restrict__ OutCount, uint* __restrict__ OutRowIds, const uchar* __restrict__ PatBytes, const uchar* __restrict__ PatShift, const uint* __restrict__ RowIds, const uchar* __restrict__ SymLen, const uint64_t* __restrict__ SymTable, int B, int CB, int MO, uint MaxOut, int N, int Negate, int PatLen, int S);
+extern "C" __global__ void tl_expr_cond_affine_f64_kernel(const uchar* __restrict__ Cond, const uint64_t* __restrict__ CondValid, int64_t* __restrict__ OutCount, double* __restrict__ OutSum, double* __restrict__ OutVals, const double* __restrict__ X, const uint64_t* __restrict__ XValid, double CoeffA, double CoeffB, int HasCondValid, int HasXValid, int N, int NW, int WriteOut);
+extern "C" __global__ void tl_expr_date_trunc_min_i64_kernel(int64_t* __restrict__ OutTrunc, const int64_t* __restrict__ Timestamps, const uint64_t* __restrict__ ValidBits, int HasValid, int N, int NW);
+extern "C" __global__ void tl_expr_decimal_revenue_i64_kernel(const uint64_t* __restrict__ DiscValid, const int64_t* __restrict__ Discount, uint* __restrict__ OutOverflow, int64_t* __restrict__ OutProd, int64_t* __restrict__ OutSum, const int64_t* __restrict__ Price, const uint64_t* __restrict__ PriceValid, int HasDiscValid, int HasPriceValid, int N, int NW, int64_t Scale, int WriteOut);
 #endif

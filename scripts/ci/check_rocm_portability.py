@@ -18,17 +18,20 @@ import sys
 from typing import Sequence
 
 SCAN_GLOBS: tuple[str, ...] = (
-    "native/src/*.hip",
-    "native/src/*gpu*.hpp",
-    "native/src/tqex_tl_runtime.hpp",
-    "native/include/*gpu*.h",
-    "native/include/*tcr*.h",
+    "native/**/*.hip",
+    "native/**/*.hpp",
+    "native/**/*.cuh",
+    "native/include/**/*.h",
 )
 
-# Intentional CUDA<->HIP compatibility shim and CUDA-only TileLang lowering.
+SKIPPED_DIRS: frozenset[str] = frozenset({".git", "__pycache__"})
+
+# Intentional CUDA<->HIP compatibility shims and CUDA-only TileLang lowering.
 EXCLUDED_REL_PATHS: frozenset[str] = frozenset(
     {
         "native/src/tqex_gpu_compat.hpp",
+        "native/runtime/gpu_compat.hpp",
+        "native/runtime/tcr_prim_compat.hpp",
         "native/src/tqex_tl_tcr_generated_cuda.cu",
     }
 )
@@ -251,13 +254,20 @@ def compute_cuda_only_lines(stripped_lines: list[str]) -> list[bool]:
     return cuda_only_flags
 
 
+def _is_skipped_dir(dir_name: str) -> bool:
+    return dir_name in SKIPPED_DIRS or dir_name.startswith("build")
+
+
 def collect_target_files(root: Path) -> list[Path]:
     files: set[Path] = set()
     for pattern in SCAN_GLOBS:
         for path in root.glob(pattern):
             if not path.is_file():
                 continue
-            rel_posix = path.relative_to(root).as_posix()
+            rel_path = path.relative_to(root)
+            if any(_is_skipped_dir(part) for part in rel_path.parts[:-1]):
+                continue
+            rel_posix = rel_path.as_posix()
             if rel_posix in EXCLUDED_REL_PATHS:
                 continue
             files.add(path)

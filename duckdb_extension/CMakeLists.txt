@@ -5,12 +5,25 @@ set(EXTENSION_NAME ${TARGET_NAME}_extension)
 
 project(${TARGET_NAME})
 
-# The packed VARCHAR headers below are private to this exact DuckDB release.
+set(_tqex_is_duckdb_130 OFF)
 if(DUCKDB_MAJOR_VERSION EQUAL 1 AND DUCKDB_MINOR_VERSION EQUAL 3 AND DUCKDB_PATCH_VERSION EQUAL 0)
-  set_property(SOURCE src/tqex/physical_tqex_execution.cpp src/tqex/logical_tqex_subtree.cpp APPEND PROPERTY COMPILE_DEFINITIONS TQEX_PACKED_VARCHAR_130=1)
+  set(_tqex_is_duckdb_130 ON)
 endif()
 
-include_directories(src/include ../native/include)
+set(_tqex_duckdb_root "${CMAKE_SOURCE_DIR}")
+if(NOT EXISTS "${_tqex_duckdb_root}/extension/parquet/include")
+  set(_tqex_duckdb_root "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/duckdb")
+endif()
+
+include_directories(
+    src
+    src/include
+    ../native/include
+    ${_tqex_duckdb_root}/extension/parquet/include
+    ${_tqex_duckdb_root}/third_party/parquet
+    ${_tqex_duckdb_root}/third_party/thrift
+    ${_tqex_duckdb_root}/third_party/snappy
+    ${_tqex_duckdb_root}/third_party/lz4)
 
 set(EXTENSION_SOURCES
     src/tqex_extension.cpp
@@ -47,12 +60,23 @@ set(EXTENSION_SOURCES
     src/tqex/execution/duckdb_storage_stats.cpp
     src/tqex/resident_column_page_cache.cpp
     src/tqex/resident_varchar_dictionary_cache.cpp
-    src/tqex/logical_tqex_subtree.cpp
     src/tqex/physical_tqex_execution.cpp
+    src/runtime/legacy_scans/inc_batch1_shim.cpp
+    src/runtime/legacy_scans/inc_batch2_shim.cpp
     src/tqex_plan_generator.cpp
     src/tqex_optimizer_hook.cpp)
 
+file(GLOB _tqex_ext_mod_cmakes CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/mod_*.cmake")
+list(SORT _tqex_ext_mod_cmakes)
+foreach(_tqex_ext_mod_cmake ${_tqex_ext_mod_cmakes})
+  include("${_tqex_ext_mod_cmake}")
+endforeach()
+
 add_library(${EXTENSION_NAME} STATIC ${EXTENSION_SOURCES})
+
+if(_tqex_is_duckdb_130)
+  target_compile_definitions(${EXTENSION_NAME} PRIVATE TQEX_PACKED_VARCHAR_130=1)
+endif()
 
 # DuckDB 1.5 replaced the C++ extension Load(DuckDB &) contract and the
 # loadable-extension entrypoint with ExtensionLoader.  Keep the distinction at
@@ -77,9 +101,10 @@ add_test(
 add_executable(
   tqex_native_row_topn_backend_test EXCLUDE_FROM_ALL
   test/native_aggregate_backend_row_topn_test.cpp
-  src/tqex/native_aggregate_backend.cpp)
+  src/tqex/native_aggregate_backend.cpp
+  ${TQEX_C_ABI_BRIDGE_SOURCES})
 target_include_directories(
-  tqex_native_row_topn_backend_test PRIVATE src/include)
+  tqex_native_row_topn_backend_test PRIVATE src src/include)
 target_link_libraries(
   tqex_native_row_topn_backend_test PRIVATE duckdb ${CMAKE_DL_LIBS})
 set_target_properties(
@@ -89,9 +114,10 @@ set_target_properties(
 add_executable(
   tqex_native_grouped_topn_pipeline_backend_test EXCLUDE_FROM_ALL
   test/native_aggregate_backend_grouped_topn_pipeline_test.cpp
-  src/tqex/native_aggregate_backend.cpp)
+  src/tqex/native_aggregate_backend.cpp
+  ${TQEX_C_ABI_BRIDGE_SOURCES})
 target_include_directories(
-  tqex_native_grouped_topn_pipeline_backend_test PRIVATE src/include)
+  tqex_native_grouped_topn_pipeline_backend_test PRIVATE src src/include)
 target_link_libraries(
   tqex_native_grouped_topn_pipeline_backend_test PRIVATE duckdb ${CMAKE_DL_LIBS})
 set_target_properties(
@@ -101,9 +127,10 @@ set_target_properties(
 add_executable(
   tqex_native_string_transform_dictionary_backend_test EXCLUDE_FROM_ALL
   test/native_aggregate_backend_string_transform_dictionary_test.cpp
-  src/tqex/native_aggregate_backend.cpp)
+  src/tqex/native_aggregate_backend.cpp
+  ${TQEX_C_ABI_BRIDGE_SOURCES})
 target_include_directories(
-  tqex_native_string_transform_dictionary_backend_test PRIVATE src/include)
+  tqex_native_string_transform_dictionary_backend_test PRIVATE src src/include)
 target_link_libraries(
   tqex_native_string_transform_dictionary_backend_test
   PRIVATE duckdb ${CMAKE_DL_LIBS})
@@ -114,9 +141,10 @@ set_target_properties(
 add_executable(
   tqex_native_string_case_dictionary_backend_test EXCLUDE_FROM_ALL
   test/native_aggregate_backend_string_case_dictionary_test.cpp
-  src/tqex/native_aggregate_backend.cpp)
+  src/tqex/native_aggregate_backend.cpp
+  ${TQEX_C_ABI_BRIDGE_SOURCES})
 target_include_directories(
-  tqex_native_string_case_dictionary_backend_test PRIVATE src/include)
+  tqex_native_string_case_dictionary_backend_test PRIVATE src src/include)
 target_link_libraries(
   tqex_native_string_case_dictionary_backend_test
   PRIVATE duckdb ${CMAKE_DL_LIBS})
@@ -128,9 +156,10 @@ add_executable(
   tqex_string_case_category_cache_test EXCLUDE_FROM_ALL
   test/string_case_category_cache_test.cpp
   src/tqex/native_aggregate_backend.cpp
+  ${TQEX_C_ABI_BRIDGE_SOURCES}
   src/tqex/resident_varchar_dictionary_cache.cpp
   src/tqex/execution/string_case_category_cache.cpp)
-target_include_directories(tqex_string_case_category_cache_test PRIVATE src/include)
+target_include_directories(tqex_string_case_category_cache_test PRIVATE src src/include)
 target_link_libraries(tqex_string_case_category_cache_test PRIVATE duckdb ${CMAKE_DL_LIBS})
 set_target_properties(tqex_string_case_category_cache_test
   PROPERTIES CXX_STANDARD 11 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
@@ -138,9 +167,10 @@ set_target_properties(tqex_string_case_category_cache_test
 add_executable(
   tqex_native_count_window_backend_test EXCLUDE_FROM_ALL
   test/native_aggregate_backend_count_window_test.cpp
-  src/tqex/native_aggregate_backend.cpp)
+  src/tqex/native_aggregate_backend.cpp
+  ${TQEX_C_ABI_BRIDGE_SOURCES})
 target_include_directories(
-  tqex_native_count_window_backend_test PRIVATE src/include)
+  tqex_native_count_window_backend_test PRIVATE src src/include)
 target_link_libraries(
   tqex_native_count_window_backend_test PRIVATE duckdb ${CMAKE_DL_LIBS})
 set_target_properties(
@@ -204,6 +234,10 @@ add_test(
 
 set(PARAMETERS "-warnings")
 build_loadable_extension(${TARGET_NAME} ${PARAMETERS} ${EXTENSION_SOURCES})
+
+if(_tqex_is_duckdb_130)
+  target_compile_definitions(${TARGET_NAME}_loadable_extension PRIVATE TQEX_PACKED_VARCHAR_130=1)
+endif()
 
 if((DUCKDB_MAJOR_VERSION GREATER 1) OR
    ((DUCKDB_MAJOR_VERSION EQUAL 1) AND (DUCKDB_MINOR_VERSION GREATER_EQUAL 5)))

@@ -229,32 +229,46 @@ struct VNativeSegNlCache {
 
     std::shared_ptr<VNativeSegNlEntry> Find(const std::shared_ptr<GpuVarcharNativeCompCol> &col) {
         if (!col) return nullptr;
-        std::lock_guard<std::mutex> lk(mu);
-        for (auto it = entries.begin(); it != entries.end();) {
-            auto sp = (*it)->owner.lock();
-            if (!sp) {
-                it = entries.erase(it);
-                continue;
+        std::vector<std::shared_ptr<VNativeSegNlEntry>> garbage;
+        std::shared_ptr<VNativeSegNlEntry> found;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto it = entries.begin(); it != entries.end();) {
+                auto sp = (*it)->owner.lock();
+                if (!sp) {
+                    garbage.push_back(std::move(*it));
+                    it = entries.erase(it);
+                    continue;
+                }
+                if (sp.get() == col.get()) {
+                    found = *it;
+                    break;
+                }
+                ++it;
             }
-            if (sp.get() == col.get()) return *it;
-            ++it;
         }
-        return nullptr;
+        garbage.clear();
+        return found;
     }
 
     void Put(const std::shared_ptr<GpuVarcharNativeCompCol> &col,
              std::shared_ptr<VNativeSegNlEntry> ent) {
         if (!col || !ent) return;
-        std::lock_guard<std::mutex> lk(mu);
-        for (auto it = entries.begin(); it != entries.end();) {
-            auto sp = (*it)->owner.lock();
-            if (!sp || sp.get() == col.get()) {
-                it = entries.erase(it);
-                continue;
+        std::vector<std::shared_ptr<VNativeSegNlEntry>> garbage;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto it = entries.begin(); it != entries.end();) {
+                auto sp = (*it)->owner.lock();
+                if (!sp || sp.get() == col.get()) {
+                    garbage.push_back(std::move(*it));
+                    it = entries.erase(it);
+                    continue;
+                }
+                ++it;
             }
-            ++it;
+            entries.push_back(std::move(ent));
         }
-        entries.push_back(std::move(ent));
+        garbage.clear();
     }
 };
 
@@ -7141,6 +7155,7 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildVarcharNativeCompCol(
     {
         std::vector<std::shared_ptr<void>> garbage;
         {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(Store().mu);
             Store().EvictForLocked(col->vram_bytes, garbage);
         }
@@ -7165,7 +7180,7 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildVarcharNativeCompCol(
     }
     if (b_valid > 0u && !StoreAllocWithEvict(&col->d_valid_bits, b_valid)) return nullptr;
 
-    // Acquire strictly ONE PinnedSlotLease (<= 32 MiB) strictly outside Scratch().mu & Store().mu!
+    // Acquire strictly ONE PinnedSlotLease (<= 32 MiB) strictly outside ExecContextSlot & Store().mu!
     const size_t total_h2d = b_segs + total_packed + total_idx * sizeof(uint32_t) + total_bytes +
                              b_fsyms + b_fslens + b_futf8 + b_fnl + total_valid;
     const size_t slot_req = std::min<size_t>(
@@ -7292,7 +7307,7 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildVarcharNativeCompCol(
         if (!up.Flush()) return nullptr;
     }
 
-    // 7. Launch GPU upload-stream preprocessing kernels (zero CPU unpack, zero Scratch().mu!)
+    // 7. Launch GPU upload-stream preprocessing kernels (zero CPU unpack, zero ExecContextSlot!)
     const size_t aux_tiles = std::max<size_t>(dict_upload_tiles.size(), uncomp_flat_tiles.size());
     const size_t aux_bytes =
         1024u + Align256(aux_tiles * sizeof(VNativeSegTile)) +
@@ -7416,6 +7431,10 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildVarcharNativeCompCol(
 
 int StoreUploadVarcharNativeComp(ColKey key, const TqexVarcharNativeSegInput *segs,
                                  uint32_t num_segs, uint64_t total_rows, int32_t has_null) {
+    if (!segs || num_segs == 0u || total_rows == 0ULL) return -1;
+    ColUploadFlightGuard flight(key);
+    if (flight.Begin() == UploadClaim::kCoalescedHit) return 0;
+
     uint64_t comp_segs = 0ULL;
     auto col = BuildVarcharNativeCompCol(segs, num_segs, total_rows, has_null, comp_segs);
     if (!col) return -1;
@@ -7425,6 +7444,7 @@ int StoreUploadVarcharNativeComp(ColKey key, const TqexVarcharNativeSegInput *se
     entry->vram_bytes = col->vram_bytes;
     entry->vnative = std::move(col);
     Store().Insert(key, std::move(entry), comp_segs);
+    flight.MarkSuccess();
     return 0;
 }
 
@@ -7457,6 +7477,7 @@ std::shared_ptr<GpuVarcharHashIndex> EnsureVarcharHashIndex(
     if (sub_bytes == 0u) return nullptr;
 
     {
+        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(Store().mu);
         const size_t limit = Store().Budget();
         if (sub_bytes > limit / 3u || entry->vram_bytes + sub_bytes > limit) {
@@ -7641,19 +7662,18 @@ int NativeVarcharContainsCount(uint64_t table_hash, uint64_t row_count, uint32_t
     }
 
     const size_t total_tiles = dict_tiles.size() + fsst_tiles.size() + flat_tiles.size();
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
     const size_t need = 4096u + Align256(total_tiles * sizeof(VNativeSegTile));
-    if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, need);
+    if (!sc) return 1;
+    hipStream_t stream = sc.stream();
 
-    uint8_t *h_pat = sc.h_meta;
-    uint8_t *h_shift = sc.h_meta + 64u;
-    uint64_t *h_mask = reinterpret_cast<uint64_t *>(sc.h_meta + 320u);
+    uint8_t *h_pat = sc.h_meta();
+    uint8_t *h_shift = sc.h_meta() + 64u;
+    uint64_t *h_mask = reinterpret_cast<uint64_t *>(sc.h_meta() + 320u);
     PrepareHorspool256(literal, lit_len, h_pat, h_shift);
     BuildShiftAndMask64(literal, lit_len, case_insensitive != 0, h_mask);
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     uint8_t *d_pat = ba.Alloc<uint8_t>(64u);
     uint8_t *d_shift = ba.Alloc<uint8_t>(256u);
     uint64_t *d_mask = ba.Alloc<uint64_t>(256u);
@@ -7729,7 +7749,7 @@ int NativeVarcharContainsCount(uint64_t table_hash, uint64_t row_count, uint32_t
         }
     }
 
-    uint64_t *h_out = reinterpret_cast<uint64_t *>(sc.h_meta + 4096u);
+    uint64_t *h_out = reinterpret_cast<uint64_t *>(sc.h_meta() + 4096u);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_out, d_out, sizeof(uint64_t), hipMemcpyDeviceToHost, stream) !=
             hipSuccess ||
@@ -7771,8 +7791,11 @@ int NativeVarcharLenAvgTopNWithFixed(const GpuFixedCol &ck, const GpuVarcharNati
             ? Align256(size_t(cs.total_local_entries) * sizeof(uint32_t))
             : 0u;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
+    const auto len_avg_lane =
+        (use_dense && span <= 262144ULL) ? tqex_arena_pool::ExecLane::FAST
+                                         : tqex_arena_pool::ExecLane::HEAVY;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(len_avg_lane, 0u);
+    if (!sc) return 1;
 
     const VNativeDevView view = MakeVNativeDevView(cs);
 
@@ -7790,10 +7813,10 @@ int NativeVarcharLenAvgTopNWithFixed(const GpuFixedCol &ck, const GpuVarcharNati
                                  Align256(total_tiles * sizeof(VNativeSegTile)) + dict_utf8_bytes +
                                  4096u;
         if (!sc.Ensure(std::max(hot_need, full_need))) return 1;
-        hipStream_t stream = sc.stream;
+        hipStream_t stream = sc.stream();
 
         if (try_hot_having) {
-            BumpAlloc hba(sc.d_base, sc.d_cap);
+            BumpAlloc hba(sc.d_base(), sc.d_cap());
             uint32_t *d_kcnt = hba.Alloc<uint32_t>(span);
             int16_t *d_hot_id = hba.Alloc<int16_t>(span);
             uint32_t *d_hot_slot = hba.Alloc<uint32_t>(kLenAvgMaxHotKeys);
@@ -7836,7 +7859,7 @@ int NativeVarcharLenAvgTopNWithFixed(const GpuFixedCol &ck, const GpuVarcharNati
                     d_kcnt, static_cast<uint32_t>(span), min_count_excl, d_hot_id, d_hot_slot,
                     d_hot_cnt);
 
-                uint32_t *h_hot_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+                uint32_t *h_hot_p = reinterpret_cast<uint32_t *>(sc.h_meta());
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_hot_p, d_hot_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost,
                                    stream) != hipSuccess ||
@@ -7915,7 +7938,7 @@ int NativeVarcharLenAvgTopNWithFixed(const GpuFixedCol &ck, const GpuVarcharNati
                                 d_hot_out_cnt, d_hot_out_lsum, d_null, d_null + 1, d_tcur + 2);
                     }
 
-                    uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
+                    uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta());
                     uint64_t *h_lsum = h_cnt + kLenAvgMaxHotKeys;
                     uint32_t *h_slot = reinterpret_cast<uint32_t *>(h_lsum + kLenAvgMaxHotKeys);
                     uint64_t *h_null = reinterpret_cast<uint64_t *>(h_slot + kLenAvgMaxHotKeys);
@@ -7960,7 +7983,7 @@ int NativeVarcharLenAvgTopNWithFixed(const GpuFixedCol &ck, const GpuVarcharNati
             }
         }
 
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         uint64_t *d_cnt = ba.Alloc<uint64_t>(span);
         uint64_t *d_lsum = ba.Alloc<uint64_t>(span);
         uint64_t *d_null = ba.Alloc<uint64_t>(2u);
@@ -8034,14 +8057,14 @@ int NativeVarcharLenAvgTopNWithFixed(const GpuFixedCol &ck, const GpuVarcharNati
         }
 
         const size_t span_bytes = size_t(span) * sizeof(uint64_t);
-        const bool use_pinned = (2u * span_bytes + 2u * sizeof(uint64_t) <= sc.h_meta_cap);
+        const bool use_pinned = (2u * span_bytes + 2u * sizeof(uint64_t) <= sc.h_meta_cap());
         std::vector<uint64_t> h_cnt_v, h_lsum_v;
         uint64_t h_null_stack[2]{};
         uint64_t *h_cnt = nullptr;
         uint64_t *h_lsum = nullptr;
         uint64_t *h_null = nullptr;
         if (use_pinned) {
-            h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
+            h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta());
             h_lsum = h_cnt + span;
             h_null = h_lsum + span;
         } else {
@@ -8089,9 +8112,9 @@ int NativeVarcharLenAvgTopNWithFixed(const GpuFixedCol &ck, const GpuVarcharNati
                         Align256(kVNativeMaxCands * sizeof(FixedLenAvgRow)) +
                         Align256(total_tiles * sizeof(VNativeSegTile)) + dict_utf8_bytes + 4096u;
     if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    hipStream_t stream = sc.stream();
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     LenAvgHashSlot *d_table = ba.Alloc<LenAvgHashSlot>(cap + 1u);
     FixedLenAvgRow *d_cands = ba.Alloc<FixedLenAvgRow>(kVNativeMaxCands);
     uint64_t *d_null = ba.Alloc<uint64_t>(2u);
@@ -8263,18 +8286,17 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
         }
     }
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    if (!sc.Ensure(4096u)) return 1;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, 4096u);
+    if (!sc) return 1;
 
     // Lazy repeat-access hash+len index: 0 extra cost on cold r[0]; built once on r[1] for warm runs.
     const uint32_t prev_hits = BumpVNativeColAccessCount(col, req_hflag);
     if (!d_precomp_h && prev_hits >= 1u && min_count_excl > 0ULL &&
         (col.total_fsst_rows + flat_rows) >= 1000000ULL) {
         auto built =
-            EnsureVarcharHashIndex(col_key, e, req_hflag | kVarcharHashFlagLen, sc.stream);
+            EnsureVarcharHashIndex(col_key, e, req_hflag | kVarcharHashFlagLen, sc.stream());
         if (!built) {
-            built = EnsureVarcharHashIndex(col_key, e, req_hflag, sc.stream);
+            built = EnsureVarcharHashIndex(col_key, e, req_hflag, sc.stream());
         }
         if (built && (built->flags & req_hflag) == req_hflag) {
             hidx = std::move(built);
@@ -8294,7 +8316,7 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
     constexpr uint32_t kMaxOvfRefs = 262144u;
 
     // Optional Pass 1: 1M-bucket (4 MiB L2) HAVING upper-bound sketch compressed into a 128 KiB
-    // L1/L2-resident hot bitset pinned at sc.d_base (Pass 2 reuses the 4 MiB sketch region!).
+    // L1/L2-resident hot bitset pinned at sc.d_base() (Pass 2 reuses the 4 MiB sketch region!).
     constexpr uint32_t kHavingHotBitWords = kVNativeHavingSketchSize / 32u;
     bool use_having_sketch = false;
     uint32_t sk_hot_bkts = 0u;
@@ -8309,8 +8331,8 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
                              Align256(size_t(1u << 18) * sizeof(NativeKeyAggSlot)) +
                                  Align256(total_tiles * sizeof(VNativeSegTile)) + (24ULL << 20));
         if (sc.Ensure(sk_plus_p2_need)) {
-            hipStream_t stream = sc.stream;
-            BumpAlloc sba(sc.d_base, sc.d_cap);
+            hipStream_t stream = sc.stream();
+            BumpAlloc sba(sc.d_base(), sc.d_cap());
             uint32_t *d_sk_hot_bits = sba.Alloc<uint32_t>(kHavingHotBitWords);
             after_sk_ptr = sba.cur;
             uint32_t *d_sk = sba.Alloc<uint32_t>(kVNativeHavingSketchSize);
@@ -8390,8 +8412,8 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
                 CountHavingSketchHotKernel<<<512, 256, 0, stream>>>(
                     d_sk, kVNativeHavingSketchSize, min_count_excl, d_sk_hot_bits, d_hot_cnt);
 
-                uint32_t *h_hot_p = reinterpret_cast<uint32_t *>(sc.h_meta);
-                uint32_t *h_ovf_p = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+                uint32_t *h_hot_p = reinterpret_cast<uint32_t *>(sc.h_meta());
+                uint32_t *h_ovf_p = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_hot_p, d_hot_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost,
                                    stream) != hipSuccess ||
@@ -8437,21 +8459,21 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
             Align256(total_tiles * sizeof(VNativeSegTile)) +
             Align256(kVNativeKeyAggMaxCands * sizeof(NativeKeyAggCand)) +
             Align256(size_t(kMaxOvfRefs) * sizeof(VNativeRefItem)) + (8ULL << 20);
-        uint8_t *arena_start = sc.d_base;
-        size_t arena_cap = sc.d_cap;
+        uint8_t *arena_start = sc.d_base();
+        size_t arena_cap = sc.d_cap();
         uint32_t *d_sk_bits = nullptr;
         if (use_sk && d_sk_hot_bits_pinned && after_sk_ptr &&
-            size_t((sc.d_base + sc.d_cap) - after_sk_ptr) >= p2_need) {
+            size_t((sc.d_base() + sc.d_cap()) - after_sk_ptr) >= p2_need) {
             arena_start = after_sk_ptr;
-            arena_cap = static_cast<size_t>((sc.d_base + sc.d_cap) - after_sk_ptr);
+            arena_cap = static_cast<size_t>((sc.d_base() + sc.d_cap()) - after_sk_ptr);
             d_sk_bits = d_sk_hot_bits_pinned;
         } else {
             if (use_sk) return 2; // Should not happen; cleanly triggers full path
             if (!sc.Ensure(p2_need)) return 1;
-            arena_start = sc.d_base;
-            arena_cap = sc.d_cap;
+            arena_start = sc.d_base();
+            arena_cap = sc.d_cap();
         }
-        hipStream_t stream = sc.stream;
+        hipStream_t stream = sc.stream();
 
         BumpAlloc ba(arena_start, arena_cap);
         NativeKeyAggSlot *d_table = ba.Alloc<NativeKeyAggSlot>(cur_cap);
@@ -8492,9 +8514,9 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
                                      const std::vector<VNativeSegTile> &src) -> bool {
             if (src.empty()) return true;
             const size_t nb = src.size() * sizeof(VNativeSegTile);
-            if (sc.h_meta_cap >= pinned_tile_off + nb) {
-                std::memcpy(sc.h_meta + pinned_tile_off, src.data(), nb);
-                const hipError_t e = hipMemcpyAsync(dst, sc.h_meta + pinned_tile_off, nb,
+            if (sc.h_meta_cap() >= pinned_tile_off + nb) {
+                std::memcpy(sc.h_meta() + pinned_tile_off, src.data(), nb);
+                const hipError_t e = hipMemcpyAsync(dst, sc.h_meta() + pinned_tile_off, nb,
                                                     hipMemcpyHostToDevice, stream);
                 pinned_tile_off += Align256(nb);
                 return e == hipSuccess;
@@ -8592,7 +8614,7 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
 
         // Exact fallback pass for rare FSST hostnames > 64 bytes (zero data loss!).
         if (do_host_extract && !fsst_tiles.empty()) {
-            uint32_t *h_ovf_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+            uint32_t *h_ovf_p = reinterpret_cast<uint32_t *>(sc.h_meta());
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_ovf_p, d_ovf_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost,
                                stream) != hipSuccess ||
@@ -8602,7 +8624,7 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
             const uint32_t h_ovf = *h_ovf_p;
             if (h_ovf > kMaxOvfRefs) return 1;
             if (h_ovf > 0u) {
-                const size_t rem = static_cast<size_t>((sc.d_base + sc.d_cap) - ba.cur);
+                const size_t rem = static_cast<size_t>((sc.d_base() + sc.d_cap()) - ba.cur);
                 BumpAlloc oba(ba.cur, rem);
                 uint32_t *d_olens = oba.Alloc<uint32_t>(h_ovf);
                 uint8_t *d_onulls = oba.Alloc<uint8_t>(h_ovf);
@@ -8619,8 +8641,8 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
                     return -1;
                 }
                 const size_t dec_budget =
-                    (size_t((sc.d_base + sc.d_cap) - oba.cur) > (1ULL << 20))
-                        ? (size_t((sc.d_base + sc.d_cap) - oba.cur) - (512ULL << 10))
+                    (size_t((sc.d_base() + sc.d_cap()) - oba.cur) > (1ULL << 20))
+                        ? (size_t((sc.d_base() + sc.d_cap()) - oba.cur) - (512ULL << 10))
                         : 0u;
                 if (dec_budget < 65536u) return 1;
 
@@ -8643,7 +8665,7 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
                         hoffs[i] = off;
                         off += holens[pos + i];
                     }
-                    BumpAlloc bba(oba.cur, static_cast<size_t>((sc.d_base + sc.d_cap) - oba.cur));
+                    BumpAlloc bba(oba.cur, static_cast<size_t>((sc.d_base() + sc.d_cap()) - oba.cur));
                     uint32_t *d_ooffs = bba.Alloc<uint32_t>(m);
                     uint8_t *d_odec = bba.Alloc<uint8_t>(std::max<size_t>(16u, batch_bytes));
                     if (!d_ooffs || !d_odec) return 1;
@@ -8673,8 +8695,8 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
         CollectNativeKeyAggKernel<<<init_blks, 256, 0, stream>>>(d_table, cur_cap, min_count_excl,
                                                                  d_cands, d_cand_cnt);
 
-        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta);
-        uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta());
+        uint32_t *h_cnt = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_retry, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
                 hipSuccess ||
@@ -8690,13 +8712,13 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
         out_cands.resize(cand_cnt);
         if (cand_cnt > 0u) {
             const size_t cbytes = size_t(cand_cnt) * sizeof(NativeKeyAggCand);
-            if (cbytes <= sc.h_meta_cap) {
-                if (hipMemcpyAsync(sc.h_meta, d_cands, cbytes, hipMemcpyDeviceToHost, stream) !=
+            if (cbytes <= sc.h_meta_cap()) {
+                if (hipMemcpyAsync(sc.h_meta(), d_cands, cbytes, hipMemcpyDeviceToHost, stream) !=
                         hipSuccess ||
                     hipStreamSynchronize(stream) != hipSuccess) {
                     return -1;
                 }
-                std::memcpy(out_cands.data(), sc.h_meta, cbytes);
+                std::memcpy(out_cands.data(), sc.h_meta(), cbytes);
             } else if (hipMemcpyAsync(out_cands.data(), d_cands, cbytes, hipMemcpyDeviceToHost,
                                       stream) != hipSuccess ||
                        hipStreamSynchronize(stream) != hipSuccess) {
@@ -8737,7 +8759,7 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
         }
     }
 
-    hipStream_t stream = sc.stream;
+    hipStream_t stream = sc.stream();
     struct HostRow {
         std::vector<uint8_t> key;
         std::vector<uint8_t> min_val;
@@ -8750,14 +8772,14 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
     std::vector<uint32_t> min_row_indices;
     size_t total_key_bytes = 0u;
     for (uint32_t i = 0u; i < fetch_n; ++i) total_key_bytes += cands[i].key_len;
-    const bool stage_keys_pinned = (total_key_bytes > 0u && total_key_bytes <= sc.h_meta_cap);
+    const bool stage_keys_pinned = (total_key_bytes > 0u && total_key_bytes <= sc.h_meta_cap());
     size_t key_stage_pos = 0u;
     for (uint32_t i = 0u; i < fetch_n; ++i) {
         rows[i].count = cands[i].count;
         rows[i].len_sum = cands[i].len_sum;
         if (cands[i].key_len > 0u) {
             if (stage_keys_pinned) {
-                if (hipMemcpyAsync(sc.h_meta + key_stage_pos, d_karena + cands[i].key_off,
+                if (hipMemcpyAsync(sc.h_meta() + key_stage_pos, d_karena + cands[i].key_off,
                                    cands[i].key_len, hipMemcpyDeviceToHost, stream) != hipSuccess) {
                     return -1;
                 }
@@ -8781,7 +8803,7 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
         size_t pos = 0u;
         for (uint32_t i = 0u; i < fetch_n; ++i) {
             if (cands[i].key_len > 0u) {
-                rows[i].key.assign(sc.h_meta + pos, sc.h_meta + pos + cands[i].key_len);
+                rows[i].key.assign(sc.h_meta() + pos, sc.h_meta() + pos + cands[i].key_len);
                 pos += cands[i].key_len;
             }
         }
@@ -8790,8 +8812,8 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
     if (!min_refs.empty()) {
         std::vector<std::vector<uint8_t>> min_strs;
         std::vector<uint8_t> min_nulls;
-        // Reuse sc.d_base after key copies are synced!
-        if (!FetchVNativeRefsToHost(col, min_refs, stream, sc.d_base, sc.d_cap, min_strs,
+        // Reuse sc.d_base() after key copies are synced!
+        if (!FetchVNativeRefsToHost(col, min_refs, stream, sc.d_base(), sc.d_cap(), min_strs,
                                     min_nulls)) {
             return -1;
         }
@@ -8877,15 +8899,14 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
         (hidx && (hidx->flags & kVarcharHashFlagFull) && hidx->d_full_hash) ? hidx->d_full_hash
                                                                              : nullptr;
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    if (!sc.Ensure(4096u)) return 1;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, 4096u);
+    if (!sc) return 1;
 
     // Lazy repeat-access hash index: 0 extra cost on cold r[0]; built once on r[1] for warm runs.
     const uint32_t prev_hits = BumpVNativeColAccessCount(col, kVarcharHashFlagFull);
     if (!d_precomp_full_h && prev_hits >= 1u &&
         (col.total_fsst_rows + flat_rows) >= 1000000ULL) {
-        auto built = EnsureVarcharHashIndex(col_key, e, kVarcharHashFlagFull, sc.stream);
+        auto built = EnsureVarcharHashIndex(col_key, e, kVarcharHashFlagFull, sc.stream());
         if (built && (built->flags & kVarcharHashFlagFull) && built->d_full_hash) {
             hidx = std::move(built);
             d_precomp_full_h = hidx->d_full_hash;
@@ -8907,8 +8928,8 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
         const unsigned hgrid = std::min<unsigned>(1024u, (cap + 255u) / 256u);
         NativeStrCntHistKernel<<<hgrid, 256, 0, stream>>>(d_table, cap, min_valid_thresh, d_hist,
                                                           d_ge_cnt);
-        uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta);
-        uint32_t *h_ge_p = reinterpret_cast<uint32_t *>(sc.h_meta + 256u);
+        uint32_t *h_hist = reinterpret_cast<uint32_t *>(sc.h_meta());
+        uint32_t *h_ge_p = reinterpret_cast<uint32_t *>(sc.h_meta() + 256u);
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_hist, d_hist, 64u * sizeof(uint32_t), hipMemcpyDeviceToHost,
                            stream) != hipSuccess ||
@@ -8966,7 +8987,7 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
         if (cum > 0ULL) {
             NativeStrCntCollectKernel<<<hgrid, 256, 0, stream>>>(d_table, cap, min_thresh, d_cands,
                                                                  d_cand_cnt);
-            uint32_t *h_cc_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+            uint32_t *h_cc_p = reinterpret_cast<uint32_t *>(sc.h_meta());
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_cc_p, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost,
                                stream) != hipSuccess ||
@@ -8980,13 +9001,13 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
         std::vector<NativeStrCntCand> cands(cand_cnt);
         if (cand_cnt > 0u) {
             const size_t cbytes = size_t(cand_cnt) * sizeof(NativeStrCntCand);
-            if (cbytes <= sc.h_meta_cap) {
-                if (hipMemcpyAsync(sc.h_meta, d_cands, cbytes, hipMemcpyDeviceToHost, stream) !=
+            if (cbytes <= sc.h_meta_cap()) {
+                if (hipMemcpyAsync(sc.h_meta(), d_cands, cbytes, hipMemcpyDeviceToHost, stream) !=
                         hipSuccess ||
                     hipStreamSynchronize(stream) != hipSuccess) {
                     return -1;
                 }
-                std::memcpy(cands.data(), sc.h_meta, cbytes);
+                std::memcpy(cands.data(), sc.h_meta(), cbytes);
             } else {
                 if (hipMemcpyAsync(cands.data(), d_cands, cbytes, hipMemcpyDeviceToHost, stream) !=
                         hipSuccess ||
@@ -9014,7 +9035,7 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
         std::vector<std::vector<uint8_t>> strs;
         std::vector<uint8_t> nulls;
         if (fetch_n > 0u &&
-            !FetchVNativeRefsToHost(col, refs, stream, sc.d_base, sc.d_cap, strs, nulls)) {
+            !FetchVNativeRefsToHost(col, refs, stream, sc.d_base(), sc.d_cap(), strs, nulls)) {
             return -1;
         }
         out_rows.clear();
@@ -9049,8 +9070,8 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
         }
 
         if (mem_ok) {
-            hipStream_t stream = sc.stream;
-            BumpAlloc ba(sc.d_base, sc.d_cap);
+            hipStream_t stream = sc.stream();
+            BumpAlloc ba(sc.d_base(), sc.d_cap());
             uint32_t *d_sketch = ba.Alloc<uint32_t>(kVNativeSketchSize);
             VNativeSegTile *d_dict_t =
                 !dict_tiles.empty() ? ba.Alloc<VNativeSegTile>(dict_tiles.size()) : nullptr;
@@ -9134,8 +9155,8 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
                 NativeCountSketchHistKernel<<<1024, 256, 0, stream>>>(
                     d_sketch, kVNativeSketchSize, d_bin_cnt, d_bin_rows);
 
-                uint32_t *h_bc_p = reinterpret_cast<uint32_t *>(sc.h_meta);
-                uint64_t *h_br_p = reinterpret_cast<uint64_t *>(sc.h_meta + 1024u);
+                uint32_t *h_bc_p = reinterpret_cast<uint32_t *>(sc.h_meta());
+                uint64_t *h_br_p = reinterpret_cast<uint64_t *>(sc.h_meta() + 1024u);
                 if (hipGetLastError() != hipSuccess ||
                     hipMemcpyAsync(h_bc_p, d_bin_cnt,
                                    size_t(kVNativeSketchHistBins) * sizeof(uint32_t),
@@ -9217,7 +9238,7 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
                             }
                         }
 
-                        uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+                        uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta());
                         if (hipGetLastError() != hipSuccess ||
                             hipMemcpyAsync(h_ret_p, d_retry, sizeof(uint32_t),
                                            hipMemcpyDeviceToHost, stream) != hipSuccess ||
@@ -9275,9 +9296,9 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
                             Align256(kVNativeMaxCands * sizeof(NativeStrCntCand)) +
                             Align256(total_tiles * sizeof(VNativeSegTile)) + 4096u;
         if (!sc.Ensure(need)) return 1;
-        hipStream_t stream = sc.stream;
+        hipStream_t stream = sc.stream();
 
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         NativeStrCntSlot *d_table = ba.Alloc<NativeStrCntSlot>(cap);
         NativeStrCntCand *d_cands = ba.Alloc<NativeStrCntCand>(kVNativeMaxCands);
         uint32_t *d_hist = ba.Alloc<uint32_t>(64u);
@@ -9302,9 +9323,9 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
                                      const std::vector<VNativeSegTile> &src) -> bool {
             if (src.empty()) return true;
             const size_t nb = src.size() * sizeof(VNativeSegTile);
-            if (sc.h_meta_cap >= pinned_tile_off + nb) {
-                std::memcpy(sc.h_meta + pinned_tile_off, src.data(), nb);
-                const hipError_t e = hipMemcpyAsync(dst, sc.h_meta + pinned_tile_off, nb,
+            if (sc.h_meta_cap() >= pinned_tile_off + nb) {
+                std::memcpy(sc.h_meta() + pinned_tile_off, src.data(), nb);
+                const hipError_t e = hipMemcpyAsync(dst, sc.h_meta() + pinned_tile_off, nb,
                                                     hipMemcpyHostToDevice, stream);
                 pinned_tile_off += Align256(nb);
                 return e == hipSuccess;
@@ -9331,7 +9352,7 @@ int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col
                     view, d_flat_t, d_precomp_full_h, d_table, cap - 1u, d_retry);
         }
 
-        uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta);
+        uint32_t *h_ret_p = reinterpret_cast<uint32_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_ret_p, d_retry, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
                 hipSuccess ||
@@ -9402,15 +9423,14 @@ int NativeVarcharDistinct(uint64_t table_hash, uint64_t row_count,
                                                                              : nullptr;
 
     const size_t total_tiles = dict_tiles.size() + fsst_tiles.size() + flat_tiles.size();
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
-    if (!sc.Ensure(4096u)) return 1;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, 4096u);
+    if (!sc) return 1;
 
     // Lazy repeat-access hash index for warm runs.
     const uint32_t prev_hits = BumpVNativeColAccessCount(col, kVarcharHashFlagFull);
     if (!d_precomp_full_h && prev_hits >= 1u &&
         (col.total_fsst_rows + flat_rows) >= 1000000ULL) {
-        auto built = EnsureVarcharHashIndex(col_key, e, kVarcharHashFlagFull, sc.stream);
+        auto built = EnsureVarcharHashIndex(col_key, e, kVarcharHashFlagFull, sc.stream());
         if (built && (built->flags & kVarcharHashFlagFull) && built->d_full_hash) {
             hidx = std::move(built);
             d_precomp_full_h = hidx->d_full_hash;
@@ -9430,9 +9450,9 @@ int NativeVarcharDistinct(uint64_t table_hash, uint64_t row_count,
         const size_t need = Align256(size_t(cap) * sizeof(uint64_t)) +
                             Align256(total_tiles * sizeof(VNativeSegTile)) + 4096u;
         if (!sc.Ensure(need)) return 1;
-        hipStream_t stream = sc.stream;
+        hipStream_t stream = sc.stream();
 
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         uint64_t *d_table = ba.Alloc<uint64_t>(cap);
         uint64_t *d_cnt = ba.Alloc<uint64_t>(1u);
         uint32_t *d_retry = ba.Alloc<uint32_t>(1u);
@@ -9455,9 +9475,9 @@ int NativeVarcharDistinct(uint64_t table_hash, uint64_t row_count,
                                      const std::vector<VNativeSegTile> &src) -> bool {
             if (src.empty()) return true;
             const size_t nb = src.size() * sizeof(VNativeSegTile);
-            if (sc.h_meta_cap >= pinned_tile_off + nb) {
-                std::memcpy(sc.h_meta + pinned_tile_off, src.data(), nb);
-                const hipError_t e = hipMemcpyAsync(dst, sc.h_meta + pinned_tile_off, nb,
+            if (sc.h_meta_cap() >= pinned_tile_off + nb) {
+                std::memcpy(sc.h_meta() + pinned_tile_off, src.data(), nb);
+                const hipError_t e = hipMemcpyAsync(dst, sc.h_meta() + pinned_tile_off, nb,
                                                     hipMemcpyHostToDevice, stream);
                 pinned_tile_off += Align256(nb);
                 return e == hipSuccess;
@@ -9484,8 +9504,8 @@ int NativeVarcharDistinct(uint64_t table_hash, uint64_t row_count,
                     view, d_flat_t, d_precomp_full_h, d_table, cap - 1u, d_cnt, d_retry);
         }
 
-        uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta);
-        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta + 64u);
+        uint64_t *h_cnt = reinterpret_cast<uint64_t *>(sc.h_meta());
+        uint32_t *h_retry = reinterpret_cast<uint32_t *>(sc.h_meta() + 64u);
         if (hipGetLastError() != hipSuccess ||
             hipMemcpyAsync(h_cnt, d_cnt, sizeof(uint64_t), hipMemcpyDeviceToHost, stream) !=
                 hipSuccess ||
@@ -9572,8 +9592,8 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
          (spec->nonempty_str_col_idx == kNoCol ||
           spec->nonempty_str_col_idx == spec->order_col_idx[0]));
 
-    auto &sc = Scratch();
-    std::lock_guard<std::mutex> lk(sc.mu);
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 4096u);
+    if (!sc) return 1;
     const VNativeDevView view0 = MakeVNativeDevView(ord0);
 
     // Helper: emit strings by row_ids from e_emit (when emit_str_col_idx != kNoCol)
@@ -9584,7 +9604,7 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
         const size_t need = Align256(size_t(m) * sizeof(uint32_t)) +
                             Align256(size_t(m) * sizeof(VNativeRefItem)) + (4ULL << 20);
         if (!sc.Ensure(need)) return 1;
-        BumpAlloc ba(sc.d_base, sc.d_cap);
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
         uint32_t *d_rids = ba.Alloc<uint32_t>(m);
         VNativeRefItem *d_refs = ba.Alloc<VNativeRefItem>(m);
         if (hipMemcpyAsync(d_rids, rids.data(), size_t(m) * sizeof(uint32_t),
@@ -9602,7 +9622,7 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
         }
         std::vector<std::vector<uint8_t>> strs;
         std::vector<uint8_t> nulls;
-        if (!FetchVNativeRefsToHost(ec, h_refs, stream, sc.d_base, sc.d_cap, strs, nulls)) {
+        if (!FetchVNativeRefsToHost(ec, h_refs, stream, sc.d_base(), sc.d_cap(), strs, nulls)) {
             return -1;
         }
         for (uint32_t i = 0u; i < m; ++i) {
@@ -9660,7 +9680,7 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
                                 Align256(size_t(eval_n) * sizeof(int64_t)) +
                                 Align256(size_t(eval_n)) + 4096u;
             if (!sc.Ensure(need)) return 1;
-            BumpAlloc ba(sc.d_base, sc.d_cap);
+            BumpAlloc ba(sc.d_base(), sc.d_cap());
             uint32_t *d_rids = ba.Alloc<uint32_t>(eval_n);
             int64_t *d_vals = ba.Alloc<int64_t>(eval_n);
             uint8_t *d_val = ba.Alloc<uint8_t>(eval_n);
@@ -9698,7 +9718,7 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
             const size_t need = Align256(size_t(eval_n) * sizeof(uint32_t)) +
                                 Align256(size_t(eval_n) * sizeof(VNativeRefItem)) + (4ULL << 20);
             if (!sc.Ensure(need)) return 1;
-            BumpAlloc ba(sc.d_base, sc.d_cap);
+            BumpAlloc ba(sc.d_base(), sc.d_cap());
             uint32_t *d_rids = ba.Alloc<uint32_t>(eval_n);
             VNativeRefItem *d_refs = ba.Alloc<VNativeRefItem>(eval_n);
             if (hipMemcpyAsync(d_rids, eval_rids.data(), size_t(eval_n) * sizeof(uint32_t),
@@ -9716,7 +9736,7 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
             }
             std::vector<std::vector<uint8_t>> k1_strs;
             std::vector<uint8_t> k1_nulls;
-            if (!FetchVNativeRefsToHost(ord1, h_refs, stream, sc.d_base, sc.d_cap, k1_strs,
+            if (!FetchVNativeRefsToHost(ord1, h_refs, stream, sc.d_base(), sc.d_cap(), k1_strs,
                                         k1_nulls)) {
                 return -1;
             }
@@ -9775,7 +9795,7 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
         const size_t need = Align256(total_tiles * sizeof(VNativeSegTile)) +
                             Align256(kVNativeMaxCands * sizeof(NativeStrOrdCand)) + (4ULL << 20);
         if (!sc.Ensure(need)) return 1;
-        hipStream_t stream = sc.stream;
+        hipStream_t stream = sc.stream();
 
         std::vector<NativeStrOrdCand> sel_cands;
         std::vector<std::vector<uint8_t>> sel_strs;
@@ -9783,7 +9803,7 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
         std::vector<size_t> ne_order;
 
         if (need_ne > 0ULL && total_tiles > 0u) {
-            BumpAlloc ba(sc.d_base, sc.d_cap);
+            BumpAlloc ba(sc.d_base(), sc.d_cap());
             uint64_t *d_hist_rows = ba.Alloc<uint64_t>(256u);
             uint32_t *d_hist_items = ba.Alloc<uint32_t>(256u);
             NativeStrOrdCand *d_cands = ba.Alloc<NativeStrOrdCand>(kVNativeMaxCands);
@@ -9836,8 +9856,8 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
                         view0, d_flat_t, desc0, d_hist_rows, d_hist_items);
             }
 
-            uint64_t *h_hr = reinterpret_cast<uint64_t *>(sc.h_meta);
-            uint32_t *h_hi = reinterpret_cast<uint32_t *>(sc.h_meta + 4096u);
+            uint64_t *h_hr = reinterpret_cast<uint64_t *>(sc.h_meta());
+            uint32_t *h_hi = reinterpret_cast<uint32_t *>(sc.h_meta() + 4096u);
             if (hipGetLastError() != hipSuccess ||
                 hipMemcpyAsync(h_hr, d_hist_rows, 256u * sizeof(uint64_t), hipMemcpyDeviceToHost,
                                stream) != hipSuccess ||
@@ -10006,7 +10026,7 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
                     for (size_t i = 0u; i < keep_n; ++i) {
                         refs[i] = {sel_cands[i].seg_idx, sel_cands[i].local_id};
                     }
-                    if (!FetchVNativeRefsToHost(ord0, refs, stream, sc.d_base, sc.d_cap, sel_strs,
+                    if (!FetchVNativeRefsToHost(ord0, refs, stream, sc.d_base(), sc.d_cap(), sel_strs,
                                                 sel_nulls)) {
                         return -1;
                     }
@@ -10141,7 +10161,7 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
                                  Align256(all_tiles.size() * sizeof(VNativeSegTile)) +
                                  Align256(kVNativeMaxCands * sizeof(uint32_t)) * 2u + 4096u;
             if (!sc.Ensure(gneed)) return 1;
-            BumpAlloc gba(sc.d_base, sc.d_cap);
+            BumpAlloc gba(sc.d_base(), sc.d_cap());
             uint32_t *d_out_rids = gba.Alloc<uint32_t>(kVNativeMaxCands);
             uint32_t *d_out_ranks = gba.Alloc<uint32_t>(kVNativeMaxCands);
             uint32_t *d_ocnt = gba.Alloc<uint32_t>(1u);
@@ -10228,9 +10248,9 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
     const size_t need = Align256(all_tiles.size() * sizeof(VNativeSegTile)) +
                         Align256(kVNativeMaxCands * sizeof(NativeFilteredRowCand)) + (4ULL << 20);
     if (!sc.Ensure(need)) return 1;
-    hipStream_t stream = sc.stream;
+    hipStream_t stream = sc.stream();
 
-    BumpAlloc ba(sc.d_base, sc.d_cap);
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
     uint64_t *d_like_mask = ba.Alloc<uint64_t>(256u);
     uint64_t *d_hist256 = ba.Alloc<uint64_t>(256u);
     uint64_t *d_emp_nul = ba.Alloc<uint64_t>(2u);
@@ -10266,7 +10286,7 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
         filt.like_pat_len = static_cast<int32_t>(spec->like_len);
         filt.like_col = MakeVNativeDevView(*e_like->vnative);
         filt.like_char_mask = d_like_mask;
-        uint64_t *h_lm = reinterpret_cast<uint64_t *>(sc.h_meta);
+        uint64_t *h_lm = reinterpret_cast<uint64_t *>(sc.h_meta());
         BuildShiftAndMask64(spec->like_lit, spec->like_len, false, h_lm);
         if (hipMemcpyAsync(d_like_mask, h_lm, 256u * sizeof(uint64_t), hipMemcpyHostToDevice,
                            stream) != hipSuccess) {
@@ -10285,8 +10305,8 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
     NativeFilteredStrOrdHistKernel<<<ablks, 256, 0, stream>>>(
         view0, d_all_t, filt, desc0, 0, 0u, 0ULL, UINT64_MAX, 0u, 0ULL, d_hist256, d_emp_nul);
 
-    uint64_t *h_hist = reinterpret_cast<uint64_t *>(sc.h_meta + 2048u);
-    uint64_t *h_en = reinterpret_cast<uint64_t *>(sc.h_meta + 4096u);
+    uint64_t *h_hist = reinterpret_cast<uint64_t *>(sc.h_meta() + 2048u);
+    uint64_t *h_en = reinterpret_cast<uint64_t *>(sc.h_meta() + 4096u);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_hist, d_hist256, 256u * sizeof(uint64_t), hipMemcpyDeviceToHost, stream) !=
             hipSuccess ||
@@ -10433,7 +10453,7 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
     std::vector<std::vector<uint8_t>> ne_strs;
     std::vector<uint8_t> ne_nulls;
     if (!ne_refs.empty()) {
-        if (!FetchVNativeRefsToHost(ord0, ne_refs, stream, sc.d_base, sc.d_cap, ne_strs,
+        if (!FetchVNativeRefsToHost(ord0, ne_refs, stream, sc.d_base(), sc.d_cap(), ne_strs,
                                     ne_nulls)) {
             return -1;
         }

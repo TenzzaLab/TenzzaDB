@@ -21,17 +21,25 @@ from typing import Sequence
 
 PRODUCTION_TARGETS: tuple[str, ...] = (
     "native/include",
+    "native/runtime",
+    "native/tcr",
+    "native/string_engine",
+    "native/expr_engine",
+    "native/kernels",
+    "native/server",
     "native/src",
-    "native/tilelang/tcr_fused_ops.py",
+    "native/tilelang",
     "duckdb_extension/src",
     "tqex",
 )
 
 SOURCE_EXTENSIONS: frozenset[str] = frozenset(
-    {".h", ".hpp", ".c", ".cc", ".cpp", ".cu", ".hip", ".inc", ".py"}
+    {".h", ".hpp", ".c", ".cc", ".cpp", ".cu", ".cuh", ".hip", ".inc", ".py"}
 )
 
-SKIPPED_DIRS: frozenset[str] = frozenset({"__pycache__", "build", ".git", ".venv"})
+SKIPPED_DIRS: frozenset[str] = frozenset(
+    {"__pycache__", "build", "build-cxx23", ".git", ".venv"}
+)
 
 
 @dataclass(frozen=True)
@@ -93,6 +101,10 @@ def default_repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _is_skipped_dir(dir_name: str) -> bool:
+    return dir_name in SKIPPED_DIRS or dir_name.startswith("build")
+
+
 def collect_production_files(root: Path) -> list[Path]:
     files: list[Path] = []
     seen: set[Path] = set()
@@ -108,8 +120,14 @@ def collect_production_files(root: Path) -> list[Path]:
         for candidate in sorted(target.rglob("*")):
             if not candidate.is_file() or candidate.suffix not in SOURCE_EXTENSIONS:
                 continue
+            if (
+                rel_target == "native/tilelang"
+                and candidate.suffix == ".py"
+                and candidate.name.startswith("test_")
+            ):
+                continue
             rel_parts = candidate.relative_to(target).parts
-            if any(part in SKIPPED_DIRS for part in rel_parts[:-1]):
+            if any(_is_skipped_dir(part) for part in rel_parts[:-1]):
                 continue
             if candidate not in seen:
                 seen.add(candidate)

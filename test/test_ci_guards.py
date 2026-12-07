@@ -160,6 +160,58 @@ def test_anti_hack_errors_on_empty_or_missing_root(tmp_path: Path):
     assert missing_proc.returncode == 2
 
 
+@pytest.mark.parametrize(
+    ("rel_path", "snippet", "expected_rule"),
+    [
+        ("native/kernels/sub/bad.hip", "// ClickBench kernel\n", "ClickBench"),
+        ("native/kernels/sub/bad.cuh", "// Wave 3 fused helper\n", "WaveN"),
+        ("native/server/bad.cpp", "// Q29 server dispatch\n", "Q10_49"),
+        ("duckdb_extension/src/storage/bad.cpp", 'if (tbl == "lineitem") return 1;\n', "quoted_lineitem"),
+        ("native/runtime/bad.hpp", "// CounterID histogram\n", "CounterID"),
+        ("native/expr_engine/bad.cuh", "// EventDate filter\n", "EventDate"),
+        ("native/tcr/sub/bad.hip", "// UserID distinct\n", "UserID"),
+        ("native/string_engine/sub/bad.cuh", "// Referer host extract\n", "Referer"),
+        ("native/tilelang/prod_ops.py", '"""ClickBench fused op."""\n', "ClickBench"),
+    ],
+)
+def test_anti_hack_rejects_nested_run3_trees_and_cuh(
+    tmp_path: Path, rel_path: str, snippet: str, expected_rule: str
+):
+    _write(tmp_path, rel_path, snippet)
+    proc = _run_cli(ANTI_HACK_SCRIPT, "--root", str(tmp_path))
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert f"{rel_path}:1: [{expected_rule}]" in proc.stdout
+
+
+def test_anti_hack_skips_tilelang_tests_and_build_dirs(tmp_path: Path):
+    # Clean production file ensures exit code 0 rather than empty-root exit code 2.
+    _write(
+        tmp_path,
+        "native/tilelang/tcr_fused_ops.py",
+        '"""Generic portable operators safe for wave32 and wave64."""\n',
+    )
+    # Test module under native/tilelang must be skipped even if it mentions benchmark names.
+    _write(
+        tmp_path,
+        "native/tilelang/test_anything.py",
+        '# ClickBench Q29 Wave 3 UserID Referer\n',
+    )
+    # Build directories (build, build-cxx23, build_*) must be skipped.
+    _write(
+        tmp_path,
+        "native/kernels/build-cxx23/generated.hip",
+        "// ClickBench Q14\n",
+    )
+    _write(
+        tmp_path,
+        "native/src/build_custom/scratch.cuh",
+        "// Wave 4 SearchEngineID\n",
+    )
+    proc = _run_cli(ANTI_HACK_SCRIPT, "--root", str(tmp_path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "scanned 1 production files with 0 anti-hack violations" in proc.stdout
+
+
 # ---------------------------------------------------------------------------
 # 2. check_rocm_portability.py
 # ---------------------------------------------------------------------------
@@ -242,6 +294,60 @@ def test_rocm_portability_allows_compat_shim_comments_sentinels_and_guarded_path
     proc = _run_cli(ROCM_PORTABILITY_SCRIPT, "--root", str(tmp_path))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "0 ROCm portability violations" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "code", "expected_rule"),
+    [
+        ("native/kernels/sub/bad.hip", "void f(void **p) { cudaMalloc(p, 128); }\n", "cuda_api"),
+        ("native/kernels/sub/bad.cuh", "__device__ int f(int v) { return __shfl_down_sync(0xffffffffu, v, 1); }\n", "cuda_warp_sync"),
+        ("native/kernels/sub/bad_mask.cuh", "__device__ unsigned f(int p) { return __ballot(0xffffffffu, p); }\n", "warp32_mask"),
+        ("native/runtime/sub/bad.hpp", "#include <cuda_runtime.h>\n", "cuda_header"),
+        ("native/include/sub/bad.h", "#include <cuda.h>\n", "cuda_header"),
+    ],
+)
+def test_rocm_portability_rejects_nested_subdirs_and_cuh(
+    tmp_path: Path, rel_path: str, code: str, expected_rule: str
+):
+    _write(tmp_path, rel_path, code)
+    proc = _run_cli(ROCM_PORTABILITY_SCRIPT, "--root", str(tmp_path))
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert f"[{expected_rule}]" in proc.stdout
+    assert rel_path in proc.stdout
+
+
+def test_rocm_portability_excludes_runtime_compat_shims_and_build_dirs(tmp_path: Path):
+    # Clean scanned file ensures exit code 0 rather than empty-root exit code 2.
+    _write(
+        tmp_path,
+        "native/kernels/sub/clean.cuh",
+        "__device__ inline int lane_count() { return warpSize; }\n",
+    )
+    # Explicitly excluded runtime compatibility headers.
+    _write(
+        tmp_path,
+        "native/runtime/tcr_prim_compat.hpp",
+        "#include <cuda_runtime.h>\n__device__ int f(int v) { return __shfl_sync(0xffffffffu, v, 0); }\n",
+    )
+    _write(
+        tmp_path,
+        "native/runtime/gpu_compat.hpp",
+        "#include <cuda_runtime.h>\ninline void wrap(void **p) { cudaMalloc(p, 8); }\n",
+    )
+    # Build directories under native/ must be skipped.
+    _write(
+        tmp_path,
+        "native/build-cxx23/foo.hpp",
+        "#include <cuda_runtime.h>\nvoid g(void *p) { cudaFree(p); }\n",
+    )
+    _write(
+        tmp_path,
+        "native/build_custom/bar.cuh",
+        "__device__ void h() { __syncwarp(); }\n",
+    )
+    proc = _run_cli(ROCM_PORTABILITY_SCRIPT, "--root", str(tmp_path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "scanned 1 GPU/HIP files with 0 ROCm portability violations" in proc.stdout
 
 
 # ---------------------------------------------------------------------------

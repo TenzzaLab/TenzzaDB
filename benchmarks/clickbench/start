@@ -42,5 +42,20 @@ if [ -n "${REPO_ROOT}" ]; then
 fi
 
 mkdir -p "$(dirname "${PIDFILE}")" "$(dirname "${LOGFILE}")"
-nohup "${PY}" "${SCRIPT_DIR}/server.py" >"${LOGFILE}" 2>&1 </dev/null &
+
+SERVER_MODE="${BENCH_TQEX_SERVER:-auto}"
+CPP_SERVER_BIN=""
+if [ -n "${REPO_ROOT}" ] && [ -x "${REPO_ROOT}/native/server/build/tenzza_http_server" ]; then
+    CPP_SERVER_BIN="${REPO_ROOT}/native/server/build/tenzza_http_server"
+fi
+
+if { [ "${SERVER_MODE}" = "auto" ] || [ "${SERVER_MODE}" = "cpp" ]; } && [ -n "${CPP_SERVER_BIN}" ]; then
+    BENCH_TQEX_DB="${BENCH_TQEX_DB:-hits.db}" \
+    BENCH_TQEX_PARQUET="${BENCH_TQEX_PARQUET:-hits.parquet}" \
+    TENZZA_TRACE_STATUS="${TQEX_CLICKBENCH_TRACE_STATUS:-}" \
+    TENZZA_REQUIRE_NATIVE="${TQEX_CLICKBENCH_REQUIRE_NATIVE:-0}" \
+    nohup "${CPP_SERVER_BIN}" >"${LOGFILE}" 2>&1 </dev/null &
+else
+    nohup "${PY}" "${SCRIPT_DIR}/server.py" >"${LOGFILE}" 2>&1 </dev/null &
+fi
 echo $! > "${PIDFILE}"

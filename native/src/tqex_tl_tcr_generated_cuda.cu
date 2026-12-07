@@ -1271,3 +1271,255 @@ extern "C" __global__ void __launch_bounds__(256, 1) tcr_res_fsst_contains_mask_
   }
 }
 
+// --- TileLang TCR operator: tl_expr_cond_affine_f64 ---
+extern "C" __global__ void tl_expr_cond_affine_f64_kernel(const uchar* __restrict__ Cond, const uint64_t* __restrict__ CondValid, int64_t* __restrict__ OutCount, double* __restrict__ OutSum, double* __restrict__ OutVals, const double* __restrict__ X, const uint64_t* __restrict__ XValid, double CoeffA, double CoeffB, int HasCondValid, int HasXValid, int N, int NW, int WriteOut);
+extern "C" __global__ void __launch_bounds__(256, 1) tl_expr_cond_affine_f64_kernel(const uchar* __restrict__ Cond, const uint64_t* __restrict__ CondValid, int64_t* __restrict__ OutCount, double* __restrict__ OutSum, double* __restrict__ OutVals, const double* __restrict__ X, const uint64_t* __restrict__ XValid, double CoeffA, double CoeffB, int HasCondValid, int HasXValid, int N, int NW, int WriteOut) {
+  extern __shared__ __align__(1024) uchar buf_dyn_shmem[];
+  void* s_sum = ((void*)((char*)buf_dyn_shmem + 0));
+  void* s_cnt = ((void*)((char*)buf_dyn_shmem + 2048));
+  double l_sum[1];
+  int64_t l_cnt[1];
+  int c_ok[1];
+  int x_ok[1];
+  l_sum[0] = 0x0p+0/*0.000000e+00*/;
+  l_cnt[0] = (int64_t)0;
+  for (int k = 0; k < ((N + 65535) >> 16); ++k) {
+    if ((((k * 65536) + (((int)blockIdx.x) * 256)) + ((int)threadIdx.x)) < N) {
+      c_ok[0] = 1;
+      if (HasCondValid != 0) {
+        uint64_t condval;
+        if ((((((k * 65536) + (((int)blockIdx.x) * 256)) + ((int)threadIdx.x)) >> 6) < NW)) {
+          condval = CondValid[((((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x))) >> (int64_t)6)];
+        } else {
+          condval = (uint64_t)0;
+        }
+        if (((condval >> ((uint64_t)((((k * 65536) + (((int)blockIdx.x) * 256)) + ((int)threadIdx.x)) & 63))) & (uint64_t)1) == (uint64_t)0) {
+          c_ok[0] = 0;
+        }
+      }
+      if ((c_ok[0] != 0) && (Cond[(((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x)))] != (uchar)0)) {
+        x_ok[0] = 1;
+        if (HasXValid != 0) {
+          uint64_t condval_1;
+          if ((((((k * 65536) + (((int)blockIdx.x) * 256)) + ((int)threadIdx.x)) >> 6) < NW)) {
+            condval_1 = XValid[((((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x))) >> (int64_t)6)];
+          } else {
+            condval_1 = (uint64_t)0;
+          }
+          if (((condval_1 >> ((uint64_t)((((k * 65536) + (((int)blockIdx.x) * 256)) + ((int)threadIdx.x)) & 63))) & (uint64_t)1) == (uint64_t)0) {
+            x_ok[0] = 0;
+          }
+        }
+        if (x_ok[0] != 0) {
+          double v = ((CoeffA * X[(((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x)))]) + CoeffB);
+          l_sum[0] = (l_sum[0] + v);
+          l_cnt[0] = (l_cnt[0] + (int64_t)1);
+          if (WriteOut != 0) {
+            OutVals[(((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x)))] = v;
+          }
+        } else {
+          if (WriteOut != 0) {
+            OutVals[(((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x)))] = 0x0p+0/*0.000000e+00*/;
+          }
+        }
+      } else {
+        l_cnt[0] = (l_cnt[0] + (int64_t)1);
+        if (WriteOut != 0) {
+          OutVals[(((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x)))] = 0x0p+0/*0.000000e+00*/;
+        }
+      }
+    }
+  }
+  ((double*)s_sum)[((int)threadIdx.x)] = l_sum[0];
+  ((int64_t*)s_cnt)[((int)threadIdx.x)] = l_cnt[0];
+  __syncthreads();
+  #pragma unroll
+  for (int stage = 0; stage < 8; ++stage) {
+    if (((int)threadIdx.x) < (256 >> (stage + 1))) {
+      ((double*)s_sum)[((int)threadIdx.x)] = (((double*)s_sum)[((int)threadIdx.x)] + ((double*)s_sum)[(((int)threadIdx.x) + (256 >> (stage + 1)))]);
+      ((int64_t*)s_cnt)[((int)threadIdx.x)] = (((int64_t*)s_cnt)[((int)threadIdx.x)] + ((int64_t*)s_cnt)[(((int)threadIdx.x) + (256 >> (stage + 1)))]);
+    }
+    __syncthreads();
+  }
+  if (((int)threadIdx.x) == 0) {
+    if ((int64_t)0 < ((int64_t*)s_cnt)[0]) {
+      AtomicAdd((&(OutSum[0])), ((double*)s_sum)[0]);
+    }
+    if ((int64_t)0 < ((int64_t*)s_cnt)[0]) {
+      AtomicAdd((&(OutCount[0])), ((int64_t*)s_cnt)[0]);
+    }
+  }
+}
+
+// --- TileLang TCR operator: tl_expr_date_trunc_min_i64 ---
+extern "C" __global__ void tl_expr_date_trunc_min_i64_kernel(int64_t* __restrict__ OutTrunc, const int64_t* __restrict__ Timestamps, const uint64_t* __restrict__ ValidBits, int HasValid, int N, int NW);
+extern "C" __global__ void __launch_bounds__(256, 1) tl_expr_date_trunc_min_i64_kernel(int64_t* __restrict__ OutTrunc, const int64_t* __restrict__ Timestamps, const uint64_t* __restrict__ ValidBits, int HasValid, int N, int NW) {
+  int ok[1];
+  int64_t rem[1];
+  if (((((int)blockIdx.x) * 256) + ((int)threadIdx.x)) < N) {
+    ok[0] = 1;
+    if (HasValid != 0) {
+      uint64_t condval;
+      if (((((((int)blockIdx.x) * 256) + ((int)threadIdx.x)) >> 6) < NW)) {
+        condval = ValidBits[(((((int64_t)((int)blockIdx.x)) * (int64_t)256) + ((int64_t)((int)threadIdx.x))) >> (int64_t)6)];
+      } else {
+        condval = (uint64_t)0;
+      }
+      if (((condval >> ((uint64_t)(((((int)blockIdx.x) * 256) + ((int)threadIdx.x)) & 63))) & (uint64_t)1) == (uint64_t)0) {
+        ok[0] = 0;
+      }
+    }
+    if (ok[0] != 0) {
+      int64_t ts = Timestamps[((((int64_t)((int)blockIdx.x)) * (int64_t)256) + ((int64_t)((int)threadIdx.x)))];
+      rem[0] = (ts % (int64_t)60000000);
+      if (rem[0] < (int64_t)0) {
+        rem[0] = (rem[0] + (int64_t)60000000);
+      }
+      OutTrunc[((((int64_t)((int)blockIdx.x)) * (int64_t)256) + ((int64_t)((int)threadIdx.x)))] = (ts - rem[0]);
+    } else {
+      OutTrunc[((((int64_t)((int)blockIdx.x)) * (int64_t)256) + ((int64_t)((int)threadIdx.x)))] = (int64_t)0;
+    }
+  }
+}
+
+// --- TileLang TCR operator: tl_expr_decimal_revenue_i64 ---
+extern "C" __global__ void tl_expr_decimal_revenue_i64_kernel(const uint64_t* __restrict__ DiscValid, const int64_t* __restrict__ Discount, uint* __restrict__ OutOverflow, int64_t* __restrict__ OutProd, int64_t* __restrict__ OutSum, const int64_t* __restrict__ Price, const uint64_t* __restrict__ PriceValid, int HasDiscValid, int HasPriceValid, int N, int NW, int64_t Scale, int WriteOut);
+extern "C" __global__ void __launch_bounds__(256, 1) tl_expr_decimal_revenue_i64_kernel(const uint64_t* __restrict__ DiscValid, const int64_t* __restrict__ Discount, uint* __restrict__ OutOverflow, int64_t* __restrict__ OutProd, int64_t* __restrict__ OutSum, const int64_t* __restrict__ Price, const uint64_t* __restrict__ PriceValid, int HasDiscValid, int HasPriceValid, int N, int NW, int64_t Scale, int WriteOut) {
+  extern __shared__ __align__(1024) uchar buf_dyn_shmem[];
+  void* s_hi = ((void*)((char*)buf_dyn_shmem + 0));
+  void* s_lo = ((void*)((char*)buf_dyn_shmem + 2048));
+  void* s_cnt = ((void*)((char*)buf_dyn_shmem + 4096));
+  int64_t l_hi[1];
+  int64_t l_lo[1];
+  int64_t l_cnt[1];
+  int ok[1];
+  uint64_t u_scale[1];
+  uint64_t u_d[1];
+  uint64_t u_diff[1];
+  int ovf[1];
+  int64_t fac[1];
+  int neg[1];
+  uint64_t ua[1];
+  uint64_t ub[1];
+  uint64_t lim[1];
+  int64_t prod[1];
+  l_hi[0] = (int64_t)0;
+  l_lo[0] = (int64_t)0;
+  l_cnt[0] = (int64_t)0;
+  for (int k = 0; k < ((N + 65535) >> 16); ++k) {
+    if ((((k * 65536) + (((int)blockIdx.x) * 256)) + ((int)threadIdx.x)) < N) {
+      ok[0] = 1;
+      if (HasPriceValid != 0) {
+        uint64_t condval;
+        if ((((((k * 65536) + (((int)blockIdx.x) * 256)) + ((int)threadIdx.x)) >> 6) < NW)) {
+          condval = PriceValid[((((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x))) >> (int64_t)6)];
+        } else {
+          condval = (uint64_t)0;
+        }
+        if (((condval >> ((uint64_t)((((k * 65536) + (((int)blockIdx.x) * 256)) + ((int)threadIdx.x)) & 63))) & (uint64_t)1) == (uint64_t)0) {
+          ok[0] = 0;
+        }
+      }
+      if ((ok[0] != 0) && (HasDiscValid != 0)) {
+        uint64_t condval_1;
+        if ((((((k * 65536) + (((int)blockIdx.x) * 256)) + ((int)threadIdx.x)) >> 6) < NW)) {
+          condval_1 = DiscValid[((((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x))) >> (int64_t)6)];
+        } else {
+          condval_1 = (uint64_t)0;
+        }
+        if (((condval_1 >> ((uint64_t)((((k * 65536) + (((int)blockIdx.x) * 256)) + ((int)threadIdx.x)) & 63))) & (uint64_t)1) == (uint64_t)0) {
+          ok[0] = 0;
+        }
+      }
+      if (ok[0] != 0) {
+        int64_t p = Price[(((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x)))];
+        int64_t d = Discount[(((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x)))];
+        u_scale[0] = ((uint64_t)Scale);
+        u_d[0] = ((uint64_t)d);
+        u_diff[0] = (u_scale[0] - u_d[0]);
+        ovf[0] = ((int)((((u_scale[0] ^ u_d[0]) & (u_scale[0] ^ u_diff[0])) >> (uint64_t)63) != (uint64_t)0));
+        if (ovf[0] != 0) {
+          AtomicExchAt((&(OutOverflow[0])), (uint)0, (uint)1);
+          if (WriteOut != 0) {
+            OutProd[(((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x)))] = (int64_t)0;
+          }
+        } else {
+          fac[0] = ((int64_t)u_diff[0]);
+          if ((p == (int64_t)0) || (fac[0] == (int64_t)0)) {
+            l_cnt[0] = (l_cnt[0] + (int64_t)1);
+            if (WriteOut != 0) {
+              OutProd[(((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x)))] = (int64_t)0;
+            }
+          } else {
+            neg[0] = ((int)((p < (int64_t)0) != (fac[0] < (int64_t)0)));
+            if (p < (int64_t)0) {
+              ua[0] = ((uint64_t)0 - ((uint64_t)p));
+            } else {
+              ua[0] = ((uint64_t)p);
+            }
+            if (fac[0] < (int64_t)0) {
+              ub[0] = ((uint64_t)0 - ((uint64_t)fac[0]));
+            } else {
+              ub[0] = ((uint64_t)fac[0]);
+            }
+            lim[0] = (uint64_t)9223372036854775807;
+            if (neg[0] != 0) {
+              lim[0] = (lim[0] + (uint64_t)1);
+            }
+            ovf[0] = ((int)((lim[0] / ub[0]) < ua[0]));
+            if (ovf[0] != 0) {
+              AtomicExchAt((&(OutOverflow[0])), (uint)0, (uint)1);
+              if (WriteOut != 0) {
+                OutProd[(((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x)))] = (int64_t)0;
+              }
+            } else {
+              uint64_t uprod = (ua[0] * ub[0]);
+              if (neg[0] != 0) {
+                prod[0] = ((int64_t)((uint64_t)0 - uprod));
+              } else {
+                prod[0] = ((int64_t)uprod);
+              }
+              if (WriteOut != 0) {
+                OutProd[(((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x)))] = prod[0];
+              }
+              int64_t lo = (prod[0] & (int64_t)4294967295);
+              int64_t hi = ((prod[0] - lo) >> (int64_t)32);
+              l_hi[0] = (l_hi[0] + hi);
+              l_lo[0] = (l_lo[0] + lo);
+              l_cnt[0] = (l_cnt[0] + (int64_t)1);
+            }
+          }
+        }
+      } else {
+        if (WriteOut != 0) {
+          OutProd[(((((int64_t)k) * (int64_t)65536) + (((int64_t)((int)blockIdx.x)) * (int64_t)256)) + ((int64_t)((int)threadIdx.x)))] = (int64_t)0;
+        }
+      }
+    }
+  }
+  ((int64_t*)s_hi)[((int)threadIdx.x)] = l_hi[0];
+  ((int64_t*)s_lo)[((int)threadIdx.x)] = l_lo[0];
+  ((int64_t*)s_cnt)[((int)threadIdx.x)] = l_cnt[0];
+  __syncthreads();
+  #pragma unroll
+  for (int stage = 0; stage < 8; ++stage) {
+    if (((int)threadIdx.x) < (256 >> (stage + 1))) {
+      ((int64_t*)s_hi)[((int)threadIdx.x)] = (((int64_t*)s_hi)[((int)threadIdx.x)] + ((int64_t*)s_hi)[(((int)threadIdx.x) + (256 >> (stage + 1)))]);
+      ((int64_t*)s_lo)[((int)threadIdx.x)] = (((int64_t*)s_lo)[((int)threadIdx.x)] + ((int64_t*)s_lo)[(((int)threadIdx.x) + (256 >> (stage + 1)))]);
+      ((int64_t*)s_cnt)[((int)threadIdx.x)] = (((int64_t*)s_cnt)[((int)threadIdx.x)] + ((int64_t*)s_cnt)[(((int)threadIdx.x) + (256 >> (stage + 1)))]);
+    }
+    __syncthreads();
+  }
+  if (((int)threadIdx.x) == 0) {
+    if ((int64_t)0 < ((int64_t*)s_cnt)[0]) {
+      AtomicAdd((&(OutSum[0])), ((int64_t*)s_hi)[0]);
+    }
+    if ((int64_t)0 < ((int64_t*)s_cnt)[0]) {
+      AtomicAdd((&(OutSum[1])), ((int64_t*)s_lo)[0]);
+    }
+    if ((int64_t)0 < ((int64_t*)s_cnt)[0]) {
+      AtomicAdd((&(OutSum[2])), ((int64_t*)s_cnt)[0]);
+    }
+  }
+}
+
