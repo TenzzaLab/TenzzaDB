@@ -74,6 +74,7 @@ __global__ void A4InsertRowsKernel(GaggKeySet keys, const uint64_t *global_filte
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < num_rows;
          i += stride) {
+        if (*reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) return;
         const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
         if (global_filter != nullptr && !RowIsValid(global_filter, r)) {
             d_row_slots[i] = kEmptyRowId;
@@ -81,7 +82,10 @@ __global__ void A4InsertRowsKernel(GaggKeySet keys, const uint64_t *global_filte
         }
         const uint64_t h64 = HashKeyTuple(keys, r);
         const uint32_t sl = ProbeOrInsertKeySlot(keys, r, h64, d_entries, cap_mask, max_probe);
-        if (sl == kEmptyRowId) atomicOr(d_need_grow, 1u);
+        if (sl == kEmptyRowId) {
+            atomicOr(d_need_grow, 1u);
+            return;
+        }
         d_row_slots[i] = sl;
     }
 }
@@ -180,10 +184,14 @@ __global__ void SpillInsertFlushedKernel(GaggKeySet keys, const FlushedSmemKey *
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t f = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; f < num_flushed;
          f += stride) {
+        if (*reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) return;
         const uint32_t r = d_flushed[f].owner_row;
         const uint64_t h64 = d_flushed[f].hash64;
         const uint32_t sl = ProbeOrInsertKeySlot(keys, r, h64, d_entries, cap_mask, max_probe);
-        if (sl == kEmptyRowId) atomicOr(d_need_grow, 1u);
+        if (sl == kEmptyRowId) {
+            atomicOr(d_need_grow, 1u);
+            return;
+        }
         d_flushed_slots[f] = sl;
     }
 }
@@ -914,7 +922,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TqexGroupAggPlanDe
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
         auto *flags = d_flags.As<uint32_t>();
-        const uint64_t max_probe = std::min<uint64_t>(ht_cap, std::max<uint64_t>(64ULL, ht_cap >> 1u));
+        const uint64_t max_probe = std::min<uint64_t>(ht_cap, 256ULL);
         A4InsertRowsKernel<<<std::max<uint32_t>(1u, GridBlocksFor(n)), kBlockThreads, 0, stream>>>(
             ctx.keys, ctx.aggs.global_filter, nullptr, n, d_entries.As<uint64_t>(), ht_cap - 1ULL,
             max_probe, d_row_slots.As<uint32_t>(), &flags[0]);
@@ -930,8 +938,10 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TqexGroupAggPlanDe
         std::memcpy(h_f, sc.h_meta(), sizeof(h_f));
         if (h_f[0] != 0u) {
             d_entries.Reset();
-            ht_cap <<= 1u;
-            if (ht_cap > NextPow2(std::max<uint64_t>(128ULL, n * 4ULL))) {
+            const uint64_t max_ht = NextPow2(std::max<uint64_t>(128ULL, n * 4ULL));
+            const uint64_t grow_shift = (ht_cap * 4ULL <= max_ht && ht_cap < n) ? 2u : 1u;
+            ht_cap <<= grow_shift;
+            if (ht_cap > max_ht) {
                 return TQEX_GAGG_ERR_OVERFLOW;
             }
             continue;
@@ -944,6 +954,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TqexGroupAggPlanDe
         return FinalizeEmptyResult(stream, ctx, TQEX_GAGG_VARIANT_A4_GLOBAL_HASH, result);
     }
     if (static_cast<uint64_t>(out_groups) > result->capacity_groups) {
+        result->out_num_groups = out_groups;
         return TQEX_GAGG_ERR_BUFFER_TOO_SMALL;
     }
 
@@ -1107,7 +1118,7 @@ int32_t RunA4FromSpill(const GaggResolvedContext &ctx, const TqexGroupAggPlanDes
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
         auto *flags = d_flags.As<uint32_t>();
-        const uint64_t max_probe = std::min<uint64_t>(ht_cap, std::max<uint64_t>(64ULL, ht_cap >> 1u));
+        const uint64_t max_probe = std::min<uint64_t>(ht_cap, 256ULL);
         if (handoff.num_flushed > 0ULL) {
             SpillInsertFlushedKernel<<<std::max<uint32_t>(1u, GridBlocksFor(handoff.num_flushed)),
                                        kBlockThreads, 0, stream>>>(
@@ -1132,7 +1143,12 @@ int32_t RunA4FromSpill(const GaggResolvedContext &ctx, const TqexGroupAggPlanDes
         std::memcpy(h_f, h_meta, sizeof(h_f));
         if (h_f[0] != 0u) {
             d_entries.Reset();
-            ht_cap <<= 1u;
+            const uint64_t max_ht = NextPow2(std::max<uint64_t>(128ULL, total_probes * 4ULL));
+            const uint64_t grow_shift = (ht_cap * 4ULL <= max_ht && ht_cap < total_probes) ? 2u : 1u;
+            ht_cap <<= grow_shift;
+            if (ht_cap > max_ht) {
+                return TQEX_GAGG_ERR_OVERFLOW;
+            }
             continue;
         }
         out_groups = h_f[1];
@@ -1143,6 +1159,7 @@ int32_t RunA4FromSpill(const GaggResolvedContext &ctx, const TqexGroupAggPlanDes
         return FinalizeEmptyResult(stream, ctx, TQEX_GAGG_VARIANT_A2_SMEM_SPILL, result);
     }
     if (static_cast<uint64_t>(out_groups) > result->capacity_groups) {
+        result->out_num_groups = out_groups;
         return TQEX_GAGG_ERR_BUFFER_TOO_SMALL;
     }
 

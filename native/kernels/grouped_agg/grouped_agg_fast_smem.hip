@@ -1096,7 +1096,10 @@ int32_t ValidateAndResolvePlan(const TqexTcrTableDesc *table, const TqexGroupAgg
 
 int32_t RunA0Ungrouped(const GaggResolvedContext &ctx, TqexGroupAggResultDesc *result,
                        int32_t device_id, ScratchBudgetTracker &tracker) {
-    if (result->capacity_groups < 1ULL) return TQEX_GAGG_ERR_BUFFER_TOO_SMALL;
+    if (result->capacity_groups < 1ULL) {
+        result->out_num_groups = 1ULL;
+        return TQEX_GAGG_ERR_BUFFER_TOO_SMALL;
+    }
 
     DefaultStreamFence fence;
     const size_t soa_bytes = EstimateAggSoaBytes(ctx.aggs, 1ULL, /*alloc_welford=*/true);
@@ -1299,7 +1302,10 @@ int32_t RunDenseDirectSlotPath(const GaggResolvedContext &ctx, const TqexGroupAg
     }
     const uint64_t out_groups = h_sel_slots.size();
     if (out_groups == 0ULL) return FinalizeEmptyResult(stream, ctx, variant_tag, result);
-    if (out_groups > result->capacity_groups) return TQEX_GAGG_ERR_BUFFER_TOO_SMALL;
+    if (out_groups > result->capacity_groups) {
+        result->out_num_groups = out_groups;
+        return TQEX_GAGG_ERR_BUFFER_TOO_SMALL;
+    }
 
     if (HipFail(hipMemcpyAsync(d_slot_to_gid, h_slot_to_gid.data(), num_slots * sizeof(uint32_t),
                                hipMemcpyHostToDevice, stream)) ||
@@ -1592,7 +1598,10 @@ int32_t RunA3CompressedPreAgg(const GaggResolvedContext &ctx, const TqexGroupAgg
         if (out_groups == 0ULL) {
             return FinalizeEmptyResult(stream, ctx, TQEX_GAGG_VARIANT_A3_COMPRESSED_PREAGG, result);
         }
-        if (out_groups > result->capacity_groups) return TQEX_GAGG_ERR_BUFFER_TOO_SMALL;
+        if (out_groups > result->capacity_groups) {
+        result->out_num_groups = out_groups;
+        return TQEX_GAGG_ERR_BUFFER_TOO_SMALL;
+    }
 
         AggSoaSet soa{};
         if (!AllocAndInitAggSoa(ctx.aggs, out_groups, ba, stream, soa, /*alloc_welford=*/false)) {
@@ -1826,7 +1835,10 @@ int32_t MaterializeFinalOutputs(hipStream_t stream, uint8_t *h_meta,
                                 const uint32_t *d_rep_rows, const AggSoaSet &soa,
                                 const uint32_t *d_selected_gids_or_null, bool use_welford_soa,
                                 TqexGroupAggResultDesc *result, ScratchBudgetTracker &tracker) {
-    if (out_groups > result->capacity_groups) return TQEX_GAGG_ERR_BUFFER_TOO_SMALL;
+    if (out_groups > result->capacity_groups) {
+        result->out_num_groups = out_groups;
+        return TQEX_GAGG_ERR_BUFFER_TOO_SMALL;
+    }
     result->out_num_groups = out_groups;
 
     if (out_groups == 0ULL) {

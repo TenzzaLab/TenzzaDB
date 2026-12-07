@@ -262,6 +262,7 @@ __global__ void DistinctGroupHashKernel(GaggDeviceCol col, const uint32_t *d_val
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < num_valid;
          i += stride) {
+        if (*reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) return;
         const uint32_t r = d_val_rows[i];
         const uint32_t gid = d_val_gids[i];
         const uint64_t h64 =
@@ -290,7 +291,10 @@ __global__ void DistinctGroupHashKernel(GaggDeviceCol col, const uint32_t *d_val
                 break;
             }
         }
-        if (!done) atomicOr(d_need_grow, 1u);
+        if (!done) {
+            atomicOr(d_need_grow, 1u);
+            return;
+        }
     }
 }
 
@@ -579,6 +583,7 @@ __global__ void LocalInsertRowsKernel(GaggKeySet keys, const uint64_t *global_fi
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < num_rows;
          i += stride) {
+        if (*reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) return;
         const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
         if (global_filter != nullptr && !RowIsValid(global_filter, r)) {
             d_row_slots[i] = kEmptyRowId;
@@ -606,7 +611,10 @@ __global__ void LocalInsertRowsKernel(GaggKeySet keys, const uint64_t *global_fi
                 break;
             }
         }
-        if (matched == kEmptyRowId) atomicOr(d_need_grow, 1u);
+        if (matched == kEmptyRowId) {
+            atomicOr(d_need_grow, 1u);
+            return;
+        }
         d_row_slots[i] = matched;
     }
 }
@@ -801,7 +809,7 @@ int32_t AggregateRowsIntoSoa(hipStream_t stream, uint8_t *h_meta, const GaggReso
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
         auto *flags = d_flags.As<uint32_t>();
-        const uint64_t max_probe = std::min<uint64_t>(ht_cap, std::max<uint64_t>(64ULL, ht_cap >> 1u));
+        const uint64_t max_probe = std::min<uint64_t>(ht_cap, 256ULL);
         LocalInsertRowsKernel<<<std::max<uint32_t>(1u, GridBlocksFor(num_rows)), kBlockThreads, 0,
                                 stream>>>(ctx.keys, global_filter_or_null, d_row_ids_or_null,
                                           num_rows, d_entries.As<uint64_t>(), ht_cap - 1ULL,
@@ -1017,8 +1025,7 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
                                        stream))) {
                 return TQEX_GAGG_ERR_KERNEL_LAUNCH;
             }
-            const uint64_t max_probe =
-                std::min<uint64_t>(ht_cap, std::max<uint64_t>(64ULL, ht_cap >> 1u));
+            const uint64_t max_probe = std::min<uint64_t>(ht_cap, 256ULL);
             DistinctGroupHashKernel<<<std::max<uint32_t>(1u, GridBlocksFor(vcnt)), kBlockThreads, 0,
                                       stream>>>(
                 agg.val_col, d_val_rows.As<uint32_t>(), d_val_gids.As<uint32_t>(), vcnt,

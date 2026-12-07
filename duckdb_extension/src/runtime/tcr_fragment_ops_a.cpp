@@ -200,6 +200,7 @@ void RunGroupedAggWithRetry(TcrExecRuntimeState &state, const TcrDeviceTable &wo
                                                                               65536ULL)));
 
     for (int attempt = 0; attempt < 24; ++attempt) {
+        plan.ndv_hint = (attempt > 0) ? cap_groups : 0ULL;
         d_rep_row_ids_out.Allocate(cap_groups * sizeof(uint32_t), state.device_id);
 
         out_key_cols.clear();
