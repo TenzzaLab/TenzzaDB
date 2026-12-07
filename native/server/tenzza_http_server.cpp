@@ -512,33 +512,33 @@ public:
         catch (const std::exception &ex) { out.http_status = 500; out.error_message = ex.what(); return out; }
 
         const int effective_timeout_ms = (timeout_ms > 0) ? timeout_ms : cfg_.query_timeout_ms;
-        std::mutex watch_mu;
-        std::condition_variable watch_cv;
-        bool query_done = false;
         std::atomic<bool> timed_out{false};
-        std::thread watchdog;
-        if (effective_timeout_ms > 0) {
-            duckdb::Connection *raw_conn = conn.get();
-            watchdog = std::thread([raw_conn, effective_timeout_ms, &watch_mu, &watch_cv,
-                                    &query_done, &timed_out]() {
-                std::unique_lock<std::mutex> lk(watch_mu);
-                if (!watch_cv.wait_for(lk, std::chrono::milliseconds(effective_timeout_ms),
-                                       [&query_done]() { return query_done; })) {
-                    timed_out.store(true, std::memory_order_release);
-                    raw_conn->Interrupt();
-                }
-            });
-        }
-        auto stop_watchdog = [&]() {
-            if (watchdog.joinable()) {
-                {
-                    std::lock_guard<std::mutex> lk(watch_mu);
-                    query_done = true;
-                }
-                watch_cv.notify_one();
-                watchdog.join();
+        struct ScopedWatchdog {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool done = false;
+            std::thread worker;
+            void Start(duckdb::Connection *raw_conn, int ms, std::atomic<bool> &flag) {
+                if (ms <= 0) return;
+                worker = std::thread([this, raw_conn, ms, &flag]() {
+                    std::unique_lock<std::mutex> lk(mu);
+                    if (!cv.wait_for(lk, std::chrono::milliseconds(ms), [this]() { return done; })) {
+                        flag.store(true, std::memory_order_release);
+                        raw_conn->Interrupt();
+                    }
+                });
             }
-        };
+            void Stop() {
+                if (worker.joinable()) {
+                    { std::lock_guard<std::mutex> lk(mu); done = true; }
+                    cv.notify_one();
+                    worker.join();
+                }
+            }
+            ~ScopedWatchdog() { Stop(); }
+        } watchdog;
+        watchdog.Start(conn.get(), effective_timeout_ms, timed_out);
+        auto stop_watchdog = [&]() { watchdog.Stop(); };
 
         bool healthy = true;
         try {

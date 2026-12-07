@@ -1406,18 +1406,15 @@ bool TryParseValidGpuDeviceId(const string &norm_device, int32_t &dev_id_out) {
 
 void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
     tqex::NativePhaseScope phase_scope("hook_optimize");
+    if (plan && PlanContainsDml(*plan)) {
+        HandleDmlOrDdlCacheBarrier(input.context, plan.get(), StatementType::INSERT_STATEMENT);
+    }
     if (!TqexHookEnabledForConnection(input.context)) {
         return;
     }
     auto state = GetOrCreateTqexState(input.context);
     if (state->IsInternalPlanningActive()) {
         return;
-    }
-    if (plan && (plan->type == LogicalOperatorType::LOGICAL_INSERT ||
-                 plan->type == LogicalOperatorType::LOGICAL_UPDATE ||
-                 plan->type == LogicalOperatorType::LOGICAL_DELETE ||
-                 plan->type == LogicalOperatorType::LOGICAL_CREATE_TABLE)) {
-        HandleDmlOrDdlCacheBarrier(input.context, plan.get(), StatementType::INSERT_STATEMENT);
     }
     const bool is_explain = plan && plan->type == LogicalOperatorType::LOGICAL_EXPLAIN &&
                             plan->children.size() == 1 && plan->children[0];
@@ -1485,8 +1482,8 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                         GetTqexGroupedUpdatePolicy(input.context);
                     candidate.plan->cuda_graph_policy =
                         GetTqexCudaGraphPolicy(input.context);
-                    if (!CanPrepareNativePlanFastOnlyOnGpu(*candidate.plan, exec_mode,
-                                                           norm_device, fusion_policy)) {
+                    if (!CanPrepareNativePlanFastOnlyOnGpu(input.context, *candidate.plan,
+                                                           exec_mode, norm_device, fusion_policy)) {
                         can_use_native_plan = false;
                         candidate.plan.reset();
                     }
@@ -1611,6 +1608,10 @@ RebindQueryInfo TqexClientContextState::OnRebindPreparedStatement(ClientContext 
 
 RebindQueryInfo TqexClientContextState::OnExecutePrepared(ClientContext &context,
     PreparedStatementCallbackInfo &info, RebindQueryInfo current_rebind) {
+    if (info.prepared_statement.physical_plan) {
+        HandlePreparedDmlCacheBarrier(context, info.prepared_statement.physical_plan->Root(),
+                                      info.prepared_statement.statement_type);
+    }
     const auto rebind = GuardPreparedPolicy(context, info.prepared_statement, current_rebind);
     if (rebind == RebindQueryInfo::DO_NOT_REBIND && !IsInternalPlanningActive() &&
         TqexHookEnabledForConnection(context) && info.prepared_statement.physical_plan) {

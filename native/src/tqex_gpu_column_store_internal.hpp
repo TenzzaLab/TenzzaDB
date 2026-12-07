@@ -935,23 +935,31 @@ struct GpuStoreManager {
             std::lock_guard<std::mutex> lk(mu);
             while (freed < target_free_bytes && (!cols.empty() || !sparse_rgs.empty())) {
                 bool found_col = false;
-                auto best_col = cols.end();
-                uint64_t best_tick = std::numeric_limits<uint64_t>::max();
-                for (auto it = cols.begin(); it != cols.end(); ++it) {
-                    if (it->second && it->second->last_use < best_tick) {
-                        best_tick = it->second->last_use;
-                        best_col = it;
-                        found_col = true;
-                    }
-                }
                 bool found_rg = false;
+                auto best_col = cols.end();
                 auto best_rg = sparse_rgs.end();
-                for (auto it = sparse_rgs.begin(); it != sparse_rgs.end(); ++it) {
-                    if (it->second && it->second->last_use < best_tick) {
-                        best_tick = it->second->last_use;
-                        best_rg = it;
-                        found_rg = true;
-                        found_col = false;
+                // Prefer unpinned entries (use_count() == 1) so VRAM is reclaimed immediately.
+                for (int pass = 0; pass < 2 && !found_col && !found_rg; ++pass) {
+                    const bool unpinned_only = (pass == 0);
+                    uint64_t best_tick = std::numeric_limits<uint64_t>::max();
+                    for (auto it = cols.begin(); it != cols.end(); ++it) {
+                        if (!it->second) continue;
+                        if (unpinned_only && it->second.use_count() > 1) continue;
+                        if (it->second->last_use < best_tick) {
+                            best_tick = it->second->last_use;
+                            best_col = it;
+                            found_col = true;
+                        }
+                    }
+                    for (auto it = sparse_rgs.begin(); it != sparse_rgs.end(); ++it) {
+                        if (!it->second) continue;
+                        if (unpinned_only && it->second.use_count() > 1) continue;
+                        if (it->second->last_use < best_tick) {
+                            best_tick = it->second->last_use;
+                            best_rg = it;
+                            found_rg = true;
+                            found_col = false;
+                        }
                     }
                 }
                 if (found_col) {

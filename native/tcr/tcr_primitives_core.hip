@@ -1529,19 +1529,23 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
         if (ExceedsConfiguredVramLimit(tr.live_bytes, bytes)) {
             return TQEX_TCR_ERR_DEVICE_ALLOC;
         }
+        // Reserve atomically before hipMalloc so concurrent allocations cannot overshoot cap.
+        tr.live_bytes += bytes;
+        if (tr.live_bytes > tr.peak_bytes) {
+            tr.peak_bytes = tr.live_bytes;
+        }
     }
     void *ptr = nullptr;
     if (HipFail(hipMalloc(&ptr, static_cast<size_t>(bytes))) || !ptr) {
+        auto &tr = DeviceAllocTracker();
+        std::lock_guard<std::mutex> lk(tr.mu);
+        tr.live_bytes = (bytes <= tr.live_bytes) ? (tr.live_bytes - bytes) : 0ULL;
         return TQEX_TCR_ERR_DEVICE_ALLOC;
     }
     {
         auto &tr = DeviceAllocTracker();
         std::lock_guard<std::mutex> lk(tr.mu);
         tr.sizes[ptr] = bytes;
-        tr.live_bytes += bytes;
-        if (tr.live_bytes > tr.peak_bytes) {
-            tr.peak_bytes = tr.live_bytes;
-        }
     }
     *d_ptr_out = ptr;
     return TQEX_TCR_OK;

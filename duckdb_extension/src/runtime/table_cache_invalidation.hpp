@@ -13,6 +13,7 @@ namespace duckdb {
 
 class ClientContext;
 class DuckTableEntry;
+class PhysicalOperator;
 
 namespace tqex {
 
@@ -53,9 +54,16 @@ uint64_t InvalidateGpuTableCache(const std::string &db_path, const std::string &
 // Invalidates all tracked tables belonging to `db_path` (sparing unrelated attached databases).
 uint64_t InvalidateGpuDatabaseCache(const std::string &db_path);
 
+// Returns true iff `plan` contains any DML/DDL operator (including under RETURNING projections).
+bool PlanContainsDml(const LogicalOperator &plan);
+
 // Invoked on DML/DDL/checkpoint statement barriers to keep GPU caches strictly coherent.
 void HandleDmlOrDdlCacheBarrier(ClientContext &context, const LogicalOperator *plan_or_null,
                                 StatementType stmt_type);
+
+// Invoked on EXECUTE of prepared statements to surgically invalidate DML target tables.
+void HandlePreparedDmlCacheBarrier(ClientContext &context, const PhysicalOperator &root,
+                                   StatementType stmt_type);
 
 // Evicts unpinned LRU resident GPU columns to reclaim at least `target_free_bytes` VRAM
 // during OOM recovery without touching libtqex_libtorch.so.

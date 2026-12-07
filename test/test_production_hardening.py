@@ -189,6 +189,147 @@ def test_writable_table_dml_incremental_invalidation_and_sibling_preservation(tm
         con.close()
 
 
+@pytest.mark.parametrize("exec_mode", ["tqex-gpu", "auto"])
+def test_writable_table_adversarial_mvcc_prepared_returning_and_plain_cursor(
+    tmp_path: Path, exec_mode: str
+):
+    """Regression suite for Audit #3 B1: guarantees zero stale reads on writable
+    persistent tables under uncommitted DELETE/UPDATE + COMMIT, prepared EXECUTE,
+    UPDATE/DELETE ... RETURNING, and plain DuckDB cursor DML, while preserving
+    unmodified sibling tables GPU-resident."""
+    gpu = _resolve_gpu_device()
+    if gpu is None:
+        pytest.skip("GPU device unavailable")
+
+    db_path = tmp_path / f"adversarial_mvcc_{exec_mode}.duckdb"
+    setup_con = duckdb.connect(str(db_path), config={"threads": "4"})
+    try:
+        setup_con.execute(
+            """
+            CREATE TABLE orders AS
+            SELECT
+                CAST(i AS BIGINT) AS id,
+                CAST((i % 100) + 1 AS BIGINT) AS amount
+            FROM range(20000) t(i);
+            CREATE TABLE catalog_items AS
+            SELECT
+                CAST(i AS BIGINT) AS item_id,
+                CAST((i % 50) + 10 AS BIGINT) AS price
+            FROM range(20000) t(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        setup_con.close()
+
+    con = tqex.connect(
+        str(db_path),
+        mode=exec_mode,
+        device=gpu,
+        read_only=False,
+        cpu_threads=4,
+    )
+    try:
+        q_orders = "SELECT COUNT(*), SUM(amount) FROM orders"
+        q_items = "SELECT COUNT(*), SUM(price) FROM catalog_items"
+
+        # Warm both tables on GPU (verifies sibling catalog_items caches cleanly).
+        assert con.execute(q_orders).fetchall() == [(20000, 1010000)]
+        assert con.execute(q_items).fetchall() == [(20000, 690000)]
+        assert con.storage_stats()["resident_bytes"] > 0
+
+        # 1. Uncommitted DELETE inside BEGIN TRANSACTION + post-COMMIT persistence.
+        con.execute("BEGIN TRANSACTION")
+        con.execute("DELETE FROM orders WHERE id < 1000")
+        assert con.execute(q_orders).fetchall() == [(19000, 959500)]
+        # Unmodified sibling remains GPU-resident during transaction.
+        assert con.execute(q_items).fetchall() == [(20000, 690000)]
+        assert con.storage_stats()["resident_bytes"] > 0
+        con.execute("COMMIT")
+        assert con.execute(q_orders).fetchall() == [(19000, 959500)]
+        assert con.execute(q_items).fetchall() == [(20000, 690000)]
+
+        # Re-checkpoint so `orders` re-enters GPU resident store cleanly.
+        con.execute("CHECKPOINT")
+        assert con.execute(q_orders).fetchall() == [(19000, 959500)]
+        assert con.storage_stats()["resident_bytes"] > 0
+
+        # 2. Uncommitted UPDATE inside BEGIN TRANSACTION + post-COMMIT persistence.
+        con.execute("BEGIN TRANSACTION")
+        con.execute("UPDATE orders SET amount = 9999 WHERE id >= 1000 AND id < 2000")
+        # 1000 rows changed from sum 50500 -> 9999000 (+9948500)
+        expected_after_upd = (19000, 959500 - 50500 + 9999000)
+        assert con.execute(q_orders).fetchall() == [expected_after_upd]
+        con.execute("COMMIT")
+        assert con.execute(q_orders).fetchall() == [expected_after_upd]
+        assert con.execute(q_items).fetchall() == [(20000, 690000)]
+
+        # Re-checkpoint cleanly before testing prepared DML.
+        con.execute("CHECKPOINT")
+        assert con.execute(q_orders).fetchall() == [expected_after_upd]
+        assert con.storage_stats()["resident_bytes"] > 0
+
+        # 3. Prepared UPDATE and DELETE (PREPARE + EXECUTE).
+        con.execute("PREPARE upd_q AS UPDATE orders SET amount = 5000 WHERE id >= 2000 AND id < 3000")
+        con.execute("EXECUTE upd_q")
+        expected_after_prep_upd = (19000, expected_after_upd[1] - 50500 + 5000000)
+        assert con.execute(q_orders).fetchall() == [expected_after_prep_upd]
+        assert con.execute(q_items).fetchall() == [(20000, 690000)]
+        assert con.storage_stats()["resident_bytes"] > 0
+
+        con.execute("PREPARE del_q AS DELETE FROM orders WHERE id >= 19000")
+        con.execute("EXECUTE del_q")
+        expected_after_prep_del = (18000, expected_after_prep_upd[1] - 50500)
+        assert con.execute(q_orders).fetchall() == [expected_after_prep_del]
+
+        # Re-checkpoint cleanly before testing RETURNING and plain cursor DML.
+        con.execute("CHECKPOINT")
+        assert con.execute(q_orders).fetchall() == [expected_after_prep_del]
+        assert con.storage_stats()["resident_bytes"] > 0
+
+        # 4. UPDATE ... RETURNING & DELETE ... RETURNING (wrapped under LOGICAL_PROJECTION).
+        ret_upd = con.execute(
+            "UPDATE orders SET amount = 1000 WHERE id >= 3000 AND id < 3010 RETURNING id"
+        ).fetchall()
+        assert len(ret_upd) == 10
+        # ids 3000..3009 had amount 1..10 (sum 55) -> now 10*1000 = 10000
+        expected_after_ret_upd = (18000, expected_after_prep_del[1] - 55 + 10000)
+        assert con.execute(q_orders).fetchall() == [expected_after_ret_upd]
+
+        ret_del = con.execute(
+            "DELETE FROM orders WHERE id >= 3000 AND id < 3010 RETURNING id"
+        ).fetchall()
+        assert len(ret_del) == 10
+        expected_after_ret_del = (17990, expected_after_ret_upd[1] - 10000)
+        assert con.execute(q_orders).fetchall() == [expected_after_ret_del]
+
+        # Re-checkpoint cleanly before testing plain DuckDB cursor DML (hook disabled).
+        con.execute("CHECKPOINT")
+        assert con.execute(q_orders).fetchall() == [expected_after_ret_del]
+        assert con.storage_stats()["resident_bytes"] > 0
+
+        # 5. Plain DuckDB cursor without TQEX hook enabled mutating `orders`.
+        plain_cur = con._connection.cursor()
+        try:
+            plain_cur.execute("UPDATE orders SET amount = 1 WHERE id >= 4000 AND id < 5000")
+        finally:
+            plain_cur.close()
+        expected_after_plain = (17990, expected_after_ret_del[1] - 50500 + 1000)
+        assert con.execute(q_orders).fetchall() == [expected_after_plain]
+        # Sibling `catalog_items` still untouched and GPU-resident!
+        assert con.execute(q_items).fetchall() == [(20000, 690000)]
+        assert con.storage_stats()["resident_bytes"] > 0
+
+        # Final CHECKPOINT + re-read parity check against pure DuckDB CPU.
+        con.execute("CHECKPOINT")
+        gpu_final = con.execute(q_orders).fetchall()
+        assert gpu_final == [expected_after_plain]
+        con.execute("SET tqex_execution_mode='duckdb'")
+        assert con.execute(q_orders).fetchall() == gpu_final
+    finally:
+        con.close()
+
+
 def test_c_abi_store_invalidate_table_and_evict_to_free():
     if _resolve_gpu_device() is None:
         pytest.skip("GPU device unavailable")

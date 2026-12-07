@@ -88,16 +88,23 @@ def _exported_v1_symbols(path: Path) -> set[str]:
     return syms
 
 
-def _inspect_cuda_fatbin(path: Path) -> dict[str, Any]:
+def _inspect_gpu_fatbin(path: Path, needed: list[str]) -> dict[str, Any]:
+    is_hip = any("libamdhip64" in n.lower() for n in needed)
+    if is_hip:
+        raw = path.read_bytes()
+        hip_archs = sorted(
+            set(m.decode("ascii") for m in re.findall(rb"gfx[0-9a-f]{3,4}", raw))
+        )
+        return {"backend": "hip", "tool": "elf-scan", "elf_archs": hip_archs, "ptx_archs": []}
     cuda_bin = Path("/usr/local/cuda/bin/cuobjdump")
     cuobjdump = str(cuda_bin) if cuda_bin.is_file() else (shutil.which("cuobjdump") or "")
     if not cuobjdump or not Path(cuobjdump).is_file():
-        return {"tool": None, "elf_archs": [], "ptx_archs": []}
+        return {"backend": "cuda", "tool": None, "elf_archs": [], "ptx_archs": []}
     elf_proc = _run([cuobjdump, "--list-elf", str(path)])
     ptx_proc = _run([cuobjdump, "--list-ptx", str(path)])
     elf_archs = sorted(set(re.findall(r"\bsm_\d+\b", elf_proc.stdout)))
     ptx_archs = sorted(set(re.findall(r"\bcompute_\d+\b", ptx_proc.stdout)))
-    return {"tool": cuobjdump, "elf_archs": elf_archs, "ptx_archs": ptx_archs}
+    return {"backend": "cuda", "tool": cuobjdump, "elf_archs": elf_archs, "ptx_archs": ptx_archs}
 
 
 def verify_packaging(
@@ -125,7 +132,7 @@ def verify_packaging(
         has_origin = any("$ORIGIN" in rp for rp in rpaths)
         v1_syms = _exported_v1_symbols(fast_lib)
         missing_syms = [s for s in REQUIRED_V1_SYMBOLS if s not in v1_syms]
-        fatbin_info = _inspect_cuda_fatbin(fast_lib)
+        fatbin_info = _inspect_gpu_fatbin(fast_lib, needed)
 
         report["checks"]["fast_lib"] = {
             "size_bytes": fast_lib.stat().st_size,
@@ -151,15 +158,22 @@ def verify_packaging(
         if require_fatbin:
             elf_archs = set(fatbin_info.get("elf_archs", []))
             ptx_archs = set(fatbin_info.get("ptx_archs", []))
-            missing_cuda = [a for a in EXPECTED_CUDA_FATBIN_ARCHS if a not in elf_archs]
-            if missing_cuda:
-                errors.append(
-                    f"Release fatbin missing CUDA SM architectures {missing_cuda} (found {sorted(elf_archs)})"
-                )
-            if "compute_90" not in ptx_archs:
-                errors.append(
-                    f"Release fatbin missing forward-compatible PTX compute_90 (found {sorted(ptx_archs)})"
-                )
+            if fatbin_info.get("backend") == "hip":
+                missing_hip = [a for a in EXPECTED_HIP_FATBIN_ARCHS if a not in elf_archs]
+                if missing_hip:
+                    errors.append(
+                        f"Release fatbin missing ROCm GFX architectures {missing_hip} (found {sorted(elf_archs)})"
+                    )
+            else:
+                missing_cuda = [a for a in EXPECTED_CUDA_FATBIN_ARCHS if a not in elf_archs]
+                if missing_cuda:
+                    errors.append(
+                        f"Release fatbin missing CUDA SM architectures {missing_cuda} (found {sorted(elf_archs)})"
+                    )
+                if "compute_90" not in ptx_archs:
+                    errors.append(
+                        f"Release fatbin missing forward-compatible PTX compute_90 (found {sorted(ptx_archs)})"
+                    )
 
     if not extension.is_file():
         errors.append(f"Missing DuckDB extension binary: {extension}")

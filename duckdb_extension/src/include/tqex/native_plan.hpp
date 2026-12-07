@@ -456,8 +456,8 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
 // Returns true iff `plan` can be prepared and executed on GPU using ONLY
 // libtqex_rocm_fast.so (or zero external backend for CONSTANT_ROW / EMPTY_RESULT),
 // without ever loading libtqex_libtorch.so.
-bool CanPrepareNativePlanFastOnlyOnGpu(const NativePlan &plan, TqexExecutionMode mode,
-                                       const string &device,
+bool CanPrepareNativePlanFastOnlyOnGpu(ClientContext &context, const NativePlan &plan,
+                                       TqexExecutionMode mode, const string &device,
                                        TqexFusionPolicy fusion_policy);
 
 bool StorageOwnsAllStringPredicates(const NativePlan &plan);

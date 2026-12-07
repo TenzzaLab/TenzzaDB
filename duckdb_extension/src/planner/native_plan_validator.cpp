@@ -1612,8 +1612,8 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
         "PROJECTION/AGGREGATE/GET");
 }
 
-bool CanPrepareNativePlanFastOnlyOnGpu(const NativePlan &plan, TqexExecutionMode mode,
-                                       const string &device,
+bool CanPrepareNativePlanFastOnlyOnGpu(ClientContext &context, const NativePlan &plan,
+                                       TqexExecutionMode mode, const string &device,
                                        TqexFusionPolicy fusion_policy) {
     if (plan.kind == NativePlanKind::CONSTANT_ROW || plan.kind == NativePlanKind::EMPTY_RESULT) {
         return true;
@@ -1641,7 +1641,8 @@ bool CanPrepareNativePlanFastOnlyOnGpu(const NativePlan &plan, TqexExecutionMode
         return false;
     }
     auto &tbl = plan.scan->bind_data->Cast<TableScanBindData>().table;
-    if (!tbl.IsDuckTable() || !IsTableEligibleForFastGpuStorePlan(tbl.Cast<DuckTableEntry>())) {
+    if (!tbl.IsDuckTable() ||
+        !IsTableCleanForGpuResidentCache(context, tbl.Cast<DuckTableEntry>())) {
         return false;
     }
     // Check storage-only MIN/MAX fast path (never needs LibTorch).
