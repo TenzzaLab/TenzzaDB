@@ -55,6 +55,8 @@ STORAGE_STATS_COLUMNS: tuple[str, ...] = (
     "rg_scan_fallback_count",
     "eviction_count",
     "resident_bytes",
+    "storage_backend",
+    "io_transport",
 )
 EXPECTED_HOOK_STATUS_COLUMNS = 72
 EVICTION_BUDGET_BYTES = 268_435_456  # 256 MiB

@@ -1258,7 +1258,9 @@ static bool EnsureGpuFixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, ui
 
     std::atomic<size_t> next_idx(0u);
     std::atomic<bool> failed(false);
+    tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
     auto worker_fn = [&]() {
+        tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
         try {
             for (;;) {
                 if (failed.load(std::memory_order_relaxed)) {
@@ -1510,7 +1512,9 @@ static bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry
 
     std::atomic<size_t> next_idx(0u);
     std::atomic<bool> failed(false);
+    tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
     auto worker_fn = [&]() {
+        tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
         try {
             for (;;) {
                 if (failed.load(std::memory_order_relaxed)) {
@@ -1687,7 +1691,9 @@ static bool EnsureGpuMixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, ui
     std::mutex str_serial_mu;
     std::atomic<size_t> next_idx(0u);
     std::atomic<bool> failed(false);
+    tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
     auto worker_fn = [&]() {
+        tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
         try {
             for (;;) {
                 if (failed.load(std::memory_order_relaxed)) {
@@ -1835,7 +1841,9 @@ static bool EnsureGpuSparseRgFixed(ClientContext &ctx, RowGroupCollection &coll,
     const size_t num_workers = std::min<size_t>(4u, missing_rgs.size());
     std::atomic<size_t> next_idx(0u);
     std::atomic<bool> failed(false);
+    tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
     auto worker_fn = [&]() {
+        tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
         try {
             tqex::FixedCompSegmentBatch batch;
             for (;;) {
@@ -1980,7 +1988,9 @@ static bool EnsureGpuSparseRgVarchar(ClientContext &ctx, RowGroupCollection &col
     const size_t num_workers = std::min<size_t>(4u, missing_rgs.size());
     std::atomic<size_t> next_idx(0u);
     std::atomic<bool> failed(false);
+    tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
     auto worker_fn = [&]() {
+        tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
         try {
             tqex::VarcharNativeSegmentBatch batch;
             for (;;) {

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex/physical_tqex_execution.hpp"
+#include "runtime/exec_shared_types.hpp"
+#include "runtime/legacy_scans/legacy_scan_decl.hpp"
 #include "tqex_compact_case_key.hpp"
 
 #include "tqex/native_aggregate_backend.hpp"
@@ -159,7 +161,6 @@ bool CanUseGroupedUniqueCount(const NativePlan &plan);
 bool CanUseGroupedDistinctOnce(const NativePlan &plan);
 bool HasLengthOnlyCategoryTransforms(const NativePlan &plan);
 bool CanUseGroupedResidentCache(const NativePlan &plan, string *reason = nullptr);
-bool ScanFiltersPushed(const NativePlan &plan);
 bool CanUseFilteredResidentCache(const NativePlan &plan);
 bool CanUseOrderedResidentCache(const NativePlan &plan);
 bool CanUseOrderedPersistentResidentCache(const NativePlan &plan);
@@ -862,10 +863,12 @@ void DestroyResidentJoinedAggregateCache() {
 // not encode predicate constants, and a filtered batch must never be replayed
 // for a different predicate. The scan itself is then cheap enough that the
 // whole-query cost stays below the cached full-input replay.
+} // namespace
 bool ScanFiltersPushed(const NativePlan &plan) {
     return plan.scan && plan.scan->table_filters &&
            !plan.scan->table_filters->filters.empty();
 }
+namespace {
 
 bool IsUngroupedResidentCacheShape(const NativePlan &plan) {
     const auto ungrouped =
@@ -1002,43 +1005,6 @@ bool ExactIntegralColumnRange(
         return false;
     }
     return true;
-}
-
-template <class T>
-int64_t CheckedGroupedAffineInteger(
-    const NativeGroupedAffineOutputSpec &spec, int64_t base_value) {
-    const auto base = NumericCast<T>(base_value);
-    const auto constant = NumericCast<T>(spec.constant);
-    T result = 0;
-    const auto valid = spec.subtract
-                           ? TrySubtractOperator::Operation(base, constant,
-                                                            result)
-                           : TryAddOperator::Operation(base, constant, result);
-    if (!valid) {
-        throw OutOfRangeException(
-            "Overflow in grouped affine determinant %s (%s %s %s)!",
-            spec.result_type.ToString(), NumericHelper::ToString(base),
-            spec.subtract ? "-" : "+",
-            NumericHelper::ToString(constant));
-    }
-    return NumericCast<int64_t>(result);
-}
-
-int64_t CheckedGroupedAffineInteger(
-    const NativeGroupedAffineOutputSpec &spec, int64_t base_value) {
-    switch (spec.result_type.id()) {
-    case LogicalTypeId::TINYINT:
-        return CheckedGroupedAffineInteger<int8_t>(spec, base_value);
-    case LogicalTypeId::SMALLINT:
-        return CheckedGroupedAffineInteger<int16_t>(spec, base_value);
-    case LogicalTypeId::INTEGER:
-        return CheckedGroupedAffineInteger<int32_t>(spec, base_value);
-    case LogicalTypeId::BIGINT:
-        return CheckedGroupedAffineInteger<int64_t>(spec, base_value);
-    default:
-        throw InternalException(
-            "native grouped affine output is not a signed fixed-width integer");
-    }
 }
 
 void ValidateGroupedAffineOutputRanges(ClientContext &context,
@@ -1694,7 +1660,6 @@ string StageGraphResidentCacheKey(const NativePlan &plan) {
 bool TryMapBatchScalarType(const LogicalType &type, int32_t &scalar_type);
 
 class TqexExecutionSourceState;
-static bool CanPreferOwnedTextCount(const NativePlan &);
 static bool CanDeferGroupedReductionState(const NativePlan &, const TqexExecutionSourceState &);
 
 void ApplyPreparedScalarPrograms(const NativePlan &plan,
@@ -1775,7 +1740,7 @@ const char *FilteredResidentInputRejection(
     return nullptr;
 }
 
-class TqexExecutionSourceState : public GlobalSourceState {
+class TqexExecutionSourceState : public GlobalSourceState, public TqexExecutionSourceStateShared {
 public:
     TqexExecutionSourceState(ClientContext &context, const NativePlan &plan,
                              const shared_ptr<TqexClientContextState> &hook_state)
@@ -4231,7 +4196,7 @@ public:
     bool prepared_ungrouped_candidate = false;
     bool prepared_ungrouped_enabled = false;
     NativePreparedUngroupedAggregateShape prepared_ungrouped_shape;
-    bool CanReadRawVarchar(const NativePlan &plan) const {
+    bool CanReadRawVarchar(const NativePlan &plan) const override {
         if (varchar_dictionary_policy == ResidentVarcharDictionaryPolicy::OFF) {
             return true;
         }
@@ -4288,12 +4253,9 @@ public:
     }
     shared_ptr<DynamicFilterData> window_storage_bound;
     unique_ptr<TableFilterSet> window_scan_filters;
-    unique_ptr<GlobalTableFunctionState> scan_global_state;
     NativeQueryBackend aggregate_backend;
-    shared_ptr<TqexClientContextState> hook_state_ref;
     tqex_aggregate_state *aggregate_state;
     shared_ptr<NativeGroupedAggregateProgram> grouped_state;
-    bool prefer_owned_text_count = false;
     bool grouped_dictionary_count_once_enabled = false;
     bool grouped_dictionary_count_once_consumed = false;
     NativeDictionaryGroupedCountView grouped_dictionary_count_once_rows;
@@ -4421,8 +4383,6 @@ public:
     vector<tqex_decimal_affine_product_sum_result> joined_decimal_results;
     unique_lock<mutex> resident_cache_guard;
     ResidentUngroupedCacheEntry *resident_cache_entry = nullptr;
-    bool resident_cache_hit = false;
-    bool resident_cache_build = false;
     bool resident_cache_disabled = false;
     unique_lock<mutex> joined_cache_guard;
     ResidentJoinedAggregateCacheEntry *joined_cache_entry = nullptr;
@@ -4439,9 +4399,6 @@ public:
     shared_ptr<ResidentCacheLedger> varchar_dictionary_ledger;
     vector<unique_ptr<NativeVarcharDictionaryExecutionRequest>>
         varchar_dictionary_requests;
-    bool varchar_dictionary_hit_mode = false;
-    ResidentVarcharDictionaryPolicy varchar_dictionary_policy =
-        ResidentVarcharDictionaryPolicy::OFF;
 };
 
 class TqexExecutionLocalSourceState : public LocalSourceState {
@@ -5958,15 +5915,11 @@ int32_t BatchScalarTypeForLogical(const LogicalType &type) {
     }
 }
 
-struct NativeScanRuntimeState {
-    unique_ptr<GlobalTableFunctionState> global_state;
-    unique_ptr<LocalTableFunctionState> local_state;
-};
-
+} // namespace
 NativeScanRuntimeState CreateNativeScanRuntimeState(ExecutionContext &context,
                                                     const NativeScanSpec &scan,
-                                                    TableFilterSet *filters = nullptr,
-                                                    bool initialize_local = true) {
+                                                    TableFilterSet *filters,
+                                                    bool initialize_local) {
     NativeScanRuntimeState result;
     auto *table_filters = filters ? filters : scan.table_filters.get();
     if (scan.function.init_global) {
@@ -5981,6 +5934,7 @@ NativeScanRuntimeState CreateNativeScanRuntimeState(ExecutionContext &context,
     }
     return result;
 }
+namespace {
 
 // A DuckDB table scan hands out disjoint row-group partitions to independent
 // local states. TQEX currently drives one local state, so a filtered 100M-row
@@ -6426,9 +6380,10 @@ private:
 // Parallel scan is used for commutative aggregate shapes with a pushed
 // predicate, plus unfiltered grouped plans that cannot use the resident cache.
 // Non-commutative aggregate and string-key cases stay on the serial path.
+} // namespace
 idx_t NativeScanParallelThreads(const NativePlan &plan,
                                 GlobalTableFunctionState *global_state,
-                                bool dictionary_coded_string_keys, bool raw_distinct = false) {
+                                bool dictionary_coded_string_keys, bool raw_distinct) {
     if (!global_state ||
         !plan.scan || !plan.scan->bind_data ||
         plan.scan->function.name != "seq_scan") {
@@ -6514,6 +6469,7 @@ idx_t NativeScanParallelThreads(const NativePlan &plan,
     }
     return max_threads < 2 ? 1 : max_threads;
 }
+namespace {
 
 class NativeJoinMorsel {
 public:
@@ -6825,6 +6781,7 @@ StorageIndex TransformLateFetchStorageIndex(const ColumnIndex &column_id) {
     return StorageIndex(column_id.GetPrimaryIndex(), std::move(children));
 }
 
+} // namespace
 StorageIndex ResolveLateFetchStorageIndex(TableCatalogEntry &table,
                                           const ColumnIndex &column_id) {
     if (column_id.IsRowIdColumn() || column_id.IsVirtualColumn()) {
@@ -6981,6 +6938,7 @@ void FetchLateMaterializedRows(ExecutionContext &context, DataChunk &output,
         }
     }
 }
+namespace {
 
 void EnsureOrderedRowTopNProgram(
     const NativePlan &plan, TqexExecutionSourceState &state,
@@ -8384,6 +8342,7 @@ private:
     bool already_flushed = false;
 };
 
+} // namespace
 idx_t GroupedKeyCount(const NativePlan &plan) {
     return plan.grouped_keys.empty() ? 1 : plan.grouped_keys.size();
 }
@@ -8414,11 +8373,7 @@ const LogicalType &GroupedKeyType(const NativePlan &plan, idx_t key_index) {
     }
     return plan.grouped_group_key_type;
 }
-
-#include "execution/packed_varchar_reader.inc"
-#include "execution/gpu_column_store_loader.inc"
-#include "execution/compact_count_scan.inc"
-#include "execution/streamed_text_min_scan.inc"
+namespace {
 
 static bool CanDeferGroupedReductionState(const NativePlan &plan, const TqexExecutionSourceState &state) {
     if (!state.resident_cache_hit && !state.resident_cache_build && ScanFiltersPushed(plan) &&
@@ -8528,13 +8483,7 @@ static bool TryTimestampPrefixWindow(ExecutionContext &context, const NativePlan
     return true;
 }
 
-#include "execution/fused_length_avg_scan.inc"
-#include "execution/numeric_count_scan.inc"
-#include "execution/fixed_scan_reduce.inc"
-#include "execution/gpu_grouped_distinct_pair_scan.inc"
-#include "execution/int_distinct_scan.inc"
-#include "execution/pair_stats_scan.inc"
-#include "execution/tl_fused_scan.inc"
+} // namespace
 Value GroupedKeyValue(const LogicalType &type, int64_t group_id) {
     switch (type.id()) {
     case LogicalTypeId::TINYINT:
@@ -8572,6 +8521,7 @@ Value GroupedKeyValue(const LogicalType &type, int64_t group_id) {
         throw InternalException("unsupported grouped key output type");
     }
 }
+namespace {
 
 Value GroupedPipelineIntegerValue(const LogicalType &type, int64_t value) {
     switch (type.id()) {
@@ -9410,8 +9360,6 @@ int64_t GroupedSignedIntegerValue(const Value &value,
             "native grouped affine determinant base is not signed integral");
     }
 }
-
-#include "execution/sparse_fixed_count_scan.inc"
 
 Value GroupedOutputSourceValue(const NativePlan &plan, idx_t source, idx_t row_index,
                                const vector<int64_t> &group_values,
@@ -14530,8 +14478,13 @@ string PhysicalTqexExecution::GetName() const {
 }
 
 unique_ptr<GlobalSourceState> PhysicalTqexExecution::GetGlobalSourceState(ClientContext &context) const {
+    auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
+                                  : shared_ptr<TqexStorageStatsState>();
+    ScopedStorageStatsContext stats_guard(stats_state.get());
     try {
-        return make_uniq<TqexExecutionSourceState>(context, *native_plan, hook_state);
+        auto state = make_uniq<TqexExecutionSourceState>(context, *native_plan, hook_state);
+        SetStorageBackend("duckdb");
+        return std::move(state);
     } catch (const std::exception &exception) {
         hook_state->RecordNativeError(exception.what());
         throw;
@@ -14549,9 +14502,38 @@ unique_ptr<LocalSourceState> PhysicalTqexExecution::GetLocalSourceState(
     }
 }
 
-#include "execution/sparse_filtered_scan.inc"
-#include "execution/gpu_string_grouped_scan.inc"
-#include "execution/gpu_filtered_topn_grouped_scan.inc"
+void ExecFlushSparseScanChunks(const NativePlan &plan, TqexExecutionSourceStateShared &state,
+                               const vector<DataChunk *> &chunks) {
+    auto &full_state = static_cast<TqexExecutionSourceState &>(state);
+    NativeScanMorsel morsel(plan, full_state);
+    for (idx_t i = 0; i < chunks.size(); ++i) {
+        if (chunks[i]) {
+            morsel.Append(*chunks[i]);
+        }
+    }
+    morsel.Flush(full_state);
+}
+
+bool ExecSmallTextWindowEligible(const NativePlan &plan,
+                                 const TqexExecutionSourceStateShared &state) {
+    const auto &full_state = static_cast<const TqexExecutionSourceState &>(state);
+    return NativeGroupedScanMorsel::SmallTextWindowEligible(plan, full_state);
+}
+
+bool ExecFinishSmallTextMatches(const NativePlan &plan, TqexExecutionSourceStateShared &state,
+                                idx_t key_idx, idx_t text_idx,
+                                const vector<vector<std::pair<Value, Value>>> &results,
+                                DataChunk &output) {
+    auto &full_state = static_cast<TqexExecutionSourceState &>(state);
+    NativeGroupedScanMorsel morsel(plan, full_state);
+    for (idx_t i = 0; i < results.size(); ++i) {
+        for (idx_t j = 0; j < results[i].size(); ++j) {
+            morsel.AppendSmallTextMatch(key_idx, text_idx, results[i][j].first,
+                                        results[i][j].second);
+        }
+    }
+    return morsel.FinishSmallTextWindow(full_state, output);
+}
 
 namespace {
 
@@ -14692,6 +14674,9 @@ bool TryGpuLinearAggregateScan(ExecutionContext &context, DataChunk &chunk,
 
 SourceResultType PhysicalTqexExecution::GetData(ExecutionContext &context, DataChunk &chunk,
                                                 OperatorSourceInput &input) const {
+    auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
+                                  : shared_ptr<TqexStorageStatsState>();
+    ScopedStorageStatsContext stats_guard(stats_state.get());
     const auto result = ReadNativeData(context, chunk, input);
     native_plan->aggregate_backend.Wait(); // Even empty output must observe a failed device check.
     return result;

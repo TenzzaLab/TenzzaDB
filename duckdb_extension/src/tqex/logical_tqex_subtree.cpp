@@ -308,7 +308,9 @@ bool EnsureSubtreeGpuFixedColumns(ClientContext &ctx, DuckTableEntry &dt,
         std::vector<uint8_t> comp_ok(nload, 0u);
         const size_t comp_workers = std::min<size_t>(4u, nload);
         std::atomic<size_t> next_col(0u);
+        tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
         auto comp_worker_fn = [&]() {
+            tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
             for (;;) {
                 const size_t idx = next_col.fetch_add(1u, std::memory_order_relaxed);
                 if (idx >= nload) {
@@ -3610,13 +3612,20 @@ InsertionOrderPreservingMap<string> PhysicalTqexSubtree::ParamsToString() const 
 
 unique_ptr<GlobalSourceState> PhysicalTqexSubtree::GetGlobalSourceState(
     ClientContext &context) const {
+    auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
+                                  : shared_ptr<TqexStorageStatsState>();
+    ScopedStorageStatsContext stats_guard(stats_state.get());
     tqex::ResetStorageStats();
+    tqex::SetStorageBackend("duckdb");
     return make_uniq<PhysicalTqexSubtreeGlobalState>(
         ComputeSubtreeSourceThreads(context, spec.get()));
 }
 
 SourceResultType PhysicalTqexSubtree::GetData(ExecutionContext &context, DataChunk &chunk,
                                               OperatorSourceInput &input) const {
+    auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
+                                  : shared_ptr<TqexStorageStatsState>();
+    ScopedStorageStatsContext stats_guard(stats_state.get());
     auto &gstate = input.global_state.Cast<PhysicalTqexSubtreeGlobalState>();
     auto &res = gstate.result;
 

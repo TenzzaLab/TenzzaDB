@@ -5,9 +5,9 @@ set(EXTENSION_NAME ${TARGET_NAME}_extension)
 
 project(${TARGET_NAME})
 
-# The packed VARCHAR headers below are private to this exact DuckDB release.
+set(_tqex_is_duckdb_130 OFF)
 if(DUCKDB_MAJOR_VERSION EQUAL 1 AND DUCKDB_MINOR_VERSION EQUAL 3 AND DUCKDB_PATCH_VERSION EQUAL 0)
-  set_property(SOURCE src/tqex/physical_tqex_execution.cpp src/tqex/logical_tqex_subtree.cpp APPEND PROPERTY COMPILE_DEFINITIONS TQEX_PACKED_VARCHAR_130=1)
+  set(_tqex_is_duckdb_130 ON)
 endif()
 
 set(_tqex_duckdb_root "${CMAKE_SOURCE_DIR}")
@@ -62,6 +62,8 @@ set(EXTENSION_SOURCES
     src/tqex/resident_varchar_dictionary_cache.cpp
     src/tqex/logical_tqex_subtree.cpp
     src/tqex/physical_tqex_execution.cpp
+    src/runtime/legacy_scans/inc_batch1_shim.cpp
+    src/runtime/legacy_scans/inc_batch2_shim.cpp
     src/tqex_plan_generator.cpp
     src/tqex_optimizer_hook.cpp)
 
@@ -72,6 +74,10 @@ foreach(_tqex_ext_mod_cmake ${_tqex_ext_mod_cmakes})
 endforeach()
 
 add_library(${EXTENSION_NAME} STATIC ${EXTENSION_SOURCES})
+
+if(_tqex_is_duckdb_130)
+  target_compile_definitions(${EXTENSION_NAME} PRIVATE TQEX_PACKED_VARCHAR_130=1)
+endif()
 
 # DuckDB 1.5 replaced the C++ extension Load(DuckDB &) contract and the
 # loadable-extension entrypoint with ExtensionLoader.  Keep the distinction at
@@ -223,6 +229,10 @@ add_test(
 
 set(PARAMETERS "-warnings")
 build_loadable_extension(${TARGET_NAME} ${PARAMETERS} ${EXTENSION_SOURCES})
+
+if(_tqex_is_duckdb_130)
+  target_compile_definitions(${TARGET_NAME}_loadable_extension PRIVATE TQEX_PACKED_VARCHAR_130=1)
+endif()
 
 if((DUCKDB_MAJOR_VERSION GREATER 1) OR
    ((DUCKDB_MAJOR_VERSION EQUAL 1) AND (DUCKDB_MINOR_VERSION GREATER_EQUAL 5)))
