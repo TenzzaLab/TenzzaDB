@@ -90,7 +90,7 @@ jobs:
 
   duckdb-extension:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -173,6 +173,8 @@ jobs:
           test -f duckdb_extension/build/release/extension/tpch/tpch.duckdb_extension
       - name: Verify CLI entrypoints
         run: |
+          tenzza sql --help
+          python -m tenzza sql --help
           tqex sql --help
           python -m tqex sql --help
       - name: Run native CPU SQL, fuzz, and ClickBench suites
@@ -181,6 +183,7 @@ jobs:
         run: |
           pytest -q \
             test/test_sql_cli.py \
+            test/test_tenzza_public_api.py \
             test/test_random_sql_fuzz.py \
             test/test_clickbench_suite.py
       - name: Run TPC-H SF0.01 native CPU smoke

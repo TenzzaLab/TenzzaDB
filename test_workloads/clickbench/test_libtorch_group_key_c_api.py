@@ -1533,6 +1533,9 @@ class _GroupKeyTestCase(unittest.TestCase):
 
     @staticmethod
     def expected_from_morsels(morsels):
+        # Matches EncodeNumericResident: each morsel assigns newly discovered
+        # non-null keys in ascending value order, followed by the NULL group
+        # (if first seen in this morsel).
         dense_keys = []
         dense_counts = []
         null_group_id = None
@@ -1542,21 +1545,32 @@ class _GroupKeyTestCase(unittest.TestCase):
         for values, validity, selector_values in morsels:
             selected_rows = [index for index, selected in enumerate(selector_values) if selected]
             selection_history.append(selected_rows)
+            new_valid_values = sorted(
+                {
+                    value
+                    for value, valid, selected in zip(values, validity, selector_values)
+                    if selected and valid and value not in value_to_group
+                }
+            )
+            for value in new_valid_values:
+                value_to_group[value] = len(dense_keys)
+                dense_keys.append(value)
+                dense_counts.append(0)
+            has_selected_null = any(
+                selected and not valid
+                for valid, selected in zip(validity, selector_values)
+            )
+            if has_selected_null and null_group_id is None:
+                null_group_id = len(dense_keys)
+                dense_keys.append(0)
+                dense_counts.append(0)
             for value, valid, selected in zip(values, validity, selector_values):
                 if not selected:
                     continue
                 if not valid:
-                    if null_group_id is None:
-                        null_group_id = len(dense_keys)
-                        dense_keys.append(0)
-                        dense_counts.append(0)
                     dense_counts[null_group_id] += 1
-                    continue
-                if value not in value_to_group:
-                    value_to_group[value] = len(dense_keys)
-                    dense_keys.append(value)
-                    dense_counts.append(0)
-                dense_counts[value_to_group[value]] += 1
+                else:
+                    dense_counts[value_to_group[value]] += 1
 
         return dense_keys, dense_counts, selection_history, -1 if null_group_id is None else null_group_id
 
@@ -2437,7 +2451,7 @@ class _GroupKeyTestCase(unittest.TestCase):
         self.assertEqual(result["counts"], expected_counts)
         self.assertEqual(result["group_count"], len(expected_dense_keys))
         self.assertEqual(result["null_group_id"], expected_null_id)
-        self.assertEqual(result["dense_key_history"][0][:2], [5, 2])
+        self.assertEqual(result["dense_key_history"][0][:2], [2, 5])
 
     def test_numeric_topn_dense_ids_preserve_value_and_null_ordering(self):
         state = self.create_state(BatchScalarType.INT64, device_index=-1)
@@ -2453,13 +2467,13 @@ class _GroupKeyTestCase(unittest.TestCase):
                 self.encode(state, batch, key_slot)
                 batches.append(batch)
 
-            self.assertEqual(self.export_dense_keys(state), [30, 10, 0, 20, 40, 0])
-            self.assertEqual(self.library.tqex_group_key_null_group_id(state), 2)
+            self.assertEqual(self.export_dense_keys(state), [10, 20, 30, 0, 0, 40])
+            self.assertEqual(self.library.tqex_group_key_null_group_id(state), 3)
             cases = (
-                (False, False, [5, 1, 3, 0, 4, 2]),
-                (True, False, [4, 0, 3, 1, 5, 2]),
-                (False, True, [2, 5, 1, 3, 0, 4]),
-                (True, True, [2, 4, 0, 3, 1, 5]),
+                (False, False, [4, 0, 1, 2, 5, 3]),
+                (True, False, [5, 2, 1, 0, 4, 3]),
+                (False, True, [3, 4, 0, 1, 2, 5]),
+                (True, True, [3, 5, 2, 1, 0, 4]),
             )
             for descending, nulls_first, expected in cases:
                 with self.subTest(
@@ -2481,7 +2495,7 @@ class _GroupKeyTestCase(unittest.TestCase):
             )
             self.assertEqual(status, 0, error)
             self.assertEqual(written, 2)
-            self.assertEqual(selected, [3, 1])
+            self.assertEqual(selected, [1, 0])
 
             status, selected, written, error = self.select_topn_dense_ids(
                 state, limit=0, offset=6
@@ -3073,7 +3087,7 @@ class _GroupKeyTestCase(unittest.TestCase):
                 state, limit=2, offset=0
             )
             self.assertEqual(status, 0, error)
-            self.assertEqual((selected, written), ([1, 0], 2))
+            self.assertEqual((selected, written), ([0, 1], 2))
         finally:
             self.library.tqex_batch_destroy(batch)
             self.library.tqex_group_key_state_destroy(state)
@@ -3090,14 +3104,14 @@ class _GroupKeyTestCase(unittest.TestCase):
             truncated_slot = self.append_date_trunc_minute(batch, timestamp_slot)
             self.encode(state, batch, truncated_slot)
 
-            self.assertEqual(self.export_dense_keys(state), [60_000_000, -60_000_000, 0])
+            self.assertEqual(self.export_dense_keys(state), [-60_000_000, 60_000_000, 0])
             self.assertEqual(self.library.tqex_group_key_null_group_id(state), 2)
             status, selected, written, error = self.select_topn_dense_ids(
                 state, limit=3, offset=0
             )
             self.assertEqual(status, 0, error)
             self.assertEqual(written, 3)
-            self.assertEqual(selected, [1, 0, 2])
+            self.assertEqual(selected, [0, 1, 2])
         finally:
             self.library.tqex_group_key_state_destroy(state)
             self.library.tqex_batch_destroy(batch)
