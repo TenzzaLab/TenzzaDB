@@ -36,7 +36,7 @@ con.execute("SELECT region_id, SUM(amount), COUNT(*) FROM events GROUP BY region
 TenzzaDB 通过扩展钩子接入 DuckDB 优化器。支持的查询在零 LibTorch 生产运行时（`libtqex_rocm_fast.so`）中直接于 NVIDIA 或 AMD GPU 上执行，暂不支持的查询自动回退至 DuckDB CPU，SQL 语义保持一致。
 
 - **沿用 `import duckdb`**：`tenzza.enable()` 会自动为标准 `duckdb.connect()` 挂载扩展，直接返回原生的 `duckdb.DuckDBPyConnection`。
-- **NVIDIA 与 AMD 双平台**：同一套可移植引擎同时支持 CUDA（`sm_75`–`sm_90`：RTX 4090、H20、A100/H100）与 ROCm（`gfx90a`/`gfx942`/`gfx1100`：Instinct MI300X）。
+- **NVIDIA 与 AMD 双平台**：同一套可移植引擎同时支持 CUDA（`sm_75`–`sm_90`：RTX 4090、H20、H100、A100）与 ROCm（`gfx90a`/`gfx942`/`gfx1100`：Instinct MI300X、MI325X）。
 - **整句执行与子树卸载**：支持的查询整句在 GPU 执行；复杂查询可将重算叶子聚合与 Top-N 子树卸载到 GPU，外层计划仍由 DuckDB 完成。
 - **生产级扩展稳定性**：基于 DuckDB 原生 MVCC 的可写表增量缓存失效（`INSERT`/`UPDATE`/`DELETE` 仅失效被修改表）、协作式查询中断（`con.interrupt()`）、`mode="auto"` 下显存 OOM 自动优雅回退 CPU，以及原生 `EXPLAIN` / `EXPLAIN ANALYZE` GPU 画像输出。
 - **自进化 Agent Skill（`tenzza-evolve`）**：仓库内置 `.agents/skills/tenzza-evolve/SKILL.md`，让编程 Agent 针对你的业务 SQL 与本地 GPU 自动剖析热点、合成 CUDA/ROCm 算子变体，并在 DuckDB Oracle 校验通过且实测加速后交给你评审合入。
@@ -46,7 +46,7 @@ TenzzaDB 通过扩展钩子接入 DuckDB 优化器。支持的查询在零 LibTo
 
 ### ClickBench 1 亿行（43 条查询）
 
-在官方 99,997,497 行 ClickBench 数据集上，TenzzaDB 使用默认配置（`mode="auto"`，未做专项调优）完成全部 43 条热查询，单卡 AMD MI300X 总耗时 **0.158 s**，单卡 NVIDIA RTX 4090 总耗时 **0.197 s**，单卡 NVIDIA H20 总耗时 **0.219 s**，全部 43 条结果均与 DuckDB 逐条比对一致。对比 ClickBench 官方榜成绩，单卡热查询比 192 核 ClickHouse（**1.545 s**）**快 9.8×**，比 192 核 DuckDB（**3.011 s**）**快 19×**，比 16 核云主机 DuckDB（**25.354 s**）**快 160×**。
+在官方 99,997,497 行 ClickBench 数据集上，TenzzaDB 使用默认配置（`mode="auto"`，未做专项调优）完成全部 43 条热查询，单卡 AMD MI300X 总耗时 **0.158 s**，单卡 NVIDIA RTX 4090 总耗时 **0.197 s**，单卡 NVIDIA H20 总耗时 **0.219 s**，单卡 NVIDIA H100 SXM5 总耗时 **0.225 s**，单卡 AMD MI325X 总耗时 **0.254 s**，全部 43 条结果均与 DuckDB 逐条比对一致。对比 ClickBench 官方榜成绩，单卡热查询比 192 核 ClickHouse（**1.545 s**）**快 9.8×**，比 192 核 DuckDB（**3.011 s**）**快 19×**，比 16 核云主机 DuckDB（**25.354 s**）**快 160×**。
 
 <div align="center">
 <picture>
@@ -61,6 +61,7 @@ TenzzaDB 通过扩展钩子接入 DuckDB 优化器。支持的查询在零 LibTo
 | **TenzzaDB** | 1× AMD Instinct MI300X 192 GB (ROCm 7.2) | **0.158 s** | **3.39 ms** | 18.67 s* | 83.88 s |
 | **TenzzaDB** | 1× NVIDIA RTX 4090 24 GB (CUDA 13.1) | **0.197 s** | **4.24 ms** | **8.10 s** | |
 | **TenzzaDB** | 1× NVIDIA H20 96 GB (CUDA 12.8) | **0.219 s** | **4.29 ms** | 101.76 s* | 154.89 s |
+| **TenzzaDB** | 1× NVIDIA H100 SXM5 80 GB (CUDA 13.0) | **0.225 s** | **4.77 ms** | **31.70 s** | **77.84 s** |
 | **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.254 s** | **5.27 ms** | **19.66 s** | **46.56 s** |
 | intent-gizmosql（ClickBench #1，已调优） | AWS c8g.metal-48xl，192 vCPU | 0.519 s | 8.55 ms | 26.40 s | |
 | elosdb（ClickBench #1，默认配置） | AWS c8g.metal-48xl，192 vCPU | 0.584 s | 9.73 ms | 25.75 s | 28 s |
@@ -73,7 +74,7 @@ TenzzaDB 通过扩展钩子接入 DuckDB 优化器。支持的查询在零 LibTo
 | Apache DataFusion（Parquet） | AWS c8g.metal-48xl，192 vCPU | 8.497 s | 129.70 ms | 173.66 s | 4 s |
 | DuckDB（常规云主机） | AWS c6a.4xlarge，16 vCPU | 25.354 s | 219.11 ms | 115.08 s | 111 s |
 
-*参考与冷查询说明*：其余参考行均取自 ClickBench 官方榜单（各引擎未调优最快成绩，仅 `intent-gizmosql` 为已调优）。在 **DigitalOcean AMD Instinct MI325X 256 GB（ROCm 10.0，20 vCPU EPYC 9575F，`2026-12-13`，[JSON](benchmarks/clickbench/results/20261213/digitalocean-mi325x-256gb.json)）** 上，单次未调优零 LibTorch 实跑在每条查询前执行真实冷盘 `drop_caches=3` 时即取得 **`19.66 s`** 冷查询、**`0.254 s`** 热查询（平移几何均值 `5.27 ms`）与 **`46.56 s`** 冷盘导入（`23.65 GB`），**同一次运行同时超越表中所有系统的冷查询与热查询成绩**（43/43 实时 DuckDB 1.3.0 Oracle 全通过）。在 MI300X 上，启用压缩域 GPU 冷启动执行后真实冷盘 `drop_caches=3` 总耗时由压缩前基线 `113.00 s`（[JSON](benchmarks/clickbench/results/20261206/digitalocean-mi300x-192gb.json)）降至 **`18.67 s`**（热 OS 页缓存 `6.06 s`，热查询 `0.283 s`）；本地 RTX 4090（WSL2 热 OS 页缓存）冷查询降至 **`8.10 s`**、热查询 **`0.197 s`**（[JSON](benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json)），冷查询快于同机 32 核 ClickHouse、热查询快 34.5×。H20 行为压缩前基线实测（[JSON](benchmarks/clickbench/results/20261206/autodl-h20-96gb.json)）。
+*参考与冷查询说明*：其余参考行均取自 ClickBench 官方榜单（各引擎未调优最快成绩，仅 `intent-gizmosql` 为已调优）。`2026-12-13` 我们在两台云端旗舰 GPU 上完成了未调优零 LibTorch 单次全量实测（启用压缩域 GPU 执行 `COL_FIXED_COMP` / `COL_VARCHAR_NATIVE_COMP`，每条查询前执行真实冷盘 `drop_caches=3`，43/43 实时 DuckDB 1.3.0 Oracle 0 差异、0 回退）：**DigitalOcean AMD Instinct MI325X 256 GB**（ROCm 10.0，20 vCPU EPYC 9575F，[JSON](benchmarks/clickbench/results/20261213/digitalocean-mi325x-256gb.json)）取得 **`19.66 s`** 冷查询、**`0.254 s`** 热查询（平移几何均值 `5.27 ms`）与 **`46.56 s`** 冷盘导入（`23.65 GB`），**同一次运行同时超越表中所有系统的冷查询与热查询成绩**；**DigitalOcean NVIDIA H100 SXM5 80 GB**（CUDA 13.0，20 vCPU Xeon 8468，[JSON](benchmarks/clickbench/results/20261213/digitalocean-h100-80gb.json)）取得 **`0.225 s`** 热查询（平移几何均值 `4.77 ms`，比 `intent-gizmosql` 快 **2.31×**、比 `Sirius` GH200 快 **4.79×**、比 `Sirius` H100 快 **6.67×**）、**`31.70 s`** 冷查询与 **`77.84 s`** 冷盘导入（`23.69 GB`）。在 MI300X 上，启用压缩域 GPU 冷启动执行后真实冷盘 `drop_caches=3` 总耗时由压缩前基线 `113.00 s`（[JSON](benchmarks/clickbench/results/20261206/digitalocean-mi300x-192gb.json)）降至 **`18.67 s`**（热 OS 页缓存 `6.06 s`，热查询 `0.283 s`）；本地 RTX 4090（WSL2 热 OS 页缓存）冷查询降至 **`8.10 s`**、热查询 **`0.197 s`**（[JSON](benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json)），冷查询快于同机 32 核 ClickHouse、热查询快 34.5×。H20 行为压缩前基线实测（[JSON](benchmarks/clickbench/results/20261206/autodl-h20-96gb.json)）。
 
 ### 泛化验证（随机未见查询、TPC-H、模糊测试）
 
@@ -108,7 +109,7 @@ make bench-clickbench DB=/path/to/hits.db   # 完整 1 亿行 ClickBench 实测
 |---|---|
 | 操作系统 | Linux (x86_64) |
 | Python 与 DuckDB | Python 3.11+、DuckDB 1.3.0 |
-| NVIDIA GPU | CUDA（`sm_75` 至 `sm_90`：Turing、Ampere、Ada Lovelace、Hopper；已在 RTX 4090、H20、A100 验证） |
+| NVIDIA GPU | CUDA（`sm_75` 至 `sm_90`：Turing、Ampere、Ada Lovelace、Hopper；已在 RTX 4090、H20、H100、A100 验证） |
 | AMD GPU | ROCm（`gfx90a`、`gfx942`、`gfx1100`；已在 Instinct MI300X + ROCm 7.2 与 MI325X + ROCm 10.0 验证） |
 | 纯 CPU 环境 | 支持通过 `make setup CPU=1` 构建，用于开发、CI 与 CPU 回退测试 |
 

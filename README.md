@@ -34,7 +34,7 @@ con.execute("SELECT region_id, SUM(amount), COUNT(*) FROM events GROUP BY region
 TenzzaDB hooks into DuckDB's optimizer. Supported queries execute natively on an NVIDIA or AMD GPU in a zero-LibTorch runtime (`libtqex_rocm_fast.so`); unsupported queries fall back to DuckDB on CPU with identical SQL semantics.
 
 - **Keep `import duckdb`**: `tenzza.enable()` attaches the extension to standard `duckdb.connect()` calls and returns a native `duckdb.DuckDBPyConnection`.
-- **NVIDIA and AMD**: One portable engine targeting both CUDA (`sm_75`–`sm_90`: RTX 4090, H20, A100/H100) and ROCm (`gfx90a`/`gfx942`/`gfx1100`: Instinct MI300X).
+- **NVIDIA and AMD**: One portable engine targeting both CUDA (`sm_75`–`sm_90`: RTX 4090, H20, H100, A100) and ROCm (`gfx90a`/`gfx942`/`gfx1100`: Instinct MI300X, MI325X).
 - **Full and partial offload**: Supported queries run end-to-end on GPU; complex queries offload heavy leaf aggregations and Top-N subtrees to GPU while DuckDB finishes the outer plan.
 - **Production-ready extension behavior**: Authoritative MVCC writable-table incremental cache invalidation (`INSERT`/`UPDATE`/`DELETE` invalidate only the mutated table), cooperative `con.interrupt()` cancellation, automatic VRAM OOM-to-CPU fallback under `mode="auto"`, and native `EXPLAIN` / `EXPLAIN ANALYZE` GPU profiling.
 - **Self-evolving agent skill (`tenzza-evolve`)**: Ships with an agent skill (`.agents/skills/tenzza-evolve/SKILL.md`) so coding agents can profile your SQL workload, synthesize faster CUDA/ROCm kernels, and verify correctness against DuckDB before handing you a branch to merge.
@@ -44,7 +44,7 @@ TenzzaDB hooks into DuckDB's optimizer. Supported queries execute natively on an
 
 ### ClickBench 100M (43 queries)
 
-On the official 99,997,497-row ClickBench dataset, TenzzaDB finishes all 43 hot queries in **0.158 s** on a single AMD MI300X, **0.197 s** on a single NVIDIA RTX 4090, and **0.219 s** on a single NVIDIA H20, using default settings (`mode="auto"`, untuned) with all 43 results verified against DuckDB. On hot queries, a single GPU runs **9.8× faster** than ClickHouse on 192 vCPUs (**1.545 s**), **19× faster** than DuckDB on 192 vCPUs (**3.011 s**), and **160× faster** than DuckDB on a 16-vCPU cloud node (**25.354 s**).
+On the official 99,997,497-row ClickBench dataset, TenzzaDB finishes all 43 hot queries in **0.158 s** on a single AMD MI300X, **0.197 s** on a single NVIDIA RTX 4090, **0.219 s** on a single NVIDIA H20, **0.225 s** on a single NVIDIA H100 SXM5, and **0.254 s** on a single AMD MI325X, using default settings (`mode="auto"`, untuned) with all 43 results verified against DuckDB. On hot queries, a single GPU runs **9.8× faster** than ClickHouse on 192 vCPUs (**1.545 s**), **19× faster** than DuckDB on 192 vCPUs (**3.011 s**), and **160× faster** than DuckDB on a 16-vCPU cloud node (**25.354 s**).
 
 <div align="center">
 <picture>
@@ -59,6 +59,7 @@ On the official 99,997,497-row ClickBench dataset, TenzzaDB finishes all 43 hot 
 | **TenzzaDB** | 1× AMD Instinct MI300X 192 GB (ROCm 7.2) | **0.158 s** | **3.39 ms** | 18.67 s* | 83.88 s |
 | **TenzzaDB** | 1× NVIDIA RTX 4090 24 GB (CUDA 13.1) | **0.197 s** | **4.24 ms** | **8.10 s** | |
 | **TenzzaDB** | 1× NVIDIA H20 96 GB (CUDA 12.8) | **0.219 s** | **4.29 ms** | 101.76 s* | 154.89 s |
+| **TenzzaDB** | 1× NVIDIA H100 SXM5 80 GB (CUDA 13.0) | **0.225 s** | **4.77 ms** | **31.70 s** | **77.84 s** |
 | **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.254 s** | **5.27 ms** | **19.66 s** | **46.56 s** |
 | intent-gizmosql (ClickBench #1, tuned) | AWS c8g.metal-48xl, 192 vCPU | 0.519 s | 8.55 ms | 26.40 s | |
 | elosdb (ClickBench #1, untuned) | AWS c8g.metal-48xl, 192 vCPU | 0.584 s | 9.73 ms | 25.75 s | 28 s |
@@ -71,7 +72,7 @@ On the official 99,997,497-row ClickBench dataset, TenzzaDB finishes all 43 hot 
 | Apache DataFusion (Parquet) | AWS c8g.metal-48xl, 192 vCPU | 8.497 s | 129.70 ms | 173.66 s | 4 s |
 | DuckDB (standard cloud) | AWS c6a.4xlarge, 16 vCPU | 25.354 s | 219.11 ms | 115.08 s | 111 s |
 
-*Reference & cold-run note*: All non-TenzzaDB rows are official upstream ClickBench leaderboard results (fastest untuned run per engine, except `intent-gizmosql`). On **DigitalOcean AMD Instinct MI325X 256 GB (ROCm 10.0, 20 vCPU EPYC 9575F, `2026-12-13`, [JSON](benchmarks/clickbench/results/20261213/digitalocean-mi325x-256gb.json))**, a single untuned zero-LibTorch run with compressed-domain GPU execution (`COL_FIXED_COMP` / `COL_VARCHAR_NATIVE_COMP`) and genuine cold disk (`drop_caches=3` before every query) achieves **`19.66 s`** Cold Total, **`0.254 s`** Hot Total (`5.27 ms` shifted geomean), and **`46.56 s`** Load Time (`23.65 GB`), beating every listed system on both Cold and Hot simultaneously (`43/43` live DuckDB 1.3.0 oracle PASS). On MI300X, compressed-domain cold execution drops cold total from the `113.00 s` pre-compression baseline ([JSON](benchmarks/clickbench/results/20261206/digitalocean-mi300x-192gb.json)) to **`18.67 s`** with genuine `drop_caches=3` (`6.06 s` warm OS page cache, Hot `0.283 s`), and local RTX 4090 cold total reaches **`8.10 s`** (`0.197 s` Hot, [JSON](benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json), warm OS page cache in WSL2, faster cold and 34.5× faster hot than same-machine 32-core ClickHouse). The H20 row reflects the pre-compression baseline ([JSON](benchmarks/clickbench/results/20261206/autodl-h20-96gb.json)).
+*Reference & cold-run note*: All non-TenzzaDB rows are official upstream ClickBench leaderboard results (fastest untuned run per engine, except `intent-gizmosql`). On `2026-12-13`, we recorded two full untuned zero-LibTorch cloud GPU runs with compressed-domain GPU execution (`COL_FIXED_COMP` / `COL_VARCHAR_NATIVE_COMP`) and genuine cold disk (`drop_caches=3` before every query, `43/43` live DuckDB 1.3.0 oracle PASS, `0` fallbacks): **DigitalOcean AMD Instinct MI325X 256 GB** (ROCm 10.0, 20 vCPU EPYC 9575F, [JSON](benchmarks/clickbench/results/20261213/digitalocean-mi325x-256gb.json)) achieves **`19.66 s`** Cold Total, **`0.254 s`** Hot Total (`5.27 ms` shifted geomean), and **`46.56 s`** Load Time (`23.65 GB`), beating every listed system on both Cold and Hot simultaneously; **DigitalOcean NVIDIA H100 SXM5 80 GB** (CUDA 13.0, 20 vCPU Xeon 8468, [JSON](benchmarks/clickbench/results/20261213/digitalocean-h100-80gb.json)) achieves **`0.225 s`** Hot Total (`4.77 ms` shifted geomean, **2.31×** faster than `intent-gizmosql`, **4.79×** faster than `Sirius` GH200, and **6.67×** faster than `Sirius` H100), **`31.70 s`** Cold Total, and **`77.84 s`** Load Time (`23.69 GB`). On MI300X, compressed-domain cold execution drops cold total from the `113.00 s` pre-compression baseline ([JSON](benchmarks/clickbench/results/20261206/digitalocean-mi300x-192gb.json)) to **`18.67 s`** with genuine `drop_caches=3` (`6.06 s` warm OS page cache, Hot `0.283 s`), and local RTX 4090 cold total reaches **`8.10 s`** (`0.197 s` Hot, [JSON](benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json), warm OS page cache in WSL2, faster cold and 34.5× faster hot than same-machine 32-core ClickHouse). The H20 row reflects the pre-compression baseline ([JSON](benchmarks/clickbench/results/20261206/autodl-h20-96gb.json)).
 
 ### Generalization (Unseen Queries, TPC-H, Fuzzing)
 
@@ -106,7 +107,7 @@ Full methodology and reports: [docs/benchmarks.md](docs/benchmarks.md) · [bench
 |---|---|
 | OS | Linux (x86_64) |
 | Python & DuckDB | Python 3.11+, DuckDB 1.3.0 |
-| NVIDIA GPUs | CUDA (`sm_75` to `sm_90`: Turing, Ampere, Ada Lovelace, Hopper; tested on RTX 4090, H20, A100) |
+| NVIDIA GPUs | CUDA (`sm_75` to `sm_90`: Turing, Ampere, Ada Lovelace, Hopper; tested on RTX 4090, H20, H100, A100) |
 | AMD GPUs | ROCm (`gfx90a`, `gfx942`, `gfx1100`; tested on Instinct MI300X with ROCm 7.2 and MI325X with ROCm 10.0) |
 | CPU-only hosts | Supported via `make setup CPU=1` for development, CI, and CPU fallback testing |
 
