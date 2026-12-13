@@ -59,6 +59,7 @@ On the official 99,997,497-row ClickBench dataset, TenzzaDB finishes all 43 hot 
 | **TenzzaDB** | 1× AMD Instinct MI300X 192 GB (ROCm 7.2) | **0.158 s** | **3.39 ms** | 18.67 s* | 83.88 s |
 | **TenzzaDB** | 1× NVIDIA RTX 4090 24 GB (CUDA 13.1) | **0.197 s** | **4.24 ms** | **8.10 s** | |
 | **TenzzaDB** | 1× NVIDIA H20 96 GB (CUDA 12.8) | **0.219 s** | **4.29 ms** | 101.76 s* | 154.89 s |
+| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.254 s** | **5.27 ms** | **19.66 s** | **46.56 s** |
 | intent-gizmosql (ClickBench #1, tuned) | AWS c8g.metal-48xl, 192 vCPU | 0.519 s | 8.55 ms | 26.40 s | |
 | elosdb (ClickBench #1, untuned) | AWS c8g.metal-48xl, 192 vCPU | 0.584 s | 9.73 ms | 25.75 s | 28 s |
 | Sirius (ClickBench GPU #1) | Lambda GH200 96 GB | 1.075 s | 14.21 ms | 216.62 s | 22 s |
@@ -70,7 +71,7 @@ On the official 99,997,497-row ClickBench dataset, TenzzaDB finishes all 43 hot 
 | Apache DataFusion (Parquet) | AWS c8g.metal-48xl, 192 vCPU | 8.497 s | 129.70 ms | 173.66 s | 4 s |
 | DuckDB (standard cloud) | AWS c6a.4xlarge, 16 vCPU | 25.354 s | 219.11 ms | 115.08 s | 111 s |
 
-*Reference & cold-run note*: All non-TenzzaDB rows are official upstream ClickBench leaderboard results (fastest untuned run per engine, except `intent-gizmosql`). With compressed-domain GPU cold execution (`COL_FIXED_COMP` / `COL_VARCHAR_NATIVE_COMP` + zero-pin RowGroup pruning), MI300X cold total drops from the `113.00 s` pre-compression baseline ([JSON](benchmarks/clickbench/results/20261206/digitalocean-mi300x-192gb.json)) to **`18.67 s`** with genuine cold disk (`drop_caches=3` before every query; `6.06 s` warm OS page cache, Hot `0.283 s`), and local RTX 4090 cold total reaches **`8.10 s`** (`0.197 s` Hot, [JSON](benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json), warm OS page cache in WSL2, faster cold and 34.5× faster hot than same-machine 32-core ClickHouse). The H20 row reflects the pre-compression baseline ([JSON](benchmarks/clickbench/results/20261206/autodl-h20-96gb.json)).
+*Reference & cold-run note*: All non-TenzzaDB rows are official upstream ClickBench leaderboard results (fastest untuned run per engine, except `intent-gizmosql`). On **DigitalOcean AMD Instinct MI325X 256 GB (ROCm 10.0, 20 vCPU EPYC 9575F, `2026-12-13`, [JSON](benchmarks/clickbench/results/20261213/digitalocean-mi325x-256gb.json))**, a single untuned zero-LibTorch run with compressed-domain GPU execution (`COL_FIXED_COMP` / `COL_VARCHAR_NATIVE_COMP`) and genuine cold disk (`drop_caches=3` before every query) achieves **`19.66 s`** Cold Total, **`0.254 s`** Hot Total (`5.27 ms` shifted geomean), and **`46.56 s`** Load Time (`23.65 GB`), beating every listed system on both Cold and Hot simultaneously (`43/43` live DuckDB 1.3.0 oracle PASS). On MI300X, compressed-domain cold execution drops cold total from the `113.00 s` pre-compression baseline ([JSON](benchmarks/clickbench/results/20261206/digitalocean-mi300x-192gb.json)) to **`18.67 s`** with genuine `drop_caches=3` (`6.06 s` warm OS page cache, Hot `0.283 s`), and local RTX 4090 cold total reaches **`8.10 s`** (`0.197 s` Hot, [JSON](benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json), warm OS page cache in WSL2, faster cold and 34.5× faster hot than same-machine 32-core ClickHouse). The H20 row reflects the pre-compression baseline ([JSON](benchmarks/clickbench/results/20261206/autodl-h20-96gb.json)).
 
 ### Generalization (Unseen Queries, TPC-H, Fuzzing)
 
@@ -106,7 +107,7 @@ Full methodology and reports: [docs/benchmarks.md](docs/benchmarks.md) · [bench
 | OS | Linux (x86_64) |
 | Python & DuckDB | Python 3.11+, DuckDB 1.3.0 |
 | NVIDIA GPUs | CUDA (`sm_75` to `sm_90`: Turing, Ampere, Ada Lovelace, Hopper; tested on RTX 4090, H20, A100) |
-| AMD GPUs | ROCm (`gfx90a`, `gfx942`, `gfx1100`; tested on Instinct MI300X with ROCm 7.2) |
+| AMD GPUs | ROCm (`gfx90a`, `gfx942`, `gfx1100`; tested on Instinct MI300X with ROCm 7.2 and MI325X with ROCm 10.0) |
 | CPU-only hosts | Supported via `make setup CPU=1` for development, CI, and CPU fallback testing |
 
 ## Quickstart

@@ -282,6 +282,7 @@ def render_random_speedup_svg(random_json_path: Path, theme_name: str) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate TenzzaDB README light/dark SVG charts from ClickBench JSONs.")
     parser.add_argument("--mi300x-json", type=Path, required=True)
+    parser.add_argument("--mi325x-json", type=Path, default=None)
     parser.add_argument("--h20-json", type=Path, required=True)
     parser.add_argument("--rtx4090-json", type=Path, required=True)
     parser.add_argument("--random-json", type=Path, default=None)
@@ -289,10 +290,11 @@ def main() -> None:
     args = parser.parse_args()
 
     mi = compute_metrics(args.mi300x_json)
+    mi325 = compute_metrics(args.mi325x_json) if args.mi325x_json is not None and args.mi325x_json.exists() else None
     h20 = compute_metrics(args.h20_json)
     rtx = compute_metrics(args.rtx4090_json)
 
-    hot_entries = [
+    tenzza_entries = [
         {
             "label": "TenzzaDB",
             "sublabel": "1× AMD Instinct MI300X 192 GB",
@@ -314,6 +316,20 @@ def main() -> None:
             "value_text": f"{h20['hot_total']:.3f} s",
             "highlight": True,
         },
+    ]
+    if mi325 is not None:
+        tenzza_entries.append(
+            {
+                "label": "TenzzaDB",
+                "sublabel": "1× AMD Instinct MI325X 256 GB (19.66 s cold)",
+                "value": mi325["hot_total"],
+                "value_text": f"{mi325['hot_total']:.3f} s",
+                "highlight": True,
+            }
+        )
+    tenzza_entries.sort(key=lambda e: e["value"])
+
+    hot_entries = tenzza_entries + [
         {
             "label": "intent-gizmosql (ClickBench #1, tuned)",
             "sublabel": "AWS c8g.metal-48xl · 192 vCPU",
@@ -352,7 +368,8 @@ def main() -> None:
     ]
 
     title = "ClickBench 100M rows · hot run · lower is better"
-    footer = f"Source: ClickBench official 99,997,497-row hits dataset (43 queries, linear scale) · TenzzaDB measured {mi['date']}."
+    latest_date = mi325["date"] if mi325 is not None else mi["date"]
+    footer = f"Source: ClickBench official 99,997,497-row hits dataset (43 queries, linear scale) · TenzzaDB measured {mi['date']}–{latest_date}." if latest_date != mi["date"] else f"Source: ClickBench official 99,997,497-row hits dataset (43 queries, linear scale) · TenzzaDB measured {mi['date']}."
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     for theme in ("light", "dark"):
@@ -373,9 +390,10 @@ def main() -> None:
             if theme == "light":
                 (args.out_dir / "random-speedup.svg").write_text(r_svg, encoding="utf-8")
 
+    extra = f", MI325X={mi325['hot_total']:.4f}s (cold={mi325['cold_total']:.2f}s)" if mi325 is not None else ""
     print(
         f"Wrote light/dark charts to {args.out_dir} "
-        f"(MI300X={mi['hot_total']:.4f}s, H20={h20['hot_total']:.4f}s, RTX4090={rtx['hot_total']:.4f}s)"
+        f"(MI300X={mi['hot_total']:.4f}s, H20={h20['hot_total']:.4f}s, RTX4090={rtx['hot_total']:.4f}s{extra})"
     )
 
 

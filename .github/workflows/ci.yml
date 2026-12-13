@@ -200,4 +200,4 @@ jobs:
             --device cpu \
             --require-native
           rm -f /tmp/tpch-sf001.duckdb
-          pytest -q test_workloads/tpch/test_tpch_harness.py
+          python -m pytest -q test_workloads/tpch/test_tpch_harness.py

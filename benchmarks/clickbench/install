@@ -21,10 +21,10 @@ else
     if command -v apt-get >/dev/null 2>&1; then
         if [ "$(id -u)" -eq 0 ]; then
             DEBIAN_FRONTEND=noninteractive apt-get update -y
-            DEBIAN_FRONTEND=noninteractive apt-get install -y git curl build-essential cmake ninja-build python3-pip python3-venv
+            DEBIAN_FRONTEND=noninteractive apt-get install -y git curl build-essential cmake ninja-build pkg-config libdrm-dev python3-pip python3-venv
         elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
             sudo DEBIAN_FRONTEND=noninteractive apt-get update -y
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y git curl build-essential cmake ninja-build python3-pip python3-venv
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y git curl build-essential cmake ninja-build pkg-config libdrm-dev python3-pip python3-venv
         fi
     fi
     if [ ! -d "${REPO_ROOT}" ]; then

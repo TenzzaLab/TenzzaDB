@@ -8,6 +8,7 @@
 #include <limits>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
+#include "src/tqex_gpu_compat.hpp"
 #define TQEX_SEM_HD __host__ __device__
 #define TQEX_SEM_DEV __device__
 #else

@@ -39,3 +39,6 @@ Changelog = "https://github.com/TenzzaLab/TenzzaDB/blob/main/CHANGELOG.md"
 
 [tool.setuptools]
 packages = ["tenzza", "tqex"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

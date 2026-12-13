@@ -61,6 +61,7 @@ TenzzaDB 通过扩展钩子接入 DuckDB 优化器。支持的查询在零 LibTo
 | **TenzzaDB** | 1× AMD Instinct MI300X 192 GB (ROCm 7.2) | **0.158 s** | **3.39 ms** | 18.67 s* | 83.88 s |
 | **TenzzaDB** | 1× NVIDIA RTX 4090 24 GB (CUDA 13.1) | **0.197 s** | **4.24 ms** | **8.10 s** | |
 | **TenzzaDB** | 1× NVIDIA H20 96 GB (CUDA 12.8) | **0.219 s** | **4.29 ms** | 101.76 s* | 154.89 s |
+| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.254 s** | **5.27 ms** | **19.66 s** | **46.56 s** |
 | intent-gizmosql（ClickBench #1，已调优） | AWS c8g.metal-48xl，192 vCPU | 0.519 s | 8.55 ms | 26.40 s | |
 | elosdb（ClickBench #1，默认配置） | AWS c8g.metal-48xl，192 vCPU | 0.584 s | 9.73 ms | 25.75 s | 28 s |
 | Sirius（ClickBench GPU #1） | Lambda GH200 96 GB | 1.075 s | 14.21 ms | 216.62 s | 22 s |
@@ -72,7 +73,7 @@ TenzzaDB 通过扩展钩子接入 DuckDB 优化器。支持的查询在零 LibTo
 | Apache DataFusion（Parquet） | AWS c8g.metal-48xl，192 vCPU | 8.497 s | 129.70 ms | 173.66 s | 4 s |
 | DuckDB（常规云主机） | AWS c6a.4xlarge，16 vCPU | 25.354 s | 219.11 ms | 115.08 s | 111 s |
 
-*参考与冷查询说明*：其余参考行均取自 ClickBench 官方榜单（各引擎未调优最快成绩，仅 `intent-gizmosql` 为已调优）。启用压缩域 GPU 冷启动执行（`COL_FIXED_COMP` / `COL_VARCHAR_NATIVE_COMP` + 零拷贝行组裁剪）后，MI300X 真实冷盘（每条查询前执行 `drop_caches=3`）冷查询总耗时由压缩前基线 `113.00 s`（[JSON](benchmarks/clickbench/results/20261206/digitalocean-mi300x-192gb.json)）降至 **`18.67 s`**（热 OS 页缓存为 `6.06 s`，热查询 `0.283 s`）；本地 RTX 4090（WSL2 热 OS 页缓存）冷查询降至 **`8.10 s`**、热查询 **`0.197 s`**（[JSON](benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json)），冷查询快于同机 32 核 ClickHouse、热查询快 34.5×。H20 行为压缩前基线实测（[JSON](benchmarks/clickbench/results/20261206/autodl-h20-96gb.json)）。
+*参考与冷查询说明*：其余参考行均取自 ClickBench 官方榜单（各引擎未调优最快成绩，仅 `intent-gizmosql` 为已调优）。在 **DigitalOcean AMD Instinct MI325X 256 GB（ROCm 10.0，20 vCPU EPYC 9575F，`2026-12-13`，[JSON](benchmarks/clickbench/results/20261213/digitalocean-mi325x-256gb.json)）** 上，单次未调优零 LibTorch 实跑在每条查询前执行真实冷盘 `drop_caches=3` 时即取得 **`19.66 s`** 冷查询、**`0.254 s`** 热查询（平移几何均值 `5.27 ms`）与 **`46.56 s`** 冷盘导入（`23.65 GB`），**同一次运行同时超越表中所有系统的冷查询与热查询成绩**（43/43 实时 DuckDB 1.3.0 Oracle 全通过）。在 MI300X 上，启用压缩域 GPU 冷启动执行后真实冷盘 `drop_caches=3` 总耗时由压缩前基线 `113.00 s`（[JSON](benchmarks/clickbench/results/20261206/digitalocean-mi300x-192gb.json)）降至 **`18.67 s`**（热 OS 页缓存 `6.06 s`，热查询 `0.283 s`）；本地 RTX 4090（WSL2 热 OS 页缓存）冷查询降至 **`8.10 s`**、热查询 **`0.197 s`**（[JSON](benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json)），冷查询快于同机 32 核 ClickHouse、热查询快 34.5×。H20 行为压缩前基线实测（[JSON](benchmarks/clickbench/results/20261206/autodl-h20-96gb.json)）。
 
 ### 泛化验证（随机未见查询、TPC-H、模糊测试）
 
@@ -108,7 +109,7 @@ make bench-clickbench DB=/path/to/hits.db   # 完整 1 亿行 ClickBench 实测
 | 操作系统 | Linux (x86_64) |
 | Python 与 DuckDB | Python 3.11+、DuckDB 1.3.0 |
 | NVIDIA GPU | CUDA（`sm_75` 至 `sm_90`：Turing、Ampere、Ada Lovelace、Hopper；已在 RTX 4090、H20、A100 验证） |
-| AMD GPU | ROCm（`gfx90a`、`gfx942`、`gfx1100`；已在 Instinct MI300X + ROCm 7.2 验证） |
+| AMD GPU | ROCm（`gfx90a`、`gfx942`、`gfx1100`；已在 Instinct MI300X + ROCm 7.2 与 MI325X + ROCm 10.0 验证） |
 | 纯 CPU 环境 | 支持通过 `make setup CPU=1` 构建，用于开发、CI 与 CPU 回退测试 |
 
 ## 快速开始
