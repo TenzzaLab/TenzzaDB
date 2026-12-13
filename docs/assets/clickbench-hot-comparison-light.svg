@@ -24,9 +24,9 @@
   <rect x="328" y="244" width="37.7" height="22" rx="5" fill="url(#brandBar_light)"/>
   <text x="377.7" y="260" fill="#0284C7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">0.223 s</text>
   <text x="12" y="306" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700">TenzzaDB</text>
-  <text x="12" y="324" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">1× AMD Instinct MI325X 256 GB (19.66 s cold)</text>
-  <rect x="328" y="300" width="43.1" height="22" rx="5" fill="url(#brandBar_light)"/>
-  <text x="383.1" y="316" fill="#0284C7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">0.254 s</text>
+  <text x="12" y="324" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">1× AMD Instinct MI325X 256 GB (19.59 s cold)</text>
+  <rect x="328" y="300" width="44.4" height="22" rx="5" fill="url(#brandBar_light)"/>
+  <text x="384.4" y="316" fill="#0284C7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">0.262 s</text>
   <text x="12" y="362" fill="#334155" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="500">intent-gizmosql (ClickBench #1, tuned)</text>
   <text x="12" y="380" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">AWS c8g.metal-48xl · 192 vCPU</text>
   <rect x="328" y="356" width="87.9" height="22" rx="5" fill="#CBD5E1"/>
