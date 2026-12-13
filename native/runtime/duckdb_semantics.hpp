@@ -480,11 +480,43 @@ TQEX_SEM_HD inline int64_t ExtractYearFromTimestampMicros(int64_t micros) {
     return ExtractYearFromDateDays(static_cast<int32_t>(days));
 }
 
+TQEX_SEM_HD inline int64_t DateTruncStepMicros(int64_t micros, int64_t step) {
+    // DuckDB +/-infinity TIMESTAMP sentinels are +/-INT64_MAX (+/-9223372036854775807LL);
+    // also guard INT64_MIN defensively so floor division never overflows signed int64.
+    if (micros == INT64_MAX || micros <= -INT64_MAX) {
+        return micros;
+    }
+    int64_t q = micros / step;
+    if (micros < 0 && (micros % step) != 0) {
+        --q;
+    }
+    return q * step;
+}
+
+TQEX_SEM_HD inline int64_t DateTruncSecondMicros(int64_t micros) {
+    return DateTruncStepMicros(micros, 1000000LL);
+}
+
 TQEX_SEM_HD inline int64_t DateTruncMinuteMicros(int64_t micros) {
-    constexpr int64_t kMicrosPerMinute = 60000000LL;
-    int64_t rem = micros % kMicrosPerMinute;
-    if (rem < 0) rem += kMicrosPerMinute;
-    return micros - rem;
+    return DateTruncStepMicros(micros, 60000000LL);
+}
+
+TQEX_SEM_HD inline int64_t DateTruncHourMicros(int64_t micros) {
+    return DateTruncStepMicros(micros, 3600000000LL);
+}
+
+TQEX_SEM_HD inline int32_t DateTruncDayDays(int64_t micros) {
+    // DuckDB TIMESTAMP +/-infinity (+/-INT64_MAX) maps to DATE +/-infinity (+/-INT32_MAX).
+    // Guard INT64_MIN defensively -> INT32_MIN.
+    if (micros == INT64_MAX) return INT32_MAX;
+    if (micros == -INT64_MAX) return -INT32_MAX;
+    if (micros == INT64_MIN) return INT32_MIN;
+    constexpr int64_t kMicrosPerDay = 86400000000LL;
+    int64_t q = micros / kMicrosPerDay;
+    if (micros < 0 && (micros % kMicrosPerDay) != 0) {
+        --q;
+    }
+    return static_cast<int32_t>(q);
 }
 
 TQEX_SEM_HD inline int64_t ExtractMinuteFromTimestampMicros(int64_t micros) {

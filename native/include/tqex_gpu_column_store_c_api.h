@@ -4,6 +4,7 @@
 #pragma once
 
 #include "tqex_gpu_codec_c_api.h"
+#include "tqex_string_engine_c_api.h"
 #include "tqex_tcr_fused_c_api.h"
 #include <cstddef>
 #include <cstdint>
@@ -136,8 +137,11 @@ enum ResFixedReduceOp : int32_t {
 
 enum ResIntTransform : int32_t {
     RES_TR_IDENTITY = 0,
-    RES_TR_EXTRACT_MINUTE_US = 1,   // extract(minute FROM timestamp_us) -> [0..59]
-    RES_TR_DATE_TRUNC_MINUTE_US = 2 // floor_div(timestamp_us, 60_000_000) * 60_000_000
+    RES_TR_EXTRACT_MINUTE_US = 1,    // extract(minute FROM timestamp_us) -> [0..59]
+    RES_TR_DATE_TRUNC_MINUTE_US = 2, // floor_div(timestamp_us, 60_000_000) * 60_000_000 (preserves +/-inf)
+    RES_TR_DATE_TRUNC_SECOND_US = 3, // floor_div(timestamp_us, 1_000_000) * 1_000_000 (preserves +/-inf)
+    RES_TR_DATE_TRUNC_HOUR_US = 4,   // floor_div(timestamp_us, 3_600_000_000) * 3_600_000_000 (preserves +/-inf)
+    RES_TR_DATE_TRUNC_DAY_DAYS = 5,  // floor_div(timestamp_us, 86_400_000_000) -> DATE days (+/-inf -> INT32_MIN/MAX)
 };
 
 enum ResPredOp : int32_t {
@@ -321,6 +325,16 @@ struct ResSelectiveGroupSpec {
     int32_t order_by_key0_asc; // 1 = ORDER BY int_key[0] ASC; 0 = ORDER BY COUNT(*) DESC
     uint32_t limit;
     uint32_t offset;
+};
+
+// Generalized selective grouped v2 spec: embeds ResSelectiveGroupSpec untouched and adds
+// 1..4 AND-conjunction CASE predicates + non-null ELSE literal (0..256 bytes) over str0.
+struct ResSelectiveGroupSpecV2 {
+    ResSelectiveGroupSpec base;
+    uint32_t num_case_preds;      // 0..4; when > 0, evaluates CASE WHEN <case_preds AND> THEN str0 ELSE case_else_bytes END
+    ResFixedPred case_preds[4];   // RP_EQ, RP_NE, RP_LT, RP_LE, RP_GT, RP_GE (NULL col -> ELSE)
+    uint32_t case_else_len;       // 0..256 byte length of non-null ELSE literal
+    uint8_t case_else_bytes[256]; // non-null ELSE VARCHAR literal bytes [0..case_else_len)
 };
 
 using ResSelectiveGroupEmitFn = int (*)(void *user_ctx,
@@ -563,6 +577,19 @@ struct GpuColumnStoreAPI {
     int (*set_table_pinned)(uint64_t table_hash, const uint32_t *col_ids, uint32_t num_cols,
                             int32_t pinned, uint64_t *pinned_bytes_out);
     uint64_t (*pinned_bytes)();
+
+    // Parameterized delimited capture string key agg & generalized string_case selective grouped v2
+    // (strictly appended after pinned_bytes to preserve existing ABI offsets).
+    int (*res_string_key_agg_v2)(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
+                                 const ::TqexDelimitedCaptureSpec *capture_spec,
+                                 int32_t byte_length, int32_t compute_min, int32_t filter_nonempty,
+                                 uint64_t min_count_excl, int32_t descending, unsigned window,
+                                 tqex_tcr_fused::StringKeyAggEmitFn emit, void *user_ctx);
+    int (*res_selective_grouped_topn_v2)(const ResSelectiveGroupSpecV2 *spec,
+                                         ResSelectiveGroupEmitFn emit, void *user_ctx);
+    int (*res_sparse_selective_grouped_v2)(const ResSelectiveGroupSpecV2 *spec,
+                                           const uint32_t *rg_ids, uint32_t num_rgs,
+                                           ResSelectiveGroupEmitFn emit, void *user_ctx);
 };
 
 } // namespace tqex_gpu_store

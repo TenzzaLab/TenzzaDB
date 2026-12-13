@@ -52,10 +52,14 @@ constexpr int32_t OP_DECIMAL_ADD = TQEX_EXPRESSION_OPCODE_DECIMAL_ADD;
 constexpr int32_t OP_DECIMAL_SUBTRACT = TQEX_EXPRESSION_OPCODE_DECIMAL_SUBTRACT;
 constexpr int32_t OP_DECIMAL_MULTIPLY = TQEX_EXPRESSION_OPCODE_DECIMAL_MULTIPLY;
 constexpr int32_t OP_REFERENCE = TQEX_EXPRESSION_OPCODE_REFERENCE;
+constexpr int32_t OP_DATE_TRUNC_SECOND = TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND;
+constexpr int32_t OP_DATE_TRUNC_HOUR = TQEX_EXPRESSION_OPCODE_DATE_TRUNC_HOUR;
+constexpr int32_t OP_DATE_TRUNC_DAY = TQEX_EXPRESSION_OPCODE_DATE_TRUNC_DAY;
 
 constexpr int64_t MICROSECONDS_PER_SECOND = 1'000'000LL;
 constexpr int64_t MICROSECONDS_PER_MINUTE = 60LL * MICROSECONDS_PER_SECOND;
-constexpr int64_t MICROSECONDS_PER_DAY = 24LL * 60LL * MICROSECONDS_PER_MINUTE;
+constexpr int64_t MICROSECONDS_PER_HOUR = 60LL * MICROSECONDS_PER_MINUTE;
+constexpr int64_t MICROSECONDS_PER_DAY = 24LL * MICROSECONDS_PER_HOUR;
 constexpr int64_t UNIX_EPOCH_DAY_OFFSET = 719468LL;
 
 struct ExpressionValue {
@@ -180,8 +184,14 @@ const char *OpcodeName(int32_t opcode) {
         return "CAST";
     case OP_EXTRACT_YEAR:
         return "EXTRACT_YEAR";
+    case OP_DATE_TRUNC_SECOND:
+        return "DATE_TRUNC_SECOND";
     case OP_DATE_TRUNC_MINUTE:
         return "DATE_TRUNC_MINUTE";
+    case OP_DATE_TRUNC_HOUR:
+        return "DATE_TRUNC_HOUR";
+    case OP_DATE_TRUNC_DAY:
+        return "DATE_TRUNC_DAY";
     case OP_EXTRACT_MINUTE:
         return "EXTRACT_MINUTE";
     case OP_DECIMAL_ADD:
@@ -503,20 +513,41 @@ ExpressionValue MakeExtractYearValue(const ExpressionValue &input, int32_t resul
     return ExpressionValue {values, validity, result_type};
 }
 
-ExpressionValue MakeDateTruncMinuteValue(const ExpressionValue &input) {
+ExpressionValue MakeDateTruncTimestampValue(const ExpressionValue &input, int64_t step_micros,
+                                            const char *op_name) {
     if (input.scalar_type != TQEX_EXPRESSION_SCALAR_TIMESTAMP) {
-        throw std::invalid_argument("DATE_TRUNC_MINUTE requires a TIMESTAMP input");
+        throw std::invalid_argument(std::string(op_name) + " requires a TIMESTAMP input");
     }
     auto micros = CastTensor(input.values, TQEX_EXPRESSION_SCALAR_TIMESTAMP);
-    auto minute = FloorDivTensor(micros, MICROSECONDS_PER_MINUTE);
-    auto truncated = minute * MICROSECONDS_PER_MINUTE;
-    // DuckDB preserves its +/-infinity timestamp sentinels through date_trunc.
-    // The arithmetic expression is still evaluated eagerly by ATen, so select
-    // the original sentinel after truncating finite lanes.
-    const auto infinity = std::numeric_limits<int64_t>::max();
-    auto finite = micros.ne(infinity).logical_and(micros.ne(-infinity));
+    // DuckDB preserves +/-infinity (+/-INT64_MAX) sentinels; also guard INT64_MIN
+    // before floor division so eager ATen lanes never overflow signed int64.
+    const auto pos_inf = std::numeric_limits<int64_t>::max();
+    const auto neg_inf = -pos_inf;
+    auto finite = micros.ne(pos_inf).logical_and(micros.gt(neg_inf));
+    auto safe_micros = at::where(finite, micros, at::zeros_like(micros));
+    auto truncated = FloorDivTensor(safe_micros, step_micros) * step_micros;
     auto values = at::where(finite, truncated, micros);
     return ExpressionValue {values, input.validity, TQEX_EXPRESSION_SCALAR_TIMESTAMP};
+}
+
+ExpressionValue MakeDateTruncDayValue(const ExpressionValue &input) {
+    if (input.scalar_type != TQEX_EXPRESSION_SCALAR_TIMESTAMP) {
+        throw std::invalid_argument("DATE_TRUNC_DAY requires a TIMESTAMP input");
+    }
+    auto micros = CastTensor(input.values, TQEX_EXPRESSION_SCALAR_TIMESTAMP);
+    const auto pos_inf = std::numeric_limits<int64_t>::max();
+    const auto neg_inf = -pos_inf;
+    const auto i64_min = std::numeric_limits<int64_t>::min();
+    auto finite = micros.ne(pos_inf).logical_and(micros.gt(neg_inf));
+    auto safe_micros = at::where(finite, micros, at::zeros_like(micros));
+    auto days = FloorDivTensor(safe_micros, MICROSECONDS_PER_DAY).to(at::kInt);
+    auto date_pos_inf = at::full_like(days, std::numeric_limits<int32_t>::max());
+    auto date_neg_inf = at::full_like(days, -std::numeric_limits<int32_t>::max());
+    auto date_i32_min = at::full_like(days, std::numeric_limits<int32_t>::min());
+    auto values = at::where(micros.eq(pos_inf), date_pos_inf,
+                  at::where(micros.eq(neg_inf), date_neg_inf,
+                  at::where(micros.eq(i64_min), date_i32_min, days)));
+    return ExpressionValue {values, input.validity, TQEX_EXPRESSION_SCALAR_DATE};
 }
 
 ExpressionValue MakeExtractMinuteValue(const ExpressionValue &input) {
@@ -775,9 +806,21 @@ ExpressionValue EvaluateInstruction(const tqex_expression_instruction &instructi
         auto input = pop("EXTRACT_YEAR requires one input");
         return MakeExtractYearValue(input, instruction.result_type);
     }
+    case OP_DATE_TRUNC_SECOND: {
+        auto input = pop("DATE_TRUNC_SECOND requires one input");
+        return MakeDateTruncTimestampValue(input, MICROSECONDS_PER_SECOND, "DATE_TRUNC_SECOND");
+    }
     case OP_DATE_TRUNC_MINUTE: {
         auto input = pop("DATE_TRUNC_MINUTE requires one input");
-        return MakeDateTruncMinuteValue(input);
+        return MakeDateTruncTimestampValue(input, MICROSECONDS_PER_MINUTE, "DATE_TRUNC_MINUTE");
+    }
+    case OP_DATE_TRUNC_HOUR: {
+        auto input = pop("DATE_TRUNC_HOUR requires one input");
+        return MakeDateTruncTimestampValue(input, MICROSECONDS_PER_HOUR, "DATE_TRUNC_HOUR");
+    }
+    case OP_DATE_TRUNC_DAY: {
+        auto input = pop("DATE_TRUNC_DAY requires one input");
+        return MakeDateTruncDayValue(input);
     }
     case OP_EXTRACT_MINUTE: {
         auto input = pop("EXTRACT_MINUTE requires one input");
@@ -1241,16 +1284,34 @@ extern "C" int32_t tqex_expression_program_create(
                     stack.push_back(instruction.result_type);
                     break;
                 }
-                case OP_DATE_TRUNC_MINUTE: {
+                case OP_DATE_TRUNC_SECOND:
+                case OP_DATE_TRUNC_MINUTE:
+                case OP_DATE_TRUNC_HOUR: {
                     if (stack.empty()) {
-                        throw std::invalid_argument("DATE_TRUNC_MINUTE underflow");
+                        throw std::invalid_argument(
+                            std::string(OpcodeName(instruction.opcode)) + " underflow");
                     }
                     const auto input = stack.back();
                     stack.pop_back();
                     if (input != TQEX_EXPRESSION_SCALAR_TIMESTAMP ||
                         instruction.result_type != TQEX_EXPRESSION_SCALAR_TIMESTAMP) {
                         throw std::invalid_argument(
-                            "DATE_TRUNC_MINUTE requires a TIMESTAMP operand and result");
+                            std::string(OpcodeName(instruction.opcode)) +
+                            " requires a TIMESTAMP operand and result");
+                    }
+                    stack.push_back(instruction.result_type);
+                    break;
+                }
+                case OP_DATE_TRUNC_DAY: {
+                    if (stack.empty()) {
+                        throw std::invalid_argument("DATE_TRUNC_DAY underflow");
+                    }
+                    const auto input = stack.back();
+                    stack.pop_back();
+                    if (input != TQEX_EXPRESSION_SCALAR_TIMESTAMP ||
+                        instruction.result_type != TQEX_EXPRESSION_SCALAR_DATE) {
+                        throw std::invalid_argument(
+                            "DATE_TRUNC_DAY requires a TIMESTAMP operand and DATE result");
                     }
                     stack.push_back(instruction.result_type);
                     break;

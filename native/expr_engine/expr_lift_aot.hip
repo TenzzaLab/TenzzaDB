@@ -449,12 +449,26 @@ __device__ inline void EvalCompactProgramRow(const TqexExprProgramDesc &prog,
                          ? tqex_semantics::ExtractYearFromDateDays(static_cast<int32_t>(RegToI64(regs[s0], rtype[s0])))
                          : tqex_semantics::ExtractYearFromTimestampMicros(RegToI64(regs[s0], rtype[s0]))),
                   static_cast<uint8_t>(TQEX_TCR_I64), get_v(s0));
-        } else if (op == TQEX_EOP_DATE_TRUNC_MINUTE || op == TQEX_EOP_EXTRACT_MINUTE) {
+        } else if (op == TQEX_EOP_DATE_TRUNC_SECOND || op == TQEX_EOP_DATE_TRUNC_MINUTE ||
+                   op == TQEX_EOP_DATE_TRUNC_HOUR || op == TQEX_EOP_DATE_TRUNC_DAY ||
+                   op == TQEX_EOP_EXTRACT_MINUTE) {
             const int64_t ts = get_v(s0) ? RegToI64(regs[s0], rtype[s0]) : 0LL;
-            const int64_t res = (op == TQEX_EOP_DATE_TRUNC_MINUTE)
-                                    ? tqex_semantics::DateTruncMinuteMicros(ts)
-                                    : tqex_semantics::ExtractMinuteFromTimestampMicros(ts);
-            set_r(d, get_v(s0) ? static_cast<uint64_t>(res) : 0ULL, static_cast<uint8_t>(TQEX_TCR_I64), get_v(s0));
+            int64_t res = 0LL;
+            uint8_t res_dt = static_cast<uint8_t>(TQEX_TCR_I64);
+            if (op == TQEX_EOP_DATE_TRUNC_SECOND) {
+                res = tqex_semantics::DateTruncSecondMicros(ts);
+            } else if (op == TQEX_EOP_DATE_TRUNC_MINUTE) {
+                res = tqex_semantics::DateTruncMinuteMicros(ts);
+            } else if (op == TQEX_EOP_DATE_TRUNC_HOUR) {
+                res = tqex_semantics::DateTruncHourMicros(ts);
+            } else if (op == TQEX_EOP_DATE_TRUNC_DAY) {
+                res = static_cast<int64_t>(tqex_semantics::DateTruncDayDays(ts));
+                res_dt = (rt == TQEX_TCR_I32) ? static_cast<uint8_t>(TQEX_TCR_I32)
+                                              : static_cast<uint8_t>(TQEX_TCR_I64);
+            } else {
+                res = tqex_semantics::ExtractMinuteFromTimestampMicros(ts);
+            }
+            set_r(d, get_v(s0) ? static_cast<uint64_t>(res) : 0ULL, res_dt, get_v(s0));
         } else {
             set_r(d, 0ULL, rt, false);
         }
@@ -498,7 +512,8 @@ inline int32_t ValidateCompactProgram(const TqexExprProgramDesc *prog, uint32_t 
                 ins.src2_reg >= TQEX_EXPR_MAX_REGISTERS) return TQEX_EXPR_ERR_INVALID_ARG;
         } else if (op == TQEX_EOP_NOT || op == TQEX_EOP_CAST || op == TQEX_EOP_REFERENCE ||
                    (op >= TQEX_EOP_EXTRACT_YEAR && op <= TQEX_EOP_EXTRACT_MINUTE) ||
-                   (op >= TQEX_EOP_IS_NULL && op <= TQEX_EOP_ABS)) {
+                   (op >= TQEX_EOP_IS_NULL && op <= TQEX_EOP_ABS) ||
+                   (op >= TQEX_EOP_DATE_TRUNC_SECOND && op <= TQEX_EOP_DATE_TRUNC_DAY)) {
             if (ins.src0_reg >= TQEX_EXPR_MAX_REGISTERS) return TQEX_EXPR_ERR_INVALID_ARG;
         } else if ((op >= TQEX_EOP_ADD && op <= TQEX_EOP_OR) ||
                    (op >= TQEX_EOP_DECIMAL_ADD && op <= TQEX_EOP_DECIMAL_MULTIPLY) ||

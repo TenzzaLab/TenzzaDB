@@ -301,7 +301,10 @@ void BuildTileBankPlan(const TqexExprProgramDesc &prog, const tqex_expr::ExprPro
         case TQEX_EOP_IS_NOT_NULL:
         case TQEX_EOP_CAST:
         case TQEX_EOP_EXTRACT_YEAR:
+        case TQEX_EOP_DATE_TRUNC_SECOND:
         case TQEX_EOP_DATE_TRUNC_MINUTE:
+        case TQEX_EOP_DATE_TRUNC_HOUR:
+        case TQEX_EOP_DATE_TRUNC_DAY:
         case TQEX_EOP_EXTRACT_MINUTE:
             mark_use(ins.src0_reg, pc);
             break;
@@ -807,7 +810,10 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
                     break;
                 }
                 case TQEX_EOP_EXTRACT_YEAR:
+                case TQEX_EOP_DATE_TRUNC_SECOND:
                 case TQEX_EOP_DATE_TRUNC_MINUTE:
+                case TQEX_EOP_DATE_TRUNC_HOUR:
+                case TQEX_EOP_DATE_TRUNC_DAY:
                 case TQEX_EOP_EXTRACT_MINUTE: {
                     if (!get_valid(s0)) {
                         write_u64(dst, 0ULL);

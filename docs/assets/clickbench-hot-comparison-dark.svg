@@ -20,9 +20,9 @@
   <rect x="328" y="188" width="37.1" height="22" rx="5" fill="url(#brandBar_dark)"/>
   <text x="377.1" y="204" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">0.219 s</text>
   <text x="12" y="250" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700">TenzzaDB</text>
-  <text x="12" y="268" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">1× NVIDIA H100 SXM5 80 GB (31.70 s cold)</text>
-  <rect x="328" y="244" width="38.0" height="22" rx="5" fill="url(#brandBar_dark)"/>
-  <text x="378.0" y="260" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">0.225 s</text>
+  <text x="12" y="268" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">1× NVIDIA H100 SXM5 80 GB (25.76 s cold)</text>
+  <rect x="328" y="244" width="37.7" height="22" rx="5" fill="url(#brandBar_dark)"/>
+  <text x="377.7" y="260" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">0.223 s</text>
   <text x="12" y="306" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700">TenzzaDB</text>
   <text x="12" y="324" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">1× AMD Instinct MI325X 256 GB (19.66 s cold)</text>
   <rect x="328" y="300" width="43.1" height="22" rx="5" fill="url(#brandBar_dark)"/>

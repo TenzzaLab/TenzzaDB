@@ -15,6 +15,8 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from typing import Any
 
 import duckdb
@@ -74,17 +76,23 @@ def test_dropin_files_permissions_and_contracts():
         raw = p.read_bytes()
         assert b"\r\n" not in raw, f"script {name} must use LF line endings"
 
-    # benchmark.sh exports required ClickBench variables.
+    # benchmark.sh exports required ClickBench variables (durable protocol).
     bench_sh = (CLICKBENCH_DIR / "benchmark.sh").read_text(encoding="utf-8")
     assert 'BENCH_DOWNLOAD_SCRIPT="download-hits-parquet-single"' in bench_sh
-    assert "BENCH_DURABLE=no" in bench_sh
+    assert "BENCH_DURABLE=yes" in bench_sh
     assert "BENCH_CONCURRENT_DURATION=0" in bench_sh
     assert "BENCH_CHECK_TIMEOUT=1800" in bench_sh
     assert "exec ../lib/benchmark-common.sh" in bench_sh
 
-    # load script must NEVER hardcode 99997497 row-count check.
+    # check script uses a 30s timeout for cold-disk durable DB open + extension load.
+    check_sh = (CLICKBENCH_DIR / "check").read_text(encoding="utf-8")
+    assert "--max-time 30" in check_sh
+
+    # load script must NEVER hardcode 99997497 row-count check and reflects BENCH_DURABLE=yes.
     load_sh = (CLICKBENCH_DIR / "load").read_text(encoding="utf-8")
     assert "99997497" not in load_sh
+    assert "BENCH_DURABLE=yes" in load_sh
+    assert "BENCH_DURABLE=no" not in load_sh
 
     # load.sql must prevent INT32 overflow on EventTime, ClientEventTime, LocalEventTime.
     load_sql = (CLICKBENCH_DIR / "load.sql").read_text(encoding="utf-8")
@@ -99,7 +107,7 @@ def test_dropin_files_permissions_and_contracts():
     ]
     assert len(queries) == 43
 
-    # template.json exact Spec v2.1 metadata.
+    # template.json exact ClickBench durable metadata (no "in-memory" tag).
     tpl = json.loads((CLICKBENCH_DIR / "template.json").read_text(encoding="utf-8"))
     assert tpl == {
         "system": "TenzzaDB",
@@ -112,9 +120,9 @@ def test_dropin_files_permissions_and_contracts():
             "column-oriented",
             "DuckDB derivative",
             "embedded",
-            "in-memory",
         ],
     }
+    assert "in-memory" not in tpl["tags"]
 
     # server.py must use stdlib http.server only (zero fastapi/uvicorn, zero TQEX capacity tuning).
     srv_src = (CLICKBENCH_DIR / "server.py").read_text(encoding="utf-8")
@@ -767,3 +775,243 @@ def test_live_clickbench_lifecycle_and_4way_concurrency(tmp_path):
         subprocess.run([str(CLICKBENCH_DIR / "stop")], cwd=str(tmp_path), env=trace_env, check=True, capture_output=True)
     finally:
         run_script("stop", check=False)
+# ---------------------------------------------------------------------------
+# 5. AC-1.2 two-state /health readiness lifecycle (Python & C++ HTTP servers)
+# ---------------------------------------------------------------------------
+
+
+def _http_request(
+    port: int,
+    method: str,
+    path: str,
+    *,
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 30.0,
+) -> tuple[int, dict[str, str], bytes]:
+    url = f"http://127.0.0.1:{port}{path}"
+    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            return int(resp.status), hdrs, resp.read()
+    except urllib.error.HTTPError as exc:
+        hdrs = {k.lower(): v for k, v in exc.headers.items()}
+        return int(exc.code), hdrs, exc.read()
+
+
+def _wait_server_listening(port: int, env: dict[str, str], timeout_s: float = 15.0) -> dict[str, Any]:
+    """Wait until GET /status responds 200 without invoking GET /health."""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            code, _, body = _http_request(port, "GET", "/status", timeout=2.0)
+            if code == 200:
+                return json.loads(body.decode("utf-8"))
+        except Exception:
+            time.sleep(0.05)
+    log_path = pathlib.Path(env["BENCH_TQEX_LOGFILE"])
+    log_txt = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+    raise AssertionError(f"server /status did not become reachable within {timeout_s}s; server.log:\n{log_txt}")
+
+
+@pytest.mark.parametrize("server_backend", ["python", "cpp"])
+def test_two_state_health_readiness_lifecycle(tmp_path: pathlib.Path, server_backend: str):
+    """AC-1.2: Verify identical two-state /health readiness on Python server.py and C++ tenzza_http_server."""
+    cpp_bin = PROJECT_ROOT / "native" / "server" / "build" / "tenzza_http_server"
+    if server_backend == "cpp" and not cpp_bin.is_file():
+        pytest.skip(f"tenzza_http_server not built at {cpp_bin}")
+
+    def _make_env(workdir: pathlib.Path, port: int, db_arg: str) -> dict[str, str]:
+        workdir.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env["BENCH_TQEX_HOST"] = "127.0.0.1"
+        env["BENCH_TQEX_PORT"] = str(port)
+        env["BENCH_TQEX_DB"] = db_arg
+        env["BENCH_TQEX_PIDFILE"] = str(workdir / "server.pid")
+        env["BENCH_TQEX_LOGFILE"] = str(workdir / "server.log")
+        env["BENCH_TQEX_SERVER"] = server_backend
+        env["TQEX_PYTHON"] = sys.executable
+        env["TQEX_PROJECT_ROOT"] = str(PROJECT_ROOT)
+        env["TENZZA_PROJECT_ROOT"] = str(PROJECT_ROOT)
+        env["TQEX_CLICKBENCH_TRACE_STATUS"] = "0"
+        env["TENZZA_TRACE_STATUS"] = "0"
+        env["BENCH_TQEX_TRACE_STATUS"] = "0"
+        env.pop("TQEX_QUERY_DUMP_JSON", None)
+        return env
+
+    def _run_script(
+        name: str,
+        workdir: pathlib.Path,
+        env: dict[str, str],
+        *,
+        stdin_sql: str | None = None,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(CLICKBENCH_DIR / name)],
+            input=stdin_sql,
+            cwd=str(workdir),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=check,
+            timeout=60,
+        )
+
+    # 1. State A — :memory: mode: /health returns 200 without opening DB, and queries work cleanly.
+    mem_dir = tmp_path / f"{server_backend}_memory"
+    mem_port = _pick_free_port()
+    mem_env = _make_env(mem_dir, mem_port, ":memory:")
+    try:
+        _run_script("start", mem_dir, mem_env)
+        _wait_check(mem_env, mem_dir)
+        code, _, body = _http_request(mem_port, "GET", "/health")
+        assert code == 200, body.decode("utf-8", errors="replace")
+        health_payload = json.loads(body.decode("utf-8"))
+        assert health_payload["status"] == "ok"
+        if server_backend == "cpp":
+            assert health_payload.get("server") == "cpp"
+
+        code, _, body = _http_request(mem_port, "GET", "/status")
+        assert code == 200
+        st = json.loads(body.decode("utf-8"))
+        assert st["db_path"] == ":memory:"
+        assert st["db_open"] is False
+
+        q_mem = _run_script("query", mem_dir, mem_env, stdin_sql="SELECT 42 AS answer;\n")
+        assert q_mem.stdout.strip() == "42"
+        assert float(q_mem.stderr.strip().splitlines()[-1]) >= 0.0
+
+        code, _, body = _http_request(mem_port, "GET", "/status")
+        assert code == 200
+        assert json.loads(body.decode("utf-8"))["db_open"] is True
+
+        code, _, _ = _http_request(mem_port, "GET", "/health")
+        assert code == 200
+    finally:
+        _run_script("stop", mem_dir, mem_env, check=False)
+
+    # 2. State A (non-existent DB) -> State B (checkpointed durable DB restarted WITHOUT POST /load).
+    dur_dir = tmp_path / f"{server_backend}_durable"
+    dur_db = dur_dir / "test.db"
+    dur_port = _pick_free_port()
+    dur_env = _make_env(dur_dir, dur_port, str(dur_db))
+    try:
+        # Pre-load bootstrap: DB file does not exist yet.
+        assert not dur_db.exists()
+        _run_script("start", dur_dir, dur_env)
+        _wait_check(dur_env, dur_dir)
+        code, _, body = _http_request(dur_port, "GET", "/health")
+        assert code == 200
+        assert json.loads(body.decode("utf-8"))["status"] == "ok"
+
+        code, _, body = _http_request(dur_port, "GET", "/status")
+        assert code == 200
+        st = json.loads(body.decode("utf-8"))
+        assert st["db_open"] is False
+        if server_backend == "cpp":
+            assert st.get("server") == "cpp"
+        assert not dur_db.exists()
+        _run_script("stop", dur_dir, dur_env)
+
+        # Create a real checkpointed DuckDB file at the same path.
+        con = duckdb.connect(str(dur_db), config={"threads": str(TEST_DUCKDB_THREADS)})
+        try:
+            con.execute(
+                """
+                CREATE TABLE items AS
+                SELECT CAST(i AS BIGINT) AS id, 'val_' || CAST(i % 16 AS VARCHAR) AS label
+                FROM range(1000) t(i);
+                CHECKPOINT;
+                """
+            )
+        finally:
+            con.close()
+        assert dur_db.is_file() and dur_db.stat().st_size > 0
+
+        # Restart fresh server WITHOUT calling POST /load -> ./check (/health) eagerly opens DB.
+        _run_script("start", dur_dir, dur_env)
+        _wait_check(dur_env, dur_dir)
+
+        code, _, body = _http_request(dur_port, "GET", "/status")
+        assert code == 200
+        st_open = json.loads(body.decode("utf-8"))
+        assert st_open["db_open"] is True, f"expected eager db_open=True after /health, got {st_open}"
+        if server_backend == "cpp":
+            assert st_open.get("server") == "cpp"
+
+        # Strict zero-table-scan invariant: resident_bytes == 0 and rg_loaded == 0 immediately after /health.
+        code, _, body = _http_request(
+            dur_port,
+            "POST",
+            "/query",
+            body=b"SELECT resident_bytes, rg_loaded FROM tqex_storage_stats()",
+            headers={
+                "Content-Type": "text/plain; charset=utf-8",
+                "Accept": "application/json",
+            },
+        )
+        assert code == 200, body.decode("utf-8", errors="replace")
+        stats_payload = json.loads(body.decode("utf-8"))
+        assert len(stats_payload["rows"]) == 1, stats_payload
+        resident_bytes, rg_loaded = stats_payload["rows"][0]
+        assert int(resident_bytes) == 0, f"expected resident_bytes == 0 after /health, got {resident_bytes}"
+        assert int(rg_loaded) == 0, f"expected rg_loaded == 0 after /health, got {rg_loaded}"
+
+        # Subsequent /health poll returns 200 cleanly on already-open DB.
+        code, _, body = _http_request(dur_port, "GET", "/health")
+        assert code == 200
+        assert json.loads(body.decode("utf-8"))["status"] == "ok"
+
+        # Real user query succeeds directly without POST /load.
+        q_cnt = _run_script("query", dur_dir, dur_env, stdin_sql="SELECT COUNT(*) FROM items;\n")
+        assert q_cnt.stdout.strip() == "1000"
+        assert float(q_cnt.stderr.strip().splitlines()[-1]) >= 0.0
+    finally:
+        _run_script("stop", dur_dir, dur_env, check=False)
+
+    # 3. State A — 0-byte empty file is treated as pre-load bootstrap (returns 200 without opening).
+    empty_dir = tmp_path / f"{server_backend}_empty"
+    empty_dir.mkdir(parents=True, exist_ok=True)
+    empty_db = empty_dir / "empty.db"
+    empty_db.write_bytes(b"")
+    empty_port = _pick_free_port()
+    empty_env = _make_env(empty_dir, empty_port, str(empty_db))
+    try:
+        _run_script("start", empty_dir, empty_env)
+        _wait_check(empty_env, empty_dir)
+        code, _, body = _http_request(empty_port, "GET", "/status")
+        assert code == 200
+        assert json.loads(body.decode("utf-8"))["db_open"] is False
+    finally:
+        _run_script("stop", empty_dir, empty_env, check=False)
+
+    # 4. State B fail-closed — corrupt non-empty DB file returns HTTP 503 with JSON {"error": ...}.
+    corrupt_dir = tmp_path / f"{server_backend}_corrupt"
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    corrupt_db = corrupt_dir / "corrupt.db"
+    corrupt_db.write_bytes(b"\xde\xad\xbe\xef" * 1024)
+    corrupt_port = _pick_free_port()
+    corrupt_env = _make_env(corrupt_dir, corrupt_port, str(corrupt_db))
+    try:
+        _run_script("start", corrupt_dir, corrupt_env)
+        st_pre = _wait_server_listening(corrupt_port, corrupt_env)
+        assert st_pre["db_open"] is False
+        if server_backend == "cpp":
+            assert st_pre.get("server") == "cpp"
+
+        code, _, body = _http_request(corrupt_port, "GET", "/health")
+        assert code == 503, f"expected HTTP 503 for corrupt DB, got {code}: {body!r}"
+        err_payload = json.loads(body.decode("utf-8"))
+        assert isinstance(err_payload, dict)
+        assert isinstance(err_payload.get("error"), str) and err_payload["error"].strip()
+
+        code, _, body = _http_request(corrupt_port, "GET", "/status")
+        assert code == 200
+        assert json.loads(body.decode("utf-8"))["db_open"] is False
+
+        chk = _run_script("check", corrupt_dir, corrupt_env, check=False)
+        assert chk.returncode != 0, "./check must fail closed on HTTP 503"
+    finally:
+        _run_script("stop", corrupt_dir, corrupt_env, check=False)

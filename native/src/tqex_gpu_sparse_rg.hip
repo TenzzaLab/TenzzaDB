@@ -1223,18 +1223,82 @@ struct SparseGroupSlot {
     uint64_t count;
 };
 
+struct SparseCasePred {
+    const void *d_data = nullptr;
+    const uint8_t *d_valid = nullptr;
+    int64_t val = 0LL;
+    int32_t op = RP_EQ;
+    uint8_t width = 8u;
+    uint8_t _pad[3]{};
+};
+static_assert(sizeof(SparseCasePred) == 32u);
+
 struct SparseSelKeyPack {
     uint32_t num_int_keys = 0u;
     SparseFixedDev int_cols[3]{};
     int32_t int_tr[3]{};
     uint32_t num_str_keys = 0u;
     SparseStrDev str_cols[2]{};
-    int32_t has_case_str0 = 0;
-    SparseFixedDev case_c0{};
-    int64_t case_val0 = 0LL;
-    SparseFixedDev case_c1{};
-    int64_t case_val1 = 0LL;
+    uint32_t num_case_preds = 0u;
+    uint32_t case_else_len = 0u;
+    SparseCasePred case_preds[4]{};
+    const uint8_t *d_case_else = nullptr;
+    uint64_t case_else_hash = 0xBF58476D1CE4E5B9ULL;
+    uint64_t case_else_pfx = 0ULL;
 };
+static_assert(sizeof(SparseSelKeyPack) <= 1024u);
+
+static inline uint64_t ComputeCaseElseHash64Host(const uint8_t *bytes, uint32_t len) {
+    if (len == 0u) return 0xBF58476D1CE4E5B9ULL;
+    uint64_t h = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(len) * 0xBF58476D1CE4E5B9ULL);
+    uint32_t pos = 0u;
+    while (pos + 8u <= len) {
+        const uint64_t w = static_cast<uint64_t>(bytes[pos]) |
+                           (static_cast<uint64_t>(bytes[pos + 1]) << 8) |
+                           (static_cast<uint64_t>(bytes[pos + 2]) << 16) |
+                           (static_cast<uint64_t>(bytes[pos + 3]) << 24) |
+                           (static_cast<uint64_t>(bytes[pos + 4]) << 32) |
+                           (static_cast<uint64_t>(bytes[pos + 5]) << 40) |
+                           (static_cast<uint64_t>(bytes[pos + 6]) << 48) |
+                           (static_cast<uint64_t>(bytes[pos + 7]) << 56);
+        h ^= w;
+        h *= 0x9E3779B185EBCA87ULL;
+        h ^= h >> 31;
+        pos += 8u;
+    }
+    uint64_t tail = 0ULL;
+    for (uint32_t shift = 0u; pos < len; ++pos, shift += 8u) {
+        tail |= static_cast<uint64_t>(bytes[pos]) << shift;
+    }
+    h ^= tail;
+    h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33;
+    h *= 0xC4CEB9FE1A85EC53ULL;
+    h ^= h >> 33;
+    return h ? h : 1ULL;
+}
+
+static inline uint64_t ComputeCaseElsePfxHost(const uint8_t *bytes, uint32_t len) {
+    if (len == 0u) return 0ULL;
+    uint64_t key = 0ULL;
+    for (uint32_t j = 0u; j < 7u; ++j) {
+        const uint64_t code = (j < len) ? (static_cast<uint64_t>(bytes[j]) + 1ULL) : 0ULL;
+        key = (key << 9u) | code;
+    }
+    return key;
+}
+
+__device__ __forceinline__ bool EvalSparseCasePredValDev(int64_t v, int32_t op, int64_t rhs) {
+    switch (op) {
+    case RP_EQ: return v == rhs;
+    case RP_NE: return v != rhs;
+    case RP_LT: return v < rhs;
+    case RP_LE: return v <= rhs;
+    case RP_GT: return v > rhs;
+    case RP_GE: return v >= rhs;
+    default: return false;
+    }
+}
 
 struct BatchedSelCand {
     int64_t ik[3];
@@ -1249,12 +1313,14 @@ struct BatchedSelCand {
 };
 
 __device__ __forceinline__ bool EvalSparseCaseStr0(const SparseSelKeyPack &kp, uint32_t lr) {
-    if (!kp.has_case_str0) return true;
-    if (kp.case_c0.d_valid && !kp.case_c0.d_valid[lr]) return false;
-    if (kp.case_c1.d_valid && !kp.case_c1.d_valid[lr]) return false;
-    const int64_t v0 = ReadFixedValDev(kp.case_c0.d_data, kp.case_c0.width, lr);
-    const int64_t v1 = ReadFixedValDev(kp.case_c1.d_data, kp.case_c1.width, lr);
-    return (v0 == kp.case_val0 && v1 == kp.case_val1);
+    if (kp.num_case_preds == 0u) return true;
+    for (uint32_t p = 0u; p < kp.num_case_preds; ++p) {
+        const SparseCasePred &pr = kp.case_preds[p];
+        if (pr.d_valid && !pr.d_valid[lr]) return false;
+        const int64_t v = ReadFixedValDev(pr.d_data, pr.width, static_cast<uint64_t>(lr));
+        if (!EvalSparseCasePredValDev(v, pr.op, pr.val)) return false;
+    }
+    return true;
 }
 
 __device__ __forceinline__ uint64_t HashSparseSelRow(const SparseSelKeyPack &kp, uint32_t lr,
@@ -1283,7 +1349,7 @@ __device__ __forceinline__ uint64_t HashSparseSelRow(const SparseSelKeyPack &kp,
     cact_out = cact ? 1u : 0u;
     for (uint32_t k = 0u; k < kp.num_str_keys; ++k) {
         if (k == 0u && !cact) {
-            h ^= 0xBF58476D1CE4E5B9ULL;
+            h ^= kp.case_else_hash;
         } else {
             const uint64_t *sym = nullptr;
             const uint8_t *slen = nullptr;
@@ -1311,14 +1377,29 @@ __device__ __forceinline__ bool BatchedSelRowsEq(const SparseSelKeyPack &kpa, ui
     }
     const uint8_t cact_a = EvalSparseCaseStr0(kpa, la) ? 1u : 0u;
     for (uint32_t k = 0u; k < kpa.num_str_keys; ++k) {
+        if (k == 0u && !cact_a && !cact_b) continue;
         VarcharNativeRowSpan spa{};
         const uint64_t *syma = nullptr;
         const uint8_t *slena = nullptr;
-        if (!(k == 0u && !cact_a)) spa = ReadSparseStrDev(kpa.str_cols[k], la, syma, slena);
+        if (k == 0u && !cact_a) {
+            spa.ptr = kpa.d_case_else;
+            spa.len = kpa.case_else_len;
+            spa.is_null = 0u;
+            spa.is_fsst = 0u;
+        } else {
+            spa = ReadSparseStrDev(kpa.str_cols[k], la, syma, slena);
+        }
         VarcharNativeRowSpan spb{};
         const uint64_t *symb = nullptr;
         const uint8_t *slenb = nullptr;
-        if (!(k == 0u && !cact_b)) spb = ReadSparseStrDev(kpb.str_cols[k], lb, symb, slenb);
+        if (k == 0u && !cact_b) {
+            spb.ptr = kpb.d_case_else;
+            spb.len = kpb.case_else_len;
+            spb.is_null = 0u;
+            spb.is_fsst = 0u;
+        } else {
+            spb = ReadSparseStrDev(kpb.str_cols[k], lb, symb, slenb);
+        }
         if (!VNativeSpansEqualDev(spa, syma, slena, spb, symb, slenb)) return false;
     }
     return true;
@@ -1537,7 +1618,7 @@ __global__ void BatchedSelCollectKernel(
         if (kp.num_str_keys >= 1u) {
             if (cact == 0u) {
                 g.s0_null = 0u;
-                g.s0_pfx = 0ULL;
+                g.s0_pfx = kp.case_else_pfx;
             } else {
                 const uint64_t *sym = nullptr;
                 const uint8_t *slen = nullptr;
@@ -2643,13 +2724,25 @@ struct HostSelGroupKeyHash {
 };
 
 // Host helper to execute a single-RG selective grouped fallback if unified GPU table ever overflows.
-static int ResSparseSelectiveGroupedFallback(const ResSelectiveGroupSpec *spec,
+static int ResSparseSelectiveGroupedFallback(const ResSelectiveGroupSpecV2 *spec_v2,
                                              const uint32_t *rg_ids, uint32_t num_rgs,
                                              const std::vector<uint64_t> &rg_starts,
                                              const std::vector<uint32_t> &rg_counts,
                                              RgBatchResolver &res,
                                              tqex_arena_pool::ExecSlotLease &sc,
                                              ResSelectiveGroupEmitFn emit, void *user_ctx) {
+    const ResSelectiveGroupSpec *spec = &spec_v2->base;
+    const uint32_t case_else_len =
+        (spec_v2->num_case_preds > 0u) ? spec_v2->case_else_len : 0u;
+    const uint64_t case_else_hash =
+        ComputeCaseElseHash64Host(spec_v2->case_else_bytes, case_else_len);
+    const uint64_t case_else_pfx =
+        ComputeCaseElsePfxHost(spec_v2->case_else_bytes, case_else_len);
+    const std::string case_else_str(
+        reinterpret_cast<const char *>(spec_v2->case_else_bytes), case_else_len);
+    const size_t case_else_alloc =
+        (case_else_len > 0u) ? Align256(static_cast<size_t>(case_else_len)) : 0u;
+
     std::unordered_map<HostSelGroupKey, uint64_t, HostSelGroupKeyHash> merged;
     merged.reserve(1024u);
     hipStream_t stream = sc.stream();
@@ -2664,14 +2757,16 @@ static int ResSparseSelectiveGroupedFallback(const ResSelectiveGroupSpec *spec,
                                  Align256(static_cast<size_t>(rg_count));
         uint32_t gcap = 256u;
         while (gcap < static_cast<uint64_t>(rg_count) * 2ULL && gcap < (1u << 21)) gcap <<= 1u;
-        const size_t need = (static_cast<size_t>(spec->num_preds) + spec->num_int_keys + 2u) *
-                                per_fixed +
-                            Align256(static_cast<size_t>(rg_count) * sizeof(uint32_t)) * 2u +
-                            Align256(static_cast<size_t>(gcap) * sizeof(SparseGroupSlot)) +
-                            Align256(static_cast<size_t>(rg_count) * sizeof(BatchedSelCand)) +
-                            Align256(sizeof(SparseSelRgFiltDev)) +
-                            Align256(sizeof(SparseSelKeyPack)) +
-                            Align256(sizeof(SparseStrDev)) * 2u + 65536u;
+        const size_t need =
+            (static_cast<size_t>(spec->num_preds) + spec->num_int_keys + spec_v2->num_case_preds) *
+                per_fixed +
+            Align256(static_cast<size_t>(rg_count) * sizeof(uint32_t)) * 2u +
+            Align256(static_cast<size_t>(gcap) * sizeof(SparseGroupSlot)) +
+            Align256(static_cast<size_t>(rg_count) * sizeof(BatchedSelCand)) +
+            Align256(sizeof(SparseSelRgFiltDev)) +
+            Align256(sizeof(SparseSelKeyPack)) +
+            Align256(sizeof(SparseStrDev)) * 2u +
+            case_else_alloc + 65536u;
         if (!sc.Ensure(need)) return 1;
         res.ClearBoundFixedCache();
         BumpAlloc ba(sc.d_base(), sc.d_cap());
@@ -2684,7 +2779,9 @@ static int ResSparseSelectiveGroupedFallback(const ResSelectiveGroupSpec *spec,
         uint32_t *d_surv_rg = ba.Alloc<uint32_t>(rg_count);
         uint32_t *d_surv_lr = ba.Alloc<uint32_t>(rg_count);
         uint32_t *d_meta = ba.Alloc<uint32_t>(8u);
-        if (!d_pfx || !d_filt || !d_kp || !d_s0 || !d_s1 || !d_surv_rg || !d_surv_lr || !d_meta) {
+        uint8_t *d_case_else = (case_else_len > 0u) ? ba.Alloc<uint8_t>(case_else_len) : nullptr;
+        if (!d_pfx || !d_filt || !d_kp || !d_s0 || !d_s1 || !d_surv_rg || !d_surv_lr || !d_meta ||
+            (case_else_len > 0u && !d_case_else)) {
             return 1;
         }
 
@@ -2723,16 +2820,22 @@ static int ResSparseSelectiveGroupedFallback(const ResSelectiveGroupSpec *spec,
                 return 1;
             }
         }
-        hkp.has_case_str0 = spec->has_case_str0 ? 1 : 0;
-        if (spec->has_case_str0) {
-            if (!res.BindFixed(spec->case_col0, rg_idx, rg_start, rg_count, ba, stream,
-                               hkp.case_c0) ||
-                !res.BindFixed(spec->case_col1, rg_idx, rg_start, rg_count, ba, stream,
-                               hkp.case_c1)) {
+        hkp.num_case_preds = spec_v2->num_case_preds;
+        hkp.case_else_len = case_else_len;
+        hkp.d_case_else = d_case_else;
+        hkp.case_else_hash = case_else_hash;
+        hkp.case_else_pfx = case_else_pfx;
+        for (uint32_t p = 0u; p < spec_v2->num_case_preds; ++p) {
+            SparseFixedDev fv{};
+            if (!res.BindFixed(spec_v2->case_preds[p].col_idx, rg_idx, rg_start, rg_count, ba,
+                               stream, fv)) {
                 return 1;
             }
-            hkp.case_val0 = spec->case_val0;
-            hkp.case_val1 = spec->case_val1;
+            hkp.case_preds[p].d_data = fv.d_data;
+            hkp.case_preds[p].d_valid = fv.d_valid;
+            hkp.case_preds[p].val = spec_v2->case_preds[p].vals[0];
+            hkp.case_preds[p].op = spec_v2->case_preds[p].op;
+            hkp.case_preds[p].width = fv.width;
         }
         if (!res.FlushPendingUnpacks(ba, stream)) return -1;
 
@@ -2741,6 +2844,9 @@ static int ResSparseSelectiveGroupedFallback(const ResSelectiveGroupSpec *spec,
                 hipSuccess ||
             hipMemcpyAsync(d_filt, &hf, sizeof(hf), hipMemcpyHostToDevice, stream) != hipSuccess ||
             hipMemcpyAsync(d_kp, &hkp, sizeof(hkp), hipMemcpyHostToDevice, stream) != hipSuccess ||
+            (case_else_len > 0u &&
+             hipMemcpyAsync(d_case_else, spec_v2->case_else_bytes, case_else_len,
+                            hipMemcpyHostToDevice, stream) != hipSuccess) ||
             hipMemsetAsync(d_meta, 0, 8u * sizeof(uint32_t), stream) != hipSuccess) {
             return -1;
         }
@@ -2803,8 +2909,36 @@ static int ResSparseSelectiveGroupedFallback(const ResSelectiveGroupSpec *spec,
         std::vector<uint32_t> z_rgs(ng, 0u), lrs(ng);
         for (uint32_t i = 0u; i < ng; ++i) lrs[i] = h_grps[i].owner_lr;
         if (spec->num_str_keys >= 1u) {
-            if (!FetchBatchSparseStrings(d_s0, z_rgs.data(), lrs.data(), ng, sc, s0_b, s0_n)) {
-                return -1;
+            if (spec_v2->num_case_preds > 0u) {
+                std::vector<uint32_t> a_idx, a_lrs;
+                a_idx.reserve(ng);
+                a_lrs.reserve(ng);
+                for (uint32_t i = 0u; i < ng; ++i) {
+                    if (h_grps[i].cact != 0u) {
+                        a_idx.push_back(i);
+                        a_lrs.push_back(lrs[i]);
+                    }
+                }
+                s0_b.assign(ng, case_else_str);
+                s0_n.assign(ng, 0u);
+                if (!a_idx.empty()) {
+                    std::vector<uint32_t> a_zrgs(a_idx.size(), 0u);
+                    std::vector<std::string> tmp_b;
+                    std::vector<uint8_t> tmp_n;
+                    if (!FetchBatchSparseStrings(d_s0, a_zrgs.data(), a_lrs.data(),
+                                                 static_cast<uint32_t>(a_idx.size()), sc, tmp_b,
+                                                 tmp_n)) {
+                        return -1;
+                    }
+                    for (size_t j = 0u; j < a_idx.size(); ++j) {
+                        s0_b[a_idx[j]] = std::move(tmp_b[j]);
+                        s0_n[a_idx[j]] = tmp_n[j];
+                    }
+                }
+            } else {
+                if (!FetchBatchSparseStrings(d_s0, z_rgs.data(), lrs.data(), ng, sc, s0_b, s0_n)) {
+                    return -1;
+                }
             }
         }
         if (spec->num_str_keys >= 2u) {
@@ -2820,6 +2954,9 @@ static int ResSparseSelectiveGroupedFallback(const ResSelectiveGroupSpec *spec,
                 if (h_grps[i].cact != 0u) {
                     key.s0_null = s0_n[i] ? 1u : 0u;
                     if (!key.s0_null) key.s0 = std::move(s0_b[i]);
+                } else {
+                    key.s0_null = 0u;
+                    key.s0 = case_else_str;
                 }
             }
             if (spec->num_str_keys >= 2u) {
@@ -2937,17 +3074,38 @@ int StoreUploadSparseRgVarchar(uint64_t table_hash, uint64_t row_count, uint32_t
 }
 
 // ============================================================================
-// 1. Unified Batched Multi-RG Selective Grouped Operator
+// 1. Unified Batched Multi-RG Selective Grouped Operator (V2 + Legacy V1)
 // ============================================================================
-int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
-                              const uint32_t *rg_ids, uint32_t num_rgs,
-                              ResSelectiveGroupEmitFn emit, void *user_ctx) {
-    if (!spec || !emit || !spec->row_count || spec->row_count > (1ULL << 30)) return -1;
+int ResSparseSelectiveGroupedV2(const ResSelectiveGroupSpecV2 *spec_v2,
+                                const uint32_t *rg_ids, uint32_t num_rgs,
+                                ResSelectiveGroupEmitFn emit, void *user_ctx) {
+    if (!spec_v2 || !emit) return -1;
+    ResSelectiveGroupSpecV2 norm = *spec_v2;
+    if (norm.num_case_preds == 0u && norm.base.has_case_str0 != 0) {
+        norm.num_case_preds = 2u;
+        norm.case_preds[0] = ResFixedPred{};
+        norm.case_preds[0].col_idx = norm.base.case_col0;
+        norm.case_preds[0].op = RP_EQ;
+        norm.case_preds[0].in_count = 1;
+        norm.case_preds[0].vals[0] = norm.base.case_val0;
+        norm.case_preds[1] = ResFixedPred{};
+        norm.case_preds[1].col_idx = norm.base.case_col1;
+        norm.case_preds[1].op = RP_EQ;
+        norm.case_preds[1].in_count = 1;
+        norm.case_preds[1].vals[0] = norm.base.case_val1;
+        norm.case_else_len = 0u;
+    }
+    const ResSelectiveGroupSpec *spec = &norm.base;
+    if (!spec->row_count || spec->row_count > (1ULL << 30)) return -1;
     if (spec->num_preds > 8u || spec->num_int_keys > 3u || spec->num_str_keys > 2u ||
         (spec->num_int_keys + spec->num_str_keys) == 0u) {
         return 1;
     }
-    if (spec->has_case_str0 && spec->num_str_keys == 0u) return 1;
+    if (norm.num_case_preds > 4u || norm.case_else_len > 256u) return 1;
+    if (norm.num_case_preds > 0u && spec->num_str_keys == 0u) return 1;
+    for (uint32_t p = 0u; p < norm.num_case_preds; ++p) {
+        if (norm.case_preds[p].op < RP_EQ || norm.case_preds[p].op > RP_GE) return 1;
+    }
     if (spec->order_by_key0_asc && spec->num_int_keys == 0u) return 1;
     if (spec->limit == 0u || num_rgs == 0u) return 0;
     if (!rg_ids) return -1;
@@ -2957,9 +3115,8 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
     if (spec->nonempty_str_col_idx != kNoCol) probe_cols.push_back(spec->nonempty_str_col_idx);
     for (uint32_t k = 0u; k < spec->num_int_keys; ++k) probe_cols.push_back(spec->int_key_col_idx[k]);
     for (uint32_t k = 0u; k < spec->num_str_keys; ++k) probe_cols.push_back(spec->str_key_col_idx[k]);
-    if (spec->has_case_str0) {
-        probe_cols.push_back(spec->case_col0);
-        probe_cols.push_back(spec->case_col1);
+    for (uint32_t p = 0u; p < norm.num_case_preds; ++p) {
+        probe_cols.push_back(norm.case_preds[p].col_idx);
     }
 
     RgBatchResolver res(spec->table_hash, spec->row_count);
@@ -2973,21 +3130,28 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
     const uint64_t total_rows = rg_prefix[num_rgs];
     if (total_rows == 0ULL) return 0;
 
-    // Estimate fixed unpack scratch across all surviving RGs.
+    // Estimate fixed unpack scratch across all surviving RGs (deduplicating repeated fixed cols).
+    std::vector<uint32_t> unique_fixed_cols;
+    unique_fixed_cols.reserve(spec->num_preds + spec->num_int_keys + norm.num_case_preds);
+    for (uint32_t p = 0u; p < spec->num_preds; ++p) {
+        unique_fixed_cols.push_back(spec->preds[p].col_idx);
+    }
+    for (uint32_t k = 0u; k < spec->num_int_keys; ++k) {
+        unique_fixed_cols.push_back(spec->int_key_col_idx[k]);
+    }
+    for (uint32_t p = 0u; p < norm.num_case_preds; ++p) {
+        unique_fixed_cols.push_back(norm.case_preds[p].col_idx);
+    }
+    std::sort(unique_fixed_cols.begin(), unique_fixed_cols.end());
+    unique_fixed_cols.erase(std::unique(unique_fixed_cols.begin(), unique_fixed_cols.end()),
+                            unique_fixed_cols.end());
+
     size_t total_unpack_bytes = 0u;
     for (uint32_t r = 0u; r < num_rgs; ++r) {
         const uint32_t rg_idx = rg_ids[r];
         const uint32_t rc_r = rg_counts[r];
-        for (uint32_t p = 0u; p < spec->num_preds; ++p) {
-            total_unpack_bytes += res.EstimateFixedUnpackBytes(spec->preds[p].col_idx, rg_idx, rc_r);
-        }
-        for (uint32_t k = 0u; k < spec->num_int_keys; ++k) {
-            total_unpack_bytes +=
-                res.EstimateFixedUnpackBytes(spec->int_key_col_idx[k], rg_idx, rc_r);
-        }
-        if (spec->has_case_str0) {
-            total_unpack_bytes += res.EstimateFixedUnpackBytes(spec->case_col0, rg_idx, rc_r);
-            total_unpack_bytes += res.EstimateFixedUnpackBytes(spec->case_col1, rg_idx, rc_r);
+        for (uint32_t cid : unique_fixed_cols) {
+            total_unpack_bytes += res.EstimateFixedUnpackBytes(cid, rg_idx, rc_r);
         }
     }
 
@@ -3000,9 +3164,17 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
 
     // If total rows or unpack footprint is huge, fall back cleanly to per-RG merge.
     if (total_rows > kSparseBatchMaxRows || total_unpack_bytes > (256ULL << 20)) {
-        return ResSparseSelectiveGroupedFallback(spec, rg_ids, num_rgs, rg_starts, rg_counts, res,
+        return ResSparseSelectiveGroupedFallback(&norm, rg_ids, num_rgs, rg_starts, rg_counts, res,
                                                  sc, emit, user_ctx);
     }
+
+    const uint32_t case_else_len = (norm.num_case_preds > 0u) ? norm.case_else_len : 0u;
+    const uint64_t case_else_hash =
+        ComputeCaseElseHash64Host(norm.case_else_bytes, case_else_len);
+    const uint64_t case_else_pfx =
+        ComputeCaseElsePfxHost(norm.case_else_bytes, case_else_len);
+    const size_t case_else_alloc =
+        (case_else_len > 0u) ? Align256(static_cast<size_t>(case_else_len)) : 0u;
 
     const uint32_t surv_cap =
         static_cast<uint32_t>(std::min<uint64_t>(total_rows, 1ULL << 23)); // up to 8M survivors
@@ -3012,7 +3184,8 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
         Align256(static_cast<size_t>(num_rgs) * sizeof(SparseSelRgFiltDev)) +
         Align256(static_cast<size_t>(num_rgs) * sizeof(SparseSelKeyPack)) +
         Align256(static_cast<size_t>(num_rgs) * sizeof(SparseStrDev)) * 2u +
-        Align256(static_cast<size_t>(num_rgs) * 14u * sizeof(SparseUnpackJobDev));
+        Align256(static_cast<size_t>(num_rgs) * 16u * sizeof(SparseUnpackJobDev)) +
+        case_else_alloc;
     const size_t surv_bytes = Align256(static_cast<size_t>(surv_cap) * sizeof(uint32_t)) * 2u;
     const size_t tail_reserve = (6ULL << 20); // headroom for packed string gather at tail
     const size_t need =
@@ -3022,7 +3195,7 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
         tail_reserve + 65536u;
 
     if (!sc.Ensure(need)) {
-        return ResSparseSelectiveGroupedFallback(spec, rg_ids, num_rgs, rg_starts, rg_counts, res,
+        return ResSparseSelectiveGroupedFallback(&norm, rg_ids, num_rgs, rg_starts, rg_counts, res,
                                                  sc, emit, user_ctx);
     }
 
@@ -3039,8 +3212,10 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
     uint32_t *d_surv_rg = ba.Alloc<uint32_t>(surv_cap);
     uint32_t *d_surv_lr = ba.Alloc<uint32_t>(surv_cap);
     uint32_t *d_meta = ba.Alloc<uint32_t>(72u);
+    uint8_t *d_case_else = (case_else_len > 0u) ? ba.Alloc<uint8_t>(case_else_len) : nullptr;
     if (!d_rg_prefix || !d_rg_filts || !d_rg_keys || !d_surv_rg || !d_surv_lr || !d_meta ||
-        (spec->num_str_keys >= 1u && !d_rg_s0) || (spec->num_str_keys >= 2u && !d_rg_s1)) {
+        (spec->num_str_keys >= 1u && !d_rg_s0) || (spec->num_str_keys >= 2u && !d_rg_s1) ||
+        (case_else_len > 0u && !d_case_else)) {
         return 1;
     }
 
@@ -3093,16 +3268,22 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
         if (spec->num_str_keys >= 1u) h_s0[r] = hkp.str_cols[0];
         if (spec->num_str_keys >= 2u) h_s1[r] = hkp.str_cols[1];
 
-        hkp.has_case_str0 = spec->has_case_str0 ? 1 : 0;
-        if (spec->has_case_str0) {
-            if (!res.BindFixed(spec->case_col0, rg_idx, rg_start, rg_count, ba, stream,
-                               hkp.case_c0) ||
-                !res.BindFixed(spec->case_col1, rg_idx, rg_start, rg_count, ba, stream,
-                               hkp.case_c1)) {
+        hkp.num_case_preds = norm.num_case_preds;
+        hkp.case_else_len = case_else_len;
+        hkp.d_case_else = d_case_else;
+        hkp.case_else_hash = case_else_hash;
+        hkp.case_else_pfx = case_else_pfx;
+        for (uint32_t p = 0u; p < norm.num_case_preds; ++p) {
+            SparseFixedDev fv{};
+            if (!res.BindFixed(norm.case_preds[p].col_idx, rg_idx, rg_start, rg_count, ba, stream,
+                               fv)) {
                 return 1;
             }
-            hkp.case_val0 = spec->case_val0;
-            hkp.case_val1 = spec->case_val1;
+            hkp.case_preds[p].d_data = fv.d_data;
+            hkp.case_preds[p].d_valid = fv.d_valid;
+            hkp.case_preds[p].val = norm.case_preds[p].vals[0];
+            hkp.case_preds[p].op = norm.case_preds[p].op;
+            hkp.case_preds[p].width = fv.width;
         }
     }
     if (!res.FlushPendingUnpacks(ba, stream)) return -1;
@@ -3122,6 +3303,9 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
                         hipMemcpyHostToDevice, stream) != hipSuccess) ||
         (spec->num_str_keys >= 2u &&
          hipMemcpyAsync(d_rg_s1, h_s1.data(), static_cast<size_t>(num_rgs) * sizeof(SparseStrDev),
+                        hipMemcpyHostToDevice, stream) != hipSuccess) ||
+        (case_else_len > 0u &&
+         hipMemcpyAsync(d_case_else, norm.case_else_bytes, case_else_len,
                         hipMemcpyHostToDevice, stream) != hipSuccess) ||
         hipMemsetAsync(d_meta, 0, 72u * sizeof(uint32_t), stream) != hipSuccess) {
         return -1;
@@ -3150,7 +3334,7 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
     }
     const uint32_t surv_cnt = h_meta[0];
     if (h_meta[1] != 0u || surv_cnt > surv_cap) {
-        return ResSparseSelectiveGroupedFallback(spec, rg_ids, num_rgs, rg_starts, rg_counts, res,
+        return ResSparseSelectiveGroupedFallback(&norm, rg_ids, num_rgs, rg_starts, rg_counts, res,
                                                  sc, emit, user_ctx);
     }
     if (surv_cnt == 0u) return 0;
@@ -3197,7 +3381,7 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
     }
 
     if (!grouped_ok) {
-        return ResSparseSelectiveGroupedFallback(spec, rg_ids, num_rgs, rg_starts, rg_counts, res,
+        return ResSparseSelectiveGroupedFallback(&norm, rg_ids, num_rgs, rg_starts, rg_counts, res,
                                                  sc, emit, user_ctx);
     }
     if (h_ng == 0u) return 0;
@@ -3254,14 +3438,14 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
     }
 
     if (est_collect > kSparseSelMaxDirectCands) {
-        return ResSparseSelectiveGroupedFallback(spec, rg_ids, num_rgs, rg_starts, rg_counts, res,
+        return ResSparseSelectiveGroupedFallback(&norm, rg_ids, num_rgs, rg_starts, rg_counts, res,
                                                  sc, emit, user_ctx);
     }
 
     const uint32_t collect_cap = std::max<uint32_t>(est_collect, 256u);
     BatchedSelCand *d_cands = ba.Alloc<BatchedSelCand>(collect_cap);
     if (!d_cands) {
-        return ResSparseSelectiveGroupedFallback(spec, rg_ids, num_rgs, rg_starts, rg_counts, res,
+        return ResSparseSelectiveGroupedFallback(&norm, rg_ids, num_rgs, rg_starts, rg_counts, res,
                                                  sc, emit, user_ctx);
     }
     if (hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
@@ -3277,7 +3461,7 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
     const uint32_t cand_cnt = h_meta[0];
     if (cand_cnt == 0u || cand_cnt > collect_cap) {
         return (cand_cnt == 0u) ? 0
-                                : ResSparseSelectiveGroupedFallback(spec, rg_ids, num_rgs,
+                                : ResSparseSelectiveGroupedFallback(&norm, rg_ids, num_rgs,
                                                                     rg_starts, rg_counts, res, sc,
                                                                     emit, user_ctx);
     }
@@ -3352,11 +3536,11 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
     if (begin > 0u) {
         std::nth_element(h_cands.begin(), h_cands.begin() + begin, h_cands.end(), pfx_less);
     }
-    if (end - 1u > begin) {
+    const BatchedSelCand pivot_lo = h_cands[begin];
+    if (end - 1u > begin || (begin == 0u && cand_cnt > 1u)) {
         std::nth_element(h_cands.begin() + begin, h_cands.begin() + (end - 1u), h_cands.end(),
                          pfx_less);
     }
-    const BatchedSelCand pivot_lo = h_cands[begin];
     const BatchedSelCand pivot_hi = h_cands[end - 1u];
 
     size_t tie_lo = begin;
@@ -3385,8 +3569,8 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
     std::vector<std::string> s0_strs, s1_strs;
     std::vector<uint8_t> s0_nulls, s1_nulls;
     if (spec->num_str_keys >= 1u) {
-        // Only fetch str0 for rows where cact != 0; inactive CASE rows evaluate to "".
-        if (spec->has_case_str0) {
+        // Only fetch str0 for rows where cact != 0; inactive CASE rows evaluate to case_else_bytes.
+        if (norm.num_case_preds > 0u) {
             std::vector<uint32_t> a_idx, a_rgs, a_lrs;
             a_idx.reserve(fetch_n);
             a_rgs.reserve(fetch_n);
@@ -3398,7 +3582,9 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
                     a_lrs.push_back(f_lrs[i]);
                 }
             }
-            s0_strs.assign(fetch_n, std::string());
+            const std::string case_else_str(
+                reinterpret_cast<const char *>(norm.case_else_bytes), case_else_len);
+            s0_strs.assign(fetch_n, case_else_str);
             s0_nulls.assign(fetch_n, 0u);
             if (!a_idx.empty()) {
                 std::vector<std::string> tmp_s;
@@ -3490,6 +3676,27 @@ int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
         if (emit(user_ctx, c.ik, c.ivmask, p0, l0, n0, p1, l1, n1, c.count) != 0) return -1;
     }
     return 0;
+}
+
+int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
+                              const uint32_t *rg_ids, uint32_t num_rgs,
+                              ResSelectiveGroupEmitFn emit, void *user_ctx) {
+    if (!spec) return -1;
+    ResSelectiveGroupSpecV2 v2{};
+    v2.base = *spec;
+    if (spec->has_case_str0 != 0) {
+        v2.num_case_preds = 2u;
+        v2.case_preds[0].col_idx = spec->case_col0;
+        v2.case_preds[0].op = RP_EQ;
+        v2.case_preds[0].in_count = 1;
+        v2.case_preds[0].vals[0] = spec->case_val0;
+        v2.case_preds[1].col_idx = spec->case_col1;
+        v2.case_preds[1].op = RP_EQ;
+        v2.case_preds[1].in_count = 1;
+        v2.case_preds[1].vals[0] = spec->case_val1;
+        v2.case_else_len = 0u;
+    }
+    return ResSparseSelectiveGroupedV2(&v2, rg_ids, num_rgs, emit, user_ctx);
 }
 
 // ============================================================================

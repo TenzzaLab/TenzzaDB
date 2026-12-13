@@ -206,7 +206,10 @@ int GetRegArity(const TqexExprInstr &ins) {
     case TQEX_EOP_NOT:
     case TQEX_EOP_CAST:
     case TQEX_EOP_EXTRACT_YEAR:
+    case TQEX_EOP_DATE_TRUNC_SECOND:
     case TQEX_EOP_DATE_TRUNC_MINUTE:
+    case TQEX_EOP_DATE_TRUNC_HOUR:
+    case TQEX_EOP_DATE_TRUNC_DAY:
     case TQEX_EOP_EXTRACT_MINUTE:
     case TQEX_EOP_REFERENCE:
     case TQEX_EOP_IS_NULL:
@@ -613,19 +616,29 @@ public:
         }
 
         if (lname == "regexp_replace" && fn.children.size() == 3 &&
+            fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+            fn.return_type.id() == LogicalTypeId::VARCHAR &&
             IsDirectColumnExpr(*fn.children[0])) {
+            const std::string in_coll = StringType::GetCollation(fn.children[0]->return_type);
+            if (!in_coll.empty()) return FailCollation(in_coll);
+            const std::string out_coll = StringType::GetCollation(fn.return_type);
+            if (!out_coll.empty()) return FailCollation(out_coll);
             bool p_null = false, r_null = false;
             std::string pat, rep;
+            TqexDelimitedCaptureSpec cap_spec;
             if (TryExtractConstVarchar(*fn.children[1], p_null, pat) &&
                 TryExtractConstVarchar(*fn.children[2], r_null, rep) &&
                 !p_null && !r_null &&
-                pat == "^https?://(?:www\\.)?([^/]+)/.*$" && rep == "\\1") {
+                ParseAnchoredDelimitedCapture(pat, rep, cap_spec)) {
                 handled = true;
                 uint8_t col_idx = 0;
                 if (!FindOrAddInputColumn(*fn.children[0], col_idx)) return false;
                 LoweredStringOp op;
                 op.op_kind = TQEX_STR_OP_HOST_EXTRACT;
                 op.input_col_index = col_idx;
+                op.has_capture_spec = true;
+                op.capture_spec = cap_spec;
+                op.is_default_url_capture = IsDefaultUrlCaptureSpec(cap_spec);
                 out.produces_varchar = true;
                 return EmitStringOpRef(op, TQEX_TCR_VARCHAR, 0u, out_reg);
             }
@@ -639,6 +652,7 @@ public:
         handled = false;
         const Expression *arg = nullptr;
         TqexExprOp op = TQEX_EOP_EXTRACT_YEAR;
+        bool is_date_trunc = false;
         if (lname == "year" && fn.children.size() == 1) {
             handled = true; arg = fn.children[0].get(); op = TQEX_EOP_EXTRACT_YEAR;
         } else if (lname == "minute" && fn.children.size() == 1) {
@@ -652,28 +666,52 @@ public:
             const bool is_trunc = (lname == "date_trunc" || lname == "datetrunc");
             if (!is_trunc && (lu == "year" || lu == "years")) {
                 handled = true; arg = fn.children[1].get(); op = TQEX_EOP_EXTRACT_YEAR;
-            } else if (lu == "minute" || lu == "minutes") {
-                handled = true; arg = fn.children[1].get();
-                op = is_trunc ? TQEX_EOP_DATE_TRUNC_MINUTE : TQEX_EOP_EXTRACT_MINUTE;
+            } else if (!is_trunc && (lu == "minute" || lu == "minutes")) {
+                handled = true; arg = fn.children[1].get(); op = TQEX_EOP_EXTRACT_MINUTE;
+            } else if (is_trunc && (lu == "second" || lu == "seconds")) {
+                handled = true; is_date_trunc = true; arg = fn.children[1].get();
+                op = TQEX_EOP_DATE_TRUNC_SECOND;
+            } else if (is_trunc && (lu == "minute" || lu == "minutes")) {
+                handled = true; is_date_trunc = true; arg = fn.children[1].get();
+                op = TQEX_EOP_DATE_TRUNC_MINUTE;
+            } else if (is_trunc && (lu == "hour" || lu == "hours")) {
+                handled = true; is_date_trunc = true; arg = fn.children[1].get();
+                op = TQEX_EOP_DATE_TRUNC_HOUR;
+            } else if (is_trunc && (lu == "day" || lu == "days")) {
+                handled = true; is_date_trunc = true; arg = fn.children[1].get();
+                op = TQEX_EOP_DATE_TRUNC_DAY;
             }
         }
         if (!handled) return true;
 
         const LogicalTypeId sid = arg->return_type.id();
-        const bool ok = (op == TQEX_EOP_EXTRACT_YEAR)
-                            ? (sid == LogicalTypeId::DATE || sid == LogicalTypeId::TIMESTAMP ||
-                               sid == LogicalTypeId::TIMESTAMP_TZ)
-                            : (sid == LogicalTypeId::TIMESTAMP || sid == LogicalTypeId::TIMESTAMP_TZ);
+        const LogicalTypeId rid = fn.return_type.id();
+        bool ok = false;
+        if (is_date_trunc) {
+            ok = (sid == LogicalTypeId::TIMESTAMP) &&
+                 ((op == TQEX_EOP_DATE_TRUNC_DAY) ? (rid == LogicalTypeId::DATE)
+                                                  : (rid == LogicalTypeId::TIMESTAMP));
+        } else if (op == TQEX_EOP_EXTRACT_YEAR) {
+            ok = (sid == LogicalTypeId::DATE || sid == LogicalTypeId::TIMESTAMP ||
+                  sid == LogicalTypeId::TIMESTAMP_TZ);
+        } else {
+            ok = (sid == LogicalTypeId::TIMESTAMP || sid == LogicalTypeId::TIMESTAMP_TZ);
+        }
         if (!ok) {
             return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
-                        "unsupported temporal argument type: " + arg->return_type.ToString());
+                        "unsupported temporal argument or return type: " +
+                            arg->return_type.ToString() + " -> " + fn.return_type.ToString());
         }
         uint8_t creg = 0;
         if (!LowerNode(*arg, creg)) return false;
         TqexTcrDType src_dt = TQEX_TCR_I64, dst_dt = TQEX_TCR_I64;
         uint8_t dw = 0, ds = 0;
         ExprProgramLowerer::TryMapLogicalTypeToTcrDType(arg->return_type, src_dt, dw, ds);
-        ExprProgramLowerer::TryMapLogicalTypeToTcrDType(fn.return_type, dst_dt, dw, ds);
+        if (is_date_trunc) {
+            dst_dt = (op == TQEX_EOP_DATE_TRUNC_DAY) ? TQEX_TCR_I32 : TQEX_TCR_I64;
+        } else {
+            ExprProgramLowerer::TryMapLogicalTypeToTcrDType(fn.return_type, dst_dt, dw, ds);
+        }
         return EmitInstr(
             MakeInstr(op, dst_dt, creg, 0u, 0u, 0u, static_cast<uint8_t>(src_dt)), out_reg);
     }
@@ -1055,6 +1093,213 @@ private:
 // ---------------------------------------------------------------------------
 // Public API Implementations
 // ---------------------------------------------------------------------------
+
+namespace {
+
+bool IsAllowedCaptureEscapeChar(char c) {
+    return c == '.' || c == '/' || c == '-' || c == '?' ||
+           c == ':' || c == '\\' || c == '_' || c == '@' || c == '+';
+}
+
+bool IsRegexMetaChar(char c) {
+    return c == '[' || c == ']' || c == '(' || c == ')' ||
+           c == '*' || c == '+' || c == '{' || c == '}' ||
+           c == '|' || c == '.' || c == '^' || c == '$' ||
+           c == '?' || c == '\\';
+}
+
+bool ReadCaptureLiteralByte(const std::string &pat, size_t &pos, size_t limit,
+                            uint8_t &out_byte) {
+    if (pos >= limit) return false;
+    if (pat[pos] == '\\') {
+        if (pos + 1 >= limit || !IsAllowedCaptureEscapeChar(pat[pos + 1])) return false;
+        out_byte = static_cast<uint8_t>(pat[pos + 1]);
+        pos += 2;
+        return true;
+    }
+    if (IsRegexMetaChar(pat[pos])) return false;
+    out_byte = static_cast<uint8_t>(pat[pos]);
+    pos += 1;
+    return true;
+}
+
+} // namespace
+
+bool ParseAnchoredDelimitedCapture(const std::string &pattern,
+                                   const std::string &replacement,
+                                   TqexDelimitedCaptureSpec &out_spec) {
+    std::memset(&out_spec, 0, sizeof(out_spec));
+    if (replacement != "\\1") return false;
+    const size_t n = pattern.size();
+    if (n < 12 || pattern[0] != '^' ||
+        pattern[n - 3] != '.' || pattern[n - 2] != '*' || pattern[n - 1] != '$') {
+        return false;
+    }
+    const size_t end = n - 3;
+    size_t pos = 1;
+
+    // 1. Parse <prefix_seq>: 0..32 literal bytes with 0..2 optional single-char '?' quantifiers.
+    struct PrefixTok {
+        uint8_t ch;
+        bool opt;
+    };
+    PrefixTok toks[32];
+    size_t tok_count = 0;
+    size_t opt_indices[2] = {0, 0};
+    size_t opt_count = 0;
+    while (pos < end && pattern[pos] != '(') {
+        uint8_t b = 0;
+        if (!ReadCaptureLiteralByte(pattern, pos, end, b)) return false;
+        if (tok_count >= 32) return false;
+        bool is_opt = false;
+        if (pos < end && pattern[pos] == '?') {
+            if (opt_count >= 2) return false;
+            is_opt = true;
+            opt_indices[opt_count++] = tok_count;
+            pos += 1;
+        }
+        toks[tok_count].ch = b;
+        toks[tok_count].opt = is_opt;
+        ++tok_count;
+    }
+    if (pos >= end || pattern[pos] != '(') return false;
+
+    // 2. Parse optional non-capturing literal group (?:<opt_lit>)? (1..16 literal bytes).
+    uint8_t opt_bytes[16];
+    uint8_t opt_len = 0;
+    if (pos + 3 <= end && pattern[pos] == '(' && pattern[pos + 1] == '?' &&
+        pattern[pos + 2] == ':') {
+        pos += 3;
+        while (pos < end && pattern[pos] != ')') {
+            uint8_t b = 0;
+            if (!ReadCaptureLiteralByte(pattern, pos, end, b)) return false;
+            if (opt_len >= 16) return false;
+            opt_bytes[opt_len++] = b;
+        }
+        if (opt_len == 0 || pos + 2 > end || pattern[pos] != ')' || pattern[pos + 1] != '?') {
+            return false;
+        }
+        pos += 2;
+    }
+
+    // 3. Parse capture group ([^<stop_char>]+).
+    if (pos + 3 >= end || pattern[pos] != '(' || pattern[pos + 1] != '[' ||
+        pattern[pos + 2] != '^') {
+        return false;
+    }
+    pos += 3;
+    uint8_t stop_byte = 0;
+    if (pos < end && pattern[pos] == '\\') {
+        if (pos + 1 >= end || !IsAllowedCaptureEscapeChar(pattern[pos + 1])) return false;
+        stop_byte = static_cast<uint8_t>(pattern[pos + 1]);
+        pos += 2;
+    } else if (pos < end) {
+        const char c = pattern[pos];
+        if (c == ']' || c == '[' || c == '^' || c == '\\') return false;
+        stop_byte = static_cast<uint8_t>(c);
+        pos += 1;
+    } else {
+        return false;
+    }
+    if (stop_byte < 0x01u || stop_byte > 0x7Fu || stop_byte == static_cast<uint8_t>('\n')) {
+        return false;
+    }
+    if (pos + 3 > end || pattern[pos] != ']' || pattern[pos + 1] != '+' ||
+        pattern[pos + 2] != ')') {
+        return false;
+    }
+    pos += 3;
+
+    // 4. Trailing literal delimiter immediately before .*$ must equal <stop_char>.
+    uint8_t delim_byte = 0;
+    if (!ReadCaptureLiteralByte(pattern, pos, end, delim_byte)) return false;
+    if (delim_byte != stop_byte || pos != end) return false;
+
+    // 5. Reject <opt_lit> containing <stop_char> or newline (required for O(n) RE2 equivalence).
+    for (uint8_t i = 0; i < opt_len; ++i) {
+        if (opt_bytes[i] == stop_byte || opt_bytes[i] == static_cast<uint8_t>('\n')) {
+            return false;
+        }
+    }
+
+    // 6. Expand <prefix_seq> in RE2 leftmost-greedy priority (1..4 exact literal prefixes).
+    const unsigned combos = 1u << opt_count;
+    uint8_t out_count = 0;
+    for (int mask = static_cast<int>(combos) - 1; mask >= 0; --mask) {
+        uint8_t buf[32];
+        uint8_t len = 0;
+        for (size_t i = 0; i < tok_count; ++i) {
+            bool keep = true;
+            if (toks[i].opt) {
+                for (size_t k = 0; k < opt_count; ++k) {
+                    if (opt_indices[k] == i) {
+                        const unsigned bit = 1u << (opt_count - 1u - k);
+                        keep = ((static_cast<unsigned>(mask) & bit) != 0u);
+                        break;
+                    }
+                }
+            }
+            if (keep) {
+                if (len >= 32) return false;
+                buf[len++] = toks[i].ch;
+            }
+        }
+        bool dup = false;
+        for (uint8_t p = 0; p < out_count; ++p) {
+            if (out_spec.prefix_lens[p] == len &&
+                (len == 0 || std::memcmp(out_spec.prefixes[p], buf, len) == 0)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            out_spec.prefix_lens[out_count] = len;
+            if (len > 0) std::memcpy(out_spec.prefixes[out_count], buf, len);
+            ++out_count;
+        }
+    }
+    if (out_count == 0 || out_count > 4) return false;
+    out_spec.num_prefixes = out_count;
+    out_spec.opt_prefix_len = opt_len;
+    if (opt_len > 0) std::memcpy(out_spec.opt_prefix, opt_bytes, opt_len);
+    out_spec.stop_char = stop_byte;
+    out_spec.flags = 0u;
+    return true;
+}
+
+bool IsDefaultUrlCaptureSpec(const TqexDelimitedCaptureSpec &spec) {
+    return spec.num_prefixes == 2u &&
+           spec.prefix_lens[0] == 8u &&
+           std::memcmp(spec.prefixes[0], "https://", 8) == 0 &&
+           spec.prefix_lens[1] == 7u &&
+           std::memcmp(spec.prefixes[1], "http://", 7) == 0 &&
+           spec.opt_prefix_len == 4u &&
+           std::memcmp(spec.opt_prefix, "www.", 4) == 0 &&
+           spec.stop_char == static_cast<uint8_t>('/') &&
+           spec.flags == 0u;
+}
+
+bool DelimitedCaptureSpecEquals(const TqexDelimitedCaptureSpec &a,
+                                const TqexDelimitedCaptureSpec &b) {
+    if (a.num_prefixes != b.num_prefixes ||
+        a.opt_prefix_len != b.opt_prefix_len ||
+        a.stop_char != b.stop_char ||
+        a.flags != b.flags) {
+        return false;
+    }
+    if (a.opt_prefix_len > 0u &&
+        std::memcmp(a.opt_prefix, b.opt_prefix, a.opt_prefix_len) != 0) {
+        return false;
+    }
+    for (uint8_t i = 0; i < a.num_prefixes && i < 4u; ++i) {
+        if (a.prefix_lens[i] != b.prefix_lens[i]) return false;
+        if (a.prefix_lens[i] > 0u &&
+            std::memcmp(a.prefixes[i], b.prefixes[i], a.prefix_lens[i]) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
 
 const char *ExprVariantHintToRegistryId(TqexExprVariantHint hint) {
     switch (hint) {

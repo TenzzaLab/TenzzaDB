@@ -136,6 +136,10 @@ void ApplyPreparedStringCase(const NativePlan &plan,
         return;
     }
     const auto &spec = *plan.string_case;
+    if (!spec.is_legacy_zero_empty_pair) {
+        throw InternalException(
+            "non-legacy generalized string CASE cannot execute via legacy ApplyPreparedStringCase");
+    }
     const idx_t inputs[] = {spec.cond_left_input_index,
                             spec.cond_right_input_index,
                             spec.source_input_index,

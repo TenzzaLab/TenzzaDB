@@ -388,9 +388,54 @@ TcrDeviceColumn EvaluateStringOpOnGpu(TcrExecRuntimeState &state, const LoweredS
                                                    varchar_cap, true, state.device_id);
         const TqexTcrColumnView src_view = src_col.MakeView();
         TqexTcrColumnView dst_view = dst.MakeMutableView();
-        const int32_t rc = api.string_tcr_flat_eval(
-            &src_view, static_cast<int32_t>(op.op_kind), pat_ptr, slice_ptr, &dst_view,
-            state.device_id);
+        const bool is_compressed_src =
+            (src_view.storage_kind == TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF ||
+             src_view.storage_kind == TQEX_TCR_STORAGE_VARCHAR_DICT_REF);
+        const bool want_capture_v2 =
+            (op.op_kind == TQEX_STR_OP_HOST_EXTRACT && op.has_capture_spec);
+        int32_t rc = TQEX_STRING_ERR_UNSUPPORTED_OP;
+        if (is_compressed_src) {
+            if (want_capture_v2) {
+                if (api.string_eval_compressed_v2 != nullptr) {
+                    rc = api.string_eval_compressed_v2(
+                        &src_view, static_cast<int32_t>(op.op_kind), pat_ptr, slice_ptr,
+                        &op.capture_spec, &dst_view, state.device_id);
+                } else if (op.is_default_url_capture && api.string_eval_compressed != nullptr) {
+                    rc = api.string_eval_compressed(
+                        &src_view, static_cast<int32_t>(op.op_kind), pat_ptr, slice_ptr,
+                        &dst_view, state.device_id);
+                } else {
+                    throw NotImplementedException(
+                        "tqex_string_eval_compressed_v2 unavailable for parameterized delimited capture");
+                }
+            } else if (api.string_eval_compressed != nullptr) {
+                rc = api.string_eval_compressed(
+                    &src_view, static_cast<int32_t>(op.op_kind), pat_ptr, slice_ptr,
+                    &dst_view, state.device_id);
+            } else {
+                throw NotImplementedException(
+                    "tqex_string_eval_compressed_v1 unavailable for compressed string op");
+            }
+        } else {
+            if (want_capture_v2) {
+                if (api.string_tcr_flat_eval_v2 != nullptr) {
+                    rc = api.string_tcr_flat_eval_v2(
+                        &src_view, static_cast<int32_t>(op.op_kind), pat_ptr, slice_ptr,
+                        &op.capture_spec, &dst_view, state.device_id);
+                } else if (op.is_default_url_capture && api.string_tcr_flat_eval != nullptr) {
+                    rc = api.string_tcr_flat_eval(
+                        &src_view, static_cast<int32_t>(op.op_kind), pat_ptr, slice_ptr,
+                        &dst_view, state.device_id);
+                } else {
+                    throw NotImplementedException(
+                        "tqex_string_tcr_flat_eval_v2 unavailable for parameterized delimited capture");
+                }
+            } else {
+                rc = api.string_tcr_flat_eval(
+                    &src_view, static_cast<int32_t>(op.op_kind), pat_ptr, slice_ptr, &dst_view,
+                    state.device_id);
+            }
+        }
         if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL && out_dtype == TQEX_TCR_VARCHAR &&
             attempt == 0) {
             varchar_cap = std::max<uint64_t>(dst_view.byte_count, varchar_cap * 2ULL);
@@ -405,7 +450,9 @@ TcrDeviceColumn EvaluateStringOpOnGpu(TcrExecRuntimeState &state, const LoweredS
         if (dst.dtype == TQEX_TCR_VARCHAR) {
             EnsureVarcharLengthsOnGpu(dst, state.device_id);
         }
-        state.RecordVariant("str.s2_tcr_flat", "string_tcr_flat");
+        state.RecordVariant(is_compressed_src ? "str.s1_compressed" : "str.s2_tcr_flat",
+                            is_compressed_src ? "filtered_string_contains_count"
+                                              : "string_tcr_flat");
         state.RecordKernelLaunch(1ULL);
         return dst;
     }
@@ -825,7 +872,38 @@ TcrDeviceColumn EvaluateFunctionRecursiveOnGpu(TcrExecRuntimeState &state,
         }
     }
 
-    // 2. Temporal EXTRACT YEAR / MINUTE / DATE_TRUNC MINUTE on GPU.
+    if (lname == "regexp_replace" && fn.children.size() == 3 &&
+        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+        fn.return_type.id() == LogicalTypeId::VARCHAR) {
+        const std::string in_coll = StringType::GetCollation(fn.children[0]->return_type);
+        if (!in_coll.empty()) {
+            throw NotImplementedException("NON_BINARY_COLLATION: " + in_coll);
+        }
+        const std::string out_coll = StringType::GetCollation(fn.return_type);
+        if (!out_coll.empty()) {
+            throw NotImplementedException("NON_BINARY_COLLATION: " + out_coll);
+        }
+        bool p_null = false;
+        bool r_null = false;
+        std::string pat;
+        std::string rep;
+        TqexDelimitedCaptureSpec cap_spec;
+        if (TryExtractConstString(*fn.children[1], p_null, pat) &&
+            TryExtractConstString(*fn.children[2], r_null, rep) && !p_null && !r_null &&
+            ParseAnchoredDelimitedCapture(pat, rep, cap_spec)) {
+            TcrDeviceColumn hay = EvaluateExprOnGpu(state, input, *fn.children[0], site);
+            LoweredStringOp sop;
+            sop.op_kind = TQEX_STR_OP_HOST_EXTRACT;
+            sop.has_capture_spec = true;
+            sop.capture_spec = cap_spec;
+            sop.is_default_url_capture = IsDefaultUrlCaptureSpec(cap_spec);
+            TcrDeviceColumn res = EvaluateStringOpOnGpu(state, sop, hay);
+            res.logical_type = fn.return_type;
+            return res;
+        }
+    }
+
+    // 2. Temporal EXTRACT YEAR / MINUTE / generalized DATE_TRUNC (SECOND/MINUTE/HOUR/DAY) on GPU.
     if (lname == "year" && fn.children.size() == 1) {
         const LogicalTypeId cid = fn.children[0]->return_type.id();
         if (cid == LogicalTypeId::DATE || cid == LogicalTypeId::TIMESTAMP ||
@@ -855,15 +933,44 @@ TcrDeviceColumn EvaluateFunctionRecursiveOnGpu(TcrExecRuntimeState &state,
                 return EvalUnaryVmOp(state, TQEX_EOP_EXTRACT_YEAR, child, fn.return_type, out_dt,
                                      0u, static_cast<uint8_t>(child.dtype));
             }
-            if ((lu == "minute" || lu == "minutes") &&
+            if (!is_trunc && (lu == "minute" || lu == "minutes") &&
                 (cid == LogicalTypeId::TIMESTAMP || cid == LogicalTypeId::TIMESTAMP_TZ)) {
                 TcrDeviceColumn child = EvaluateExprOnGpu(state, input, *fn.children[1], site);
                 TqexTcrDType out_dt = TQEX_TCR_I64;
                 TryMapLogicalTypeToBridgeDType(fn.return_type, out_dt);
-                return EvalUnaryVmOp(state,
-                                     is_trunc ? TQEX_EOP_DATE_TRUNC_MINUTE : TQEX_EOP_EXTRACT_MINUTE,
-                                     child, fn.return_type, out_dt, 0u,
-                                     static_cast<uint8_t>(child.dtype));
+                return EvalUnaryVmOp(state, TQEX_EOP_EXTRACT_MINUTE, child, fn.return_type, out_dt,
+                                     0u, static_cast<uint8_t>(child.dtype));
+            }
+            if (is_trunc && cid == LogicalTypeId::TIMESTAMP) {
+                TqexExprOp trunc_op = TQEX_EOP_DATE_TRUNC_MINUTE;
+                TqexTcrDType expected_dt = TQEX_TCR_I64;
+                bool matched_trunc = false;
+                if ((lu == "second" || lu == "seconds") &&
+                    fn.return_type.id() == LogicalTypeId::TIMESTAMP) {
+                    trunc_op = TQEX_EOP_DATE_TRUNC_SECOND;
+                    expected_dt = TQEX_TCR_I64;
+                    matched_trunc = true;
+                } else if ((lu == "minute" || lu == "minutes") &&
+                           fn.return_type.id() == LogicalTypeId::TIMESTAMP) {
+                    trunc_op = TQEX_EOP_DATE_TRUNC_MINUTE;
+                    expected_dt = TQEX_TCR_I64;
+                    matched_trunc = true;
+                } else if ((lu == "hour" || lu == "hours") &&
+                           fn.return_type.id() == LogicalTypeId::TIMESTAMP) {
+                    trunc_op = TQEX_EOP_DATE_TRUNC_HOUR;
+                    expected_dt = TQEX_TCR_I64;
+                    matched_trunc = true;
+                } else if ((lu == "day" || lu == "days") &&
+                           fn.return_type.id() == LogicalTypeId::DATE) {
+                    trunc_op = TQEX_EOP_DATE_TRUNC_DAY;
+                    expected_dt = TQEX_TCR_I32;
+                    matched_trunc = true;
+                }
+                if (matched_trunc) {
+                    TcrDeviceColumn child = EvaluateExprOnGpu(state, input, *fn.children[1], site);
+                    return EvalUnaryVmOp(state, trunc_op, child, fn.return_type, expected_dt, 0u,
+                                         static_cast<uint8_t>(child.dtype));
+                }
             }
         }
     }

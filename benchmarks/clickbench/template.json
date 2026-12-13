@@ -8,7 +8,6 @@
     "C++",
     "column-oriented",
     "DuckDB derivative",
-    "embedded",
-    "in-memory"
+    "embedded"
   ]
 }

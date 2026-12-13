@@ -212,6 +212,113 @@ def test_anti_hack_skips_tilelang_tests_and_build_dirs(tmp_path: Path):
     assert "scanned 1 production files with 0 anti-hack violations" in proc.stdout
 
 
+def test_anti_hack_passes_on_real_repo():
+    proc = _run_cli(ANTI_HACK_SCRIPT, "--root", str(PROJECT_ROOT))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "0 anti-hack violations" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "snippet", "expected_rule"),
+    [
+        (
+            "duckdb_extension/src/planner/native_plan_string.cpp",
+            "bool TryLowerRefererDomainTransform();\n",
+            "Referer",
+        ),
+        (
+            "duckdb_extension/src/planner/native_plan_string.cpp",
+            "idx_t referer_index = 0;\n",
+            "Referer",
+        ),
+        (
+            "duckdb_extension/src/planner/native_plan_string.cpp",
+            "idx_t GetRefererCol();\n",
+            "Referer",
+        ),
+        (
+            "duckdb_extension/src/runtime/exec_core.cpp",
+            "idx_t GetSearchPhraseCol();\n",
+            "SearchPhrase",
+        ),
+        (
+            "duckdb_extension/src/runtime/exec_core.cpp",
+            "idx_t search_phrase_col = 0;\n",
+            "SearchPhrase",
+        ),
+        ("native/src/operator.hip", "uint64_t WatchIDCol = 0;\n", "WatchID"),
+        ("native/src/operator.hip", "uint64_t watch_id_col = 0;\n", "WatchID"),
+        ("native/src/operator.hip", "uint32_t ClientIPCol = 0;\n", "ClientIP"),
+        ("native/src/operator.hip", "uint32_t my_client_ip = 0;\n", "ClientIP"),
+        (
+            "native/src/operator.hip",
+            "int SearchEngineIDFilter = 0;\n",
+            "SearchEngineID",
+        ),
+        (
+            "native/src/operator.hip",
+            "int search_engine_id_col = 0;\n",
+            "SearchEngineID",
+        ),
+        ("native/src/operator.hip", "int AdvEngineIDFilter = 0;\n", "AdvEngineID"),
+        ("native/src/operator.hip", "int64_t GetUserIDCol = 0;\n", "UserID"),
+        ("native/src/operator.hip", "int64_t my_user_id = 0;\n", "UserID"),
+        ("native/src/operator.hip", "int32_t CounterIDCol = 0;\n", "CounterID"),
+        ("native/src/operator.hip", "int32_t counter_id_col = 0;\n", "CounterID"),
+        ("native/src/operator.hip", "int32_t EventDateCol = 0;\n", "EventDate"),
+        ("native/src/operator.hip", "int64_t event_time_col = 0;\n", "EventTime"),
+        (
+            "native/src/operator.hip",
+            "int16_t ResolutionWidthCol = 0;\n",
+            "ResolutionWidth",
+        ),
+        (
+            "native/src/operator.hip",
+            "int8_t TraficSourceIDCol = 0;\n",
+            "TraficSourceID",
+        ),
+        (
+            "native/src/operator.hip",
+            "const char *MobilePhoneModelCol = nullptr;\n",
+            "MobilePhoneModel",
+        ),
+        ("native/src/operator.hip", "uint64_t URLHashCol = 0;\n", "URLHash"),
+        ("native/src/operator.hip", "uint64_t url_hash_key = 0;\n", "URLHash"),
+    ],
+)
+def test_anti_hack_rejects_compound_benchmark_identifiers(
+    tmp_path: Path, rel_path: str, snippet: str, expected_rule: str
+):
+    _write(tmp_path, rel_path, snippet)
+    proc = _run_cli(ANTI_HACK_SCRIPT, "--root", str(tmp_path))
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert f"{rel_path}:1: [{expected_rule}]" in proc.stdout
+
+
+def test_anti_hack_allows_benign_lookalike_identifiers(tmp_path: Path):
+    _write(
+        tmp_path,
+        "duckdb_extension/src/planner/generic_plan.cpp",
+        (
+            "int reference_count = 0;\n"
+            "const char *referrer_url = nullptr;\n"
+            "int ref_count = 0;\n"
+            "void *user_ctx = nullptr;\n"
+            "int user_idx = 0;\n"
+            "int counter_idx = 0;\n"
+            "int CounterIdx = 0;\n"
+            "int watch_idx = 0;\n"
+            "int client_ipc = 0;\n"
+            "struct EventTimer { double event_timer = 0.0; };\n"
+            "uint64_t curl_hash = 0;\n"
+            "// Safe for wave32 and wave64 wavefronts.\n"
+        ),
+    )
+    proc = _run_cli(ANTI_HACK_SCRIPT, "--root", str(tmp_path))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "0 anti-hack violations" in proc.stdout
+
+
 # ---------------------------------------------------------------------------
 # 2. check_rocm_portability.py
 # ---------------------------------------------------------------------------

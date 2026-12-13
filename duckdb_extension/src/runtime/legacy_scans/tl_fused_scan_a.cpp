@@ -1373,15 +1373,17 @@ bool TryTlStringKeyAggScan(ExecutionContext &ctx, const NativePlan &p,
     if (total_rows == 0 || total_rows > (1ull << 27)) {
         return false;
     }
+    const bool has_capture_spec = (host_tr != nullptr && host_tr->has_capture_spec);
+    const bool non_default_capture = (has_capture_spec && !host_tr->is_default_url_capture);
     const auto *api = p.aggregate_backend.Metadata()->StringKeyAggTLAPI();
-    if (!api) {
-        return false;
-    }
 #ifdef TQEX_PACKED_VARCHAR_130
     if (!scan.column_ids[src_col].IsVirtualColumn()) {
         auto &dt = table.Cast<DuckTableEntry>();
         const auto *store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-        if (store && store->res_string_key_agg && TqexGpuStoreEnabled() &&
+        const bool can_use_v2 = (store != nullptr && store->res_string_key_agg_v2 != nullptr);
+        const bool can_use_v1 = (store != nullptr && store->res_string_key_agg != nullptr &&
+                                 !non_default_capture);
+        if (store && (can_use_v2 || can_use_v1) && TqexGpuStoreEnabled() &&
             TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
             const StorageIndex col_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[src_col]);
             const uint64_t th = TqexGpuTableHash(dt);
@@ -1411,11 +1413,20 @@ bool TryTlStringKeyAggScan(ExecutionContext &ctx, const NativePlan &p,
                 const int32_t byte_len_r = (len_tr->kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH) ? 1 : 0;
                 const int32_t want_min_r = (min_idx != DConstants::INVALID_INDEX) ? 1 : 0;
                 const unsigned window_r = static_cast<unsigned>(p.grouped_limit + p.grouped_offset);
-                const int res_rc = store->res_string_key_agg(
-                    th, total_rows, static_cast<uint32_t>(col_si.GetPrimaryIndex()),
-                    do_host_r, byte_len_r, want_min_r, /*filter_nonempty=*/1,
-                    static_cast<uint64_t>(p.grouped_having_count_greater_than),
-                    p.grouped_order_descending[0] ? 1 : 0, window_r, res_emit_cb, &res_emitted);
+                int res_rc = -1;
+                if (has_capture_spec && store->res_string_key_agg_v2 != nullptr) {
+                    res_rc = store->res_string_key_agg_v2(
+                        th, total_rows, static_cast<uint32_t>(col_si.GetPrimaryIndex()),
+                        &host_tr->capture_spec, byte_len_r, want_min_r, /*filter_nonempty=*/1,
+                        static_cast<uint64_t>(p.grouped_having_count_greater_than),
+                        p.grouped_order_descending[0] ? 1 : 0, window_r, res_emit_cb, &res_emitted);
+                } else if (!non_default_capture && store->res_string_key_agg != nullptr) {
+                    res_rc = store->res_string_key_agg(
+                        th, total_rows, static_cast<uint32_t>(col_si.GetPrimaryIndex()),
+                        do_host_r, byte_len_r, want_min_r, /*filter_nonempty=*/1,
+                        static_cast<uint64_t>(p.grouped_having_count_greater_than),
+                        p.grouped_order_descending[0] ? 1 : 0, window_r, res_emit_cb, &res_emitted);
+                }
                 if (res_rc == 0) {
                     const idx_t begin = std::min<idx_t>(static_cast<idx_t>(p.grouped_offset), res_emitted.size());
                     const idx_t end = std::min<idx_t>(begin + static_cast<idx_t>(p.grouped_limit), res_emitted.size());
@@ -1447,7 +1458,7 @@ bool TryTlStringKeyAggScan(ExecutionContext &ctx, const NativePlan &p,
         }
     }
 #endif
-    if (state.resident_cache_build || !ScanFiltersPushed(p)) {
+    if (non_default_capture || !api || state.resident_cache_build || !ScanFiltersPushed(p)) {
         return false;
     }
 

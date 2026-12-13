@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Varchar dictionary analysis, string transforms, string-case keys, and string filter lowering.
 #include "planner/native_plan_internal.hpp"
+#include "planner/expr_program_lowerer.hpp"
 
 namespace duckdb {
 namespace tqex {
@@ -605,11 +606,17 @@ bool TryResolveGroupedScanBinding(const LogicalOperator &source,
 
 namespace {
 
-idx_t FindOrAddStringTransform(NativePlan &plan, idx_t input_index,
-                               int32_t kind, const LogicalType &output_type,
-                               int32_t output_scalar_type) {
+idx_t FindOrAddStringTransform(
+    NativePlan &plan, idx_t input_index, int32_t kind,
+    const LogicalType &output_type, int32_t output_scalar_type,
+    const TqexDelimitedCaptureSpec *capture_spec = nullptr,
+    bool is_default_url_capture = false) {
+    const bool has_capture = (capture_spec != nullptr);
     for (auto &transform : plan.string_transforms) {
-        if (transform.input_index == input_index && transform.kind == kind) {
+        if (transform.input_index == input_index && transform.kind == kind &&
+            transform.has_capture_spec == has_capture &&
+            (!has_capture ||
+             DelimitedCaptureSpecEquals(transform.capture_spec, *capture_spec))) {
             if (transform.output_type != output_type ||
                 transform.output_scalar_type != output_scalar_type) {
                 throw InternalException(
@@ -624,6 +631,11 @@ idx_t FindOrAddStringTransform(NativePlan &plan, idx_t input_index,
     transform.kind = kind;
     transform.output_scalar_type = output_scalar_type;
     transform.output_type = output_type;
+    if (has_capture) {
+        transform.has_capture_spec = true;
+        transform.capture_spec = *capture_spec;
+        transform.is_default_url_capture = is_default_url_capture;
+    }
     plan.string_transforms.push_back(std::move(transform));
     return plan.string_transforms.back().output_index;
 }
@@ -694,14 +706,14 @@ bool TryLowerLengthTransform(
     return true;
 }
 
-bool TryLowerRefererDomainTransform(
+bool TryLowerDelimitedCaptureTransform(
     const BoundFunctionExpression &function,
     const LogicalOperator &scan_source, const LogicalGet &get,
     NativePlan &plan, idx_t &output_index, string &error) {
     if (!StringUtil::CIEquals(function.function.name, "regexp_replace") ||
         function.children.size() != 3 ||
         function.return_type.id() != LogicalTypeId::VARCHAR) {
-        error = "native URL host-extract transform requires the exact three-argument REGEXP_REPLACE shape";
+        error = "native delimited capture transform requires three-argument REGEXP_REPLACE returning VARCHAR";
         return false;
     }
     idx_t scan_index = 0;
@@ -709,19 +721,25 @@ bool TryLowerRefererDomainTransform(
             *function.children[0], scan_source, get, scan_index, error)) {
         return false;
     }
+    if (!StringType::GetCollation(function.children[0]->return_type).empty() ||
+        !StringType::GetCollation(NativeScanColumnType(get, scan_index)).empty() ||
+        !StringType::GetCollation(function.return_type).empty()) {
+        error = "native delimited capture transform requires binary VARCHAR collation";
+        return false;
+    }
     for (idx_t constant_index = 1; constant_index < 3; constant_index++) {
         if (function.children[constant_index]->GetExpressionClass() !=
                 ExpressionClass::BOUND_CONSTANT ||
             function.children[constant_index]->return_type.id() !=
                 LogicalTypeId::VARCHAR) {
-            error = "native URL host-extract transform pattern and replacement must be non-null VARCHAR constants";
+            error = "native delimited capture transform pattern and replacement must be non-null VARCHAR constants";
             return false;
         }
         auto &constant =
             function.children[constant_index]->Cast<BoundConstantExpression>();
         if (constant.value.IsNull() ||
             constant.value.type().id() != LogicalTypeId::VARCHAR) {
-            error = "native URL host-extract transform pattern and replacement must be non-null VARCHAR constants";
+            error = "native delimited capture transform pattern and replacement must be non-null VARCHAR constants";
             return false;
         }
     }
@@ -731,100 +749,284 @@ bool TryLowerRefererDomainTransform(
     const auto replacement = function.children[2]
                                  ->Cast<BoundConstantExpression>()
                                  .value.GetValue<string>();
-    if (pattern != "^https?://(?:www\\.)?([^/]+)/.*$" ||
-        replacement != "\\1") {
-        error = "native URL host-extract transform supports only the standard URL host REGEXP_REPLACE pattern and \\1 replacement";
+    TqexDelimitedCaptureSpec capture_spec;
+    if (!ParseAnchoredDelimitedCapture(pattern, replacement, capture_spec)) {
+        error = "native delimited capture transform requires an anchored delimited-capture pattern and \\1 replacement";
         return false;
     }
+    const bool is_default_url = IsDefaultUrlCaptureSpec(capture_spec);
     output_index = FindOrAddStringTransform(
         plan, scan_index,
         TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT,
-        LogicalType::VARCHAR, TQEX_BATCH_SCALAR_STRING);
+        LogicalType::VARCHAR, TQEX_BATCH_SCALAR_STRING,
+        &capture_spec, is_default_url);
     return true;
 }
 
 namespace {
 
-bool IsExactNonNullIntegerZero(const Expression &expression) {
-    if (expression.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-        return false;
+int SignedIntWidthRank(LogicalTypeId id) {
+    switch (id) {
+    case LogicalTypeId::TINYINT: return 1;
+    case LogicalTypeId::SMALLINT: return 2;
+    case LogicalTypeId::INTEGER: return 3;
+    case LogicalTypeId::BIGINT: return 4;
+    default: return 0;
     }
-    auto &constant = expression.Cast<BoundConstantExpression>();
-    int64_t value = 0;
-    if (!TryGetExactSignedIntegerConstant(constant, value)) {
-        return false;
-    }
-    return value == 0;
 }
 
-bool TryResolveExactStringCaseColumn(
-    const Expression &expression, LogicalTypeId expected_type,
+bool IsSupportedStringCasePredColumnType(const LogicalType &type) {
+    switch (type.id()) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::DATE:
+    case LogicalTypeId::TIMESTAMP:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool MapStringCaseComparisonOp(ExpressionType type, int32_t &out_op) {
+    switch (type) {
+    case ExpressionType::COMPARE_EQUAL: out_op = 0; return true;               // RP_EQ
+    case ExpressionType::COMPARE_NOTEQUAL: out_op = 1; return true;            // RP_NE
+    case ExpressionType::COMPARE_LESSTHAN: out_op = 2; return true;            // RP_LT
+    case ExpressionType::COMPARE_LESSTHANOREQUALTO: out_op = 3; return true;   // RP_LE
+    case ExpressionType::COMPARE_GREATERTHAN: out_op = 4; return true;         // RP_GT
+    case ExpressionType::COMPARE_GREATERTHANOREQUALTO: out_op = 5; return true; // RP_GE
+    default: return false;
+    }
+}
+
+int32_t FlipStringCaseComparisonOp(int32_t op) {
+    switch (op) {
+    case 2: return 4; // LT <-> GT
+    case 3: return 5; // LE <-> GE
+    case 4: return 2; // GT <-> LT
+    case 5: return 3; // GE <-> LE
+    default: return op;
+    }
+}
+
+bool TryUnwrapLosslessWideningCaseColumn(
+    const Expression &expression, const LogicalOperator &scan_source,
+    const LogicalGet &get, idx_t &scan_index, LogicalType &col_type) {
+    const Expression *cur = &expression;
+    while (cur && cur->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const auto &cast = cur->Cast<BoundCastExpression>();
+        if (cast.try_cast || !cast.child) {
+            return false;
+        }
+        const int src_rank = SignedIntWidthRank(cast.child->return_type.id());
+        const int dst_rank = SignedIntWidthRank(cur->return_type.id());
+        if (src_rank == 0 || dst_rank == 0 || dst_rank < src_rank) {
+            return false;
+        }
+        cur = cast.child.get();
+    }
+    if (!cur || cur->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+        !IsSupportedStringCasePredColumnType(cur->return_type)) {
+        return false;
+    }
+    string ignored;
+    if (!TryResolveGroupedScanBinding(
+            scan_source, cur->Cast<BoundColumnRefExpression>(), get,
+            scan_index, ignored)) {
+        return false;
+    }
+    const auto &physical_type = NativeScanColumnType(get, scan_index);
+    if (physical_type != cur->return_type ||
+        !IsSupportedStringCasePredColumnType(physical_type)) {
+        return false;
+    }
+    col_type = physical_type;
+    return true;
+}
+
+bool TryExtractStringCasePredConstant(
+    const Expression &expression, const LogicalType &col_type,
+    const LogicalType &cmp_type, int64_t &out_val) {
+    const Expression *cur = &expression;
+    while (cur && cur->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const auto &cast = cur->Cast<BoundCastExpression>();
+        if (cast.try_cast || !cast.child) {
+            return false;
+        }
+        const int src_rank = SignedIntWidthRank(cast.child->return_type.id());
+        const int dst_rank = SignedIntWidthRank(cur->return_type.id());
+        if (src_rank == 0 || dst_rank == 0 || dst_rank < src_rank) {
+            return false;
+        }
+        cur = cast.child.get();
+    }
+    if (!cur || cur->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    const auto &constant = cur->Cast<BoundConstantExpression>();
+    if (constant.value.IsNull() ||
+        constant.value.type() != constant.return_type) {
+        return false;
+    }
+    if (col_type.id() == LogicalTypeId::DATE) {
+        if (cmp_type.id() != LogicalTypeId::DATE ||
+            constant.return_type.id() != LogicalTypeId::DATE) {
+            return false;
+        }
+        out_val = static_cast<int64_t>(constant.value.GetValue<date_t>().days);
+        return true;
+    }
+    if (col_type.id() == LogicalTypeId::TIMESTAMP) {
+        if (cmp_type.id() != LogicalTypeId::TIMESTAMP ||
+            constant.return_type.id() != LogicalTypeId::TIMESTAMP) {
+            return false;
+        }
+        out_val = constant.value.GetValue<timestamp_t>().value;
+        return true;
+    }
+    const int col_rank = SignedIntWidthRank(col_type.id());
+    const int cmp_rank = SignedIntWidthRank(cmp_type.id());
+    if (col_rank == 0 || cmp_rank < col_rank) {
+        return false;
+    }
+    return TryGetExactSignedIntegerConstant(constant, out_val);
+}
+
+bool TryParseStringCaseComparisonPair(
+    const Expression &left, int32_t op, const Expression &right,
     const LogicalOperator &scan_source, const LogicalGet &get,
-    idx_t &scan_index, string &error) {
-    const bool type_matches =
-        expected_type == LogicalTypeId::INTEGER
-            ? IsSignedFixedWidthInteger(expression.return_type)
-            : expression.return_type.id() == expected_type;
-    if (expression.GetExpressionClass() !=
-            ExpressionClass::BOUND_COLUMN_REF ||
-        !type_matches) {
-        error = "native string CASE input must be a direct " +
-                LogicalType(expected_type).ToString() + " column";
+    NativeStringCasePredSpec &out_pred, string &error) {
+    idx_t scan_index = 0;
+    LogicalType col_type;
+    int64_t cmp_val = 0;
+    if (TryUnwrapLosslessWideningCaseColumn(left, scan_source, get, scan_index, col_type) &&
+        TryExtractStringCasePredConstant(right, col_type, left.return_type, cmp_val)) {
+        out_pred.input_index = scan_index;
+        out_pred.op = op;
+        out_pred.cmp_val = cmp_val;
+        out_pred.column_type = col_type;
+        return true;
+    }
+    if (TryUnwrapLosslessWideningCaseColumn(right, scan_source, get, scan_index, col_type) &&
+        TryExtractStringCasePredConstant(left, col_type, right.return_type, cmp_val)) {
+        out_pred.input_index = scan_index;
+        out_pred.op = FlipStringCaseComparisonOp(op);
+        out_pred.cmp_val = cmp_val;
+        out_pred.column_type = col_type;
+        return true;
+    }
+    error = "native string CASE WHEN term requires direct fixed column compared against non-null constant";
+    return false;
+}
+
+bool CollectStringCasePredicates(
+    const Expression &expr, const LogicalOperator &scan_source,
+    const LogicalGet &get, vector<NativeStringCasePredSpec> &predicates,
+    string &error) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
+        const auto &conj = expr.Cast<BoundConjunctionExpression>();
+        if (conj.GetExpressionType() != ExpressionType::CONJUNCTION_AND ||
+            conj.children.empty()) {
+            error = "native string CASE WHEN supports only AND conjunctions";
+            return false;
+        }
+        for (size_t i = 0; i < conj.children.size(); ++i) {
+            if (!conj.children[i] ||
+                !CollectStringCasePredicates(
+                    *conj.children[i], scan_source, get, predicates, error)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_BETWEEN) {
+        const auto &between = expr.Cast<BoundBetweenExpression>();
+        if (!between.input || !between.lower || !between.upper) {
+            error = "native string CASE WHEN BETWEEN is incomplete";
+            return false;
+        }
+        if (predicates.size() + 2 > 4) {
+            error = "native string CASE WHEN supports at most 4 predicates";
+            return false;
+        }
+        idx_t scan_index = 0;
+        LogicalType col_type;
+        int64_t lower_val = 0;
+        int64_t upper_val = 0;
+        if (!TryUnwrapLosslessWideningCaseColumn(
+                *between.input, scan_source, get, scan_index, col_type) ||
+            !TryExtractStringCasePredConstant(
+                *between.lower, col_type, between.input->return_type, lower_val) ||
+            !TryExtractStringCasePredConstant(
+                *between.upper, col_type, between.input->return_type, upper_val)) {
+            error = "native string CASE WHEN BETWEEN requires direct fixed column and non-null constants";
+            return false;
+        }
+        NativeStringCasePredSpec lo;
+        lo.input_index = scan_index;
+        lo.op = between.lower_inclusive ? 5 : 4; // RP_GE : RP_GT
+        lo.cmp_val = lower_val;
+        lo.column_type = col_type;
+        NativeStringCasePredSpec hi;
+        hi.input_index = scan_index;
+        hi.op = between.upper_inclusive ? 3 : 2; // RP_LE : RP_LT
+        hi.cmp_val = upper_val;
+        hi.column_type = col_type;
+        predicates.push_back(lo);
+        predicates.push_back(hi);
+        return true;
+    }
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_COMPARISON) {
+        error = "native string CASE WHEN terms must be scalar comparisons joined by AND";
+        return false;
+    }
+    if (predicates.size() >= 4) {
+        error = "native string CASE WHEN supports at most 4 predicates";
+        return false;
+    }
+    const auto &comparison = expr.Cast<BoundComparisonExpression>();
+    int32_t op = 0;
+    if (!comparison.left || !comparison.right ||
+        !MapStringCaseComparisonOp(comparison.GetExpressionType(), op)) {
+        error = "native string CASE WHEN comparison operator is not supported";
+        return false;
+    }
+    NativeStringCasePredSpec pred;
+    if (!TryParseStringCaseComparisonPair(
+            *comparison.left, op, *comparison.right, scan_source, get, pred, error)) {
+        return false;
+    }
+    predicates.push_back(pred);
+    return true;
+}
+
+bool TryResolveDirectBinaryVarcharCaseColumn(
+    const Expression &expression, const LogicalOperator &scan_source,
+    const LogicalGet &get, idx_t &scan_index, string &error) {
+    if (expression.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+        expression.return_type.id() != LogicalTypeId::VARCHAR) {
+        error = "native string CASE THEN must be a direct VARCHAR column";
+        return false;
+    }
+    if (!StringType::GetCollation(expression.return_type).empty()) {
+        error = "native string CASE THEN requires binary VARCHAR collation";
         return false;
     }
     auto &reference = expression.Cast<BoundColumnRefExpression>();
     if (!TryResolveGroupedScanBinding(scan_source, reference, get,
                                      scan_index, error)) {
-        error = "native string CASE input is outside the native scan: " +
-                error;
+        error = "native string CASE THEN is outside the native scan: " + error;
         return false;
     }
     const auto &physical_type = NativeScanColumnType(get, scan_index);
-    const bool physical_type_matches =
-        expected_type == LogicalTypeId::INTEGER
-            ? IsSignedFixedWidthInteger(physical_type)
-            : physical_type.id() == expected_type;
-    if (!physical_type_matches) {
-        error = "native string CASE input physical type differs from its bound type";
+    if (physical_type.id() != LogicalTypeId::VARCHAR ||
+        !StringType::GetCollation(physical_type).empty()) {
+        error = "native string CASE THEN requires a binary VARCHAR scan column";
         return false;
     }
     return true;
-}
-
-bool TryParseStringCaseZeroComparison(
-    const Expression &expression, const LogicalOperator &scan_source,
-    const LogicalGet &get, idx_t &scan_index, string &error) {
-    if (expression.GetExpressionClass() !=
-        ExpressionClass::BOUND_COMPARISON) {
-        error = "native string CASE WHEN terms must be equality comparisons";
-        return false;
-    }
-    auto &comparison = expression.Cast<BoundComparisonExpression>();
-    if (comparison.GetExpressionType() != ExpressionType::COMPARE_EQUAL) {
-        error = "native string CASE WHEN terms must use equality";
-        return false;
-    }
-
-    const Expression *column = nullptr;
-    const auto *left = comparison.left.get();
-    const auto *right = comparison.right.get();
-    const auto *left_constant = StripNativeCasts(left);
-    const auto *right_constant = StripNativeCasts(right);
-    if (right_constant && IsExactNonNullIntegerZero(*right_constant) &&
-        left && left->GetExpressionClass() ==
-            ExpressionClass::BOUND_COLUMN_REF) {
-        column = left;
-    } else if (left_constant && IsExactNonNullIntegerZero(*left_constant) &&
-               right && right->GetExpressionClass() ==
-                   ExpressionClass::BOUND_COLUMN_REF) {
-        column = right;
-    } else {
-        error = "native string CASE WHEN terms require direct signed integer = non-null signed integer 0";
-        return false;
-    }
-    return TryResolveExactStringCaseColumn(
-        *column, LogicalTypeId::INTEGER, scan_source, get, scan_index,
-        error);
 }
 
 } // namespace
@@ -834,8 +1036,9 @@ bool TryLowerStringCaseKey(
     const LogicalGet &get, NativePlan &expression_plan,
     NativeGroupedKeySpec &key_spec, string &error) {
     if (expression.GetExpressionClass() != ExpressionClass::BOUND_CASE ||
-        expression.return_type.id() != LogicalTypeId::VARCHAR) {
-        error = "native string CASE group key must be an exact VARCHAR CASE";
+        expression.return_type.id() != LogicalTypeId::VARCHAR ||
+        !StringType::GetCollation(expression.return_type).empty()) {
+        error = "native string CASE group key must be an exact binary VARCHAR CASE";
         return false;
     }
     if (expression_plan.string_case) {
@@ -854,127 +1057,138 @@ bool TryLowerStringCaseKey(
         return false;
     }
     auto &check = case_expression.case_checks[0];
-    if (!check.when_expr || !check.then_expr ||
-        check.when_expr->GetExpressionClass() !=
-            ExpressionClass::BOUND_CONJUNCTION) {
-        error = "native string CASE WHEN must be exactly two comparisons joined by AND";
-        return false;
-    }
-    auto &conjunction = check.when_expr->Cast<BoundConjunctionExpression>();
-    if (conjunction.GetExpressionType() != ExpressionType::CONJUNCTION_AND ||
-        conjunction.children.size() != 2) {
-        error = "native string CASE WHEN must be exactly two comparisons joined by AND";
+    if (!check.when_expr || !check.then_expr) {
+        error = "native string CASE branch is incomplete";
         return false;
     }
 
-    idx_t first_condition_index = 0;
-    idx_t second_condition_index = 0;
-    if (!TryParseStringCaseZeroComparison(
-            *conjunction.children[0], scan_source, get,
-            first_condition_index, error) ||
-        !TryParseStringCaseZeroComparison(
-            *conjunction.children[1], scan_source, get,
-            second_condition_index, error)) {
+    vector<NativeStringCasePredSpec> predicates;
+    if (!CollectStringCasePredicates(
+            *check.when_expr, scan_source, get, predicates, error)) {
         return false;
     }
-    if (first_condition_index == second_condition_index) {
-        error = "native string CASE WHEN requires two distinct INTEGER columns";
+    if (predicates.empty() || predicates.size() > 4) {
+        error = "native string CASE WHEN requires 1 to 4 AND predicates";
         return false;
     }
 
-    idx_t referer_index = 0;
-    if (!TryResolveExactStringCaseColumn(
-            *check.then_expr, LogicalTypeId::VARCHAR, scan_source, get,
-            referer_index, error)) {
+    idx_t source_str_index = 0;
+    if (!TryResolveDirectBinaryVarcharCaseColumn(
+            *check.then_expr, scan_source, get, source_str_index, error)) {
         return false;
     }
     if (case_expression.else_expr->GetExpressionClass() !=
             ExpressionClass::BOUND_CONSTANT ||
         case_expression.else_expr->return_type.id() !=
-            LogicalTypeId::VARCHAR) {
-        error = "native string CASE ELSE must be the exact non-null empty VARCHAR";
+            LogicalTypeId::VARCHAR ||
+        !StringType::GetCollation(case_expression.else_expr->return_type).empty()) {
+        error = "native string CASE ELSE must be a non-null binary VARCHAR constant";
         return false;
     }
     auto &else_constant =
         case_expression.else_expr->Cast<BoundConstantExpression>();
     if (else_constant.value.IsNull() ||
-        else_constant.value.type().id() != LogicalTypeId::VARCHAR ||
-        !else_constant.value.GetValue<string>().empty()) {
-        error = "native string CASE ELSE must be the exact non-null empty VARCHAR";
+        else_constant.value.type().id() != LogicalTypeId::VARCHAR) {
+        error = "native string CASE ELSE must be a non-null binary VARCHAR constant";
+        return false;
+    }
+    const string else_literal = else_constant.value.GetValue<string>();
+    if (else_literal.size() > 256) {
+        error = "native string CASE ELSE literal exceeds 256-byte limit";
         return false;
     }
 
+    const bool is_legacy_zero_empty_pair =
+        predicates.size() == 2 &&
+        predicates[0].input_index != predicates[1].input_index &&
+        predicates[0].op == 0 && predicates[0].cmp_val == 0 &&
+        predicates[1].op == 0 && predicates[1].cmp_val == 0 &&
+        IsSignedFixedWidthInteger(predicates[0].column_type) &&
+        IsSignedFixedWidthInteger(predicates[1].column_type) &&
+        else_literal.empty();
+
     auto case_spec = make_uniq<NativeStringCaseSpec>();
-    case_spec->cond_left_input_index = first_condition_index;
-    case_spec->cond_right_input_index = second_condition_index;
-    case_spec->source_input_index = referer_index;
-    const auto instruction_offset =
-        expression_plan.expression_instructions.size();
-    const auto find_or_add_input = [&](idx_t scan_index) -> idx_t {
-        for (idx_t index = 0;
-             index < expression_plan.expression_input_indices.size();
-             ++index) {
-            if (expression_plan.expression_input_indices[index] ==
-                scan_index) {
-                return index;
+    case_spec->cond_left_input_index = predicates[0].input_index;
+    case_spec->cond_right_input_index =
+        predicates.size() >= 2 ? predicates[1].input_index : predicates[0].input_index;
+    case_spec->source_input_index = source_str_index;
+    case_spec->predicates = std::move(predicates);
+    case_spec->else_literal = else_literal;
+    case_spec->is_legacy_zero_empty_pair = is_legacy_zero_empty_pair;
+
+    if (is_legacy_zero_empty_pair) {
+        const idx_t first_condition_index = case_spec->cond_left_input_index;
+        const idx_t second_condition_index = case_spec->cond_right_input_index;
+        const auto instruction_offset =
+            expression_plan.expression_instructions.size();
+        const auto find_or_add_input = [&](idx_t scan_index) -> idx_t {
+            for (idx_t index = 0;
+                 index < expression_plan.expression_input_indices.size();
+                 ++index) {
+                if (expression_plan.expression_input_indices[index] ==
+                    scan_index) {
+                    return index;
+                }
             }
-        }
-        expression_plan.expression_input_indices.push_back(scan_index);
-        const auto scalar_type =
-            NativeScanColumnType(get, scan_index).id() ==
-                    LogicalTypeId::BIGINT
-                ? TQEX_BATCH_SCALAR_INT64
-                : TQEX_BATCH_SCALAR_INT32;
-        expression_plan.expression_input_scalar_types.push_back(
-            scalar_type);
-        return expression_plan.expression_input_indices.size() - 1;
-    };
-    const auto append_zero_comparison = [&](idx_t scan_index) {
-        tqex_expression_instruction column {};
-        column.opcode = TQEX_EXPRESSION_OPCODE_COLUMN;
-        column.result_type =
-            NativeScanColumnType(get, scan_index).id() ==
-                    LogicalTypeId::BIGINT
-                ? TQEX_EXPRESSION_SCALAR_INT64
-                : TQEX_EXPRESSION_SCALAR_INT32;
-        column.input_index = NumericCast<int32_t>(
-            find_or_add_input(scan_index));
-        expression_plan.expression_instructions.push_back(column);
-        tqex_expression_instruction zero {};
-        zero.opcode = TQEX_EXPRESSION_OPCODE_CONSTANT;
-        zero.result_type = column.result_type;
-        zero.int64_value = 0;
-        expression_plan.expression_instructions.push_back(zero);
-        tqex_expression_instruction equals {};
-        equals.opcode = TQEX_EXPRESSION_OPCODE_EQUAL;
-        equals.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
-        expression_plan.expression_instructions.push_back(equals);
-    };
-    append_zero_comparison(first_condition_index);
-    append_zero_comparison(second_condition_index);
-    tqex_expression_instruction conjunction_instruction {};
-    conjunction_instruction.opcode = TQEX_EXPRESSION_OPCODE_AND;
-    conjunction_instruction.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
-    expression_plan.expression_instructions.push_back(
-        conjunction_instruction);
-    tqex_expression_output_spec condition_output {};
-    condition_output.instruction_offset =
-        NumericCast<int64_t>(instruction_offset);
-    condition_output.instruction_count = NumericCast<int64_t>(
-        expression_plan.expression_instructions.size() -
-        instruction_offset);
-    condition_output.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
-    expression_plan.expression_outputs.push_back(condition_output);
-    case_spec->condition_output_index =
-        expression_plan.runtime_input_count++;
-    expression_plan.expression_output_indices.push_back(
-        case_spec->condition_output_index);
+            expression_plan.expression_input_indices.push_back(scan_index);
+            const auto scalar_type =
+                NativeScanColumnType(get, scan_index).id() ==
+                        LogicalTypeId::BIGINT
+                    ? TQEX_BATCH_SCALAR_INT64
+                    : TQEX_BATCH_SCALAR_INT32;
+            expression_plan.expression_input_scalar_types.push_back(
+                scalar_type);
+            return expression_plan.expression_input_indices.size() - 1;
+        };
+        const auto append_zero_comparison = [&](idx_t scan_index) {
+            tqex_expression_instruction column {};
+            column.opcode = TQEX_EXPRESSION_OPCODE_COLUMN;
+            column.result_type =
+                NativeScanColumnType(get, scan_index).id() ==
+                        LogicalTypeId::BIGINT
+                    ? TQEX_EXPRESSION_SCALAR_INT64
+                    : TQEX_EXPRESSION_SCALAR_INT32;
+            column.input_index = NumericCast<int32_t>(
+                find_or_add_input(scan_index));
+            expression_plan.expression_instructions.push_back(column);
+            tqex_expression_instruction zero {};
+            zero.opcode = TQEX_EXPRESSION_OPCODE_CONSTANT;
+            zero.result_type = column.result_type;
+            zero.int64_value = 0;
+            expression_plan.expression_instructions.push_back(zero);
+            tqex_expression_instruction equals {};
+            equals.opcode = TQEX_EXPRESSION_OPCODE_EQUAL;
+            equals.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
+            expression_plan.expression_instructions.push_back(equals);
+        };
+        append_zero_comparison(first_condition_index);
+        append_zero_comparison(second_condition_index);
+        tqex_expression_instruction conjunction_instruction {};
+        conjunction_instruction.opcode = TQEX_EXPRESSION_OPCODE_AND;
+        conjunction_instruction.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
+        expression_plan.expression_instructions.push_back(
+            conjunction_instruction);
+        tqex_expression_output_spec condition_output {};
+        condition_output.instruction_offset =
+            NumericCast<int64_t>(instruction_offset);
+        condition_output.instruction_count = NumericCast<int64_t>(
+            expression_plan.expression_instructions.size() -
+            instruction_offset);
+        condition_output.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
+        expression_plan.expression_outputs.push_back(condition_output);
+        case_spec->condition_output_index =
+            expression_plan.runtime_input_count++;
+        expression_plan.expression_output_indices.push_back(
+            case_spec->condition_output_index);
+    } else {
+        case_spec->condition_output_index = DConstants::INVALID_INDEX;
+    }
     case_spec->output_index = expression_plan.runtime_input_count++;
     key_spec.runtime_source_index = case_spec->output_index;
     key_spec.logical_type = LogicalType::VARCHAR;
     key_spec.dictionary_kind =
         NativeGroupedKeySpec::DictionaryKind::STRING_CASE;
-    key_spec.dictionary_source_index = referer_index;
+    key_spec.dictionary_source_index = source_str_index;
     expression_plan.string_case = std::move(case_spec);
     return true;
 }

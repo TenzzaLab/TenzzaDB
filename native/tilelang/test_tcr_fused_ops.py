@@ -2125,23 +2125,34 @@ def test_tl_expr_aot_primfuncs(lib):
     import subprocess
     from pathlib import Path
 
-    # 1. Verify TileLang registry & dual-backend lowering in an isolated subprocess so
-    # importing tilelang/torch never pollutes the zero-LibTorch ctypes GPU runtime process.
+    # 1. Verify TileLang registry & dual-backend lowering in an isolated subprocess when
+    # tilelang is installed (or required via TQEX_REQUIRE_TILELANG=1) so importing
+    # tilelang/torch never pollutes the zero-LibTorch ctypes GPU runtime process.
+    import importlib.util
+
     tl_dir = str(Path(__file__).resolve().parent)
-    lower_probe = (
-        f"import sys\nsys.path.insert(0, {tl_dir!r})\n"
-        "import tcr_fused_ops\nfrom tilelang.engine import lower\n"
-        "expected = {'tl_expr_cond_affine_f64': 4096, 'tl_expr_date_trunc_min_i64': 0, 'tl_expr_decimal_revenue_i64': 6144}\n"
-        "reg = {name: (builder, smem) for name, builder, smem in tcr_fused_ops.ALL_KERNELS}\n"
-        "assert len(reg) >= 28\n"
-        "for name, want_smem in expected.items():\n"
-        "    assert name in reg and reg[name][1] == want_smem\n"
-        "    fn = reg[name][0]()\n"
-        "    cu = lower(fn, target='cuda', enable_device_compile=False).kernel_source\n"
-        "    hip = lower(fn, target={'kind': 'hip', 'mcpu': 'gfx1100'}, enable_device_compile=False).kernel_source\n"
-        "    assert f'{name}_kernel' in cu and f'{name}_kernel' in hip\n"
-    )
-    subprocess.run([sys.executable, "-c", lower_probe], check=True)
+    has_tilelang = importlib.util.find_spec("tilelang") is not None
+    require_tilelang = os.environ.get("TQEX_REQUIRE_TILELANG") == "1"
+    if has_tilelang or require_tilelang:
+        lower_probe = (
+            f"import sys\nsys.path.insert(0, {tl_dir!r})\n"
+            "import tcr_fused_ops\nfrom tilelang.engine import lower\n"
+            "expected = {'tl_expr_cond_affine_f64': 4096, 'tl_expr_date_trunc_min_i64': 0, 'tl_expr_decimal_revenue_i64': 6144}\n"
+            "reg = {name: (builder, smem) for name, builder, smem in tcr_fused_ops.ALL_KERNELS}\n"
+            "assert len(reg) >= 28\n"
+            "for name, want_smem in expected.items():\n"
+            "    assert name in reg and reg[name][1] == want_smem\n"
+            "    fn = reg[name][0]()\n"
+            "    cu = lower(fn, target='cuda', enable_device_compile=False).kernel_source\n"
+            "    hip = lower(fn, target={'kind': 'hip', 'mcpu': 'gfx1100'}, enable_device_compile=False).kernel_source\n"
+            "    assert f'{name}_kernel' in cu and f'{name}_kernel' in hip\n"
+        )
+        subprocess.run([sys.executable, "-c", lower_probe], check=True)
+    else:
+        print(
+            "NOTE: skipping TileLang Python lowering probe "
+            "(tilelang package absent; set TQEX_REQUIRE_TILELANG=1 to enforce)"
+        )
 
     # 2. Live GPU execution via libtqex_rocm_fast.so (zero LibTorch)
     class _ColView(ctypes.Structure):
@@ -2253,13 +2264,44 @@ def test_tl_expr_aot_primfuncs(lib):
         want_ca = float(np.sum(np.where(cv & (cond != 0) & xv, a_val * x + b_val, 0.0)))
         assert math.isclose(out_ca.value, want_ca, rel_tol=1e-10, abs_tol=1e-6)
 
-        # (b) tl_expr_date_trunc_min_i64 (positive + negative pre-1970 timestamps)
-        ts = np.array([-60_000_001, -60_000_000, -1, 0, 59_999_999, 60_000_000, 123_456_789], dtype=np.int64)
+        # (b) tl_expr_date_trunc_min_i64 (positive + negative pre-1970 + DuckDB +/-infinity & INT64_MIN)
+        ts_inf = 9223372036854775807
+        ts_ninf = -9223372036854775807
+        ts_min = -9223372036854775808
+        ts = np.array(
+            [
+                ts_min,
+                ts_ninf,
+                -60_000_001,
+                -60_000_000,
+                -1,
+                0,
+                59_999_999,
+                60_000_000,
+                123_456_789,
+                ts_inf,
+            ],
+            dtype=np.int64,
+        )
         d_ts_out = alloc(ts.nbytes)
         in_dt = _ColView(data=upload(ts), row_count=len(ts), dtype=3)
         dst_dt = _ColView(data=d_ts_out, row_count=len(ts), dtype=3)
         assert lib.tqex_expr_eval_aot_v1(2, ctypes.byref(in_dt), 1, 0, 0, ctypes.byref(dst_dt), None, 0) == 0
-        want_dt = np.array([-120_000_000, -60_000_000, -60_000_000, 0, 0, 60_000_000, 120_000_000], dtype=np.int64)
+        want_dt = np.array(
+            [
+                ts_min,
+                ts_ninf,
+                -120_000_000,
+                -60_000_000,
+                -60_000_000,
+                0,
+                0,
+                60_000_000,
+                120_000_000,
+                ts_inf,
+            ],
+            dtype=np.int64,
+        )
         np.testing.assert_array_equal(download(d_ts_out, len(ts), np.int64), want_dt)
 
         # (c) tl_expr_decimal_revenue_i64 (exact sum + overflow detection)
@@ -2287,6 +2329,877 @@ def test_tl_expr_aot_primfuncs(lib):
     print("PASS: test_tl_expr_aot_primfuncs (dual-backend lowering + cond_affine + date_trunc_min + decimal_revenue)")
 
 
+
+# ============================================================================
+# Additive V2 Pure-C ABI Structs & Live GPU Tests (v1 offsets untouched above)
+# ============================================================================
+
+kNoCol = 0xFFFFFFFF
+
+RES_TR_IDENTITY = 0
+RES_TR_EXTRACT_MINUTE_US = 1
+RES_TR_DATE_TRUNC_MINUTE_US = 2
+RES_TR_DATE_TRUNC_SECOND_US = 3
+RES_TR_DATE_TRUNC_HOUR_US = 4
+RES_TR_DATE_TRUNC_DAY_DAYS = 5
+
+RP_EQ = 0
+RP_NE = 1
+RP_LT = 2
+RP_LE = 3
+RP_GT = 4
+RP_GE = 5
+
+TQEX_VALID_ALL_VALID = 0
+TQEX_VALID_ALL_NULL = 1
+TQEX_VALID_BITMASK = 2
+
+TQEX_FIXED_SEG_UNCOMPRESSED = 4
+TQEX_VNATIVE_SEG_LOCAL_DICT = 0
+TQEX_VNATIVE_SEG_FALLBACK_FLAT = 3
+
+
+class TqexDelimitedCaptureSpec(ctypes.Structure):
+    _fields_ = [
+        ("num_prefixes", ctypes.c_uint8),
+        ("prefix_lens", ctypes.c_uint8 * 4),
+        ("prefixes", (ctypes.c_uint8 * 32) * 4),
+        ("opt_prefix_len", ctypes.c_uint8),
+        ("opt_prefix", ctypes.c_uint8 * 16),
+        ("stop_char", ctypes.c_uint8),
+        ("flags", ctypes.c_uint8),
+    ]
+
+
+class ResSelectiveGroupSpecV2(ctypes.Structure):
+    _fields_ = [
+        ("base", ResSelectiveGroupSpec),
+        ("num_case_preds", ctypes.c_uint32),
+        ("case_preds", ResFixedPred * 4),
+        ("case_else_len", ctypes.c_uint32),
+        ("case_else_bytes", ctypes.c_uint8 * 256),
+    ]
+
+
+class TqexFixedCompSegInput(ctypes.Structure):
+    _fields_ = [
+        ("row_start", ctypes.c_uint64),
+        ("row_count", ctypes.c_uint32),
+        ("encoding", ctypes.c_int32),
+        ("src_width", ctypes.c_uint8),
+        ("is_signed", ctypes.c_uint8),
+        ("seg_has_null", ctypes.c_uint8),
+        ("valid_kind", ctypes.c_uint8),
+        ("const_val", ctypes.c_int64),
+        ("min_val", ctypes.c_int64),
+        ("max_val", ctypes.c_int64),
+        ("has_minmax", ctypes.c_int32),
+        ("entry_count", ctypes.c_uint32),
+        ("aux_off", ctypes.c_uint32),
+        ("payload_bytes", ctypes.c_uint32),
+        ("payload_ptr", ctypes.c_void_p),
+        ("valid_bytes", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+        ("valid_bits_ptr", ctypes.c_void_p),
+    ]
+
+
+class TqexVarcharNativeSegInput(ctypes.Structure):
+    _fields_ = [
+        ("row_start", ctypes.c_uint64),
+        ("row_count", ctypes.c_uint32),
+        ("encoding", ctypes.c_int32),
+        ("bit_width", ctypes.c_uint8),
+        ("has_symtable", ctypes.c_uint8),
+        ("seg_has_null", ctypes.c_uint8),
+        ("valid_kind", ctypes.c_uint8),
+        ("num_entries", ctypes.c_uint32),
+        ("empty_code", ctypes.c_uint32),
+        ("packed_bytes", ctypes.c_uint32),
+        ("packed_ptr", ctypes.c_void_p),
+        ("idx_count", ctypes.c_uint32),
+        ("bytes_len", ctypes.c_uint32),
+        ("idx_ptr", ctypes.c_void_p),
+        ("bytes_ptr", ctypes.c_void_p),
+        ("fsst_sym_table", ctypes.c_void_p),
+        ("fsst_sym_len", ctypes.c_void_p),
+        ("fsst_sym_utf8_len", ctypes.c_void_p),
+        ("fsst_sym_has_nl", ctypes.c_void_p),
+        ("valid_bytes", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+        ("valid_bits_ptr", ctypes.c_void_p),
+    ]
+
+
+class GpuColumnStoreAPIV2(GpuColumnStoreAPI):
+    _fields_ = [
+        # Appended after res_grouped_fixed_multi_agg (exact ABI match with tqex_gpu_column_store_c_api.h)
+        ("upload_fixed_comp", ctypes.CFUNCTYPE(ctypes.c_int, ColKey, ctypes.POINTER(TqexFixedCompSegInput), ctypes.c_uint32, ctypes.c_uint64, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32)),
+        ("upload_varchar_native_comp", ctypes.CFUNCTYPE(ctypes.c_int, ColKey, ctypes.POINTER(TqexVarcharNativeSegInput), ctypes.c_uint32, ctypes.c_uint64, ctypes.c_int32)),
+        ("has_sparse_rg", ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32)),
+        ("upload_sparse_rg_fixed", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(TqexFixedCompSegInput), ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32)),
+        ("upload_sparse_rg_varchar", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(TqexVarcharNativeSegInput), ctypes.c_uint32, ctypes.c_int32)),
+        ("res_sparse_selective_grouped", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ResSelectiveGroupSpec), ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ResSelectiveGroupEmitFn, ctypes.c_void_p)),
+        ("res_sparse_contains_grouped", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ResContainsGroupSpec), ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ResContainsGroupEmitFn, ctypes.c_void_p)),
+        ("res_sparse_filtered_topn", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ResFilteredTopNSpec), ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ResTopNStrEmitFn, ctypes.c_void_p)),
+        ("res_fixed_len_avg_topn_v2", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint64, ctypes.c_int32, ctypes.c_uint, ctypes.POINTER(FixedLenAvgRow), ctypes.POINTER(ctypes.c_uint))),
+        ("get_storage_stats", ctypes.c_void_p),
+        ("gpu_decompress_batch", ctypes.c_void_p),
+        ("arena_pool_stats", ctypes.c_void_p),
+        ("invalidate_table", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64))),
+        ("evict_to_free", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64))),
+        ("set_table_pinned", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64))),
+        ("pinned_bytes", ctypes.CFUNCTYPE(ctypes.c_uint64)),
+        # Strictly appended V2 tail slots after pinned_bytes
+        ("res_string_key_agg_v2", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.POINTER(TqexDelimitedCaptureSpec), ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_uint64, ctypes.c_int32, ctypes.c_uint, StringKeyAggEmitFn, ctypes.c_void_p)),
+        ("res_selective_grouped_topn_v2", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ResSelectiveGroupSpecV2), ResSelectiveGroupEmitFn, ctypes.c_void_p)),
+        ("res_sparse_selective_grouped_v2", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ResSelectiveGroupSpecV2), ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint32, ResSelectiveGroupEmitFn, ctypes.c_void_p)),
+    ]
+
+
+def _make_capture_spec(prefixes: list[bytes], opt_prefix: bytes, stop_char: bytes) -> TqexDelimitedCaptureSpec:
+    assert 1 <= len(prefixes) <= 4
+    assert len(stop_char) == 1
+    spec = TqexDelimitedCaptureSpec()
+    spec.num_prefixes = len(prefixes)
+    for i, pref in enumerate(prefixes):
+        assert len(pref) <= 32
+        spec.prefix_lens[i] = len(pref)
+        for j, b in enumerate(pref):
+            spec.prefixes[i][j] = b
+    assert len(opt_prefix) <= 16
+    spec.opt_prefix_len = len(opt_prefix)
+    for j, b in enumerate(opt_prefix):
+        spec.opt_prefix[j] = b
+    spec.stop_char = stop_char[0]
+    spec.flags = 0
+    return spec
+
+
+def _ref_delimited_capture(s: bytes, prefixes: list[bytes], opt_prefix: bytes, stop_char: bytes) -> bytes:
+    stop = stop_char[0]
+    for pref in prefixes:
+        if not s.startswith(pref):
+            continue
+        first = len(pref)
+        delim = s.find(stop_char, first)
+        if delim > first and delim != -1:
+            if b"\n" not in s[delim + 1 :]:
+                cap_begin = first
+                if opt_prefix and (delim - first) > len(opt_prefix) and s[first : first + len(opt_prefix)] == opt_prefix:
+                    cap_begin = first + len(opt_prefix)
+                return s[cap_begin:delim]
+    return s
+
+
+def _pack_valid_bits_u64(valid_bools: list[bool]) -> np.ndarray:
+    n = len(valid_bools)
+    nw = max(1, (n + 63) // 64)
+    words = np.zeros(nw, dtype=np.uint64)
+    for i, v in enumerate(valid_bools):
+        if v:
+            words[i >> 6] |= np.uint64(1) << np.uint64(i & 63)
+    return words
+
+
+def _bitpack_u32(vals: list[int], bit_width: int) -> np.ndarray:
+    n = len(vals)
+    if bit_width == 0 or n == 0:
+        return np.zeros(0, dtype=np.uint8)
+    n_words = ((n + 31) // 32) * bit_width
+    words = np.zeros(n_words, dtype=np.uint32)
+    mask = (1 << bit_width) - 1 if bit_width < 32 else 0xFFFFFFFF
+    for i, v in enumerate(vals):
+        vm = int(v) & mask
+        bp = i * bit_width
+        wi = bp >> 5
+        bi = bp & 31
+        words[wi] |= np.uint32((vm << bi) & 0xFFFFFFFF)
+        if bi + bit_width > 32:
+            words[wi + 1] |= np.uint32(vm >> (32 - bi))
+    return words.view(np.uint8)
+
+
+def _make_vnative_local_dict_seg(row_start: int, strings: list[bytes | None]):
+    uniq: list[bytes] = []
+    str_to_code: dict[bytes, int] = {}
+    codes: list[int] = []
+    valid = [s is not None for s in strings]
+    for s in strings:
+        if s is None:
+            codes.append(0)
+        else:
+            if s not in str_to_code:
+                str_to_code[s] = len(uniq) + 1
+                uniq.append(s)
+            codes.append(str_to_code[s])
+    empty_code = str_to_code.get(b"", 0xFFFFFFFF)
+    num_entries = len(uniq) + 1
+    idx = np.zeros(num_entries, dtype=np.uint32)
+    cur = 0
+    for c_idx, b in enumerate(uniq, start=1):
+        cur += len(b)
+        idx[c_idx] = cur
+    total_bytes = cur
+    pool = np.zeros(max(1, total_bytes), dtype=np.uint8)
+    for c_idx, b in enumerate(uniq, start=1):
+        end_off = int(idx[c_idx])
+        if len(b) > 0:
+            pool[total_bytes - end_off : total_bytes - end_off + len(b)] = np.frombuffer(b, dtype=np.uint8)
+    max_code = max(codes) if codes else 0
+    bw = max(1, max_code.bit_length()) if max_code > 0 else 1
+    packed = _bitpack_u32(codes, bw)
+    vwords = _pack_valid_bits_u64(valid)
+    has_null = 1 if any(not v for v in valid) else 0
+
+    seg = TqexVarcharNativeSegInput()
+    seg.row_start = row_start
+    seg.row_count = len(strings)
+    seg.encoding = TQEX_VNATIVE_SEG_LOCAL_DICT
+    seg.bit_width = bw
+    seg.has_symtable = 0
+    seg.seg_has_null = has_null
+    seg.valid_kind = TQEX_VALID_BITMASK if has_null else TQEX_VALID_ALL_VALID
+    seg.num_entries = num_entries
+    seg.empty_code = empty_code
+    seg.packed_bytes = int(packed.nbytes)
+    seg.packed_ptr = int(packed.ctypes.data) if packed.nbytes > 0 else None
+    seg.idx_count = num_entries
+    seg.bytes_len = total_bytes
+    seg.idx_ptr = int(idx.ctypes.data)
+    seg.bytes_ptr = int(pool.ctypes.data) if total_bytes > 0 else None
+    seg.valid_bytes = int(vwords.nbytes) if has_null else 0
+    seg.valid_bits_ptr = int(vwords.ctypes.data) if has_null else None
+    return seg, (packed, idx, pool, vwords)
+
+
+def _make_vnative_flat_seg(row_start: int, strings: list[bytes | None]):
+    n = len(strings)
+    ends = np.zeros(n + 1, dtype=np.uint32)
+    buf = bytearray()
+    valid = [s is not None for s in strings]
+    for i, s in enumerate(strings):
+        if s is not None:
+            buf.extend(s)
+        ends[i + 1] = len(buf)
+    arr = np.frombuffer(bytes(buf), dtype=np.uint8).copy() if buf else np.zeros(1, dtype=np.uint8)
+    vwords = _pack_valid_bits_u64(valid)
+    has_null = 1 if any(not v for v in valid) else 0
+
+    seg = TqexVarcharNativeSegInput()
+    seg.row_start = row_start
+    seg.row_count = n
+    seg.encoding = TQEX_VNATIVE_SEG_FALLBACK_FLAT
+    seg.bit_width = 0
+    seg.has_symtable = 0
+    seg.seg_has_null = has_null
+    seg.valid_kind = TQEX_VALID_BITMASK if has_null else TQEX_VALID_ALL_VALID
+    seg.idx_count = n + 1
+    seg.bytes_len = len(buf)
+    seg.idx_ptr = int(ends.ctypes.data)
+    seg.bytes_ptr = int(arr.ctypes.data) if len(buf) > 0 else None
+    seg.valid_bytes = int(vwords.nbytes) if has_null else 0
+    seg.valid_bits_ptr = int(vwords.ctypes.data) if has_null else None
+    return seg, (ends, arr, vwords)
+
+
+def _make_fixed_uncomp_seg(row_start: int, values: np.ndarray, valid_bools: list[bool] | None = None):
+    vals = np.ascontiguousarray(values)
+    n = len(vals)
+    src_width = int(vals.dtype.itemsize)
+    is_signed = 1 if np.issubdtype(vals.dtype, np.signedinteger) else 0
+    has_null = 0
+    vwords = None
+    if valid_bools is not None and any(not v for v in valid_bools):
+        has_null = 1
+        vwords = _pack_valid_bits_u64(valid_bools)
+    seg = TqexFixedCompSegInput()
+    seg.row_start = row_start
+    seg.row_count = n
+    seg.encoding = TQEX_FIXED_SEG_UNCOMPRESSED
+    seg.src_width = src_width
+    seg.is_signed = is_signed
+    seg.seg_has_null = has_null
+    seg.valid_kind = TQEX_VALID_BITMASK if has_null else TQEX_VALID_ALL_VALID
+    seg.payload_bytes = int(vals.nbytes)
+    seg.payload_ptr = int(vals.ctypes.data)
+    seg.valid_bytes = int(vwords.nbytes) if vwords is not None else 0
+    seg.valid_bits_ptr = int(vwords.ctypes.data) if vwords is not None else None
+    return seg, (vals, vwords)
+
+
+def _upload_native_comp_varchar_col(api_v2, th: int, N: int, col_idx: int, strings: list[bytes | None]):
+    mid = N // 2
+    seg0, keep0 = _make_vnative_local_dict_seg(0, strings[:mid])
+    seg1, keep1 = _make_vnative_flat_seg(mid, strings[mid:])
+    segs = (TqexVarcharNativeSegInput * 2)(seg0, seg1)
+    has_null = 1 if any(s is None for s in strings) else 0
+    key = ColKey(th, N, col_idx, 0)
+    assert api_v2.upload_varchar_native_comp(key, segs, 2, N, has_null) == 0
+    assert api_v2.has_col(key) == 5  # COL_VARCHAR_NATIVE_COMP
+    return keep0, keep1
+
+
+def _upload_flat_varchar_col(api_v2, th: int, N: int, col_idx: int, strings: list[bytes | None]):
+    buf = bytearray()
+    ends = [0]
+    ne_ids = []
+    row_len = np.zeros(N, dtype=np.uint16)
+    empty_rows = 0
+    null_rows = 0
+    for i, s in enumerate(strings):
+        if s is None:
+            null_rows += 1
+        elif len(s) == 0:
+            empty_rows += 1
+        else:
+            buf.extend(s)
+            ends.append(len(buf))
+            ne_ids.append(i)
+            row_len[i] = min(65535, len(s))
+    b_arr = (ctypes.c_uint8 * max(1, len(buf))).from_buffer(buf) if buf else (ctypes.c_uint8 * 1)(0)
+    e_arr = (ctypes.c_uint32 * len(ends))(*ends)
+    id_arr = (ctypes.c_uint32 * max(1, len(ne_ids)))(*ne_ids) if ne_ids else (ctypes.c_uint32 * 1)(0)
+    rl_ptr = row_len.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16))
+    key = ColKey(th, N, col_idx, 0)
+    assert api_v2.upload_varchar_flat(key, b_arr, len(buf), e_arr, id_arr, len(ne_ids), rl_ptr, N, empty_rows, null_rows) == 0
+    assert api_v2.has_col(key) == 2  # COL_VARCHAR_FLAT
+
+
+def test_gpu_column_store_v2_operators(lib):
+    """Verify V2 additive C ABI tail slots: delimited capture, generalized string_case, and date_trunc."""
+    assert ctypes.sizeof(TqexDelimitedCaptureSpec) == 152
+
+    # Obtain V2 view over the exact same v1 singleton without altering GpuColumnStoreAPI v1 layout.
+    raw_ptr = ctypes.cast(lib.tqex_gpu_column_store_v1(), ctypes.POINTER(GpuColumnStoreAPIV2))
+    api = raw_ptr.contents
+    assert bool(api.res_string_key_agg_v2)
+    assert bool(api.res_selective_grouped_topn_v2)
+    assert bool(api.res_sparse_selective_grouped_v2)
+
+    api.clear_all()
+    assert api.resident_bytes() == 0
+
+    # ------------------------------------------------------------------
+    # Part A: res_string_key_agg_v2 across COL_VARCHAR_DICT, COL_VARCHAR_NATIVE_COMP, COL_VARCHAR_FLAT
+    # ------------------------------------------------------------------
+    th_a = 0x20261213AA000001
+    base_strings: list[bytes | None] = [
+        # Emails for ^([^@]+)@.*$ with MIN(col) checks where k0 = 0 < 7
+        b"alice@z.example.com",
+        b"alice@a.example.com",
+        b"alice@m.example.com",
+        b"bob@z.org",
+        b"bob@b.org",
+        b"plain_without_at",
+        # Prefix backtrack for ^a?([^/]+)/.*$ (a/x -> a, ab/x -> b) and ^a?b?([^/]+)/.*$
+        b"a/first",
+        b"a/second",
+        b"ab/third",
+        b"ab/fourth",
+        b"c/fifth",
+        # FTP + opt_prefix backtrack for ^ftp://(?:pub\.)?([^/]+)/.*$
+        b"ftp://pub.mirror.org/file1",
+        b"ftp://mirror.org/file0",
+        b"ftp://pub./only_opt_prefix",
+        b"ftp://no_trailing_slash",
+        # Default URL patterns + newline after delim + UTF-8
+        b"https://www.example.com/path1",
+        b"http://example.com/path0",
+        b"http://www./opt_bt",
+        b"http://example.com/line1\nline2",
+        "caf\u00e9@host.net".encode("utf-8"),
+        "caf\u00e9@aaa.net".encode("utf-8"),
+        b"",
+        None,
+    ]
+    strings_a = base_strings * 20  # 460 rows
+    N_a = len(strings_a)
+
+    _upload_dict_col(api, th_a, N_a, 10, strings_a)
+    _upload_native_comp_varchar_col(api, th_a, N_a, 11, strings_a)
+    _upload_flat_varchar_col(api, th_a, N_a, 12, strings_a)
+
+    spec_default_url = _make_capture_spec([b"https://", b"http://"], b"www.", b"/")
+    spec_email = _make_capture_spec([b""], b"", b"@")
+    spec_prefix_bt = _make_capture_spec([b"a", b""], b"", b"/")
+    spec_ftp = _make_capture_spec([b"ftp://"], b"pub.", b"/")
+
+    def ref_key_agg(rows, spec_tuple, byte_length: int, compute_min: int):
+        groups = {}
+        for s in rows:
+            if s is None or len(s) == 0:
+                continue
+            if spec_tuple is None:
+                k = s
+            else:
+                k = _ref_delimited_capture(s, spec_tuple[0], spec_tuple[1], spec_tuple[2])
+            rlen = len(s) if byte_length else len(s.decode("utf-8"))
+            if k not in groups:
+                groups[k] = [0, 0, s if compute_min else None]
+            groups[k][0] += 1
+            groups[k][1] += rlen
+            if compute_min and s < groups[k][2]:
+                groups[k][2] = s
+        out = [(k, v[0], v[1], v[2]) for k, v in groups.items()]
+        out.sort(key=lambda r: (-(r[2] / r[1]), r[0]))
+        return out
+
+    def run_v2_key_agg(col_idx: int, spec, byte_length: int, compute_min: int):
+        got = []
+        def on_row(_u, kb, kl, cnt, lsum, mb, ml, mnull):
+            k = ctypes.string_at(kb, kl) if kl else b""
+            mv = None if mnull else (ctypes.string_at(mb, ml) if ml else b"")
+            got.append((k, int(cnt), int(lsum), mv))
+            return 0
+        sp_ptr = ctypes.byref(spec) if spec is not None else None
+        rc = api.res_string_key_agg_v2(
+            th_a, N_a, col_idx, sp_ptr, byte_length, compute_min, 1, 0, 1, 64, StringKeyAggEmitFn(on_row), None
+        )
+        assert rc == 0, f"res_string_key_agg_v2 failed rc={rc} on col={col_idx}"
+        return got
+
+    test_patterns = [
+        ("identity", None, None),
+        ("default_url", spec_default_url, ([b"https://", b"http://"], b"www.", b"/")),
+        ("email", spec_email, ([b""], b"", b"@")),
+        ("prefix_backtrack", spec_prefix_bt, ([b"a", b""], b"", b"/")),
+        ("ftp_opt_backtrack", spec_ftp, ([b"ftp://"], b"pub.", b"/")),
+        # Repeat default_url -> email -> ftp on SAME column to prove zero VarcharHashIndex poisoning!
+        ("default_url_repeat", spec_default_url, ([b"https://", b"http://"], b"www.", b"/")),
+        ("email_repeat", spec_email, ([b""], b"", b"@")),
+    ]
+
+    for col_idx in (10, 11, 12):
+        for name, cspec, ref_tuple in test_patterns:
+            for byte_length in (0, 1):
+                got = run_v2_key_agg(col_idx, cspec, byte_length, 1)
+                want = ref_key_agg(strings_a, ref_tuple, byte_length, 1)
+                assert got == want, f"col={col_idx} pat={name} byte_len={byte_length}: got={got[:5]} want={want[:5]}"
+
+        # Verify legacy v1 res_string_key_agg matches v2 default URL spec bit-for-bit
+        legacy_got = []
+        def on_v1(_u, kb, kl, cnt, lsum, mb, ml, mnull):
+            k = ctypes.string_at(kb, kl) if kl else b""
+            mv = None if mnull else (ctypes.string_at(mb, ml) if ml else b"")
+            legacy_got.append((k, int(cnt), int(lsum), mv))
+            return 0
+        assert api.res_string_key_agg(th_a, N_a, col_idx, 1, 0, 1, 1, 0, 1, 64, StringKeyAggEmitFn(on_v1), None) == 0
+        assert legacy_got == run_v2_key_agg(col_idx, spec_default_url, 0, 1)
+
+        # Invalid capture specs must fail closed
+        bad_spec = _make_capture_spec([b""], b"", b"\n")
+        assert api.res_string_key_agg_v2(th_a, N_a, col_idx, ctypes.byref(bad_spec), 1, 0, 1, 0, 1, 10, StringKeyAggEmitFn(on_v1), None) != 0
+        bad_spec2 = TqexDelimitedCaptureSpec()
+        bad_spec2.num_prefixes = 0
+        bad_spec2.stop_char = ord("/")
+        assert api.res_string_key_agg_v2(th_a, N_a, col_idx, ctypes.byref(bad_spec2), 1, 0, 1, 0, 1, 10, StringKeyAggEmitFn(on_v1), None) != 0
+
+    # ------------------------------------------------------------------
+    # Part B: res_selective_grouped_topn_v2 (1..4 preds, NULL -> ELSE, group merge, DATE_TRUNC +/-inf)
+    # ------------------------------------------------------------------
+    th_b = 0x20261213BB000002
+    # Construct deterministic rows covering all 6 ops, NULL predicate cols, ELSE group merge, NULL s, and timestamps
+    ts_inf = 9223372036854775807
+    ts_ninf = -9223372036854775807
+    ts_min = -9223372036854775808
+    # Tuples: (a, b, c, d, ts, s) where None indicates SQL NULL
+    base_rows_b = [
+        # WHEN true && s == 'other' -> MUST merge with ELSE 'other'!
+        (10, 5, 20, 100, 1_500_000, b"other"),
+        (10, 5, 20, 100, 1_500_000, b"other"),
+        # WHEN false -> ELSE 'other'
+        (3, 5, 20, 100, -1, b"alpha"),
+        # NULL in predicate col 'a' -> ELSE 'other'
+        (None, 5, 20, 100, -60_000_001, b"alpha"),
+        # NULL in predicate col 'b' -> ELSE 'other'
+        (10, None, 20, 100, 0, b"alpha"),
+        # WHEN true && s == 'alpha'
+        (10, 5, 20, 100, 3_600_000_001, b"alpha"),
+        (12, 6, 15, 90, 86_400_000_001, b"alpha"),
+        (15, 7, 10, 80, ts_inf, b"alpha"),
+        # WHEN true && s == 'beta'
+        (10, 5, 20, 100, ts_ninf, b"beta"),
+        (11, 8, 12, 70, ts_min, b"beta"),
+        # WHEN true && s IS NULL -> NULL key preserved separately from ELSE 'other'
+        (10, 5, 20, 100, 120_000_000, None),
+        # WHEN true && s == '' (empty string distinct from 'other' and NULL)
+        (10, 5, 20, 100, 120_000_000, b""),
+    ]
+    rows_b = base_rows_b * 10
+    N_b = len(rows_b)
+
+    def _upload_nullable_i64(col_idx: int, vals_opt: list[int | None]):
+        arr = np.array([0 if v is None else v for v in vals_opt], dtype=np.int64)
+        valid = np.array([0 if v is None else 1 for v in vals_opt], dtype=np.uint8)
+        has_null = 1 if any(v is None for v in vals_opt) else 0
+        key = ColKey(th_b, N_b, col_idx, 0)
+        assert api.upload_fixed(
+            key, arr.ctypes.data, 8, valid.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), N_b, has_null
+        ) == 0
+
+    _upload_nullable_i64(0, [r[0] for r in rows_b])
+    _upload_nullable_i64(1, [r[1] for r in rows_b])
+    _upload_nullable_i64(2, [r[2] for r in rows_b])
+    _upload_nullable_i64(3, [r[3] for r in rows_b])
+    _upload_nullable_i64(4, [r[4] for r in rows_b])
+    s_b = [r[5] for r in rows_b]
+    _upload_dict_col(api, th_b, N_b, 5, s_b)
+    _upload_native_comp_varchar_col(api, th_b, N_b, 6, s_b)
+
+    def _eval_pred(val: int | None, op: int, rhs: int) -> bool:
+        if val is None:
+            return False
+        if op == RP_EQ:
+            return val == rhs
+        if op == RP_NE:
+            return val != rhs
+        if op == RP_LT:
+            return val < rhs
+        if op == RP_LE:
+            return val <= rhs
+        if op == RP_GT:
+            return val > rhs
+        if op == RP_GE:
+            return val >= rhs
+        raise ValueError(op)
+
+    def _set_case_spec(sp: ResSelectiveGroupSpecV2, preds: list[tuple[int, int, int]], else_bytes: bytes):
+        sp.num_case_preds = len(preds)
+        for idx, (cid, op, rhs) in enumerate(preds):
+            sp.case_preds[idx].col_idx = cid
+            sp.case_preds[idx].op = op
+            sp.case_preds[idx].in_count = 1
+            sp.case_preds[idx].vals[0] = rhs
+        sp.case_else_len = len(else_bytes)
+        for i, b in enumerate(else_bytes):
+            sp.case_else_bytes[i] = b
+
+    # Test 4-pred conjunction using RP_GT, RP_GE, RP_LE, RP_NE + NULL predicate col -> ELSE 'other' + group merge
+    for str_col_idx in (5, 6):
+        sp = ResSelectiveGroupSpecV2()
+        sp.base.table_hash = th_b
+        sp.base.row_count = N_b
+        sp.base.num_preds = 0
+        sp.base.nonempty_str_col_idx = kNoCol
+        sp.base.num_int_keys = 0
+        sp.base.num_str_keys = 1
+        sp.base.str_key_col_idx[0] = str_col_idx
+        sp.base.limit = 20
+        sp.base.offset = 0
+        case_preds = [(0, RP_GT, 5), (1, RP_GE, 5), (2, RP_LE, 20), (3, RP_NE, 999)]
+        _set_case_spec(sp, case_preds, b"other")
+
+        got_b = {}
+        def on_sg_b(_u, iks, imask, s0b, s0l, s0n, s1b, s1l, s1n, cnt):
+            k = None if s0n else (ctypes.string_at(s0b, s0l) if s0l else b"")
+            got_b[k] = got_b.get(k, 0) + int(cnt)
+            return 0
+        assert api.res_selective_grouped_topn_v2(ctypes.byref(sp), ResSelectiveGroupEmitFn(on_sg_b), None) == 0
+
+        want_b = {}
+        for r in rows_b:
+            ok = all(_eval_pred(r[cid], op, rhs) for cid, op, rhs in case_preds)
+            k = r[5] if ok else b"other"
+            want_b[k] = want_b.get(k, 0) + 1
+        assert got_b == want_b, f"full-col string_case col={str_col_idx}: got={got_b} want={want_b}"
+        # Explicit group-merge assertion: 20 WHEN-true 'other' + 30 WHEN-false/NULL -> 50 merged 'other'!
+        assert got_b[b"other"] == 50
+        assert got_b[None] == 10
+        assert got_b[b""] == 10
+
+        # Also test RP_EQ and RP_LT on 2 predicates
+        sp2 = ResSelectiveGroupSpecV2()
+        sp2.base.table_hash = th_b
+        sp2.base.row_count = N_b
+        sp2.base.num_preds = 0
+        sp2.base.nonempty_str_col_idx = kNoCol
+        sp2.base.num_int_keys = 0
+        sp2.base.num_str_keys = 1
+        sp2.base.str_key_col_idx[0] = str_col_idx
+        sp2.base.limit = 20
+        sp2.base.offset = 0
+        case_preds2 = [(0, RP_EQ, 10), (3, RP_LT, 105)]
+        _set_case_spec(sp2, case_preds2, b"fallback")
+        got_b2 = {}
+        def on_sg_b2(_u, iks, imask, s0b, s0l, s0n, s1b, s1l, s1n, cnt):
+            k = None if s0n else (ctypes.string_at(s0b, s0l) if s0l else b"")
+            got_b2[k] = got_b2.get(k, 0) + int(cnt)
+            return 0
+        assert api.res_selective_grouped_topn_v2(ctypes.byref(sp2), ResSelectiveGroupEmitFn(on_sg_b2), None) == 0
+        want_b2 = {}
+        for r in rows_b:
+            ok = all(_eval_pred(r[cid], op, rhs) for cid, op, rhs in case_preds2)
+            k = r[5] if ok else b"fallback"
+            want_b2[k] = want_b2.get(k, 0) + 1
+        assert got_b2 == want_b2, f"full-col RP_EQ/RP_LT col={str_col_idx}: got={got_b2} want={want_b2}"
+
+    # Verify RES_TR_DATE_TRUNC_{SECOND,MINUTE,HOUR,DAY} including +/-infinity on full-col v2
+    def _ref_tr_int(v: int, tr: int) -> int:
+        if tr in (RES_TR_DATE_TRUNC_SECOND_US, RES_TR_DATE_TRUNC_MINUTE_US, RES_TR_DATE_TRUNC_HOUR_US):
+            if v in (ts_min, ts_ninf, ts_inf):
+                return v
+            step = {
+                RES_TR_DATE_TRUNC_SECOND_US: 1_000_000,
+                RES_TR_DATE_TRUNC_MINUTE_US: 60_000_000,
+                RES_TR_DATE_TRUNC_HOUR_US: 3_600_000_000,
+            }[tr]
+            return (v // step) * step
+        if tr == RES_TR_DATE_TRUNC_DAY_DAYS:
+            if v == ts_min:
+                return -2147483648
+            if v == ts_ninf:
+                return -2147483647
+            if v == ts_inf:
+                return 2147483647
+            return v // 86_400_000_000
+        raise ValueError(tr)
+
+    for tr in (
+        RES_TR_DATE_TRUNC_SECOND_US,
+        RES_TR_DATE_TRUNC_MINUTE_US,
+        RES_TR_DATE_TRUNC_HOUR_US,
+        RES_TR_DATE_TRUNC_DAY_DAYS,
+    ):
+        sp_dt = ResSelectiveGroupSpecV2()
+        sp_dt.base.table_hash = th_b
+        sp_dt.base.row_count = N_b
+        sp_dt.base.num_preds = 0
+        sp_dt.base.nonempty_str_col_idx = kNoCol
+        sp_dt.base.num_int_keys = 1
+        sp_dt.base.int_key_col_idx[0] = 4
+        sp_dt.base.int_key_transform[0] = tr
+        sp_dt.base.num_str_keys = 0
+        sp_dt.base.order_by_key0_asc = 1
+        sp_dt.base.limit = 50
+        sp_dt.base.offset = 0
+
+        got_dt = []
+        def on_dt(_u, iks, imask, s0b, s0l, s0n, s1b, s1l, s1n, cnt):
+            got_dt.append((int(iks[0]), int(cnt)))
+            return 0
+        assert api.res_selective_grouped_topn_v2(ctypes.byref(sp_dt), ResSelectiveGroupEmitFn(on_dt), None) == 0
+        want_dt_map = {}
+        for r in rows_b:
+            tk = _ref_tr_int(r[4], tr)
+            want_dt_map[tk] = want_dt_map.get(tk, 0) + 1
+        want_dt = sorted(want_dt_map.items(), key=lambda kv: kv[0])
+        assert got_dt == want_dt, f"full-col date_trunc tr={tr}: got={got_dt} want={want_dt}"
+
+    # ------------------------------------------------------------------
+    # Part C: res_sparse_selective_grouped_v2 (single-RG & multi-RG, ELSE 'zzz' tie-break, merge, DATE_TRUNC)
+    # ------------------------------------------------------------------
+    th_c = 0x20261213CC000003
+    # RG 0: 10 rows; RG 1: 10 rows -> total 20 rows across 2 sparse RGs
+    # Carefully craft equal-count ties between 'aaa' (WHEN true) and 'zzz' (ELSE 'zzz')!
+    rg0_rows = [
+        # (a, b, ts, s)
+        (10, 1, ts_inf, b"aaa"),
+        (10, 1, -1, b"aaa"),
+        (10, 1, 1_500_000, b"zzz"),   # WHEN true && s == 'zzz' -> merges with ELSE 'zzz'!
+        (0, 1, ts_ninf, b"ignored1"), # WHEN false -> ELSE 'zzz'
+        (None, 1, ts_min, b"ignored2"),  # NULL pred col -> ELSE 'zzz'
+        (10, 1, 0, b"aaa"),           # total 'aaa' in RG0 = 3, total 'zzz' in RG0 = 3 (EXACT TIE!)
+        (10, 1, 60_000_000, b"mmm"),
+        (10, 1, 3_600_000_000, b"mmm"),
+        (10, 1, 86_400_000_000, None),
+        (10, 2, 86_400_000_000, b"ccc"),
+    ]
+    rg1_rows = [
+        (10, 1, ts_inf, b"aaa"),
+        (10, 1, -60_000_001, b"aaa"),
+        (10, 1, 1_500_000, b"zzz"),   # WHEN true && s == 'zzz'
+        (0, 1, ts_ninf, b"ignored3"), # WHEN false -> ELSE 'zzz'
+        (10, None, ts_min, b"ignored4"),  # NULL pred col 'b' -> ELSE 'zzz'
+        (10, 1, 0, b"aaa"),           # total 'aaa' across RG0+RG1 = 6, 'zzz' = 6 (EXACT TIE!)
+        (10, 1, 60_000_000, b"mmm"),
+        (10, 1, 3_600_000_000, b"mmm"),
+        (10, 1, 86_400_000_000, None),
+        (10, 2, 86_400_000_000, b"ccc"),
+    ]
+    N_c = len(rg0_rows) + len(rg1_rows)
+
+    def _upload_sparse_rg(rg_idx: int, rg_start: int, rows_rg, use_dict: bool):
+        rc_rg = len(rows_rg)
+        for col_i, tup_i in ((0, 0), (1, 1), (2, 2)):
+            vals = np.array([0 if r[tup_i] is None else r[tup_i] for r in rows_rg], dtype=np.int64)
+            vbool = [r[tup_i] is not None for r in rows_rg]
+            has_n = 1 if any(not v for v in vbool) else 0
+            seg, _keep = _make_fixed_uncomp_seg(0, vals, vbool)
+            assert api.upload_sparse_rg_fixed(
+                th_c, N_c, col_i, rg_idx, rg_start, rc_rg, ctypes.byref(seg), 1, 8, 1, has_n
+            ) == 0
+        strs = [r[3] for r in rows_rg]
+        has_sn = 1 if any(s is None for s in strs) else 0
+        if use_dict:
+            vseg, _vkeep = _make_vnative_local_dict_seg(0, strs)
+        else:
+            vseg, _vkeep = _make_vnative_flat_seg(0, strs)
+        assert api.upload_sparse_rg_varchar(
+            th_c, N_c, 3, rg_idx, rg_start, rc_rg, ctypes.byref(vseg), 1, has_sn
+        ) == 0
+
+    _upload_sparse_rg(0, 0, rg0_rows, use_dict=True)
+    _upload_sparse_rg(1, len(rg0_rows), rg1_rows, use_dict=False)
+
+    # Test tie-break sort ('aaa' BEFORE 'zzz' on tied count!) + group merge + NULL pred -> ELSE on BOTH single-RG & multi-RG
+    for rg_list, expected_rows in (([0], rg0_rows), ([0, 1], rg0_rows + rg1_rows)):
+        rg_arr = (ctypes.c_uint32 * len(rg_list))(*rg_list)
+        sp_s = ResSelectiveGroupSpecV2()
+        sp_s.base.table_hash = th_c
+        sp_s.base.row_count = N_c
+        sp_s.base.num_preds = 0
+        sp_s.base.nonempty_str_col_idx = kNoCol
+        sp_s.base.num_int_keys = 0
+        sp_s.base.num_str_keys = 1
+        sp_s.base.str_key_col_idx[0] = 3
+        sp_s.base.limit = 10
+        sp_s.base.offset = 0
+        case_preds_s = [(0, RP_EQ, 10), (1, RP_EQ, 1)]
+        _set_case_spec(sp_s, case_preds_s, b"zzz")
+
+        got_s = []
+        def on_sp(_u, iks, imask, s0b, s0l, s0n, s1b, s1l, s1n, cnt):
+            k = None if s0n else (ctypes.string_at(s0b, s0l) if s0l else b"")
+            got_s.append((k, int(cnt)))
+            return 0
+        assert api.res_sparse_selective_grouped_v2(
+            ctypes.byref(sp_s), rg_arr, len(rg_list), ResSelectiveGroupEmitFn(on_sp), None
+        ) == 0
+
+        # Expected: 'aaa' and 'zzz' tied at top count; 'zzz' has 1 merged WHEN-true + 3 ELSE ('zzz' = 4 per RG, wait check!)
+        want_map = {}
+        for r in expected_rows:
+            ok = _eval_pred(r[0], RP_EQ, 10) and _eval_pred(r[1], RP_EQ, 1)
+            k = r[3] if ok else b"zzz"
+            want_map[k] = want_map.get(k, 0) + 1
+        # Wait: in rg0_rows: (10,2,'ccc') is WHEN false -> also ELSE 'zzz'! Let's check exact counts & run tie-break test with filter b == 1!
+        assert dict(got_s) == want_map, f"sparse rgs={rg_list}: got={got_s} want={want_map}"
+
+        # Now add WHERE b == 1 (excluding (10,2,'ccc') and (10,None,'ignored4')) OR filter col0 != 999 so 'aaa' and 'zzz' have EXACT TIE!
+        # With WHERE a IS NOT filtered and case_preds = [(0, RP_EQ, 10), (1, RP_LE, 1)]:
+        # For RG0: 'aaa'=3, 'zzz'=3 (1 WHEN-true 'zzz' + 1 (0,1) + 1 (None,1) + 1 (10,2) = 4 -> let's use WHERE b == 1!)
+        sp_tie = ResSelectiveGroupSpecV2()
+        sp_tie.base.table_hash = th_c
+        sp_tie.base.row_count = N_c
+        sp_tie.base.num_preds = 1
+        sp_tie.base.preds[0].col_idx = 1
+        sp_tie.base.preds[0].op = RP_EQ
+        sp_tie.base.preds[0].in_count = 1
+        sp_tie.base.preds[0].vals[0] = 1
+        sp_tie.base.nonempty_str_col_idx = kNoCol
+        sp_tie.base.num_int_keys = 0
+        sp_tie.base.num_str_keys = 1
+        sp_tie.base.str_key_col_idx[0] = 3
+        sp_tie.base.limit = 2
+        sp_tie.base.offset = 0
+        _set_case_spec(sp_tie, [(0, RP_EQ, 10)], b"zzz")
+
+        got_tie = []
+        def on_tie(_u, iks, imask, s0b, s0l, s0n, s1b, s1l, s1n, cnt):
+            k = None if s0n else (ctypes.string_at(s0b, s0l) if s0l else b"")
+            got_tie.append((k, int(cnt)))
+            return 0
+        assert api.res_sparse_selective_grouped_v2(
+            ctypes.byref(sp_tie), rg_arr, len(rg_list), ResSelectiveGroupEmitFn(on_tie), None
+        ) == 0
+        # For RG0 alone: 'aaa'=3, 'zzz'=3 -> 'aaa' MUST sort before 'zzz'!
+        # For RG0+RG1: 'aaa'=6, 'zzz'=5 (since (10,None) filtered out by b==1), so let's also check limit=1 on RG0!
+        if rg_list == [0]:
+            assert got_tie == [(b"aaa", 3), (b"zzz", 3)], f"sparse single-RG ELSE 'zzz' tie-break failed: {got_tie}"
+            sp_tie.base.limit = 1
+            got_top1 = []
+            def on_top1(_u, iks, imask, s0b, s0l, s0n, s1b, s1l, s1n, cnt):
+                k = None if s0n else (ctypes.string_at(s0b, s0l) if s0l else b"")
+                got_top1.append((k, int(cnt)))
+                return 0
+            assert api.res_sparse_selective_grouped_v2(
+                ctypes.byref(sp_tie), rg_arr, 1, ResSelectiveGroupEmitFn(on_top1), None
+            ) == 0
+            assert got_top1 == [(b"aaa", 3)], f"sparse single-RG limit=1 tie-break failed: {got_top1}"
+
+        # Sparse-RG DATE_TRUNC_{SECOND,MINUTE,HOUR,DAY} including +/-infinity
+        for tr in (
+            RES_TR_DATE_TRUNC_SECOND_US,
+            RES_TR_DATE_TRUNC_MINUTE_US,
+            RES_TR_DATE_TRUNC_HOUR_US,
+            RES_TR_DATE_TRUNC_DAY_DAYS,
+        ):
+            sp_sdt = ResSelectiveGroupSpecV2()
+            sp_sdt.base.table_hash = th_c
+            sp_sdt.base.row_count = N_c
+            sp_sdt.base.num_preds = 0
+            sp_sdt.base.nonempty_str_col_idx = kNoCol
+            sp_sdt.base.num_int_keys = 1
+            sp_sdt.base.int_key_col_idx[0] = 2
+            sp_sdt.base.int_key_transform[0] = tr
+            sp_sdt.base.num_str_keys = 0
+            sp_sdt.base.order_by_key0_asc = 1
+            sp_sdt.base.limit = 50
+            sp_sdt.base.offset = 0
+            got_sdt = []
+            def on_sdt(_u, iks, imask, s0b, s0l, s0n, s1b, s1l, s1n, cnt):
+                got_sdt.append((int(iks[0]), int(cnt)))
+                return 0
+            assert api.res_sparse_selective_grouped_v2(
+                ctypes.byref(sp_sdt), rg_arr, len(rg_list), ResSelectiveGroupEmitFn(on_sdt), None
+            ) == 0
+            want_smap = {}
+            for r in expected_rows:
+                tk = _ref_tr_int(r[2], tr)
+                want_smap[tk] = want_smap.get(tk, 0) + 1
+            assert got_sdt == sorted(want_smap.items(), key=lambda kv: kv[0]), (
+                f"sparse rgs={rg_list} date_trunc tr={tr}: got={got_sdt} want={sorted(want_smap.items())}"
+            )
+
+    # Also test multi-RG exact tie-break between 'aaa' and ELSE 'zzz' (RG2 + RG3 where both have exact count 6!)
+    th_tie = 0x20261213DD000004
+    tie_rg = [
+        (10, b"aaa"),
+        (10, b"aaa"),
+        (10, b"aaa"),
+        (10, b"zzz"),
+        (0, b"x"),
+        (None, b"y"),
+    ]
+    N_tie = len(tie_rg) * 2
+    for rg_i in (0, 1):
+        vals = np.array([0 if r[0] is None else r[0] for r in tie_rg], dtype=np.int64)
+        vb = [r[0] is not None for r in tie_rg]
+        fseg, _fk = _make_fixed_uncomp_seg(0, vals, vb)
+        assert api.upload_sparse_rg_fixed(th_tie, N_tie, 0, rg_i, rg_i * len(tie_rg), len(tie_rg), ctypes.byref(fseg), 1, 8, 1, 1) == 0
+        vseg, _vk = _make_vnative_local_dict_seg(0, [r[1] for r in tie_rg]) if rg_i == 0 else _make_vnative_flat_seg(0, [r[1] for r in tie_rg])
+        assert api.upload_sparse_rg_varchar(th_tie, N_tie, 1, rg_i, rg_i * len(tie_rg), len(tie_rg), ctypes.byref(vseg), 1, 0) == 0
+    sp_mtie = ResSelectiveGroupSpecV2()
+    sp_mtie.base.table_hash = th_tie
+    sp_mtie.base.row_count = N_tie
+    sp_mtie.base.num_preds = 0
+    sp_mtie.base.nonempty_str_col_idx = kNoCol
+    sp_mtie.base.num_int_keys = 0
+    sp_mtie.base.num_str_keys = 1
+    sp_mtie.base.str_key_col_idx[0] = 1
+    sp_mtie.base.limit = 1
+    sp_mtie.base.offset = 0
+    _set_case_spec(sp_mtie, [(0, RP_EQ, 10)], b"zzz")
+    got_mtie = []
+    def on_mtie(_u, iks, imask, s0b, s0l, s0n, s1b, s1l, s1n, cnt):
+        k = None if s0n else (ctypes.string_at(s0b, s0l) if s0l else b"")
+        got_mtie.append((k, int(cnt)))
+        return 0
+    rg_both = (ctypes.c_uint32 * 2)(0, 1)
+    assert api.res_sparse_selective_grouped_v2(
+        ctypes.byref(sp_mtie), rg_both, 2, ResSelectiveGroupEmitFn(on_mtie), None
+    ) == 0
+    assert got_mtie == [(b"aaa", 6)], f"multi-RG ELSE 'zzz' tie-break failed: {got_mtie}"
+
+    api.clear_all()
+    assert api.resident_bytes() == 0
+    print(
+        "PASS: test_gpu_column_store_v2_operators "
+        "(res_string_key_agg_v2 + res_selective_grouped_topn_v2 + res_sparse_selective_grouped_v2 + date_trunc +/-inf)"
+    )
+
+
 if __name__ == "__main__":
     lib = load_lib()
     test_fixed_reduce(lib)
@@ -2298,6 +3211,7 @@ if __name__ == "__main__":
     test_small_grouped_agg(lib)
     test_fsst_gpu_pipeline(lib)
     test_gpu_column_store_operators(lib)
+    test_gpu_column_store_v2_operators(lib)
     test_res_grouped_fixed_multi_agg(lib)
     test_tl_expr_aot_primfuncs(lib)
     print("ALL TILELANG TCR OPERATOR & RESIDENT COLUMN STORE TESTS PASSED!")

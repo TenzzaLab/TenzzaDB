@@ -2,6 +2,9 @@
 // Filter pruning, parallel scan workers, scan morsels, and filtered scan path.
 #include "runtime/exec_internal.hpp"
 
+#include <cmath>
+#include <utility>
+
 namespace duckdb {
 namespace tqex {
 namespace exec_detail {
@@ -183,16 +186,20 @@ bool TryGetUngroupedMinMaxStorageValues(ClientContext &context,
     values.clear();
     if (plan.kind != NativePlanKind::UNGROUPED_AGGREGATE_SCAN ||
         !plan.scan || !plan.scan->bind_data ||
-        plan.aggregates.size() != 2 || plan.types.size() != 2 ||
-        plan.aggregate_output_indices.size() != 2 ||
+        !plan.scan->projection_ids.empty() ||
+        plan.aggregates.empty() || plan.types.empty() ||
+        plan.aggregate_output_indices.size() != plan.types.size() ||
+        ScanFiltersPushed(plan) || plan.filter_program ||
         !plan.filter_clauses.empty() || plan.filter_root_index >= 0 ||
         !plan.string_filters.empty() || !plan.string_transforms.empty() ||
         plan.string_case || !plan.expression_instructions.empty() ||
+        !plan.expression_outputs.empty() || plan.expression_program ||
+        plan.fused_expression_program ||
+        !plan.ungrouped_affine_outputs.empty() ||
         !plan.varchar_dictionary_requests.empty()) {
         return false;
     }
 
-    idx_t source = DConstants::INVALID_INDEX;
     for (idx_t aggregate_index = 0; aggregate_index < plan.aggregates.size();
          ++aggregate_index) {
         const auto &aggregate = plan.aggregates[aggregate_index];
@@ -208,13 +215,11 @@ bool TryGetUngroupedMinMaxStorageValues(ClientContext &context,
             aggregate_source >= plan.scan->output_types.size() ||
             plan.scan->column_ids[aggregate_source].IsRowIdColumn() ||
             plan.scan->column_ids[aggregate_source].IsEmptyColumn() ||
+            plan.scan->column_ids[aggregate_source].IsVirtualColumn() ||
             aggregate.input_type != plan.scan->output_types[aggregate_source] ||
-            aggregate.result_type != aggregate.input_type ||
-            (source != DConstants::INVALID_INDEX &&
-             source != aggregate_source)) {
+            aggregate.result_type != aggregate.input_type) {
             return false;
         }
-        source = aggregate_source;
     }
     for (idx_t output = 0; output < plan.aggregate_output_indices.size();
          ++output) {
@@ -223,9 +228,6 @@ bool TryGetUngroupedMinMaxStorageValues(ClientContext &context,
                 plan.aggregates[plan.aggregate_output_indices[output]].result_type) {
             return false;
         }
-    }
-    if (source == DConstants::INVALID_INDEX) {
-        return false;
     }
 
     idx_t row_count = 0;
@@ -242,20 +244,99 @@ bool TryGetUngroupedMinMaxStorageValues(ClientContext &context,
         return true;
     }
 
-    auto stats = bind.table.Cast<DuckTableEntry>().GetStatistics(
-        context, NumericCast<column_t>(
-                     plan.scan->column_ids[source].GetPrimaryIndex()));
-    if (!stats || !NumericStats::HasMinMax(*stats)) {
-        values.clear();
-        return false;
-    }
+    auto &table = bind.table.Cast<DuckTableEntry>();
+    std::unordered_map<idx_t, std::pair<Value, Value>> col_minmax_cache;
     for (idx_t output = 0; output < values.size(); ++output) {
         const auto aggregate_index = plan.aggregate_output_indices[output];
         const auto &aggregate = plan.aggregates[aggregate_index];
-        const auto &stat_value =
+        const auto col_src =
+            NumericCast<idx_t>(aggregate.backend_spec.input_index);
+        auto cache_it = col_minmax_cache.find(col_src);
+        if (cache_it == col_minmax_cache.end()) {
+            auto stats = table.GetStatistics(
+                context, NumericCast<column_t>(
+                             plan.scan->column_ids[col_src].GetPrimaryIndex()));
+            if (!stats ||
+                stats->GetStatsType() != StatisticsType::NUMERIC_STATS ||
+                !stats->CanHaveNoNull() || !NumericStats::HasMinMax(*stats)) {
+                values.clear();
+                return false;
+            }
+            Value min_val;
+            Value max_val;
+            try {
+                min_val = NumericStats::Min(*stats);
+                max_val = NumericStats::Max(*stats);
+            } catch (...) {
+                values.clear();
+                return false;
+            }
+            if (min_val.IsNull() || max_val.IsNull()) {
+                values.clear();
+                return false;
+            }
+            const LogicalTypeId col_type_id =
+                plan.scan->output_types[col_src].id();
+            if (col_type_id == LogicalTypeId::FLOAT ||
+                col_type_id == LogicalTypeId::DOUBLE) {
+                double min_d = 0.0;
+                double max_d = 0.0;
+                try {
+                    if (col_type_id == LogicalTypeId::FLOAT) {
+                        min_d = static_cast<double>(min_val.GetValue<float>());
+                        max_d = static_cast<double>(max_val.GetValue<float>());
+                    } else {
+                        min_d = min_val.GetValue<double>();
+                        max_d = max_val.GetValue<double>();
+                    }
+                } catch (...) {
+                    values.clear();
+                    return false;
+                }
+                if (!std::isfinite(min_d) || !std::isfinite(max_d) ||
+                    min_d > max_d) {
+                    values.clear();
+                    return false;
+                }
+            } else {
+                try {
+                    if (min_val > max_val) {
+                        values.clear();
+                        return false;
+                    }
+                    if (col_type_id == LogicalTypeId::DATE) {
+                        if (!Date::IsFinite(DateValue::Get(min_val)) ||
+                            !Date::IsFinite(DateValue::Get(max_val))) {
+                            values.clear();
+                            return false;
+                        }
+                    } else if (col_type_id == LogicalTypeId::TIMESTAMP) {
+                        if (!Timestamp::IsFinite(TimestampValue::Get(min_val)) ||
+                            !Timestamp::IsFinite(TimestampValue::Get(max_val))) {
+                            values.clear();
+                            return false;
+                        }
+                    } else if (col_type_id == LogicalTypeId::TIMESTAMP_TZ) {
+                        if (!Timestamp::IsFinite(TimestampTZValue::Get(min_val)) ||
+                            !Timestamp::IsFinite(TimestampTZValue::Get(max_val))) {
+                            values.clear();
+                            return false;
+                        }
+                    }
+                } catch (...) {
+                    values.clear();
+                    return false;
+                }
+            }
+            cache_it = col_minmax_cache
+                           .emplace(col_src, std::make_pair(std::move(min_val),
+                                                            std::move(max_val)))
+                           .first;
+        }
+        const Value &stat_value =
             aggregate.backend_spec.kind == TQEX_AGGREGATE_KIND_MIN
-                ? NumericStats::Min(*stats)
-                : NumericStats::Max(*stats);
+                ? cache_it->second.first
+                : cache_it->second.second;
         try {
             values[output] = stat_value.DefaultCastAs(plan.types[output]);
         } catch (...) {

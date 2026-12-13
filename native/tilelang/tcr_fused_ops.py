@@ -1517,11 +1517,16 @@ def make_tl_expr_date_trunc_min_i64(block_threads: int = 256):
                         ok[0] = T.int32(0)
                 if ok[0] != 0:
                     ts = Timestamps[idx]
-                    rem = T.alloc_local((1,), "int64")
-                    rem[0] = T.truncmod(ts, T.int64(60000000))
-                    if rem[0] < T.int64(0):
-                        rem[0] = rem[0] + T.int64(60000000)
-                    OutTrunc[idx] = ts - rem[0]
+                    # Preserve DuckDB +/-infinity (+/-9223372036854775807) and guard INT64_MIN
+                    # defensively before truncmod so signed int64 never overflows.
+                    if ts == T.int64(9223372036854775807) or ts <= T.int64(-9223372036854775807):
+                        OutTrunc[idx] = ts
+                    else:
+                        rem = T.alloc_local((1,), "int64")
+                        rem[0] = T.truncmod(ts, T.int64(60000000))
+                        if rem[0] < T.int64(0):
+                            rem[0] = rem[0] + T.int64(60000000)
+                        OutTrunc[idx] = ts - rem[0]
                 else:
                     OutTrunc[idx] = T.int64(0)
 

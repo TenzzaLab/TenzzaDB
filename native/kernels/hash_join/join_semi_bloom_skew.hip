@@ -508,7 +508,8 @@ __device__ inline int8_t EvalResidualPair(const ResidualBundleDev &rb, uint64_t 
             if (null_out) sv(dst, false); else copy_reg(dt, dst, s0);
             break;
         }
-        case TQEX_EOP_EXTRACT_YEAR: case TQEX_EOP_DATE_TRUNC_MINUTE: case TQEX_EOP_EXTRACT_MINUTE:
+        case TQEX_EOP_EXTRACT_YEAR: case TQEX_EOP_DATE_TRUNC_SECOND: case TQEX_EOP_DATE_TRUNC_MINUTE:
+        case TQEX_EOP_DATE_TRUNC_HOUR: case TQEX_EOP_DATE_TRUNC_DAY: case TQEX_EOP_EXTRACT_MINUTE:
             if (!gv(s0)) { reg[dst] = 0ULL; sv(dst, false); }
             else { tqex_expr::EvalTemporal64(op, s0_dt, dt, reg[s0], reg[dst]); sv(dst, true); }
             break;

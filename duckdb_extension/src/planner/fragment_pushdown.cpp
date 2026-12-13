@@ -1278,7 +1278,9 @@ FragmentPushdownResult FragmentPushdown::RewriteWholeQuery(
         }
         // Fail closed cleanly if TCR lowering rejected non-binary collation or unsupported op.
         const TqexSupportCode err_code =
-            (tcr_fail.find("NON_BINARY_COLLATION") != std::string::npos)
+            (tcr_fail.find("NON_BINARY_COLLATION") != std::string::npos ||
+             tcr_fail.find("UNSUPPORTED_DATE_TRUNC") != std::string::npos ||
+             tcr_fail.find("UNSUPPORTED_REGEXP_REPLACE") != std::string::npos)
                 ? TqexSupportCode::UNSUPPORTED_EXPRESSION
                 : TqexSupportCode::NATIVE_PLAN_UNAVAILABLE;
         result.decision = TqexSupportDecision(

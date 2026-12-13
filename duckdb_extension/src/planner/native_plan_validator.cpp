@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Public native planner entry points, shape inspectors, backend requirements, and plan preparation.
 #include "planner/native_plan_internal.hpp"
+#include "runtime/legacy_scans/gpu_filtered_topn_grouped_scan_internal.hpp"
 #include "runtime/table_cache_invalidation.hpp"
 
 namespace duckdb {
@@ -471,9 +472,467 @@ bool TryGetNativeNumericPairCountWindowShape(
     return true;
 }
 
+namespace {
+
+bool IsValidatorFixedGroupedType(const LogicalType &type) {
+    switch (type.id()) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::DATE:
+    case LogicalTypeId::TIMESTAMP:
+    case LogicalTypeId::TIMESTAMP_TZ:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsUnfilteredStorageMinMaxShape(const NativePlan &plan,
+                                    bool allow_float_and_decimal) {
+    if (plan.kind != NativePlanKind::UNGROUPED_AGGREGATE_SCAN ||
+        !plan.scan || !plan.scan->bind_data || !plan.scan->projection_ids.empty() ||
+        plan.aggregates.empty() || plan.types.empty() ||
+        plan.aggregate_output_indices.size() != plan.types.size() ||
+        (plan.scan->table_filters && !plan.scan->table_filters->filters.empty()) ||
+        !plan.filter_clauses.empty() || plan.filter_root_index >= 0 ||
+        !plan.string_filters.empty() || !plan.string_transforms.empty() ||
+        plan.string_case || !plan.expression_instructions.empty() ||
+        !plan.expression_outputs.empty() || !plan.ungrouped_affine_outputs.empty() ||
+        !plan.varchar_dictionary_requests.empty()) {
+        return false;
+    }
+    for (size_t i = 0; i < plan.aggregates.size(); ++i) {
+        const auto &agg = plan.aggregates[i];
+        const auto k = agg.backend_spec.kind;
+        const auto tid = agg.input_type.id();
+        if ((k != TQEX_AGGREGATE_KIND_MIN && k != TQEX_AGGREGATE_KIND_MAX) ||
+            agg.string_distinct || agg.decimal_product_sum ||
+            tid == LogicalTypeId::VARCHAR) {
+            return false;
+        }
+        if (!allow_float_and_decimal &&
+            (tid == LogicalTypeId::DECIMAL || tid == LogicalTypeId::DOUBLE ||
+             tid == LogicalTypeId::FLOAT)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool PlanHasNonMinuteDateTrunc(const NativePlan &plan) {
+    for (size_t i = 0; i < plan.expression_instructions.size(); ++i) {
+        const int32_t op = plan.expression_instructions[i].opcode;
+        if (op == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND ||
+            op == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_HOUR ||
+            op == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_DAY) {
+            return true;
+        }
+    }
+    for (size_t i = 0; i < plan.joined_expression_instructions.size(); ++i) {
+        const int32_t op = plan.joined_expression_instructions[i].opcode;
+        if (op == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND ||
+            op == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_HOUR ||
+            op == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_DAY) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PlanHasAnyDateTrunc(const NativePlan &plan) {
+    for (size_t i = 0; i < plan.expression_instructions.size(); ++i) {
+        const int32_t op = plan.expression_instructions[i].opcode;
+        if (op == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND ||
+            op == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE ||
+            op == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_HOUR ||
+            op == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_DAY) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PlanHasNonDefaultDelimitedCapture(const NativePlan &plan) {
+    for (size_t i = 0; i < plan.string_transforms.size(); ++i) {
+        const auto &tr = plan.string_transforms[i];
+        if (tr.has_capture_spec && !tr.is_default_url_capture) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PlanHasNonLegacyStringCase(const NativePlan &plan) {
+    return static_cast<bool>(plan.string_case) &&
+           !plan.string_case->is_legacy_zero_empty_pair;
+}
+
+bool PlanStringFiltersSelectiveGpuEligible(const NativePlan &plan) {
+    if (!plan.scan) return false;
+    bool has_nonempty = false;
+    idx_t nonempty_slot = DConstants::INVALID_INDEX;
+    for (size_t i = 0; i < plan.string_filters.size(); ++i) {
+        const auto &sf = plan.string_filters[i];
+        if (sf.input_index >= plan.scan->output_types.size() ||
+            sf.input_index >= plan.scan->column_ids.size() ||
+            plan.scan->column_ids[sf.input_index].IsVirtualColumn() ||
+            plan.scan->output_types[sf.input_index].id() != LogicalTypeId::VARCHAR ||
+            !StringType::GetCollation(plan.scan->output_types[sf.input_index]).empty()) {
+            return false;
+        }
+        if (sf.kind == TQEX_STRING_PREDICATE_NE && sf.negate == 0 && sf.literal.empty()) {
+            if (has_nonempty && nonempty_slot != sf.input_index) {
+                return false;
+            }
+            has_nonempty = true;
+            nonempty_slot = sf.input_index;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool PlanFilterClausesSelectiveGpuOk(const NativePlan &plan) {
+    if (plan.filter_clauses.empty()) {
+        return plan.filter_root_index < 0;
+    }
+    if (!plan.scan || plan.filter_root_index < 0 ||
+        static_cast<size_t>(plan.filter_root_index) >= plan.filter_clauses.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < plan.filter_clauses.size(); ++i) {
+        const auto &c = plan.filter_clauses[i];
+        if (c.kind == TQEX_FILTER_CLAUSE_AND) {
+            continue;
+        }
+        if (c.kind != TQEX_FILTER_CLAUSE_COMPARE &&
+            c.kind != TQEX_FILTER_CLAUSE_IN &&
+            c.kind != TQEX_FILTER_CLAUSE_IS_NOT_NULL) {
+            return false;
+        }
+        if (c.kind == TQEX_FILTER_CLAUSE_IN &&
+            (c.in_values.empty() || c.in_values.size() > 8u)) {
+            return false;
+        }
+        if (c.column_index < 0 ||
+            static_cast<size_t>(c.column_index) >= plan.filter_input_indices.size()) {
+            return false;
+        }
+        const idx_t slot = plan.filter_input_indices[static_cast<size_t>(c.column_index)];
+        if (slot >= plan.scan->output_types.size() ||
+            slot >= plan.scan->column_ids.size() ||
+            plan.scan->column_ids[slot].IsVirtualColumn() ||
+            !IsValidatorFixedGroupedType(plan.scan->output_types[slot])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool PlanHasSingleTemporalKeyExpr(const NativePlan &plan,
+                                  idx_t &out_expr_slot,
+                                  LogicalTypeId &out_key_type_id) {
+    if (!plan.scan || plan.expression_instructions.size() != 2u ||
+        plan.expression_outputs.size() != 1u ||
+        plan.expression_input_indices.size() != 1u ||
+        plan.expression_output_indices.size() != 1u) {
+        return false;
+    }
+    const auto &c_ins = plan.expression_instructions[0];
+    const auto &t_ins = plan.expression_instructions[1];
+    const auto &out = plan.expression_outputs[0];
+    if (c_ins.opcode != TQEX_EXPRESSION_OPCODE_COLUMN ||
+        c_ins.result_type != TQEX_EXPRESSION_SCALAR_TIMESTAMP ||
+        c_ins.input_index != 0 ||
+        out.instruction_offset != 0 || out.instruction_count != 2) {
+        return false;
+    }
+    const idx_t ts_slot = plan.expression_input_indices[0];
+    if (ts_slot >= plan.scan->output_types.size() ||
+        ts_slot >= plan.scan->column_ids.size() ||
+        plan.scan->column_ids[ts_slot].IsVirtualColumn() ||
+        plan.scan->output_types[ts_slot].id() != LogicalTypeId::TIMESTAMP) {
+        return false;
+    }
+    if ((t_ins.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND ||
+         t_ins.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE ||
+         t_ins.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_HOUR) &&
+        t_ins.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP &&
+        out.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP) {
+        out_expr_slot = plan.expression_output_indices[0];
+        out_key_type_id = LogicalTypeId::TIMESTAMP;
+        return true;
+    }
+    if (t_ins.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_DAY &&
+        t_ins.result_type == TQEX_EXPRESSION_SCALAR_DATE &&
+        out.result_type == TQEX_EXPRESSION_SCALAR_DATE) {
+        out_expr_slot = plan.expression_output_indices[0];
+        out_key_type_id = LogicalTypeId::DATE;
+        return true;
+    }
+    if (t_ins.opcode == TQEX_EXPRESSION_OPCODE_EXTRACT_MINUTE &&
+        t_ins.result_type == TQEX_EXPRESSION_SCALAR_INT64 &&
+        out.result_type == TQEX_EXPRESSION_SCALAR_INT64) {
+        out_expr_slot = plan.expression_output_indices[0];
+        out_key_type_id = LogicalTypeId::BIGINT;
+        return true;
+    }
+    return false;
+}
+
+bool PlanSelectiveGroupedBaseOk(const NativePlan &plan) {
+    return plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+           plan.scan && plan.scan->bind_data && plan.scan->projection_ids.empty() &&
+           !plan.grouped_filtered_topn && !plan.grouped_unordered_limit &&
+           !plan.grouped_ordered_full && plan.grouped_having_count_greater_than < 0 &&
+           plan.grouped_affine_outputs.empty() && plan.grouped_literal_outputs.empty() &&
+           plan.string_transforms.empty() &&
+           plan.grouped_aggregates.size() == 1u &&
+           !plan.grouped_aggregates[0].string_min &&
+           plan.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
+           plan.grouped_aggregates[0].result_type == LogicalType::BIGINT &&
+           plan.grouped_limit >= 0 &&
+           plan.grouped_limit <= static_cast<int64_t>(STANDARD_VECTOR_SIZE) &&
+           plan.grouped_offset >= 0 && plan.grouped_offset <= 1000000 &&
+           plan.grouped_output_sources.size() == plan.types.size() &&
+           PlanStringFiltersSelectiveGpuEligible(plan);
+}
+
+bool PlanSelectiveGroupedCaseOrderOk(const NativePlan &plan) {
+    if (!PlanSelectiveGroupedBaseOk(plan) || !plan.string_case) {
+        return false;
+    }
+    const auto &sc = *plan.string_case;
+    if (sc.predicates.empty() || sc.predicates.size() > 4u ||
+        sc.else_literal.size() > 256u) {
+        return false;
+    }
+    const auto &scan = *plan.scan;
+    if (sc.source_input_index >= scan.output_types.size() ||
+        sc.source_input_index >= scan.column_ids.size() ||
+        scan.column_ids[sc.source_input_index].IsVirtualColumn() ||
+        scan.output_types[sc.source_input_index].id() != LogicalTypeId::VARCHAR ||
+        !StringType::GetCollation(scan.output_types[sc.source_input_index]).empty()) {
+        return false;
+    }
+    for (size_t i = 0; i < sc.predicates.size(); ++i) {
+        const idx_t slot = sc.predicates[i].input_index;
+        if (slot >= scan.output_types.size() || slot >= scan.column_ids.size() ||
+            scan.column_ids[slot].IsVirtualColumn() ||
+            !IsValidatorFixedGroupedType(scan.output_types[slot])) {
+            return false;
+        }
+    }
+    const idx_t num_keys = plan.grouped_keys.empty() ? 1 : plan.grouped_keys.size();
+    if (num_keys == 0 || num_keys > 5) return false;
+    uint32_t num_int_keys = 0;
+    uint32_t num_str_keys = 0;
+    bool key_is_str[5] = {false, false, false, false, false};
+    bool saw_case_key = false;
+    for (idx_t g = 0; g < num_keys; ++g) {
+        const idx_t src = plan.grouped_keys.empty()
+                              ? plan.grouped_group_key_input_index
+                              : plan.grouped_keys[g].runtime_source_index;
+        const LogicalType &kt = plan.grouped_keys.empty()
+                                    ? plan.grouped_group_key_type
+                                    : plan.grouped_keys[g].logical_type;
+        if (src == sc.output_index) {
+            if (saw_case_key || kt.id() != LogicalTypeId::VARCHAR || num_str_keys >= 2u) {
+                return false;
+            }
+            key_is_str[g] = true;
+            ++num_str_keys;
+            saw_case_key = true;
+            continue;
+        }
+        if (src >= scan.output_types.size() || src >= scan.column_ids.size() ||
+            scan.column_ids[src].IsVirtualColumn() || scan.output_types[src] != kt) {
+            return false;
+        }
+        if (IsValidatorFixedGroupedType(kt)) {
+            if (num_int_keys >= 3u) return false;
+            ++num_int_keys;
+        } else if (kt.id() == LogicalTypeId::VARCHAR && StringType::GetCollation(kt).empty()) {
+            if (num_str_keys >= 2u) return false;
+            key_is_str[g] = true;
+            ++num_str_keys;
+        } else {
+            return false;
+        }
+    }
+    if (!saw_case_key || num_str_keys < 1u || num_str_keys > 2u) return false;
+    const idx_t agg_offset = GroupedPlanAggregateSourceOffset(plan);
+    for (idx_t col = 0; col < plan.grouped_output_sources.size(); ++col) {
+        const idx_t src = plan.grouped_output_sources[col];
+        if (src > agg_offset) return false;
+        if (src < num_keys) {
+            const LogicalType &kt = plan.grouped_keys.empty()
+                                        ? plan.grouped_group_key_type
+                                        : plan.grouped_keys[src].logical_type;
+            if (plan.types[col] != kt) return false;
+        }
+        if (src == agg_offset && plan.types[col] != LogicalType::BIGINT) return false;
+    }
+    if (plan.grouped_order_sources.size() != 1u || plan.grouped_order_descending.size() != 1u) {
+        return false;
+    }
+    const idx_t ord_src = plan.grouped_order_sources[0];
+    if (ord_src == agg_offset && plan.grouped_order_descending[0] != 0) {
+        return true;
+    }
+    return ord_src < num_keys && !key_is_str[ord_src] &&
+           plan.grouped_order_descending[0] == 0 &&
+           (plan.grouped_order_nulls_first.empty() || plan.grouped_order_nulls_first[0] == 0);
+}
+
+bool PlanNonLegacyStringCaseGpuAdmissible(const NativePlan &plan, idx_t scan_total_rows) {
+#ifdef TQEX_PACKED_VARCHAR_130
+    if (!plan.string_case || !TqexGpuStoreEnabled() ||
+        scan_total_rows == 0 || scan_total_rows > (1ULL << 30) ||
+        plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED) {
+        return false;
+    }
+    GpuFiltTopNPredSet pset;
+    if (!GpuFiltTopNExtractAllPredicates(plan, false, 8u, pset) || pset.has_like) {
+        return false;
+    }
+    if (pset.fixed_preds.empty() && !pset.has_nonempty_str &&
+        scan_total_rows > (8ULL << 20)) {
+        return false;
+    }
+    return true;
+#else
+    (void)plan;
+    (void)scan_total_rows;
+    return false;
+#endif
+}
+
+bool PlanSelectiveGroupedTemporalOk(const NativePlan &plan) {
+    idx_t ts_out_slot = DConstants::INVALID_INDEX;
+    LogicalTypeId ts_key_tid = LogicalTypeId::INVALID;
+    if (!PlanSelectiveGroupedBaseOk(plan) || plan.string_case ||
+        !PlanHasSingleTemporalKeyExpr(plan, ts_out_slot, ts_key_tid)) {
+        return false;
+    }
+    const auto &scan = *plan.scan;
+    const idx_t num_keys = plan.grouped_keys.empty() ? 1 : plan.grouped_keys.size();
+    if (num_keys == 0 || num_keys > 5) return false;
+    uint32_t num_int_keys = 0;
+    uint32_t num_str_keys = 0;
+    bool key_is_str[5] = {false, false, false, false, false};
+    bool saw_ts_key = false;
+    for (idx_t g = 0; g < num_keys; ++g) {
+        const idx_t src = plan.grouped_keys.empty()
+                              ? plan.grouped_group_key_input_index
+                              : plan.grouped_keys[g].runtime_source_index;
+        const LogicalType &kt = plan.grouped_keys.empty()
+                                    ? plan.grouped_group_key_type
+                                    : plan.grouped_keys[g].logical_type;
+        if (src == ts_out_slot) {
+            if (saw_ts_key || kt.id() != ts_key_tid || num_int_keys >= 3u) {
+                return false;
+            }
+            ++num_int_keys;
+            saw_ts_key = true;
+            continue;
+        }
+        if (src >= scan.output_types.size() || src >= scan.column_ids.size() ||
+            scan.column_ids[src].IsVirtualColumn() || scan.output_types[src] != kt) {
+            return false;
+        }
+        if (IsValidatorFixedGroupedType(kt)) {
+            if (num_int_keys >= 3u) return false;
+            ++num_int_keys;
+        } else if (kt.id() == LogicalTypeId::VARCHAR && StringType::GetCollation(kt).empty()) {
+            if (num_str_keys >= 2u) return false;
+            key_is_str[g] = true;
+            ++num_str_keys;
+        } else {
+            return false;
+        }
+    }
+    if (!saw_ts_key) return false;
+    const idx_t agg_offset = GroupedPlanAggregateSourceOffset(plan);
+    if (plan.grouped_order_sources.size() != 1u || plan.grouped_order_descending.size() != 1u) {
+        return false;
+    }
+    const idx_t ord_src = plan.grouped_order_sources[0];
+    if (ord_src == agg_offset && plan.grouped_order_descending[0] != 0) {
+        return true;
+    }
+    return ord_src < num_keys && !key_is_str[ord_src] &&
+           plan.grouped_order_descending[0] == 0 &&
+           (plan.grouped_order_nulls_first.empty() || plan.grouped_order_nulls_first[0] == 0);
+}
+
+bool PlanStringCompositeDateTruncGpuOk(const NativePlan &plan) {
+    if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
+        !plan.scan->projection_ids.empty() || !plan.filter_clauses.empty() ||
+        plan.grouped_filtered_topn || plan.grouped_ordered_full ||
+        plan.grouped_having_count_greater_than >= 0 ||
+        !plan.grouped_affine_outputs.empty() ||
+        !plan.string_transforms.empty() || plan.string_case ||
+        plan.grouped_aggregates.size() != 1u || plan.grouped_aggregates[0].string_min ||
+        plan.grouped_aggregates[0].backend_spec.kind != TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
+        plan.grouped_aggregates[0].result_type != LogicalType::BIGINT ||
+        plan.grouped_limit < 1 || plan.grouped_limit > 1024 ||
+        plan.grouped_offset < 0 || plan.grouped_offset > 1024 ||
+        !PlanStringFiltersSelectiveGpuEligible(plan)) {
+        return false;
+    }
+    const idx_t agg_offset = GroupedPlanAggregateSourceOffset(plan);
+    const bool ordered_desc = !plan.grouped_unordered_limit &&
+                              plan.grouped_order_sources.size() == 1u &&
+                              plan.grouped_order_sources[0] == agg_offset &&
+                              plan.grouped_order_descending.size() == 1u &&
+                              plan.grouped_order_descending[0] != 0;
+    const bool unordered_lim = plan.grouped_unordered_limit && plan.grouped_order_sources.empty();
+    if (!ordered_desc && !unordered_lim) return false;
+    if (plan.expression_outputs.empty() || plan.expression_outputs.size() > 2u ||
+        plan.expression_outputs.size() != plan.expression_output_indices.size() ||
+        plan.expression_instructions.size() != plan.expression_outputs.size() * 2u) {
+        return false;
+    }
+    for (size_t eo = 0; eo < plan.expression_outputs.size(); ++eo) {
+        const auto &ospec = plan.expression_outputs[eo];
+        if (ospec.instruction_count != 2 || ospec.instruction_offset < 0 ||
+            static_cast<size_t>(ospec.instruction_offset + 2) > plan.expression_instructions.size()) {
+            return false;
+        }
+        const auto &ins0 = plan.expression_instructions[static_cast<size_t>(ospec.instruction_offset)];
+        const auto &ins1 = plan.expression_instructions[static_cast<size_t>(ospec.instruction_offset + 1)];
+        if (ins0.opcode != TQEX_EXPRESSION_OPCODE_COLUMN ||
+            ins0.result_type != TQEX_EXPRESSION_SCALAR_TIMESTAMP ||
+            ins0.input_index < 0 ||
+            static_cast<size_t>(ins0.input_index) >= plan.expression_input_indices.size()) {
+            return false;
+        }
+        const bool ok_trunc =
+            ((ins1.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND ||
+              ins1.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE ||
+              ins1.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_HOUR) &&
+             ins1.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP &&
+             ospec.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP) ||
+            (ins1.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_DAY &&
+             ins1.result_type == TQEX_EXPRESSION_SCALAR_DATE &&
+             ospec.result_type == TQEX_EXPRESSION_SCALAR_DATE) ||
+            (ins1.opcode == TQEX_EXPRESSION_OPCODE_EXTRACT_MINUTE &&
+             ins1.result_type == TQEX_EXPRESSION_SCALAR_INT64 &&
+             ospec.result_type == TQEX_EXPRESSION_SCALAR_INT64);
+        if (!ok_trunc) return false;
+    }
+    return true;
+}
+
+} // namespace
+
 bool TryGetNativeTemporalMinuteCountShape(
     const NativePlan &plan, NativeTemporalMinuteCountShape &shape,
-    string &reason, bool allow_large_filtered_scan) {
+    string &reason, bool allow_large_filtered_scan, bool allow_general_units) {
     shape = NativeTemporalMinuteCountShape {};
     auto reject = [&](const char *detail) {
         reason = detail;
@@ -488,26 +947,12 @@ bool TryGetNativeTemporalMinuteCountShape(
         !plan.grouped_literal_outputs.empty() ||
         plan.grouped_aggregates.size() != 1 ||
         plan.grouped_numeric_aggregate_output_indices != vector<idx_t>({0}) ||
-        plan.grouped_output_sources != vector<idx_t>({0, 1}) ||
-        plan.types.size() != 2 ||
-        plan.types[0].id() != LogicalTypeId::TIMESTAMP ||
-        plan.types[1].id() != LogicalTypeId::BIGINT) {
+        plan.types.size() != 2) {
         return reject("SHAPE_ARITY");
     }
     if (!plan.string_filters.empty() || !plan.string_transforms.empty() ||
         plan.string_case || !plan.varchar_dictionary_requests.empty()) {
         return reject("SHAPE_HAS_STRING_WORK");
-    }
-    if (plan.grouped_order_sources != vector<idx_t>({0}) ||
-        plan.grouped_order_descending.size() != 1 ||
-        plan.grouped_order_nulls_first.size() != 1 ||
-        plan.grouped_limit < 0 ||
-        plan.grouped_limit > TQEX_TEMPORAL_COUNT_ONCE_MAX_LIMIT ||
-        plan.grouped_offset < 0 ||
-        plan.grouped_offset > TQEX_TEMPORAL_COUNT_ONCE_MAX_OFFSET ||
-        plan.grouped_unordered_limit || plan.grouped_ordered_full ||
-        plan.grouped_filtered_topn) {
-        return reject("ORDER_NOT_BOUNDED_TEMPORAL_KEY");
     }
     if (plan.expression_instructions.size() != 2 ||
         plan.expression_outputs.size() != 1 ||
@@ -520,14 +965,72 @@ bool TryGetNativeTemporalMinuteCountShape(
     const auto &column = plan.expression_instructions[0];
     const auto &truncate = plan.expression_instructions[1];
     const auto &output = plan.expression_outputs[0];
+    const bool is_minute =
+        (truncate.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE);
+    const bool is_sec_or_hour = allow_general_units &&
+        (truncate.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND ||
+         truncate.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_HOUR);
+    const bool is_day = allow_general_units &&
+        (truncate.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_DAY);
+    const int32_t expected_expr_scalar =
+        is_day ? TQEX_EXPRESSION_SCALAR_DATE : TQEX_EXPRESSION_SCALAR_TIMESTAMP;
+    const LogicalTypeId expected_key_logical =
+        is_day ? LogicalTypeId::DATE : LogicalTypeId::TIMESTAMP;
     if (column.opcode != TQEX_EXPRESSION_OPCODE_COLUMN ||
         column.result_type != TQEX_EXPRESSION_SCALAR_TIMESTAMP ||
         column.input_index != 0 ||
-        truncate.opcode != TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE ||
-        truncate.result_type != TQEX_EXPRESSION_SCALAR_TIMESTAMP ||
+        !(is_minute || is_sec_or_hour || is_day) ||
+        truncate.result_type != expected_expr_scalar ||
         output.instruction_offset != 0 || output.instruction_count != 2 ||
-        output.result_type != TQEX_EXPRESSION_SCALAR_TIMESTAMP) {
+        output.result_type != expected_expr_scalar) {
         return reject("EXPRESSION_NOT_SINGLE_DATE_TRUNC");
+    }
+    const bool outputs_key_first =
+        plan.grouped_output_sources == vector<idx_t>({0, 1}) &&
+        plan.types[0].id() == expected_key_logical &&
+        plan.types[1].id() == LogicalTypeId::BIGINT;
+    const bool outputs_count_first = allow_general_units &&
+        plan.grouped_output_sources == vector<idx_t>({1, 0}) &&
+        plan.types[0].id() == LogicalTypeId::BIGINT &&
+        plan.types[1].id() == expected_key_logical;
+    if (!outputs_key_first && !outputs_count_first) {
+        return reject("SHAPE_ARITY");
+    }
+    if (plan.grouped_order_sources.size() != 1 ||
+        plan.grouped_order_descending.size() != 1 ||
+        plan.grouped_order_nulls_first.size() != 1 ||
+        plan.grouped_limit < 0 ||
+        plan.grouped_limit > TQEX_TEMPORAL_COUNT_ONCE_MAX_LIMIT ||
+        plan.grouped_offset < 0 ||
+        plan.grouped_offset > TQEX_TEMPORAL_COUNT_ONCE_MAX_OFFSET ||
+        plan.grouped_unordered_limit || plan.grouped_ordered_full ||
+        plan.grouped_filtered_topn) {
+        return reject("ORDER_NOT_BOUNDED_TEMPORAL_KEY");
+    }
+    if (!allow_general_units) {
+        if (plan.grouped_order_sources != vector<idx_t>({0})) {
+            return reject("ORDER_NOT_BOUNDED_TEMPORAL_KEY");
+        }
+    } else if (is_minute) {
+        const bool order_key0 = (plan.grouped_order_sources[0] == 0);
+        const bool order_cnt_desc =
+            (plan.grouped_order_sources[0] == 1 &&
+             plan.grouped_order_descending[0] != 0 &&
+             plan.grouped_limit <= static_cast<int64_t>(STANDARD_VECTOR_SIZE));
+        if (!order_key0 && !order_cnt_desc) {
+            return reject("ORDER_NOT_BOUNDED_TEMPORAL_KEY");
+        }
+    } else {
+        const bool selective_order_ok =
+            plan.grouped_limit <= static_cast<int64_t>(STANDARD_VECTOR_SIZE) &&
+            ((plan.grouped_order_sources[0] == 0 &&
+              plan.grouped_order_descending[0] == 0 &&
+              plan.grouped_order_nulls_first[0] == 0) ||
+             (plan.grouped_order_sources[0] == 1 &&
+              plan.grouped_order_descending[0] != 0));
+        if (!selective_order_ok) {
+            return reject("ORDER_NOT_BOUNDED_TEMPORAL_KEY");
+        }
     }
     const auto timestamp_source = plan.expression_input_indices[0];
     const auto group_key_source = plan.expression_output_indices[0];
@@ -538,7 +1041,7 @@ bool TryGetNativeTemporalMinuteCountShape(
             LogicalTypeId::TIMESTAMP ||
         plan.scan->column_ids[timestamp_source].IsRowIdColumn() ||
         plan.scan->column_ids[timestamp_source].IsEmptyColumn() ||
-        key.logical_type.id() != LogicalTypeId::TIMESTAMP ||
+        key.logical_type.id() != expected_key_logical ||
         key.dictionary_kind != NativeGroupedKeySpec::DictionaryKind::NONE ||
         key.runtime_source_index != group_key_source ||
         plan.grouped_group_key_input_index != group_key_source) {
@@ -822,6 +1325,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
         TryGetNativeTemporalMinuteCountShape(
             plan, temporal_minute_shape, temporal_minute_reason);
     plan.temporal_minute_count_capable = false;
+    bool opened_fast_selective_grouped = false;
     for (auto device_index : device_candidates) {
         auto device_requirements = backend_requirements;
         device_requirements.numeric_pair_count_window =
@@ -950,6 +1454,13 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.string_filters.empty() || StorageOwnsAllStringPredicates(plan) ||
             (non_empty_ro_table && !scan_has_filters);
 
+        const bool ro_attached_table = allow_fast_streaming_base &&
+            plan.scan->bind_data->Cast<TableScanBindData>()
+                .table.ParentCatalog()
+                .GetAttached()
+                .IsReadOnly();
+        const bool all_storage_minmax = allow_fast_streaming &&
+            IsUnfilteredStorageMinMaxShape(plan, scan_total_rows == 0);
         const bool tl_fixed_reduce = allow_fast_streaming &&
             plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
             !plan.aggregates.empty() && plan.string_filters.empty() &&
@@ -976,6 +1487,19 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.aggregates.size() == 1 && plan.aggregates[0].string_distinct &&
             plan.string_filters.empty() && plan.string_transforms.empty() && !plan.string_case &&
             plan.expression_instructions.empty() && (scan_has_filters || non_empty_ro_table);
+        const bool non_default_capture = PlanHasNonDefaultDelimitedCapture(plan);
+        const bool tl_string_key_agg_non_default_ok =
+            !non_default_capture ||
+            (ro_attached_table && non_empty_ro_table && scan_total_rows <= (1ull << 27) &&
+             plan.scan->projection_ids.empty() &&
+             plan.grouped_affine_outputs.empty() &&
+             plan.grouped_literal_outputs.empty() &&
+             plan.grouped_having_count_greater_than >= 0 &&
+             plan.grouped_offset >= 0 && plan.grouped_offset <= 1024 &&
+             plan.string_filters.size() == 1 &&
+             plan.string_filters[0].kind == TQEX_STRING_PREDICATE_NE &&
+             !plan.string_filters[0].negate &&
+             plan.string_filters[0].literal.empty());
         const bool tl_string_key_agg = allow_fast_streaming &&
             plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
             plan.grouped_filtered_topn &&
@@ -984,7 +1508,8 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             !plan.string_transforms.empty() && plan.string_transforms.size() <= 2 &&
             plan.string_filters.size() == 1 && string_filters_ok &&
             !plan.string_case && plan.expression_instructions.empty() &&
-            plan.grouped_limit > 0 && plan.grouped_limit <= 1024;
+            plan.grouped_limit > 0 && plan.grouped_limit <= 1024 &&
+            tl_string_key_agg_non_default_ok;
         const bool tl_string_contains = allow_fast_streaming &&
             plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
             plan.aggregates.size() == 1 && !plan.aggregates[0].string_distinct &&
@@ -1065,37 +1590,78 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.grouped_limit > 0 && plan.grouped_limit <= 1024;
         NativeTemporalMinuteCountShape fast_temporal_shape;
         string fast_temporal_reason;
+        const bool has_non_minute_date_trunc = PlanHasNonMinuteDateTrunc(plan);
+        const bool has_non_legacy_string_case = PlanHasNonLegacyStringCase(plan);
+        const bool non_legacy_case_gpu_ok =
+            !has_non_legacy_string_case ||
+            (ro_attached_table && device_index == 0 &&
+             PlanNonLegacyStringCaseGpuAdmissible(plan, scan_total_rows));
+        const bool temporal_selective_order_ok =
+            plan.grouped_order_sources.size() == 1 &&
+            plan.grouped_order_descending.size() == 1 &&
+            plan.grouped_order_nulls_first.size() == 1 &&
+            plan.grouped_limit >= 0 &&
+            plan.grouped_limit <= static_cast<int64_t>(STANDARD_VECTOR_SIZE) &&
+            ((plan.grouped_order_sources[0] == 0 &&
+              plan.grouped_order_descending[0] == 0 &&
+              plan.grouped_order_nulls_first[0] == 0) ||
+             (plan.grouped_order_sources[0] == 1 &&
+              plan.grouped_order_descending[0] != 0));
         const bool fast_temporal_count = allow_fast_streaming &&
             plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
-            scan_has_filters && plan.string_filters.empty() &&
+            (scan_has_filters || (non_empty_ro_table && temporal_selective_order_ok)) &&
+            (!has_non_minute_date_trunc || ro_attached_table) &&
+            plan.string_filters.empty() &&
             plan.string_transforms.empty() && !plan.string_case &&
-            TryGetNativeTemporalMinuteCountShape(plan, fast_temporal_shape, fast_temporal_reason, true);
+            TryGetNativeTemporalMinuteCountShape(
+                plan, fast_temporal_shape, fast_temporal_reason, true, true);
         const bool fast_compact_general = allow_fast_streaming &&
             plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
             plan.grouped_aggregates.size() == 1 &&
             plan.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
-            plan.string_transforms.empty() && (scan_has_filters || large_table) &&
+            plan.string_transforms.empty() &&
             string_filters_ok &&
             ((!plan.string_case && plan.varchar_dictionary_requests.size() == 1 &&
-              plan.grouped_keys.size() <= 3) ||
-             (plan.string_case && plan.varchar_dictionary_requests.size() == 2 &&
-              scan_has_filters));
+              plan.grouped_keys.size() <= 3 &&
+              (scan_has_filters || large_table ||
+               (non_empty_ro_table && ro_attached_table && PlanHasAnyDateTrunc(plan) &&
+                PlanStringCompositeDateTruncGpuOk(plan)))) ||
+             (plan.string_case && non_empty_ro_table &&
+              non_legacy_case_gpu_ok &&
+              plan.varchar_dictionary_requests.size() >= 1 &&
+              plan.varchar_dictionary_requests.size() <= 2 &&
+              PlanSelectiveGroupedCaseOrderOk(plan)));
         const bool fast_linear_aggregate = allow_fast_streaming && large_table &&
             plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN &&
             !scan_has_filters && !plan.linear_filter_fusion_selected &&
             plan.string_filters.empty() && plan.string_transforms.empty() &&
             !plan.string_case && plan.expression_instructions.empty() &&
             !plan.linear_aggregate_specs.empty();
-        const bool fast_selective_grouped = allow_fast_streaming_base && large_table &&
-            plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
-            (scan_has_filters || !plan.filter_clauses.empty()) &&
-            !plan.grouped_unordered_limit && !plan.grouped_ordered_full &&
-            !plan.grouped_filtered_topn && plan.grouped_having_count_greater_than < 0 &&
-            plan.grouped_aggregates.size() == 1 && !plan.grouped_aggregates[0].string_min &&
-            plan.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
-            plan.grouped_limit >= 0 && plan.grouped_limit <= 2048 &&
-            plan.string_transforms.empty() && !plan.string_case &&
-            plan.expression_instructions.empty() && string_filters_ok;
+        const bool fast_selective_grouped_case = allow_fast_streaming_base &&
+            non_empty_ro_table && plan.string_case &&
+            non_legacy_case_gpu_ok &&
+            plan.varchar_dictionary_requests.size() >= 1 &&
+            plan.varchar_dictionary_requests.size() <= 2 &&
+            PlanFilterClausesSelectiveGpuOk(plan) &&
+            PlanSelectiveGroupedCaseOrderOk(plan);
+        const bool fast_selective_grouped_temporal = allow_fast_streaming_base &&
+            non_empty_ro_table && ro_attached_table &&
+            !plan.string_case && plan.string_transforms.empty() &&
+            PlanFilterClausesSelectiveGpuOk(plan) &&
+            PlanSelectiveGroupedTemporalOk(plan);
+        const bool fast_selective_grouped =
+            (allow_fast_streaming_base && large_table &&
+             plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+             (scan_has_filters || !plan.filter_clauses.empty()) &&
+             !plan.grouped_unordered_limit && !plan.grouped_ordered_full &&
+             !plan.grouped_filtered_topn && plan.grouped_having_count_greater_than < 0 &&
+             plan.grouped_aggregates.size() == 1 && !plan.grouped_aggregates[0].string_min &&
+             plan.grouped_aggregates[0].backend_spec.kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
+             plan.grouped_limit >= 0 && plan.grouped_limit <= 2048 &&
+             plan.string_transforms.empty() && !plan.string_case &&
+             plan.expression_instructions.empty() && string_filters_ok) ||
+            fast_selective_grouped_case ||
+            fast_selective_grouped_temporal;
         const bool fast_unordered_grouped_limit = allow_fast_streaming_base && large_table &&
             plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
             plan.grouped_unordered_limit && plan.grouped_order_sources.empty() &&
@@ -1131,6 +1697,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
              plan.filter_clauses.empty() && plan.expression_instructions.empty() &&
              plan.joined_expression_instructions.empty() && !plan.string_case &&
              plan.string_transforms.empty()) ||
+            all_storage_minmax ||
             tl_fixed_reduce || tl_distinct_i64 || tl_string_distinct || tl_string_key_agg ||
             tl_string_contains || tl_streamed_text_grouped ||
             tl_pair_heavy || fast_int_distinct || fast_str_distinct_group ||
@@ -1143,8 +1710,9 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                 fast_filtered_point_select || fast_filtered_topn_ordered) kind = Kind::HOST_WINDOW;
             if (text_min) kind = Kind::TEXT_MIN;
             if (text_count || sparse_count || fast_compact_general) kind = Kind::COMPACT_COUNT;
-            if (tl_fixed_reduce || fast_temporal_count || fast_linear_aggregate ||
-                fast_selective_grouped || fast_unordered_grouped_limit) kind = Kind::FIXED_REDUCE;
+            if (all_storage_minmax || tl_fixed_reduce || fast_temporal_count ||
+                fast_linear_aggregate || fast_selective_grouped ||
+                fast_unordered_grouped_limit) kind = Kind::FIXED_REDUCE;
             if (tl_distinct_i64) kind = Kind::DISTINCT_I64;
             if (tl_string_distinct) kind = Kind::STRING_DISTINCT;
             if (tl_string_key_agg) kind = Kind::STRING_KEY_AGG;
@@ -1159,9 +1727,22 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                                                              plan.aggregate_backend.full);
             if (fast) {
                 plan.aggregate_backend.owner = std::move(fast);
+                opened_fast_selective_grouped = fast_selective_grouped;
                 selected_device = "cuda:0";
                 break;
             }
+        }
+        if (non_default_capture) {
+            error = "parameterized delimited capture requires GPU string_key_agg_v2 or TCR fragment executor";
+            continue;
+        }
+        if (has_non_minute_date_trunc) {
+            error = "non-minute date_trunc requires GPU selective/string grouped fast path or TCR fragment executor";
+            continue;
+        }
+        if (has_non_legacy_string_case) {
+            error = "generalized string CASE requires GPU selective grouped v2 fast path";
+            continue;
         }
         if (forbid_libtorch_on_gpu && device_index >= 0) {
             error = "zero-LibTorch GPU fast-only mode forbids loading libtqex_libtorch.so";
@@ -1218,7 +1799,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
         !plan.string_case;
     const bool fast_gpu_filter_clauses_handled =
         forbid_libtorch_on_gpu && plan.aggregate_backend.full.valid() &&
-        (ordered_topn_fast_gpu ||
+        (ordered_topn_fast_gpu || opened_fast_selective_grouped ||
          (plan.kind == NativePlanKind::FILTERED_SCAN && plan.filter_clauses.size() == 1 &&
           plan.filter_clauses[0].kind == TQEX_FILTER_CLAUSE_COMPARE &&
           plan.filter_clauses[0].compare_kind == TQEX_FILTER_COMPARE_EQ) ||
@@ -1646,24 +2227,8 @@ bool CanPrepareNativePlanFastOnlyOnGpu(ClientContext &context, const NativePlan 
         return false;
     }
     // Check storage-only MIN/MAX fast path (never needs LibTorch).
-    if (plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN && !plan.aggregates.empty() &&
-        plan.filter_clauses.empty() && plan.string_filters.empty() &&
-        plan.string_transforms.empty() && !plan.string_case) {
-        bool all_fixed_minmax = true;
-        for (size_t i = 0; i < plan.aggregates.size(); ++i) {
-            const auto k = plan.aggregates[i].backend_spec.kind;
-            const auto tid = plan.aggregates[i].input_type.id();
-            if ((k != TQEX_AGGREGATE_KIND_MIN && k != TQEX_AGGREGATE_KIND_MAX) ||
-                plan.aggregates[i].string_distinct || plan.aggregates[i].decimal_product_sum ||
-                tid == LogicalTypeId::VARCHAR || tid == LogicalTypeId::DECIMAL ||
-                tid == LogicalTypeId::DOUBLE || tid == LogicalTypeId::FLOAT) {
-                all_fixed_minmax = false;
-                break;
-            }
-        }
-        if (all_fixed_minmax) {
-            return true;
-        }
+    if (IsUnfilteredStorageMinMaxShape(plan, tbl.GetStorage().GetTotalRows() == 0)) {
+        return true;
     }
     // Probe with forbid_libtorch_on_gpu=true on a scratch mode check: for GPU/AUTO,
     // PrepareTqexPlan only opens libtqex_rocm_fast.so (never libtqex_libtorch.so).

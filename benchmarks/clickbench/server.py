@@ -5,8 +5,11 @@ Conforms strictly to ClickHouse/ClickBench/lib/benchmark-common.sh and
 ClickBench/random/ participation contracts:
 - Zero third-party web server dependencies (stdlib http.server only).
 - Zero custom TQEX_* capacity tuning env vars (true "tuned": "no").
-- GET /health returns HTTP 200 immediately even before hits.db exists.
-- Lazy read-only DB open on POST /load or POST /query.
+- Two-state GET /health readiness: returns HTTP 200 immediately for :memory:
+  or before hits.db exists as a non-empty regular file; when a non-empty
+  durable DB file exists on disk, eagerly opens DuckDB read-only catalog,
+  loads the extension, and runs SELECT 1 once (zero table scan) before
+  returning 200 (or HTTP 503 with JSON error on open/load failure).
 - Thread-safe reusable DuckDB cursor pool supporting concurrent POST /query
   workers (e.g. RANDOM_PARALLEL_QUERIES=4) while reusing a hot primary session
   for sequential runs with zero extra overhead.
@@ -291,15 +294,20 @@ class TqexServerState:
         temp_directory: str | os.PathLike[str] | None = None,
         trace_status: bool = False,
     ) -> None:
-        self.db_path = pathlib.Path(db_path)
+        raw_db_path = os.fspath(db_path)
+        self._is_memory = raw_db_path == ":memory:"
+        self.db_path: str | pathlib.Path = ":memory:" if self._is_memory else pathlib.Path(raw_db_path)
         self._explicit_device = bool(device)
         self.device = device.strip().lower() if device else ("cuda:0" if detect_cuda_available() else "cpu")
         self.mode = mode.strip().lower()
         self.require_native = bool(require_native)
         self.memory_limit = memory_limit or compute_default_memory_limit()
         if temp_directory is not None:
-            self.temp_directory = pathlib.Path(temp_directory)
+            self.temp_directory: pathlib.Path | None = pathlib.Path(temp_directory)
+        elif self._is_memory:
+            self.temp_directory = None
         else:
+            assert isinstance(self.db_path, pathlib.Path)
             self.temp_directory = self.db_path.resolve().parent / ".tqex-tmp"
         self.trace_status = bool(trace_status)
 
@@ -320,6 +328,35 @@ class TqexServerState:
         cursor.execute(f"SET tqex_required={'true' if self.require_native else 'false'}")
         cursor.execute("SET tqex_expression_fusion='auto'")
 
+    def _has_nonempty_db_file(self) -> bool:
+        if self._is_memory or not isinstance(self.db_path, pathlib.Path):
+            return False
+        try:
+            return self.db_path.is_file() and self.db_path.stat().st_size > 0
+        except OSError:
+            return False
+
+    def _open_with_device(self, chosen_device: str, *, read_only: bool) -> tqex.TqexConnection:
+        conn = tqex.connect(
+            self.db_path,
+            mode=self.mode,
+            device=chosen_device,
+            read_only=read_only,
+            require_native=self.require_native,
+            cpu_threads=8,
+            memory_limit=self.memory_limit,
+            temp_directory=self.temp_directory,
+        )
+        try:
+            conn._connection.execute("SELECT 1").fetchall()
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        return conn
+
     def _ensure_open(self) -> None:
         if self._conn is not None:
             return
@@ -328,40 +365,33 @@ class TqexServerState:
                 return
             if self._closed:
                 raise RuntimeError("TQEX server is shutting down")
-            if not self.db_path.is_file():
-                raise FileNotFoundError(f"database not found: {self.db_path}")
+            if not self._is_memory:
+                assert isinstance(self.db_path, pathlib.Path)
+                if not self.db_path.is_file():
+                    raise FileNotFoundError(f"database not found: {self.db_path}")
 
+            read_only = not self._is_memory
             chosen_device = self.device
             try:
-                conn = tqex.connect(
-                    self.db_path,
-                    mode=self.mode,
-                    device=chosen_device,
-                    read_only=True,
-                    require_native=self.require_native,
-                    cpu_threads=8,
-                    memory_limit=self.memory_limit,
-                    temp_directory=self.temp_directory,
-                )
+                conn = self._open_with_device(chosen_device, read_only=read_only)
             except Exception:
                 if self._explicit_device or chosen_device == "cpu":
                     raise
                 chosen_device = "cpu"
-                conn = tqex.connect(
-                    self.db_path,
-                    mode=self.mode,
-                    device=chosen_device,
-                    read_only=True,
-                    require_native=self.require_native,
-                    cpu_threads=8,
-                    memory_limit=self.memory_limit,
-                    temp_directory=self.temp_directory,
-                )
+                conn = self._open_with_device(chosen_device, read_only=read_only)
 
             self.device = chosen_device
-            self._conn = conn
             self._primary_cursor = conn._connection
             self._cursor_pool.put(self._primary_cursor)
+            self._conn = conn
+
+    def ensure_ready_for_health(self) -> None:
+        """Enforce two-state /health readiness (State A: no-op; State B: eager open + SELECT 1)."""
+        if self._conn is not None:
+            return
+        if not self._has_nonempty_db_file():
+            return
+        self._ensure_open()
 
     def _acquire_cursor(self) -> Any:
         self._ensure_open()
@@ -444,6 +474,8 @@ class TqexServerState:
             self._release_cursor(cur, healthy=healthy)
 
     def data_size(self) -> int:
+        if self._is_memory or not isinstance(self.db_path, pathlib.Path):
+            return 0
         try:
             return int(self.db_path.stat().st_size)
         except OSError:
@@ -542,6 +574,11 @@ class ClickBenchRequestHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         state: TqexServerState = self.server.state  # type: ignore[attr-defined]
         if path == "/health":
+            try:
+                state.ensure_ready_for_health()
+            except Exception as exc:
+                self._send_json(503, {"error": f"health check failed: {exc}"})
+                return
             self._send_json(200, {"status": "ok"})
             return
         if path == "/data-size":

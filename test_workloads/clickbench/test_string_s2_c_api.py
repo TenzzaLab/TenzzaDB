@@ -108,6 +108,33 @@ class TqexStringSliceDesc(ctypes.Structure):
     ]
 
 
+class TqexDelimitedCaptureSpec(ctypes.Structure):
+    _fields_ = [
+        ("num_prefixes", ctypes.c_uint8),
+        ("prefix_lens", ctypes.c_uint8 * 4),
+        ("prefixes", (ctypes.c_uint8 * 32) * 4),
+        ("opt_prefix_len", ctypes.c_uint8),
+        ("opt_prefix", ctypes.c_uint8 * 16),
+        ("stop_char", ctypes.c_uint8),
+        ("flags", ctypes.c_uint8),
+    ]
+
+
+def _make_capture_spec(prefixes: list[bytes], opt_prefix: bytes, stop_char: bytes) -> TqexDelimitedCaptureSpec:
+    spec = TqexDelimitedCaptureSpec()
+    spec.num_prefixes = len(prefixes)
+    for i, pref in enumerate(prefixes):
+        spec.prefix_lens[i] = len(pref)
+        for j, b in enumerate(pref):
+            spec.prefixes[i][j] = b
+    spec.opt_prefix_len = len(opt_prefix)
+    for j, b in enumerate(opt_prefix):
+        spec.opt_prefix[j] = b
+    spec.stop_char = stop_char[0]
+    spec.flags = 0
+    return spec
+
+
 assert ctypes.sizeof(TqexTcrColumnView) == 88
 assert ctypes.sizeof(TqexStringSliceDesc) == 24
 
@@ -494,6 +521,16 @@ def s2_lib():
         ctypes.c_int32,
     ]
     lib.tqex_string_tcr_flat_eval_v1.restype = ctypes.c_int32
+    lib.tqex_string_tcr_flat_eval_v2.argtypes = [
+        ctypes.POINTER(TqexTcrColumnView),
+        ctypes.c_int32,
+        ctypes.POINTER(TqexLikePatternDesc),
+        ctypes.POINTER(TqexStringSliceDesc),
+        ctypes.POINTER(TqexDelimitedCaptureSpec),
+        ctypes.POINTER(TqexTcrColumnView),
+        ctypes.c_int32,
+    ]
+    lib.tqex_string_tcr_flat_eval_v2.restype = ctypes.c_int32
     return lib
 
 
@@ -1335,3 +1372,150 @@ def test_empty_column_and_fail_closed_invalid_args(s2_lib, gpu):
         )
         == TQEX_STRING_ERR_INVALID_ARG
     )
+
+
+def test_s2_delimited_capture_v2_vs_duckdb(s2_lib, gpu):
+    assert ctypes.sizeof(TqexDelimitedCaptureSpec) == 152
+    con = duckdb.connect(":memory:", config={"threads": "4"})
+
+    rows: list[str | None] = [
+        "alice@example.com",
+        "bob@sub.domain.org",
+        "a\nb@domain.com",
+        "alice@domain.com\nline2",
+        "@leading_at",
+        "caf\u00e9@host.net",
+        "\u6771\u4eac@jp.example",
+        "/alpha/beta/gamma",
+        "/seg\n1/tail",
+        "/seg/tail\nline2",
+        "//empty_seg",
+        "/\u6771\u4eac/\U0001f600/rest",
+        "a/x",
+        "b/x",
+        "ab/x",
+        "abc/x",
+        "ab/x\ny",
+        "a\nb/x",
+        "/only_slash",
+        "ftp://pub.mirror.org/file",
+        "ftp://mirror.org/file",
+        "ftp://pub./only_opt",
+        "ftp://pub.a\nb/file",
+        "ftp://pub.mirror.org/a\nb",
+        "ftp://no_slash",
+        "user:jdoe-admin",
+        "user:caf\u00e9-role",
+        "user:-empty",
+        "https://www.example.com/a/b",
+        "http://www./opt_bt",
+        "http://example.com/a\nb",
+        "plain-text",
+        "",
+        None,
+        "A" * 1024 + "@tail.org",
+    ]
+    src_v, _exp_valid = _upload_varchar(gpu, rows)
+    n = len(rows)
+    out_words = (n + 63) // 64
+    d_off = gpu.alloc((n + 1) * 4, fill_byte=0xFF)
+    d_len = gpu.alloc(n * 4, fill_byte=0xFF)
+    d_vb = gpu.alloc(out_words * 8, fill_byte=0x55)
+
+    cases = [
+        ("default_url_null_spec", None, r"^https?://(?:www\.)?([^/]+)/.*$"),
+        ("email", _make_capture_spec([b""], b"", b"@"), r"^([^@]+)@.*$"),
+        ("leading_slash", _make_capture_spec([b"/"], b"", b"/"), r"^/([^/]+)/.*$"),
+        (
+            "prefix_backtrack_ab",
+            _make_capture_spec([b"ab", b"a", b"b", b""], b"", b"/"),
+            r"^a?b?([^/]+)/.*$",
+        ),
+        (
+            "ftp_opt_backtrack",
+            _make_capture_spec([b"ftp://"], b"pub.", b"/"),
+            r"^ftp://(?:pub\.)?([^/]+)/.*$",
+        ),
+        ("user_dash", _make_capture_spec([b"user:"], b"", b"-"), r"^user:([^-]+)-.*$"),
+    ]
+
+    for name, cspec, pattern in cases:
+        spec_ptr = ctypes.byref(cspec) if cspec is not None else None
+        dst_probe = _make_col_view(
+            dtype=TQEX_TCR_VARCHAR,
+            row_count=0,
+            data=0,
+            offsets=d_off,
+            lengths=d_len,
+            valid_bits=d_vb,
+            byte_count=0,
+        )
+        rc_p = s2_lib.tqex_string_tcr_flat_eval_v2(
+            ctypes.byref(src_v),
+            TQEX_STR_OP_HOST_EXTRACT,
+            None,
+            None,
+            spec_ptr,
+            ctypes.byref(dst_probe),
+            0,
+        )
+        assert rc_p == TQEX_STRING_ERR_BUFFER_TOO_SMALL, f"S2 v2 probe pat={name}: rc={rc_p}"
+        req_bytes = int(dst_probe.byte_count)
+        d_chars = gpu.alloc(max(1, req_bytes), fill_byte=0xCC)
+        dst_out = _make_col_view(
+            dtype=TQEX_TCR_VARCHAR,
+            row_count=0,
+            data=d_chars,
+            offsets=d_off,
+            lengths=d_len,
+            valid_bits=d_vb,
+            byte_count=req_bytes,
+        )
+        rc = s2_lib.tqex_string_tcr_flat_eval_v2(
+            ctypes.byref(src_v),
+            TQEX_STR_OP_HOST_EXTRACT,
+            None,
+            None,
+            spec_ptr,
+            ctypes.byref(dst_out),
+            0,
+        )
+        assert rc == TQEX_STRING_OK, f"S2 v2 eval pat={name}: rc={rc}"
+        assert int(dst_out.row_count) == n
+        got = _download_varchar(gpu, dst_out, d_chars, d_off, d_vb)
+        for i, r in enumerate(rows):
+            if r is None:
+                assert got[i] is None
+            else:
+                duck = con.execute(r"SELECT regexp_replace(?, ?, '\1')", [r, pattern]).fetchone()[0]
+                assert got[i] == duck.encode("utf-8"), (
+                    f"S2 v2 mismatch pat={name} row={i} ({r!r}): got={got[i]!r} exp={duck!r}"
+                )
+
+    # Invalid capture specs must fail closed with TQEX_STRING_ERR_INVALID_ARG
+    for bad in (
+        _make_capture_spec([b""], b"", b"\n"),
+        _make_capture_spec([b""], b"", bytes([0x80])),
+        _make_capture_spec([b"ftp://"], b"a/b", b"/"),
+    ):
+        dst_bad = _make_col_view(
+            dtype=TQEX_TCR_VARCHAR,
+            row_count=0,
+            data=0,
+            offsets=d_off,
+            lengths=d_len,
+            valid_bits=d_vb,
+            byte_count=0,
+        )
+        assert (
+            s2_lib.tqex_string_tcr_flat_eval_v2(
+                ctypes.byref(src_v),
+                TQEX_STR_OP_HOST_EXTRACT,
+                None,
+                None,
+                ctypes.byref(bad),
+                ctypes.byref(dst_bad),
+                0,
+            )
+            == TQEX_STRING_ERR_INVALID_ARG
+        )

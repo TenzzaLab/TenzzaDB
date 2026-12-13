@@ -1371,11 +1371,15 @@ extern "C" __global__ void __launch_bounds__(256, 1) tl_expr_date_trunc_min_i64_
     }
     if (ok[0] != 0) {
       int64_t ts = Timestamps[((((int64_t)((int)blockIdx.x)) * (int64_t)256) + ((int64_t)((int)threadIdx.x)))];
-      rem[0] = (ts % (int64_t)60000000);
-      if (rem[0] < (int64_t)0) {
-        rem[0] = (rem[0] + (int64_t)60000000);
+      if ((ts == (int64_t)9223372036854775807) || (ts <= (int64_t)-9223372036854775807)) {
+        OutTrunc[((((int64_t)((int)blockIdx.x)) * (int64_t)256) + ((int64_t)((int)threadIdx.x)))] = ts;
+      } else {
+        rem[0] = (ts % (int64_t)60000000);
+        if (rem[0] < (int64_t)0) {
+          rem[0] = (rem[0] + (int64_t)60000000);
+        }
+        OutTrunc[((((int64_t)((int)blockIdx.x)) * (int64_t)256) + ((int64_t)((int)threadIdx.x)))] = (ts - rem[0]);
       }
-      OutTrunc[((((int64_t)((int)blockIdx.x)) * (int64_t)256) + ((int64_t)((int)threadIdx.x)))] = (ts - rem[0]);
     } else {
       OutTrunc[((((int64_t)((int)blockIdx.x)) * (int64_t)256) + ((int64_t)((int)threadIdx.x)))] = (int64_t)0;
     }

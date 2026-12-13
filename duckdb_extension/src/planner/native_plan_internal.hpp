@@ -241,7 +241,7 @@ bool TryLowerLengthTransform(
     const Expression &expression, const LogicalOperator &scan_source,
     const LogicalGet &get, NativePlan &plan, idx_t &output_index,
     string &error);
-bool TryLowerRefererDomainTransform(
+bool TryLowerDelimitedCaptureTransform(
     const BoundFunctionExpression &function,
     const LogicalOperator &scan_source, const LogicalGet &get,
     NativePlan &plan, idx_t &output_index, string &error);
@@ -309,6 +309,11 @@ vector<tqex_filter_clause> BuildFilterClauses(
     const NativePlan &plan, vector<FilterClauseStorage> &storage);
 bool TryMapExpressionScalarType(const LogicalType &type, int32_t &expression_type,
                                 int32_t &batch_type);
+bool TryResolveDateTruncOpcode(const BoundFunctionExpression &function,
+                               const LogicalType &return_type,
+                               int32_t &opcode,
+                               int32_t &result_expr_type,
+                               string &error);
 idx_t FindOrAddExpressionInput(NativePlan &plan, idx_t scan_index, int32_t batch_type);
 string NativeExpressionCseSummary(const NativePlan &plan);
 bool AppendExpressionInstructions(const Expression &expression, const LogicalGet &get,
