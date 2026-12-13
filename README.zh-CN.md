@@ -15,7 +15,7 @@
 [![GPU](https://img.shields.io/badge/GPU-CUDA%20%7C%20ROCm-10b981.svg)](docs/architecture.md)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3b82f6.svg)](pyproject.toml)
 
-[快速开始](#快速开始) · [基准测试](#基准测试) · [SQL 支持](#sql-与算子支持) · [系统架构](#系统架构) · [自进化](#自进化算子优化) · [路线图](#适用范围与路线图) · [English](README.md)
+[官网](https://tenzzalab.github.io/tenzzadb-website/) · [快速开始](#快速开始) · [基准测试](#基准测试) · [SQL 支持](#sql-与算子支持) · [系统架构](#系统架构) · [自进化](#自进化算子优化) · [路线图](#适用范围与路线图) · [English](README.md)
 
 <sub>本文档为英文版 [README.md](README.md) 的简体中文译文。</sub>
 

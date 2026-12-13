@@ -15,7 +15,7 @@ Runs standard DuckDB SQL on NVIDIA CUDA and AMD ROCm GPUs, with automatic CPU fa
 [![GPU](https://img.shields.io/badge/GPU-CUDA%20%7C%20ROCm-10b981.svg)](docs/architecture.md)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3b82f6.svg)](pyproject.toml)
 
-[Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [SQL Support](#sql--operator-support) · [Architecture](#architecture) · [Self-Evolution](#self-evolving-kernel-optimization) · [Roadmap](#current-scope--roadmap) · [简体中文](README.zh-CN.md)
+[Website](https://tenzzalab.github.io/tenzzadb-website/) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [SQL Support](#sql--operator-support) · [Architecture](#architecture) · [Self-Evolution](#self-evolving-kernel-optimization) · [Roadmap](#current-scope--roadmap) · [简体中文](README.zh-CN.md)
 
 </div>
 
