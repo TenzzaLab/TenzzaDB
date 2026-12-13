@@ -80,7 +80,7 @@ def test_dropin_files_permissions_and_contracts():
     bench_sh = (CLICKBENCH_DIR / "benchmark.sh").read_text(encoding="utf-8")
     assert 'BENCH_DOWNLOAD_SCRIPT="download-hits-parquet-single"' in bench_sh
     assert "BENCH_DURABLE=yes" in bench_sh
-    assert "BENCH_CONCURRENT_DURATION=0" in bench_sh
+    assert "BENCH_CONCURRENT_DURATION=0" not in bench_sh  # shared daemon keeps concurrent QPS enabled
     assert "BENCH_CHECK_TIMEOUT=1800" in bench_sh
     assert "exec ../lib/benchmark-common.sh" in bench_sh
 

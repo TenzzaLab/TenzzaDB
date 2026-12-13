@@ -44,7 +44,7 @@ TenzzaDB 通过扩展钩子接入 DuckDB 优化器，在零 LibTorch 生产运�
 
 ### ClickBench 1 亿行（43 条查询）
 
-在官方 99,997,497 行 ClickBench 数据集上（`mode="auto"`，未做专项调优，全部 43 条结果与 DuckDB 1.3.0 逐条比对一致），单卡 **AMD MI325X** 完成全部 43 条查询仅需 **0.160 s**（热查询）与 **11.03 s**（真冷盘 `drop_caches=3`），导入耗时 **23.59 s**，同时位列 **ClickBench 综合榜、热查询、冷查询三项第一**。热查询单卡速度比 192 核最快引擎（`intent-gizmosql`）**快 3.25×**，比 `Sirius` GH200 **快 6.7×**，比 192 核 ClickHouse **快 9.7×**，比 192 核 DuckDB **快 18.9×**。
+在官方 99,997,497 行 ClickBench 数据集上（`mode="auto"`，未做专项调优，全部 43 条结果与 DuckDB 1.3.0 逐条比对一致），单卡 **AMD MI325X** 完成全部 43 条查询仅需 **0.162 s**（热查询）与 **10.00 s**（真冷盘 `drop_caches=3`），导入耗时 **24.28 s**，冷启动 **0.301 s**，10 并发持续吞吐 **362.4 QPS**（`0.000` 错误率），同时位列 **ClickBench 综合榜、热查询、冷查询与并发 QPS 四项第一**。热查询单卡速度比 192 核最快引擎（`intent-gizmosql`）**快 3.20×**，比 `Sirius` GH200 **快 6.6×**，比 192 核 ClickHouse **快 9.5×**，比 192 核 DuckDB **快 18.6×**。
 
 <div align="center">
 <picture>
@@ -56,7 +56,7 @@ TenzzaDB 通过扩展钩子接入 DuckDB 优化器，在零 LibTorch 生产运�
 
 | 系统 | 硬件配置 | 热查询 (43 条) | 平移几何均值 | 冷查询 (43 条) | 导入耗时 |
 |---|---|---:|---:|---:|---:|
-| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.160 s** | **3.50 ms** | **11.03 s** | **23.59 s** |
+| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.162 s** | **3.55 ms** | **10.00 s** | **24.28 s** |
 | **TenzzaDB** | 1× NVIDIA H100 SXM5 80 GB (CUDA 13.0) | **0.223 s** | **4.76 ms** | **25.76 s** | **76.40 s** |
 | intent-gizmosql *(调优榜 #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.519 s | 8.55 ms | 26.40 s | — |
 | elosdb *(未调优榜 #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.584 s | 9.73 ms | 25.75 s | 28 s |

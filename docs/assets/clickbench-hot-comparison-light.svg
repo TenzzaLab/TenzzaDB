@@ -8,9 +8,9 @@
   <text x="12" y="30" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700">ClickBench 100M rows · hot run · lower is better</text>
   <line x1="12" y1="46" x2="948" y2="46" stroke="#E2E8F0" stroke-width="1"/>
   <text x="12" y="82" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700">TenzzaDB</text>
-  <text x="12" y="100" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">1× AMD Instinct MI325X 256 GB (11.03 s cold)</text>
-  <rect x="328" y="76" width="27.1" height="22" rx="5" fill="url(#brandBar_light)"/>
-  <text x="367.1" y="92" fill="#0284C7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">0.160 s</text>
+  <text x="12" y="100" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">1× AMD Instinct MI325X 256 GB (10.00 s cold)</text>
+  <rect x="328" y="76" width="27.5" height="22" rx="5" fill="url(#brandBar_light)"/>
+  <text x="367.5" y="92" fill="#0284C7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">0.162 s</text>
   <text x="12" y="138" fill="#0F172A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700">TenzzaDB</text>
   <text x="12" y="156" fill="#64748B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">1× NVIDIA RTX 4090 24 GB</text>
   <rect x="328" y="132" width="33.3" height="22" rx="5" fill="url(#brandBar_light)"/>
